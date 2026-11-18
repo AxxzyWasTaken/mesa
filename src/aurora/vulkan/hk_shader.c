@@ -9334,6 +9334,51 @@ hk_nir_lower_bounded_ssbo_vector_stores(
    return any;
 }
 
+/* robustBufferAccess lets an out-of-bounds storage read return "values from
+ * anywhere within the memory range(s) bound to the buffer" (zeros are only
+ * required by robustBufferAccess2). Clamp the offset to the last one at which
+ * the whole access, at its own alignment, is inside the descriptor: one umin
+ * per load against a limit that depends only on the descriptor, instead of a
+ * bounds check that redirects the load to the zero page or zeroes its result.
+ * A descriptor smaller than the access (a null one has size 0) reads the zero
+ * page.
+ */
+static void
+lower_load_global_clamped(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *base = intr->src[0].ssa;
+   nir_def *offset = intr->src[1].ssa;
+   nir_def *bound = intr->src[2].ssa;
+
+   const unsigned load_size =
+      intr->def.bit_size / 8 * intr->def.num_components;
+   /* A constant offset comes with a huge align_mul and align_offset equal to
+    * the offset; capping the alignment keeps the zero-page fallback offset
+    * (align_offset) inside the zero page. */
+   const unsigned align_mul = MIN2(nir_intrinsic_align_mul(intr), 256);
+   const unsigned align_offset = nir_intrinsic_align_offset(intr) % align_mul;
+   assert(offset->bit_size == 32 && bound->bit_size == 32);
+
+   /* The largest offset congruent to align_offset modulo align_mul at which
+    * load_size bytes end within bound, if bound holds one. */
+   nir_def *fits = nir_uge_imm(b, bound, load_size + align_offset);
+   nir_def *limit = nir_iadd_imm(
+      b, nir_iand_imm(b, nir_iadd_imm(b, bound, -(load_size + align_offset)),
+                      ~(align_mul - 1)),
+      align_offset);
+   limit = nir_bcsel(b, fits, limit, nir_imm_int(b, align_offset));
+   base = nir_bcsel(b, fits, base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+   offset = nir_umin(b, offset, limit);
+
+   nir_def *val = nir_load_global(
+      b, intr->def.num_components, intr->def.bit_size,
+      nir_iadd(b, base, nir_u2u64(b, offset)), .align_mul = align_mul,
+      .align_offset = align_offset, .access = nir_intrinsic_access(intr));
+
+   nir_def_replace(&intr->def, val);
+}
+
 struct global_load_lowering {
    /* Share the record address where the unfolded check pays a 64-bit add
     * per load anyway. On AGX3B the compiler gives device loads an unscaled
@@ -9350,6 +9395,8 @@ struct global_load_lowering {
    /* With soft faults, storage-buffer loads use the soft-fault form as well:
     * load, then zero the value when the access is out of bounds. */
    bool storage_result_select;
+   /* robustBufferAccess storage buffers: lower_load_global_clamped. */
+   bool clamp_storage;
 };
 
 static bool
@@ -9790,6 +9837,12 @@ lower_load_global_constant_offset_instr(nir_builder *b,
                                         nir_intrinsic_instr *intrin, void *data)
 {
    const struct global_load_lowering *state = data;
+   if (state->clamp_storage &&
+       intrin->intrinsic == nir_intrinsic_load_global_bounded) {
+      lower_load_global_clamped(b, intrin);
+      return true;
+   }
+
    if (takes_bounded_check(intrin, state)) {
       lower_load_global_bounded(
          b, intrin,
@@ -12268,6 +12321,9 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
                      isa_enc == AGX_ISA_ENCODING_AGX3D),
       .soft_fault = soft_fault,
       .storage_result_select = soft_fault,
+      .clamp_storage =
+         rs->storage_buffers ==
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
    };
    if (optimize) {
       bool alg_progress;
