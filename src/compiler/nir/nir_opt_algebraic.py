@@ -1437,6 +1437,16 @@ optimizations.extend([
     (('u2u16', ('u2u8(is_used_once)', ('iand', 'a@16', '#b'))), ('iand', a, ('iand', b, 0xff))),
 ])
 
+# A byte that lies within the low 16 bits of a widened 16-bit value does not
+# depend on the extension, e.g. unpack8(int32_t(int16_t)) as ggml reads q8_0
+# blocks: the low two bytes need neither the sign extension nor the 32-bit
+# shift.
+for conv in ['i2i32', 'u2u32']:
+    for shift in ['ushr', 'ishr']:
+        for n in range(1, 9):
+            optimizations.append((('u2u8', (shift, (conv, 'a@16'), n)),
+                                  ('u2u8', ('ushr', a, n))))
+
 for op in ['iand', 'ior', 'ixor']:
     optimizations.extend([
         (('u2u8', (op, ('u2u16', ('u2u8', 'a@16')), ('u2u16', ('u2u8', 'b@16')))), ('u2u8', (op, a, b))),
