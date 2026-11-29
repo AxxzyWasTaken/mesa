@@ -924,6 +924,13 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
  * cross-admit tags. */
 #define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
+/* Compute: the launch's thread-invariant spill frame (direct-template word 1,
+ * in words, rounded up to 16 bytes) holds the inputs and the spills above
+ * them. Bounded by the 16-bit byte offset of the spill forms. Its own tag,
+ * so a certificate never crosses stages. */
+#define AGX3_CPROG_CS_STATIC_SPILL_MAX_B 65536u
+#define AGX3_CPROG_CS_STATIC_SPILL_VERSION 3u
+unsigned agx3_cprog_static_spill_version(mesa_shader_stage stage);
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
 
 /* The bounded native CProg shape graphics and G17P compute stages admit:
