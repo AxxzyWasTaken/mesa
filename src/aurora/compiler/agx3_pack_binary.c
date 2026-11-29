@@ -15182,6 +15182,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                for (unsigned t = first; t < ns && t < 32; ++t)
                   e->late_src_mask |= UINT32_C(1) << t;
             }
+            /* An AGX3B static spill store (COPY to TPS) is asynchronous and
+             * reads its data register after issue, so an instruction
+             * redefining that register right after the store can change what
+             * lands in the spill slot. Retire the store before the
+             * redefinition, on its own carrier: added to the redefiner's wait
+             * it broke multi-slot ISEL and other waits. */
+            if (enc == AGX_ISA_ENCODING_AGX3B &&
+                I->op == AGX_OPCODE_STACK_STORE && s == 0 &&
+                I->src[s].type == AGX_INDEX_REGISTER) {
+               for (unsigned t = first; t < ns && t < 32; ++t)
+                  e->late_src_mask |= UINT32_C(1) << t;
+               e->war_by_carrier = true;
+            }
          }
          if (I->op == AGX_OPCODE_LOAD_CPROG_AGX3) {
             if (ns >= AGX3_SLOT_MAX_REGS)
@@ -16003,6 +16016,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          uint16_t wait = res[k].wait_mask;
          const uint8_t native_coord_slot = native_coord_slots[instr_index];
          k++;
+
+         /* Write-after-read on a static spill store: retire it on its own
+          * carrier before this instruction redefines the store's data. */
+         if (res[instr_index].war_mask) {
+            if (!agx3_retire_slots_noop(emission, enc,
+                                        res[instr_index].war_mask))
+               AGX3_REFUSE(I);
+            outstanding &= (uint16_t)~res[instr_index].war_mask;
+         }
 
          /* Carriers since the previous instruction were its own. */
          if (last_in_loop)
