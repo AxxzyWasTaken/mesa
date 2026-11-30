@@ -10896,6 +10896,26 @@ hk_depth_clamp_bounds(const struct vk_dynamic_graphics_state *dyn,
    }
 }
 
+/* Range for a depth value the fragment shader writes (root fs_depth_clamp).
+ * The fragment shader does not know which viewport its primitive used, so with
+ * several viewports this is the union of their clamp ranges: exact for one
+ * viewport, for a user-defined clamp range, and for viewports sharing a depth
+ * range. */
+static void
+hk_fs_depth_clamp_range(const struct vk_dynamic_graphics_state *dyn,
+                        float range[2])
+{
+   const unsigned count = MAX2(dyn->vp.viewport_count, 1);
+
+   hk_depth_clamp_bounds(dyn, &dyn->vp.viewports[0], &range[0], &range[1]);
+   for (unsigned i = 1; i < count; ++i) {
+      float min_z, max_z;
+      hk_depth_clamp_bounds(dyn, &dyn->vp.viewports[i], &min_z, &max_z);
+      range[0] = MIN2(range[0], min_z);
+      range[1] = MAX2(range[1], max_z);
+   }
+}
+
 static void
 hk_compute_vp_scissor_rects(const struct vk_dynamic_graphics_state *dyn,
                             uint32_t fb_width, uint32_t fb_height,
@@ -15099,6 +15119,16 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
+   if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
+       IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(VP_DEPTH_CLAMP_RANGE)) {
+      float clamp[2];
+      hk_fs_depth_clamp_range(dyn, clamp);
+      if (memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp))) {
+         memcpy(desc->root.fs_depth_clamp, clamp, sizeof(clamp));
+         hk_root_mark_dirty(desc);
+      }
+   }
+
    if (IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
       const float clip_z_coeff =
          dyn->vp.depth_clip_negative_one_to_one ? 0.5f : 0.0f;
@@ -18849,6 +18879,18 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
                               task->b.info.workgroup_size[0],
                               task->b.info.workgroup_size[1],
                               task->b.info.workgroup_size[2]);
+   }
+   if (task && !cmd->in_meta) {
+      uint64_t stat = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
+      if (hk_stat_enabled(stat)) {
+         /* A native object program can execute more than once for the same
+          * API workgroup. Count the effective launch once per view. */
+         const uint32_t *size = task->info.mesh.local_size;
+         libagx_m5_count_task_invocations(cmd, agx_1d(1),
+            AGX_BARRIER_ALL | AGX_PREGFX, grid, task_flag, stat,
+            size[0] * size[1] * size[2]);
+      }
    }
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
