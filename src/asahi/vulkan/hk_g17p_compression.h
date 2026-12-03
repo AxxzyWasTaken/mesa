@@ -34,10 +34,11 @@
  *    the render pass via libagx_agx3_decompress /
  *    libagx_reset_compression_metadata (with emrt_texture packed uncompressed
  *    on Gen9).
- *  - Not R11G11B10F: attachments store through the format's own class
- *    (hk_eot_pbe_format()), and a compressed tile of that class reads a NaN
- *    field back as zero, however it was written. Rendering NaN into an
- *    R11G11B10F attachment has to keep it, so they stay plain.
+ *  - R11G11B10F (B10G11R11_UFLOAT_PACK32): 1x non-3D colour attachments on
+ *    M4 Max (AGX_CHIP_ID_M4_MAX) only, verified bit-exact across render,
+ *    clear, sample, reload, decompress, and hybrid raw/compressed transfers
+ *    (including non-canonical NaN payloads). Other G17P parts (A18 Pro,
+ *    M4 Pro) and upload-only sampled textures stay plain until verified.
  *  - Depth: D16_UNORM, D32_SFLOAT and both planes of D32_SFLOAT_S8_UINT,
  *    one level, one sample (single-layer or arrays), plus the depth plane at
  *    2x and 4x (one level, plane 0 only, single-layer or arrays). Multisampled
@@ -116,9 +117,9 @@ hk_g17p_compression_color_format(VkFormat format)
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
    case VK_FORMAT_A2B10G10R10_UINT_PACK32:
    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-   /* Not B10G11R11_UFLOAT: G17P packs it into one tile word, and its
-    * end-of-tile programs store that word through the format's own class
-    * (hk_eot_pbe_format()), which loses NaN when compressed. */
+   /* B10G11R11_UFLOAT is gated per-chip in hk_hal200_compression_eligible()
+    * (1x non-3D colour attachments on M4 Max only; M5 handles it separately in
+    * hk_m5_color_compression_eligible()). */
    case VK_FORMAT_R16G16_UNORM:
    case VK_FORMAT_R16G16_SNORM:
    case VK_FORMAT_R16G16_UINT:
@@ -195,11 +196,17 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
     * (single-layer and arrays). Any spilled compressed colour target is
     * decompressed in-place before the render pass by libagx_agx3_decompress /
     * libagx_reset_compression_metadata. */
-   (void)chip_id;
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
-   /* Not B10G11R11_UFLOAT: a compressed tile of its class reads NaN back as
-    * zero, and a render or copy into the attachment must keep NaN. */
-   const bool color_1_8b = hk_g17p_compression_color_format(info->format);
+   /* B10G11R11_UFLOAT_PACK32 compresses on M4 Max (T6041) for 1x non-3D colour
+    * attachments only: upload-only textures use raw-body hybrid uploads anyway
+    * (so compressing them adds metadata resets / full-level decompresses with
+    * no bandwidth benefit), and A18 Pro / M4 Pro stay plain until verified. */
+   const bool is_r11 =
+      chip == AGX_CHIP_G17P && chip_id == AGX_CHIP_ID_M4_MAX &&
+      info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+      (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+   const bool color_1_8b =
+      hk_g17p_compression_color_format(info->format) || is_r11;
    const bool color = color_1_8b || color_16b;
    const bool depth = hk_g17p_compression_depth_format(info->format);
 
@@ -299,11 +306,12 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
       return depth && info->mipLevels == 1;
    }
 
-   /* 16-byte texels stay on single-sample 2D shapes (single-layer, arrays,
-    * and cubemaps): 3D targets cannot use libagx_agx3_decompress on 8-MRT
-    * spill, and multisampled 16-byte targets exceed the uncovered-tile MSAA
-    * reload bound (AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE). */
-   if (color_16b && (three_d || multisampled))
+   /* 16-byte texels and B10G11R11 stay on single-sample 2D shapes
+    * (single-layer, arrays, and cubemaps): 3D targets cannot use
+    * libagx_agx3_decompress (needed on 8-MRT spill and R11 hybrid copies),
+    * multisampled 16-byte targets exceed AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE,
+    * and the hybrid R11 copy path is single-sample only. */
+   if ((color_16b || is_r11) && (three_d || multisampled))
       return false;
 
    if ((info->imageType != VK_IMAGE_TYPE_2D && !three_d) ||
@@ -524,10 +532,11 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
       next = following;
    }
 
-   /* B10G11R11_UFLOAT_PACK32 too, unlike G17P: M5 keeps the tile word as a
-    * packed float and stores it through the format's own class
+   /* B10G11R11_UFLOAT_PACK32: M5 keeps the tile word as a packed float and
+    * stores it through the format's own class
     * (agx_rg11b10_tile_is_packed_float()), the configuration Metal compresses
-    * it in, with NaN and infinity intact. */
+    * it in, with NaN and infinity intact. (On HAL200, only M4 Max admits it
+    * for 1x non-3D colour attachments in hk_hal200_compression_eligible().) */
    const bool color_1_8b = hk_g17p_compression_color_format(info->format) ||
                            info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);

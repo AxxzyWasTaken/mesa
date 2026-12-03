@@ -70,9 +70,12 @@ hk_agx3_decompress_texture_format(unsigned desc_gen,
                                   struct AGX_TEXTURE *cfg)
 {
    if (desc_gen < 10) {
-      /* Preserve the exact HAL200 (G16G/G17P) decompressor descriptor. */
-      cfg->type = channels == AGX_CHANNELS_R5G6B5 ? AGX_TEXTURE_TYPE_UNORM
-                                                  : AGX_TEXTURE_TYPE_UINT;
+      /* Preserve the exact HAL200 (G16G/G17P) decompressor descriptor, while
+       * decoding compressed R11G11B10 as float. */
+      cfg->type =
+         channels == AGX_CHANNELS_R5G6B5     ? AGX_TEXTURE_TYPE_UNORM
+         : channels == AGX_CHANNELS_R11G11B10 ? AGX_TEXTURE_TYPE_FLOAT
+                                              : AGX_TEXTURE_TYPE_UINT;
       cfg->swizzle_r = AGX_CHANNEL_R;
       cfg->swizzle_g = AGX_CHANNEL_G;
       cfg->swizzle_b = AGX_CHANNEL_B;

@@ -278,6 +278,24 @@ main(void)
       struct hk_native_texture_descriptor packed;
       assert(hk_pack_native_texture(10, &packed, &cfg));
    }
+   /* Gen9 (G17P) also decodes compressed R11G11B10 as float. */
+   {
+      struct AGX_TEXTURE cfg = texture_header();
+      cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+      cfg.layout = AGX_LAYOUT_GPU;
+      cfg.channels = AGX_CHANNELS_R11G11B10;
+      hk_agx3_decompress_texture_format(9, AGX_CHANNELS_R11G11B10, &cfg);
+      assert(cfg.type == AGX_TEXTURE_TYPE_FLOAT);
+      cfg.address = 0x100000;
+      cfg.width = 256;
+      cfg.height = 128;
+      cfg.compressed = true;
+      cfg.extended = true;
+      cfg.acceleration_buffer = 0x200000;
+      cfg.depth = 1;
+      struct hk_native_texture_descriptor packed;
+      assert(hk_pack_native_texture(9, &packed, &cfg));
+   }
    uint32_t bad_mode = 0;
    assert(!hk_g17p_decompress_pack_mode(AGX_CHANNELS_R9G9B9E5, &bad_mode));
    assert(hk_g17p_decompress_image_type_supported(VK_IMAGE_TYPE_2D));

@@ -538,15 +538,20 @@ check_r11g11b10f(void)
       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
-   /* A compressed tile of the R11G11B10F class reads NaN back as zero, and
-    * a render or copy into the attachment must keep it: never compressed. */
+   /* 1x 2D B10G11R11_UFLOAT_PACK32 colour attachments compress on M4 Max
+    * (bit-exact NaN copies use the hybrid R11 copy paths); generic chip_id=0
+    * and MSAA stay uncompressed. */
    VkImageCreateInfo i =
       image(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 3456, 2234, 12, attachment);
    CHECK(!ELIGIBLE(i));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
+                                        0, &i));
    i.mipLevels = 1;
-   CHECK(!ELIGIBLE(i));
+   CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
+                                        0, &i));
    i.samples = VK_SAMPLE_COUNT_2_BIT;
-   CHECK(!ELIGIBLE(i));
+   CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
+                                         0, &i));
 }
 
 static void

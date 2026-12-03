@@ -100,6 +100,7 @@ check_formats(void)
       const bool c = hk_g17p_compression_color_format((VkFormat)f);
       const bool c16 = hk_g17p_compression_color_format_16b((VkFormat)f);
       const bool d = hk_g17p_compression_depth_format((VkFormat)f);
+      const bool r11 = f == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
       CHECK(!(c && d));
       CHECK(!(c && c16));
       CHECK(!(c16 && d));
@@ -114,7 +115,7 @@ check_formats(void)
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO,
                                            0, &i) == (c || c16 || d));
       CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
-                                           0, &i) == (c || c16 || d));
+                                           0, &i) == (c || c16 || d || r11));
    }
    CHECK(color == 46);
    CHECK(color16 == 3);
@@ -137,6 +138,37 @@ check_formats(void)
    for (unsigned r = 0; r < sizeof(rejected) / sizeof(rejected[0]); ++r) {
       VkImageCreateInfo i = image(rejected[r], 64, 64, 1, color_usage);
       CHECK(!ELIGIBLE(i));
+   }
+
+   /* B10G11R11_UFLOAT_PACK32 compresses on M4 Max for 1x non-3D colour
+    * attachments only; upload-only textures, MSAA, 3D, and other chips stay
+    * uncompressed. */
+   {
+      VkImageCreateInfo r11 =
+         image(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1920, 1080, 1, color_usage);
+      CHECK(hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
+                                           0, &r11));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_PRO,
+                                            0, &r11));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_A18_PRO,
+                                            0, &r11));
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G16G, 0x8132, 0, &r11));
+
+      /* Upload-only sampled textures stay plain to avoid raw-body copy overhead. */
+      VkImageCreateInfo sampled =
+         image(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 1920, 1080, 1,
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
+                                            0, &sampled));
+
+      r11.samples = VK_SAMPLE_COUNT_2_BIT;
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
+                                            0, &r11));
+      r11.samples = VK_SAMPLE_COUNT_1_BIT;
+      r11.imageType = VK_IMAGE_TYPE_3D;
+      r11.extent.depth = 4;
+      CHECK(!hk_hal200_compression_eligible(AGX_CHIP_G17P, AGX_CHIP_ID_M4_MAX,
+                                            0, &r11));
    }
 }
 
