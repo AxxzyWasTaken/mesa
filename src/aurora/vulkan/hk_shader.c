@@ -19652,6 +19652,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   const struct hk_pack_loop_bound *pack_loop_bound,
                   bool can_post_lower_in,
                   bool per_vertex,
+                  bool keep_mesh_source,
                   struct hk_api_shader **shader_out)
 {
    VkResult result;
@@ -19909,7 +19910,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    void *mesh_nir = NULL;
    size_t mesh_nir_size = 0;
    bool reads_primitive_input = false;
-   if (agx_chip_gen1_mesh(dev->dev.chip) && !mesh_fs &&
+   if (keep_mesh_source && agx_chip_gen1_mesh(dev->dev.chip) && !mesh_fs &&
        nir->info.stage == MESA_SHADER_FRAGMENT &&
        dev->vk.enabled_features.meshShader)
       nir_shader_intrinsics_pass(nir, hk_fs_reads_primitive_input,
@@ -19917,7 +19918,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    /* Likewise a G17P mesh shader or a geometry shader compiled without its
     * fragment shader keeps its NIR to compile the twin that stores the values
     * PerVertexKHR inputs read (hk_per_vertex_twin()). */
-   if (((agx_chip_gen1_mesh(dev->dev.chip) &&
+   if (keep_mesh_source &&
+       ((agx_chip_gen1_mesh(dev->dev.chip) &&
          nir->info.stage == MESA_SHADER_MESH) ||
         nir->info.stage == MESA_SHADER_GEOMETRY) &&
        !per_vertex && !nir->info.internal &&
@@ -21279,6 +21281,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                              info->stage == MESA_SHADER_TESS_EVAL) &&
                                                dev->vk.enabled_features
                                                   .fragmentShaderBarycentric,
+                                            true,
                                             shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
@@ -21385,6 +21388,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_min_lod_emu, false,
                                             twin_sparse_bda_lowered, twin_kind,
                                             keep_border_emu, NULL, false, per_vertex,
+                                            obj->mesh_source != NULL &&
+                                               src != obj->mesh_source,
                                             &shader);
    if (result == VK_SUCCESS) {
       for (unsigned v = 0; v < hk_api_num_variants(shader); ++v) {
@@ -23193,6 +23198,10 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                    : dev->vk.enabled_features.fragmentShaderBarycentric &&
                         !hk_pipeline_has_no_fragment_shader(state);
 
+   const bool has_pre_raster = shader_count > (has_fragment ? 1u : 0u);
+   const bool pre_raster_unlinked =
+      !has_fragment && !hk_pipeline_has_no_fragment_shader(state);
+
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result;
       if (i == folded_gs_idx) {
@@ -23221,6 +23230,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          const bool independent_layer_fs =
             independent_layer && shader_count == 1 && fs_reads_layer &&
             stage_info.stage == MESA_SHADER_FRAGMENT;
+         const bool keep_mesh_source =
+            stage_info.stage == MESA_SHADER_FRAGMENT
+               ? !has_pre_raster
+               : (stage_info.stage == MESA_SHADER_MESH ||
+                  stage_info.stage == MESA_SHADER_GEOMETRY) &&
+                    pre_raster_unlinked;
          result =
             hk_compile_shader_impl(dev, &stage_info, state, features, pAllocator,
                                    NULL, NULL, no_default_layer,
@@ -23243,6 +23258,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    stage_info.stage == MESA_SHADER_GEOMETRY
                                       ? has_fragment && fs_per_vertex
                                       : vertex_per_vertex,
+                                   keep_mesh_source,
                                    (struct hk_api_shader **)&shaders_out[i]);
       }
       if (bs_cands[i].tiled_nir) {
@@ -24235,7 +24251,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        (!has_min_lod_source && min_lod_emulating &&
         min_lod_emulated_mask != min_lod_candidate_mask) ||
        (has_mesh_source &&
-        (stage != MESA_SHADER_FRAGMENT || !agx_chip_gen1_mesh(dev->dev.chip))) ||
+        !((agx_chip_gen1_mesh(dev->dev.chip) &&
+           (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_MESH)) ||
+          stage == MESA_SHADER_GEOMETRY)) ||
        (has_im2col_vec4 && !has_identity_copy4) ||
        (has_tensor_op_alt && !has_tensor_op) ||
        (has_tensor_op && (has_identity_copy4 || has_compute_pair)) ||
