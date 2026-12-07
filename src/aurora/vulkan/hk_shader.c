@@ -1278,6 +1278,19 @@ hk_pipeline_has_no_fragment_shader(const struct vk_graphics_pipeline_state *stat
            BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP));
 }
 
+/* Whether a stage may meet a fragment shader reading PerVertexKHR inputs.
+ * A pipeline knows from its device's enabled features. A shader object (no
+ * features) decides from what the device supports, so its binary is the same
+ * whether or not its device enabled fragmentShaderBarycentric. */
+static bool
+hk_may_meet_per_vertex(const struct hk_device *dev,
+                       const struct vk_features *features)
+{
+   return features ? features->fragmentShaderBarycentric
+                   : dev->vk.physical->supported_features
+                        .fragmentShaderBarycentric;
+}
+
 /* Whether the last pre-rasterization stage applies agx_nir_lower_clip_m1_1.
  * Every shader of a device that enabled depthClipControl needs it, internal
  * ones included. A shader object applies it wherever the feature exists, so
@@ -19923,7 +19936,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          nir->info.stage == MESA_SHADER_MESH) ||
         nir->info.stage == MESA_SHADER_GEOMETRY) &&
        !per_vertex && !nir->info.internal &&
-       dev->vk.enabled_features.fragmentShaderBarycentric)
+       hk_may_meet_per_vertex(dev, vk_features))
       reads_primitive_input = true;
    if (reads_primitive_input) {
       if (!hk_serialize_nested_nir(nir, &mesh_nir, &mesh_nir_size)) {
@@ -21279,8 +21292,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             NULL, false,
                                             (info->stage == MESA_SHADER_VERTEX ||
                                              info->stage == MESA_SHADER_TESS_EVAL) &&
-                                               dev->vk.enabled_features
-                                                  .fragmentShaderBarycentric,
+                                               hk_may_meet_per_vertex(dev, features),
                                             true,
                                             shader_out);
    if (bs_cand.tiled_nir)
@@ -23195,7 +23207,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     * rasterize through a passthrough geometry shader. */
    const bool vertex_per_vertex =
       has_fragment ? fs_per_vertex
-                   : dev->vk.enabled_features.fragmentShaderBarycentric &&
+                   : hk_may_meet_per_vertex(dev, features) &&
                         !hk_pipeline_has_no_fragment_shader(state);
 
    const bool has_pre_raster = shader_count > (has_fragment ? 1u : 0u);
