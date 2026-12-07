@@ -14755,14 +14755,16 @@ agx_g17p_draw_state(struct agx_batch *batch,
    }
    state->shader_tri_merge_disable =
       ctx->fs->b.info.needs_quad_derivatives ||
-      (batch->tilebuffer_layout.nr_samples > 1 &&
-       ctx->fs->epilog_key.write_z) ||
       /* The linker's own merge-disable bit. */
       (!agx_chip_tri_merge_across_side_effects(dev->chip) &&
        (linked_control & (UINT32_C(1) << 26)));
+   /* A merged pixel on the shared edge of two primitives is shaded once
+    * for both, so a multisampled pass never merges (see the Borealis draw
+    * state, hk_g17p_draw_state). */
    state->coverage_tri_merge_disable =
       pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
-      pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
+      pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH ||
+      batch->tilebuffer_layout.nr_samples > 1;
 
    /* The output select carries the vertex program's clip-distance planes,
     * point size and viewport/layer selectors alongside the fragment bits;
