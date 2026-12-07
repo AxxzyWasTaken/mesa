@@ -6466,7 +6466,7 @@ TEST(NativeForms, Gen1MeshVertexAreaFollowsRecords)
                        .num_slots = 1});
 
    struct agx_m5_mesh_varyings v;
-   ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, true));
+   ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, UINT64_MAX));
    EXPECT_EQ(v.vertex_words, 6u);
    EXPECT_EQ(v.vertex_first[VARYING_SLOT_VAR0], 0u);
    EXPECT_EQ(v.vertex_first[VARYING_SLOT_VAR3], 2u);
@@ -6528,7 +6528,7 @@ TEST(NativeForms, Gen1MeshClipCullPointSizeFollowHardwareUVSOrder)
          .io_semantics = {.location = VARYING_SLOT_CULL_PRIMITIVE,
                           .num_slots = 1});
       struct agx_m5_mesh_varyings v;
-      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, false));
+      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, 0));
       const unsigned psiz = prim == MESA_PRIM_POINTS;
       EXPECT_TRUE(v.cull_primitive);
       EXPECT_EQ(v.components[VARYING_SLOT_CLIP_DIST0], 3u);
@@ -6583,7 +6583,7 @@ TEST(NativeForms, Gen1MeshPointSizeKeepsFixedWordWithDynamicSelectors)
       .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
                        .num_slots = 1});
    struct agx_m5_mesh_varyings v;
-   ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, false));
+   ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, 0));
    ASSERT_TRUE(v.dynamic);
    const unsigned psiz = v.first[VARYING_SLOT_PSIZ];
    EXPECT_EQ(psiz, 10u);
@@ -6656,7 +6656,7 @@ TEST(NativeForms, Gen1MeshLayerExportsFromThreadgroupMemory)
          nir_imm_int(&b, 0), .write_mask = 1, .src_type = nir_type_uint32,
          .io_semantics = {.location = VARYING_SLOT_LAYER, .num_slots = 1});
       struct agx_m5_mesh_varyings v;
-      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, false));
+      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, 0));
       EXPECT_TRUE(v.lv);
       EXPECT_EQ(v.primitive_stride_B, 4u);
       const unsigned shared_before = b.shader->info.shared_size;
@@ -7777,7 +7777,7 @@ TEST(NativeForms, Gen1MeshExportFencesCoverGenericShapesAndPartialCounts)
             }
          }
          struct agx_m5_mesh_varyings v;
-         ASSERT_TRUE(agx_gen1_mesh_gather_varyings(s, &v, false));
+         ASSERT_TRUE(agx_gen1_mesh_gather_varyings(s, &v, 0));
          ASSERT_TRUE(agx_nir_lower_gen1_mesh(s, &v));
          nir_validate_shader(s, "gen1 mesh export phase scopes");
          unsigned phase=0, index_sites=0, vertex_sites=0;

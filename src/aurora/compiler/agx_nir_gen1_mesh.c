@@ -369,7 +369,7 @@ agx_gen1_mesh_record_layout(struct agx_m5_mesh_varyings *varyings)
 bool
 agx_gen1_mesh_gather_varyings(const nir_shader *s,
                             struct agx_m5_mesh_varyings *varyings,
-                            bool per_vertex)
+                            uint64_t per_vertex_slots)
 {
    memset(varyings, 0, sizeof(*varyings));
    nir_foreach_function_impl(impl, s) {
@@ -434,9 +434,9 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
    /* A fragment shader reading PerVertexKHR inputs reads the values of its
     * primitive's vertices from the vertex area, as the mesh shader wrote
     * them: the clipper can replace a vertex, and with it the values the
-    * rasterizer hands over. */
-   if (per_vertex) {
-      for (unsigned slot = VARYING_SLOT_VAR0; slot < 64; ++slot)
+    * rasterizer hands over. Only the slots it reads take room. */
+   for (unsigned slot = VARYING_SLOT_VAR0; slot < 64; ++slot) {
+      if (per_vertex_slots & BITFIELD64_BIT(slot))
          varyings->vertex_comps[slot] = varyings->components[slot];
    }
    varyings->max_primitives = s->info.mesh.max_primitives_out;

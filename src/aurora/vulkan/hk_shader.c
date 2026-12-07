@@ -19664,10 +19664,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool twin_keep_border,
                   const struct hk_pack_loop_bound *pack_loop_bound,
                   bool can_post_lower_in,
-                  bool per_vertex,
+                  uint64_t per_vertex_slots,
                   bool keep_mesh_source,
                   struct hk_api_shader **shader_out)
 {
+   /* Compiled for a fragment shader reading PerVertexKHR inputs; a G17P mesh
+    * shader stores the slots it reads (UINT64_MAX: every user slot). */
+   const bool per_vertex = per_vertex_slots != 0;
    VkResult result;
    struct hk_local_read_info lr_info = {0};
    bool has_ia = has_ia_in;
@@ -20448,7 +20451,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    m5_mesh_layout:;
       bool layout_ok = m5_mesh ? agx_m5_mesh_gather_varyings(nir, &varyings)
                               : agx_gen1_mesh_gather_varyings(nir, &varyings,
-                                                              per_vertex);
+                                                              per_vertex_slots);
       varyings.clip_m1_1 = clip_m1_1 && agx_chip_native_or_m5(dev->dev.chip);
       if (agx_chip_native_or_m5(dev->dev.chip) &&
           nir->info.mesh.primitive_type == MESA_PRIM_LINES) {
@@ -21292,7 +21295,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             NULL, false,
                                             (info->stage == MESA_SHADER_VERTEX ||
                                              info->stage == MESA_SHADER_TESS_EVAL) &&
-                                               hk_may_meet_per_vertex(dev, features),
+                                                  hk_may_meet_per_vertex(dev, features)
+                                               ? UINT64_MAX : 0,
                                             true,
                                             shader_out);
    if (bs_cand.tiled_nir)
@@ -21399,7 +21403,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_min_lod_cand,
                                             twin_min_lod_emu, false,
                                             twin_sparse_bda_lowered, twin_kind,
-                                            keep_border_emu, NULL, false, per_vertex,
+                                            keep_border_emu, NULL, false,
+                                            per_vertex ? UINT64_MAX : 0,
                                             obj->mesh_source != NULL &&
                                                src != obj->mesh_source,
                                             &shader);
@@ -23130,11 +23135,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    /* Whether the fragment shader compiled with these reads PerVertexKHR
     * inputs: they read what the stage before stores for them. */
-   bool fs_per_vertex = false;
+   uint64_t fs_per_vertex_slots = 0;
    for (uint32_t i = 0; i < shader_count; i++) {
       if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT)
-         fs_per_vertex = agx_nir_per_vertex_inputs(shaders[i]) != 0;
+         fs_per_vertex_slots = agx_nir_per_vertex_inputs(shaders[i]);
    }
+   const bool fs_per_vertex = fs_per_vertex_slots != 0;
 
    /* A fragment shader compiled together with its mesh shader reads the
     * per-primitive records and per-vertex values with that mesh shader's
@@ -23151,7 +23157,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       struct agx_m5_mesh_varyings mesh_varyings;
       if (mesh_nir && fs_nir &&
           agx_gen1_mesh_gather_varyings(mesh_nir, &mesh_varyings,
-                                        fs_per_vertex))
+                                        fs_per_vertex_slots))
          agx_nir_lower_gen1_mesh_fragment_layout(fs_nir, &mesh_varyings);
    }
 
@@ -23268,8 +23274,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    can_post_lower[i],
                                    stage_info.stage == MESA_SHADER_MESH ||
                                    stage_info.stage == MESA_SHADER_GEOMETRY
-                                      ? has_fragment && fs_per_vertex
-                                      : vertex_per_vertex,
+                                      ? (has_fragment ? fs_per_vertex_slots : 0)
+                                      : (vertex_per_vertex ? UINT64_MAX : 0),
                                    keep_mesh_source,
                                    (struct hk_api_shader **)&shaders_out[i]);
       }

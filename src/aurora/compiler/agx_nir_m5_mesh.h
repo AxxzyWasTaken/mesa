@@ -110,8 +110,11 @@ bool agx_nir_lower_m5_task_payload(nir_shader *shader, unsigned max_payload_B,
 bool agx_nir_lower_m5_task(nir_shader *shader, unsigned max_payload_B,
                            bool grid_record);
 bool agx_nir_lower_m5_mesh_task_record(nir_shader *shader);
+/* per_vertex_slots: the slots a fragment shader reads as PerVertexKHR inputs,
+ * whose values the mesh shader stores per vertex (UINT64_MAX: every user
+ * slot, for a fragment shader not known yet); 0 for none. */
 bool agx_gen1_mesh_gather_varyings(const nir_shader *, struct agx_m5_mesh_varyings *,
-                                   bool per_vertex);
+                                   uint64_t per_vertex_slots);
 void agx_mesh_reserve_line_stipple(struct agx_m5_mesh_varyings *v, bool m5_mesh,
                                    uint16_t root_B);
 struct nir_def *agx_nir_mesh_line_stipple_record(struct nir_builder *b,
