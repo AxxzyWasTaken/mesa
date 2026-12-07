@@ -19888,10 +19888,10 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Only on the AGX3C/HAL300 helper dispatch path
-    * (hk_dispatch_precomp_m5()): the stream window and native queue handling
-    * below are that path's. The other paths keep a launch per draw. */
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   /* Enabled on the native AGX3 (G15/G16/G17P) and M5 HAL300 helper dispatch
+    * paths (hk_dispatch_precomp_g17p() / hk_dispatch_precomp_m5()). Other
+    * paths keep a launch per draw. */
+   if (!agx_chip_native_or_m5(dev->dev.chip))
       return false;
 
    /* The first use in a render queues the heap's reset. */

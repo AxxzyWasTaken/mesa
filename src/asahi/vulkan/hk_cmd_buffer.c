@@ -8962,10 +8962,11 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
        !(render->agx2_resolve_mask && cs->cr.process_empty_tiles))
       return false;
 
-   /* HAL300: a multisample clear-only pass stays a render. As compute it is a
-    * separate job that every later render's vertex half must wait for; as a
-    * render that writes only its attachments it is not. */
-   const bool m5_ms_clear = agx_chip_hal300_path(dev->dev.chip) &&
+   /* Native AGX3 / HAL300: a multisample clear-only pass stays a render. As
+    * compute it is a separate job that every later render's vertex half must
+    * wait for; as a render that writes only its attachments it is not. */
+   const bool m5_ms_clear = (agx_chip_hal300_path(dev->dev.chip) ||
+                             agx_chip_native_or_m5(dev->dev.chip)) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
    if ((cs->cr.process_empty_tiles && output_only_through_eot) ||
        (native_eot &&
