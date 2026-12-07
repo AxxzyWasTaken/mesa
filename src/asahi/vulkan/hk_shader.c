@@ -1416,23 +1416,14 @@ check_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
    unsigned byte_size = bit_size / 8;
    unsigned load_size = byte_size * intr->num_components;
 
-   /* Try to bounds check in terms of elements */
-   nir_scalar offset_s = nir_scalar_resolved(offset, 0);
-   if (is_op(offset_s, nir_op_amul)) {
-      nir_scalar srcs[] = {nir_scalar_chase_alu_src(offset_s, 0),
-                           nir_scalar_chase_alu_src(offset_s, 1)};
-      unsigned i = nir_scalar_is_const(srcs[0]) ? 1 : 0;
-      if (nir_scalar_is_const(srcs[1 - i]) &&
-          nir_scalar_as_uint(srcs[1 - i]) == load_size) {
-
-         nir_def *index = nir_mov_scalar(b, srcs[i]);
-         return nir_ult(b, index, nir_udiv_imm(b, bound, load_size));
-      }
-   }
-
    /* Byte offsets below bound - (size - 1) fit the whole load. The
     * saturating subtraction rejects every offset when the bound is smaller
     * than the load. Loads of the same width can share the adjusted bound.
+    *
+    * Do not shortcut amul(index, load_size) to index < bound / load_size:
+    * 32-bit SSBO byte offsets wrap mod 2^32 (e.g. index = 0x80000008,
+    * stride = 4 wraps to offset 32), which must stay in-bounds when
+    * offset < bound - (load_size - 1).
     */
    if (offset->bit_size == 32 && bound->bit_size == 32)
       return nir_ult(b, offset,
