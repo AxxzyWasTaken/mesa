@@ -2152,7 +2152,7 @@ hk_border_emulation_key(struct hk_physical_device *pdev, cache_key key)
 #ifdef ENABLE_SHADER_CACHE
    if (!pdev->vk.disk_cache)
       return false;
-   static const char tag[] = "hk border emulation";
+   static const char tag[] = "hk border emulation v2";
    const char *process = util_get_process_name();
    struct mesa_blake3 ctx;
    blake3_hash hash;

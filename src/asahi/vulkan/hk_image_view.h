@@ -30,6 +30,9 @@ struct hk_image_view {
     * not scaled) and whether it is USCALED with a normalized filter form. */
    uint16_t g17p_scaled_conversion;
    bool g17p_uscaled_normalized;
+   /* Whether the logical view format uses the hardware R4G4B4A4 channel layout
+    * (affected by the RGBA4 FLOAT_OPAQUE_BLACK border swizzle quirk). */
+   bool is_rgba4;
    /* Precomputed Gen9 custom-border swizzle word (bit 31 set when valid). */
    uint32_t border_swizzle_word;
    struct {

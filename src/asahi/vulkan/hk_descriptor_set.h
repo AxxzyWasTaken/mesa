@@ -36,10 +36,15 @@ struct hk_sampled_image_descriptor_sw {
 
    /* Negative if there is no border colour, else the clamp=0 sampler index used
     * for custom border colour emulation. Bit 14 marks an integer-typed
-    * border (VkBorderColor INT variants); indices stay below it.
+    * border (VkBorderColor INT variants); bit 13 marks a deferred G17P
+    * FLOAT_OPAQUE_BLACK standalone sampler whose clamp=1 (OPAQUE_WHITE) heap
+    * index is stored in lod_bias_fp16 (and unbiased in min_lod_fp16); indices
+    * stay below bit 12.
     */
    int16_t clamp_0_sampler_index_or_negative;
-#define HK_BORDER_IS_INT_BIT (1 << 14)
+#define HK_BORDER_IS_INT_BIT      (1 << 14)
+#define HK_BORDER_CLAMP_1_ALT_BIT (1 << 13)
+#define HK_BORDER_INDEX_MASK      ((1 << 13) - 1)
 
    /* We want LOD bias and min LOD together as fp16 in this order and 32-bit
     * aligned. This lets us keep everything vectorized on the shader side, since

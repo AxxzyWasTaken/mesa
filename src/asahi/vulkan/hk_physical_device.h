@@ -107,6 +107,13 @@ struct hk_physical_device {
     * demotions while shaders without border-eligible sampling stay cached. */
    uint32_t border_emulation;
 
+   /* Set once a device of this GPU creates an RGBA4 UNORM image view
+    * (hk_image_view_init) or a G17P CLAMP_TO_BORDER FLOAT_OPAQUE_BLACK
+    * sampler (hk_CreateSampler). Native AGX3 only enables custom-border
+    * emulation for FLOAT_OPAQUE_BLACK when both exist. */
+   uint32_t has_rgba4_image;
+   uint32_t has_rgba4_border_sampler;
+
    /* Set once a device of this GPU creates an image view with a non-zero
     * relative minLod (hk_image_view_init). Shaders compiled before then leave
     * image-view minLod emulation out and are replaced by emulating twins when

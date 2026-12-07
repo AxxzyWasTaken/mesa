@@ -27,6 +27,13 @@ struct hk_sampler {
    /* The recorded border is VkBorderColor integer data. A float-typed
     * sample of a scaled view converts it to the texel value. */
    bool border_is_int;
+   /* Deferred G17P FLOAT_OPAQUE_BLACK sampler: planes[0] holds native
+    * OPAQUE_BLACK, planes[1] holds TRANSPARENT_BLACK, and rgba4_clamp_1_*
+    * holds OPAQUE_WHITE so descriptors stay valid if an RGBA4 view is created
+    * later and flips border_emulation to 1. */
+   bool deferred_rgba4_border;
+   struct hk_rc_sampler *rgba4_clamp_1_hw;
+   struct hk_rc_sampler *rgba4_clamp_1_unbiased;
 
    /* Shader-visible immutable sampling state for explicit reconstruction. */
    struct vk_ycbcr_conversion_state ycbcr;

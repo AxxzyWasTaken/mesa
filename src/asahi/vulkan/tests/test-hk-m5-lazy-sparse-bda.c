@@ -1464,6 +1464,78 @@ check_g17p_lazy_sparse(bool soft_fault)
    free(instance);
 }
 
+static void
+check_g17p_lazy_border(void)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = AGX_CHIP_G17P;
+   pdev->dev.params.num_clusters_total = 2;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->vk.properties.subgroupSize = 32;
+   pdev->vk.properties.minSubgroupSize = 32;
+   pdev->vk.properties.maxSubgroupSize = 32;
+   pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
+   pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
+   memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
+   memset(&pdev->vk.supported_extensions, 1,
+          sizeof(pdev->vk.supported_extensions));
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.shader_ops = &hk_device_shader_ops;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.robustness_state = vk_robustness_disabled;
+   dev->vk.enabled_features.customBorderColors = true;
+   dev->dev = pdev->dev;
+
+   struct hk_descriptor_set_layout *samp_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+   struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
+
+   /* G17P border emulation must still defer cleanly with the alt clamp-to-1
+    * branch inside the custom-border if, and hk_border_twin() must recover
+    * the exact emulating shader once border_emulation transitions 0 -> 1. */
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *eager = compile_compute_with_layouts(
+      dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+   CHECK(eager->border_emulating && !eager->border_source);
+
+   p_atomic_set(&pdev->border_emulation, 0);
+   struct hk_api_shader *lazy = compile_compute_with_layouts(
+      dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+   CHECK(!lazy->border_emulating && lazy->border_source != NULL);
+   CHECK(instrs(lazy) < instrs(eager));
+
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *twin = hk_border_twin(dev, lazy);
+   CHECK(twin && twin->border_emulating && !twin->border_source);
+   CHECK(instrs(twin) == instrs(eager));
+
+   hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &eager->vk, &dev->vk.alloc);
+   free(samp_layout);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
 int
 main(void)
 {
@@ -1472,6 +1544,7 @@ main(void)
    check_chip(AGX_CHIP_G17G);
    check_g17p_lazy_sparse(true);
    check_g17p_lazy_sparse(false);
+   check_g17p_lazy_border();
    check_agx2_lazy_border_min_lod(AGX_CHIP_G13G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G17P);
