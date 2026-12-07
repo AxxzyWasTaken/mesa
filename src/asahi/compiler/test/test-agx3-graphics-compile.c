@@ -699,25 +699,27 @@ build_vs_vkcube_vbo_ubo(void)
 static bool
 lower_driver_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 {
-   uint16_t value;
+   b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_api_sample_mask_agx:
-      value = 0xFF;
-      break;
+      nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xFF, 16));
+      return true;
    case nir_intrinsic_load_shader_part_tests_zs_agx:
-      value = 0;
-      break;
+      nir_def_replace(&intr->def, nir_imm_intN_t(b, 0, 16));
+      return true;
    case nir_intrinsic_load_active_samples_agx:
-      value = 0xFF;
-      break;
+      nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xFF, 16));
+      return true;
+   case nir_intrinsic_load_is_first_fan_agx:
+      nir_def_replace(&intr->def, nir_imm_false(b));
+      return true;
+   case nir_intrinsic_load_provoking_last:
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
    default:
       return false;
    }
-
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def_replace(&intr->def, nir_imm_intN_t(b, value, 16));
-   return true;
 }
 
 static void
@@ -10221,6 +10223,291 @@ test_agx3_native_interpolate_at_offset_pixel_coord(void)
          return false;
       }
    }
+
+   return true;
+}
+
+static bool
+compile_agx3b_fs_part(nir_shader *s, struct agx_shader_part *part)
+{
+   struct agx_shader_key key = {0};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.fs.nr_samples = 1;
+
+   memset(part, 0, sizeof(*part));
+   return agx_compile_shader_nir(s, &key, part);
+}
+
+static bool
+test_g17p_barycentric_coords(void)
+{
+   /* 1. Perspective load_barycentric_coord_pixel */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-persp-pixel");
+      nir_def *bc = nir_load_barycentric_coord_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      fs_store_colour(&b, nir_pad_vec4(&b, bc));
+      nir_shader *s = fs_finish(&b);
+
+      struct agx_shader_part part;
+      bool ok = compile_agx3b_fs_part(s, &part);
+      ralloc_free(s);
+      if (!ok || !part.info.binary_size ||
+          part.info.varyings.fs.nr_bindings != 2 ||
+          part.info.varyings.fs.nr_cf != 3) {
+         fprintf(stderr, "bary persp pixel failed: ok=%d bindings=%u cf=%u\n",
+                 ok, part.info.varyings.fs.nr_bindings,
+                 part.info.varyings.fs.nr_cf);
+         free(part.binary);
+         return false;
+      }
+      const struct agx_cf_binding *rhw = &part.info.varyings.fs.bindings[0];
+      const struct agx_cf_binding *bc_b = &part.info.varyings.fs.bindings[1];
+      bool match = rhw->slot == VARYING_SLOT_POS && rhw->offset == 3 &&
+                   rhw->count == 1 && rhw->smooth && !rhw->perspective &&
+                   bc_b->barycentric && bc_b->smooth && bc_b->perspective &&
+                   bc_b->offset == 0 && bc_b->count == 2 && !bc_b->explicit_vertex;
+      free(part.binary);
+      if (!match) {
+         fprintf(stderr, "bary persp pixel binding mismatch\n");
+         return false;
+      }
+   }
+
+   /* 2. Noperspective load_barycentric_coord_pixel (no RHW needed) */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-linear-pixel");
+      nir_def *bc = nir_load_barycentric_coord_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+      fs_store_colour(&b, nir_pad_vec4(&b, bc));
+      nir_shader *s = fs_finish(&b);
+
+      struct agx_shader_part part;
+      bool ok = compile_agx3b_fs_part(s, &part);
+      ralloc_free(s);
+      if (!ok || !part.info.binary_size ||
+          part.info.varyings.fs.nr_bindings != 1 ||
+          part.info.varyings.fs.nr_cf != 2) {
+         fprintf(stderr, "bary linear pixel failed: ok=%d bindings=%u cf=%u\n",
+                 ok, part.info.varyings.fs.nr_bindings,
+                 part.info.varyings.fs.nr_cf);
+         free(part.binary);
+         return false;
+      }
+      const struct agx_cf_binding *bc_b = &part.info.varyings.fs.bindings[0];
+      bool match = bc_b->barycentric && bc_b->smooth && !bc_b->perspective &&
+                   bc_b->offset == 0 && bc_b->count == 2 && !bc_b->explicit_vertex;
+      free(part.binary);
+      if (!match) {
+         fprintf(stderr, "bary linear pixel binding mismatch\n");
+         return false;
+      }
+   }
+
+   /* 3. Combined perspective + noperspective in one shader */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-both");
+      nir_def *bp = nir_load_barycentric_coord_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *bl = nir_load_barycentric_coord_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+      fs_store_colour(&b, nir_pad_vec4(&b, nir_fadd(&b, bp, bl)));
+      nir_shader *s = fs_finish(&b);
+
+      struct agx_shader_part part;
+      bool ok = compile_agx3b_fs_part(s, &part);
+      ralloc_free(s);
+      if (!ok || !part.info.binary_size ||
+          part.info.varyings.fs.nr_bindings != 3 ||
+          part.info.varyings.fs.nr_cf != 5) {
+         fprintf(stderr, "bary combined failed: ok=%d bindings=%u cf=%u\n",
+                 ok, part.info.varyings.fs.nr_bindings,
+                 part.info.varyings.fs.nr_cf);
+         free(part.binary);
+         return false;
+      }
+      bool has_rhw = false, has_persp = false, has_lin = false;
+      for (unsigned i = 0; i < part.info.varyings.fs.nr_bindings; ++i) {
+         const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[i];
+         if (cb->slot == VARYING_SLOT_POS && cb->offset == 3)
+            has_rhw = true;
+         else if (cb->barycentric && cb->perspective && cb->count == 2)
+            has_persp = true;
+         else if (cb->barycentric && !cb->perspective && cb->count == 2)
+            has_lin = true;
+      }
+      free(part.binary);
+      if (!(has_rhw && has_persp && has_lin)) {
+         fprintf(stderr, "bary combined bindings mismatch\n");
+         return false;
+      }
+   }
+
+   /* 4. Perspective and noperspective load_barycentric_coord_at_offset */
+   for (unsigned persp = 0; persp < 2; ++persp) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         persp ? "fs-bary-persp-offset" : "fs-bary-linear-offset");
+      nir_def *offs = nir_imm_vec2(&b, 0.25f, -0.25f);
+      nir_def *bc = nir_load_barycentric_coord_at_offset(
+         &b, 32, offs,
+         .interp_mode = persp ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
+      fs_store_colour(&b, nir_pad_vec4(&b, bc));
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      agx_preprocess_nir(b.shader);
+      NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
+      NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_driver_sysvals,
+               nir_metadata_control_flow, NULL);
+
+      struct agx_shader_part part;
+      bool ok = compile_agx3b_fs_part(b.shader, &part);
+      ralloc_free(b.shader);
+      if (!ok || !part.info.binary_size) {
+         fprintf(stderr, "bary at_offset persp=%u failed\n", persp);
+         free(part.binary);
+         return false;
+      }
+      bool has_rhw = false, has_bary = false;
+      for (unsigned i = 0; i < part.info.varyings.fs.nr_bindings; ++i) {
+         const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[i];
+         if (cb->slot == VARYING_SLOT_POS && cb->offset == 3)
+            has_rhw = true;
+         if (cb->barycentric && cb->smooth && cb->perspective == !!persp &&
+             cb->offset == 0 && cb->count == 2)
+            has_bary = true;
+      }
+      free(part.binary);
+      if (!has_bary || (persp && !has_rhw)) {
+         fprintf(stderr, "bary at_offset persp=%u binding mismatch (rhw=%d bary=%d)\n",
+                 persp, has_rhw, has_bary);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+test_g17p_per_vertex_inputs(void)
+{
+   /* 1. Constant vertex 1 via load_per_vertex_input: only vertex 1 bound */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-const1");
+      nir_def *v = nir_load_per_vertex_input(
+         &b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      fs_store_colour(&b, v);
+      nir_shader *s = fs_finish(&b);
+
+      struct agx_shader_part part;
+      bool ok = compile_agx3b_fs_part(s, &part);
+      ralloc_free(s);
+      if (!ok || !part.info.binary_size ||
+          part.info.varyings.fs.nr_bindings != 1 ||
+          part.info.varyings.fs.nr_cf != 4) {
+         fprintf(stderr, "per-vertex const1 failed: ok=%d bindings=%u cf=%u\n",
+                 ok, part.info.varyings.fs.nr_bindings,
+                 part.info.varyings.fs.nr_cf);
+         free(part.binary);
+         return false;
+      }
+      const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[0];
+      bool match = cb->slot == VARYING_SLOT_VAR0 && cb->offset == 0 &&
+                   cb->count == 4 && !cb->smooth && !cb->perspective &&
+                   !cb->barycentric && cb->explicit_vertex && cb->vertex == 1;
+      free(part.binary);
+      if (!match) {
+         fprintf(stderr, "per-vertex const1 binding mismatch\n");
+         return false;
+      }
+   }
+
+   /* 2. Constant vertices 0 and 2 via load_input_vertex */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-input-vertex-const02");
+      nir_def *v0 = nir_load_input_vertex(
+         &b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      nir_def *v2 = nir_load_input_vertex(
+         &b, 4, 32, nir_imm_int(&b, 2), nir_imm_int(&b, 0),
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      fs_store_colour(&b, nir_fadd(&b, v0, v2));
+      nir_shader *s = fs_finish(&b);
+
+      struct agx_shader_part part;
+      bool ok = compile_agx3b_fs_part(s, &part);
+      ralloc_free(s);
+      if (!ok || !part.info.binary_size ||
+          part.info.varyings.fs.nr_bindings != 2 ||
+          part.info.varyings.fs.nr_cf != 8) {
+         fprintf(stderr, "input-vertex const02 failed: ok=%d bindings=%u cf=%u\n",
+                 ok, part.info.varyings.fs.nr_bindings,
+                 part.info.varyings.fs.nr_cf);
+         free(part.binary);
+         return false;
+      }
+      const struct agx_cf_binding *b0 = &part.info.varyings.fs.bindings[0];
+      const struct agx_cf_binding *b2 = &part.info.varyings.fs.bindings[1];
+      bool match = b0->slot == VARYING_SLOT_VAR0 && b0->explicit_vertex &&
+                   b0->vertex == 0 && !b0->smooth && b0->count == 4 &&
+                   b2->slot == VARYING_SLOT_VAR0 && b2->explicit_vertex &&
+                   b2->vertex == 2 && !b2->smooth && b2->count == 4;
+      free(part.binary);
+      if (!match) {
+         fprintf(stderr, "input-vertex const02 binding mismatch\n");
+         return false;
+      }
+   }
+
+   /* 3. Dynamic vertex index via load_per_vertex_input: all 3 vertices bound */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-dynamic");
+      nir_def *idx = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+      nir_def *v = nir_load_per_vertex_input(
+         &b, 4, 32, idx, nir_imm_int(&b, 0),
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      fs_store_colour(&b, v);
+      nir_shader *s = fs_finish(&b);
+
+      struct agx_shader_part part;
+      bool ok = compile_agx3b_fs_part(s, &part);
+      ralloc_free(s);
+      if (!ok || !part.info.binary_size ||
+          part.info.varyings.fs.nr_bindings != 3 ||
+          part.info.varyings.fs.nr_cf != 12) {
+         fprintf(stderr, "per-vertex dynamic failed: ok=%d bindings=%u cf=%u\n",
+                 ok, part.info.varyings.fs.nr_bindings,
+                 part.info.varyings.fs.nr_cf);
+         free(part.binary);
+         return false;
+      }
+      for (unsigned vtx = 0; vtx < 3; ++vtx) {
+         const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[vtx];
+         if (cb->slot != VARYING_SLOT_VAR0 || !cb->explicit_vertex ||
+             cb->vertex != vtx || cb->smooth || cb->perspective ||
+             cb->count != 4 || cb->cf_base != vtx * 4) {
+            fprintf(stderr, "per-vertex dynamic binding %u mismatch\n", vtx);
+            free(part.binary);
+            return false;
+         }
+      }
+      free(part.binary);
+   }
+
    return true;
 }
 
@@ -10715,6 +11002,8 @@ main(int argc, char **argv)
    RUN(test_agx3_native_interpolate_at_offset_pixel_coord);
    RUN(test_agx3d_texture_early_lowering);
    RUN(test_g17p_buffer_image_bounds);
+   RUN(test_g17p_barycentric_coords);
+   RUN(test_g17p_per_vertex_inputs);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

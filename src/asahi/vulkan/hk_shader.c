@@ -12084,6 +12084,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                nir_lower_indirect_array_deref_of_vec_load |
                nir_lower_direct_array_deref_of_vec_store |
                nir_lower_indirect_array_deref_of_vec_store);
+   else if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(lowered_mesh_out, nir, nir_lower_array_deref_of_vec,
+               nir_var_shader_in, NULL,
+               nir_lower_direct_array_deref_of_vec_load |
+               nir_lower_indirect_array_deref_of_vec_load);
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             glsl_type_size,
             nir_lower_io_lower_64bit_to_32 |
@@ -19304,6 +19309,7 @@ hk_widen_integer_io(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       store = true;
       break;
    case nir_intrinsic_load_input:
+   case nir_intrinsic_load_input_vertex:
    case nir_intrinsic_load_per_vertex_input:
       if (b->shader->info.stage == MESA_SHADER_VERTEX)
          return false;
@@ -23488,6 +23494,7 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1 ||
             b->slot == AGX_LINE_STIPPLE_SLOT;
          if (!(b->slot == VARYING_SLOT_POS || user ||
+               b->barycentric ||
                b->slot == VARYING_SLOT_PNTC ||
                b->slot == VARYING_SLOT_PRIMITIVE_ID)) {
             gv_ok = false;

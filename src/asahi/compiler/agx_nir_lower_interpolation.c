@@ -116,6 +116,155 @@ interpolate_flat(nir_builder *b, nir_def *coefficients)
                     nir_channel(b, coefficients, 2));
 }
 
+static nir_def *
+interpolate_flat_explicit(nir_builder *b, nir_def *coefficients,
+                          unsigned vertex)
+{
+   /* Logical vertex `vertex` maps to hardware vertex `(provoking + vertex) % 3`
+    * in agx_link_varyings_vs_fs(). AGX_SHADE_MODEL_FLAT_VERTEX_1 stores the
+    * flat value in coefficient B (channel 1), while FLAT_VERTEX_0 and
+    * FLAT_VERTEX_2 store it in C (channel 2).
+    */
+   assert(vertex < 3);
+
+   nir_def *use_b;
+   if (vertex == 0) {
+      /* (provoking + 0) % 3 == 1  <=>  provoking == 1 */
+      use_b = nir_load_is_first_fan_agx(b);
+   } else if (vertex == 1) {
+      /* (provoking + 1) % 3 == 1  <=>  provoking == 0 */
+      nir_def *is_fan = nir_load_is_first_fan_agx(b);
+      nir_def *is_last = nir_ine_imm(b, nir_load_provoking_last(b), 0);
+      use_b = nir_inot(b, nir_ior(b, is_fan, is_last));
+   } else {
+      /* (provoking + 2) % 3 == 1  <=>  provoking == 2 */
+      use_b = nir_ine_imm(b, nir_load_provoking_last(b), 0);
+   }
+
+   return nir_bcsel(b, use_b, nir_channel(b, coefficients, 1),
+                    nir_channel(b, coefficients, 2));
+}
+
+static bool
+is_barycentric_coord_intrinsic(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_load_barycentric_coord_pixel:
+   case nir_intrinsic_load_barycentric_coord_centroid:
+   case nir_intrinsic_load_barycentric_coord_sample:
+   case nir_intrinsic_load_barycentric_coord_at_sample:
+   case nir_intrinsic_load_barycentric_coord_at_offset:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_per_vertex_input_intrinsic(nir_intrinsic_op op)
+{
+   return op == nir_intrinsic_load_input_vertex ||
+          op == nir_intrinsic_load_per_vertex_input;
+}
+
+static nir_def *
+lower_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   bool perspective =
+      nir_intrinsic_interp_mode(intr) != INTERP_MODE_NOPERSPECTIVE;
+   enum glsl_interp_mode mode =
+      perspective ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE;
+   gl_varying_slot slot =
+      perspective ? AGX_BARYCENTRIC_PERSP_SLOT : AGX_BARYCENTRIC_LINEAR_SLOT;
+
+   nir_def *bary;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_barycentric_coord_pixel:
+      bary = nir_load_barycentric_pixel(b, 32, .interp_mode = mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_centroid:
+      bary = nir_load_barycentric_centroid(b, 32, .interp_mode = mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_sample:
+      bary = nir_load_barycentric_sample(b, 32, .interp_mode = mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_at_sample:
+      bary = nir_load_barycentric_at_sample(b, 32, intr->src[0].ssa,
+                                            .interp_mode = mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_at_offset:
+      bary = nir_load_barycentric_at_offset(b, 32, intr->src[0].ssa,
+                                            .interp_mode = mode);
+      break;
+   default:
+      UNREACHABLE("not a barycentric coord intrinsic");
+   }
+
+   /* Hardware AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD provides 2 components
+    * (u, v); reconstruct the third weight as (1 - u - v). For at_offset, the
+    * emitted load_interpolated_input is lowered immediately on the next
+    * iteration of nir_shader_lower_instructions().
+    */
+   nir_def *uv = nir_load_interpolated_input(
+      b, 2, 32, bary, nir_imm_int(b, 0),
+      .component = 0,
+      .dest_type = nir_type_float32,
+      .io_semantics = {
+         .location = slot,
+         .num_slots = 1,
+      });
+
+   nir_def *u = nir_channel(b, uv, 0);
+   nir_def *v = nir_channel(b, uv, 1);
+   nir_def *w = nir_fsub(b, nir_fsub(b, nir_imm_float(b, 1.0f), u), v);
+   nir_def *res = nir_vec3(b, u, v, w);
+   return nir_f2fN(b, res, intr->def.bit_size);
+}
+
+static nir_def *
+lower_per_vertex_channel(nir_builder *b, nir_intrinsic_instr *load,
+                         unsigned channel)
+{
+   nir_src *vtx_src = &load->src[0];
+   nir_def *offset = nir_get_io_offset_src(load)->ssa;
+   unsigned comp = nir_intrinsic_component(load) + channel;
+   nir_io_semantics sem = nir_intrinsic_io_semantics(load);
+
+   nir_def *val;
+   if (nir_src_is_const(*vtx_src)) {
+      unsigned v = nir_src_as_uint(*vtx_src);
+      if (v >= 3)
+         v = 0;
+
+      nir_def *cf = nir_load_coefficients_agx(
+         b, offset, .component = comp, .interp_mode = INTERP_MODE_FLAT,
+         .flags = v + 1, .io_semantics = sem);
+      val = interpolate_flat_explicit(b, cf, v);
+   } else {
+      nir_def *vals[3];
+      for (unsigned v = 0; v < 3; ++v) {
+         nir_def *cf = nir_load_coefficients_agx(
+            b, offset, .component = comp, .interp_mode = INTERP_MODE_FLAT,
+            .flags = v + 1, .io_semantics = sem);
+         vals[v] = interpolate_flat_explicit(b, cf, v);
+      }
+
+      nir_def *vtx = vtx_src->ssa;
+      val = nir_bcsel(b, nir_ieq_imm(b, vtx, 0), vals[0],
+                      nir_bcsel(b, nir_ieq_imm(b, vtx, 1), vals[1], vals[2]));
+   }
+
+   if (val->bit_size != load->def.bit_size) {
+      assert(load->def.bit_size == 16 && val->bit_size == 32);
+
+      val = nir_convert_to_bit_size(
+         b, val, nir_alu_type_get_base_type(nir_intrinsic_dest_type(load)),
+         load->def.bit_size);
+   }
+
+   return val;
+}
+
 static enum glsl_interp_mode
 interp_mode_for_load(nir_intrinsic_instr *load)
 {
@@ -132,6 +281,10 @@ needs_lower(const nir_instr *instr, UNUSED const void *_)
       return false;
 
    const nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+
+   if (is_barycentric_coord_intrinsic(load->intrinsic) ||
+       is_per_vertex_input_intrinsic(load->intrinsic))
+      return true;
 
    /* at_offset barycentrics need to be lowered */
    if (load->intrinsic == nir_intrinsic_load_interpolated_input) {
@@ -195,10 +348,16 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    const bool layer_as_varying = *(const bool *)data;
 
+   if (is_barycentric_coord_intrinsic(intr->intrinsic))
+      return lower_barycentric_coord(b, intr);
+
    /* Each component is loaded separated */
    nir_def *values[NIR_MAX_VEC_COMPONENTS] = {NULL};
    for (unsigned i = 0; i < intr->def.num_components; ++i) {
-      values[i] = interpolate_channel(b, intr, i, layer_as_varying);
+      if (is_per_vertex_input_intrinsic(intr->intrinsic))
+         values[i] = lower_per_vertex_channel(b, intr, i);
+      else
+         values[i] = interpolate_channel(b, intr, i, layer_as_varying);
    }
 
    return nir_vec(b, values, intr->def.num_components);

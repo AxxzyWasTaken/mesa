@@ -35,7 +35,8 @@ static const unsigned all_caps =
    AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |
    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_VARYING_OUTPUT_128 |
    AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_CDM_BATCHED_INDIRECT |
-   AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE;
+   AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE |
+   AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC;
 
 /* Each chip of AGX_CHIPS has exactly one row, and the rows are in its
  * order. */
@@ -299,6 +300,19 @@ test_shared_int64_atomics(void)
    }
 }
 
+/* AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC is enabled on G17P; other chips stay off
+ * until hardware-verified. */
+static void
+test_fragment_shader_barycentric(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC) ==
+                    (c == AGX_CHIP_G17P),
+                 c);
+   }
+}
+
 int
 main(void)
 {
@@ -315,6 +329,7 @@ main(void)
    test_cdm_batched_indirect();
    test_cdm_pure_ssbo_weak();
    test_vdm_usc_inval_elide();
+   test_fragment_shader_barycentric();
    test_shared_int64_atomics();
 
    if (failures) {

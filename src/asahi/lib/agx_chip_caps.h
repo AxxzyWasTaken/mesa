@@ -84,6 +84,11 @@ enum agx_chip_cap {
     * and G17C; G17S and G17D keep unconditional USC invalidates until verified
     * on hardware. */
    AGX_CAP_VDM_USC_INVAL_ELIDE = 1u << 11,
+
+   /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
+    * interpolation and explicit per-vertex flat bindings) is enabled on this
+    * chip. Qualified on G17P; other chips stay off until hardware-verified. */
+   AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC = 1u << 12,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -98,7 +103,8 @@ enum agx_chip_cap {
    (AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |   \
     AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |                   \
     AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_CDM_BATCHED_INDIRECT |                \
-    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_CDM_PURE_SSBO_WEAK)
+    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_CDM_PURE_SSBO_WEAK |              \
+    AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC)
 
 /* What the M5 parts (G17G, G17S, G17C, G17D) share. */
 #define AGX_CAPS_M5                                                            \

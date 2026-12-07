@@ -31,6 +31,7 @@ agx_nir_needs_sample_count(const nir_shader *shader)
                continue;
             nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
             if (op == nir_intrinsic_load_barycentric_at_sample ||
+                op == nir_intrinsic_load_barycentric_coord_at_sample ||
                 op == nir_intrinsic_load_samples_log2_agx)
                return true;
          }
@@ -886,6 +887,8 @@ g17p_equiv_sample_dependent(nir_intrinsic_op op)
    case nir_intrinsic_load_samples_log2_agx:
    case nir_intrinsic_load_barycentric_sample:
    case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_coord_sample:
+   case nir_intrinsic_load_barycentric_coord_at_sample:
    case nir_intrinsic_load_exported_agx:
    case nir_intrinsic_is_helper_invocation:
    case nir_intrinsic_ballot:
