@@ -400,10 +400,24 @@ check_depth_arrays(void)
       i.arrayLayers = 2048;
       CHECK(ELIGIBLE(i));
 
-      /* Not cube maps, mip chains, multisampled arrays or volumes. */
+      /* Cube-compatible single-sample single-level depth arrays compress when
+       * square and a multiple of six faces; non-square, non-multiple-of-6,
+       * mipmapped, and MSAA cube-compatible depth arrays stay plain. */
       VkImageCreateInfo c = i;
       c.arrayLayers = 6;
       c.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      CHECK(ELIGIBLE(c));
+      CHECK(g16s_eligible(AGX_CHIP_G17P, 1, &c) == (f == 2));
+      c.arrayLayers = 7;
+      CHECK(!ELIGIBLE(c));
+      c.arrayLayers = 6;
+      c.extent.width = 1537;
+      CHECK(!ELIGIBLE(c));
+      c.extent.width = 1536;
+      c.samples = VK_SAMPLE_COUNT_2_BIT;
+      CHECK(!ELIGIBLE(c));
+      c.samples = VK_SAMPLE_COUNT_1_BIT;
+      c.mipLevels = 2;
       CHECK(!ELIGIBLE(c));
       c = i; c.mipLevels = 2;
       CHECK(!ELIGIBLE(c));

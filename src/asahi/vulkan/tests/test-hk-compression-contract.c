@@ -312,11 +312,18 @@ check_hal200_format_and_modifier_contracts(struct hk_physical_device *pdev)
                                         VK_IMAGE_USAGE_SAMPLED_BIT) ==
           (gen9 || m5));
 
-   /* Single-sample depth (d32f, d32s8) compresses across Gen9 and M5. */
+   /* Single-sample depth (d32f, d32s8, and cube-compatible depth arrays)
+    * compresses across Gen9 and M5. */
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT, 0,
                                         depth_rt) == (gen9 || m5));
+   assert(query_hic_detects_compression(
+             pdev, VK_FORMAT_D32_SFLOAT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+             depth_rt) == (gen9 || m5));
    assert(query_hic_detects_compression(pdev, VK_FORMAT_D32_SFLOAT_S8_UINT, 0,
                                         depth_rt) == (gen9 || m5));
+   assert(query_hic_detects_compression(
+             pdev, VK_FORMAT_D32_SFLOAT_S8_UINT,
+             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, depth_rt) == (gen9 || m5));
 
    /* DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED advertisement and feature
     * stripping follow hk_chip_shared_compression_supported() across HAL200

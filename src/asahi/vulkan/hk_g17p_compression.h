@@ -260,7 +260,7 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
    VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
       VK_IMAGE_CREATE_ALIAS_BIT;
-   if (color && info->imageType == VK_IMAGE_TYPE_2D)
+   if ((color || depth) && info->imageType == VK_IMAGE_TYPE_2D)
       allowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
    if (color_1_8b && info->imageType == VK_IMAGE_TYPE_3D)
       allowed_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
@@ -312,17 +312,21 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
           info->samples == VK_SAMPLE_COUNT_4_BIT) &&
          depth && !(info->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
       /* Single-level depth arrays across native HAL200 (single-sample both
-       * planes, and 2x/4x MSAA plane 0). Every access to one layer addresses
-       * its metadata at compression_layer_stride_B: ZLS (with the metadata
-       * layer stride for layered rendering), the metadata fast clear, the
-       * texture and PBE descriptors. The graphics copies, uploads and blits
-       * split into single-layer passes (hk_cmd_meta.c). */
+       * planes, including cube-compatible single-sample depth arrays, and
+       * 2x/4x MSAA plane 0). Every access to one layer addresses its metadata
+       * at compression_layer_stride_B: ZLS (with the metadata layer stride
+       * for layered and single-face rendering), the metadata fast clear, and
+       * the Gen9 texture and PBE descriptors. The graphics copies, uploads
+       * and blits split into single-layer passes (hk_cmd_meta.c). */
       const bool depth_array =
          (info->samples == VK_SAMPLE_COUNT_1_BIT || depth_ms) &&
          info->mipLevels == 1 && depth;
       if (info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
           !info->arrayLayers || (info->arrayLayers != 1 && !depth_array) ||
           (info->samples != VK_SAMPLE_COUNT_1_BIT && !depth_ms) ||
+          ((info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+           (multisampled || info->extent.width != info->extent.height ||
+            info->arrayLayers % 6)) ||
           info->tiling != VK_IMAGE_TILING_OPTIMAL || info->mipLevels < 1 ||
           (info->flags & ~allowed_flags) || (info->usage & ~allowed_usage) ||
           info->extent.width < 16 || info->extent.height < 16)
