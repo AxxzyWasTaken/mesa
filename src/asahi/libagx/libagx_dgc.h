@@ -1944,6 +1944,8 @@ libagx_vdm_patch_indirect_count_impl(
 }
 
 #ifndef __OPENCL_VERSION__
+#include "util/u_tristate.h"
+
 /*
  * Runtime invariant check for VDM stream-truncation recording sites:
  * every recorded draw must remain in the same graphics control stream (`cs`)
@@ -1964,5 +1966,38 @@ libagx_vdm_draw_site_valid(const void *cs_before, const void *cs_after,
    const uintptr_t before = (uintptr_t)cur_before;
    const uintptr_t after = (uintptr_t)cur_after;
    return after >= before && (after - before) >= 8u;
+}
+
+/*
+ * Whether an indirect fast path that skips hk_flush_gfx_state() may admit
+ * draws with depthBiasEnable: the active graphics control stream must already
+ * exist and have locked its render-pass dbias_is_int bit to this draw's
+ * representation, so no draw can split the stream or leave dbias_is_int unset.
+ */
+static inline bool
+libagx_vdm_dbias_locked(const void *cs, enum u_tristate cs_dbias_is_int,
+                        bool depth_bias_enable, bool dbias_is_int)
+{
+   if (!depth_bias_enable)
+      return true;
+
+   return cs != NULL && cs_dbias_is_int == u_tristate_make(dbias_is_int);
+}
+
+/*
+ * Whether hk_draw_indirect_count_vdm_truncate() can record draw 0 (which runs
+ * hk_flush_gfx_state()) onto `existing_cs` without triggering a mid-command
+ * dbias_is_int control-stream split.
+ */
+static inline bool
+libagx_vdm_truncate_dbias_compatible(const void *existing_cs,
+                                     enum u_tristate existing_dbias_is_int,
+                                     bool depth_bias_enable, bool dbias_is_int)
+{
+   if (!depth_bias_enable || existing_cs == NULL)
+      return true;
+
+   return existing_dbias_is_int == U_TRISTATE_UNSET ||
+          existing_dbias_is_int == u_tristate_make(dbias_is_int);
 }
 #endif

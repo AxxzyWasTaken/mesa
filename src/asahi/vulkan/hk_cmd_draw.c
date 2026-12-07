@@ -18945,6 +18945,15 @@ struct hk_robust_index_batch;
 static void hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
                                         struct hk_robust_index_batch *batch);
 
+static inline bool
+hk_draw_depth_bias_is_int(const struct hk_graphics_state *gfx,
+                          const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->rs.depth_bias.enable &&
+          hk_depth_bias_is_int(gfx->render.depth_att.vk_format,
+                               dyn->rs.depth_bias.representation);
+}
+
 static void
 hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
                          struct hk_robust_index_batch *batch)
@@ -19101,10 +19110,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    /* A split later in this function may need to reapply unchanged API state
     * to a fresh render. */
    const bool dbias_selected = dyn->rs.depth_bias.enable;
-   const bool dbias_is_int =
-      dbias_selected &&
-      hk_depth_bias_is_int(gfx->render.depth_att.vk_format,
-                           dyn->rs.depth_bias.representation);
+   const bool dbias_is_int = hk_draw_depth_bias_is_int(gfx, dyn);
 
    if (dbias_selected) {
       /* Attempt to set dbias_is_int per the draw requirement. If this fails,
@@ -23238,7 +23244,12 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
          VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
-       hk_prims_generated_active(cmd) || dyn->rs.depth_bias.enable ||
+       hk_prims_generated_active(cmd) ||
+       !libagx_vdm_dbias_locked(
+          cmd->current_cs.gfx,
+          cmd->current_cs.gfx ? cmd->current_cs.gfx->cr.dbias_is_int
+                              : U_TRISTATE_UNSET,
+          dyn->rs.depth_bias.enable, hk_draw_depth_bias_is_int(gfx, dyn)) ||
        hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
@@ -24096,7 +24107,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
 
    if (!gfx->shaders[MESA_SHADER_VERTEX] ||
        !gfx->shaders[MESA_SHADER_FRAGMENT] || gfx->render.view_mask ||
-       dyn->rs.depth_bias.enable || dyn->rs.line.stipple.enable ||
+       dyn->rs.line.stipple.enable ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -25279,15 +25290,6 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
        hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
-   /* Draws with depthBiasEnable can split the graphics control stream on a
-    * dbias_is_int transition inside hk_flush_gfx_state(); keep them on the
-    * O(maxDrawCount) predicate pass. */
-   if (dyn->rs.depth_bias.enable) {
-      perf_debug(cmd, "DrawIndirectCount: depthBiasEnable falls back to "
-                      "O(maxDrawCount) predicate pass");
-      return false;
-   }
-
    if (indexed) {
       struct hk_addr_range ib = gfx->index.buffer;
       struct agx_draw probe =
@@ -25309,13 +25311,21 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
 
    /* Rule out mid-draw graphics stream splits in hk_flush_gfx_state(), leaving
     * margin for draw 0's own scissor/depth-bias records before subsequent draws
-    * reuse the same tail. */
+    * reuse the same tail, and rejecting only on an actual dbias_is_int
+    * representation mismatch with the open stream. */
    struct hk_cs *existing = cmd->current_cs.gfx;
    if (existing) {
       if (existing->has_sample_locations && !cmd->in_meta &&
           dyn->ms.rasterization_samples != 0 &&
           existing->ppp_multisamplectl != hk_draw_sample_locations_ctrl(dyn))
          return false;
+      if (!libagx_vdm_truncate_dbias_compatible(
+             existing, existing->cr.dbias_is_int, dyn->rs.depth_bias.enable,
+             hk_draw_depth_bias_is_int(gfx, dyn))) {
+         perf_debug(cmd, "DrawIndirectCount: depthBiasEnable representation "
+                         "mismatch falls back to O(maxDrawCount) predicate pass");
+         return false;
+      }
       const unsigned ppp_margin =
          2 * (AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS + 1);
       if (existing->m5_continued_pass ||
