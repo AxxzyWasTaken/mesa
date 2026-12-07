@@ -21385,15 +21385,32 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                    : obj->min_lod_emulated_mask;
    const bool twin_sparse_bda_lowered =
       twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
-   /* The per-vertex twin of a mesh shader and the minLod twin of that, or a
-    * twin of a vertex stage compiled for PerVertexKHR fragment inputs. */
+   /* The per-vertex twin of a mesh or geometry shader, built from its
+    * mesh_source, stores every user slot; a twin of a vertex stage compiled
+    * for PerVertexKHR fragment inputs compiles its compute variant. Any other
+    * twin stores what the shader it stands in for stores: the fragment shader
+    * drawn with it reads those values, also when that shader was compiled with
+    * its fragment shader (the slots that one reads). */
    const bool stores = obj->vk.stage == MESA_SHADER_MESH ||
                        obj->vk.stage == MESA_SHADER_GEOMETRY;
-   const bool per_vertex =
-      stores ? src == obj->mesh_source || obj->per_vertex_twin
-             : (obj->vk.stage == MESA_SHADER_VERTEX ||
-                obj->vk.stage == MESA_SHADER_TESS_EVAL) &&
-                  obj->variants[HK_VS_VARIANT_SW].compiled;
+   const bool per_vertex_twin =
+      stores && (src == obj->mesh_source || obj->per_vertex_twin);
+   uint64_t per_vertex_slots = 0;
+   if (per_vertex_twin) {
+      per_vertex_slots = UINT64_MAX;
+   } else if (obj->vk.stage == MESA_SHADER_MESH) {
+      for (unsigned slot = 0; slot < 64; ++slot) {
+         if (obj->variants[0].g17p_mesh_vertex_comps[slot])
+            per_vertex_slots |= BITFIELD64_BIT(slot);
+      }
+   } else if (obj->vk.stage == MESA_SHADER_GEOMETRY) {
+      if (obj->variants[HK_GS_VARIANT_RAST].info.gs.per_vertex_stride_B)
+         per_vertex_slots = UINT64_MAX;
+   } else if ((obj->vk.stage == MESA_SHADER_VERTEX ||
+               obj->vk.stage == MESA_SHADER_TESS_EVAL) &&
+              obj->variants[HK_VS_VARIANT_SW].compiled) {
+      per_vertex_slots = UINT64_MAX;
+   }
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
                                             NULL, NULL, NULL, m5_no_grid_record,
@@ -21404,7 +21421,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_min_lod_emu, false,
                                             twin_sparse_bda_lowered, twin_kind,
                                             keep_border_emu, NULL, false,
-                                            per_vertex ? UINT64_MAX : 0,
+                                            per_vertex_slots,
                                             obj->mesh_source != NULL &&
                                                src != obj->mesh_source,
                                             &shader);
@@ -21415,7 +21432,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
             shader->variants[v].g17p_mono_postopt_nir = NULL;
          }
       }
-      shader->per_vertex_twin = stores && per_vertex;
+      shader->per_vertex_twin = per_vertex_twin;
    }
    const bool is_emulation_twin =
       !mesh_fs && (src == obj->border_source || src == obj->min_lod_source ||
