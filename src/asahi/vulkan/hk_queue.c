@@ -69,6 +69,9 @@
 #include "vk_semaphore.h"
 #include "vk_sync.h"
 
+DEBUG_GET_ONCE_BOOL_OPTION(aurora_zls_depth_only,
+                           "AURORA_ENABLE_ZLS_DEPTH_ONLY", true)
+
 /* Signal scope includes all earlier commands on this Vulkan queue. A DRM
  * timeline point retains its predecessor fence chain; an individual submit's
  * aggregate fence covers only that submit. Transferring the queue point orders
@@ -417,8 +420,13 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     * (tib=0B). Setting bit 0 on colour-attached passes suppresses colour
     * output, and trace t4 only covered depth-only passes without stencil, so
     * restrict it to colour-free, stencil-free single-sample depth passes
-    * without shader memory writes. */
-   if (agx_chip_g17_m5(dev->dev.chip) && c->samples == 1 &&
+    * without shader memory writes on chips with AGX_CAP_ZLS_DEPTH_ONLY
+    * (G17P and M5; G15/G16 kernel validators reject bit 0 with -EINVAL).
+    * Remains overridable via AURORA_ENABLE_ZLS_DEPTH_ONLY=0 on G17P. */
+   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZLS_DEPTH_ONLY) &&
+       (agx_chip_g17_m5(dev->dev.chip) ||
+        debug_get_option_aurora_zls_depth_only()) &&
+       c->samples == 1 &&
        cs->cr.depth.buffer != 0 && !cs->cr.stencil.buffer &&
        !cs->m5_shader_writes_memory &&
        !hk_render_has_color_attachments(cs)) {

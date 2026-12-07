@@ -24454,10 +24454,13 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                   const bool has_bias_min =
                      tex->op == nir_texop_txb &&
                      nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0;
-                  regs = MIN2(regs,
-                              (tex->is_array || has_bias_min)
-                                 ? AGX3B_CUBE_ARRAY_MAX_REGS
-                                 : AGX3B_CUBE_MAX_REGS);
+                  /* agx3_reserve_cube_scratch() gives every AGX3B cube /
+                   * cube-array sample except bias+min_lod its own CEM scratch,
+                   * so RA's agx3_cube_register_budget() keeps at least
+                   * AGX3B_CUBE_MAX_REGS (184 halves) for those and only drops
+                   * to AGX3B_CUBE_ARRAY_MAX_REGS (112 halves) for bias+min_lod. */
+                  regs = MIN2(regs, has_bias_min ? AGX3B_CUBE_ARRAY_MAX_REGS
+                                                 : AGX3B_CUBE_MAX_REGS);
                }
             }
          }

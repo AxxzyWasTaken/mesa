@@ -23451,7 +23451,7 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
    if (!part || !part->binary || !part->info.binary_size ||
        part->info.preamble_offset > part->info.binary_size ||
        part->info.preamble_size > part->info.binary_size - part->info.preamble_offset ||
-       !agx_chip_g17_m5(dev->dev.chip) ||
+       !agx_chip_native_or_m5(dev->dev.chip) ||
        !hk_g17p_native_cprog_qualified(&part->info))
       return NULL;
 

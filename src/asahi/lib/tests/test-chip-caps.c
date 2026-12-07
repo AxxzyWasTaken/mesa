@@ -36,7 +36,7 @@ static const unsigned all_caps =
    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_VARYING_OUTPUT_128 |
    AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_CDM_BATCHED_INDIRECT |
    AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE |
-   AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC;
+   AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC | AGX_CAP_ZLS_DEPTH_ONLY;
 
 /* Each chip of AGX_CHIPS has exactly one row, and the rows are in its
  * order. */
@@ -108,7 +108,8 @@ test_m5_shared_caps(void)
 {
    const unsigned expected_m5 =
       AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |
-      AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128;
+      AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128 |
+      AGX_CAP_ZLS_DEPTH_ONLY;
    const enum agx_chip m5[] = {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
                                AGX_CHIP_G17D};
 
@@ -313,6 +314,21 @@ test_fragment_shader_barycentric(void)
    }
 }
 
+/* AGX_CAP_ZLS_DEPTH_ONLY is enabled on G17P and the M5 parts (G17G, G17S,
+ * G17C, G17D); G15/G16 kernel validators reject ZLS_CONTROL bit 0. */
+static void
+test_zls_depth_only(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_ZLS_DEPTH_ONLY) ==
+                    (c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
+                     c == AGX_CHIP_G17D),
+                 c);
+   }
+}
+
 int
 main(void)
 {
@@ -330,6 +346,7 @@ main(void)
    test_cdm_pure_ssbo_weak();
    test_vdm_usc_inval_elide();
    test_fragment_shader_barycentric();
+   test_zls_depth_only();
    test_shared_int64_atomics();
 
    if (failures) {

@@ -11944,7 +11944,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
     * any refusal falls through to the split link below, unchanged. */
    const bool agx2 =
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
-   const bool uniform_blend = (agx2 || agx_chip_g17_m5(dev->dev.chip)) &&
+   const bool uniform_blend = (agx2 || agx_chip_native_or_m5(dev->dev.chip)) &&
                               !shader->info.fs.m5_inline_sample_shading &&
                               !shader->g17p_mono_preoptimized &&
                               hk_uniform_blend_key(&key->epilog);
