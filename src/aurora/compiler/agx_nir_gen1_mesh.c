@@ -1061,10 +1061,19 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
             varyings->vertex_area_B)));
          for (unsigned slot = 0; slot < 64; ++slot) {
             for (unsigned c = 0; c < varyings->vertex_comps[slot]; ++c) {
-               nir_def *value = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b,
-                  nir_imul_imm(&b, index, 4),
-                  layout.position + layout.plane_stride * (varyings->first[slot] + c)),
-                  .align_mul = 4);
+               /* A plane the split arena left in the slot is read there. */
+               const unsigned plane = varyings->first[slot] + c;
+               const bool in_slot = plane >= layout.split_first &&
+                                    plane < layout.split_first + layout.split_count;
+               nir_def *word = nir_imul_imm(&b, index, 4);
+               nir_def *value = in_slot
+                  ? nir_load_global(&b, 1, 32, nir_iadd(&b, spill_slot.base,
+                       nir_u2u64(&b, nir_iadd_imm(&b, word, layout.position +
+                          layout.plane_stride * plane))),
+                       .align_mul = 4, .access = ACCESS_COHERENT)
+                  : nir_load_shared(&b, 1, 32,
+                       nir_iadd_imm(&b, word, arena_offset(&layout, plane)),
+                       .align_mul = 4);
                nir_store_global(&b, value, nir_iadd_imm(&b, area,
                   4 * (varyings->vertex_first[slot] + c)),
                   .write_mask = 1, .align_mul = 4);
