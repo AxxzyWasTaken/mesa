@@ -13264,7 +13264,6 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
 
    /* Apple G17P shader metadata leaves bit26 clear for texture gradients,
     * storage writes, framebuffer fetch, sample-rate execution, and shadows.
-    * Multisampled depth/depth-stencil variants set it.
     *
     * A shader that takes implicit quad derivatives still needs it on this
     * stack. Triangle merging shades a 2x2 quad straddling the shared edge
@@ -13300,18 +13299,27 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
     * coherence, and Apple's metadata leaves bit 26 clear for both. */
    state->shader_tri_merge_disable =
       fs->b.info.needs_quad_derivatives ||
-      (render->tilebuffer.nr_samples > 1 && fs->info.fs.epilog_key.write_z) ||
       /* The linker's own merge-disable bit. */
       (!agx_chip_tri_merge_across_side_effects(dev->dev.chip) &&
        fc.disable_tri_merging);
 
    /* Native forces bit26 for type 2, and for type 3 only in a multisampled
     * pass: Metal on the M4 Pro clears it for single-sample type 3 in every
-    * state tried, and a 1x/4x pair differs in this bit alone. */
+    * state tried, and a 1x/4x pair differs in this bit alone.
+    *
+    * Every multisampled pass needs it. A merged pixel on the shared edge
+    * of two primitives is shaded once, as one of them, and that result
+    * goes to all of its covered samples, also the ones the other
+    * primitive covers. Vulkan shades each primitive's samples with that
+    * primitive. Measured on G17P with 4x and the
+    * standard sample positions, the shared edge through the pixel centres
+    * and gl_PrimitiveID as output: strips, fans and indexed lists that
+    * share vertices give all four samples to one triangle, with
+    * per-sample shading too; a non-indexed list (never merged) and every
+    * topology with this bit split them 2/2. */
    state->coverage_tri_merge_disable =
       fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
-      (fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH &&
-       render->tilebuffer.nr_samples > 1);
+      render->tilebuffer.nr_samples > 1;
 
    /* This describes the program actually launched by the Index List.
     * Ordinary draws use the API vertex shader, while GS/XFB draws use the
