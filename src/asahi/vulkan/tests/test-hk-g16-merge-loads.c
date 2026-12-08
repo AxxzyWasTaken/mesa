@@ -690,6 +690,94 @@ test_bounded_ssbo_multiple_units_in_block(void)
    ralloc_free(b.shader);
 }
 
+/* End-to-end check: a vec4 constant-offset push-descriptor UBO load lowered
+ * with robustBufferAccess2 and merged by hk_nir_g16_merge_bounded_loads() on
+ * !soft_fault G17P must preserve ACCESS_CAN_SPECULATE and lower to hardware
+ * AGX3_UNIFORM_DMA_BUFFER without a software preamble. */
+static void
+test_merged_push_ubo_vec4_lowers_to_uniform_dma(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "g16_push_ubo_dma");
+   b.shader->info.io_lowered = true;
+
+   nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *desc = nir_load_global_constant(
+      &b, 4, 32, nir_iadd_imm(&b, root, 64),
+      .align_mul = 16,
+      .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_DESCRIPTOR_AGX);
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                          nir_channel(&b, desc, 1));
+   nir_def *size = nir_channel(&b, desc, 2);
+
+   nir_def *l[4];
+   for (unsigned j = 0; j < 4; j++) {
+      l[j] = nir_load_global_constant_bounded(
+         &b, 1, 32, base, nir_imm_int(&b, 16 + j * 4), size,
+         .align_mul = j == 0 ? 16 : 4,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   }
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *out = nir_vec4(&b, nir_fadd(&b, l[0], nir_u2f32(&b, lid)),
+                           l[1], l[2], l[3]);
+   nir_store_global(&b, out,
+                    nir_iadd(&b, nir_imm_int64(&b, 0x200000000ull),
+                             nir_u2u64(&b, nir_ishl_imm(&b, lid, 4))),
+                    .align_mul = 16);
+
+   CHECK(run_g16_merge(
+      b.shader,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+   nir_validate_shader(b.shader, "g16_push_ubo_dma");
+
+   /* Merged bounded UBO load from ACCESS_BUFFER_DESCRIPTOR_AGX must carry
+    * ACCESS_CAN_SPECULATE so preamble hoisting can move it out of branches. */
+   unsigned speculated_consts = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                intr->num_components == 4 &&
+                !(nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX) &&
+                (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+               speculated_consts++;
+         }
+      }
+   }
+   CHECK(speculated_consts == 1);
+
+   agx_preprocess_nir(b.shader);
+
+   struct agx_shader_key key = {
+      .dev = {
+         .encoding = AGX_ISA_ENCODING_AGX3B,
+         .chip = AGX_CHIP_G17P,
+      },
+      .reserved_preamble = 4,
+      .agx3_native_cprog = true,
+      .g17p_native_uniforms = true,
+      .g17p_uniform_dma = true,
+      .g17p_dma_root = 0,
+      .g17p_dma_buffers_B = 64,
+      .g17p_dma_buffer_count = 4,
+   };
+
+   struct agx_shader_part part = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+   CHECK(!part.info.has_preamble);
+   CHECK(part.info.agx3_uniform_dma_count == 1);
+   CHECK(part.info.agx3_uniform_dma[0].source == AGX3_UNIFORM_DMA_BUFFER);
+   CHECK(part.info.agx3_uniform_dma[0].descriptor_B == 64);
+   CHECK(part.info.agx3_uniform_dma[0].offset_B == 16);
+   CHECK(part.info.agx3_uniform_dma[0].halfs == 8);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -707,5 +795,6 @@ main(void)
    test_bounded_ubo_stays_branchless_vec4();
    test_bounded_ssbo_4b_stays_branchless();
    test_bounded_ssbo_multiple_units_in_block();
+   test_merged_push_ubo_vec4_lowers_to_uniform_dma();
    return 0;
 }

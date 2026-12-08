@@ -21404,15 +21404,20 @@ agx3_uniform_dma_is_usub_sat_size(nir_scalar s,
    return true;
 }
 
-/* Whether `valid` is the exact bounds predicate for a constant-offset load of
+/* Whether `valid` is a bounds predicate for a constant-offset load of
  * [load_offset_B, load_offset_B + load_size_B) against `desc.(size_comp)`:
- *   ult(load_offset_B, usub_sat(size, load_size_B - 1))
- *   ine(usub_sat(size, load_size_B - 1), 0)          (when load_offset_B == 0)
- *   uge(size, load_offset_B + load_size_B)
- *   ult(load_offset_B + load_size_B - 1, size)
+ *   whole-load forms:
+ *     ult(load_offset_B, usub_sat(size, load_size_B - 1))
+ *     ine(usub_sat(size, load_size_B - 1), 0)        (when load_offset_B == 0)
+ *     uge(size, load_offset_B + load_size_B)
+ *     ult(load_offset_B + load_size_B - 1, size)
+ *   any-valid forms (from hk_nir_g16_merge_bounded_loads() on !soft_fault):
+ *     ult(load_offset_B, size)
+ *     ine(size, 0)                                   (when load_offset_B == 0)
+ *     uge(size, load_offset_B + 1)
  * The driver's AGX3_UNIFORM_DMA_BUFFER span copies dwords below the buffer's
- * size and fills the rest from AGX_ZERO_PAGE_ADDRESS, matching this predicate
- * up to the 4-byte robust buffer access size alignment. */
+ * size and fills the rest from AGX_ZERO_PAGE_ADDRESS, matching both forms up
+ * to the 4-byte robust buffer access size alignment. */
 static bool
 agx3_uniform_dma_is_bounded_check(nir_scalar valid,
                                   const nir_intrinsic_instr *desc,
@@ -21442,21 +21447,24 @@ agx3_uniform_dma_is_bounded_check(nir_scalar valid,
           agx3_uniform_dma_is_usub_sat_size(s1, desc, size_comp,
                                             load_size_B - 1, usub_out))
          return true;
-      if (lhs == load_offset_B + load_size_B - 1 &&
+      if ((lhs == load_offset_B + load_size_B - 1 || lhs == load_offset_B) &&
           agx3_uniform_dma_scalar_is_desc_comp(s1, desc, size_comp))
          return true;
    } else if (op == nir_op_ine && load_offset_B == 0) {
       if ((nir_scalar_is_zero(s1) &&
-           agx3_uniform_dma_is_usub_sat_size(s0, desc, size_comp,
-                                             load_size_B - 1, usub_out)) ||
+           (agx3_uniform_dma_is_usub_sat_size(s0, desc, size_comp,
+                                              load_size_B - 1, usub_out) ||
+            agx3_uniform_dma_scalar_is_desc_comp(s0, desc, size_comp))) ||
           (nir_scalar_is_zero(s0) &&
-           agx3_uniform_dma_is_usub_sat_size(s1, desc, size_comp,
-                                             load_size_B - 1, usub_out)))
+           (agx3_uniform_dma_is_usub_sat_size(s1, desc, size_comp,
+                                              load_size_B - 1, usub_out) ||
+            agx3_uniform_dma_scalar_is_desc_comp(s1, desc, size_comp))))
          return true;
    } else if (op == nir_op_uge &&
               agx3_uniform_dma_scalar_is_desc_comp(s0, desc, size_comp) &&
               nir_scalar_is_const(s1) &&
-              nir_scalar_as_uint(s1) == load_offset_B + load_size_B) {
+              (nir_scalar_as_uint(s1) == load_offset_B + load_size_B ||
+               nir_scalar_as_uint(s1) == load_offset_B + 1)) {
       return true;
    }
 
@@ -21684,15 +21692,39 @@ agx3_uniform_dma_is_size(const struct agx3_uniform_dma_candidate *c,
 static bool
 agx3_uniform_dma_matches_bounds(const struct agx3_uniform_dma_candidate *c,
                                 const nir_alu_instr *bounds,
-                                uint32_t offset_B, unsigned comp_B)
+                                uint32_t offset_B, unsigned comp_B,
+                                nir_instr **usub_out)
 {
+   if (usub_out)
+      *usub_out = NULL;
    if (!nir_src_is_const(bounds->src[1].src))
       return false;
    nir_scalar bound =
       nir_get_scalar(bounds->src[2].src.ssa, bounds->src[2].swizzle[0]);
    if (bounds->op == nir_op_bounds_agx) {
-      return nir_alu_src_as_uint(bounds->src[1]) == offset_B + comp_B &&
-             agx3_uniform_dma_is_size(c, bound);
+      const uint32_t need = nir_alu_src_as_uint(bounds->src[1]);
+      if (need == offset_B + comp_B &&
+          agx3_uniform_dma_is_size(c, bound))
+         return true;
+      /* Merged robust loads from hk_nir_g16_merge_bounded_loads() test
+       * need <= usub_sat(size, c->offset_B), which is equivalent to
+       * c->offset_B + need <= size whenever need > 0. */
+      if (c->offset_B > 0 && need > 0 &&
+          (uint64_t)c->offset_B + need == (uint64_t)offset_B + comp_B) {
+         bound = nir_scalar_resolved(bound.def, bound.comp);
+         if (nir_scalar_is_alu(bound) &&
+             nir_scalar_alu_op(bound) == nir_op_usub_sat) {
+            nir_scalar rhs = nir_scalar_chase_alu_src(bound, 1);
+            if (nir_scalar_is_const(rhs) &&
+                nir_scalar_as_uint(rhs) == c->offset_B &&
+                agx3_uniform_dma_is_size(c, nir_scalar_chase_alu_src(bound, 0))) {
+               if (usub_out)
+                  *usub_out = nir_def_instr(bound.def);
+               return true;
+            }
+         }
+      }
+      return false;
    }
    if (bounds->op == nir_op_bounds_lt_agx) {
       if (nir_alu_src_as_uint(bounds->src[1]) != offset_B)
@@ -21704,9 +21736,14 @@ agx3_uniform_dma_matches_bounds(const struct agx3_uniform_dma_candidate *c,
           nir_scalar_alu_op(bound) != nir_op_usub_sat)
          return false;
       nir_scalar rhs = nir_scalar_chase_alu_src(bound, 1);
-      return nir_scalar_is_const(rhs) &&
-             nir_scalar_as_uint(rhs) == comp_B - 1 &&
-             agx3_uniform_dma_is_size(c, nir_scalar_chase_alu_src(bound, 0));
+      if (nir_scalar_is_const(rhs) &&
+          nir_scalar_as_uint(rhs) == comp_B - 1 &&
+          agx3_uniform_dma_is_size(c, nir_scalar_chase_alu_src(bound, 0))) {
+         if (usub_out)
+            *usub_out = nir_def_instr(bound.def);
+         return true;
+      }
+      return false;
    }
    return false;
 }
@@ -21740,7 +21777,7 @@ agx3_uniform_dma_drop_bounds(nir_shader *nir, struct hash_table *copied)
             const struct agx3_uniform_dma_candidate *c = entry->data;
             const unsigned comp_B = load->def.bit_size / 8;
             if (!agx3_uniform_dma_matches_bounds(
-                   c, alu, c->offset_B + data.comp * comp_B, comp_B))
+                   c, alu, c->offset_B + data.comp * comp_B, comp_B, NULL))
                continue;
 
             nir_builder b = nir_builder_at(nir_before_instr(instr));
@@ -22048,7 +22085,7 @@ agx3_uniform_dma_layout_copies(nir_shader *nir,
                (!bounds ||
                 (cand->source == AGX3_UNIFORM_DMA_BUFFER &&
                  agx3_uniform_dma_matches_bounds(cand, bounds, offset_B,
-                                                 comp_B)));
+                                                 comp_B, NULL)));
             if (e->copy) {
                if (c == 0) {
                   first = cand;
@@ -22454,6 +22491,8 @@ agx3_vertex_preamble_only_forwards(nir_shader *nir,
       }
       /* Identify bounded-buffer address/bounds-check ALU that disappears once
        * its constant load moves to AGX3_UNIFORM_DMA_BUFFER. */
+      struct util_dynarray dma_cands = UTIL_DYNARRAY_INIT;
+      struct hash_table *dma_by_load = _mesa_pointer_hash_table_create(NULL);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -22465,11 +22504,50 @@ agx3_vertex_preamble_only_forwards(nir_shader *nir,
             const int64_t offset_B = agx3_uniform_dma_offset(intr, &size_B);
             if (offset_B < 0)
                continue;
-            struct agx3_uniform_dma_candidate c = {0};
-            agx3_uniform_dma_buffer(key, intr->src[0].ssa, offset_B, size_B,
-                                    &c, bounds_plumbing);
+            struct agx3_uniform_dma_candidate c = {
+               .load = intr,
+               .offset_B = offset_B,
+               .size_B = size_B,
+            };
+            if (agx3_uniform_dma_buffer(key, intr->src[0].ssa, offset_B, size_B,
+                                        &c, bounds_plumbing)) {
+               util_dynarray_append(&dma_cands, c);
+            }
          }
       }
+      util_dynarray_foreach(&dma_cands, struct agx3_uniform_dma_candidate, c)
+         _mesa_hash_table_insert(dma_by_load, c->load, c);
+
+      if (util_dynarray_num_elements(&dma_cands,
+                                     struct agx3_uniform_dma_candidate)) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if ((alu->op != nir_op_bounds_agx &&
+                    alu->op != nir_op_bounds_lt_agx) ||
+                   !nir_src_is_const(alu->src[1].src))
+                  continue;
+               nir_scalar data = nir_scalar_resolved(alu->src[0].src.ssa,
+                                                     alu->src[0].swizzle[0]);
+               nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(data.def);
+               struct hash_entry *entry =
+                  load ? _mesa_hash_table_search(dma_by_load, load) : NULL;
+               if (!entry)
+                  continue;
+               const struct agx3_uniform_dma_candidate *c = entry->data;
+               const unsigned comp_B = load->def.bit_size / 8;
+               nir_instr *usub = NULL;
+               if (agx3_uniform_dma_matches_bounds(
+                      c, alu, c->offset_B + data.comp * comp_B, comp_B, &usub) &&
+                   usub)
+                  _mesa_set_add(bounds_plumbing, usub);
+            }
+         }
+      }
+      _mesa_hash_table_destroy(dma_by_load, NULL);
+      util_dynarray_fini(&dma_cands);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             switch (instr->type) {
