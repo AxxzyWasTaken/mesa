@@ -1213,3 +1213,17 @@ uint8_t hk_sync_cmd_kinds(const struct hk_cmd_buffer *cmd, unsigned sq);
 void hk_sync_assign_submit_slots(struct hk_cmd_buffer *cmd);
 
 bool hk_sync_can_defer_unordered_start_ts(struct hk_cmd_buffer *cmd);
+
+/* Absorb bare CDM timestamp carriers into the immediately preceding CDM
+ * command in the same submission when that command has a free end-timestamp
+ * slot and already covers the carrier's VDM dependency. Must run immediately
+ * after hk_sync_resolve_submit_ex() (while queue->sync.undo is active) and
+ * before hk_sync_host_flush_prefix(). Updates resolved[], queue->sync CDM
+ * ordinals, and *sq_cdm_count. Returns the number of absorbed CDM commands. */
+unsigned hk_sync_absorb_bare_stamp_carriers(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, bool first_cdm_is_flush, const struct hk_cs *uts_cs,
+   bool ts_carrier, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t *sq_cdm_count, struct hk_sync_resolved *resolved,
+   unsigned stream_count, bool *absorbed_mask,
+   struct agx_timestamp_req *absorbed_ts);

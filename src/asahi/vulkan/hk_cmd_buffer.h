@@ -2689,6 +2689,42 @@ hk_cs_is_pure_query_reset(const struct hk_cs *cs)
           cs->stats.query_reset_queries > 0;
 }
 
+/* Whether cs is a bare CDM timestamp carrier: a timestamp-only CDM command
+ * with no dispatches, flushes, immediate writes, query accesses, start
+ * timestamp, or VkEvent signal. On single-channel CDM queues with exact
+ * priors, such a carrier can be absorbed onto the free end-timestamp slot of
+ * the immediately preceding CDM command when that command already covers the
+ * carrier's VDM dependency. */
+static inline bool
+hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
+{
+   return cs->type == HK_CS_CDM &&
+          cs->stats.cmds == 0 &&
+          cs->stats.flushes == 0 &&
+          cs->imm_writes.size == 0 &&
+          !cs->query_access &&
+          !cs->query_access_untracked &&
+          cs->query_access_ranges.size == 0 &&
+          !cs->imm_write_query_untracked &&
+          cs->imm_write_query_ranges.size == 0 &&
+          !cs->query_reset_pending &&
+          !cs->timestamp.start.handle &&
+          cs->timestamp.end.handle != 0 &&
+          !cs->timestamp.end.event &&
+          !cs->gen1_native_rq &&
+          !cs->m5_native_rq &&
+          !cs->as_build &&
+          !cs->scratch.cs.main &&
+          !cs->scratch.cs.preamble &&
+          !cs->uses_sampler_heap &&
+          !cs->visible_completion &&
+          !cs->cdm_barrier_split &&
+          !cs->g18_dispatch_sealed &&
+          cs->compute_attachments.count == 0 &&
+          cs->compute_resources.size == 0 &&
+          (cs->sync.kind & ~HK_SYNC_GFX_MEM) == HK_SYNC_STAMP;
+}
+
 /* Whether the vertex program of a draw is published as an AGX3 VDM State
  * Update (hk_agx3_publish_vertex_state()): the record
  * agx_vdm_state_update_supported() admits. */

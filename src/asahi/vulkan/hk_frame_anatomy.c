@@ -535,6 +535,14 @@ hk_frame_anatomy_begin_submit(struct hk_device *dev, struct hk_queue *queue,
    return s;
 }
 
+void
+hk_frame_anatomy_set_command_count(struct hk_frame_anatomy_submit *s,
+                                   unsigned command_count)
+{
+   if (s)
+      s->command_count = command_count;
+}
+
 /* Every record takes a ring slot (so FIFO retirement stays one slot per
  * record); only the stamps actually claimed are ever read. */
 static struct hk_frame_anatomy_rec *

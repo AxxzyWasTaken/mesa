@@ -2376,9 +2376,16 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
     * sync_resolved storage because another queue can submit the same command
     * buffer concurrently. */
    const unsigned resolved_count = command_count - prepend_cdm - host_flush;
+   const bool can_absorb_bare_cdm =
+      queue->sync.exact_prior && !queue->sync.serialize && !dev->dev.is_virtio &&
+      !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) &&
+      recorded_sq_count[HK_SYNC_CDM] >= 2 &&
+      command_count <= max_commands_per_submit(dev) &&
+      resolved_count <= 128;
    const bool need_resolved =
       resolved_count &&
       (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
+       can_absorb_bare_cdm ||
        (((const struct hk_cmd_buffer *)submit->command_buffers[0])->usage_flags &
         VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
    if (need_resolved &&
@@ -2704,6 +2711,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool chain_first =
       wait_count > 0 &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
+   bool absorbed_mask[128];
+   struct agx_timestamp_req absorbed_ts[128];
+   unsigned absorbed_cdm = 0;
+   unsigned emitted_command_count = command_count;
    bool tail_raised = false;
    if (may_refuse)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
@@ -2714,6 +2725,18 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                           chain_first, completed,
                           need_resolved ? queue->sync_resolved.data : NULL,
                           &tail_raised);
+   if (sync_ok && resolve && can_absorb_bare_cdm) {
+      absorbed_cdm = hk_sync_absorb_bare_stamp_carriers(
+         &queue->sync, (struct hk_cmd_buffer *const *)submit->command_buffers,
+         submit->command_buffer_count, prepend_cdm, uts_cs, ts_carrier,
+         prior_base, &sq_count[HK_SYNC_CDM], queue->sync_resolved.data,
+         resolved_count, absorbed_mask, absorbed_ts);
+      if (absorbed_cdm) {
+         emitted_command_count -= absorbed_cdm;
+         if (unlikely(anatomy))
+            hk_frame_anatomy_set_command_count(anatomy, emitted_command_count);
+      }
+   }
    if (may_refuse)
       hk_sync_queue_undo_end(&queue->sync);
    if (!sync_ok) {
@@ -2756,13 +2779,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    unsigned sib_target = 0;
    const bool sib_remap = queue->sib.count > 1 && queue->sib.used;
    bool sib_earlier = false;
-   if (queue->sib.count > 1 && !replaced && !prepend_cdm && !unlikely(anatomy) &&
-       !extra_bo_count && !wait_floor[HK_SYNC_VDM] && !wait_floor[HK_SYNC_CDM] &&
+   if (queue->sib.count > 1 && !replaced && !prepend_cdm && !absorbed_cdm &&
+       !unlikely(anatomy) && !extra_bo_count && !wait_floor[HK_SYNC_VDM] &&
+       !wait_floor[HK_SYNC_CDM] &&
        !hk_sibling_packed_atomic_busy(dev, queue, done_cache) &&
        !(host_flush &&
          hk_host_flush_names_earlier(flush_barrier, flush_prior, prior_base)) &&
        hk_sibling_eligible(dev, queue, submit, resolved, prior_base,
-                           command_count, kernel_cumulative) &&
+                           emitted_command_count, kernel_cumulative) &&
        hk_sibling_deep(dev, queue, first_chunk_point - 1, done_cache)) {
       sib_target = queue->sib.next;
       queue->sib.next = (queue->sib.next + 1) % queue->sib.count;
@@ -2839,6 +2863,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    struct hk_queue_deferred_reset deferred[HK_HEAP_SLOTS] = {0};
    uint8_t defer_order[HK_HEAP_SLOTS] = {0};
    unsigned defer_count = 0;
+   unsigned stream_idx = 0;
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
@@ -2868,10 +2893,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       }
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         const unsigned cur_stream_idx = stream_idx++;
          if (extra_bo_count && cs->uses_global_atomics)
             packed_atomics = true;
          const struct hk_sync_resolved *sync =
             resolved ? resolved++ : &cs->sync.resolved;
+         if (absorbed_cdm && absorbed_mask[cur_stream_idx])
+            continue;
 
          const bool deferrable = hk_sync_cs_is_deferrable_heap_reset(queue, cs);
          if (!deferrable && hk_sync_heap_slots(&cs->sync)) {
@@ -3018,6 +3046,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             if (ts_carrier && cs == uts_cs) {
                cmd.legacy.ts.start.handle = 0;
                cmd.legacy.ts.start.offset = 0;
+            }
+            if (absorbed_cdm && absorbed_ts[cur_stream_idx].handle) {
+               assert(!cmd.legacy.ts.end.handle);
+               cmd.legacy.ts.end.handle = absorbed_ts[cur_stream_idx].handle;
+               cmd.legacy.ts.end.offset = absorbed_ts[cur_stream_idx].offset_B;
+               hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
+                                        absorbed_ts[cur_stream_idx].handle,
+                                        absorbed_ts[cur_stream_idx].offset_B);
             }
             cmd.legacy.flags |= hk_as_build_flags(dev->dev.chip,
                                                   dev->dev.params.features,

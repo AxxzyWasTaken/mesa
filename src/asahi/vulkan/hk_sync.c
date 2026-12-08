@@ -5334,11 +5334,11 @@ resolve_submit_single_stream(struct hk_queue *queue,
    return true;
 }
 
-bool
-hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
-                                    const struct hk_cs *cs)
+static bool
+hk_sync_queue_cs_is_deferrable_heap_reset(const struct hk_sync_queue *q,
+                                          const struct hk_cs *cs)
 {
-   return !queue->sync.serialize && cs && cs->type == HK_CS_CDM &&
+   return q && !q->serialize && cs && cs->type == HK_CS_CDM &&
           cs->sync.heap_reset_only && cs->sync.heap_slot > 0 &&
           cs->sync.heap_slot <= HK_HEAP_SLOTS && cs->stats.calls == 0 &&
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
@@ -5347,6 +5347,13 @@ hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
           !cs->query_access_untracked && !cs->query_access_ranges.size &&
           !cs->imm_write_query_ranges.size && !cs->imm_write_query_untracked &&
           !cs->query_reset_pending;
+}
+
+bool
+hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
+                                    const struct hk_cs *cs)
+{
+   return hk_sync_queue_cs_is_deferrable_heap_reset(&queue->sync, cs);
 }
 
 struct hk_sync_deferred_reset {
@@ -6179,6 +6186,190 @@ hk_sync_resolve_submit(struct hk_queue *queue,
 {
    return hk_sync_resolve_submit_ex(queue, cmdbufs, count, first_cdm_is_flush,
                                     chain_first, completed, out, NULL);
+}
+
+static inline uint64_t
+sync_resolved_abs_dep(uint64_t base, uint16_t barrier, uint64_t prior)
+{
+   if (barrier != DRM_ASAHI_BARRIER_NONE)
+      return barrier ? base + barrier : base;
+   return prior;
+}
+
+static inline void
+sync_remap_cdm_ref(uint16_t *barrier, uint64_t *prior, uint64_t base_cdm,
+                   const uint32_t *cdm_remap, uint32_t max_old_cdm)
+{
+   if (*barrier != DRM_ASAHI_BARRIER_NONE && *barrier != 0) {
+      assert(*barrier <= max_old_cdm);
+      *barrier = (uint16_t)cdm_remap[*barrier];
+   } else if (*prior > base_cdm) {
+      const uint64_t off = *prior - base_cdm;
+      assert(off <= max_old_cdm);
+      *prior = base_cdm + cdm_remap[off];
+   }
+}
+
+static inline uint64_t
+sync_remap_cdm_ord(uint64_t ord, uint64_t base_cdm, const uint32_t *cdm_remap,
+                   uint32_t max_old_cdm)
+{
+   if (ord > base_cdm) {
+      const uint64_t off = ord - base_cdm;
+      if (off <= max_old_cdm)
+         return base_cdm + cdm_remap[off];
+   }
+   return ord;
+}
+
+unsigned
+hk_sync_absorb_bare_stamp_carriers(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, bool first_cdm_is_flush, const struct hk_cs *uts_cs,
+   bool ts_carrier, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t *sq_cdm_count, struct hk_sync_resolved *resolved,
+   unsigned stream_count, bool *absorbed_mask,
+   struct agx_timestamp_req *absorbed_ts)
+{
+   if (!q || !q->exact_prior || q->serialize || !sq_cdm_count || !resolved ||
+       !absorbed_mask || !absorbed_ts || stream_count < 2)
+      return 0;
+
+   const uint32_t old_cdm_total = *sq_cdm_count;
+   if (old_cdm_total < 2)
+      return 0;
+
+   /* Deferred ring-heap-slot resets can emit CDM commands out of control-stream
+    * list order; skip bare-stamp absorption when CDM ordinals are non-monotonic. */
+   {
+      uint32_t expect_cdm = first_cdm_is_flush ? 1 : 0;
+      unsigned idx = 0;
+      for (unsigned i = 0; i < cmdbuf_count; ++i) {
+         list_for_each_entry(struct hk_cs, cs, &cmdbufs[i]->control_streams, node) {
+            if (cs->type == HK_CS_CDM && resolved[idx].index != ++expect_cdm)
+               return 0;
+            idx++;
+         }
+      }
+   }
+
+   uint32_t cdm_remap_stack[128];
+   uint32_t *cdm_remap = cdm_remap_stack;
+   if (unlikely((size_t)old_cdm_total + 1 > ARRAY_SIZE(cdm_remap_stack))) {
+      cdm_remap = malloc(((size_t)old_cdm_total + 1) * sizeof(*cdm_remap));
+      if (!cdm_remap)
+         return 0;
+   }
+
+   memset(absorbed_mask, 0, stream_count * sizeof(*absorbed_mask));
+   memset(absorbed_ts, 0, stream_count * sizeof(*absorbed_ts));
+
+   uint32_t old_cdm = first_cdm_is_flush ? 1 : 0;
+   uint32_t new_cdm = old_cdm;
+   cdm_remap[0] = 0;
+   if (first_cdm_is_flush)
+      cdm_remap[1] = 1;
+
+   bool prev_absorbable = false;
+   unsigned prev_cdm_idx = 0;
+   uint64_t prev_cdm_vdm_abs = 0;
+   struct agx_timestamp_req prev_cdm_start = {0};
+   unsigned absorbed_count = 0;
+   unsigned stream_idx = 0;
+
+   for (unsigned i = 0; i < cmdbuf_count; ++i) {
+      struct hk_cmd_buffer *cmdbuf = cmdbufs[i];
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         assert(stream_idx < stream_count);
+         struct hk_sync_resolved *sync = &resolved[stream_idx];
+
+         if (absorbed_count > 0) {
+            sync_remap_cdm_ref(&sync->barrier[HK_SYNC_CDM],
+                               &sync->prior[HK_SYNC_CDM],
+                               prior_base[HK_SYNC_CDM], cdm_remap, old_cdm);
+            if (cs->type == HK_CS_VDM && sync->ta_split) {
+               sync_remap_cdm_ref(&sync->barrier_ta[HK_SYNC_CDM],
+                                  &sync->prior_ta[HK_SYNC_CDM],
+                                  prior_base[HK_SYNC_CDM], cdm_remap, old_cdm);
+            }
+         }
+
+         if (cs->type == HK_CS_VDM) {
+            prev_absorbable = false;
+            stream_idx++;
+            continue;
+         }
+
+         assert(cs->type == HK_CS_CDM);
+         old_cdm++;
+         assert(old_cdm <= old_cdm_total);
+
+         const uint64_t cs_vdm_abs = sync_resolved_abs_dep(
+            prior_base[HK_SYNC_VDM], sync->barrier[HK_SYNC_VDM],
+            sync->prior[HK_SYNC_VDM]);
+
+         if (prev_absorbable && hk_cs_is_bare_cdm_stamp_carrier(cs) &&
+             cs_vdm_abs <= prev_cdm_vdm_abs &&
+             !(prev_cdm_start.handle &&
+               prev_cdm_start.handle == cs->timestamp.end.handle &&
+               prev_cdm_start.offset_B == cs->timestamp.end.offset_B)) {
+            cdm_remap[old_cdm] = new_cdm;
+            absorbed_mask[stream_idx] = true;
+            absorbed_ts[prev_cdm_idx] = cs->timestamp.end;
+            prev_absorbable = false;
+            absorbed_count++;
+            stream_idx++;
+            continue;
+         }
+
+         new_cdm++;
+         cdm_remap[old_cdm] = new_cdm;
+         /* Deferrable heap resets bypass the ordinary CDM submission path and
+          * are emitted via hk_queue_emit_deferred_heap_reset(), which does not
+          * consume absorbed_ts. Never absorb a stamp carrier onto one. */
+         prev_absorbable =
+            cs->timestamp.end.handle == 0 && !cs->g18_dispatch_sealed &&
+            !hk_sync_queue_cs_is_deferrable_heap_reset(q, cs);
+         prev_cdm_idx = stream_idx;
+         prev_cdm_vdm_abs = cs_vdm_abs;
+         prev_cdm_start = (ts_carrier && cs == uts_cs)
+                             ? (struct agx_timestamp_req){0}
+                             : cs->timestamp.start;
+         stream_idx++;
+      }
+   }
+
+   assert(stream_idx == stream_count);
+   assert(old_cdm == old_cdm_total);
+
+   if (absorbed_count > 0) {
+      const uint64_t base_cdm = prior_base[HK_SYNC_CDM];
+      const uint64_t old_submitted = q->submitted[HK_SYNC_CDM];
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         q->last_absolute[k][HK_SYNC_CDM] = sync_remap_cdm_ord(
+            q->last_absolute[k][HK_SYNC_CDM], base_cdm, cdm_remap, old_cdm);
+         q->tail[k][HK_SYNC_CDM] = sync_remap_cdm_ord(
+            q->tail[k][HK_SYNC_CDM], base_cdm, cdm_remap, old_cdm);
+      }
+      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
+         q->last_heap_slot[hs][HK_SYNC_CDM] = sync_remap_cdm_ord(
+            q->last_heap_slot[hs][HK_SYNC_CDM], base_cdm, cdm_remap, old_cdm);
+      }
+      q->submitted[HK_SYNC_CDM] = base_cdm + new_cdm;
+      if (q->retired_count) {
+         const unsigned last_ret =
+            (q->retired_next + HK_SYNC_RETIRED_RING - 1) % HK_SYNC_RETIRED_RING;
+         if (q->retired[last_ret].ord[HK_SYNC_CDM] == old_submitted) {
+            undo_save_retired(q, last_ret);
+            q->retired[last_ret].ord[HK_SYNC_CDM] = q->submitted[HK_SYNC_CDM];
+         }
+      }
+      *sq_cdm_count = new_cdm;
+   }
+
+   if (unlikely(cdm_remap != cdm_remap_stack))
+      free(cdm_remap);
+   return absorbed_count;
 }
 
 /* VK_KHR_device_address_commands: a VkMemoryRangeBarrierKHR is a buffer
