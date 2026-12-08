@@ -4110,3 +4110,34 @@ TEST_F(Optimizer, TrivialCmpselIdenticalArmsFolds)
       }
    }
 }
+
+TEST_F(Optimizer, FoldsIdenticalArmIcmpselAndConstMovImmPredicate)
+{
+   agx_builder *actual = agx_test_builder(mem_ctx);
+   agx_builder *expected = agx_test_builder(mem_ctx);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   actual->shader->key = &key;
+   expected->shader->key = &key;
+
+   agx_index a = agx_preload(actual, wx);
+   agx_index b_val = agx_preload(actual, wy);
+   agx_index c_val = agx_preload(actual, wz);
+   agx_index same = agx_temp(actual->shader, AGX_SIZE_32);
+   agx_icmpsel_to(actual, same, a, agx_immediate(7), b_val, b_val, AGX_ICOND_ULT);
+   agx_unit_test(actual, same);
+
+   agx_index pred = agx_mov_imm(actual, 16, 0xffffu);
+   agx_index sel = agx_temp(actual->shader, AGX_SIZE_32);
+   agx_icmpsel_to(actual, sel, pred, agx_zero(), b_val, c_val, AGX_ICOND_UEQ);
+   agx_unit_test(actual, sel);
+
+   (void)agx_temp(expected->shader, AGX_SIZE_32);
+   agx_index eb = agx_preload(expected, wy);
+   agx_index ec = agx_preload(expected, wz);
+   agx_unit_test(expected, eb);
+   agx_unit_test(expected, ec);
+
+   agx_optimize_and_dce(actual->shader);
+   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}

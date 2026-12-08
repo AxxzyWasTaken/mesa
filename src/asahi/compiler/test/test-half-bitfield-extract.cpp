@@ -770,7 +770,8 @@ TEST(HalfBitfieldExtract, NarrowSignedHalfAllUsesCrossBlockAndAgx3bCompile)
 
       EXPECT_TRUE(agx_nir_opt_narrow_signed_half(b.shader));
       nir_opt_dce(b.shader);
-      EXPECT_EQ(count_alu(b.shader, nir_op_u2u16), 1u);
+      /* Single-use x in ishr(x, 24) folds directly to 16-bit ishr(unpack_y(x), 8). */
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_y), 1u);
       EXPECT_EQ(count_alu(b.shader, nir_op_i2i32), 1u);
       EXPECT_EQ(count_alu(b.shader, nir_op_imadshl_agx), 0u);
       nir_validate_shader(b.shader, "narrow-s16-all");
@@ -813,6 +814,78 @@ TEST(HalfBitfieldExtract, NarrowSignedHalfAllUsesCrossBlockAndAgx3bCompile)
       nir_alu_instr *ls_alu = nir_def_as_alu(local_shift);
       EXPECT_EQ(ls_alu->src[0].src.ssa, v);
       nir_validate_shader(b.shader, "narrow-s16-cross-only");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(HalfBitfieldExtract, DirectLowHalfAsrAndMostlyFoldCrossBlockSignext)
+{
+   /* Case 1: byte-1 signed extract ishr(ishl(w, 16), 24) folds directly into
+    * ishr(u2u16(w), 8) eliminating the 32-bit ishl, while multi-use w in
+    * ishr(w, 24) avoids introducing an extra unpack_y split copy. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "direct-half-asr");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *w = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+      nir_def *b1 = nir_ishr_imm(&b, nir_ishl_imm(&b, w, 16), 24);
+      nir_def *b3 = nir_ishr_imm(&b, w, 24);
+      nir_def *sum = nir_iadd(&b, nir_imul_imm(&b, b1, 7),
+                              nir_iadd(&b, nir_imul_imm(&b, b3, 11),
+                                       nir_imul_imm(&b, b3, 13)));
+      nir_store_global(&b, sum, nir_iadd_imm(&b, base, 4), .align_mul = 4);
+
+      nir_shader *orig = nir_shader_clone(NULL, b.shader);
+      EXPECT_TRUE(agx_nir_opt_narrow_signed_half(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu(b.shader, nir_op_ishl), 0u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_y), 0u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_i2i32), 2u);
+      nir_validate_shader(b.shader, "direct-half-asr");
+      ralloc_free(orig);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: cross-block value spanning >= 2 blocks with 1 non-folding use and
+    * >= 4 folding uses narrows to 16-bit and compiles cleanly on AGX3B using
+    * single-op widening IMAD sign-extension. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "mostly-fold-cross-signext");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+      nir_def *c0 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *c1 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 8), 0);
+      nir_def *v = nir_ishr_imm(&b, x, 24);
+
+      nir_push_if(&b, c0);
+      nir_def *s0 = nir_iadd(&b, nir_imul_imm(&b, v, 3), nir_imul_imm(&b, v, 5));
+      nir_store_global(&b, s0, nir_iadd_imm(&b, base, 4), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, c1);
+      nir_def *s1 = nir_iadd(&b, nir_imul_imm(&b, v, 7), nir_imul_imm(&b, v, 9));
+      nir_def *non_fold = nir_ishr_imm(&b, v, 1);
+      nir_store_global(&b, nir_iadd(&b, s1, non_fold),
+                       nir_iadd_imm(&b, base, 8), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_narrow_signed_half(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu(b.shader, nir_op_i2i32), 1u);
+      nir_validate_shader(b.shader, "mostly-fold-cross-signext");
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.reserved_preamble = 12;
+      key.no_preamble = true;
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(part.info.stats.fills, 0u);
+      free(part.binary);
       ralloc_free(b.shader);
    }
 }

@@ -1875,11 +1875,97 @@ agx_optimizer_fold_icmp(agx_context *ctx, agx_instr *I)
    return folded;
 }
 
-static agx_instr *
-agx_optimizer_fold_icmpsel(agx_context *ctx, agx_instr *I)
+static bool
+agx_same_select_value(agx_index a, agx_index b);
+
+static bool
+agx_resolve_const_icond_operand(agx_instr **defs, agx_index s, uint32_t *val,
+                                enum agx_size *size_out)
 {
-   bool cond;
-   if (!agx_eval_immediate_icond(ctx, I->icond, I->src[0], I->src[1], &cond))
+   if (s.neg || s.abs || s.memory)
+      return false;
+   if (s.type == AGX_INDEX_IMMEDIATE) {
+      *val = s.value;
+      *size_out = s.size;
+      return true;
+   }
+   if (defs && s.type == AGX_INDEX_NORMAL && defs[s.value] &&
+       defs[s.value]->op == AGX_OPCODE_MOV_IMM) {
+      const uint32_t mask = s.size == AGX_SIZE_16 ? 0xffffu : 0xffffffffu;
+      *val = (uint32_t)defs[s.value]->imm & mask;
+      *size_out = s.size;
+      return true;
+   }
+   return false;
+}
+
+static bool
+agx_eval_const_icond(agx_context *ctx, agx_instr **defs, enum agx_icond icond,
+                     agx_index x, agx_index y, bool *result)
+{
+   if (agx_eval_immediate_icond(ctx, icond, x, y, result))
+      return true;
+
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding))
+      return false;
+
+   uint32_t xv = 0, yv = 0;
+   enum agx_size xsz = AGX_SIZE_32, ysz = AGX_SIZE_32;
+   if (!agx_resolve_const_icond_operand(defs, x, &xv, &xsz) ||
+       !agx_resolve_const_icond_operand(defs, y, &yv, &ysz))
+      return false;
+
+   const bool is_signed = icond == AGX_ICOND_SEQ || icond == AGX_ICOND_SLT ||
+                          icond == AGX_ICOND_SGT;
+   const bool use_16 =
+      (x.type == AGX_INDEX_NORMAL && xsz == AGX_SIZE_16) ||
+      (y.type == AGX_INDEX_NORMAL && ysz == AGX_SIZE_16);
+   if (x.type == AGX_INDEX_NORMAL && y.type == AGX_INDEX_NORMAL && xsz != ysz)
+      return false;
+
+   if (is_signed) {
+      int32_t sx = use_16 ? (int32_t)(int16_t)xv : (int32_t)xv;
+      int32_t sy = use_16 ? (int32_t)(int16_t)yv : (int32_t)yv;
+      switch (icond) {
+      case AGX_ICOND_SEQ:
+         *result = sx == sy;
+         return true;
+      case AGX_ICOND_SLT:
+         *result = sx < sy;
+         return true;
+      case AGX_ICOND_SGT:
+         *result = sx > sy;
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   switch (icond) {
+   case AGX_ICOND_UEQ:
+      *result = xv == yv;
+      return true;
+   case AGX_ICOND_ULT:
+      *result = xv < yv;
+      return true;
+   case AGX_ICOND_UGT:
+      *result = xv > yv;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static agx_instr *
+agx_optimizer_fold_icmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
+{
+   bool cond = true;
+   const bool same_arms =
+      !I->saturate && agx_same_select_value(I->src[2], I->src[3]) &&
+      I->src[2].size == I->dest[0].size &&
+      agx_channels(I->src[2]) == agx_channels(I->dest[0]);
+   if (!same_arms &&
+       !agx_eval_const_icond(ctx, defs, I->icond, I->src[0], I->src[1], &cond))
       return NULL;
 
    const agx_index chosen = cond ? I->src[2] : I->src[3];
@@ -2656,7 +2742,7 @@ agx_optimizer_forward(agx_context *ctx)
             agx_optimizer_select_guard(ctx, defs, I);
          }
          agx_instr *folded = I->op == AGX_OPCODE_ICMPSEL
-                                ? agx_optimizer_fold_icmpsel(ctx, I)
+                                ? agx_optimizer_fold_icmpsel(ctx, defs, I)
                                 : NULL;
          if (!folded)
             folded = agx_optimizer_fold_trivial_cmpsel(ctx, I);

@@ -810,6 +810,101 @@ use_folds_agx3b_s16_sext(const nir_def *def, const nir_src *use,
 }
 
 /*
+ * When a 32-bit signed extract is rewritten to 16-bit (`u2u16(v)`), fold
+ * extracts from the top of the low or high 16-bit half directly into a single
+ * 16-bit arithmetic right shift (`asr.s16`):
+ *   - ishr(ishl(w, 16), k) / ibfe(w, off, 16 - off) / extract_i8(w, 1)
+ *       -> ishr(u2u16(w), k - 16)            (saves the 32-bit shl/bfi!)
+ *   - ishr(w, k) / ibfe(w, k, 32 - k) / extract_i8(w, 3)   (16 <= k <= 31)
+ *       -> ishr(unpack_32_2x16_split_y(w), k - 16) (16-bit dest, 0 extra ops)
+ */
+static bool
+match_signed_half_asr_extract(nir_alu_instr *alu, nir_scalar *word_out,
+                              bool *high_half_out, unsigned *shift_out,
+                              bool *saves_instr_out)
+{
+   nir_scalar root = nir_get_scalar(&alu->def, 0);
+
+   if (alu->op == nir_op_ishr) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(root, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(root, 1);
+      if (!nir_scalar_is_const(s1))
+         return false;
+      unsigned k = nir_scalar_as_uint(s1) & 31u;
+      if (k < 16 || k > 31)
+         return false;
+
+      if (nir_scalar_is_alu(s0) && nir_scalar_alu_op(s0) == nir_op_ishl) {
+         nir_scalar w = nir_scalar_chase_alu_src(s0, 0);
+         nir_scalar sl = nir_scalar_chase_alu_src(s0, 1);
+         if (w.def->bit_size == 32 && nir_scalar_is_const(sl) &&
+             (nir_scalar_as_uint(sl) & 31u) == 16u) {
+            *word_out = w;
+            *high_half_out = false;
+            *shift_out = k - 16u;
+            *saves_instr_out = true;
+            return true;
+         }
+      }
+
+      if (s0.def->bit_size == 32 && list_is_singular(&s0.def->uses)) {
+         *word_out = s0;
+         *high_half_out = true;
+         *shift_out = k - 16u;
+         *saves_instr_out = false;
+         return true;
+      }
+      return false;
+   }
+
+   if (alu->op == nir_op_ibitfield_extract) {
+      nir_scalar w = nir_scalar_chase_alu_src(root, 0);
+      nir_scalar off_s = nir_scalar_chase_alu_src(root, 1);
+      nir_scalar bits_s = nir_scalar_chase_alu_src(root, 2);
+      if (w.def->bit_size != 32 || !nir_scalar_is_const(off_s) ||
+          !nir_scalar_is_const(bits_s))
+         return false;
+      unsigned off = nir_scalar_as_uint(off_s);
+      unsigned bits = nir_scalar_as_uint(bits_s);
+      if (bits == 0 || bits > 16)
+         return false;
+      if (off + bits == 16) {
+         *word_out = w;
+         *high_half_out = false;
+         *shift_out = off;
+         *saves_instr_out = true;
+         return true;
+      }
+      if (off >= 16 && off + bits == 32 && list_is_singular(&w.def->uses)) {
+         *word_out = w;
+         *high_half_out = true;
+         *shift_out = off - 16u;
+         *saves_instr_out = false;
+         return true;
+      }
+      return false;
+   }
+
+   if (alu->op == nir_op_extract_i8) {
+      nir_scalar w = nir_scalar_chase_alu_src(root, 0);
+      nir_scalar idx_s = nir_scalar_chase_alu_src(root, 1);
+      if (w.def->bit_size != 32 || !nir_scalar_is_const(idx_s))
+         return false;
+      unsigned idx = nir_scalar_as_uint(idx_s);
+      if (idx == 1 || (idx == 3 && list_is_singular(&w.def->uses))) {
+         *word_out = w;
+         *high_half_out = (idx == 3);
+         *shift_out = 8u;
+         *saves_instr_out = (idx == 1);
+         return true;
+      }
+      return false;
+   }
+
+   return false;
+}
+
+/*
  * On AGX3B, narrow long-lived 32-bit scalar values provably in [-32768, 32767]
  * (e.g. arithmetic byte extracts `ishr(x, 24)` or clamped INT8 activations)
  * to 16-bit signed halves via `i2i32(u2u16(v))` when consumers natively widen
@@ -857,26 +952,69 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
             bool all_cross_fold = true;
             unsigned use_count = 0;
             unsigned cross_count = 0;
+            unsigned non_fold_total = 0;
+            unsigned non_fold_cross = 0;
+            nir_block *seen_cross_blks[4] = {NULL};
+            unsigned distinct_cross_blks = 0;
 
             nir_foreach_use_including_if(use, &alu->def) {
                use_count++;
-               const bool is_cross =
-                  nir_src_is_if(use) || nir_src_use_instr(use)->block != block;
+               nir_block *ub = nir_src_get_block(use);
+               const bool is_cross = nir_src_is_if(use) || ub != block;
                const bool folds =
                   use_folds_agx3b_s16_sext(&alu->def, use, narrowed);
                if (!folds) {
                   all_fold = false;
-                  if (is_cross)
+                  non_fold_total++;
+                  if (is_cross) {
                      all_cross_fold = false;
+                     non_fold_cross++;
+                  }
                }
-               if (is_cross)
+               if (is_cross) {
                   cross_count++;
+                  if (distinct_cross_blks < ARRAY_SIZE(seen_cross_blks)) {
+                     bool found = false;
+                     for (unsigned k = 0; k < distinct_cross_blks; ++k) {
+                        if (seen_cross_blks[k] == ub) {
+                           found = true;
+                           break;
+                        }
+                     }
+                     if (!found)
+                        seen_cross_blks[distinct_cross_blks++] = ub;
+                  }
+               }
             }
 
+            const unsigned fold_total = use_count - non_fold_total;
+            const unsigned fold_cross = cross_count - non_fold_cross;
+            /* On AGX3B, a non-folding use of i2i32(u2u16(v)) legalizes to a
+             * single native widening `imad d32, s16, #1, #0`. When a value
+             * spans multiple blocks and almost all uses fold natively, paying
+             * 1-2 single-op sign-extensions still saves a live half-register
+             * across every intervening block. */
+            const bool mostly_fold_cross =
+               distinct_cross_blks >= 2 && non_fold_cross <= 2 &&
+               fold_cross >= 4 && fold_cross >= 4 * non_fold_cross;
+            const bool mostly_fold_all =
+               mostly_fold_cross && non_fold_total <= 2 &&
+               fold_total >= 4 * non_fold_total;
+
+            nir_scalar ext_word = {0};
+            bool ext_high_half = false;
+            unsigned ext_shift = 0;
+            bool ext_saves_instr = false;
+            const bool direct_half_asr = match_signed_half_asr_extract(
+               alu, &ext_word, &ext_high_half, &ext_shift, &ext_saves_instr);
+
             const bool rewrite_all =
-               all_fold && (use_count >= 2 || cross_count > 0);
+               (all_fold &&
+                (use_count >= 2 || cross_count > 0 || ext_saves_instr)) ||
+               mostly_fold_all;
             const bool rewrite_cross_only =
-               !rewrite_all && all_cross_fold && cross_count > 0;
+               !rewrite_all &&
+               ((all_cross_fold && cross_count > 0) || mostly_fold_cross);
             if (!rewrite_all && !rewrite_cross_only)
                continue;
 
@@ -884,7 +1022,15 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
                BITSET_SET(narrowed, alu->def.index);
 
             b.cursor = nir_after_instr(instr);
-            nir_def *half = nir_u2u16(&b, &alu->def);
+            nir_def *half;
+            if (rewrite_all && direct_half_asr) {
+               nir_def *word = nir_mov_scalar(&b, ext_word);
+               nir_def *h = ext_high_half ? nir_unpack_32_2x16_split_y(&b, word)
+                                          : nir_u2u16(&b, word);
+               half = ext_shift ? nir_ishr_imm(&b, h, ext_shift) : h;
+            } else {
+               half = nir_u2u16(&b, &alu->def);
+            }
             nir_def *ext = nir_i2i32(&b, half);
 
             /* First rewrite self-scaled shifted adds (`imadshl_agx(0|def, 1,
