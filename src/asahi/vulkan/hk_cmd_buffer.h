@@ -1134,10 +1134,10 @@ struct hk_rendering_state {
    struct agx_tilebuffer_layout tilebuffer;
    struct hk_render_registers cr;
 
-   /* G17P precise depth store: the ZLS words for the
-    * stream that ends the pass, when it is also the first stream (only) or
-    * a later one (last). Depth honours storeOp there; stencil keeps the
-    * forced store. zls_first_cs is the stream BeginRendering created. */
+   /* AGX3 precise depth/stencil store: the ZLS words for the stream that ends
+    * the pass, when it is also the first stream (only) or a later one (last).
+    * Both depth and stencil honour storeOp/resolveMode there. zls_first_cs is
+    * the stream BeginRendering created. */
    bool zls_precise;
    struct agx_zls_control_packed zls_control_only, zls_control_last;
    const void *zls_first_cs;
@@ -1145,9 +1145,13 @@ struct hk_rendering_state {
    /* Track depth and stencil independently: an untouched aspect can be
     * removed from every stream even when the other aspect is cleared or
     * used. NONE/NONE aspects must retain their memory contents; eliding
-    * untouched LOAD/STORE aspects also avoids redundant traffic.
+    * untouched LOAD/STORE and CLEAR/DONT_CARE aspects also avoids redundant
+    * traffic and drops unused stencil buffers so depth-only ZLS can engage.
+    * Store-only elision (touched but unwritten) stays restricted to non-CLEAR
+    * aspects in g17p_zls_elide_store_mask so split passes preserve clears.
     */
    VkImageAspectFlags g17p_zls_elide_mask;
+   VkImageAspectFlags g17p_zls_elide_store_mask;
    VkImageAspectFlags g17p_zls_touched;
 
    /* Of the touched aspects, those a draw or clear may have changed. A pass

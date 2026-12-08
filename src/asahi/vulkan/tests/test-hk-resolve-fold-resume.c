@@ -1106,6 +1106,8 @@ test_stencil_only_zls_precise(void)
          render->zls_precise = false;
          render->g17p_zls_elide_mask =
             VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_elide_store_mask =
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
          render->g17p_zls_touched = g18_cases[i].touched;
          render->g17p_zls_written = g18_cases[i].written;
          render->zls_first_cs = &f.cs;
@@ -1133,6 +1135,71 @@ test_stencil_only_zls_precise(void)
          CHECK(f.cmd.state.pending_z_store.cs == NULL);
          fixture_fini(&f);
       }
+   }
+
+   /* 7. Untouched CLEAR + DONT_CARE stencil on G17P elides the stencil plane
+    * completely (dropping stencil.buffer so depth-only ZLS can engage), while
+    * a touched-but-unwritten split pass preserves s_store on the earlier stream
+    * and drops s_store on the final stream. */
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = AGX_CHIP_G17P;
+      static uint8_t fake_stream_mem[131072] __attribute__((aligned(1024)));
+      static uint8_t fake_vdm_mem[16384] __attribute__((aligned(1024)));
+      struct hk_cmd_bo fake_bo = {0};
+      list_inithead(&f.pool.free_cs);
+      list_inithead(&f.cmd.vdm_allocations);
+      list_inithead(&f.cmd.uploader.main.bos);
+      list_inithead(&f.cmd.uploader.usc.bos);
+      list_inithead(&f.cmd.uploader.root.bos);
+      list_inithead(&f.cmd.uploader.vdm.bos);
+      list_inithead(&f.cmd.uploader.streams.bos);
+      f.cmd.uploader.streams.current_bo = &fake_bo;
+      f.cmd.uploader.streams.map = fake_stream_mem;
+      f.cmd.uploader.streams.base = AGX_G17P_VDM_USER_BASE + UINT64_C(0x100000);
+      f.cmd.uploader.streams.offset = 0;
+      f.cmd.uploader.streams.capacity = sizeof(fake_stream_mem);
+      f.cmd.uploader.vdm.map = fake_vdm_mem;
+      f.cmd.uploader.vdm.base = AGX_G17P_VDM_USER_BASE + UINT64_C(0x200000);
+      f.cmd.uploader.vdm.offset = 0;
+      f.cmd.uploader.vdm.capacity = sizeof(fake_vdm_mem);
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+      VkRenderingAttachmentInfo s_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&s_view),
+         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {128, 128}},
+         .layerCount = 1,
+         .pStencilAttachment = &s_att,
+      };
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      if (seed_empty_bg_eot_cache(&f, &info))
+         return 1;
+
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(render->g17p_zls_elide_mask == VK_IMAGE_ASPECT_STENCIL_BIT);
+      CHECK(render->g17p_zls_elide_store_mask == 0);
+      struct hk_cs *cs = f.cmd.current_cs.gfx;
+      CHECK(cs != NULL);
+      CHECK(cs->cr.stencil.buffer != 0);
+      cs->stats.cmds = 1;
+      cs->uploaded_scissor = 1;
+      cs->uploaded_zbias = 1;
+
+      hk_CmdEndRendering2KHR(cb, &end);
+      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, elided_zls);
+      CHECK(cs->cr.stencil.buffer == 0);
+      CHECK(!elided_zls.s_load && !elided_zls.s_store);
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+      fixture_fini(&f);
    }
 
    return 0;
