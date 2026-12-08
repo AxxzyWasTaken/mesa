@@ -1006,6 +1006,13 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs->stats.cmds == 0)
       return;
 
+   /* Pure query-reset streams touch only driver-internal query pool and
+    * occlusion-query storage, never user-bound or host-aliased device memory.
+    * Avoid recording a dynamic alias patch site that would otherwise prevent
+    * submit-time packing of consecutive query-reset command buffers on G17P. */
+   if (hk_cs_is_pure_query_reset(cs))
+      return;
+
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    if ((alias_scope || cs->pre_gfx_writes_preamble || ssbo_image_flush) &&
        hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {

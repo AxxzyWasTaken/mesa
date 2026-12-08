@@ -19,6 +19,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_m5_acceleration_structure.h"
+#include "hk_pack.h"
 
 static bool force_next_chunk_switch;
 static uint8_t alt_chunk[0x4000];
@@ -1599,6 +1600,88 @@ test_g15s_flush_pending_indirect(void)
    fixture_fini(&f);
 }
 
+/* Pure GPU query-reset streams touch only driver-internal query pool and
+ * occlusion-query storage, never user-bound or host-aliased memory. On G17P
+ * with dynamic host-alias tracking and alias_live == 0, ending such a stream
+ * must not record a dynamic alias patch site (which would otherwise disqualify
+ * consecutive query-reset command buffers from submit-time packing). Ordinary
+ * compute streams and mixed streams keep dynamic alias tracking unchanged. */
+static void
+test_g17p_query_reset_skips_alias_site(void)
+{
+   struct fixture f;
+
+   /* 1. Pure query-reset stream on G17P with dynamic aliasing, alias_live == 0. */
+   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0xdeadbeefu;
+   p_atomic_set(&f.dev.alias_live, 0);
+   f.cs.type = HK_CS_CDM;
+   f.cs.query_access = true;
+   f.cs.query_reset_pending = false;
+   f.cs.stats.cmds = 1;
+   f.cs.stats.calls = 0;
+   f.cs.stats.query_reset_dispatches = 1;
+   f.cs.stats.query_reset_queries = 4;
+   hk_cdm_cache_flush(&f.dev, &f.cs);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.alias_sites == 0);
+   assert(f.cmd.alias_sites.size == 0);
+   assert(hk_pack_stream_copy_eligible(&f.cs, hk_cdm_alias_scope(&f.dev)));
+   fixture_fini(&f);
+
+   /* 2. Pure query-reset stream with alias_live == 1 still skips memory scope. */
+   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0xdeadbeefu;
+   p_atomic_set(&f.dev.alias_live, 1);
+   f.cs.type = HK_CS_CDM;
+   f.cs.query_access = true;
+   f.cs.query_reset_pending = false;
+   f.cs.stats.cmds = 1;
+   f.cs.stats.calls = 0;
+   f.cs.stats.query_reset_dispatches = 1;
+   f.cs.stats.query_reset_queries = 4;
+   hk_cdm_cache_flush(&f.dev, &f.cs);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.alias_sites == 0);
+   assert(f.cs.memory_flush_end == NULL);
+   assert(hk_pack_stream_copy_eligible(&f.cs, hk_cdm_alias_scope(&f.dev)));
+   fixture_fini(&f);
+
+   /* 3. Ordinary compute stream on G17P still records an alias patch site. */
+   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0xdeadbeefu;
+   p_atomic_set(&f.dev.alias_live, 0);
+   f.cs.type = HK_CS_CDM;
+   f.cs.stats.cmds = 1;
+   f.cs.stats.calls = 1;
+   hk_cdm_cache_flush(&f.dev, &f.cs);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.alias_sites == 1);
+   assert(!hk_pack_stream_copy_eligible(&f.cs, hk_cdm_alias_scope(&f.dev)));
+   fixture_fini(&f);
+
+   /* 4. Mixed stream (1 query reset + 1 user dispatch) still records alias site. */
+   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0xdeadbeefu;
+   p_atomic_set(&f.dev.alias_live, 0);
+   f.cs.type = HK_CS_CDM;
+   f.cs.query_access = true;
+   f.cs.stats.cmds = 2;
+   f.cs.stats.calls = 1;
+   f.cs.stats.query_reset_dispatches = 1;
+   f.cs.stats.query_reset_queries = 4;
+   hk_cdm_cache_flush(&f.dev, &f.cs);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.alias_sites == 1);
+   assert(!hk_pack_stream_copy_eligible(&f.cs, hk_cdm_alias_scope(&f.dev)));
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -1612,6 +1695,7 @@ main(void)
    test_full_word_and_overrides();
    test_stream_open_limits();
    test_g18g_merge_control_streams_preserves_barrier_splits();
+   test_g17p_query_reset_skips_alias_site();
    test_defer_flush_g13(AGX_CHIP_G13G);
    test_defer_flush_g13(AGX_CHIP_G13X);
    test_defer_flush_g13(AGX_CHIP_G14G);

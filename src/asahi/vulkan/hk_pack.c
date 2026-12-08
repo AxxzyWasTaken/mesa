@@ -179,10 +179,7 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
 static inline bool
 hk_pack_is_query_reset_stream(const struct hk_cs *cs)
 {
-   return cs->query_access && !cs->query_reset_pending &&
-          cs->stats.calls == 0 && cs->stats.cmds > 0 &&
-          cs->stats.query_reset_dispatches == cs->stats.cmds &&
-          cs->stats.query_reset_queries > 0;
+   return hk_cs_is_pure_query_reset(cs);
 }
 
 static inline uint64_t
@@ -686,6 +683,9 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    packet->sync.has_gpu_query_reset |= source->sync.has_gpu_query_reset;
    cs->query_access |= item->query_access;
    cs->query_access_untracked |= item->query_access_untracked;
+   cs->g17p_timestamp_query |= item->g17p_timestamp_query;
+   cs->stats.query_reset_dispatches += item->stats.query_reset_dispatches;
+   cs->stats.query_reset_queries += item->stats.query_reset_queries;
    if (item->query_access_ranges.size) {
       if (!cs->query_access_ranges.data)
          cs->query_access_ranges = UTIL_DYNARRAY_INIT;
