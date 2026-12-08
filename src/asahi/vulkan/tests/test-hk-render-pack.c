@@ -12,6 +12,8 @@
 #include "asahi/lib/agx_vdm_stream_terminate_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
+#include "hk_image.h"
 #include "hk_queue.h"
 #include "hk_render_pack.h"
 
@@ -1716,7 +1718,7 @@ test_note_image_unique(void)
 {
    const struct vk_image *list[HK_RENDER_PACK_TRANSITIONS];
    uint8_t count = 0;
-   uint8_t undef_alias_mask = 0;
+   uint32_t undef_alias_mask = 0;
    bool overflow = false;
    bool undef_alias_overflow = false;
    uintptr_t fake[HK_RENDER_PACK_TRANSITIONS + 2];
@@ -1735,13 +1737,17 @@ test_note_image_unique(void)
      !undef_alias_overflow);
 
    /* A later UNDEFINED ALIAS_BIT barrier on an already-tracked image upgrades
-    * its bit in undef_alias_mask without overflowing. */
+    * its bit in undef_alias_mask without overflowing (including slots >= 8). */
    hk_render_pack_note_image_unique(
       list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
       &undef_alias_overflow, true, (const struct vk_image *)&fake[1]);
+   hk_render_pack_note_image_unique(
+      list, &count, ARRAY_SIZE(list), &overflow, &undef_alias_mask,
+      &undef_alias_overflow, true, (const struct vk_image *)&fake[15]);
    T("note_image_unique: duplicate undef_alias barrier updates mask without overflow",
      count == HK_RENDER_PACK_TRANSITIONS && !overflow &&
-     undef_alias_mask == BITFIELD_BIT(1) && !undef_alias_overflow);
+     undef_alias_mask == (BITFIELD_BIT(1) | BITFIELD_BIT(15)) &&
+     !undef_alias_overflow);
 
    /* A distinct image past capacity sets overflow (and undef_alias_overflow). */
    hk_render_pack_note_image_unique(
@@ -1750,6 +1756,154 @@ test_note_image_unique(void)
       (const struct vk_image *)&fake[HK_RENDER_PACK_TRANSITIONS]);
    T("note_image_unique: extra distinct image sets overflow",
      count == HK_RENDER_PACK_TRANSITIONS && overflow && undef_alias_overflow);
+}
+
+static struct hk_image
+make_test_image(struct hk_device_memory *mem, uint64_t addr, uint64_t size_B,
+                VkImageCreateFlags flags)
+{
+   struct hk_image img = {0};
+   img.vk.create_flags = flags;
+   img.plane_count = 1;
+   img.planes[0].mem = mem;
+   img.planes[0].addr = addr;
+   img.planes[0].layout.size_B = size_B;
+   return img;
+}
+
+static void
+test_va_aware_alias_pack(void)
+{
+   struct hk_device_memory local_mem = {0};
+   struct hk_device_memory import_mem = {0};
+   import_mem.alias_import = true;
+   struct hk_device_memory export_mem = {0};
+   export_mem.vk.export_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+   /* Attachment: payload [0x100000, 0x180000) + compression metadata [0x180000, 0x190000)
+    * (total ail_layout.size_B = 0x90000). Resolve attachment at [0x300000, 0x340000). */
+   struct hk_image att_img =
+      make_test_image(&local_mem, 0x100000, 0x90000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image resolve_img =
+      make_test_image(&local_mem, 0x300000, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+
+   struct hk_render_pack_pass pass = {0};
+   pass.color_count = 1;
+   pass.att[0].image = &att_img.vk;
+   pass.att[0].resolve_image = &resolve_img.vk;
+
+   /* 1. Strictly non-overlapping and touching-boundary ALIAS_BIT images allow packing. */
+   struct hk_image disjoint_hi =
+      make_test_image(&local_mem, 0x190000, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image disjoint_lo =
+      make_test_image(&local_mem, 0x080000, 0x80000, VK_IMAGE_CREATE_ALIAS_BIT);
+   T("va_alias: disjoint ALIAS_BIT image above attachment allows packing",
+     !hk_render_pack_pass_aliases_image(&pass, &disjoint_hi.vk));
+   T("va_alias: touching-boundary ALIAS_BIT image below attachment allows packing",
+     !hk_render_pack_pass_aliases_image(&pass, &disjoint_lo.vk));
+
+   /* 2. Multi-plane image whose planes straddle attachment without overlapping
+    * (bounding box would overlap, exact per-plane check allows packing). */
+   struct hk_image multi_disjoint = {0};
+   multi_disjoint.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   multi_disjoint.plane_count = 2;
+   multi_disjoint.planes[0].mem = &local_mem;
+   multi_disjoint.planes[0].addr = 0x050000;
+   multi_disjoint.planes[0].layout.size_B = 0x40000;
+   multi_disjoint.planes[1].mem = &local_mem;
+   multi_disjoint.planes[1].addr = 0x200000;
+   multi_disjoint.planes[1].layout.size_B = 0x40000;
+   T("va_alias: disjoint multi-plane image straddling attachment allows packing",
+     !hk_render_pack_pass_aliases_image(&pass, &multi_disjoint.vk));
+
+   /* 3. >4 distinct non-overlapping ALIAS_BIT transitions (e.g. 16 in UE5/vkd3d)
+    * fit within HK_RENDER_PACK_TRANSITIONS=32 without overflowing. */
+   struct hk_render_pack_edges edges;
+   hk_render_pack_reset(&edges);
+   struct hk_image batch[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(batch); ++i) {
+      batch[i] = make_test_image(&local_mem, 0x400000 + (uint64_t)i * 0x20000,
+                                 0x10000, VK_IMAGE_CREATE_ALIAS_BIT);
+      hk_render_pack_note_image_unique(
+         edges.transitions, &edges.transition_count,
+         ARRAY_SIZE(edges.transitions), &edges.transitions_overflow,
+         &edges.head_undef_alias_mask, &edges.head_undef_alias_overflow, true,
+         &batch[i].vk);
+   }
+   bool batch_aliased = edges.head_undef_alias_overflow;
+   for (unsigned t = 0; !batch_aliased && t < edges.transition_count; ++t) {
+      if (edges.head_undef_alias_mask & BITFIELD_BIT(t))
+         batch_aliased |=
+            hk_render_pack_pass_aliases_image(&pass, edges.transitions[t]);
+   }
+   T("va_alias: 16 distinct non-overlapping ALIAS_BIT barriers pack without overflow",
+     edges.transition_count == 16 && !edges.transitions_overflow &&
+        !edges.head_undef_alias_overflow && !batch_aliased);
+
+   /* 4. Exact overlap, partial overlap, metadata tail overlap, and resolve overlap reject. */
+   struct hk_image exact_overlap =
+      make_test_image(&local_mem, 0x100000, 0x90000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image partial_lo =
+      make_test_image(&local_mem, 0x0f0000, 0x20000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image meta_tail_overlap =
+      make_test_image(&local_mem, 0x188000, 0x10000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image resolve_overlap =
+      make_test_image(&local_mem, 0x330000, 0x20000, VK_IMAGE_CREATE_ALIAS_BIT);
+   T("va_alias: exact VA overlap rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &exact_overlap.vk));
+   T("va_alias: partial low VA overlap rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &partial_lo.vk));
+   T("va_alias: metadata tail VA overlap rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &meta_tail_overlap.vk));
+   T("va_alias: resolve attachment VA overlap rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &resolve_overlap.vk));
+   T("va_alias: same VkImage rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &att_img.vk));
+
+   /* 5. Unbound, partial-unbound multi-plane, sparse, AX03, external, and VA overflow fail closed. */
+   struct hk_image unbound_addr =
+      make_test_image(&local_mem, 0, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image unbound_size =
+      make_test_image(&local_mem, 0x500000, 0, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image zero_planes =
+      make_test_image(&local_mem, 0x500000, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+   zero_planes.plane_count = 0;
+   struct hk_image partial_unbound = multi_disjoint;
+   partial_unbound.planes[1].addr = 0;
+   struct hk_image sparse_img =
+      make_test_image(&local_mem, 0x500000, 0x40000,
+                      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+   struct hk_image ax03_img =
+      make_test_image(&local_mem, 0x500000, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+   ax03_img.ax03 = true;
+   struct hk_image imported_img =
+      make_test_image(&import_mem, 0x500000, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image exported_img =
+      make_test_image(&export_mem, 0x500000, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image null_mem_img =
+      make_test_image(NULL, 0x500000, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image overflow_va =
+      make_test_image(&local_mem, UINT64_MAX - 0x1000, 0x4000, VK_IMAGE_CREATE_ALIAS_BIT);
+   T("va_alias: unbound addr=0 rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &unbound_addr.vk));
+   T("va_alias: zero layout.size_B rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &unbound_size.vk));
+   T("va_alias: zero plane_count rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &zero_planes.vk));
+   T("va_alias: multi-plane with one unbound plane rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &partial_unbound.vk));
+   T("va_alias: sparse image rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &sparse_img.vk));
+   T("va_alias: AX03 shadow image rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &ax03_img.vk));
+   T("va_alias: imported memory image rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &imported_img.vk));
+   T("va_alias: exported memory image rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &exported_img.vk));
+   T("va_alias: NULL plane->mem rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &null_mem_img.vk));
+   T("va_alias: VA address wraparound rejects packing",
+     hk_render_pack_pass_aliases_image(&pass, &overflow_va.vk));
 }
 
 static void
@@ -1980,8 +2134,8 @@ test_shift_ub_and_mask_bounds(void)
      hk_render_pack_pre_cs_refusal(&state, pre, 1, BITFIELD_BIT(7), true,
                                    HK_SYNC_GFX, zero_req, zero_req) != NULL);
 
-   /* Negative control: note_image_unique with slot index >= 8 or >= 32 must
-    * not trigger shift UB or silently truncate undef_alias_mask (uint8_t);
+   /* Negative control: note_image_unique with slot index >= 32 must not
+    * trigger shift UB or silently truncate undef_alias_mask (uint32_t);
     * it must set undef_alias_overflow instead. */
    const struct vk_image *big_list[40] = {0};
    uintptr_t fake[40];
@@ -1990,7 +2144,7 @@ test_shift_ub_and_mask_bounds(void)
       big_list[i] = (const struct vk_image *)&fake[i];
    }
    uint8_t count = 32;
-   uint8_t mask = 0;
+   uint32_t mask = 0;
    bool overflow = false;
    bool ua_overflow = false;
    hk_render_pack_note_image_unique(big_list, &count, ARRAY_SIZE(big_list),
@@ -1999,23 +2153,13 @@ test_shift_ub_and_mask_bounds(void)
    T("note_image_unique: slot 32 sets undef_alias_overflow without shift UB",
      count == 33 && !overflow && mask == 0 && ua_overflow);
 
-   count = 8;
-   mask = 0;
-   overflow = false;
+   /* Duplicate at slot 32 must also set undef_alias_overflow without truncating. */
    ua_overflow = false;
    hk_render_pack_note_image_unique(big_list, &count, ARRAY_SIZE(big_list),
                                     &overflow, &mask, &ua_overflow, true,
-                                    (const struct vk_image *)&fake[8]);
-   T("note_image_unique: slot 8 (>uint8_t mask) sets undef_alias_overflow",
-     count == 9 && !overflow && mask == 0 && ua_overflow);
-
-   /* Duplicate at slot 8 must also set undef_alias_overflow without truncating. */
-   ua_overflow = false;
-   hk_render_pack_note_image_unique(big_list, &count, ARRAY_SIZE(big_list),
-                                    &overflow, &mask, &ua_overflow, true,
-                                    (const struct vk_image *)&fake[8]);
-   T("note_image_unique: duplicate at slot 8 sets undef_alias_overflow",
-     count == 9 && !overflow && mask == 0 && ua_overflow);
+                                    (const struct vk_image *)&fake[32]);
+   T("note_image_unique: duplicate at slot 32 sets undef_alias_overflow",
+     count == 33 && !overflow && mask == 0 && ua_overflow);
 
    /* Corrupted count > cap on entry must clamp without OOB read. */
    const struct vk_image *small_list[2] = {
@@ -2032,16 +2176,16 @@ test_shift_ub_and_mask_bounds(void)
    T("note_image_unique: count > cap clamped to cap with overflow set",
      count == 2 && overflow && ua_overflow);
 
-   /* Positive boundary control: slot 7 (highest bit of uint8_t) fits cleanly. */
-   count = 7;
+   /* Positive boundary control: slot 31 (highest bit of uint32_t) fits cleanly. */
+   count = 31;
    mask = 0;
    overflow = false;
    ua_overflow = false;
-   hk_render_pack_note_image_unique(big_list, &count, 8, &overflow, &mask,
+   hk_render_pack_note_image_unique(big_list, &count, 32, &overflow, &mask,
                                     &ua_overflow, true,
-                                    (const struct vk_image *)&fake[7]);
-   T("note_image_unique: slot 7 sets bit 7 cleanly without overflow",
-     count == 8 && !overflow && mask == BITFIELD_BIT(7) && !ua_overflow);
+                                    (const struct vk_image *)&fake[31]);
+   T("note_image_unique: slot 31 sets bit 31 cleanly without overflow",
+     count == 32 && !overflow && mask == BITFIELD_BIT(31) && !ua_overflow);
 }
 
 static void
@@ -2734,6 +2878,7 @@ main(int argc, char **argv)
    test_tail_cs_alive();
    test_stamp_compatibility();
    test_note_image_unique();
+   test_va_aware_alias_pack();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));

@@ -5,6 +5,7 @@
 
 #include "hk_render_pack.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "asahi/lib/agx_vdm_stream_link_core.h"
@@ -13,6 +14,8 @@
 #include "util/macros.h"
 #include "util/set.h"
 #include "hk_cmd_buffer.h"
+#include "hk_device_memory.h"
+#include "hk_image.h"
 
 static_assert(HK_RENDER_PACK_COLORS == HK_MAX_RTS,
               "one render pack slot per colour attachment");
@@ -1960,4 +1963,68 @@ hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs)
    u_foreach_bit(k, cs->sync.kind)
       packet->sync.last[k][HK_SYNC_VDM] = cs;
    packet->sync.last_any[HK_SYNC_VDM] = cs;
+}
+
+static bool
+hk_image_va_unknown_or_external(const struct hk_image *image)
+{
+   if (!image || image->ax03 || image->plane_count == 0 ||
+       image->plane_count > ARRAY_SIZE(image->planes))
+      return true;
+   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+      return true;
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      const struct hk_image_plane *plane = &image->planes[p];
+      const struct hk_device_memory *mem = plane->mem;
+      if (!mem || mem->alias_import || mem->alias_fd ||
+          mem->vk.export_handle_types != 0)
+         return true;
+      if (!plane->addr || !plane->layout.size_B)
+         return true;
+      if (plane->addr + plane->layout.size_B < plane->addr)
+         return true;
+   }
+   return false;
+}
+
+bool
+hk_images_va_overlap_exact(const struct hk_image *a, const struct hk_image *b)
+{
+   if (!a || !b || a == b)
+      return true;
+   if (hk_image_va_unknown_or_external(a) || hk_image_va_unknown_or_external(b))
+      return true;
+
+   for (unsigned pa = 0; pa < a->plane_count; ++pa) {
+      const uint64_t alo = a->planes[pa].addr;
+      const uint64_t ahi = alo + a->planes[pa].layout.size_B;
+      for (unsigned pb = 0; pb < b->plane_count; ++pb) {
+         const uint64_t blo = b->planes[pb].addr;
+         const uint64_t bhi = blo + b->planes[pb].layout.size_B;
+         if (alo < bhi && blo < ahi)
+            return true;
+      }
+   }
+   return false;
+}
+
+bool
+hk_render_pack_pass_aliases_image(const struct hk_render_pack_pass *pass,
+                                  const struct vk_image *image)
+{
+   if (!pass || !image)
+      return true;
+
+   const struct hk_image *img = container_of(image, struct hk_image, vk);
+   for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
+      if (pass->att[s].image &&
+          hk_images_va_overlap_exact(
+             container_of(pass->att[s].image, struct hk_image, vk), img))
+         return true;
+      if (pass->att[s].resolve_image &&
+          hk_images_va_overlap_exact(
+             container_of(pass->att[s].resolve_image, struct hk_image, vk), img))
+         return true;
+   }
+   return false;
 }
