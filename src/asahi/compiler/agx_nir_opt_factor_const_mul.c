@@ -93,6 +93,132 @@ is_interior_linear(nir_alu_instr *alu)
 }
 
 static bool
+all_uses_in_block_linear(nir_def *def, nir_block *block)
+{
+   if (list_is_empty(&def->uses))
+      return false;
+
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return false;
+
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->block != block || !is_scalar_int_linear(user))
+         return false;
+
+      nir_alu_instr *ualu = nir_instr_as_alu(user);
+      if (ualu->def.bit_size != def->bit_size)
+         return false;
+
+      if (ualu->op == nir_op_imadshl_agx || ualu->op == nir_op_imsubshl_agx) {
+         unsigned s = nir_alu_src_as_uint(ualu->src[3]);
+         bool ok_slot = (&ualu->src[2].src == use && s == 0) ||
+                        (&ualu->src[0].src == use &&
+                         nir_src_is_const(ualu->src[1].src) &&
+                         nir_alu_src_as_uint(ualu->src[1]) == 1) ||
+                        (&ualu->src[1].src == use &&
+                         nir_src_is_const(ualu->src[0].src) &&
+                         nir_alu_src_as_uint(ualu->src[0]) == 1);
+         if (!ok_slot)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+/*
+ * Match an in-block pure constant multiply `x * C` (where |C| fits in 2..255,
+ * non-power-of-two or small shift), including CSE'd shift-add idioms such as
+ * `imadshl_agx(x, 1, x, k)` = `(1 + 2^k) * x` and `imsubshl_agx(x, 1, x, k)`
+ * = `(1 - 2^k) * x`.
+ */
+static bool
+match_const_mul_leaf(nir_scalar s, nir_block *block, uint64_t mask,
+                     nir_scalar *base_out, uint64_t *coeff_out)
+{
+   if (!nir_scalar_is_alu(s) || s.def->num_components != 1 ||
+       nir_def_instr(s.def)->block != block)
+      return false;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_imul) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(s1)) {
+         *base_out = s0;
+         *coeff_out = nir_scalar_as_uint(s1) & mask;
+         return true;
+      }
+      if (nir_scalar_is_const(s0)) {
+         *base_out = s1;
+         *coeff_out = nir_scalar_as_uint(s0) & mask;
+         return true;
+      }
+      return false;
+   }
+
+   if (op == nir_op_imadshl_agx || op == nir_op_imsubshl_agx) {
+      nir_alu_instr *alu = nir_scalar_as_alu(s);
+      if (!nir_src_is_const(alu->src[3].src))
+         return false;
+      unsigned shift = nir_alu_src_as_uint(alu->src[3]);
+      if (shift < 1 || shift > 4)
+         return false;
+
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar c = nir_scalar_chase_alu_src(s, 2);
+      nir_scalar x;
+      if (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 1)
+         x = a;
+      else if (nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 1)
+         x = b;
+      else
+         return false;
+
+      if (x.def == c.def && x.comp == c.comp) {
+         uint64_t sh = UINT64_C(1) << shift;
+         *base_out = x;
+         *coeff_out = (op == nir_op_imadshl_agx ? (1 + sh) : (1 - sh)) & mask;
+         return true;
+      }
+      return false;
+   }
+
+   if (op == nir_op_iadd || op == nir_op_isub) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      for (unsigned side = 0; side < 2; ++side) {
+         nir_scalar sh = (side == 0) ? s1 : s0;
+         nir_scalar plain = (side == 0) ? s0 : s1;
+         if (!nir_scalar_is_alu(sh) || nir_scalar_alu_op(sh) != nir_op_ishl)
+            continue;
+         nir_scalar x = nir_scalar_chase_alu_src(sh, 0);
+         nir_scalar k_sc = nir_scalar_chase_alu_src(sh, 1);
+         if (!nir_scalar_is_const(k_sc))
+            continue;
+         unsigned k = nir_scalar_as_uint(k_sc) & (s.def->bit_size - 1);
+         if (k < 1 || k > 4 || x.def != plain.def || x.comp != plain.comp)
+            continue;
+         uint64_t shv = UINT64_C(1) << k;
+         uint64_t coeff;
+         if (op == nir_op_iadd)
+            coeff = (1 + shv) & mask;
+         else if (side == 0)
+            coeff = (1 - shv) & mask;
+         else
+            coeff = (shv - 1) & mask;
+         *base_out = x;
+         *coeff_out = coeff;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
 is_single_use_in_block(nir_scalar s, nir_block *block)
 {
    return nir_scalar_is_alu(s) && s.def->num_components == 1 &&
@@ -157,6 +283,12 @@ static bool
 is_small_pow2(uint64_t f)
 {
    return util_is_power_of_two_nonzero(f) && (unsigned)(ffsll(f) - 1) <= 4;
+}
+
+static bool
+emit_as_shift(uint64_t f)
+{
+   return util_is_power_of_two_nonzero(f) && (f <= 16 || f >= 256);
 }
 
 static bool
@@ -225,6 +357,8 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
    unsigned orig_imad_nodes = 0;
    unsigned orig_imad_merges = 0;
    unsigned orig_shifted_imad_splits = 0;
+   unsigned expanded_multiuse_pos_muls = 0;
+   unsigned expanded_multiuse_neg_muls = 0;
 
    stack[sp++] = (struct signed_leaf){
       .s = nir_get_scalar(&root->def, 0),
@@ -389,6 +523,22 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
                }
             }
          }
+      } else if (nir_scalar_is_alu(s) && s.def->num_components == 1 &&
+                 all_uses_in_block_linear(s.def, block)) {
+         nir_scalar mb;
+         uint64_t mc = 0;
+         if (match_const_mul_leaf(s, block, mask, &mb, &mc)) {
+            uint64_t mag = (mc & sign_bit) ? ((-mc) & mask) : mc;
+            if (mag >= 2 && mag <= 255 && !is_small_pow2(mag)) {
+               raw_c = mc;
+               base = mb;
+               uint64_t eff_preview = neg ? ((-raw_c) & mask) : raw_c;
+               if (eff_preview & sign_bit)
+                  expanded_multiuse_neg_muls++;
+               else
+                  expanded_multiuse_pos_muls++;
+            }
+         }
       }
 
       if (raw_c == 0)
@@ -492,13 +642,20 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
       profitable = true;
    if (orig_neg_byte_muls >= 1 && num_neg_byte_groups >= 1 &&
        (num_plain_neg >= 1 || num_neg_small_shifts >= 1 ||
-        num_neg_var_muls >= 1 ||
-        (num_pos_mul_groups >= 1 && num_plain_pos == 0)))
+        num_neg_var_muls >= 1 || num_pos_mul_groups >= 1 ||
+        num_pos_var_muls >= 1))
       profitable = true;
    if (orig_imad_nodes > 0 &&
        (orig_imad_merges > 0 || orig_shifted_imad_splits > 0))
       profitable = true;
    if (merged_same_base && orig_imad_nodes > 0)
+      profitable = true;
+   if (expanded_multiuse_pos_muls > 0)
+      profitable = true;
+   if (expanded_multiuse_neg_muls > 0 &&
+       (num_pos_mul_groups > 0 || num_pos_var_muls > 0 ||
+        num_plain_neg + num_neg_mul_groups + num_neg_small_shifts +
+           num_neg_var_muls >= 2))
       profitable = true;
 
    if (!profitable)
@@ -513,6 +670,17 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
    const bool has_neg_chain =
       num_neg_mul_groups > 0 || num_neg_small_shifts > 0 ||
       num_neg_var_muls > 0;
+
+   /* When neg_acc starts with a multiply (imad(..., #0)) and pos_acc will
+    * consume neg_acc via imsub, folding a single plain_pos[0] into the first
+    * negative multiply as `imsub(neg_mul, plain_pos[0])` uses the otherwise
+    * wasted #0 addend slot and saves one iadd instruction:
+    *   pos_mul - (neg_mul - p0) == pos_mul - neg_mul + p0. */
+   const bool seed_neg_with_plain_pos =
+      has_neg_chain && num_plain_neg == 0 && num_plain_pos >= 1 &&
+      (num_neg_mul_groups > 0 || num_neg_var_muls > 0) &&
+      (num_pos_mul_groups > 0 || num_pos_var_muls > 0);
+   unsigned plain_pos_start = 0;
 
    /* Build the negative-side sum positively so every multiplier in 2..255 uses
     * an inline 8-bit immediate and every small shift uses a positive shifted
@@ -538,10 +706,17 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
                sum = nir_iadd(b, sum, nir_mov_scalar(b, groups[g].neg_items[j]));
 
             nir_def *scaled =
-               util_is_power_of_two_nonzero(f)
+               emit_as_shift(f)
                   ? nir_ishl_imm(b, sum, (unsigned)(ffsll(f) - 1))
                   : nir_imul(b, sum, nir_imm_intN_t(b, f, bit_size));
-            neg_acc = neg_acc ? nir_iadd(b, neg_acc, scaled) : scaled;
+            if (!neg_acc && pass == 0 && seed_neg_with_plain_pos &&
+                plain_pos_start == 0) {
+               neg_acc =
+                  nir_isub(b, scaled, nir_mov_scalar(b, plain_pos[0]));
+               plain_pos_start = 1;
+            } else {
+               neg_acc = neg_acc ? nir_iadd(b, neg_acc, scaled) : scaled;
+            }
          }
       }
 
@@ -550,7 +725,12 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
             continue;
          nir_def *prod = nir_imul(b, nir_mov_scalar(b, var_muls[i].a),
                                   nir_mov_scalar(b, var_muls[i].b));
-         neg_acc = neg_acc ? nir_iadd(b, neg_acc, prod) : prod;
+         if (!neg_acc && seed_neg_with_plain_pos && plain_pos_start == 0) {
+            neg_acc = nir_isub(b, prod, nir_mov_scalar(b, plain_pos[0]));
+            plain_pos_start = 1;
+         } else {
+            neg_acc = neg_acc ? nir_iadd(b, neg_acc, prod) : prod;
+         }
       }
 
       if (const_is_small_neg) {
@@ -568,13 +748,13 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
    bool neg_consumed = !neg_acc;
 
    if (!neg_consumed && (num_pos_mul_groups > 0 || num_pos_var_muls > 0)) {
-      /* Defer large const_sum and plain_pos until after the seed imsub. */
+      /* Defer large const_sum and remaining plain_pos until after the seed imsub. */
    } else {
       if (const_sum != 0 && !const_is_small_pos && !const_is_small_neg) {
          pos_acc = nir_imm_intN_t(b, const_sum, bit_size);
          const_sum = 0;
       }
-      for (unsigned i = 0; i < num_plain_pos; ++i) {
+      for (unsigned i = plain_pos_start; i < num_plain_pos; ++i) {
          nir_def *v = nir_mov_scalar(b, plain_pos[i]);
          pos_acc = pos_acc ? nir_iadd(b, pos_acc, v) : v;
       }
@@ -598,7 +778,7 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
             sum = nir_isub(b, sum, nir_mov_scalar(b, groups[g].neg_items[j]));
 
          nir_def *scaled =
-            util_is_power_of_two_nonzero(f)
+            emit_as_shift(f)
                ? nir_ishl_imm(b, sum, (unsigned)(ffsll(f) - 1))
                : nir_imul(b, sum, nir_imm_intN_t(b, f, bit_size));
 
@@ -625,7 +805,7 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
    }
 
    if (deferred_plain_pos) {
-      for (unsigned i = 0; i < num_plain_pos; ++i) {
+      for (unsigned i = plain_pos_start; i < num_plain_pos; ++i) {
          nir_def *v = nir_mov_scalar(b, plain_pos[i]);
          pos_acc = pos_acc ? nir_iadd(b, pos_acc, v) : v;
       }

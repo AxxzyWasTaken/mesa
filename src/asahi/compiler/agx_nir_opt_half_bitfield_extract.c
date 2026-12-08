@@ -446,3 +446,514 @@ agx_nir_opt_half_bitfield_extract(nir_shader *shader)
 
    return progress;
 }
+
+/*
+ * Check whether a 32-bit scalar integer SSA def is provably within [lo, hi]
+ * (signed 32-bit bounds) from simple local clamps or arithmetic right shifts.
+ */
+static bool
+scalar_in_signed_range(nir_scalar s, int32_t lo, int32_t hi)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return false;
+
+   if (nir_scalar_is_const(s)) {
+      int32_t v = (int32_t)nir_scalar_as_int(s);
+      return v >= lo && v <= hi;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_ishr) {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(sh)) {
+         unsigned k = nir_scalar_as_uint(sh) & 31u;
+         if (k >= 1 && k <= 31) {
+            int64_t rlo = -(INT64_C(1) << (31 - k));
+            int64_t rhi = (INT64_C(1) << (31 - k)) - 1;
+            return rlo >= lo && rhi <= hi;
+         }
+      }
+      return false;
+   }
+
+   if (op == nir_op_ibitfield_extract) {
+      nir_scalar w = nir_scalar_chase_alu_src(s, 2);
+      if (nir_scalar_is_const(w)) {
+         unsigned bits = nir_scalar_as_uint(w);
+         if (bits >= 1 && bits <= 31) {
+            int64_t rlo = -(INT64_C(1) << (bits - 1));
+            int64_t rhi = (INT64_C(1) << (bits - 1)) - 1;
+            return rlo >= lo && rhi <= hi;
+         }
+      }
+      return false;
+   }
+
+   if (op == nir_op_i2i32) {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      unsigned bits = src.def->bit_size;
+      if (bits == 8 || bits == 16) {
+         int64_t rlo = -(INT64_C(1) << (bits - 1));
+         int64_t rhi = (INT64_C(1) << (bits - 1)) - 1;
+         return rlo >= lo && rhi <= hi;
+      }
+      return false;
+   }
+
+   /* Match imin(imax(x, c_lo), c_hi) and imax(imin(x, c_hi), c_lo). */
+   if (op == nir_op_imin || op == nir_op_imax) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar c, inner;
+      if (nir_scalar_is_const(a)) {
+         c = a;
+         inner = b;
+      } else if (nir_scalar_is_const(b)) {
+         c = b;
+         inner = a;
+      } else {
+         return false;
+      }
+
+      int32_t cv = (int32_t)nir_scalar_as_int(c);
+      if (!nir_scalar_is_alu(inner))
+         return false;
+
+      nir_op inner_op = nir_scalar_alu_op(inner);
+      if ((op == nir_op_imin && inner_op == nir_op_imax) ||
+          (op == nir_op_imax && inner_op == nir_op_imin)) {
+         nir_scalar ia = nir_scalar_chase_alu_src(inner, 0);
+         nir_scalar ib = nir_scalar_chase_alu_src(inner, 1);
+         nir_scalar ic;
+         if (nir_scalar_is_const(ia))
+            ic = ia;
+         else if (nir_scalar_is_const(ib))
+            ic = ib;
+         else
+            return false;
+
+         int32_t icv = (int32_t)nir_scalar_as_int(ic);
+         int32_t rlo = (op == nir_op_imax) ? cv : icv;
+         int32_t rhi = (op == nir_op_imin) ? cv : icv;
+         /* Clamp preserves range only when min/max bounds are ordered. */
+         if (rlo <= rhi && rlo >= lo && rhi <= hi)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+match_packed_16_of_2x8(nir_scalar h, nir_scalar *b0_out, nir_scalar *b1_out)
+{
+   h = nir_scalar_chase_movs(h);
+   if (h.def->bit_size != 16 || !nir_scalar_is_alu(h) ||
+       nir_scalar_alu_op(h) != nir_op_ior)
+      return false;
+
+   for (unsigned side = 0; side < 2; ++side) {
+      nir_scalar lo = nir_scalar_chase_alu_src(h, side);
+      nir_scalar hi = nir_scalar_chase_alu_src(h, 1 - side);
+
+      if (!nir_scalar_is_alu(lo) || nir_scalar_alu_op(lo) != nir_op_u2u16)
+         continue;
+      nir_scalar lo8 = nir_scalar_chase_alu_src(lo, 0);
+      if (lo8.def->bit_size != 8)
+         continue;
+
+      if (!nir_scalar_is_alu(hi) || nir_scalar_alu_op(hi) != nir_op_ishl)
+         continue;
+      nir_scalar sh_src = nir_scalar_chase_alu_src(hi, 0);
+      nir_scalar sh_amt = nir_scalar_chase_alu_src(hi, 1);
+      if (!nir_scalar_is_const(sh_amt) ||
+          (nir_scalar_as_uint(sh_amt) & 15u) != 8)
+         continue;
+      if (!nir_scalar_is_alu(sh_src) ||
+          nir_scalar_alu_op(sh_src) != nir_op_u2u16)
+         continue;
+      nir_scalar hi8 = nir_scalar_chase_alu_src(sh_src, 0);
+      if (hi8.def->bit_size != 8)
+         continue;
+
+      *b0_out = lo8;
+      *b1_out = hi8;
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+match_packed_32_of_4x8(nir_scalar w, nir_scalar bytes_out[4])
+{
+   w = nir_scalar_chase_movs(w);
+   if (w.def->bit_size != 32 || !nir_scalar_is_alu(w) ||
+       nir_scalar_alu_op(w) != nir_op_pack_32_2x16_split)
+      return false;
+
+   nir_scalar lo16 = nir_scalar_chase_alu_src(w, 0);
+   nir_scalar hi16 = nir_scalar_chase_alu_src(w, 1);
+   return match_packed_16_of_2x8(lo16, &bytes_out[0], &bytes_out[1]) &&
+          match_packed_16_of_2x8(hi16, &bytes_out[2], &bytes_out[3]);
+}
+
+static bool
+match_signed_byte_extract(nir_alu_instr *alu, nir_scalar *word_out,
+                          unsigned *byte_idx_out)
+{
+   if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+
+   nir_scalar root = nir_get_scalar(&alu->def, 0);
+   if (alu->op == nir_op_ibitfield_extract) {
+      nir_scalar w = nir_scalar_chase_alu_src(root, 0);
+      nir_scalar off = nir_scalar_chase_alu_src(root, 1);
+      nir_scalar width = nir_scalar_chase_alu_src(root, 2);
+      if (w.def->bit_size == 32 && nir_scalar_is_const(off) &&
+          nir_scalar_is_const(width) && nir_scalar_as_uint(width) == 8) {
+         unsigned o = nir_scalar_as_uint(off);
+         if (o == 0 || o == 8 || o == 16 || o == 24) {
+            *word_out = w;
+            *byte_idx_out = o / 8;
+            return true;
+         }
+      }
+      return false;
+   }
+
+   if (alu->op != nir_op_ishr)
+      return false;
+
+   nir_scalar sh_r = nir_scalar_chase_alu_src(root, 1);
+   if (!nir_scalar_is_const(sh_r) || (nir_scalar_as_uint(sh_r) & 31u) != 24)
+      return false;
+
+   nir_scalar src = nir_scalar_chase_alu_src(root, 0);
+   if (nir_scalar_is_alu(src) && nir_scalar_alu_op(src) == nir_op_ishl) {
+      nir_scalar sh_l = nir_scalar_chase_alu_src(src, 1);
+      if (nir_scalar_is_const(sh_l)) {
+         unsigned l = nir_scalar_as_uint(sh_l) & 31u;
+         if (l == 24 || l == 16 || l == 8) {
+            *word_out = nir_scalar_chase_alu_src(src, 0);
+            *byte_idx_out = (24 - l) / 8;
+            return true;
+         }
+      }
+   }
+
+   *word_out = src;
+   *byte_idx_out = 3;
+   return true;
+}
+
+/*
+ * Bypass pack-then-extract sequences where 4 8-bit values are packed into a
+ * 32-bit word via pack_32_2x16_split(ior(u2u16(b0), ishl(u2u16(b1), 8)), ...)
+ * and immediately extracted back as signed 8-bit lanes (as lowered from
+ * quantized integer dot products / DP4A chains).
+ *
+ * When the packed byte came from u2u8(x) with x already proven in [-128, 127],
+ * sign-extending byte k recovers x directly with zero instructions.
+ */
+bool
+agx_nir_opt_bypass_packed_byte_extract(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            nir_scalar word;
+            unsigned byte_idx = 0;
+            if (!match_signed_byte_extract(alu, &word, &byte_idx))
+               continue;
+
+            nir_scalar bytes[4];
+            if (!match_packed_32_of_4x8(word, bytes))
+               continue;
+
+            nir_scalar bk = nir_scalar_chase_movs(bytes[byte_idx]);
+            if (nir_scalar_is_alu(bk) && nir_scalar_alu_op(bk) == nir_op_u2u8) {
+               nir_scalar src32 = nir_scalar_chase_alu_src(bk, 0);
+               if (scalar_in_signed_range(src32, -128, 127)) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def *rep = nir_mov_scalar(&b, src32);
+                  nir_def_replace(&alu->def, rep);
+                  impl_progress = true;
+                  continue;
+               }
+            }
+         }
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+/*
+ * Check whether every use of a 32-bit scalar value in [-32768, 32767] natively
+ * accepts a sign-extended 16-bit half operand on AGX3B without emitting an
+ * explicit SIGNEXT legalization sequence (matching agx_lower_agx3_widening_int).
+ */
+static bool
+use_folds_agx3b_s16_sext(const nir_def *def, const nir_src *use,
+                         const BITSET_WORD *narrowed)
+{
+   if (nir_src_is_if(use))
+      return false;
+
+   nir_instr *user = nir_src_use_instr(use);
+   if (user->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(user);
+   if (alu->def.num_components != 1)
+      return false;
+
+   switch (alu->op) {
+   case nir_op_u2u8:
+   case nir_op_u2u16:
+   case nir_op_i2i16:
+      return true;
+
+   case nir_op_iadd:
+   case nir_op_isub: {
+      if (alu->def.bit_size != 32)
+         return false;
+      unsigned idx = (use == &alu->src[0].src) ? 0 : 1;
+      nir_alu_src *other = &alu->src[1 - idx];
+      /* Small immediates (<= 255) stay inline immediates in agx_optimizer,
+       * which have no mixed-width encoding on AGX3B. */
+      if (nir_src_is_const(other->src) &&
+          nir_alu_src_as_uint(*other) <= 255)
+         return false;
+      return true;
+   }
+
+   case nir_op_imul: {
+      if (alu->def.bit_size != 32)
+         return false;
+      /* Both 0..255 immediates (inline) and >255 constants (materialized into
+       * 32-bit regs by agx_materialize_agx3_alu_constants) are natively
+       * encoded with a 16-bit half multiplicand on AGX3B. */
+      return true;
+   }
+
+   case nir_op_imadshl_agx:
+   case nir_op_imsubshl_agx: {
+      if (alu->def.bit_size != 32 || !nir_src_is_const(alu->src[3].src))
+         return false;
+      unsigned shift = nir_alu_src_as_uint(alu->src[3]);
+      if (shift == 0) {
+         if (use != &alu->src[0].src && use != &alu->src[1].src)
+            return false;
+         /* Addend must be #0 or a 32-bit register (not a 1..255 immediate,
+          * and not narrowed to 16-bit). */
+         if (nir_src_is_const(alu->src[2].src)) {
+            uint32_t c = nir_alu_src_as_uint(alu->src[2]);
+            if (c != 0 && c <= 255)
+               return false;
+         } else if (narrowed &&
+                    BITSET_TEST(narrowed, alu->src[2].src.ssa->index)) {
+            return false;
+         }
+         return true;
+      }
+
+      /* Shifted iadd d32, acc32, s16, shift=1..4 (non-negated only), or
+       * self-scaled forms `imadshl_agx(0, 1, x, k)` (= x * (1<<k)) and
+       * `imadshl_agx(x, 1, x, k)` (= x * (1 + (1<<k))) which rewrite to a
+       * single native 16-bit widening `imul(x, #imm)`. */
+      if (alu->op == nir_op_imadshl_agx && shift >= 1 && shift <= 4) {
+         nir_alu_src *a = &alu->src[0];
+         nir_alu_src *m = &alu->src[1];
+         nir_alu_src *acc = NULL;
+         if (nir_src_is_const(m->src) && nir_alu_src_as_uint(*m) == 1)
+            acc = a;
+         else if (nir_src_is_const(a->src) && nir_alu_src_as_uint(*a) == 1)
+            acc = m;
+         if (!acc)
+            return false;
+         if (use == &alu->src[2].src &&
+             nir_src_is_const(acc->src) && nir_alu_src_as_uint(*acc) == 0)
+            return true;
+         if (acc->src.ssa == def && alu->src[2].src.ssa == def)
+            return true;
+         if (use != &alu->src[2].src || nir_src_is_const(acc->src) ||
+             acc->src.ssa == def)
+            return false;
+         if (narrowed && BITSET_TEST(narrowed, acc->src.ssa->index))
+            return false;
+         return true;
+      }
+
+      return false;
+   }
+
+   default:
+      return false;
+   }
+}
+
+/*
+ * On AGX3B, narrow long-lived 32-bit scalar values provably in [-32768, 32767]
+ * (e.g. arithmetic byte extracts `ishr(x, 24)` or clamped INT8 activations)
+ * to 16-bit signed halves via `i2i32(u2u16(v))` when consumers natively widen
+ * 16-bit signed half operands in IMAD/IADD:
+ * - If every use folds natively, rewrite all uses so the upper 16 bits die
+ *   immediately after the producer.
+ * - Otherwise, if every cross-block use folds natively (and there is at least
+ *   one cross-block use), keep same-block non-folding uses on the 32-bit def
+ *   and rewrite all cross-block uses to the narrowed half so only 16 bits
+ *   remain live across block boundaries at zero instruction cost.
+ */
+bool
+agx_nir_opt_narrow_signed_half(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_index_ssa_defs(impl);
+      BITSET_WORD *narrowed =
+         rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->ssa_alloc));
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+               continue;
+
+            /* Avoid re-wrapping an existing i2i32(u2u16(...)). */
+            if (alu->op == nir_op_i2i32)
+               continue;
+
+            if (list_is_empty(&alu->def.uses))
+               continue;
+
+            nir_scalar sc = nir_get_scalar(&alu->def, 0);
+            if (!scalar_in_signed_range(sc, -32768, 32767))
+               continue;
+
+            bool all_fold = true;
+            bool all_cross_fold = true;
+            unsigned use_count = 0;
+            unsigned cross_count = 0;
+
+            nir_foreach_use_including_if(use, &alu->def) {
+               use_count++;
+               const bool is_cross =
+                  nir_src_is_if(use) || nir_src_use_instr(use)->block != block;
+               const bool folds =
+                  use_folds_agx3b_s16_sext(&alu->def, use, narrowed);
+               if (!folds) {
+                  all_fold = false;
+                  if (is_cross)
+                     all_cross_fold = false;
+               }
+               if (is_cross)
+                  cross_count++;
+            }
+
+            const bool rewrite_all =
+               all_fold && (use_count >= 2 || cross_count > 0);
+            const bool rewrite_cross_only =
+               !rewrite_all && all_cross_fold && cross_count > 0;
+            if (!rewrite_all && !rewrite_cross_only)
+               continue;
+
+            if (rewrite_all)
+               BITSET_SET(narrowed, alu->def.index);
+
+            b.cursor = nir_after_instr(instr);
+            nir_def *half = nir_u2u16(&b, &alu->def);
+            nir_def *ext = nir_i2i32(&b, half);
+
+            /* First rewrite self-scaled shifted adds (`imadshl_agx(0|def, 1,
+             * def, k)`) into native 16-bit-widening `imul(ext, mul)`. Restart
+             * after each replacement because `def` appears twice when acc==def. */
+            bool replaced_self_scale;
+            do {
+               replaced_self_scale = false;
+               nir_foreach_use(use, &alu->def) {
+                  if (nir_src_is_if(use))
+                     continue;
+                  nir_instr *user = nir_src_use_instr(use);
+                  if (user == nir_def_instr(half))
+                     continue;
+                  if (!rewrite_all && user->block == block)
+                     continue;
+                  if (user->type != nir_instr_type_alu)
+                     continue;
+
+                  nir_alu_instr *ualu = nir_instr_as_alu(user);
+                  if (ualu->op != nir_op_imadshl_agx ||
+                      !nir_src_is_const(ualu->src[3].src))
+                     continue;
+                  unsigned shift = nir_alu_src_as_uint(ualu->src[3]);
+                  if (shift < 1 || shift > 4 ||
+                      ualu->src[2].src.ssa != &alu->def)
+                     continue;
+                  nir_alu_src *a = &ualu->src[0];
+                  nir_alu_src *m = &ualu->src[1];
+                  nir_alu_src *acc = NULL;
+                  if (nir_src_is_const(m->src) &&
+                      nir_alu_src_as_uint(*m) == 1)
+                     acc = a;
+                  else if (nir_src_is_const(a->src) &&
+                           nir_alu_src_as_uint(*a) == 1)
+                     acc = m;
+                  if (!acc ||
+                      !((nir_src_is_const(acc->src) &&
+                         nir_alu_src_as_uint(*acc) == 0) ||
+                        acc->src.ssa == &alu->def))
+                     continue;
+
+                  const uint32_t mul =
+                     (acc->src.ssa == &alu->def ? 1u : 0u) + (1u << shift);
+                  b.cursor = nir_before_instr(user);
+                  nir_def *rep = nir_imul_imm(&b, ext, mul);
+                  nir_def_replace(&ualu->def, rep);
+                  replaced_self_scale = true;
+                  break;
+               }
+            } while (replaced_self_scale);
+
+            nir_foreach_use_safe(use, &alu->def) {
+               if (nir_src_is_if(use))
+                  continue;
+               nir_instr *user = nir_src_use_instr(use);
+               if (user == nir_def_instr(half))
+                  continue;
+               if (rewrite_all || user->block != block)
+                  nir_src_rewrite(use, ext);
+            }
+
+            impl_progress = true;
+         }
+      }
+
+      ralloc_free(narrowed);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}

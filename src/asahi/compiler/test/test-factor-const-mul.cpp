@@ -834,3 +834,101 @@ TEST(FactorConstMul, Agx3bEndToEndWideningAndNegWeights)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+TEST(FactorConstMul, MultiUseInBlockLinearExpansion)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "factor-multi-use-linear");
+
+   nir_def *a = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *c = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *d = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+   nir_def *pa = nir_imul_imm(&b, a, 7);
+   nir_def *s0 = nir_iadd(&b, pa, nir_imul_imm(&b, c, 7));
+   nir_def *s1 = nir_iadd(&b, pa, nir_imul_imm(&b, d, 7));
+   nir_def *out = nir_ixor(&b, s0, s1);
+   nir_store_global(&b, out, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_shader *orig = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_opt_factor_const_mul(b.shader));
+   nir_opt_dce(b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 2u);
+
+   const uint32_t inputs[][3] = {
+      {0, 0, 0},
+      {1, 2, 3},
+      {0xfffffffeu, 17, 0x12345678u},
+   };
+   for (const auto &in : inputs) {
+      EXPECT_EQ(eval_push_const_u32(b.shader, in, 3),
+                eval_push_const_u32(orig, in, 3));
+   }
+
+   nir_validate_shader(b.shader, "factor-multi-use-linear");
+   ralloc_free(orig);
+   ralloc_free(b.shader);
+}
+
+TEST(FactorConstMul, SeedNegWithPlainPosFoldsIntoImsub)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "factor-seed-neg-plain-pos");
+
+   nir_def *p0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *a = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *c = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+   nir_def *res = nir_iadd(&b, nir_iadd(&b, p0, nir_imul_imm(&b, c, 11)),
+                           nir_imul_imm(&b, a, (uint32_t)-19));
+   nir_store_global(&b, res, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_shader *orig = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_opt_factor_const_mul(b.shader));
+   nir_opt_dce(b.shader);
+
+   const uint32_t inputs[][3] = {
+      {0, 0, 0},
+      {100, 3, 7},
+      {0x80000001u, 0xffffff80u, 29},
+   };
+   for (const auto &in : inputs) {
+      EXPECT_EQ(eval_push_const_u32(b.shader, in, 3),
+                eval_push_const_u32(orig, in, 3));
+   }
+
+   nir_validate_shader(b.shader, "factor-seed-neg-plain-pos");
+   ralloc_free(orig);
+   ralloc_free(b.shader);
+}
+
+TEST(FactorConstMul, MidPow2UsesImulForEightBitImmediate)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "factor-mid-pow2-imul");
+
+   nir_def *a = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *c = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *d = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, nir_ishl_imm(&b, a, 6),
+                                        nir_ishl_imm(&b, c, 6)), d);
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_shader *orig = nir_shader_clone(NULL, b.shader);
+   EXPECT_TRUE(agx_nir_opt_factor_const_mul(b.shader));
+   nir_opt_dce(b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ishl), 0u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 1u);
+
+   const uint32_t inputs[][3] = {
+      {0, 0, 0},
+      {5, 9, 13},
+      {0xffffffffu, 0x01020304u, 77},
+   };
+   for (const auto &in : inputs) {
+      EXPECT_EQ(eval_push_const_u32(b.shader, in, 3),
+                eval_push_const_u32(orig, in, 3));
+   }
+
+   nir_validate_shader(b.shader, "factor-mid-pow2-imul");
+   ralloc_free(orig);
+   ralloc_free(b.shader);
+}

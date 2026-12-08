@@ -7814,6 +7814,34 @@ agx_lower_agx3_widening_int(agx_context *ctx)
           !(I->src[0].neg && I->src[1].neg))
          continue;
 
+      /* On AGX3B, shifted IADD of a 16-bit half with zero (`0 + (h << k)`)
+       * or with itself (`h + (h << k)`, same extension) has no native
+       * mixed-width IADD form, but is bit-exact with a single native 16-bit
+       * widening `imad d32, h, #(1<<k | 1+(1<<k)), #0` instead of a 4-op
+       * SIGNEXT expansion. */
+      if (agx3b && !ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_IADD &&
+          !I->saturate && I->shift >= 1 && I->shift <= 4 &&
+          I->dest[0].size == AGX_SIZE_32 &&
+          I->src[1].type == AGX_INDEX_NORMAL && !I->src[1].memory &&
+          I->src[1].size == AGX_SIZE_16 && !I->src[1].neg &&
+          agx_channels(I->src[1]) == 1) {
+         const bool zero_a =
+            I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value == 0 &&
+            !I->src[0].abs && !I->src[0].neg;
+         const bool self_a =
+            I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+            !I->src[0].neg && agx_is_equiv(I->src[0], I->src[1]);
+         if (zero_a || self_a) {
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+            const unsigned mul = (self_a ? 1u : 0u) + (1u << I->shift);
+            agx_imad_to(&b, I->dest[0], I->src[1], agx_immediate(mul),
+                        agx_zero(), 0);
+            agx_remove_instruction(I);
+            progress = true;
+            continue;
+         }
+      }
+
       /* AGX3B natively encodes 32-bit IMAD/IMSUB with 16-bit half
        * multiplicands (plain=sext, abs=zext) when the addend is absent (#0)
        * or a 32-bit register (matching agx3_imad_encode). */
@@ -14124,6 +14152,11 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
    NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
    NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
+   /* Narrow long-lived 32-bit values provably in [-32768, 32767] to 16-bit
+    * signed halves on AGX3B after lower_algebraic_late so imul(ext, 1<<k)
+    * rewrites stay native 16-bit widening imads instead of reverting to ishl. */
+   if (agx3b && !g18_scans)
+      NIR_PASS(late_progress, nir, agx_nir_opt_narrow_signed_half);
    NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
    if (g18_scans)
       NIR_PASS(late_progress, nir, agx_nir_avoid_square_overflow);
@@ -15443,6 +15476,17 @@ pre_preamble:
       }
    } while (progress);
 
+   /* Bypass pack-then-extract byte sequences before constant-multiply factoring
+    * so redundant 4x8 pack/unpack chains collapse directly to their clamped
+    * inputs. */
+   bool bypassed_pack = false;
+   NIR_PASS(bypassed_pack, nir, agx_nir_opt_bypass_packed_byte_extract);
+   if (bypassed_pack) {
+      late_progress = true;
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Factor shared constant multipliers and shifts in integer add trees before
     * multiply-add fusion turns them into opaque imadshl_agx instructions.
     */
@@ -15466,11 +15510,17 @@ pre_preamble:
 
       if (agx3_compute_opts)
          NIR_PASS(progress, nir, agx_nir_opt_narrow_u8_fadd_tree);
-      NIR_PASS(progress, nir, agx_nir_fuse_algebraic_late);
-      NIR_PASS(progress, nir, agx_nir_fuse_all_shift_adds);
+      /* Fuse multi-use imuls into add/sub chains before algebraic_late turns
+       * multi-use imul(x, 3/5/9/17) into standalone imadshl_agx(x, 1, x, k). */
       bool fused_imuls = false;
       NIR_PASS(fused_imuls, nir, agx_nir_fuse_all_imul_adds);
       progress |= fused_imuls;
+      NIR_PASS(progress, nir, agx_nir_fuse_algebraic_late);
+      NIR_PASS(progress, nir, agx_nir_fuse_all_shift_adds);
+      bool fused_imuls_late = false;
+      NIR_PASS(fused_imuls_late, nir, agx_nir_fuse_all_imul_adds);
+      fused_imuls |= fused_imuls_late;
+      progress |= fused_imuls_late;
       if (fused_imuls && !post_fuse_factored) {
          post_fuse_factored = true;
          NIR_PASS(progress, nir, agx_nir_opt_factor_const_mul);
