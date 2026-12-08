@@ -18958,6 +18958,14 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    ctx->ra_budget_cut = ra_budget_cut;
    ctx->sampled_cap_level = sampled_cap_level;
    ctx->is_preamble = impl->function->is_preamble;
+   if (!ctx->is_preamble) {
+      nir_foreach_function(func, nir) {
+         if (func->is_preamble) {
+            ctx->has_preamble = true;
+            break;
+         }
+      }
+   }
    if (ctx->is_preamble)
       out->agx3_preamble_static_spill_version = 0;
    ctx->out = out;
@@ -24024,11 +24032,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           compute_spill_remat &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, false},
-         {0, false,
+         {0, true, agx3b_gfx_spill_remat, false, false},
+         {0, true,
           agx3b_gfx_spill_remat &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, true},
-         {remat_cap, false, (m5_fragment || m5_vertex) && remat_cap != 0, true, false},
+         {remat_cap, agx3b_main, (m5_fragment || m5_vertex) && remat_cap != 0,
+          true, false},
       };
 
       bool lifted_tier = false;
@@ -24075,11 +24085,21 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                info.stats.cf_drains <= out->stats.cf_drains &&
                agx_occupancy_for_register_count(info.nr_gprs).max_threads >
                   threads
-               ? 1u
+               ? (agx3b_main && info.stats.native <= out->stats.native ? 2u
+                                                                       : 1u)
                : 0u;
          const bool remat_better =
             (m5_fragment && target != 0)
-               ? agx_m5_fragment_remat_better(out, &info)
+               ? (agx_m5_fragment_remat_better(out, &info) ||
+                  (agx3b_main && !agx_spill_ops(&out->stats) &&
+                   !agx_effective_scratch_B(out) &&
+                   !agx_spill_ops(&info.stats) &&
+                   !agx_effective_scratch_B(&info) &&
+                   info.stats.texture_operations ==
+                      out->stats.texture_operations &&
+                   info.stats.carriers <= out->stats.carriers + carrier_slack &&
+                   info.stats.cf_drains <= out->stats.cf_drains &&
+                   agx_m5_sampled_sched_better(out, &info)))
                : agx_m5_sampled_sched_better(out, &info) &&
                  (!m5_fragment ||
                   info.stats.texture_operations ==
@@ -24102,7 +24122,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                        threads)) &&
              info.device_loads <= out->device_loads &&
              info.shared_loads <= out->shared_loads &&
-             info.stats.carriers <= out->stats.carriers &&
+             info.stats.carriers <= out->stats.carriers + carrier_slack &&
              info.stats.cf_drains <= out->stats.cf_drains &&
              info.stats.instrs <=
                 out->stats.instrs + MAX2(8u, out->stats.instrs * 3u / 100u) &&

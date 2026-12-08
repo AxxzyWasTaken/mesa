@@ -5048,7 +5048,10 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    const bool agx3_compute_trial_elig =
       ilp_m5_compute(ctx) ||
       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
+       (ctx->stage == MESA_SHADER_COMPUTE ||
+        ctx->stage == MESA_SHADER_FRAGMENT ||
+        ctx->stage == MESA_SHADER_VERTEX) &&
+       !ctx->is_preamble);
    const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
 
    if (compute_trial) {
@@ -5489,7 +5492,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       ctx->occupancy_remat_cap && !ctx->is_preamble &&
       agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
       (ctx->stage == MESA_SHADER_FRAGMENT ||
-       (ctx->stage == MESA_SHADER_COMPUTE &&
+       ((ctx->stage == MESA_SHADER_COMPUTE ||
+         ctx->stage == MESA_SHADER_VERTEX) &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
    const bool trial_extended_remat = compute_split_trial || occupancy_trial;
    /* Allow single-pass cross-block pure-ALU splitting on AGX3B/AGX3C to
@@ -5615,7 +5619,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
             struct cb_cand {
                unsigned v;
                unsigned nr_use_blks;
-               agx_block *use_blks[4];
+               agx_block *use_blks[8];
             };
             struct util_dynarray cands = UTIL_DYNARRAY_INIT;
             bool committed_this_target = false;

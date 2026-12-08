@@ -1404,7 +1404,7 @@ is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
        is_remat_alu_tree(ctx, v))
       return 1;
 
-   if (sb->in_loop)
+   if (sb->in_loop && dist < AGX_SPILL_LOOP_EXIT_PENALTY)
       return 0;
 
    if (L->op == AGX_OPCODE_DEVICE_LOAD) {
@@ -4426,14 +4426,14 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
 
    /* On AGX3, prefer evicting source-free repeatable device_loads ahead of
-    * values that must spill to scratch. Skip vertex shaders (whose no-preamble
-    * path relies on spills to trigger preamble retry) and optional looped
+    * values that must spill to scratch. Skip no-preamble vertex shaders (which
+    * rely on spills to trigger preamble retry) and optional looped
     * sampled-compute caps (which fall back to 0 spills when capped spills are
     * excessive).
     */
    const bool allow_repeat_load_evict =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) && !remat_only &&
-      ctx->stage != MESA_SHADER_VERTEX &&
+      (ctx->stage != MESA_SHADER_VERTEX || ctx->has_preamble) &&
       (!ctx->sampled_cap_applied || !has_loop);
 
    agx_foreach_block(ctx, block) {
