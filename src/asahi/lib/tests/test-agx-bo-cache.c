@@ -29,6 +29,9 @@ struct mock_state {
    unsigned freed_count;
    unsigned alloc_calls;
    unsigned bind_calls;
+   unsigned bind_batches;
+   unsigned last_bind_count;
+   struct drm_asahi_gem_bind_op last_binds[4];
    struct drm_asahi_gem_bind_op last_bind;
    bool bind_fail;
    bool expect_bo_map_locked;
@@ -84,7 +87,11 @@ mock_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
              uint32_t count)
 {
    assert(count >= 1);
+   mock.bind_batches++;
    mock.bind_calls += count;
+   mock.last_bind_count = count;
+   for (uint32_t i = 0; i < count && i < ARRAY_SIZE(mock.last_binds); ++i)
+      mock.last_binds[i] = ops[i];
    mock.last_bind = ops[count - 1];
    return mock.bind_fail ? -1 : 0;
 }
@@ -1494,6 +1501,157 @@ test_va_free_unbind_leak_and_guards(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_zero_guard_bind_and_unbind_lifecycle(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   util_vma_heap_init(&dev.usc_heap, UINT64_C(0x10000000000),
+                      UINT64_C(0x100000000));
+   util_vma_heap_init(&dev.extra_heap, UINT64_C(0x4000000000),
+                      UINT64_C(0x100000000));
+   dev.extra_heap_initialized = true;
+
+   struct agx_bo zero_bo = {
+      .dev = &dev,
+      .size = 4 * AIL_PAGESIZE,
+      .handle = 777,
+      .uapi_handle = 777,
+   };
+   dev.zero_bo = &zero_bo;
+   const uint64_t initial_free = dev.main_heap.free_size;
+
+   /* 1. !soft_fault non-USC BO bind batches main BO + read-only zero_bo guard
+    * in one bo_bind ioctl, and agx_bo_ensure_ro_shadow batches RO + RO guard.
+    * agx_va_free(..., false) explicitly unbinds BOTH guard pages before
+    * returning the VA to main_heap. */
+   struct agx_bo bo = {
+      .dev = &dev,
+      .size = 4 * AIL_PAGESIZE,
+      .handle = 10,
+      .uapi_handle = 10,
+   };
+   bo.va = agx_va_alloc(&dev, bo.size, AIL_PAGESIZE, 0, 0);
+   assert(bo.va != NULL);
+   assert(agx_bo_bind_with_guard(&dev, &bo, bo.va, bo.va->addr, bo.size, 0,
+                                 DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+                                 false) == 0);
+   assert(mock.bind_batches == 1);
+   assert(mock.last_bind_count == 2);
+   assert(mock.last_binds[0].handle == 10);
+   assert(mock.last_binds[0].addr == bo.va->addr);
+   assert(mock.last_binds[0].range == bo.size);
+   assert(mock.last_binds[1].handle == zero_bo.uapi_handle);
+   assert(mock.last_binds[1].addr == bo.va->addr + bo.size);
+   assert(mock.last_binds[1].range == dev.guard_size);
+   assert(mock.last_binds[1].flags == DRM_ASAHI_BIND_READ);
+   assert(bo.va->guard_bound && !bo.va->ro_guard_bound);
+
+   assert(agx_bo_ensure_ro_shadow(&dev, &bo) == 0);
+   assert(mock.bind_batches == 2);
+   assert(mock.last_bind_count == 2);
+   assert(mock.last_binds[0].handle == 10);
+   assert(mock.last_binds[0].addr == agx_rw_addr_to_ro(&dev, bo.va->addr));
+   assert(mock.last_binds[1].handle == zero_bo.uapi_handle);
+   assert(mock.last_binds[1].addr ==
+          agx_rw_addr_to_ro(&dev, bo.va->addr) + bo.size);
+   assert(mock.last_binds[1].range == dev.guard_size);
+   assert(mock.last_binds[1].flags == DRM_ASAHI_BIND_READ);
+   assert(bo.va->ro_guard_bound);
+
+   const uint64_t bo_addr = bo.va->addr;
+   agx_va_free(&dev, bo.va, false);
+   assert(mock.bind_batches == 3);
+   assert(mock.last_bind_count == 2);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[0].addr == bo_addr + bo.size);
+   assert(mock.last_binds[0].range == dev.guard_size);
+   assert(mock.last_binds[1].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[1].addr == agx_rw_addr_to_ro(&dev, bo_addr) + bo.size);
+   assert(mock.last_binds[1].range == dev.guard_size);
+   assert(dev.main_heap.free_size == initial_free);
+
+   /* 2. Sparse/capture-replay VA (agx_va_bind_zero_guard + agx_va_free(true))
+    * unbinds full va->size_B (bound range + guard page) in both halves. */
+   struct agx_va *sva = agx_va_alloc(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+                                     AGX_VA_SPARSE_ALIAS, 0);
+   assert(sva != NULL);
+   assert(agx_va_bind_zero_guard(&dev, sva, true) == 0);
+   assert(mock.last_bind_count == 2);
+   assert(sva->guard_bound && sva->ro_guard_bound);
+   const uint64_t sva_addr = sva->addr;
+   const uint64_t sva_size = sva->size_B;
+   agx_va_free(&dev, sva, true);
+   assert(mock.last_bind_count == 2);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[0].addr == sva_addr);
+   assert(mock.last_binds[0].range == sva_size);
+   assert(mock.last_binds[1].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[1].addr == agx_rw_addr_to_ro(&dev, sva_addr));
+   assert(mock.last_binds[1].range == sva_size);
+   assert(dev.main_heap.free_size == initial_free);
+
+   /* 3. Unbind failure must quarantine the VA rather than returning it to the
+    * VMA heap (preventing -EEXIST on reuse). */
+   struct agx_va *qva = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   assert(qva != NULL);
+   assert(agx_va_bind_zero_guard(&dev, qva, false) == 0);
+   const uint64_t qva_size = qva->size_B;
+   mock.bind_fail = true;
+   agx_va_free(&dev, qva, false);
+   mock.bind_fail = false;
+   assert(dev.main_heap.free_size == initial_free - qva_size);
+
+   /* 4. USC VAs and soft-fault devices do NOT bind a zero guard page. */
+   struct agx_va *usc = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                     AGX_VA_USC, 0);
+   assert(usc != NULL);
+   const unsigned batches_before = mock.bind_batches;
+   assert(agx_bo_bind_with_guard(&dev, &bo, usc, usc->addr, AIL_PAGESIZE, 0,
+                                 DRM_ASAHI_BIND_READ, false) == 0);
+   assert(mock.bind_batches == batches_before + 1);
+   assert(mock.last_bind_count == 1);
+   assert(!usc->guard_bound);
+   agx_va_free(&dev, usc, false);
+   assert(mock.bind_batches == batches_before + 1);
+
+   dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   struct agx_va *sf = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   assert(sf != NULL);
+   assert(agx_bo_bind_with_guard(&dev, &bo, sf, sf->addr, AIL_PAGESIZE, 0,
+                                 DRM_ASAHI_BIND_READ, false) == 0);
+   assert(mock.last_bind_count == 1);
+   assert(!sf->guard_bound);
+   agx_va_free(&dev, sf, false);
+
+   /* 5. Overflow-heap (AGX_VA_EXTRA) BOs still bind and unbind the RW zero
+    * guard page cleanly without touching an RO shadow. */
+   dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   struct agx_va *eva = calloc(1, sizeof(*eva));
+   assert(eva != NULL);
+   const uint64_t extra_initial = dev.extra_heap.free_size;
+   eva->size_B = 2 * AIL_PAGESIZE + dev.guard_size;
+   eva->addr = util_vma_heap_alloc(&dev.extra_heap, eva->size_B, AIL_PAGESIZE);
+   assert(eva->addr != 0);
+   eva->flags = AGX_VA_EXTRA;
+   assert(agx_bo_bind_with_guard(&dev, &bo, eva, eva->addr, 2 * AIL_PAGESIZE, 0,
+                                 DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+                                 false) == 0);
+   assert(mock.last_bind_count == 2);
+   assert(eva->guard_bound && !eva->ro_guard_bound);
+   const uint64_t eva_addr = eva->addr;
+   agx_va_free(&dev, eva, false);
+   assert(mock.last_bind_count == 1);
+   assert(mock.last_binds[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_binds[0].addr == eva_addr + 2 * AIL_PAGESIZE);
+   assert(mock.last_binds[0].range == dev.guard_size);
+   assert(dev.extra_heap.free_size == extra_initial);
+
+   util_vma_heap_finish(&dev.extra_heap);
+   util_vma_heap_finish(&dev.usc_heap);
+   finish_mock_device(&dev);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1557,6 +1715,7 @@ main(int argc, char **argv)
    test_va_align_and_fixed_guards();
    test_va_uninitialized_heap_and_flags();
    test_va_free_unbind_leak_and_guards();
+   test_zero_guard_bind_and_unbind_lifecycle();
 
    printf("agx bo cache: ok\n");
    return 0;

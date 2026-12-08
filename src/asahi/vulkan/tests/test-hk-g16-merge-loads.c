@@ -433,8 +433,8 @@ test_bounded_rejects_wrapping_iadd(void)
 
 /* Positive bounded case: 16B-aligned uadd_sat structured-buffer loads under
  * robustBufferAccess2 with 4B minStorageBufferOffsetAlignment merge into one
- * whole_valid 4x32-bit fast load + cold partial-OOB scalar tail (3 scalar loads
- * for lanes 0..2; lane 3 is guaranteed OOB when !whole_valid). */
+ * 100% branchless 4x32-bit load (0 nir_ifs, preserving ACCESS_CAN_SPECULATE),
+ * backed by the mapped read-only dev->zero_bo guard page on !soft_fault. */
 static void
 test_bounded_merges_aligned_uadd_sat_vec4(void)
 {
@@ -463,10 +463,10 @@ test_bounded_merges_aligned_uadd_sat_vec4(void)
    struct shader_counts c = count_ops(b.shader);
    CHECK(c.load_global_bounded == 0);
    CHECK(c.load_global_vec == 1);
-   CHECK(c.load_global == 4); /* 1 vec4 fast load + 3 cold scalar tail loads */
+   CHECK(c.load_global == 1); /* 1 branchless vec4 load */
    CHECK(c.load_global_max_comps == 4);
-   CHECK(c.if_count == 2); /* whole_valid + cold any_valid */
-   CHECK(c.load_global_speculate == 0);
+   CHECK(c.if_count == 0);
+   CHECK(c.load_global_speculate == 1);
    ralloc_free(b.shader);
 }
 
@@ -568,9 +568,9 @@ test_bounded_rejects_saturated_add_under_wrapping_arith(void)
       struct shader_counts c = count_ops(b.shader);
       CHECK(c.load_global_bounded == 0);
       CHECK(c.load_global_vec == 1);
-      CHECK(c.load_global == 4);
+      CHECK(c.load_global == 1);
       CHECK(c.load_global_max_comps == 4);
-      CHECK(c.if_count == 2);
+      CHECK(c.if_count == 0);
       ralloc_free(b.shader);
    }
 }
@@ -685,8 +685,8 @@ test_bounded_ssbo_multiple_units_in_block(void)
    struct shader_counts c = count_ops(b.shader);
    CHECK(c.load_global_bounded == 0);
    CHECK(c.load_global_vec == 2); /* 1 vec4 + 1 vec2 */
-   CHECK(c.load_global == 6); /* (1 + 3) + (1 + 1) */
-   CHECK(c.if_count == 4);
+   CHECK(c.load_global == 2);
+   CHECK(c.if_count == 0);
    ralloc_free(b.shader);
 }
 

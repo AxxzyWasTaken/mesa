@@ -12,6 +12,7 @@
 #include "agx_bo.h"
 #include "agx_chip_caps.h"
 #include "agx_device.h"
+#include "agx_va_runtime_hole.h"
 #include "hk_device.h"
 #include "hk_queue.h"
 #include "hk_device_memory.h"
@@ -311,6 +312,64 @@ VkResult
 hk_bind_unbound_sparse_buffer(struct hk_device *dev, struct agx_va *va,
                               size_t size_B)
 {
+   if (agx_va_needs_zero_guard(&dev->dev, va) &&
+       !(va->flags & AGX_VA_EXTRA) &&
+       va->size_B - dev->dev.guard_size == size_B) {
+      const uint32_t fill_flags = DRM_ASAHI_BIND_READ |
+                                  agx_fill_bind_flags(&dev->dev);
+      const uint64_t ro_addr = agx_rw_addr_to_ro(&dev->dev, va->addr);
+      struct drm_asahi_gem_bind_op ops[4];
+      uint32_t count = 0;
+
+      if (!hk_sparse_buffer_unmapped(&dev->dev)) {
+         ops[count++] = (struct drm_asahi_gem_bind_op){
+            .flags = fill_flags | DRM_ASAHI_BIND_WRITE,
+            .handle = dev->sparse_fill->uapi_handle,
+            .offset = 0,
+            .range = size_B,
+            .addr = va->addr,
+         };
+      }
+      ops[count++] = (struct drm_asahi_gem_bind_op){
+         .flags = fill_flags,
+         .handle = dev->dev.zero_bo->uapi_handle,
+         .offset = 0,
+         .range = size_B,
+         .addr = ro_addr,
+      };
+      ops[count++] = (struct drm_asahi_gem_bind_op){
+         .flags = DRM_ASAHI_BIND_READ,
+         .handle = dev->dev.zero_bo->uapi_handle,
+         .offset = 0,
+         .range = dev->dev.guard_size,
+         .addr = va->addr + size_B,
+      };
+      ops[count++] = (struct drm_asahi_gem_bind_op){
+         .flags = DRM_ASAHI_BIND_READ,
+         .handle = dev->dev.zero_bo->uapi_handle,
+         .offset = 0,
+         .range = dev->dev.guard_size,
+         .addr = ro_addr + size_B,
+      };
+
+      for (uint32_t i = 0; i < count; ++i) {
+         if (agx_va_overlaps_runtime_graph_hole(dev->dev.chip, ops[i].addr,
+                                                ops[i].range)) {
+            errno = EINVAL;
+            return VK_ERROR_UNKNOWN;
+         }
+      }
+
+      int ret = dev->dev.ops.bo_bind(&dev->dev, ops, count);
+      if (ret)
+         return errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                : VK_ERROR_UNKNOWN;
+
+      va->guard_bound = true;
+      va->ro_guard_bound = true;
+      return VK_SUCCESS;
+   }
+
    if (!hk_sparse_buffer_unmapped(&dev->dev))
       return hk_bind_scratch(dev, va, 0, size_B);
 
@@ -458,6 +517,13 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
             vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
             return result;
          }
+      } else if (agx_va_bind_zero_guard(&dev->dev, buffer->va, true)) {
+         int err = errno;
+         agx_va_free(&dev->dev, buffer->va, true);
+         buffer->va = NULL;
+         vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+         return err == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                              : VK_ERROR_UNKNOWN;
       }
 
       if (agx_chip_native_or_m5(dev->dev.chip) &&

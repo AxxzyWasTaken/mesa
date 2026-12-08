@@ -78,6 +78,15 @@ struct agx_va {
    enum agx_va_flags flags;
    uint64_t addr;
    uint64_t size_B;
+
+   /* True once the trailing dev->guard_size bytes have dev->zero_bo mapped
+    * read-only so branchless bounded vector loads on !soft_fault targets can
+    * safely overread up to 16 bytes past the end of a BO/buffer without
+    * faulting. Closing a BO's GEM handle does not unbind dev->zero_bo, so
+    * agx_va_free() must unbind these ranges before returning the VA to the
+    * VMA heap. */
+   bool guard_bound;
+   bool ro_guard_bound;
 };
 
 struct agx_ptr {

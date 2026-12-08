@@ -165,21 +165,24 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
     */
    bool free_va = true;
    if (dev->is_virtio && bo->va) {
+      const bool has_ro = bo->ro_shadow_bound || bo->va->ro_guard_bound;
       struct drm_asahi_gem_bind_op ops[2] = {
          {
             .flags = DRM_ASAHI_BIND_UNBIND,
-            .range = bo->size,
+            .range = bo->va->guard_bound ? bo->va->size_B : bo->size,
             .addr = bo->va->addr,
          },
          {
             .flags = DRM_ASAHI_BIND_UNBIND,
-            .range = bo->size,
-            .addr = bo->ro_shadow_bound
-                       ? agx_rw_addr_to_ro(dev, bo->va->addr)
-                       : 0,
+            .range = bo->va->ro_guard_bound ? bo->va->size_B : bo->size,
+            .addr = has_ro ? agx_rw_addr_to_ro(dev, bo->va->addr) : 0,
          },
       };
-      free_va = !dev->ops.bo_bind(dev, ops, bo->ro_shadow_bound ? 2 : 1);
+      free_va = !dev->ops.bo_bind(dev, ops, has_ro ? 2 : 1);
+      if (free_va) {
+         bo->va->guard_bound = false;
+         bo->va->ro_guard_bound = false;
+      }
    }
    if (free_va)
       agx_va_free(dev, bo->va, false);
@@ -348,6 +351,118 @@ agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
 }
 
 /*
+ * Bind a BO at `addr` and, on !soft_fault non-USC VAs, batch a second op in
+ * the same VM_BIND ioctl mapping dev->zero_bo read-only over the trailing
+ * dev->guard_size bytes.
+ */
+int
+agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
+                       struct agx_va *va, uint64_t addr, size_t size_B,
+                       uint64_t offset_B, uint32_t flags, bool is_ro)
+{
+   if (!agx_va_needs_zero_guard(dev, va) ||
+       va->size_B - dev->guard_size != size_B)
+      return agx_bo_bind(dev, bo, addr, size_B, offset_B, flags);
+
+   assert((size_B % 16384) == 0 && "alignment required");
+   assert((offset_B % 16384) == 0 && "alignment required");
+   assert((addr % 16384) == 0 && "alignment required");
+   assert((dev->guard_size % 16384) == 0 && "alignment required");
+
+   const uint64_t guard_addr = addr + size_B;
+   if (agx_va_overlaps_runtime_graph_hole(dev->chip, addr, size_B) ||
+       agx_va_overlaps_runtime_graph_hole(dev->chip, guard_addr,
+                                          dev->guard_size)) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   struct drm_asahi_gem_bind_op ops[2] = {
+      {
+         .flags = flags,
+         .handle = bo ? bo->uapi_handle : 0,
+         .offset = offset_B,
+         .range = size_B,
+         .addr = addr,
+      },
+      {
+         .flags = DRM_ASAHI_BIND_READ,
+         .handle = dev->zero_bo->uapi_handle,
+         .offset = 0,
+         .range = dev->guard_size,
+         .addr = guard_addr,
+      },
+   };
+
+   int ret = dev->ops.bo_bind(dev, ops, ARRAY_SIZE(ops));
+   if (!ret) {
+      if (is_ro)
+         va->ro_guard_bound = true;
+      else
+         va->guard_bound = true;
+   }
+   return ret;
+}
+
+/*
+ * Map dev->zero_bo read-only over the trailing dev->guard_size bytes of `va`
+ * (and optionally its +sparse_ro_offset read-only shadow) in one VM_BIND.
+ */
+int
+agx_va_bind_zero_guard(struct agx_device *dev, struct agx_va *va, bool with_ro)
+{
+   if (!agx_va_needs_zero_guard(dev, va))
+      return 0;
+
+   assert((dev->guard_size % 16384) == 0 && "alignment required");
+
+   const uint64_t bound_size_B = va->size_B - dev->guard_size;
+   const uint64_t rw_guard = va->addr + bound_size_B;
+   const bool do_ro = with_ro && !(va->flags & AGX_VA_EXTRA);
+
+   if (agx_va_overlaps_runtime_graph_hole(dev->chip, rw_guard,
+                                          dev->guard_size)) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   struct drm_asahi_gem_bind_op ops[2];
+   uint32_t count = 0;
+
+   ops[count++] = (struct drm_asahi_gem_bind_op){
+      .flags = DRM_ASAHI_BIND_READ,
+      .handle = dev->zero_bo->uapi_handle,
+      .offset = 0,
+      .range = dev->guard_size,
+      .addr = rw_guard,
+   };
+
+   if (do_ro) {
+      const uint64_t ro_guard = agx_rw_addr_to_ro(dev, va->addr) + bound_size_B;
+      if (agx_va_overlaps_runtime_graph_hole(dev->chip, ro_guard,
+                                             dev->guard_size)) {
+         errno = EINVAL;
+         return -1;
+      }
+      ops[count++] = (struct drm_asahi_gem_bind_op){
+         .flags = DRM_ASAHI_BIND_READ,
+         .handle = dev->zero_bo->uapi_handle,
+         .offset = 0,
+         .range = dev->guard_size,
+         .addr = ro_guard,
+      };
+   }
+
+   int ret = dev->ops.bo_bind(dev, ops, count);
+   if (!ret) {
+      va->guard_bound = true;
+      if (do_ro)
+         va->ro_guard_bound = true;
+   }
+   return ret;
+}
+
+/*
  * Metal's HAL200 render context is six independently allocated resources.
  * The first five are 32 KiB and the last is 48 KiB.  Each resource has a
  * compact high mapping and an identity low alias in the render VM:
@@ -478,7 +593,8 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       bind |= DRM_ASAHI_BIND_WRITE;
    }
 
-   ret = agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0, bind);
+   ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
+                                bind, false);
    if (ret) {
       int32_t vm_error = 0;
 
@@ -598,7 +714,8 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
    if (!(flags & AGX_BO_READONLY))
       bind |= DRM_ASAHI_BIND_WRITE;
 
-   if (agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0, bind)) {
+   if (agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0, bind,
+                              false)) {
       int err = errno;
       agx_bo_free(dev, bo);
       errno = err;
@@ -730,8 +847,9 @@ agx_bo_import(struct agx_device *dev, int fd)
          bo->uapi_handle = bo->handle;
       }
 
-      ret = agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0,
-                        DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+      ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
+                                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+                                   false);
       if (ret) {
          fprintf(stderr, "import failed: Could not bind BO at 0x%llx\n",
                  (long long)bo->va->addr);
@@ -1064,7 +1182,9 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
       agx_bo_unreference(dev, dev->usc_base_bo);
       agx_bo_unreference(dev, dev->g17p_render_context_bo);
       agx_bo_unreference(dev, dev->scratch_bo);
+      agx_bo_cache_evict_all(dev);
       agx_bo_unreference(dev, dev->zero_bo);
+      dev->zero_bo = NULL;
       if (initialized & AGX_INIT_PRINTF)
          u_printf_destroy(&dev->printf);
       agx_bo_cache_evict_all(dev);
@@ -1788,8 +1908,10 @@ agx_close_device(struct agx_device *dev)
          dev, ARRAY_SIZE(agx_g17p_render_context_low_slots));
    }
    agx_bo_unreference(dev, dev->g17p_render_context_bo);
-   agx_bo_unreference(dev, dev->zero_bo);
    agx_bo_unreference(dev, dev->scratch_bo);
+   agx_bo_cache_evict_all(dev);
+   agx_bo_unreference(dev, dev->zero_bo);
+   dev->zero_bo = NULL;
    u_printf_destroy(&dev->printf);
    agx_bo_cache_evict_all(dev);
    util_sparse_array_finish(&dev->bo_map);

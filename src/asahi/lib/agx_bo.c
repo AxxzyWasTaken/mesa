@@ -737,8 +737,9 @@ agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
 
    int ret = 0;
    if (!p_atomic_read(&bo->ro_shadow_bound)) {
-      ret = agx_bo_bind(dev, bo, agx_rw_addr_to_ro(dev, bo->va->addr),
-                        bo->size, 0, DRM_ASAHI_BIND_READ);
+      ret = agx_bo_bind_with_guard(dev, bo, bo->va,
+                                   agx_rw_addr_to_ro(dev, bo->va->addr),
+                                   bo->size, 0, DRM_ASAHI_BIND_READ, true);
       if (!ret)
          p_atomic_set(&bo->ro_shadow_bound, true);
    }

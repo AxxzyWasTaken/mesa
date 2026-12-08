@@ -113,6 +113,12 @@ agx_virtio_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->prime_fd = -1;
    bo->va = va;
    bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, handle);
+
+   if (agx_va_needs_zero_guard(dev, bo->va) &&
+       agx_va_bind_zero_guard(dev, bo->va, false)) {
+      agx_bo_free(dev, bo);
+      return NULL;
+   }
    return bo;
 }
 

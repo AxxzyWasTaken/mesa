@@ -144,6 +144,11 @@ typedef struct {
 
 int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                 size_t size_B, uint64_t offset_B, uint32_t flags);
+int agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
+                           struct agx_va *va, uint64_t addr, size_t size_B,
+                           uint64_t offset_B, uint32_t flags, bool is_ro);
+int agx_va_bind_zero_guard(struct agx_device *dev, struct agx_va *va,
+                           bool with_ro);
 
 int agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo,
                         uint32_t *handle);
@@ -575,6 +580,15 @@ agx_has_soft_fault(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_SOFT_FAULTS) &&
           !(dev->debug & AGX_DBG_NOSOFT);
+}
+
+static inline bool
+agx_va_needs_zero_guard(const struct agx_device *dev, const struct agx_va *va)
+{
+   return dev && va && !agx_has_soft_fault(dev) && dev->zero_bo &&
+          dev->guard_size > 0 && dev->zero_bo->size >= dev->guard_size &&
+          dev->ops.bo_bind && !(va->flags & AGX_VA_USC) &&
+          va->size_B > dev->guard_size;
 }
 
 /* The kernel refuses render commands on this device (for example G14 on GPU
