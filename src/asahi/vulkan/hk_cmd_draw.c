@@ -4352,13 +4352,19 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
    const unsigned max_samples_per_tile =
       agx_chip_native_agx3(dev->dev.chip) ? 2048 : 0;
 
-   /* A kernel that admits 48 KiB tile buffers lets a 4x layout of 24-byte
-    * samples take 32x16 tiles instead of 16x16, with every target resident.
-    * Take the larger budget for that shape only. Elsewhere it would mostly
-    * keep more targets of a spilling layout resident, in shapes the native
-    * background and end-of-tile programs refuse: eight 2x RGBA32 targets
-    * would keep six, and they take four.
-    */
+   const struct agx_tilebuffer_layout narrow =
+      agx_build_tilebuffer_layout_with_limits_resident(
+         formats, count, samples, layered, max_sample_size_B,
+         imageblock ? AGX_NATIVE_TILE_BUFFER_BYTES : 0, max_samples_per_tile,
+         resident_mask);
+
+   /* A kernel that admits 48 KiB tile buffers lets non-spilling 1x G-buffers
+    * (40-48 B/px) keep 32x32 tiles instead of 32x16, and 2x/4x passes keep
+    * larger tiles (e.g. 2x 24 B/px at 32x32, 4x 24 B/px at 32x16), cutting
+    * tile count in half. Only take the larger budget when nothing spills and
+    * the tile actually grows; spilling layouts keep 32 KiB so native BG/EOT
+    * programs keep their supported resident target counts (e.g. eight 2x
+    * RGBA32 targets keep four resident, not six). */
    if (imageblock &&
        (dev->dev.params.features & DRM_ASAHI_FEATURE_TILE_BUFFER_48K)) {
       const struct agx_tilebuffer_layout wide =
@@ -4366,15 +4372,11 @@ hk_tilebuffer_layout(const struct hk_device *dev, const VkFormat *vk_formats,
             formats, count, samples, layered, max_sample_size_B,
             AGX_NATIVE_TILE_BUFFER_48K_BYTES, max_samples_per_tile,
             resident_mask);
-      if (wide.nr_samples == 4 && wide.tile_size == 32 * 16 &&
-          !agx_tilebuffer_spills(&wide))
+      if (!agx_tilebuffer_spills(&wide) && wide.tile_size > narrow.tile_size)
          return wide;
    }
 
-   return agx_build_tilebuffer_layout_with_limits_resident(
-      formats, count, samples, layered, max_sample_size_B,
-      imageblock ? AGX_NATIVE_TILE_BUFFER_BYTES : 0, max_samples_per_tile,
-      resident_mask);
+   return narrow;
 }
 
 /* M5 compressed multisample colour attachments stay in the tilebuffer: a
