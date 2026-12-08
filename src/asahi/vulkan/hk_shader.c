@@ -2995,22 +2995,31 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
  * for bounded global addressing or whose offsets only became adjacent after CSE
  * and algebraic optimization.
  *
- * Fault-safety without soft faults (100% branchless):
+ * Fault-safety without soft faults:
  * - Unbounded loads: emit one vector load at base + u2u64(x).
  * - Bounded loads where only nullDescriptor requires bounds checking
  *   (robustness == DISABLED): check whole_valid = (x < usub_sat(bound, total_B - 1))
  *   once and redirect out-of-bounds loads to AGX_ZERO_PAGE_ADDRESS. Every byte
  *   read on the valid path lies strictly in [base, base + bound).
- * - Bounded loads under robustBufferAccess / robustBufferAccess2: without soft
- *   faults we enforce minStorageBufferOffsetAlignment = 16 and
- *   minUniformBufferOffsetAlignment = 64, and every buffer BO is mapped in
- *   16 KiB UAT pages. When total_B is a power of two <= 16 and x is statically
- *   proven aligned to total_B (whenever x < bound), [base + x, base + x + total_B)
- *   lies wholly within one mapped 16 KiB page. We check any_valid = (x < bound)
- *   once, redirect OOB to AGX_ZERO_PAGE_ADDRESS, and mask each element
- *   branchlessly against rem = usub_sat(bound, x). Non-page-aligned runs are
- *   trimmed to the largest page-safe power-of-two width (or left scalar), so no
- *   merged load can ever cross an unmapped page.
+ * - Bounded loads under robustBufferAccess / robustBufferAccess2:
+ *   minStorageBufferOffsetAlignment = 4 and minUniformBufferOffsetAlignment = 64,
+ *   and every buffer BO is mapped in 16 KiB UAT pages. When total_B is a power
+ *   of two <= 16 and x is statically proven aligned to total_B (whenever
+ *   x < bound):
+ *   * If total_B <= base_align (all 4/8/16 B UBO loads and 4 B SSBO loads),
+ *     [base + x, base + x + total_B) lies wholly within one mapped 16 KiB page.
+ *     We check any_valid = (x < bound) once, redirect OOB to
+ *     AGX_ZERO_PAGE_ADDRESS, and mask each element branchlessly against
+ *     rem = usub_sat(bound, x).
+ *   * If total_B > base_align (8 B or 16 B SSBO loads on a 4 B-aligned base),
+ *     a partial-OOB load could cross into an unmapped page, so we guard the
+ *     merged vector load with whole_valid = (x < usub_sat(bound, total_B - 1))
+ *     (every byte strictly inside [0, bound), 100% page-safe at any alignment),
+ *     with a cold scalar-tail branch only for the rare partial-OOB boundary
+ *     usub_sat(bound, total_B - 1) <= x < bound (completely OOB lanes skip the
+ *     scalar tail via x < bound and produce 0).
+ *   Non-aligned runs are trimmed to the largest aligned power-of-two width (or
+ *   left scalar) to avoid control-flow bloat in inner loops.
  */
 static struct m5_bounded_offset
 g16_bounded_offset(nir_scalar s, unsigned depth, nir_def **unsat_base_out,
@@ -3355,17 +3364,27 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                                VkPipelineRobustnessBufferBehaviorEXT ubo_robust)
 {
    bool any = false;
-   struct util_dynarray reads, planned, replacements;
+   struct util_dynarray blocks, reads, planned, replacements;
+   util_dynarray_init(&blocks, NULL);
    util_dynarray_init(&reads, NULL);
    util_dynarray_init(&planned, NULL);
    util_dynarray_init(&replacements, NULL);
    struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_function_impl(impl, nir) {
       bool progress = false;
+      bool emitted_cf = false;
       nir_index_ssa_defs(impl);
       nir_index_instrs(impl);
 
-      nir_foreach_block(block, impl) {
+      /* Snapshot original blocks before Phase 2 can split them with a cold
+       * partial-OOB scalar-tail branch so newly created blocks are not
+       * revisited in the same pass. */
+      util_dynarray_clear(&blocks);
+      nir_foreach_block(block, impl)
+         util_dynarray_append(&blocks, block);
+
+      util_dynarray_foreach(&blocks, nir_block *, block_ptr) {
+         nir_block *block = *block_ptr;
          util_dynarray_clear(&reads);
          util_dynarray_clear(&planned);
          util_dynarray_clear(&replacements);
@@ -3564,7 +3583,10 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                   rob != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
                const bool pow2_size =
                   total_B == 4 || total_B == 8 || total_B == 16;
-               const bool page_safe = pow2_size && u->page_safe;
+               const unsigned base_align =
+                  constant ? HK_MIN_UBO_ALIGNMENT : HK_MIN_SSBO_ALIGNMENT;
+               const bool aligned_pow2 = pow2_size && u->page_safe;
+               const bool page_safe = aligned_pow2 && total_B <= base_align;
 
                if (!needs_per_component) {
                   nir_def *adj_bound =
@@ -3606,6 +3628,72 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                      elems[j] =
                         bounds_check(&b, elems[j], nir_imm_int(&b, need), rem);
                   }
+               } else if (aligned_pow2) {
+                  /* total_B > base_align (e.g. 8 B / 16 B SSBO load on a
+                   * 4 B-aligned descriptor): guard the merged vector load on
+                   * whole_valid so every accessed byte lies inside [0, bound)
+                   * and cannot cross an unmapped page, with a cold scalar-tail
+                   * branch only when usub_sat(bound, total_B - 1) <= x < bound.
+                   * Strip ACCESS_CAN_SPECULATE so later passes never hoist
+                   * these guarded loads out of the bounds branch. */
+                  const enum gl_access_qualifier guarded_access =
+                     access & ~ACCESS_CAN_SPECULATE;
+                  nir_def *adj_bound = nir_usub_sat(
+                     &b, r[i].w.bound, nir_imm_int(&b, total_B - 1));
+                  nir_def *whole_valid = nir_ult(&b, x, adj_bound);
+                  nir_def *fast_elems[16], *slow_elems[16], *tail_elems[16];
+
+                  nir_if *nif = nir_push_if(&b, whole_valid);
+                  {
+                     nir_def *fast_addr =
+                        nir_iadd(&b, r[i].w.base, nir_u2u64(&b, x));
+                     nir_def *fast_v = g16_emit_global_load(
+                        &b, constant, load_comps, load_bits, fast_addr,
+                        align_mul, align_offset, guarded_access);
+                     g16_unpack_elements(&b, fast_v, load_bits, bit_size, count,
+                                         fast_elems);
+                  }
+                  nir_push_else(&b, nif);
+                  {
+                     nir_def *zero = nir_imm_zero(&b, 1, bit_size);
+                     nir_def *any_valid = nir_ult(&b, x, r[i].w.bound);
+                     nir_if *tail_if = nir_push_if(&b, any_valid);
+                     {
+                        /* Here usub_sat(bound, total_B - 1) <= x < bound, so
+                         * rem = bound - x satisfies 1 <= rem <= total_B - 1.
+                         * Lane count - 1 needs total_B > rem and is always 0. */
+                        nir_def *rem = nir_isub(&b, r[i].w.bound, x);
+                        nir_def *base_x =
+                           nir_iadd(&b, r[i].w.base, nir_u2u64(&b, x));
+                        for (unsigned j = 0; j < count - 1; j++) {
+                           const uint32_t need = (j + 1) * elem_B;
+                           nir_def *lane_addr =
+                              j ? nir_iadd_imm(&b, base_x, j * elem_B) : base_x;
+                           if (need == 1) {
+                              tail_elems[j] = g16_emit_global_load(
+                                 &b, constant, 1, bit_size, lane_addr, elem_B,
+                                 0, guarded_access);
+                           } else {
+                              nir_def *ok =
+                                 nir_uge(&b, rem, nir_imm_int(&b, need));
+                              nir_def *addr_j = nir_bcsel(
+                                 &b, ok, lane_addr,
+                                 nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
+                              tail_elems[j] = g16_emit_global_load(
+                                 &b, constant, 1, bit_size, addr_j, elem_B, 0,
+                                 guarded_access);
+                           }
+                        }
+                     }
+                     nir_pop_if(&b, tail_if);
+                     for (unsigned j = 0; j < count - 1; j++)
+                        slow_elems[j] = nir_if_phi(&b, tail_elems[j], zero);
+                     slow_elems[count - 1] = zero;
+                  }
+                  nir_pop_if(&b, nif);
+                  for (unsigned j = 0; j < count; j++)
+                     elems[j] = nir_if_phi(&b, fast_elems[j], slow_elems[j]);
+                  emitted_cf = true;
                } else {
                   /* Non-page-aligned (e.g. 2B-aligned q6_K or 12B load): keep
                    * the scalar loads untouched to avoid control-flow bloat in
@@ -3628,12 +3716,15 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
             nir_def_replace(&rep->load->def, rep->word);
          }
       }
-      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+      any |= nir_progress(progress, impl,
+                          emitted_cf ? nir_metadata_none
+                                     : nir_metadata_control_flow);
    }
    _mesa_hash_table_destroy(ranges, NULL);
    util_dynarray_fini(&replacements);
    util_dynarray_fini(&planned);
    util_dynarray_fini(&reads);
+   util_dynarray_fini(&blocks);
    return any;
 }
 

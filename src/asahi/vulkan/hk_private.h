@@ -20,16 +20,20 @@
 #define HK_MAX_PUSH_SIZE                 256
 #define HK_MAX_DYNAMIC_BUFFERS           64
 #define HK_MAX_RTS                       8
-#define HK_MIN_SSBO_ALIGNMENT               4
-#define HK_MIN_SSBO_ALIGNMENT_NO_SOFT_FAULT 16
-#define HK_MIN_TEXEL_BUFFER_ALIGNMENT       16
-#define HK_MIN_UBO_ALIGNMENT                64
+#define HK_MIN_SSBO_ALIGNMENT            4
+#define HK_MIN_TEXEL_BUFFER_ALIGNMENT    16
+#define HK_MIN_UBO_ALIGNMENT             64
 
 static inline uint32_t
 hk_min_ssbo_alignment(const struct agx_device *dev)
 {
-   return agx_has_soft_fault(dev) ? HK_MIN_SSBO_ALIGNMENT
-                                  : HK_MIN_SSBO_ALIGNMENT_NO_SOFT_FAULT;
+   /* Keep 4-byte SSBO alignment on both soft-fault and hard-fault targets so
+    * D3D12/vkd3d-proton stays on its native descriptor-buffer / zero-offset
+    * path. On !soft_fault targets, hk_nir_g16_merge_bounded_loads() guards
+    * robust merged SSBO loads wider than HK_MIN_SSBO_ALIGNMENT with
+    * whole_valid + a cold scalar tail so no load can cross an unmapped page. */
+   (void)dev;
+   return HK_MIN_SSBO_ALIGNMENT;
 }
 #define HK_MAX_VIEWPORTS                 16
 /* The largest per-descriptor stride any binding can take. G17P storage images

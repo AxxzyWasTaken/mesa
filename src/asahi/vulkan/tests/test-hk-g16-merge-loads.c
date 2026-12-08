@@ -13,19 +13,43 @@
 
 struct shader_counts {
    unsigned load_global;
+   unsigned load_global_vec;
    unsigned load_global_max_comps;
    unsigned load_global_max_bits;
+   unsigned load_global_speculate;
    unsigned load_global_const;
    unsigned load_global_const_max_comps;
    unsigned load_global_const_off;
    unsigned load_global_bounded;
+   unsigned load_global_const_bounded;
+   unsigned if_count;
 };
+
+static unsigned
+count_ifs_in_list(struct exec_list *cf_list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n++;
+         n += count_ifs_in_list(&nif->then_list);
+         n += count_ifs_in_list(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         n += count_ifs_in_list(&loop->body);
+         n += count_ifs_in_list(&loop->continue_list);
+      }
+   }
+   return n;
+}
 
 static struct shader_counts
 count_ops(nir_shader *nir)
 {
    struct shader_counts c = {0};
    nir_foreach_function_impl(impl, nir) {
+      c.if_count += count_ifs_in_list(&impl->body);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -33,10 +57,14 @@ count_ops(nir_shader *nir)
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_load_global) {
                c.load_global++;
+               if (intr->num_components > 1)
+                  c.load_global_vec++;
                if (intr->num_components > c.load_global_max_comps)
                   c.load_global_max_comps = intr->num_components;
                if (intr->def.bit_size > c.load_global_max_bits)
                   c.load_global_max_bits = intr->def.bit_size;
+               if (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE)
+                  c.load_global_speculate++;
             } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
                c.load_global_const++;
                if (intr->num_components > c.load_global_const_max_comps)
@@ -45,6 +73,8 @@ count_ops(nir_shader *nir)
                c.load_global_const_off++;
             } else if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
                c.load_global_bounded++;
+            } else if (intr->intrinsic == nir_intrinsic_load_global_constant_bounded) {
+               c.load_global_const_bounded++;
             }
          }
       }
@@ -402,7 +432,9 @@ test_bounded_rejects_wrapping_iadd(void)
 }
 
 /* Positive bounded case: 16B-aligned uadd_sat structured-buffer loads under
- * robustBufferAccess2 merge into one 4x32-bit load_global. */
+ * robustBufferAccess2 with 4B minStorageBufferOffsetAlignment merge into one
+ * whole_valid 4x32-bit fast load + cold partial-OOB scalar tail (3 scalar loads
+ * for lanes 0..2; lane 3 is guaranteed OOB when !whole_valid). */
 static void
 test_bounded_merges_aligned_uadd_sat_vec4(void)
 {
@@ -419,7 +451,8 @@ test_bounded_merges_aligned_uadd_sat_vec4(void)
       nir_def *off = j ? nir_uadd_sat(&b, x, nir_imm_int(&b, j * 4)) : x;
       l[j] = nir_load_global_bounded(&b, 1, 32, base, off, size,
                                      .align_mul = j == 0 ? 16 : 4,
-                                     .access = ACCESS_CAN_REORDER);
+                                     .access = ACCESS_CAN_REORDER |
+                                               ACCESS_CAN_SPECULATE);
    }
    store_at(&b, 0x200000000ull, nir_vec4(&b, l[0], l[1], l[2], l[3]));
 
@@ -429,8 +462,11 @@ test_bounded_merges_aligned_uadd_sat_vec4(void)
 
    struct shader_counts c = count_ops(b.shader);
    CHECK(c.load_global_bounded == 0);
-   CHECK(c.load_global == 1);
+   CHECK(c.load_global_vec == 1);
+   CHECK(c.load_global == 4); /* 1 vec4 fast load + 3 cold scalar tail loads */
    CHECK(c.load_global_max_comps == 4);
+   CHECK(c.if_count == 2); /* whole_valid + cold any_valid */
+   CHECK(c.load_global_speculate == 0);
    ralloc_free(b.shader);
 }
 
@@ -531,10 +567,127 @@ test_bounded_rejects_saturated_add_under_wrapping_arith(void)
 
       struct shader_counts c = count_ops(b.shader);
       CHECK(c.load_global_bounded == 0);
-      CHECK(c.load_global == 1);
+      CHECK(c.load_global_vec == 1);
+      CHECK(c.load_global == 4);
       CHECK(c.load_global_max_comps == 4);
+      CHECK(c.if_count == 2);
       ralloc_free(b.shader);
    }
+}
+
+/* Bounded UBO loads have 64 B base alignment (HK_MIN_UBO_ALIGNMENT), so 16 B
+ * aligned UBO loads remain 100% branchless (total_B <= 64). */
+static void
+test_bounded_ubo_stays_branchless_vec4(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "g16_bounded_ubo_vec4");
+   nir_def *base = make_input_u64(&b, 0);
+   nir_def *idx = make_input_u32(&b, 8);
+   nir_def *size = make_input_u32(&b, 12);
+   nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+   nir_def *l[4];
+   for (unsigned j = 0; j < 4; j++) {
+      nir_def *off = j ? nir_uadd_sat(&b, x, nir_imm_int(&b, j * 4)) : x;
+      l[j] = nir_load_global_constant_bounded(&b, 1, 32, base, off, size,
+                                              .align_mul = j == 0 ? 16 : 4,
+                                              .access = ACCESS_CAN_REORDER);
+   }
+   store_at(&b, 0x200000000ull, nir_vec4(&b, l[0], l[1], l[2], l[3]));
+
+   CHECK(run_g16_merge(b.shader,
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+   nir_validate_shader(b.shader, "g16_bounded_ubo_vec4");
+
+   struct shader_counts c = count_ops(b.shader);
+   CHECK(c.load_global_const_bounded == 0);
+   CHECK(c.load_global_const == 4); /* 3 inputs + 1 branchless vec4 */
+   CHECK(c.load_global_const_max_comps == 4);
+   CHECK(c.if_count == 0);
+   ralloc_free(b.shader);
+}
+
+/* 4 B total SSBO loads (2x16-bit at 4B-aligned offset) satisfy
+ * total_B <= HK_MIN_SSBO_ALIGNMENT (4) and remain branchless. */
+static void
+test_bounded_ssbo_4b_stays_branchless(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "g16_bounded_ssbo_4b");
+   nir_def *base = make_input_u64(&b, 0);
+   nir_def *idx = make_input_u32(&b, 8);
+   nir_def *size = make_input_u32(&b, 12);
+   nir_def *x = nir_ishl_imm(&b, idx, 2);
+
+   nir_def *l0 = nir_load_global_bounded(&b, 1, 16, base, x, size,
+                                         .align_mul = 4,
+                                         .access = ACCESS_CAN_REORDER);
+   nir_def *l1 = nir_load_global_bounded(&b, 1, 16, base,
+                                         nir_uadd_sat(&b, x, nir_imm_int(&b, 2)),
+                                         size, .align_mul = 2,
+                                         .access = ACCESS_CAN_REORDER);
+   store_at(&b, 0x200000000ull, nir_vec2(&b, nir_u2u32(&b, l0), nir_u2u32(&b, l1)));
+
+   CHECK(run_g16_merge(b.shader,
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+   nir_validate_shader(b.shader, "g16_bounded_ssbo_4b");
+
+   struct shader_counts c = count_ops(b.shader);
+   CHECK(c.load_global_bounded == 0);
+   CHECK(c.load_global == 1);
+   CHECK(c.load_global_max_comps == 2);
+   CHECK(c.load_global_max_bits == 16);
+   CHECK(c.if_count == 0);
+   ralloc_free(b.shader);
+}
+
+/* Multiple 8 B / 16 B robust SSBO merge units in the same block must each emit
+ * valid whole_valid + cold scalar-tail control flow without revisiting split
+ * blocks or corrupting dominance. */
+static void
+test_bounded_ssbo_multiple_units_in_block(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "g16_bounded_multi_ssbo");
+   nir_def *base = make_input_u64(&b, 0);
+   nir_def *idx = make_input_u32(&b, 8);
+   nir_def *size = make_input_u32(&b, 12);
+   nir_def *x = nir_ishl_imm(&b, idx, 5);
+
+   /* Emit the higher-offset 8B pair first, then the lower-offset 16B quad so
+    * Phase 2's sorted merge order differs from instruction order. */
+   nir_def *hi0 = nir_load_global_bounded(&b, 1, 32, base,
+                                          nir_uadd_sat(&b, x, nir_imm_int(&b, 16)),
+                                          size, .align_mul = 8,
+                                          .access = ACCESS_CAN_REORDER);
+   nir_def *hi1 = nir_load_global_bounded(&b, 1, 32, base,
+                                          nir_uadd_sat(&b, x, nir_imm_int(&b, 20)),
+                                          size, .align_mul = 4,
+                                          .access = ACCESS_CAN_REORDER);
+   nir_def *lo[4];
+   for (unsigned j = 0; j < 4; j++) {
+      nir_def *off = j ? nir_uadd_sat(&b, x, nir_imm_int(&b, j * 4)) : x;
+      lo[j] = nir_load_global_bounded(&b, 1, 32, base, off, size,
+                                      .align_mul = j == 0 ? 16 : 4,
+                                      .access = ACCESS_CAN_REORDER);
+   }
+   store_at(&b, 0x200000000ull, nir_vec4(&b, lo[0], lo[1], lo[2], lo[3]));
+   store_at(&b, 0x200000010ull, nir_vec2(&b, hi0, hi1));
+
+   CHECK(run_g16_merge(b.shader,
+                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+   nir_validate_shader(b.shader, "g16_bounded_multi_ssbo");
+
+   struct shader_counts c = count_ops(b.shader);
+   CHECK(c.load_global_bounded == 0);
+   CHECK(c.load_global_vec == 2); /* 1 vec4 + 1 vec2 */
+   CHECK(c.load_global == 6); /* (1 + 3) + (1 + 1) */
+   CHECK(c.if_count == 4);
+   ralloc_free(b.shader);
 }
 
 int
@@ -551,5 +704,8 @@ main(void)
    test_bounded_rejects_wrapping_iadd();
    test_bounded_merges_aligned_uadd_sat_vec4();
    test_bounded_rejects_saturated_add_under_wrapping_arith();
+   test_bounded_ubo_stays_branchless_vec4();
+   test_bounded_ssbo_4b_stays_branchless();
+   test_bounded_ssbo_multiple_units_in_block();
    return 0;
 }
