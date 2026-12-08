@@ -21308,10 +21308,34 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   const uint8_t dirty_mask = desc->root_change.dirty_mask;
    const bool dyn_moved =
       dyn->generation != fast->dyn_generation ||
       vk_dynamic_graphics_state_any_dirty(dyn);
+
+   /* Flush pending push descriptors inline when descriptor rebind is armed so
+    * push-descriptor root CBV updates stay on the fast direct-draw path. */
+   if (unlikely(desc->push_dirty != 0)) {
+      if (!fast->desc_rebind_ready || dyn_moved ||
+          (desc->root_change.dirty_mask & HK_ROOT_DIRTY_BLEND_CONST) ||
+          cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
+          gfx->root != fast->root || cmd->sync.epoch != fast->sync_epoch ||
+          hk_sync_xfer_pending(&cmd->sync) ||
+          ((gfx->dirty & ~HK_DIRTY_VB) | gfx->shaders_dirty |
+           gfx->linked_dirty) != 0 ||
+          cmd->in_meta || cmd->state.conditional.active ||
+          gfx->occlusion.pending_pool != NULL ||
+          gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
+          gfx->xfb_enabled || desc->root.draw.pipeline_stats_flags != 0 ||
+          gfx->prims_generated_query[0] != 0 || cs->m5_ordered ||
+          dev->frame_anatomy || vk_command_buffer_has_error(&cmd->vk) ||
+          !hk_agx3_push_dirty_flushable(desc))
+         return false;
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      if (unlikely(vk_command_buffer_has_error(&cmd->vk)))
+         return false;
+   }
+
+   const uint8_t dirty_mask = desc->root_change.dirty_mask;
    const bool vb_dirty =
       (gfx->dirty & HK_DIRTY_VB) != 0 ||
       gfx->vertex_buffer_generation != fast->vertex_buffer_generation;
@@ -21335,15 +21359,11 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       need_desc_rebind && fast->desc_rebind_ready && !dyn_moved &&
       !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST);
 
-   /* Pushed descriptor sets are uploaded, and non_dynbuf_generation advanced,
-    * only when hk_draw_impl() flushes them. A pending push must take that
-    * path, or the draw reads the previously uploaded set. */
    if (unlikely(cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
                 (dyn_moved && (!fast->is_native_agx3 ||
                                !vk_dynamic_graphics_state_any_dirty(dyn) ||
                                !hk_dyn_g17p_fast_dirty(dyn))) ||
                 (need_desc_rebind && !desc_rebind_allowed) ||
-                desc->push_dirty != 0 ||
                 gfx->root != fast->root ||
                 cmd->sync.epoch != fast->sync_epoch ||
                 hk_sync_xfer_pending(&cmd->sync) ||

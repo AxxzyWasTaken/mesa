@@ -3174,6 +3174,7 @@ struct hk_g17p_compute_launch_cache {
    uint32_t root_range_mask;
    uint32_t push_range_mask;
    uint32_t set_range_mask;
+   uint32_t buffer_range_mask;
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
    const void *loader;
@@ -3184,6 +3185,7 @@ struct hk_g17p_compute_launch_cache {
    struct agx3_compute_program launch;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
+   uint16_t buf_desc_offsets[HK_G17P_COMPUTE_MAX_RANGES];
    uint32_t set_offsets[HK_G17P_COMPUTE_MAX_RANGES];
 };
 
@@ -5574,6 +5576,16 @@ hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
 
 void hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
                                           struct hk_descriptor_state *desc);
+
+static inline bool
+hk_agx3_push_dirty_flushable(const struct hk_descriptor_state *desc)
+{
+   u_foreach_bit(set_idx, desc->push_dirty) {
+      if (unlikely(desc->push[set_idx] == NULL))
+         return false;
+   }
+   return true;
+}
 void hk_flush_oq_merges(struct hk_cmd_buffer *cmd);
 void hk_release_oq_segments(struct hk_cmd_buffer *cmd);
 
@@ -5653,6 +5665,9 @@ hk_g17p_dma_set_base_from_index(const struct hk_cmd_buffer *cmd, int8_t set_idx)
 }
 
 struct agx3_ioto_uniform_range;
+bool hk_g17p_dma_buffer_in(const struct hk_descriptor_state *desc, int set,
+                           unsigned descriptor_B,
+                           struct hk_buffer_address *buffer);
 bool hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
                         const struct hk_shader *s, uint64_t root_ptr,
                         struct agx3_ioto_uniform_range *ranges,

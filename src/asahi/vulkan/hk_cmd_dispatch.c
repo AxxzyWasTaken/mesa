@@ -1244,8 +1244,10 @@ struct hk_g17p_compute_range_meta {
    uint32_t root_range_mask;
    uint32_t push_range_mask;
    uint32_t set_range_mask;
+   uint32_t buffer_range_mask;
    bool has_non_fast_dma;
    uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
+   uint16_t buf_desc_offsets[HK_G17P_COMPUTE_MAX_RANGES];
    uint32_t set_offsets[HK_G17P_COMPUTE_MAX_RANGES];
 };
 
@@ -1407,6 +1409,7 @@ hk_g17p_compute_uniform_ranges(
    uint32_t root_mask = BITFIELD_BIT(0);
    uint32_t push_mask = 0;
    uint32_t set_mask = 0;
+   uint32_t buffer_mask = 0;
    bool has_non_fast_dma = false;
    size_t count = 1;
    if (texture_pointers) {
@@ -1446,24 +1449,44 @@ hk_g17p_compute_uniform_ranges(
                   push_mask |= BITFIELD_BIT(i);
                } else if (sources[i] == HK_G17P_RANGE_SOURCE_SET) {
                   set_mask |= BITFIELD_BIT(i);
+               } else if (sources[i] == HK_G17P_RANGE_SOURCE_BUFFER) {
+                  buffer_mask |= BITFIELD_BIT(i);
                } else {
                   has_non_fast_dma = true;
                }
             }
-            if (!has_non_fast_dma && set_mask != 0) {
+            if (!has_non_fast_dma && (set_mask != 0 || buffer_mask != 0)) {
                assert(count - dma_start == dma_count);
                const unsigned dma_root_uniform = s->info.agx3_root_uniform;
                for (unsigned k = 0; k < dma_count; ++k) {
                   const size_t idx = dma_start + k;
-                  if (!(set_mask & BITFIELD_BIT(idx)))
-                     continue;
+                  const uint32_t bit = BITFIELD_BIT(idx);
                   const struct agx3_uniform_dma_span *span =
                      &s->b.info.agx3_uniform_dma[k];
-                  const unsigned set =
-                     (span->pointer - dma_root_uniform - 4) / 4;
-                  assert(set < HK_MAX_SETS);
-                  meta_out->set_ids[idx] = (uint8_t)set;
-                  meta_out->set_offsets[idx] = span->offset_B;
+                  if (set_mask & bit) {
+                     const unsigned set =
+                        (span->pointer - dma_root_uniform - 4) / 4;
+                     assert(set < HK_MAX_SETS);
+                     meta_out->set_ids[idx] = (uint8_t)set;
+                     meta_out->set_offsets[idx] = span->offset_B;
+                  } else if (buffer_mask & bit) {
+                     if (span->descriptor_B > UINT16_MAX) {
+                        has_non_fast_dma = true;
+                        buffer_mask = 0;
+                        break;
+                     }
+                     const uint8_t set =
+                        span->pointer == dma_root_uniform
+                           ? HK_G17P_LAUNCH_ROOT_SET
+                           : (uint8_t)((span->pointer - dma_root_uniform - 4) /
+                                       4);
+                     assert(set == HK_G17P_LAUNCH_ROOT_SET ||
+                            set < HK_MAX_SETS);
+                     meta_out->set_ids[idx] = set;
+                     meta_out->set_offsets[idx] = span->offset_B;
+                     meta_out->buf_desc_offsets[idx] =
+                        (uint16_t)span->descriptor_B;
+                  }
                }
             }
          }
@@ -1488,6 +1511,7 @@ hk_g17p_compute_uniform_ranges(
       meta_out->root_range_mask = root_mask;
       meta_out->push_range_mask = push_mask;
       meta_out->set_range_mask = set_mask;
+      meta_out->buffer_range_mask = buffer_mask;
       meta_out->has_non_fast_dma = has_non_fast_dma;
    }
    *range_count = count;
@@ -1611,7 +1635,8 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (likely(prev_same_shader)) {
       const bool same_np = !prev_np_changed;
       if ((cache->root_ptr == root_ptr || cache->root_range_mask == 0) &&
-          (same_np || (!cache->has_non_fast_dma && cache->set_range_mask == 0))) {
+          (same_np || (!cache->has_non_fast_dma && cache->set_range_mask == 0 &&
+                       cache->buffer_range_mask == 0))) {
          cache->non_push_generation = np_gen;
          *range_count_out = cache->range_count;
          *program_va_out = cache->launch.program_va;
@@ -1641,6 +1666,30 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                }
                const uint64_t addr =
                   set_base ? set_base + off_B : AGX_ZERO_PAGE_ADDRESS;
+               if (addr & 3) {
+                  patch_ranges_ok = false;
+                  break;
+               }
+               ranges[i].address = addr;
+            } else if (!same_np &&
+                       (cache->buffer_range_mask & BITFIELD_BIT(i))) {
+               struct hk_buffer_address buffer;
+               const int set =
+                  cache->set_ids[i] == HK_G17P_LAUNCH_ROOT_SET
+                     ? -1
+                     : (int)cache->set_ids[i];
+               const uint32_t off_B = cache->set_offsets[i];
+               const uint64_t req_B =
+                  (uint64_t)off_B + 2u * (uint64_t)ranges[i].size_halfs;
+               if (!hk_g17p_dma_buffer_in(desc, set,
+                                          cache->buf_desc_offsets[i],
+                                          &buffer) ||
+                   ALIGN_POT((uint64_t)buffer.size, 4) < req_B ||
+                   buffer.base_addr > UINT64_MAX - off_B) {
+                  patch_ranges_ok = false;
+                  break;
+               }
+               const uint64_t addr = buffer.base_addr + off_B;
                if (addr & 3) {
                   patch_ranges_ok = false;
                   break;
@@ -1722,7 +1771,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const bool promote_ind =
       prev_np_changed && !range_meta.has_non_fast_dma &&
-      range_meta.set_range_mask != 0 &&
+      (range_meta.set_range_mask != 0 || range_meta.buffer_range_mask != 0) &&
       !hk_g17p_ranges_overlap(ranges, range_count);
    const struct hk_g17p_loader *l =
       hk_g17p_loader_get_ex(dev, &linked->g17p_compute_templates, &desc,
@@ -1744,6 +1793,7 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cache->root_range_mask = range_meta.root_range_mask;
          cache->push_range_mask = range_meta.push_range_mask;
          cache->set_range_mask = range_meta.set_range_mask;
+         cache->buffer_range_mask = range_meta.buffer_range_mask;
          cache->s = s;
          cache->linked = linked;
          cache->loader = l;
@@ -1753,11 +1803,15 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cache->non_push_generation = np_gen;
          cache->launch = out->launch;
          memcpy(cache->ranges, ranges, range_count * sizeof(ranges[0]));
-         if (range_meta.set_range_mask) {
+         if (range_meta.set_range_mask || range_meta.buffer_range_mask) {
             memcpy(cache->set_ids, range_meta.set_ids,
                    range_count * sizeof(cache->set_ids[0]));
             memcpy(cache->set_offsets, range_meta.set_offsets,
                    range_count * sizeof(cache->set_offsets[0]));
+            if (range_meta.buffer_range_mask) {
+               memcpy(cache->buf_desc_offsets, range_meta.buf_desc_offsets,
+                      range_count * sizeof(cache->buf_desc_offsets[0]));
+            }
          }
          cmd->g17p_cs_cache_used = true;
       }
@@ -6452,6 +6506,7 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 
          const bool non_push_desc_safe =
             !cache->has_non_fast_dma &&
+            cache->buffer_range_mask == 0 &&
             !s->info.agx3_combined_sampler_valid &&
             !s->info.agx3_txf_texture_valid &&
             !s->info.agx3_storage_image_valid &&
@@ -6936,7 +6991,8 @@ hk_agx3_fast_direct_dispatch_repatch_root(
    if (fast->root_patch_ready && cmd->g17p_cs_cache.valid &&
        cmd->g17p_cs_cache.s == fast->s &&
        cmd->g17p_cs_cache.linked == fast->linked &&
-       (!non_push_changed || !cmd->g17p_cs_cache.has_non_fast_dma)) {
+       (!non_push_changed || (!cmd->g17p_cs_cache.has_non_fast_dma &&
+                              cmd->g17p_cs_cache.buffer_range_mask == 0))) {
       struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
       const struct hk_g17p_loader *l =
          (const struct hk_g17p_loader *)cache->loader;
@@ -7268,8 +7324,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 hk_cs_has_query_access(cs) ||
                 cs->timestamp.end.handle != 0 ||
                 cmd->sync.epoch != fast->sync_epoch ||
-                desc->push_dirty != 0 ||
-                (desc->non_push_generation != fast->non_push_generation &&
+                ((desc->push_dirty != 0 ||
+                  desc->non_push_generation != fast->non_push_generation) &&
                  !fast->desc_rebind_ready) ||
                 (cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags &
                  VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) !=
@@ -7335,6 +7391,14 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
             local_size[2] = reshaped[2];
          }
       }
+   }
+
+   if (unlikely(desc->push_dirty != 0)) {
+      if (!hk_agx3_push_dirty_flushable(desc))
+         return false;
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      if (unlikely(vk_command_buffer_has_error(&cmd->vk)))
+         return false;
    }
 
    if (unlikely(desc->generation != fast->root_generation ||
