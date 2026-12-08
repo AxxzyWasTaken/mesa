@@ -7801,11 +7801,50 @@ agx_lower_agx3_widening_int(agx_context *ctx)
       const bool agx3c_shifted =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          I->shift <= 4 && !I->src[0].neg && !I->src[1].neg;
+      const bool agx3b_shifted =
+         agx3b && !ctx->key->dev.emit_agx3d &&
+         I->shift >= 1 && I->shift <= 4 &&
+         I->src[0].type == AGX_INDEX_NORMAL &&
+         I->src[1].type == AGX_INDEX_NORMAL &&
+         I->src[0].size == AGX_SIZE_32 && !I->src[0].abs && !I->src[0].neg &&
+         I->src[1].size == AGX_SIZE_16 && !I->src[1].neg;
       if (I->op == AGX_OPCODE_IADD && !ctx->key->dev.emit_agx3d &&
-          (I->shift == 0 || agx3c_shifted) &&
+          (I->shift == 0 || agx3c_shifted || agx3b_shifted) &&
           I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL &&
           !(I->src[0].neg && I->src[1].neg))
          continue;
+
+      /* AGX3B natively encodes 32-bit IMAD/IMSUB with 16-bit half
+       * multiplicands (plain=sext, abs=zext) when the addend is absent (#0)
+       * or a 32-bit register (matching agx3_imad_encode). */
+      if (agx3b && !ctx->key->dev.emit_agx3d &&
+          I->op == AGX_OPCODE_IMAD && !I->saturate && I->shift == 0 &&
+          I->dest[0].size == AGX_SIZE_32) {
+         agx_index a = I->src[0], m = I->src[1], c = I->src[2];
+         if (a.type == AGX_INDEX_IMMEDIATE && m.type == AGX_INDEX_NORMAL) {
+            agx_index t = a;
+            a = m;
+            m = t;
+         }
+         const bool a_ok =
+            a.type == AGX_INDEX_NORMAL && !a.memory && !a.neg &&
+            agx_channels(a) == 1 &&
+            (a.size == AGX_SIZE_16 || (a.size == AGX_SIZE_32 && !a.abs));
+         const bool m_imm =
+            m.type == AGX_INDEX_IMMEDIATE && !m.abs && !m.neg &&
+            m.value <= 0xff;
+         const bool m_reg =
+            m.type == AGX_INDEX_NORMAL && !m.memory && !m.neg &&
+            agx_channels(m) == 1 &&
+            (m.size == AGX_SIZE_16 || (m.size == AGX_SIZE_32 && !m.abs));
+         const bool c_zero =
+            c.type == AGX_INDEX_IMMEDIATE && c.value == 0 && !c.abs && !c.neg;
+         const bool c_reg32 =
+            c.type == AGX_INDEX_NORMAL && !c.memory && !c.abs &&
+            c.size == AGX_SIZE_32 && agx_channels(c) == 1;
+         if (a_ok && (m_imm || m_reg) && (c_zero || c_reg32))
+            continue;
+      }
 
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
       agx_foreach_src(I, s) {
@@ -14491,8 +14530,13 @@ agx_nir_fuse_all_imul_adds(nir_shader *nir)
             for (unsigned i = 0; i < n_uses && ok; i++) {
                if (n_uses >= 2 &&
                    nir_src_is_const(nir_src_for_ssa(cuses[i].other))) {
-                  ok = false;
-                  break;
+                  uint64_t val =
+                     nir_src_as_uint(nir_src_for_ssa(cuses[i].other));
+                  uint64_t mask = BITFIELD64_MASK(bits);
+                  if (val <= 255 || ((-val) & mask) <= 255) {
+                     ok = false;
+                     break;
+                  }
                }
                for (unsigned j = 0; j < n_uses && ok; j++) {
                   if (i != j && cuses[i].top == cuses[j].top) {
@@ -15416,6 +15460,7 @@ pre_preamble:
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
    }
+   bool post_fuse_factored = false;
    do {
       progress = false;
 
@@ -15423,7 +15468,13 @@ pre_preamble:
          NIR_PASS(progress, nir, agx_nir_opt_narrow_u8_fadd_tree);
       NIR_PASS(progress, nir, agx_nir_fuse_algebraic_late);
       NIR_PASS(progress, nir, agx_nir_fuse_all_shift_adds);
-      NIR_PASS(progress, nir, agx_nir_fuse_all_imul_adds);
+      bool fused_imuls = false;
+      NIR_PASS(fused_imuls, nir, agx_nir_fuse_all_imul_adds);
+      progress |= fused_imuls;
+      if (fused_imuls && !post_fuse_factored) {
+         post_fuse_factored = true;
+         NIR_PASS(progress, nir, agx_nir_opt_factor_const_mul);
+      }
       if (agx2_late || byte_indices || m5)
          NIR_PASS(progress, nir, agx_nir_fuse_doubled_add);
       if (progress) {
@@ -18690,6 +18741,185 @@ m5_lower_predicated_load(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 
+/*
+ * Fuse single-use pure multiplies (`imad(a, b, #0)`) and pure shifts
+ * (`iadd(#0, x, shift=1..4)`) into a following same-block `iadd`/`isub`,
+ * cleaning up patterns exposed by rematerialization (`agx_remat_high_pressure_chains`)
+ * and late legalization.
+ */
+static bool
+agx_opt_fuse_imad_add(agx_context *ctx)
+{
+   const enum agx_isa_encoding enc = ctx->key ? ctx->key->dev.encoding
+                                              : AGX_ISA_ENCODING_AGX2;
+   const bool agx3 = agx_isa_is_agx3(enc);
+   const bool agx3b = enc == AGX_ISA_ENCODING_AGX3B;
+   const bool emit_agx3d = ctx->key && ctx->key->dev.emit_agx3d;
+
+   unsigned *uses = calloc(ctx->alloc, sizeof(*uses));
+   agx_instr **defs = calloc(ctx->alloc, sizeof(*defs));
+   if (!uses || !defs) {
+      free(uses);
+      free(defs);
+      return false;
+   }
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d) {
+         if (I->dest[d].value < ctx->alloc)
+            defs[I->dest[d].value] = I;
+      }
+      agx_foreach_ssa_src(I, s) {
+         if (I->src[s].value < ctx->alloc)
+            uses[I->src[s].value]++;
+      }
+   }
+
+   bool progress = false;
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (I->op != AGX_OPCODE_IADD || I->nr_dests != 1 || I->nr_srcs != 2 ||
+             I->saturate || I->shift != 0 || agx_channels(I->dest[0]) != 1 ||
+             (I->dest[0].size != AGX_SIZE_32 && I->dest[0].size != AGX_SIZE_16))
+            continue;
+
+         const enum agx_size sz = I->dest[0].size;
+         bool fused = false;
+
+         for (unsigned s = 0; s < 2 && !fused; ++s) {
+            const agx_index src = I->src[s];
+            const agx_index other = I->src[1 - s];
+            if (src.type != AGX_INDEX_NORMAL || src.abs || src.neg ||
+                src.memory || src.size != sz || agx_channels(src) != 1 ||
+                src.value >= ctx->alloc || uses[src.value] != 1)
+               continue;
+
+            agx_instr *def = defs[src.value];
+            if (!def || def->nr_dests != 1 || def->saturate ||
+                def->dest[0].size != sz || agx_channels(def->dest[0]) != 1)
+               continue;
+
+            /* Require def to be in the same block (and close if 2 reg srcs). */
+            bool same_block = false;
+            unsigned dist = 0;
+            for (agx_instr *cur = list_entry(I->link.prev, agx_instr, link);
+                 &cur->link != &block->instructions;
+                 cur = list_entry(cur->link.prev, agx_instr, link)) {
+               dist++;
+               if (cur == def) {
+                  same_block = true;
+                  break;
+               }
+            }
+            if (!same_block)
+               continue;
+
+            if (def->op == AGX_OPCODE_IMAD && def->nr_srcs == 3 &&
+                def->shift == 0 &&
+                def->src[2].type == AGX_INDEX_IMMEDIATE &&
+                def->src[2].value == 0 && !def->src[2].abs && !def->src[2].neg) {
+               const agx_index a = def->src[0];
+               const agx_index b = def->src[1];
+
+               if ((a.type != AGX_INDEX_NORMAL &&
+                    a.type != AGX_INDEX_IMMEDIATE) ||
+                   (b.type != AGX_INDEX_NORMAL &&
+                    b.type != AGX_INDEX_IMMEDIATE) ||
+                   a.memory || b.memory)
+                  continue;
+
+               /* Only sink a 2-register multiply over a short distance so we
+                * never increase peak register pressure. */
+               const unsigned reg_srcs =
+                  (a.type == AGX_INDEX_NORMAL) + (b.type == AGX_INDEX_NORMAL);
+               if (reg_srcs > 1 && dist > 6)
+                  continue;
+
+               bool other_ok = false;
+               if (sz == AGX_SIZE_32) {
+                  if (other.type == AGX_INDEX_NORMAL && !other.memory &&
+                      !other.abs && other.size == AGX_SIZE_32 &&
+                      agx_channels(other) == 1 &&
+                      (!other.neg || enc == AGX_ISA_ENCODING_AGX2 || agx3b)) {
+                     other_ok = true;
+                  } else if (other.type == AGX_INDEX_IMMEDIATE && !other.abs &&
+                             !other.neg && other.value <= 0xff &&
+                             a.type == AGX_INDEX_NORMAL &&
+                             b.type == AGX_INDEX_NORMAL &&
+                             a.size == AGX_SIZE_32 && b.size == AGX_SIZE_32 &&
+                             !a.abs && !b.abs) {
+                     other_ok = true;
+                  }
+               } else if (sz == AGX_SIZE_16 && !agx3) {
+                  if (other.type == AGX_INDEX_NORMAL && !other.memory &&
+                      !other.abs && !other.neg && other.size == AGX_SIZE_16 &&
+                      agx_channels(other) == 1)
+                     other_ok = true;
+               }
+
+               if (!other_ok)
+                  continue;
+
+               /* On AGX3, ensure half multiplicands still match native rules. */
+               if (agx3 && (a.size == AGX_SIZE_16 || b.size == AGX_SIZE_16)) {
+                  if (!agx3b || emit_agx3d || a.neg || b.neg ||
+                      other.type != AGX_INDEX_NORMAL ||
+                      other.size != AGX_SIZE_32)
+                     continue;
+               }
+
+               agx_builder bld = agx_init_builder(ctx, agx_before_instr(I));
+               agx_instr *imad =
+                  agx_imad_to(&bld, I->dest[0], a, b, other, 0);
+               defs[I->dest[0].value] = imad;
+               defs[src.value] = NULL;
+               uses[src.value] = 0;
+               agx_remove_instruction(def);
+               agx_remove_instruction(I);
+               progress = true;
+               fused = true;
+            } else if (def->op == AGX_OPCODE_IADD && def->nr_srcs == 2 &&
+                       sz == AGX_SIZE_32 && def->shift >= 1 && def->shift <= 4 &&
+                       def->src[0].type == AGX_INDEX_IMMEDIATE &&
+                       def->src[0].value == 0 && !def->src[0].abs &&
+                       !def->src[0].neg) {
+               const agx_index x = def->src[1];
+               if (x.type != AGX_INDEX_NORMAL || x.memory || x.neg ||
+                   agx_channels(x) != 1)
+                  continue;
+               const bool x_ok =
+                  (x.size == AGX_SIZE_32 && !x.abs) ||
+                  (x.size == AGX_SIZE_16 && !emit_agx3d &&
+                   (agx3b || enc == AGX_ISA_ENCODING_AGX3C));
+               if (!x_ok)
+                  continue;
+
+               const bool other_ok =
+                  other.type == AGX_INDEX_NORMAL && !other.memory &&
+                  !other.abs && !other.neg && other.size == AGX_SIZE_32 &&
+                  agx_channels(other) == 1;
+               if (!other_ok)
+                  continue;
+
+               I->src[0] = other;
+               I->src[1] = x;
+               I->shift = def->shift;
+               defs[src.value] = NULL;
+               uses[src.value] = 0;
+               agx_remove_instruction(def);
+               progress = true;
+               fused = true;
+            }
+         }
+      }
+   }
+
+   free(uses);
+   free(defs);
+   return progress;
+}
+
 static bool
 agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_key *key,
@@ -19062,6 +19292,11 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
        agx_remat_high_pressure_chains(ctx)) {
       agx_validate(ctx, "agx_remat_high_pressure_chains");
+      AGX_PASS(ctx, agx_dce, true);
+   }
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
+       agx_opt_fuse_imad_add(ctx)) {
+      agx_validate(ctx, "agx_opt_fuse_imad_add");
       AGX_PASS(ctx, agx_dce, true);
    }
 
