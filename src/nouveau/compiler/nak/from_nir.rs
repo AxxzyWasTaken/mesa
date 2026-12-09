@@ -373,6 +373,13 @@ enum SyncType {
 /// proves that every active thread takes the same path, a plain BRA is
 /// enough and the stack operations are pure overhead.  This mirrors what
 /// nak_nir_lower_cf() does with BSSY/BSYNC on SM70+.
+///
+/// This reads the divergence of the condition's definition, while
+/// nak_nir_lower_cf() uses nir_src_is_divergent() at the use.  The two agree
+/// because nak_postprocess_nir() runs nir_convert_to_lcssa() before the final
+/// divergence analysis: a value defined in a loop is only used outside it
+/// through an LCSSA phi, so a condition is never used outside the loop that
+/// defines it.  Keep that pass if this changes.
 fn if_needs_crs(ni: &nir_if) -> bool {
     ni.condition.as_def().divergent
 }
