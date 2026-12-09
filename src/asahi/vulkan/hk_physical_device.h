@@ -89,6 +89,10 @@ struct hk_physical_device {
 
    simple_mtx_t debug_compile_lock;
 
+   /* Lazily initialized NIR library for software FP64 lowering. */
+   struct nir_shader *float64_shader;
+   simple_mtx_t float64_lock;
+
    /* Whether any [SU]SCALED format has sampled-image (or input-attachment)
     * features. Only then can a valid application descriptor carry a nonzero
     * hk_sampled_image_descriptor_sw::scaled_conversion kind. */

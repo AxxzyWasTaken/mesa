@@ -39,6 +39,7 @@
 #include "hk_nir_ray_tracing.h"
 #include "hk_nir_forward_image_stores.h"
 #include "hk_nir_widen_16bit_varyings.h"
+#include "hk_nir_lower_softfloat64.h"
 #include "hk_nir_lower_robust_image.h"
 #include "hk_nir_shared_zero_init.h"
 #include "hk_nir_lower_image_view_min_lod.h"
@@ -652,6 +653,11 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
        (vk_pdev->properties.subgroupSupportedOperations &
         VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT))
       NIR_PASS(_, nir, hk_nir_opt_ordered_tile_reduction);
+
+   /* Lower 64-bit float subgroup reductions/scans/votes into compact loops
+    * before agx_preprocess_nir() calls agx_nir_lower_subgroups_for_target(),
+    * which would otherwise unroll them into up to 10 copies of each FP64 op. */
+   NIR_PASS(_, nir, hk_nir_lower_fp64_subgroups);
 
    /* Optimize but allow copies because we haven't lowered them yet. */
    if (agx_chip_native_agx3(pre_chip) &&
@@ -11909,6 +11915,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_viewport, nir, nir_shader_intrinsics_pass,
                lower_viewport_fs, nir_metadata_control_flow, NULL);
    }
+
+   if (hk_nir_lower_softfloat64(dev, nir))
+      lowered_complex = true;
 
    if (defer_min_lod || defer_sparse_bda)
       return;
