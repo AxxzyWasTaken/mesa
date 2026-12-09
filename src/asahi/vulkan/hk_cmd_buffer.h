@@ -2170,6 +2170,9 @@ struct hk_cs {
    /* Active-context selector consumed by AGX3 VertexProgramVariant. */
    bool agx3_active_context_selector_valid;
    uint32_t agx3_raw_active_context_selector;
+   /* Render-start AGX3 VDM barrier word in the mapped control stream BO when
+    * AGX_VDM_BARRIER_CORE_USC_INVAL was emitted on an eligible M5 chip. */
+   uint32_t *agx3_vdm_barrier_ptr;
    /* G18G: a terminated M5 dispatch owns this stream; no record may follow
     * it, and the submission carries the stream's compute resources. */
    bool g18_dispatch_sealed;

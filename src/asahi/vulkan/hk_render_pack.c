@@ -472,6 +472,8 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    const uint8_t dep = MAX2(ea->tail_dep, eb->head_dep);
    if (dep >= HK_M5_MERGE_DEP_END)
       return "dependency";
+   if (first->sync.usc_inval_elided)
+      return "usc inval needed";
 
    const bool ordered = run_ordered(run, a, b, bs);
    const bool non_local_src = run_non_local_src(run, a, b, bs);
