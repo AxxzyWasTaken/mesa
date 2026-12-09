@@ -33,6 +33,45 @@
 static bool
 _nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *debug);
 
+void
+nouveau_fence_list_destroy(struct nouveau_fence_list *fence_list)
+{
+   for (unsigned i = 0; i < fence_list->bo_cache_count; i++)
+      nouveau_bo_ref(NULL, &fence_list->bo_cache[i]);
+   fence_list->bo_cache_count = 0;
+
+   simple_mtx_destroy(&fence_list->bo_cache_lock);
+   simple_mtx_destroy(&fence_list->lock);
+}
+
+static struct nouveau_bo *
+nouveau_fence_bo_get(struct nouveau_fence_list *fence_list)
+{
+   struct nouveau_bo *bo = NULL;
+
+   simple_mtx_lock(&fence_list->bo_cache_lock);
+   if (fence_list->bo_cache_count)
+      bo = fence_list->bo_cache[--fence_list->bo_cache_count];
+   simple_mtx_unlock(&fence_list->bo_cache_lock);
+
+   return bo;
+}
+
+/* Takes over the caller's reference to bo. */
+static void
+nouveau_fence_bo_put(struct nouveau_fence_list *fence_list,
+                     struct nouveau_bo *bo)
+{
+   simple_mtx_lock(&fence_list->bo_cache_lock);
+   if (fence_list->bo_cache_count < NOUVEAU_FENCE_BO_CACHE_SIZE) {
+      fence_list->bo_cache[fence_list->bo_cache_count++] = bo;
+      bo = NULL;
+   }
+   simple_mtx_unlock(&fence_list->bo_cache_lock);
+
+   nouveau_bo_ref(NULL, &bo);
+}
+
 bool
 nouveau_fence_new(struct nouveau_context *nv, struct nouveau_fence **fence)
 {
@@ -40,10 +79,19 @@ nouveau_fence_new(struct nouveau_context *nv, struct nouveau_fence **fence)
    if (!new_fence)
       return false;
 
-   int ret = nouveau_bo_new(nv->screen->device, NOUVEAU_BO_GART, 0x1000, 0x1000, NULL, &new_fence->bo);
-   if (ret) {
-      FREE(new_fence);
-      return false;
+   /* The fence BO is only used to wait for the submission that emitted the
+    * fence (the kernel attaches the submission's fence to every BO it
+    * references).  A BO whose fence has signalled is idle, so it can be
+    * reused instead of allocating a new GEM object for every fence.
+    */
+   new_fence->bo = nouveau_fence_bo_get(&nv->screen->fence);
+   if (!new_fence->bo) {
+      int ret = nouveau_bo_new(nv->screen->device, NOUVEAU_BO_GART, 0x1000,
+                               0x1000, NULL, &new_fence->bo);
+      if (ret) {
+         FREE(new_fence);
+         return false;
+      }
    }
 
    new_fence->screen = nv->screen;
@@ -128,7 +176,16 @@ nouveau_fence_del(struct nouveau_fence *fence)
       nouveau_fence_trigger_work(fence);
    }
 
-   nouveau_bo_ref(NULL, &fence->bo);
+   /* Only recycle BOs that are known to be idle: the fence never reached a
+    * pushbuf, or the submission that referenced it has completed.
+    */
+   if (fence->state == NOUVEAU_FENCE_STATE_AVAILABLE ||
+       fence->state == NOUVEAU_FENCE_STATE_SIGNALLED) {
+      nouveau_fence_bo_put(fence_list, fence->bo);
+      fence->bo = NULL;
+   } else {
+      nouveau_bo_ref(NULL, &fence->bo);
+   }
    FREE(fence);
 }
 

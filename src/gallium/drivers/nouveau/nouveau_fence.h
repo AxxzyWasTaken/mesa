@@ -32,12 +32,20 @@ struct nouveau_fence {
    struct list_head work;
 };
 
+#define NOUVEAU_FENCE_BO_CACHE_SIZE 8
+
 struct nouveau_fence_list {
    struct nouveau_fence *head;
    struct nouveau_fence *tail;
    uint32_t sequence;
    uint32_t sequence_ack;
    simple_mtx_t lock;
+   /* Idle fence BOs kept for reuse, so that creating and retiring a fence
+    * does not allocate and free a GEM object every time.
+    */
+   simple_mtx_t bo_cache_lock;
+   struct nouveau_bo *bo_cache[NOUVEAU_FENCE_BO_CACHE_SIZE];
+   unsigned bo_cache_count;
    void (*emit)(struct pipe_context *, uint32_t *sequence, struct nouveau_bo *wait);
    uint32_t (*update)(struct pipe_screen *);
 };
@@ -46,13 +54,12 @@ static inline void
 nouveau_fence_list_init(struct nouveau_fence_list *fence_list)
 {
    simple_mtx_init(&fence_list->lock, mtx_plain);
+   simple_mtx_init(&fence_list->bo_cache_lock, mtx_plain);
+   fence_list->bo_cache_count = 0;
 }
 
-static inline void
-nouveau_fence_list_destroy(struct nouveau_fence_list *fence_list)
-{
-   simple_mtx_destroy(&fence_list->lock);
-}
+/* Must be called before the device is destroyed: it frees the cached BOs. */
+void nouveau_fence_list_destroy(struct nouveau_fence_list *fence_list);
 
 /* unlocked versions, use with care */
 

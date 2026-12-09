@@ -752,6 +752,53 @@ test_nve4_launch_grid_stops_on_push_space_failure(void)
    nvc0_fixture_fini(&f);
 }
 
+/*
+ * A fence BO whose fence has signalled is idle and gets reused by the next
+ * fence instead of allocating a new GEM object; a BO whose fence is still
+ * pending is never handed out again.
+ */
+static void
+test_fence_bo_recycled_after_signal(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   struct nouveau_fence *first = NULL;
+   nouveau_fence_ref(f.ctx.fence, &first, &f.screen);
+   struct nouveau_bo *first_bo = first->bo;
+
+   /* Emit the first fence; the context gets a second one, which cannot
+    * reuse the first BO while its fence is pending.
+    */
+   CHECK(nouveau_fence_next_if_current(&f.ctx, first));
+   CHECK(f.ctx.fence != first);
+   CHECK(f.ctx.fence->bo != first_bo);
+   CHECK(f.screen.fence.bo_cache_count == 0);
+
+   /* Signal it and drop the last reference: the BO goes to the cache. */
+   g_acked_seq = g_emitted_seq;
+   simple_mtx_lock(&f.screen.fence.lock);
+   _nouveau_fence_update(&f.screen, false);
+   simple_mtx_unlock(&f.screen.fence.lock);
+   CHECK(first->state == NOUVEAU_FENCE_STATE_SIGNALLED);
+   nouveau_fence_ref(NULL, &first, &f.screen);
+   CHECK(f.screen.fence.bo_cache_count == 1);
+
+   /* The next fence takes the idle BO. */
+   struct nouveau_fence *second = NULL;
+   nouveau_fence_ref(f.ctx.fence, &second, &f.screen);
+   CHECK(nouveau_fence_next_if_current(&f.ctx, second));
+   CHECK(f.ctx.fence->bo == first_bo);
+   CHECK(f.screen.fence.bo_cache_count == 0);
+
+   g_acked_seq = g_emitted_seq;
+   simple_mtx_lock(&f.screen.fence.lock);
+   _nouveau_fence_update(&f.screen, false);
+   simple_mtx_unlock(&f.screen.fence.lock);
+   nouveau_fence_ref(NULL, &second, &f.screen);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -764,6 +811,7 @@ main(void)
    test_live_device_failed_submit_does_not_rewind_busy_bo();
    test_nvc0_launch_grid_stops_on_push_space_failure();
    test_nve4_launch_grid_stops_on_push_space_failure();
-   printf("PASS: test_nouveau_unplug (9/9)\n");
+   test_fence_bo_recycled_after_signal();
+   printf("PASS: test_nouveau_unplug (10/10)\n");
    return 0;
 }
