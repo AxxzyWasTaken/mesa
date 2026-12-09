@@ -1626,12 +1626,16 @@ hk_get_device_properties(const struct agx_device *dev,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
       .shaderSignedZeroInfNanPreserveFloat32 = true,
-      .shaderSignedZeroInfNanPreserveFloat64 = false,
+      /* FP64 runs in software (hk_nir_lower_softfloat64). float64.glsl works
+       * on the bit patterns and handles signed zeros, infinities and NaNs as
+       * IEEE 754 does. */
+      .shaderSignedZeroInfNanPreserveFloat64 = true,
       .shaderDenormPreserveFloat16 = true,
       /* agx_nir_lower_denorm_preserve() computes flushed cases exactly. */
       .shaderDenormPreserveFloat32 =
          agx_chip_has_fp32_denorm_preserve(dev->chip),
-      .shaderDenormPreserveFloat64 = false,
+      /* float64.glsl keeps FP64 subnormal operands and results. */
+      .shaderDenormPreserveFloat64 = true,
       /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep AGX2
        * and unverified targets off until qualified on their hardware. */
       .shaderDenormFlushToZeroFloat16 = agx_chip_native_or_m5(dev->chip),
@@ -1644,7 +1648,9 @@ hk_get_device_properties(const struct agx_device *dev,
        * VK_KHR_shader_fma is gated separately.
        */
       .shaderRoundingModeRTEFloat32 = true,
-      .shaderRoundingModeRTEFloat64 = false,
+      /* float64.glsl rounds FP64 add, multiply and conversions to nearest
+       * even. */
+      .shaderRoundingModeRTEFloat64 = true,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
        * AGX2 and G18G off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat16 = agx_chip_native_or_m5(dev->chip),
