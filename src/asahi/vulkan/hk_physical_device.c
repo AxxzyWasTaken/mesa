@@ -1634,8 +1634,11 @@ hk_get_device_properties(const struct agx_device *dev,
       /* agx_nir_lower_denorm_preserve() computes flushed cases exactly. */
       .shaderDenormPreserveFloat32 =
          agx_chip_has_fp32_denorm_preserve(dev->chip),
-      /* float64.glsl keeps FP64 subnormal operands and results. */
-      .shaderDenormPreserveFloat64 = true,
+      /* float64.glsl keeps FP64 subnormal operands and results, but FP64
+       * sqrt and inversesqrt go through nir_lower_doubles' lower_sqrt_rsq(),
+       * which only gives the right root for normal inputs. Flushing a
+       * subnormal input to zero is allowed without denorm preserve. */
+      .shaderDenormPreserveFloat64 = false,
       /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep AGX2
        * and unverified targets off until qualified on their hardware. */
       .shaderDenormFlushToZeroFloat16 = agx_chip_native_or_m5(dev->chip),
