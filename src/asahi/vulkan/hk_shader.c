@@ -2984,7 +2984,7 @@ g16_load_is_mergeable(const nir_intrinsic_instr *in)
    if (!nir_intrinsic_has_access(in))
       return false;
    const enum gl_access_qualifier access = nir_intrinsic_access(in);
-   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT))
+   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
       return false;
    return true;
 }
@@ -10645,6 +10645,38 @@ hk_coherent_images_in_memory(const struct agx_device *dev)
           dev->params.num_clusters_total > 1;
 }
 
+/* nir_opt_access() stamps ACCESS_CAN_REORDER on read-only coherent accesses
+ * (not checking ACCESS_COHERENT). Clear ACCESS_CAN_REORDER/ACCESS_CAN_SPECULATE
+ * on coherent, volatile, or atomic accesses so NIR LICM, CSE, GCM, preamble
+ * hoisting, and nir_lower_explicit_io (load_global_constant) never hoist,
+ * deduplicate, or downgrade coherent reads. */
+static bool
+hk_strip_coherent_reorder_intr(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                               UNUSED void *data)
+{
+   if (!nir_intrinsic_has_access(intr))
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (!(access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)))
+      return false;
+
+   const enum gl_access_qualifier stripped =
+      access & ~(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+   if (stripped == access)
+      return false;
+
+   nir_intrinsic_set_access(intr, stripped);
+   return true;
+}
+
+static bool
+hk_strip_coherent_reorder(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, hk_strip_coherent_reorder_intr,
+                                     nir_metadata_all, NULL);
+}
+
 static uint8_t
 hk_static_set_mask(uint32_t set_layout_count,
                    struct vk_descriptor_set_layout *const *set_layouts);
@@ -11384,10 +11416,17 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       rs = &vk_robustness_disabled;
    }
 
+   /* Turn Vulkan Memory Model make-visible/available barriers into
+    * ACCESS_COHERENT while derefs are intact and BEFORE nir_opt_access() can
+    * infer ACCESS_NON_READABLE / ACCESS_NON_WRITEABLE / ACCESS_CAN_REORDER
+    * (which would cause nir_lower_memory_model() to drop ACCESS_COHERENT). */
+   NIR_PASS(_, nir, nir_lower_memory_model);
+
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
    };
    NIR_PASS(_, nir, nir_opt_access, &access_options);
+   NIR_PASS(_, nir, hk_strip_coherent_reorder);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(lowered_complex, nir, nir_lower_input_attachments,
@@ -11494,7 +11533,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   /* Turn cache flushes into image coherency bits while we still have derefs */
+   /* Catch any barriers introduced during cooperative-matrix lowering above
+    * while derefs are still present. */
    NIR_PASS(_, nir, nir_lower_memory_model);
 
    /* G17P's texture/PBE accesses stay inside mapped memory, but native 2D
@@ -19506,8 +19546,10 @@ hk_compile_identity_copy4(struct hk_device *dev,
    if (!candidate)
       return NULL;
 
+   NIR_PASS(_, candidate, nir_lower_memory_model);
    const nir_opt_access_options access_options = {.is_vulkan = true};
    NIR_PASS(_, candidate, nir_opt_access, &access_options);
+   NIR_PASS(_, candidate, hk_strip_coherent_reorder);
    NIR_PASS(_, candidate, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
 
@@ -19570,8 +19612,10 @@ hk_compile_tensor_op(struct hk_device *dev,
    if (!candidate)
       return NULL;
 
+   NIR_PASS(_, candidate, nir_lower_memory_model);
    const nir_opt_access_options access_options = {.is_vulkan = true};
    NIR_PASS(_, candidate, nir_opt_access, &access_options);
+   NIR_PASS(_, candidate, hk_strip_coherent_reorder);
    NIR_PASS(_, candidate, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
 
