@@ -14,6 +14,7 @@
 #include "agx3_pack.h"
 #include "agx_test.h"
 extern "C" {
+#include "asahi/isa/disasm.h"
 #include "compiler/nir/nir_builder.h"
 #include "agx_nir.h"
 #include "agx3_compose/agx3_compose.h"
@@ -243,4 +244,96 @@ TEST(AGX3SharedFence, FenceIsTheBarrierWithoutRendezvous)
       ASSERT_EQ(bar.length, 6u);
       EXPECT_EQ(memcmp(bar.bytes, r.bytes, 6), 0) << r.encoding;
    }
+}
+
+/* A memory-only SSBO barrier (e.g. memoryBarrierBuffer() or Vulkan Memory Model
+ * AcquireRelease on nir_var_mem_ssbo) in divergent control flow must emit
+ * DEVICE_FENCE (f29=0) and never drop the fence or emit a rendezvous (f29=1). */
+TEST(AGX3SharedFence, DivergentSsboFenceEmitsDeviceFenceNoRendezvous)
+{
+   for (const auto &t : targets) {
+      SCOPED_TRACE(::testing::Message() << "chip=" << t.chip);
+      const counts c = compile(t.chip, t.encoding, DIVERGENT_FENCE, SCOPE_NONE,
+                               SCOPE_QUEUE_FAMILY, nir_var_mem_ssbo);
+      EXPECT_EQ(c.threadgroup, 0);
+      EXPECT_EQ(c.execution, 0);
+      EXPECT_EQ(c.threadgroup_fence, 0);
+      EXPECT_EQ(c.device_fence, 1);
+   }
+}
+
+/* A coherent spin-poll loop with memoryBarrierBuffer() under soft_fault=true on
+ * G17P must keep its coherent lddev (f77=1) and non-rendezvous DEVICE_FENCE
+ * (f29=0), with zero workgroup rendezvous barriers (f29=1). */
+TEST(AGX3SharedFence, G17PCoherentSpinPollKeepsLddevF77AndDeviceFence)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "g17p_spin_poll");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *addr = nir_iadd(&b, base, nir_ishl_imm(&b, nir_u2u64(&b, gid), 2));
+
+   nir_push_if(&b, nir_ult_imm(&b, nir_load_local_invocation_index(&b), 32));
+   {
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .access = ACCESS_COHERENT,
+                                   .align_mul = 4);
+      nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_QUEUE_FAMILY,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_ssbo);
+      nir_break_if(&b, nir_ine_imm(&b, v, 0));
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, nir_imm_int(&b, 1), nir_iadd_imm(&b, addr, 4096),
+                       .access = ACCESS_COHERENT, .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
+   agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.soft_fault = true;
+   key.reserved_preamble = 8;
+   key.no_preamble = true;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+
+   EXPECT_EQ(occurrences(part, AGX_ISA_ENCODING_AGX3B,
+                         AGX3_BARRIER_SCOPE_DEVICE),
+             0);
+   EXPECT_EQ(occurrences(part, AGX_ISA_ENCODING_AGX3B,
+                         AGX3_BARRIER_SCOPE_THREADGROUP),
+             0);
+   EXPECT_EQ(occurrences(part, AGX_ISA_ENCODING_AGX3B,
+                         AGX3_BARRIER_SCOPE_EXECUTION),
+             0);
+   EXPECT_GE(occurrences(part, AGX_ISA_ENCODING_AGX3B,
+                         AGX3_BARRIER_SCOPE_DEVICE_FENCE),
+             1);
+
+   unsigned lddev_coherent = 0;
+   const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+   for (size_t off = part.info.main_offset;
+        off < part.info.main_offset + part.info.main_size;) {
+      const signed n = agx3b_instr_length(
+         code + off, part.info.main_offset + part.info.main_size - off, NULL);
+      ASSERT_GT(n, 0);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      if (agx3_decode(&agx3b_table, code + off, (unsigned)n, AGX3_MN_lddev,
+                      f) >= 0 &&
+          f[77] == 1)
+         lddev_coherent++;
+      off += (size_t)n;
+   }
+   EXPECT_GE(lddev_coherent, 1u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
 }
