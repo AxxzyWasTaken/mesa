@@ -1675,9 +1675,10 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
          agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
                                   def->src[0].value, def->src[0].size);
 
-      /* An M5 fragment or compute SMP reads its texture and sampler handles
-       * from a pair of aligned 64-bit uniforms (native G17G compiler
-       * argument-buffer samples); forwarded below only as a whole pair. */
+      /* An M5 fragment or compute SMP reads aligned 64-bit uniform texture
+       * and/or sampler handles (independently on non-G18G AGX3C, or as a
+       * uniform pair on G18G; agx_lower_uniform_sources enforces the exact
+       * target rules). */
       const bool m5_sample_uniform =
          ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          (ctx->stage == MESA_SHADER_FRAGMENT ||
@@ -1720,14 +1721,23 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
          if (agx3_tex_uniform_pair_unwitnessed(ctx, I, pair[0], pair[1]))
             continue;
          if (m5_sample_uniform) {
-            bool both = true;
-            for (unsigned j = 0; j < 2; ++j) {
-               both &= pair[j].type == AGX_INDEX_UNIFORM &&
-                       pair[j].size == AGX_SIZE_64 && !(pair[j].value & 3) &&
-                       pair[j].value <= 252 && !pair[j].abs && !pair[j].neg;
-            }
-            if (!both)
+            const agx_index u = pair[s - 3];
+            const bool u_ok = u.type == AGX_INDEX_UNIFORM &&
+                              u.size == AGX_SIZE_64 && !(u.value & 3) &&
+                              u.value <= 252 && !u.abs && !u.neg;
+            if (!u_ok)
                continue;
+            if (ctx->key->dev.emit_agx3d) {
+               const bool other_ok = other->type == AGX_INDEX_UNIFORM &&
+                                     other->size == AGX_SIZE_64 &&
+                                     !(other->value & 3) &&
+                                     other->value <= 252 && !other->abs &&
+                                     !other->neg;
+               if (!other_ok)
+                  continue;
+            } else if (other->type == AGX_INDEX_IMMEDIATE) {
+               continue;
+            }
          }
       }
 

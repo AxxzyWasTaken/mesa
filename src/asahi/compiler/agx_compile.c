@@ -3406,8 +3406,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    const bool compact_img =
       masked &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (b->shader->stage == MESA_SHADER_COMPUTE &&
-        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
         !agx_is_g18g(&b->shader->key->dev))) &&
       !sparse && dst.size == AGX_SIZE_32 &&
       img_channels >= 1 && img_channels <= 3;
@@ -11268,7 +11267,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    if (is_txf)
       masked = agx_fetch_masked(b, &instr->def, masked);
 
-   /* On AGX3B and non-G18G AGX3C compute, a masked 32-bit texture sample or
+   /* On AGX3B and non-G18G AGX3C, a masked 32-bit texture sample or
     * fetch writes its requested components contiguously at the destination
     * without clobbering the following registers, so reserve only those
     * components instead of four. */
@@ -11277,8 +11276,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    const bool compact_sample =
       masked &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (b->shader->stage == MESA_SHADER_COMPUTE &&
-        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
         !agx_is_g18g(&b->shader->key->dev))) &&
       instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
       !instr->is_sparse && dst.size == AGX_SIZE_32 &&
