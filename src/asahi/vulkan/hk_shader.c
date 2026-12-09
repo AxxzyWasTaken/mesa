@@ -1006,6 +1006,12 @@ struct hk_border_source {
    enum hk_feature_key features;
    uint32_t set_layout_count;
    uint8_t static_set_mask;
+   /* hk_line_stipple_mode() of the shader that saved this source. A twin is
+    * compiled without pipeline state, so it takes the mode from here: a
+    * statically stippled shader's twin builds the software vertex variant
+    * eagerly, and a lazily stippled one's twin saves its own software
+    * source from its own NIR. */
+   uint8_t line_stipple_mode;
 
    /* Built by hk_border_twin() and owned by this source; published with
     * p_atomic_set once complete. */
@@ -17039,7 +17045,8 @@ hk_fs_reads_primitive_input(nir_builder *b, nir_intrinsic_instr *intr,
 static struct hk_border_source *
 hk_compile_source_create(void *nir, size_t nir_size, const union hk_key *key,
                          bool has_key, const struct vk_shader_compile_info *info,
-                         enum hk_feature_key features, uint8_t static_set_mask)
+                         enum hk_feature_key features, uint8_t static_set_mask,
+                         uint8_t line_stipple_mode)
 {
    struct hk_border_source *src = calloc(1, sizeof(*src));
    if (!src)
@@ -17056,6 +17063,7 @@ hk_compile_source_create(void *nir, size_t nir_size, const union hk_key *key,
    src->features = features;
    src->set_layout_count = info->set_layout_count;
    src->static_set_mask = static_set_mask;
+   src->line_stipple_mode = line_stipple_mode;
    return src;
 }
 
@@ -17498,10 +17506,21 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
    /* For VS/TES pipelines where stippled Bresenham lines are only enabled
     * dynamically (or via shader objects / GPL), defer compiling the software
-    * variant until the first stippled draw (hk_sw_vs_twin). */
+    * variant until the first stippled draw (hk_sw_vs_twin). A twin has no
+    * pipeline state and takes the mode of the shader it stands in for. Its
+    * software source is saved here from its own NIR, which carries the
+    * emulation the twin exists for; the one built from sw_vs_source itself
+    * targets a geometry stage and compiles the variant eagerly. */
+   const bool stipple_stage =
+      info->stage == MESA_SHADER_VERTEX ||
+      info->stage == MESA_SHADER_TESS_EVAL ||
+      info->stage == MESA_SHADER_MESH;
    const uint8_t stipple_mode =
-      hk_line_stipple_mode(dev->vk.enabled_features.stippledBresenhamLines,
-                           state, info->stage);
+      !stipple_stage ? 0
+      : twin_of      ? twin_of->line_stipple_mode
+                     : hk_line_stipple_mode(
+                          dev->vk.enabled_features.stippledBresenhamLines,
+                          state, info->stage);
    const bool stipple_stage_ok =
       info->stage == MESA_SHADER_VERTEX ||
       (info->stage == MESA_SHADER_TESS_EVAL &&
@@ -17515,7 +17534,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       (stipple_stage_ok && stipple_mode == 2);
    void *sw_vs_nir = NULL;
    size_t sw_vs_nir_size = 0;
-   if (!twin_of && stipple_stage_ok && stipple_mode == 1 && !eager_sw_vs) {
+   if (stipple_stage_ok && stipple_mode == 1 && !eager_sw_vs) {
       if (!hk_serialize_nested_nir(nir, &sw_vs_nir, &sw_vs_nir_size)) {
          free(border_nir);
          free(sparse_bda_nir);
@@ -17611,28 +17630,28 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (need_border_source) {
       obj->border_source = hk_compile_source_create(
          border_nir, border_nir_size, &key_tmp, has_key, info, features,
-         static_set_mask);
+         static_set_mask, stipple_mode);
       if (!obj->border_source)
          free(border_nir);
    }
    if (min_lod_nir) {
       obj->min_lod_source = hk_compile_source_create(
          min_lod_nir, min_lod_nir_size, &key_tmp, has_key, info, features,
-         static_set_mask);
+         static_set_mask, stipple_mode);
       if (!obj->min_lod_source)
          free(min_lod_nir);
    }
    if (sparse_bda_nir) {
       obj->sparse_bda_source = hk_compile_source_create(
          sparse_bda_nir, sparse_bda_nir_size, &key_tmp, has_key, info, features,
-         static_set_mask);
+         static_set_mask, stipple_mode);
       if (!obj->sparse_bda_source)
          free(sparse_bda_nir);
    }
    if (mesh_nir) {
       obj->mesh_source = hk_compile_source_create(
          mesh_nir, mesh_nir_size, &key_tmp, has_key, info, features,
-         static_set_mask);
+         static_set_mask, stipple_mode);
       if (!obj->mesh_source)
          free(mesh_nir);
    }
@@ -17641,7 +17660,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       fbl_key.fs.zs_self_dep = true;
       obj->fbl_source = hk_compile_source_create(
          fbl_nir, fbl_nir_size, &fbl_key, has_key, info, features,
-         static_set_mask);
+         static_set_mask, stipple_mode);
       if (!obj->fbl_source)
          free(fbl_nir);
    }
@@ -17650,7 +17669,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       sw_info.next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
       obj->sw_vs_source = hk_compile_source_create(
          sw_vs_nir, sw_vs_nir_size, &key_tmp, has_key, &sw_info, features,
-         static_set_mask);
+         static_set_mask, stipple_mode);
       if (!obj->sw_vs_source)
          free(sw_vs_nir);
    }
@@ -18696,15 +18715,6 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          shader->sparse_bda_deferred_min_lod = true;
       }
    }
-   if (result == VK_SUCCESS && obj->sw_vs_source && src != obj->sw_vs_source &&
-       !shader->sw_vs_source) {
-      shader->sw_vs_source = hk_border_source_clone(obj->sw_vs_source);
-      if (!shader->sw_vs_source) {
-         hk_api_shader_destroy(&dev->vk, &shader->vk, pAllocator);
-         shader = NULL;
-         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-   }
    *built = result == VK_SUCCESS ? shader : NULL;
    return result;
 }
@@ -18729,6 +18739,8 @@ hk_hash_border_source(struct mesa_blake3 *ctx,
                        sizeof(src->set_layout_count));
    _mesa_blake3_update(ctx, &src->static_set_mask,
                        sizeof(src->static_set_mask));
+   _mesa_blake3_update(ctx, &src->line_stipple_mode,
+                       sizeof(src->line_stipple_mode));
    const uint32_t nir_size = (uint32_t)src->nir_size;
    _mesa_blake3_update(ctx, &nir_size, sizeof(nir_size));
    if (src->nir_size)
@@ -20710,7 +20722,12 @@ hk_border_source_deserialize(struct hk_border_source **out,
    src->features = blob_read_uint32(blob);
    src->set_layout_count = blob_read_uint32(blob);
    src->static_set_mask = blob_read_uint8(blob);
+   src->line_stipple_mode = blob_read_uint8(blob);
    src->nir_size = blob_read_uint32(blob);
+   if (src->line_stipple_mode > 2) {
+      free(src);
+      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   }
    if (src->nir_size == 0) {
       if (blob->overrun || !allow_empty_nir) {
          free(src);
@@ -22458,6 +22475,7 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
       blob_write_uint32(blob, sources[i]->features);
       blob_write_uint32(blob, sources[i]->set_layout_count);
       blob_write_uint8(blob, sources[i]->static_set_mask);
+      blob_write_uint8(blob, sources[i]->line_stipple_mode);
       blob_write_uint32(blob, sources[i]->nir_size);
       if (sources[i]->nir_size)
          blob_write_bytes(blob, sources[i]->nir, sources[i]->nir_size);
