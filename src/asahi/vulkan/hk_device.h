@@ -178,6 +178,24 @@ struct hk_device {
     * conservatively upgrade their aliased attachment renders to
     * HK_SYNC_GFX_MEM. */
    uint32_t buffer_alias_mem_gen;
+
+   /* Monotonic counter incremented atomically whenever a GPU-readable buffer
+    * or an image aliases an hk_device_memory that also backs a
+    * TRANSFER_DST-only buffer. Checked by host-CPU async query copy so late
+    * aliasing conservatively marks the destination GPU-readable. */
+   uint32_t qcopy_alias_gen;
+
+   /* Host-CPU async query copy controls and fast-path atomic counters.
+    * When host_qcopy_inflight == 0 (or host_qcopy_pending_signals == 0), sync
+    * waits and submits skip all host-qcopy worker locks. */
+   const struct hk_host_qcopy_sync_ops *host_qcopy_sync_ops;
+   bool host_qcopy_enabled;
+   bool host_qcopy_stats;
+   int32_t host_qcopy_inflight;
+   int32_t host_qcopy_pending_signals;
+   /* Monotonic flag/count of queues that have ever submitted VkEvent work and
+    * may still have an unresolved vkCmdWaitEvents pending. */
+   uint32_t host_qcopy_event_submits;
    struct {
       /* VA-tagged caches (hk_va_tagged_caches()): the device enabled a
        * feature through which memory can get a second address, so the scope

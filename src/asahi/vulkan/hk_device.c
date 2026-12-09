@@ -1239,6 +1239,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
+   dev->host_qcopy_enabled =
+      debug_get_bool_option("AURORA_HK_HOST_QCOPY", true);
+   dev->host_qcopy_stats =
+      debug_get_bool_option("AURORA_HK_HOST_QCOPY_STATS", false) ||
+      (dev->dev.debug & AGX_DBG_PERF) != 0;
    hk_gpu_waits_init(dev);
    dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
       ? hk_gpu_waits_copy_sync_payloads

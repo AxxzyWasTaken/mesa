@@ -22,6 +22,20 @@ struct hk_buffer {
    uint32_t storage_backing_handle;
    uint64_t storage_backing_offset;
 
+   /* Backing device memory for private, non-sparse, writable, host-visible,
+    * host-coherent buffers (NULL otherwise). Used by host-CPU async query copy
+    * to obtain an independent CPU mapping via hk_device_memory_copy_map()
+    * without touching vkMapMemory state. */
+   struct hk_device_memory *qcopy_dst_mem;
+
+   /* True if this TRANSFER_DST-only private buffer was bound to memory with
+    * no GPU-readable buffer or image bindings at bind time. */
+   bool qcopy_dst_mem_safe;
+
+   /* True for synthetic raw-address wrapper buffers created by
+    * hk_address_range_buffer() (VK_KHR_device_address_commands). */
+   bool raw_addr_wrapper;
+
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
@@ -39,6 +53,23 @@ struct hk_buffer {
    /** Link in hk_device::sparse_buffers while sparse_map is set. */
    struct list_head sparse_link;
 };
+
+static inline bool
+hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)
+{
+   return buf && buf->qcopy_dst_mem_safe && buf->qcopy_dst_mem != NULL &&
+          !p_atomic_read(&buf->qcopy_dst_mem->has_gpu_readable_binding) &&
+          !p_atomic_read(&buf->qcopy_dst_mem->has_image_binding);
+}
+
+static inline bool
+hk_buffer_may_alias_qcopy_dst(const struct hk_buffer *buf)
+{
+   return buf &&
+          (buf->raw_addr_wrapper ||
+           (buf->qcopy_dst_mem != NULL &&
+            p_atomic_read(&buf->qcopy_dst_mem->has_qcopy_dst_binding)));
+}
 
 static inline uint64_t
 hk_buffer_sparse_map_addr(const struct hk_buffer *buffer)

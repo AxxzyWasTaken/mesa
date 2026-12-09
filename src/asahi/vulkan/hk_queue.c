@@ -46,8 +46,11 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
+#include "asahi/libagx/query.h"
+#include "hk_pipeline_statistics_core.h"
 #include "util/cache_ops.h"
 #include "asahi/lib/agx_m5_va.h"
 #include "asahi/lib/agx_vdm_stream_link_core.h"
@@ -101,6 +104,10 @@ queue_signal_timeline(struct hk_device *dev, struct hk_queue *queue,
    return VK_SUCCESS;
 }
 
+static void hk_host_qcopy_attach_trailing_signals(
+   struct hk_device *dev, struct hk_queue *queue, uint32_t signal_count,
+   const struct vk_sync_signal *signals);
+
 /*
  * We need to specially handle submits with no control streams. The kernel
  * can't accept empty submits, but we can end up here in Vulkan for
@@ -139,6 +146,16 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
     * (queue_submit_recordings()). */
    if (queue->drm.timeline_value != previous_point)
       queue->drm.empty_wait_point = queue->drm.timeline_value;
+
+   /* If an earlier submission on this queue has a pending host-CPU async
+    * query copy, attach this empty submission's signals so host waits/queries
+    * (including vk_common_QueueWaitIdle) observe the copy before returning. */
+   if (submit->signal_count > 0 &&
+       unlikely(p_atomic_read(&queue->host_qcopy.pending_seq) >
+                p_atomic_read(&queue->host_qcopy.completed_seq))) {
+      hk_host_qcopy_attach_trailing_signals(dev, queue, submit->signal_count,
+                                            submit->signals);
+   }
 
    /* The signals also cover these waits, which no ordinal names. */
    return hk_queue_finish_submit_signals(dev, queue, submit, 0, VK_SUCCESS,
@@ -1108,6 +1125,29 @@ hk_add_bind(struct hk_bind_builder *b, struct hk_device_memory *mem,
    b->memoryOffset = memoryOffset;
 }
 
+static inline void
+hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
+                         bool is_image)
+{
+   if (!mem)
+      return;
+   if (is_image) {
+      if (!p_atomic_read(&mem->has_image_binding)) {
+         p_atomic_set(&mem->has_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (p_atomic_read(&mem->has_qcopy_dst_binding))
+            p_atomic_inc(&dev->qcopy_alias_gen);
+      }
+   } else {
+      if (!p_atomic_read(&mem->has_gpu_readable_binding)) {
+         p_atomic_set(&mem->has_gpu_readable_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (p_atomic_read(&mem->has_qcopy_dst_binding))
+            p_atomic_inc(&dev->qcopy_alias_gen);
+      }
+   }
+}
+
 static VkResult
 hk_sparse_buffer_bind_memory(struct hk_device *device,
                              const VkSparseBufferMemoryBindInfo *bind)
@@ -1120,8 +1160,10 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct hk_device_memory *cur_mem = NULL;
 
-      if (bind->pBinds[i].memory != VK_NULL_HANDLE)
+      if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
          cur_mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
+         hk_sparse_note_mem_alias(device, cur_mem, false);
+      }
 
       hk_add_bind(&b, cur_mem, bind->pBinds[i].resourceOffset,
                   bind->pBinds[i].size, bind->pBinds[i].memoryOffset);
@@ -1146,8 +1188,10 @@ hk_sparse_image_opaque_bind_memory(
 
       for (uint32_t i = 0; i < bind->bindCount; ++i) {
          struct hk_device_memory *mem = NULL;
-         if (bind->pBinds[i].memory != VK_NULL_HANDLE)
+         if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
             mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
+            hk_sparse_note_mem_alias(device, mem, true);
+         }
 
          VkDeviceSize resourceOffset = bind->pBinds[i].resourceOffset;
 
@@ -1245,8 +1289,10 @@ hk_sparse_image_bind_memory(struct hk_device *device,
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct hk_device_memory *mem = NULL;
-      if (bind->pBinds[i].memory != VK_NULL_HANDLE)
+      if (bind->pBinds[i].memory != VK_NULL_HANDLE) {
          mem = hk_device_memory_from_handle(bind->pBinds[i].memory);
+         hk_sparse_note_mem_alias(device, mem, true);
+      }
 
       uint64_t mem_offset = bind->pBinds[i].memoryOffset;
       const uint32_t layer = bind->pBinds[i].subresource.arrayLayer;
@@ -1693,8 +1739,15 @@ hk_QueueWaitIdle(VkQueue _queue)
       return vk_device_check_status_after_wait(&dev->vk);
 
    if (!vk_queue_has_immediate_submit(&queue->vk) ||
-       vk_queue_is_emulated(&queue->vk) || !queue->drm.syncobj)
-      return vk_common_QueueWaitIdle(_queue);
+       vk_queue_is_emulated(&queue->vk) || !queue->drm.syncobj) {
+      VkResult res = vk_common_QueueWaitIdle(_queue);
+      if (res == VK_SUCCESS) {
+         struct vk_queue *real =
+            queue->vk.real_queue ? queue->vk.real_queue : &queue->vk;
+         hk_host_qcopy_worker_wait_idle(container_of(real, struct hk_queue, vk));
+      }
+      return res;
+   }
 
    uint64_t target = queue->drm.timeline_value;
 
@@ -1731,6 +1784,8 @@ hk_QueueWaitIdle(VkQueue _queue)
 
       hk_queue_note_signalled(queue, target);
    }
+
+   hk_host_qcopy_worker_wait_idle(queue);
 
    return vk_device_check_status_after_wait(&dev->vk);
 }
@@ -1916,6 +1971,1193 @@ hk_sibling_packed_atomic_busy(struct hk_device *dev, struct hk_queue *queue,
    }
    return true;
 }
+
+static bool
+hk_qcopy_is_pure_query_copy_cs(const struct hk_cs *cs)
+{
+   return cs->type == HK_CS_CDM && cs->query_access &&
+          !cs->query_reset_pending && cs->stats.calls == 0 &&
+          cs->stats.cmds > 0 &&
+          cs->stats.query_copy_dispatches == cs->stats.cmds &&
+          !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
+          !cs->imm_writes.size && !cs->gen1_native_rq && !cs->m5_native_rq &&
+          !cs->as_build && !cs->uses_global_atomics &&
+          !cs->g18_dispatch_sealed && cs->compute_resources.size == 0;
+}
+
+/* ---------------- Host-CPU Async Query Copy ---------------- */
+
+#define HK_HOST_QCOPY_INLINE_OPS 8u
+#define HK_HOST_QCOPY_INLINE_SIGNALS 4u
+
+struct hk_host_qcopy_signal {
+   const struct vk_sync *sync;
+   uint64_t signal_value;
+   bool is_timeline;
+};
+
+struct hk_host_qcopy_trailing_sig {
+   const struct vk_sync *sync;
+   uint64_t signal_value;
+   uint64_t seq;
+   bool is_timeline;
+};
+
+struct hk_host_qcopy_job {
+   struct list_head link;
+   uint64_t seq;
+   uint64_t wait_point;
+   uint32_t alias_gen;
+   unsigned stripped_cs;
+   bool armed;
+   bool cancelled;
+
+   unsigned op_count;
+   struct hk_host_qcopy_op inline_ops[HK_HOST_QCOPY_INLINE_OPS];
+   struct hk_host_qcopy_op *ops;
+
+   unsigned signal_count;
+   struct hk_host_qcopy_signal inline_signals[HK_HOST_QCOPY_INLINE_SIGNALS];
+   struct hk_host_qcopy_signal *signals;
+};
+
+static inline void
+hk_host_qcopy_job_free(struct hk_host_qcopy_job *job)
+{
+   if (!job)
+      return;
+   if (job->ops && job->ops != job->inline_ops)
+      free(job->ops);
+   if (job->signals && job->signals != job->inline_signals)
+      free(job->signals);
+   free(job);
+}
+
+static inline void
+hk_host_qcopy_job_destroy_unref(struct hk_device *dev,
+                                struct hk_host_qcopy_job *job)
+{
+   if (!job)
+      return;
+   for (unsigned i = 0; i < job->op_count; ++i) {
+      if (job->ops[i].pool_bo)
+         agx_bo_unreference(&dev->dev, job->ops[i].pool_bo);
+      if (job->ops[i].dst_bo)
+         agx_bo_unreference(&dev->dev, job->ops[i].dst_bo);
+   }
+   hk_host_qcopy_job_free(job);
+}
+
+static bool
+hk_host_qcopy_all_gpu_queues_idle(struct hk_device *dev)
+{
+   vk_foreach_queue(vk_queue, &dev->vk) {
+      struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
+      const uint64_t submitted = p_atomic_read(&queue->drm.timeline_value);
+      if (submitted <= p_atomic_read(&queue->drm.signalled_value))
+         continue;
+      uint64_t point = 0;
+      if (!queue->drm.syncobj ||
+          drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &point, 1))
+         return false;
+      hk_queue_note_signalled(queue, point);
+      if (point < submitted)
+         return false;
+   }
+   return true;
+}
+
+void
+hk_host_qcopy_execute_ops(struct hk_device *dev,
+                          const struct hk_host_qcopy_op *ops,
+                          unsigned op_count)
+{
+   if (!ops || !op_count)
+      return;
+
+   __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+   for (unsigned i = 0; i < op_count; ++i) {
+      const struct hk_host_qcopy_op *op = &ops[i];
+      const uint8_t *src_base =
+         (const uint8_t *)op->pool_map + op->pool_offset;
+      uint8_t *dst_base = (uint8_t *)op->dst_map;
+      const bool wait = (op->flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
+
+      for (uint32_t q = 0; q < op->query_count; ++q) {
+         const uint64_t *src =
+            (const uint64_t *)(src_base + (size_t)q * op->pool_stride);
+         uint64_t val = __atomic_load_n(src, __ATOMIC_RELAXED);
+         bool avail = (val != LIBAGX_QUERY_UNAVAILABLE);
+
+         if (unlikely(!avail && wait && dev)) {
+            const uint64_t deadline =
+               os_time_get_absolute_timeout(5000000000ull);
+            uint32_t spins = 0;
+            uint64_t sleep_ns = 10000;
+            while (!avail) {
+               if (vk_device_is_lost_no_report(&dev->vk))
+                  break;
+               if (spins < 64) {
+                  spins++;
+               } else {
+                  if (os_time_get_nano() >= deadline)
+                     break;
+                  struct timespec ts = {0, (long)sleep_ns};
+                  nanosleep(&ts, NULL);
+                  sleep_ns = MIN2(sleep_ns * 2, 250000u);
+               }
+               val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
+               avail = (val != LIBAGX_QUERY_UNAVAILABLE);
+               if (!avail && spins >= 64 &&
+                   hk_host_qcopy_all_gpu_queues_idle(dev)) {
+                  val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
+                  avail = (val != LIBAGX_QUERY_UNAVAILABLE);
+                  break;
+               }
+            }
+         }
+
+         void *dst = dst_base + (size_t)q * op->dst_stride;
+         hk_query_write_cpu_result(dst, &val, 1, avail, op->flags);
+      }
+   }
+
+   __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+static inline bool
+hk_host_qcopy_ops_overlap_span(const struct hk_host_qcopy_op *ops,
+                               unsigned op_count, uint32_t handle,
+                               uint64_t start_B, uint64_t end_B)
+{
+   if (!handle)
+      return false;
+   for (unsigned i = 0; i < op_count; ++i) {
+      const struct hk_host_qcopy_op *op = &ops[i];
+      if (!op->pool_handle || op->pool_handle != handle)
+         continue;
+      const uint64_t op_start = op->pool_offset;
+      const uint64_t op_end =
+         op_start + (uint64_t)op->query_count * op->pool_stride;
+      if (start_B < op_end && op_start < end_B)
+         return true;
+   }
+   return false;
+}
+
+static inline bool
+hk_host_qcopy_ops_overlap_dst(const struct hk_host_qcopy_op *ops,
+                              unsigned op_count, uint64_t addr, uint64_t size)
+{
+   if (!size)
+      return false;
+   const uint64_t hi = addr + size < addr ? UINT64_MAX : addr + size;
+   for (unsigned i = 0; i < op_count; ++i) {
+      const struct hk_host_qcopy_op *op = &ops[i];
+      const uint64_t op_lo = op->dst_va;
+      const uint64_t op_hi =
+         op_lo + op->dst_size < op_lo ? UINT64_MAX : op_lo + op->dst_size;
+      if (addr < op_hi && op_lo < hi)
+         return true;
+   }
+   return false;
+}
+
+static uint32_t
+hk_host_qcopy_cs_conflicts_with_ops(const struct hk_host_qcopy_op *ops,
+                                    unsigned op_count, const struct hk_cs *cs,
+                                    bool check_dst_writes)
+{
+   uint32_t reasons = 0;
+
+   /* WAR hazard on query pool storage (timestamps, resets, query writes). */
+   if (hk_host_qcopy_ops_overlap_span(
+          ops, op_count, cs->timestamp.start.handle,
+          cs->timestamp.start.offset_B,
+          (uint64_t)cs->timestamp.start.offset_B + 8) ||
+       hk_host_qcopy_ops_overlap_span(
+          ops, op_count, cs->timestamp.end.handle, cs->timestamp.end.offset_B,
+          (uint64_t)cs->timestamp.end.offset_B + 8) ||
+       hk_host_qcopy_ops_overlap_span(
+          ops, op_count, cs->timestamp.vtx_end.handle,
+          cs->timestamp.vtx_end.offset_B,
+          (uint64_t)cs->timestamp.vtx_end.offset_B + 8)) {
+      reasons |= HK_HOST_QCOPY_CONFLICT_WAR_TS;
+   } else {
+      for (unsigned s = 0; s < ARRAY_SIZE(cs->oq_stamp); ++s) {
+         if (hk_host_qcopy_ops_overlap_span(
+                ops, op_count, cs->oq_stamp[s].handle,
+                cs->oq_stamp[s].offset_B,
+                (uint64_t)cs->oq_stamp[s].offset_B + 8)) {
+            reasons |= HK_HOST_QCOPY_CONFLICT_WAR_TS;
+            break;
+         }
+      }
+   }
+
+   if (!hk_qcopy_is_pure_query_copy_cs(cs) &&
+       (cs->query_access || cs->query_access_untracked ||
+        cs->query_access_ranges.size || cs->imm_write_query_untracked ||
+        cs->imm_write_query_ranges.size)) {
+      if (cs->query_access_untracked || cs->imm_write_query_untracked) {
+         reasons |= HK_HOST_QCOPY_CONFLICT_WAR_QA;
+      } else {
+         util_dynarray_foreach(&cs->query_access_ranges,
+                               struct hk_query_access_range, r) {
+            if (hk_host_qcopy_ops_overlap_span(ops, op_count, r->handle,
+                                               r->start_B, r->end_B)) {
+               reasons |= HK_HOST_QCOPY_CONFLICT_WAR_QA;
+               break;
+            }
+         }
+         if (!(reasons & HK_HOST_QCOPY_CONFLICT_WAR_QA)) {
+            util_dynarray_foreach(&cs->imm_write_query_ranges,
+                                  struct hk_query_access_range, r) {
+               if (hk_host_qcopy_ops_overlap_span(ops, op_count, r->handle,
+                                                  r->start_B, r->end_B)) {
+                  reasons |= HK_HOST_QCOPY_CONFLICT_WAR_QA;
+                  break;
+               }
+            }
+         }
+      }
+   }
+
+   /* WAW hazard on destination buffer storage. Every host-qcopy destination is
+    * a private, non-sparse, non-aliased, TRANSFER_DST-only host-visible
+    * coherent buffer (qcopy_dst_mem != NULL), so only explicit transfer/query
+    * writes recorded in cs->qcopy_dst_writes (or pending cs->imm_writes) can
+    * legally write to it. Never fail closed on compute_attachments for normal
+    * GPU VRAM transfers. */
+   if (check_dst_writes) {
+      if (cs->qcopy_dst_write_untracked) {
+         reasons |= HK_HOST_QCOPY_CONFLICT_WAW_DST_UNTRACKED;
+      } else {
+         util_dynarray_foreach(&cs->qcopy_dst_writes,
+                               struct hk_qcopy_dst_write, w) {
+            if (hk_host_qcopy_ops_overlap_dst(ops, op_count, w->lo,
+                                              w->hi - w->lo)) {
+               reasons |= HK_HOST_QCOPY_CONFLICT_WAW_DST_RANGE;
+               break;
+            }
+         }
+         if (cs->imm_writes.size) {
+            util_dynarray_foreach(&cs->imm_writes, struct libagx_imm_write,
+                                  imm) {
+               if (imm->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
+                  if (hk_host_qcopy_ops_overlap_dst(ops, op_count,
+                                                    imm->address,
+                                                    sizeof(struct poly_heap)) ||
+                      hk_host_qcopy_ops_overlap_dst(
+                         ops, op_count, imm->address + imm->value,
+                         sizeof(uint32_t))) {
+                     reasons |= HK_HOST_QCOPY_CONFLICT_WAW_DST_IMM;
+                     break;
+                  }
+               } else if (hk_host_qcopy_ops_overlap_dst(ops, op_count,
+                                                        imm->address,
+                                                        sizeof(imm->value))) {
+                  reasons |= HK_HOST_QCOPY_CONFLICT_WAW_DST_IMM;
+                  break;
+               }
+            }
+         }
+      }
+   }
+
+   return reasons;
+}
+
+uint32_t
+hk_host_qcopy_ops_conflict_mask(const struct hk_host_qcopy_op *ops,
+                                unsigned op_count, uint32_t job_alias_gen,
+                                uint32_t current_alias_gen,
+                                struct hk_cmd_buffer *const *cmds,
+                                unsigned count, const bool *skip_mask,
+                                unsigned skip_count)
+{
+   if (!ops || !op_count || !cmds || !count)
+      return 0;
+
+   uint32_t reasons = 0;
+   if (job_alias_gen != current_alias_gen)
+      reasons |= HK_HOST_QCOPY_CONFLICT_ALIAS;
+
+   unsigned stream_idx = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = cmds[i];
+      if (!cmd)
+         continue;
+      if (cmd->state.uses_events)
+         reasons |= HK_HOST_QCOPY_CONFLICT_EVENTS;
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         const unsigned idx = stream_idx++;
+         if (skip_mask && idx < skip_count && skip_mask[idx])
+            continue;
+         reasons |= hk_host_qcopy_cs_conflicts_with_ops(ops, op_count, cs, true);
+      }
+   }
+   return reasons;
+}
+
+bool
+hk_host_qcopy_ops_conflict(const struct hk_host_qcopy_op *ops,
+                           unsigned op_count, uint32_t job_alias_gen,
+                           uint32_t current_alias_gen,
+                           struct hk_cmd_buffer *const *cmds, unsigned count)
+{
+   return hk_host_qcopy_ops_conflict_mask(ops, op_count, job_alias_gen,
+                                          current_alias_gen, cmds, count, NULL,
+                                          0) != 0;
+}
+
+/* Select which pure host-qcopy CDM streams in cmds[0..count-1] can be safely
+ * stripped from the GPU submission and executed asynchronously by the host
+ * worker after the submission's GPU work completes. Checks reverse-order
+ * same-submit WAR (query pool overwrite/reset) and WAW (GPU dst write)
+ * hazards so mid-submit, mixed-CB, and tail query copies are all handled
+ * safely. */
+unsigned
+hk_host_qcopy_select_streams_ex(struct hk_cmd_buffer *const *cmds,
+                                unsigned count, uint32_t current_alias_gen,
+                                bool *strip_mask, uint8_t *fb_reasons,
+                                unsigned stream_count, unsigned *op_count_out)
+{
+   if (op_count_out)
+      *op_count_out = 0;
+   if (fb_reasons && stream_count)
+      memset(fb_reasons, 0, stream_count * sizeof(*fb_reasons));
+   if (!cmds || !count || !strip_mask || !stream_count)
+      return 0;
+
+   memset(strip_mask, 0, stream_count * sizeof(*strip_mask));
+
+   struct hk_cs *streams_stack[128];
+   struct hk_cs **streams = streams_stack;
+   if (unlikely(stream_count > ARRAY_SIZE(streams_stack))) {
+      streams = malloc(stream_count * sizeof(*streams));
+      if (!streams)
+         return 0;
+   }
+
+   unsigned idx = 0;
+   bool any_candidate = false;
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = cmds[i];
+      if (!cmd)
+         continue;
+      if (cmd->state.uses_events || cmd->uses_heap) {
+         if (unlikely(streams != streams_stack))
+            free(streams);
+         return 0;
+      }
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         assert(idx < stream_count);
+         streams[idx] = cs;
+         if (hk_cs_is_pure_host_qcopy(cs, current_alias_gen)) {
+            strip_mask[idx] = true;
+            any_candidate = true;
+         }
+         idx++;
+      }
+   }
+   assert(idx == stream_count);
+
+   if (!any_candidate) {
+      if (unlikely(streams != streams_stack))
+         free(streams);
+      return 0;
+   }
+
+   /* Walk backwards so we know whether each later stream j > i stays on the
+    * GPU or is stripped onto the same FIFO host worker. */
+   unsigned stripped = 0;
+   unsigned total_ops = 0;
+   for (unsigned i = stream_count; i-- > 0;) {
+      if (!strip_mask[i])
+         continue;
+      const struct hk_cs *cs_i = streams[i];
+      const struct hk_host_qcopy_op *ops_i = cs_i->host_qcopies.data;
+      const unsigned n_ops_i = util_dynarray_num_elements(
+         &cs_i->host_qcopies, struct hk_host_qcopy_op);
+      uint32_t hazard = 0;
+      for (unsigned j = i + 1; j < stream_count; ++j) {
+         /* Another stripped stream runs strictly after cs_i on the same FIFO
+          * host worker and never writes to any query pool, so only GPU-kept
+          * streams can race cs_i. */
+         if (strip_mask[j])
+            continue;
+         const uint32_t r = hk_host_qcopy_cs_conflicts_with_ops(
+            ops_i, n_ops_i, streams[j], true);
+         if (r) {
+            hazard |= r;
+            if (hazard & (HK_HOST_QCOPY_CONFLICT_WAR_TS |
+                          HK_HOST_QCOPY_CONFLICT_WAR_QA))
+               break;
+         }
+      }
+      if (hazard) {
+         strip_mask[i] = false;
+         if (fb_reasons) {
+            if (hazard & (HK_HOST_QCOPY_CONFLICT_WAR_TS |
+                          HK_HOST_QCOPY_CONFLICT_WAR_QA))
+               fb_reasons[i] = HK_HOST_QCOPY_FB_SAME_WAR;
+            else if (hazard & HK_HOST_QCOPY_CONFLICT_WAW_DST)
+               fb_reasons[i] = HK_HOST_QCOPY_FB_SAME_WAW;
+         }
+      } else {
+         stripped++;
+         total_ops += n_ops_i;
+      }
+   }
+
+   if (unlikely(streams != streams_stack))
+      free(streams);
+   if (op_count_out)
+      *op_count_out = total_ops;
+   return stripped;
+}
+
+unsigned
+hk_host_qcopy_select_streams(struct hk_cmd_buffer *const *cmds, unsigned count,
+                             uint32_t current_alias_gen, bool *strip_mask,
+                             unsigned stream_count, unsigned *op_count_out)
+{
+   return hk_host_qcopy_select_streams_ex(cmds, count, current_alias_gen,
+                                          strip_mask, NULL, stream_count,
+                                          op_count_out);
+}
+
+static int
+hk_host_qcopy_worker_main(void *arg)
+{
+   struct hk_queue *queue = arg;
+   struct hk_device *dev = hk_queue_device(queue);
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+
+   for (;;) {
+      mtx_lock(&w->lock);
+      struct hk_host_qcopy_job *job = NULL;
+      for (;;) {
+         if (!list_is_empty(&w->jobs)) {
+            struct hk_host_qcopy_job *first =
+               list_first_entry(&w->jobs, struct hk_host_qcopy_job, link);
+            if (first->armed || first->cancelled) {
+               job = first;
+               break;
+            }
+         }
+         if (w->stop && list_is_empty(&w->jobs)) {
+            mtx_unlock(&w->lock);
+            return 0;
+         }
+         cnd_wait(&w->work_cond, &w->lock);
+      }
+      const bool cancelled = job->cancelled;
+      uint64_t wait_point = job->wait_point;
+      const uint64_t seq = job->seq;
+      mtx_unlock(&w->lock);
+
+      if (!cancelled && !vk_device_is_lost_no_report(&dev->vk)) {
+         bool wait_ok = true;
+         if (wait_point > p_atomic_read(&queue->drm.signalled_value)) {
+            for (;;) {
+               if (vk_device_is_lost_no_report(&dev->vk)) {
+                  wait_ok = false;
+                  break;
+               }
+               int64_t timeout =
+                  (int64_t)os_time_get_absolute_timeout(100000000);
+               int ret = drmSyncobjTimelineWait(
+                  dev->dev.fd, &queue->drm.syncobj, &wait_point, 1, timeout,
+                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+               if (ret == 0) {
+                  hk_queue_note_signalled(queue, wait_point);
+                  break;
+               }
+               if (ret == -EINTR || (ret == -1 && errno == EINTR))
+                  continue;
+               if (ret == -ETIME || (ret == -1 && errno == ETIME)) {
+                  if (dev->vk.check_status &&
+                      dev->vk.check_status(&dev->vk) != VK_SUCCESS) {
+                     wait_ok = false;
+                     break;
+                  }
+                  continue;
+               }
+               wait_ok = false;
+               break;
+            }
+         }
+         if (wait_ok)
+            hk_host_qcopy_execute_ops(dev, job->ops, job->op_count);
+      }
+
+      mtx_lock(&w->lock);
+      list_del(&job->link);
+      if (seq > w->completed_seq)
+         p_atomic_set(&w->completed_seq, seq);
+      unsigned removed_sigs = job->signal_count;
+      if (w->trailing_signals.size) {
+         struct hk_host_qcopy_trailing_sig *ts = w->trailing_signals.data;
+         const unsigned n_ts = util_dynarray_num_elements(
+            &w->trailing_signals, struct hk_host_qcopy_trailing_sig);
+         unsigned keep = 0;
+         for (unsigned i = 0; i < n_ts; ++i) {
+            if (ts[i].seq <= w->completed_seq) {
+               removed_sigs++;
+            } else {
+               if (keep != i)
+                  ts[keep] = ts[i];
+               keep++;
+            }
+         }
+         w->trailing_signals.size = keep * sizeof(*ts);
+      }
+      if (removed_sigs)
+         p_atomic_add(&dev->host_qcopy_pending_signals, -(int32_t)removed_sigs);
+      p_atomic_dec(&w->inflight);
+      p_atomic_dec(&dev->host_qcopy_inflight);
+      cnd_broadcast(&w->done_cond);
+      mtx_unlock(&w->lock);
+
+      hk_host_qcopy_job_destroy_unref(dev, job);
+   }
+}
+
+static bool
+hk_host_qcopy_worker_ensure(struct hk_device *dev, struct hk_queue *queue)
+{
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   if (w->disabled || !w->lock_init)
+      return false;
+   if (likely(w->started))
+      return true;
+
+   if (thrd_create(&w->thread, hk_host_qcopy_worker_main, queue) !=
+       thrd_success) {
+      w->disabled = true;
+      return false;
+   }
+   w->started = true;
+   return true;
+}
+
+static const struct hk_host_qcopy_sync_ops hk_host_qcopy_sync_ops_impl = {
+   .sync_has_pending = hk_host_qcopy_sync_has_pending,
+   .wait_sync = hk_host_qcopy_wait_sync,
+   .move_sync = hk_host_qcopy_move_sync,
+   .forget_sync = hk_host_qcopy_forget_sync,
+   .copy_syncs = hk_host_qcopy_copy_syncs,
+};
+
+static void
+hk_host_qcopy_worker_init(struct hk_device *dev, struct hk_queue *queue)
+{
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   memset(w, 0, sizeof(*w));
+   list_inithead(&w->jobs);
+   w->trailing_signals = UTIL_DYNARRAY_INIT;
+   if (mtx_init(&w->lock, mtx_plain) != thrd_success) {
+      w->disabled = true;
+      return;
+   }
+   if (cnd_init(&w->work_cond) != thrd_success) {
+      mtx_destroy(&w->lock);
+      w->disabled = true;
+      return;
+   }
+   if (cnd_init(&w->done_cond) != thrd_success) {
+      cnd_destroy(&w->work_cond);
+      mtx_destroy(&w->lock);
+      w->disabled = true;
+      return;
+   }
+   w->lock_init = true;
+   p_atomic_set(&dev->host_qcopy_sync_ops, &hk_host_qcopy_sync_ops_impl);
+}
+
+static void
+hk_host_qcopy_worker_finish(struct hk_device *dev, struct hk_queue *queue)
+{
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   if (!w->lock_init)
+      return;
+
+   if (w->started) {
+      mtx_lock(&w->lock);
+      w->stop = true;
+      cnd_broadcast(&w->work_cond);
+      mtx_unlock(&w->lock);
+      thrd_join(w->thread, NULL);
+      w->started = false;
+   }
+
+   if (dev->host_qcopy_stats &&
+       (w->stats_offloaded_jobs || w->stats_fallback_cs)) {
+      fprintf(stderr,
+              "hk: host_qcopy stats: offloaded_jobs=%" PRIu64
+              " offloaded_cs=%" PRIu64 " offloaded_ops=%" PRIu64
+              " fallback_cs=%" PRIu64
+              " (fb_nonpure=%" PRIu64 " fb_same_war=%" PRIu64
+              " fb_same_waw=%" PRIu64 " fb_other=%" PRIu64 ")"
+              " conflict_waits=%" PRIu64
+              " (war_ts=%" PRIu64 " war_qa=%" PRIu64
+              " waw_dst=%" PRIu64 " (untracked=%" PRIu64 " range=%" PRIu64
+              " imm=%" PRIu64 ") alias=%" PRIu64 " events=%" PRIu64 ")\n",
+              w->stats_offloaded_jobs, w->stats_offloaded_cs,
+              w->stats_offloaded_ops, w->stats_fallback_cs,
+              w->stats_fb_nonpure, w->stats_fb_same_war, w->stats_fb_same_waw,
+              w->stats_fb_other, p_atomic_read(&w->stats_conflict_waits),
+              p_atomic_read(&w->stats_conflict_war_ts),
+              p_atomic_read(&w->stats_conflict_war_qa),
+              p_atomic_read(&w->stats_conflict_waw_dst),
+              p_atomic_read(&w->stats_conflict_waw_untracked),
+              p_atomic_read(&w->stats_conflict_waw_range),
+              p_atomic_read(&w->stats_conflict_waw_imm),
+              p_atomic_read(&w->stats_conflict_alias),
+              p_atomic_read(&w->stats_conflict_events));
+   }
+
+   if (w->trailing_signals.size) {
+      const unsigned n_ts = util_dynarray_num_elements(
+         &w->trailing_signals, struct hk_host_qcopy_trailing_sig);
+      p_atomic_add(&dev->host_qcopy_pending_signals, -(int32_t)n_ts);
+   }
+   util_dynarray_fini(&w->trailing_signals);
+   cnd_destroy(&w->done_cond);
+   cnd_destroy(&w->work_cond);
+   mtx_destroy(&w->lock);
+   w->lock_init = false;
+}
+
+static inline bool
+hk_host_qcopy_has_job_le_locked(const struct hk_host_qcopy_worker *w,
+                                uint64_t target_seq)
+{
+   if (list_is_empty(&w->jobs))
+      return false;
+   const struct hk_host_qcopy_job *first =
+      list_first_entry(&w->jobs, struct hk_host_qcopy_job, link);
+   return first->seq <= target_seq;
+}
+
+static void
+hk_host_qcopy_worker_wait_seq_locked(struct hk_host_qcopy_worker *w,
+                                     uint64_t target_seq)
+{
+   while (w->completed_seq < target_seq &&
+          hk_host_qcopy_has_job_le_locked(w, target_seq))
+      cnd_wait(&w->done_cond, &w->lock);
+}
+
+void
+hk_host_qcopy_worker_wait_idle(struct hk_queue *queue)
+{
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   if (!w->lock_init || p_atomic_read(&w->inflight) == 0)
+      return;
+
+   mtx_lock(&w->lock);
+   while (!list_is_empty(&w->jobs))
+      cnd_wait(&w->done_cond, &w->lock);
+   mtx_unlock(&w->lock);
+}
+
+void
+hk_device_wait_host_qcopy_idle(struct hk_device *dev)
+{
+   if (!dev || likely(p_atomic_read(&dev->host_qcopy_inflight) == 0))
+      return;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
+      hk_host_qcopy_worker_wait_idle(queue);
+   }
+}
+
+static struct hk_host_qcopy_job *
+hk_host_qcopy_job_create(struct hk_device *dev,
+                         struct hk_cmd_buffer *const *cmds, unsigned count,
+                         const bool *strip_mask, unsigned stream_count,
+                         unsigned op_count, uint32_t alias_gen,
+                         unsigned stripped_cs)
+{
+   struct hk_host_qcopy_job *job = calloc(1, sizeof(*job));
+   if (!job)
+      return NULL;
+
+   if (op_count <= HK_HOST_QCOPY_INLINE_OPS) {
+      job->ops = job->inline_ops;
+   } else {
+      job->ops = malloc((size_t)op_count * sizeof(*job->ops));
+      if (!job->ops) {
+         free(job);
+         return NULL;
+      }
+   }
+
+   job->alias_gen = alias_gen;
+   job->stripped_cs = stripped_cs;
+
+   unsigned dst_idx = 0;
+   unsigned s_idx = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_cmd_buffer *cmd = cmds[i];
+      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         const unsigned cur = s_idx++;
+         assert(cur < stream_count);
+         if (!strip_mask[cur])
+            continue;
+         util_dynarray_foreach(&cs->host_qcopies, struct hk_host_qcopy_op, op) {
+            assert(dst_idx < op_count);
+            job->ops[dst_idx] = *op;
+            agx_bo_reference(op->pool_bo);
+            agx_bo_reference(op->dst_bo);
+            dst_idx++;
+         }
+      }
+   }
+   assert(dst_idx == op_count);
+   job->op_count = dst_idx;
+   return job;
+}
+
+static bool
+hk_host_qcopy_job_set_signals(struct hk_host_qcopy_job *job,
+                              uint32_t signal_count,
+                              const struct vk_sync_signal *signals)
+{
+   if (!signal_count) {
+      job->signal_count = 0;
+      job->signals = NULL;
+      return true;
+   }
+   if (signal_count <= HK_HOST_QCOPY_INLINE_SIGNALS) {
+      job->signals = job->inline_signals;
+   } else {
+      job->signals = malloc((size_t)signal_count * sizeof(*job->signals));
+      if (!job->signals)
+         return false;
+   }
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      const bool is_tl =
+         (vk_sync_get_flags(signals[i].sync) & VK_SYNC_IS_TIMELINE) != 0;
+      job->signals[i] = (struct hk_host_qcopy_signal){
+         .sync = signals[i].sync,
+         .signal_value = is_tl ? signals[i].signal_value : 0,
+         .is_timeline = is_tl,
+      };
+   }
+   job->signal_count = signal_count;
+   return true;
+}
+
+static void
+hk_host_qcopy_enqueue_unarmed(struct hk_device *dev, struct hk_queue *queue,
+                              struct hk_host_qcopy_job *job,
+                              uint64_t wait_point)
+{
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   mtx_lock(&w->lock);
+   job->seq = ++w->next_seq;
+   job->wait_point = wait_point;
+   job->armed = false;
+   job->cancelled = false;
+   list_addtail(&job->link, &w->jobs);
+   p_atomic_inc(&w->inflight);
+   p_atomic_inc(&dev->host_qcopy_inflight);
+   if (job->signal_count)
+      p_atomic_add(&dev->host_qcopy_pending_signals,
+                   (int32_t)job->signal_count);
+   mtx_unlock(&w->lock);
+}
+
+static void
+hk_host_qcopy_arm(struct hk_device *dev, struct hk_queue *queue,
+                  struct hk_host_qcopy_job *job)
+{
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   mtx_lock(&w->lock);
+   job->armed = true;
+   if (job->seq > w->pending_seq)
+      p_atomic_set(&w->pending_seq, job->seq);
+   w->stats_offloaded_jobs++;
+   w->stats_offloaded_cs += job->stripped_cs;
+   w->stats_offloaded_ops += job->op_count;
+   const bool log_periodic =
+      dev->host_qcopy_stats && (w->stats_offloaded_jobs % 1000u) == 0;
+   const uint64_t jobs_cnt = w->stats_offloaded_jobs;
+   const uint64_t cs_cnt = w->stats_offloaded_cs;
+   const uint64_t ops_cnt = w->stats_offloaded_ops;
+   const uint64_t fb_cnt = w->stats_fallback_cs;
+   const uint64_t fb_nonpure = w->stats_fb_nonpure;
+   const uint64_t fb_same_war = w->stats_fb_same_war;
+   const uint64_t fb_same_waw = w->stats_fb_same_waw;
+   const uint64_t fb_other = w->stats_fb_other;
+   const uint64_t cw_cnt = p_atomic_read(&w->stats_conflict_waits);
+   const uint64_t war_ts = p_atomic_read(&w->stats_conflict_war_ts);
+   const uint64_t war_qa = p_atomic_read(&w->stats_conflict_war_qa);
+   const uint64_t waw_dst = p_atomic_read(&w->stats_conflict_waw_dst);
+   const uint64_t waw_untracked =
+      p_atomic_read(&w->stats_conflict_waw_untracked);
+   const uint64_t waw_range = p_atomic_read(&w->stats_conflict_waw_range);
+   const uint64_t waw_imm = p_atomic_read(&w->stats_conflict_waw_imm);
+   const uint64_t alias_cnt = p_atomic_read(&w->stats_conflict_alias);
+   const uint64_t ev_cnt = p_atomic_read(&w->stats_conflict_events);
+   cnd_signal(&w->work_cond);
+   mtx_unlock(&w->lock);
+
+   if (unlikely(log_periodic)) {
+      fprintf(stderr,
+              "hk: host_qcopy stats: offloaded_jobs=%" PRIu64
+              " offloaded_cs=%" PRIu64 " offloaded_ops=%" PRIu64
+              " fallback_cs=%" PRIu64
+              " (fb_nonpure=%" PRIu64 " fb_same_war=%" PRIu64
+              " fb_same_waw=%" PRIu64 " fb_other=%" PRIu64 ")"
+              " conflict_waits=%" PRIu64
+              " (war_ts=%" PRIu64 " war_qa=%" PRIu64
+              " waw_dst=%" PRIu64 " (untracked=%" PRIu64 " range=%" PRIu64
+              " imm=%" PRIu64 ") alias=%" PRIu64 " events=%" PRIu64 ")\n",
+              jobs_cnt, cs_cnt, ops_cnt, fb_cnt, fb_nonpure, fb_same_war,
+              fb_same_waw, fb_other, cw_cnt, war_ts, war_qa, waw_dst,
+              waw_untracked, waw_range, waw_imm, alias_cnt, ev_cnt);
+   }
+}
+
+static void
+hk_host_qcopy_cancel_unarmed(struct hk_device *dev, struct hk_queue *queue,
+                             struct hk_host_qcopy_job *job)
+{
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   mtx_lock(&w->lock);
+   assert(!job->armed);
+   list_del(&job->link);
+   if (job->signal_count)
+      p_atomic_add(&dev->host_qcopy_pending_signals,
+                   -(int32_t)job->signal_count);
+   p_atomic_dec(&w->inflight);
+   p_atomic_dec(&dev->host_qcopy_inflight);
+   cnd_broadcast(&w->done_cond);
+   mtx_unlock(&w->lock);
+
+   hk_host_qcopy_job_destroy_unref(dev, job);
+}
+
+static void
+hk_host_qcopy_attach_trailing_signals(struct hk_device *dev,
+                                      struct hk_queue *queue,
+                                      uint32_t signal_count,
+                                      const struct vk_sync_signal *signals)
+{
+   struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+   if (!signal_count || !w->lock_init)
+      return;
+
+   mtx_lock(&w->lock);
+   const uint64_t target_seq = w->pending_seq;
+   if (target_seq > w->completed_seq) {
+      unsigned added = 0;
+      for (uint32_t i = 0; i < signal_count; ++i) {
+         const bool is_tl =
+            (vk_sync_get_flags(signals[i].sync) & VK_SYNC_IS_TIMELINE) != 0;
+         struct hk_host_qcopy_trailing_sig *slot = util_dynarray_grow(
+            &w->trailing_signals, struct hk_host_qcopy_trailing_sig, 1);
+         if (!slot)
+            break;
+         *slot = (struct hk_host_qcopy_trailing_sig){
+            .sync = signals[i].sync,
+            .signal_value = is_tl ? signals[i].signal_value : 0,
+            .seq = target_seq,
+            .is_timeline = is_tl,
+         };
+         added++;
+      }
+      if (added)
+         p_atomic_add(&dev->host_qcopy_pending_signals, (int32_t)added);
+   }
+   mtx_unlock(&w->lock);
+}
+
+static uint64_t
+hk_host_qcopy_find_sync_seq_locked(const struct hk_host_qcopy_worker *w,
+                                   const struct vk_sync *sync, uint64_t value)
+{
+   uint64_t best = 0;
+   list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+      for (unsigned i = 0; i < job->signal_count; ++i) {
+         const struct hk_host_qcopy_signal *s = &job->signals[i];
+         if (s->sync != sync)
+            continue;
+         if (!s->is_timeline || s->signal_value <= value)
+            best = MAX2(best, job->seq);
+      }
+   }
+   util_dynarray_foreach(&w->trailing_signals, struct hk_host_qcopy_trailing_sig,
+                         ts) {
+      if (ts->sync != sync)
+         continue;
+      if (!ts->is_timeline || ts->signal_value <= value)
+         best = MAX2(best, ts->seq);
+   }
+   return best;
+}
+
+bool
+hk_host_qcopy_sync_has_pending(struct hk_device *dev,
+                               const struct vk_sync *sync, uint64_t value)
+{
+   if (!dev || !sync || likely(p_atomic_read(&dev->host_qcopy_pending_signals) == 0))
+      return false;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+      if (!w->lock_init)
+         continue;
+      mtx_lock(&w->lock);
+      const uint64_t seq = hk_host_qcopy_find_sync_seq_locked(w, sync, value);
+      const bool pending = seq > w->completed_seq;
+      mtx_unlock(&w->lock);
+      if (pending)
+         return true;
+   }
+   return false;
+}
+
+void
+hk_host_qcopy_wait_sync(struct hk_device *dev, const struct vk_sync *sync,
+                        uint64_t value)
+{
+   if (!dev || !sync ||
+       likely(p_atomic_read(&dev->host_qcopy_pending_signals) == 0))
+      return;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+      if (!w->lock_init)
+         continue;
+      mtx_lock(&w->lock);
+      const uint64_t seq = hk_host_qcopy_find_sync_seq_locked(w, sync, value);
+      if (seq > w->completed_seq)
+         hk_host_qcopy_worker_wait_seq_locked(w, seq);
+      mtx_unlock(&w->lock);
+   }
+}
+
+void
+hk_host_qcopy_move_sync(struct hk_device *dev, const struct vk_sync *dst,
+                        const struct vk_sync *src)
+{
+   if (!dev || !dst || !src ||
+       likely(p_atomic_read(&dev->host_qcopy_pending_signals) == 0))
+      return;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+      if (!w->lock_init)
+         continue;
+      mtx_lock(&w->lock);
+      list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+         for (unsigned i = 0; i < job->signal_count; ++i) {
+            if (job->signals[i].sync == src)
+               job->signals[i].sync = dst;
+         }
+      }
+      util_dynarray_foreach(&w->trailing_signals,
+                            struct hk_host_qcopy_trailing_sig, ts) {
+         if (ts->sync == src)
+            ts->sync = dst;
+      }
+      mtx_unlock(&w->lock);
+   }
+}
+
+void
+hk_host_qcopy_forget_sync(struct hk_device *dev, const struct vk_sync *sync,
+                          bool force_timeline)
+{
+   if (!dev || !sync ||
+       likely(p_atomic_read(&dev->host_qcopy_pending_signals) == 0))
+      return;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+      if (!w->lock_init)
+         continue;
+      mtx_lock(&w->lock);
+      list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+         for (unsigned i = 0; i < job->signal_count; ++i) {
+            if (job->signals[i].sync == sync &&
+                (force_timeline || !job->signals[i].is_timeline))
+               job->signals[i].sync = NULL;
+         }
+      }
+      util_dynarray_foreach(&w->trailing_signals,
+                            struct hk_host_qcopy_trailing_sig, ts) {
+         if (ts->sync == sync && (force_timeline || !ts->is_timeline))
+            ts->sync = NULL;
+      }
+      mtx_unlock(&w->lock);
+   }
+}
+
+void
+hk_host_qcopy_copy_syncs(struct hk_device *dev, uint32_t wait_count,
+                         const struct vk_sync_wait *waits,
+                         uint32_t signal_count,
+                         const struct vk_sync_signal *signals)
+{
+   if (!dev || !wait_count || !signal_count ||
+       likely(p_atomic_read(&dev->host_qcopy_pending_signals) == 0))
+      return;
+
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &queue->host_qcopy;
+      if (!w->lock_init)
+         continue;
+      mtx_lock(&w->lock);
+      uint64_t max_seq = 0;
+      for (uint32_t i = 0; i < wait_count; ++i) {
+         const uint64_t s = hk_host_qcopy_find_sync_seq_locked(
+            w, waits[i].sync, waits[i].wait_value);
+         max_seq = MAX2(max_seq, s);
+      }
+      if (max_seq > w->completed_seq) {
+         unsigned added = 0;
+         for (uint32_t i = 0; i < signal_count; ++i) {
+            const bool is_tl =
+               (vk_sync_get_flags(signals[i].sync) & VK_SYNC_IS_TIMELINE) != 0;
+            struct hk_host_qcopy_trailing_sig *slot = util_dynarray_grow(
+               &w->trailing_signals, struct hk_host_qcopy_trailing_sig, 1);
+            if (!slot)
+               break;
+            *slot = (struct hk_host_qcopy_trailing_sig){
+               .sync = signals[i].sync,
+               .signal_value = is_tl ? signals[i].signal_value : 0,
+               .seq = max_seq,
+               .is_timeline = is_tl,
+            };
+            added++;
+         }
+         if (added)
+            p_atomic_add(&dev->host_qcopy_pending_signals, (int32_t)added);
+      }
+      mtx_unlock(&w->lock);
+   }
+}
+
+/* Wait on any queue's in-flight host-CPU query copy jobs that have a Vulkan
+ * hazard (WAR on query pool, WAW on dst buffer, RAW on late alias, or event)
+ * with the upcoming submission cmds[0..count-1]. */
+static void
+hk_host_qcopy_wait_conflicts(struct hk_device *dev, struct hk_queue *self_queue,
+                             struct hk_cmd_buffer *const *cmds, unsigned count,
+                             const bool *self_strip_mask, unsigned stream_count)
+{
+   if (likely(p_atomic_read(&dev->host_qcopy_inflight) == 0) || !count)
+      return;
+
+   const uint32_t alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      struct hk_host_qcopy_worker *w = &q->host_qcopy;
+      if (!w->lock_init || p_atomic_read(&w->inflight) == 0)
+         continue;
+
+      /* Stripped host-qcopy streams in this submit execute strictly after
+       * earlier jobs on self_queue's FIFO host worker, so they never need
+       * vkQueueSubmit to stall for self_queue's own in-flight jobs. Cross-queue
+       * WAW and GPU-kept streams are still checked in full. */
+      const bool *skip_mask = (q == self_queue) ? self_strip_mask : NULL;
+      const unsigned skip_count = (q == self_queue) ? stream_count : 0;
+
+      uint64_t wait_seq = 0;
+      uint32_t wait_reasons = 0;
+      mtx_lock(&w->lock);
+      list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+         const uint32_t r = hk_host_qcopy_ops_conflict_mask(
+            job->ops, job->op_count, job->alias_gen, alias_gen, cmds, count,
+            skip_mask, skip_count);
+         if (r) {
+            wait_seq = MAX2(wait_seq, job->seq);
+            wait_reasons |= r;
+         }
+      }
+      if (wait_seq > w->completed_seq) {
+         p_atomic_inc(&self_queue->host_qcopy.stats_conflict_waits);
+         if (wait_reasons & HK_HOST_QCOPY_CONFLICT_WAR_TS)
+            p_atomic_inc(&self_queue->host_qcopy.stats_conflict_war_ts);
+         if (wait_reasons & HK_HOST_QCOPY_CONFLICT_WAR_QA)
+            p_atomic_inc(&self_queue->host_qcopy.stats_conflict_war_qa);
+         if (wait_reasons & HK_HOST_QCOPY_CONFLICT_WAW_DST) {
+            p_atomic_inc(&self_queue->host_qcopy.stats_conflict_waw_dst);
+            if (wait_reasons & HK_HOST_QCOPY_CONFLICT_WAW_DST_UNTRACKED)
+               p_atomic_inc(
+                  &self_queue->host_qcopy.stats_conflict_waw_untracked);
+            if (wait_reasons & HK_HOST_QCOPY_CONFLICT_WAW_DST_RANGE)
+               p_atomic_inc(&self_queue->host_qcopy.stats_conflict_waw_range);
+            if (wait_reasons & HK_HOST_QCOPY_CONFLICT_WAW_DST_IMM)
+               p_atomic_inc(&self_queue->host_qcopy.stats_conflict_waw_imm);
+         }
+         if (wait_reasons & HK_HOST_QCOPY_CONFLICT_ALIAS)
+            p_atomic_inc(&self_queue->host_qcopy.stats_conflict_alias);
+         if (wait_reasons & HK_HOST_QCOPY_CONFLICT_EVENTS)
+            p_atomic_inc(&self_queue->host_qcopy.stats_conflict_events);
+         hk_host_qcopy_worker_wait_seq_locked(w, wait_seq);
+      }
+      mtx_unlock(&w->lock);
+   }
+}
+
+static bool
+hk_device_has_active_events(struct hk_device *dev)
+{
+   if (likely(p_atomic_read(&dev->host_qcopy_event_submits) == 0))
+      return false;
+
+   bool any = false;
+   vk_foreach_queue(iter, &dev->vk) {
+      struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      const uint64_t pt = p_atomic_read(&q->drm.last_event_point);
+      if (!pt)
+         continue;
+      if (pt <= p_atomic_read(&q->drm.signalled_value)) {
+         p_atomic_set(&q->drm.last_event_point, 0);
+         continue;
+      }
+      uint64_t done = 0;
+      if (q->drm.syncobj &&
+          drmSyncobjQuery(dev->dev.fd, &q->drm.syncobj, &done, 1) == 0) {
+         hk_queue_note_signalled(q, done);
+         if (done >= pt) {
+            p_atomic_set(&q->drm.last_event_point, 0);
+            continue;
+         }
+      }
+      any = true;
+   }
+   return any;
+}
+
+static bool
+hk_submit_has_shared_signal(const struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->signal_count; ++i) {
+      if (vk_sync_get_flags(submit->signals[i].sync) & VK_SYNC_IS_SHARED)
+         return true;
+   }
+   return false;
+}
+
+/* Strong AGX3 CDM barrier flags, grounded on every G15--G18 identity
+ * (agx3_cmdstream.h); flag-free (0) barriers can hang CDM when chained. */
+#define HK_TS_CARRIER_BARRIER_FLAGS 0x5
 
 /* Strong AGX3 CDM barrier flags, grounded on every G15--G18 identity
  * (agx3_cmdstream.h); flag-free (0) barriers can hang CDM when chained. */
@@ -2156,6 +3398,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    bool any_sync_epoch = false;
    bool has_query_reset = false;
    bool any_oq_ends = false;
+   bool submit_uses_events = false;
+   bool has_host_qcopy_candidates = false;
    uint8_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
@@ -2202,6 +3446,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                     cs->render_resources.size;
             }
          } else {
+            if (unlikely(cs->host_qcopies.size != 0))
+               has_host_qcopy_candidates = true;
             est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
                                  (has_g18_compute_res
                                      ? sizeof(struct drm_asahi_cmd_compute_g18)
@@ -2220,6 +3466,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          }
       }
       any_sync_epoch |= cmdbuf->sync.epoch != 0;
+      submit_uses_events |= cmdbuf->state.uses_events;
       if (same_submit) {
          has_query_reset |= cmdbuf->sync.has_gpu_query_reset;
          host_flush_kinds |= cmdbuf->sync.host_flush_kinds;
@@ -2246,6 +3493,141 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    };
    const bool host_flush = host_flush_kinds != 0;
    const unsigned stream_count = sq_count[HK_SYNC_VDM] + sq_count[HK_SYNC_CDM];
+
+   bool strip_mask_stack[128];
+   uint8_t fb_reasons_stack[128];
+   bool *strip_mask_heap = NULL;
+   bool *strip_mask = strip_mask_stack;
+   uint8_t *fb_reasons = NULL;
+   unsigned stripped_qcopy = 0;
+   unsigned host_op_count = 0;
+   uint32_t host_alias_gen = 0;
+   if (has_host_qcopy_candidates && !bound && !flush_sstt &&
+       !submit_uses_events && queue->sync.exact_prior &&
+       !queue->sync.serialize && dev->gpu_waits.done_enabled &&
+       hk_queue_host_qcopy_supported(&dev->dev, dev->host_qcopy_enabled) &&
+       !hk_device_has_active_events(dev) &&
+       !hk_submit_has_shared_signal(submit)) {
+      if (unlikely(stream_count > ARRAY_SIZE(strip_mask_stack))) {
+         strip_mask_heap =
+            malloc(stream_count * (sizeof(*strip_mask_heap) + sizeof(uint8_t)));
+         strip_mask = strip_mask_heap;
+         fb_reasons = strip_mask_heap
+                         ? (uint8_t *)(strip_mask_heap + stream_count)
+                         : NULL;
+      } else {
+         fb_reasons = fb_reasons_stack;
+      }
+      if (strip_mask) {
+         host_alias_gen = p_atomic_read(&dev->qcopy_alias_gen);
+         stripped_qcopy = hk_host_qcopy_select_streams_ex(
+            (struct hk_cmd_buffer *const *)submit->command_buffers,
+            submit->command_buffer_count, host_alias_gen, strip_mask,
+            fb_reasons, stream_count, &host_op_count);
+      }
+   }
+
+   bool conflict_skipped_stripped = stripped_qcopy > 0;
+   if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0) &&
+       submit->command_buffer_count > 0) {
+      hk_host_qcopy_wait_conflicts(
+         dev, queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
+         submit->command_buffer_count, stripped_qcopy > 0 ? strip_mask : NULL,
+         stream_count);
+   }
+
+   /* All recorded streams in this submit are pure host-CPU query copies and
+    * no GPU flush/sparse work remains: bypass the GPU submit ioctl completely,
+    * tie waits/signals on queue->drm.syncobj, and run the copies on the host
+    * worker once queue->drm.timeline_value completes. */
+   if (stripped_qcopy > 0 && stripped_qcopy == stream_count && !flush_sstt &&
+       !host_flush && !any_oq_ends &&
+       hk_host_qcopy_worker_ensure(dev, queue)) {
+      struct hk_host_qcopy_job *empty_job = hk_host_qcopy_job_create(
+         dev, (struct hk_cmd_buffer *const *)submit->command_buffers,
+         submit->command_buffer_count, strip_mask, stream_count, host_op_count,
+         host_alias_gen, stripped_qcopy);
+      if (empty_job &&
+          hk_host_qcopy_job_set_signals(empty_job, submit->signal_count,
+                                        submit->signals)) {
+         struct hk_cmd_buffer *const *cmds =
+            (struct hk_cmd_buffer *const *)submit->command_buffers;
+         bool tail_raised = false;
+         for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+            if (list_is_empty(&cmds[i]->control_streams)) {
+               if (cmds[i]->sync.epoch != 0) {
+                  bool cb_tail = false;
+                  if (!hk_sync_resolve_submit_ex(queue, &cmds[i], 1, false,
+                                                 false, 0, NULL, &cb_tail)) {
+                     hk_host_qcopy_job_destroy_unref(dev, empty_job);
+                     free(strip_mask_heap);
+                     return vk_device_set_lost(
+                        &dev->vk, "Borealis command ordinal overflow");
+                  }
+                  tail_raised |= cb_tail;
+               }
+            } else {
+               for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+                  for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+                     const uint8_t prior = cmds[i]->sync.req[k][sq].prior;
+                     if (!prior)
+                        continue;
+                     uint64_t v = queue->sync.tail[k][sq];
+                     u_foreach_bit(sk, prior)
+                        v = MAX2(v, queue->sync.last_absolute[sk][sq]);
+                     if (v > queue->sync.tail[k][sq]) {
+                        queue->sync.tail[k][sq] = v;
+                        tail_raised = true;
+                     }
+                  }
+               }
+            }
+         }
+         if (tail_raised) {
+            uint64_t sq_pt = MAX2(queue->drm.last_sq_point[HK_SYNC_VDM],
+                                  queue->drm.last_sq_point[HK_SYNC_CDM]);
+            if (queue->sib.used)
+               sq_pt = MAX2(sq_pt, queue->sib.last_point);
+            queue->drm.last_tail_point = MAX2(queue->drm.last_tail_point, sq_pt);
+         }
+
+         int fd = dev->dev.fd;
+         const uint64_t previous_point = queue->drm.timeline_value;
+         for (unsigned i = 0; i < submit->wait_count; ++i) {
+            struct vk_sync_wait *wait = &submit->waits[i];
+            if (hk_gpu_waits_take(dev, NULL, wait->sync, NULL))
+               continue;
+
+            assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
+            const struct vk_drm_syncobj *syncobj =
+               vk_sync_as_drm_syncobj(wait->sync);
+
+            int ret = drmSyncobjTransfer(
+               fd, queue->drm.syncobj, ++queue->drm.timeline_value,
+               syncobj->syncobj, wait->wait_value, 0);
+            if (ret) {
+               hk_host_qcopy_job_destroy_unref(dev, empty_job);
+               free(strip_mask_heap);
+               return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                                "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+            }
+         }
+         if (queue->drm.timeline_value != previous_point)
+            queue->drm.empty_wait_point = queue->drm.timeline_value;
+
+         hk_host_qcopy_enqueue_unarmed(dev, queue, empty_job,
+                                       queue->drm.timeline_value);
+         VkResult res = hk_queue_finish_submit_signals(
+            dev, queue, submit, 0, VK_SUCCESS, false, 0, queue_signal_timeline);
+         if (res == VK_SUCCESS)
+            hk_host_qcopy_arm(dev, queue, empty_job);
+         else
+            hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+         free(strip_mask_heap);
+         return res;
+      }
+      hk_host_qcopy_job_destroy_unref(dev, empty_job);
+   }
 
    if (!flush_sstt && !host_flush && stream_count == 0) {
       /* A barrier-only command buffer still has a second scope in later
@@ -2334,6 +3716,22 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const unsigned command_count =
       sq_count[HK_SYNC_VDM] + sq_count[HK_SYNC_CDM] + (host_flush ? 1 : 0);
 
+   if (stripped_qcopy > 0 &&
+       (stripped_qcopy >= command_count ||
+        !hk_host_qcopy_worker_ensure(dev, queue))) {
+      stripped_qcopy = 0;
+      host_op_count = 0;
+      if (fb_reasons)
+         memset(fb_reasons, 0, stream_count);
+      if (conflict_skipped_stripped &&
+          unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+         hk_host_qcopy_wait_conflicts(
+            dev, queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
+            submit->command_buffer_count, NULL, 0);
+         conflict_skipped_stripped = false;
+      }
+   }
+
    perf_debug_dev(&dev->dev,
                   "Submitting %u control streams (%u command buffers)",
                   command_count, submit->command_buffer_count);
@@ -2341,6 +3739,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (ts_carrier) {
       VkResult carrier_result = hk_queue_ensure_ts_carrier(dev, queue);
       if (carrier_result != VK_SUCCESS) {
+         free(strip_mask_heap);
          *untouched = !bound;
          return vk_error(queue, carrier_result);
       }
@@ -2349,10 +3748,42 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (host_flush) {
       VkResult flush_result = hk_queue_ensure_host_flush(dev, queue);
       if (flush_result != VK_SUCCESS) {
+         free(strip_mask_heap);
          *untouched = !bound;
          return vk_error(queue, flush_result);
       }
    }
+
+   /* Allocate and pin BOs for any stripped host-qcopy ops before computing
+    * chunk counts or mutating queue/sync state so host OOM falls back cleanly
+    * and multi-chunk submissions know the final post-strip command count. */
+   struct hk_host_qcopy_job *host_job = NULL;
+   if (stripped_qcopy > 0) {
+      host_job = hk_host_qcopy_job_create(
+         dev, (struct hk_cmd_buffer *const *)submit->command_buffers,
+         submit->command_buffer_count, strip_mask, stream_count, host_op_count,
+         host_alias_gen, stripped_qcopy);
+      if (!host_job ||
+          !hk_host_qcopy_job_set_signals(host_job, submit->signal_count,
+                                         submit->signals)) {
+         hk_host_qcopy_job_destroy_unref(dev, host_job);
+         host_job = NULL;
+         stripped_qcopy = 0;
+         host_op_count = 0;
+         if (fb_reasons)
+            memset(fb_reasons, 0, stream_count);
+         if (conflict_skipped_stripped &&
+             unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0)) {
+            hk_host_qcopy_wait_conflicts(
+               dev, queue,
+               (struct hk_cmd_buffer *const *)submit->command_buffers,
+               submit->command_buffer_count, NULL, 0);
+            conflict_skipped_stripped = false;
+         }
+      }
+   }
+
+   const unsigned post_strip_command_count = command_count - stripped_qcopy;
 
    /* Resolved sync fields, one entry per stream occurrence: a
     * simultaneous-use command buffer may occur more than once, and sibling
@@ -2365,11 +3796,14 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool need_resolved =
       resolved_count &&
       (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
+       stripped_qcopy > 0 ||
        (((const struct hk_cmd_buffer *)submit->command_buffers[0])->usage_flags &
         VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
    if (need_resolved &&
        !util_dynarray_resize(&queue->sync_resolved, struct hk_sync_resolved,
                              resolved_count)) {
+      hk_host_qcopy_job_destroy_unref(dev, host_job);
+      free(strip_mask_heap);
       *untouched = !bound;
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
@@ -2380,6 +3814,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    util_dynarray_clear(&queue->submit_payload);
    if (!util_dynarray_ensure_cap(&queue->submit_payload, est_payload_bytes)) {
       hk_queue_reset_submit_payload(queue);
+      hk_host_qcopy_job_destroy_unref(dev, host_job);
+      free(strip_mask_heap);
       *untouched = !bound;
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
@@ -2396,7 +3832,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool chunk_timelines = cumulative_signals &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
-      command_count > max_commands_per_submit(dev);
+      post_strip_command_count > max_commands_per_submit(dev);
    const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
       &dev->dev, cumulative_signals, chunk_timelines, submit->signal_count);
    const unsigned kernel_signal_count =
@@ -2417,6 +3853,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          syncs_heap = malloc(sync_cap * sizeof(*syncs));
       if (!syncs_heap) {
          hk_queue_reset_submit_payload(queue);
+         hk_host_qcopy_job_destroy_unref(dev, host_job);
+         free(strip_mask_heap);
          *untouched = !bound;
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
@@ -2432,13 +3870,16 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
     * back. */
    struct hk_cmd_pending *pending = NULL;
    if (extra_bo_count && !dev->dev.is_virtio) {
-      unsigned chunks = 1 + (command_count - 1) / max_commands_per_submit(dev);
+      unsigned chunks =
+         1 + (post_strip_command_count - 1) / max_commands_per_submit(dev);
       VkResult pin_result = hk_cmd_pending_begin(
          dev, chunks, extra_bos, extra_bo_count, queue, &done_cache->valid,
          &done_cache->point, done_cache->reaped, &pending);
       done_cache->reaped = true;
       if (pin_result != VK_SUCCESS) {
          hk_queue_reset_submit_payload(queue);
+         hk_host_qcopy_job_destroy_unref(dev, host_job);
+         free(strip_mask_heap);
          free(syncs_heap);
          *untouched = !bound;
          return vk_error(queue, pin_result);
@@ -2451,6 +3892,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (queue_result != VK_SUCCESS) {
       hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, queue_result);
+      hk_host_qcopy_job_destroy_unref(dev, host_job);
+      free(strip_mask_heap);
       free(syncs_heap);
       return queue_result;
    }
@@ -2476,10 +3919,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    };
 
    const uint64_t point_count = chunk_timelines
-      ? 1 + (command_count - 1) / max_commands_per_submit(dev) : 1;
+      ? 1 + (post_strip_command_count - 1) / max_commands_per_submit(dev) : 1;
    if (queue->drm.timeline_value > UINT64_MAX - point_count) {
       hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+      hk_host_qcopy_job_destroy_unref(dev, host_job);
+      free(strip_mask_heap);
       free(syncs_heap);
       return vk_device_set_lost(&dev->vk, "Borealis queue timeline overflow");
    }
@@ -2582,7 +4027,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
     * and this submit is sampled, so the hooks below cost one NULL test. */
    struct hk_frame_anatomy_submit *anatomy =
       unlikely(dev->frame_anatomy)
-         ? hk_frame_anatomy_begin_submit(dev, queue, command_count)
+         ? hk_frame_anatomy_begin_submit(dev, queue, post_strip_command_count)
          : NULL;
 
    /* Anatomy: which waits are still unsignalled at submission; the kernel
@@ -2694,6 +4139,20 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                           chain_first, completed,
                           need_resolved ? queue->sync_resolved.data : NULL,
                           &tail_raised);
+   unsigned emitted_command_count = command_count;
+   if (sync_ok && resolve && stripped_qcopy > 0) {
+      const unsigned actually_stripped = hk_sync_strip_host_qcopies(
+         &queue->sync, (struct hk_cmd_buffer *const *)submit->command_buffers,
+         submit->command_buffer_count, prepend_cdm, prior_base,
+         &sq_count[HK_SYNC_CDM], queue->sync_resolved.data, resolved_count,
+         strip_mask);
+      assert(actually_stripped == stripped_qcopy);
+      emitted_command_count -= actually_stripped;
+      if (unlikely(anatomy)) {
+         hk_frame_anatomy_note(dev, "host qcopy stripped=%u ops=%u",
+                               actually_stripped, host_op_count);
+      }
+   }
    if (may_refuse)
       hk_sync_queue_undo_end(&queue->sync);
    if (!sync_ok) {
@@ -2703,6 +4162,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       if (unlikely(anatomy))
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+      hk_host_qcopy_job_destroy_unref(dev, host_job);
+      free(strip_mask_heap);
       free(syncs_heap);
       return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
    }
@@ -2724,6 +4185,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       if (unlikely(anatomy))
          hk_frame_anatomy_end_submit(anatomy, dev, queue, VK_ERROR_DEVICE_LOST);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+      hk_host_qcopy_job_destroy_unref(dev, host_job);
+      free(strip_mask_heap);
       free(syncs_heap);
       return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
    }
@@ -2736,8 +4199,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    unsigned sib_target = 0;
    const bool sib_remap = queue->sib.count > 1 && queue->sib.used;
    bool sib_earlier = false;
-   if (queue->sib.count > 1 && !replaced && !prepend_cdm && !unlikely(anatomy) &&
-       !extra_bo_count && !wait_floor[HK_SYNC_VDM] && !wait_floor[HK_SYNC_CDM] &&
+   if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_qcopy &&
+       !unlikely(anatomy) && !extra_bo_count && !wait_floor[HK_SYNC_VDM] &&
+       !wait_floor[HK_SYNC_CDM] &&
        !hk_sibling_packed_atomic_busy(dev, queue, done_cache) &&
        !(host_flush &&
          hk_host_flush_names_earlier(flush_barrier, flush_prior, prior_base)) &&
@@ -2816,6 +4280,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    }
 
    bool packed_atomics = false;
+   unsigned stream_idx = 0;
    struct hk_queue_deferred_reset deferred[HK_HEAP_SLOTS] = {0};
    uint8_t defer_order[HK_HEAP_SLOTS] = {0};
    unsigned defer_count = 0;
@@ -2841,6 +4306,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                &defer_count, defer_order[0], sib_rewrite, prior_base, kq_base,
                &sib_earlier, nr_vdm, &nr_cdm);
             if (res != VK_SUCCESS) {
+               hk_host_qcopy_job_destroy_unref(dev, host_job);
+               free(strip_mask_heap);
                free(syncs_heap);
                return res;
             }
@@ -2848,10 +4315,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       }
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         const unsigned cur_stream_idx = stream_idx++;
          if (extra_bo_count && cs->uses_global_atomics)
             packed_atomics = true;
          const struct hk_sync_resolved *sync =
             resolved ? resolved++ : &cs->sync.resolved;
+         if (stripped_qcopy && strip_mask[cur_stream_idx])
+            continue;
 
          const bool deferrable = hk_sync_cs_is_deferrable_heap_reset(queue, cs);
          if (!deferrable && hk_sync_heap_slots(&cs->sync)) {
@@ -2862,6 +4332,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                      defer_order, &defer_count, hs, sib_rewrite, prior_base,
                      kq_base, &sib_earlier, nr_vdm, &nr_cdm);
                   if (res != VK_SUCCESS) {
+                     hk_host_qcopy_job_destroy_unref(dev, host_job);
+                     free(strip_mask_heap);
                      free(syncs_heap);
                      return res;
                   }
@@ -2878,6 +4350,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                      defer_order, &defer_count, hs, sib_rewrite, prior_base,
                      kq_base, &sib_earlier, nr_vdm, &nr_cdm);
                   if (res != VK_SUCCESS) {
+                     hk_host_qcopy_job_destroy_unref(dev, host_job);
+                     free(strip_mask_heap);
                      free(syncs_heap);
                      return res;
                   }
@@ -2894,6 +4368,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                   &defer_count, hs, sib_rewrite, prior_base, kq_base,
                   &sib_earlier, nr_vdm, &nr_cdm);
                if (res != VK_SUCCESS) {
+                  hk_host_qcopy_job_destroy_unref(dev, host_job);
+                  free(strip_mask_heap);
                   free(syncs_heap);
                   return res;
                }
@@ -2936,6 +4412,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                        prior_base, queue->sync.exact_prior)) {
             hk_queue_reset_submit_payload(queue);
             hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+            hk_host_qcopy_job_destroy_unref(dev, host_job);
+            free(strip_mask_heap);
             free(syncs_heap);
             return vk_device_set_lost(&dev->vk,
                                       "Borealis serialization ordinal overflow");
@@ -2951,6 +4429,23 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                "%u: Submitting CDM with %u API calls, %u dispatches, %u flushes, %u merged",
                i, cs->stats.calls, cs->stats.cmds, cs->stats.flushes,
                cs->stats.merged);
+
+            if (cs->stats.query_copy_dispatches) {
+               queue->host_qcopy.stats_fallback_cs++;
+               if (fb_reasons && cur_stream_idx < stream_count &&
+                   fb_reasons[cur_stream_idx] == HK_HOST_QCOPY_FB_SAME_WAR) {
+                  queue->host_qcopy.stats_fb_same_war++;
+               } else if (fb_reasons && cur_stream_idx < stream_count &&
+                          fb_reasons[cur_stream_idx] ==
+                             HK_HOST_QCOPY_FB_SAME_WAW) {
+                  queue->host_qcopy.stats_fb_same_waw++;
+               } else if (!hk_cs_is_pure_host_qcopy(
+                             cs, p_atomic_read(&dev->qcopy_alias_gen))) {
+                  queue->host_qcopy.stats_fb_nonpure++;
+               } else {
+                  queue->host_qcopy.stats_fb_other++;
+               }
+            }
 
             if (cs->stats.query_copy_dispatches ||
                 cs->stats.query_reset_dispatches) {
@@ -2977,6 +4472,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                      hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                                  VK_ERROR_DEVICE_LOST);
                   hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+                  hk_host_qcopy_job_destroy_unref(dev, host_job);
+                  free(strip_mask_heap);
                   free(syncs_heap);
                   return vk_device_set_lost(
                      &dev->vk, "M5 compute resource list too large (%u bytes)",
@@ -3079,6 +4576,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                      hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                                  VK_ERROR_DEVICE_LOST);
                   hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+                  hk_host_qcopy_job_destroy_unref(dev, host_job);
+                  free(strip_mask_heap);
                   free(syncs_heap);
                   return vk_device_set_lost(
                      &dev->vk, "M5 render resource list too large (%u bytes)",
@@ -3323,6 +4822,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          &defer_count, defer_order[0], sib_rewrite, prior_base, kq_base,
          &sib_earlier, nr_vdm, &nr_cdm);
       if (res != VK_SUCCESS) {
+         hk_host_qcopy_job_destroy_unref(dev, host_job);
+         free(strip_mask_heap);
          free(syncs_heap);
          return res;
       }
@@ -3372,6 +4873,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             hk_frame_anatomy_end_submit(anatomy, dev, queue,
                                         VK_ERROR_DEVICE_LOST);
          hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+         hk_host_qcopy_job_destroy_unref(dev, host_job);
+         free(strip_mask_heap);
          free(syncs_heap);
          return vk_device_set_lost(&dev->vk,
                                    "Borealis serialization ordinal overflow");
@@ -3439,9 +4942,19 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       gpu_waits_token = hk_gpu_waits_begin_submit(dev, submit->signal_count,
                                                   submit->signals);
 
+   if (host_job) {
+      hk_host_qcopy_enqueue_unarmed(dev, queue, host_job,
+                                    queue->drm.timeline_value);
+   } else if (has_signals &&
+              unlikely(p_atomic_read(&queue->host_qcopy.pending_seq) >
+                       p_atomic_read(&queue->host_qcopy.completed_seq))) {
+      hk_host_qcopy_attach_trailing_signals(dev, queue, submit->signal_count,
+                                            submit->signals);
+   }
+
    VkResult result;
    bool refused = false;
-   if (command_count <= max_commands_per_submit(dev)) {
+   if (emitted_command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
       assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
@@ -3459,9 +4972,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                    may_refuse ? &refused : NULL);
    } else {
       result = queue_submit_looped(dev, queue, &submit_ioctl, sync_cap,
-                                   command_count, queue->drm.virt_ring_idx,
-                                   kq_base, chunk_timelines, first_chunk_point,
-                                   anatomy, pending, may_refuse ? &refused : NULL);
+                                   emitted_command_count,
+                                   queue->drm.virt_ring_idx, kq_base,
+                                   chunk_timelines, first_chunk_point, anatomy,
+                                   pending, may_refuse ? &refused : NULL);
    }
    if (refused) {
       if (hk_queue_point_published(dev, queue, first_chunk_point)) {
@@ -3485,6 +4999,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          *untouched = true;
       }
    }
+   if (host_job) {
+      if (result == VK_SUCCESS)
+         hk_host_qcopy_arm(dev, queue, host_job);
+      else
+         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+      host_job = NULL;
+   }
    if (has_signals && !forward_signals) {
       result = hk_queue_finish_submit_signals(
          dev, queue, submit, gpu_waits_token, result, binary_eligible,
@@ -3500,6 +5021,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          queue->drm.last_query_reset_point = queue->drm.timeline_value;
       if (tail_raised)
          queue->drm.last_tail_point = queue->drm.timeline_value;
+      if (unlikely(submit_uses_events)) {
+         p_atomic_set(&queue->drm.last_event_point, queue->drm.timeline_value);
+         p_atomic_inc(&dev->host_qcopy_event_submits);
+      }
    }
    if (queue->sib.count > 1 && result == VK_SUCCESS) {
       queue->sib.submitted[sib_target][HK_SYNC_VDM] += nr_vdm;
@@ -3526,6 +5051,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    if (unlikely(anatomy))
       hk_frame_anatomy_end_submit(anatomy, dev, queue, result);
 
+   free(strip_mask_heap);
    free(syncs_heap);
    return result;
 }
@@ -3818,6 +5344,7 @@ hk_queue_pack_free_packets(struct hk_queue *queue)
    for (unsigned i = 0; i < queue->pack.packets_cap; ++i) {
       util_dynarray_fini(&queue->pack.packets[i].cs.compute_resources);
       util_dynarray_fini(&queue->pack.packets[i].cs.query_access_ranges);
+      util_dynarray_fini(&queue->pack.packets[i].cs.qcopy_dst_writes);
    }
    free(queue->pack.packets);
    queue->pack.packets = NULL;
@@ -9523,6 +11050,7 @@ hk_pack_cache_entry_fini(struct hk_device *dev, struct hk_pack_cache_entry *e)
    for (unsigned i = 0; i < e->packet_count; ++i) {
       util_dynarray_fini(&e->packets[i].cs.compute_resources);
       util_dynarray_fini(&e->packets[i].cs.query_access_ranges);
+      util_dynarray_fini(&e->packets[i].cs.qcopy_dst_writes);
    }
    for (unsigned i = 0; i < e->extra_bo_count; ++i) {
       struct agx_bo *bo = e->extra_bos[i];
@@ -9640,10 +11168,13 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
       if (!hk_pack_clone_dynarray(&packets[p].cs.compute_resources,
                                   &runs->packets[p].cs.compute_resources) ||
           !hk_pack_clone_dynarray(&packets[p].cs.query_access_ranges,
-                                  &runs->packets[p].cs.query_access_ranges)) {
+                                  &runs->packets[p].cs.query_access_ranges) ||
+          !hk_pack_clone_dynarray(&packets[p].cs.qcopy_dst_writes,
+                                  &runs->packets[p].cs.qcopy_dst_writes)) {
          for (unsigned j = 0; j <= p; ++j) {
             util_dynarray_fini(&packets[j].cs.compute_resources);
             util_dynarray_fini(&packets[j].cs.query_access_ranges);
+            util_dynarray_fini(&packets[j].cs.qcopy_dst_writes);
          }
          free(meta_slab);
          free(packets);
@@ -10081,8 +11612,10 @@ hk_device_quiesce_lost_submissions(struct hk_device *dev)
    /* GPU storage remains pinned separately. This protects host object data
     * and sync implementations referenced by deferred/threaded submissions.
     */
-   vk_foreach_queue(queue, &dev->vk)
+   vk_foreach_queue(queue, &dev->vk) {
       vk_queue_wait_lost_submissions(queue);
+      hk_host_qcopy_worker_wait_idle(container_of(queue, struct hk_queue, vk));
+   }
 }
 
 /* A pending host submission also retains raw semaphore/fence sync pointers.
@@ -10313,6 +11846,7 @@ hk_queue_create(struct hk_device *dev,
       (dev->dev.params.features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) != 0;
 
    p_atomic_set(&queue->drm.id, UINT32_MAX);
+   hk_host_qcopy_worker_init(dev, queue);
    for (unsigned i = 0; i < HK_QUEUE_SIBLINGS_MAX; ++i)
       queue->sib.id[i] = UINT32_MAX;
    queue->sib.count = 1;
@@ -10434,6 +11968,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
+   hk_host_qcopy_worker_finish(dev, queue);
    hk_gpu_waits_clear_queue(dev, queue);
    hk_query_stamps_clear_queue(dev, queue);
    hk_cmd_pending_finish_queue(dev, queue);

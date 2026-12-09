@@ -55,6 +55,12 @@ struct hk_device_memory {
     * placed images in image-only heaps do not force HK_SYNC_GFX_MEM. */
    bool has_image_binding;
    bool has_buffer_binding;
+
+   /* Atomic flags tracking whether any GPU-readable buffer (usage outside
+    * VK_BUFFER_USAGE_TRANSFER_DST_BIT) or any TRANSFER_DST-only query-copy
+    * destination buffer has been bound to this memory object. */
+   bool has_gpu_readable_binding;
+   bool has_qcopy_dst_binding;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,

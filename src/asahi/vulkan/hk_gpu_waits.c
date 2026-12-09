@@ -88,17 +88,25 @@ static void
 gw_forget_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync)
 {
    gw_invalidate_locked(gw, sync, false);
+   struct hk_device *dev = container_of(gw, struct hk_device, gpu_waits);
+   if (unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+       dev->host_qcopy_sync_ops)
+      dev->host_qcopy_sync_ops->forget_sync(dev, sync, false);
 }
 
 static void
 gw_forget(struct vk_device *vk, const struct vk_sync *sync)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
+   struct hk_device *dev = gw_dev(vk);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+       dev->host_qcopy_sync_ops)
+      dev->host_qcopy_sync_ops->forget_sync(dev, sync, true);
    if (!gw->enabled && !gw->done_enabled)
       return;
 
    simple_mtx_lock(&gw->lock);
-   gw_forget_locked(gw, sync);
+   gw_invalidate_locked(gw, sync, false);
    simple_mtx_unlock(&gw->lock);
 }
 
@@ -178,13 +186,26 @@ gw_reset_many(struct vk_device *vk, uint32_t count,
 static VkResult
 gw_move(struct vk_device *vk, struct vk_sync *dst, struct vk_sync *src)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (!gw->enabled && !gw->done_enabled)
-      return gw_base(vk)->move(vk, dst, src);
+   struct hk_device *dev = gw_dev(vk);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (!gw->enabled && !gw->done_enabled) {
+      VkResult result = gw_base(vk)->move(vk, dst, src);
+      if (result == VK_SUCCESS &&
+          unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+          dev->host_qcopy_sync_ops) {
+         dev->host_qcopy_sync_ops->forget_sync(dev, dst, false);
+         dev->host_qcopy_sync_ops->move_sync(dev, dst, src);
+      }
+      return result;
+   }
 
    simple_mtx_lock(&gw->lock);
    gw_forget_locked(gw, dst);
    VkResult result = gw_base(vk)->move(vk, dst, src);
+   if (result == VK_SUCCESS &&
+       unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+       dev->host_qcopy_sync_ops)
+      dev->host_qcopy_sync_ops->move_sync(dev, dst, src);
    /* A shared payload can change elsewhere: its record never carries. */
    const bool carry =
       result == VK_SUCCESS &&
@@ -277,15 +298,20 @@ static VkResult
 gw_wait(struct vk_device *vk, struct vk_sync *sync, uint64_t wait_value,
         enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
+   struct hk_device *dev = gw_dev(vk);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
    const uint64_t pre_seq = p_atomic_read(&gw->done_seq);
    VkResult result =
       gw_base(vk)->wait(vk, sync, wait_value, wait_flags, abs_timeout_ns);
-   if (result == VK_SUCCESS && gw->done_enabled &&
-       !(wait_flags & VK_SYNC_WAIT_PENDING)) {
-      simple_mtx_lock(&gw->lock);
-      gw_done_observe_locked(gw, sync, wait_value, pre_seq);
-      simple_mtx_unlock(&gw->lock);
+   if (result == VK_SUCCESS && !(wait_flags & VK_SYNC_WAIT_PENDING)) {
+      if (unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+          dev->host_qcopy_sync_ops)
+         dev->host_qcopy_sync_ops->wait_sync(dev, sync, wait_value);
+      if (gw->done_enabled) {
+         simple_mtx_lock(&gw->lock);
+         gw_done_observe_locked(gw, sync, wait_value, pre_seq);
+         simple_mtx_unlock(&gw->lock);
+      }
    }
    return result;
 }
@@ -295,17 +321,40 @@ gw_wait_many(struct vk_device *vk, uint32_t wait_count,
              const struct vk_sync_wait *waits,
              enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
+   struct hk_device *dev = gw_dev(vk);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
    const uint64_t pre_seq = p_atomic_read(&gw->done_seq);
    VkResult result = gw_base(vk)->wait_many(vk, wait_count, waits, wait_flags,
                                           abs_timeout_ns);
-   if (result == VK_SUCCESS && gw->done_enabled && wait_count > 0 &&
-       !(wait_flags & VK_SYNC_WAIT_PENDING) &&
-       (wait_count == 1 || !(wait_flags & VK_SYNC_WAIT_ANY))) {
-      simple_mtx_lock(&gw->lock);
-      for (uint32_t i = 0; i < wait_count; ++i)
-         gw_done_observe_locked(gw, waits[i].sync, waits[i].wait_value, pre_seq);
-      simple_mtx_unlock(&gw->lock);
+   if (result == VK_SUCCESS && wait_count > 0 &&
+       !(wait_flags & VK_SYNC_WAIT_PENDING)) {
+      if (unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+          dev->host_qcopy_sync_ops) {
+         if (wait_count == 1 || !(wait_flags & VK_SYNC_WAIT_ANY)) {
+            for (uint32_t i = 0; i < wait_count; ++i)
+               dev->host_qcopy_sync_ops->wait_sync(dev, waits[i].sync,
+                                                   waits[i].wait_value);
+         } else {
+            for (uint32_t i = 0; i < wait_count; ++i) {
+               if (dev->host_qcopy_sync_ops->sync_has_pending(
+                      dev, waits[i].sync, waits[i].wait_value) &&
+                   gw_base(vk)->wait_many(vk, 1, &waits[i],
+                                          VK_SYNC_WAIT_COMPLETE, 0) ==
+                      VK_SUCCESS) {
+                  dev->host_qcopy_sync_ops->wait_sync(dev, waits[i].sync,
+                                                      waits[i].wait_value);
+               }
+            }
+         }
+      }
+      if (gw->done_enabled &&
+          (wait_count == 1 || !(wait_flags & VK_SYNC_WAIT_ANY))) {
+         simple_mtx_lock(&gw->lock);
+         for (uint32_t i = 0; i < wait_count; ++i)
+            gw_done_observe_locked(gw, waits[i].sync, waits[i].wait_value,
+                                   pre_seq);
+         simple_mtx_unlock(&gw->lock);
+      }
    }
    return result;
 }
@@ -314,12 +363,18 @@ static VkResult
 gw_get_value(struct vk_device *vk, struct vk_sync *sync, uint64_t *value)
 {
    VkResult result = gw_base(vk)->get_value(vk, sync, value);
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (result == VK_SUCCESS && gw->done_enabled) {
-      simple_mtx_lock(&gw->lock);
-      /* Only timeline syncs have a counter value. */
-      gw_done_observe_locked(gw, sync, *value, 0);
-      simple_mtx_unlock(&gw->lock);
+   struct hk_device *dev = gw_dev(vk);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (result == VK_SUCCESS) {
+      if (unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+          dev->host_qcopy_sync_ops)
+         dev->host_qcopy_sync_ops->wait_sync(dev, sync, *value);
+      if (gw->done_enabled) {
+         simple_mtx_lock(&gw->lock);
+         /* Only timeline syncs have a counter value. */
+         gw_done_observe_locked(gw, sync, *value, 0);
+         simple_mtx_unlock(&gw->lock);
+      }
    }
    return result;
 }
@@ -343,7 +398,11 @@ gw_import_opaque_fd(struct vk_device *vk, struct vk_sync *sync, int fd)
 static VkResult
 gw_export_opaque_fd(struct vk_device *vk, struct vk_sync *sync, int *fd)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
+   struct hk_device *dev = gw_dev(vk);
+   if (unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+       dev->host_qcopy_sync_ops)
+      dev->host_qcopy_sync_ops->wait_sync(dev, sync, UINT64_MAX);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
    if (!gw->enabled && !gw->done_enabled)
       return gw_base(vk)->export_opaque_fd(vk, sync, fd);
 
@@ -374,7 +433,11 @@ gw_import_sync_file(struct vk_device *vk, struct vk_sync *sync, int fd)
 static VkResult
 gw_export_sync_file(struct vk_device *vk, struct vk_sync *sync, int *fd)
 {
-   struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
+   struct hk_device *dev = gw_dev(vk);
+   if (unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+       dev->host_qcopy_sync_ops)
+      dev->host_qcopy_sync_ops->wait_sync(dev, sync, UINT64_MAX);
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
    if (!gw->enabled && !gw->done_enabled)
       return gw_base(vk)->export_sync_file(vk, sync, fd);
 
@@ -483,6 +546,11 @@ hk_gpu_waits_copy_sync_payloads(struct vk_device *vk, uint32_t wait_count,
    VkResult result = vk_drm_syncobj_copy_payloads(vk, wait_count, waits,
                                                   signal_count, signals);
    simple_mtx_unlock(&gw->lock);
+   if (result == VK_SUCCESS &&
+       unlikely(p_atomic_read(&dev->host_qcopy_pending_signals) > 0) &&
+       dev->host_qcopy_sync_ops)
+      dev->host_qcopy_sync_ops->copy_syncs(dev, wait_count, waits, signal_count,
+                                           signals);
    return result;
 }
 

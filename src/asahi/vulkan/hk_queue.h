@@ -13,6 +13,7 @@
 #include "hk_sync.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
+#include "c11/threads.h"
 #include "vk_queue.h"
 
 struct hk_device;
@@ -25,6 +26,46 @@ struct hk_render_packet;
  * device that keep a kernel queue of their own (hk_queue_independent_budget()).
  */
 #define HK_ADVERTISED_QUEUES 8u
+
+struct hk_host_qcopy_worker {
+   mtx_t lock;
+   cnd_t work_cond;
+   cnd_t done_cond;
+   bool lock_init;
+   bool started;
+   bool stop;
+   bool disabled;
+   thrd_t thread;
+
+   uint64_t next_seq;
+   uint64_t completed_seq;
+   uint64_t pending_seq;
+   int32_t inflight;
+
+   /* Active struct hk_host_qcopy_job nodes in strictly ascending seq order. */
+   struct list_head jobs;
+   /* Trailing signals from later submits on this queue while a host-qcopy job
+    * is in flight (struct hk_host_qcopy_trailing_sig). */
+   struct util_dynarray trailing_signals;
+
+   uint64_t stats_offloaded_jobs;
+   uint64_t stats_offloaded_cs;
+   uint64_t stats_offloaded_ops;
+   uint64_t stats_fallback_cs;
+   uint64_t stats_fb_nonpure;
+   uint64_t stats_fb_same_war;
+   uint64_t stats_fb_same_waw;
+   uint64_t stats_fb_other;
+   uint64_t stats_conflict_waits;
+   uint64_t stats_conflict_war_ts;
+   uint64_t stats_conflict_war_qa;
+   uint64_t stats_conflict_waw_dst;
+   uint64_t stats_conflict_waw_untracked;
+   uint64_t stats_conflict_waw_range;
+   uint64_t stats_conflict_waw_imm;
+   uint64_t stats_conflict_alias;
+   uint64_t stats_conflict_events;
+};
 
 /* Kernel queues one hk_queue may spread its independent work over. */
 #define HK_QUEUE_SIBLINGS_MAX 4
@@ -97,7 +138,15 @@ struct hk_queue {
        * leading TOP_OF_PIPE timestamps re-engage the fast path once the
        * barrier's source work has finished. */
       uint64_t last_tail_point;
+
+      /* Latest timeline point of a submission using VkEvent commands, cleared
+       * to 0 once observed complete. While live, host-CPU query copy stays on
+       * the GPU so a conflicting submit cannot block a host vkSetEvent(). */
+      uint64_t last_event_point;
    } drm;
+
+   /* Host-CPU async query copy worker state for this queue. */
+   struct hk_host_qcopy_worker host_qcopy;
 
    /* M5 submissions whose command memory is still pinned, oldest first
     * (hk_cmd_pool.c), and the number of reaps since the oldest was last
@@ -355,6 +404,98 @@ hk_queue_sibling_compute_supported(const struct agx_device *dev,
           (dev->params.features & required) == required &&
           !(dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
 }
+
+/* Whether a device/queue may execute pure host-mapped TIMESTAMP
+ * vkCmdCopyQueryPoolResults streams asynchronously on a per-queue host-CPU
+ * worker thread instead of stalling the GPU compute queue. */
+static inline bool
+hk_queue_host_qcopy_supported(const struct agx_device *dev,
+                              bool host_qcopy_enabled)
+{
+   return host_qcopy_enabled && !dev->is_virtio &&
+          !(dev->debug & AGX_DBG_SYNC) && agx_chip_native_agx3(dev->chip);
+}
+
+struct hk_host_qcopy_op;
+
+void hk_host_qcopy_execute_ops(struct hk_device *dev,
+                               const struct hk_host_qcopy_op *ops,
+                               unsigned op_count);
+enum hk_host_qcopy_fb_reason {
+   HK_HOST_QCOPY_FB_NONE     = 0,
+   HK_HOST_QCOPY_FB_SAME_WAR = 1,
+   HK_HOST_QCOPY_FB_SAME_WAW = 2,
+};
+
+unsigned hk_host_qcopy_select_streams_ex(struct hk_cmd_buffer *const *cmds,
+                                         unsigned count,
+                                         uint32_t current_alias_gen,
+                                         bool *strip_mask,
+                                         uint8_t *fb_reasons,
+                                         unsigned stream_count,
+                                         unsigned *op_count_out);
+unsigned hk_host_qcopy_select_streams(struct hk_cmd_buffer *const *cmds,
+                                      unsigned count,
+                                      uint32_t current_alias_gen,
+                                      bool *strip_mask,
+                                      unsigned stream_count,
+                                      unsigned *op_count_out);
+enum hk_host_qcopy_conflict_bits {
+   HK_HOST_QCOPY_CONFLICT_WAR_TS            = 1u << 0,
+   HK_HOST_QCOPY_CONFLICT_WAR_QA            = 1u << 1,
+   HK_HOST_QCOPY_CONFLICT_WAW_DST_UNTRACKED = 1u << 2,
+   HK_HOST_QCOPY_CONFLICT_WAW_DST_RANGE     = 1u << 3,
+   HK_HOST_QCOPY_CONFLICT_WAW_DST_IMM       = 1u << 4,
+   HK_HOST_QCOPY_CONFLICT_WAW_DST =
+      HK_HOST_QCOPY_CONFLICT_WAW_DST_UNTRACKED |
+      HK_HOST_QCOPY_CONFLICT_WAW_DST_RANGE |
+      HK_HOST_QCOPY_CONFLICT_WAW_DST_IMM,
+   HK_HOST_QCOPY_CONFLICT_ALIAS             = 1u << 5,
+   HK_HOST_QCOPY_CONFLICT_EVENTS            = 1u << 6,
+};
+
+uint32_t hk_host_qcopy_ops_conflict_mask(const struct hk_host_qcopy_op *ops,
+                                         unsigned op_count,
+                                         uint32_t job_alias_gen,
+                                         uint32_t current_alias_gen,
+                                         struct hk_cmd_buffer *const *cmds,
+                                         unsigned count,
+                                         const bool *skip_mask,
+                                         unsigned skip_count);
+bool hk_host_qcopy_ops_conflict(const struct hk_host_qcopy_op *ops,
+                                unsigned op_count, uint32_t job_alias_gen,
+                                uint32_t current_alias_gen,
+                                struct hk_cmd_buffer *const *cmds,
+                                unsigned count);
+void hk_host_qcopy_worker_wait_idle(struct hk_queue *queue);
+void hk_device_wait_host_qcopy_idle(struct hk_device *dev);
+struct hk_host_qcopy_sync_ops {
+   bool (*sync_has_pending)(struct hk_device *dev, const struct vk_sync *sync,
+                            uint64_t value);
+   void (*wait_sync)(struct hk_device *dev, const struct vk_sync *sync,
+                     uint64_t value);
+   void (*move_sync)(struct hk_device *dev, const struct vk_sync *dst,
+                     const struct vk_sync *src);
+   void (*forget_sync)(struct hk_device *dev, const struct vk_sync *sync,
+                       bool force_timeline);
+   void (*copy_syncs)(struct hk_device *dev, uint32_t wait_count,
+                      const struct vk_sync_wait *waits, uint32_t signal_count,
+                      const struct vk_sync_signal *signals);
+};
+
+bool hk_host_qcopy_sync_has_pending(struct hk_device *dev,
+                                    const struct vk_sync *sync,
+                                    uint64_t value);
+void hk_host_qcopy_wait_sync(struct hk_device *dev, const struct vk_sync *sync,
+                             uint64_t value);
+void hk_host_qcopy_move_sync(struct hk_device *dev, const struct vk_sync *dst,
+                             const struct vk_sync *src);
+void hk_host_qcopy_forget_sync(struct hk_device *dev,
+                               const struct vk_sync *sync, bool force_timeline);
+void hk_host_qcopy_copy_syncs(struct hk_device *dev, uint32_t wait_count,
+                              const struct vk_sync_wait *waits,
+                              uint32_t signal_count,
+                              const struct vk_sync_signal *signals);
 
 VkResult hk_queue_init(struct hk_device *dev,
                        const VkDeviceQueueCreateInfo *pCreateInfo,

@@ -5883,6 +5883,254 @@ hk_sync_resolve_submit(struct hk_queue *queue,
                                     chain_first, completed, out, NULL);
 }
 
+static inline uint64_t
+sync_resolved_abs_dep(uint64_t base, uint16_t barrier, uint64_t prior)
+{
+   if (barrier != DRM_ASAHI_BARRIER_NONE)
+      return barrier ? base + barrier : base;
+   return prior;
+}
+
+static inline void
+sync_raise_vdm_dep(uint16_t *barrier, uint64_t *prior, uint64_t base_vdm,
+                   uint64_t need_vdm)
+{
+   if (!need_vdm)
+      return;
+   const uint64_t cur = sync_resolved_abs_dep(base_vdm, *barrier, *prior);
+   if (need_vdm <= cur)
+      return;
+   if (need_vdm > base_vdm && need_vdm - base_vdm < DRM_ASAHI_BARRIER_NONE) {
+      *barrier = (uint16_t)(need_vdm - base_vdm);
+      *prior = 0;
+   } else {
+      *barrier = DRM_ASAHI_BARRIER_NONE;
+      *prior = need_vdm;
+   }
+}
+
+static inline uint32_t
+sync_cdm_dep_off(uint16_t barrier, uint64_t prior, uint64_t base_cdm,
+                 uint32_t max_old_cdm)
+{
+   if (barrier != DRM_ASAHI_BARRIER_NONE && barrier != 0)
+      return MIN2((uint32_t)barrier, max_old_cdm);
+   if (prior > base_cdm) {
+      const uint64_t off = prior - base_cdm;
+      return (uint32_t)MIN2(off, (uint64_t)max_old_cdm);
+   }
+   return 0;
+}
+
+static inline void
+sync_remap_cdm_ref_strip(uint16_t *barrier, uint64_t *prior, uint64_t base_cdm,
+                         const uint32_t *cdm_remap,
+                         const uint64_t *cdm_prior_carry, uint32_t max_old_cdm)
+{
+   if (*barrier != DRM_ASAHI_BARRIER_NONE && *barrier != 0) {
+      assert(*barrier <= max_old_cdm);
+      const uint32_t mapped = cdm_remap[*barrier];
+      if (mapped > 0) {
+         *barrier = (uint16_t)mapped;
+      } else {
+         *prior = MAX2(*prior, cdm_prior_carry[*barrier]);
+         *barrier = DRM_ASAHI_BARRIER_NONE;
+      }
+   } else if (*prior > base_cdm) {
+      const uint64_t off = *prior - base_cdm;
+      assert(off <= max_old_cdm);
+      const uint32_t mapped = cdm_remap[off];
+      if (mapped > 0)
+         *prior = base_cdm + mapped;
+      else
+         *prior = cdm_prior_carry[off];
+   }
+}
+
+static inline void
+sync_remap_ord_pair_strip(uint64_t *cdm_ord, uint64_t *vdm_ord,
+                          uint64_t base_cdm, const uint32_t *cdm_remap,
+                          const uint64_t *cdm_prior_carry,
+                          const uint64_t *cdm_vdm_carry, uint32_t max_old_cdm)
+{
+   if (*cdm_ord > base_cdm) {
+      const uint64_t off = *cdm_ord - base_cdm;
+      if (off <= max_old_cdm) {
+         if (cdm_vdm_carry[off] > *vdm_ord)
+            *vdm_ord = cdm_vdm_carry[off];
+         const uint32_t mapped = cdm_remap[off];
+         *cdm_ord = mapped > 0 ? base_cdm + mapped : cdm_prior_carry[off];
+      }
+   }
+}
+
+unsigned
+hk_sync_strip_host_qcopies(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, bool first_cdm_is_flush,
+   const uint64_t prior_base[HK_SYNC_NUM_SQ], uint32_t *sq_cdm_count,
+   struct hk_sync_resolved *resolved, unsigned stream_count,
+   const bool *strip_mask)
+{
+   if (!q || !q->exact_prior || q->serialize || !sq_cdm_count || !resolved ||
+       !strip_mask || !stream_count)
+      return 0;
+
+   const uint32_t old_cdm_total = *sq_cdm_count;
+   if (!old_cdm_total)
+      return 0;
+
+   uint32_t cdm_remap_stack[128];
+   uint64_t cdm_prior_stack[128];
+   uint64_t cdm_vdm_stack[128];
+   uint32_t *cdm_remap = cdm_remap_stack;
+   uint64_t *cdm_prior_carry = cdm_prior_stack;
+   uint64_t *cdm_vdm_carry = cdm_vdm_stack;
+   const size_t n_slots = (size_t)old_cdm_total + 1;
+   if (unlikely(n_slots > ARRAY_SIZE(cdm_remap_stack))) {
+      cdm_remap = malloc(n_slots * sizeof(*cdm_remap));
+      cdm_prior_carry = malloc(n_slots * sizeof(*cdm_prior_carry));
+      cdm_vdm_carry = malloc(n_slots * sizeof(*cdm_vdm_carry));
+      if (!cdm_remap || !cdm_prior_carry || !cdm_vdm_carry) {
+         free(cdm_remap);
+         free(cdm_prior_carry);
+         free(cdm_vdm_carry);
+         return 0;
+      }
+   }
+
+   uint32_t old_cdm = first_cdm_is_flush ? 1 : 0;
+   uint32_t new_cdm = old_cdm;
+   cdm_remap[0] = 0;
+   cdm_prior_carry[0] = 0;
+   cdm_vdm_carry[0] = 0;
+   if (first_cdm_is_flush) {
+      cdm_remap[1] = 1;
+      cdm_prior_carry[1] = 0;
+      cdm_vdm_carry[1] = 0;
+   }
+
+   unsigned stripped_count = 0;
+   unsigned stream_idx = 0;
+
+   for (unsigned i = 0; i < cmdbuf_count; ++i) {
+      struct hk_cmd_buffer *cmdbuf = cmdbufs[i];
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         const unsigned idx = stream_idx++;
+         assert(idx < stream_count);
+
+         struct hk_sync_resolved *sync = &resolved[idx];
+
+         if (stripped_count > 0) {
+            const uint32_t dep_off = sync_cdm_dep_off(
+               sync->barrier[HK_SYNC_CDM], sync->prior[HK_SYNC_CDM],
+               prior_base[HK_SYNC_CDM], old_cdm);
+            if (dep_off > 0 && cdm_vdm_carry[dep_off]) {
+               sync_raise_vdm_dep(&sync->barrier[HK_SYNC_VDM],
+                                  &sync->prior[HK_SYNC_VDM],
+                                  prior_base[HK_SYNC_VDM],
+                                  cdm_vdm_carry[dep_off]);
+            }
+            sync_remap_cdm_ref_strip(&sync->barrier[HK_SYNC_CDM],
+                                     &sync->prior[HK_SYNC_CDM],
+                                     prior_base[HK_SYNC_CDM], cdm_remap,
+                                     cdm_prior_carry, old_cdm);
+            if (cs->type == HK_CS_VDM) {
+               if (sync->ta_split) {
+                  const uint32_t ta_off = sync_cdm_dep_off(
+                     sync->barrier_ta[HK_SYNC_CDM], sync->prior_ta[HK_SYNC_CDM],
+                     prior_base[HK_SYNC_CDM], old_cdm);
+                  if (ta_off > 0 && cdm_vdm_carry[ta_off]) {
+                     sync_raise_vdm_dep(&sync->barrier_ta[HK_SYNC_VDM],
+                                        &sync->prior_ta[HK_SYNC_VDM],
+                                        prior_base[HK_SYNC_VDM],
+                                        cdm_vdm_carry[ta_off]);
+                  }
+                  sync_remap_cdm_ref_strip(&sync->barrier_ta[HK_SYNC_CDM],
+                                           &sync->prior_ta[HK_SYNC_CDM],
+                                           prior_base[HK_SYNC_CDM], cdm_remap,
+                                           cdm_prior_carry, old_cdm);
+               } else {
+                  memcpy(sync->barrier_ta, sync->barrier,
+                         sizeof(sync->barrier_ta));
+                  memcpy(sync->prior_ta, sync->prior, sizeof(sync->prior_ta));
+               }
+            }
+         }
+
+         if (cs->type == HK_CS_VDM)
+            continue;
+
+         assert(cs->type == HK_CS_CDM);
+         old_cdm++;
+         assert(old_cdm <= old_cdm_total);
+
+         if (strip_mask[idx]) {
+            const uint64_t cs_vdm_abs = sync_resolved_abs_dep(
+               prior_base[HK_SYNC_VDM], sync->barrier[HK_SYNC_VDM],
+               sync->prior[HK_SYNC_VDM]);
+            const uint64_t cs_cdm_abs = sync_resolved_abs_dep(
+               prior_base[HK_SYNC_CDM], sync->barrier[HK_SYNC_CDM],
+               sync->prior[HK_SYNC_CDM]);
+            const uint64_t cs_cdm_prior =
+               cs_cdm_abs <= prior_base[HK_SYNC_CDM] ? cs_cdm_abs : 0;
+            cdm_remap[old_cdm] = new_cdm;
+            cdm_prior_carry[old_cdm] =
+               MAX2(cdm_prior_carry[old_cdm - 1], cs_cdm_prior);
+            cdm_vdm_carry[old_cdm] =
+               MAX2(cdm_vdm_carry[old_cdm - 1], cs_vdm_abs);
+            stripped_count++;
+            continue;
+         }
+
+         new_cdm++;
+         cdm_remap[old_cdm] = new_cdm;
+         cdm_prior_carry[old_cdm] = cdm_prior_carry[old_cdm - 1];
+         cdm_vdm_carry[old_cdm] = cdm_vdm_carry[old_cdm - 1];
+      }
+   }
+
+   assert(stream_idx == stream_count);
+   assert(old_cdm == old_cdm_total);
+
+   if (stripped_count > 0) {
+      const uint64_t base_cdm = prior_base[HK_SYNC_CDM];
+      const uint64_t old_submitted = q->submitted[HK_SYNC_CDM];
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         sync_remap_ord_pair_strip(
+            &q->last_absolute[k][HK_SYNC_CDM],
+            &q->last_absolute[k][HK_SYNC_VDM], base_cdm, cdm_remap,
+            cdm_prior_carry, cdm_vdm_carry, old_cdm);
+         sync_remap_ord_pair_strip(
+            &q->tail[k][HK_SYNC_CDM], &q->tail[k][HK_SYNC_VDM], base_cdm,
+            cdm_remap, cdm_prior_carry, cdm_vdm_carry, old_cdm);
+      }
+      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
+         sync_remap_ord_pair_strip(
+            &q->last_heap_slot[hs][HK_SYNC_CDM],
+            &q->last_heap_slot[hs][HK_SYNC_VDM], base_cdm, cdm_remap,
+            cdm_prior_carry, cdm_vdm_carry, old_cdm);
+      }
+      q->submitted[HK_SYNC_CDM] = base_cdm + new_cdm;
+      if (q->retired_count) {
+         const unsigned last_ret =
+            (q->retired_next + HK_SYNC_RETIRED_RING - 1) % HK_SYNC_RETIRED_RING;
+         if (q->retired[last_ret].ord[HK_SYNC_CDM] == old_submitted) {
+            undo_save_retired(q, last_ret);
+            q->retired[last_ret].ord[HK_SYNC_CDM] = q->submitted[HK_SYNC_CDM];
+         }
+      }
+      *sq_cdm_count = new_cdm;
+   }
+
+   if (unlikely(cdm_remap != cdm_remap_stack)) {
+      free(cdm_remap);
+      free(cdm_prior_carry);
+      free(cdm_vdm_carry);
+   }
+   return stripped_count;
+}
+
 /* VK_KHR_device_address_commands: a VkMemoryRangeBarrierKHR is a buffer
  * barrier without a buffer. The barrier code never reads
  * VkBufferMemoryBarrier2::buffer, offset or size (an address range of one

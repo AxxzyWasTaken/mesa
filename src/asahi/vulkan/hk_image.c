@@ -2453,6 +2453,8 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (p_atomic_read(&mem->has_qcopy_dst_binding))
+            p_atomic_inc(&dev->qcopy_alias_gen);
       }
    }
 

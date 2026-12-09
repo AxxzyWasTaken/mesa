@@ -1384,6 +1384,9 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           g18_merge_ok &&
           !last->cdm_barrier_split &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
+          (!dev->host_qcopy_enabled ||
+           hk_cs_has_only_host_qcopies(last) ==
+              hk_cs_has_only_host_qcopies(cs)) &&
           !last->timestamp.end.handle &&
           !(last->timestamp.start.handle && cs->g17p_timestamp_query) &&
           !(last->timestamp.start.handle && cs->timestamp.start.handle) &&

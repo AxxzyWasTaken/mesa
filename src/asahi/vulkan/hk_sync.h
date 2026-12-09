@@ -1189,3 +1189,15 @@ uint8_t hk_sync_cmd_kinds(const struct hk_cmd_buffer *cmd, unsigned sq);
 void hk_sync_assign_submit_slots(struct hk_cmd_buffer *cmd);
 
 bool hk_sync_can_defer_unordered_start_ts(struct hk_cmd_buffer *cmd);
+
+/* Strip CDM streams marked in strip_mask[] (host-CPU async query copies) from
+ * an exact-prior submission after hk_sync_resolve_submit_ex(). Remaps
+ * remaining CDM barriers/priors, propagates transitive VDM and earlier-submit
+ * CDM dependencies from stripped streams, and updates queue->sync ordinals and
+ * *sq_cdm_count. Returns the number of stripped CDM streams. */
+unsigned hk_sync_strip_host_qcopies(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, bool first_cdm_is_flush,
+   const uint64_t prior_base[HK_SYNC_NUM_SQ], uint32_t *sq_cdm_count,
+   struct hk_sync_resolved *resolved, unsigned stream_count,
+   const bool *strip_mask);

@@ -806,6 +806,9 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
+   if (mem->copy_map && p_atomic_read(&mem->has_qcopy_dst_binding) &&
+       p_atomic_read(&dev->host_qcopy_inflight) > 0)
+      hk_device_wait_host_qcopy_idle(dev);
    if (mem->map_owned)
       agx_bo_unmap_owned(mem->bo, mem->map, mem->map_size);
    if (mem->copy_map)

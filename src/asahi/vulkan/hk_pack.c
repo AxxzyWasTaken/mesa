@@ -634,10 +634,13 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    static_assert(offsetof(struct hk_cs, compute_resources) >
                     offsetof(struct hk_cs, tib) &&
                  offsetof(struct hk_cs, query_access_ranges) >
+                    offsetof(struct hk_cs, tib) &&
+                 offsetof(struct hk_cs, qcopy_dst_writes) >
                     offsetof(struct hk_cs, tib),
                  "packet dynarrays must sit past the zeroed CDM prefix");
    util_dynarray_clear(&cs->compute_resources);
    util_dynarray_clear(&cs->query_access_ranges);
+   util_dynarray_clear(&cs->qcopy_dst_writes);
 
    memset(cs, 0, offsetof(struct hk_cs, tib));
 
@@ -696,6 +699,13 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                 item->query_access_ranges.size);
       } else {
          cs->query_access_untracked = true;
+      }
+   }
+   cs->qcopy_dst_write_untracked |= item->qcopy_dst_write_untracked;
+   if (item->qcopy_dst_writes.size && !cs->qcopy_dst_write_untracked) {
+      util_dynarray_foreach(&item->qcopy_dst_writes,
+                            struct hk_qcopy_dst_write, w) {
+         hk_cs_note_qcopy_dst_write(cs, w->lo, w->hi - w->lo);
       }
    }
    *preceding_kinds |= item->sync.kind;

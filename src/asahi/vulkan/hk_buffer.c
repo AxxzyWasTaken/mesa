@@ -771,12 +771,43 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       VK_FROM_HANDLE(hk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(hk_buffer, buffer, pBindInfos[i].buffer);
 
-      if (mem && !p_atomic_read(&mem->has_buffer_binding)) {
+      if (mem) {
          VK_FROM_HANDLE(hk_device, dev, device);
-         p_atomic_set(&mem->has_buffer_binding, true);
-         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         if (p_atomic_read(&mem->has_image_binding))
-            p_atomic_inc(&dev->buffer_alias_mem_gen);
+         if (!p_atomic_read(&mem->has_buffer_binding)) {
+            p_atomic_set(&mem->has_buffer_binding, true);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (p_atomic_read(&mem->has_image_binding))
+               p_atomic_inc(&dev->buffer_alias_mem_gen);
+         }
+
+         if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
+            if (!p_atomic_read(&mem->has_gpu_readable_binding)) {
+               p_atomic_set(&mem->has_gpu_readable_binding, true);
+               __atomic_thread_fence(__ATOMIC_SEQ_CST);
+               if (p_atomic_read(&mem->has_qcopy_dst_binding))
+                  p_atomic_inc(&dev->qcopy_alias_gen);
+            }
+         } else {
+            /* If mem already has a GPU-readable buffer or image binding, this
+             * TRANSFER_DST-only buffer is not host-qcopy-safe and binding it
+             * introduces no new alias on any earlier safe buffer (so never
+             * bump qcopy_alias_gen here). Otherwise publish
+             * has_qcopy_dst_binding before re-checking (Dekker pair with the
+             * GPU-readable/image bind paths). */
+            if (p_atomic_read(&mem->has_gpu_readable_binding) ||
+                p_atomic_read(&mem->has_image_binding)) {
+               buffer->qcopy_dst_mem_safe = false;
+            } else {
+               if (!p_atomic_read(&mem->has_qcopy_dst_binding)) {
+                  p_atomic_set(&mem->has_qcopy_dst_binding, true);
+                  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+               }
+               const bool aliased =
+                  p_atomic_read(&mem->has_gpu_readable_binding) ||
+                  p_atomic_read(&mem->has_image_binding);
+               buffer->qcopy_dst_mem_safe = !aliased;
+            }
+         }
       }
 
       if (buffer->va) {
@@ -808,6 +839,20 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
             buffer->storage_backing_handle = mem->bo->handle;
             buffer->storage_backing_offset = pBindInfos[i].memoryOffset;
+            VK_FROM_HANDLE(hk_device, dev_bind, device);
+            const struct hk_physical_device *pdev_bind =
+               hk_device_physical(dev_bind);
+            const VkMemoryPropertyFlags prop_flags =
+               mem->vk.memory_type_index < pdev_bind->mem_type_count
+                  ? pdev_bind->mem_types[mem->vk.memory_type_index].propertyFlags
+                  : 0;
+            const VkMemoryPropertyFlags host_coherent =
+               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if (!(mem->bo->flags & AGX_BO_READONLY) &&
+                (prop_flags & host_coherent) == host_coherent) {
+               buffer->qcopy_dst_mem = mem;
+            }
          }
       }
 
