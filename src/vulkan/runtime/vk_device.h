@@ -182,6 +182,36 @@ struct vk_device {
    uint64_t sync_poll_misses;
    uint64_t sync_poll_miss_expire_ns;
 
+   /** Host-visible submit sequences (optional)
+    *
+    * A driver that makes the GPU write a per-queue sequence number to
+    * CPU-visible memory at the end of a submit can record that sequence on
+    * the timeline syncobjs the submit signals (vk_drm_syncobj_set_host_seq())
+    * and implement this callback, which returns true once the GPU has
+    * written sequence \p seq (or a later one) for \p src.
+    *
+    * Plain host waits and value queries on DRM syncobjs then check the
+    * sequence first, which avoids waiting for the kernel to signal the
+    * syncobj (an interrupt round trip) when the work is already done.
+    */
+   bool (*host_seq_passed)(struct vk_device *device, const void *src,
+                           uint32_t seq);
+
+   /** How long, in microseconds, a host wait may spin on host_seq_passed
+    * before falling back to the kernel wait.  Zero only checks once.
+    */
+   uint32_t host_seq_spin_us;
+
+   /** Miss back-off for host_seq_spin_us: consecutive spins that ran out
+    * of budget, and the number of upcoming waits that skip the spin.
+    * Accessed with p_atomic helpers.
+    */
+   uint32_t host_seq_spin_misses;
+   uint32_t host_seq_spin_skip;
+
+   /** Protects the host sequence records in struct vk_drm_syncobj */
+   simple_mtx_t host_seq_mtx;
+
    /** Acceleration structure build vtable for common BVH building. */
    const struct vk_acceleration_structure_build_ops *as_build_ops;
 
