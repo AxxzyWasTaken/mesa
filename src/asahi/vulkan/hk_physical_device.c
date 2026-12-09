@@ -994,8 +994,15 @@ hk_get_device_features(
       .shaderBufferFloat64AtomicAdd = false,
       .shaderSharedFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderSharedFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      .shaderSharedFloat64Atomics = false,
-      .shaderSharedFloat64AtomicAdd = false,
+      /* 64-bit float shared atomics reuse the shaderSharedInt64Atomics
+       * lowering: add/min/max become compare-exchange loops around
+       * software FP64 math. */
+      .shaderSharedFloat64Atomics =
+         supported_extensions->EXT_shader_atomic_float &&
+         agx_chip_native_or_m5(dev->chip),
+      .shaderSharedFloat64AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float &&
+         agx_chip_native_or_m5(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
       /* Sparse R32_SFLOAT image atomics are qualified on AGX3/M5
@@ -1030,7 +1037,9 @@ hk_get_device_features(
          supported_extensions->EXT_shader_atomic_float2 &&
          agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
-      .shaderSharedFloat64AtomicMinMax = false,
+      .shaderSharedFloat64AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_native_or_m5(dev->chip),
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .sparseImageFloat32AtomicMinMax =
          supported_extensions->EXT_shader_atomic_float2 && sparse &&

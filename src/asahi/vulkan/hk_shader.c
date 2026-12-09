@@ -11381,6 +11381,31 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                nir_opt_if_avoid_64bit_phis);
 }
 
+
+/* nir_lower_atomics() filter: report every atomic as supported except 64-bit
+ * float add/min/max on shared memory. Those become a load plus a 64-bit
+ * compare-exchange loop: hk_nir_lower_softfloat64() then lowers the float
+ * operation inside the loop, and agx_nir_lower_shared_atomic64_ex() lowers
+ * the 64-bit shared load and compare-exchange. */
+static bool
+hk_shared_atomic_supported(const nir_instr *instr, UNUSED const void *data)
+{
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   if (intr->intrinsic != nir_intrinsic_shared_atomic ||
+       intr->def.bit_size != 64)
+      return true;
+
+   switch (nir_intrinsic_atomic_op(intr)) {
+   case nir_atomic_op_fadd:
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+      return false;
+   default:
+      return true;
+   }
+}
+
 static void
 hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                 const struct vk_pipeline_robustness_state *rs,
@@ -11915,6 +11940,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_viewport, nir, nir_shader_intrinsics_pass,
                lower_viewport_fs, nir_metadata_control_flow, NULL);
    }
+
+   /* Before softfloat lowering, so the float operation in each loop is
+    * lowered with the rest of the shader's 64-bit float math. */
+   NIR_PASS(_, nir, nir_lower_atomics, hk_shared_atomic_supported);
 
    if (hk_nir_lower_softfloat64(dev, nir))
       lowered_complex = true;
