@@ -1,5 +1,6 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT */
+#include "agx_compile.h"
 #include "agx_nir_m5_mesh.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
@@ -505,7 +506,9 @@ varyings_valid(const struct agx_m5_mesh_varyings *v)
          continue;
       if ((!((USER_VARYINGS | MESH_CLIP_SLOTS) & BITFIELD64_BIT(slot)) &&
            !(slot == AGX_MESH_PRIMITIVE_PAGE_SLOT && v->primitive_stride_B != 0 &&
-             v->components[slot] == PAGE_CARRIER_WORDS)) || v->components[slot] > 4 ||
+             v->components[slot] == PAGE_CARRIER_WORDS) &&
+           !(slot == AGX_LINE_STIPPLE_SLOT && v->line_stipple_root_B != 0 &&
+             v->components[slot] == 2)) || v->components[slot] > 4 ||
           v->first[slot] < 4 || v->first[slot] + v->components[slot] > v->size)
          M5_REFUSE();
       for (unsigned c = 0; c < v->components[slot]; ++c) {
@@ -515,6 +518,166 @@ varyings_valid(const struct agx_m5_mesh_varyings *v)
       user += v->components[slot];
    }
    return user + 4 == v->size;
+}
+
+void
+agx_mesh_reserve_line_stipple(struct agx_m5_mesh_varyings *v, bool m5_mesh,
+                              uint16_t root_B)
+{
+   assert(!v->components[AGX_LINE_STIPPLE_SLOT]);
+   unsigned user_end = 4;
+   unsigned user_slots = 0;
+   for (unsigned slot = 0; slot < 64; ++slot) {
+      if (!v->components[slot] || slot == VARYING_SLOT_PSIZ)
+         continue;
+      user_end = MAX2(user_end, (unsigned)v->first[slot] + v->components[slot]);
+      user_slots++;
+   }
+   v->components[AGX_LINE_STIPPLE_SLOT] = 2;
+   v->first[AGX_LINE_STIPPLE_SLOT] = user_end;
+   if (v->components[VARYING_SLOT_PSIZ])
+      v->first[VARYING_SLOT_PSIZ] += 2;
+   if (v->lv)
+      v->lv_first += 2;
+   if (v->clip_count)
+      v->clip_first += 2;
+   v->size += 2;
+   v->dynamic = (user_slots + 1 > 1) || (!m5_mesh && v->lv);
+   v->line_stipple_root_B = root_B;
+}
+
+static void
+nir_line_stipple_clip_plane(nir_builder *b, nir_def *a, nir_def *bv,
+                            nir_def **t0, nir_def **t1)
+{
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *t = nir_fdiv(b, nir_fneg(b, a), bv);
+   nir_def *pos = nir_flt(b, zero, bv);
+   nir_def *neg = nir_flt(b, bv, zero);
+   *t0 = nir_bcsel(b, pos, nir_fmax(b, *t0, t), *t0);
+   *t1 = nir_bcsel(b, neg, nir_fmin(b, *t1, t), *t1);
+}
+
+static nir_def *
+nir_line_stipple_exits_diamond(nir_builder *b, nir_def *x0, nir_def *y0,
+                               nir_def *x1, nir_def *y1, nir_def *cx,
+                               nir_def *cy)
+{
+   nir_def *half = nir_imm_float(b, 0.5f);
+   nir_def *in1 = nir_flt(
+      b, nir_fadd(b, nir_fabs(b, nir_fsub(b, x1, cx)),
+                  nir_fabs(b, nir_fsub(b, y1, cy))),
+      half);
+   nir_def *in0 = nir_flt(
+      b, nir_fadd(b, nir_fabs(b, nir_fsub(b, x0, cx)),
+                  nir_fabs(b, nir_fsub(b, y0, cy))),
+      half);
+
+   nir_def *dx = nir_fsub(b, x1, x0);
+   nir_def *dy = nir_fsub(b, y1, y0);
+   nir_def *rx = nir_fsub(b, x0, cx);
+   nir_def *ry = nir_fsub(b, y0, cy);
+
+   nir_def *t0 = nir_imm_float(b, 0.0f);
+   nir_def *t1 = nir_imm_float(b, 1.0f);
+   nir_def *p_xy = nir_fadd(b, rx, ry);
+   nir_def *d_xy = nir_fadd(b, dx, dy);
+   nir_def *p_my = nir_fsub(b, rx, ry);
+   nir_def *d_my = nir_fsub(b, dx, dy);
+
+   nir_line_stipple_clip_plane(b, nir_fsub(b, half, p_xy), nir_fneg(b, d_xy), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fsub(b, half, p_my), nir_fneg(b, d_my), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fadd(b, half, p_my), d_my, &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fadd(b, half, p_xy), d_xy, &t0, &t1);
+
+   nir_def *crosses = nir_flt(b, t0, t1);
+   return nir_iand(b, nir_inot(b, in1), nir_ior(b, in0, crosses));
+}
+
+nir_def *
+agx_nir_mesh_line_stipple_record(nir_builder *b, nir_def *p0, nir_def *p1,
+                                 uint16_t root_B, bool z_already_0_1)
+{
+   nir_def *root = nir_load_root_agx(b);
+   nir_def *vp = nir_load_global_constant(
+      b, 4, 32, nir_iadd_imm(b, root, root_B), .align_mul = 4,
+      .access = ACCESS_CAN_SPECULATE);
+   nir_def *flags = nir_load_global_constant(
+      b, 1, 32, nir_iadd_imm(b, root, root_B + 16), .align_mul = 4,
+      .access = ACCESS_CAN_SPECULATE);
+
+   nir_def *d = nir_fsub(b, p1, p0);
+   nir_def *t0 = nir_imm_float(b, 0.0f);
+   nir_def *t1 = nir_imm_float(b, 1.0f);
+
+   nir_def *p0x = nir_channel(b, p0, 0), *p0y = nir_channel(b, p0, 1);
+   nir_def *p0z = nir_channel(b, p0, 2), *p0w = nir_channel(b, p0, 3);
+   nir_def *dx = nir_channel(b, d, 0), *dy = nir_channel(b, d, 1);
+   nir_def *dz = nir_channel(b, d, 2), *dw = nir_channel(b, d, 3);
+
+   nir_line_stipple_clip_plane(b, nir_fadd(b, p0x, p0w), nir_fadd(b, dx, dw), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fsub(b, p0w, p0x), nir_fsub(b, dw, dx), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fadd(b, p0y, p0w), nir_fadd(b, dy, dw), &t0, &t1);
+   nir_line_stipple_clip_plane(b, nir_fsub(b, p0w, p0y), nir_fsub(b, dw, dy), &t0, &t1);
+
+   nir_def *depth_clip = nir_ine_imm(b, nir_iand_imm(b, flags, 1), 0);
+   nir_def *zt0 = t0, *zt1 = t1;
+   nir_def *neg1 = z_already_0_1
+                      ? nir_imm_false(b)
+                      : nir_ine_imm(b, nir_iand_imm(b, flags, 2), 0);
+   nir_def *near_a = nir_bcsel(b, neg1, nir_fadd(b, p0z, p0w), p0z);
+   nir_def *near_b = nir_bcsel(b, neg1, nir_fadd(b, dz, dw), dz);
+   nir_line_stipple_clip_plane(b, near_a, near_b, &zt0, &zt1);
+   nir_line_stipple_clip_plane(b, nir_fsub(b, p0w, p0z), nir_fsub(b, dw, dz), &zt0, &zt1);
+   t0 = nir_bcsel(b, depth_clip, zt0, t0);
+   t1 = nir_bcsel(b, depth_clip, zt1, t1);
+
+   nir_def *c0 = nir_fadd(b, p0, nir_fmul(b, d, t0));
+   nir_def *c1 = nir_fadd(b, p0, nir_fmul(b, d, t1));
+
+   nir_def *rcp_w0 = nir_frcp(b, nir_channel(b, c0, 3));
+   nir_def *rcp_w1 = nir_frcp(b, nir_channel(b, c1, 3));
+   nir_def *sx = nir_channel(b, vp, 0), *sy = nir_channel(b, vp, 1);
+   nir_def *tx = nir_channel(b, vp, 2), *ty = nir_channel(b, vp, 3);
+
+   nir_def *x0 = nir_ffma(b, nir_fmul(b, nir_channel(b, c0, 0), rcp_w0), sx, tx);
+   nir_def *y0 = nir_ffma(b, nir_fmul(b, nir_channel(b, c0, 1), rcp_w0), sy, ty);
+   nir_def *x1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 0), rcp_w1), sx, tx);
+   nir_def *y1 = nir_ffma(b, nir_fmul(b, nir_channel(b, c1, 1), rcp_w1), sy, ty);
+
+   nir_def *wdx = nir_fsub(b, x1, x0);
+   nir_def *wdy = nir_fsub(b, y1, y0);
+   nir_def *is_y_major = nir_flt(b, nir_fabs(b, wdx), nir_fabs(b, wdy));
+
+   nir_def *u0 = nir_bcsel(b, is_y_major, y0, x0);
+   nir_def *v0 = nir_bcsel(b, is_y_major, x0, y0);
+   nir_def *u1 = nir_bcsel(b, is_y_major, y1, x1);
+   nir_def *v1 = nir_bcsel(b, is_y_major, x1, y1);
+
+   nir_def *even_w = nir_ine_imm(b, nir_iand_imm(b, flags, 4), 0);
+   nir_def *half = nir_imm_float(b, 0.5f);
+   v0 = nir_bcsel(b, even_w, nir_fsub(b, v0, half), v0);
+   v1 = nir_bcsel(b, even_w, nir_fsub(b, v1, half), v1);
+
+   nir_def *dir = nir_bcsel(b, nir_flt(b, u0, u1), nir_imm_int(b, 1),
+                            nir_imm_int(b, -1));
+   nir_def *i0 = nir_f2i32(b, nir_ffloor(b, u0));
+   nir_def *cu = nir_fadd(b, nir_i2f32(b, i0), half);
+   nir_def *du = nir_fsub(b, u1, u0);
+   nir_def *v_mid = nir_fadd(b, v0,
+                             nir_fmul(b, nir_fsub(b, v1, v0),
+                                      nir_fdiv(b, nir_fsub(b, cu, u0), du)));
+   nir_def *j_mid = nir_f2i32(b, nir_ffloor(b, v_mid));
+
+   nir_def *exits = nir_imm_false(b);
+   for (int dj = -1; dj <= 1; ++dj) {
+      nir_def *cv = nir_fadd(b, nir_i2f32(b, nir_iadd_imm(b, j_mid, dj)), half);
+      exits = nir_ior(b, exits,
+                      nir_line_stipple_exits_diamond(b, u0, v0, u1, v1, cu, cv));
+   }
+
+   nir_def *start_coord = nir_bcsel(b, exits, i0, nir_iadd(b, i0, dir));
+   return nir_vec2(b, start_coord, nir_b2i32(b, is_y_major));
 }
 
 bool
@@ -604,10 +767,11 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
     * primitives sharing a vertex would share it: give every primitive its own
     * vertices (as the M5 lowering does), in an export arena after the
     * layout, when they fit the 256 exported vertices. */
+   const bool line_stipple = varyings->line_stipple_root_B && prim_vertices(s) == 2;
    const unsigned unweld_vertices = prim_vertices(s) * s->info.mesh.max_primitives_out;
    const unsigned unweld_stride = ALIGN_POT(unweld_vertices, 4) * 4;
    const unsigned unweld_base = layout.output_base + layout.bytes;
-   const bool unweld = primitive_lv && unweld_vertices <= 256 &&
+   const bool unweld = (primitive_lv || line_stipple) && unweld_vertices <= 256 &&
       unweld_base + layout.planes * unweld_stride <= 32768;
    /* The layer and viewport the rasterizer takes from the exported vertex
     * word are staged in threadgroup memory, after the export arena. They
@@ -1095,8 +1259,46 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
          nir_pop_if(&b, NULL);
       }
    }
+   if (line_stipple) {
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      const unsigned pos_plane = first_plane(varyings, VARYING_SLOT_POS);
+      const unsigned ls_plane = first_plane(varyings, AGX_LINE_STIPPLE_SLOT);
+      for (unsigned prim = 0; prim < s->info.mesh.max_primitives_out; prim += 32) {
+         nir_def *index = nir_iadd_imm(&b, lane, prim);
+         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, p)));
+         nir_def *v0_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base),
+            .align_mul = 1));
+         nir_def *v1_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
+            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base + 1),
+            .align_mul = 1));
+         nir_def *p0_c[4], *p1_c[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            unsigned off = arena_offset(&layout, pos_plane + c);
+            p0_c[c] = nir_load_shared(&b, 1, 32,
+               nir_iadd_imm(&b, nir_imul_imm(&b, v0_idx, 4), off), .align_mul = 4);
+            p1_c[c] = nir_load_shared(&b, 1, 32,
+               nir_iadd_imm(&b, nir_imul_imm(&b, v1_idx, 4), off), .align_mul = 4);
+         }
+         nir_def *rec = agx_nir_mesh_line_stipple_record(
+            &b, nir_vec(&b, p0_c, 4), nir_vec(&b, p1_c, 4),
+            varyings->line_stipple_root_B, varyings->clip_m1_1);
+         for (unsigned k = 0; k < 2; ++k) {
+            nir_def *v_idx = k == 0 ? v0_idx : v1_idx;
+            for (unsigned c = 0; c < 2; ++c) {
+               nir_store_shared(&b, nir_channel(&b, rec, c),
+                  nir_iadd_imm(&b, nir_imul_imm(&b, v_idx, 4),
+                               arena_offset(&layout, ls_plane + c)),
+                  .write_mask = 1, .align_mul = 4);
+            }
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   }
    if (cull || varyings->clip_m1_1 || line_bias || unweld || primitive_lv ||
-       varyings->primitive_stride_B) {
+       line_stipple || varyings->primitive_stride_B) {
       /* The export instructions read indices and vertex planes from
        * threadgroup memory outside this subgroup: a subgroup-scope barrier
        * emits no instruction and does not order the SIMD0 epilogue stores

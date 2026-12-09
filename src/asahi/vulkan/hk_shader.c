@@ -17724,8 +17724,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                               : agx_gen1_mesh_gather_varyings(nir, &varyings);
       varyings.clip_m1_1 = clip_m1_1 && (agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip));
       if ((agx_chip_gen1_mesh(dev->dev.chip) || m5_mesh) &&
-          nir->info.mesh.primitive_type == MESA_PRIM_LINES)
+          nir->info.mesh.primitive_type == MESA_PRIM_LINES) {
          varyings.line_bias_root_B = hk_root_descriptor_offset(line_y_bias);
+         if (layout_ok && dev->vk.enabled_features.stippledBresenhamLines)
+            agx_mesh_reserve_line_stipple(
+               &varyings, m5_mesh,
+               hk_root_descriptor_offset(draw.line_stipple_vp));
+      }
       /* Without the kernel's bound the pool cannot be sized: such shaders
        * keep failing to compile, as before it reported one. */
       if (dev->dev.params.max_mesh_workgroups)
@@ -17788,6 +17793,12 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             .write_mask = BITFIELD_MASK(page_words), .src_type = nir_type_uint32,
             .io_semantics = {.location = AGX_MESH_PRIMITIVE_PAGE_SLOT, .num_slots = 1});
       }
+      if (layout_ok && !m5_mesh && varyings.components[AGX_LINE_STIPPLE_SLOT]) {
+         layout.shader->info.outputs_written |= BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT);
+         nir_store_output(&layout, nir_undef(&layout, 2, 32), nir_imm_int(&layout, 0),
+            .write_mask = BITFIELD_MASK(2), .src_type = nir_type_uint32,
+            .io_semantics = {.location = AGX_LINE_STIPPLE_SLOT, .num_slots = 1});
+      }
       /* An M5 mesh layer/viewport is also a user word (see
        * agx_m5_mesh_gather_varyings), as for the M5 vertex stage. */
       agx_nir_lower_uvs(layout.shader, &shader->info.uvs,
@@ -17806,7 +17817,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          struct agx_varyings_vs linked;
          agx_assign_uvs(&linked, &shader->info.uvs,
                         ~(nir->info.linear_varyings |
-                          nir->info.perspective_varyings),
+                          nir->info.perspective_varyings) |
+                           BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT),
                         nir->info.linear_varyings);
          for (unsigned slot = 0; slot < 64; ++slot) {
             if (varyings.components[slot] && slot != VARYING_SLOT_PSIZ)
@@ -18146,8 +18158,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        * require setting the FRAGMENT bit.
        */
       bool sw_variant =
-         next_stage & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-                       VK_SHADER_STAGE_GEOMETRY_BIT);
+         (next_stage & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                        VK_SHADER_STAGE_GEOMETRY_BIT)) ||
+         dev->vk.enabled_features.stippledBresenhamLines;
       /* Keep the original NIR until the hardware compile tells us whether
        * to run this stage on the compute engine. */
       const bool may_need_compute = hk_queue_lacks_vertex_scratch(&dev->dev);
@@ -23125,7 +23138,8 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
             b->slot == VARYING_SLOT_CLIP_DIST0 ||
             b->slot == VARYING_SLOT_CLIP_DIST1 ||
             b->slot == VARYING_SLOT_CULL_PRIMITIVE ||
-            b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1;
+            b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1 ||
+            b->slot == AGX_LINE_STIPPLE_SLOT;
          if (!(b->slot == VARYING_SLOT_POS || user ||
                b->slot == VARYING_SLOT_PNTC ||
                b->slot == VARYING_SLOT_PRIMITIVE_ID)) {
