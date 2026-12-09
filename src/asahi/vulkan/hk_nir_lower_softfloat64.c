@@ -556,6 +556,16 @@ hk_nir_lower_fp64_subgroups(nir_shader *nir)
 }
 
 static bool
+lower_fadd_rtne64(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->op != nir_op_fadd_rtne || alu->def.bit_size != 64)
+      return false;
+
+   alu->op = nir_op_fadd;
+   return true;
+}
+
+static bool
 lower_softfloat64_impl(nir_shader *nir, const nir_shader *softfp64)
 {
    assert(softfp64 != NULL);
@@ -578,15 +588,30 @@ lower_softfloat64_impl(nir_shader *nir, const nir_shader *softfp64)
 
    /* First expand compound FP64 operations that float64.glsl does not define
     * directly (fdiv, frcp, fsqrt, frsq, fceil, fmod, fsub, fsat) into
-    * primitive ops (fadd, fmul, fmad, fneg, ffloor, fmin, fmax, etc.). */
+    * primitive ops (fadd, fmul, fmad, fneg, fmin, fmax, etc.).
+    *
+    * Also take ftrunc, ffloor, ffract and fround_even from nir_lower_doubles
+    * rather than float64.glsl: __ftrunc64() returns +0.0 for every negative
+    * value above -1.0, and __fround64() rounds -0.75 to 0.0, ignores the low
+    * word when it detects a tie and never rounds ties to even past 2^20.
+    * nir_lower_doubles builds them from integer masks and a 2^52 add, keeping
+    * the sign of zero and rounding ties to even. */
    const nir_lower_doubles_options compound_opts =
       nir_lower_ddiv | nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq |
-      nir_lower_dceil | nir_lower_dmod | nir_lower_dsub | nir_lower_dsat;
+      nir_lower_dceil | nir_lower_dmod | nir_lower_dsub | nir_lower_dsat |
+      nir_lower_dtrunc | nir_lower_dfloor | nir_lower_dfract |
+      nir_lower_dround_even;
    bool progress;
    do {
       progress = false;
       NIR_PASS(progress, nir, nir_lower_doubles, NULL, compound_opts);
    } while (progress);
+
+   /* lower_round_even adds 2^52 with fadd_rtne so the add rounds to nearest
+    * even whatever the shader's FP64 rounding mode. float64.glsl's fadd always
+    * rounds to nearest even. */
+   NIR_PASS(_, nir, nir_shader_alu_pass, lower_fadd_rtne64,
+            nir_metadata_control_flow, NULL);
 
    /* Inline float64.glsl implementations for all remaining FP64 primitives. */
    do {
