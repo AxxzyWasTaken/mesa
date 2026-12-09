@@ -9367,6 +9367,7 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             .orig_restart_index = dyn->ia.primitive_restart_index,
             .flags = ls_flags,
             .orig_mode = orig_mode,
+            .stipple_period = 16u * MAX2(dyn->rs.line.stipple.factor, 1u),
             .vp_scale_x = fui(vp_scale_x),
             .vp_scale_y = fui(vp_scale_y),
             .vp_trans_x = fui(vp_trans_x),
@@ -18724,6 +18725,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
     * variant (the queries and the application's stores then execute before
     * rasterization, and the passthrough's raster program replays outputs
     * only). */
+   const bool line_stipple = hk_line_stipple_active(cmd);
+   struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
+                                gfx->shaders[MESA_SHADER_VERTEX];
+   if (line_stipple && !last->variants[HK_VS_VARIANT_SW].compiled) {
+      if (!last->sw_vs_source ||
+          !hk_sw_vs_twin(hk_cmd_buffer_device(cmd), last)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
    struct hk_shader *last_sw = hk_bound_sw_vs_before_gs(gfx);
    uint32_t xfb_outputs = last_sw->info.xfb_info.output_count;
    const bool tes_rq = gfx->shaders[MESA_SHADER_TESS_EVAL] &&
@@ -18731,11 +18742,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
                        last_sw->info.agx3_gen1_fragment_rq &&
                        hk_tes_ray_queries_in_compute(
                           hk_cmd_buffer_device(cmd));
-   const bool line_stipple = hk_line_stipple_active(cmd);
    /* A spilling VS/TES on a queue without vertex scratch runs once on the
     * compute engine. The passthrough rasterizes its saved outputs. */
-   const struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
-                                      gfx->shaders[MESA_SHADER_VERTEX];
    bool needs_gs = xfb_outputs || tes_rq || line_stipple ||
       hk_vertex_scratch_needs_compute(&hk_cmd_buffer_device(cmd)->dev,
                                       &last->variants[HK_VS_VARIANT_HW]);

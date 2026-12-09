@@ -480,6 +480,44 @@ line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
    return (uint2)((uint)start_c, (steps << 1) | (is_y_major ? 1u : 0u));
 }
 
+static inline void
+line_stipple_scan_range(global uint2 *records, uint base, uint start, uint len,
+                        uint period, uint tid, local uint *s_chunk)
+{
+   uint chunk = (len + 63u) / 64u;
+   uint c_start = min(tid * chunk, len);
+   uint c_end = min(c_start + chunk, len);
+
+   uint local_s = 0u;
+   for (uint i = c_start; i < c_end; ++i) {
+      uint2 r = records[base + start + i];
+      uint steps = r.y >> 1;
+      records[base + start + i] = (uint2)(r.x, (local_s << 1) | (r.y & 1u));
+      local_s = (local_s + steps) % period;
+   }
+   s_chunk[tid] = local_s;
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (tid == 0) {
+      uint acc = 0u;
+      for (uint lane = 0; lane < 64u; ++lane) {
+         uint t = s_chunk[lane];
+         s_chunk[lane] = acc;
+         acc = (acc + t) % period;
+      }
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   uint offset = s_chunk[tid];
+   if (offset != 0u) {
+      for (uint i = c_start; i < c_end; ++i) {
+         uint2 r = records[base + start + i];
+         uint s = ((r.y >> 1) + offset) % period;
+         records[base + start + i] = (uint2)(r.x, (s << 1) | (r.y & 1u));
+      }
+   }
+}
+
 KERNEL(64)
 libagx_line_stipple_setup(
    global uint64_t *out_table_ptr, uint64_t fixed_table,
@@ -487,8 +525,8 @@ libagx_line_stipple_setup(
    constant struct poly_geometry_params *gp, uint64_t orig_index_buffer,
    constant uint *orig_draw, uint32_t orig_index_buffer_range_el,
    uint32_t orig_index_size_B, uint32_t orig_restart_index, uint32_t flags,
-   uint32_t orig_mode, float vp_scale_x, float vp_scale_y, float vp_trans_x,
-   float vp_trans_y)
+   uint32_t orig_mode, uint32_t stipple_period, float vp_scale_x,
+   float vp_scale_y, float vp_trans_x, float vp_trans_y)
 {
    uint tid = cl_local_id.x;
    uint verts_per_inst = vp->verts_per_instance;
@@ -497,6 +535,8 @@ libagx_line_stipple_setup(
    uint total_prims = prims_per_inst * inst_count;
 
    local uint64_t s_table_va;
+   local uint s_chunk[64];
+   local uint s_sub[2];
    if (tid == 0) {
       uint64_t ptr = fixed_table;
       if (!ptr && total_prims > 0) {
@@ -524,6 +564,7 @@ libagx_line_stipple_setup(
    uint32_t depth_clip_flags = (flags >> 3) & 3u;
    bool even_line_width = (flags & 32u) != 0u;
    bool unrolled_list = !is_strip || orig_restart;
+   uint period = stipple_period ? stipple_period : 16u;
 
    for (uint p = tid; p < total_prims; p += 64u) {
       uint inst = p / prims_per_inst;
@@ -555,18 +596,23 @@ libagx_line_stipple_setup(
       return;
 
    barrier(CLK_GLOBAL_MEM_FENCE);
-   if (tid != 0)
-      return;
 
    if (!orig_restart) {
-      for (uint inst = 0; inst < inst_count; ++inst) {
-         uint base = inst * prims_per_inst;
-         uint s0 = 0u;
-         for (uint i = 0; i < prims_per_inst; ++i) {
-            uint2 r = records[base + i];
-            uint steps = r.y >> 1;
-            records[base + i] = (uint2)(r.x, (s0 << 1) | (r.y & 1u));
-            s0 += steps;
+      if (inst_count >= 64u) {
+         for (uint inst = tid; inst < inst_count; inst += 64u) {
+            uint base = inst * prims_per_inst;
+            uint s0 = 0u;
+            for (uint i = 0; i < prims_per_inst; ++i) {
+               uint2 r = records[base + i];
+               uint steps = r.y >> 1;
+               records[base + i] = (uint2)(r.x, (s0 << 1) | (r.y & 1u));
+               s0 = (s0 + steps) % period;
+            }
+         }
+      } else {
+         for (uint inst = 0; inst < inst_count; ++inst) {
+            line_stipple_scan_range(records, inst * prims_per_inst, 0u,
+                                    prims_per_inst, period, tid, s_chunk);
          }
       }
    } else {
@@ -578,31 +624,62 @@ libagx_line_stipple_setup(
       uint in_range =
          poly_index_buffer_range_el(orig_index_buffer_range_el, first_idx);
 
-      for (uint inst = 0; inst < inst_count; ++inst) {
-         uint base = inst * prims_per_inst;
-         uint out_p = 0u;
-         uint needle = 0u;
-         while (needle < count && out_p < prims_per_inst) {
-            uint next_r = needle;
-            while (next_r < count &&
-                   poly_load_index(in_ptr, in_range, next_r,
-                                   orig_index_size_B) != orig_restart_index) {
-               next_r++;
+      /* Scan the index buffer once to find sub-strip runs; every instance
+       * shares the same index boundaries and scans its own records in
+       * parallel. */
+      uint needle = 0u;
+      uint out_p = 0u;
+      while (true) {
+         if (tid == 0) {
+            uint sub_start = out_p;
+            uint sub_len = 0u;
+            while (needle < count && out_p < prims_per_inst && sub_len == 0u) {
+               uint next_r = needle;
+               while (next_r < count &&
+                      poly_load_index(in_ptr, in_range, next_r,
+                                      orig_index_size_B) !=
+                         orig_restart_index) {
+                  next_r++;
+               }
+               uint subcount = next_r - needle;
+               uint subprims =
+                  u_decomposed_prims_for_vertices((enum mesa_prim)orig_mode,
+                                                  subcount);
+               uint avail = prims_per_inst - out_p;
+               sub_len = min(subprims, avail);
+               sub_start = out_p;
+               out_p += sub_len;
+               needle = next_r + 1u;
             }
-            uint subcount = next_r - needle;
-            uint subprims =
-               u_decomposed_prims_for_vertices((enum mesa_prim)orig_mode,
-                                               subcount);
-            uint s0 = 0u;
-            for (uint k = 0; k < subprims && out_p < prims_per_inst; ++k) {
-               uint2 r = records[base + out_p];
-               uint steps = r.y >> 1;
-               records[base + out_p] = (uint2)(r.x, (s0 << 1) | (r.y & 1u));
-               s0 += steps;
-               out_p++;
-            }
-            needle = next_r + 1u;
+            s_sub[0] = sub_start;
+            s_sub[1] = sub_len;
          }
+         barrier(CLK_LOCAL_MEM_FENCE);
+
+         uint sub_start = s_sub[0];
+         uint sub_len = s_sub[1];
+         if (sub_len == 0u)
+            break;
+
+         if (inst_count >= 8u || sub_len < 64u) {
+            for (uint inst = tid; inst < inst_count; inst += 64u) {
+               uint base = inst * prims_per_inst + sub_start;
+               uint s0 = 0u;
+               for (uint k = 0; k < sub_len; ++k) {
+                  uint2 r = records[base + k];
+                  uint steps = r.y >> 1;
+                  records[base + k] = (uint2)(r.x, (s0 << 1) | (r.y & 1u));
+                  s0 = (s0 + steps) % period;
+               }
+            }
+         } else {
+            for (uint inst = 0; inst < inst_count; ++inst) {
+               line_stipple_scan_range(records, inst * prims_per_inst,
+                                       sub_start, sub_len, period, tid,
+                                       s_chunk);
+            }
+         }
+         barrier(CLK_LOCAL_MEM_FENCE);
       }
    }
 }

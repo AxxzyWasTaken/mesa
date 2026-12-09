@@ -214,14 +214,120 @@ test_mesh_line_stipple_lowering(void)
    }
 }
 
+static void
+test_long_strip_counter_wrap(void)
+{
+   /* Verify that reducing s0 = (s0 + steps) % (16 * factor) across a strip
+    * exceeding both 2^24 and 2^31 total pixels produces the exact same stipple
+    * pattern bit as 64-bit arithmetic while keeping s0 < 4096 and
+    * (s0 << 1) | major free of overflow. */
+   static const uint32_t seg_lengths[] = {
+      1u, 7u, 13u, 64u, 255u, 1024u, 4093u, 16384u,
+   };
+
+   for (uint32_t factor = 1; factor <= 256; ++factor) {
+      const uint32_t period = 16u * factor;
+      const uint32_t recip =
+         factor == 1u
+            ? 0u
+            : (uint32_t)(((UINT64_C(1) << 32) + factor - 1u) / factor);
+
+      /* Jump past 2^31 pixels via repeated large chunks, then sweep segments. */
+      uint64_t exact_total = UINT64_C(2200000000);
+      uint32_t s0 = (uint32_t)(exact_total % period);
+      assert(s0 < 4096u);
+
+      for (unsigned i = 0; i < 512; ++i) {
+         const uint32_t len = seg_lengths[i % ARRAY_SIZE(seg_lengths)];
+         assert(s0 < period && s0 < 4096u);
+         assert(((s0 << 1) >> 1) == s0);
+
+         for (uint32_t d = 0; d < len; d += (len > 32 ? len / 8 : 1)) {
+            const uint32_t counter = s0 + d;
+            assert(counter < (1u << 24));
+            const uint32_t q =
+               recip == 0u ? counter
+                           : (uint32_t)(((uint64_t)counter * recip) >> 32);
+            const uint32_t exact_bit = (uint32_t)(((exact_total + d) / factor) & 15u);
+            assert((q & 15u) == exact_bit);
+         }
+
+         s0 = (s0 + len) % period;
+         exact_total += len;
+      }
+      assert(s0 == (uint32_t)(exact_total % period));
+   }
+}
+
+static void
+test_parallel_chunk_scan_equivalence(void)
+{
+   /* Mirror line_stipple_scan_range() 64-lane 2-pass chunk scan against a
+    * serial reference across edge-case lengths and stipple factors. */
+   static const uint32_t lengths[] = {
+      0u, 1u, 2u, 63u, 64u, 65u, 127u, 128u, 129u, 1000u, 4097u,
+   };
+   static const uint32_t factors[] = {1u, 3u, 17u, 256u};
+
+   uint32_t steps[4097];
+   uint32_t got[4097];
+   uint32_t ref[4097];
+
+   for (unsigned fi = 0; fi < ARRAY_SIZE(factors); ++fi) {
+      const uint32_t period = 16u * factors[fi];
+      for (unsigned li = 0; li < ARRAY_SIZE(lengths); ++li) {
+         const uint32_t len = lengths[li];
+         uint32_t s = 0u;
+         for (uint32_t i = 0; i < len; ++i) {
+            steps[i] = (i * 37u + 11u) % 4099u;
+            ref[i] = s;
+            s = (s + steps[i]) % period;
+         }
+
+         uint32_t s_chunk[64] = {0};
+         const uint32_t chunk = (len + 63u) / 64u;
+         for (uint32_t tid = 0; tid < 64u; ++tid) {
+            uint32_t c_start = tid * chunk < len ? tid * chunk : len;
+            uint32_t c_end = c_start + chunk < len ? c_start + chunk : len;
+            uint32_t local_s = 0u;
+            for (uint32_t i = c_start; i < c_end; ++i) {
+               got[i] = local_s;
+               local_s = (local_s + steps[i]) % period;
+            }
+            s_chunk[tid] = local_s;
+         }
+         uint32_t acc = 0u;
+         for (uint32_t lane = 0; lane < 64u; ++lane) {
+            uint32_t t = s_chunk[lane];
+            s_chunk[lane] = acc;
+            acc = (acc + t) % period;
+         }
+         for (uint32_t tid = 0; tid < 64u; ++tid) {
+            uint32_t offset = s_chunk[tid];
+            if (offset == 0u)
+               continue;
+            uint32_t c_start = tid * chunk < len ? tid * chunk : len;
+            uint32_t c_end = c_start + chunk < len ? c_start + chunk : len;
+            for (uint32_t i = c_start; i < c_end; ++i)
+               got[i] = (got[i] + offset) % period;
+         }
+
+         for (uint32_t i = 0; i < len; ++i)
+            assert(got[i] == ref[i]);
+      }
+   }
+}
+
 int
 main(void)
 {
    test_stipple_reciprocal_division();
+   test_long_strip_counter_wrap();
+   test_parallel_chunk_scan_equivalence();
    test_root_fragment_visibility();
    test_precompiled_setup_kernel();
    test_fs_prolog_compile();
    test_mesh_line_stipple_lowering();
-   puts("line stipple: reciprocal, root visibility, precomp, FS prolog, mesh lowering passed");
+   puts("line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering passed");
    return 0;
 }

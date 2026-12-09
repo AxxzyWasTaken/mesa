@@ -3983,7 +3983,7 @@ hk_bound_sw_vs(struct hk_graphics_state *gfx)
    if (hw_vs == &vs->variants[HK_VS_VARIANT_HW])
       return hw_vs;
    else
-      return &vs->variants[HK_VS_VARIANT_SW];
+      return hk_api_shader_sw_vs(vs);
 }
 
 static inline struct hk_shader *
@@ -3997,7 +3997,7 @@ hk_bound_sw_vs_before_gs(struct hk_graphics_state *gfx)
    if (!api)
       return NULL;
 
-   return &api->variants[HK_VS_VARIANT_SW];
+   return hk_api_shader_sw_vs(api);
 }
 
 struct agx_ptr hk_pool_alloc_from_slow(struct hk_cmd_buffer *cmd,

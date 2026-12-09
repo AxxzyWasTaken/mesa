@@ -1167,6 +1167,41 @@ hk_clip_m1_1(const struct hk_device *dev, enum hk_feature_key features)
            dev->vk.physical->supported_features.depthClipControl);
 }
 
+/* Whether a pre-fragment stage can draw stippled Bresenham lines:
+ *   0 = cannot stipple (statically disabled or non-line topology)
+ *   1 = dynamic / shader-object / GPL without RS/IA (compile SW VS lazily)
+ *   2 = statically enabled stippled Bresenham lines (compile SW VS eagerly)
+ */
+static uint8_t
+hk_line_stipple_mode(bool enabled,
+                     const struct vk_graphics_pipeline_state *state,
+                     mesa_shader_stage stage)
+{
+   if (!enabled)
+      return 0;
+   if (state == NULL)
+      return 1;
+   if (state->rs != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_LINE_STIPPLE_ENABLE) &&
+       !state->rs->line.stipple.enable)
+      return 0;
+   if (state->rs != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_LINE_MODE) &&
+       state->rs->line.mode != VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR &&
+       state->rs->line.mode != VK_LINE_RASTERIZATION_MODE_DEFAULT_KHR)
+      return 0;
+   if (stage == MESA_SHADER_VERTEX && state->ia != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
+       u_reduced_prim(vk_topology_to_mesa(state->ia->primitive_topology)) !=
+          MESA_PRIM_LINES)
+      return 0;
+   if (state->rs != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_LINE_STIPPLE_ENABLE) &&
+       state->rs->line.stipple.enable)
+      return 2;
+   return 1;
+}
+
 /* Whether a mesh shader can draw with negativeOneToOne. Shader objects and
  * dynamic state cannot rule it out. */
 static bool
@@ -1248,6 +1283,25 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       const bool clip_m1_1 =
          hk_mesh_clip_m1_1(features && features->depthClipControl, state);
       _mesa_blake3_update(&blake3_ctx, &clip_m1_1, sizeof(clip_m1_1));
+   }
+
+   if (stages & (VK_SHADER_STAGE_VERTEX_BIT |
+                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+                 VK_SHADER_STAGE_MESH_BIT_EXT)) {
+      const bool stipple_enabled =
+         features && features->stippledBresenhamLines;
+      const uint8_t stipple_modes[3] = {
+         (stages & VK_SHADER_STAGE_VERTEX_BIT)
+            ? hk_line_stipple_mode(stipple_enabled, state, MESA_SHADER_VERTEX)
+            : 0,
+         (stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+            ? hk_line_stipple_mode(stipple_enabled, state, MESA_SHADER_TESS_EVAL)
+            : 0,
+         (stages & VK_SHADER_STAGE_MESH_BIT_EXT)
+            ? hk_line_stipple_mode(stipple_enabled, state, MESA_SHADER_MESH)
+            : 0,
+      };
+      _mesa_blake3_update(&blake3_ctx, stipple_modes, sizeof(stipple_modes));
    }
 
    /* border_emulation and min_lod_emulation are checked in
@@ -15228,6 +15282,7 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
    }
    hk_border_source_destroy(dev, obj->mesh_source);
    hk_border_source_destroy(dev, obj->fbl_source);
+   hk_border_source_destroy(dev, obj->sw_vs_source);
 
    if (obj->byte_stencil) {
       hk_shader_destroy(dev, &obj->byte_stencil->shader, owns_payload);
@@ -17441,6 +17496,38 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
    }
 
+   /* For VS/TES pipelines where stippled Bresenham lines are only enabled
+    * dynamically (or via shader objects / GPL), defer compiling the software
+    * variant until the first stippled draw (hk_sw_vs_twin). */
+   const uint8_t stipple_mode =
+      hk_line_stipple_mode(dev->vk.enabled_features.stippledBresenhamLines,
+                           state, info->stage);
+   const bool stipple_stage_ok =
+      info->stage == MESA_SHADER_VERTEX ||
+      (info->stage == MESA_SHADER_TESS_EVAL &&
+       nir->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES);
+   const bool eager_sw_vs =
+      (info->next_stage_mask & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                                VK_SHADER_STAGE_GEOMETRY_BIT)) ||
+      nir->xfb_info != NULL ||
+      (info->stage == MESA_SHADER_TESS_EVAL && nir->info.ray_queries > 0 &&
+       hk_tes_ray_queries_in_compute(dev)) ||
+      (stipple_stage_ok && stipple_mode == 2);
+   void *sw_vs_nir = NULL;
+   size_t sw_vs_nir_size = 0;
+   if (!twin_of && stipple_stage_ok && stipple_mode == 1 && !eager_sw_vs) {
+      if (!hk_serialize_nested_nir(nir, &sw_vs_nir, &sw_vs_nir_size)) {
+         free(border_nir);
+         free(sparse_bda_nir);
+         free(min_lod_nir);
+         free(mesh_nir);
+         free(fbl_nir);
+         ralloc_free(lr_nir);
+         ralloc_free(nir);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    /* Per-primitive inputs read zero without a mesh shader's records: a mesh
     * draw uses the twin instead. */
    if (agx_chip_gen1_mesh(dev->dev.chip) &&
@@ -17506,6 +17593,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       free(min_lod_nir);
       free(mesh_nir);
       free(fbl_nir);
+      free(sw_vs_nir);
       ralloc_free(lr_nir);
       ralloc_free(nir);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -17557,11 +17645,21 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (!obj->fbl_source)
          free(fbl_nir);
    }
+   if (sw_vs_nir) {
+      struct vk_shader_compile_info sw_info = *info;
+      sw_info.next_stage_mask |= VK_SHADER_STAGE_GEOMETRY_BIT;
+      obj->sw_vs_source = hk_compile_source_create(
+         sw_vs_nir, sw_vs_nir_size, &key_tmp, has_key, &sw_info, features,
+         static_set_mask);
+      if (!obj->sw_vs_source)
+         free(sw_vs_nir);
+   }
    if ((need_border_source && !obj->border_source) ||
        (min_lod_nir && !obj->min_lod_source) ||
        (sparse_bda_nir && !obj->sparse_bda_source) ||
        (mesh_nir && !obj->mesh_source) ||
-       (fbl_nir && !obj->fbl_source)) {
+       (fbl_nir && !obj->fbl_source) ||
+       (sw_vs_nir && !obj->sw_vs_source)) {
       ralloc_free(lr_nir);
       ralloc_free(nir);
       hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -17726,7 +17824,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if ((agx_chip_gen1_mesh(dev->dev.chip) || m5_mesh) &&
           nir->info.mesh.primitive_type == MESA_PRIM_LINES) {
          varyings.line_bias_root_B = hk_root_descriptor_offset(line_y_bias);
-         if (layout_ok && dev->vk.enabled_features.stippledBresenhamLines)
+         if (layout_ok && stipple_mode != 0)
             agx_mesh_reserve_line_stipple(
                &varyings, m5_mesh,
                hk_root_descriptor_offset(draw.line_stipple_vp));
@@ -18160,7 +18258,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       bool sw_variant =
          (next_stage & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                         VK_SHADER_STAGE_GEOMETRY_BIT)) ||
-         dev->vk.enabled_features.stippledBresenhamLines;
+         (stipple_stage_ok && stipple_mode == 2);
       /* Keep the original NIR until the hardware compile tells us whether
        * to run this stage on the compute engine. */
       const bool may_need_compute = hk_queue_lacks_vertex_scratch(&dev->dev);
@@ -18598,6 +18696,15 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          shader->sparse_bda_deferred_min_lod = true;
       }
    }
+   if (result == VK_SUCCESS && obj->sw_vs_source && src != obj->sw_vs_source &&
+       !shader->sw_vs_source) {
+      shader->sw_vs_source = hk_border_source_clone(obj->sw_vs_source);
+      if (!shader->sw_vs_source) {
+         hk_api_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+         shader = NULL;
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
    *built = result == VK_SUCCESS ? shader : NULL;
    return result;
 }
@@ -18829,6 +18936,23 @@ struct hk_api_shader *
 hk_fbl_twin(struct hk_device *dev, struct hk_api_shader *obj)
 {
    return hk_source_twin(dev, obj, obj->fbl_source, HK_TWIN_BORDER);
+}
+
+struct hk_api_shader *
+hk_sw_vs_twin(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   return hk_source_twin(dev, obj, obj->sw_vs_source, HK_TWIN_BORDER);
+}
+
+struct hk_shader *
+hk_api_shader_sw_vs(struct hk_api_shader *api)
+{
+   if (!api->variants[HK_VS_VARIANT_SW].compiled && api->sw_vs_source) {
+      struct hk_api_shader *twin = p_atomic_read(&api->sw_vs_source->twin);
+      if (twin)
+         return &twin->variants[HK_VS_VARIANT_SW];
+   }
+   return &api->variants[HK_VS_VARIANT_SW];
 }
 
 VkResult
@@ -21023,8 +21147,11 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool has_static_tests_variant = (variant_flags4 & 4) != 0;
    const bool has_sparse_bda_source = (variant_flags4 & 8) != 0;
    const bool sparse_bda_guarded = (variant_flags4 & 16) != 0;
+   const bool has_sw_vs_source = (variant_flags4 & 32) != 0;
    /* Graphics, compute, task and mesh stages. */
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
+       (has_sw_vs_source &&
+        stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_TESS_EVAL) ||
        (clip_z ? !dev->vk.physical->supported_features.depthClipControl
                : dev->vk.enabled_features.depthClipControl) ||
        ((has_sparse_bda_source || sparse_bda_guarded) &&
@@ -21401,6 +21528,15 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    if (has_sparse_bda_source) {
       VkResult result = hk_border_source_deserialize(&obj->sparse_bda_source,
                                                      blob, stage, false);
+      if (result != VK_SUCCESS) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return vk_error(dev, result);
+      }
+   }
+
+   if (has_sw_vs_source) {
+      VkResult result =
+         hk_border_source_deserialize(&obj->sw_vs_source, blob, stage, false);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, result);
@@ -21830,6 +21966,21 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       }
    }
 
+   if (src_obj->sw_vs_source) {
+      obj->sw_vs_source = hk_border_source_clone(src_obj->sw_vs_source);
+      if (!obj->sw_vs_source) {
+         hk_border_source_destroy(dev, obj->sparse_bda_source);
+         hk_border_source_destroy(dev, obj->min_lod_source);
+         hk_border_source_destroy(dev, obj->fbl_source);
+         hk_border_source_destroy(dev, obj->mesh_source);
+         hk_border_source_destroy(dev, obj->border_source);
+         hk_fs_sample_source_destroy(obj->sample_source);
+         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
+         hk_shader_binary_cache_entry_unref(dev, entry);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    for (unsigned i = 0; i < hk_api_num_variants(src_obj); ++i) {
       struct hk_shader *dst = &obj->variants[i];
       const struct hk_shader *src = &src_obj->variants[i];
@@ -22179,7 +22330,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
                              (obj->min_lod_emulating ? 2 : 0) |
                              (static_tests_variant ? 4 : 0) |
                              (obj->sparse_bda_source ? 8 : 0) |
-                             (obj->sparse_bda_guarded ? 16 : 0));
+                             (obj->sparse_bda_guarded ? 16 : 0) |
+                             (obj->sw_vs_source ? 32 : 0));
    if (obj->compute_pair) {
       hk_compute_pair_info_serialize(blob, obj->compute_pair);
       if (!hk_write_compute_pair_producer(blob, obj->compute_pair_producer))
@@ -22292,7 +22444,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    const struct hk_border_source *sources[] = {border, obj->mesh_source,
                                                obj->fbl_source,
                                                obj->min_lod_source,
-                                               obj->sparse_bda_source};
+                                               obj->sparse_bda_source,
+                                               obj->sw_vs_source};
    for (unsigned i = 0; i < ARRAY_SIZE(sources); ++i) {
       if (!sources[i])
          continue;
