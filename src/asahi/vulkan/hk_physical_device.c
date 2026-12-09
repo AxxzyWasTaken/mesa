@@ -542,7 +542,10 @@ hk_get_device_features(
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
       .shaderBufferInt64Atomics = false,
-      .shaderSharedInt64Atomics = false,
+      /* Vulkan 1.2 allows shaderSharedInt64Atomics independently of
+       * shaderBufferInt64Atomics; keep VK_KHR_shader_atomic_int64 off because
+       * the extension requires shaderBufferInt64Atomics. */
+      .shaderSharedInt64Atomics = agx_chip_native_or_m5(dev->chip),
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
       .cooperativeMatrixRobustBufferAccess =
@@ -1629,7 +1632,9 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderDenormPreserveFloat32 =
          agx_chip_has_fp32_denorm_preserve(dev->chip),
       .shaderDenormPreserveFloat64 = false,
-      .shaderDenormFlushToZeroFloat16 = false,
+      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep AGX2
+       * and unverified targets off until qualified on their hardware. */
+      .shaderDenormFlushToZeroFloat16 = agx_chip_native_or_m5(dev->chip),
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
