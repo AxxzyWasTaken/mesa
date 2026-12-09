@@ -416,6 +416,52 @@ check_victim_not_ready(void)
    query_test_env_fini(&env);
 }
 
+static struct hk_cmd_buffer *
+alloc_test_cmdbuf(struct hk_device *dev)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   cmd->vk.base.device = &dev->vk;
+   list_inithead(&cmd->control_streams);
+   return cmd;
+}
+
+static void
+check_pre_gfx_no_forward_wait(void)
+{
+   struct hk_device dev = {0};
+   struct hk_cmd_buffer *cb_pre = alloc_test_cmdbuf(&dev);
+   cb_pre->sync.next_seq = 4;
+   hk_sync_begin_rendering(cb_pre, false);
+
+   struct hk_cs gfx_cs;
+   init_vdm_cs(&gfx_cs);
+   gfx_cs.cmd = cb_pre;
+   list_addtail(&gfx_cs.node, &cb_pre->control_streams);
+   cb_pre->current_cs.gfx = &gfx_cs;
+   hk_sync_stream_created(cb_pre, &gfx_cs, &cb_pre->current_cs.gfx, false);
+   assert(gfx_cs.sync.seq == 6);
+   assert(!gfx_cs.m5_ordered);
+
+   /* Kept in-pass barrier puts gfx (seq 6) into pass_req[HK_SYNC_GFX]. */
+   hk_sync_pass_barrier(cb_pre, HK_SYNC_GFX, HK_SYNC_GFX);
+
+   /* Subsequent draw opens pre_gfx (seq = gfx->sync.seq - 1 = 5). */
+   struct hk_cs pre_cs;
+   init_cdm_cs(&pre_cs);
+   pre_cs.cmd = cb_pre;
+   list_addtail(&pre_cs.node, &gfx_cs.node);
+   cb_pre->current_cs.pre_gfx = &pre_cs;
+   hk_sync_stream_created(cb_pre, &pre_cs, &cb_pre->current_cs.pre_gfx, true);
+   assert(pre_cs.sync.seq == 5);
+   /* pre_gfx (seq 5) must not wait on gfx (seq 6). */
+   assert(pre_cs.sync.dep[HK_SYNC_VDM].cut == NULL);
+   assert(pre_cs.sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+   /* gfx (seq 6) waits on pre_gfx (seq 5). */
+   assert(gfx_cs.sync.dep[HK_SYNC_CDM].cut == &pre_cs);
+   free(cb_pre);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -994,6 +1040,7 @@ main(int argc, char **argv)
    check_begin_indexed_oob();
    check_copy_agx2_bounds();
    check_victim_not_ready();
+   check_pre_gfx_no_forward_wait();
    puts("hk_query_stamps: ok");
    return 0;
 }
