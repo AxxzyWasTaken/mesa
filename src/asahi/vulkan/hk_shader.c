@@ -11382,28 +11382,66 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
 }
 
 
-/* nir_lower_atomics() filter: report every atomic as supported except 64-bit
- * float add/min/max on shared memory. Those become a load plus a 64-bit
- * compare-exchange loop: hk_nir_lower_softfloat64() then lowers the float
- * operation inside the loop, and agx_nir_lower_shared_atomic64_ex() lowers
- * the 64-bit shared load and compare-exchange. */
+/* Lower 64-bit float add/min/max on shared and task payload memory to a load
+ * and a 64-bit compare-exchange loop. hk_nir_lower_softfloat64() then lowers
+ * the float operation in the loop with the rest of the shader's 64-bit float
+ * math, and the load and compare-exchange take the same paths as 64-bit
+ * integer atomics (agx_nir_lower_shared_atomic64_ex() for shared memory). */
 static bool
-hk_shared_atomic_supported(const nir_instr *instr, UNUSED const void *data)
+hk_lower_float64_atomic(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
 {
-   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-
-   if (intr->intrinsic != nir_intrinsic_shared_atomic ||
+   const bool shared = intr->intrinsic == nir_intrinsic_shared_atomic;
+   if ((!shared && intr->intrinsic != nir_intrinsic_task_payload_atomic) ||
        intr->def.bit_size != 64)
-      return true;
-
-   switch (nir_intrinsic_atomic_op(intr)) {
-   case nir_atomic_op_fadd:
-   case nir_atomic_op_fmin:
-   case nir_atomic_op_fmax:
       return false;
-   default:
-      return true;
-   }
+
+   const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   if (op != nir_atomic_op_fadd && op != nir_atomic_op_fmin &&
+       op != nir_atomic_op_fmax)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = intr->src[0].ssa;
+   nir_def *value = intr->src[1].ssa;
+   const unsigned base = nir_intrinsic_base(intr);
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+
+   /* A torn task payload read only costs a retry: the compare-exchange checks
+    * the whole 64-bit value. */
+   nir_def *init =
+      shared ? nir_load_shared(b, 1, 64, offset, .base = base, .align_mul = 8,
+                               .access = access | ACCESS_ATOMIC)
+             : nir_load_task_payload(b, 1, 64, offset, .base = base,
+                                     .align_mul = 8);
+
+   nir_loop *loop = nir_push_loop(b);
+   nir_phi_instr *phi = nir_phi_instr_create(b->shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 64);
+   nir_phi_instr_add_src(phi, nir_def_block(init), init);
+
+   nir_def *before = &phi->def;
+   nir_def *after =
+      nir_build_alu2(b, nir_atomic_op_to_alu(op), before, value);
+   nir_alu_instr *alu = nir_def_as_alu(after);
+   alu->fp_math_ctrl =
+      nir_op_valid_fp_math_ctrl(alu->op, nir_fp_no_fast_math);
+
+   nir_def *seen =
+      shared ? nir_shared_atomic_swap(b, 64, offset, before, after,
+                                      .base = base, .access = access,
+                                      .atomic_op = nir_atomic_op_cmpxchg)
+             : nir_task_payload_atomic_swap(b, 64, offset, before, after,
+                                            .base = base, .access = access,
+                                            .atomic_op = nir_atomic_op_cmpxchg);
+   nir_break_if(b, nir_ieq(b, seen, before));
+   nir_phi_instr_add_src(phi, nir_loop_last_block(loop), seen);
+   b->cursor = nir_before_block(nir_loop_first_block(loop));
+   nir_builder_instr_insert(b, &phi->instr);
+   nir_pop_loop(b, loop);
+
+   nir_def_replace(&intr->def, seen);
+   return true;
 }
 
 static void
@@ -11943,7 +11981,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
 
    /* Before softfloat lowering, so the float operation in each loop is
     * lowered with the rest of the shader's 64-bit float math. */
-   NIR_PASS(_, nir, nir_lower_atomics, hk_shared_atomic_supported);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_lower_float64_atomic,
+            nir_metadata_none, NULL);
 
    if (hk_nir_lower_softfloat64(dev, nir))
       lowered_complex = true;
