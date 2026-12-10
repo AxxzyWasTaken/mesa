@@ -510,7 +510,6 @@ main(void)
    assert(!agx_chip_has_line_stipple(AGX_CHIP_G14X));
    assert(!agx_chip_has_line_stipple(AGX_CHIP_G15P));
 
-   puts("native feature defaults: ok");
    /* 64-bit float shared-memory atomics are enabled on native AGX3
     * (G15/G16/G17P), M5 (G17G/S/C/D), and G18G (M6); AGX2 stays off until
     * qualified on its hardware. */
@@ -521,5 +520,6 @@ main(void)
    assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G14X));
    assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G15P));
 
+   puts("native feature defaults: ok");
    return 0;
 }
