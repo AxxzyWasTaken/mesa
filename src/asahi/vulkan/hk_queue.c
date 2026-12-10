@@ -3290,6 +3290,12 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
                 cs->g18_render_resources.fragment_scratch_bytes != 0u);
             if (g18_render_scratch) {
+               /* Kernels advertising DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH
+                * accept the 528-byte payload carrying the versioned resource
+                * suffix and never advertise
+                * DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, so exact_prior is
+                * always false here. */
+               assert(!queue->sync.exact_prior);
                struct drm_asahi_g18_render_resources g18_res =
                   cs->g18_render_resources;
                g18_res.version = 1u;
@@ -3316,15 +3322,23 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                }
                struct drm_asahi_cmd_render_g18 g18_cmd;
                struct drm_asahi_cmd_header g18_header = header;
-               if (hk_drm_render_command_g18_pack(dev->dev.params.features,
-                                                  &cmd.legacy, &g18_res,
-                                                  &g18_cmd, &g18_header.size)) {
-                  util_dynarray_append(payload, g18_header);
-                  util_dynarray_append_array(payload, uint8_t, &g18_cmd,
-                                             g18_header.size);
-                  nr_vdm++;
-                  continue;
+               if (!hk_drm_render_command_g18_pack(dev->dev.params.features,
+                                                   &cmd.legacy, &g18_res,
+                                                   &g18_cmd,
+                                                   &g18_header.size)) {
+                  assert(!"G18 graphics scratch render pack failed");
+                  hk_queue_reset_submit_payload(queue);
+                  hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
+                  free(syncs_heap);
+                  return vk_device_set_lost(
+                     &dev->vk,
+                     "Borealis G18 graphics scratch render pack failed");
                }
+               util_dynarray_append(payload, g18_header);
+               util_dynarray_append_array(payload, uint8_t, &g18_cmd,
+                                          g18_header.size);
+               nr_vdm++;
+               continue;
             }
             if (g17p_staged || m5_staged_v2) {
                struct drm_asahi_cmd_render_staged staged = {
