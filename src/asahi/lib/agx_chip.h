@@ -1837,15 +1837,15 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
  * hk_local_read_descriptors_match() requires a color attachment view), and
  * hk_barrier_classify_ex() splits the pass on any depth/stencil BY_REGION
  * barrier so DRAM holds the rendered values before the consumer draw.
- * Qualified on native AGX3 (G15/G16/G17P), G17G (M5), and G13G (M1); other
- * AGX2 and HAL300 chips (G17S/C/D, G18G) stay off until qualified on their
- * hardware.
+ * Qualified on native AGX3 (G15/G16/G17P), G17G (M5), G13G (M1), and G18G
+ * (M6); other AGX2 and HAL300 chips (G17S/C/D) stay off until qualified on
+ * their hardware.
  */
 static inline bool
 agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
-          chip == AGX_CHIP_G13G;
+          chip == AGX_CHIP_G13G || chip == AGX_CHIP_G18G;
 }
 
 /*
