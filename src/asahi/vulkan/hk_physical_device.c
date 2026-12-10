@@ -492,7 +492,11 @@ hk_get_device_features(
       .shaderFloat64 = true,
       .shaderInt64 = true,
       .shaderInt16 = true,
-      .shaderResourceResidency = sparse,
+      /* G18G lacks AGX3D sparse texture_load encoding (shaderResourceResidency)
+       * and a grounded memory-scoped CDM alias flush (sparseResidencyAliased);
+       * keep both off on G18G until grounded while exposing sparseBinding,
+       * sparseResidencyBuffer, and 2D/3D sparse image residency. */
+      .shaderResourceResidency = sparse && dev->chip != AGX_CHIP_G18G,
       .shaderResourceMinLod = true,
       .sparseBinding = sparse,
 
@@ -502,7 +506,7 @@ hk_get_device_features(
       .sparseResidency2Samples = false,
       .sparseResidency4Samples = false,
       .sparseResidency8Samples = false,
-      .sparseResidencyAliased = sparse,
+      .sparseResidencyAliased = sparse && dev->chip != AGX_CHIP_G18G,
       .sparseResidencyImage2D = sparse,
       .sparseResidencyBuffer = sparse,
 
@@ -1980,11 +1984,12 @@ hk_get_device_properties(const struct agx_device *dev,
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
-   /* G15G and G16G map unbound pages to a writable fill page, so stores or
-    * copies into unbound pages can be read back and do not satisfy Vulkan
+   /* G15G, G16G, and G18G map unbound pages to a writable fill page, so stores
+    * or copies into unbound pages can be read back and do not satisfy Vulkan
     * sparseResidencyNonResidentStrict. Keep the property false regardless of
     * drirc overrides until unbound writes are discarded. */
-   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G16G)
+   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G16G ||
+       dev->chip == AGX_CHIP_G18G)
       properties->sparseResidencyNonResidentStrict = false;
 
    /* G13 and G14 back the writable alias of an unbound page with the shared

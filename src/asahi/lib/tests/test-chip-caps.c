@@ -133,8 +133,9 @@ test_m5_shared_caps(void)
    }
 }
 
-/* AGX_CAP_SPARSE_BINDING is enabled on AGX2, G15G, G15S, G16G, G17P, and M5. Other
- * G15, G16, and G18G parts keep it off until sparse residency is qualified. */
+/* AGX_CAP_SPARSE_BINDING is enabled on AGX2, G15G, G15S, G16G, G17P, M5, and
+ * G18G. Other G15 and G16 parts keep it off until sparse residency is
+ * qualified. */
 static void
 test_sparse_binding(void)
 {
@@ -145,7 +146,7 @@ test_sparse_binding(void)
          c == AGX_CHIP_G14X || c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
          c == AGX_CHIP_G16G ||
          c == AGX_CHIP_G17P || c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
-         c == AGX_CHIP_G17C || c == AGX_CHIP_G17D;
+         c == AGX_CHIP_G17C || c == AGX_CHIP_G17D || c == AGX_CHIP_G18G;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_SPARSE_BINDING) == expected, c);
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_SPARSE_RESIDENCY_3D) == expected,
                  c);
