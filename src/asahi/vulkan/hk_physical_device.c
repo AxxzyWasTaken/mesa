@@ -1002,10 +1002,10 @@ hk_get_device_features(
        * software FP64 math. */
       .shaderSharedFloat64Atomics =
          supported_extensions->EXT_shader_atomic_float &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderSharedFloat64AtomicAdd =
          supported_extensions->EXT_shader_atomic_float &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
       /* Sparse R32_SFLOAT image atomics are qualified on AGX3/M5
@@ -1042,7 +1042,7 @@ hk_get_device_features(
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderSharedFloat64AtomicMinMax =
          supported_extensions->EXT_shader_atomic_float2 &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .sparseImageFloat32AtomicMinMax =
          supported_extensions->EXT_shader_atomic_float2 && sparse &&

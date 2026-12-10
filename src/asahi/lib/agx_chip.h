@@ -1785,6 +1785,17 @@ agx_chip_has_line_stipple(enum agx_chip chip)
    return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
 }
 
+/* Whether Borealis exposes 64-bit float shared-memory atomics
+ * (shaderSharedFloat64Atomics, shaderSharedFloat64AtomicAdd, and
+ * shaderSharedFloat64AtomicMinMax), lowered through 64-bit shared CAS loops
+ * around software FP64 math. Qualified on native AGX3 (G15/G16/G17P), M5
+ * (G17G/G17S/G17C/G17D), and G18G (M6); AGX2 stays off until verified. */
+static inline bool
+agx_chip_has_shared_float64_atomics(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+}
+
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */
 static inline const char *
 agx_chip_name(enum agx_chip chip)
