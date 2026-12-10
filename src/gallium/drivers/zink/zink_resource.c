@@ -798,9 +798,15 @@ negotiate_image_config(struct zink_screen *screen, VkImageCreateInfo *ici, const
          return DRM_FORMAT_MOD_INVALID;
       }
 #endif
-      /* try LINEAR modifier as last resort */
+      /* try LINEAR modifier as last resort when the caller allowed LINEAR or INVALID */
+      bool has_linear = false, has_invalid = false;
+      for (unsigned i = 0; i < modifiers_count; i++) {
+         has_linear |= modifiers[i] == DRM_FORMAT_MOD_LINEAR;
+         has_invalid |= modifiers[i] == DRM_FORMAT_MOD_INVALID;
+      }
       const struct zink_modifier_props *prop = zink_get_modifier_props(screen, templ->format);
-      VkFormatFeatureFlags feats = find_modifier_feats(prop, DRM_FORMAT_MOD_LINEAR);
+      VkFormatFeatureFlags feats =
+         (has_linear || has_invalid) ? find_modifier_feats(prop, DRM_FORMAT_MOD_LINEAR) : 0;
       if (feats) {
          bool need_extended = false;
          VkImageCreateFlags saved_flags = ici->flags;
@@ -1797,6 +1803,21 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
        is_import_only_modifier(mod, find_modifier_feats(zink_get_modifier_props(screen, templ->format), mod)))
       obj->kept_dmabuf = true;
 #endif
+
+   if (!winsys_modifier && ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       mod == DRM_FORMAT_MOD_LINEAR) {
+      bool list_has_linear = false;
+      for (int i = 0; i < create_mods_count; i++) {
+         if (create_mods[i] == DRM_FORMAT_MOD_LINEAR) {
+            list_has_linear = true;
+            break;
+         }
+      }
+      if (!list_has_linear) {
+         create_mods = &mod;
+         create_mods_count = 1;
+      }
+   }
 
    if (ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && srgb &&
       util_format_get_nr_components(srgb) == 4 &&
