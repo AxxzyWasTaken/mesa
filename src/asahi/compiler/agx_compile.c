@@ -16154,8 +16154,11 @@ agx3_order_fragment_device_loads(agx_context *ctx)
 {
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return false;
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+   if (((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+         !ctx->key->dev.emit_agx3d) ||
+        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+         ctx->m5_hoist_loads)) &&
+       !ctx->is_preamble &&
        (ctx->stage == MESA_SHADER_VERTEX ||
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_COMPUTE))
@@ -16633,7 +16636,8 @@ agx3_order_fragment_device_loads_after_ra(agx_context *ctx)
 {
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return;
-   const bool agx3c_gen = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+   const bool agx3c_gen = (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
                           !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
                           (ctx->stage == MESA_SHADER_VERTEX ||
                            ctx->stage == MESA_SHADER_FRAGMENT ||
@@ -24861,7 +24865,8 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
                                             : push_count,
                &push_count, false, place_store_bases_low,
-               place_branch_flags_low, is_agx3b, place_store_bases_low);
+               place_branch_flags_low, is_agx3b,
+               is_agx3b || place_store_bases_low);
       info->push_count = push_count;
       if ((is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !key->dev.emit_agx3d) {

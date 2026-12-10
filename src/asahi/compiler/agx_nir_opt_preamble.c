@@ -475,20 +475,28 @@ g17p_uniform_uvs_index(const nir_src *use)
 }
 
 static float
-rewrite_cost_impl(nir_def *def, bool g17p, bool free_load_base)
+rewrite_cost_impl(nir_def *def, bool g17p, bool free_load_base,
+                  bool free_store_base)
 {
    bool mov_needed = false, vectorizable = true;
    nir_foreach_use(use, def) {
       nir_instr *parent_instr = nir_src_use_instr(use);
       if (g17p && g17p_uniform_uvs_index(use)) {
          continue;
-      } else if (free_load_base &&
+      } else if ((free_load_base || free_store_base) &&
                  parent_instr->type == nir_instr_type_intrinsic &&
                  def->bit_size == 64 && def->num_components == 1) {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent_instr);
-         if (use == &intr->src[0] &&
+         if (free_load_base && use == &intr->src[0] &&
              (intr->intrinsic == nir_intrinsic_load_agx ||
               intr->intrinsic == nir_intrinsic_load_constant_agx))
+            continue;
+         if (free_store_base &&
+             ((use == &intr->src[1] &&
+               intr->intrinsic == nir_intrinsic_store_agx) ||
+              (use == &intr->src[0] &&
+               (intr->intrinsic == nir_intrinsic_global_atomic_agx ||
+                intr->intrinsic == nir_intrinsic_global_atomic_swap_agx))))
             continue;
          mov_needed = true;
          vectorizable = false;
@@ -525,7 +533,7 @@ rewrite_cost_impl(nir_def *def, bool g17p, bool free_load_base)
 static float
 rewrite_cost(nir_def *def, const void *data)
 {
-   return rewrite_cost_impl(def, false, false);
+   return rewrite_cost_impl(def, false, false, false);
 }
 
 static float
@@ -538,7 +546,7 @@ rewrite_cost_g17p(nir_def *def, const void *data)
        is_branch(data, nir_cf_node_prev(&block->cf_node)))
       weight /= 8.0f;
 
-   return rewrite_cost_impl(def, true, false) * weight;
+   return rewrite_cost_impl(def, true, true, true) * weight;
 }
 
 /* G18G (AGX3D) keeps the unweighted AGX3C rewrite cost until qualified. */
@@ -547,7 +555,7 @@ rewrite_cost_agx3d(nir_def *def, const void *data)
 {
    if (def->bit_size < 32 && def->num_components > 1)
       return 1e30f;
-   return rewrite_cost_impl(def, true, false);
+   return rewrite_cost_impl(def, true, false, false);
 }
 
 /* AGX3C publishes constant-program results with 32-bit uniform copies only
@@ -564,7 +572,7 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
        is_branch(data, nir_cf_node_prev(&block->cf_node)))
       weight /= 8.0f;
 
-   return rewrite_cost_impl(def, true, true) * weight;
+   return rewrite_cost_impl(def, true, true, false) * weight;
 }
 
 static bool
