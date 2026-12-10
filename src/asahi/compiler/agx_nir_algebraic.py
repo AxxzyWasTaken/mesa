@@ -633,6 +633,9 @@ for conv in ['i2f32', 'i2f16']:
          (conv, ('u2u8', a))),
         ((conv, ('ishr', ('ishl', ('u2u32', 'a@16'), 16), 24)),
          (conv, ('u2u8', ('ushr', a, 8)))),
+        # nir_opt_algebraic canonicalizes ishl(u2u32(a@16), 16) to this.
+        ((conv, ('ishr', ('pack_32_2x16_split', 0, 'a@16'), 24)),
+         (conv, ('u2u8', ('ushr', a, 8)))),
         ((conv, ('ishr', ('ishl', 'a@32', 24), 24)),
          (conv, ('u2u8', ('unpack_32_2x16_split_x', a)))),
         ((conv, ('ishr', ('ishl', 'a@32', 16), 24)),

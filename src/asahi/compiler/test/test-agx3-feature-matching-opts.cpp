@@ -1597,7 +1597,7 @@ TEST(FeatureMatchingOpts, ForwardMergeLoadsDoesNotForwardAcrossCmatCall)
       if (mode == 0) {
          nir_store_agx(&b, val, base, idx, .format = PIPE_FORMAT_R32_UINT);
          nir_cmat_call_instr *call = nir_cmat_call_instr_create(
-            b.shader, nir_cmat_call_op_per_element_op, callee);
+            b.shader, nir_cmat_call_op_per_element_op, callee, NULL);
          nir_builder_instr_insert(&b, &call->instr);
       } else {
          nir_push_if(&b, nir_ieq_imm(&b, idx, 0));
@@ -1605,7 +1605,7 @@ TEST(FeatureMatchingOpts, ForwardMergeLoadsDoesNotForwardAcrossCmatCall)
             nir_store_agx(&b, nir_imm_int(&b, 10), base, idx,
                           .format = PIPE_FORMAT_R32_UINT);
             nir_cmat_call_instr *call = nir_cmat_call_instr_create(
-               b.shader, nir_cmat_call_op_per_element_op, callee);
+               b.shader, nir_cmat_call_op_per_element_op, callee, NULL);
             nir_builder_instr_insert(&b, &call->instr);
          }
          nir_push_else(&b, NULL);

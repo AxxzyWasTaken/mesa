@@ -7989,8 +7989,8 @@ TEST_F(AGX3PackBinary, M5GradSampleReusesXYAndGradWithBankLifetime)
 {
    /* 0: full XY+grad reuse across DEVICE_LOAD and intervening relocatable
     *    sample, followed by fixed-bank0 image write retiring both grad slots.
-    * 1: XY reuse with different grad registers (restages 4 grad COPYs).
-    * 2: XY reuse when DEVICE_LOAD clobbers one grad register.
+    * 1: different grad registers allocate a disjoint 16-half bank (bank 16).
+    * 2: DEVICE_LOAD clobbering one grad register allocates a disjoint bank.
     * 3: no reuse when DEVICE_LOAD clobbers a coordinate register. */
    for (unsigned mode = 0; mode < 4; ++mode) {
       SCOPED_TRACE(mode);
@@ -8057,15 +8057,21 @@ TEST_F(AGX3PackBinary, M5GradSampleReusesXYAndGradWithBankLifetime)
       } else if (mode == 1 || mode == 2) {
          ASSERT_EQ(samples.size(), 2u);
          EXPECT_EQ(samples[0].coord, 0u);
-         EXPECT_EQ(samples[0].kill, 0u);
-         EXPECT_EQ(samples[1].coord, 0u);
+         EXPECT_EQ(samples[0].kill, 1u);
+         EXPECT_EQ(samples[1].coord, 16u);
          EXPECT_NE(samples[1].wait, 0u);
          EXPECT_EQ(samples[1].kill, 1u);
-         /* 6 COPYs for grad0 + 4 grad-only COPYs for grad1. */
-         EXPECT_EQ(agx3_native_stats.staging_copies, 10u);
-         /* Both modes retire grad0's gradient halves (and in mode 2, the
-          * intervening DEVICE_LOAD's RAW dependency) on a single wait carrier. */
-         EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+         /* Non-G18G AGX3C relocates differing 2D gradients to bank 16 rather
+          * than stalling to reuse bank 0's XY: 6 COPYs per sample, 0 wait
+          * carriers in mode 1, and only the DEVICE_LOAD RAW wait in mode 2. */
+         EXPECT_EQ(agx3_native_stats.staging_copies, 12u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, mode == 1 ? 0u : 1u);
+         if (mode == 2) {
+            uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+            ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 64, 2, wait, &len));
+            EXPECT_NE(std::search(code.begin(), code.end(), wait, wait + len),
+                      code.end());
+         }
       } else {
          ASSERT_EQ(samples.size(), 2u);
          EXPECT_EQ(samples[0].kill, 1u);
@@ -22455,8 +22461,13 @@ TEST_F(AGX3PackBinary, StagedSampleUsesOneCarrierForRegisterAndBankWaits)
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
       EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
 
+      /* AGX3B fixes 2D gradients at bank 0, so the carrier retires both slot 1
+       * (bank 0) and slot 2 (the coordinate load). Non-G18G AGX3C relocates
+       * the second 2D gradient to bank 16, retiring only slot 2. */
+      const uint16_t want_mask = enc == AGX_ISA_ENCODING_AGX3C ? 2u : 3u;
       uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, dst.value, 3, bytes, &len));
+      ASSERT_TRUE(
+         agx3_alu_band_identity_wait(enc, dst.value, want_mask, bytes, &len));
       EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
                 code.end()) << "enc=" << enc;
    }
@@ -22945,47 +22956,52 @@ TEST_F(AGX3PackBinary, SplitWaitCarrierProtectsInflightR0)
 TEST_F(AGX3PackBinary, AGX3CCompactMaskedTextureDestinations)
 {
    /* AGX3C (non-G18G) allows 1..3-channel 32-bit destinations on masked
-    * texture_sample, texture_load, and image_load when channels == popcount(mask). */
+    * texture_sample, texture_load, and image_load across stages when
+    * channels == popcount(mask). */
    const unsigned masks[] = {0x1, 0x8, 0x5, 0x7};
-   for (unsigned mask : masks) {
-      const unsigned chans = util_bitcount(mask);
-      for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_SAMPLE,
-                                 AGX_OPCODE_TEXTURE_LOAD,
-                                 AGX_OPCODE_IMAGE_LOAD}) {
-         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
-         key.dev.chip = AGX_CHIP_G17C;
-         b->shader->stage = MESA_SHADER_COMPUTE;
-         b->shader->max_reg = 63;
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      for (unsigned mask : masks) {
+         const unsigned chans = util_bitcount(mask);
+         for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_SAMPLE,
+                                    AGX_OPCODE_TEXTURE_LOAD,
+                                    AGX_OPCODE_IMAGE_LOAD}) {
+            agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+            key.dev.chip = AGX_CHIP_G17C;
+            b->shader->stage = stage;
+            b->shader->max_reg = 63;
 
-         agx_index dest = agx_register(16, AGX_SIZE_32);
-         dest.channels_m1 = chans - 1;
-         agx_index coord = agx_register(0, AGX_SIZE_32);
-         coord.channels_m1 = 1;
-         if (op == AGX_OPCODE_TEXTURE_SAMPLE) {
-            auto *I = agx_texture_sample_to(
-               b, dest, coord, agx_immediate(0), agx_immediate(0),
-               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
-               AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
-               false);
-            I->mask = mask;
-         } else if (op == AGX_OPCODE_TEXTURE_LOAD) {
-            auto *I = agx_texture_load_to(
-               b, dest, coord, agx_immediate(0), agx_immediate(0),
-               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
-               AGX_LOD_MODE_LOD_MIN, 0, false, false);
-            I->mask = mask;
-         } else {
-            auto *I = agx_image_load_to(
-               b, dest, coord, agx_immediate(0), agx_immediate(0),
-               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
-               AGX_LOD_MODE_LOD_MIN, 0, false, false, false);
-            I->mask = mask;
+            agx_index dest = agx_register(16, AGX_SIZE_32);
+            dest.channels_m1 = chans - 1;
+            agx_index coord = agx_register(0, AGX_SIZE_32);
+            coord.channels_m1 = 1;
+            if (op == AGX_OPCODE_TEXTURE_SAMPLE) {
+               auto *I = agx_texture_sample_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+                  false);
+               I->mask = mask;
+            } else if (op == AGX_OPCODE_TEXTURE_LOAD) {
+               auto *I = agx_texture_load_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false);
+               I->mask = mask;
+            } else {
+               auto *I = agx_image_load_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false, false);
+               I->mask = mask;
+            }
+            agx_stop(b);
+
+            const auto code = pack(b);
+            EXPECT_FALSE(code.empty()) << "stage=" << stage << " op=" << op
+                                       << " mask=" << mask
+                                       << " err=" << agx3_last_pack_refusal();
          }
-         agx_stop(b);
-
-         const auto code = pack(b);
-         EXPECT_FALSE(code.empty()) << "op=" << op << " mask=" << mask
-                                    << " err=" << agx3_last_pack_refusal();
       }
    }
 

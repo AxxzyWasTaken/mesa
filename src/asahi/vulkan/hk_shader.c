@@ -594,7 +594,6 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
    /* G17P has no legacy USC constant-data upload.  Lower compute, vertex and
@@ -17340,6 +17339,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    /* We consume the NIR, regardless of success or failure */
    nir_shader *nir = info->nir;
 
+   /* The common BVH build pipelines are created with
+    * VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA, which makes the runtime set
+    * info.internal on their SPIR-V NIR. Here info.internal means NIR built by
+    * the driver itself (background/EOT programs, meta, AS refit): such shaders
+    * get no scratch and skip several compute paths, which breaks the BVH
+    * builders (the GPU hangs). They are ordinary SPIR-V compute shaders, so
+    * compile them as such. Only the BVH builder passes that flag.
+    */
+   if (info->internal_flags & VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA)
+      nir->info.internal = false;
+
    if (!twin_of && !nir->info.io_lowered &&
        !hk_nir_layout_has_descriptors(nir, info->set_layout_count,
                                       info->set_layouts)) {
@@ -18741,6 +18751,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    struct hk_2d_stencil_candidate *s2d_ptr = NULL;
    struct hk_compute_opt_candidate co_cand = {0};
    struct hk_compute_opt_candidate *co_ptr = NULL;
+
    if (info && info->nir) {
       if (hk_maybe_build_byte_stencil(dev, info->nir, info, &bs_cand))
          bs_ptr = &bs_cand;
@@ -20297,7 +20308,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    if (!any_lr)
       nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
-                            nir_opts, NULL);
+                            nir_opts, NULL, NULL);
 
    /* A fragment shader compiled together with its mesh shader reads the
     * per-primitive records with that mesh shader's record layout. */
