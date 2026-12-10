@@ -1885,6 +1885,17 @@ agx_chip_has_shared_float64_atomics(enum agx_chip chip)
           chip == AGX_CHIP_G13G;
 }
 
+/* Whether Borealis exposes Vulkan 1.1 storageInputOutput16 (16-bit shader
+ * interface varyings widened into 32-bit UVS words via
+ * hk_nir_widen_16bit_varyings() and hk_widen_integer_io()). Qualified on AGX2,
+ * native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), and G18G (M6). */
+static inline bool
+agx_chip_has_storage_input_output_16(enum agx_chip chip)
+{
+   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
+}
+
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */
 static inline const char *
 agx_chip_name(enum agx_chip chip)
