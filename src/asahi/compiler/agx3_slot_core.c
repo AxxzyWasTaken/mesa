@@ -207,7 +207,7 @@ agx3_slot_token_count(const struct agx3_slot_instr *instrs, unsigned n)
 /* One assignment state, as a structured level saves it. */
 struct agx3_slot_state {
    uint16_t pending, entry_pending, active_reader_slots, active_load_slots;
-   uint16_t texture_read_slots;
+   uint16_t texture_read_slots, retire_cf_slots;
    bool waited[9], reissuable[9], load_overflow[9];
    uint8_t join_class[9], join_count[9], load_count[9];
    uint16_t reg_count[9], reader_count[9];
@@ -356,6 +356,11 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
     * cleared when the slot starts a new generation. */
    uint16_t texture_read_slots = 0;
 
+   /* Slots whose outstanding generation includes a retire_before_cf
+    * instruction. Like texture_read_slots, a bit can outlive its generation
+    * and is only used together with `pending`. */
+   uint16_t retire_cf_slots = 0;
+
    unsigned next = 0; /* round-robin cursor into 0..nslots-1 */
    unsigned depth = 0; /* open structured control-flow levels */
 
@@ -458,6 +463,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          goto out_free;
       if (I->texture_read && !I->is_async)
          goto out_free;
+      if (I->retire_before_cf && !I->is_async)
+         goto out_free;
 
       out[i].pending_before = pending;
       uint16_t wait_mask = 0;
@@ -466,6 +473,16 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          for (unsigned slot = 1; slot <= nslots; ++slot)
             if (pending & (1u << (slot - 1)))
                slot_waited[slot] = true;
+      }
+      /* An instruction that changes the execution mask first retires the
+       * retire_before_cf generations still in flight. */
+      if (I->cf_push || I->cf_pop || I->cf_else || I->cf_break) {
+         u_foreach_bit(b, retire_cf_slots & pending) {
+            if (!slot_waited[b + 1]) {
+               wait_mask |= (uint16_t)(1u << b);
+               slot_waited[b + 1] = true;
+            }
+         }
       }
       /* Write-after-read through memory: a texture read still in flight may
        * observe a later write to the same texel, so the write waits for
@@ -705,11 +722,14 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             AGX3_CLEAR_REG_SLOT(slot);
             AGX3_CLEAR_LOAD_MASK(slot_bit);
             texture_read_slots &= (uint16_t)~slot_bit;
+            retire_cf_slots &= (uint16_t)~slot_bit;
          }
          /* A live generation the slot is reissued over keeps its texture
           * reads: one wait of the slot retires both. */
          if (I->texture_read)
             texture_read_slots |= slot_bit;
+         if (I->retire_before_cf)
+            retire_cf_slots |= slot_bit;
          agx3_slot_invalidate_loads(slot_loads, slot_load_count,
                                     slot_load_overflow, &active_load_slots,
                                     I->dst, I->nr_dsts);
@@ -794,6 +814,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          pending = 0;
          entry_pending = 0;
          texture_read_slots = 0;
+         retire_cf_slots = 0;
          for (unsigned slot = 1; slot <= nslots; ++slot) {
             slot_waited[slot] = true;
             slot_reissuable[slot] = false;
@@ -818,6 +839,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       (S)->active_reader_slots = active_reader_slots;                        \
       (S)->active_load_slots = active_load_slots;                            \
       (S)->texture_read_slots = texture_read_slots;                          \
+      (S)->retire_cf_slots = retire_cf_slots;                                \
       if (active_load_slots) {                                               \
          memcpy((S)->load_count, slot_load_count, sizeof(slot_load_count));  \
          memcpy((S)->load_overflow, slot_load_overflow,                      \
@@ -852,6 +874,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       active_reader_slots = (S)->active_reader_slots;                        \
       active_load_slots = (S)->active_load_slots;                            \
       texture_read_slots = (S)->texture_read_slots;                          \
+      retire_cf_slots = (S)->retire_cf_slots;                                \
       if (active_load_slots) {                                               \
          memcpy(slot_load_count, (S)->load_count, sizeof(slot_load_count));  \
          memcpy(slot_load_overflow, (S)->load_overflow,                      \
@@ -931,6 +954,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       texture_read_slots = (uint16_t)((texture_read_slots & pending) |       \
                                       ((S)->texture_read_slots &             \
                                        (S)->pending));                       \
+      retire_cf_slots = (uint16_t)((retire_cf_slots & pending) |             \
+                                   ((S)->retire_cf_slots & (S)->pending));   \
       pending |= (S)->pending;                                               \
       entry_pending |= (S)->entry_pending;                                   \
       active_reader_slots |= (S)->active_reader_slots;                       \
