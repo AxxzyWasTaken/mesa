@@ -543,8 +543,7 @@ hk_get_device_features(
       /* Vulkan 1.2 allows shaderSharedInt64Atomics independently of
        * shaderBufferInt64Atomics; keep VK_KHR_shader_atomic_int64 off because
        * the extension requires shaderBufferInt64Atomics. */
-      .shaderSharedInt64Atomics =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
+      .shaderSharedInt64Atomics = agx_chip_has_shared_int64_atomics(dev->chip),
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
       .cooperativeMatrixRobustBufferAccess =
