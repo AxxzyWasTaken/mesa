@@ -6912,7 +6912,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          render->cr.depth.meta_stride = (stride_lines - 1) << 14;
       }
 
-      float clear_depth = attach_z->clearValue.depthStencil.depth;
+      float clear_depth = attach_z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR
+                             ? attach_z->clearValue.depthStencil.depth
+                             : 1.0f;
 
       if (z_layout->format == PIPE_FORMAT_Z16_UNORM) {
          render->cr.isp_bgobjdepth = _mesa_float_to_unorm(clear_depth, 16);
@@ -6977,7 +6979,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          render->cr.stencil.meta_stride = (stride_lines - 1) << 14;
       }
 
-      render->cr.isp_bgobjvals |= attach_s->clearValue.depthStencil.stencil;
+      if (attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         render->cr.isp_bgobjvals |=
+            attach_s->clearValue.depthStencil.stencil & 0xff;
    }
 
    hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
@@ -7368,11 +7372,11 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
       clear_att[clear_count].aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
       clear_att[clear_count].clearValue.depthStencil.stencil =
-         attach_s->clearValue.depthStencil.stencil;
+         attach_s->clearValue.depthStencil.stencil & 0xff;
 
       render->stencil_att.clear = true;
       render->stencil_att.clear_colour[1] =
-         attach_s->clearValue.depthStencil.stencil;
+         attach_s->clearValue.depthStencil.stencil & 0xff;
 
       resolved_clear_s = suspending || is_attachment_stored(attach_s);
    }
