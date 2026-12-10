@@ -5016,13 +5016,14 @@ agx_ra(agx_context *ctx)
        * destination cannot relocate still-live sample coordinates above half
        * 60. G18G TEXTURE_LOAD and IMAGE_LOAD always stage coordinates from the
        * 128-half COPY bank, so keep them in texture_gpr instead. */
-      if (agx_is_g18g(&ctx->key->dev) &&
-          I->src[0].type == AGX_INDEX_NORMAL) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+      if (agx_is_g18g(&ctx->key->dev)) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->src[0].type == AGX_INDEX_NORMAL) {
             BITSET_SET(g18g_sample_coord_gpr, I->src[0].value);
             BITSET_SET(texture_gpr, I->src[0].value);
-         } else if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
-                    I->op == AGX_OPCODE_IMAGE_LOAD) {
+         } else if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                     I->op == AGX_OPCODE_IMAGE_LOAD) &&
+                    I->src[0].type == AGX_INDEX_NORMAL) {
             BITSET_SET(texture_gpr, I->src[0].value);
          }
       }

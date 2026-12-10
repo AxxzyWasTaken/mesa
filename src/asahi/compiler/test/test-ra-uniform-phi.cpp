@@ -475,10 +475,12 @@ TEST(RAUniformPhi, G18GTextureSampleCoordsStayBelow64)
    for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
       live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
 
+   agx_index x = agx_iadd(b, seed, agx_immediate(100), 0);
+   agx_index y = agx_iadd(b, seed, agx_immediate(101), 0);
    agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
    agx_instr *col = agx_collect_to(b, coord, 2);
-   col->src[0] = agx_iadd(b, seed, agx_immediate(100), 0);
-   col->src[1] = agx_iadd(b, seed, agx_immediate(101), 0);
+   col->src[0] = x;
+   col->src[1] = y;
    agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
    agx_instr *S = agx_texture_sample_to(
       b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
