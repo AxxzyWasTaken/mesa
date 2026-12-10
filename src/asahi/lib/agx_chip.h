@@ -1862,7 +1862,8 @@ agx_chip_has_line_stipple(enum agx_chip chip)
 static inline bool
 agx_chip_has_shared_float64_atomics(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
 }
 
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */
