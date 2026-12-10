@@ -420,17 +420,17 @@ main(void)
       assert(!agx_chip_has_shader_atomic_float16(fp16_atomic_off[i]));
 
    /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on native
-    * AGX3 (G15/G16/G17P) and stays off on AGX2 and HAL300 chips until
-    * qualified on their hardware. */
+    * AGX3 (G15/G16/G17P) and G17G (M5); AGX2 and other HAL300 chips stay off
+    * until qualified on their hardware. */
    static const enum agx_chip lr_ds_on[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-      AGX_CHIP_G17P,
+      AGX_CHIP_G17P, AGX_CHIP_G17G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
       assert(agx_chip_has_local_read_depth_stencil(lr_ds_on[i]));
 
    static const enum agx_chip lr_ds_off[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17G,
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P,
       AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
@@ -500,15 +500,15 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_off); ++i)
       assert(!agx_chip_has_patch_list_restart(patch_restart_off[i]));
 
-   /* 64-bit float shared-memory atomics are enabled on native AGX3
-    * (G15/G16/G17P), M5 (G17G/S/C/D), and G18G (M6); AGX2 stays off until
-    * qualified on its hardware. */
+   /* stippledBresenhamLines and extendedDynamicState3LineStippleEnable are
+    * enabled on native AGX3 (G15/G16/G17P), M5 (G17G/S/C/D), and G18G (M6);
+    * AGX2 stays off until qualified on its hardware. */
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
-      assert(agx_chip_has_shared_float64_atomics(elide_chips[i]));
-   assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G18G));
-   assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G13G));
-   assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G14X));
-   assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G15P));
+      assert(agx_chip_has_line_stipple(elide_chips[i]));
+   assert(agx_chip_has_line_stipple(AGX_CHIP_G18G));
+   assert(!agx_chip_has_line_stipple(AGX_CHIP_G13G));
+   assert(!agx_chip_has_line_stipple(AGX_CHIP_G14X));
+   assert(!agx_chip_has_line_stipple(AGX_CHIP_G15P));
 
    puts("native feature defaults: ok");
    return 0;

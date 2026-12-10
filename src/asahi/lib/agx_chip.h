@@ -1166,6 +1166,17 @@ agx_chip_g17p_or_m5(enum agx_chip chip)
    return chip == AGX_CHIP_G17P || agx_chip_g17_m5(chip);
 }
 
+/*
+ * Whether Borealis exposes Vulkan 1.2 shaderSharedInt64Atomics. The compiler
+ * runs agx_nir_lower_shared_atomic64() on every chip; it is hardware-qualified
+ * on both AGX3 paths: native AGX3, the M5 parts and G18G.
+ */
+static inline bool
+agx_chip_has_shared_int64_atomics(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
 /* Whether hardware/firmware orders command start stamps after a command's
  * waits. G17P and M5 (G17G/G17S/G17C) latch start stamps when firmware takes
  * the command, before barriers resolve, so Borealis places timestamps on
@@ -1747,7 +1758,7 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
 static inline bool
 agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
 }
 
 /*
@@ -1764,13 +1775,12 @@ agx_chip_uses_shade_model_5(enum agx_chip chip)
    return agx_chip_hal300_path(chip);
 }
 
-/* Whether Borealis exposes 64-bit float shared-memory atomics
- * (shaderSharedFloat64Atomics, shaderSharedFloat64AtomicAdd, and
- * shaderSharedFloat64AtomicMinMax), lowered through 64-bit shared CAS loops
- * around software FP64 math. Qualified on native AGX3 (G15/G16/G17P), M5
+/* Whether Borealis exposes stippledBresenhamLines and
+ * extendedDynamicState3LineStippleEnable (software line-stipple lowering via
+ * hk_line_stipple_mode()). Qualified on native AGX3 (G15/G16/G17P), M5
  * (G17G/G17S/G17C/G17D), and G18G (M6); AGX2 stays off until verified. */
 static inline bool
-agx_chip_has_shared_float64_atomics(enum agx_chip chip)
+agx_chip_has_line_stipple(enum agx_chip chip)
 {
    return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
 }
