@@ -29,6 +29,15 @@ struct agx_subgroup_lower_options {
    /* Quad ops stay native, so a lane-function shuffle may become one
     * (lower_lane_function_shuffle). G18G lowers them before this pass. */
    bool native_quad;
+   /* Under DenormFlushToZero(16), lower 16-bit float fadd/fmul reductions and
+    * scans to shuffle + ALU so software FP16 FTZ flushes every step. */
+   bool ftz16;
+   /* Under RoundingModeRTZ(16), lower 16-bit fadd/fmul reductions and scans
+    * through shuffle + ALU so software FP16 RTZ rounds every step. */
+   bool rtz16;
+   /* Under RoundingModeRTZ(32), lower 32-bit fadd/fmul reductions and scans
+    * through shuffle + ALU so software FP32 RTZ rounds every step. */
+   bool rtz32;
 };
 
 static nir_intrinsic_instr *
@@ -276,11 +285,39 @@ eval_for_lane(nir_scalar s, unsigned lane, uint64_t *out, unsigned *budget)
    return true;
 }
 
-/* Whether a scalar is the same in every invocation of the subgroup, from the
- * operations that compute it. Conservative: divergence analysis cannot run
- * this early for every stage. */
 static bool
-is_subgroup_uniform(nir_scalar s, unsigned *budget)
+block_is_inside_loop(nir_block *block, nir_loop *loop)
+{
+   for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+      if (n == &loop->cf_node)
+         return true;
+   }
+   return false;
+}
+
+/* A ballot, vote, read_first or uniform-index read_invocation result is the
+ * same in every invocation that executed it together. Invocations reaching
+ * `use` executed `instr` together unless a loop around `instr` does not also
+ * contain `use`: a waterfall loop (such as nir_lower_subgroups'
+ * subgroup_partition_nv lowering) runs it once per subset, and each subset
+ * leaves the loop with its own value.
+ */
+static bool
+same_execution_at_use(const nir_instr *instr, nir_block *use)
+{
+   for (nir_cf_node *n = instr->block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop &&
+          !block_is_inside_loop(use, nir_cf_node_as_loop(n)))
+         return false;
+   }
+   return true;
+}
+
+/* Whether a scalar is the same in every invocation of the subgroup that
+ * reaches `use`, from the operations that compute it. Conservative:
+ * divergence analysis cannot run this early for every stage. */
+static bool
+is_subgroup_uniform(nir_scalar s, nir_block *use, unsigned *budget)
 {
    s = nir_scalar_chase_movs(s);
    if (nir_scalar_is_const(s))
@@ -293,13 +330,15 @@ is_subgroup_uniform(nir_scalar s, unsigned *budget)
       switch (nir_scalar_intrinsic_op(s)) {
       case nir_intrinsic_read_invocation:
          /* Uniform only when every lane reads the same invocation. */
-         return is_subgroup_uniform(
-            nir_get_scalar(nir_def_as_intrinsic(s.def)->src[1].ssa, 0), budget);
+         return same_execution_at_use(nir_def_instr(s.def), use) &&
+                is_subgroup_uniform(
+                   nir_get_scalar(nir_def_as_intrinsic(s.def)->src[1].ssa, 0),
+                   use, budget);
       case nir_intrinsic_ballot:
       case nir_intrinsic_read_first_invocation:
       case nir_intrinsic_vote_any:
       case nir_intrinsic_vote_all:
-         return true;
+         return same_execution_at_use(nir_def_instr(s.def), use);
       default:
          return false;
       }
@@ -309,7 +348,7 @@ is_subgroup_uniform(nir_scalar s, unsigned *budget)
       return false;
 
    for (unsigned i = 0; i < nir_op_infos[nir_scalar_alu_op(s)].num_inputs; ++i) {
-      if (!is_subgroup_uniform(nir_scalar_chase_alu_src(s, i), budget))
+      if (!is_subgroup_uniform(nir_scalar_chase_alu_src(s, i), use, budget))
          return false;
    }
 
@@ -517,7 +556,8 @@ lower_custom_subgroup_intrinsic(
 
       /* A subgroup-uniform index reads one invocation for every lane. */
       unsigned budget = 64;
-      if (is_subgroup_uniform(nir_get_scalar(target, 0), &budget)) {
+      if (is_subgroup_uniform(nir_get_scalar(target, 0), intr->instr.block,
+                              &budget)) {
          nir_def_replace(&intr->def, nir_read_invocation(b, val, target));
          return true;
       }
@@ -653,6 +693,14 @@ lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
          return false;
       return true;
 
+   case nir_op_fadd:
+   case nir_op_fmul:
+      if (((agx_options->ftz16 || agx_options->rtz16) &&
+           intr->def.bit_size == 16) ||
+          (agx_options->rtz32 && intr->def.bit_size == 32))
+         return true;
+      return intr->def.bit_size == 64;
+
    case nir_op_iadd:
    case nir_op_iand:
    case nir_op_ixor:
@@ -733,6 +781,12 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
     * identically across compute and graphics stages on AGX3B and AGX3C. */
    const bool preserve32 =
       nir_is_denorm_preserve(s->info.float_controls_execution_mode, 32);
+   const bool ftz16 =
+      nir_is_denorm_flush_to_zero(s->info.float_controls_execution_mode, 16);
+   const bool rtz16 =
+      nir_is_rounding_mode_rtz(s->info.float_controls_execution_mode, 16);
+   const bool rtz32 =
+      nir_is_rounding_mode_rtz(s->info.float_controls_execution_mode, 32);
 
    if (g17p) {
       return (struct agx_subgroup_lower_options){
@@ -742,6 +796,9 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = true,
          .m5_float_minmax = !preserve32,
          .native_quad = true,
+         .ftz16 = ftz16,
+         .rtz16 = rtz16,
+         .rtz32 = rtz32,
       };
    } else if (m5) {
       return (struct agx_subgroup_lower_options){
@@ -750,6 +807,9 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = !g18g,
          .m5_float_minmax = !g18g && !preserve32,
          .native_quad = !g18g,
+         .ftz16 = ftz16,
+         .rtz16 = rtz16,
+         .rtz32 = rtz32,
       };
    } else {
       return (struct agx_subgroup_lower_options){
@@ -758,6 +818,9 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = false,
          .m5_float_minmax = false,
          .native_quad = !g18g,
+         .ftz16 = ftz16,
+         .rtz16 = rtz16,
+         .rtz32 = rtz32,
       };
    }
 }

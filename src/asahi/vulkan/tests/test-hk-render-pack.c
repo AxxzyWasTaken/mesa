@@ -551,6 +551,14 @@ test_arrays(void)
                                    longer == &other);
    T("different entries refuse",
      !hk_render_pack_array_prefix(&one, &other, &longer));
+   T("G17S packs differing scissor/depth-bias arrays",
+     hk_render_pack_inline_scissor_dbias(AGX_CHIP_G17S));
+   T("G15S keeps the scissor/depth-bias prefix check",
+     !hk_render_pack_inline_scissor_dbias(AGX_CHIP_G15S));
+   T("G16G keeps the scissor/depth-bias prefix check",
+     !hk_render_pack_inline_scissor_dbias(AGX_CHIP_G16G));
+   T("G17P keeps the scissor/depth-bias prefix check",
+     !hk_render_pack_inline_scissor_dbias(AGX_CHIP_G17P));
    util_dynarray_fini(&one);
    util_dynarray_fini(&two);
    util_dynarray_fini(&other);
@@ -1289,6 +1297,14 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
 /* No robust-index repairs are queued here. */
 void
 hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
    (void)cs;

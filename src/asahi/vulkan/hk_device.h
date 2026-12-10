@@ -231,6 +231,9 @@ struct hk_device {
     * here and later reads of unbound pages see it; guard stores with the
     * residency map if that ever matters. */
    struct agx_bo *sparse_fill;
+   /* Zero-initialized 4 KiB+ lock page for 64-bit shared atomics when
+    * user shared memory leaves < 4 B below the 32 KiB hardware limit. */
+   struct agx_bo *shared_atomic64_locks;
    struct agxdecode_ctx *decode_ctx;
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the
     * HK_FRAME_ANATOMY environment variable is set. */
@@ -356,6 +359,10 @@ struct hk_device {
        * every G17P background reload program, so nothing that any subsystem
        * writes at draw time may share this buffer object. */
       struct agx_bo *bo;
+      /* G17P mesh launch indices {0..HK_MESH_LAUNCHES_MAX-1} inside rodata.bo,
+       * bound as a 2-half uniform range so multi-launch mesh draws never dirty
+       * or re-upload the root descriptor table. */
+      uint64_t mesh_launch_indices;
 
       /* G17P texture and sampler heaps are allocated at full capacity during
        * device creation, so their VAs never move.  Keep the pair in immutable

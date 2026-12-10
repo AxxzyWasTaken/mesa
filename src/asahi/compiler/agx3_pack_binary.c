@@ -6217,13 +6217,14 @@ agx3_translate_scs(enum agx_isa_encoding enc, const agx_instr *I, bool is_store,
  * indexed form, the low half of a plain 32-bit register as its 16-bit index.
  * Post-RA cache hints are not operands of the form. */
 static bool
-agx3_translate_scs_touch(enum agx_isa_encoding enc, const agx_instr *I,
-                         struct agx3_scs_touch_desc *d)
+agx3_pack_scs_touch(enum agx_isa_encoding enc, const agx_instr *I,
+                    uint8_t bytes[AGX3_SCS_MAX_LENGTH], uint8_t *length)
 {
    const bool indexed = I->op == AGX_OPCODE_SCS_TOUCH_REGISTER_INDEXED_AGX3;
    const int64_t byte_offset = (int64_t)I->imm;
-   memset(d, 0, sizeof(*d));
-   if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_dests != 0 ||
+   if ((enc != AGX_ISA_ENCODING_AGX3B &&
+        !(enc == AGX_ISA_ENCODING_AGX3C && indexed)) ||
+       I->nr_dests != 0 ||
        I->nr_srcs != (indexed ? 2u : 1u) || byte_offset < INT16_MIN ||
        byte_offset > INT16_MAX || I->mask > 15 ||
        (!indexed && I->scs_address_selector))
@@ -6232,10 +6233,10 @@ agx3_translate_scs_touch(enum agx_isa_encoding enc, const agx_instr *I,
    agx_index base = I->src[0];
    base.kill = base.cache = base.discard = false;
    if (!agx3_src_is_register(base) || base.size != AGX_SIZE_32 ||
-       !agx3_scs_plain_index(base))
+       !agx3_scs_plain_index(base) || (base.value & 1))
       return false;
 
-   *d = (struct agx3_scs_touch_desc){
+   struct agx3_scs_touch_desc d = {
       .base_register = base.value,
       .has_index = indexed,
       .byte_offset = (int16_t)byte_offset,
@@ -6248,12 +6249,22 @@ agx3_translate_scs_touch(enum agx_isa_encoding enc, const agx_instr *I,
       if (!agx3_src_is_register(index) || index.size != AGX_SIZE_32 ||
           !agx3_scs_plain_index(index) || (index.value & 1))
          return false;
-      d->index = index.value;
-      d->address_selector = I->scs_address_selector;
+      if (enc == AGX_ISA_ENCODING_AGX3C) {
+         const struct agx3_scs_epilogue_desc epilogue = {
+            .base_register = base.value,
+            .index = index.value,
+            .byte_offset = (int16_t)byte_offset,
+            .component_mask = I->mask,
+            .address_selector = I->scs_address_selector,
+         };
+         return agx3_scs_encode_epilogue(enc, &epilogue, bytes, length);
+      }
+      d.index = index.value;
+      d.address_selector = I->scs_address_selector;
    }
 
    /* agx3_scs_encode_touch bounds the registers, mask and selector. */
-   return true;
+   return agx3_scs_encode_touch(enc, &d, bytes, length);
 }
 
 /* Translate a device_load/device_store into the normalized memory descriptor.
@@ -14398,6 +14409,21 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (enc == AGX_ISA_ENCODING_AGX3C && I->scs_rt_completion)
             e->preferred_slot = 8;
          e->latches_srcs = agx_is_texture_publication(I);
+         /* A write to memory must not overtake an image load issued before
+          * it that the write may alias. A multisampled imageLoad of sample 2
+          * followed at once by an imageStore to sample 2 (the store's data
+          * being an earlier load) intermittently returned the stored value
+          * on G15S; on G16G an imageLoad followed by an image atomic
+          * (lowered to a device atomic) or by a device store of the same
+          * texel returned the written value too. Image loads that no store
+          * of this shader can write (memory_can_reorder) and sampled reads,
+          * which the scheduler already moves across stores, are not
+          * ordered. */
+         e->texture_read = e->is_async && I->op == AGX_OPCODE_IMAGE_LOAD &&
+                           !I->memory_can_reorder;
+         e->after_texture_reads = I->op == AGX_OPCODE_IMAGE_WRITE ||
+                                  I->op == AGX_OPCODE_DEVICE_STORE ||
+                                  I->op == AGX_OPCODE_ATOMIC;
          /* Release ordering includes reads whose results are used after the
           * fence. Register dependencies alone do not order those reads.
           * On M5, loads still in flight when an invocation stops at a
@@ -18419,7 +18445,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * no scoreboard slot and nothing can wait on it afterwards. */
             const uint16_t retire = wait | outstanding_here;
             uint8_t fence[AGX3_RT_CORE_MAX_LENGTH], fence_len;
-            if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_dests || I->nr_srcs ||
+            if ((enc != AGX_ISA_ENCODING_AGX3B &&
+                 enc != AGX_ISA_ENCODING_AGX3C) ||
+                I->nr_dests || I->nr_srcs ||
                 slot ||
                 (retire && !agx3_retire_slots_noop(emission, enc, retire)) ||
                 !agx3_rt_traversal_barrier(
@@ -18440,10 +18468,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->op == AGX_OPCODE_SCS_TOUCH_REGISTER_BASE_AGX3) {
             /* No destination and no slot. The form's wait fields are not
              * established, so its address registers are completed first. */
-            struct agx3_scs_touch_desc d;
             uint8_t bytes[AGX3_SCS_MAX_LENGTH], len = 0;
-            if (slot || !agx3_translate_scs_touch(enc, I, &d) ||
-                !agx3_scs_encode_touch(enc, &d, bytes, &len) ||
+            if (slot || !agx3_pack_scs_touch(enc, I, bytes, &len) ||
                 (wait && !agx3_retire_slots_noop(emission, enc, wait)) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
@@ -18603,10 +18629,21 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * (cndst f4: 1e00002e on G17G, 0f155401 on G16S). UVSTs issued
              * before that completion lost the exports of alternate mesh
              * workgroups on M5 (workgroups 2, 4, 6 of 8) and the later
-             * vertices of some workgroups on G16S. Retire any older slot-1
-             * generation before the allocation claims the slot, then wait
+             * vertices of some workgroups on G16S.
+             *
+             * On G17P (agx_chip_gen1_mesh), allocate_uvb also signals
+             * scoreboard slot 5 (0x10) when per-primitive storage is enabled
+             * (VDM raw_prefix[1] bit 0x80). Waiting on slot 1 alone lets
+             * multi-workgroup UVSTs race and corrupt other workgroups' UVS
+             * records across 4-word uvs_words bands even with zero runtime
+             * per-primitive stores; ALU NOP padding does not hide it, waiting
+             * slot 5 before allocate_uvb or after all UVSTs still fails, and
+             * waiting slots 1 and 5 immediately after allocate_uvb cures it
+             * without adding any instruction. Retire any older generation on
+             * alloc_mask before the allocation claims those slots, then wait
              * for the allocation itself. */
             const bool alloc_slot = I->op == AGX_OPCODE_ALLOCATE_UVB_M5;
+            const uint16_t alloc_mask = gen1_mesh ? (1u | 0x10u) : 1u;
             if (gen1_mesh) {
                if (alloc_slot) {
                   if (mesh_allocated)
@@ -18619,14 +18656,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   mesh_exports_pending = true;
                }
             }
-            const uint16_t pre_wait = alloc_slot ? (wait | (outstanding_here & 1u)) : wait;
+            const uint16_t pre_wait =
+               alloc_slot ? (wait | (outstanding_here & alloc_mask)) : wait;
             if (!encoded || (pre_wait && !agx3_retire_slots_noop(emission, enc, pre_wait)) ||
                 !agx3_append(emission, bytes, length))
                AGX3_REFUSE(I);
             if (alloc_slot) {
-               if (!agx3_retire_slots_noop(emission, enc, 1u))
+               if (!agx3_retire_slots_noop(emission, enc, alloc_mask))
                   AGX3_REFUSE(I);
-               outstanding &= (uint16_t)~1u;
+               outstanding &= (uint16_t)~alloc_mask;
             }
             continue;
          }

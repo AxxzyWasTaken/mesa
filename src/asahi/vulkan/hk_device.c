@@ -24,6 +24,7 @@
 #include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_native_sampler.h"
+#include "hk_nir_lower_mesh.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -124,7 +125,10 @@ hk_upload_rodata(struct hk_device *dev)
    /* Background reloads use the same two native texel-fetch selectors as
     * ordinary shaders: staged multisample reads name entry one. */
    const unsigned sampler_count = agx_chip_native_agx3(dev->dev.chip) ? 2 : 1;
-   const size_t rodata_size = align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t mesh_launch_offs =
+      align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t rodata_size =
+      mesh_launch_offs + HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
    dev->rodata.bo =
       agx_bo_create(&dev->dev, rodata_size, 0, 0, "Read only data");
 
@@ -158,6 +162,14 @@ hk_upload_rodata(struct hk_device *dev)
    for (unsigned i = 0; i < sampler_count; ++i)
       memcpy(map + offs + i * sampler_size, &txf, sampler_size);
    offs += sampler_count * sampler_size;
+
+   offs = align(offs, sizeof(uint64_t));
+   assert(offs == mesh_launch_offs);
+   uint32_t *launch_indices = (uint32_t *)(map + offs);
+   for (unsigned i = 0; i < HK_MESH_LAUNCHES_MAX; ++i)
+      launch_indices[i] = i;
+   dev->rodata.mesh_launch_indices = dev->rodata.bo->va->addr + offs;
+   offs += HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       const uint64_t pointers[2] = {
@@ -1197,6 +1209,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.enabled_features.pipelineRobustness = false;
    }
 
+   /* Reserve the capture/replay VA subheap only when the device enables a
+    * feature that allocates from it (buffer device address or descriptor
+    * buffer capture/replay). */
+   dev->dev.reserve_capture_replay =
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplay ||
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT ||
+      dev->vk.enabled_features.descriptorBufferCaptureReplay;
+
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
     * vkFreeMemory, so include their bytes across every logical device. */
    assert(pdev->mem_heap_count == 1);
@@ -1271,6 +1291,22 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
       memset(agx_bo_map(dev->sparse_fill), 0, AIL_PAGESIZE);
       if (agx_bo_sync_for_device(dev->sparse_fill, 0, AIL_PAGESIZE)) {
+         result = vk_error(dev, VK_ERROR_DEVICE_LOST);
+         goto fail_dev;
+      }
+   }
+
+   if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+      dev->shared_atomic64_locks =
+         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+                       "Shared atomic64 overflow locks");
+      if (!dev->shared_atomic64_locks ||
+          !agx_bo_map(dev->shared_atomic64_locks)) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto fail_dev;
+      }
+      memset(agx_bo_map(dev->shared_atomic64_locks), 0, AIL_PAGESIZE);
+      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0, AIL_PAGESIZE)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
       }
@@ -1470,6 +1506,7 @@ fail_dev:
    hk_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
@@ -1575,6 +1612,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
    hk_host_imports_fini(&dev->host_alias.imports);

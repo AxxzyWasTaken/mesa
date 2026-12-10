@@ -365,6 +365,186 @@ check_load_ordering(void)
    }
 }
 
+/* A texture-unit read (image load, texel fetch, sample). */
+static struct agx3_slot_instr
+tex(uint16_t d, uint8_t preferred_slot)
+{
+   struct agx3_slot_instr I = ld(d);
+   I.texture_read = true;
+   I.preferred_slot = preferred_slot;
+   return I;
+}
+
+/* An image write of the payload in register a. */
+static struct agx3_slot_instr
+imgw(uint16_t a)
+{
+   struct agx3_slot_instr I = st(a);
+   I.after_texture_reads = true;
+   return I;
+}
+
+static void
+check_texture_read_ordering(void)
+{
+   struct agx3_slot_result r[16];
+
+   /* The multisampled sample rotation of issue #2222: load s0 and s1, store
+    * s1 <- s0, load s2, store s2 <- s1, load s3, store s3 <- s2, store
+    * s0 <- s3. The store to s2 only consumes s1, but the load of s2 is still
+    * in flight and must retire first, or it can return the stored value. */
+   for (unsigned preferred = 0; preferred <= 1; ++preferred) {
+      struct agx3_slot_instr p[] = {
+         tex(10, preferred), tex(12, preferred), imgw(10),
+         tex(14, preferred), imgw(12),
+         tex(16, preferred), imgw(14),
+         imgw(16),
+      };
+      CHECK(agx3_slot_assign(p, 8, 6, r));
+      CHECK(r[2].wait_mask & (1u << (r[0].slot - 1)));
+      CHECK(r[4].wait_mask & (1u << (r[3].slot - 1)));
+      CHECK(r[6].wait_mask & (1u << (r[5].slot - 1)));
+      CHECK(r[7].wait_mask == 0);
+   }
+
+   /* Without the ordering the same store does not wait for the later load:
+    * the register dependency alone is satisfied. */
+   {
+      struct agx3_slot_instr p[] = {
+         tex(10, 1), tex(12, 1), st(10), tex(14, 1), st(12),
+      };
+      CHECK(agx3_slot_assign(p, 5, 6, r));
+      CHECK(r[4].wait_mask == 0);
+   }
+
+   /* Other asynchronous results do not hold an image write back. */
+   {
+      struct agx3_slot_instr p[] = { ld(10), ld(12), imgw(20), alu(14, 10, 12) };
+      CHECK(agx3_slot_assign(p, 4, 6, r));
+      CHECK(r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask != 0);
+   }
+
+   /* A texture read already retired by a consumer needs no second wait, and
+    * a new non-texture generation on its slot does not inherit it. */
+   {
+      struct agx3_slot_instr dl = ld(20);
+      dl.preferred_slot = 1;
+      struct agx3_slot_instr p[] = {
+         tex(10, 1), alu(12, 10, 10), dl, imgw(12),
+      };
+      CHECK(agx3_slot_assign(p, 4, 6, r));
+      CHECK(r[1].wait_mask == 1u);
+      CHECK(r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask == 0);
+   }
+
+   /* A texture read in one arm of an if is waited by an image write after
+    * the join. */
+   {
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr p[] = {
+         open, tex(10, 0), other, mov(20), close, imgw(20),
+      };
+      CHECK(agx3_slot_assign(p, 6, 8, r));
+      CHECK(r[5].wait_mask == (1u << (r[1].slot - 1)));
+   }
+
+   /* texture_read names an asynchronous result. */
+   {
+      struct agx3_slot_instr bad = alu(10, 0, 0);
+      bad.texture_read = true;
+      CHECK(!agx3_slot_assign(&bad, 1, 6, r));
+   }
+}
+
+/* A texture read in a loop body (agx3_slot_core.h): its slot stays a texture
+ * read until a wait or a drain retires it. A break does neither, so the lanes
+ * that stay in the loop and, through the pop's join, the code after the loop
+ * still wait for it. The backedge drains, so it is never in flight at the
+ * top of the next iteration. */
+static void
+check_texture_read_loops(void)
+{
+   struct agx3_slot_result r[16];
+   bool drained[16];
+   struct agx3_slot_instr push = st(0), brk = st(0), back = st(0),
+                          pop = st(0);
+   push.cf_push = 1;
+   push.cf_loop = true;
+   brk.cf_break = 1;
+   back.cf = AGX3_SLOT_CF_DRAIN;
+   pop.cf_pop = 1;
+
+   /* A read live across a break and the backedge. The write at the top of
+    * the body needs no wait: the backedge drained what the previous
+    * iteration left in flight. The lanes that broke never waited, so the
+    * write after the loop does. */
+   {
+      struct agx3_slot_instr p[] = {
+         push, imgw(20), tex(10, 0), brk, back, pop, imgw(30),
+      };
+      const uint16_t read = 1u << 0;
+      CHECK(agx3_slot_assign(p, 7, 6, r));
+      CHECK(r[2].slot == 1);
+      CHECK(r[1].wait_mask == 0);
+      CHECK(r[3].wait_mask == 0);
+      CHECK(r[4].pending_before == read);
+      CHECK(r[6].wait_mask == read);
+      agx3_slot_cf_drains(p, 7, r, drained);
+      CHECK(!drained[3]);
+      CHECK(drained[4]);
+   }
+
+   /* The break leaves the read in flight for the lanes that stay, so a write
+    * after it in the body waits for it; after the loop, the read the
+    * breaking lanes took out is waited again. */
+   {
+      struct agx3_slot_instr p[] = {
+         push, tex(10, 0), brk, imgw(20), back, pop, imgw(30),
+      };
+      const uint16_t read = 1u << 0;
+      CHECK(agx3_slot_assign(p, 7, 6, r));
+      CHECK(r[1].slot == 1);
+      CHECK(r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask == read);
+      CHECK(r[6].wait_mask == read);
+      agx3_slot_cf_drains(p, 7, r, drained);
+      CHECK(!drained[4]);
+   }
+
+   /* With no break, the backedge drain retires the read: nothing after the
+    * loop waits for it. */
+   {
+      struct agx3_slot_instr p[] = { push, tex(10, 0), back, pop, imgw(30) };
+      CHECK(agx3_slot_assign(p, 5, 6, r));
+      CHECK(r[4].wait_mask == 0);
+      agx3_slot_cf_drains(p, 5, r, drained);
+      CHECK(drained[2]);
+   }
+
+   /* Two breaks take different reads out of the loop: the first read, which
+    * the body then consumes, and a second one. The pop joins both, so the
+    * write after the loop waits for the union. */
+   {
+      struct agx3_slot_instr p[] = {
+         push, tex(10, 0), brk, alu(12, 10, 10), tex(14, 0), brk, back, pop,
+         imgw(30),
+      };
+      CHECK(agx3_slot_assign(p, 9, 6, r));
+      const uint16_t first = 1u << (r[1].slot - 1);
+      const uint16_t second = 1u << (r[4].slot - 1);
+      CHECK(first != second);
+      CHECK(r[3].wait_mask == first);
+      CHECK(r[4].wait_mask == 0);
+      CHECK(r[8].wait_mask == (first | second));
+   }
+}
+
 static void
 check_sample_runs(void)
 {
@@ -1759,6 +1939,8 @@ int main(void)
    }
 
    check_load_ordering();
+   check_texture_read_ordering();
+   check_texture_read_loops();
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }
    printf("agx3_slot_core: all %u checks passed\n", checks);

@@ -138,6 +138,15 @@ struct agx3_slot_instr {
     * never sees those registers. Loads latch their address at issue and keep
     * this clear, which the native corpus requires. */
    bool latches_srcs;
+   /* This asynchronous instruction reads memory through the texture unit
+    * that a later write of the shader may alias: an image load. */
+   bool texture_read;
+   /* This instruction writes memory: an image store through the pixel
+    * backend, or a device store or atomic. Neither path is ordered with the
+    * texture unit, so a texture read issued earlier but still in flight can
+    * return the value this write stores. Retire every slot holding a
+    * texture_read generation before the write. */
+   bool after_texture_reads;
    /* Selected sources read through completion, independently of ordinary
     * issue-time GPR inputs. Native SMP uses this for its staging group while
     * its descriptor operands retain the existing issue-time contract. */

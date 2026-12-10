@@ -4972,11 +4972,21 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
  * G15S: -8.1% to -10.0% across 32/64 MiB
  * at d=1/4/8 with zero serialization; G17S: -0.87% at 32 MiB d=8 and parity
  * to -0.22% at 64 MiB d=1/4/8 at ~277.7 GB/s R+W DRAM saturation with zero
- * serialization), while G17P stays on the batched
- * compute copy path (-2.27% / -7.14% at d=4/8) and the other M5 SKUs stay
- * off until measured on hardware. */
+ * serialization; G17P on a 20-core M4 Pro: +4.9% / +6.5% / +8.0% at
+ * d=4/8/16, parity at d=1). The 5-core A18 Pro (also G17P) serializes queued
+ * PBE copies (-2.27% / -7.14% at d=4/8), so the copy also needs
+ * HK_PBE_QUEUED_COPY_MIN_CORES active GPU cores; every chip measured with at
+ * least 8 gains. */
 #define HK_G17P_FILL_PBE_MIN_SIZE (32u << 20)
 #define HK_G17P_COPY_PBE_MIN_SIZE (32u << 20)
+#define HK_PBE_QUEUED_COPY_MIN_CORES 8u
+
+static bool
+hk_pbe_queued_buffer_copy(const struct hk_device *dev)
+{
+   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+          agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES;
+}
 
 /* Large buffer-to-buffer copies whose combined source+destination working set
  * exceeds SLC benefit from writing the destination through a linear
@@ -5132,7 +5142,7 @@ hk_xfer_copybuffer2_range(struct hk_cmd_buffer *cmd,
    }
 
    struct hk_native_pbe_descriptor pbe;
-   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+   if (hk_pbe_queued_buffer_copy(dev) &&
        src && (src & 15) == 0 && size <= UINT64_MAX - src &&
        hk_g17p_buffer_pbe_supported(dev, dst_buffer, dst, dst_offset,
                                     size, HK_G17P_COPY_PBE_MIN_SIZE, &pbe) &&
@@ -6025,15 +6035,23 @@ static void
 hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
                            struct libagx_copy_image_args args)
 {
+   if (args.slice_count == 0)
+      args.slice_count = 1;
+
+   const uint64_t src_align =
+      args.src | (args.slice_count > 1 ? args.src_slice_stride_B : 0);
+   const uint64_t dst_align =
+      args.dest | (args.slice_count > 1 ? args.dest_slice_stride_B : 0);
    unsigned variant = hk_copy_image_width_variant(
-      args.blocksize_B, args.src, args.src_tiled ? 0 : args.src_pitch_B,
-      args.dest, args.dest_tiled ? 0 : args.dest_pitch_B);
+      args.blocksize_B, src_align, args.src_tiled ? 0 : args.src_pitch_B,
+      dst_align, args.dest_tiled ? 0 : args.dest_pitch_B);
 
    /* Transfer regions, mips, and layers without an intervening pipeline
     * barrier are disjoint under Vulkan synchronization rules, so consecutive
     * raw image copies can overlap on AGX3 CDM. */
-   libagx_copy_image_struct(cmd, agx_2d(args.width_el, args.height_el),
-                            AGX_BARRIER_OVERLAP, args, variant);
+   libagx_copy_image_struct(
+      cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
+      AGX_BARRIER_OVERLAP, args, variant);
 }
 
 static void
@@ -6097,6 +6115,22 @@ hk_g17p_copy_uncompressed_buffer_to_image(
       uint32_t tiled_groups[3];
       const bool tiled = hk_g17p_tiled_upload_shape(
          dev, dest_tiled, &tile_config, &plan, &tiled_key, tiled_groups);
+
+      const uint32_t max_groups_z =
+         dev->vk.physical->properties.maxComputeWorkGroupCount[2];
+      if (!tiled && plan.slice_count > 1 && plan.slice_count <= max_groups_z) {
+         struct libagx_copy_image_args args = args_template;
+         args.dest = base_dst +
+                     ail_get_layer_level_B(layout, plan.first_slice, level);
+         args.src = base_src;
+         args.slice_count = plan.slice_count;
+         args.dest_slice_stride_B = layout->layer_stride_B;
+         args.src_slice_stride_B = plan.buffer_slice_stride_B;
+         hk_dispatch_raw_image_copy(cmd, args);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         continue;
+      }
 
       for (uint32_t slice = 0; slice < plan.slice_count; ++slice) {
          struct libagx_copy_image_args args = args_template;
@@ -6712,6 +6746,22 @@ hk_g17p_copy_compressed_buffer_to_image(
          .src_tiled = false,
       };
 
+      const uint32_t max_groups_z =
+         dev->vk.physical->properties.maxComputeWorkGroupCount[2];
+      if (plan.slice_count > 1 && plan.slice_count <= max_groups_z) {
+         struct libagx_copy_image_args args = args_template;
+         args.dest = base_dst +
+                     ail_get_layer_level_B(layout, plan.first_slice, level);
+         args.src = base_src;
+         args.slice_count = plan.slice_count;
+         args.dest_slice_stride_B = layout->layer_stride_B;
+         args.src_slice_stride_B = plan.buffer_slice_stride_B;
+         hk_dispatch_raw_image_copy(cmd, args);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return true;
+         continue;
+      }
+
       for (uint32_t slice = 0; slice < plan.slice_count; ++slice) {
          const uint32_t dst_slice = plan.first_slice + slice;
          struct libagx_copy_image_args args = args_template;
@@ -6801,6 +6851,22 @@ hk_g17p_copy_compressed_image_to_buffer(
          .dest_tiled = false,
          .src_tiled = true,
       };
+
+      const uint32_t max_groups_z =
+         dev->vk.physical->properties.maxComputeWorkGroupCount[2];
+      if (plan.slice_count > 1 && plan.slice_count <= max_groups_z) {
+         struct libagx_copy_image_args args = args_template;
+         args.dest = base_dst;
+         args.src = base_src +
+                    ail_get_layer_level_B(layout, plan.first_slice, level);
+         args.slice_count = plan.slice_count;
+         args.dest_slice_stride_B = plan.buffer_slice_stride_B;
+         args.src_slice_stride_B = layout->layer_stride_B;
+         hk_dispatch_raw_image_copy(cmd, args);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return true;
+         continue;
+      }
 
       for (uint32_t slice = 0; slice < plan.slice_count; ++slice) {
          const uint32_t src_slice = plan.first_slice + slice;
@@ -7051,6 +7117,56 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                     })
                : 0;
 
+         const struct libagx_copy_image_args args_template = {
+            .width_el = plan.width_el,
+            .height_el = plan.height_el,
+            .dest_x_el = plan.dst_x_el,
+            .dest_y_el = plan.dst_y_el,
+            .src_x_el = plan.src_x_el,
+            .src_y_el = plan.src_y_el,
+            .dest_pitch_B =
+               dst_tiled ? 0 : ail_get_linear_stride_B(dst_layout, dst_level),
+            .src_pitch_B =
+               src_tiled ? 0 : ail_get_linear_stride_B(src_layout, src_level),
+            .dest_tiles_per_row = dst_tile_config.tiles_per_row,
+            .src_tiles_per_row = src_tile_config.tiles_per_row,
+            .dest_tile_width_log2 = dst_tile_config.tile_width_log2,
+            .dest_tile_height_log2 = dst_tile_config.tile_height_log2,
+            .src_tile_width_log2 = src_tile_config.tile_width_log2,
+            .src_tile_height_log2 = src_tile_config.tile_height_log2,
+            .blocksize_B = raw_block_size_B,
+            .dest_tiled = dst_tiled,
+            .src_tiled = src_tiled,
+         };
+
+         const uint32_t max_groups_z =
+            dev->vk.physical->properties.maxComputeWorkGroupCount[2];
+         if (!linear_slice_B && src_slices > 1 && src_slices <= max_groups_z) {
+            const uint32_t src_first_slice =
+               src->vk.image_type == VK_IMAGE_TYPE_3D
+                  ? (uint32_t)region->srcOffset.z
+                  : region->srcSubresource.baseArrayLayer;
+            const uint32_t dst_first_slice =
+               dst->vk.image_type == VK_IMAGE_TYPE_3D
+                  ? (uint32_t)region->dstOffset.z
+                  : region->dstSubresource.baseArrayLayer;
+            struct libagx_copy_image_args args = args_template;
+            args.dest = hk_image_base_address(dst, dst_plane) +
+                        ail_get_layer_level_B(dst_layout, dst_first_slice,
+                                              dst_level);
+            args.src = hk_image_base_address(src, src_plane) +
+                       ail_get_layer_level_B(src_layout, src_first_slice,
+                                             src_level);
+            args.slice_count = src_slices;
+            args.dest_slice_stride_B = dst_layout->layer_stride_B;
+            args.src_slice_stride_B = src_layout->layer_stride_B;
+
+            hk_dispatch_raw_image_copy(cmd, args);
+            if (vk_command_buffer_has_error(&cmd->vk))
+               return;
+            continue;
+         }
+
          for (uint32_t slice = 0; slice < src_slices; ++slice) {
             VkImageCopy2 one;
             const bool sliced = hk_g17p_image_copy_slice(
@@ -7081,33 +7197,9 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                   return;
                continue;
             }
-            const struct libagx_copy_image_args args = {
-               .dest = dst_addr,
-               .src = src_addr,
-               .width_el = plan.width_el,
-               .height_el = plan.height_el,
-               .dest_x_el = plan.dst_x_el,
-               .dest_y_el = plan.dst_y_el,
-               .src_x_el = plan.src_x_el,
-               .src_y_el = plan.src_y_el,
-               .dest_pitch_B = dst_tiled
-                                  ? 0
-                                  : ail_get_linear_stride_B(dst_layout,
-                                                            dst_level),
-               .src_pitch_B = src_tiled
-                                 ? 0
-                                 : ail_get_linear_stride_B(src_layout,
-                                                           src_level),
-               .dest_tiles_per_row = dst_tile_config.tiles_per_row,
-               .src_tiles_per_row = src_tile_config.tiles_per_row,
-               .dest_tile_width_log2 = dst_tile_config.tile_width_log2,
-               .dest_tile_height_log2 = dst_tile_config.tile_height_log2,
-               .src_tile_width_log2 = src_tile_config.tile_width_log2,
-               .src_tile_height_log2 = src_tile_config.tile_height_log2,
-               .blocksize_B = raw_block_size_B,
-               .dest_tiled = dst_tiled,
-               .src_tiled = src_tiled,
-            };
+            struct libagx_copy_image_args args = args_template;
+            args.dest = dst_addr;
+            args.src = src_addr;
 
             hk_dispatch_raw_image_copy(cmd, args);
             if (vk_command_buffer_has_error(&cmd->vk))

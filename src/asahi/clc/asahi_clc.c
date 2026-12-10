@@ -441,7 +441,8 @@ target_supports_program(const char *target, const nir_function *func)
           /* GEN1 native AGX3 software task draws: one invocation of constant
            * loads, a heap allocation and global stores into the task record. */
           (target_is_native_agx3(target) &&
-           !strcmp(func->name, "libagx_task_setup")) ||
+           (!strcmp(func->name, "libagx_task_setup") ||
+            !strcmp(func->name, "libagx_g17p_patch_mesh_skip"))) ||
           (!strcmp(target, "g18g") &&
            (!strcmp(func->name, "libagx_g18_noop") ||
             !strcmp(func->name, "libagx_g18_indirect_launch"))) ||
@@ -449,6 +450,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_draw_robust_index_batch") ||
           !strcmp(func->name, "libagx_draw_robust_index_jobs") ||
           !strcmp(func->name, "libagx_unroll_restart") ||
+          !strcmp(func->name, "libagx_unroll_restart_patches") ||
           !strcmp(func->name, "libagx_gs_setup_indirect") ||
           !strcmp(func->name, "libagx_prefix_sum_geom") ||
           /* Query batches use the same native pointer loads/global stores as

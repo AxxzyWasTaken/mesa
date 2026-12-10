@@ -42,6 +42,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_nir_lower_mesh.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "hk_queue.h"
@@ -1147,7 +1148,7 @@ hk_cmd_buffer_mark_stream_linked_cpu(struct hk_cmd_buffer *cmd, const void *ptr)
    }
 }
 
-static void
+void
 hk_cmd_buffer_mark_stream_linked_gpu(struct hk_cmd_buffer *cmd, uint64_t gpu)
 {
    if (!gpu || !cmd->uploader.main.bos.next)
@@ -1897,7 +1898,17 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
       else if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
          continue;
 
-      brl_sync_transition_kinds(info, bar, hk_sync_image_class(cmd), acquire,
+      /* An image in ZERO_INITIALIZED_EXT already reads as zero, so the
+       * application does not know this transition writes it, and the
+       * barrier's second scope may leave out later reads (the CTS samples
+       * it in a fragment shader after a barrier whose only destination
+       * stage is the compute shader). Order every later command after the
+       * solid-zero metadata, as if the barrier named ALL_COMMANDS. */
+      VkImageMemoryBarrier2 b = *bar;
+      if (b.oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
+         b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+      brl_sync_transition_kinds(info, &b, hk_sync_image_class(cmd), acquire,
                                 cmd->vk.runtime_rp_barrier, &src_kinds,
                                 dst_kinds);
       any = true;
@@ -2171,7 +2182,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
    const bool pure_ssbo_weak =
-      dev->dev.chip == AGX_CHIP_G17P &&
+      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
       !cmd->state.as_build_recording && (!cs || !cs->as_build) &&
       !cmd->state.cs.cdm_stream_has_images &&
@@ -2203,8 +2214,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       /* Keep the preceding launch's weak ordering record in place (do not let
        * the next application dispatch elide it) and skip the flags-5 cache
        * flush when the barrier is execution-only/WAR, a pure compute-stream
-       * SSBO barrier (on single-die AGX3 with no prior image accesses and no
-       * VA aliasing), or when testing ordering-only compute barriers. Pure
+       * SSBO barrier (on chips with AGX_CAP_CDM_PURE_SSBO_WEAK, no prior image
+       * accesses, and no VA aliasing), or when testing ordering-only compute
+       * barriers. Pure
        * execution/WAR barriers have no write availability or read visibility
        * accesses even under VA aliasing, so they need neither memory scope now
        * nor a later alias patch site. */
@@ -2325,35 +2337,46 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-       gfx->shaders[MESA_SHADER_MESH] ||
        gfx->shaders[MESA_SHADER_TASK])
       return false;
 
-   struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_MESH]
+                                 ? gfx->shaders[MESA_SHADER_MESH]
+                                 : gfx->shaders[MESA_SHADER_VERTEX];
    struct hk_api_shader *fs = hk_bound_fs_obj(gfx);
-   if (!vs || !fs)
-      return false;
-
-   const unsigned samples =
-      cmd->vk.dynamic_graphics_state.ms.rasterization_samples;
-   if (fs->g17p_sample_variants &&
-       !(samples == 0 || samples == 1 || samples == 2 || samples == 4 ||
-         (samples == 8 && fs->g17p_sample_variants == 4)))
-      return false;
-
-   const unsigned fs_idx =
-      fs->g17p_sample_variants && samples > 1 ? util_logbase2(samples) : 0;
-   if (!hk_fs_sample_variant_ready(fs, fs_idx))
+   if (!vs)
       return false;
 
    const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   const struct hk_shader *hw_fs = &fs->variants[fs_idx];
-   if (!hw_vs || !hw_vs->compiled || !hw_fs->compiled)
+   if (!hw_vs || !hw_vs->compiled)
       return false;
 
-   if (hw_fs->info.agx3_combined_sampler_valid ||
-       p_atomic_read_relaxed(&fs->any_variant_combined_sampler))
-      return hk_descriptor_sets_unchanged(desc);
+   if ((hw_vs->info.agx3_combined_sampler_valid ||
+        p_atomic_read_relaxed(&vs->any_variant_combined_sampler)) &&
+       !hk_descriptor_sets_unchanged(desc))
+      return false;
+
+   if (fs) {
+      const unsigned samples =
+         cmd->vk.dynamic_graphics_state.ms.rasterization_samples;
+      if (fs->g17p_sample_variants &&
+          !(samples == 0 || samples == 1 || samples == 2 || samples == 4 ||
+            (samples == 8 && fs->g17p_sample_variants == 4)))
+         return false;
+
+      const unsigned fs_idx =
+         fs->g17p_sample_variants && samples > 1 ? util_logbase2(samples) : 0;
+      if (!hk_fs_sample_variant_ready(fs, fs_idx))
+         return false;
+
+      const struct hk_shader *hw_fs = &fs->variants[fs_idx];
+      if (!hw_fs->compiled)
+         return false;
+
+      if (hw_fs->info.agx3_combined_sampler_valid ||
+          p_atomic_read_relaxed(&fs->any_variant_combined_sampler))
+         return hk_descriptor_sets_unchanged(desc);
+   }
 
    return true;
 }
@@ -2766,8 +2789,9 @@ hk_CmdBindDescriptorBuffersEXT(
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   /* The push descriptor buffer (bufferlessPushDescriptors is false) is never
-    * read: push descriptors keep their own command-buffer storage. */
+   /* Push descriptors keep their own command-buffer storage
+    * (bufferlessPushDescriptors is true) and do not require or read a bound
+    * push descriptor buffer. */
    assert(bufferCount <= HK_MAX_DESCRIPTOR_BUFFERS);
    for (uint32_t i = 0; i < bufferCount; i++)
       cmd->state.descriptor_buffers[i] = pBindingInfos[i].address;
@@ -3689,10 +3713,16 @@ hk_g17p_basic_graphics_program_supported(struct hk_cmd_buffer *cmd,
     1 /* indexed sampler heap */ + 1 /* root */ + 1 /* promoted constants */ + \
     1 /* native spill table */)
 
+#define HK_G17P_MESH_RANGES                                                    \
+   (1 /* indexed sampler heap */ + 1 /* mesh launch index */ + 1 /* root */ +  \
+    1 /* promoted constants */)
+
 static_assert(HK_AGX3_G17P_GRAPHICS_MAX_RANGES >=
                     HK_G17P_VERTEX_RANGES + HK_G17P_DMA_RANGES &&
                  HK_AGX3_G17P_GRAPHICS_MAX_RANGES >=
-                    HK_G17P_FRAGMENT_RANGES + HK_G17P_DMA_RANGES,
+                    HK_G17P_FRAGMENT_RANGES + HK_G17P_DMA_RANGES &&
+                 HK_AGX3_G17P_GRAPHICS_MAX_RANGES >=
+                    HK_G17P_MESH_RANGES + HK_G17P_DMA_RANGES,
               "the graphics range budget must cover every range "
               "hk_g17p_graphics_uniform_ranges() can emit, or a legal "
               "program is refused and ranges[] is written past its end");
@@ -4259,11 +4289,27 @@ hk_g17p_graphics_uniform_ranges(
       };
    }
 
+   if (agx_chip_gen1_mesh(dev->dev.chip) &&
+       s->info.stage == MESA_SHADER_MESH) {
+      if (root_uniform < 4 || !dev->rodata.mesh_launch_indices ||
+          cmd->state.gfx.mesh.launch >= HK_MESH_LAUNCHES_MAX ||
+          count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
+         return hk_g17p_graphics_ranges_refused(range_count, count);
+      sources[count] = HK_G17P_RANGE_SOURCE_UPLOADED;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = root_uniform - 4,
+         .size_halfs = 2,
+         .address = dev->rodata.mesh_launch_indices +
+                    4u * cmd->state.gfx.mesh.launch,
+      };
+   }
+
    bool effective_uses_root = s->info.agx3_uses_root;
    uint8_t live_set_count = s->info.set_count;
    if ((s->info.stage == MESA_SHADER_VERTEX ||
         (s->info.stage == MESA_SHADER_FRAGMENT &&
-         !s->info.agx3_gen1_fragment_rq)) &&
+         !s->info.agx3_gen1_fragment_rq &&
+         !linked->g17p_unrecorded_reads)) &&
        s->b.info.agx3_root_uniform_usage_valid) {
       const bool hoisted = s->info.stage == MESA_SHADER_VERTEX &&
                            cmd->state.gfx.g17p_hoisted_preamble_va != 0;
@@ -4865,7 +4911,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
          if (offset < blend_hi && end > blend_lo)
             has_root_blend_overlap = true;
          const bool uses_root_ptr =
-            linked->g17p_prolog_uses_root ||
+            linked->g17p_prolog_uses_root || linked->g17p_unrecorded_reads ||
             (s->b.info.agx3_root_uniform_usage_valid
                 ? (s->b.info.agx3_main_uses_root_uniform ||
                    (s->b.info.has_preamble &&
@@ -4914,6 +4960,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
                 (s->b.info.has_preamble &&
                  s->b.info.agx3_preamble_uses_root_uniform) ||
                 linked->g17p_prolog_uses_root ||
+                linked->g17p_unrecorded_reads ||
                 hk_root_span_overlaps_bypassable(offset, end))
                has_general_root = true;
          } else if (hk_root_span_overlaps_bypassable(offset, end)) {
