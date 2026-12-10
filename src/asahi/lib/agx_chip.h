@@ -1323,15 +1323,16 @@ agx_chip_has_variable_sample_locations(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
- * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P)
- * and G17G (M5), where agx_nir_lower_cmat() has been hardware-verified with
- * CTS and OOB probes; AGX2 (M1/M2, including the agx_nir_lower_cmat_sw()
- * partial-subgroup path) and other HAL300 chips (G17S/C/D, G18G) stay gated
- * off until verified on their hardware. */
+ * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P),
+ * G17G (M5), and G13G (M1), where both full-subgroup agx_nir_lower_cmat() and
+ * partial-subgroup agx_nir_lower_cmat_sw() have been hardware-verified with
+ * CTS; other AGX2 (M1/M2) and HAL300 chips (G17S/C/D, G18G) stay gated off
+ * until verified on their hardware. */
 static inline bool
 agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
+          chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
