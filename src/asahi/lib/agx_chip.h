@@ -1730,7 +1730,7 @@ agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_KHR_unified_image_layouts (unifiedImageLayouts).
- * Honeykrisp does not act on VkImageLayout transitions and treats
+ * Borealis does not act on VkImageLayout transitions and treats
  * VK_IMAGE_LAYOUT_GENERAL as equivalent to every other layout. Qualified on
  * native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), G18G (M6), and G13G
  * (M1); other AGX2 chips stay off until verified on their hardware. */
