@@ -1110,7 +1110,7 @@ agx_replace_buffer_storage(struct pipe_context *pctx,
                            struct pipe_resource *pdst,
                            struct pipe_resource *psrc,
                            unsigned minimum_num_rebinds,
-                           uint32_t rebind_mask, uint32_t delete_buffer_id)
+                           uint64_t rebind_mask, uint32_t delete_buffer_id)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
@@ -3517,6 +3517,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->compute = true;
    caps->int64 = true;
    caps->sample_shading = true;
+   caps->fs_sample_variables = true;
    caps->start_instance = true;
    caps->draw_parameters = true;
    caps->multi_draw_indirect = true;
@@ -3907,7 +3908,7 @@ agx_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
 
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_adjust_num_threads(&screen->shader_compiler_queue,
-                                    max_threads, false);
+                                    max_threads);
 }
 
 static bool

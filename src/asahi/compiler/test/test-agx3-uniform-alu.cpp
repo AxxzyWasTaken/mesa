@@ -768,6 +768,55 @@ TEST(AGX3UniformALU, TextureUniformOperandPairs)
    }
 }
 
+TEST(AGX3UniformALU, M5TextureUniformMixedOperands)
+{
+   /* Non-G18G AGX3C fragment/compute SMP can keep a low-file 64-bit uniform
+    * texture or sampler handle alongside either a GPR or uniform partner, but
+    * never alongside an immediate. G18G keeps uniform handles paired. */
+   enum other { OTHER_UNIFORM, OTHER_IMMEDIATE, OTHER_REGISTER };
+   for (bool g18g : {false, true}) {
+      for (bool uniform_sampler : {false, true}) {
+         for (auto other : {OTHER_UNIFORM, OTHER_IMMEDIATE, OTHER_REGISTER}) {
+            void *mem = ralloc_context(NULL);
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            key.dev.emit_agx3d = g18g;
+            agx_builder *b = agx_test_builder(mem);
+            b->shader->key = &key;
+            b->shader->stage = MESA_SHADER_FRAGMENT;
+            agx_index u = agx_mov(b, agx_uniform(12, AGX_SIZE_64));
+            agx_index p = other == OTHER_UNIFORM
+                             ? agx_mov(b, agx_uniform(16, AGX_SIZE_64))
+                          : other == OTHER_IMMEDIATE
+                             ? agx_immediate(3)
+                             : agx_register(4, AGX_SIZE_64);
+            agx_index tex = uniform_sampler ? p : u;
+            agx_index smp = uniform_sampler ? u : p;
+            agx_instr *I = agx_texture_sample_to(
+               b, agx_temp(b->shader, AGX_SIZE_32),
+               agx_register(0, AGX_SIZE_32), agx_uniform(8, AGX_SIZE_32),
+               agx_uniform(0, AGX_SIZE_64), tex, smp, agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+               false);
+            agx_optimizer_forward(b->shader);
+            agx_lower_uniform_sources(b->shader);
+            const bool keep_u = other == OTHER_UNIFORM ||
+                                (!g18g && other == OTHER_REGISTER);
+            const unsigned u_src = uniform_sampler ? 4 : 3;
+            const unsigned p_src = uniform_sampler ? 3 : 4;
+            EXPECT_EQ(I->src[u_src].type == AGX_INDEX_UNIFORM, keep_u)
+               << "g18g=" << g18g << " uniform_sampler=" << uniform_sampler
+               << " other=" << other;
+            EXPECT_EQ(I->src[p_src].type == AGX_INDEX_UNIFORM,
+                      other == OTHER_UNIFORM)
+               << "g18g=" << g18g << " uniform_sampler=" << uniform_sampler
+               << " other=" << other;
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
 /* ICMPSEL keeps an aligned 32-bit uniform only in the native ISEL shapes
  * (agx3_isel_core.c witnesses): as a select, or as one comparand beside a
  * 32-bit register; never beside an immediate, never in a constant program. */

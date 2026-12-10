@@ -548,7 +548,7 @@ hk_get_device_features(
       /* Vulkan 1.2 allows shaderSharedInt64Atomics independently of
        * shaderBufferInt64Atomics; keep VK_KHR_shader_atomic_int64 off because
        * the extension requires shaderBufferInt64Atomics. */
-      .shaderSharedInt64Atomics = agx_chip_native_or_m5(dev->chip),
+      .shaderSharedInt64Atomics = agx_chip_has_shared_int64_atomics(dev->chip),
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
       .cooperativeMatrixRobustBufferAccess =
@@ -701,7 +701,7 @@ hk_get_device_features(
       .bresenhamLines = true,
       .smoothLines = false,
       .stippledRectangularLines = false,
-      .stippledBresenhamLines = agx_chip_native_or_m5(dev->chip),
+      .stippledBresenhamLines = agx_chip_has_line_stipple(dev->chip),
       .stippledSmoothLines = false,
 
       /* VK_KHR_maintenance5 */
@@ -889,7 +889,7 @@ hk_get_device_features(
          supported_extensions->EXT_blend_operation_advanced,
       .extendedDynamicState3ProvokingVertexMode = true,
       .extendedDynamicState3LineRasterizationMode = true,
-      .extendedDynamicState3LineStippleEnable = agx_chip_native_or_m5(dev->chip),
+      .extendedDynamicState3LineStippleEnable = agx_chip_has_line_stipple(dev->chip),
       .extendedDynamicState3DepthClipNegativeOneToOne =
          supported_extensions->EXT_depth_clip_control,
       .extendedDynamicState3ViewportWScalingEnable = false,
