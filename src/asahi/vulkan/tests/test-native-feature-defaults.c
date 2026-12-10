@@ -196,6 +196,16 @@ main(void)
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17D));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G18G));
 
+   /* VK_EXT_conditional_rendering is enabled on native AGX3 (G15/G16/G17P),
+    * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
+    * until qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_conditional_rendering(elide_chips[i]));
+   assert(agx_chip_has_conditional_rendering(AGX_CHIP_G18G));
+   assert(agx_chip_has_conditional_rendering(AGX_CHIP_G13G));
+   assert(!agx_chip_has_conditional_rendering(AGX_CHIP_G14X));
+   assert(!agx_chip_has_conditional_rendering(AGX_CHIP_G15P));
+
    /* Vulkan 1.0 variableMultisampleRate splits attachmentless render control
     * streams when rasterizationSamples changes mid-pass. Exposed on native
     * AGX3 (G15/G16/G17P), G13G, G17G, and G18G; other AGX2 and M5 parts stay
