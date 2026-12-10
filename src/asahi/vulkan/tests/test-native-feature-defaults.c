@@ -151,6 +151,16 @@ main(void)
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G15P));
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G18G));
 
+   /* VK_EXT_ycbcr_image_arrays is enabled on native AGX3 (G15/G16/G17P),
+    * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
+    * until qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_ycbcr_image_arrays(elide_chips[i]));
+   assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G18G));
+   assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G13G));
+   assert(!agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G14X));
+   assert(!agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G15P));
+
    /* VK_KHR_maintenance7 separateDepthStencilAttachmentAccess relies on split
     * depth/stencil planes and per-aspect ZLS store elision across native AGX3
     * and M5, keeping AGX2 (forced ZLS stores) and AGX3D (G18G) off. */
