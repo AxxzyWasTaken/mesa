@@ -17157,6 +17157,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    /* We consume the NIR, regardless of success or failure */
    nir_shader *nir = info->nir;
 
+   /* The common BVH build pipelines are created with
+    * VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA, which makes the runtime set
+    * info.internal on their SPIR-V NIR. Here info.internal means NIR built by
+    * the driver itself (background/EOT programs, meta, AS refit): such shaders
+    * get no scratch and skip several compute paths, which breaks the BVH
+    * builders (the GPU hangs). They are ordinary SPIR-V compute shaders, so
+    * compile them as such. Only the BVH builder passes that flag.
+    */
+   if (info->internal_flags & VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA)
+      nir->info.internal = false;
+
    if (!twin_of && !nir->info.io_lowered &&
        !hk_nir_layout_has_descriptors(nir, info->set_layout_count,
                                       info->set_layouts)) {
@@ -18491,18 +18502,6 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    struct hk_2d_stencil_candidate *s2d_ptr = NULL;
    struct hk_compute_opt_candidate co_cand = {0};
    struct hk_compute_opt_candidate *co_ptr = NULL;
-
-   /* The common BVH build pipelines are created with
-    * VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA, which makes the runtime set
-    * info.internal on their SPIR-V NIR. Here info.internal means NIR built by
-    * the driver itself (background/EOT programs, meta, AS refit), and the
-    * compiler takes different paths for it; the BVH builders hang the GPU on
-    * those paths. They are ordinary SPIR-V compute shaders, so compile them as
-    * such. Only the BVH builder passes that flag.
-    */
-   if (info && info->nir &&
-       (info->internal_flags & VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA))
-      info->nir->info.internal = false;
 
    if (info && info->nir) {
       if (hk_maybe_build_byte_stencil(dev, info->nir, info, &bs_cand))
