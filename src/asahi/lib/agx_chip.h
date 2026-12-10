@@ -1775,6 +1775,17 @@ agx_chip_uses_shade_model_5(enum agx_chip chip)
    return agx_chip_hal300_path(chip);
 }
 
+/* Whether Borealis exposes VK_EXT_memory_budget (sysinfo-based heap usage and
+ * budget reporting). Qualified on native AGX3 (G15/G16/G17P), M5
+ * (G17G/G17S/G17C/G17D), G18G (M6), and G13G (M1); other AGX2 parts stay off
+ * until verified on their hardware. */
+static inline bool
+agx_chip_has_memory_budget(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
+}
+
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */
 static inline const char *
 agx_chip_name(enum agx_chip chip)
