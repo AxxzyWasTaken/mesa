@@ -1758,7 +1758,7 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
 static inline bool
 agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
 }
 
 /*
