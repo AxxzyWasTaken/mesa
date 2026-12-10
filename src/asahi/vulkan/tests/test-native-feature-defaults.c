@@ -500,6 +500,16 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_off); ++i)
       assert(!agx_chip_has_patch_list_restart(patch_restart_off[i]));
 
+   /* VK_KHR_unified_image_layouts is enabled on native AGX3 (G15/G16/G17P),
+    * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
+    * until qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_unified_image_layouts(elide_chips[i]));
+   assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G18G));
+   assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G13G));
+   assert(!agx_chip_has_unified_image_layouts(AGX_CHIP_G14X));
+   assert(!agx_chip_has_unified_image_layouts(AGX_CHIP_G15P));
+
    puts("native feature defaults: ok");
    return 0;
 }
