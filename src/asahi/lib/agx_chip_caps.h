@@ -73,8 +73,8 @@ enum agx_chip_cap {
     * writes, no open graphics/transfer/AS work) stay coherent under the weak
     * 0x60000160 CDM ordering record while deferring strong visibility flushes
     * to image, texel-buffer, indirect, transfer, meta, VA-alias, and
-    * stream-end consumers. Hardware-verified on G17P, G16G, G15S, and G17G;
-    * other chips emit a strong flush immediately until qualified. */
+    * stream-end consumers. Hardware-verified on G17P, G16G, G15S, G17G, and
+    * G17S; other chips emit a strong flush immediately until qualified. */
    AGX_CAP_CDM_PURE_SSBO_WEAK = 1u << 10,
 
    /* Clean render passes ordered after an earlier clean render in the same
@@ -142,7 +142,10 @@ enum agx_chip_cap {
      AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
         AGX_CAP_CDM_PURE_SSBO_WEAK,                                            \
      __VA_ARGS__)                                                              \
-   X(G17S, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
+   X(G17S,                                                                     \
+     AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
+        AGX_CAP_CDM_PURE_SSBO_WEAK,                                            \
+     __VA_ARGS__)                                                              \
    X(G17C,                                                                     \
      AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
         AGX_CAP_VDM_USC_INVAL_ELIDE,                                           \

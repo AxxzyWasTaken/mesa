@@ -1729,6 +1729,17 @@ agx_chip_cooperative_matrix_supported(enum agx_chip chip)
           agx_chip_g17_m5(chip);
 }
 
+/* Whether Borealis exposes VK_EXT_memory_budget (sysinfo-based heap usage and
+ * budget reporting). Qualified on native AGX3 (G15/G16/G17P), M5
+ * (G17G/G17S/G17C/G17D), G18G (M6), and G13G (M1); other AGX2 parts stay off
+ * until verified on their hardware. */
+static inline bool
+agx_chip_has_memory_budget(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
+}
+
 /* Hardware ray-query opcodes (intersect_ray, continue_ray, inc_stk) share one
  * instruction encoding per AGX3B / AGX3C ISA family; AGX3D (G18G) and AGX2
  * parts do not use these packers. */
@@ -1736,6 +1747,18 @@ static inline bool
 agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
 {
    return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
+}
+
+/* Whether Borealis exposes VK_KHR_unified_image_layouts (unifiedImageLayouts).
+ * Borealis does not act on VkImageLayout transitions and treats
+ * VK_IMAGE_LAYOUT_GENERAL as equivalent to every other layout. Qualified on
+ * native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), G18G (M6), and G13G
+ * (M1); other AGX2 chips stay off until verified on their hardware. */
+static inline bool
+agx_chip_has_unified_image_layouts(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
 }
 
 /*
@@ -1790,6 +1813,17 @@ agx_chip_uses_shade_model_5(enum agx_chip chip)
  * (G17G/G17S/G17C/G17D), and G18G (M6); AGX2 stays off until verified. */
 static inline bool
 agx_chip_has_line_stipple(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+}
+
+/* Whether Borealis exposes 64-bit float shared-memory atomics
+ * (shaderSharedFloat64Atomics, shaderSharedFloat64AtomicAdd, and
+ * shaderSharedFloat64AtomicMinMax), lowered through 64-bit shared CAS loops
+ * around software FP64 math. Qualified on native AGX3 (G15/G16/G17P), M5
+ * (G17G/G17S/G17C/G17D), and G18G (M6); AGX2 stays off until verified. */
+static inline bool
+agx_chip_has_shared_float64_atomics(enum agx_chip chip)
 {
    return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
 }

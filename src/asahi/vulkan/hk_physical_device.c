@@ -280,7 +280,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_swapchain_mutable_format = true,
 #endif
       .KHR_synchronization2 = true,
-      .KHR_unified_image_layouts = native_agx3 || dev->chip == AGX_CHIP_G18G,
+      .KHR_unified_image_layouts = agx_chip_has_unified_image_layouts(dev->chip),
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_variable_pointers = true,
       .KHR_vertex_attribute_divisor = true,
@@ -343,7 +343,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
-      .EXT_memory_budget = native_agx3 || dev->chip == AGX_CHIP_G18G,
+      .EXT_memory_budget = agx_chip_has_memory_budget(dev->chip),
       .EXT_memory_priority = agx_has_residency_control(dev),
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
@@ -1002,10 +1002,10 @@ hk_get_device_features(
        * software FP64 math. */
       .shaderSharedFloat64Atomics =
          supported_extensions->EXT_shader_atomic_float &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderSharedFloat64AtomicAdd =
          supported_extensions->EXT_shader_atomic_float &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
       /* Sparse R32_SFLOAT image atomics are qualified on AGX3/M5
@@ -1042,7 +1042,7 @@ hk_get_device_features(
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderSharedFloat64AtomicMinMax =
          supported_extensions->EXT_shader_atomic_float2 &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .sparseImageFloat32AtomicMinMax =
          supported_extensions->EXT_shader_atomic_float2 && sparse &&
