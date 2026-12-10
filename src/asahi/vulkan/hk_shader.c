@@ -1231,7 +1231,7 @@ hk_mesh_clip_m1_1(bool enabled, const struct vk_graphics_pipeline_state *state)
 static inline bool
 hk_lazy_border_min_lod_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) ||
+   return agx_chip_agx3_path(chip) ||
           agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
 }
 
@@ -11390,6 +11390,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    if (lower_min_lod) {
       NIR_PASS(lowered_complex, nir, hk_nir_lower_image_view_min_lod_post_desc,
                agx_chip_descriptor_generation(dev->dev.chip));
+      if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D)
+         NIR_PASS(lowered_complex, nir, agx_nir_lower_agx3d_min_lod);
    }
 
    const bool hw_txf_bounds =
@@ -11792,6 +11794,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
        hk_image_view_min_lod_supported(instance, dev->dev.chip) &&
        (features & HK_FEAT_IMAGE_VIEW_MIN_LOD)) {
       NIR_PASS(lowered_complex, nir, hk_nir_lower_image_view_min_lod);
+      if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D)
+         NIR_PASS(lowered_complex, nir, agx_nir_lower_agx3d_min_lod);
    }
 
    const bool lower_custom_border =

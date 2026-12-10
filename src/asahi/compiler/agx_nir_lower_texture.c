@@ -2624,6 +2624,26 @@ lower_agx3d_runtime_offset(const nir_instr *instr, UNUSED const void *data)
  *  - non-gather runtime texel offsets (folded into normalized coordinates,
  *    scaled by the sampled mip level for explicit LOD)
  */
+/* Lower nir_tex_src_min_lod introduced after agx_nir_lower_agx3d_texture_early
+ * (e.g. by VK_EXT_image_view_min_lod eager or lazy twin lowering) to explicit
+ * LOD, since AGX3D does not encode hardware min_lod on implicit/biased/gradient
+ * samples. */
+bool
+agx_nir_lower_agx3d_min_lod(nir_shader *s)
+{
+   bool progress = false;
+
+   NIR_PASS(progress, s, nir_shader_tex_pass, lower_agx3d_implicit_min_lod,
+            nir_metadata_control_flow, NULL);
+
+   NIR_PASS(progress, s, nir_lower_tex,
+            &(nir_lower_tex_options){
+               .lower_txd_clamp = true,
+            });
+
+   return progress;
+}
+
 bool
 agx_nir_lower_agx3d_texture_early(nir_shader *s, bool support_lod_bias,
                                   bool sampler_has_lod_bias)
