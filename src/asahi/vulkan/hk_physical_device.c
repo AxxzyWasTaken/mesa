@@ -523,9 +523,9 @@ hk_get_device_features(
       .storagePushConstant16 = true,
       /* Interpolation uses 32-bit UVS slots; hk_nir_widen_16bit_varyings()
        * and hk_widen_integer_io() perform matching type-correct widening on
-       * outputs and narrowing on inputs across AGX2, native AGX3, and M5. */
-      .storageInputOutput16 =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip),
+       * outputs and narrowing on inputs across AGX2, native AGX3, M5, and
+       * G18G. */
+      .storageInputOutput16 = agx_chip_has_storage_input_output_16(dev->chip),
       .multiview = true,
       /* ViewIndex is lowered into the layer output of the last
        * pre-rasterization stage and the draw is duplicated per view, so

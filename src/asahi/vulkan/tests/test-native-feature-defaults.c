@@ -608,6 +608,12 @@ main(void)
    assert(agx_has_descriptor_buffer(&g17g_db));
    assert(agx_has_descriptor_buffer(&g13g_db));
 
+   /* storageInputOutput16 is enabled on AGX2, native AGX3, M5, and G18G. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_storage_input_output_16(elide_chips[i]));
+   assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G13G));
+   assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G18G));
+
    puts("native feature defaults: ok");
    return 0;
 }

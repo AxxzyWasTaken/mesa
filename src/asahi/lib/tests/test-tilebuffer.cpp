@@ -1375,6 +1375,16 @@ TEST(Tilebuffer, G18GNativeMixedEpilogMask)
       agx_build_tilebuffer_layout_g18_mixed(mixed, 2);
    EXPECT_EQ(agx_g18g_native_mixed_mask(&mixed_tib), 0x3u);
    EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&mixed_tib), 0x3u);
+
+   enum pipe_format mixed_f16[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R16_FLOAT,
+      PIPE_FORMAT_R16G16_FLOAT,
+   };
+   struct agx_tilebuffer_layout mixed_f16_tib =
+      agx_build_tilebuffer_layout_g18_mixed(mixed_f16, 3);
+   EXPECT_EQ(agx_g18g_native_mixed_mask(&mixed_f16_tib), 0x7u);
+   EXPECT_EQ(agx_g18g_native_mixed_epilog_mask(&mixed_f16_tib), 0x7u);
 }
 
 static void
