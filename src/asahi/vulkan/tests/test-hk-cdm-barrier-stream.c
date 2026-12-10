@@ -1152,24 +1152,48 @@ test_agx3_war_and_layout_barrier_flushes(void)
 static void
 test_m5_indirect_refit_visibility(void)
 {
-   struct fixture f;
-   fixture_init(&f, AGX_CHIP_G17C, 17, 0);
-   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
-   list_inithead(&f.cmd.control_streams);
-   f.dev.dev.params.num_clusters_total = 4;
-   f.cs.stats.cmds = 1;
-   f.cs.current = f.stream + AGX3_CDM_BARRIER_SIZE;
-   f.cs.weak_barrier_end = f.cs.current;
+   static const struct {
+      enum agx_chip chip;
+      unsigned clusters;
+   } chips[] = {
+      {AGX_CHIP_G17S, 2},
+      {AGX_CHIP_G17C, 4},
+   };
 
-   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
-                          hk_m5_update_barrier_info());
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      struct fixture f;
+      fixture_init(&f, chips[i].chip, 17, 0);
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      list_inithead(&f.cmd.control_streams);
+      f.dev.dev.params.num_clusters_total = chips[i].clusters;
+      f.cs.stats.cmds = 1;
+      f.cs.current = f.stream + AGX3_CDM_BARRIER_SIZE;
+      f.cs.weak_barrier_end = f.cs.current;
 
-   uint8_t flush[AGX3_CDM_BARRIER_SIZE];
-   assert(hk_cdm_pack_visibility_flush(&f.dev, false, flush));
-   assert(f.cs.stats.flushes == 1 && f.cs.strong_flush_end == f.cs.current);
-   assert(f.cs.current == f.stream + sizeof(flush));
-   assert(memcmp(f.stream, flush, sizeof(flush)) == 0);
-   fixture_fini(&f);
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd),
+                             hk_m5_update_barrier_info());
+
+      if (agx_chip_has_cap(chips[i].chip, AGX_CAP_CDM_PURE_SSBO_WEAK)) {
+         /* On M5 chips with AGX_CAP_CDM_PURE_SSBO_WEAK, the pure compute
+          * barrier defers the visibility flush until the indirect refit
+          * dispatch calls hk_agx3_prepare_cdm_dispatch_ex(...,
+          * needs_flush=true, ...), which upgrades the barrier word in place
+          * before the indirect grid fetch. */
+         assert(f.cs.stats.flushes == 0 && f.cs.strong_flush_end == NULL);
+         assert(f.cs.pending_ssbo_barrier_end == f.cs.current);
+         assert(f.cs.pending_ssbo_image_flush);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+         assert(f.cs.pending_ssbo_barrier_end == NULL);
+         assert(!f.cs.pending_ssbo_image_flush);
+      }
+
+      uint8_t flush[AGX3_CDM_BARRIER_SIZE];
+      assert(hk_cdm_pack_visibility_flush(&f.dev, false, flush));
+      assert(f.cs.stats.flushes == 1 && f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.current == f.stream + sizeof(flush));
+      assert(memcmp(f.stream, flush, sizeof(flush)) == 0);
+      fixture_fini(&f);
+   }
 }
 
 
