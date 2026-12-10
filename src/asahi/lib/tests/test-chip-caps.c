@@ -266,16 +266,17 @@ test_cdm_pure_ssbo_weak(void)
    }
 }
 
-/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G17C where render-start USC cache
- * invalidate elision across clean ordered renders has been hardware-qualified;
- * other M5 chips stay unconditionally invalidated until verified. */
+/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G17G and G17C where render-start
+ * USC cache invalidate elision across clean ordered renders has been
+ * hardware-qualified; other M5 chips stay unconditionally invalidated until
+ * verified. */
 static void
 test_vdm_usc_inval_elide(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VDM_USC_INVAL_ELIDE) ==
-                    (c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G17G || c == AGX_CHIP_G17C),
                  c);
    }
 }
