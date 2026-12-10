@@ -107,6 +107,12 @@ agx_vbo_internal_format(enum pipe_format format)
 
    /* Otherwise map to the corresponding integer format */
    switch (chan.size) {
+   case 64:
+      /* Single-slot 64-bit formats (R64*, R64G64*) are fetched as pairs of
+       * 32-bit words; dual-slot formats (R64G64B64*, R64G64B64A64*) consume
+       * two vertex input locations and are not supported here.
+       */
+      return desc->nr_channels <= 2 ? PIPE_FORMAT_R32_UINT : PIPE_FORMAT_NONE;
    case 32:
       return PIPE_FORMAT_R32_UINT;
    case 16:
@@ -119,9 +125,26 @@ agx_vbo_internal_format(enum pipe_format format)
 }
 
 bool
+agx_vbo_format_is_raw_64bit(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   if (!desc || !desc->is_array ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       desc->layout != UTIL_FORMAT_LAYOUT_PLAIN)
+      return false;
+
+   int idx = util_format_get_first_non_void_channel(format);
+   return idx >= 0 && desc->channel[idx].size == 64 && desc->nr_channels <= 2;
+}
+
+bool
 agx_vbo_supports_format(enum pipe_format format)
 {
-   return agx_vbo_internal_format(format) != PIPE_FORMAT_NONE;
+   /* Gallium/GL may feed a 32-bit float input from a 64-bit format, which
+    * needs u_vbuf conversion rather than raw 64-bit word loads.
+    */
+   return agx_vbo_internal_format(format) != PIPE_FORMAT_NONE &&
+          !agx_vbo_format_is_raw_64bit(format);
 }
 
 /*
@@ -223,6 +246,48 @@ apply_swizzle_channel(nir_builder *b, nir_def *vec, unsigned swizzle,
 }
 
 /*
+ * Finalize a single-slot 64-bit vertex attribute load (R64*, R64G64*).
+ * `raw` holds 2 or 4 little-endian 32-bit words already zeroed when OOB.
+ * After nir_lower_io_lower_64bit_to_32 (and in the dynamic VS prolog),
+ * load_input requests raw 32-bit halves; otherwise, pack 64-bit lanes.
+ */
+static nir_def *
+finish_64bit_vbo_load(nir_builder *b, nir_intrinsic_instr *intr,
+                      const struct util_format_description *desc, bool is_int,
+                      nir_def *raw)
+{
+   assert(raw->bit_size == 32);
+   assert(raw->num_components == desc->nr_channels * 2);
+   assert(desc->nr_channels >= 1 && desc->nr_channels <= 2);
+
+   nir_def *channels[4] = {NULL};
+
+   if (intr->def.bit_size == 32) {
+      for (unsigned i = 0; i < intr->def.num_components; ++i) {
+         unsigned c = nir_intrinsic_component(intr) + i;
+         channels[i] =
+            c < raw->num_components ? nir_channel(b, raw, c) : nir_imm_int(b, 0);
+      }
+   } else {
+      assert(intr->def.bit_size == 64);
+      nir_def *lanes[2];
+      for (unsigned j = 0; j < desc->nr_channels; ++j) {
+         lanes[j] = nir_pack_64_2x32_split(b, nir_channel(b, raw, 2 * j),
+                                           nir_channel(b, raw, 2 * j + 1));
+      }
+      nir_def *vec64 = nir_vec(b, lanes, desc->nr_channels);
+
+      for (unsigned i = 0; i < intr->def.num_components; ++i) {
+         unsigned c = nir_intrinsic_component(intr) + i;
+         channels[i] =
+            apply_swizzle_channel(b, vec64, desc->swizzle[c], is_int);
+      }
+   }
+
+   return nir_vec(b, channels, intr->def.num_components);
+}
+
+/*
  * Fetch an attribute whose address or stride is not a multiple of the element
  * its format is loaded with (agx_velem_key::unaligned). The format's bytes are
  * loaded into words with byte loads, which have no alignment, and unpacked
@@ -271,6 +336,11 @@ fetch_unaligned(nir_builder *b, const struct ctx *ctx,
       raw = nir_bcsel(b, oob, nir_imm_zero(b, raw->num_components, 32), raw);
 
    const bool is_int = util_format_is_pure_integer(format);
+   const struct util_format_description *desc = util_format_description(format);
+   int chan = util_format_get_first_non_void_channel(format);
+   if (chan >= 0 && desc->channel[chan].size == 64)
+      return finish_64bit_vbo_load(b, intr, desc, is_int, raw);
+
    const bool is_signed = util_format_is_pure_sint(format);
    nir_def *rgba = nir_format_unpack_rgba(b, raw, format);
    rgba = is_int ? (is_signed ? nir_i2iN(b, rgba, intr->def.bit_size)
@@ -325,16 +395,19 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    enum pipe_format interchange_format = agx_vbo_internal_format(attrib.format);
    assert(interchange_format != PIPE_FORMAT_NONE);
 
+   const bool is_64 = desc->channel[chan].size == 64;
    unsigned interchange_align = util_format_get_blocksize(interchange_format);
    unsigned interchange_comps = util_format_get_nr_components(attrib.format);
+   if (is_64)
+      interchange_comps *= 2;
 
    /* In the hardware, uint formats zero-extend and float formats convert.
     * However, non-uint formats using a uint interchange format shouldn't be
     * zero extended.
     */
    unsigned interchange_register_size =
-      util_format_is_pure_uint(interchange_format) &&
-            !util_format_is_pure_uint(attrib.format)
+      is_64 || (util_format_is_pure_uint(interchange_format) &&
+                !util_format_is_pure_uint(attrib.format))
          ? (interchange_align * 8)
          : intr->def.bit_size;
 
@@ -539,6 +612,12 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (ctx->rs.level >= AGX_ROBUSTNESS_D3D && !rs_address_fixup) {
       nir_def *zero = nir_imm_zero(b, memory->num_components, memory->bit_size);
       memory = nir_bcsel(b, oob, zero, memory);
+   }
+
+   if (is_64) {
+      nir_def_rewrite_uses(
+         &intr->def, finish_64bit_vbo_load(b, intr, desc, is_int, memory));
+      return true;
    }
 
    unsigned dest_size = intr->def.bit_size;
