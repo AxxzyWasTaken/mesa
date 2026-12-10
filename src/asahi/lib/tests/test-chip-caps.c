@@ -280,19 +280,20 @@ test_vdm_usc_inval_elide(void)
    }
 }
 
-/* shaderSharedInt64Atomics is exposed on both AGX3 paths: native AGX3 (G15G,
- * G15S, G15C, G16G, G17P), the M5 parts and G18G. */
+/* shaderSharedInt64Atomics is exposed on both AGX3 paths (native AGX3, M5,
+ * and G18G) and G13G (M1). */
 static void
 test_shared_int64_atomics(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_shared_int64_atomics(c) ==
-                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-                     c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
-                     c == AGX_CHIP_G17D || c == AGX_CHIP_G18G),
+                    (c == AGX_CHIP_G13G || c == AGX_CHIP_G15G ||
+                     c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
+                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
+                     c == AGX_CHIP_G17C || c == AGX_CHIP_G17D ||
+                     c == AGX_CHIP_G18G),
                  c);
    }
 }

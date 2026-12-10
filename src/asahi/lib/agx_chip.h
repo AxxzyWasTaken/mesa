@@ -1169,12 +1169,12 @@ agx_chip_g17p_or_m5(enum agx_chip chip)
 /*
  * Whether Borealis exposes Vulkan 1.2 shaderSharedInt64Atomics. The compiler
  * runs agx_nir_lower_shared_atomic64() on every chip; it is hardware-qualified
- * on both AGX3 paths: native AGX3, the M5 parts and G18G.
+ * on both AGX3 paths (native AGX3, M5, and G18G) and G13G (M1).
  */
 static inline bool
 agx_chip_has_shared_int64_atomics(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip);
+   return agx_chip_agx3_path(chip) || chip == AGX_CHIP_G13G;
 }
 
 /* Whether hardware/firmware orders command start stamps after a command's
