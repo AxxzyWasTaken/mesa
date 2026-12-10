@@ -452,6 +452,16 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
       return false;
    }
 
+   /* A single-plane image aliasing a plane of a multi-planar image uses
+    * VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT (and the
+    * multi-planar image uses DISJOINT_BIT as well). AGX3 policies already
+    * exclude DISJOINT_BIT; keep AGX2 consistent so aliased R8 planes agree
+    * on an uncompressed layout with the multi-planar YCbCr image. */
+   if (flags & VK_IMAGE_CREATE_DISJOINT_BIT) {
+      perf_debug_dev(dev, "No compression: disjoint");
+      return false;
+   }
+
    /* Image compression is not (yet?) supported with host image copies,
     * although the vendor driver does support something similar if I recall.
     * Compression is not supported in hardware for storage images or mutable
