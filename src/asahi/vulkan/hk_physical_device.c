@@ -1650,10 +1650,11 @@ hk_get_device_properties(const struct agx_device *dev,
        * which only gives the right root for normal inputs. Flushing a
        * subnormal input to zero is allowed without denorm preserve. */
       .shaderDenormPreserveFloat64 = false,
-      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep AGX2
-       * and unverified targets off until qualified on their hardware. */
+      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep
+       * unverified AGX2 targets off until qualified on their hardware. */
       .shaderDenormFlushToZeroFloat16 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
@@ -1667,13 +1668,15 @@ hk_get_device_properties(const struct agx_device *dev,
        * even. */
       .shaderRoundingModeRTEFloat64 = true,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
-       * AGX2 off until qualified on its hardware. */
+       * unverified AGX2 targets off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat16 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
       /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
-       * AGX2 off until qualified on its hardware. */
+       * unverified AGX2 targets off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat32 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,
