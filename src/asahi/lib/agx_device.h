@@ -875,6 +875,17 @@ agx_g18_compute_resources(const struct agx_device *dev)
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) != 0;
 }
 
+/*
+ * Whether the kernel accepts the G18 render resource suffix
+ * (DRM_ASAHI_RENDER_G18_RESOURCES, struct drm_asahi_cmd_render_g18) for
+ * graphics shaders that use a thread-private scratch frame.
+ */
+static inline bool
+agx_g18_graphics_scratch(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
+}
+
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew
  * the high words of the background/EOT resource specifiers for the native
  * AGX3 path, whose USC window sits at 2^40, and kernels that predate them

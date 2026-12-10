@@ -2332,6 +2332,33 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    util_dynarray_append_array(&cs->render_resources, uint8_t, values, bytes);
 }
 
+static void
+hk_g18_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *vs = hk_bound_hw_vs(gfx);
+   struct hk_linked_shader *linked_vs =
+      vs && vs->only_linked ? vs->only_linked : gfx->linked[MESA_SHADER_VERTEX];
+   struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
+
+   if (linked_vs) {
+      const uint32_t raw_scratch =
+         MAX2(linked_vs->b.scratch_size, linked_vs->b.agx3_spectpr_scratch_size);
+      const uint32_t scratch = raw_scratch ? ALIGN_POT(raw_scratch, 16u) : 0u;
+      hk_g18_note_render_stage_resources(
+         &cs->g18_render_resources, false, linked_vs->b.nr_gprs, scratch,
+         DIV_ROUND_UP(linked_vs->b.g17p_compiler_d, 2u));
+   }
+   if (linked_fs) {
+      const uint32_t raw_scratch =
+         MAX2(linked_fs->b.scratch_size, linked_fs->b.agx3_spectpr_scratch_size);
+      const uint32_t scratch = raw_scratch ? ALIGN_POT(raw_scratch, 16u) : 0u;
+      hk_g18_note_render_stage_resources(
+         &cs->g18_render_resources, true, linked_fs->b.nr_gprs, scratch,
+         DIV_ROUND_UP(linked_fs->b.g17p_compiler_d, 2u));
+   }
+}
+
 static inline void
 hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -2343,6 +2370,10 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);
+      return;
+   }
+   if (dev->dev.chip == AGX_CHIP_G18G) {
+      hk_g18_note_render_resources(cmd, cs);
       return;
    }
    if (!agx_chip_g17_m5(dev->dev.chip))
@@ -2966,6 +2997,7 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       .usc = published,
       .primary_storage_B = desc.scratch_size,
       .staging_storage_B = desc.compiler_d,
+      .nr_gprs = desc.nr_gprs,
       .rsrc_spec = store ? 0 : loads && key->tib.nr_samples > 1
          ? UINT64_C(0xffff800000000000) : UINT64_C(0xffff800000000040),
    };
@@ -3276,6 +3308,7 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       .usc = published,
       .primary_storage_B = desc.scratch_size,
       .staging_storage_B = desc.compiler_d,
+      .nr_gprs = desc.nr_gprs,
       .rsrc_spec = store ? 0 : multisample && op == AGX_BG_LOAD
          ? UINT64_C(0xffff800000000000) : UINT64_C(0xffff800000000040),
    };
@@ -8063,6 +8096,7 @@ hk_build_agx3_store_and_resolve_eot(
          .usc = published,
          .primary_storage_B = desc.scratch_size,
          .staging_storage_B = desc.compiler_d,
+         .nr_gprs = desc.nr_gprs,
          .rsrc_spec = 0,
       };
    }

@@ -2178,6 +2178,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
       agx_chip_g17_m5(dev->dev.chip) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
    const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);
+   const bool has_g18_render_res = agx_g18_graphics_scratch(&dev->dev);
    const bool has_render_res =
       (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) != 0;
    const bool same_submit = submit == original;
@@ -2199,7 +2200,9 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                   render_rq |= HK_RENDER_RQ_FRAGMENT;
             }
             est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                 sizeof(struct drm_asahi_cmd_render_staged);
+                                 (has_g18_render_res
+                                     ? sizeof(struct drm_asahi_cmd_render_g18)
+                                     : sizeof(struct drm_asahi_cmd_render_staged));
             if (native_attachments) {
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
@@ -3281,6 +3284,48 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             }
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_with_ray_query) == 448);
             STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_staged) == 480);
+            STATIC_ASSERT(sizeof(struct drm_asahi_cmd_render_g18) == 528);
+            const bool g18_render_scratch =
+               dev->dev.chip == AGX_CHIP_G18G &&
+               (cs->g18_render_resources.vertex_scratch_bytes != 0u ||
+                cs->g18_render_resources.fragment_scratch_bytes != 0u);
+            if (g18_render_scratch) {
+               struct drm_asahi_g18_render_resources g18_res =
+                  cs->g18_render_resources;
+               g18_res.version = 1u;
+               g18_res.flags = 3u;
+               g18_res.vertex_registers_16 = MAX2(g18_res.vertex_registers_16, 1u);
+               g18_res.fragment_registers_16 =
+                  MAX2(g18_res.fragment_registers_16, 1u);
+               const struct hk_bg_eot tile_progs[4] = {
+                  cs->cr.bg.main,
+                  cs->cr.eot.main,
+                  cs->cr.bg.partial,
+                  cs->cr.eot.partial,
+               };
+               for (unsigned t = 0; t < 4u; ++t) {
+                  if (tile_progs[t].usc) {
+                     g18_res.tile_registers_16[t] =
+                        MAX2(tile_progs[t].nr_gprs, 1u);
+                     g18_res.tile_staging_16[t] =
+                        DIV_ROUND_UP(tile_progs[t].staging_storage_B, 2u);
+                  } else {
+                     g18_res.tile_registers_16[t] = 0u;
+                     g18_res.tile_staging_16[t] = 0u;
+                  }
+               }
+               struct drm_asahi_cmd_render_g18 g18_cmd;
+               struct drm_asahi_cmd_header g18_header = header;
+               if (hk_drm_render_command_g18_pack(dev->dev.params.features,
+                                                  &cmd.legacy, &g18_res,
+                                                  &g18_cmd, &g18_header.size)) {
+                  util_dynarray_append(payload, g18_header);
+                  util_dynarray_append_array(payload, uint8_t, &g18_cmd,
+                                             g18_header.size);
+                  nr_vdm++;
+                  continue;
+               }
+            }
             if (g17p_staged || m5_staged_v2) {
                struct drm_asahi_cmd_render_staged staged = {
                   .render = {.legacy = cmd},

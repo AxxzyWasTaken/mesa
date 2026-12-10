@@ -1590,6 +1590,8 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->tile_resources.secondary_bytes =
       MAX2(cs->tile_resources.secondary_bytes,
            item->tile_resources.secondary_bytes);
+   hk_g18_merge_render_resources(&cs->g18_render_resources,
+                                 &item->g18_render_resources);
    if (memcmp(&cs->cr.zls_control, &item->cr.zls_control,
               sizeof(cs->cr.zls_control))) {
       agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, za);
