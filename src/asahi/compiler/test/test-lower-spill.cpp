@@ -127,6 +127,54 @@ TEST_F(LowerSpill, ScalarFill64)
                           i32, BITFIELD_MASK(2)));
 }
 
+/* A 64-bit component is two 32-bit words, so a 64-bit vec3 or vec4 is split
+ * into vec2 chunks to keep each mask within the 4-word limit.
+ */
+TEST_F(LowerSpill, Vec4Spill64)
+{
+   CASE(
+      {
+         agx_index mvec4 = agx_memory_register(16, AGX_SIZE_64);
+         agx_index vec4 = agx_register(8, AGX_SIZE_64);
+         vec4.channels_m1 = 4 - 1;
+         mvec4.channels_m1 = 4 - 1;
+
+         agx_mov_to(b, mvec4, vec4);
+      },
+      {
+         agx_index lo = agx_register(8, AGX_SIZE_64);
+         agx_index hi = agx_register(8 + (2 * 4), AGX_SIZE_64);
+         lo.channels_m1 = 2 - 1;
+         hi.channels_m1 = 2 - 1;
+
+         agx_stack_store(b, lo, agx_immediate(32), i32, BITFIELD_MASK(4));
+         agx_stack_store(b, hi, agx_immediate(32 + 2 * 8), i32,
+                         BITFIELD_MASK(4));
+      });
+}
+
+TEST_F(LowerSpill, Vec3Fill64)
+{
+   CASE(
+      {
+         agx_index mvec3 = agx_memory_register(16, AGX_SIZE_64);
+         agx_index vec3 = agx_register(8, AGX_SIZE_64);
+         vec3.channels_m1 = 3 - 1;
+         mvec3.channels_m1 = 3 - 1;
+
+         agx_mov_to(b, vec3, mvec3);
+      },
+      {
+         agx_index lo = agx_register(8, AGX_SIZE_64);
+         agx_index hi = agx_register(8 + (2 * 4), AGX_SIZE_64);
+         lo.channels_m1 = 2 - 1;
+
+         agx_stack_load_to(b, lo, agx_immediate(32), i32, BITFIELD_MASK(4));
+         agx_stack_load_to(b, hi, agx_immediate(32 + 2 * 8), i32,
+                           BITFIELD_MASK(2));
+      });
+}
+
 TEST_F(LowerSpill, Vec6Spill)
 {
    CASE(
