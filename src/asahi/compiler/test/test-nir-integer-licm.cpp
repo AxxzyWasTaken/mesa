@@ -535,3 +535,96 @@ TEST(AGX2PureNirOpts, ComputeSelectSinkAndSharedCseSkipRayQueries)
       }
    }
 }
+
+TEST(NirIntegerLICM, SinkPastLoopsNestedIf)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-past-loops-nested-if");
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *in0 = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+
+   nir_push_if(&b, cond);
+   nir_def *epilogue_only = nir_iadd_imm(&b, in0, 42);
+   nir_block *pre_blk = nir_def_instr(epilogue_only)->block;
+
+   nir_loop *loop = nir_push_loop(&b);
+   /* Create >= 96 halves of live register demand inside the nested loop. */
+   nir_def *live[52];
+   for (unsigned i = 0; i < 52; ++i) {
+      live[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, (i + 1) * 4),
+                                .access = ACCESS_VOLATILE, .align_mul = 4);
+   }
+   nir_def *acc = live[0];
+   for (unsigned i = 1; i < 52; ++i)
+      acc = nir_iadd(&b, acc, live[i]);
+   nir_push_if(&b, nir_ine_imm(&b, acc, 0));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, loop);
+
+   nir_def *final_v = nir_iadd(&b, acc, epilogue_only);
+   nir_block *after_blk = nir_def_instr(final_v)->block;
+   nir_store_global(&b, final_v, ptr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   EXPECT_TRUE(agx_nir_opt_sink_past_loops(b.shader));
+   EXPECT_NE(nir_def_instr(epilogue_only)->block, pre_blk);
+   EXPECT_EQ(nir_def_instr(epilogue_only)->block, after_blk);
+   nir_validate_shader(b.shader, "sink-past-loops-nested-if");
+   ralloc_free(b.shader);
+}
+
+TEST(NirIntegerLICM, SinkToLcaSinksAcrossHotRegionAndAvoidsDeeperLoop)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-to-lca");
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *in0 = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+
+   /* Pure ALU + uniform constant load only used in the post-if epilogue. */
+   nir_def *ubo = nir_load_constant_agx(
+      &b, 1, 32, ptr, nir_imm_int(&b, 8),
+      .access = (gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE),
+      .base = 0, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *epilogue_val = nir_fadd(&b, ubo, in0);
+   /* Pure ALU used inside a deeper loop must NOT be sunk into that loop. */
+   nir_def *loop_val = nir_fmul_imm(&b, in0, 3.0f);
+   nir_block *entry_blk = nir_def_instr(epilogue_val)->block;
+
+   /* Create a high-pressure intervening block (>= 152 halves) before epilogue. */
+   nir_push_if(&b, cond);
+   nir_def *live[80];
+   for (unsigned i = 0; i < 80; ++i) {
+      live[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, (i + 4) * 4),
+                                .access = ACCESS_VOLATILE, .align_mul = 4);
+   }
+   nir_def *acc = live[0];
+   for (unsigned i = 1; i < 80; ++i)
+      acc = nir_fadd(&b, acc, live[i]);
+   nir_store_global(&b, acc, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, cond);
+   nir_def *post = nir_fadd_imm(&b, epilogue_val, 1.0f);
+   nir_block *epilogue_blk = nir_def_instr(post)->block;
+   nir_store_global(&b, post, nir_iadd_imm(&b, ptr, 8), .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_store_global(&b, nir_fadd(&b, loop_val, in0), nir_iadd_imm(&b, ptr, 12),
+                    .align_mul = 4);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   nir_divergence_analysis(b.shader);
+   EXPECT_TRUE(agx_nir_opt_sink_to_lca(b.shader));
+   EXPECT_EQ(nir_def_instr(epilogue_val)->block, epilogue_blk);
+   EXPECT_EQ(nir_def_instr(ubo)->block, epilogue_blk);
+   EXPECT_EQ(nir_def_instr(loop_val)->block, entry_blk);
+   nir_validate_shader(b.shader, "sink-to-lca");
+   ralloc_free(b.shader);
+}
