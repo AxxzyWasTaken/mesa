@@ -1611,12 +1611,12 @@ agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 
 /* Whether an AGX3 chip supplies the quad ballot/shuffle encodings and
  * draw-time triangle-merge control required by VK_KHR_shader_quad_control.
- * Native AGX3B (G15/G16/G17P) and M5 AGX3C (G17G/G17S/G17C) share both;
- * AGX2 uses its legacy path and bring-up G18G stays off. */
+ * Native AGX3B (G15/G16/G17P), M5 AGX3C (G17G/G17S/G17C/G17D), and AGX3D
+ * (G18G) all share both; AGX2 uses its legacy path. */
 static inline bool
 agx_chip_agx3_shader_quad_control(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether Vulkan VK_KHR_shader_quad_control / shaderQuadControl is supported

@@ -2311,10 +2311,12 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    }
 
    /* Likewise for a quad ballot, whose witnessed register form takes a 16-bit
-    * predicate. */
+    * predicate (AGX3B and G18G; non-G18G AGX3C encodes boolean immediates
+    * directly via agx3_subgroup_encode_quad_ballot_imm()). */
    if (I->op == AGX_OPCODE_QUAD_BALLOT && ctx->key &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-      I->src[0].type == AGX_INDEX_IMMEDIATE) {
+       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        agx_is_g18g(&ctx->key->dev)) &&
+       I->src[0].type == AGX_INDEX_IMMEDIATE) {
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
       agx_index predicate = agx_temp(ctx, AGX_SIZE_16);
       agx_mov_imm_to(&b, predicate, I->src[0].value);
