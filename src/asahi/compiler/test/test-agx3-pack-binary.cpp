@@ -23394,6 +23394,67 @@ TEST_F(AGX3PackBinary, G18GGradientSampleWithReusedOperandsEncodesCacheHint)
    }
 }
 
+/* G18G 2D/array explicit gradients use the same native operand layout
+ * (X/Y at 16/0, gradients at 4/6/8/10, array layer at 2) and f156=0 encoding
+ * in compute/geometry/TCS stages as in fragment/vertex stages. */
+TEST_F(AGX3PackBinary, G18GComputeGradientSampleEncodes)
+{
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      key.dev.emit_agx3d = true;
+      key.no_stop = true;
+
+      agx_index dst = agx_register(32, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coord = agx_register(32, AGX_SIZE_32);
+      coord.channels_m1 = dim == AGX_DIM_2D_ARRAY ? 2 : 1;
+      coord.discard = true;
+      agx_index grad = agx_register(48, AGX_SIZE_32);
+      grad.channels_m1 = 3;
+      grad.discard = true;
+      agx_index tex = agx_register(0, AGX_SIZE_64);
+      tex.cache = true;
+      agx_index smp = agx_register(16, AGX_SIZE_64);
+      smp.cache = true;
+
+      agx_instr *I = agx_texture_sample_to(
+         b, dst, coord, grad, agx_immediate(0), tex, smp, agx_null(), dim,
+         AGX_LOD_MODE_LOD_GRAD, 15, false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 15;
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 18u);
+
+      struct agx3_tex_sample_desc want = {};
+      want.g18g = true;
+      want.dest = 32;
+      want.coord = AGX3_TEX_G18G_GRADIENT_X;
+      want.width = AGX3_TEX_W32;
+      want.mask = 15;
+      want.texture_kind = AGX3_TEX_OPERAND_REGISTER;
+      want.sampler_kind = AGX3_TEX_OPERAND_REGISTER;
+      want.texture_value = 0;
+      want.sampler_value = 16;
+      want.lod = AGX3_TEX_LOD_GRADIENT;
+      want.array = dim == AGX_DIM_2D_ARRAY;
+      want.slot = 1;
+      want.wait_mask = 1u << 0;
+      want.coord_kill = true;
+      want.final = true;
+      want.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+
+      uint8_t want_bytes[AGX3_TEX_MAX_LENGTH], want_len = 0;
+      ASSERT_TRUE(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &want,
+                                         want_bytes, &want_len));
+      EXPECT_NE(std::search(code.begin(), code.end(), want_bytes,
+                            want_bytes + want_len),
+                code.end());
+   }
+}
+
 /* On G18G, when a trailing 2D immediate-level fragment sample is followed by a
  * quad operation (e.g., icmp_quad_ballot), keep_quad_open keeps the sample
  * nonterminal (f156=0). sample_group_end must stay false so the packer does not

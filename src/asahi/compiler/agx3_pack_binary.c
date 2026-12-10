@@ -16789,8 +16789,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                (agx3_g18g_colour_sample(I) || agx3_g18g_binding_sample(I));
             const bool g18g_query_lod_sample = ctx->key->dev.emit_agx3d &&
                I->query_lod;
-            if (g18g_gradient_sample && ctx->stage != MESA_SHADER_VERTEX &&
-                ctx->stage != MESA_SHADER_FRAGMENT)
+            if (g18g_gradient_sample && ctx->stage != MESA_SHADER_FRAGMENT &&
+                !vertex_sample_stage && !compute_sample_stage)
                AGX3_REFUSE(I);
             if (g18g_gradient_sample || gpu1_fixed_gather ||
                 g18g_colour_level_sample || g18g_query_lod_sample) {
