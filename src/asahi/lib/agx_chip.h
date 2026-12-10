@@ -1758,7 +1758,7 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
 static inline bool
 agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
 }
 
 /*
@@ -1775,15 +1775,14 @@ agx_chip_uses_shade_model_5(enum agx_chip chip)
    return agx_chip_hal300_path(chip);
 }
 
-/* Whether Borealis exposes VK_EXT_memory_budget (sysinfo-based heap usage and
- * budget reporting). Qualified on native AGX3 (G15/G16/G17P), M5
- * (G17G/G17S/G17C/G17D), G18G (M6), and G13G (M1); other AGX2 parts stay off
- * until verified on their hardware. */
+/* Whether Borealis exposes stippledBresenhamLines and
+ * extendedDynamicState3LineStippleEnable (software line-stipple lowering via
+ * hk_line_stipple_mode()). Qualified on native AGX3 (G15/G16/G17P), M5
+ * (G17G/G17S/G17C/G17D), and G18G (M6); AGX2 stays off until verified. */
 static inline bool
-agx_chip_has_memory_budget(enum agx_chip chip)
+agx_chip_has_line_stipple(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
-          chip == AGX_CHIP_G13G;
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
 }
 
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */
