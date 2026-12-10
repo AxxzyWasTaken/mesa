@@ -1849,7 +1849,8 @@ agx_chip_uses_shade_model_5(enum agx_chip chip)
 static inline bool
 agx_chip_has_line_stipple(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes 64-bit float shared-memory atomics
