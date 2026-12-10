@@ -210,6 +210,9 @@ struct agx_fs_prolog_key {
    /* Need to lower desktop OpenGL polygon stipple */
    bool polygon_stipple;
 
+   /* Need to lower Vulkan stippled Bresenham lines */
+   bool line_stipple;
+
    /* If we discard, whether we need to run Z/S tests */
    bool run_zs_tests;
 

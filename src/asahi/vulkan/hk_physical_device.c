@@ -697,7 +697,7 @@ hk_get_device_features(
       .bresenhamLines = true,
       .smoothLines = false,
       .stippledRectangularLines = false,
-      .stippledBresenhamLines = false,
+      .stippledBresenhamLines = agx_chip_native_or_m5(dev->chip),
       .stippledSmoothLines = false,
 
       /* VK_KHR_maintenance5 */
@@ -885,7 +885,7 @@ hk_get_device_features(
          supported_extensions->EXT_blend_operation_advanced,
       .extendedDynamicState3ProvokingVertexMode = true,
       .extendedDynamicState3LineRasterizationMode = true,
-      .extendedDynamicState3LineStippleEnable = false,
+      .extendedDynamicState3LineStippleEnable = agx_chip_native_or_m5(dev->chip),
       .extendedDynamicState3DepthClipNegativeOneToOne =
          supported_extensions->EXT_depth_clip_control,
       .extendedDynamicState3ViewportWScalingEnable = false,
