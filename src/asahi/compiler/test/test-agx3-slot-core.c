@@ -778,6 +778,44 @@ check_stack_retire_before_cf(struct agx3_slot_result *r)
    }
 }
 
+/* A threadgroup store (local_store) first retires the before_local_store
+ * generations still in flight; an unflagged load does not delay it, and the
+ * tracking survives an if/else join. */
+static void
+check_local_store_after_stack(struct agx3_slot_result *r)
+{
+   for (int flagged = 0; flagged < 2; ++flagged) {
+      struct agx3_slot_instr spill = ld(AGX3_SLOT_TPS_TOKEN_BASE + 8);
+      struct agx3_slot_instr store = st(20);
+      spill.before_local_store = flagged;
+      store.local_store = true;
+      struct agx3_slot_instr p[] = {spill, alu(22, 2, 2), store};
+      CHECK(agx3_slot_assign(p, 3, 8, r));
+      CHECK(r[2].wait_mask == (flagged ? (uint16_t)(1u << (r[0].slot - 1)) : 0));
+   }
+
+   {
+      /* device load in an arm, threadgroup store after the pop */
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0),
+                             load = ld(10), store = st(20);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      load.before_local_store = true;
+      store.local_store = true;
+      struct agx3_slot_instr p[] = {open, load, other, close, store};
+      CHECK(agx3_slot_assign(p, 5, 8, r));
+      CHECK(r[4].wait_mask == (uint16_t)(1u << (r[1].slot - 1)));
+   }
+
+   {
+      struct agx3_slot_instr bad = alu(10, 2, 2);
+      bad.before_local_store = true;
+      CHECK(!agx3_slot_assign(&bad, 1, 8, r));
+   }
+}
+
 int main(void)
 {
    struct agx3_slot_result r[64];
@@ -2012,6 +2050,7 @@ int main(void)
    }
 
    check_stack_retire_before_cf(r);
+   check_local_store_after_stack(r);
    check_load_ordering();
    check_texture_read_ordering();
    check_texture_read_loops();

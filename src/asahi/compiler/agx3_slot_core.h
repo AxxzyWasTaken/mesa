@@ -156,6 +156,17 @@ struct agx3_slot_instr {
     * passed when the boundaries drained (mesa#2029). Where none is in
     * flight, the joins keep other results in flight as before. */
    bool retire_before_cf;
+   /* This asynchronous instruction completes before a later threadgroup
+    * store issues. Set on AGX3B for stack (thread-private storage) loads and
+    * stores, the TPS reload of a returned G17P atomic, and device loads. On
+    * G16G, a threadgroup store issued while one of them was still in flight
+    * intermittently left wrong data in threadgroup memory under forced
+    * spilling. Retiring them before each such store cleared it; draining at
+    * barriers, branches or threadgroup loads did not (mesa#2338). */
+   bool before_local_store;
+   /* A threadgroup store: it first retires every before_local_store
+    * generation still in flight. */
+   bool local_store;
    /* Selected sources read through completion, independently of ordinary
     * issue-time GPR inputs, so a later write of one waits for this
     * instruction. Native SMP uses this for its staging group, and AGX3C for

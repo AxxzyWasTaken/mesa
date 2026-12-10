@@ -14782,6 +14782,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          e->retire_before_cf = I->op == AGX_OPCODE_STACK_LOAD ||
                                I->op == AGX_OPCODE_STACK_STORE ||
                                g17p_returned_atomic;
+         /* On AGX3B a threadgroup store waits for the stack accesses and
+          * device loads still in flight (agx3_slot_instr::local_store). */
+         e->before_local_store = enc == AGX_ISA_ENCODING_AGX3B &&
+                                 (I->op == AGX_OPCODE_STACK_LOAD ||
+                                  I->op == AGX_OPCODE_STACK_STORE ||
+                                  g17p_returned_atomic ||
+                                  I->op == AGX_OPCODE_DEVICE_LOAD);
+         e->local_store = enc == AGX_ISA_ENCODING_AGX3B &&
+                          I->op == AGX_OPCODE_LOCAL_STORE;
          if ((I->op == AGX_OPCODE_STACK_LOAD ||
               I->op == AGX_OPCODE_STACK_STORE) &&
              !agx3_append_static_spill_tokens(I, e, enc)) {
