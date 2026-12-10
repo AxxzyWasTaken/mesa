@@ -174,6 +174,9 @@ struct ra_ctx {
    /* SSA values read by G17P's seven-bit texture COPY/CEM source fields. */
    BITSET_WORD *texture_gpr;
 
+   /* Direct-coordinate SSA vectors of G18G TEXTURE_SAMPLE (max base half 60). */
+   BITSET_WORD *g18g_sample_coord_gpr;
+
    /* SSA values read by G17P's 192-half f32log2 operand domain. */
    BITSET_WORD *log2_gpr;
 
@@ -597,12 +600,14 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
        ra_class_for_index(I->dest[d]) == RA_GPR &&
        BITSET_TEST(rctx->texture_gpr, I->dest[d].value))
       limit = MIN2(limit, 128);
-   /* The G18G stream packer accepts direct coordinate bases through half
-    * 60. Keep the complete coordinate vector in the low bank, including
-    * after an overlapping TEX destination evicts a still-live value. */
+   /* The G18G sample packer accepts direct coordinate bases through half 60
+    * (whereas G18G TEXTURE_LOAD and IMAGE_LOAD always stage coordinates from
+    * the seven-bit 128-half COPY bank). Keep sample coordinate vectors in the
+    * low 64-half bank, including after an overlapping TEX destination evicts a
+    * still-live value. */
    if (agx_is_g18g(&rctx->shader->key->dev) &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
-       BITSET_TEST(rctx->texture_gpr, I->dest[d].value))
+       BITSET_TEST(rctx->g18g_sample_coord_gpr, I->dest[d].value))
       limit = MIN2(limit, 64);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
@@ -628,12 +633,6 @@ dest_minimum(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
    return 0;
 }
 
-static unsigned
-ssa_texture_gpr_limit(const struct ra_ctx *rctx)
-{
-   return agx_is_g18g(&rctx->shader->key->dev) ? 64 : 128;
-}
-
 static bool
 ssa_has_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
 {
@@ -654,8 +653,8 @@ ssa_has_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
    const unsigned bound = rctx->bound[RA_GPR];
    return (agx3b && BITSET_TEST(rctx->low_gpr, ssa) &&
            bound > rctx->tile_gpr_limit) ||
-          (BITSET_TEST(rctx->texture_gpr, ssa) &&
-           bound > ssa_texture_gpr_limit(rctx)) ||
+          (BITSET_TEST(rctx->texture_gpr, ssa) && bound > 128) ||
+          (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa) && bound > 64) ||
           (agx3b && BITSET_TEST(rctx->log2_gpr, ssa) && bound > 192) ||
           BITSET_TEST(rctx->high_gpr, ssa);
 }
@@ -673,7 +672,9 @@ ssa_bank_range(const struct ra_ctx *rctx, unsigned ssa, unsigned *floor,
    if (agx3b && BITSET_TEST(rctx->low_gpr, ssa))
       *limit = MIN2(*limit, rctx->tile_gpr_limit);
    if (BITSET_TEST(rctx->texture_gpr, ssa))
-      *limit = MIN2(*limit, ssa_texture_gpr_limit(rctx));
+      *limit = MIN2(*limit, 128);
+   if (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa))
+      *limit = MIN2(*limit, 64);
    if (agx3b && BITSET_TEST(rctx->log2_gpr, ssa))
       *limit = MIN2(*limit, 192);
 }
@@ -690,8 +691,8 @@ ssa_has_binding_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
 
    return (agx3b && BITSET_TEST(rctx->low_gpr, ssa) &&
            bound > rctx->tile_gpr_limit) ||
-          (BITSET_TEST(rctx->texture_gpr, ssa) &&
-           bound > ssa_texture_gpr_limit(rctx)) ||
+          (BITSET_TEST(rctx->texture_gpr, ssa) && bound > 128) ||
+          (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa) && bound > 64) ||
           (agx3b && BITSET_TEST(rctx->log2_gpr, ssa) && bound > 192) ||
           BITSET_TEST(rctx->high_gpr, ssa);
 }
@@ -4556,7 +4557,7 @@ agx_ra(agx_context *ctx)
       ALIGN_POT((size_t)alloc * sizeof(uint16_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
-      8u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
+      9u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
    uint64_t ra_stack_slab[16384 / sizeof(uint64_t)];
    uint8_t *ra_slab = ra_slab_bytes <= sizeof(ra_stack_slab)
                          ? (uint8_t *)ra_stack_slab
@@ -4582,6 +4583,7 @@ agx_ra(agx_context *ctx)
    BITSET_WORD *visited = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *low_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *texture_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *g18g_sample_coord_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *log2_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *high_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *tex_low128 = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
@@ -5009,15 +5011,22 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* G18G has its own direct-coordinate bound. Mark the SSA web so a
-       * low TEX destination cannot relocate its still-live coordinates
-       * into an unencodable high bank. Other operands keep their limits. */
-      if (agx_is_g18g(&ctx->key->dev) &&
-          (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-           I->op == AGX_OPCODE_TEXTURE_LOAD ||
-           I->op == AGX_OPCODE_IMAGE_LOAD) &&
-          I->src[0].type == AGX_INDEX_NORMAL)
-         BITSET_SET(texture_gpr, I->src[0].value);
+      /* G18G TEXTURE_SAMPLE has a 64-half direct-coordinate bound (max base
+       * half 60); mark its coordinate SSA web separately so a low TEX
+       * destination cannot relocate still-live sample coordinates above half
+       * 60. G18G TEXTURE_LOAD and IMAGE_LOAD always stage coordinates from the
+       * 128-half COPY bank, so keep them in texture_gpr instead. */
+      if (agx_is_g18g(&ctx->key->dev)) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->src[0].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(g18g_sample_coord_gpr, I->src[0].value);
+            BITSET_SET(texture_gpr, I->src[0].value);
+         } else if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                     I->op == AGX_OPCODE_IMAGE_LOAD) &&
+                    I->src[0].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(texture_gpr, I->src[0].value);
+         }
+      }
 
       /* Other sampled coordinates and CEM retain their low-bank source
        * constraints. Gradient scalars and shadow references also remain
@@ -5226,15 +5235,18 @@ agx_ra(agx_context *ctx)
       if (!split_source[ssa])
          continue;
       const bool in_tex = BITSET_TEST(texture_gpr, ssa);
+      const bool in_g18g_sample = BITSET_TEST(g18g_sample_coord_gpr, ssa);
       const bool in_low = BITSET_TEST(low_gpr, ssa);
       const bool in_log2 = BITSET_TEST(log2_gpr, ssa);
       const bool in_t128 = BITSET_TEST(tex_low128, ssa);
-      if (!in_tex && !in_low && !in_log2 && !in_t128)
+      if (!in_tex && !in_g18g_sample && !in_low && !in_log2 && !in_t128)
          continue;
       for (unsigned cur = split_source[ssa]; cur; cur = split_source[cur - 1]) {
          unsigned src = cur - 1;
          if (in_tex)
             BITSET_SET(texture_gpr, src);
+         if (in_g18g_sample)
+            BITSET_SET(g18g_sample_coord_gpr, src);
          if (in_low)
             BITSET_SET(low_gpr, src);
          if (in_log2)
@@ -5318,19 +5330,21 @@ agx_ra(agx_context *ctx)
                   sizeof(BITSET_WORD))
          : NULL;
 
-   BITSET_WORD low_any = 0, tex_any = 0, log2_any = 0, high_any = 0;
+   BITSET_WORD low_any = 0, tex_any = 0, g18g_sample_any = 0, log2_any = 0,
+               high_any = 0;
    for (unsigned w = 0; w < alloc_words; ++w) {
       low_any |= low_gpr[w];
       tex_any |= texture_gpr[w];
+      g18g_sample_any |= g18g_sample_coord_gpr[w];
       log2_any |= log2_gpr[w];
       high_any |= high_gpr[w];
    }
    const bool is_agx3 = agx_isa_is_agx3(ctx->key->dev.encoding);
    const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   const unsigned tex_limit = agx_is_g18g(&ctx->key->dev) ? 64 : 128;
    const bool any_bank_constrained = is_agx3
       ? ((is_agx3b && low_any && max_regs > tile_gpr_limit) ||
-         (tex_any && max_regs > tex_limit) ||
+         (tex_any && max_regs > 128) ||
+         (g18g_sample_any && max_regs > 64) ||
          (is_agx3b && log2_any && max_regs > 192) || high_any != 0)
       : (low_any || tex_any || log2_any || high_any);
 
@@ -5388,6 +5402,7 @@ agx_ra(agx_context *ctx)
          .low_gpr = low_gpr,
          .tile_gpr_limit = tile_gpr_limit,
          .texture_gpr = texture_gpr,
+         .g18g_sample_coord_gpr = g18g_sample_coord_gpr,
          .log2_gpr = log2_gpr,
          .high_gpr = high_gpr,
          .tex_low128 = tex_low128,
