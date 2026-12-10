@@ -35,7 +35,7 @@ static const unsigned all_caps =
    AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |
    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_VARYING_OUTPUT_128 |
    AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_CDM_BATCHED_INDIRECT |
-   AGX_CAP_CDM_PURE_SSBO_WEAK;
+   AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE;
 
 /* Each chip of AGX_CHIPS has exactly one row, and the rows are in its
  * order. */
@@ -263,6 +263,20 @@ test_cdm_pure_ssbo_weak(void)
    }
 }
 
+/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G17C where render-start USC cache
+ * invalidate elision across clean ordered renders has been hardware-qualified;
+ * other M5 chips stay unconditionally invalidated until verified. */
+static void
+test_vdm_usc_inval_elide(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VDM_USC_INVAL_ELIDE) ==
+                    (c == AGX_CHIP_G17C),
+                 c);
+   }
+}
+
 int
 main(void)
 {
@@ -278,6 +292,7 @@ main(void)
    test_varying_output_128();
    test_cdm_batched_indirect();
    test_cdm_pure_ssbo_weak();
+   test_vdm_usc_inval_elide();
 
    if (failures) {
       fprintf(stderr, "agx_chip_caps: %u of %u checks failed\n", failures,

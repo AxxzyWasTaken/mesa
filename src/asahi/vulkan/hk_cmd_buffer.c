@@ -8371,6 +8371,10 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          return false;
       }
 
+      if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+          (agx_vdm_barrier_core_word(dev->dev.chip, admits_inval) &
+           AGX_VDM_BARRIER_CORE_USC_INVAL))
+         cs->agx3_vdm_barrier_ptr = (uint32_t *)map;
       memcpy(map, barrier.bytes, barrier.length);
       map += barrier.length;
       break;
