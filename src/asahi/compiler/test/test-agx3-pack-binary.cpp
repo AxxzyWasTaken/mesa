@@ -23515,3 +23515,58 @@ TEST_F(AGX3PackBinary, G18GFragmentKeepQuadOpenClearsSampleGroupEnd)
                          want_bytes + want_len),
              code.end());
 }
+
+/* On G18G compute/fragment shaders with both texture reads and image writes,
+ * image writes start at AGX3_G18G_READ_STAGING_LIMIT (80). When texture-read
+ * staging reaches past half 80 (e.g. a texelFetch on slot 1 with coord_base
+ * or multiple in-flight reads reaching half 96), agx3_pack_program() must
+ * retry with the image-write floor raised above the read staging extent as
+ * long as the 16-half write bank fits within AGX3_STAGED_WRITE_LIMIT (128). */
+TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   key.dev.emit_agx3d = true;
+   key.no_stop = true;
+
+   /* Issue 6 independent compute 2D explicit-level samples (slots 1..6) with
+    * coord at half 48 (sample_span = 52) alongside a 2D storage image write so
+    * slot 6 reaches half 92 (> AGX3_G18G_READ_STAGING_LIMIT = 80). The first
+    * pass must refuse and report the read staging extent; agx3_pack_program()
+    * must retry with the write floor raised above it and succeed within
+    * AGX3_STAGED_WRITE_LIMIT (128). */
+   agx_index coord = agx_register(48, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   coord.cache = true;
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index dst = agx_register(64 + 8 * i, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *S = agx_texture_sample_to(
+         b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15,
+         false, false, false, AGX_GATHER_NONE, false);
+      S->mask = 15;
+   }
+
+   agx_index data = agx_register(64, AGX_SIZE_32);
+   data.channels_m1 = 3;
+   agx_index wcoord = agx_register(0, AGX_SIZE_32);
+   wcoord.channels_m1 = 1;
+   agx_instr *W = agx_image_write(b, data, wcoord, agx_immediate(0),
+                                  agx_uniform(0, AGX_SIZE_64),
+                                  agx_immediate(0), AGX_DIM_2D, false);
+   W->format = AGX_FORMAT_I32;
+   agx_stop(b);
+
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   EXPECT_FALSE(agx3_pack_binary(b->shader, &bin));
+   EXPECT_GT(b->shader->agx3_g18g_read_staging_end, 80u);
+   EXPECT_EQ(b->shader->agx3_g18g_output_staging_span, 16u);
+
+   util_dynarray_clear(&bin);
+   ASSERT_TRUE(agx3_pack_program(b->shader, &bin)) << agx3_last_pack_refusal();
+   EXPECT_GT(bin.size, 0u);
+   EXPECT_GE(b->shader->agx3_staging_halfs, 92u + 16u);
+   EXPECT_LE(b->shader->agx3_staging_halfs, 128u);
+}

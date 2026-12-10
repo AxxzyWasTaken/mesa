@@ -14311,7 +14311,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       g18g_compact_image_banks ? 0
       : g18g_output_staging_base != 0
          ? g18g_output_staging_base + AGX3_G18G_OUTPUT_STAGING_LIMIT
-      : texture_ops_left != 0                ? AGX3_G18G_READ_STAGING_LIMIT
+      : texture_ops_left != 0
+         ? MAX2(AGX3_G18G_READ_STAGING_LIMIT,
+                ctx->agx3_g18g_output_staging_floor)
       : ctx->stage == MESA_SHADER_VERTEX     ? AGX3_G18G_OUTPUT_STAGING_LIMIT
                                              : 0;
    bool g18g_image_write_placed = false;
@@ -25466,6 +25468,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                                     g18g_other_staging_end);
    } else if (g18g_image_write_placed &&
               g18g_other_staging_end > g18g_image_write_floor) {
+      if (!g18g_output_staging_base) {
+         ctx->agx3_g18g_read_staging_end = g18g_other_staging_end;
+         ctx->agx3_g18g_output_staging_span = 16;
+      }
       if (agx_compiler_debug & (AGX_DBG_SHADERS | AGX_DBG_REFUSE))
          fprintf(stderr, "G18G imgwci refusal: other staging reaches half "
                  "%u, past the image-write banks at %u\n",
