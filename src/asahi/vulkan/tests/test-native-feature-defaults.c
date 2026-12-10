@@ -494,18 +494,18 @@ main(void)
    assert(!agx_chip_has_sparse_image_float32_atomics(AGX_CHIP_G15P));
 
    /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on native
-    * AGX3 (G15/G16/G17P), G17G (M5), and G13G (M1); other AGX2 and HAL300
-    * chips stay off until qualified on their hardware. */
+    * AGX3 (G15/G16/G17P), G17G (M5), G13G (M1), and G18G (M6); other AGX2 and
+    * HAL300 chips stay off until qualified on their hardware. */
    static const enum agx_chip lr_ds_on[] = {
       AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
       assert(agx_chip_has_local_read_depth_stencil(lr_ds_on[i]));
 
    static const enum agx_chip lr_ds_off[] = {
       AGX_CHIP_G14X, AGX_CHIP_G15P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
       assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
