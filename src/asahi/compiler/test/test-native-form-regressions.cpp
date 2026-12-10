@@ -7595,9 +7595,9 @@ TEST(NativeForms, CooperativeMatrixDefaultsFollowTheImplementedEncoding)
       EXPECT_TRUE(agx_chip_cooperative_matrix_supported(chip));
    }
 
-   /* M5 has the AGX3C path; G18G has no cooperative-matrix implementation. */
+   /* M5 has the AGX3C path; G18G has the AGX3D 8x8 matmad path. */
    EXPECT_TRUE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G17G));
-   EXPECT_FALSE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G18G));
+   EXPECT_TRUE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G18G));
 }
 
 /* An AGX3B 2D-array comparison keeps a nonzero constant level or bias in a
