@@ -554,13 +554,14 @@ TEST_F(num_lsb_zero_test, cache_matches_hash_table)
    nir_phi_instr *const phi = nir_phi_instr_create(b->shader);
    nir_def_init(&phi->instr, &phi->def, 1, 32);
 
-   nir_push_loop(b);
+   nir_loop *loop = nir_push_loop(b);
    nir_def *next = nir_iadd_imm(b, &phi->def, 8);
-   nir_pop_loop(b, NULL);
+   nir_pop_loop(b, loop);
 
    nir_phi_instr_add_src(phi, nir_def_block(four), four);
    nir_phi_instr_add_src(phi, nir_def_block(next), next);
-   b->cursor = nir_before_instr(nir_def_instr(next));
+   /* A phi comes first in its block, ahead of the load_const nir_iadd_imm emitted. */
+   b->cursor = nir_before_block(nir_loop_first_block(loop));
    nir_builder_instr_insert(b, &phi->instr);
    nir_def *shifted = nir_ishl_imm(b, nir_channel(b, wide, 6), 3);
 
