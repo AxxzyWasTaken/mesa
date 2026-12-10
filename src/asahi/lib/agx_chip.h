@@ -1601,11 +1601,12 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether a native fragment program may merge triangles across the
  * linker's other merge-disabling cases: memory writes and wide subgroup
- * operations. Shared across all single-die AGX3B and AGX3C parts. */
+ * operations. Shared across all single-die AGX3B, AGX3C, and AGX3D (G18G)
+ * parts. */
 static inline bool
 agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip);
+   return agx_chip_is_agx3_single_die(chip) || chip == AGX_CHIP_G18G;
 }
 
 /* Whether an AGX3 chip supplies the quad ballot/shuffle encodings and
