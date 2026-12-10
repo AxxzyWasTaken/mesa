@@ -16846,7 +16846,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (sample_group_member) {
                assert(sample_group_members_remaining > 0);
                sample_group_end = --sample_group_members_remaining == 0 &&
-                                  ((g17p_sample_group && !keep_quad_open) ||
+                                  !keep_quad_open &&
+                                  (g17p_sample_group ||
                                    (g17g_fragment_group &&
                                     I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
                                     I->src[1].type == AGX_INDEX_IMMEDIATE &&
