@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
 #include "compiler/nir/nir_builder.h"
 #include "util/u_math.h"
 #include "agx_nir.h"
@@ -279,6 +280,18 @@ struct scaled_group {
    nir_scalar neg_items[MAX_LEAVES];
 };
 
+/* Heap-allocated per-pass scratchpad so factor_iadd_tree() keeps a tiny
+ * stack frame even on application threads with 256-512 KB stacks. */
+struct factor_tree_scratch {
+   struct signed_leaf stack[MAX_LEAVES];
+   struct signed_leaf leaves[MAX_LEAVES];
+   struct lin_term terms[MAX_LEAVES];
+   struct var_mul var_muls[MAX_LEAVES];
+   nir_scalar plain_pos[MAX_LEAVES];
+   nir_scalar plain_neg[MAX_LEAVES];
+   struct scaled_group groups[MAX_LEAVES];
+};
+
 static bool
 is_small_pow2(uint64_t f)
 {
@@ -335,7 +348,8 @@ add_lin_term(struct lin_term *terms, unsigned *num_terms,
 }
 
 static bool
-factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
+factor_iadd_tree(nir_builder *b, nir_alu_instr *root,
+                 struct factor_tree_scratch *scratch)
 {
    nir_block *block = root->instr.block;
    const unsigned bit_size = root->def.bit_size;
@@ -343,10 +357,10 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
    const uint64_t sign_bit = UINT64_C(1) << (bit_size - 1);
 
    /* Flatten single-use in-block iadd/isub/imadshl_agx/imsubshl_agx nodes. */
-   struct signed_leaf stack[MAX_LEAVES];
-   struct signed_leaf leaves[MAX_LEAVES];
-   struct lin_term terms[MAX_LEAVES];
-   struct var_mul var_muls[MAX_LEAVES];
+   struct signed_leaf *stack = scratch->stack;
+   struct signed_leaf *leaves = scratch->leaves;
+   struct lin_term *terms = scratch->terms;
+   struct var_mul *var_muls = scratch->var_muls;
    unsigned sp = 0;
    unsigned num_leaves = 0;
    unsigned num_terms = 0;
@@ -550,11 +564,11 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root)
          return false;
    }
 
-   nir_scalar plain_pos[MAX_LEAVES];
-   nir_scalar plain_neg[MAX_LEAVES];
+   nir_scalar *plain_pos = scratch->plain_pos;
+   nir_scalar *plain_neg = scratch->plain_neg;
    unsigned num_plain_pos = 0, num_plain_neg = 0;
 
-   struct scaled_group groups[MAX_LEAVES];
+   struct scaled_group *groups = scratch->groups;
    unsigned num_groups = 0;
 
    for (unsigned i = 0; i < num_terms; ++i) {
@@ -843,6 +857,7 @@ bool
 agx_nir_opt_factor_const_mul(nir_shader *shader)
 {
    bool progress = false;
+   struct factor_tree_scratch *scratch = NULL;
 
    nir_foreach_function_impl(impl, shader) {
       nir_builder b = nir_builder_create(impl);
@@ -857,12 +872,19 @@ agx_nir_opt_factor_const_mul(nir_shader *shader)
             if (list_is_empty(&alu->def.uses) || is_interior_linear(alu))
                continue;
 
-            impl_progress |= factor_iadd_tree(&b, alu);
+            if (!scratch) {
+               scratch = malloc(sizeof(*scratch));
+               if (!scratch)
+                  return progress;
+            }
+
+            impl_progress |= factor_iadd_tree(&b, alu, scratch);
          }
       }
 
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
 
+   free(scratch);
    return progress;
 }

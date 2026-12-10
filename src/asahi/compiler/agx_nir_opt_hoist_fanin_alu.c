@@ -513,7 +513,7 @@ agx_nir_opt_hoist_fanin_alu(nir_shader *shader)
          continue;
 
       bool impl_progress = false;
-      /* Run up to two passes so hoisted packs expose enclosing selection
+      /* Run up to four passes so hoisted packs expose enclosing selection
        * chains whose selector can now hoist together with them. */
       for (unsigned iter = 0; iter < 4; ++iter) {
          if (!hoist_fanin_impl(impl))

@@ -4366,8 +4366,18 @@ agx_ra(agx_context *ctx)
       const unsigned target = ROUND_DOWN_TO(
          MIN2(max_possible_regs, ctx->occupancy_remat_cap),
          ra_file_alignment(ctx));
+      /* Allow AGX3B remat-only occupancy trials up to one 56-half headroom
+       * band above the non-remat estimate (covering repeatable-load and
+       * source-covered ALU evictions that agx_calc_register_demand(true) does
+       * not discount). If the remat-only spiller still falls back to scratch
+       * (ctx->remat_fallback_spilled) or exceeds target, the occupancy_remat_cap
+       * check after agx_spill() sets ctx->ra_failed = true and discards the
+       * trial cleanly without asserting. */
+      const unsigned AGX_OCCUPANCY_REMAT_HEADROOM_HALVES = 56u;
       const unsigned remat_slack_headroom =
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ? 56u : 0u;
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+            ? AGX_OCCUPANCY_REMAT_HEADROOM_HALVES
+            : 0u;
       const unsigned dem_remat = agx_calc_register_demand(ctx, true);
       const bool reject_spilling =
          ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B && spilling;

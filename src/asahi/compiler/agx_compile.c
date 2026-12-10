@@ -7830,7 +7830,8 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             !I->src[0].abs && !I->src[0].neg;
          const bool self_a =
             I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
-            !I->src[0].neg && agx_is_equiv(I->src[0], I->src[1]);
+            !I->src[0].neg && I->src[0].abs == I->src[1].abs &&
+            agx_is_equiv(I->src[0], I->src[1]);
          if (zero_a || self_a) {
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
             const unsigned mul = (self_a ? 1u : 0u) + (1u << I->shift);
