@@ -593,7 +593,6 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
    /* G17P has no legacy USC constant-data upload.  Lower compute, vertex and
@@ -20025,7 +20024,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    if (!any_lr)
       nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
-                            nir_opts, NULL);
+                            nir_opts, NULL, NULL);
 
    /* A fragment shader compiled together with its mesh shader reads the
     * per-primitive records with that mesh shader's record layout. */

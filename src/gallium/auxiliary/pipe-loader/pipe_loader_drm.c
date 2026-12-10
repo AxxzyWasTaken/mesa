@@ -92,6 +92,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
    &lima_driver_descriptor,
    &zink_driver_descriptor,
    &kmsro_driver_descriptor,
+   &qaic_driver_descriptor,
 };
 
 static const struct drm_driver_descriptor *
@@ -242,7 +243,6 @@ pipe_loader_drm_probe_internal(struct pipe_loader_device **devs, int ndev, bool 
       if (j < ndev) {
          devs[j] = dev;
       } else {
-         close(fd);
          dev->ops->release(&dev);
       }
       j++;
@@ -319,7 +319,6 @@ pipe_loader_accel_probe(struct pipe_loader_device **devs, int ndev)
       if (j < ndev) {
          devs[j] = dev;
       } else {
-         close(fd);
          dev->ops->release(&dev);
       }
       j++;
@@ -372,6 +371,9 @@ pipe_loader_get_compatible_render_capable_device_fds(int kms_only_fd, unsigned i
    const char * const drivers[] = {
 #if defined GALLIUM_ASAHI
       AGX_DRM_DRIVER_NAMES,
+#endif
+#if defined GALLIUM_EARTHQAIC
+      "qaic",
 #endif
 #if defined GALLIUM_ETNAVIV
       "etnaviv",
