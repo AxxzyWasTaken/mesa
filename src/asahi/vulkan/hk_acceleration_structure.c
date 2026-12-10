@@ -3096,6 +3096,7 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
           states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
+      states[i].leaf_node_count = 0;
       const VkAccelerationStructureBuildGeometryInfoKHR *info = states[i].build_info;
       uint64_t scratch = info->scratchData.deviceAddress;
       struct leaf_args leaf = {

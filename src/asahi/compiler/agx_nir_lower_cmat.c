@@ -3664,7 +3664,7 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                         impl, glsl_cmat_type(&tile_d), "cmat_wg_red_all");
                      nir_deref_instr *local_d = nir_build_deref_var(&b, local_v);
                      nir_cmat_call_instr *lred = nir_cmat_call_instr_create(
-                        nir, nir_cmat_call_op_reduce, call->callee);
+                        nir, nir_cmat_call_op_reduce, call->callee, NULL);
                      lred->params[0] = nir_src_for_ssa(&local_d->def);
                      lred->params[1] = call->params[1];
                      lred->const_index[0] = flags;
@@ -3696,7 +3696,7 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                            &b, scratch, dst_orig.element_type, nir_imm_int(&b, k));
                         nir_cmat_construct(&b, &pk_d->def, nir_load_deref(&b, rk));
                         nir_cmat_call_instr *fin = nir_cmat_call_instr_create(
-                           nir, nir_cmat_call_op_reduce_finish, call->callee);
+                           nir, nir_cmat_call_op_reduce_finish, call->callee, NULL);
                         fin->params[0] = nir_src_for_ssa(&acc_d->def);
                         fin->params[1] = nir_src_for_ssa(&acc_d->def);
                         fin->params[2] = nir_src_for_ssa(&pk_d->def);
@@ -3727,7 +3727,7 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                         impl, glsl_cmat_type(&local_d_desc), "cmat_wg_red_row");
                      nir_deref_instr *local_d = nir_build_deref_var(&b, local_v);
                      nir_cmat_call_instr *lred = nir_cmat_call_instr_create(
-                        nir, nir_cmat_call_op_reduce, call->callee);
+                        nir, nir_cmat_call_op_reduce, call->callee, NULL);
                      lred->params[0] = nir_src_for_ssa(&local_d->def);
                      lred->params[1] = call->params[1];
                      lred->const_index[0] = flags;
@@ -3771,7 +3771,7 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                            nir_deref_instr *out_d =
                               (k == sg_n - 1) ? dst_deref : acc_d;
                            nir_cmat_call_instr *fin = nir_cmat_call_instr_create(
-                              nir, nir_cmat_call_op_reduce_finish, call->callee);
+                              nir, nir_cmat_call_op_reduce_finish, call->callee, NULL);
                            fin->params[0] = nir_src_for_ssa(&out_d->def);
                            fin->params[1] = nir_src_for_ssa(&acc_d->def);
                            fin->params[2] = nir_src_for_ssa(&pk_d->def);
@@ -3800,7 +3800,7 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                         impl, glsl_cmat_type(&local_d_desc), "cmat_wg_red_col");
                      nir_deref_instr *local_d = nir_build_deref_var(&b, local_v);
                      nir_cmat_call_instr *lred = nir_cmat_call_instr_create(
-                        nir, nir_cmat_call_op_reduce, call->callee);
+                        nir, nir_cmat_call_op_reduce, call->callee, NULL);
                      lred->params[0] = nir_src_for_ssa(&local_d->def);
                      lred->params[1] = call->params[1];
                      lred->const_index[0] = flags;
@@ -3843,7 +3843,7 @@ agx_nir_lower_cmat_workgroup(nir_shader *nir, unsigned *sg_m_out,
                            nir_deref_instr *out_d =
                               (k == sg_m - 1) ? dst_deref : acc_d;
                            nir_cmat_call_instr *fin = nir_cmat_call_instr_create(
-                              nir, nir_cmat_call_op_reduce_finish, call->callee);
+                              nir, nir_cmat_call_op_reduce_finish, call->callee, NULL);
                            fin->params[0] = nir_src_for_ssa(&out_d->def);
                            fin->params[1] = nir_src_for_ssa(&acc_d->def);
                            fin->params[2] = nir_src_for_ssa(&pk_d->def);

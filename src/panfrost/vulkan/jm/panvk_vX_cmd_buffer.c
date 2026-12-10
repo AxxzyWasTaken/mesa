@@ -31,6 +31,7 @@
 #include "pan_props.h"
 #include "pan_samples.h"
 
+#include "poly/geometry.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 
@@ -327,6 +328,54 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
    cmdbuf->cur_batch->event_ops = UTIL_DYNARRAY_INIT;
    assert(cmdbuf->cur_batch);
    return cmdbuf->cur_batch;
+}
+
+VkResult
+panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
+                                   unsigned *job_id)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+
+   /* The first time poly_heap is used in a primary command buffer, we need to
+    * reset the heap bottom position. */
+   if (cmdbuf->state.uses_poly_heap ||
+       cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      *job_id = 0;
+      return VK_SUCCESS;
+   }
+
+   /* Reset the heap bottom and Poly's large-allocation admission counter. */
+   static const unsigned reset_offsets[] = {
+      offsetof(struct poly_heap, bottom),
+      offsetof(struct poly_heap, large_demand),
+   };
+   unsigned prev_job = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(reset_offsets); i++) {
+      struct pan_ptr job =
+         pan_pool_alloc_desc(&cmdbuf->desc_pool.base, WRITE_VALUE_JOB);
+      if (!job.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
+         payload.type = MALI_WRITE_VALUE_TYPE_IMMEDIATE_32;
+         payload.address = panvk_priv_mem_dev_addr(dev->poly_heap.state) +
+            reset_offsets[i];
+         payload.immediate_value = 0;
+      }
+
+      prev_job =
+         pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_WRITE_VALUE, false, false,
+                        prev_job, 0, &job, false);
+      util_dynarray_append(&batch->jobs, job.cpu);
+   }
+
+   *job_id = prev_job;
+
+   cmdbuf->state.uses_poly_heap = true;
+
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
