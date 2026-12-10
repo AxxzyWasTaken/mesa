@@ -530,6 +530,65 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
       ralloc_free(mem);
    }
+
+   /* In-loop spills/fills count 4x against the 48-scalar ceiling at any
+    * positive loop depth so hot-loop spills cannot hide behind ample in-loop
+    * texture ops: 12 in-loop scalar stores or fills (48) pass, 13 (52 > 48)
+    * reject even with 32 in-loop textures. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      /* mode 0: depth-1 stores, mode 1: depth-1 fills, mode 2: depth-2 stores */
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->spill_base_B = 16;
+      ctx->scratch_size_B = 80; /* 64 B RA spill frame (<= 192 B) */
+
+      agx_block *outer = agx_start_block(ctx);
+      util_dynarray_init(&outer->predecessors, outer);
+      outer->index = 0;
+      outer->loop_header = true;
+
+      agx_block *target = outer;
+      if (mode == 2) {
+         agx_block *inner = agx_test_block(ctx);
+         inner->loop_header = true;
+         agx_block_add_successor(outer, inner);
+         agx_block_add_successor(inner, inner);
+         agx_block_add_successor(inner, outer);
+         target = inner;
+      } else {
+         agx_block_add_successor(outer, outer);
+      }
+
+      b->cursor = agx_after_block(target);
+      for (unsigned i = 0; i < 32; ++i) {
+         agx_texture_load_to(b, agx_register(0, AGX_SIZE_32),
+                             agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                             agx_immediate(0), agx_immediate(0),
+                             agx_immediate(0), agx_null(), AGX_DIM_2D,
+                             AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      }
+      for (unsigned i = 0; i < 12; ++i) {
+         if (mode == 1) {
+            agx_stack_load_to(b, agx_register(0, AGX_SIZE_32),
+                              agx_immediate(16), AGX_FORMAT_I32, 0x1);
+         } else {
+            agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
+                            AGX_FORMAT_I32, 0x1);
+         }
+      }
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+
+      if (mode == 1) {
+         agx_stack_load_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
+                           AGX_FORMAT_I32, 0x1); /* 13 * 4 = 52 > 48 */
+      } else {
+         agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
+                         AGX_FORMAT_I32, 0x1); /* 13 * 4 = 52 > 48 */
+      }
+      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
+      ralloc_free(mem);
+   }
 }
 
 /* A program whose spills are excessive at the tight budget but not at the

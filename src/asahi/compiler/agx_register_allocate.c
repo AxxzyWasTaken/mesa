@@ -5580,13 +5580,14 @@ cleanup:
  *    regress +8.7% to +47.9% even on G17C.
  *
  * Reject the optional cap (falling back to the next looser cap, then the
- * whole register file) when the
- * RA spill footprint or scalar spill/fill count exceeds a bounded budget, or
- * when loop-weighted spill/fill traffic outpaces loop-weighted texture ops.
+ * whole register file) when the RA spill footprint or loop-weighted scalar
+ * spill/fill count exceeds a bounded budget, or when loop-weighted spill/fill
+ * traffic outpaces loop-weighted texture ops.
  */
 #define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
 #define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
 #define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
+#define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
 #define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
 
 static uint8_t *
@@ -5748,10 +5749,12 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
                continue;
 
             const unsigned comps = util_bitcount(I->mask);
+            const unsigned scalar_weight =
+               depth ? AGX_SAMPLED_CAP_IN_LOOP_WEIGHT : 1u;
             if (is_store)
-               scalar_spills += comps;
+               scalar_spills += comps * scalar_weight;
             else
-               scalar_fills += comps;
+               scalar_fills += comps * scalar_weight;
             weighted_spill_ops += (uint64_t)comps * weight;
          }
       }
