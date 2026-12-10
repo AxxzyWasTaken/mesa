@@ -20,6 +20,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_atomics.c',
   'agx_nir_lower_shared_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
+  'agx_nir_opt_hoist_fanin_alu.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
   'agx_nir_opt_flatten_loads.c',

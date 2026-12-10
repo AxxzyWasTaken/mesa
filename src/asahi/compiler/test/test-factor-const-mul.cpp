@@ -558,3 +558,279 @@ TEST(FactorConstMul, FuseAllImulAddsDirectRewriteFeedsLaterChainAndPreservesIndi
       ralloc_free(b.shader);
    }
 }
+
+TEST(FactorConstMul, NegByteSignSplitAndImsub)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "factor-neg-byte-sign-split");
+
+   nir_def *v[5];
+   for (unsigned i = 0; i < 5; ++i)
+      v[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                    .range = 4);
+
+   /* Small negative weights (-11, -12, -19) paired with positive weight (6)
+    * and accumulator v[4]. Splitting negative weights into a positive chain
+    * subtracted once avoids 32-bit negative-constant materializations. */
+   nir_def *acc = v[4];
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, v[0], (uint32_t)-11));
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, v[1], (uint32_t)-12));
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, v[2], 6u));
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, v[3], (uint32_t)-19));
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_factor_const_mul(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "factor-neg-byte-sign-split");
+
+   /* Every remaining constant imul multiplier must fit in unsigned 8-bit. */
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_imul)
+               continue;
+            for (unsigned s = 0; s < 2; ++s) {
+               if (nir_src_is_const(alu->src[s].src)) {
+                  uint32_t c = nir_alu_src_as_uint(alu->src[s]);
+                  EXPECT_LE(c, 255u);
+               }
+            }
+         }
+      }
+   }
+   EXPECT_GE(count_alu_op(b.shader, nir_op_isub), 1u);
+
+   const uint32_t cases[][5] = {
+      {0u, 0u, 0u, 0u, 0u},
+      {1u, 2u, 3u, 4u, 5u},
+      {127u, 255u, 1024u, 65535u, 42u},
+      {0xffffffffu, 0x80000001u, 0x12345678u, 0x9abcdef0u, 0x7fffffffu},
+   };
+   for (const auto &vals : cases) {
+      uint32_t expected = vals[4] + vals[0] * (uint32_t)-11 +
+                          vals[1] * (uint32_t)-12 + vals[2] * 6u +
+                          vals[3] * (uint32_t)-19;
+      EXPECT_EQ(eval_push_const_u32(b.shader, vals, 5), expected);
+   }
+
+   ralloc_free(b.shader);
+}
+
+TEST(FactorConstMul, FlattensNestedImadshlAndImsubshl)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "factor-flatten-imadshl");
+
+   nir_def *v[4];
+   for (unsigned i = 0; i < 4; ++i)
+      v[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                    .range = 4);
+
+   /* Nested imadshl_agx / imsubshl_agx subtrees with repeated factor 37 and
+    * negative-byte factors (-13, -17) should flatten and factor cleanly. */
+   nir_def *lhs = nir_imadshl_agx(&b, v[0], nir_imm_int(&b, 37),
+                                  nir_imul_imm(&b, v[1], (uint32_t)-13),
+                                  nir_imm_int(&b, 0));
+   nir_def *rhs = nir_imsubshl_agx(&b, v[2], nir_imm_int(&b, 37),
+                                   nir_imul_imm(&b, v[3], 17u),
+                                   nir_imm_int(&b, 0));
+   nir_def *root = nir_iadd(&b, lhs, rhs);
+   nir_store_global(&b, root, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_factor_const_mul(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "factor-flatten-imadshl");
+
+   /* v[0]*37 + v[2]*37 factored into a single multiply by 37, plus 13 and 17. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 3u);
+
+   const uint32_t cases[][4] = {
+      {0u, 0u, 0u, 0u},
+      {5u, 7u, 11u, 13u},
+      {0xffffffffu, 0x80000001u, 0x13579bdfu, 0x2468ace0u},
+   };
+   for (const auto &vals : cases) {
+      uint32_t lhs_e = vals[0] * 37u + vals[1] * (uint32_t)-13;
+      uint32_t rhs_e = vals[2] * 37u - vals[3] * 17u;
+      EXPECT_EQ(eval_push_const_u32(b.shader, vals, 4), lhs_e + rhs_e);
+   }
+
+   ralloc_free(b.shader);
+}
+
+TEST(FactorConstMul, FuseAllImulAddsLargeConstAddend)
+{
+   /* Case 1: multi-use imul with >255 constant addend fuses into imadshl_agx
+    * because >255 already needs a register materialization. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fuse-imul-large-const");
+
+      nir_def *a = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *d = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+
+      nir_def *prod = nir_imul_imm(&b, a, 37);
+      nir_def *u0 = nir_iadd_imm(&b, prod, 1024);
+      nir_def *u1 = nir_iadd(&b, prod, d);
+      nir_store_global(&b, nir_ixor(&b, u0, u1), nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_fuse_all_imul_adds(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_imadshl_agx), 2u);
+      nir_validate_shader(b.shader, "fuse-imul-large-const");
+
+      const uint32_t vals[2] = {17u, 0x12345678u};
+      uint32_t p = vals[0] * 37u;
+      EXPECT_EQ(eval_push_const_u32(b.shader, vals, 2), (p + 1024u) ^ (p + vals[1]));
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: multi-use imul with <=255 constant addend stays unfused so it
+    * keeps the cheaper immediate iadd rather than duplicating imad. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fuse-imul-small-const-skip");
+
+      nir_def *a = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *d = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+
+      nir_def *prod = nir_imul_imm(&b, a, 37);
+      nir_def *u0 = nir_iadd_imm(&b, prod, 16);
+      nir_def *u1 = nir_iadd(&b, prod, d);
+      nir_store_global(&b, nir_ixor(&b, u0, u1), nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_fuse_all_imul_adds(b.shader));
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 1u);
+      nir_validate_shader(b.shader, "fuse-imul-small-const-skip");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(HoistFaninAlu, HoistsDeferredPackConeOutOfLateBlock)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-fanin-pack");
+
+   nir_def *v[5];
+   for (unsigned i = 0; i < 5; ++i)
+      v[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                    .range = 4);
+
+   /* Entry block computes 4 values that stay live across an intervening branch. */
+   nir_def *p0 = nir_iand_imm(&b, v[0], 0xff);
+   nir_def *p1 = nir_iand_imm(&b, v[1], 0xff);
+   nir_def *p2 = nir_iand_imm(&b, v[2], 0xff);
+   nir_def *p3 = nir_iand_imm(&b, v[3], 0xff);
+   nir_def *cond = nir_ine_imm(&b, v[4], 0);
+
+   /* Intervening branch so the merge block is strictly dominated by entry. */
+   nir_push_if(&b, cond);
+   nir_store_global(&b, v[4], nir_imm_int64(&b, 16), .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   /* Late block packs all 4 values (8 halves) into a single 32-bit word
+    * (2 halves): net live-range savings of 6 halves >= 2. */
+   nir_def *packed = nir_ior(
+      &b, nir_ior(&b, p0, nir_ishl_imm(&b, p1, 8)),
+      nir_ior(&b, nir_ishl_imm(&b, p2, 16), nir_ishl_imm(&b, p3, 24)));
+   nir_store_global(&b, packed, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_block *entry = nir_start_block(impl);
+   nir_instr *packed_instr = nir_def_instr(packed);
+   EXPECT_NE(packed_instr->block, entry);
+
+   EXPECT_TRUE(agx_nir_opt_hoist_fanin_alu(b.shader));
+   nir_validate_shader(b.shader, "hoist-fanin-pack");
+   EXPECT_EQ(packed_instr->block, entry);
+
+   ralloc_free(b.shader);
+}
+
+TEST(HoistFaninAlu, SkipsNonReducingAndLoopCones)
+{
+   /* Case 1: 1-to-1 ALU (0 net half reduction) must not hoist. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-fanin-skip-1to1");
+
+      nir_def *v0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *v1 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+
+      nir_push_if(&b, nir_ine_imm(&b, v1, 0));
+      nir_def *r = nir_iadd_imm(&b, v0, 7);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_hoist_fanin_alu(b.shader));
+      nir_validate_shader(b.shader, "hoist-fanin-skip-1to1");
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: fan-in inside a loop must never be hoisted across loop headers. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist-fanin-skip-loop");
+
+      nir_def *v[4];
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                       .range = 4);
+
+      nir_loop *loop = nir_push_loop(&b);
+      (void)loop;
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, v[0], v[1]),
+                              nir_iadd(&b, v[2], v[3]));
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_hoist_fanin_alu(b.shader));
+      nir_validate_shader(b.shader, "hoist-fanin-skip-loop");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(FactorConstMul, Agx3bEndToEndWideningAndNegWeights)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b-e2e-neg-weights");
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *v[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *addr = nir_iadd_imm(&b, base, i * 4);
+      v[i] = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   }
+
+   /* Mix signed 16-bit half inputs (widening IMAD + shifted half IADD) with
+    * small negative constant weights to exercise the full AGX3B pipeline. */
+   nir_def *h0 = nir_i2i32(&b, nir_u2u16(&b, v[0]));
+   nir_def *h1 = nir_i2i32(&b, nir_u2u16(&b, v[1]));
+   nir_def *acc = nir_iadd(&b, nir_imul_imm(&b, h0, (uint32_t)-11),
+                           nir_imul_imm(&b, h1, (uint32_t)-12));
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, v[2], 37u));
+   acc = nir_iadd(&b, acc, nir_ishl_imm(&b, h0, 2));
+   acc = nir_iadd(&b, acc, v[3]);
+   nir_store_global(&b, acc, base, .align_mul = 4);
+
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 8;
+   key.no_preamble = true;
+
+   agx_preprocess_nir(b.shader);
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.binary_size, 4u);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   EXPECT_EQ(part.info.stats.fills, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}

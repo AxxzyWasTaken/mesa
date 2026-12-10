@@ -23894,6 +23894,62 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    if (!retry_remat)
       return true;
 
+   /* If an AGX3B shader still spills to scratch, try hoisting pure
+    * side-effect-free fan-in ALU cones out of late blocks (e.g. deferred
+    * packing or selection chains that keep many inputs live across the
+    * shader). Accept only when spills or scratch strictly drop without
+    * regressing occupancy or scoreboard/instruction bounds. */
+   nir_shader *hoist_nir = NULL;
+   if (agx3b_main && impl->function->is_entrypoint &&
+       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0)) {
+      nir_shader *cand_nir = nir_shader_clone(NULL, nir);
+      if (cand_nir && agx_nir_opt_hoist_fanin_alu(cand_nir)) {
+         nir_function_impl *cand_impl = nir_shader_get_entrypoint(cand_nir);
+         struct util_dynarray trial = {0};
+         bool ok = true;
+         if (prefix) {
+            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+            ok = data != NULL;
+            if (ok)
+               memcpy(data, binary->data, prefix);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         ok = ok && agx_compile_function_nir(
+            cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_TIGHT, opt_select_shifted_half, &shifted, 0, false,
+            selected_sched_mode, hoist_loads);
+         const bool take_hoist =
+            ok && agx_m5_sampled_sched_better(out, &info) &&
+            (!m5_fragment ||
+             info.stats.texture_operations == out->stats.texture_operations);
+         if (take_hoist) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            hoist_nir = cand_nir;
+            nir = cand_nir;
+            impl = cand_impl;
+         } else {
+            util_dynarray_fini(&trial);
+            char *buf = agx_refusal_buffer(false);
+            if (buf)
+               memcpy(buf, refusal, strlen(refusal) + 1);
+            ralloc_free(cand_nir);
+         }
+      } else {
+         ralloc_free(cand_nir);
+      }
+   }
+
    const unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
 
    /* Allow one follow-up occupancy step when a tier-lift trial succeeds. */
@@ -24091,6 +24147,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          break;
    }
 
+   ralloc_free(hoist_nir);
    return true;
 }
 
