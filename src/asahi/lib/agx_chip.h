@@ -1293,13 +1293,13 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
  * multisampled texture descriptor and write via a linear 2D buffer PBE paired
  * with the AGX2 PBE words 4/5 or Gen9/Gen10 software tile-geometry sideband
  * (atomic_sw + aligned width and sample layer stride). Qualified on native
- * AGX3 (G15/G16/G17P), G17G (M5), and G13G (M1); other AGX2 and HAL300 chips
- * (G17S/C/D, G18G) stay off until qualified on their hardware. */
+ * AGX3 (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
+ * HAL300 chips (G17S/C/D) stay off until qualified on their hardware. */
 static inline bool
 agx_chip_has_storage_image_multisample(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
-          chip == AGX_CHIP_G13G;
+          chip == AGX_CHIP_G18G || chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_conditional_rendering (predicated graphics

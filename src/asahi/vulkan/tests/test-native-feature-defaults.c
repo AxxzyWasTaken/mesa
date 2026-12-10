@@ -200,11 +200,11 @@ main(void)
 
    /* Multisampled storage images use the AGX2 PBE words 4/5 or Gen9/Gen10
     * linear buffer PBE and tile-geometry sideband on native AGX3
-    * (G15/G16/G17P), G17G (M5), and G13G (M1); other AGX2 and HAL300 chips
-    * (G17S/C/D, G18G) stay off until qualified on their hardware. */
+    * (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
+    * HAL300 chips (G17S/C/D) stay off until qualified on their hardware. */
    static const enum agx_chip native_ms_storage_chips[] = {
       AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(native_ms_storage_chips); ++i)
       assert(agx_chip_has_storage_image_multisample(native_ms_storage_chips[i]));
@@ -213,7 +213,6 @@ main(void)
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17S));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17C));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17D));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G18G));
 
    /* VK_EXT_conditional_rendering is enabled on native AGX3 (G15/G16/G17P),
     * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
