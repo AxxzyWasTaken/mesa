@@ -297,7 +297,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_border_color_swizzle = true,
       .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps = true,
-      .EXT_conditional_rendering = native_agx3,
+      .EXT_conditional_rendering = native_agx3 || dev->chip == AGX_CHIP_G18G,
       .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
@@ -323,7 +323,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_external_memory_dma_buf = true,
       .EXT_external_memory_host = agx_has_host_import(dev),
       .EXT_fragment_shader_interlock =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip),
+         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip) ||
+         dev->chip == AGX_CHIP_G18G,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -342,7 +343,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
-      .EXT_memory_budget = native_agx3,
+      .EXT_memory_budget = native_agx3 || dev->chip == AGX_CHIP_G18G,
       .EXT_memory_priority = agx_has_residency_control(dev),
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
@@ -403,8 +404,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
        * views reuse the existing multi-plane descriptor, is_array lowering,
        * and 10/12-bit plane UNORM range restoration paths gated by
-       * agx_chip_has_packed_ycbcr() (native AGX3 and M5); AGX2 and G18G stay
-       * off until qualified on their hardware. */
+       * agx_chip_has_packed_ycbcr() (native AGX3, M5, and G18G); AGX2 stays
+       * off until qualified on its hardware. */
       .EXT_ycbcr_2plane_444_formats = agx_chip_has_packed_ycbcr(dev->chip),
       .EXT_ycbcr_image_arrays = agx_chip_has_packed_ycbcr(dev->chip),
       .EXT_zero_initialize_device_memory = true,
@@ -1632,7 +1633,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderDenormPreserveFloat64 = false,
       /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep AGX2
        * and unverified targets off until qualified on their hardware. */
-      .shaderDenormFlushToZeroFloat16 = agx_chip_native_or_m5(dev->chip),
+      .shaderDenormFlushToZeroFloat16 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
@@ -1644,11 +1646,13 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderRoundingModeRTEFloat32 = true,
       .shaderRoundingModeRTEFloat64 = false,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
-       * AGX2 and G18G off until qualified on their hardware. */
-      .shaderRoundingModeRTZFloat16 = agx_chip_native_or_m5(dev->chip),
+       * AGX2 off until qualified on its hardware. */
+      .shaderRoundingModeRTZFloat16 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
       /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
-       * AGX2 and G18G off until qualified on their hardware. */
-      .shaderRoundingModeRTZFloat32 = agx_chip_native_or_m5(dev->chip),
+       * AGX2 off until qualified on its hardware. */
+      .shaderRoundingModeRTZFloat32 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,
