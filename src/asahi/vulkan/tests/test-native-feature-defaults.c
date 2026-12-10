@@ -120,7 +120,7 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_feedback_loop_dynamic_state(elide_chips[i]));
    assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G18G));
-   assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13G));
+   assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13G));
    assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G14X));
 
    /* NIR-lowered VK_EXT_depth_clip_control is enabled across AGX2, native

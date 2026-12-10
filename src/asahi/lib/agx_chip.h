@@ -1208,7 +1208,8 @@ agx_chip_elide_app_dispatch_barrier(enum agx_chip chip)
 static inline bool
 agx_chip_has_feedback_loop_dynamic_state(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
 }
 
 /* Whether VK_EXT_depth_clip_control (and
