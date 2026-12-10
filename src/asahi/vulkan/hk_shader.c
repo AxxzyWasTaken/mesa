@@ -8,6 +8,7 @@
  */
 #include "hk_early_reject.h"
 #include "hk_shader.h"
+#include "hk_vertex_scratch.h"
 #include "hk_nir_loop_bound.h"
 #include "hk_compute_pair.h"
 #include "hk_identity_copy4.h"
@@ -14689,7 +14690,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                                  !shader->info.agx3_storage_image.write_only,
       .dev = agx_gather_device_key(&dev->dev),
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
-      .has_scratch = !nir->info.internal,
+      .has_scratch = !nir->info.internal &&
+                     !hk_vertex_program_lacks_scratch(
+                        nir->info.stage, sw_stage,
+                        hk_queue_lacks_vertex_scratch(&dev->dev)),
       .max_scratch_B = max_scratch_B,
       .optional_spills =
          !nir->info.internal && sw_stage == MESA_SHADER_COMPUTE &&

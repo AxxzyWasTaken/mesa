@@ -213,6 +213,12 @@ if with_tests
       dependencies : [idep_nir, idep_mesautil]),
     suite : ['asahi'])
 
+  test('hk_vertex_scratch',
+    executable('hk_vertex_scratch_test',
+      files('tests/test-hk-vertex-scratch.c'),
+      include_directories : [include_directories('.'), inc_include, inc_src]),
+    suite : ['asahi'])
+
   test('hk_fragment_main_tests',
     executable('hk_fragment_main_tests_test',
       files('tests/test-hk-fragment-main-tests.c'),
