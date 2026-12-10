@@ -407,7 +407,7 @@ hk_get_device_extensions(const struct agx_device *dev,
        * agx_chip_has_packed_ycbcr() (native AGX3, M5, and G18G); AGX2 stays
        * off until qualified on its hardware. */
       .EXT_ycbcr_2plane_444_formats = agx_chip_has_packed_ycbcr(dev->chip),
-      .EXT_ycbcr_image_arrays = agx_chip_has_packed_ycbcr(dev->chip),
+      .EXT_ycbcr_image_arrays = agx_chip_has_ycbcr_image_arrays(dev->chip),
       .EXT_zero_initialize_device_memory = true,
       .GOOGLE_decorate_string = true,
 #ifdef HK_USE_WSI_PLATFORM
