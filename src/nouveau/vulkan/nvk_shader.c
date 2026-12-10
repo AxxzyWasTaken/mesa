@@ -229,6 +229,63 @@ nvk_populate_fs_key(struct nak_fs_key *key,
       key->force_sample_shading = true;
 }
 
+static bool
+ial_index_matches(uint8_t att_index, unsigned var_index, unsigned var_len)
+{
+   if (att_index == MESA_VK_ATTACHMENT_UNUSED)
+      return false;
+
+   if (att_index == MESA_VK_ATTACHMENT_NO_INDEX)
+      return var_index == NIR_VARIABLE_NO_INDEX;
+
+   return var_index != NIR_VARIABLE_NO_INDEX &&
+          att_index >= var_index && att_index < var_index + var_len;
+}
+
+/* Returns true if the fragment shader may read the depth or stencil
+ * attachment as an input attachment.
+ *
+ * With dynamic rendering local read (and with legacy render passes that read
+ * the depth/stencil attachment as an input attachment), such a read must see
+ * the value from before the current fragment.  With early Z, the hardware
+ * would already have written the new depth or stencil value.  When the input
+ * attachment map isn't known at compile time (shader objects), any input
+ * attachment may be the depth/stencil attachment.
+ */
+static bool
+nvk_fs_may_read_zs_input_attachment(const nir_shader *nir,
+                                    const struct vk_graphics_pipeline_state *state)
+{
+   if (state != NULL && state->rp != NULL &&
+       vk_render_pass_state_has_attachment_info(state->rp) &&
+       !(state->rp->attachments & (MESA_VK_RP_ATTACHMENT_DEPTH_BIT |
+                                   MESA_VK_RP_ATTACHMENT_STENCIL_BIT)))
+      return false;
+
+   nir_foreach_variable_with_modes(var, nir, nir_var_image | nir_var_uniform) {
+      const struct glsl_type *type = glsl_without_array(var->type);
+      if (!glsl_type_is_image(type) && !glsl_type_is_texture(type) &&
+          !glsl_type_is_sampler(type))
+         continue;
+
+      const enum glsl_sampler_dim dim = glsl_get_sampler_dim(type);
+      if (dim != GLSL_SAMPLER_DIM_SUBPASS &&
+          dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
+         continue;
+
+      if (state == NULL || state->ial == NULL)
+         return true;
+
+      const unsigned len =
+         glsl_type_is_array(var->type) ? glsl_get_aoa_size(var->type) : 1;
+      if (ial_index_matches(state->ial->depth_att, var->data.index, len) ||
+          ial_index_matches(state->ial->stencil_att, var->data.index, len))
+         return true;
+   }
+
+   return false;
+}
+
 static void
 nvk_hash_state(struct vk_physical_device *device,
                const struct vk_graphics_pipeline_state *state,
@@ -250,6 +307,18 @@ nvk_hash_state(struct vk_physical_device *device,
       if (state->ms && state->ms->sample_shading_enable) {
          _mesa_blake3_update(&blake3_ctx, &state->ms->min_sample_shading,
                              sizeof(state->ms->min_sample_shading));
+      }
+
+      /* nvk_fs_may_read_zs_input_attachment() depends on these */
+      if (state->ial) {
+         _mesa_blake3_update(&blake3_ctx, &state->ial->depth_att,
+                             sizeof(state->ial->depth_att));
+         _mesa_blake3_update(&blake3_ctx, &state->ial->stencil_att,
+                             sizeof(state->ial->stencil_att));
+      }
+      if (state->rp) {
+         _mesa_blake3_update(&blake3_ctx, &state->rp->attachments,
+                             sizeof(state->rp->attachments));
       }
    }
    _mesa_blake3_final(&blake3_ctx, blake3_out);
@@ -1146,6 +1215,11 @@ nvk_compile_shader(struct nvk_device *dev,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   /* Check this before descriptor lowering removes the variables */
+   const bool reads_zs_input_attachment =
+      nir->info.stage == MESA_SHADER_FRAGMENT &&
+      nvk_fs_may_read_zs_input_attachment(nir, state);
+
    if (!nir->info.io_lowered) {
       nvk_lower_nir(dev, nir, info->flags, info->robustness,
                   info->set_layout_count, info->set_layouts,
@@ -1158,6 +1232,8 @@ nvk_compile_shader(struct nvk_device *dev,
    struct nak_fs_key fs_key_tmp, *fs_key = NULL;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       nvk_populate_fs_key(&fs_key_tmp, state);
+      if (reads_zs_input_attachment)
+         fs_key_tmp.zs_self_dep = true;
       fs_key = &fs_key_tmp;
    }
 

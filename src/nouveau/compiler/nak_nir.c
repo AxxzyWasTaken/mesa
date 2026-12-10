@@ -1703,6 +1703,16 @@ nak_postprocess_nir(nir_shader *nir,
 
    OPT(nir, nir_opt_combine_barriers, NULL, NULL);
 
+   /* Rotate uniform counted loops into a guarded do-while, so that each
+    * iteration ends in one conditional back-edge instead of a header test
+    * plus an unconditional jump back to it.  Divergent loops keep their top
+    * test: their exit differs between invocations and duplicating the test
+    * only adds code.
+    */
+   nir_divergence_analysis(nir);
+   if (OPT(nir, nir_opt_loop_rotate, true))
+      nak_optimize_nir(nir, nak);
+
    OPT(nir, nir_convert_to_lcssa, true, true);
    nir_divergence_analysis(nir);
 

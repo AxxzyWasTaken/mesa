@@ -1505,17 +1505,43 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
    }
 
    case NVK_CBUF_TYPE_UBO_DESC: {
-      if (desc->sets[cbuf->desc_set].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)
-         return false;
+      const struct nvk_descriptor_set_binding *binding =
+         &desc->sets[cbuf->desc_set];
+      union nvk_buffer_descriptor ubo_desc;
 
-      struct nvk_push_descriptor_set *push = desc->sets[cbuf->desc_set].push;
-      if (push == NULL)
-         return false;
+      switch (binding->type) {
+      case NVK_DESCRIPTOR_SET_TYPE_PUSH:
+         if (binding->push == NULL)
+            return false;
 
-      assert(cbuf->desc_offset < NVK_PUSH_DESCRIPTOR_SET_SIZE);
-      union nvk_buffer_descriptor desc;
-      memcpy(&desc, &push->data[cbuf->desc_offset], sizeof(desc));
-      *addr_out = nvk_ubo_descriptor_addr(pdev, desc);
+         assert(cbuf->desc_offset < NVK_PUSH_DESCRIPTOR_SET_SIZE);
+         memcpy(&ubo_desc, &binding->push->data[cbuf->desc_offset],
+                sizeof(ubo_desc));
+         break;
+
+      case NVK_DESCRIPTOR_SET_TYPE_SET:
+         /* Turing+ reads the descriptor on the GPU, which is cheap there.
+          * Before Turing that means splitting the pushbuf, so read it here
+          * unless the set may still change after it is bound.  Without
+          * update-after-bind, updating a bound set invalidates the command
+          * buffer, so the contents cannot change before execution.
+          */
+         if (pdev->info.cls_eng3d >= TURING_A ||
+             binding->set == NULL ||
+             (binding->set->layout->flags &
+              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+            return false;
+
+         assert(cbuf->desc_offset + sizeof(ubo_desc) <= binding->set->size_B);
+         memcpy(&ubo_desc, (const uint8_t *)binding->set->map +
+                           cbuf->desc_offset, sizeof(ubo_desc));
+         break;
+
+      default:
+         return false;
+      }
+
+      *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
       return true;
    }
 

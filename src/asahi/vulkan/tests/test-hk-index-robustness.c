@@ -30,13 +30,14 @@ main(void)
    struct hk_device dev;
    struct hk_cmd_buffer cmd;
 
-   /* With robustness enabled, G17P (HAL200) and M5 (G17G/G17S/G17C) bound
-    * aligned 16/32-bit indirect draws within 32-bit byte bounds in hardware;
-    * oversized, unaligned, and 8-bit indirect draws take the software rewrite
-    * path. */
+   /* With robustness enabled, G17P (HAL200), M5 (G17G/G17S/G17C), and G18G
+    * (HAL300) bound aligned 16/32-bit indirect draws within 32-bit byte bounds
+    * in hardware; oversized, unaligned, and 8-bit indirect draws take the
+    * software rewrite path. */
    static const enum agx_chip native_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < sizeof(native_chips) / sizeof(native_chips[0]);
         ++i) {
@@ -81,11 +82,10 @@ main(void)
       assert(hk_needs_index_robustness(&cmd, &ind_16gib, NULL));
    }
 
-   /* Every other generation (including G18G, whose out-of-range hardware
-    * index bounds are unmeasured) keeps the software rewrite for robust
-    * indirect draws. */
+   /* Every other generation keeps the software rewrite for robust indirect
+    * draws. */
    static const enum agx_chip rewrite_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < sizeof(rewrite_chips) / sizeof(rewrite_chips[0]);
         ++i) {

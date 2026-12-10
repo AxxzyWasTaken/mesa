@@ -670,6 +670,163 @@ test_memfd_extents(void)
    }
 }
 
+static void
+assert_inspect_ro_file_parity(uintptr_t start, uintptr_t end,
+                              bool expected_ro_file_safe)
+{
+   struct hk_host_map_info info_fd = {0}, info_text = {0}, info_proc = {0};
+
+   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   hk_host_maps_inspect_fd(fd, start, end, &info_fd);
+   close(fd);
+   assert(info_fd.ro_file_safe == expected_ro_file_safe);
+   assert(!info_fd.memfd_tracked && info_fd.extent_count == 0);
+
+   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   hk_host_maps_inspect_fd_text(fd, start, end, &info_text);
+   close(fd);
+   assert(info_text.cls == info_fd.cls);
+   assert(info_text.ro_file_safe == expected_ro_file_safe);
+   assert(!info_text.memfd_tracked && info_text.extent_count == 0);
+
+   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   if (hk_host_maps_inspect_fd_procmap(fd, start, end, &info_proc)) {
+      assert(info_proc.cls == info_fd.cls);
+      assert(info_proc.ro_file_safe == expected_ro_file_safe);
+      assert(!info_proc.memfd_tracked && info_proc.extent_count == 0);
+   }
+   close(fd);
+
+   hk_host_map_info_fini(&info_fd);
+   hk_host_map_info_fini(&info_text);
+   hk_host_map_info_fini(&info_proc);
+}
+
+static bool
+policy_maps_alias(bool gpu_writes, const struct hk_host_map_info *before,
+                  const struct hk_host_map_info *after)
+{
+   const enum hk_host_map_class cls =
+      before->cls > after->cls ? before->cls : after->cls;
+   const bool memfd_ok = before->memfd_tracked && after->memfd_tracked &&
+                         hk_host_map_extents_equal(before, after);
+   const bool ro_file_ok =
+      !gpu_writes && before->ro_file_safe && after->ro_file_safe;
+   return (memfd_ok || ro_file_ok) ? false
+                                   : hk_host_import_maps_alias(gpu_writes, cls);
+}
+
+static void
+test_regular_file_ro_safe(void)
+{
+   static const char fmaps[] =
+      "10000000-10040000 r--s 00000000 00:26 42001               /home/user/model.gguf\n"
+      "10040000-10080000 rw-p 00000000 00:00 0\n"
+      "20000000-20040000 r--s 100040000 103:05 9999              /mnt/overlay/weights.gguf (deleted)\n"
+      "30000000-30040000 rw-s 00000000 00:21 5555                /tmp/backing.bin\n"
+      "40000000-40020000 r--s 00000000 00:26 42001               /home/user/model.gguf\n"
+      "40020000-40040000 r--s 00000000 00:01 777                 /memfd:pool (deleted)\n"
+      "50000000-50020000 rw-s 00000000 00:05 12                  /dev/shm/foo\n"
+      "50020000-50040000 r--s 00000000 00:04 9                   /proc/self/auxv\n"
+      "50040000-50060000 r--s 00000000 00:06 8                   /sys/devices/resource0\n"
+      "50060000-50080000 r--s 00000000 00:00 7                   /home/user/zero-dev.bin\n"
+      "50080000-500a0000 r--s 00000000 00:26 0                   /home/user/zero-ino.bin\n"
+      "500a0000-500c0000 r--s 00000000 00:01 5                   /SYSV00000000 (deleted)\n"
+      "500c0000-500e0000 r--s 00000000 00:0e 12                  /dev/dri/renderD128\n"
+      "500e0000-50100000 r--s 00000000 00:0f 3                   anon_inode:dmabuf\n"
+      "50100000-50120000 r--s 00000000 00:0f 4                   /dmabuf:0\n";
+
+   struct hk_host_map_info r0 = {0}, r1 = {0}, w_tmp = {0};
+   /* Regular shared file + adjacent private anon: ro_file_safe = true. */
+   hk_host_maps_inspect_text(fmaps, strlen(fmaps), 0x10000000, 0x10080000, &r0);
+   assert(r0.cls == HK_HOST_MAP_OTHER && r0.ro_file_safe && !r0.memfd_tracked);
+
+   /* Regular shared file at >4 GiB file offset: ro_file_safe = true. */
+   hk_host_maps_inspect_text(fmaps, strlen(fmaps), 0x20000000, 0x20040000, &r1);
+   assert(r1.cls == HK_HOST_MAP_OTHER && r1.ro_file_safe && !r1.memfd_tracked);
+
+   /* Writable tmpfs regular file: ro_file_safe is true, but policy keeps
+    * maps_alias = true when gpu_writes = true (closes OverlayFS/FUSE mixed
+    * RO+RW alias gap even when reported inodes differ). */
+   hk_host_maps_inspect_text(fmaps, strlen(fmaps), 0x30000000, 0x30040000, &w_tmp);
+   assert(w_tmp.cls == HK_HOST_MAP_OTHER && w_tmp.ro_file_safe &&
+          !w_tmp.memfd_tracked);
+   assert(!policy_maps_alias(false, &r0, &r0));
+   assert(!policy_maps_alias(false, &r1, &r1));
+   assert(policy_maps_alias(true, &w_tmp, &w_tmp));
+
+   struct hk_host_imports set = {0};
+   int o0, o1, o2;
+   const struct hk_host_import imp_r0 = {
+      0x10000000, 0x10080000, &o0, false, policy_maps_alias(false, &r0, &r0), 0
+   };
+   const struct hk_host_import imp_r1 = {
+      0x20000000, 0x20040000, &o1, false, policy_maps_alias(false, &r1, &r1), 0
+   };
+   const struct hk_host_import imp_w = {
+      0x30000000, 0x30040000, &o2, true, policy_maps_alias(true, &w_tmp, &w_tmp), 0
+   };
+   assert(hk_host_imports_add(&set, &imp_r0) == 0);
+   assert(hk_host_imports_add(&set, &imp_r1) == 0);
+   assert(hk_host_imports_add(&set, &imp_w) == 1);
+   assert(hk_host_imports_remove(&set, &o2) == 1);
+   assert(hk_host_imports_remove(&set, &o1) == 0);
+   assert(hk_host_imports_remove(&set, &o0) == 0);
+   hk_host_imports_fini(&set);
+   hk_host_map_info_fini(&r0);
+   hk_host_map_info_fini(&r1);
+   hk_host_map_info_fini(&w_tmp);
+
+   /* Mixed regular-file + /memfd:, special paths, zero dev/ino, and gaps must
+    * never set ro_file_safe. */
+   const uintptr_t rejected[][2] = {
+      { 0x40000000, 0x40040000 }, /* regular file + /memfd: */
+      { 0x40020000, 0x40040000 }, /* /memfd: alone */
+      { 0x50000000, 0x50020000 }, /* /dev/shm/foo */
+      { 0x50020000, 0x50040000 }, /* /proc/self/auxv */
+      { 0x50040000, 0x50060000 }, /* /sys/devices/resource0 */
+      { 0x50060000, 0x50080000 }, /* 00:00 device */
+      { 0x50080000, 0x500a0000 }, /* inode 0 */
+      { 0x500a0000, 0x500c0000 }, /* /SYSV */
+      { 0x500c0000, 0x500e0000 }, /* /dev/dri/renderD128 */
+      { 0x500e0000, 0x50100000 }, /* anon_inode:dmabuf */
+      { 0x50100000, 0x50120000 }, /* /dmabuf:0 */
+      { 0x10040000, 0x20040000 }, /* unmapped gap */
+   };
+   for (unsigned i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+      struct hk_host_map_info info = {0};
+      hk_host_maps_inspect_text(fmaps, strlen(fmaps),
+                                rejected[i][0], rejected[i][1], &info);
+      assert(!info.ro_file_safe);
+      hk_host_map_info_fini(&info);
+   }
+
+   /* Live O_RDONLY + PROT_READ | MAP_SHARED parity (including a sparse offset
+    * above 4 GiB), exercising both PROCMAP_QUERY and /proc/self/maps text. */
+   char tmpl[] = "/tmp/hk-host-alias-reg-XXXXXX";
+   int rwfd = mkstemp(tmpl);
+   assert(rwfd >= 0);
+   const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+   const off_t hi_off = ((off_t)1 << 32) + (off_t)page;
+   assert(ftruncate(rwfd, hi_off + (off_t)(2 * page)) == 0);
+   int rofd = open(tmpl, O_RDONLY | O_CLOEXEC);
+   assert(rofd >= 0);
+   assert(unlink(tmpl) == 0);
+   close(rwfd);
+
+   uint8_t *s0 = mmap(NULL, 2 * page, PROT_READ, MAP_SHARED, rofd, 0);
+   uint8_t *s1 = mmap(NULL, 2 * page, PROT_READ, MAP_SHARED, rofd, hi_off);
+   assert(s0 != MAP_FAILED && s1 != MAP_FAILED);
+   assert_inspect_ro_file_parity((uintptr_t)s0, (uintptr_t)s0 + 2 * page, true);
+   assert_inspect_ro_file_parity((uintptr_t)s1, (uintptr_t)s1 + 2 * page, true);
+   munmap(s0, 2 * page);
+   munmap(s1, 2 * page);
+   close(rofd);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -694,6 +851,10 @@ main(int argc, char **argv)
          test_memfd_extents();
          return 0;
       }
+      if (!strcmp(argv[1], "--check-regular-file-ro-safe")) {
+         test_regular_file_ro_safe();
+         return 0;
+      }
       fprintf(stderr, "unknown check: %s\n", argv[1]);
       return 2;
    }
@@ -702,6 +863,7 @@ main(int argc, char **argv)
    test_self();
    test_imports();
    test_memfd_extents();
+   test_regular_file_ro_safe();
    check_imports_capacity_and_validation();
    check_imports_remove_underflow();
    check_maps_parse_boundaries();

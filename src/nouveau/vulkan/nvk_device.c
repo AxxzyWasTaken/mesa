@@ -23,6 +23,7 @@
 #include "cl9097.h"
 #include "clb097.h"
 #include "clb197.h"
+#include "clc097.h"
 #include "clc397.h"
 
 static void
@@ -233,6 +234,16 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->vk.shader_ops = &nvk_device_shader_ops;
    dev->vk.check_status = &nvk_device_check_status;
+
+   /* Pascal and later can order the host sequence write behind all earlier
+    * work (host MEM_OP SYS_MEMBAR), see nvk_queue_emit_host_seq().
+    */
+   if (pdev->info.cls_eng3d >= PASCAL_A &&
+       !(pdev->debug_flags & NVK_DEBUG_NO_HOST_SEQ)) {
+      dev->vk.host_seq_passed = nvk_queue_host_seq_passed;
+      dev->vk.host_seq_spin_us =
+         debug_get_num_option("NVK_HOST_SEQ_SPIN_US", 100);
+   }
 
    uint32_t queue_count = 0;
    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++)

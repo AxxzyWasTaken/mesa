@@ -54,7 +54,18 @@ struct nvk_queue {
 
    /* CB0 for all draw commands on this queue */
    struct nvkmd_mem *draw_cb0;
+
+   /* Host-visible submit sequence (see vk_device::host_seq_passed).  The
+    * GPU writes the sequence to dword 0 of this coherent GART buffer at the
+    * end of every submit that signals a timeline; the rest of the buffer is
+    * a ring of the small pushes that do the write.  NULL if unused.
+    */
+   struct nvkmd_mem *host_seq_mem;
+   uint32_t host_seq_last;
 };
+
+bool nvk_queue_host_seq_passed(struct vk_device *vk_dev, const void *src,
+                               uint32_t seq);
 
 static inline struct nvk_device *
 nvk_queue_device(struct nvk_queue *queue)

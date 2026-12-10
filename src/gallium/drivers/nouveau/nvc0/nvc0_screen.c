@@ -86,9 +86,12 @@ nvc0_screen_is_format_supported(struct pipe_screen *pscreen,
        nouveau_screen(pscreen)->class_3d != NVEA_3D_CLASS)
       return false;
 
-   /* shared is always supported */
+   /* shared is always supported, and OpenCL has no extra requirements here
+    * beyond the regular sampler view and shader image bindings.
+    */
    bindings &= ~(PIPE_BIND_LINEAR |
-                 PIPE_BIND_SHARED);
+                 PIPE_BIND_SHARED |
+                 PIPE_BIND_OPENCL);
 
    if (bindings & PIPE_BIND_SHADER_IMAGE) {
       if (format == PIPE_FORMAT_B8G8R8A8_UNORM &&

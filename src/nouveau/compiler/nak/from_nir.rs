@@ -388,6 +388,30 @@ enum SyncType {
     Cont,
 }
 
+/// On SM20-SM6x, the CRS stack (SSY/SYNC, PBK/BRK, PCNT/CONT) only exists to
+/// reconverge threads that took different paths.  When divergence analysis
+/// proves that every active thread takes the same path, a plain BRA is
+/// enough and the stack operations are pure overhead.  This mirrors what
+/// nak_nir_lower_cf() does with BSSY/BSYNC on SM70+.
+///
+/// This reads the divergence of the condition's definition, while
+/// nak_nir_lower_cf() uses nir_src_is_divergent() at the use.  The two agree
+/// because nak_postprocess_nir() runs nir_convert_to_lcssa() before the final
+/// divergence analysis: a value defined in a loop is only used outside it
+/// through an LCSSA phi, so a condition is never used outside the loop that
+/// defines it.  Keep that pass if this changes.
+fn if_needs_crs(ni: &nir_if) -> bool {
+    ni.condition.as_def().divergent
+}
+
+/// A loop only needs PBK/PCNT when a break or continue may be taken by a
+/// subset of the active threads.  Uniform breaks and continues become plain
+/// branches.  Both entries are kept together so that a BRK still unwinds the
+/// PCNT entry.
+fn loop_needs_crs(nl: &nir_loop) -> bool {
+    nl.divergent_break || nl.divergent_continue
+}
+
 struct ShaderFromNir<'a> {
     nir: &'a nir_shader,
     sm: &'a ShaderModelInfo,
@@ -3365,6 +3389,14 @@ impl<'a> ShaderFromNir<'a> {
                 assert!(u32::from(size_B) <= intrin.align());
                 let order = if intrin.access() & ACCESS_CAN_REORDER != 0 {
                     MemOrder::Constant
+                } else if self.sm.sm() < 70
+                    && intrin.access() & (ACCESS_COHERENT | ACCESS_VOLATILE)
+                        == 0
+                {
+                    // Before Volta, only coherent loads need to bypass L1;
+                    // other loads may use it and acquire barriers
+                    // invalidate it.
+                    MemOrder::Weak
                 } else {
                     MemOrder::Strong(MemScope::GPU)
                 };
@@ -3748,7 +3780,13 @@ impl<'a> ShaderFromNir<'a> {
                     };
                     b.push_op(OpMemBar { scope: mem_scope });
                 }
-                if (modes & nir_var_mem_global) != 0
+                // Before Volta, SSBO and image loads may also hit the
+                // non-coherent L1, so acquires on them must invalidate it.
+                let mut global_modes = nir_var_mem_global;
+                if self.sm.sm() < 70 {
+                    global_modes |= nir_var_mem_ssbo | nir_var_image;
+                }
+                if (modes & global_modes) != 0
                     && (semantics & NIR_MEMORY_ACQUIRE) != 0
                 {
                     b.push_op(OpCCtl {
@@ -4467,7 +4505,7 @@ impl<'a> ShaderFromNir<'a> {
 
         if self.sm.sm() < 70
             && nb.cf_node.prev().is_none()
-            && nb.parent().as_loop().is_some()
+            && nb.parent().as_loop().is_some_and(loop_needs_crs)
         {
             b.push_op(OpPCnt {
                 target: self.get_block_label(nb),
@@ -4526,13 +4564,15 @@ impl<'a> ShaderFromNir<'a> {
         }
 
         if self.sm.sm() < 70 {
-            if let Some(ni) = nb.following_if() {
+            if let Some(ni) = nb.following_if().filter(|ni| if_needs_crs(ni)) {
                 let fb = ni.following_block();
                 b.push_op(OpSSy {
                     target: self.get_block_label(fb),
                 });
                 self.push_crs(fb, SyncType::Sync);
-            } else if let Some(nl) = nb.following_loop() {
+            } else if let Some(nl) =
+                nb.following_loop().filter(|nl| loop_needs_crs(nl))
+            {
                 let fb = nl.following_block();
                 b.push_op(OpPBk {
                     target: self.get_block_label(fb),
@@ -4657,7 +4697,7 @@ impl<'a> ShaderFromNir<'a> {
         self.parse_cf_list(ssa_alloc, phi_map, ni.iter_then_list());
         self.parse_cf_list(ssa_alloc, phi_map, ni.iter_else_list());
 
-        if self.sm.sm() < 70 {
+        if self.sm.sm() < 70 && if_needs_crs(ni) {
             let next_block = ni.cf_node.next().unwrap().as_block().unwrap();
             self.pop_crs(next_block, SyncType::Sync);
         }
@@ -4671,7 +4711,7 @@ impl<'a> ShaderFromNir<'a> {
     ) {
         self.parse_cf_list(ssa_alloc, phi_map, nl.iter_body());
 
-        if self.sm.sm() < 70 {
+        if self.sm.sm() < 70 && loop_needs_crs(nl) {
             let header = nl.iter_body().next().unwrap().as_block().unwrap();
             self.pop_crs(header, SyncType::Cont);
             let next_block = nl.cf_node.next().unwrap().as_block().unwrap();

@@ -252,6 +252,7 @@ vk_device_init(struct vk_device *device,
    device->swapchain_private = NULL;
 
    simple_mtx_init(&device->trace_mtx, mtx_plain);
+   simple_mtx_init(&device->host_seq_mtx, mtx_plain);
 
    vk_foreach_struct_const (sType, ext, pCreateInfo->pNext) {
       switch (sType) {
@@ -348,6 +349,7 @@ vk_device_finish(struct vk_device *device)
    mtx_destroy(&device->swapchain_private_mtx);
 
    simple_mtx_destroy(&device->trace_mtx);
+   simple_mtx_destroy(&device->host_seq_mtx);
 
    vk_free(&device->alloc, device->app_workarounds_dispatch_table);
 

@@ -280,7 +280,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_swapchain_mutable_format = true,
 #endif
       .KHR_synchronization2 = true,
-      .KHR_unified_image_layouts = native_agx3,
+      .KHR_unified_image_layouts = native_agx3 || dev->chip == AGX_CHIP_G18G,
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_variable_pointers = true,
       .KHR_vertex_attribute_divisor = true,
@@ -489,10 +489,14 @@ hk_get_device_features(
       .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = true,
       .shaderCullDistance = true,
-      .shaderFloat64 = false,
+      .shaderFloat64 = true,
       .shaderInt64 = true,
       .shaderInt16 = true,
-      .shaderResourceResidency = sparse,
+      /* G18G lacks AGX3D sparse texture_load encoding (shaderResourceResidency)
+       * and a grounded memory-scoped CDM alias flush (sparseResidencyAliased);
+       * keep both off on G18G until grounded while exposing sparseBinding,
+       * sparseResidencyBuffer, and 2D/3D sparse image residency. */
+      .shaderResourceResidency = sparse && dev->chip != AGX_CHIP_G18G,
       .shaderResourceMinLod = true,
       .sparseBinding = sparse,
 
@@ -502,7 +506,7 @@ hk_get_device_features(
       .sparseResidency2Samples = false,
       .sparseResidency4Samples = false,
       .sparseResidency8Samples = false,
-      .sparseResidencyAliased = sparse,
+      .sparseResidencyAliased = sparse && dev->chip != AGX_CHIP_G18G,
       .sparseResidencyImage2D = sparse,
       .sparseResidencyBuffer = sparse,
 
@@ -697,7 +701,7 @@ hk_get_device_features(
       .bresenhamLines = true,
       .smoothLines = false,
       .stippledRectangularLines = false,
-      .stippledBresenhamLines = false,
+      .stippledBresenhamLines = agx_chip_native_or_m5(dev->chip),
       .stippledSmoothLines = false,
 
       /* VK_KHR_maintenance5 */
@@ -885,7 +889,7 @@ hk_get_device_features(
          supported_extensions->EXT_blend_operation_advanced,
       .extendedDynamicState3ProvokingVertexMode = true,
       .extendedDynamicState3LineRasterizationMode = true,
-      .extendedDynamicState3LineStippleEnable = false,
+      .extendedDynamicState3LineStippleEnable = agx_chip_native_or_m5(dev->chip),
       .extendedDynamicState3DepthClipNegativeOneToOne =
          supported_extensions->EXT_depth_clip_control,
       .extendedDynamicState3ViewportWScalingEnable = false,
@@ -993,8 +997,15 @@ hk_get_device_features(
       .shaderBufferFloat64AtomicAdd = false,
       .shaderSharedFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderSharedFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      .shaderSharedFloat64Atomics = false,
-      .shaderSharedFloat64AtomicAdd = false,
+      /* 64-bit float shared atomics reuse the shaderSharedInt64Atomics
+       * lowering: add/min/max become compare-exchange loops around
+       * software FP64 math. */
+      .shaderSharedFloat64Atomics =
+         supported_extensions->EXT_shader_atomic_float &&
+         agx_chip_native_or_m5(dev->chip),
+      .shaderSharedFloat64AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float &&
+         agx_chip_native_or_m5(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
       /* Sparse R32_SFLOAT image atomics are qualified on AGX3/M5
@@ -1029,7 +1040,9 @@ hk_get_device_features(
          supported_extensions->EXT_shader_atomic_float2 &&
          agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
-      .shaderSharedFloat64AtomicMinMax = false,
+      .shaderSharedFloat64AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_native_or_m5(dev->chip),
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .sparseImageFloat32AtomicMinMax =
          supported_extensions->EXT_shader_atomic_float2 && sparse &&
@@ -1625,11 +1638,18 @@ hk_get_device_properties(const struct agx_device *dev,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
       .shaderSignedZeroInfNanPreserveFloat32 = true,
-      .shaderSignedZeroInfNanPreserveFloat64 = false,
+      /* FP64 runs in software (hk_nir_lower_softfloat64). float64.glsl works
+       * on the bit patterns and handles signed zeros, infinities and NaNs as
+       * IEEE 754 does. */
+      .shaderSignedZeroInfNanPreserveFloat64 = true,
       .shaderDenormPreserveFloat16 = true,
       /* agx_nir_lower_denorm_preserve() computes flushed cases exactly. */
       .shaderDenormPreserveFloat32 =
          agx_chip_has_fp32_denorm_preserve(dev->chip),
+      /* float64.glsl keeps FP64 subnormal operands and results, but FP64
+       * sqrt and inversesqrt go through nir_lower_doubles' lower_sqrt_rsq(),
+       * which only gives the right root for normal inputs. Flushing a
+       * subnormal input to zero is allowed without denorm preserve. */
       .shaderDenormPreserveFloat64 = false,
       /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep AGX2
        * and unverified targets off until qualified on their hardware. */
@@ -1644,7 +1664,9 @@ hk_get_device_properties(const struct agx_device *dev,
        * VK_KHR_shader_fma is gated separately.
        */
       .shaderRoundingModeRTEFloat32 = true,
-      .shaderRoundingModeRTEFloat64 = false,
+      /* float64.glsl rounds FP64 add, multiply and conversions to nearest
+       * even. */
+      .shaderRoundingModeRTEFloat64 = true,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
        * AGX2 off until qualified on its hardware. */
       .shaderRoundingModeRTZFloat16 =
@@ -1971,11 +1993,12 @@ hk_get_device_properties(const struct agx_device *dev,
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
-   /* G15G and G16G map unbound pages to a writable fill page, so stores or
-    * copies into unbound pages can be read back and do not satisfy Vulkan
+   /* G15G, G16G, and G18G map unbound pages to a writable fill page, so stores
+    * or copies into unbound pages can be read back and do not satisfy Vulkan
     * sparseResidencyNonResidentStrict. Keep the property false regardless of
     * drirc overrides until unbound writes are discarded. */
-   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G16G)
+   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G16G ||
+       dev->chip == AGX_CHIP_G18G)
       properties->sparseResidencyNonResidentStrict = false;
 
    /* G13 and G14 back the writable alias of an unbound page with the shared
@@ -2834,6 +2857,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       pdev->wsi_device.queue_supports_blit = 0;
 
    simple_mtx_init(&pdev->debug_compile_lock, mtx_plain);
+   simple_mtx_init(&pdev->float64_lock, mtx_plain);
    *pdev_out = &pdev->vk;
 
    return VK_SUCCESS;
@@ -2866,6 +2890,9 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
       close(pdev->master_fd);
 
    simple_mtx_destroy(&pdev->debug_compile_lock);
+   if (pdev->float64_shader)
+      ralloc_free(pdev->float64_shader);
+   simple_mtx_destroy(&pdev->float64_lock);
    hk_heap_usage_put(pdev->heap_usage);
    hk_physical_device_free_disk_cache(pdev);
    agx_close_device(&pdev->dev);

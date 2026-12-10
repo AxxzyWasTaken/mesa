@@ -1193,11 +1193,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->cdm_barrier_default_mask =
       agx2_cdm_barrier_default_word(pdev->dev.chip);
 
-   /* Native graphics compiles the emulation in only once a custom border
-    * sampler exists, and most samples then pay one branch, so D3D content keeps
-    * its correct borders there. */
+   /* Native graphics and M5 compile the emulation in only once a custom
+    * border sampler exists (hk_shader.c, allow_lazy_border), and most samples
+    * then pay one branch, so D3D content keeps its correct borders there.
+    * DXVK and vkd3d-proton enable VK_EXT_custom_border_color, which also sends
+    * VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK down the custom path (workaround_rgba4
+    * in hk_sampler.c); without the emulation that border samples as the
+    * clamp-to-1 plane's opaque white. */
    if (instance->drirc.misc.disable_border_emulation &&
-       !agx_chip_native_agx3(pdev->dev.chip)) {
+       !agx_chip_native_or_m5(pdev->dev.chip)) {
       dev->perftest |= HK_PERF_NOBORDER;
    }
 

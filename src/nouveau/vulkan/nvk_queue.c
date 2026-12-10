@@ -11,6 +11,9 @@
 #include "nvk_physical_device.h"
 #include "nvk_rust.h"
 #include "nv_push.h"
+#include "nv_push_cl906f.h"
+#include "nv_push_clc06f.h"
+#include "vk_drm_syncobj.h"
 
 #include "nv_push_cl9039.h"
 #include "nv_push_cl9097.h"
@@ -321,6 +324,104 @@ nvk_queue_submit_bind(struct nvk_queue *queue,
    return VK_SUCCESS;
 }
 
+/* Host-visible submit sequence, see nvk_queue::host_seq_mem.  Dword 0 holds
+ * the sequence; the pushes that write it start at HOST_SEQ_PUSH_OFFSET_B,
+ * one HOST_SEQ_SLOT_DW slot per sequence, reused every HOST_SEQ_SLOTS.
+ */
+#define HOST_SEQ_SLOTS           256
+#define HOST_SEQ_SLOT_DW         16
+#define HOST_SEQ_PUSH_OFFSET_B   256
+#define HOST_SEQ_MEM_SIZE_B \
+   (HOST_SEQ_PUSH_OFFSET_B + HOST_SEQ_SLOTS * HOST_SEQ_SLOT_DW * 4)
+
+static inline uint32_t
+nvk_queue_host_seq_read(const struct nvk_queue *queue)
+{
+   return p_atomic_read((const uint32_t *)queue->host_seq_mem->map);
+}
+
+bool
+nvk_queue_host_seq_passed(struct vk_device *vk_dev, const void *src,
+                          uint32_t seq)
+{
+   const struct nvk_queue *queue = src;
+   return (int32_t)(nvk_queue_host_seq_read(queue) - seq) >= 0;
+}
+
+/* Queues a push that writes the next host sequence once all earlier work
+ * on the queue is done and visible.  Returns the sequence, or 0 if none was
+ * queued (the waits then just use the kernel syncobj).
+ */
+static uint32_t
+nvk_queue_emit_host_seq(struct nvk_queue *queue)
+{
+   uint32_t seq = queue->host_seq_last + 1;
+   if (seq == 0)
+      seq = 1;
+
+   /* Reuse a slot only once the GPU is past the submit that last used it */
+   if ((int32_t)(nvk_queue_host_seq_read(queue) - (seq - HOST_SEQ_SLOTS)) < 0)
+      return 0;
+
+   const uint32_t slot = seq % HOST_SEQ_SLOTS;
+   const uint32_t slot_offset_B =
+      HOST_SEQ_PUSH_OFFSET_B + slot * HOST_SEQ_SLOT_DW * 4;
+   const uint64_t seq_addr = queue->host_seq_mem->va->addr;
+
+   struct nv_push p;
+   nv_push_init(&p, (uint32_t *)((char *)queue->host_seq_mem->map +
+                                 slot_offset_B),
+                HOST_SEQ_SLOT_DW, BITFIELD_BIT(0));
+
+   /* Make every earlier write visible in system memory before the
+    * sequence lands there.  Host methods ignore the subchannel.
+    */
+   __push_mthd(&p, 0, NVC06F_MEM_OP_A);
+   nv_push_val(&p, NVC06F_MEM_OP_A, 0);
+   nv_push_val(&p, NVC06F_MEM_OP_B, 0);
+   P_NVC06F_MEM_OP_C(&p, {
+      .membar_type = MEMBAR_TYPE_SYS_MEMBAR,
+   });
+   P_NVC06F_MEM_OP_D(&p, {
+      .operation = OPERATION_MEMBAR,
+   });
+
+   __push_mthd(&p, 0, NV906F_SEMAPHOREA);
+   P_NV906F_SEMAPHOREA(&p, seq_addr >> 32);
+   P_NV906F_SEMAPHOREB(&p, (seq_addr & UINT32_MAX) >> 2);
+   P_NV906F_SEMAPHOREC(&p, seq);
+   P_NV906F_SEMAPHORED(&p, {
+      .operation = OPERATION_RELEASE,
+      .release_wfi = RELEASE_WFI_EN,
+      .release_size = RELEASE_SIZE_4BYTE,
+   });
+
+   nvkmd_mem_sync_map_to_gpu(queue->host_seq_mem, slot_offset_B,
+                             HOST_SEQ_SLOT_DW * 4);
+
+   const struct nvkmd_ctx_exec exec = {
+      .addr = queue->host_seq_mem->va->addr + slot_offset_B,
+      .size_B = nv_push_dw_count(&p) * 4,
+   };
+   if (nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base, 1, &exec) != VK_SUCCESS)
+      return 0;
+
+   queue->host_seq_last = seq;
+   return seq;
+}
+
+static bool
+nvk_submit_signals_timeline(const struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->signal_count; i++) {
+      const struct vk_sync *sync = submit->signals[i].sync;
+      if (vk_sync_type_is_drm_syncobj(sync->type) &&
+          (sync->flags & VK_SYNC_IS_TIMELINE))
+         return true;
+   }
+   return false;
+}
+
 static VkResult
 nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
                           struct nvk_cmd_buffer *cmd)
@@ -441,10 +542,25 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
          return result;
    }
 
+   /* Only timeline waits can use the host sequence (binary syncs get reset
+    * and reused), so don't pay for the extra write on other submits.
+    */
+   uint32_t host_seq = 0;
+   if (queue->host_seq_mem != NULL && nvk_submit_signals_timeline(submit))
+      host_seq = nvk_queue_emit_host_seq(queue);
+
    result = nvkmd_ctx_signal(queue->exec_ctx, &queue->vk.base,
                              submit->signal_count, submit->signals);
    if (result != VK_SUCCESS)
       return result;
+
+   if (host_seq != 0) {
+      for (uint32_t i = 0; i < submit->signal_count; i++) {
+         vk_drm_syncobj_set_host_seq(&dev->vk, submit->signals[i].sync,
+                                     queue, host_seq,
+                                     submit->signals[i].signal_value);
+      }
+   }
 
    return VK_SUCCESS;
 }
@@ -607,6 +723,20 @@ nvk_queue_create(struct nvk_device *dev,
                                    &queue->draw_cb0);
       if (result != VK_SUCCESS)
          goto fail_exec_ctx;
+
+      /* Best effort: without it this queue's timelines just always use
+       * the kernel wait.
+       */
+      if (dev->vk.host_seq_passed != NULL) {
+         if (nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+                                        HOST_SEQ_MEM_SIZE_B, 0,
+                                        NVKMD_MEM_GART | NVKMD_MEM_COHERENT,
+                                        NVKMD_MEM_MAP_RDWR,
+                                        &queue->host_seq_mem) == VK_SUCCESS)
+            memset(queue->host_seq_mem->map, 0, HOST_SEQ_MEM_SIZE_B);
+         else
+            queue->host_seq_mem = NULL;
+      }
    }
 
    if (queue_family->queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) {
@@ -642,6 +772,8 @@ fail_bind_ctx:
 fail_draw_cb0:
    if (queue->draw_cb0 != NULL)
       nvkmd_mem_unref(queue->draw_cb0);
+   if (queue->host_seq_mem != NULL)
+      nvkmd_mem_unref(queue->host_seq_mem);
 fail_exec_ctx:
    if (queue->exec_ctx != NULL)
       nvkmd_ctx_destroy(queue->exec_ctx);
@@ -666,6 +798,8 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
    }
    nvk_queue_slm_state_finish(dev, &queue->slm_state);
    nvk_queue_heap_state_finish(dev, &queue->heap_state);
+   if (queue->host_seq_mem != NULL)
+      nvkmd_mem_unref(queue->host_seq_mem);
    if (queue->bind_ctx != NULL)
       nvkmd_ctx_destroy(queue->bind_ctx);
    if (queue->exec_ctx != NULL)

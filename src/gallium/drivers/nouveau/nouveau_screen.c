@@ -482,12 +482,14 @@ nouveau_screen_fini(struct nouveau_screen *screen)
    nouveau_client_del(&screen->client);
    nouveau_object_del(&screen->channel);
 
+   /* Frees the cached fence BOs, so it must run before the device goes. */
+   nouveau_fence_list_destroy(&screen->fence);
+
    nouveau_device_del(&screen->device);
    nouveau_drm_del(&screen->drm);
    close(fd);
 
    disk_cache_destroy(screen->disk_shader_cache);
-   nouveau_fence_list_destroy(&screen->fence);
 }
 
 static enum pipe_reset_status

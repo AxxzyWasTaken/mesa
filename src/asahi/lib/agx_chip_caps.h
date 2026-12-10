@@ -76,6 +76,14 @@ enum agx_chip_cap {
     * stream-end consumers. Hardware-verified on G17P, G16G, G15S, and G17G;
     * other chips emit a strong flush immediately until qualified. */
    AGX_CAP_CDM_PURE_SSBO_WEAK = 1u << 10,
+
+   /* Clean render passes ordered after an earlier clean render in the same
+    * command buffer (with no intervening compute, memory-write, host-source
+    * barrier, or event) may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their
+    * initial VDM barrier word (hk_sync_stream_created()). Qualified on G17C;
+    * G17G, G17S, and G17D keep unconditional USC invalidates until verified
+    * on hardware. */
+   AGX_CAP_VDM_USC_INVAL_ELIDE = 1u << 11,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -135,10 +143,14 @@ enum agx_chip_cap {
         AGX_CAP_CDM_PURE_SSBO_WEAK,                                            \
      __VA_ARGS__)                                                              \
    X(G17S, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
-   X(G17C, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
+   X(G17C,                                                                     \
+     AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
+        AGX_CAP_VDM_USC_INVAL_ELIDE,                                           \
+     __VA_ARGS__)                                                              \
    X(G17D, AGX_CAPS_M5, __VA_ARGS__)                                           \
    X(G18G,                                                                     \
-     AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |            \
+     AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |                    \
+        AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |         \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY,           \
      __VA_ARGS__)
 

@@ -699,6 +699,11 @@ test_boundary(void)
    struct hk_cs *as = first_cs(a), *bs = first_cs(b);
    T("adjacent splits pack", !boundary(a, b));
 
+   as->sync.usc_inval_elided = true;
+   T("usc_inval_elided tail refuses render pack",
+     !strcmp(boundary(a, b) ?: "", "usc inval needed"));
+   as->sync.usc_inval_elided = false;
+
    b->render_pack.head = false;
    T("no head refuses", boundary(a, b));
    b->render_pack.head = true;

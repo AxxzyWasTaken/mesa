@@ -924,10 +924,12 @@ agx_chip_sampler_generation(enum agx_chip chip)
  *     is measured on A18 Pro (G17P B1) by the same 28-case bit-exact
  *     equivalence probe and all five Vulkan CTS groups above.
  *
+ *   - Enabled for G18G (HAL300): zero substitution past index_buffer_size_word
+ *     is measured on J873g (G18G B1) across the indirect-indexed robustness
+ *     and draw CTS groups.
+ *
  * Off elsewhere:
  *   - G17D (M5 Ultra) keeps the software rewrite until measured on the J775D.
- *   - G18G uses HAL300 records too, but its out-of-range hardware index
- *     behaviour is unmeasured, so it keeps the software rewrite.
  *   - G15 and G16G (G15/HAL200 records) keep the software rewrite until
  *     hardware rows (M3, M4) prove zero substitution past the size word.
  *   - AGX2 does not have it: its Index List does not read out-of-range
@@ -939,7 +941,7 @@ agx_chip_sampler_generation(enum agx_chip chip)
 static inline bool
 agx_chip_vdm_indirect_index_bounds(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip);
+   return agx_chip_is_agx3_single_die(chip) || chip == AGX_CHIP_G18G;
 }
 
 /* Native sampler heap element size. The packed state word remains eight
@@ -1276,15 +1278,15 @@ agx_chip_has_variable_multisample_rate(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
- * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P),
- * where agx_nir_lower_cmat() has been hardware-verified with CTS and OOB
- * probes; AGX2 (M1/M2, including the agx_nir_lower_cmat_sw() partial-subgroup
- * path) and HAL300 chips (M5, G18G) stay gated off until verified on their
- * hardware. */
+ * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P)
+ * and G17G (M5), where agx_nir_lower_cmat() has been hardware-verified with
+ * CTS and OOB probes; AGX2 (M1/M2, including the agx_nir_lower_cmat_sw()
+ * partial-subgroup path) and other HAL300 chips (G17S/C/D, G18G) stay gated
+ * off until verified on their hardware. */
 static inline bool
 agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
 }
 
 /* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
