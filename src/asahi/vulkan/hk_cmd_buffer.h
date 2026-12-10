@@ -1006,6 +1006,7 @@ struct hk_bg_eot {
    uint64_t usc;
    uint32_t primary_storage_B;
    uint32_t staging_storage_B;
+   uint16_t nr_gprs;
    union {
       struct agx_counts_packed counts;
       uint64_t rsrc_spec;
@@ -2530,6 +2531,7 @@ struct hk_cs {
    /* ---- Section 2: graphics-only state, zeroed only for VDM streams ---- */
    struct agx_tilebuffer_layout tib;
    struct drm_asahi_render_program tile_resources;
+   struct drm_asahi_g18_render_resources g18_render_resources;
 
    /* Per-render-stream memo of hoisted AGX3 vertex preamble outputs already
     * computed by a PREGFX dispatch for a given (vertex shader, root VA). */
@@ -2816,6 +2818,58 @@ hk_g18_merge_compute_resources(struct drm_asahi_g18_compute_resources *dst,
       dst->local_size[0] = src->local_size[0];
       dst->local_size[1] = src->local_size[1];
       dst->local_size[2] = src->local_size[2];
+   }
+}
+
+static inline void
+hk_g18_note_render_stage_resources(struct drm_asahi_g18_render_resources *dst,
+                                   bool fragment, uint32_t registers_16,
+                                   uint32_t scratch_bytes, uint32_t staging_16)
+{
+   dst->version = 1u;
+   if (fragment) {
+      dst->flags |= 2u;
+      dst->fragment_registers_16 = MAX2(dst->fragment_registers_16, registers_16);
+      dst->fragment_scratch_bytes =
+         MAX2(dst->fragment_scratch_bytes, scratch_bytes);
+      dst->fragment_staging_16 = MAX2(dst->fragment_staging_16, staging_16);
+   } else {
+      dst->flags |= 1u;
+      dst->vertex_registers_16 = MAX2(dst->vertex_registers_16, registers_16);
+      dst->vertex_scratch_bytes = MAX2(dst->vertex_scratch_bytes, scratch_bytes);
+      dst->vertex_staging_16 = MAX2(dst->vertex_staging_16, staging_16);
+   }
+}
+
+static inline void
+hk_g18_merge_render_resources(struct drm_asahi_g18_render_resources *dst,
+                              const struct drm_asahi_g18_render_resources *src)
+{
+   if (!src->version)
+      return;
+   if (!dst->version) {
+      *dst = *src;
+      return;
+   }
+
+   dst->version = MAX2(dst->version, src->version);
+   dst->flags |= src->flags;
+   dst->vertex_registers_16 =
+      MAX2(dst->vertex_registers_16, src->vertex_registers_16);
+   dst->vertex_scratch_bytes =
+      MAX2(dst->vertex_scratch_bytes, src->vertex_scratch_bytes);
+   dst->vertex_staging_16 = MAX2(dst->vertex_staging_16, src->vertex_staging_16);
+   dst->fragment_registers_16 =
+      MAX2(dst->fragment_registers_16, src->fragment_registers_16);
+   dst->fragment_scratch_bytes =
+      MAX2(dst->fragment_scratch_bytes, src->fragment_scratch_bytes);
+   dst->fragment_staging_16 =
+      MAX2(dst->fragment_staging_16, src->fragment_staging_16);
+   for (unsigned i = 0; i < 4u; ++i) {
+      dst->tile_registers_16[i] =
+         MAX2(dst->tile_registers_16[i], src->tile_registers_16[i]);
+      dst->tile_staging_16[i] =
+         MAX2(dst->tile_staging_16[i], src->tile_staging_16[i]);
    }
 }
 
@@ -5543,11 +5597,11 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         s->info.writes_external_memory))
       cs->fs_reads_images = true;
 
-   /* G17P and M5 publish a shader's spill frame as thread-private storage in their
-    * SPECTPR. There is no helper-program stack, and the kernel rejects a
-    * command that names one. */
+   /* G17P, M5, and G18G publish a shader's spill frame as thread-private
+    * storage in their SPECTPR. There is no helper-program stack, and the
+    * kernel rejects a command that names one. */
    if ((s->b.info.scratch_size == 0 && s->b.info.preamble_scratch_size == 0) ||
-       agx_chip_native_or_m5(hk_cmd_buffer_device(cmd)->dev.chip))
+       agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))
       return;
 
    hk_reserve_scratch_slow(cmd, cs, s);
