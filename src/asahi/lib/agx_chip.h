@@ -1719,6 +1719,17 @@ agx_chip_cooperative_matrix_supported(enum agx_chip chip)
           enc == AGX_ISA_ENCODING_AGX3B ||
           agx_chip_g17_m5(chip);
 }
+/* Whether Borealis exposes VK_EXT_memory_budget (sysinfo-based heap usage and
+ * budget reporting). Qualified on native AGX3 (G15/G16/G17P), M5
+ * (G17G/G17S/G17C/G17D), G18G (M6), and G13G (M1); other AGX2 parts stay off
+ * until verified on their hardware. */
+static inline bool
+agx_chip_has_memory_budget(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
+}
+
 
 /* Hardware ray-query opcodes (intersect_ray, continue_ray, inc_stk) share one
  * instruction encoding per AGX3B / AGX3C ISA family; AGX3D (G18G) and AGX2
