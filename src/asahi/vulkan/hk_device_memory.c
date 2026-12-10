@@ -363,13 +363,16 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    const bool gpu_writes = !(mem->bo->flags & AGX_BO_READONLY);
    const bool memfd_ok = before_pin->memfd_tracked && after_pin.memfd_tracked &&
                          hk_host_map_extents_equal(before_pin, &after_pin);
+   const bool ro_file_ok =
+      !gpu_writes && before_pin->ro_file_safe && after_pin.ro_file_safe;
    const struct hk_host_import import = {
       .start = start,
       .end = end,
       .owner = mem,
       .gpu_writes = gpu_writes,
-      .maps_alias =
-         memfd_ok ? false : hk_host_import_maps_alias(gpu_writes, cls),
+      .maps_alias = (memfd_ok || ro_file_ok)
+                       ? false
+                       : hk_host_import_maps_alias(gpu_writes, cls),
       .extents = memfd_ok ? after_pin.extents : NULL,
       .extent_count = memfd_ok ? after_pin.extent_count : 0,
    };
