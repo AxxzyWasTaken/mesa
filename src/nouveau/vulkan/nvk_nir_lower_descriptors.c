@@ -459,13 +459,13 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
           cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC)
          continue;
 
-      /* Prior to Turing, indirect cbufs require splitting the pushbuf and
-       * pushing bits of the descriptor set.  Doing this every draw call is
-       * probably more overhead than it's worth.
+      /* Prior to Turing, UBOs whose descriptor is only known at execution
+       * time (descriptor buffers, update-after-bind sets) need the pushbuf
+       * split to push bits of the descriptor set.  We still map them: the
+       * alternative is two dependent global loads for every UBO access,
+       * which costs far more than the split.  Push descriptors and regular
+       * descriptor sets are resolved on the CPU when the cbuf is bound.
        */
-      if (ctx->dev_info->cls_eng3d < TURING_A &&
-          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC)
-         continue;
 
       ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
    }
