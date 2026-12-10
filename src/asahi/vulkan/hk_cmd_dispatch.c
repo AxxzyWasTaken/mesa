@@ -36,6 +36,7 @@
 #include "asahi/compiler/agx3_compute_program.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/compiler/agx3_transcode.h"
+#include "hk_native_sampler.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
@@ -3673,12 +3674,21 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (g18 && s->info.agx3_storage_image_valid &&
        s->info.agx3_g18_tables_valid) {
       /* Textures + storage images: build the texture-state and sampler
-       * tables from the bound sets (agx_nir_lower_g18g_combined_tables). */
+       * tables from the bound sets (agx_nir_lower_g18g_combined_tables).
+       * Entry 0 of the sampler table is the Gen5 texel-fetch sampler
+       * (clamp-to-border transparent black) so out-of-bounds image_load and
+       * texture_load return (0, 0, 0, 1) instead of clamping to edge. */
       const struct agx_g18g_table_binding *t = &s->info.agx3_g18_tables;
       uint8_t tex[AGX_G18G_TABLE_MAX_TEXTURES][32];
       uint8_t smp[AGX_G18G_TABLE_MAX_SAMPLERS][32];
+      struct hk_native_sampler_descriptor txf;
+      if (!hk_pack_native_txf_sampler(dev->dev.chip, &txf)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      STATIC_ASSERT(sizeof(txf) == sizeof(smp[0]));
       memset(smp, 0, sizeof(smp));
-      memcpy(smp[0], hk_g18g_write_state1, sizeof(hk_g18g_write_state1));
+      memcpy(smp[0], &txf, sizeof(txf));
       bool ok =
          t->texture_count && t->texture_count <= AGX_G18G_TABLE_MAX_TEXTURES &&
          t->sampler_count < AGX_G18G_TABLE_MAX_SAMPLERS &&
@@ -3767,8 +3777,22 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      const uint64_t write_state = hk_pool_upload(
-         cmd, hk_g18g_write_state1, sizeof(hk_g18g_write_state1), 32);
+      /* Use the Gen5 texel-fetch sampler (clamp-to-border transparent black)
+       * for shaders that perform image loads so out-of-bounds reads return
+       * (0, 0, 0, 1) rather than clamping to the edge texel; write-only
+       * storage images retain the native write-state record. */
+      struct hk_native_sampler_descriptor txf;
+      const void *state1 = hk_g18g_write_state1;
+      size_t state1_size = sizeof(hk_g18g_write_state1);
+      if (!s->info.agx3_storage_image.write_only) {
+         if (!hk_pack_native_txf_sampler(dev->dev.chip, &txf)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+         state1 = &txf;
+         state1_size = sizeof(txf);
+      }
+      const uint64_t write_state = hk_pool_upload(cmd, state1, state1_size, 32);
       const uint64_t pointers[2] = {set_address + pbe_offset, write_state};
       texture_pointers =
          write_state ? hk_pool_upload(cmd, pointers, sizeof(pointers), 8) : 0;
