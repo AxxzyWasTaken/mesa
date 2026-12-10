@@ -181,7 +181,7 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(native_border_swizzle_chips); ++i)
       assert(agx_chip_has_border_color_swizzle_from_image(
          native_border_swizzle_chips[i]));
-   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
+   assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14X));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G15P));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17S));

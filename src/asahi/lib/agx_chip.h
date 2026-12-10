@@ -1271,8 +1271,8 @@ agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 static inline bool
 agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
-          chip == AGX_CHIP_G18G;
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G13G ||
+          chip == AGX_CHIP_G17G || chip == AGX_CHIP_G18G;
 }
 
 /* Whether Borealis exposes shaderStorageImageMultisample and multisampled
