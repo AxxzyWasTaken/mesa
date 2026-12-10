@@ -87,7 +87,8 @@ hk_nir_border_address(nir_scalar value, struct hk_nir_border_addr out[2])
    if (!load || load->intrinsic != nir_intrinsic_load_global_constant ||
        load->def.bit_size != expected_bits ||
        value.comp >= load->def.num_components ||
-       (nir_intrinsic_access(load) & ACCESS_VOLATILE))
+       (nir_intrinsic_access(load) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return 0;
 
    comp_offset += (uint64_t)value.comp * (expected_bits / 8);

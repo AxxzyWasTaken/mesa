@@ -114,6 +114,7 @@ struct hk_g17p_bind_tail_dyn_state {
    uint8_t depth_compare_op;
    uint8_t domain_origin;
    uint8_t rasterization_samples;
+   bool line_stipple_enable;
    bool depth_clip_negative_one_to_one;
    bool rasterizer_discard_enable;
    bool depth_clamp_enable;
@@ -275,6 +276,16 @@ struct hk_root_descriptor_table {
           * bound vertex and fragment shaders, or zero if they have none. */
          uint64_t vs_constant_data_addr;
          uint64_t fs_constant_data_addr;
+
+         /* Stippled Bresenham line setup table and stipple state. Sits outside
+          * HK_ROOT_FRAGMENT_HIDDEN_SPANS so fragment-root caching observes it. */
+         uint64_t line_stipple_buf;
+         uint32_t line_stipple_params; /* [15:0]=pattern, [23:16]=factor-1 */
+         uint32_t line_stipple_recip;  /* factor==1 ? 0 : ceil(2^32 / factor) */
+         /* Viewport transform and flags for native mesh OutputLinesEXT stipple. */
+         float line_stipple_vp[4];     /* scale_x, scale_y, trans_x, trans_y */
+         uint32_t line_stipple_flags;  /* bit 0: depth_clip, 1: neg1_to_1, 2: even_width */
+         uint32_t _pad_line_stipple;
 
          /* Vertex attribute base addresses, indexed by compacted slot. */
          uint64_t attrib_base[AGX_MAX_VBUFS];
@@ -3976,7 +3987,7 @@ hk_bound_sw_vs(struct hk_graphics_state *gfx)
    if (hw_vs == &vs->variants[HK_VS_VARIANT_HW])
       return hw_vs;
    else
-      return &vs->variants[HK_VS_VARIANT_SW];
+      return hk_api_shader_sw_vs(vs);
 }
 
 static inline struct hk_shader *
@@ -3990,7 +4001,7 @@ hk_bound_sw_vs_before_gs(struct hk_graphics_state *gfx)
    if (!api)
       return NULL;
 
-   return &api->variants[HK_VS_VARIANT_SW];
+   return hk_api_shader_sw_vs(api);
 }
 
 struct agx_ptr hk_pool_alloc_from_slow(struct hk_cmd_buffer *cmd,

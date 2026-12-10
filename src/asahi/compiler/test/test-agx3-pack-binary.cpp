@@ -7633,6 +7633,58 @@ m5_plain_fetch(agx_builder *b, unsigned dst_reg, unsigned x_reg, unsigned y_reg,
    return I;
 }
 
+/* M5 TEX reads a register texture descriptor after issue, as SMP does. An
+ * instruction that redefines half of the heap index while the fetch is in
+ * flight waits for the fetch first; writing an unrelated register does not. */
+static unsigned
+m5_ldimm_wait(const std::vector<uint8_t> &code, unsigned dest)
+{
+   for (size_t at = 0; at < code.size();) {
+      int len = agx3c_instr_length(code.data() + at, code.size() - at, nullptr);
+      EXPECT_GT(len, 0) << "at byte " << at;
+      if (len <= 0)
+         break;
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      if (agx3_decode(&agx3c_table, code.data() + at, len, AGX3_MN_ldimm, f) >=
+             0 &&
+          f[2] == dest) {
+         unsigned wait = 0;
+         for (unsigned s = 0; s < 8; ++s)
+            wait |= (f[17 + s] != 0) << s;
+         return wait;
+      }
+      at += len;
+   }
+   ADD_FAILURE() << "no ldimm to half " << dest;
+   return ~0u;
+}
+
+TEST_F(AGX3PackBinary, M5FetchRegisterDescriptorIsReadLate)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   for (unsigned redefined : {40u, 22u}) {
+      key.dev.chip = AGX_CHIP_G17S;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_instr *I = m5_plain_fetch(b, 32, 8, 10, 0);
+      I->src[3] = agx_register(20, AGX_SIZE_64);
+      agx_mov_imm_to(b, agx_register(redefined, AGX_SIZE_32), 7);
+      agx_index result = agx_register(32, AGX_SIZE_32);
+      result.channels_m1 = 3;
+      agx_device_store(b, result, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(0), AGX_FORMAT_I32, 15, 0, false);
+      agx_device_store(b, agx_register(redefined, AGX_SIZE_32),
+                       agx_uniform(0, AGX_SIZE_64), agx_immediate(16),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      /* The fetch is the only asynchronous producer, on slot 1. */
+      EXPECT_EQ(m5_ldimm_wait(code, redefined), redefined == 22 ? 1u : 0u);
+   }
+}
+
 TEST_F(AGX3PackBinary, M5MultiBankFetchCacheFourCorners)
 {
    const unsigned xs[4] = {8, 10, 10, 8};
@@ -7704,6 +7756,111 @@ TEST_F(AGX3PackBinary, M5MultiBankFetchInvalidatesOnCoordOverwrite)
    EXPECT_EQ(ops[2].kill, 1u);
    EXPECT_NE(ops[2].wait, 0u);
    EXPECT_EQ(agx3_native_stats.staging_copies, 6u);
+}
+
+/* A fetches at r4/r5 into r16..r19 and stages in bank 0. B fetches at A's
+ * result and, in two of the cases, a loaded y: its wait then covers A's slot
+ * and the load's, which frees bank 0 for it, and a COPY carries one wait bit.
+ * A still reads its staged coordinates until its slot retires. When the load
+ * takes the lower slot, B's first x COPY would wait for the load alone and
+ * overwrite A's coordinates, so B retires its whole wait on a carrier first
+ * and stages each coordinate once. When A takes the lower slot, the first x
+ * COPY waits for A and the x COPY repeats once per slot, as without a held
+ * bank. With A's slot as B's only wait, the first COPY carries it. */
+TEST_F(AGX3PackBinary, M5FetchRetiresTheBankReadItTakesBeforeStaging)
+{
+   enum { NO_LOAD, LOAD_FIRST, LOAD_AFTER_A };
+   for (unsigned order : {NO_LOAD, LOAD_FIRST, LOAD_AFTER_A}) {
+      SCOPED_TRACE(order);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G17S;
+      key.dev.emit_agx3d = false;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 127;
+      if (order == LOAD_FIRST)
+         agx_device_load_to(b, agx_register(12, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      m5_plain_fetch(b, 32, 8, 10, 16);
+      if (order == LOAD_AFTER_A)
+         agx_device_load_to(b, agx_register(12, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      m5_plain_fetch(b, 40, 32, order == NO_LOAD ? 10 : 12, 20);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_m5_tex_ops(code.data(), code.size());
+      ASSERT_EQ(ops.size(), 2u);
+      EXPECT_EQ(ops[1].coord, ops[0].coord);
+
+      const unsigned a_bit = 1u << (ops[0].slot - 1);
+      unsigned carriers = 0;
+      for (unsigned mask = 1; mask < 256; ++mask) {
+         if (!(mask & a_bit) || util_bitcount(mask) != 2)
+            continue;
+         uint8_t retire[AGX3_ALU_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C, 32,
+                                                 mask, retire, &len));
+         carriers += std::search(code.begin(), code.end(), retire,
+                                 retire + len) != code.end();
+      }
+      if (order == LOAD_AFTER_A)
+         EXPECT_LT(a_bit, 1u << (ops[1].slot - 1));
+      EXPECT_EQ(carriers, order == LOAD_FIRST ? 1u : 0u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers,
+                order == LOAD_FIRST ? 1u : 0u);
+      EXPECT_EQ(agx3_native_stats.staging_copies,
+                order == LOAD_AFTER_A ? 5u : 4u);
+   }
+}
+
+/* The same shape on AGX3B (G15S, G16G, G17P), which shares the bank
+ * allocator and the repeated x COPY: A fetches one channel into r40 at
+ * r8/r9, B fetches at A's result and a y loaded into r42 by an earlier load,
+ * in A's bank. B retires its whole wait on a carrier before staging. */
+TEST_F(AGX3PackBinary, AGX3BFetchRetiresTheBankReadItTakesBeforeStaging)
+{
+   for (unsigned loaded_first = 0; loaded_first < 2; ++loaded_first) {
+      SCOPED_TRACE(loaded_first);
+      const auto enc = AGX_ISA_ENCODING_AGX3B;
+      agx_builder *b = builder(enc);
+      key.dev.chip = AGX_CHIP_G16G;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      const auto load_y = [&] {
+         agx_device_load_to(b, agx_register(42, AGX_SIZE_32),
+                            agx_uniform(16, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      };
+      const auto fetch = [&](unsigned dst, unsigned coord_reg) {
+         agx_index dest = agx_register(dst, AGX_SIZE_32);
+         agx_index coord = agx_register(coord_reg, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *I = agx_texture_sample_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+            false);
+         I->op = AGX_OPCODE_TEXTURE_LOAD;
+         I->mask = 1;
+      };
+      if (loaded_first)
+         load_y();
+      fetch(40, 8);
+      if (!loaded_first)
+         load_y();
+      fetch(48, 40);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      /* Loaded first, the load takes slot 1 and A slot 2: B's first x COPY
+       * would wait for the load alone. Loaded after A, it waits for A. */
+      EXPECT_EQ(agx3_native_stats.wait_carriers, loaded_first ? 1u : 0u);
+      EXPECT_EQ(agx3_native_stats.staging_copies, loaded_first ? 4u : 5u);
+   }
 }
 
 TEST_F(AGX3PackBinary, M5MultiBankSampleCacheInterleavedPairs)
@@ -7890,13 +8047,11 @@ TEST_F(AGX3PackBinary, M5GradSampleReusesXYAndGradWithBankLifetime)
          /* Image write at bank 0 must retire both grad0 and grad1 slots. */
          const uint16_t grad_slots =
             (1u << (samples[0].slot - 1)) | (1u << (samples[2].slot - 1));
-         /* The intervening sample's result is never consumed, but it is a
-          * texture read still in flight, so the image write retires its slot
-          * too (#2222). */
-         const uint16_t write_slots =
-            grad_slots | (1u << (samples[1].slot - 1));
+         /* The intervening sample's result is never consumed. It is a
+          * sampled read, which the image write does not wait for, so only
+          * the bank lifetime retires slots here. */
          uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
-         ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, write_slots, wait, &len));
+         ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, grad_slots, wait, &len));
          ASSERT_LE(samples[2].end + len, code.size());
          EXPECT_EQ(memcmp(code.data() + samples[2].end, wait, len), 0);
       } else if (mode == 1 || mode == 2) {
@@ -7919,6 +8074,53 @@ TEST_F(AGX3PackBinary, M5GradSampleReusesXYAndGradWithBankLifetime)
          EXPECT_EQ(agx3_native_stats.staging_copies, 12u);
       }
    }
+}
+
+/* An image write that stages in the fixed bank at zero waits for the samples
+ * still reading that bank, and only for those: a sample staged in another
+ * bank stays in flight. Neither sample is a read the write waits for
+ * otherwise (DeviceWritesWaitForInFlightImageLoads), so only the bank's
+ * lifetime retires anything here. A device load, consumed at once, keeps the
+ * bank holder off slot 1, the write's own staging slot. */
+TEST_F(AGX3PackBinary, M5ImageWriteRetiresOnlySamplesHoldingItsBank)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_device_load_to(b, agx_register(72, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 1, 0, false);
+   agx_iadd_to(b, agx_register(74, AGX_SIZE_32), agx_register(72, AGX_SIZE_32),
+               agx_immediate(1), 0);
+   m5_grad_sample_ir(b, 48, 8, 16, 16);
+   agx_instr *other = m5_xy_sample(b, 56, AGX_GATHER_NONE);
+   other->src[0].value = 12;
+
+   agx_index data = agx_register(80, AGX_SIZE_32);
+   data.channels_m1 = 3;
+   agx_index coords = agx_register(8, AGX_SIZE_32);
+   coords.channels_m1 = 1;
+   agx_instr *write = agx_image_write(b, data, coords, agx_immediate(0),
+                                      agx_immediate(0), agx_immediate(1),
+                                      AGX_DIM_2D, false);
+   write->format = AGX_FORMAT_I8;
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   const auto samples = decode_m5_samples(code.data(), code.size());
+   ASSERT_EQ(samples.size(), 2u);
+   EXPECT_EQ(samples[0].coord, 0u);
+   EXPECT_GE(samples[1].coord, 16u);
+   EXPECT_NE(samples[0].slot, 1u);
+   EXPECT_NE(samples[1].slot, samples[0].slot);
+   uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
+   ASSERT_TRUE(agx3_alu_band_identity_wait(
+      enc, 0, 1u << (samples[0].slot - 1), wait, &len));
+   ASSERT_LE(samples[1].end + len, code.size());
+   EXPECT_EQ(memcmp(code.data() + samples[1].end, wait, len), 0);
 }
 
 TEST_F(AGX3PackBinary, M5SampleXYNeverSharesThroughDivergentControlFlow)
@@ -17980,6 +18182,170 @@ TEST_F(AGX3PackBinary, BindlessStorageImageReadMatchesNativeIndexAndLOD)
    read->mask = 15;
    agx_stop(bad);
    EXPECT_TRUE(pack(bad, false).empty());
+}
+
+/* An imageLoad still in flight can return the value a later device store or
+ * atomic writes to the same texel, as with an image write (#2222), so they
+ * retire the load's slot (slot 1) even though they do not read its result.
+ * In-flight reads no store of the shader can alias do not hold them back: a
+ * device load, an image load the compiler marked reorderable, a sample. */
+TEST_F(AGX3PackBinary, DeviceWritesWaitForInFlightImageLoads)
+{
+   enum { IMAGE, IMAGE_ATOMIC, DEVICE_LOAD, IMAGE_REORDERABLE, SAMPLE };
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   for (unsigned mode = IMAGE; mode <= SAMPLE; ++mode) {
+      SCOPED_TRACE(mode);
+      agx_builder *b = builder(enc);
+      key.dev.chip = AGX_CHIP_G16G;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index loaded = agx_register(0, AGX_SIZE_32);
+      agx_index dest = loaded;
+      dest.channels_m1 = 3;
+      if (mode == DEVICE_LOAD) {
+         agx_device_load_to(b, loaded, agx_uniform(0, AGX_SIZE_64),
+                            agx_immediate(8), AGX_FORMAT_I32, 1, 0, false);
+      } else if (mode == SAMPLE) {
+         agx_index coord = agx_register(8, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *read = agx_texture_sample_to(
+            b, dest, coord, agx_immediate_f(0.0f), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+            false);
+         read->mask = 15;
+      } else {
+         agx_index coord = agx_register(12, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         coord.discard = true;
+         agx_index lod = agx_register(4, AGX_SIZE_32);
+         lod.discard = true;
+         agx_index texture = agx_register(0, AGX_SIZE_64);
+         texture.discard = true;
+         agx_instr *read = agx_image_load_to(
+            b, dest, coord, lod, agx_uniform(0, AGX_SIZE_64), texture,
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+            15, false, false, false);
+         read->mask = 15;
+         read->memory_can_reorder = mode == IMAGE_REORDERABLE;
+      }
+
+      /* The write: its data is not the loaded value. */
+      const agx_index data = agx_register(20, AGX_SIZE_32);
+      if (mode == IMAGE_ATOMIC)
+         agx_atomic_to(b, agx_null(), data, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(0), AGX_ATOMIC_OPC_XCHG);
+      else
+         agx_device_store(b, data, agx_uniform(0, AGX_SIZE_64),
+                          agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+      /* Consume the loaded value afterwards. */
+      agx_device_store(b, loaded, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(4), AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      const uint16_t wait = mode == IMAGE || mode == IMAGE_ATOMIC ? 1u : 0u;
+      uint8_t want[AGX3_MEM_MAX_LENGTH > AGX3_ATOMIC_MAX_LENGTH
+                      ? AGX3_MEM_MAX_LENGTH
+                      : AGX3_ATOMIC_MAX_LENGTH];
+      uint8_t len = 0;
+      if (mode == IMAGE_ATOMIC) {
+         struct agx3_device_atomic_desc d = {
+            .op = AGX3_ATOMIC_XCHG,
+            .value = (uint16_t)data.value,
+            .base_kind = AGX3_ATOMIC_BASE_UNIFORM,
+            .index_kind = AGX3_ATOMIC_INDEX_IMMEDIATE,
+            .wait_mask = wait,
+         };
+         ASSERT_TRUE(agx3_atomic_encode_device(enc, &d, want, &len));
+      } else {
+         struct agx3_mem_desc d = {};
+         d.data = data.value;
+         d.width = AGX3_MEM_W32;
+         d.mask = 1;
+         d.base_is_uniform = true;
+         d.idx_kind = AGX3_MEM_IDX_IMM;
+         d.wait_mask = wait;
+         d.coherent = true;
+         ASSERT_TRUE(agx3_mem_encode_store(enc, &d, want, &len));
+      }
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_NE(std::search(code.begin(), code.end(), want, want + len),
+                code.end());
+   }
+
+   /* An image write waits for an in-flight image load the same way (#2222),
+    * but not for a reorderable image load or a texel fetch. Its wait goes on
+    * its first staged COPY, which publishes the x coordinate; find that COPY
+    * on whichever bank and slot the write staged. */
+   enum { WRITE_AFTER_IMAGE, WRITE_AFTER_REORDERABLE, WRITE_AFTER_FETCH };
+   for (unsigned mode = WRITE_AFTER_IMAGE; mode <= WRITE_AFTER_FETCH; ++mode) {
+      SCOPED_TRACE(mode);
+      agx_builder *b = builder(enc);
+      key.dev.chip = AGX_CHIP_G16G;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index loaded = agx_register(0, AGX_SIZE_32);
+      agx_index dest = loaded;
+      dest.channels_m1 = 3;
+      agx_index coord = agx_register(12, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      if (mode == WRITE_AFTER_FETCH) {
+         agx_instr *read = agx_texture_load_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 15, false, false);
+         read->mask = 15;
+      } else {
+         coord.discard = true;
+         agx_index lod = agx_register(4, AGX_SIZE_32);
+         lod.discard = true;
+         agx_index texture = agx_register(0, AGX_SIZE_64);
+         texture.discard = true;
+         agx_instr *read = agx_image_load_to(
+            b, dest, coord, lod, agx_uniform(0, AGX_SIZE_64), texture,
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+            15, false, false, false);
+         read->mask = 15;
+         read->memory_can_reorder = mode == WRITE_AFTER_REORDERABLE;
+      }
+
+      /* The write: neither its data nor its coordinates are the loaded
+       * value. */
+      agx_index data = agx_register(20, AGX_SIZE_32);
+      data.channels_m1 = 3;
+      const unsigned write_x = 28;
+      agx_index write_coord = agx_register(write_x, AGX_SIZE_32);
+      write_coord.channels_m1 = 1;
+      agx_image_write(b, data, write_coord, agx_immediate(0),
+                      agx_uniform(20, AGX_SIZE_64),
+                      agx_register(32, AGX_SIZE_32), AGX_DIM_2D, false);
+      /* Consume the loaded value afterwards. */
+      agx_device_store(b, loaded, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(4), AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      unsigned copies = 0;
+      uint16_t copy_wait = 0;
+      for (unsigned bank = 0; bank < AGX3_STAGED_WRITE_LIMIT; bank += 8) {
+         for (uint8_t slot = 1; slot <= 6; ++slot) {
+            for (uint16_t wait : {0u, 1u}) {
+               uint8_t copy[AGX3_STAGE_MAX_LENGTH], copy_len = 0;
+               ASSERT_TRUE(agx3_stage_copy_source(enc, bank, write_x, false,
+                                                  slot, wait, copy,
+                                                  &copy_len));
+               if (std::search(code.begin(), code.end(), copy,
+                               copy + copy_len) != code.end()) {
+                  copies++;
+                  copy_wait = wait;
+               }
+            }
+         }
+      }
+      ASSERT_EQ(copies, 1u);
+      EXPECT_EQ(copy_wait, mode == WRITE_AFTER_IMAGE ? 1u : 0u);
+   }
 }
 
 TEST_F(AGX3PackBinary, SampledRgba8WriteUsesNativeStateOneProtocol)
