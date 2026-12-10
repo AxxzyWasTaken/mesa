@@ -1145,16 +1145,19 @@ test_split_continuation_direct_resolve_empty_tiles(void)
       .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
    };
 
-   /* 1. AGX3B (G16G) and AGX3C (G17S/M5) continuation streams with direct
-    * color resolve must process empty tiles so tiles drawn only by earlier
-    * streams are loaded & resolved. */
-   const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17S};
+   /* 1. AGX2 (G13G), AGX3B (G16G), and AGX3C (G17S/M5) continuation streams
+    * with direct color resolve must process empty tiles so tiles drawn only by
+    * earlier streams are loaded & resolved. */
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G16G, AGX_CHIP_G17S};
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       struct test_fixture f;
       fixture_init(&f);
       f.dev.dev.chip = chips[i];
       struct hk_rendering_state *render = &f.cmd.state.gfx.render;
-      render->g17p_direct_color_resolve = true;
+      if (chips[i] == AGX_CHIP_G13G)
+         render->agx2_resolve_mask = BITFIELD_BIT(0);
+      else
+         render->g17p_direct_color_resolve = true;
       render->cr.eot.main.usc = 0x1111;
       render->cr.eot.partial.usc = 0x2222;
       f.cs.cr.eot.main = render->cr.eot.partial;
@@ -1173,13 +1176,17 @@ test_split_continuation_direct_resolve_empty_tiles(void)
    }
 
    /* 2. Single-stream pass (g17p_pass_begins = true) keeps process_empty_tiles
-    * false when BeginRendering left it false. */
-   {
+    * false when BeginRendering left it false (both AGX2 and AGX3). */
+   const enum agx_chip single_chips[] = {AGX_CHIP_G13G, AGX_CHIP_G16G};
+   for (unsigned i = 0; i < ARRAY_SIZE(single_chips); ++i) {
       struct test_fixture f;
       fixture_init(&f);
-      f.dev.dev.chip = AGX_CHIP_G16G;
+      f.dev.dev.chip = single_chips[i];
       struct hk_rendering_state *render = &f.cmd.state.gfx.render;
-      render->g17p_direct_color_resolve = true;
+      if (single_chips[i] == AGX_CHIP_G13G)
+         render->agx2_resolve_mask = BITFIELD_BIT(0);
+      else
+         render->g17p_direct_color_resolve = true;
       render->cr.eot.main.usc = 0x5555;
       f.cs.cr.process_empty_tiles = false;
       f.cs.g17p_pass_begins = true;
