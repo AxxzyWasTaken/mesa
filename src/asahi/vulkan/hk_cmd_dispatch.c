@@ -3582,6 +3582,52 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
 }
 
+bool
+hk_g18g_descriptor_set_slice(enum agx_chip chip,
+                             const struct hk_descriptor_state *descriptors,
+                             unsigned set_idx, uint32_t offset_B,
+                             uint32_t size_B, const uint8_t **out_ptr,
+                             bool *out_native_sampler_indices)
+{
+   if (set_idx >= HK_MAX_SETS ||
+       (descriptors->buffer_active & BITFIELD_BIT(set_idx)))
+      return false;
+
+   const uint8_t *base = NULL;
+   uint32_t total_size = 0;
+   bool native_sampler_indices = false;
+
+   if ((descriptors->push_active & BITFIELD_BIT(set_idx)) &&
+       descriptors->push[set_idx]) {
+      const struct hk_push_descriptor_set *push = descriptors->push[set_idx];
+      if (push->layout_flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
+         return false;
+      base = push->data;
+      total_size = MIN2(push->size, (uint32_t)sizeof(push->data));
+      native_sampler_indices = agx_chip_agx3_path(chip);
+   } else if (descriptors->sets[set_idx]) {
+      const struct hk_descriptor_set *set = descriptors->sets[set_idx];
+      if (!set->mapped_ptr || !set->layout ||
+          (set->layout->vk.flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+         return false;
+      base = set->mapped_ptr;
+      total_size = set->size;
+      native_sampler_indices = set->layout->native_sampler_indices;
+   } else {
+      return false;
+   }
+
+   if (offset_B > total_size || total_size - offset_B < size_B)
+      return false;
+
+   *out_ptr = base + offset_B;
+   if (out_native_sampler_indices)
+      *out_native_sampler_indices = native_sampler_indices;
+   return true;
+}
+
 void
 hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s, struct agx_grid grid,
@@ -3696,39 +3742,35 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           (dev->samplers.table.map && dev->samplers.table.desc_size == 32));
       for (unsigned i = 0; ok && i < t->texture_count; ++i) {
          const struct agx_g18g_table_entry *e = &t->textures[i];
-         const struct hk_descriptor_set *set =
-            e->set < HK_MAX_SETS ? descriptors->sets[e->set] : NULL;
+         const uint8_t *src;
          /* The tables snapshot set memory when the dispatch is recorded:
-          * refuse sets that may legally change after binding. */
-         if (!set || !set->mapped_ptr || e->offset_B > set->size ||
-             set->size - e->offset_B < 32 ||
-             (set->layout->vk.flags &
-              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+          * accept bound sets (non-UAB) and inline push descriptor sets,
+          * refusing sets that may legally change after binding. */
+         if (!hk_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
+                                           e->offset_B, 32, &src, NULL))
             ok = false;
          else
-            memcpy(tex[i], (const uint8_t *)set->mapped_ptr + e->offset_B, 32);
+            memcpy(tex[i], src, 32);
       }
       for (unsigned i = 0; ok && i < t->sampler_count; ++i) {
          const struct agx_g18g_table_entry *e = &t->samplers[i];
-         const struct hk_descriptor_set *set =
-            e->set < HK_MAX_SETS ? descriptors->sets[e->set] : NULL;
+         const uint8_t *src;
+         bool native_sampler_indices;
          uint16_t published;
-         if (!set || !set->mapped_ptr || e->offset_B > set->size ||
-             set->size - e->offset_B < sizeof(published) ||
-             (set->layout->vk.flags &
-              VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+         if (!hk_g18g_descriptor_set_slice(dev->dev.chip, descriptors, e->set,
+                                           e->offset_B, sizeof(published), &src,
+                                           &native_sampler_indices)) {
             ok = false;
             break;
          }
-         memcpy(&published, (const uint8_t *)set->mapped_ptr + e->offset_B,
-                sizeof(published));
+         memcpy(&published, src, sizeof(published));
          if (e->clamp_0) {
             if ((int16_t)published < 0)
                continue;
             published &= HK_BORDER_IS_INT_BIT - 1;
          }
-         const uint16_t native = hk_sampler_heap_index(
-            set->layout->native_sampler_indices, published);
+         const uint16_t native =
+            hk_sampler_heap_index(native_sampler_indices, published);
          if (native >= dev->samplers.table.alloc) {
             ok = false;
             break;
