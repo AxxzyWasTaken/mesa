@@ -2202,3 +2202,215 @@ TEST_F(SpillRepeatPair, EvictsSourceFreeRepeatLoadForRepeatReloadRoom)
    EXPECT_EQ(n.stores, 0u);
    EXPECT_EQ(n.fills, 0u);
 }
+
+/* A multi-load uniform descriptor-dereference bounds-checked UBO chain
+ * (desc.x/y/z from u0:u1 -> collect(x,y) -> device_load(ptr, #4) -> icmpsel)
+ * must NOT be repeated inside a loop (multiplying 4 loads by the loop trip
+ * count regresses real-silicon throughput); it spills instead. */
+TEST_F(SpillRepeatPair, SkipsMultiLoadUniformUboDagInLoop)
+{
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index desc = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *dld = agx_device_load_to(b, desc, agx_uniform(0, AGX_SIZE_64),
+                                       agx_immediate(0), AGX_FORMAT_I32, 0xf, 0,
+                                       false);
+   dld->memory_can_reorder = true;
+   agx_instr *sp = agx_split(b, 4, desc);
+   agx_index dx = sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index dy = sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index dz = sp->dest[2] = agx_temp(b->shader, AGX_SIZE_32);
+   sp->dest[3] = agx_null();
+
+   agx_index ptr = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, ptr, 2);
+   col->src[0] = dx;
+   col->src[1] = dy;
+
+   agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *vld = agx_device_load_to(b, val, ptr, agx_immediate(4),
+                                       AGX_FORMAT_I32, 0x1, 0, false);
+   vld->memory_can_reorder = true;
+
+   agx_index safe = agx_temp(b->shader, AGX_SIZE_32);
+   agx_icmpsel_to(b, safe, agx_immediate(16), dz, agx_zero(), val,
+                  AGX_ICOND_ULT);
+
+   b->cursor = agx_after_block(hdr);
+   agx_unit_test(b, safe);
+   agx_index peak[8] = {
+      leaf(20), leaf(21), leaf(22), leaf(23),
+      leaf(24), leaf(25), leaf(26), leaf(27),
+   };
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, safe);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_unit_test(b, safe);
+
+   spill();
+
+   counts n = count();
+   EXPECT_GT(n.stores, 0u);
+   EXPECT_GT(n.fills, 0u);
+}
+
+/* Outside loops, the same strictly uniform descriptor-dereference
+ * bounds-checked UBO chain repeats cleanly with zero scratch traffic. */
+TEST_F(SpillRepeatPair, RepeatsUniformBoundsCheckedUboDagOutsideLoop)
+{
+   agx_index desc = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *dld = agx_device_load_to(b, desc, agx_uniform(0, AGX_SIZE_64),
+                                       agx_immediate(0), AGX_FORMAT_I32, 0xf, 0,
+                                       false);
+   dld->memory_can_reorder = true;
+   agx_instr *sp = agx_split(b, 4, desc);
+   agx_index dx = sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index dy = sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index dz = sp->dest[2] = agx_temp(b->shader, AGX_SIZE_32);
+   sp->dest[3] = agx_null();
+
+   agx_index ptr = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, ptr, 2);
+   col->src[0] = dx;
+   col->src[1] = dy;
+
+   agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *vld = agx_device_load_to(b, val, ptr, agx_immediate(4),
+                                       AGX_FORMAT_I32, 0x1, 0, false);
+   vld->memory_can_reorder = true;
+
+   agx_index safe = agx_temp(b->shader, AGX_SIZE_32);
+   agx_icmpsel_to(b, safe, agx_immediate(16), dz, agx_zero(), val,
+                  AGX_ICOND_ULT);
+
+   agx_unit_test(b, safe);
+   agx_index peak[8] = {
+      leaf(20), leaf(21), leaf(22), leaf(23),
+      leaf(24), leaf(25), leaf(26), leaf(27),
+   };
+   for (agx_index p : peak)
+      agx_unit_test(b, p);
+   agx_unit_test(b, safe);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+/* When a repeatable ALU reload lacks temporary room and W holds an unspilled
+ * source-free 64-bit descriptor collect (tier 2 repeat DAG), evicting that
+ * collect makes room for the ALU reload and DCE removes its temporary spill. */
+TEST_F(SpillRepeatPair, EvictsSourceFreeDescriptorCollectForReloadRoom)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index t = agx_fmul(b, s, u(2));
+   agx_index v = agx_ffma(b, c, u(3), t);
+
+   agx_index q[2];
+   for (unsigned i = 0; i < 2; ++i)
+      q[i] = leaf(4 + i);
+
+   agx_unit_test(b, v);
+   agx_index p0 = leaf(20), p1 = leaf(21), p2 = leaf(22), p3 = leaf(23);
+   agx_unit_test(b, p0);
+   agx_unit_test(b, p1);
+   agx_unit_test(b, p2);
+   agx_unit_test(b, p3);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+
+   /* Define a source-free 64-bit descriptor collect (4h) while 8h are free,
+    * then add one more leaf q2 so s+c+q[0..1]+q2+ptr+v = 16h = k (0h room
+    * for t at the reload of v). */
+   agx_index desc = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *dld = agx_device_load_to(b, desc, agx_uniform(0, AGX_SIZE_64),
+                                       agx_immediate(0), AGX_FORMAT_I32, 0x3, 0,
+                                       false);
+   dld->memory_can_reorder = true;
+   agx_instr *sp = agx_split(b, 2, desc);
+   agx_index dx = sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index dy = sp->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index ptr = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, ptr, 2);
+   col->src[0] = dx;
+   col->src[1] = dy;
+   agx_index q2 = leaf(6);
+
+   agx_unit_test(b, v);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+   for (agx_index x : q)
+      agx_unit_test(b, x);
+   agx_unit_test(b, q2);
+   agx_unit_test(b, ptr);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+/* On AGX3B remat-only occupancy trials, repeatable source-free remat ALU trees
+ * and source-covered safe ALU values can be evicted and reloaded without any
+ * surviving scratch traffic, while an ALU value whose source dies before its
+ * reload is kept in registers so it never falls back to scratch. */
+TEST_F(SpillRepeatPair, Agx3bRematOnlyRepeatsSafeAluAndGuardsDeadSource)
+{
+   b->shader->occupancy_remat_cap = 20;
+
+   /* Live covered source `s` stays alive past `safe_alu`, so `safe_alu` can be
+    * evicted and reloaded cleanly in remat-only mode. */
+   agx_index s = leaf(0);
+   agx_index safe_alu = agx_fadd(b, s, u(2));
+
+   /* `dead_src` dies before `unsafe_alu`'s last use, so `unsafe_alu` must stay
+    * in registers rather than falling back to scratch. */
+   agx_index dead_src = leaf(1);
+   agx_index unsafe_alu = agx_fmul(b, dead_src, u(3));
+   agx_unit_test(b, dead_src);
+
+   /* Pure source-free remat ALU tree. */
+   agx_index sr = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index tree = agx_iadd(b, sr, u(4), 0);
+
+   agx_index q[6];
+   for (unsigned i = 0; i < 6; ++i)
+      q[i] = leaf(6 + i);
+
+   /* Pressure spike: s(2) + safe_alu(2) + unsafe_alu(2) + tree(2) + q[0..5](12)
+    * = 20h > k_remat (20 - 2 = 18h). Evicting tree and/or safe_alu brings W
+    * within k_remat while keeping unsafe_alu in registers with zero scratch. */
+   agx_unit_test(b, safe_alu);
+   agx_unit_test(b, unsafe_alu);
+   agx_unit_test(b, tree);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, unsafe_alu);
+   agx_unit_test(b, tree);
+   agx_unit_test(b, safe_alu);
+   agx_unit_test(b, s);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 20, true);
+   agx_dce(b->shader, true);
+
+   EXPECT_FALSE(b->shader->remat_fallback_spilled);
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}

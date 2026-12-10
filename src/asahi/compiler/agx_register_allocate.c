@@ -4301,7 +4301,8 @@ agx_ra(agx_context *ctx)
    if (budget_cut)
       max_possible_regs =
          ROUND_DOWN_TO(max_possible_regs - MIN2(ctx->ra_budget_cut,
-                                                max_possible_regs / 2), 16);
+                                                max_possible_regs / 2),
+                       ctx->ra_budget_cut < 16 ? ra_file_alignment(ctx) : 16);
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
@@ -4365,13 +4366,19 @@ agx_ra(agx_context *ctx)
       const unsigned target = ROUND_DOWN_TO(
          MIN2(max_possible_regs, ctx->occupancy_remat_cap),
          ra_file_alignment(ctx));
-      if (spilling || (effective_demand > target &&
-                       agx_calc_register_demand(ctx, true) >= target)) {
+      const unsigned remat_slack_headroom =
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ? 56u : 0u;
+      const unsigned dem_remat = agx_calc_register_demand(ctx, true);
+      const bool reject_spilling =
+         ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B && spilling;
+      if (reject_spilling || (effective_demand > target &&
+                              dem_remat >= target + remat_slack_headroom)) {
          ctx->ra_failed = true;
          return;
       }
 
       remat = effective_demand > target;
+      spilling = false;
       max_possible_regs = target;
    } else if (try_remat_occupancy &&
               effective_demand > agx_round_registers(1) && !spilling) {
