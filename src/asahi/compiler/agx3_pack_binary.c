@@ -15012,6 +15012,20 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 agx3_is_loop_all_break(I))
                sl[i + 1].cf = AGX3_SLOT_CF_NONE;
          }
+         /* Huge two-arm if/else regions (e.g., whole-shader fast/slow splits
+          * where each arm exceeds AGX3_ARM_JOIN_MAX_INSTRS = 256 instructions,
+          * well beyond normal short branch overlap) gain nothing from carrying
+          * in-flight scoreboard slots from the end of the first arm across
+          * `else` into the second arm, and doing so can pollute the second arm
+          * with phantom multi-slot waits on ISEL that force a whole-shader
+          * drain-all fallback. */
+         const unsigned AGX3_ARM_JOIN_MAX_INSTRS = 256u;
+         if (balanced && sl[i].cf_arm && ordered[i]->target &&
+             else_of[i] != UINT_MAX && pop_of[i] != UINT_MAX &&
+             else_of[i] - i > AGX3_ARM_JOIN_MAX_INSTRS &&
+             pop_of[i] - else_of[i] > AGX3_ARM_JOIN_MAX_INSTRS) {
+            sl[i].cf_arm = false;
+         }
          /* A joined if's arms end without a drain. */
          if (balanced && !ctx->agx3_arm_join_off && sl[i].cf_arm &&
              ordered[i]->target) {
@@ -22314,17 +22328,35 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * grounded wait bit; ISEL itself then needs none. */
             d.wait_mask = wait;
             if (enc == AGX_ISA_ENCODING_AGX3B && util_bitcount(wait) > 1) {
+               uint16_t carrier_bits[8];
+               agx_index carrier_ops[8];
+               unsigned n_carriers = 0;
                uint16_t remaining = wait;
+               bool all_found = true;
                while (remaining) {
                   const uint16_t bit = remaining & (uint16_t)-(int16_t)remaining;
                   const uint8_t producer_slot = (uint8_t)ffs(bit);
                   agx_index operand;
-                  if (!agx3_find_select_wait_operand(
-                         sl, res, instr_index, I, producer_slot, &operand) ||
-                      !agx3_retire_select_operand_wait(
-                         emission, enc, operand, bit))
-                     AGX3_REFUSE(I);
+                  if (agx3_find_select_wait_operand(
+                         sl, res, instr_index, I, producer_slot, &operand)) {
+                     assert(n_carriers < ARRAY_SIZE(carrier_bits));
+                     carrier_bits[n_carriers] = bit;
+                     carrier_ops[n_carriers] = operand;
+                     n_carriers++;
+                  } else {
+                     all_found = false;
+                     break;
+                  }
                   remaining &= (uint16_t)~bit;
+               }
+               if (all_found) {
+                  for (unsigned c = 0; c < n_carriers; ++c) {
+                     if (!agx3_retire_select_operand_wait(
+                            emission, enc, carrier_ops[c], carrier_bits[c]))
+                        AGX3_REFUSE(I);
+                  }
+               } else if (!agx3_retire_result_wait(emission, enc, I, wait)) {
+                  AGX3_REFUSE(I);
                }
                d.wait_mask = 0;
             }

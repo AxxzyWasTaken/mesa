@@ -15259,6 +15259,27 @@ pre_preamble:
          }
       }
 
+      /* AGX3: when a shader overflows the preamble and retains many constant-end
+       * uniform bounds_agx checks in main, split main behind one coarse
+       * `desc.z >= max_end` guard so the fast path drops per-word bounds_agx
+       * and desc.z live ranges while the slow path preserves exact
+       * robustBufferAccess2 partial-OOB zeroing. Run after uniform DMA and
+       * word-bounds lowering, before agx_nir_share_bounds so the fast path
+       * emits no usub_sat remainders. */
+      if (byte_indices || m5) {
+         bool coarse = false;
+         const bool can_use_preamble =
+            !dma_info || dma_info->agx3_uniform_dma_count == 0;
+         NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds, preamble_size,
+                  can_use_preamble);
+         if (coarse) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
+
       /* AGX3: let the main program's surviving robust reads of one structure
        * share their end computation (agx_nir_share_bounds.c). Run after
        * uniform DMA lowering so DMA still sees the original constant ends it
@@ -15287,6 +15308,15 @@ pre_preamble:
       /* if something other than the txf sampler is written... */
       if (ss_count && state_promotion && sizes[2] > 1)
          *ss_count = sizes[2];
+   } else if (byte_indices || m5) {
+      bool coarse = false;
+      NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+      if (coarse) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
    }
 
    /* Forming preambles may dramatically reduce the instruction count

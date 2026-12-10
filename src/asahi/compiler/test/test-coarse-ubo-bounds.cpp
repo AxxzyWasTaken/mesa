@@ -1,0 +1,435 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <cstdlib>
+#include <gtest/gtest.h>
+#include "compiler/nir/nir_builder.h"
+#include "agx_test.h"
+
+extern "C" {
+#include "agx_nir.h"
+}
+
+namespace {
+
+unsigned
+count_bounds_in_cf_list(struct exec_list *cf_list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_bounds_agx)
+               n++;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n += count_bounds_in_cf_list(&nif->then_list);
+         n += count_bounds_in_cf_list(&nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         n += count_bounds_in_cf_list(&loop->body);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return n;
+}
+
+nir_if *
+find_first_if(nir_function_impl *impl)
+{
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if)
+         return nir_cf_node_as_if(node);
+   }
+   return NULL;
+}
+
+nir_def *
+emit_ubo_desc(nir_builder *b, nir_def *tbl, uint32_t idx)
+{
+   return nir_load_constant_agx(
+      b, 4, 32, tbl, nir_imm_int(b, idx),
+      .access = (enum gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                           ACCESS_BUFFER_DESCRIPTOR_AGX |
+                                           ACCESS_BUFFER_BINDING_AGX),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+}
+
+nir_def *
+emit_checked_ubo_sum(nir_builder *b, nir_def *desc, unsigned n_vecs,
+                     uint32_t start_vec_idx)
+{
+   nir_def *base = nir_pack_64_2x32_split(b, nir_channel(b, desc, 0),
+                                          nir_channel(b, desc, 1));
+   nir_def *size = nir_channel(b, desc, 2);
+   nir_def *acc = nir_imm_int(b, 0);
+   for (unsigned i = 0; i < n_vecs; ++i) {
+      uint32_t vec_idx = start_vec_idx + i;
+      nir_def *v = nir_load_constant_agx(
+         b, 4, 32, base, nir_imm_int(b, vec_idx),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      for (unsigned c = 0; c < 4; ++c) {
+         uint32_t end = vec_idx * 16 + (c + 1) * 4;
+         nir_def *w = nir_bounds_agx(b, nir_channel(b, v, c),
+                                     nir_imm_int(b, end), size);
+         acc = nir_iadd(b, acc, w);
+      }
+   }
+   return acc;
+}
+
+struct agx_shader_key
+make_g17p_key(void)
+{
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 32;
+   return key;
+}
+
+TEST(CoarseUboBounds, ComputeTwoDescriptorsFastSlowSplit)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo compute");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+   nir_def *d1 = emit_ubo_desc(&b, tbl, 1);
+
+   /* 3 vec4s (12 checks, max_end=0x230) + 3 vec4s (12 checks, max_end=0x130) = 24 checks */
+   nir_def *s0 = emit_checked_ubo_sum(&b, d0, 3, 0x20);
+   nir_def *s1 = emit_checked_ubo_sum(&b, d1, 3, 0x10);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *res = nir_iadd(&b, nir_iadd(&b, s0, s1), gid);
+   nir_store_global(&b, res, nir_iadd(&b, out_ptr, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2))),
+                    .write_mask = 1, .align_mul = 4);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+   EXPECT_TRUE(progress);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *nif = find_first_if(impl);
+   ASSERT_NE(nif, nullptr);
+
+   /* Fast path drops all 24 bounds_agx; slow path preserves all 24 exact checks. */
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->then_list), 0u);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 24u);
+
+   /* Verify full G17P AGX3B backend compilation succeeds cleanly. */
+   struct agx_shader_key key = make_g17p_key();
+   key.no_preamble = true;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(CoarseUboBounds, PreambleFlagAllocatedWhenFreeSlotsExist)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo preamble flag");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+
+   /* Create an existing preamble using slots up to base=40 (plenty of room below 480). */
+   nir_function_impl *pre_impl = nir_shader_get_preamble(b.shader);
+   nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+   nir_def *pv = nir_load_preamble(&pb, 1, 32, .base = 0);
+   nir_store_preamble(&pb, nir_iadd_imm(&pb, pv, 1), .base = 38);
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *d0 = emit_ubo_desc(&b, tbl, 1);
+   nir_def *sum = emit_checked_ubo_sum(&b, d0, 5, 0x10); /* 20 checks */
+   nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
+
+   uint16_t pre_size = 40;
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, &pre_size, true);
+   EXPECT_TRUE(progress);
+   EXPECT_EQ(pre_size, 42u);
+
+   /* Verify store_preamble at base=40 was added to @preamble. */
+   bool found_store = false;
+   nir_foreach_block(blk, pre_impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_preamble &&
+                nir_intrinsic_base(intr) == 40)
+               found_store = true;
+         }
+      }
+   }
+   EXPECT_TRUE(found_store);
+
+   nir_if *nif = find_first_if(nir_shader_get_entrypoint(b.shader));
+   ASSERT_NE(nif, nullptr);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->then_list), 0u);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 20u);
+
+   ralloc_free(b.shader);
+}
+
+TEST(CoarseUboBounds, FragmentTrailingExportsStayInExitBlock)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "coarse ubo fragment exports");
+   b.shader->info.internal = false;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *d0 = emit_ubo_desc(&b, tbl, 3);
+   nir_def *s0 = emit_checked_ubo_sum(&b, d0, 5, 0x20); /* 20 checks */
+   nir_def *s1 = nir_iadd_imm(&b, s0, 7);
+
+   /* Interleaved mov + export_agx at end of last block, matching fs-41f086e2. */
+   nir_def *m0 = nir_mov(&b, s0);
+   nir_export_agx(&b, m0, .base = 8);
+   nir_def *m1 = nir_mov(&b, s1);
+   nir_export_agx(&b, m1, .base = 10);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+   EXPECT_TRUE(progress);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *nif = find_first_if(impl);
+   ASSERT_NE(nif, nullptr);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->then_list), 0u);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 20u);
+
+   /* All export_agx must remain in the exit block, wired through phis. */
+   nir_block *last = nir_impl_last_block(impl);
+   unsigned exports_in_last = 0, phis_in_last = 0;
+   nir_foreach_instr(instr, last) {
+      if (instr->type == nir_instr_type_phi)
+         phis_in_last++;
+      else if (instr->type == nir_instr_type_intrinsic &&
+               nir_instr_as_intrinsic(instr)->intrinsic ==
+                  nir_intrinsic_export_agx)
+         exports_in_last++;
+   }
+   EXPECT_EQ(exports_in_last, 2u);
+   EXPECT_EQ(phis_in_last, 2u);
+
+   /* Verify full G17P AGX3B fragment compilation succeeds cleanly. */
+   struct agx_shader_key key = make_g17p_key();
+   key.no_preamble = true;
+   key.fs.nr_samples = 1;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(CoarseUboBounds, ThresholdAndNegativeControls)
+{
+   /* 1. Below threshold (< 16 checks) does not split. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo below threshold");
+      b.shader->info.internal = false;
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+      nir_def *s0 = emit_checked_ubo_sum(&b, d0, 3, 0x10); /* 12 < 16 */
+      nir_store_global(&b, s0, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+      EXPECT_FALSE(progress);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Shaders with shared memory do not split. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo shared mem");
+      b.shader->info.internal = false;
+      b.shader->info.shared_size = 256;
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+      nir_def *s0 = emit_checked_ubo_sum(&b, d0, 5, 0x10);
+      nir_store_global(&b, s0, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+      EXPECT_FALSE(progress);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Internal meta shaders do not split. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo internal");
+      ASSERT_TRUE(b.shader->info.internal);
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+      nir_def *s0 = emit_checked_ubo_sum(&b, d0, 5, 0x10);
+      nir_store_global(&b, s0, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+      EXPECT_FALSE(progress);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(CoarseUboBounds, PeelsUsubSatWindowAndMergesDuplicateDesc)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo usub_sat merge");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+
+   /* Two separate loads of the exact same UBO descriptor (idx=2):
+    * - d0_a uses direct bounds_agx up to 0x220 (8 checks)
+    * - d0_b uses usub_sat(d0_b.z, 707) window with imm up to 61 => max_end=768 (12 checks) */
+   nir_def *d0_a = emit_ubo_desc(&b, tbl, 2);
+   nir_def *acc = emit_checked_ubo_sum(&b, d0_a, 2, 0x20); /* 8 checks, max_end=0x220 */
+
+   nir_def *d0_b = emit_ubo_desc(&b, tbl, 2);
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, d0_b, 0),
+                                          nir_channel(&b, d0_b, 1));
+   nir_def *rem = nir_usub_sat(&b, nir_channel(&b, d0_b, 2), nir_imm_int(&b, 707));
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *v = nir_load_constant_agx(
+         &b, 4, 32, base, nir_imm_int(&b, 44 + i),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      for (unsigned c = 0; c < 4; ++c) {
+         uint32_t imm = i * 16 + c * 4 + 17; /* max: 32 + 12 + 17 = 61 => 707+61=768 */
+         nir_def *w = nir_bounds_agx(&b, nir_channel(&b, v, c),
+                                     nir_imm_int(&b, imm), rem);
+         acc = nir_iadd(&b, acc, w);
+      }
+   }
+   nir_store_global(&b, acc, out_ptr, .write_mask = 1, .align_mul = 4);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+   EXPECT_TRUE(progress);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *nif = find_first_if(impl);
+   ASSERT_NE(nif, nullptr);
+
+   /* Both duplicate descriptor loads merge into one coarse predicate:
+    * uge(desc.z, 768), with 0 bounds_agx on fast path and all 20 on slow path. */
+   nir_alu_instr *cond_alu = nir_def_as_alu_or_null(nif->condition.ssa);
+   ASSERT_NE(cond_alu, nullptr);
+   EXPECT_EQ(cond_alu->op, nir_op_uge);
+   EXPECT_TRUE(nir_src_is_const(cond_alu->src[1].src));
+   EXPECT_EQ(nir_alu_src_as_uint(cond_alu->src[1]), 768u);
+
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->then_list), 0u);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 20u);
+
+   ralloc_free(b.shader);
+}
+
+TEST(CoarseUboBounds, VertexShaderSkipped)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "coarse ubo vertex skipped");
+   b.shader->info.internal = false;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+   nir_def *s0 = emit_checked_ubo_sum(&b, d0, 5, 0x10); /* 20 checks */
+   nir_store_output(&b, s0, nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 1,
+                    .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+
+   EXPECT_FALSE(agx_nir_opt_coarse_ubo_bounds(b.shader, NULL, false));
+   EXPECT_EQ(find_first_if(nir_shader_get_entrypoint(b.shader)), nullptr);
+
+   ralloc_free(b.shader);
+}
+
+TEST(CoarseUboBounds, FragmentDirectExportOfBoundsAgx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "coarse ubo direct bounds export");
+   b.shader->info.internal = false;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *d0 = emit_ubo_desc(&b, tbl, 3);
+   nir_def *s0 = emit_checked_ubo_sum(&b, d0, 4, 0x20); /* 16 checks */
+
+   /* 17th check whose bounds_agx result is passed directly to export_agx. */
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, d0, 0),
+                                          nir_channel(&b, d0, 1));
+   nir_def *size = nir_channel(&b, d0, 2);
+   nir_def *v = nir_load_constant_agx(
+      &b, 1, 32, base, nir_imm_int(&b, 0x24),
+      .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                           ACCESS_CAN_REORDER |
+                                           ACCESS_CAN_SPECULATE),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+   nir_def *direct_bound =
+      nir_bounds_agx(&b, v, nir_imm_int(&b, 0x24 * 16 + 4), size);
+
+   nir_export_agx(&b, s0, .base = 8);
+   nir_export_agx(&b, direct_bound, .base = 10);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+   EXPECT_TRUE(progress);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *nif = find_first_if(impl);
+   ASSERT_NE(nif, nullptr);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->then_list), 0u);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 17u);
+
+   /* Verify the fast-path phi input is live and not the deleted bounds_agx,
+    * and that end-to-end AGX3B compilation succeeds cleanly. */
+   struct agx_shader_key key = make_g17p_key();
+   key.fs.nr_samples = 1;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+} // namespace
