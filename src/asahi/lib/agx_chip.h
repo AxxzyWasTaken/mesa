@@ -1366,6 +1366,17 @@ agx_chip_has_shader_atomic_float16(enum agx_chip chip)
           chip == AGX_CHIP_G17G || chip == AGX_CHIP_G18G;
 }
 
+/* Whether Borealis exposes VK_EXT_shader_atomic_float / float2 sparse R32_SFLOAT
+ * image atomics (sparseImageFloat32Atomics, Add, MinMax). Qualified on native
+ * AGX3, M5, G13G (M1), and G18G (M6); other AGX2 chips stay off until verified
+ * on hardware. */
+static inline bool
+agx_chip_has_sparse_image_float32_atomics(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G13G ||
+          chip == AGX_CHIP_G18G;
+}
+
 /* Number of helper-table slots in the USC code-container lead block.  G15
  * and G16 parts have ten; with six their fragment programs of 256x256 and
  * larger walk past the lead into the guard page.  On G17P the state loader's

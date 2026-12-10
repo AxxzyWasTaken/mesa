@@ -1008,15 +1008,15 @@ hk_get_device_features(
          agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      /* Sparse R32_SFLOAT image atomics are qualified on AGX3/M5
-       * (libagx_image_texel_address_gen9()); AGX2 (libagx_image_texel_address())
-       * stays gated off until verified on M1/M2 hardware. */
+      /* Sparse R32_SFLOAT image atomics are qualified on native AGX3, M5,
+       * G13G (M1), and G18G (M6); other AGX2 parts stay off until verified on
+       * hardware. */
       .sparseImageFloat32Atomics =
          supported_extensions->EXT_shader_atomic_float && sparse &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
       .sparseImageFloat32AtomicAdd =
          supported_extensions->EXT_shader_atomic_float && sparse &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
       /* VK_EXT_shader_atomic_float2 */
       .shaderBufferFloat16Atomics =
@@ -1046,7 +1046,7 @@ hk_get_device_features(
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .sparseImageFloat32AtomicMinMax =
          supported_extensions->EXT_shader_atomic_float2 && sparse &&
-         agx_chip_native_or_m5(dev->chip),
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
       /* VK_EXT_shader_image_atomic_int64 */
       .shaderImageInt64Atomics = false,
