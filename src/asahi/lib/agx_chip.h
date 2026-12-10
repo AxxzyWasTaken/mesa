@@ -1496,7 +1496,7 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
  * (AGX_NIR_TEXTURE_HW_TXF_BOUNDS), instead of predicating every fetch on
  * the descriptor's spatial size.
  *
- * Enabled for the M5 Gen10 texture unit (G17G, G17S, G17C):
+ * Enabled for the M5/M6 Gen10 texture unit (G17G, G17S, G17C, G18G):
  *   - G17C (J716c): established by robustness and texelFetch Vulkan CTS
  *     suites plus a 33-case out-of-range probe (LOD and sample 65536/-65536,
  *     layer 65536, negative and large x/y/z, restricted subresource views,
@@ -1505,14 +1505,13 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
  *     measurement (be91d344340: out-of-view 2D-array layer returns zero and
  *     layer 65536 wraps to layer 0) agrees with G17C. Full probe and CTS
  *     verification on M5 Pro (G17S) / M5 (G17G) is the merge gate.
+ *   - G18G (J873g): verified on bare metal with robustness/texelFetch CTS and
+ *     an out-of-range texelFetch probe (2D, 2D-array, 3D, 2D-MS, restricted
+ *     subresource views, null descriptors, missing alpha, wide layer/LOD/sample).
  *
  * Off elsewhere:
  *   - G17D (M5 Ultra) keeps the software predicate until measured on the
  *     J775D.
- *   - G18G uses the Gen10 descriptor layout too, but its texture lowering
- *     (agx_nir_lower_texture_for_generation) always applies the software
- *     predicate and its behaviour is not measured, so it stays off so that
- *     no caller can skip the predicate there.
  *   - Gen9 parts (G15, G16, G17P) keep the software bounds: native 2D
  *     accesses outside the view alias other texels of the image on G17P
  *     (agx_chip_explicit_robust_image_bounds and the G17P lowering).
@@ -1520,7 +1519,8 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
 static inline bool
 agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 {
-   return agx_chip_g17_m5(chip) && chip != AGX_CHIP_G17D;
+   return (agx_chip_g17_m5(chip) && chip != AGX_CHIP_G17D) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /*
