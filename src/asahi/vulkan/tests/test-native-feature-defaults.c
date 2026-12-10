@@ -212,6 +212,16 @@ main(void)
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17C));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17D));
 
+   /* VK_EXT_memory_budget is enabled on native AGX3 (G15/G16/G17P), M5
+    * (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off until
+    * qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_memory_budget(elide_chips[i]));
+   assert(agx_chip_has_memory_budget(AGX_CHIP_G18G));
+   assert(agx_chip_has_memory_budget(AGX_CHIP_G13G));
+   assert(!agx_chip_has_memory_budget(AGX_CHIP_G14X));
+   assert(!agx_chip_has_memory_budget(AGX_CHIP_G15P));
+
    /* Hardware ASTC HDR decode is enabled across AGX2, native AGX3, M5,
     * and AGX3D (G18G). */
    assert(agx_chip_has_astc_hdr(AGX_CHIP_G13G));
