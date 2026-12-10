@@ -263,7 +263,7 @@ hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage)
        (dev->params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES))
       return 2u * AGX_NUM_MODELED_REGS;
 
-   if (dev->chip == AGX_CHIP_G18G && agx_g18_graphics_scratch(dev))
+   if (agx_g18_graphics_scratch(dev))
       return 2u * AGX_NUM_MODELED_REGS;
 
    return AGX3_G17P_MAX_SPILL_B;
