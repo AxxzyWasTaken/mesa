@@ -1234,6 +1234,19 @@ agx_chip_has_packed_ycbcr(enum agx_chip chip)
    return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
 }
 
+/* Whether Borealis exposes VK_EXT_ycbcr_2plane_444_formats (multi-plane
+ * 2-plane 4:4:4 8/10/12/16-bit YCbCr formats and 10/12-bit plane UNORM range
+ * restoration). Multi-plane 2-plane 4:4:4 views use the standard multi-plane
+ * YCbCr descriptor path and do not depend on single-plane packed 4:2:2 YCbCr.
+ * Enabled on native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D
+ * (G18G), and hardware-verified G13G (M1); other AGX2 parts stay off until
+ * qualified on their hardware. */
+static inline bool
+agx_chip_has_ycbcr_2plane_444(enum agx_chip chip)
+{
+   return agx_chip_has_packed_ycbcr(chip) || chip == AGX_CHIP_G13G;
+}
+
 /* Whether Borealis exposes VK_EXT_ycbcr_image_arrays. Multi-plane YCbCr
  * image arrays use the standard multi-plane YCbCr sampler/view path and do not
  * depend on single-plane packed 4:2:2 YCbCr. Enabled on native AGX3
