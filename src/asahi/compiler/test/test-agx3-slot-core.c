@@ -705,6 +705,79 @@ check_live_inputs(void)
    CHECK(memcmp(r, before, sizeof(r)) == 0);
 }
 
+/* A stack reload or store (retire_before_cf) still in flight retires at the
+ * next instruction that changes the execution mask; a device load stays in
+ * flight across it. */
+static void
+check_stack_retire_before_cf(struct agx3_slot_result *r)
+{
+   for (int stack = 0; stack < 2; ++stack) {
+      /* if { load r10 } pop; use r10 */
+      struct agx3_slot_instr open = st(0), close = st(0), load = ld(10);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      close.cf_pop = 1;
+      load.retire_before_cf = stack;
+      struct agx3_slot_instr p[] = {open, load, close, alu(20, 10, 10)};
+      CHECK(agx3_slot_assign(p, 4, 8, r));
+      const uint16_t bit = (uint16_t)(1u << (r[1].slot - 1));
+      CHECK(r[2].wait_mask == (stack ? bit : 0));
+      CHECK(r[3].wait_mask == (stack ? 0 : bit));
+   }
+
+   for (int stack = 0; stack < 2; ++stack) {
+      /* load r10; if { use r10 } else { } pop */
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0),
+                             load = ld(10);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      load.retire_before_cf = stack;
+      struct agx3_slot_instr p[] = {load, open, alu(20, 10, 10), other, close};
+      CHECK(agx3_slot_assign(p, 5, 8, r));
+      const uint16_t bit = (uint16_t)(1u << (r[0].slot - 1));
+      CHECK(r[1].wait_mask == (stack ? bit : 0));
+      CHECK(r[2].wait_mask == (stack ? 0 : bit));
+   }
+
+   {
+      /* if { } else { store (no destination, a TPS token) } pop */
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0),
+                             store = ld(AGX3_SLOT_TPS_TOKEN_BASE + 4);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      store.retire_before_cf = true;
+      struct agx3_slot_instr p[] = {open, other, store, close};
+      CHECK(agx3_slot_assign(p, 4, 8, r));
+      CHECK(r[3].wait_mask == (uint16_t)(1u << (r[2].slot - 1)));
+   }
+
+   {
+      /* loop { reload; break } pop: the break retires the reload. */
+      struct agx3_slot_instr push = st(0), brk = st(0), back = st(0),
+                             pop = st(0), load = ld(10);
+      push.cf_push = 1;
+      push.cf_loop = true;
+      brk.cf_break = 1;
+      back.cf = AGX3_SLOT_CF_DRAIN;
+      pop.cf_pop = 1;
+      load.retire_before_cf = true;
+      struct agx3_slot_instr p[] = {push, load, brk, back, pop};
+      CHECK(agx3_slot_assign(p, 5, 8, r));
+      CHECK(r[2].wait_mask == (uint16_t)(1u << (r[1].slot - 1)));
+   }
+
+   {
+      /* Only an asynchronous instruction can carry the flag. */
+      struct agx3_slot_instr bad = alu(10, 2, 2);
+      bad.retire_before_cf = true;
+      CHECK(!agx3_slot_assign(&bad, 1, 8, r));
+   }
+}
+
 int main(void)
 {
    struct agx3_slot_result r[64];
@@ -1938,6 +2011,7 @@ int main(void)
       CHECK(adj.out[0].slot == 1 && adj.out[1].wait_mask == 1);
    }
 
+   check_stack_retire_before_cf(r);
    check_load_ordering();
    check_texture_read_ordering();
    check_texture_read_loops();

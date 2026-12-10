@@ -147,6 +147,14 @@ struct agx3_slot_instr {
     * return the value this write stores. Retire every slot holding a
     * texture_read generation before the write. */
    bool after_texture_reads;
+   /* Retire this asynchronous instruction before the next instruction that
+    * changes the execution mask: an if (or loop) push, an else, a pop or a
+    * break. Set for stack (thread-private storage) loads and stores. A
+    * spill-heavy G17P ray tracing kernel that kept them in flight across
+    * such boundaries returned wrong values on hardware, and passed when the
+    * boundaries drained (mesa#2029). The joins keep other results, such as
+    * device loads, in flight as before. */
+   bool retire_before_cf;
    /* Selected sources read through completion, independently of ordinary
     * issue-time GPR inputs, so a later write of one waits for this
     * instruction. Native SMP uses this for its staging group, and AGX3C for

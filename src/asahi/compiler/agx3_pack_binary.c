@@ -14776,6 +14776,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          }
          e->nr_dsts = (uint8_t)nd;
          e->nr_srcs = (uint8_t)ns;
+         /* Stack loads and stores retire before the execution mask changes
+          * (agx3_slot_instr::retire_before_cf). */
+         e->retire_before_cf = I->op == AGX_OPCODE_STACK_LOAD ||
+                               I->op == AGX_OPCODE_STACK_STORE;
          if ((I->op == AGX_OPCODE_STACK_LOAD ||
               I->op == AGX_OPCODE_STACK_STORE) &&
              !agx3_append_static_spill_tokens(I, e, enc)) {

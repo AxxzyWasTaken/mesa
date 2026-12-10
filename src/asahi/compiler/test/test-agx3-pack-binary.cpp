@@ -9148,6 +9148,61 @@ TEST_F(AGX3PackBinary, ForwardIfKeepsLoadsInFlightIntoTheArm)
    }
 }
 
+/* Build: if (r0 < r2) { r4 = <stack reload or device load> } pop; store r4,
+ * with the arm's exec-none skip jumping to the pop block. */
+static agx_block *
+build_arm_load_then_pop(agx_builder *b, bool stack)
+{
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *arm = agx_test_block(b->shader);
+   agx_block *pop = agx_test_block(b->shader);
+   agx_index loaded = agx_register(4, AGX_SIZE_32);
+   agx_begin_cf(b);
+   agx_if_icmp(b, agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32),
+               1, AGX_ICOND_ULT, false, pop);
+   agx_jmp_exec_none(b, pop);
+   agx_block_add_successor(entry, arm);
+   agx_block_add_successor(entry, pop);
+
+   agx_builder ab = agx_init_builder(b->shader, agx_after_block(arm));
+   if (stack)
+      agx_stack_load_to(&ab, loaded, agx_immediate(32), AGX_FORMAT_I32, 1);
+   else
+      agx_device_load_to(&ab, loaded, agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+   agx_block_add_successor(arm, pop);
+
+   agx_builder pb = agx_init_builder(b->shader, agx_after_block(pop));
+   agx_pop_exec(&pb, 1);
+   agx_device_store(&pb, loaded, agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(&pb);
+   return pop;
+}
+
+/* A stack reload still in flight at the pop that ends its arm retires before
+ * the pop, which then no longer starts the pop block; a device load stays in
+ * flight across the joined pop (mesa#2029). */
+TEST_F(AGX3PackBinary, StackReloadRetiresBeforeThePopThatEndsItsArm)
+{
+   for (int e = 0; e < 2; ++e) {
+      const enum agx_isa_encoding enc =
+         e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      for (bool stack : {false, true}) {
+         agx_builder *b = builder(enc);
+         agx_block *pop = build_arm_load_then_pop(b, stack);
+         std::vector<uint8_t> bin = pack(b);
+         ASSERT_FALSE(bin.empty());
+         uint8_t cndend[AGX3_CF_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(agx3_cf_cndend(enc, 1, cndend, &len));
+         ASSERT_LE((size_t)pop->offset + len, bin.size());
+         EXPECT_EQ(memcmp(bin.data() + pop->offset, cndend, len) == 0, !stack)
+            << "enc=" << enc << " stack=" << stack;
+      }
+   }
+}
+
 /* The skip jump lands at the pop block's start, which is now its cndend: the
  * joined pop emits no carrier, and nothing drains. */
 TEST_F(AGX3PackBinary, SkippedArmLandsOnTheJoinedPop)
