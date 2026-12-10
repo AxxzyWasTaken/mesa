@@ -1275,6 +1275,18 @@ agx_chip_has_storage_image_multisample(enum agx_chip chip)
    return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
 }
 
+/* Whether Borealis exposes VK_EXT_conditional_rendering (predicated graphics
+ * and compute commands via the libagx indirect-argument patching path).
+ * Enabled on native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D
+ * (G18G), and hardware-verified G13G; other AGX2 parts stay off until
+ * qualified on their hardware. */
+static inline bool
+agx_chip_has_conditional_rendering(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
+}
+
 /* Whether Borealis exposes Vulkan 1.0 variableMultisampleRate. Attachmentless
  * render passes bind the rasterization sample count per render control stream
  * and split the control stream in hk_flush_gfx_state() whenever a subsequent
