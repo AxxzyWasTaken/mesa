@@ -23194,3 +23194,77 @@ TEST_F(AGX3PackBinary, AGX3BCompactMaskedTextureDestinations)
       EXPECT_TRUE(pack(b, false).empty());
    }
 }
+
+TEST_F(AGX3PackBinary, G18GMultisampleRetiresStagingSlotBeforeSmp)
+{
+   /* G18G staged 2D_MS and 2D_MS_ARRAY fetches publish X/Y and sample/layer on
+    * staging_slot and must emit an explicit slot-retire noop immediately before
+    * SMP so SMP cannot read unwritten staging halves. */
+   for (enum agx_dim dim : {AGX_DIM_2D_MS_ARRAY, AGX_DIM_2D_MS}) {
+      for (bool prior_r0_load : {false, true}) {
+         SCOPED_TRACE(dim);
+         SCOPED_TRACE(prior_r0_load);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         key.dev.chip = AGX_CHIP_G18G;
+         key.dev.emit_agx3d = true;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 63;
+
+         if (prior_r0_load) {
+            agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                               AGX_FORMAT_I32, 1, 0, false);
+         }
+
+         agx_index dest = agx_register(16, AGX_SIZE_32);
+         dest.channels_m1 = 3;
+         agx_index coord = agx_register(0, AGX_SIZE_32);
+         coord.channels_m1 = 2;
+         agx_instr *I = agx_image_load_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), dim,
+            AGX_LOD_MODE_AUTO_LOD, 15, false, false, false);
+         I->format = AGX_FORMAT_I32;
+         agx_stop(b);
+
+         const std::vector<uint8_t> code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+         /* When a prior load was in flight, it used slot 1 and was retired by
+          * g18_fixed_fetch_record before staging; the fetch then uses slot 2
+          * (or slot 1 when no prior load ran). Build the exact SMP bytes and
+          * verify the matching slot-retire noop immediately precedes SMP. */
+         const uint8_t slot = prior_r0_load ? 2 : 1;
+         struct agx3_tex_fetch_desc d = {};
+         d.dest = 16;
+         d.coord = AGX3_TEX_G18G_ARRAY_X;
+         d.width = AGX3_TEX_W32;
+         d.mask = 15;
+         d.texture = 0;
+         d.slot = slot;
+         d.wait_mask = (uint16_t)(1u << (slot - 1));
+         d.coord_kill = true;
+         d.final = true;
+         d.array = dim == AGX_DIM_2D_MS_ARRAY;
+         d.multisample = true;
+         d.staged_sample = true;
+         d.g18g_ms = true;
+         d.texture_kind = AGX3_TEX_OPERAND_IMMEDIATE;
+         d.sampler_value = 0;
+         uint8_t smp[AGX3_TEX_MAX_LENGTH], smp_len = 0;
+         ASSERT_TRUE(
+            agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &d, smp, &smp_len));
+
+         uint8_t retire[AGX3_ALU_MAX_LENGTH], retire_len = 0;
+         ASSERT_TRUE(agx3_alu_band_identity_live_gpu1(
+            0, (uint16_t)(1u << (slot - 1)), retire, &retire_len));
+
+         std::vector<uint8_t> expected;
+         expected.insert(expected.end(), retire, retire + retire_len);
+         expected.insert(expected.end(), smp, smp + smp_len);
+         EXPECT_NE(std::search(code.begin(), code.end(),
+                               expected.begin(), expected.end()),
+                   code.end());
+      }
+   }
+}

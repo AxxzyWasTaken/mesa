@@ -2258,8 +2258,14 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
          /* Retire staging_slot before SMP issues: X/Y COPYs and the sample/layer
           * PACK_SMPIR all publish on staging_slot, and on G18G relying on SMP's
           * inline wait alone allows SMP to read unwritten staging halves
-          * (intermittent layer=0 / y=0 fetches on 2d_ms_array). g18_fixed_fetch_record
-          * already retired all prior outstanding slots before staging began. */
+          * (intermittent layer=0 / y=0 fetches on 2d_ms_array).
+          *
+          * agx3_retire_slots_noop() rewrites r0 as its wait carrier (see the
+          * wait-carrier comment above agx3_band_carrier()). This is safe here
+          * only because g18_fixed_fetch_record already retired every prior
+          * outstanding slot before staging began (wait_mask == 0), so only
+          * staging_slot is in flight. */
+         assert(wait_mask == 0 && staging_wait == 0);
          if (!agx3_retire_slots_noop(emission, enc,
                                      (uint16_t)(1u << (staging_slot - 1)))) {
             if (why)
