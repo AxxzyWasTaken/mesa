@@ -7635,13 +7635,23 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    const VkImageAspectFlags zls_elided =
       suspending_pass ? 0 : render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
+   if (!cs && !suspending_pass && render->agx2_resolve_mask &&
+       render->zls_first_cs && !vk_command_buffer_has_error(&cmd->vk)) {
+      /* An earlier stream ended mid-pass with partial MSAA stores (e.g. an
+       * in-pass barrier or query) and no draw ran before EndRendering. Open a
+       * final continuation stream so the AGX2 direct-resolve EOT still loads
+       * and resolves those stored MSAA samples. */
+      cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   }
+
    if (cs) {
       if (!suspending_pass) {
          cs->cr.eot.main = render->cr.eot.main;
          /* A split continuation stream's final direct-resolve EOT must still
           * process tiles that only earlier streams drew into, so those stored
           * MSAA samples are loaded and resolved. */
-         if (!cs->g17p_pass_begins && render->g17p_direct_color_resolve)
+         if (!cs->g17p_pass_begins &&
+             (render->g17p_direct_color_resolve || render->agx2_resolve_mask))
             cs->cr.process_empty_tiles = true;
       }
       cs->g17p_pass_ends = !suspending_pass;
