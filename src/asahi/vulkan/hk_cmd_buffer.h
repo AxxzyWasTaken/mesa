@@ -713,6 +713,16 @@ struct hk_descriptor_state {
    uint64_t push_written_dwords;
 };
 
+/* Snapshot a descriptor-table byte slice for G18G compute texture/sampler
+ * table materialization (agx3_g18_tables). Supports ordinary bound sets
+ * (excluding update-after-bind) and inline push descriptor sets; refuses
+ * descriptor-buffer sets whose memory may change after recording. */
+bool hk_g18g_descriptor_set_slice(enum agx_chip chip,
+                                  const struct hk_descriptor_state *descriptors,
+                                  unsigned set_idx, uint32_t offset_B,
+                                  uint32_t size_B, const uint8_t **out_ptr,
+                                  bool *out_native_sampler_indices);
+
 /* Reset a descriptor state whose unwritten regions are still zero:
  * - root.dynamic_buffers[dynamic_buffer_end..] (dynamic_buffer_end is monotonic)
  * - root.push[] when push_written_dwords == 0

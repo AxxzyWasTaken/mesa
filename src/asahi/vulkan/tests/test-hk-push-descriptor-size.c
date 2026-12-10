@@ -8,6 +8,7 @@
  */
 #undef NDEBUG
 #include "hk_buffer.h"
+#include "hk_cmd_buffer.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
@@ -1201,6 +1202,64 @@ check_memsize_overflow_and_push_template_dyn(enum agx_chip chip)
    finish_minimal_device(instance, pdev, dev);
 }
 
+static void
+check_g18g_table_descriptor_slice(enum agx_chip chip)
+{
+   struct hk_descriptor_state *desc = calloc(1, sizeof(*desc));
+   struct hk_push_descriptor_set *push = calloc(1, sizeof(*push));
+   assert(desc && push);
+
+   uint8_t set_mem[64];
+   memset(set_mem, 0x3c, sizeof(set_mem));
+   struct hk_descriptor_set_layout layout = {
+      .native_sampler_indices = agx_chip_agx3_path(chip),
+   };
+   struct hk_descriptor_set bound_set = {
+      .layout = &layout,
+      .mapped_ptr = set_mem,
+      .size = sizeof(set_mem),
+   };
+
+   const uint8_t *ptr = NULL;
+   bool native_smp = false;
+
+   /* Unbound set is refused. */
+   assert(!hk_g18g_descriptor_set_slice(chip, desc, 0, 0, 32, &ptr, &native_smp));
+   assert(!hk_g18g_descriptor_set_slice(chip, desc, HK_MAX_SETS, 0, 32, &ptr,
+                                        &native_smp));
+
+   /* Ordinary bound set succeeds within size and respects UAB flag. */
+   desc->sets[0] = &bound_set;
+   assert(hk_g18g_descriptor_set_slice(chip, desc, 0, 32, 32, &ptr, &native_smp));
+   assert(ptr == set_mem + 32);
+   assert(native_smp == agx_chip_agx3_path(chip));
+   assert(!hk_g18g_descriptor_set_slice(chip, desc, 0, 48, 32, &ptr, &native_smp));
+
+   layout.vk.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+   assert(!hk_g18g_descriptor_set_slice(chip, desc, 0, 0, 32, &ptr, &native_smp));
+   layout.vk.flags = 0;
+
+   /* Active push descriptor set succeeds within push->size. */
+   memset(push->data, 0x5a, 64);
+   push->size = 64;
+   desc->sets[0] = NULL;
+   desc->push[0] = push;
+   assert(!hk_g18g_descriptor_set_slice(chip, desc, 0, 0, 32, &ptr, &native_smp));
+
+   desc->push_active = BITFIELD_BIT(0);
+   assert(hk_g18g_descriptor_set_slice(chip, desc, 0, 32, 32, &ptr, &native_smp));
+   assert(ptr == push->data + 32);
+   assert(native_smp == agx_chip_agx3_path(chip));
+   assert(!hk_g18g_descriptor_set_slice(chip, desc, 0, 33, 32, &ptr, &native_smp));
+
+   /* Descriptor buffer sets are always refused even if push/sets are present. */
+   desc->buffer_active = BITFIELD_BIT(0);
+   assert(!hk_g18g_descriptor_set_slice(chip, desc, 0, 0, 32, &ptr, &native_smp));
+
+   free(push);
+   free(desc);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1247,6 +1306,8 @@ main(int argc, char **argv)
          check_storage_backing_cross_binding_invalidation(chips[i]);
       if (!only || strcmp(only, "memsize-and-push-template") == 0)
          check_memsize_overflow_and_push_template_dyn(chips[i]);
+      if (!only || strcmp(only, "g18g-table-slice") == 0)
+         check_g18g_table_descriptor_slice(chips[i]);
    }
 
    printf("PASS: push descriptor size/inline/offset-wrap and descriptor set "
