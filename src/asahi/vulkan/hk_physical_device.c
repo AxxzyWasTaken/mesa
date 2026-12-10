@@ -297,15 +297,14 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_border_color_swizzle = true,
       .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps = true,
-      .EXT_conditional_rendering = native_agx3,
+      .EXT_conditional_rendering = native_agx3 || dev->chip == AGX_CHIP_G18G,
       .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
       .EXT_depth_clamp_control = true,
       /* Lowered in NIR (agx_nir_lower_clip_m1_1) via the shared root table on
-       * AGX2, native AGX3, and AGX3C/HAL300 (M5: G17G/G17S/G17C); other HAL300
-       * encodings such as AGX3D (G18G) stay off until qualified. */
+       * AGX2, native AGX3, M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_depth_clip_control = agx_chip_has_depth_clip_control(dev->chip),
       .EXT_depth_clip_enable = true,
       /* Descriptor buffers use AGX_CAP_DESCRIPTOR_BUFFER (agx_chip_caps.h):
@@ -324,7 +323,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_external_memory_dma_buf = true,
       .EXT_external_memory_host = agx_has_host_import(dev),
       .EXT_fragment_shader_interlock =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip),
+         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip) ||
+         dev->chip == AGX_CHIP_G18G,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -343,7 +343,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
-      .EXT_memory_budget = native_agx3,
+      .EXT_memory_budget = native_agx3 || dev->chip == AGX_CHIP_G18G,
       .EXT_memory_priority = agx_has_residency_control(dev),
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
@@ -391,9 +391,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_swapchain_maintenance1 = true,
 #endif
       .EXT_texel_buffer_alignment = true,
-      /* Hardware ASTC HDR decode is supported across AGX2, native AGX3, and
-       * AGX3C/HAL300 (M5: G17G/G17S/G17C). Other HAL300 encodings such as
-       * AGX3D (G18G) stay off until qualified on their hardware. */
+      /* Hardware ASTC HDR decode is supported across AGX2, native AGX3,
+       * M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_texture_compression_astc_hdr = agx_chip_has_astc_hdr(dev->chip),
       .EXT_tooling_info = true,
       .EXT_transform_feedback = true,
@@ -405,8 +404,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
        * views reuse the existing multi-plane descriptor, is_array lowering,
        * and 10/12-bit plane UNORM range restoration paths gated by
-       * agx_chip_has_packed_ycbcr() (native AGX3 and M5); AGX2 and G18G stay
-       * off until qualified on their hardware. */
+       * agx_chip_has_packed_ycbcr() (native AGX3, M5, and G18G); AGX2 stays
+       * off until qualified on its hardware. */
       .EXT_ycbcr_2plane_444_formats = agx_chip_has_packed_ycbcr(dev->chip),
       .EXT_ycbcr_image_arrays = agx_chip_has_packed_ycbcr(dev->chip),
       .EXT_zero_initialize_device_memory = true,
@@ -542,10 +541,15 @@ hk_get_device_features(
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
       .shaderBufferInt64Atomics = false,
-      .shaderSharedInt64Atomics = false,
+      /* Vulkan 1.2 allows shaderSharedInt64Atomics independently of
+       * shaderBufferInt64Atomics; keep VK_KHR_shader_atomic_int64 off because
+       * the extension requires shaderBufferInt64Atomics. */
+      .shaderSharedInt64Atomics = agx_chip_native_or_m5(dev->chip),
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
-      .cooperativeMatrixRobustBufferAccess = false,
+      .cooperativeMatrixRobustBufferAccess =
+         supported_extensions->KHR_cooperative_matrix &&
+         agx_chip_has_cooperative_matrix_robust_buffer_access(dev->chip),
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16DotProduct = supported_extensions->KHR_shader_bfloat16,
@@ -1004,14 +1008,26 @@ hk_get_device_features(
          agx_chip_native_or_m5(dev->chip),
 
       /* VK_EXT_shader_atomic_float2 */
-      .shaderBufferFloat16Atomics = false,
-      .shaderBufferFloat16AtomicAdd = false,
-      .shaderBufferFloat16AtomicMinMax = false,
+      .shaderBufferFloat16Atomics =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderBufferFloat16AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderBufferFloat16AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderBufferFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderBufferFloat64AtomicMinMax = false,
-      .shaderSharedFloat16Atomics = false,
-      .shaderSharedFloat16AtomicAdd = false,
-      .shaderSharedFloat16AtomicMinMax = false,
+      .shaderSharedFloat16Atomics =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderSharedFloat16AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderSharedFloat16AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderSharedFloat64AtomicMinMax = false,
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
@@ -1615,7 +1631,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderDenormPreserveFloat32 =
          agx_chip_has_fp32_denorm_preserve(dev->chip),
       .shaderDenormPreserveFloat64 = false,
-      .shaderDenormFlushToZeroFloat16 = false,
+      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep AGX2
+       * and unverified targets off until qualified on their hardware. */
+      .shaderDenormFlushToZeroFloat16 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
@@ -1627,9 +1646,13 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderRoundingModeRTEFloat32 = true,
       .shaderRoundingModeRTEFloat64 = false,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
-       * AGX2 and G18G off until qualified on their hardware. */
-      .shaderRoundingModeRTZFloat16 = agx_chip_native_or_m5(dev->chip),
-      .shaderRoundingModeRTZFloat32 = false,
+       * AGX2 off until qualified on its hardware. */
+      .shaderRoundingModeRTZFloat16 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
+      /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
+       * AGX2 off until qualified on its hardware. */
+      .shaderRoundingModeRTZFloat32 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G,
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,
