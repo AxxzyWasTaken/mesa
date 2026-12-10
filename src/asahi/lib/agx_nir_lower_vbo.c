@@ -125,9 +125,26 @@ agx_vbo_internal_format(enum pipe_format format)
 }
 
 bool
+agx_vbo_format_is_raw_64bit(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   if (!desc || !desc->is_array ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       desc->layout != UTIL_FORMAT_LAYOUT_PLAIN)
+      return false;
+
+   int idx = util_format_get_first_non_void_channel(format);
+   return idx >= 0 && desc->channel[idx].size == 64 && desc->nr_channels <= 2;
+}
+
+bool
 agx_vbo_supports_format(enum pipe_format format)
 {
-   return agx_vbo_internal_format(format) != PIPE_FORMAT_NONE;
+   /* Gallium/GL may feed a 32-bit float input from a 64-bit format, which
+    * needs u_vbuf conversion rather than raw 64-bit word loads.
+    */
+   return agx_vbo_internal_format(format) != PIPE_FORMAT_NONE &&
+          !agx_vbo_format_is_raw_64bit(format);
 }
 
 /*

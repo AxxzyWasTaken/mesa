@@ -293,6 +293,21 @@ int main(void)
    CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64G64_SINT) == PIPE_FORMAT_R32_UINT);
    CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64G64B64_FLOAT) == PIPE_FORMAT_NONE);
    CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64G64B64A64_FLOAT) == PIPE_FORMAT_NONE);
+   CHECK(agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R64_FLOAT));
+   CHECK(agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R64_UINT));
+   CHECK(agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R64_SINT));
+   CHECK(agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R64G64_FLOAT));
+   CHECK(agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R64G64_UINT));
+   CHECK(agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R64G64_SINT));
+   CHECK(!agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R64G64B64_FLOAT));
+   CHECK(!agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R64G64B64A64_FLOAT));
+   CHECK(!agx_vbo_format_is_raw_64bit(PIPE_FORMAT_R32_FLOAT));
+   /* Gallium u_vbuf must still convert GL_DOUBLE vertex arrays. */
+   CHECK(!agx_vbo_supports_format(PIPE_FORMAT_R64_FLOAT));
+   CHECK(!agx_vbo_supports_format(PIPE_FORMAT_R64G64_FLOAT));
+   CHECK(!agx_vbo_supports_format(PIPE_FORMAT_R64_UINT));
+   CHECK(!agx_vbo_supports_format(PIPE_FORMAT_R64G64_SINT));
+   CHECK(agx_vbo_supports_format(PIPE_FORMAT_R32_FLOAT));
    const enum pipe_format formats[][4] = {
       {PIPE_FORMAT_R32_FLOAT, PIPE_FORMAT_R32G32_FLOAT,
        PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT},
