@@ -2507,6 +2507,13 @@ impl LdCacheOp {
                 MemOrder::Strong(MemScope::System) => {
                     LdCacheOp::CacheInvalidate
                 }
+                MemOrder::Strong(MemScope::GPU)
+                    if sm.sm() >= 50 && sm.sm() < 70 =>
+                {
+                    // L1 is not coherent between SMs, so a GPU-scope
+                    // strong load must be served from L2.
+                    LdCacheOp::CacheGlobal
+                }
                 _ => {
                     // From the CUDA 10.2 docs:
                     //

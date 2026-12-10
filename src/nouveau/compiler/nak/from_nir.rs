@@ -3314,6 +3314,14 @@ impl<'a> ShaderFromNir<'a> {
                 assert!(u32::from(size_B) <= intrin.align());
                 let order = if intrin.access() & ACCESS_CAN_REORDER != 0 {
                     MemOrder::Constant
+                } else if self.sm.sm() < 70
+                    && intrin.access() & (ACCESS_COHERENT | ACCESS_VOLATILE)
+                        == 0
+                {
+                    // Before Volta, only coherent loads need to bypass L1;
+                    // other loads may use it and acquire barriers
+                    // invalidate it.
+                    MemOrder::Weak
                 } else {
                     MemOrder::Strong(MemScope::GPU)
                 };
@@ -3684,7 +3692,13 @@ impl<'a> ShaderFromNir<'a> {
                     };
                     b.push_op(OpMemBar { scope: mem_scope });
                 }
-                if (modes & nir_var_mem_global) != 0
+                // Before Volta, SSBO and image loads may also hit the
+                // non-coherent L1, so acquires on them must invalidate it.
+                let mut global_modes = nir_var_mem_global;
+                if self.sm.sm() < 70 {
+                    global_modes |= nir_var_mem_ssbo | nir_var_image;
+                }
+                if (modes & global_modes) != 0
                     && (semantics & NIR_MEMORY_ACQUIRE) != 0
                 {
                     b.push_op(OpCCtl {
