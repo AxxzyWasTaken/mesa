@@ -197,8 +197,7 @@ hk_drm_render_command_g18_pack(
 
    if (base->samples != 1u || base->layers != 1u ||
        base->utile_width_px != 32u || base->utile_height_px != 32u ||
-       base->sample_size_B == 0u ||
-       (uint32_t)base->sample_size_B * 32u * 32u > 8192u)
+       (base->sample_size_B != 0u && base->sample_size_B != 8u))
       return false;
 
    struct drm_asahi_g18_render_resources res = *resources;
@@ -229,6 +228,11 @@ hk_drm_render_command_g18_pack(
    struct drm_asahi_cmd_render_g18 staged;
    memset(&staged, 0, sizeof(staged));
    staged.legacy.legacy.legacy = *base;
+   /* Colour-free renders (attachmentless, transform-feedback, depth-only)
+    * publish Apple's 8-byte SPECLM spelling; promote sample_size_B to 8 so
+    * the kernel's one-page tile-storage plan matches. */
+   if (staged.legacy.legacy.legacy.sample_size_B == 0u)
+      staged.legacy.legacy.legacy.sample_size_B = 8u;
    staged.legacy.legacy.legacy.flags |= DRM_ASAHI_RENDER_G18_RESOURCES;
    staged.resources = res;
 
