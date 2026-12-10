@@ -23454,3 +23454,64 @@ TEST_F(AGX3PackBinary, G18GComputeGradientSampleEncodes)
                 code.end());
    }
 }
+
+/* On G18G, when a trailing 2D immediate-level fragment sample is followed by a
+ * quad operation (e.g., icmp_quad_ballot), keep_quad_open keeps the sample
+ * nonterminal (f156=0). sample_group_end must stay false so the packer does not
+ * set both sample_group_nonterminal and sample_group_end and refuse the shader. */
+TEST_F(AGX3PackBinary, G18GFragmentKeepQuadOpenClearsSampleGroupEnd)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   key.dev.emit_agx3d = true;
+   key.no_stop = true;
+
+   agx_index dst = agx_register(64, AGX_SIZE_32);
+   dst.channels_m1 = 3;
+   agx_index coord = agx_register(44, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   coord.discard = true;
+   agx_index tex = agx_register(16, AGX_SIZE_64);
+   agx_index smp = agx_register(20, AGX_SIZE_64);
+
+   agx_instr *I = agx_texture_sample_to(
+      b, dst, coord, agx_immediate(0), agx_immediate(0), tex, smp, agx_null(),
+      AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15, false, false, false,
+      AGX_GATHER_NONE, false);
+   I->mask = 15;
+
+   agx_icmp_quad_ballot_to(b, agx_register(2, AGX_SIZE_16),
+                           agx_register(2, AGX_SIZE_16), agx_immediate(0),
+                           AGX_ICOND_UEQ, true);
+   agx_stop(b);
+
+   const std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+   struct agx3_tex_sample_desc want = {};
+   want.g18g = true;
+   want.dest = 64;
+   want.coord = 0;
+   want.width = AGX3_TEX_W32;
+   want.mask = 15;
+   want.texture_kind = AGX3_TEX_OPERAND_REGISTER;
+   want.sampler_kind = AGX3_TEX_OPERAND_REGISTER;
+   want.texture_value = 16;
+   want.sampler_value = 20;
+   want.lod = AGX3_TEX_LOD_LEVEL;
+   want.lod_x64 = 0;
+   want.slot = 1;
+   want.wait_mask = 1u << 0;
+   want.coord_kill = true;
+   want.final = true;
+   want.sample_group_nonterminal = true;
+   want.sample_group_end = false;
+   want.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+
+   uint8_t want_bytes[AGX3_TEX_MAX_LENGTH], want_len = 0;
+   ASSERT_TRUE(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &want,
+                                      want_bytes, &want_len));
+   EXPECT_NE(std::search(code.begin(), code.end(), want_bytes,
+                         want_bytes + want_len),
+             code.end());
+}
