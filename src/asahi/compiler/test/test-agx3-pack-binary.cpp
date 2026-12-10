@@ -23348,3 +23348,48 @@ TEST_F(AGX3PackBinary, G18GMultisampleRetiresStagingSlotBeforeSmp)
       }
    }
 }
+
+/* On AGX3C (G17/G18), COPY staging instructions require complementary cache
+ * and discard hints (cache != discard). When a G18G vertex/fragment gradient
+ * sample reuses a gradient vector (cache=false, discard=false), agx3_emit_tex_sample
+ * must derive cache = !discard rather than passing both false and refusing. */
+TEST_F(AGX3PackBinary, G18GGradientSampleWithReusedOperandsEncodesCacheHint)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_VERTEX;
+   key.dev.emit_agx3d = true;
+   key.no_stop = true;
+
+   agx_index dst = agx_register(32, AGX_SIZE_32);
+   dst.channels_m1 = 3;
+   agx_index coord = agx_register(32, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   coord.discard = false;
+   coord.cache = false;
+   agx_index grad = agx_register(48, AGX_SIZE_32);
+   grad.channels_m1 = 3;
+   grad.discard = false;
+   grad.cache = false;
+   agx_index tex = agx_register(0, AGX_SIZE_64);
+   tex.cache = true;
+   agx_index smp = agx_register(16, AGX_SIZE_64);
+   smp.cache = true;
+
+   agx_instr *I = agx_texture_sample_to(
+      b, dst, coord, grad, agx_immediate(0), tex, smp, agx_null(), AGX_DIM_2D,
+      AGX_LOD_MODE_LOD_GRAD, 15, false, false, false, AGX_GATHER_NONE, false);
+   I->mask = 15;
+   agx_stop(b);
+
+   const std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+   for (unsigned i = 0; i < 4; ++i) {
+      uint8_t copy[AGX3_STAGE_MAX_LENGTH], len = 0;
+      ASSERT_TRUE(agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3C, 4 + 2 * i,
+                                            48 + 2 * i, 1, 0, true, false, copy,
+                                            &len));
+      EXPECT_NE(std::search(code.begin(), code.end(), copy, copy + len),
+                code.end());
+   }
+}

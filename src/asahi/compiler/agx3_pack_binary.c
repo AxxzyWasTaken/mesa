@@ -4048,7 +4048,8 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    /* Native382 reuses one staged pair across gathers. Our repeated
     * publication must retain source registers until their actual last use;
     * otherwise later copies overwrite the shared pair with discarded data. */
-   const bool preserve_coords = g17g_block || gpu1_gather || g18g_colour_level;
+   const bool preserve_coords =
+      g17g_block || gpu1_gather || g18g_colour_level || g18g_gradient;
    const bool coord_discard = enc == AGX_ISA_ENCODING_AGX3B
                                  ? I->src[0].discard
                                  : !preserve_coords || I->src[0].discard;
@@ -4206,8 +4207,13 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
            enc, gpu1_query_lod && g18g && !register_bias ? 4 :
                 coord + (g18g ? AGX3_TEX_G18G_Z_WORD : AGX3_TEX_G17G_Z_WORD),
            I->src[0].value + 4, stage_slot, 0,
-           (g18g_colour_level || gpu1_query_lod) ? coord_cache : I->src[0].cache,
-           (g18g_colour_level || gpu1_query_lod) ? coord_discard : I->src[0].discard, bytes, &len) ||
+           (g18g_colour_level || gpu1_query_lod)
+              ? coord_cache
+              : (enc == AGX_ISA_ENCODING_AGX3C ? !I->src[0].discard
+                                               : I->src[0].cache),
+           (g18g_colour_level || gpu1_query_lod) ? coord_discard
+                                                 : I->src[0].discard,
+           bytes, &len) ||
         !agx3_append(emission, bytes, len)))
       return agx3_tex_decline(I, __LINE__);
 
@@ -4354,11 +4360,13 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
          AGX3_TEX_GRADIENT_BANK_DDX_Z, AGX3_TEX_GRADIENT_BANK_DDY_Z,
       };
 
+      const bool grad_cache =
+         enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard : I->src[1].cache;
       for (unsigned i = 0; i < gradient_channels; ++i) {
          const uint16_t gradient_bank = g18g_gradient ? 4 + (2 * i) : bank[i];
          if (!agx3_tex_stage_copy_hints(enc, gradient_bank,
                                         I->src[1].value + (2 * i), stage_slot,
-                                        0, I->src[1].cache, I->src[1].discard,
+                                        0, grad_cache, I->src[1].discard,
                                         bytes, &len) ||
              !agx3_append(emission, bytes, len))
             return agx3_tex_decline(I, __LINE__);
