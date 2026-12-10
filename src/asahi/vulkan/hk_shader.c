@@ -619,6 +619,16 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       NIR_PASS(_, nir, agx_nir_lower_cmat_calls, cmat_tiled16);
    }
 
+   /* Where agx_nir_lower_cmat takes every matrix (as hk_lower_nir_ex picks
+    * it), a matrix's length is a constant: give it before the loops below are
+    * unrolled, so loops over a matrix's elements are too.
+    */
+   const bool lowers_cmat =
+      agx_chip_isa_encoding(cmat_chip) != AGX_ISA_ENCODING_AGX2 &&
+      agx_chip_cooperative_matrix_supported(cmat_chip);
+   if (lowers_cmat)
+      NIR_PASS(_, nir, agx_nir_fold_cmat_length);
+
    /* Must lower before io to temps */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_lower_terminate_to_demote);
