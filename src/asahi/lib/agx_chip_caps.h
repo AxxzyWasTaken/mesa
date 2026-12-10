@@ -140,7 +140,7 @@ enum agx_chip_cap {
    X(G18G,                                                                     \
      AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |                    \
         AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |         \
-        AGX_CAP_VARYING_OUTPUT_128,                                            \
+        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY,           \
      __VA_ARGS__)
 
 /* Like agx_chip_has_record(), a test of the table expands to comparisons, so
