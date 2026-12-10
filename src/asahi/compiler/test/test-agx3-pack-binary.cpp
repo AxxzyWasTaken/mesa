@@ -23515,3 +23515,49 @@ TEST_F(AGX3PackBinary, G18GFragmentKeepQuadOpenClearsSampleGroupEnd)
                          want_bytes + want_len),
              code.end());
 }
+
+/* On G18G compute/fragment shaders with both texture reads and image writes,
+ * image writes start at AGX3_G18G_READ_STAGING_LIMIT (80). When texture-read
+ * staging reaches past half 80 (e.g. a texelFetch on slot 1 with coord_base
+ * or multiple in-flight reads reaching half 96), agx3_pack_program() must
+ * retry with the image-write floor raised above the read staging extent as
+ * long as the 16-half write bank fits within AGX3_STAGED_WRITE_LIMIT (128). */
+TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   key.dev.emit_agx3d = true;
+   key.no_stop = true;
+
+   /* Issue enough independent 2D texel fetches with high coordinate registers
+    * to push G18G read staging past AGX3_G18G_READ_STAGING_LIMIT (80) into 96,
+    * alongside a 2D storage image write. */
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index dst = agx_register(32 + 8 * i, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_index coord = agx_register(48, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      coord.cache = true;
+      agx_instr *L = agx_texture_load_to(
+         b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15,
+         false, false, false, AGX_GATHER_NONE, false);
+      L->mask = 15;
+   }
+
+   agx_index data = agx_register(32, AGX_SIZE_32);
+   data.channels_m1 = 3;
+   agx_index wcoord = agx_register(8, AGX_SIZE_32);
+   wcoord.channels_m1 = 1;
+   agx_instr *W = agx_image_write(b, data, wcoord, agx_immediate(0),
+                                  agx_uniform(0, AGX_SIZE_64),
+                                  agx_immediate(0), AGX_FORMAT_I32,
+                                  AGX_DIM_2D);
+   (void)W;
+   agx_stop(b);
+
+   const std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   EXPECT_GE(b->shader->agx3_staging_halfs, 96u + 16u);
+   EXPECT_LE(b->shader->agx3_staging_halfs, 128u);
+}
