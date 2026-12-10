@@ -774,6 +774,14 @@ test_compression_admission(void)
       VkImageCreateInfo rgba8 = r8;
       rgba8.format = VK_FORMAT_R8G8B8A8_UNORM;
       assert(!image_compresses(all_gens[g], &rgba8));
+
+      /* Disjoint images (multi-plane YCbCr planes and single-plane images
+       * aliasing a plane via ALIAS_BIT | DISJOINT_BIT) stay plain across all
+       * generations so both images agree on an uncompressed layout. */
+      VkImageCreateInfo r8_disjoint = r8;
+      r8_disjoint.flags |=
+         VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT;
+      assert(!image_compresses(all_gens[g], &r8_disjoint));
    }
 
    /* 3. M5 storage compression admits newly enabled 4-byte non-atomic formats,
