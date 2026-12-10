@@ -116,12 +116,12 @@ main(void)
    assert(!agx_chip_elide_app_dispatch_barrier(AGX_CHIP_G18G));
 
    /* Dynamic attachment feedback loop state tracks the shared depth/stencil
-    * twin and draw-time selection across native AGX3 and M5. */
+    * twin and draw-time selection across native AGX3, M5, and G18G. */
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_feedback_loop_dynamic_state(elide_chips[i]));
+   assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G18G));
    assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13G));
    assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G14X));
-   assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G18G));
 
    /* NIR-lowered VK_EXT_depth_clip_control is enabled across AGX2, native
     * AGX3, M5, and AGX3D (G18G). */
@@ -151,12 +151,12 @@ main(void)
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G15P));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
 
-   /* Descriptor generation 9 (native AGX3: G15/G16/G17P) derives border color
-    * swizzling from the VkImageView without requiring a sampler component
-    * mapping; AGX2 and HAL300 chips (M5, G18G) stay false. */
+   /* Native AGX3 (Gen9: G15/G16/G17P), G17G (M5), and G18G (M6) derive
+    * border color swizzling from the VkImageView without requiring a sampler
+    * component mapping; AGX2 and other HAL300 chips (G17S/C/D) stay false. */
    static const enum agx_chip native_border_swizzle_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(native_border_swizzle_chips); ++i)
       assert(agx_chip_has_border_color_swizzle_from_image(
@@ -164,25 +164,23 @@ main(void)
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14X));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G15P));
-   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17G));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17S));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17C));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17D));
-   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G18G));
 
-   /* Multisampled storage images use the Gen9 linear buffer PBE and
-    * tile-geometry sideband on native AGX3 (G15/G16/G17P), keeping AGX2 and
-    * HAL300 chips (M5, G18G) off until qualified on their hardware. */
+   /* Multisampled storage images use the Gen9/Gen10 linear buffer PBE and
+    * tile-geometry sideband on native AGX3 (G15/G16/G17P) and G17G; AGX2 and
+    * other HAL300 chips (G17S/C/D, G18G) stay off until qualified on their
+    * hardware. */
    static const enum agx_chip native_ms_storage_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(native_ms_storage_chips); ++i)
       assert(agx_chip_has_storage_image_multisample(native_ms_storage_chips[i]));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G13G));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G14X));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G15P));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17G));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17S));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17C));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17D));
@@ -388,17 +386,17 @@ main(void)
    }
 
    /* vulkanMemoryModelAvailabilityVisibilityChains is qualified on native
-    * AGX3 (G15/G16/G17P) and stays off on AGX2 and HAL300 chips until
-    * qualified on their hardware. */
+    * AGX3 (G15/G16/G17P) and G17G (M5); AGX2 and other HAL300 chips stay
+    * off until qualified on their hardware. */
    static const enum agx_chip vmm_chains_on[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-      AGX_CHIP_G17P,
+      AGX_CHIP_G17P, AGX_CHIP_G17G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(vmm_chains_on); ++i)
       assert(agx_chip_has_vmm_avail_vis_chains(vmm_chains_on[i]));
 
    static const enum agx_chip vmm_chains_off[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17G,
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P,
       AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(vmm_chains_off); ++i)
@@ -439,12 +437,20 @@ main(void)
       assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
 
    /* cooperativeMatrixRobustBufferAccess is qualified on native AGX3
-    * (G15/G16/G17P) and stays off on AGX2 (M1/M2) and HAL300 chips (M5, G18G)
-    * until hardware-verified on their boards. */
-   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
-      assert(agx_chip_has_cooperative_matrix_robust_buffer_access(lr_ds_on[i]));
-   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
-      assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(lr_ds_off[i]));
+    * (G15/G16/G17P) and G17G (M5); AGX2 (M1/M2) and other HAL300 chips
+    * (G17S/C/D, G18G) stay off until hardware-verified on their boards. */
+   static const enum agx_chip cmat_rba_on[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cmat_rba_on); ++i)
+      assert(agx_chip_has_cooperative_matrix_robust_buffer_access(cmat_rba_on[i]));
+   static const enum agx_chip cmat_rba_off[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cmat_rba_off); ++i)
+      assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(cmat_rba_off[i]));
 
    /* Robust cooperative matrix SSBO lowering must stay off when pipeline
     * storage-buffer robustness (or nullDescriptor) is active without the

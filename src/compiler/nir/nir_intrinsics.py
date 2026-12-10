@@ -3503,3 +3503,8 @@ intrinsic("mesh_payload_entry_barrier_agx")
 
 # Native object.write_childcount payload publication barrier.
 intrinsic("object_payload_exit_barrier_agx")
+
+# Stippled Bresenham line setup table and stipple state from root descriptor.
+system_value("line_stipple_buf_agx", 1, bit_sizes=[64])
+system_value("line_stipple_params_agx", 1, bit_sizes=[32])
+system_value("line_stipple_recip_agx", 1, bit_sizes=[32])

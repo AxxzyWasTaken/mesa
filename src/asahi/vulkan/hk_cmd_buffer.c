@@ -3512,7 +3512,11 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
             b->count == vs->info.uvs.components[AGX_MESH_PRIMITIVE_PAGE_SLOT] &&
             b->count >= 1 && b->count <= 2 &&
             b->offset == 0 && !b->smooth && !b->perspective;
+         const bool stipple_slot =
+            b->slot == AGX_LINE_STIPPLE_SLOT && b->offset == 0 &&
+            b->count == 2 && !b->smooth && !b->perspective;
          const bool user_slot = primitive_page || mesh_primitive_id ||
+                                stipple_slot ||
                                 (b->slot >= VARYING_SLOT_VAR0 &&
                                  b->slot <= VARYING_SLOT_VAR31) ||
                                 b->slot == VARYING_SLOT_LAYER ||
@@ -8367,6 +8371,10 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          return false;
       }
 
+      if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+          (agx_vdm_barrier_core_word(dev->dev.chip, admits_inval) &
+           AGX_VDM_BARRIER_CORE_USC_INVAL))
+         cs->agx3_vdm_barrier_ptr = (uint32_t *)map;
       memcpy(map, barrier.bytes, barrier.length);
       map += barrier.length;
       break;

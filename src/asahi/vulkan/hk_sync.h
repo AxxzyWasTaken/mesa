@@ -440,6 +440,21 @@ struct hk_sync_stream {
     * work, queries, markers, or timestamps, so barriers do not wait on it and
     * submission can defer it behind disjoint-slot CDM work. */
    bool heap_reset_only;
+   /* Render-start USC cache invalidate bit was cleared in place because an
+    * ordered earlier render in this command buffer already invalidated USC
+    * with no intervening memory writes or compute streams. */
+   bool usc_inval_elided;
+   /* Latest intra-CB CDM cut, GFX_MEM VDM cut, prior wait masks, and submit
+    * carry-kind masks provably ordered before this VDM stream's fragment (3D)
+    * completion, and before its tiling (TA) start (where bit 3 USC invalidate
+    * executes). */
+   struct hk_cs *frag_cdm_covered;
+   struct hk_cs *ta_cdm_covered;
+   struct hk_cs *frag_vdm_mem_covered;
+   uint8_t frag_prior_covered[HK_SYNC_NUM_SQ];
+   uint8_t ta_prior_covered[HK_SYNC_NUM_SQ];
+   uint8_t frag_carry_covered;
+   uint8_t ta_carry_covered;
    /* A render packet can use several disjoint slots in one VDM stream. */
    uint8_t packed_heap_slots;
 };
@@ -624,6 +639,13 @@ struct hk_sync_state {
     * shares only whole tiles with the instance, which loads them
     * (hk_sync_queue::load_hazard_frag). */
    struct hk_cs *pass_tile_wait_frag;
+   /* Latest intra-CB VDM render that executed a render-start USC cache
+    * invalidate with no intervening compute stream, HK_SYNC_GFX_MEM write,
+    * host-source barrier, or event since. */
+   struct hk_cs *usc_inval_vdm;
+   /* True if any VDM render in this command buffer elided its render-start
+    * USC cache invalidate. */
+   bool has_usc_inval_elided;
    /* Attachment producers, including a compute replacement of a clear. */
    struct hk_cs *pass_tile_first, *pass_tile_last;
    /* The last attachment producer of a suspended pass instance, which the
@@ -963,6 +985,8 @@ void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);
 bool hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *post_gfx, uint8_t scope);
 void hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,

@@ -253,6 +253,7 @@ vk_device_init(struct vk_device *device,
 #endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
    simple_mtx_init(&device->trace_mtx, mtx_plain);
+   simple_mtx_init(&device->host_seq_mtx, mtx_plain);
 
    vk_foreach_struct_const (sType, ext, pCreateInfo->pNext) {
       switch (sType) {
@@ -349,6 +350,7 @@ vk_device_finish(struct vk_device *device)
 #endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
    simple_mtx_destroy(&device->trace_mtx);
+   simple_mtx_destroy(&device->host_seq_mtx);
 
    vk_object_base_finish(&device->base);
 }

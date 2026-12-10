@@ -367,6 +367,18 @@ if with_tests and dep_libdrm.found()
     suite : ['vulkan', 'drm-syncobj'],
     timeout : 10,
   )
+  test(
+    'vk_drm_syncobj_host_seq',
+    executable(
+      'vk_drm_syncobj_host_seq_test',
+      'tests/vk_drm_syncobj_host_seq_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    ),
+    suite : ['vulkan', 'drm-syncobj'],
+    timeout : 10,
+  )
 endif
 
 if with_tests

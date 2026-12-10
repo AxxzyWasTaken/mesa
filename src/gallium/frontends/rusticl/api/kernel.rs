@@ -796,6 +796,15 @@ fn enqueue_ndrange_kernel(
         }
     }
 
+    // CL_OUT_OF_RESOURCES if there is a failure to queue the execution instance of kernel on the
+    // command-queue because of insufficient resources needed to execute the kernel.
+    //
+    // Drivers report a kernel they could not compile for the hardware (e.g. register allocation
+    // failed) as fitting no threads at all. Fail here instead of picking a local size from 0.
+    if k.max_threads_per_block(q.device) == 0 {
+        return Err(CL_OUT_OF_RESOURCES);
+    }
+
     // CL_INVALID_WORK_GROUP_SIZE if local_work_size is specified and the total number of work-items
     // in the work-group computed as local_work_size[0] × … local_work_size[work_dim - 1] is greater
     // than the value specified by CL_KERNEL_WORK_GROUP_SIZE in the Kernel Object Device Queries
