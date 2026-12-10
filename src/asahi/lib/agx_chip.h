@@ -1729,6 +1729,18 @@ agx_chip_has_agx3_ray_opcodes(enum agx_chip chip)
    return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
 }
 
+/* Whether Borealis exposes VK_KHR_unified_image_layouts (unifiedImageLayouts).
+ * Borealis does not act on VkImageLayout transitions and treats
+ * VK_IMAGE_LAYOUT_GENERAL as equivalent to every other layout. Qualified on
+ * native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), G18G (M6), and G13G
+ * (M1); other AGX2 chips stay off until verified on their hardware. */
+static inline bool
+agx_chip_has_unified_image_layouts(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
+}
+
 /*
  * Whether Borealis may keep in-pass color input-attachment reads
  * (VK_KHR_dynamic_rendering_local_read and in-subpass self-dependencies) in

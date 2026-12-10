@@ -280,7 +280,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_swapchain_mutable_format = true,
 #endif
       .KHR_synchronization2 = true,
-      .KHR_unified_image_layouts = native_agx3 || dev->chip == AGX_CHIP_G18G,
+      .KHR_unified_image_layouts = agx_chip_has_unified_image_layouts(dev->chip),
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_variable_pointers = true,
       .KHR_vertex_attribute_divisor = true,
