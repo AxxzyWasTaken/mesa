@@ -1764,6 +1764,16 @@ agx_chip_uses_shade_model_5(enum agx_chip chip)
    return agx_chip_hal300_path(chip);
 }
 
+/* Whether Borealis exposes stippledBresenhamLines and
+ * extendedDynamicState3LineStippleEnable (software line-stipple lowering via
+ * hk_line_stipple_mode()). Qualified on native AGX3 (G15/G16/G17P), M5
+ * (G17G/G17S/G17C/G17D), and G18G (M6); AGX2 stays off until verified. */
+static inline bool
+agx_chip_has_line_stipple(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+}
+
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */
 static inline const char *
 agx_chip_name(enum agx_chip chip)
