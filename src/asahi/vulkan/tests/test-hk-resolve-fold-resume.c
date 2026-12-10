@@ -1062,6 +1062,79 @@ test_stencil_only_zls_precise(void)
       fixture_fini(&f);
    }
 
+   /* 6. G18G enables per-aspect ZLS elision (separateDepthStencilAttachmentAccess)
+    * while keeping zls_precise off (agx_chip_native_or_m5 is false) so
+    * written/cleared DONT_CARE attachments retain forced stores for G18
+    * partial renders. Verify per-aspect untouched elision, read-only store
+    * elision, and written forced-store retention through hk_CmdEndRendering2KHR. */
+   {
+      CHECK(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
+      CHECK(!agx_chip_native_or_m5(AGX_CHIP_G18G));
+
+      struct {
+         VkImageAspectFlags touched;
+         VkImageAspectFlags written;
+         bool expect_z_base;
+         bool expect_z_load;
+         bool expect_z_store;
+         bool expect_s_base;
+         bool expect_s_load;
+         bool expect_s_store;
+      } g18_cases[] = {
+         /* Untouched depth + written stencil */
+         {VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_ASPECT_STENCIL_BIT,
+          false, false, false, true, true, true},
+         /* Read-only depth + written stencil */
+         {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+          VK_IMAGE_ASPECT_STENCIL_BIT,
+          true, true, false, true, true, true},
+         /* Written depth + untouched stencil */
+         {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
+          true, true, true, false, false, false},
+         /* Written depth + read-only stencil */
+         {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT,
+          true, true, true, true, true, false},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(g18_cases); ++i) {
+         struct test_fixture f;
+         fixture_init(&f);
+         f.dev.dev.chip = AGX_CHIP_G18G;
+         const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+         struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+         render->zls_precise = false;
+         render->g17p_zls_elide_mask =
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_touched = g18_cases[i].touched;
+         render->g17p_zls_written = g18_cases[i].written;
+         render->zls_first_cs = &f.cs;
+
+         agx_pack(&f.cs.cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_load = true;
+            cfg.z_store = true;
+            cfg.s_load = true;
+            cfg.s_store = true;
+         }
+         f.cs.cr.depth.buffer = 0x10000;
+         f.cs.cr.stencil.buffer = 0x20000;
+         f.cs.uploaded_scissor = 1;
+         f.cs.uploaded_zbias = 1;
+         f.cmd.current_cs.gfx = &f.cs;
+
+         hk_CmdEndRendering2KHR(cb, &end);
+         agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, zls);
+         CHECK((f.cs.cr.depth.buffer != 0) == g18_cases[i].expect_z_base);
+         CHECK(zls.z_load == g18_cases[i].expect_z_load);
+         CHECK(zls.z_store == g18_cases[i].expect_z_store);
+         CHECK((f.cs.cr.stencil.buffer != 0) == g18_cases[i].expect_s_base);
+         CHECK(zls.s_load == g18_cases[i].expect_s_load);
+         CHECK(zls.s_store == g18_cases[i].expect_s_store);
+         CHECK(f.cmd.state.pending_z_store.cs == NULL);
+         fixture_fini(&f);
+      }
+   }
+
    return 0;
 }
 

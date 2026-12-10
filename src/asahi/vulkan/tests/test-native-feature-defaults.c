@@ -172,14 +172,14 @@ main(void)
    assert(!agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G15P));
 
    /* VK_KHR_maintenance7 separateDepthStencilAttachmentAccess relies on split
-    * depth/stencil planes and per-aspect ZLS store elision across native AGX3
-    * and M5, keeping AGX2 (forced ZLS stores) and AGX3D (G18G) off. */
+    * depth/stencil planes and per-aspect ZLS store elision across native AGX3,
+    * M5, and AGX3D (G18G), keeping AGX2 (forced ZLS stores) off. */
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_separate_ds_attachment_access(elide_chips[i]));
+   assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13G));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14X));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G15P));
-   assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
 
    /* Native AGX3 (Gen9: G15/G16/G17P), G17G (M5), and G18G (M6) derive
     * border color swizzling from the VkImageView without requiring a sampler

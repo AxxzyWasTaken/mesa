@@ -1263,14 +1263,13 @@ agx_chip_has_ycbcr_image_arrays(enum agx_chip chip)
  * separateDepthStencilAttachmentAccess. Combined depth/stencil formats
  * (D16_UNORM_S8_UINT, D32_SFLOAT_S8_UINT) are always split into independent
  * depth and stencil planes (hk_split_depth_stencil()), and native AGX3
- * (G15/G16/G17P) and M5 (G17G/G17S/G17C/G17D) elide ZLS stores on untouched
- * and read-only aspects independently across all streams of a pass. AGX2
- * still forces z_store/s_store in hk_pack_zls_control(), and AGX3D (G18G)
- * stays off until qualified on its hardware. */
+ * (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G) elide ZLS stores
+ * on untouched and read-only aspects independently across all streams of a
+ * pass. AGX2 still forces z_store/s_store in hk_pack_zls_control(). */
 static inline bool
 agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_border_color_swizzle's

@@ -3852,10 +3852,13 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  *    stores per storeOp/resolve.
  *
  * Suspending passes keep the forced store (a later command buffer reloads).
- * Firmware partial renders (TVB overflow) are unaffected: the G17 kernel
- * derives their ZLS word with both load and store forced
- * (g17_uapi.rs partial_depth_flags). Stencil follows the same rule. The
- * CTS failure in hk_pack_zls_control()'s TODO
+ * Firmware partial renders (TVB overflow) are unaffected on native AGX3 / M5:
+ * the G17/M5 kernel derives their ZLS word with both load and store forced
+ * (g17_uapi.rs partial_depth_flags). On G18G, programs.store copies
+ * p.depth_flags verbatim for depth (only forcing stencil store bit 18), so
+ * zls_precise stays gated on agx_chip_native_or_m5() until the G18 kernel
+ * forces depth store bit 19 on partial stores too. Stencil follows the same
+ * rule. The CTS failure in hk_pack_zls_control()'s TODO
  * (renderpass ... d32_sfloat_s8_uint.input.dont_care.store.
  * self_dep_clear_draw_use_input_aspect) is the store of a stream that does
  * not end its pass: its self-dependency splits the pass, and the next stream
@@ -3873,13 +3876,16 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * having touched depth/stencil, drop the attachment from every control
  * stream of the pass: no ZLS load/store, and no depth base for the kernel,
  * whose partial-render word forces Z/S load+store whenever a base is present
- * (g17_uapi.rs partial_depth_flags), which would otherwise store tile depth
- * that was never loaded. Not eligible: CLEAR load ops (the clear itself
- * changes the attachment), resolves, suspended/resumed passes and passes
- * recorded in secondaries. Depth/stencil input-attachment reads always read
- * from memory rather than on-chip tile storage (hk_barrier_classify_ex()
- * splits on depth/stencil barriers and hk_local_read_descriptors_match()
- * admits only color views), so an untouched elidable attachment leaves memory
+ * (g17_uapi.rs / g18 uapi partial_depth_flags), which would otherwise store
+ * tile depth that was never loaded. On G18G, zeroing an untouched plane's
+ * base/stride/compression and ZLS bits (and depth_dimensions when both planes
+ * are absent, via hk_drm_m5_zls_pixels()) satisfies validate_m5_reference_depth
+ * and leaves all three partial-render programs without that plane. Not
+ * eligible: CLEAR load ops (the clear itself changes the attachment),
+ * resolves, suspended/resumed passes and passes recorded in secondaries.
+ * Depth/stencil input-attachment reads always read from memory rather than
+ * on-chip tile storage (hk_barrier_classify_ex() splits on depth/stencil
+ * barriers and hk_local_read_descriptors_match() admits only color views), so an untouched elidable attachment leaves memory
  * unchanged for both dynamicRenderingLocalReadDepthStencilAttachments and
  * separate subpasses. */
 
@@ -3983,8 +3989,9 @@ hk_g17p_zls_elide(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
  * changed holds, at the end of the pass, exactly what the pass loaded or what
  * memory already held: drop its store from every stream. Earlier streams of
  * a split pass then reload from memory that still holds the same values, and
- * a firmware partial render, which forces load and store, writes back the
- * unchanged tile. */
+ * a firmware partial render either writes back the unchanged tile (when the
+ * kernel forces store, as on G17/M5 and G18G stencil) or skips storing the
+ * unchanged tile and reloads the unmodified memory on resume (G18G depth). */
 static void
 hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
 {
@@ -6990,8 +6997,15 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
                        attach_z, attach_s, incomplete_render_area, true);
 
-   const bool agx3 = agx_chip_native_or_m5(dev->dev.chip);
-   render->zls_precise = agx3 && (z_layout != NULL || s_layout != NULL);
+   /* Per-aspect ZLS elision (untouched plane removal and read-only store
+    * elision) is safe across all agx3_path chips including G18G. Precise
+    * final stores (hk_pack_zls_control_final() and pending_zs_store_mask)
+    * remain gated on native AGX3 / M5 because G18's partial store program
+    * copies p.depth_flags verbatim for depth rather than forcing z_store. */
+   const bool ds_precise =
+      agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
+   render->zls_precise = agx_chip_native_or_m5(dev->dev.chip) &&
+                         (z_layout != NULL || s_layout != NULL);
    render->g17p_zls_touched = 0;
    render->g17p_zls_written = 0;
    render->m5_attachments_reach_memory = false;
@@ -7051,7 +7065,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
    render->g17p_zls_elide_mask = 0;
-   if (agx3 && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
+   if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
       if (z_layout && hk_g17p_zls_attachment_elidable(attach_z))
          render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
       if (s_layout && hk_g17p_zls_attachment_elidable(attach_s))
