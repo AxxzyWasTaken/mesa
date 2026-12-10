@@ -222,6 +222,19 @@ main(void)
    assert(!agx_chip_has_memory_budget(AGX_CHIP_G14X));
    assert(!agx_chip_has_memory_budget(AGX_CHIP_G15P));
 
+   /* VK_EXT_sample_locations::variableSampleLocations is enabled on native
+    * AGX3, M5, and G13G; other AGX2 parts and G18G stay off. */
+   static const enum agx_chip vsl_on[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
+      AGX_CHIP_G17C, AGX_CHIP_G17D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(vsl_on); ++i)
+      assert(agx_chip_has_variable_sample_locations(vsl_on[i]));
+   assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G14X));
+   assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G15P));
+   assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G18G));
+
    /* Hardware ASTC HDR decode is enabled across AGX2, native AGX3, M5,
     * and AGX3D (G18G). */
    assert(agx_chip_has_astc_hdr(AGX_CHIP_G13G));

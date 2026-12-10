@@ -1288,6 +1288,15 @@ agx_chip_has_variable_multisample_rate(enum agx_chip chip)
           chip == AGX_CHIP_G17G || chip == AGX_CHIP_G18G;
 }
 
+/* Whether Borealis exposes VK_EXT_sample_locations::variableSampleLocations.
+ * Qualified on native AGX3, M5, and G13G (AGX2); other AGX2 parts stay off
+ * until hardware-qualified and G18G does not expose VK_EXT_sample_locations. */
+static inline bool
+agx_chip_has_variable_sample_locations(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G13G;
+}
+
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
  * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P)
  * and G17G (M5), where agx_nir_lower_cmat() has been hardware-verified with
