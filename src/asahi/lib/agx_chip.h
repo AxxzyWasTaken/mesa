@@ -1291,14 +1291,15 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
 /* Whether Borealis exposes shaderStorageImageMultisample and multisampled
  * storageImageSampleCounts. Multisampled storage views read via the native
  * multisampled texture descriptor and write via a linear 2D buffer PBE paired
- * with the Gen9/Gen10 software tile-geometry sideband (atomic_sw + aligned
- * width and sample layer stride). Qualified on native AGX3 (G15/G16/G17P) and
- * G17G; AGX2 keeps its existing gate and other HAL300 chips (G17S/C/D, G18G)
- * stay off until qualified on their hardware. */
+ * with the AGX2 PBE words 4/5 or Gen9/Gen10 software tile-geometry sideband
+ * (atomic_sw + aligned width and sample layer stride). Qualified on native
+ * AGX3 (G15/G16/G17P), G17G (M5), and G13G (M1); other AGX2 and HAL300 chips
+ * (G17S/C/D, G18G) stay off until qualified on their hardware. */
 static inline bool
 agx_chip_has_storage_image_multisample(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
+          chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_conditional_rendering (predicated graphics
