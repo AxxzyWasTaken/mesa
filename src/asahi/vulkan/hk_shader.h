@@ -915,6 +915,12 @@ struct hk_linked_shader {
     * the descriptor root even when the application fragment shader does not. */
    bool g17p_prolog_uses_root;
 
+   /* The fragment program is an inline-blend program on the API shader's
+    * layout that reads uniforms the API shader's compile does not record as
+    * read (hk_g17p_inline_blend_reads_recorded()), so the API shader's
+    * root-uniform usage does not describe it. */
+   bool g17p_unrecorded_reads;
+
    /* Linked fragment executable reads color input attachments directly from
     * on-chip tile memory instead of texture descriptors. */
    bool uses_local_read_tile;
@@ -1322,6 +1328,16 @@ hk_ssbo_addr_has_map(enum agx_chip chip)
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
+static inline bool
+hk_cmat_robust_ssbo(bool feature_enabled,
+                    const struct vk_pipeline_robustness_state *rs)
+{
+   return feature_enabled &&
+          (rs->storage_buffers !=
+              VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+           rs->null_storage_buffer_descriptor);
+}
+
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
                       bool null_descriptor, bool map_metadata)
@@ -1396,6 +1412,11 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          bool m5_store_window,
                          bool lower_array_cube_lod_query,
                          bool gen5_shadow_gather_border);
+
+/* Whether a sparse-residency soft-fault device guards any storage-buffer
+ * store of this shader before its descriptors are lowered: a store whose
+ * binding the shader can read back (hk_nir_lower_descriptors_ex()). */
+bool hk_nir_has_sparse_guarded_ssbo_stores(nir_shader *nir);
 
 bool
 hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,

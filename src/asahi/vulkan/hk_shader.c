@@ -958,6 +958,10 @@ enum hk_feature_key {
    /* G18G skips record-time descriptor snapshots for compute combined tables
     * when storage images can be updated after bind. */
    HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND = BITFIELD_BIT(10),
+
+   /* Cooperative matrix SSBO loads and stores only pay per-element scalar
+    * bounds checks and 64-bit offset saturation when this feature is enabled. */
+   HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS = BITFIELD_BIT(11),
 };
 
 /* What a dynamic-sample-count G17P fragment shader needs to compile its
@@ -1109,7 +1113,8 @@ hk_make_feature_key(const struct vk_features *feats)
     * assume every state they can draw with. */
    if (!feats)
       return HK_FEAT_CUSTOM_BORDER | HK_FEAT_DEPTH_CLIP_CONTROL |
-             HK_FEAT_IMAGE_VIEW_MIN_LOD;
+             HK_FEAT_IMAGE_VIEW_MIN_LOD |
+             HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS;
 
    return (feats->customBorderColors ? HK_FEAT_CUSTOM_BORDER : 0) |
           (feats->descriptorBindingSampledImageUpdateAfterBind
@@ -1124,7 +1129,10 @@ hk_make_feature_key(const struct vk_features *feats)
           (hk_rt_features_enabled(feats) ? HK_FEAT_RAY_TRACING : 0) |
           (feats->nullDescriptor ? HK_FEAT_NULL_DESCRIPTOR : 0) |
           (feats->depthClipControl ? HK_FEAT_DEPTH_CLIP_CONTROL : 0) |
-          (feats->minLod ? HK_FEAT_IMAGE_VIEW_MIN_LOD : 0);
+          (feats->minLod ? HK_FEAT_IMAGE_VIEW_MIN_LOD : 0) |
+          (feats->cooperativeMatrixRobustBufferAccess
+              ? HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS
+              : 0);
 }
 
 /*
@@ -10745,12 +10753,13 @@ hk_sparse_bda_guarded(struct hk_device *dev)
 }
 
 static bool
-hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
+hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
 {
    /* Physical BDA sparse load lowering reads dev->physical_sparse_map, which
     * only M5 allocates and lowers (hk_lower_nir_ex()). */
    const bool check_phys = agx_chip_g17_m5(dev->dev.chip);
    const bool check_ssbo = hk_sparse_buffer_unmapped(&dev->dev);
+   bool ssbo_store = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -10789,6 +10798,11 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
             }
             case nir_intrinsic_store_deref:
             case nir_intrinsic_store_deref_block_intel:
+               if (check_ssbo && !ssbo_store) {
+                  const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                  ssbo_store = d && (d->modes & nir_var_mem_ssbo);
+               }
+               break;
             case nir_intrinsic_deref_atomic:
             case nir_intrinsic_deref_atomic_swap:
                if (check_ssbo) {
@@ -10803,7 +10817,13 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
          }
       }
    }
-   return false;
+
+   /* A store takes a residency guard only when the shader can read its
+    * binding back (hk_nir_lower_descriptors_ex()), also in a compile after the
+    * first sparse buffer. A shader without such a store or another sparse
+    * access has nothing to defer and keeps no twin source, so its binary does
+    * not depend on whether sparseResidencyBuffer is enabled. */
+   return ssbo_store && hk_nir_has_sparse_guarded_ssbo_stores(nir);
 }
 
 static bool
@@ -11354,10 +11374,12 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_tex, nir, agx_nir_lower_texture_for_generation,
                agx_chip_descriptor_generation(dev->dev.chip));
    }
-   if (agx_chip_native_agx3(dev->dev.chip)) {
+   if (agx_chip_native_agx3(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G17G) {
+      unsigned ms_gen = agx_chip_descriptor_generation(dev->dev.chip);
+      if (ms_gen == 10)
+         ms_gen |= AGX_NIR_TEXTURE_IMAGE_SIDEBAND;
       NIR_PASS(lowered_complex, nir,
-               agx_nir_lower_multisampled_image_store_for_generation,
-               agx_chip_descriptor_generation(dev->dev.chip));
+               agx_nir_lower_multisampled_image_store_for_generation, ms_gen);
    } else {
       NIR_PASS(lowered_complex, nir, agx_nir_lower_multisampled_image_store);
    }
@@ -11422,6 +11444,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * (which would cause nir_lower_memory_model() to drop ACCESS_COHERENT). */
    NIR_PASS(_, nir, nir_lower_memory_model);
 
+   /* This must run before hk_lower_nir_post_tex() lowers image atomics to
+    * global atomics, which nir_opt_access does not count as image writes.
+    * Otherwise AGX3's memory_can_reorder (agx_compile.c) would drop an image
+    * atomic's wait for earlier loads of the same image. */
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
    };
@@ -11496,6 +11522,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * - AGX3B and M5 (AGX3C) use agx_nir_lower_cmat.
     */
    const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(dev->dev.chip);
+   const bool robust_cmat_ssbo = hk_cmat_robust_ssbo(
+      (features & HK_FEAT_COOPERATIVE_MATRIX_ROBUST_BUFFER_ACCESS) != 0, rs);
    bool cmat_lowered = false;
    if (cmat_enc == AGX_ISA_ENCODING_AGX2) {
       const bool full_subgroups =
@@ -11507,14 +11535,15 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
               nir->info.workgroup_size[1] * nir->info.workgroup_size[2]) %
           32) == 0;
       if (full_subgroups)
-         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat, true, true);
+         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat, true, true,
+                  robust_cmat_ssbo);
       else
-         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw);
+         NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw, robust_cmat_ssbo);
    } else if (agx_chip_g17_m5(dev->dev.chip) ||
               cmat_enc == AGX_ISA_ENCODING_AGX3B) {
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
-               cmat_enc == AGX_ISA_ENCODING_AGX3C, false);
+               cmat_enc == AGX_ISA_ENCODING_AGX3C, false, robust_cmat_ssbo);
    }
 
    /* A matrix load becomes per-element loads, and a shader that loads one
@@ -14422,6 +14451,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * every driver-synthesized root load while trimming unused push-constant,
     * dynamic-buffer and trailing tail bytes. Round up for native
     * uniform/global load granularity. Every other stage keeps the whole table. */
+   /* Lower 64-bit shared atomics before root_descriptor_size is measured so
+    * shaders on the 32 KiB overflow path record their root table read. */
+   NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+            hk_root_descriptor_offset(shared_atomic64_locks));
+
    const bool gfx_trimmed_root =
       agx_chip_native_or_m5(dev->dev.chip) ||
       agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -17454,11 +17488,16 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
    /* A fragment shader whose depth/stencil feedback loop is only known at
-    * draw time keeps this NIR to compile its zs_self_dep twin from. */
+    * draw time keeps this NIR to compile its zs_self_dep twin from. Where the
+    * input-attachment map can reach the depth/stencil attachments, so is every
+    * shader that reads input attachments (hk_select_fbl_fs()). */
    void *fbl_nir = NULL;
    size_t fbl_nir_size = 0;
-   if (info->stage == MESA_SHADER_FRAGMENT && !mesh_fs &&
-       key_tmp.fs.dynamic_zs_self_dep && !key_tmp.fs.zs_self_dep) {
+   const bool zs_loop_at_draw =
+      key_tmp.fs.dynamic_zs_self_dep ||
+      (has_ia && agx_chip_has_local_read_depth_stencil(dev->dev.chip));
+   if (info->stage == MESA_SHADER_FRAGMENT && !mesh_fs && zs_loop_at_draw &&
+       !key_tmp.fs.zs_self_dep) {
       if (!hk_serialize_nested_nir(nir, &fbl_nir, &fbl_nir_size)) {
          free(border_nir);
          free(sparse_bda_nir);
@@ -17895,6 +17934,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       /* Per-primitive outputs can raise the exported vertex count. */
       shader->info.mesh.max_vertices = nir->info.mesh.max_vertices_out;
       shader->info.mesh.spill_B = varyings.spill_B;
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+               hk_root_descriptor_offset(shared_atomic64_locks));
       if (agx_chip_g17_m5(dev->dev.chip))
          agx_preprocess_nir_m5_chip(nir, dev->dev.chip);
       else
@@ -17973,6 +18014,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const unsigned stride_B = LIBAGX_TASK_ENTRY_PAYLOAD_B +
                                 ALIGN_POT(nir->info.task_payload_size, 16);
       hk_g17p_lower_task_kernel(nir);
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+               hk_root_descriptor_offset(shared_atomic64_locks));
       agx_preprocess_nir_native(nir, dev->dev.chip);
       result = hk_compile_nir(dev, pAllocator, nir, info->flags,
                              info->robustness, NULL, features, &obj->variants[0],
@@ -17994,6 +18037,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       hk_m5_task_predicate(nir);
       const bool grid_record =
          hk_m5_task_record(dev->dev.params.features) && !m5_no_grid_record;
+      /* agx_nir_lower_m5_task() moves the payload to device memory, where
+       * payload atomics become device atomics, and AGX3 has no 64-bit ones.
+       * The payload is private to the workgroup like shared memory, so lower
+       * its 64-bit atomics to the shared memory locks first, together with
+       * the shader's 64-bit shared atomics. */
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+               hk_root_descriptor_offset(shared_atomic64_locks));
       if (!agx_chip_g17_m5(dev->dev.chip) ||
           !agx_nir_lower_m5_task(nir,
               hk_m5_task_payload_limit(dev->dev.params.features),
@@ -18014,16 +18064,21 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                              info->robustness, NULL, features, &obj->variants[0],
                              sw_stage, true, NULL, info->set_layout_count,
                              static_set_mask);
-      if (result == VK_SUCCESS) {
-         obj->variants[0].info.writes_external_memory = api_writes_external_memory;
-         /* hk_draw_mesh_native publishes the API grid and draw index to the
-          * object stage's draw root only when it reads them. */
-         obj->variants[0].info.mesh.reads_draw_id = mesh_reads_draw_id;
-         obj->variants[0].info.mesh.reads_num_workgroups =
-            mesh_reads_num_workgroups;
-         obj->variants[0].info.mesh.m5_no_grid_record = m5_no_grid_record;
-         obj->variants[0].info.mesh.payload_size_B = payload_size_B;
+      /* A refused task shader fails the shader creation, as every other
+       * stage does. Kept, it would leave the object without a linked program
+       * and fail only the draw (hk_draw_mesh_native). */
+      if (result != VK_SUCCESS) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return result;
       }
+      obj->variants[0].info.writes_external_memory = api_writes_external_memory;
+      /* hk_draw_mesh_native publishes the API grid and draw index to the
+       * object stage's draw root only when it reads them. */
+      obj->variants[0].info.mesh.reads_draw_id = mesh_reads_draw_id;
+      obj->variants[0].info.mesh.reads_num_workgroups =
+         mesh_reads_num_workgroups;
+      obj->variants[0].info.mesh.m5_no_grid_record = m5_no_grid_record;
+      obj->variants[0].info.mesh.payload_size_B = payload_size_B;
    } else if (sw_stage == MESA_SHADER_GEOMETRY) {
       struct hk_shader *main_variant = hk_main_gs_variant(obj);
       struct hk_shader *count_variant = hk_count_gs_variant(obj);

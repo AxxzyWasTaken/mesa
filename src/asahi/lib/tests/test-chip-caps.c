@@ -212,9 +212,9 @@ test_gen9_interchange(void)
    }
 }
 
-/* AGX_CAP_VARYING_OUTPUT_128 is enabled on G15G, G15S, G16G, G17P, and M5 (128
- * components, 125 user UVS words, 139 total UVS words). Other chips keep the
- * 116-component / 128-word cap until verified on their hardware. */
+/* AGX_CAP_VARYING_OUTPUT_128 is enabled on G15G, G15S, G16G, G17P, M5, and
+ * G18G (128 components, 125 user UVS words, 139 total UVS words). Other chips
+ * keep the 116-component / 128-word cap until verified on their hardware. */
 static void
 test_varying_output_128(void)
 {
@@ -224,7 +224,7 @@ test_varying_output_128(void)
          c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
          c == AGX_CHIP_G17P ||
          c == AGX_CHIP_G17G || c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
-         c == AGX_CHIP_G17D;
+         c == AGX_CHIP_G17D || c == AGX_CHIP_G18G;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VARYING_OUTPUT_128) == expected, c);
       CHECK_CHIP(agx_chip_max_vgt_output_components(c) == (expected ? 128 : 116),
                  c);
@@ -247,9 +247,9 @@ test_cdm_batched_indirect(void)
    }
 }
 
-/* AGX_CAP_CDM_PURE_SSBO_WEAK is enabled on G15S, G16G, and G17P where pure
- * compute-stream SSBO dependencies have been hardware-qualified under the weak
- * 0x60000160 ordering record; other chips stay off until verified. */
+/* AGX_CAP_CDM_PURE_SSBO_WEAK is enabled on G15S, G16G, G17P, and G17G where
+ * pure compute-stream SSBO dependencies have been hardware-qualified under the
+ * weak 0x60000160 ordering record; other chips stay off until verified. */
 static void
 test_cdm_pure_ssbo_weak(void)
 {
@@ -257,7 +257,7 @@ test_cdm_pure_ssbo_weak(void)
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_PURE_SSBO_WEAK) ==
                     (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P),
+                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17G),
                  c);
    }
 }
