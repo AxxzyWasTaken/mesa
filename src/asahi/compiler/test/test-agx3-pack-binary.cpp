@@ -8602,6 +8602,86 @@ TEST_F(AGX3PackBinary, PackedSharedByteVectorsUsePhysicalHalves)
    }
 }
 
+/* G16G (mesa#2338): a threadgroup store issued while a spill store was still
+ * in flight left wrong data under forced spilling. On AGX3B the threadgroup
+ * store waits for the spill store's slot; AGX3C keeps them overlapped. */
+TEST_F(AGX3PackBinary, LocalStoreWaitsForSpillStoreInFlight)
+{
+   for (int e = 0; e < 2; ++e) {
+      const enum agx_isa_encoding enc =
+         e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      agx_builder *b = builder(enc);
+      agx_stack_store(b, agx_register(10, AGX_SIZE_32), agx_immediate(0),
+                      AGX_FORMAT_I32, 1);
+      agx_local_store(b, agx_register(0, AGX_SIZE_32),
+                      agx_uniform(8, AGX_SIZE_16), agx_immediate(4),
+                      AGX_FORMAT_I32, 0xf);
+      agx_stop(b);
+
+      uint8_t bytes[AGX3_STATIC_SPILL_MAX_LENGTH], length = 0;
+      std::vector<uint8_t> want;
+      const struct agx3_static_spill_store_desc spill = {
+         .tps_half = 0, .src = 10, .width = AGX3_MEM_W32, .slot = 1,
+      };
+      ASSERT_TRUE(agx3_static_spill_encode_store(enc, &spill, bytes, &length));
+      append(want, bytes, length);
+
+      struct agx3_local_desc st = {};
+      st.data = 0;
+      st.width = AGX3_MEM_W32;
+      st.mask = 0xf;
+      st.shift = 2;
+      st.base_kind = AGX3_LOCAL_BASE_UNIFORM;
+      st.base = 8;
+      st.index = 4;
+      st.wait_mask = enc == AGX_ISA_ENCODING_AGX3B ? 1 : 0;
+      uint8_t sb[AGX3_LOCAL_TPS_MAX_LENGTH];
+      uint8_t sl = 0;
+      ASSERT_TRUE(agx3_local_encode_store(enc, &st, sb, &sl));
+      append(want, sb, sl);
+
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(enc, &end));
+      append(want, end.bytes, end.length);
+      EXPECT_EQ(pack(b), want) << "enc=" << enc;
+   }
+}
+
+/* A device load still in flight does not hold back a threadgroup store it
+ * does not feed (mesa#2338's wait covers stack accesses only), so a kernel
+ * that prefetches from device memory while it fills threadgroup memory keeps
+ * the overlap. */
+TEST_F(AGX3PackBinary, LocalStoreDoesNotWaitForUnrelatedDeviceLoad)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   agx_device_load_to(b, agx_register(20, AGX_SIZE_32),
+                      agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                      AGX_FORMAT_I32, 1, 0, false);
+   agx_local_store(b, agx_register(0, AGX_SIZE_32),
+                   agx_uniform(8, AGX_SIZE_16), agx_immediate(4),
+                   AGX_FORMAT_I32, 0xf);
+   agx_stop(b);
+   const std::vector<uint8_t> got = pack(b);
+
+   struct agx3_local_desc st = {};
+   st.data = 0;
+   st.width = AGX3_MEM_W32;
+   st.mask = 0xf;
+   st.shift = 2;
+   st.base_kind = AGX3_LOCAL_BASE_UNIFORM;
+   st.base = 8;
+   st.index = 4;
+   uint8_t sb[AGX3_LOCAL_TPS_MAX_LENGTH];
+   uint8_t sl = 0;
+   ASSERT_TRUE(agx3_local_encode_store(AGX_ISA_ENCODING_AGX3B, &st, sb, &sl));
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
+   std::vector<uint8_t> tail(sb, sb + sl);
+   tail.insert(tail.end(), end.bytes, end.bytes + end.length);
+   ASSERT_GE(got.size(), tail.size());
+   EXPECT_TRUE(std::equal(tail.begin(), tail.end(), got.end() - tail.size()));
+}
+
 TEST_F(AGX3PackBinary, LocalVectorUsesScalarElementIndex)
 {
    for (int e = 0; e < 2; ++e) {
