@@ -10716,7 +10716,8 @@ hk_early_zs_slice_instr_ok(const nir_instr *instr, unsigned *tex_count,
          return true;
       case nir_intrinsic_load_global_constant:
       case nir_intrinsic_load_constant_agx:
-         if (nir_intrinsic_access(intr) & ACCESS_VOLATILE) {
+         if (nir_intrinsic_access(intr) &
+             (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) {
             *reject_why = "volatile_const_load";
             return false;
          }
@@ -10725,7 +10726,8 @@ hk_early_zs_slice_instr_ok(const nir_instr *instr, unsigned *tex_count,
       case nir_intrinsic_load_agx:
       case nir_intrinsic_load_global_predicated_agx:
          if ((nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) &&
-             !(nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+             !(nir_intrinsic_access(intr) &
+               (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
             return true;
          *reject_why = nir_intrinsic_infos[intr->intrinsic].name;
          return false;
