@@ -14577,20 +14577,23 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (enc == AGX_ISA_ENCODING_AGX3C && agx3_tex_cube_groups_result_slot(I))
             e->max_slot = 7;
 
-         /* On G18G, a vertex shader's texture reads share the staging file
-          * with its vertex outputs (and any storage-image writes). A sample
-          * whose staged block sits at 8 * (slot - 1) and reaches its
-          * coordinate register plus 4 can push past AGX3_STAGED_WRITE_LIMIT
-          * minus the output (and image-write) reservation when round-robin
-          * assigns a high scoreboard slot. Cap its slot so
-          * 8 * (slot - 1) + span stays within that ceiling; samples whose
-          * natural slot already fits keep it unchanged, and spans that exceed
-          * the ceiling even on slot 1 stay refused by the extent check below. */
-         if (enc == AGX_ISA_ENCODING_AGX3C && g18g_output_staging_base != 0 &&
+         /* On G18G, texture reads share the staging file with vertex outputs
+          * and storage-image writes. A sample whose staged block sits at
+          * 8 * (slot - 1) and reaches its coordinate register plus 4 can push
+          * past AGX3_STAGED_WRITE_LIMIT minus the output and/or image-write
+          * reservation when round-robin assigns a high scoreboard slot. Cap
+          * its slot so 8 * (slot - 1) + span stays within that ceiling;
+          * samples whose natural slot already fits keep it unchanged, and
+          * spans that exceed the ceiling even on slot 1 stay refused by the
+          * extent check below. */
+         if (enc == AGX_ISA_ENCODING_AGX3C &&
+             (g18g_output_staging_base != 0 || g18g_image_write_floor != 0) &&
              !e->preferred_slot) {
             const unsigned span = agx3_g18g_vertex_staged_sample_span(I);
             const unsigned output_span =
-               AGX3_G18G_OUTPUT_STAGING_LIMIT + (image_writes_left ? 16u : 0u);
+               (g18g_output_staging_base != 0 ? AGX3_G18G_OUTPUT_STAGING_LIMIT
+                                              : 0u) +
+               (image_writes_left ? 16u : 0u);
             const unsigned max_read_end =
                AGX3_STAGED_WRITE_LIMIT - output_span;
             if (span && span <= max_read_end) {

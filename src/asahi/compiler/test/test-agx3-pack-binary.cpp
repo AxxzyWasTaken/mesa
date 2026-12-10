@@ -23570,3 +23570,45 @@ TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
    EXPECT_GE(b->shader->agx3_staging_halfs, 92u + 16u);
    EXPECT_LE(b->shader->agx3_staging_halfs, 128u);
 }
+
+/* On G18G compute shaders with image_write, a high-coordinate 2D explicit-level
+ * sample (coord at half 60, span = 64) would reach half 120 on slot 8, leaving
+ * less than 16 halves before AGX3_STAGED_WRITE_LIMIT (128). Capping its
+ * scoreboard slot to <= 7 keeps read staging <= 112 so agx3_pack_program()
+ * succeeds with the 16-half image-write bank at halves 112..128. */
+TEST_F(AGX3PackBinary, G18GComputeImageWriteCapsHighCoordSampleSlot)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   key.dev.emit_agx3d = true;
+   key.no_stop = true;
+
+   agx_index coord = agx_register(60, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   coord.cache = true;
+   for (unsigned i = 0; i < 8; ++i) {
+      agx_index dst = agx_register(64 + 8 * i, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *S = agx_texture_sample_to(
+         b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15,
+         false, false, false, AGX_GATHER_NONE, false);
+      S->mask = 15;
+   }
+
+   agx_index data = agx_register(64, AGX_SIZE_32);
+   data.channels_m1 = 3;
+   agx_index wcoord = agx_register(0, AGX_SIZE_32);
+   wcoord.channels_m1 = 1;
+   agx_instr *W = agx_image_write(b, data, wcoord, agx_immediate(0),
+                                  agx_uniform(0, AGX_SIZE_64),
+                                  agx_immediate(0), AGX_DIM_2D, false);
+   W->format = AGX_FORMAT_I32;
+   agx_stop(b);
+
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   ASSERT_TRUE(agx3_pack_program(b->shader, &bin)) << agx3_last_pack_refusal();
+   EXPECT_GT(bin.size, 0u);
+   EXPECT_LE(b->shader->agx3_staging_halfs, 128u);
+}
