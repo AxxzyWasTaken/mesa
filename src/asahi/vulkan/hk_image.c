@@ -402,7 +402,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (ycbcr_info) {
       format = ycbcr_info->planes[plane].format;
       width /= ycbcr_info->planes[plane].denominator_scales[0];
-      height /= ycbcr_info->planes[plane].denominator_scales[0];
+      height /= ycbcr_info->planes[plane].denominator_scales[1];
    } else if (hk_split_depth_stencil(format)) {
       format = hk_depth_stencil_plane_format(format, plane);
    }
