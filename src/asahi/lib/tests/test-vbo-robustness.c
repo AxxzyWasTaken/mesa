@@ -141,9 +141,158 @@ check_fetch(enum pipe_format format, unsigned components, unsigned size_B,
    ralloc_free(b.shader);
 }
 
+static void
+check_fetch_64(enum pipe_format format, unsigned load_comps, unsigned load_bits,
+               unsigned size_B, unsigned vertex, bool soft_fault, bool native,
+               bool unaligned)
+{
+   const unsigned format_words = util_format_get_blocksize(format) / 4;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+      &agx_nir_options, "64-bit vertex fetch");
+   nir_def *value = nir_load_input(&b, load_comps, load_bits, nir_imm_int(&b, 0),
+      .base = 0, .dest_type = nir_type_uint32);
+   nir_store_global(&b, value, nir_imm_int64(&b, 0x10004000000ull),
+      .align_mul = load_bits / 8, .write_mask = BITFIELD_MASK(load_comps));
+   struct agx_velem_key attrib = {
+      .format = format,
+      .stride = util_format_get_blocksize(format) + (unaligned ? 1 : 0),
+      .unaligned = unaligned,
+   };
+   struct agx_robustness rs = {
+      .level = AGX_ROBUSTNESS_D3D, .soft_fault = soft_fault,
+   };
+   uint64_t address;
+   uint32_t clamp = agx_calculate_vbo_clamp(0x10005000000ull, format,
+      size_B, attrib.stride, 0, &address);
+   CHECK(native ? agx_nir_lower_vbo_raw(b.shader, &attrib, rs, false) :
+                  agx_nir_lower_vbo(b.shader, &attrib, rs, false));
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         nir_def *replacement = NULL;
+         nir_builder c = nir_builder_at(nir_before_instr(instr));
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_attrib_clamp_agx:
+            replacement = nir_imm_int(&c, clamp); break;
+         case nir_intrinsic_load_vbo_base_agx:
+            replacement = nir_imm_int64(&c, address); break;
+         case nir_intrinsic_load_vertex_id:
+            replacement = nir_imm_int(&c, vertex); break;
+         default: break;
+         }
+         if (replacement) {
+            nir_def_rewrite_uses(&intr->def, replacement);
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   fold(b.shader);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_constant_agx)
+            continue;
+         CHECK(intr->def.bit_size == 32);
+         CHECK(nir_src_is_const(intr->src[0]));
+         CHECK(nir_src_is_const(intr->src[1]));
+         uint64_t base = nir_src_as_uint(intr->src[0]);
+         uint32_t index = nir_src_as_uint(intr->src[1]);
+         bool zero = base == AGX_ZERO_PAGE_ADDRESS || base == 0;
+         CHECK(zero || base == 0x10005000000ull);
+         nir_builder c = nir_builder_at(nir_before_instr(instr));
+         if (unaligned) {
+            CHECK(nir_intrinsic_format(intr) == PIPE_FORMAT_R8_UINT);
+            CHECK(intr->def.num_components == 1);
+            unsigned packed =
+               nir_intrinsic_base(intr) >> AGX_NIR_MEMORY_PACKED_COUNT_SHIFT;
+            uint32_t val = 0;
+            if (!zero) {
+               unsigned bytes = packed ? packed : 1;
+               for (unsigned i = 0; i < bytes; ++i)
+                  val |= ((uint32_t)((3 + index + i) & 0xffu)) << (8 * i);
+            }
+            nir_def_rewrite_uses(&intr->def, nir_imm_int(&c, val));
+         } else {
+            CHECK(nir_intrinsic_format(intr) == PIPE_FORMAT_R32_UINT);
+            CHECK(intr->def.num_components == format_words);
+            uint64_t offset = (uint64_t)index << (2 + nir_intrinsic_base(intr));
+            nir_def *channels[4];
+            for (unsigned i = 0; i < intr->def.num_components; ++i)
+               channels[i] = nir_imm_int(&c, zero ? 0 : 3 + offset + 4 * i);
+            nir_def_rewrite_uses(&intr->def,
+               nir_vec(&c, channels, intr->def.num_components));
+         }
+         nir_instr_remove(instr);
+      }
+   }
+   fold(b.shader);
+   unsigned stores = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_global)
+            continue;
+         CHECK(nir_src_is_const(intr->src[0]));
+         bool in_bounds =
+            (uint64_t)vertex * attrib.stride +
+               util_format_get_blocksize(format) <= size_B;
+         for (unsigned i = 0; i < load_comps; ++i) {
+            if (load_bits == 32) {
+               uint32_t expected = 0;
+               if (in_bounds && i < format_words) {
+                  uint32_t off = vertex * attrib.stride + 4 * i;
+                  if (unaligned) {
+                     for (unsigned b_i = 0; b_i < 4; ++b_i)
+                        expected |= ((uint32_t)((3 + off + b_i) & 0xffu))
+                                    << (8 * b_i);
+                  } else {
+                     expected = 3 + off;
+                  }
+               }
+               CHECK(nir_src_comp_as_uint(intr->src[0], i) == expected);
+            } else {
+               uint64_t lo = 0, hi = 0;
+               if (in_bounds) {
+                  uint32_t off = vertex * attrib.stride + 8 * i;
+                  if (unaligned) {
+                     for (unsigned b_i = 0; b_i < 4; ++b_i) {
+                        lo |= ((uint64_t)((3 + off + b_i) & 0xffu)) << (8 * b_i);
+                        hi |= ((uint64_t)((3 + off + 4 + b_i) & 0xffu))
+                              << (8 * b_i);
+                     }
+                  } else {
+                     lo = 3 + off;
+                     hi = 3 + off + 4;
+                  }
+               }
+               CHECK(nir_src_comp_as_uint(intr->src[0], i) == (lo | (hi << 32)));
+            }
+         }
+         ++stores;
+      }
+   }
+   CHECK(stores == 1);
+   nir_validate_shader(b.shader, "64-bit fetch control");
+   ralloc_free(b.shader);
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
+   CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64_FLOAT) == PIPE_FORMAT_R32_UINT);
+   CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64_UINT) == PIPE_FORMAT_R32_UINT);
+   CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64_SINT) == PIPE_FORMAT_R32_UINT);
+   CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64G64_FLOAT) == PIPE_FORMAT_R32_UINT);
+   CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64G64_UINT) == PIPE_FORMAT_R32_UINT);
+   CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64G64_SINT) == PIPE_FORMAT_R32_UINT);
+   CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64G64B64_FLOAT) == PIPE_FORMAT_NONE);
+   CHECK(agx_vbo_internal_format(PIPE_FORMAT_R64G64B64A64_FLOAT) == PIPE_FORMAT_NONE);
    const enum pipe_format formats[][4] = {
       {PIPE_FORMAT_R32_FLOAT, PIPE_FORMAT_R32G32_FLOAT,
        PIPE_FORMAT_R32G32B32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT},
@@ -161,6 +310,33 @@ int main(void)
                   for (unsigned native = 0; native < 2; ++native) {
                      check_fetch(formats[kind][c - 1], c, sizes[size],
                         vertices[v], soft, native);
+                     ++count;
+                  }
+   const struct {
+      enum pipe_format format;
+      unsigned load_comps;
+      unsigned load_bits;
+   } formats64[] = {
+      {PIPE_FORMAT_R64_FLOAT, 2, 32},
+      {PIPE_FORMAT_R64_FLOAT, 4, 32},
+      {PIPE_FORMAT_R64_FLOAT, 1, 64},
+      {PIPE_FORMAT_R64_UINT, 2, 32},
+      {PIPE_FORMAT_R64_SINT, 2, 32},
+      {PIPE_FORMAT_R64G64_FLOAT, 4, 32},
+      {PIPE_FORMAT_R64G64_FLOAT, 2, 32},
+      {PIPE_FORMAT_R64G64_FLOAT, 2, 64},
+      {PIPE_FORMAT_R64G64_UINT, 4, 32},
+      {PIPE_FORMAT_R64G64_SINT, 4, 32},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(formats64); ++i)
+      for (unsigned size = 0; size < ARRAY_SIZE(sizes); ++size)
+         for (unsigned v = 0; v < ARRAY_SIZE(vertices); ++v)
+            for (unsigned soft = 0; soft < 2; ++soft)
+               for (unsigned native = 0; native < 2; ++native)
+                  for (unsigned unaligned = 0; unaligned < 2; ++unaligned) {
+                     check_fetch_64(formats64[i].format,
+                        formats64[i].load_comps, formats64[i].load_bits,
+                        sizes[size], vertices[v], soft, native, unaligned);
                      ++count;
                   }
    glsl_type_singleton_decref();
