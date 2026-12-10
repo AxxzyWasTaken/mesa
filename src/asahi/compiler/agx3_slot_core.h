@@ -158,11 +158,14 @@ struct agx3_slot_instr {
    bool retire_before_cf;
    /* This asynchronous instruction completes before a later threadgroup
     * store issues. Set on AGX3B for stack (thread-private storage) loads and
-    * stores, the TPS reload of a returned G17P atomic, and device loads. On
-    * G16G, a threadgroup store issued while one of them was still in flight
+    * stores, including the TPS reload of a returned G17P atomic. On G16G, a
+    * threadgroup store issued while one of them was still in flight
     * intermittently left wrong data in threadgroup memory under forced
-    * spilling. Retiring them before each such store cleared it; draining at
-    * barriers, branches or threadgroup loads did not (mesa#2338). */
+    * spilling (mesa#2338). Retiring the stack accesses alone cleared it;
+    * draining at barriers, branches or threadgroup loads did not. The
+    * hardware mechanism is not known, so this wait is the narrowest one
+    * shown to work on hardware, not a redundant one. Threadgroup atomics
+    * and device loads are left out: no failing case needed them. */
    bool before_local_store;
    /* A threadgroup store: it first retires every before_local_store
     * generation still in flight. */

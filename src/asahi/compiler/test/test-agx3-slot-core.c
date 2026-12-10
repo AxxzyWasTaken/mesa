@@ -795,7 +795,7 @@ check_local_store_after_stack(struct agx3_slot_result *r)
    }
 
    {
-      /* device load in an arm, threadgroup store after the pop */
+      /* a flagged load in an arm, threadgroup store after the pop */
       struct agx3_slot_instr open = st(0), other = st(0), close = st(0),
                              load = ld(10), store = st(20);
       open.cf_push = 1;
