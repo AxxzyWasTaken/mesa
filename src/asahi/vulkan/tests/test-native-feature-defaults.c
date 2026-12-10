@@ -500,6 +500,16 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_off); ++i)
       assert(!agx_chip_has_patch_list_restart(patch_restart_off[i]));
 
+   /* 64-bit float shared-memory atomics are enabled on native AGX3
+    * (G15/G16/G17P), M5 (G17G/S/C/D), and G18G (M6); AGX2 stays off until
+    * qualified on its hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_shared_float64_atomics(elide_chips[i]));
+   assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G18G));
+   assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G13G));
+   assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G14X));
+   assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G15P));
+
    puts("native feature defaults: ok");
    return 0;
 }
