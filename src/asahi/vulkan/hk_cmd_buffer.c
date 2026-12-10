@@ -6795,14 +6795,16 @@ hk_g18g_upload_graphics_program(struct hk_cmd_buffer *cmd,
          desc.scratch_size = ALIGN_POT(desc.scratch_size, 16u);
          const struct agx_tilebuffer_layout *tib =
             &cmd->state.gfx.render.tilebuffer;
+         /* Colour-free (0-byte) single-sample 32x32 renders share Apple's
+          * 8-byte SPECLM spelling and promote sample_size_B to 8 when packing
+          * the G18 scratch render command. */
          const bool tps_envelope_ok =
             agx_g18_graphics_scratch(&dev->dev) &&
             desc.scratch_size <= (uint32_t)UINT16_MAX * 4u &&
             tib->nr_samples <= 1u &&
             cmd->state.gfx.render.cr.layers <= 1u &&
             tib->tile_size == 32u * 32u &&
-            tib->sample_size_B > 0u &&
-            tib->sample_size_B <= 8u;
+            (tib->sample_size_B == 0u || tib->sample_size_B == 8u);
          if (!tps_envelope_ok) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return 0;

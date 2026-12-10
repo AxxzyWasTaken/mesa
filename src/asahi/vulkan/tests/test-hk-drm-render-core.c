@@ -477,6 +477,18 @@ test_g18_render_resources_feature_gate(void)
           out.resources.tile_registers_16[1] == 28 &&
           out.resources.tile_registers_16[2] == 0);
 
+   /* Colour-free single-sample 32x32 renders promote sample_size_B to 8
+    * (matching Apple's 8-byte SPECLM spelling for colour-free passes). */
+   struct drm_asahi_cmd_render colourless = base;
+   colourless.sample_size_B = 0;
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &colourless, &res, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+   assert(out.legacy.legacy.legacy.sample_size_B == 8);
+   assert(out.legacy.legacy.legacy.flags ==
+          (DRM_ASAHI_RENDER_RSRC_SPEC_HI | DRM_ASAHI_RENDER_G18_RESOURCES));
+
    /* Zero scratch across both stages is refused (keeps fixed policy). */
    struct drm_asahi_g18_render_resources no_scratch = res;
    no_scratch.vertex_scratch_bytes = 0;
