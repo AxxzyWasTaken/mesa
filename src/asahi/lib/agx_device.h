@@ -26,6 +26,7 @@
 
 #include "agx_bo.h"
 #include "agx_chip.h"
+#include "agx_chip_caps.h"
 #include "agx_drm_names.h"
 #include "agx_pack.h"
 #include "decode.h"
@@ -884,6 +885,13 @@ static inline bool
 agx_g18_graphics_scratch(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
+}
+
+static inline bool
+agx_has_descriptor_buffer(const struct agx_device *dev)
+{
+   return agx_chip_has_cap(dev->chip, AGX_CAP_DESCRIPTOR_BUFFER) &&
+          (dev->chip != AGX_CHIP_G18G || agx_g18_graphics_scratch(dev));
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

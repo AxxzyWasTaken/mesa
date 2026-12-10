@@ -585,6 +585,20 @@ main(void)
    assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G14X));
    assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G15P));
 
+   /* G18G enables VK_EXT_descriptor_buffer only when the kernel advertises
+    * DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for spilling graphics shaders. */
+   struct agx_device g18_db_off = {.chip = AGX_CHIP_G18G};
+   struct agx_device g18_db_on = {
+      .chip = AGX_CHIP_G18G,
+      .params.features = DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH,
+   };
+   struct agx_device g17g_db = {.chip = AGX_CHIP_G17G};
+   struct agx_device g13g_db = {.chip = AGX_CHIP_G13G};
+   assert(!agx_has_descriptor_buffer(&g18_db_off));
+   assert(agx_has_descriptor_buffer(&g18_db_on));
+   assert(agx_has_descriptor_buffer(&g17g_db));
+   assert(agx_has_descriptor_buffer(&g13g_db));
+
    puts("native feature defaults: ok");
    return 0;
 }
