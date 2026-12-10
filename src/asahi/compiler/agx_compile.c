@@ -9696,6 +9696,32 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           I->src[2].value == 0 && !I->src[2].abs && !I->src[2].neg)
          I->src[1] = agx_mov_imm(&b, 16, I->src[1].value);
 
+      /* G18G's narrow 16-bit imad (g17_narrow_product in agx3_imad_encode_g18g)
+       * only encodes 16-bit register multiplicands with either a zero addend or
+       * a 16-bit register addend (no immediate multiplier or nonzero/negated
+       * immediate addend). Materialize immediate operands into 16-bit registers
+       * before agx_lower_agx3_immediates() lowers them to dword loads. G18G only. */
+      if (agx_is_g18g(&ctx->key->dev) &&
+          I->op == AGX_OPCODE_IMAD && I->nr_dests == 1 && I->nr_srcs == 3 &&
+          I->dest[0].size == AGX_SIZE_16 && I->shift == 0 && !I->saturate &&
+          agx_channels(I->dest[0]) == 1) {
+         if (I->src[0].type == AGX_INDEX_IMMEDIATE &&
+             !I->src[0].abs && !I->src[0].neg)
+            I->src[0] = agx_mov_imm(&b, 16, I->src[0].value);
+         if (I->src[1].type == AGX_INDEX_IMMEDIATE &&
+             !I->src[1].abs && !I->src[1].neg)
+            I->src[1] = agx_mov_imm(&b, 16, I->src[1].value);
+         if (I->src[2].type == AGX_INDEX_IMMEDIATE && !I->src[2].abs) {
+            if (I->src[2].value == 0) {
+               I->src[2].neg = false;
+            } else {
+               uint16_t addend = I->src[2].neg ? -(uint16_t)I->src[2].value
+                                               : (uint16_t)I->src[2].value;
+               I->src[2] = agx_mov_imm(&b, 16, addend);
+            }
+         }
+      }
+
       /* The established 32x32->64 multiply uses register multiplicands and
        * requires both factors to share the same sign extension. A byte
        * immediate in 1..255 has the same 64-bit value whether sign- or

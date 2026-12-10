@@ -510,17 +510,17 @@ main(void)
       assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
 
    /* cooperativeMatrixRobustBufferAccess is qualified on native AGX3
-    * (G15/G16/G17P), G17G (M5), and G13G (M1); other AGX2 and HAL300 chips
-    * (G17S/C/D, G18G) stay off until hardware-verified on their boards. */
+    * (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
+    * HAL300 chips (G17S/C/D) stay off until hardware-verified on their boards. */
    static const enum agx_chip cmat_rba_on[] = {
       AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cmat_rba_on); ++i)
       assert(agx_chip_has_cooperative_matrix_robust_buffer_access(cmat_rba_on[i]));
    static const enum agx_chip cmat_rba_off[] = {
       AGX_CHIP_G14X, AGX_CHIP_G15P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cmat_rba_off); ++i)
       assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(cmat_rba_off[i]));

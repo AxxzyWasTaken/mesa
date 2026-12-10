@@ -11654,7 +11654,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     *   all 32 lanes of every subgroup are guaranteed active, and falls back to
     *   software subgroup shuffles + FMA otherwise (e.g. non-32-multiple or
     *   variable workgroup sizes).
-    * - AGX3B and M5 (AGX3C) use agx_nir_lower_cmat.
+    * - AGX3B, M5 (AGX3C), and G18G (AGX3D) use agx_nir_lower_cmat.
     */
    const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(dev->dev.chip);
    const bool robust_cmat_ssbo = hk_cmat_robust_ssbo(
@@ -11674,8 +11674,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                   robust_cmat_ssbo);
       else
          NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw, robust_cmat_ssbo);
-   } else if (agx_chip_g17_m5(dev->dev.chip) ||
-              cmat_enc == AGX_ISA_ENCODING_AGX3B) {
+   } else if (agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
                cmat_enc == AGX_ISA_ENCODING_AGX3C, false, robust_cmat_ssbo);

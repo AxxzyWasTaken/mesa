@@ -1337,15 +1337,15 @@ agx_chip_has_variable_sample_locations(enum agx_chip chip)
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
  * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P),
- * G17G (M5), and G13G (M1), where both full-subgroup agx_nir_lower_cmat() and
- * partial-subgroup agx_nir_lower_cmat_sw() have been hardware-verified with
- * CTS; other AGX2 (M1/M2) and HAL300 chips (G17S/C/D, G18G) stay gated off
- * until verified on their hardware. */
+ * G17G (M5), G18G (M6), and G13G (M1), where both full-subgroup
+ * agx_nir_lower_cmat() and partial-subgroup agx_nir_lower_cmat_sw() have been
+ * hardware-verified with CTS; other AGX2 (M1/M2) and HAL300 chips (G17S/C/D)
+ * stay gated off until verified on their hardware. */
 static inline bool
 agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
-          chip == AGX_CHIP_G13G;
+          chip == AGX_CHIP_G18G || chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
@@ -1770,15 +1770,16 @@ bool agx_chip_needs_scheduling_stalls(enum agx_chip chip);
 
 /* AGX2 (G13/G14 via simd_matrix_fmadd and software fallback for partial
  * subgroups; G15P is an uncharacterized A16 part), every AGX3B part
- * (8x8 matmad), and M5 (AGX3C matrix16/matmad8) support subgroup-scope
- * cooperative matrices. */
+ * (8x8 matmad), M5 (AGX3C matrix16/matmad8), and G18G (AGX3D 8x8 matmad)
+ * support subgroup-scope cooperative matrices. */
 static inline bool
 agx_chip_cooperative_matrix_supported(enum agx_chip chip)
 {
    const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
    return (enc == AGX_ISA_ENCODING_AGX2 && chip != AGX_CHIP_G15P) ||
           enc == AGX_ISA_ENCODING_AGX3B ||
-          agx_chip_g17_m5(chip);
+          agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /* Whether Borealis exposes VK_EXT_memory_budget (sysinfo-based heap usage and
