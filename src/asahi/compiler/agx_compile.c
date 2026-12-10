@@ -3406,8 +3406,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    const bool compact_img =
       masked &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (b->shader->stage == MESA_SHADER_COMPUTE &&
-        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
         !agx_is_g18g(&b->shader->key->dev))) &&
       !sparse && dst.size == AGX_SIZE_32 &&
       img_channels >= 1 && img_channels <= 3;
@@ -11277,7 +11276,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    if (is_txf)
       masked = agx_fetch_masked(b, &instr->def, masked);
 
-   /* On AGX3B and non-G18G AGX3C compute, a masked 32-bit texture sample or
+   /* On AGX3B and non-G18G AGX3C, a masked 32-bit texture sample or
     * fetch writes its requested components contiguously at the destination
     * without clobbering the following registers, so reserve only those
     * components instead of four. */
@@ -11286,8 +11285,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    const bool compact_sample =
       masked &&
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (b->shader->stage == MESA_SHADER_COMPUTE &&
-        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
         !agx_is_g18g(&b->shader->key->dev))) &&
       instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
       !instr->is_sparse && dst.size == AGX_SIZE_32 &&
@@ -13344,8 +13342,6 @@ agx_alu_constructs_vector(const nir_alu_instr *alu)
    case nir_op_pack_snorm_4x8:
    case nir_op_pack_uint_2x16:
    case nir_op_pack_sint_2x16:
-   case nir_op_pack_uvec2_to_uint:
-   case nir_op_pack_uvec4_to_uint:
       return true;
    default:
       return false;
@@ -20714,7 +20710,6 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
          agx3_nir_lower_scratch_words(nir);
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
                nir_var_function_temp, ~0);
-      NIR_PASS(_, nir, nir_split_var_copies);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_var_copies);
    }

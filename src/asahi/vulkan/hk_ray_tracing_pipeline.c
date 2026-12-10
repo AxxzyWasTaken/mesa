@@ -201,7 +201,7 @@ hk_load_sbt_entry(nir_builder *b, nir_def *index, uint32_t command_offset)
 /* ------------------------------------------------------------------------ */
 
 /*
- * Ray payloads (nir_var_shader_call_data) and hit attributes
+ * Ray payloads (nir_var_shader_call_data_in) and hit attributes
  * (nir_var_ray_hit_attrib) both live in the invocation's scratch stack.  A
  * payload is addressed relative to the caller's frame, which the megakernel
  * tracks in state->shader_call_data_offset; a hit attribute always sits at the
@@ -226,12 +226,12 @@ hk_lower_ray_tracing_derefs(nir_shader *shader)
             continue;
 
          nir_deref_instr *deref = nir_instr_as_deref(instr);
-         if (!nir_deref_mode_is_one_of(deref, nir_var_shader_call_data |
+         if (!nir_deref_mode_is_one_of(deref, nir_var_shader_call_data_in |
                                                  nir_var_ray_hit_attrib))
             continue;
 
          const bool is_shader_call_data =
-            nir_deref_mode_is(deref, nir_var_shader_call_data);
+            nir_deref_mode_is(deref, nir_var_shader_call_data_in);
 
          deref->modes = nir_var_function_temp;
          progress = true;
@@ -3358,9 +3358,30 @@ hk_rt_stage_to_nir(struct hk_device *dev,
    const nir_shader_compiler_options *nir_options =
       hk_get_nir_options(&pdev->vk, stage, &rstate);
 
-   return vk_pipeline_shader_stage_to_nir(&dev->vk, pipeline_flags, stage_info,
-                                          &spirv_options, nir_options, NULL,
-                                          nir_out);
+   VkResult result =
+      vk_pipeline_shader_stage_to_nir(&dev->vk, pipeline_flags, stage_info,
+                                      &spirv_options, nir_options, NULL,
+                                      nir_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* spirv_to_nir puts outgoing ray and callable payloads
+    * (SpvStorageClassRayPayloadKHR / CallableDataKHR) in
+    * nir_var_shader_call_data_out.  The ray-tracing lowering below was written
+    * for the older form, where they were nir_var_shader_temp globals that
+    * nir_lower_global_vars_to_local demotes to function_temp, so give them
+    * that mode back before anything looks at them.
+    */
+   bool payload_progress = false;
+   nir_foreach_variable_with_modes(var, *nir_out,
+                                   nir_var_shader_call_data_out) {
+      var->data.mode = nir_var_shader_temp;
+      payload_progress = true;
+   }
+   if (payload_progress)
+      nir_fixup_deref_modes(*nir_out);
+
+   return VK_SUCCESS;
 }
 
 
@@ -3510,7 +3531,6 @@ hk_compile_ray_tracing_stages(
        * `deref_var &payload (function_temp uint)` reaching agx_emit_instr()
        * and asserting "should've been lowered" -- in a release build, a
        * segfault with no message. */
-      NIR_PASS(_, nir, nir_split_var_copies);
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
@@ -3539,7 +3559,7 @@ hk_compile_ray_tracing_stages(
       hk_park_ray_query_vars(nir, true);
 
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
-               nir_var_function_temp | nir_var_shader_call_data |
+               nir_var_function_temp | nir_var_shader_call_data_in |
                   nir_var_ray_hit_attrib,
                glsl_get_natural_size_align_bytes);
 

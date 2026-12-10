@@ -204,7 +204,8 @@ libagx_unroll_restart_patches(global struct poly_heap *heap,
       return;
 
    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
-      index_buffer, index_buffer_size_el, in_draw[2], index_size_B));
+      index_buffer, index_buffer_size_el, in_draw[2], index_size_B,
+      nir_load_ro_sink_address_poly()));
    uint in_range_el =
       poly_index_buffer_range_el(index_buffer_size_el, in_draw[2]);
 
@@ -620,7 +621,7 @@ libagx_line_stipple_setup(
       uint first_idx = orig_draw[2];
       uintptr_t in_ptr = (uintptr_t)poly_index_buffer(
          orig_index_buffer, orig_index_buffer_range_el, first_idx,
-         orig_index_size_B);
+         orig_index_size_B, nir_load_ro_sink_address_poly());
       uint in_range =
          poly_index_buffer_range_el(orig_index_buffer_range_el, first_idx);
 
