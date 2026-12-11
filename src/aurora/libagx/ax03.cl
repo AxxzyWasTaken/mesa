@@ -23,6 +23,8 @@
  * Bounds: metadata is read only inside meta_words; payload is read only inside
  * the sub-block's declared length, the tile slot, and data_words (bytes past
  * end_B read as zero); writes go only to pixels inside out_w x out_h.
+ * Sub-blocks with metadata byte m == 0 explicitly write zero so reused shadow
+ * BOs never retain stale pixels.
  *
  * Output samples are code << 6 (P010). The Y plane is R16, the UV plane R16G16
  * (Cb low, Cr high), both linear with dst_stride_B bytes per row.
@@ -235,7 +237,7 @@ ax_setup_range(uint *meta_out, uint *x0_out, uint *y0_out, uint *start_B_out,
       offset_B -= base;
    }
 
-   if (!valid_meta || m == 0u || x0 >= out_w || y0 >= out_h)
+   if (!valid_meta || x0 >= out_w || y0 >= out_h)
       return false;
 
    uint slot_word = tile * (slot_B >> 2);
@@ -320,13 +322,16 @@ ax03_decode_y(uint gid, global const uint *data, uint data_words,
       return;
 
 
-   /* Fast path: constant (m == 1) block without s[32]. */
-   if (m == 1u) {
-      struct ax_reader rd;
-      ax_rinit(&rd, data, start_B, end_B);
-      uint v = ax03_px((short)ax_rget(&rd, 10u));
-      ax_fill_16B(dst, dst_stride_B, x0, y0, out_w, out_h,
-                  (uint4)(v | (v << 16)));
+   /* Fast path: zero (m == 0) or constant (m == 1) block without s[32]. */
+   if (m <= 1u) {
+      uint fill = 0u;
+      if (m == 1u) {
+         struct ax_reader rd;
+         ax_rinit(&rd, data, start_B, end_B);
+         uint v = ax03_px((short)ax_rget(&rd, 10u));
+         fill = v | (v << 16);
+      }
+      ax_fill_16B(dst, dst_stride_B, x0, y0, out_w, out_h, (uint4)(fill));
       return;
    }
 
@@ -382,14 +387,17 @@ ax03_decode_uv(uint gid, global const uint *data, uint data_words,
       return;
 
 
-   /* Fast path: constant (m == 2) block without cb/cr[32]. */
-   if (m == 2u) {
-      struct ax_reader rd;
-      ax_rinit(&rd, data, start_B, end_B);
-      short a = (short)ax_rget(&rd, 10u);
-      short c = (short)ax_rget(&rd, 10u);
-      ax_fill_32B(dst, dst_stride_B, x0, y0, out_w, out_h,
-                  (uint4)(ax03_px(a) | (ax03_px(c) << 16)));
+   /* Fast path: zero (m == 0) or constant (m == 2) block without cb/cr[32]. */
+   if (m == 0u || m == 2u) {
+      uint fill = 0u;
+      if (m == 2u) {
+         struct ax_reader rd;
+         ax_rinit(&rd, data, start_B, end_B);
+         short a = (short)ax_rget(&rd, 10u);
+         short c = (short)ax_rget(&rd, 10u);
+         fill = ax03_px(a) | (ax03_px(c) << 16);
+      }
+      ax_fill_32B(dst, dst_stride_B, x0, y0, out_w, out_h, (uint4)(fill));
       return;
    }
 

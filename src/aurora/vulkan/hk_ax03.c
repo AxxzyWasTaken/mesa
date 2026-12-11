@@ -15,9 +15,9 @@
  * (libagx/ax03.cl) as the barrier's layout transition. Nothing else decodes:
  * the exporter releases the frame, the importer acquires it.
  *
- * A sub-block whose metadata byte is zero has no payload and the decode
- * writes nothing for it: those shadow samples keep the previous decode of
- * this image, or zero in a fresh shadow (AGX_BO_ZERO_ON_REUSE).
+ * A sub-block whose metadata byte is zero has no payload; the decode
+ * explicitly writes zero for it so reused shadow BOs never retain stale
+ * samples from a previous frame.
  *
  * Plane geometry follows the exporter (libva interchange_layout()): for a
  * plane of w x h units, tile 32 (luma, 10 bits) or 16 (CbCr pairs, 20 bits),
