@@ -2128,6 +2128,105 @@ test_progress_timeline_and_large_ring(void)
    teardown_device_and_queue(&dev);
 }
 
+/* The fourth render waits for the second. Skip the third only for
+ * disjoint whole writes. A separate TA prefix still names the first. */
+static void
+test_other_pair_render_prior(void)
+{
+   enum { EXACT, LEGACY, NO_RANGES, OVERLAP, MISSING, SHADER, PARTIAL,
+          ADJACENT, EARLIER, FRAGMENT, SPLIT, SPLIT_OVERLAP, SPLIT_LEGACY };
+   static const struct {
+      unsigned mode;
+      uint32_t ta, frag;
+   } cases[] = {
+      {EXACT, 2, 2},
+      {LEGACY, 1, 1},
+      {NO_RANGES, 1, 1},
+      {OVERLAP, 1, 1},
+      {MISSING, 1, 1},
+      {SHADER, 1, 1},
+      {PARTIAL, 1, 1},
+      {ADJACENT, 1, 1},
+      {EARLIER, 1, 1},
+      {FRAGMENT, 0, 2},
+      {SPLIT, 3, 2},
+      {SPLIT_OVERLAP, 3, 1},
+      {SPLIT_LEGACY, 1, 1},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const unsigned mode = cases[i].mode;
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.hal_generation = 300;
+      if (mode != NO_RANGES)
+         dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+      if (mode != LEGACY && mode != SPLIT_LEGACY)
+         dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_EXACT_RENDER_PRIOR;
+
+      static struct cmd_stream cs;
+      cs.size = 0;
+      stream_render(&cs, 0);
+      stream_render(&cs, 1);
+      for (unsigned n = 2; n <= 3; ++n) {
+         struct drm_asahi_attachment att = {
+            .pointer = 0x10000 * n, .size = 0x10000,
+         };
+         if (n == 2 && (mode == OVERLAP || mode == SPLIT_OVERLAP))
+            att.size++;
+         stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att,
+                     n == 2 && mode == MISSING ? 0 : sizeof(att));
+         struct drm_asahi_cmd_render_staged r = {
+            .render.legacy.legacy = {
+               .vdm_ctrl_stream_base = 0x20000ull + n * 0x100ull,
+               .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+               .flags = DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS,
+            },
+            .stage_prefixes = {
+               .ta_vdm_barrier = 1,
+               .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            },
+         };
+         struct drm_asahi_cmd_render *base = &r.render.legacy.legacy;
+         if (mode == SHADER && n == 2)
+            base->flags |= DRM_ASAHI_RENDER_SHADER_WRITES;
+         if (n == 3) {
+            if (mode == PARTIAL)
+               base->flags = 0;
+            if (mode == FRAGMENT)
+               base->flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+            if (mode == SPLIT || mode == SPLIT_OVERLAP || mode == SPLIT_LEGACY)
+               base->flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
+         }
+         size_t off = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r,
+                     base->flags & DRM_ASAHI_RENDER_STAGE_PREFIXES
+                        ? sizeof(r) : sizeof(*base));
+         if (n == 3) {
+            struct drm_asahi_cmd_header hdr;
+            memcpy(&hdr, cs.buf + off, sizeof(hdr));
+            hdr.vdm_barrier = mode == ADJACENT ? 3 : mode == EARLIER ? 0 : 2;
+            memcpy(cs.buf + off, &hdr, sizeof(hdr));
+         }
+      }
+      assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 4);
+      uint32_t off = 0;
+      for (unsigned n = 0; n < 4; ++n) {
+         struct drm_aurora_pkt_hdr hdr;
+         struct drm_aurora_pkt_render r;
+         memcpy(&hdr, ring_buf + off, sizeof(hdr));
+         memcpy(&r, ring_buf + off + sizeof(hdr), sizeof(r));
+         assert(r.ta_prior_render == (n == 3 ? cases[i].ta : 0));
+         assert(r.frag_prior_render == (n == 3 ? cases[i].frag : 0));
+         off += hdr.size_bytes;
+      }
+      teardown_device_and_queue(&dev);
+   }
+}
+
 static void
 test_split_ta_render_prior(void)
 {
@@ -2289,6 +2388,7 @@ main(void)
    test_render_attachments();
    test_ray_queries();
    test_render_prior();
+   test_other_pair_render_prior();
    test_split_ta_render_prior();
    test_kick_no_query_access_flag();
    test_exact_compute_prior();

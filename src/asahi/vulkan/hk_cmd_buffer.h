@@ -2442,6 +2442,9 @@ struct hk_cs {
     * committed sample locations (hk_flush_gfx_state()). */
    bool m5_continued_pass;
 
+   /* Keep allocation spans intact for pass packing. */
+   uint64_t target_start, target_size;
+
    /* A graphics program recorded in this stream writes external memory. */
    bool m5_shader_writes_memory;
    /* A fragment shader recorded in this stream reads textures, images, input

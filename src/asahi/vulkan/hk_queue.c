@@ -821,6 +821,26 @@ asahi_append_fragment_attachments(struct hk_device *dev,
       return;
 
    const struct hk_drm_attachment_set *set = &cs->fragment_attachments;
+   /* Use the single subresource only for a complete, unpacked pass.
+    * Otherwise keep all spans, including depth and stencil, as before. */
+   if (cs->target_size && cs->cr.whole_attachments && set->complete &&
+       set->count == 1 && dev->dev.params.max_attachments &&
+       cs->g17p_pass_begins && cs->g17p_pass_ends && !cs->m5_continued_pass &&
+       !cs->render_pack_members && cs->stats.cmds == 1) {
+      const struct drm_asahi_attachment range = {
+         .pointer = cs->target_start, .size = cs->target_size,
+      };
+      const struct drm_asahi_cmd_header header = {
+         .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+         .size = sizeof(range),
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      util_dynarray_append(payload, header);
+      util_dynarray_append(payload, range);
+      return;
+   }
+
    const uint32_t count = MIN2(set->count, dev->dev.params.max_attachments);
    const struct drm_asahi_cmd_header header = {
       .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,

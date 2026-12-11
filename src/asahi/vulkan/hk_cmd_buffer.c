@@ -8589,6 +8589,39 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    hk_drm_attachment_set_init(&cs->fragment_attachments);
 
+   /* Capture only the bytes of a single uncompressed color mip in a
+    * single layer of an ordinary 2D image. Keep the normal pass packing keys intact. */
+   if (agx_aurora_render_prior(&dev->dev) && render->color_att_count == 1 &&
+       render->layer_count == 1 && !render->view_mask &&
+       !render->depth_att.iview && !render->stencil_att.iview &&
+       !render->color_att[0].resolve_iview && render->color_att[0].iview) {
+      const struct hk_image_view *view = render->color_att[0].iview;
+      const struct hk_image *img = container_of(view->vk.image, struct hk_image, vk);
+      const struct hk_image_plane *plane = &img->planes[0];
+      const struct ail_layout *l = &plane->layout;
+      const unsigned level = view->vk.base_mip_level;
+      const unsigned layer = view->vk.base_array_layer;
+      if (img->plane_count == 1 && !img->ax03 && !img->swapchain_memory &&
+          img->vk.image_type == VK_IMAGE_TYPE_2D && view->vk.layer_count == 1 &&
+          layer < img->vk.array_layers && l->depth_px == img->vk.array_layers &&
+          img->vk.samples == 1 && !plane->va && plane->mem && plane->addr &&
+          !l->compressed && !l->sparse_residency && level < l->levels) {
+         /* layer_stride_B is undefined for a single layer. Include the
+          * padding through the next level or the end of this layer. */
+         const uint64_t stride =
+            l->depth_px > 1 ? l->layer_stride_B : l->size_B;
+         const uint64_t start = l->level_offsets_B[level];
+         const uint64_t end =
+            level + 1 < l->levels ? l->level_offsets_B[level + 1] : stride;
+         if (start < end && end <= stride &&
+             stride <= l->size_B / (layer + 1ull) &&
+             plane->addr <= UINT64_MAX - l->size_B) {
+            cs->target_start = plane->addr + stride * layer + start;
+            cs->target_size = end - start;
+         }
+      }
+   }
+
    if (agx_uses_fragment_attachments(&dev->dev))
       hk_cs_capture_fragment_attachments(dev, render, cs);
 
