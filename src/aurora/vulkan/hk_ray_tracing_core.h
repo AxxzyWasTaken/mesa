@@ -55,9 +55,10 @@ extern "C" {
  * decision, not a hardware limit. Keep the legacy limit unchanged.
  */
 #define HK_MAX_RAY_RECURSION_DEPTH 3
-/* Pipelines up to this depth keep the inlined megakernel. Deeper G17P
- * pipelines run their stages as continuations from one scheduler loop, which
- * holds one copy of every stage and of traversal at any depth. */
+/* Pipelines up to this depth keep the inlined megakernel unless inlining
+ * would copy 64-bit float code. Deeper G17P pipelines, and those, run their
+ * stages as continuations from one scheduler loop, which holds one copy of
+ * every stage and of traversal at any depth. */
 #define HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH 3
 /* Matches D3D12's maximum declarable recursion depth and RADV; KHR requires at least 1. */
 #define HK_G17P_MAX_RAY_RECURSION_DEPTH 31
