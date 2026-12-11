@@ -2821,6 +2821,19 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_images,
             nir_metadata_control_flow, (void *)&options);
+   /* AGX3 samples in the explicit-level stages have no gradient form with a
+    * minimum LOD (the packers refuse it), so a clamped gradient sample there,
+    * from the API or from image view minLod, samples the clamped level its
+    * gradients select. */
+   if ((gen9 || options.gen10) &&
+       agx3_vertex_explicit_lod_stage(s->info.stage,
+                                      gen9 ? AGX_ISA_ENCODING_AGX3B
+                                           : AGX_ISA_ENCODING_AGX3C)) {
+      NIR_PASS(progress, s, nir_lower_tex,
+               &(nir_lower_tex_options){
+                  .lower_txd_clamp = true,
+               });
+   }
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_lod_clamp,
             nir_metadata_control_flow, NULL);
    if (hw_txf_bounds) {
