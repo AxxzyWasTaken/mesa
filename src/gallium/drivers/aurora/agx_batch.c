@@ -542,6 +542,7 @@ agx_batch_init(struct agx_context *ctx,
    memset(batch->bo_list.recent_range_idx, 0,
           sizeof(batch->bo_list.recent_range_idx));
    batch->bo_list.recent_range_next = 0;
+   batch->seq = p_atomic_inc_return(&agx_screen(ctx->base.screen)->batch_seq);
    batch->submitted_has_vdm = false;
    batch->submitted_has_cdm = false;
    batch->has_vdm_end_ts = false;
