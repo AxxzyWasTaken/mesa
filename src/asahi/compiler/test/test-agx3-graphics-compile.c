@@ -3170,6 +3170,57 @@ test_g17p_vertex_gradient_min_lod(void)
    return ok;
 }
 
+/* A fragment cube array comparison with an fp16 minimum LOD has no G17P
+ * sample form with a bias and minimum; it must leave lowering at an explicit
+ * level. */
+static bool
+test_g17p_cube_array_shadow_min_lod(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P cube array shadow minLod");
+   nir_def *handle =
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+   nir_def *coord = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+   tex->is_array = true;
+   tex->is_shadow = true;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 4;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_comparator,
+                                     nir_imm_float(&b, 0.5));
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_min_lod,
+                                     nir_imm_float16(&b, 1.0));
+   nir_def_init(&tex->instr, &tex->def, 1, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                  .write_mask = 1, .align_mul = 4);
+   b.shader->info.num_ssbos = 1;
+   agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, true, 0, false);
+   nir_validate_shader(b.shader, "after G17P cube array shadow minLod");
+
+   bool ok = true;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            if (t->sampler_dim == GLSL_SAMPLER_DIM_CUBE && t->is_shadow &&
+                (t->op != nir_texop_txl ||
+                 nir_tex_instr_src_index(t, nir_tex_src_lod_bias_min_agx) >= 0 ||
+                 nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0))
+               ok = false;
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
 struct buffer_metadata_fixture {
    uint32_t elements, tail, coord;
    uint32_t sparse_word;
@@ -11087,6 +11138,11 @@ main(int argc, char **argv)
 
    if (!test_g17p_vertex_gradient_min_lod()) {
       fputs("vertex gradient minLod lowering mismatch\n", stderr);
+      all_ok = false;
+   }
+
+   if (!test_g17p_cube_array_shadow_min_lod()) {
+      fputs("cube array shadow minLod lowering mismatch\n", stderr);
       all_ok = false;
    }
 

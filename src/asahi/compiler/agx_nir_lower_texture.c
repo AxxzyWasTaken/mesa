@@ -2518,6 +2518,20 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
    return true;
 }
 
+/* AGX3B samples a cube comparison with a bias and a minimum LOD, but has no
+ * such form for a cube array comparison (agx3_emit_texture_sample()), so
+ * sample those at the clamped level. */
+static bool
+lower_agx3b_cube_array_shadow_min_lod(nir_builder *b, nir_tex_instr *tex,
+                                      void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || !tex->is_array ||
+       !tex->is_shadow)
+      return false;
+
+   return lower_agx3d_implicit_min_lod(b, tex, data);
+}
+
 static nir_def *
 agx3d_get_texture_levels(nir_builder *b, nir_tex_instr *tex)
 {
@@ -2833,6 +2847,11 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
                &(nir_lower_tex_options){
                   .lower_txd_clamp = true,
                });
+   }
+   if (gen9) {
+      NIR_PASS(progress, s, nir_shader_tex_pass,
+               lower_agx3b_cube_array_shadow_min_lod,
+               nir_metadata_control_flow, NULL);
    }
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_lod_clamp,
             nir_metadata_control_flow, NULL);
