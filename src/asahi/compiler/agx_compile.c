@@ -25229,7 +25229,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
             nir->info.stage == MESA_SHADER_VERTEX))) {
          bool guarded_sel = false;
          if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             !key->dev.emit_agx3d && nir->info.stage == MESA_SHADER_COMPUTE &&
+             nir->info.stage == MESA_SHADER_COMPUTE &&
              !nir->info.internal && !key->is_helper)
             NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_alu);
          NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_selected_loads);

@@ -63,3 +63,50 @@ TEST(GuardAlu, RejectDivergentCheapOrShared)
    check_guard(true, false, 4, false);
    check_guard(true, false, 20, true);
 }
+
+TEST(GuardAlu, G18GComputeGuardsExpensiveUniformSelect)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "guard_g18g");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *address = nir_load_preamble(&b, 1, 64, .base = 2);
+   nir_def *cond = nir_ine_imm(&b, flag, 0);
+   nir_def *x = nir_u2f32(&b, id);
+   nir_def *y = x;
+   for (unsigned i = 0; i < 20; ++i)
+      y = nir_ffma(&b, y, y, x);
+   nir_def *rcp = nir_frcp(&b, y);
+   nir_def *expensive = nir_fmul(&b, rcp, x);
+   nir_def *value = nir_bcsel(&b, cond, expensive, x);
+   nir_store_global(&b, value, address, .align_mul = 4);
+
+   agx_preprocess_nir(b.shader);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_GT(part.info.binary_size, 0u);
+
+   /* Confirm agx_nir_opt_guard_alu() actually ran during G18G compilation by
+    * checking that the NIR now contains an if-statement guarding the FP chain. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   bool has_if = false;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if)
+         has_if = true;
+   }
+   EXPECT_TRUE(has_if);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
