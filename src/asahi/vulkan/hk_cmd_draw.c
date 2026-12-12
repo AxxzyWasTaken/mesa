@@ -9411,6 +9411,23 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_launch_gs_batched(cmd, is_indirect ? &gsi : NULL, vs, main, grid_vs,
                            grid_gs, wg);
    } else {
+      const bool line_stipple = hk_line_stipple_active(cmd);
+      uint64_t fixed_table = 0;
+      if (!is_indirect && line_stipple) {
+         uint32_t table_size_B = 0;
+         if (!hk_line_stipple_table_size_B(grid_gs.count[0], grid_gs.count[1],
+                                           &table_size_B)) {
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return (struct agx_draw){0};
+         }
+         if (table_size_B) {
+            fixed_table = hk_pool_alloc(cmd, table_size_B, 8).gpu;
+            if (!fixed_table)
+               return (struct agx_draw){0};
+         }
+      }
+
       /* Launch the vertex shader first */
       if (agx_chip_agx3_path(dev->dev.chip)) {
          cs = hk_refresh_pre_gfx_cs(cmd, cs);
@@ -9428,7 +9445,7 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             grid_vs, wg);
       }
 
-      if (hk_line_stipple_active(cmd)) {
+      if (line_stipple) {
          const struct vk_dynamic_graphics_state *dyn =
             &cmd->vk.dynamic_graphics_state;
          const VkViewport *vp = &dyn->vp.viewports[0];
@@ -9451,13 +9468,6 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             (vk_rasterization_state_depth_clip_enable(&dyn->rs) ? 8u : 0u) |
             (dyn->vp.depth_clip_negative_one_to_one ? 16u : 0u) |
             (even_line_width ? 32u : 0u);
-
-         uint64_t fixed_table = 0;
-         if (!is_indirect) {
-            uint64_t total_prims = (uint64_t)grid_gs.count[0] * grid_gs.count[1];
-            if (total_prims)
-               fixed_table = hk_pool_alloc(cmd, total_prims * 8u, 8).gpu;
-         }
 
          struct libagx_line_stipple_setup_args ls = {
             .out_table_ptr = desc->root.draw.line_stipple_buf,

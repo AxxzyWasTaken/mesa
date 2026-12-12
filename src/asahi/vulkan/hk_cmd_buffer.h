@@ -520,6 +520,23 @@ hk_root_matches_for_fragment(const struct hk_root_descriptor_table *a,
    return hk_root_span_matches(ab, a_lim, bb, b_lim, at, sizeof(*a));
 }
 
+/* Per-line stipple setup writes one uint2 (8-byte) record per primitive.
+ * Pool allocations and GPU heap reservations are bounded by 32-bit byte
+ * counts, so draws with 2^29 or more lines cannot be represented. */
+#define HK_LINE_STIPPLE_RECORD_SIZE_B 8u
+
+static inline bool
+hk_line_stipple_table_size_B(uint32_t prims_per_inst, uint32_t inst_count,
+                             uint32_t *size_B_out)
+{
+   const uint64_t total_prims = (uint64_t)prims_per_inst * inst_count;
+   if (total_prims > UINT32_MAX / HK_LINE_STIPPLE_RECORD_SIZE_B)
+      return false;
+
+   *size_B_out = (uint32_t)(total_prims * HK_LINE_STIPPLE_RECORD_SIZE_B);
+   return true;
+}
+
 /* Whether two roots agree on their push-constant bytes. */
 static inline bool
 hk_root_matches_push(const struct hk_root_descriptor_table *a, size_t a_size,
