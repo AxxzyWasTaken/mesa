@@ -15893,7 +15893,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             emission, &fixups, enc, ctx->key->dev.chip, I, cf_wait,
             cf_outstanding,
             after_loop_backedge,
-            I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER && after_loop_exit_test,
+            I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER &&
+               (after_loop_exit_test || I->loop_exit),
             loop_depth, &cf_compare_end, agx_is_g18g(&ctx->key->dev));
          if (early_compare && cf_wait == 0 && cf > 0 &&
              cf_compare_end > cf_start) {
