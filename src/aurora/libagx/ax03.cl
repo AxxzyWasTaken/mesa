@@ -330,9 +330,123 @@ ax_mode0_uv_hi(ushort *uv, uint anchor)
 }
 
 static inline uint
+ax_add_u16_lo(uint a, uint b)
+{
+   return ((a + b) & 0xffffu) | (a & 0xffff0000u);
+}
+
+static inline uint
+ax_add_u16_hi(uint a, uint b)
+{
+   return a + (b & 0xffff0000u);
+}
+
+static void
+ax_tree_u16_lo(uint *uv, uint anchor)
+{
+   uint a = anchor & 0xffffu;
+   uv[0] = (uv[0] & 0xffff0000u) | (uv[7] & 0xffffu);
+   uv[7] = (uv[7] & 0xffff0000u) | a;
+   uv[4] = ax_add_u16_lo(uv[4], uv[7]);
+   uv[5] = ax_add_u16_lo(uv[5], uv[7]);
+   uv[6] = ax_add_u16_lo(uv[6], uv[7]);
+   uv[1] = ax_add_u16_lo(uv[1], uv[4]);
+   uv[3] = ax_add_u16_lo(uv[3], uv[6]);
+   uv[2] = ax_add_u16_lo(uv[2], uv[3]);
+   uv[0] = ax_add_u16_lo(uv[0], uv[1]);
+   uv[12] = ax_add_u16_lo(uv[12], uv[7]);
+   uv[13] = ax_add_u16_lo(uv[13], uv[7]);
+   uv[9] = ax_add_u16_lo(uv[9], uv[12]);
+   uv[8] = ax_add_u16_lo(uv[8], uv[9]);
+   uv[11] = ax_add_u16_lo(uv[11], uv[12]);
+   uv[10] = ax_add_u16_lo(uv[10], uv[11]);
+   uv[14] = ax_add_u16_lo(uv[14], uv[12]);
+   uv[15] = ax_add_u16_lo(uv[15], uv[13]);
+   uv[16] = ax_add_u16_lo(uv[16], uv[7]);
+   uv[17] = ax_add_u16_lo(uv[17], uv[16]);
+   uv[18] = ax_add_u16_lo(uv[18], uv[7]);
+   uv[19] = ax_add_u16_lo(uv[19], uv[18]);
+   uv[20] = ax_add_u16_lo(uv[20], uv[17]);
+   uv[21] = ax_add_u16_lo(uv[21], uv[20]);
+   uv[22] = ax_add_u16_lo(uv[22], uv[19]);
+   uv[23] = ax_add_u16_lo(uv[23], uv[22]);
+   uv[24] = ax_add_u16_lo(uv[24], uv[7]);
+   uv[25] = ax_add_u16_lo(uv[25], uv[24]);
+   uv[26] = ax_add_u16_lo(uv[26], uv[24]);
+   uv[27] = ax_add_u16_lo(uv[27], uv[24]);
+   uv[28] = ax_add_u16_lo(uv[28], uv[25]);
+   uv[29] = ax_add_u16_lo(uv[29], uv[28]);
+   uv[30] = ax_add_u16_lo(uv[30], uv[27]);
+   uv[31] = ax_add_u16_lo(uv[31], uv[30]);
+}
+
+static void
+ax_tree_u16_hi(uint *uv, uint anchor)
+{
+   uint a_hi = (anchor & 0xffffu) << 16;
+   uv[0] = (uv[0] & 0xffffu) | (uv[7] & 0xffff0000u);
+   uv[7] = (uv[7] & 0xffffu) | a_hi;
+   uv[4] = ax_add_u16_hi(uv[4], uv[7]);
+   uv[5] = ax_add_u16_hi(uv[5], uv[7]);
+   uv[6] = ax_add_u16_hi(uv[6], uv[7]);
+   uv[1] = ax_add_u16_hi(uv[1], uv[4]);
+   uv[3] = ax_add_u16_hi(uv[3], uv[6]);
+   uv[2] = ax_add_u16_hi(uv[2], uv[3]);
+   uv[0] = ax_add_u16_hi(uv[0], uv[1]);
+   uv[12] = ax_add_u16_hi(uv[12], uv[7]);
+   uv[13] = ax_add_u16_hi(uv[13], uv[7]);
+   uv[9] = ax_add_u16_hi(uv[9], uv[12]);
+   uv[8] = ax_add_u16_hi(uv[8], uv[9]);
+   uv[11] = ax_add_u16_hi(uv[11], uv[12]);
+   uv[10] = ax_add_u16_hi(uv[10], uv[11]);
+   uv[14] = ax_add_u16_hi(uv[14], uv[12]);
+   uv[15] = ax_add_u16_hi(uv[15], uv[13]);
+   uv[16] = ax_add_u16_hi(uv[16], uv[7]);
+   uv[17] = ax_add_u16_hi(uv[17], uv[16]);
+   uv[18] = ax_add_u16_hi(uv[18], uv[7]);
+   uv[19] = ax_add_u16_hi(uv[19], uv[18]);
+   uv[20] = ax_add_u16_hi(uv[20], uv[17]);
+   uv[21] = ax_add_u16_hi(uv[21], uv[20]);
+   uv[22] = ax_add_u16_hi(uv[22], uv[19]);
+   uv[23] = ax_add_u16_hi(uv[23], uv[22]);
+   uv[24] = ax_add_u16_hi(uv[24], uv[7]);
+   uv[25] = ax_add_u16_hi(uv[25], uv[24]);
+   uv[26] = ax_add_u16_hi(uv[26], uv[24]);
+   uv[27] = ax_add_u16_hi(uv[27], uv[24]);
+   uv[28] = ax_add_u16_hi(uv[28], uv[25]);
+   uv[29] = ax_add_u16_hi(uv[29], uv[28]);
+   uv[30] = ax_add_u16_hi(uv[30], uv[27]);
+   uv[31] = ax_add_u16_hi(uv[31], uv[30]);
+}
+
+static inline void
+ax_mode0_u16_lo(uint *uv, uint anchor)
+{
+   uint a = anchor & 0xffffu;
+   uv[0] &= 0xffff0000u;
+   for (uint e = 0; e < 32; e++)
+      uv[e] = ax_add_u16_lo(uv[e], a);
+}
+
+static inline void
+ax_mode0_u16_hi(uint *uv, uint anchor)
+{
+   uint a_hi = (anchor & 0xffffu) << 16;
+   uv[0] &= 0xffffu;
+   for (uint e = 0; e < 32; e++)
+      uv[e] += a_hi;
+}
+
+static inline uint
 ax03_px(short v)
 {
    return ((uint)(ushort)v & 1023u) << 6;
+}
+
+static inline uint
+ax03_px_uv(uint v)
+{
+   return ((v & 1023u) << 6) | (((v >> 16) & 1023u) << 22);
 }
 
 /* Compact Morton index in the power-of-two metadata grid: x then y bits.
@@ -605,16 +719,17 @@ ax03_decode_uv(uint gid, global const uint *data, uint data_words,
    struct ax_reader rd;
    ax_rinit(&rd, data, start_B, end_B);
 
-   short cb[32], cr[32];
+   uint uv[32];
    if (m == 79u) {
       for (uint e = 0; e < 32u; e++) {
-         cb[e] = (short)ax_rget(&rd, 10u);
-         cr[e] = (short)ax_rget(&rd, 10u);
+         uint b = ax_rget(&rd, 10u);
+         uint r = ax_rget(&rd, 10u);
+         uv[e] = b | (r << 16);
       }
    } else {
       uint fb = ax_rget(&rd, 5u), fr = ax_rget(&rd, 5u);
       uint Wb = ax_rget(&rd, 4u) + 1u, Wr = ax_rget(&rd, 4u) + 1u;
-      short ab = (short)ax_rget(&rd, 10u), ar = (short)ax_rget(&rd, 10u);
+      uint ab = ax_rget(&rd, 10u), ar = ax_rget(&rd, 10u);
       uint Mb = (fb & 4u) ? ax_rget(&rd, 8u) : 0u;
       uint Mr = (fr & 4u) ? ax_rget(&rd, 8u) : 0u;
       int Bb = (fb & 8u) ? ax_sget(&rd, Wb) : 0;
@@ -623,8 +738,7 @@ ax03_decode_uv(uint gid, global const uint *data, uint data_words,
       bool zr = (fr & 2u) != 0u;
       struct ax_group gb = ax_group_init(0u, Mb, Wb, Bb, zb);
       struct ax_group gr = ax_group_init(0u, Mr, Wr, Br, zr);
-      cb[0] = 0;
-      cr[0] = 0;
+      uv[0] = 0u;
       for (uint j = 0; j < 31u; j++) {
          uint idx = j + 1u;
          if ((idx & 7u) == 0u) {
@@ -632,30 +746,31 @@ ax03_decode_uv(uint gid, global const uint *data, uint data_words,
             gb = ax_group_init(g, Mb, Wb, Bb, zb);
             gr = ax_group_init(g, Mr, Wr, Br, zr);
          }
-         cb[idx] = (short)ax_sget_g(&rd, gb);
-         cr[idx] = (short)ax_sget_g(&rd, gr);
+         uint b = (uint)ax_sget_g(&rd, gb) & 0xffffu;
+         uint r = (uint)ax_sget_g(&rd, gr) & 0xffffu;
+         uv[idx] = b | (r << 16);
       }
       if (fb & 1u)
-         ax_tree(cb, ab);
+         ax_tree_u16_lo(uv, ab);
       else
-         ax_mode0(cb, ab);
+         ax_mode0_u16_lo(uv, ab);
       if (fr & 1u)
-         ax_tree(cr, ar);
+         ax_tree_u16_hi(uv, ar);
       else
-         ax_mode0(cr, ar);
+         ax_mode0_u16_hi(uv, ar);
    }
 
    for (uint r = 0; r < 4u && y0 + r < out_h; r++) {
       uint4 lo = (uint4)(
-         ax03_px(cb[ax_elem(0u, r)]) | (ax03_px(cr[ax_elem(0u, r)]) << 16),
-         ax03_px(cb[ax_elem(1u, r)]) | (ax03_px(cr[ax_elem(1u, r)]) << 16),
-         ax03_px(cb[ax_elem(2u, r)]) | (ax03_px(cr[ax_elem(2u, r)]) << 16),
-         ax03_px(cb[ax_elem(3u, r)]) | (ax03_px(cr[ax_elem(3u, r)]) << 16));
+         ax03_px_uv(uv[ax_elem(0u, r)]),
+         ax03_px_uv(uv[ax_elem(1u, r)]),
+         ax03_px_uv(uv[ax_elem(2u, r)]),
+         ax03_px_uv(uv[ax_elem(3u, r)]));
       uint4 hi = (uint4)(
-         ax03_px(cb[ax_elem(4u, r)]) | (ax03_px(cr[ax_elem(4u, r)]) << 16),
-         ax03_px(cb[ax_elem(5u, r)]) | (ax03_px(cr[ax_elem(5u, r)]) << 16),
-         ax03_px(cb[ax_elem(6u, r)]) | (ax03_px(cr[ax_elem(6u, r)]) << 16),
-         ax03_px(cb[ax_elem(7u, r)]) | (ax03_px(cr[ax_elem(7u, r)]) << 16));
+         ax03_px_uv(uv[ax_elem(4u, r)]),
+         ax03_px_uv(uv[ax_elem(5u, r)]),
+         ax03_px_uv(uv[ax_elem(6u, r)]),
+         ax03_px_uv(uv[ax_elem(7u, r)]));
       ax_store_32B(dst + (size_t)(y0 + r) * dst_stride_B, x0, out_w, lo, hi);
    }
 }
