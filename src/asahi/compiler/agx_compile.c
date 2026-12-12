@@ -4999,23 +4999,15 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    }
 
    case nir_intrinsic_fence_mem_to_tex_agx: {
-      if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !b->shader->key->dev.emit_agx3d) {
-         /* AGX3B/AGX3C's DEVICE and TEXTURE barriers are workgroup rendezvous
-          * forms (f29=1) whose device scope stays workgroup-local. Image-atomic
+      if (agx_isa_is_agx3(b->shader->key->dev.encoding)) {
+         /* AGX3's DEVICE and TEXTURE barriers are workgroup rendezvous forms
+          * (f29=1) whose device scope stays workgroup-local. Image-atomic
           * fences may sit inside divergent bounds checks and must order
           * device-memory atomics with subsequent texture-cache reads in the
           * same invocation without deadlocking inactive subgroups, so emit the
           * non-rendezvous device and texture fences (f29=0) instead. */
          agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE_FENCE);
          agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT);
-         return NULL;
-      }
-      if (b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
-         /* Keep AGX3D on the existing pair. */
-         agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_DEVICE);
-         agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_TEXTURE);
          return NULL;
       }
 
