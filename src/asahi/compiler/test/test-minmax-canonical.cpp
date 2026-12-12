@@ -648,3 +648,71 @@ TEST(MinmaxCanonical, G18GFminmaxNegAndFmulzAbsMinCompile)
       ralloc_free(nb.shader);
    }
 }
+
+TEST(MinmaxCanonical, AGX2FminmaxNegAndFmulzAbsMinCompile)
+{
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G13G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.reserved_preamble = 16;
+
+   /* max(-a, -0.5) * max(-a, -0.5) folds via agx_nir_opt_fminmax_neg on AGX2
+    * so the negation is eliminated compared to FTZ mode where the pass is
+    * disabled. */
+   auto compile_fminmax_neg = [&](bool ftz) {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2 fminmax neg");
+      nb.shader->info.workgroup_size[0] = 64;
+      nb.shader->info.workgroup_size[1] = 1;
+      nb.shader->info.workgroup_size[2] = 1;
+      if (ftz) {
+         nb.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      }
+      nir_def *base = agx_test_load_preamble(&nb, 1, 64, 0);
+      nir_def *a = nir_load_global(&nb, 1, 32, base);
+      nir_def *m = nir_fmax_agx(&nb, nir_fneg(&nb, a), nir_imm_float(&nb, -0.5f));
+      nir_def *sq = nir_fmul(&nb, m, m);
+      nir_store_global(&nb, sq, nir_iadd_imm(&nb, base, 4));
+
+      agx_preprocess_nir(nb.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+      unsigned instrs = part.info.stats.instrs;
+      free(part.binary);
+      ralloc_free(nb.shader);
+      return instrs;
+   };
+
+   unsigned opt_instrs = compile_fminmax_neg(false);
+   unsigned ftz_instrs = compile_fminmax_neg(true);
+   EXPECT_GT(opt_instrs, 0u);
+   EXPECT_LT(opt_instrs, ftz_instrs);
+
+   /* fmin_agx(fabs(nz1), fabs(nz2)) == 0.0 ? 0.0 : nz1 * nz2 folds away the
+    * dead zero guard via agx_nir_opt_fmulz_abs_min on AGX2. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2 fmulz abs min");
+      nb.shader->info.workgroup_size[0] = 64;
+      nb.shader->info.workgroup_size[1] = 1;
+      nb.shader->info.workgroup_size[2] = 1;
+      nir_def *base = agx_test_load_preamble(&nb, 1, 64, 0);
+      nir_def *a = nir_load_global(&nb, 1, 32, base);
+      nir_def *b = nir_load_global(&nb, 1, 32, nir_iadd_imm(&nb, base, 4));
+      nir_def *nz1 = nir_fadd_imm(&nb, nir_fmul(&nb, a, a), 1.0f);
+      nir_def *nz2 = nir_fadd_imm(&nb, nir_fmul(&nb, b, b), 2.0f);
+      nir_def *m = nir_fmin_agx(&nb, nir_fabs(&nb, nz1), nir_fabs(&nb, nz2));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, m, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f),
+                               nir_fmul(&nb, nz1, nz2));
+      nir_store_global(&nb, sel, nir_iadd_imm(&nb, base, 8));
+
+      agx_preprocess_nir(nb.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(nb.shader);
+   }
+}
