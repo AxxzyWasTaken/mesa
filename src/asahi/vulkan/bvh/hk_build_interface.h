@@ -833,6 +833,21 @@ struct hk_agx3_plan_args {
    uint32_t homogeneous_opacity;
 };
 
+#ifdef VULKAN
+TYPE(hk_agx3_plan_args, 8);
+#endif
+
+/* One plan phase over several builds (HK_AGX3_PLAN_BATCHED): each task's
+ * workgroups run that build's phase as its own dispatch would. */
+struct hk_agx3_plan_batch_args {
+   REF(hk_agx3_plan_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+   uint32_t phase;
+   uint32_t pad;
+};
+
 /* Bytes of an M5 native bounding-box record (record class 4 in root word0
  * bits 5..7), packed at this stride in the leaf's child region: the marker
  * word (leaf type 24) at 0, the minimum at 4, the maximum at 16, the geometry

@@ -117,6 +117,14 @@ static const uint32_t agx3_plan_fused_pairs_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_fused_pairs.spv.h"
 };
 
+static const uint32_t agx3_plan_batched_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_batched.spv.h"
+};
+
+static const uint32_t agx3_plan_pairs_batched_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_pairs_batched.spv.h"
+};
+
 static const uint32_t agx3_refit_spv[] = {
 #include "bvh/hk_agx3_refit.spv.h"
 };
@@ -1004,6 +1012,35 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
                                           name, key_size, pipeline);
 }
 
+static void hk_agx3_dispatch_batched_phase(VkCommandBuffer, struct vk_device *,
+                                           VkPipeline, VkPipelineLayout,
+                                           uint64_t, uint64_t, uint32_t,
+                                           uint32_t, uint32_t, uint32_t,
+                                           uint32_t);
+
+/* Threads of a build's plan phase: fused plans run all phases in one
+ * workgroup at phase 0. */
+static uint32_t
+hk_agx3_plan_threads(const struct hk_agx3_plan_args *args, unsigned phase)
+{
+   if (args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES)
+      return HK_AGX3_PLAN_FUSED_GROUP_SIZE;
+   if (phase == 4)
+      return 1;
+   if (phase == 1)
+      return args->node_bound > args->leaf_bound
+                ? args->node_bound - args->leaf_bound : 1;
+   return args->node_bound;
+}
+
+/* The build's plan program: plain, pairs, fused or fused pairs (0..3). */
+static unsigned
+hk_agx3_plan_stage(const struct hk_agx3_plan_args *args)
+{
+   return (args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES ? 2 : 0) +
+          (args->pairs ? 1 : 0);
+}
+
 struct hk_agx3_build_item {
    struct hk_agx3_plan_args plan;
    VkDeviceAddress node_status;
@@ -1029,6 +1066,11 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       STAGE_PLAN_PAIRS,
       STAGE_PLAN_FUSED,
       STAGE_PLAN_FUSED_PAIRS,
+      /* The multi-phase plan stages again, batched over builds. Fused plans
+       * stay one launch per build: they overlap without barriers already, and
+       * batched they were slower (args from memory instead of push constants). */
+      STAGE_PLAN_BATCHED,
+      STAGE_PLAN_PAIRS_BATCHED,
       STAGE_NODE,
       STAGE_NODE_INSTANCES,
       STAGE_NODE_PAIRS,
@@ -1036,6 +1078,11 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       STAGE_ENVELOPE_BATCHED,
       STAGE_COUNT,
    };
+   static_assert(STAGE_PLAN == 0 && STAGE_PLAN_PAIRS == 1 && STAGE_PLAN_FUSED == 2 &&
+                    STAGE_PLAN_FUSED_PAIRS == 3 &&
+                    STAGE_PLAN_BATCHED == STAGE_PLAN + 4 &&
+                    STAGE_PLAN_PAIRS_BATCHED == STAGE_PLAN_PAIRS + 4,
+                 "hk_agx3_plan_stage() order");
    static const struct {
       const char *name;
       const uint32_t *code;
@@ -1054,6 +1101,13 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                                   agx3_plan_fused_pairs_spv,
                                   sizeof(agx3_plan_fused_pairs_spv),
                                   sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_BATCHED] = {"hk-agx3-plan-batched", agx3_plan_batched_spv,
+                              sizeof(agx3_plan_batched_spv),
+                              sizeof(struct hk_agx3_plan_batch_args)},
+      [STAGE_PLAN_PAIRS_BATCHED] = {"hk-agx3-plan-pairs-batched",
+                                    agx3_plan_pairs_batched_spv,
+                                    sizeof(agx3_plan_pairs_batched_spv),
+                                    sizeof(struct hk_agx3_plan_batch_args)},
       [STAGE_NODE] = {"hk-agx3-node-encode", agx3_node_spv,
                       sizeof(agx3_node_spv), sizeof(struct hk_agx3_leaf_args)},
       [STAGE_NODE_INSTANCES] = {"hk-agx3-node-encode-instances",
@@ -1082,6 +1136,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    code[STAGE_NODE_PAIRS] = leaf->node_pairs;
 
    uint32_t needed_mask = 0;
+   uint32_t plan_count[STAGE_PLAN_FUSED_PAIRS + 1] = {0};
    uint32_t step_batch_env_count[2] = {0, 0};
    bool any_unfused = false;
    bool any_need_step_barrier = false;
@@ -1096,10 +1151,7 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          needed_mask |= 1u << STAGE_ENVELOPE;
       else
          step_batch_env_count[instances ? 0 : 1]++;
-      needed_mask |= 1u << (fused
-                               ? (args->pairs ? STAGE_PLAN_FUSED_PAIRS
-                                              : STAGE_PLAN_FUSED)
-                               : (args->pairs ? STAGE_PLAN_PAIRS : STAGE_PLAN));
+      plan_count[hk_agx3_plan_stage(args)]++;
       if (!fused || args->node_bound > 0) {
          needed_mask |= 1u << (args->pairs ? STAGE_NODE_PAIRS
                                : instances ? STAGE_NODE_INSTANCES
@@ -1119,6 +1171,14 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       } else if (step_batch_env_count[step] > 0) {
          needed_mask |= 1u << STAGE_ENVELOPE;
       }
+   }
+
+   bool plan_batched[STAGE_PLAN_FUSED_PAIRS + 1] = {false};
+   for (unsigned st = 0; st <= STAGE_PLAN_FUSED_PAIRS; ++st) {
+      plan_batched[st] = st <= STAGE_PLAN_PAIRS && plan_count[st] > 1 &&
+                         plan_count[st] <= UINT32_MAX / sizeof(struct hk_agx3_plan_args);
+      if (plan_count[st])
+         needed_mask |= 1u << (plan_batched[st] ? st + STAGE_PLAN_BATCHED : st);
    }
 
    VkPipeline pipeline[STAGE_COUNT] = {0};
@@ -1143,6 +1203,28 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
                        VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
    };
 
+   /* Builds that share a plan program run each phase as one batched launch;
+    * their tasks are uploaded once and the phase is pushed. */
+   uint64_t plan_tasks[STAGE_PLAN_PAIRS + 1] = {0};
+   for (unsigned st = 0; st <= STAGE_PLAN_PAIRS; ++st) {
+      if (!plan_batched[st])
+         continue;
+      struct agx_ptr upload =
+         hk_pool_alloc(cmd, plan_count[st] * sizeof(struct hk_agx3_plan_args), 8);
+      if (!upload.cpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      struct hk_agx3_plan_args *tasks = upload.cpu;
+      uint32_t t = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+         const struct hk_agx3_plan_args *args = &items[i].plan;
+         const unsigned stage = hk_agx3_plan_stage(args);
+         if (stage == st)
+            tasks[t++] = *args;
+      }
+      assert(t == plan_count[st]);
+      plan_tasks[st] = upload.gpu;
+   }
+
    /* Fused small builds complete all planning in one workgroup (phase 0).
     * When a batch mixes small and large builds, run fused plans alongside
     * phase 0 of the multi-phase builds so they share the phase-0 barrier
@@ -1150,34 +1232,52 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    unsigned bound_stage = STAGE_COUNT;
    const unsigned plan_phases = any_unfused ? 5 : 1;
    for (unsigned phase = 0; phase < plan_phases; ++phase) {
-      for (uint32_t i = 0; i < count; ++i) {
-         const struct hk_agx3_plan_args *args = &items[i].plan;
-         const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
-         if (phase > 0 && fused)
+      for (unsigned st = 0; st <= STAGE_PLAN_FUSED_PAIRS; ++st) {
+         if (!plan_count[st] || (phase > 0 && st >= STAGE_PLAN_FUSED))
             continue;
-         const unsigned stage =
-            fused ? (args->pairs ? STAGE_PLAN_FUSED_PAIRS : STAGE_PLAN_FUSED)
-                  : (args->pairs ? STAGE_PLAN_PAIRS : STAGE_PLAN);
-         if (bound_stage != stage) {
-            vk_common_CmdBindPipeline(command_buffer,
-                                      VK_PIPELINE_BIND_POINT_COMPUTE,
-                                      pipeline[stage]);
+         if (plan_batched[st]) {
+            struct agx_ptr ends =
+               hk_pool_alloc(cmd, plan_count[st] * sizeof(uint32_t), 4);
+            if (!ends.cpu)
+               return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            uint32_t *group_ends = ends.cpu;
+            uint32_t t = 0, cursor = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+               const struct hk_agx3_plan_args *args = &items[i].plan;
+               const unsigned stage = hk_agx3_plan_stage(args);
+               if (stage != st)
+                  continue;
+               cursor += DIV_ROUND_UP(hk_agx3_plan_threads(args, phase), 64);
+               group_ends[t++] = cursor;
+            }
+            assert(t == plan_count[st]);
+            const unsigned stage = st + STAGE_PLAN_BATCHED;
+            hk_agx3_dispatch_batched_phase(
+               command_buffer, &dev->vk, pipeline[stage], layout[stage],
+               plan_tasks[st], ends.gpu, plan_count[st], cursor, 64, phase,
+               sizeof(struct hk_agx3_plan_batch_args));
             bound_stage = stage;
+            continue;
          }
-         struct hk_agx3_plan_args push = *args;
-         push.phase = phase;
-         vk_common_CmdPushConstants(command_buffer, layout[stage],
-                                    VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
-                                    &push);
-         uint32_t threads = args->node_bound;
-         if (fused)
-            threads = HK_AGX3_PLAN_FUSED_GROUP_SIZE;
-         else if (phase == 4)
-            threads = 1;
-         else if (phase == 1)
-            threads = args->node_bound > args->leaf_bound
-                         ? args->node_bound - args->leaf_bound : 1;
-         hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
+         for (uint32_t i = 0; i < count; ++i) {
+            const struct hk_agx3_plan_args *args = &items[i].plan;
+            const unsigned stage = hk_agx3_plan_stage(args);
+            if (stage != st)
+               continue;
+            if (bound_stage != stage) {
+               vk_common_CmdBindPipeline(command_buffer,
+                                         VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         pipeline[stage]);
+               bound_stage = stage;
+            }
+            struct hk_agx3_plan_args push = *args;
+            push.phase = phase;
+            vk_common_CmdPushConstants(command_buffer, layout[stage],
+                                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
+                                       &push);
+            hk_cmd_dispatch_unaligned(command_buffer,
+                                      hk_agx3_plan_threads(args, phase), 1, 1);
+         }
       }
       const bool last_phase = phase + 1 == plan_phases;
       const bool need_indirect =
@@ -2067,6 +2167,52 @@ hk_agx3_refit_phase(VkCommandBuffer commandBuffer,
       hk_cmd_dispatch_unaligned(commandBuffer, count, 1, 1);
 }
 
+/* Batched launches push {tasks, group_ends, count, base_group}; the plan's
+ * also carries its phase (push_size covers it). */
+static void
+hk_agx3_dispatch_batched_phase(VkCommandBuffer commandBuffer,
+                               struct vk_device *device,
+                               VkPipeline pipeline,
+                               VkPipelineLayout layout,
+                               uint64_t tasks_gpu,
+                               uint64_t group_ends_gpu,
+                               uint32_t task_count,
+                               uint32_t total_groups,
+                               uint32_t group_size,
+                               uint32_t phase,
+                               uint32_t push_size)
+{
+   struct hk_agx3_plan_batch_args push = {
+      .tasks = tasks_gpu,
+      .group_ends = group_ends_gpu,
+      .count = task_count,
+      .phase = phase,
+   };
+   static_assert(offsetof(struct hk_agx3_plan_batch_args, phase) ==
+                    sizeof(struct hk_agx3_refit_prepare_batch_args) &&
+                 sizeof(struct hk_agx3_refit_prepare_batch_args) ==
+                    sizeof(struct hk_agx3_refit_leaf_batch_args) &&
+                 sizeof(struct hk_agx3_refit_prepare_batch_args) ==
+                    sizeof(struct hk_agx3_refit_encode_batch_args) &&
+                 sizeof(struct hk_agx3_refit_prepare_batch_args) ==
+                    sizeof(struct hk_agx3_refit_direct_batch_args) &&
+                 sizeof(struct hk_agx3_refit_prepare_batch_args) ==
+                    sizeof(struct hk_vertex_table_geometry_batch_args),
+                 "GEN1 batch push layout");
+   assert(push_size <= sizeof(push));
+   vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   const uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
+                               UINT32_MAX / group_size);
+   for (uint32_t first = 0; first < total_groups;) {
+      const uint32_t groups = MIN2(total_groups - first, limit);
+      push.base_group = first;
+      vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                 0, push_size, &push);
+      hk_cmd_dispatch_unaligned(commandBuffer, groups * group_size, 1, 1);
+      first += groups;
+   }
+}
+
 static void
 hk_agx3_dispatch_batched_groups(VkCommandBuffer commandBuffer,
                                 struct vk_device *device,
@@ -2078,33 +2224,10 @@ hk_agx3_dispatch_batched_groups(VkCommandBuffer commandBuffer,
                                 uint32_t total_groups,
                                 uint32_t group_size)
 {
-   struct {
-      uint64_t tasks;
-      uint64_t group_ends;
-      uint32_t count;
-      uint32_t base_group;
-   } push = {
-      .tasks = tasks_gpu,
-      .group_ends = group_ends_gpu,
-      .count = task_count,
-   };
-   static_assert(sizeof(push) == sizeof(struct hk_agx3_refit_prepare_batch_args) &&
-                 sizeof(push) == sizeof(struct hk_agx3_refit_leaf_batch_args) &&
-                 sizeof(push) == sizeof(struct hk_agx3_refit_encode_batch_args) &&
-                 sizeof(push) == sizeof(struct hk_agx3_refit_direct_batch_args) &&
-                 sizeof(push) == sizeof(struct hk_vertex_table_geometry_batch_args),
-                 "GEN1 refit batch push layout");
-   vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-   const uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
-                               UINT32_MAX / group_size);
-   for (uint32_t first = 0; first < total_groups;) {
-      const uint32_t groups = MIN2(total_groups - first, limit);
-      push.base_group = first;
-      vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                 0, sizeof(push), &push);
-      hk_cmd_dispatch_unaligned(commandBuffer, groups * group_size, 1, 1);
-      first += groups;
-   }
+   hk_agx3_dispatch_batched_phase(commandBuffer, device, pipeline, layout,
+                                  tasks_gpu, group_ends_gpu, task_count,
+                                  total_groups, group_size, 0,
+                                  sizeof(struct hk_agx3_refit_leaf_batch_args));
 }
 
 /* Keep the jobs of full builds that can be updated, numbered leaf first,
