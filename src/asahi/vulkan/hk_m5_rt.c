@@ -375,7 +375,16 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
       }
 
       nir_def *inst_w = rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt));
-      nir_store_var(&b, inst_w_v, inst_w, 3);
+      nir_def *leaf_lo = nir_iand_imm(&b, nir_unpack_64_2x32_split_x(&b, leaf_va),
+                                      HK_M5_RT_S10_LEAF_LO_MASK);
+      nir_def *leaf_hi = nir_unpack_64_2x32_split_y(&b, leaf_va);
+      nir_def *inst_hi_tagged =
+         nir_ior(&b,
+                 nir_iand_imm(&b, nir_channel(&b, inst_w, 1),
+                              HK_M5_RT_S10_INST_HI_MASK),
+                 nir_ishl_imm(&b, leaf_hi, HK_M5_RT_S10_LEAF_HI_SHIFT));
+      nir_store_var(&b, inst_w_v,
+                    nir_vec2(&b, nir_channel(&b, inst_w, 0), inst_hi_tagged), 3);
       nir_def *inst_va = nir_pack_64_2x32(&b, inst_w);
       nir_def *zero_iflags = nir_imm_int(&b, 0);
       nir_def *iflags = zero_iflags;
@@ -499,7 +508,10 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                   nir_def *bary = rt_rotate_bary(
                      &b, nir_ushr_imm(&b, word, M5_PRIM_ROTATION_SHIFT), b1, b2);
                   nir_def *prim = nir_iand_imm(&b, word, M5_PRIM_INDEX_MASK);
-                  nir_def *ff_u = nir_b2i32(&b, ff);
+                  nir_def *ff_u = nir_ior(
+                     &b, nir_b2i32(&b, ff),
+                     tri_i ? nir_ior_imm(&b, leaf_lo, HK_M5_RT_S10_LEAF_TRI_B)
+                           : leaf_lo);
 
                   nir_push_if(&b, opaque);
                   {
@@ -527,7 +539,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                         rt_scs_store(&b,
                                      nir_vec4(&b, geom, ff_u,
                                               nir_channel(&b, inst_w, 0),
-                                              nir_channel(&b, inst_w, 1)),
+                                              inst_hi_tagged),
                                      nir_iadd_imm(&b, c_at, 16));
                      }
                      nir_pop_if(&b, NULL);

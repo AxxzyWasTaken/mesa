@@ -430,15 +430,31 @@ struct hk_device {
    uint32_t cmd_syncobjs[HK_CMD_SYNCOBJ_POOL];
    unsigned cmd_syncobj_count;
 
+   /* Private binary completion fences for asynchronous submissions
+    * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT). A late post-publication refusal
+    * sets the fence error without necessarily poisoning vm_status_mirror, so
+    * hk_check_status() drains and inspects each queue's ring until retired. */
+   struct {
+      simple_mtx_t lock;
+      struct list_head queues;
+      int32_t pending_count;
+   } async_fences;
+
    /* In-flight kernel host writes to bound timestamp buffers (timestamp
     * queries and stamped occlusion availability slots), used to emit
     * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS on compute commands whose query
-    * accesses are disjoint from every pending host write. */
+    * accesses are disjoint from every pending host write, plus in-flight GPU
+    * query memory accesses (copies, resets, timestamp copies, events) used to
+    * guard host-side elision of standalone timestamp query resets against both
+    * WAW and WAR hazards. */
    struct {
       bool ready;
       bool oom;
-      /* Atomic mirror of pending element count for lock-free empty checks. */
+      bool gpu_access_oom;
+      /* Atomic mirrors of pending / gpu_access element counts for lock-free
+       * empty checks. */
       uint32_t pending_count;
+      uint32_t gpu_access_count;
       simple_mtx_t lock;
       struct util_dynarray pending;
       /* Open-addressed index into pending[] keyed on (handle, offset_B, queue):
@@ -447,6 +463,9 @@ struct hk_device {
       size_t slot_cap;
       size_t prune_threshold;
       size_t updates_since_prune;
+      struct util_dynarray gpu_access;
+      size_t gpu_access_prune_threshold;
+      size_t gpu_access_updates_since_prune;
    } query_stamps;
 
    /* Device-wide slab allocator for VkEvent status words, bound once per slab
@@ -856,6 +875,13 @@ hk_device_lost_or_vm_error(struct hk_device *dev)
                    __atomic_load_n(dev->vm_status_mirror.word,
                                    __ATOMIC_ACQUIRE) != 0);
 }
+
+VkResult hk_device_check_async_fences(struct hk_device *dev);
+VkResult hk_queue_async_fence_begin(struct hk_device *dev,
+                                    struct hk_queue *queue,
+                                    uint32_t *handle_out, uint64_t *seq_out);
+void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
+                              uint64_t seq, bool succeeded);
 
 /* Allocate size bytes of executable memory. Returns a reference to the chunk
  * BO holding it, with the allocation at *offset; release it with

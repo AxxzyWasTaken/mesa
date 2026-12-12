@@ -6,6 +6,12 @@
 #include "agx_builder.h"
 #include "agx_compiler.h"
 #include "agx_test.h"
+extern "C" {
+#include "compiler/nir/nir_builder.h"
+#include "agx_compile.h"
+#include "agx_debug.h"
+#include "agx_nir.h"
+}
 
 #include <gtest/gtest.h>
 
@@ -391,23 +397,18 @@ TEST_F(HoistLoads, Agx3SameBaseOverlappingOrDynamicKeepsOrder)
    });
 }
 
-TEST_F(HoistLoads, Agx3OtherBaseLoadCrosses)
+TEST_F(HoistLoads, Agx3OtherBaseLoadKeepsOrder)
 {
-   CASE(
-      {
-         b->shader->key = &m5_key;
-         agx_index a = load_base(b, 0, 4);
-         agx_index v = load_base(b, 8, 0);
-         agx_unit_test(b, a);
-         agx_unit_test(b, v);
-      },
-      {
-         b->shader->key = &m5_key;
-         agx_index v = load_base(b, 8, 0);
-         agx_index a = load_base(b, 0, 4);
-         agx_unit_test(b, a);
-         agx_unit_test(b, v);
-      });
+   /* Non-same-base loads in compute/fragment preserve issue order instead of
+    * reversing when hoisted, keeping the earliest-consumed load issued first. */
+   NEGCASE({
+      b->shader->key = &m5_key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index a = load_base(b, 0, 4);
+      agx_index v = load_base(b, 8, 0);
+      agx_unit_test(b, a);
+      agx_unit_test(b, v);
+   });
 }
 
 TEST_F(HoistLoads, Agx2SameBaseLoadCrosses)
@@ -478,22 +479,31 @@ TEST_F(HoistLoads, Agx3HoistsAcrossSameBaseSplitAndCollectConsumers)
 
 TEST_F(HoistLoads, Agx3OtherBaseConsumerCrossed)
 {
+   /* A later load from another base crosses intervening consumers of an
+    * earlier load and stops behind that earlier load, preserving earliest-use
+    * order across multi-load batches. */
    CASE(
       {
          b->shader->key = &m5_key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
          agx_index a = load_base(b, 8, 64);
          agx_index y = agx_fadd(b, a, a);
          agx_index v = load_base(b, 0, 0);
-         agx_unit_test(b, v);
-         agx_unit_test(b, y);
+         agx_index z = agx_fadd(b, v, y);
+         agx_index w = load_base(b, 16, 0);
+         agx_unit_test(b, w);
+         agx_unit_test(b, z);
       },
       {
          b->shader->key = &m5_key;
-         agx_index v = load_base(b, 0, 0);
+         b->shader->stage = MESA_SHADER_COMPUTE;
          agx_index a = load_base(b, 8, 64);
+         agx_index v = load_base(b, 0, 0);
+         agx_index w = load_base(b, 16, 0);
          agx_index y = agx_fadd(b, a, a);
-         agx_unit_test(b, v);
-         agx_unit_test(b, y);
+         agx_index z = agx_fadd(b, v, y);
+         agx_unit_test(b, w);
+         agx_unit_test(b, z);
       });
 }
 
@@ -741,6 +751,89 @@ TEST_F(HoistLoads, Agx3TextureOpsDoNotCrossThreadgroupBarrierOrAutoLod)
    });
 }
 
+static agx_shader_key g18g_key = [] {
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   return key;
+}();
+
+TEST_F(HoistLoads, G18GHoistsExplicitLodSampleAndImageLoadAboveAlu)
+{
+   CASE(
+      {
+         b->shader->key = &g18g_key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      },
+      {
+         b->shader->key = &g18g_key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
+
+   CASE(
+      {
+         b->shader->key = &g18g_key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_image_load_to(b, v, coords, agx_immediate(0), agx_immediate(0),
+                           agx_immediate(0), agx_immediate(0), agx_null(),
+                           AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                           false);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      },
+      {
+         b->shader->key = &g18g_key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_image_load_to(b, v, coords, agx_immediate(0), agx_immediate(0),
+                           agx_immediate(0), agx_immediate(0), agx_null(),
+                           AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                           false);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
+}
+
 static agx_shader_key agx3b_key = [] {
    agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
@@ -781,4 +874,227 @@ TEST_F(HoistLoads, Agx3BHoistsExplicitLodSampleAndImageLoadAboveAlu)
          agx_unit_test(b, v);
          agx_unit_test(b, y);
       });
+}
+
+TEST_F(HoistLoads, RetryRefusedHoistedCompile)
+{
+   /* Both the initial compile and rematerialization trials leave the
+    * distance at zero on refusal. Retry once with hoisting disabled.
+    */
+   EXPECT_TRUE(agx_needs_unhoisted_trial(AGX_HOIST_WINDOW, false, 0));
+   EXPECT_FALSE(agx_needs_unhoisted_trial(0, false, 0));
+
+   /* On success only an actual move can change the unhoisted result. */
+   EXPECT_FALSE(agx_needs_unhoisted_trial(AGX_HOIST_WINDOW, true, 0));
+   EXPECT_TRUE(agx_needs_unhoisted_trial(AGX_HOIST_WINDOW, true, 1));
+}
+
+TEST_F(HoistLoads, ReturnsMovedStatus)
+{
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &m5_key;
+      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
+      agx_index y = agx_fadd(b, x, x);
+      agx_index v = load(b, off, false);
+      agx_unit_test(b, v);
+      agx_unit_test(b, y);
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+   }
+
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &m5_key;
+      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
+      agx_index y = agx_fadd(b, x, x);
+      agx_index v = load(b, off, true);
+      agx_unit_test(b, v);
+      agx_unit_test(b, y);
+      EXPECT_FALSE(agx_hoist_loads(b->shader));
+   }
+}
+
+static void
+compile_agx3_chained_loads(enum agx_chip chip, bool emit_agx3d,
+                           mesa_shader_stage stage, unsigned num_loads,
+                           agx_shader_info *info_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      stage, &agx_nir_options, "AGX3 hoist occupancy/spill guard test");
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *idx;
+   if (stage == MESA_SHADER_VERTEX) {
+      idx = nir_load_vertex_id(&b);
+   } else {
+      nir_def *fc = nir_load_frag_coord(&b);
+      idx = nir_f2u32(&b, nir_channel(&b, fc, 0));
+   }
+
+   /* Build a chain of independent vec4 global loads each immediately consumed
+    * into an accumulator. Hoisting all loads ahead of their consumers inflates
+    * live-value pressure across occupancy tiers (and into spilling for large
+    * num_loads); keeping them unhoisted holds only one vec4 load at a time. */
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   nir_def *stride = nir_u2u64(&b, nir_imul_imm(&b, idx, num_loads * 16));
+   nir_def *row_base = nir_iadd(&b, base, stride);
+   for (unsigned i = 0; i < num_loads; ++i) {
+      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)i * 16);
+      nir_def *val = nir_load_global(&b, 4, 32, addr);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(val), 16, 0);
+      /* Mix lanes with non-linear ops so NIR won't reassociate/eliminate loads. */
+      nir_def *scaled = nir_fmul(&b, val, nir_imm_float(&b, 1.0f + 0.01f * i));
+      acc = nir_fadd(&b, acc, nir_fmax(&b, scaled, acc));
+   }
+
+   nir_intrinsic_instr *store =
+      nir_store_global(&b, acc, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
+   nir_intrinsic_set_align(store, 16, 0);
+
+   agx_preprocess_nir_m5(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = chip;
+   key.dev.emit_agx3d = emit_agx3d;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   ASSERT_TRUE(ok) << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+
+   *info_out = part.info;
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+static void
+compile_m5_chained_loads(mesa_shader_stage stage, unsigned num_loads,
+                         agx_shader_info *info_out)
+{
+   compile_agx3_chained_loads(AGX_CHIP_G17S, false, stage, num_loads, info_out);
+}
+
+TEST_F(HoistLoads, M5FragmentHoistGuardPreservesOccupancy)
+{
+   /* 20 hoisted vec4 loads would require >160 halves (below the 832-thread
+    * threshold); the M5 fragment unhoist guard falls back to the unhoisted
+    * schedule, keeping 1024 threads and zero spills/scratch without adding
+    * wait carriers. */
+   agx_shader_info info = {};
+   compile_m5_chained_loads(MESA_SHADER_FRAGMENT, 20, &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(info.stats.carriers, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, M5FragmentHoistKeepsHighOccupancyShader)
+{
+   /* When hoisting stays at or above 832 threads, the M5 fragment guard leaves
+    * the hoisted schedule intact. */
+   agx_shader_info info = {};
+   compile_m5_chained_loads(MESA_SHADER_FRAGMENT, 4, &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, G18GFragmentHoistGuardPreservesOccupancy)
+{
+   /* G18G (AGX3D) shares the fragment unhoist guard below 832 threads. */
+   agx_shader_info info = {};
+   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_FRAGMENT, 20,
+                              &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(info.stats.carriers, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, G18GFragmentHoistKeepsHighOccupancyShader)
+{
+   agx_shader_info info = {};
+   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_FRAGMENT, 4,
+                              &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, G18GVertexHoistLadderImprovesOccupancy)
+{
+   /* Stepping down the VS hoist window ladder avoids the full-window occupancy
+    * cliff on G18G (AGX3D) vertex shaders with chained device loads. */
+   agx_shader_info info = {};
+   compile_agx3_chained_loads(AGX_CHIP_G18G, true, MESA_SHADER_VERTEX, 14,
+                              &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_GE(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 896u);
+}
+
+TEST_F(HoistLoads, RespectsHoistWindowCapAndTracksMaxDist)
+{
+   /* Build a block with 4 independent ALU ops before a device load.
+    * With m5_hoist_window == 2, the load moves across only 2 ops and records
+    * m5_hoist_max_dist == 2; with default window, it moves across all 4. */
+   agx_builder *b1 = agx_test_builder(mem_ctx);
+   b1->shader->m5_hoist_window = 2;
+   agx_index x0 = agx_mov_imm(b1, AGX_SIZE_32, 1);
+   agx_index x1 = agx_mov_imm(b1, AGX_SIZE_32, 2);
+   agx_index x2 = agx_mov_imm(b1, AGX_SIZE_32, 3);
+   agx_index x3 = agx_mov_imm(b1, AGX_SIZE_32, 4);
+   agx_index v1 = load(b1, agx_immediate(0), false);
+   agx_unit_test(b1, v1);
+   agx_unit_test(b1, x0);
+   agx_unit_test(b1, x1);
+   agx_unit_test(b1, x2);
+   agx_unit_test(b1, x3);
+
+   agx_hoist_loads(b1->shader);
+   EXPECT_EQ(b1->shader->m5_hoist_max_dist, 2u);
+
+   unsigned load_pos_capped = 0, idx = 0;
+   agx_foreach_instr_global(b1->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         load_pos_capped = idx;
+      idx++;
+   }
+   EXPECT_EQ(load_pos_capped, 2u);
+
+   agx_builder *b2 = agx_test_builder(mem_ctx);
+   agx_index y0 = agx_mov_imm(b2, AGX_SIZE_32, 1);
+   agx_index y1 = agx_mov_imm(b2, AGX_SIZE_32, 2);
+   agx_index y2 = agx_mov_imm(b2, AGX_SIZE_32, 3);
+   agx_index y3 = agx_mov_imm(b2, AGX_SIZE_32, 4);
+   agx_index v2 = load(b2, agx_immediate(0), false);
+   agx_unit_test(b2, v2);
+   agx_unit_test(b2, y0);
+   agx_unit_test(b2, y1);
+   agx_unit_test(b2, y2);
+   agx_unit_test(b2, y3);
+
+   agx_hoist_loads(b2->shader);
+   EXPECT_EQ(b2->shader->m5_hoist_max_dist, 4u);
+
+   unsigned load_pos_full = 0;
+   idx = 0;
+   agx_foreach_instr_global(b2->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         load_pos_full = idx;
+      idx++;
+   }
+   EXPECT_EQ(load_pos_full, 0u);
 }

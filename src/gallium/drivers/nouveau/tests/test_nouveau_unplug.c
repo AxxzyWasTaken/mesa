@@ -40,6 +40,7 @@
 static int g_mock_err = 0;
 static int g_mock_pushbuf_err = 0;
 static int g_mock_cpu_prep_err = 0;
+static int g_cpu_prep_calls = 0;
 static uint32_t g_next_handle = 1;
 static uint64_t g_next_map_offset = 0;
 static int g_drm_fd = -1;
@@ -155,6 +156,9 @@ drmCommandWrite(int fd, unsigned long drmCommandIndex,
    if (g_mock_err)
       return g_mock_err;
 
+   if (drmCommandIndex == DRM_NOUVEAU_GEM_CPU_PREP)
+      g_cpu_prep_calls++;
+
    if (drmCommandIndex == DRM_NOUVEAU_GEM_CPU_PREP && g_mock_cpu_prep_err)
       return g_mock_cpu_prep_err;
 
@@ -183,10 +187,17 @@ mock_fence_emit(struct pipe_context *pipe, uint32_t *sequence,
    g_emitted_seq = *sequence;
 }
 
+/* When non-zero, the fake GPU completes everything emitted so far after
+ * this many more sequence reads.
+ */
+static int g_ack_after_reads = 0;
+
 static uint32_t
 mock_fence_update(struct pipe_screen *pscreen)
 {
    (void)pscreen;
+   if (g_ack_after_reads && --g_ack_after_reads == 0)
+      g_acked_seq = g_emitted_seq;
    return g_acked_seq;
 }
 
@@ -240,6 +251,7 @@ fixture_init(struct test_fixture *f)
    g_next_map_offset = 0;
    g_emitted_seq = 0;
    g_acked_seq = 0;
+   g_ack_after_reads = 0;
 
    g_drm_fd = os_create_anonymous_file(4 * 1024 * 1024, "nouveau-unplug-test");
    CHECK(g_drm_fd >= 0);
@@ -586,6 +598,7 @@ nvc0_fixture_init(struct nvc0_test_fixture *f, uint32_t compute_oclass)
    g_next_map_offset = 0;
    g_emitted_seq = 0;
    g_acked_seq = 0;
+   g_ack_after_reads = 0;
 
    g_drm_fd = os_create_anonymous_file(8 * 1024 * 1024, "nouveau-nvc0-test");
    CHECK(g_drm_fd >= 0);
@@ -752,6 +765,91 @@ test_nve4_launch_grid_stops_on_push_space_failure(void)
    nvc0_fixture_fini(&f);
 }
 
+/*
+ * A fence BO whose fence has signalled is idle and gets reused by the next
+ * fence instead of allocating a new GEM object; a BO whose fence is still
+ * pending is never handed out again.
+ */
+static void
+test_fence_bo_recycled_after_signal(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   struct nouveau_fence *first = NULL;
+   nouveau_fence_ref(f.ctx.fence, &first, &f.screen);
+   struct nouveau_bo *first_bo = first->bo;
+
+   /* Emit the first fence; the context gets a second one, which cannot
+    * reuse the first BO while its fence is pending.
+    */
+   CHECK(nouveau_fence_next_if_current(&f.ctx, first));
+   CHECK(f.ctx.fence != first);
+   CHECK(f.ctx.fence->bo != first_bo);
+   CHECK(f.screen.fence.bo_cache_count == 0);
+
+   /* Signal it and drop the last reference: the BO goes to the cache. */
+   g_acked_seq = g_emitted_seq;
+   simple_mtx_lock(&f.screen.fence.lock);
+   _nouveau_fence_update(&f.screen, false);
+   simple_mtx_unlock(&f.screen.fence.lock);
+   CHECK(first->state == NOUVEAU_FENCE_STATE_SIGNALLED);
+   nouveau_fence_ref(NULL, &first, &f.screen);
+   CHECK(f.screen.fence.bo_cache_count == 1);
+
+   /* The next fence takes the idle BO. */
+   struct nouveau_fence *second = NULL;
+   nouveau_fence_ref(f.ctx.fence, &second, &f.screen);
+   CHECK(nouveau_fence_next_if_current(&f.ctx, second));
+   CHECK(f.ctx.fence->bo == first_bo);
+   CHECK(f.screen.fence.bo_cache_count == 0);
+
+   g_acked_seq = g_emitted_seq;
+   simple_mtx_lock(&f.screen.fence.lock);
+   _nouveau_fence_update(&f.screen, false);
+   simple_mtx_unlock(&f.screen.fence.lock);
+   nouveau_fence_ref(NULL, &second, &f.screen);
+   fixture_fini(&f);
+}
+
+/*
+ * A fence that completes while the wait polls its sequence is not waited
+ * for in the kernel; a poll that times out falls back to the kernel wait
+ * and makes the next waits block right away.
+ */
+static void
+test_fence_wait_polls_before_blocking(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   CHECK(f.screen.fence.spin_ns > 0);
+
+   struct nouveau_fence *fence = NULL;
+   nouveau_fence_ref(f.ctx.fence, &fence, &f.screen);
+   g_cpu_prep_calls = 0;
+   g_ack_after_reads = 4;
+   CHECK(nouveau_fence_wait(fence, NULL));
+   CHECK(fence->state == NOUVEAU_FENCE_STATE_SIGNALLED);
+   CHECK(g_cpu_prep_calls == 0);
+   CHECK(f.screen.fence.spin_skip == 0);
+   nouveau_fence_ref(NULL, &fence, &f.screen);
+
+   /* Never completes: the poll times out, then the kernel wait runs. */
+   f.screen.fence.spin_ns = 1000;
+   g_ack_after_reads = 0;
+   nouveau_fence_ref(f.ctx.fence, &fence, &f.screen);
+   CHECK(!nouveau_fence_wait(fence, NULL));
+   CHECK(g_cpu_prep_calls == 1);
+   CHECK(f.screen.fence.spin_skip > 0);
+
+   g_acked_seq = g_emitted_seq;
+   simple_mtx_lock(&f.screen.fence.lock);
+   _nouveau_fence_update(&f.screen, false);
+   simple_mtx_unlock(&f.screen.fence.lock);
+   nouveau_fence_ref(NULL, &fence, &f.screen);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -764,6 +862,8 @@ main(void)
    test_live_device_failed_submit_does_not_rewind_busy_bo();
    test_nvc0_launch_grid_stops_on_push_space_failure();
    test_nve4_launch_grid_stops_on_push_space_failure();
-   printf("PASS: test_nouveau_unplug (9/9)\n");
+   test_fence_bo_recycled_after_signal();
+   test_fence_wait_polls_before_blocking();
+   printf("PASS: test_nouveau_unplug (11/11)\n");
    return 0;
 }

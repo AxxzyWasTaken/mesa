@@ -47,6 +47,7 @@ struct lower_descriptors_ctx {
    nir_address_format ssbo_addr_format;
    uint64_t sparse_ro_offset;
    unsigned descriptor_generation;
+   bool border_swizzle_from_image;
    bool scaled_sampling;
    /* Whether the hardware sampler word applies the API LOD bias. */
    bool sampler_has_lod_bias;
@@ -1244,6 +1245,33 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       return true;
    }
 
+   case nir_intrinsic_load_line_stipple_buf_agx:
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def_rewrite_uses(
+         &intrin->def,
+         load_root(b, 1, 64,
+                   nir_imm_int(b, hk_root_descriptor_offset(draw.line_stipple_buf)),
+                   8));
+      return true;
+
+   case nir_intrinsic_load_line_stipple_params_agx:
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def_rewrite_uses(
+         &intrin->def,
+         load_root(b, 1, 32,
+                   nir_imm_int(b, hk_root_descriptor_offset(draw.line_stipple_params)),
+                   4));
+      return true;
+
+   case nir_intrinsic_load_line_stipple_recip_agx:
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def_rewrite_uses(
+         &intrin->def,
+         load_root(b, 1, 32,
+                   nir_imm_int(b, hk_root_descriptor_offset(draw.line_stipple_recip)),
+                   4));
+      return true;
+
    default:
       return false;
    }
@@ -1758,6 +1786,17 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
 
    b->cursor = nir_before_instr(&tex->instr);
 
+   /* nir_lower_input_attachments passes the input attachment array index as
+    * a texture offset, but the attachment array deref already encodes it
+    * (it is part of the texture handle), so drop the offset. It also sets
+    * texture_index to the attachment index; our bindful (table index) fetch
+    * path and the AGX texture passes read texture_index, so reset it too.
+    */
+   if (tex->input_attachment_index) {
+      nir_steal_tex_src(tex, nir_tex_src_texture_offset);
+      tex->texture_index = 0;
+   }
+
    nir_def *texture = nir_steal_tex_src(tex, nir_tex_src_texture_deref);
    nir_def *sampler = nir_steal_tex_src(tex, nir_tex_src_sampler_deref);
    if (!texture) {
@@ -1886,7 +1925,8 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       }
       /* See hk_border_swizzle_word(). A combined image sampler applied the
        * mapping when it was written. */
-      if (ctx->descriptor_generation == 9 && texture != sampler) {
+      if ((ctx->descriptor_generation == 9 || ctx->border_swizzle_from_image) &&
+          texture != sampler) {
          nir_def *word = load_resource_deref_desc(
             b, 1, 32, nir_src_as_deref(nir_src_for_ssa(texture)),
             plane_offset_B + native.texture + 32 +
@@ -2552,6 +2592,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
          assert(!ctx.descriptor_generation ||
                 ctx.descriptor_generation == generation);
          ctx.descriptor_generation = generation;
+         ctx.border_swizzle_from_image |=
+            ctx.set_layouts[s]->border_swizzle_from_image;
       }
    }
 

@@ -1332,6 +1332,18 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    if (cs) {
       cmd->sync.has_gpu_query_reset = true;
       emit_zero_queries(cmd, pool, firstQuery, queryCount, false);
+      if (stamps && !vk_command_buffer_has_error(&cmd->vk)) {
+         if (cmd->ts_qreset_inline_count < HK_CMD_TS_QRESET_INLINE) {
+            cmd->ts_qreset_inline[cmd->ts_qreset_inline_count++] =
+               (struct hk_ts_query_reset){
+                  .pool = pool,
+                  .first_query = firstQuery,
+                  .query_count = queryCount,
+               };
+         } else {
+            cmd->ts_qreset_overflow = true;
+         }
+      }
    }
    cmd->state.query_reset_recording = false;
    cmd->sync.kind_override = 0;
@@ -1488,7 +1500,7 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
          return;
       }
       hk_cmd_mark_gfx_used(cmd);
-      if (agx_chip_native_or_m5(dev->dev.chip)) {
+      if (agx_chip_agx3_path(dev->dev.chip)) {
          /* A reset precedes each legal query use and zeros any assigned
           * counter at execution time. An empty Begin/End pair therefore
           * only needs to publish availability, without reserving a counter. */
@@ -1763,6 +1775,16 @@ struct hk_pending_query_stamp {
    uint64_t point;
 };
 
+struct hk_pending_query_access {
+   /* 0 denotes an untracked wildcard access (conflicts with every pool/range
+    * until point completes on queue). */
+   uint32_t handle;
+   uint64_t start_B;
+   uint64_t end_B;
+   struct hk_queue *queue;
+   uint64_t point;
+};
+
 /* The conflict scan is linear: every pending stamp is compared with every
  * range of the stream, without the hash index. This caps that work at a fixed
  * number of comparisons under dev->query_stamps.lock. A stream whose scan
@@ -1790,6 +1812,11 @@ hk_query_stamps_init(struct hk_device *dev)
    dev->query_stamps.updates_since_prune = 0;
    dev->query_stamps.pending_count = 0;
    dev->query_stamps.oom = false;
+   dev->query_stamps.gpu_access = UTIL_DYNARRAY_INIT;
+   dev->query_stamps.gpu_access_prune_threshold = 64;
+   dev->query_stamps.gpu_access_updates_since_prune = 0;
+   dev->query_stamps.gpu_access_count = 0;
+   dev->query_stamps.gpu_access_oom = false;
    dev->query_stamps.ready = true;
 }
 
@@ -1802,6 +1829,7 @@ hk_query_stamps_finish(struct hk_device *dev)
    dev->query_stamps.slot_index = NULL;
    dev->query_stamps.slot_cap = 0;
    util_dynarray_fini(&dev->query_stamps.pending);
+   util_dynarray_fini(&dev->query_stamps.gpu_access);
    simple_mtx_destroy(&dev->query_stamps.lock);
    dev->query_stamps.ready = false;
 }
@@ -2070,6 +2098,26 @@ hk_query_stamps_drop(struct hk_device *dev, uint32_t handle,
    dev->query_stamps.updates_since_prune = 0;
    if (count != old_count)
       hk_query_stamps_rebuild_index_locked(dev, count);
+
+   struct hk_pending_query_access *accesses = dev->query_stamps.gpu_access.data;
+   size_t acount = util_dynarray_num_elements(&dev->query_stamps.gpu_access,
+                                              struct hk_pending_query_access);
+   size_t ai = 0;
+   while (ai < acount) {
+      if ((handle && accesses[ai].handle == handle) ||
+          (queue && accesses[ai].queue == queue))
+         accesses[ai] = accesses[--acount];
+      else
+         ai++;
+   }
+   dev->query_stamps.gpu_access.size =
+      acount * sizeof(struct hk_pending_query_access);
+   __atomic_store_n(&dev->query_stamps.gpu_access_count, (uint32_t)acount,
+                    __ATOMIC_RELEASE);
+   dev->query_stamps.gpu_access_prune_threshold =
+      MIN2(dev->query_stamps.gpu_access_prune_threshold,
+           hk_query_stamps_next_prune_threshold(acount));
+   dev->query_stamps.gpu_access_updates_since_prune = 0;
    simple_mtx_unlock(&dev->query_stamps.lock);
 }
 
@@ -2268,6 +2316,409 @@ hk_query_stamps_note_req(struct hk_device *dev, struct hk_queue *queue,
    simple_mtx_unlock(&dev->query_stamps.lock);
 }
 
+static bool
+hk_query_gpu_access_done_locked(struct hk_device *dev,
+                                const struct hk_pending_query_access *a,
+                                bool allow_query)
+{
+   if (a->point <= p_atomic_read(&a->queue->drm.signalled_value))
+      return true;
+   if (!allow_query)
+      return false;
+
+   uint64_t reached = 0;
+   if (drmSyncobjQuery(dev->dev.fd, &a->queue->drm.syncobj, &reached, 1) == 0) {
+      hk_queue_note_signalled(a->queue, reached);
+      if (a->point <= reached)
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_query_gpu_access_prune_locked(struct hk_device *dev, bool query_queues,
+                                 struct hk_queue *skip_queue,
+                                 uint64_t skip_point)
+{
+   struct hk_pending_query_access *entries = dev->query_stamps.gpu_access.data;
+   size_t count = util_dynarray_num_elements(&dev->query_stamps.gpu_access,
+                                             struct hk_pending_query_access);
+   struct hk_query_queue_set queried;
+   hk_query_queue_set_init(&queried);
+
+   size_t i = 0;
+   while (i < count) {
+      bool allow_query = false;
+      if (query_queues &&
+          !(entries[i].queue == skip_queue && entries[i].point == skip_point) &&
+          entries[i].point >
+             p_atomic_read(&entries[i].queue->drm.signalled_value)) {
+         allow_query = hk_query_queue_set_take(&queried, entries[i].queue);
+      }
+
+      if (hk_query_gpu_access_done_locked(dev, &entries[i], allow_query)) {
+         entries[i] = entries[--count];
+      } else {
+         i++;
+      }
+   }
+   hk_query_queue_set_fini(&queried);
+
+   dev->query_stamps.gpu_access.size =
+      count * sizeof(struct hk_pending_query_access);
+   __atomic_store_n(&dev->query_stamps.gpu_access_count, (uint32_t)count,
+                    __ATOMIC_RELEASE);
+   dev->query_stamps.gpu_access_prune_threshold =
+      hk_query_stamps_next_prune_threshold(count);
+   dev->query_stamps.gpu_access_updates_since_prune = 0;
+}
+
+/* Collapse live GPU query accesses sharing (handle, queue) into a single
+ * conservative bounding range when live count reaches the scan budget, so
+ * pathological bursts never wedge host-reset checks permanently. */
+static void
+hk_query_gpu_access_collapse_locked(struct hk_device *dev)
+{
+   struct hk_pending_query_access *entries = dev->query_stamps.gpu_access.data;
+   const size_t count = util_dynarray_num_elements(
+      &dev->query_stamps.gpu_access, struct hk_pending_query_access);
+   size_t out = 0;
+   for (size_t i = 0; i < count; ++i) {
+      size_t j = 0;
+      for (; j < out; ++j) {
+         if (entries[j].handle == entries[i].handle &&
+             entries[j].queue == entries[i].queue) {
+            entries[j].start_B = MIN2(entries[j].start_B, entries[i].start_B);
+            entries[j].end_B = MAX2(entries[j].end_B, entries[i].end_B);
+            entries[j].point = MAX2(entries[j].point, entries[i].point);
+            break;
+         }
+      }
+      if (j == out)
+         entries[out++] = entries[i];
+   }
+   dev->query_stamps.gpu_access.size =
+      out * sizeof(struct hk_pending_query_access);
+   __atomic_store_n(&dev->query_stamps.gpu_access_count, (uint32_t)out,
+                    __ATOMIC_RELEASE);
+   dev->query_stamps.gpu_access_prune_threshold =
+      hk_query_stamps_next_prune_threshold(out);
+   dev->query_stamps.gpu_access_updates_since_prune = 0;
+}
+
+static void
+hk_query_stamps_note_gpu_access_locked(struct hk_device *dev,
+                                       struct hk_queue *queue, uint64_t point,
+                                       uint32_t handle, uint64_t start_B,
+                                       uint64_t end_B)
+{
+   if (dev->query_stamps.gpu_access_oom || (!handle && start_B >= end_B))
+      return;
+   if (handle && start_B >= end_B)
+      return;
+
+   struct hk_pending_query_access *entries = dev->query_stamps.gpu_access.data;
+   size_t count = util_dynarray_num_elements(&dev->query_stamps.gpu_access,
+                                             struct hk_pending_query_access);
+
+   /* Deduplicate exact (handle, queue, range) or untracked (0, queue) entries
+    * in place to keep steady-state fixed-pool reuse O(1) without growth. */
+   const size_t scan_start = handle && count > 64 ? count - 64 : 0;
+   for (size_t i = count; i > scan_start; --i) {
+      struct hk_pending_query_access *e = &entries[i - 1];
+      if (e->handle == handle && e->queue == queue &&
+          (!handle || (e->start_B == start_B && e->end_B == end_B))) {
+         if (point > e->point)
+            e->point = point;
+         if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET / 2 &&
+             ++dev->query_stamps.gpu_access_updates_since_prune >=
+                MAX2(128u, count / 16)) {
+            hk_query_gpu_access_prune_locked(dev, true, queue, point);
+         }
+         return;
+      }
+   }
+
+   if (count >= dev->query_stamps.gpu_access_prune_threshold) {
+      hk_query_gpu_access_prune_locked(dev, true, queue, point);
+      count = util_dynarray_num_elements(&dev->query_stamps.gpu_access,
+                                         struct hk_pending_query_access);
+   }
+
+   if (count >= HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+      hk_query_gpu_access_collapse_locked(dev);
+      count = util_dynarray_num_elements(&dev->query_stamps.gpu_access,
+                                         struct hk_pending_query_access);
+   }
+
+   if (count >= UINT32_MAX - 1) {
+      __atomic_store_n(&dev->query_stamps.gpu_access_oom, true,
+                       __ATOMIC_RELEASE);
+      return;
+   }
+
+   struct hk_pending_query_access *slot = util_dynarray_grow_bytes(
+      &dev->query_stamps.gpu_access, 1, sizeof(*slot));
+   if (!slot) {
+      __atomic_store_n(&dev->query_stamps.gpu_access_oom, true,
+                       __ATOMIC_RELEASE);
+      return;
+   }
+
+   *slot = (struct hk_pending_query_access){
+      .handle = handle,
+      .start_B = start_B,
+      .end_B = end_B,
+      .queue = queue,
+      .point = point,
+   };
+   __atomic_store_n(&dev->query_stamps.gpu_access_count, (uint32_t)(count + 1),
+                    __ATOMIC_RELEASE);
+}
+
+static bool
+hk_query_range_overlaps_resets(uint32_t handle, uint64_t start_B,
+                               uint64_t end_B,
+                               const struct hk_ts_query_reset *resets,
+                               unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_query_pool *pool = resets[i].pool;
+      if (pool->handle != handle)
+         continue;
+      const uint64_t r_start =
+         pool->query_start + (uint64_t)resets[i].first_query * pool->query_stride;
+      const uint64_t r_end =
+         r_start + (uint64_t)resets[i].query_count * pool->query_stride;
+      if (start_B < r_end && r_start < end_B)
+         return true;
+   }
+   return false;
+}
+
+/* Whether any in-flight kernel timestamp write (WAW) or GPU query memory
+ * access such as vkCmdCopyQueryPoolResults / libagx_copy_timestamps /
+ * libagx_reset_query / event synchronization (WAR/WAW) on any queue overlaps
+ * resets[0..count-1]. Fails closed whenever the answer is unknown. */
+bool
+hk_query_stamps_host_reset_conflict(struct hk_device *dev,
+                                    const struct hk_ts_query_reset *resets,
+                                    unsigned count,
+                                    enum hk_host_qreset_conflict *reason_out)
+{
+   if (reason_out)
+      *reason_out = HK_HOST_QRESET_OK;
+   if (!count)
+      return false;
+
+   if (!(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) ||
+       !dev->query_stamps.ready) {
+      if (reason_out)
+         *reason_out = HK_HOST_QRESET_CONFLICT_UNAVAILABLE;
+      return true;
+   }
+
+   uint64_t handle_mask = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_query_pool *pool = resets[i].pool;
+      if (!pool || pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP ||
+          !pool->handle || !resets[i].query_count ||
+          !hk_query_range_valid(pool, resets[i].first_query,
+                                resets[i].query_count)) {
+         if (reason_out)
+            *reason_out = HK_HOST_QRESET_CONFLICT_UNAVAILABLE;
+         return true;
+      }
+      handle_mask |= BITFIELD64_BIT(pool->handle & 63u);
+   }
+
+   if (__atomic_load_n(&dev->query_stamps.pending_count, __ATOMIC_ACQUIRE) == 0 &&
+       !__atomic_load_n(&dev->query_stamps.oom, __ATOMIC_ACQUIRE) &&
+       __atomic_load_n(&dev->query_stamps.gpu_access_count,
+                       __ATOMIC_ACQUIRE) == 0 &&
+       !__atomic_load_n(&dev->query_stamps.gpu_access_oom, __ATOMIC_ACQUIRE))
+      return false;
+
+   simple_mtx_lock(&dev->query_stamps.lock);
+   if (dev->query_stamps.oom || dev->query_stamps.gpu_access_oom) {
+      simple_mtx_unlock(&dev->query_stamps.lock);
+      if (reason_out)
+         *reason_out = HK_HOST_QRESET_CONFLICT_UNAVAILABLE;
+      return true;
+   }
+
+   struct hk_query_queue_set queried;
+   hk_query_queue_set_init(&queried);
+   bool conflict = false;
+   enum hk_host_qreset_conflict reason = HK_HOST_QRESET_OK;
+   size_t work = 0;
+
+   const struct hk_pending_query_stamp *stamps = dev->query_stamps.pending.data;
+   const size_t stamp_count = util_dynarray_num_elements(
+      &dev->query_stamps.pending, struct hk_pending_query_stamp);
+   for (size_t i = 0; i < stamp_count; ++i) {
+      if (!(handle_mask & BITFIELD64_BIT(stamps[i].handle & 63u)) ||
+          stamps[i].point <=
+             p_atomic_read(&stamps[i].queue->drm.signalled_value)) {
+         if (++work > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+            conflict = true;
+            reason = HK_HOST_QRESET_CONFLICT_BUDGET;
+            break;
+         }
+         continue;
+      }
+      if (work + count > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+         conflict = true;
+         reason = HK_HOST_QRESET_CONFLICT_BUDGET;
+         break;
+      }
+      work += count;
+      if (!hk_query_range_overlaps_resets(stamps[i].handle, stamps[i].offset_B,
+                                          stamps[i].offset_B + sizeof(uint64_t),
+                                          resets, count))
+         continue;
+      bool allow_query = hk_query_queue_set_take(&queried, stamps[i].queue);
+      if (!hk_query_stamp_done_locked(dev, &stamps[i], allow_query)) {
+         conflict = true;
+         reason = HK_HOST_QRESET_CONFLICT_STAMP;
+         break;
+      }
+   }
+
+   if (!conflict) {
+      const struct hk_pending_query_access *accesses =
+         dev->query_stamps.gpu_access.data;
+      const size_t access_count = util_dynarray_num_elements(
+         &dev->query_stamps.gpu_access, struct hk_pending_query_access);
+      for (size_t i = 0; i < access_count; ++i) {
+         if (accesses[i].point <=
+             p_atomic_read(&accesses[i].queue->drm.signalled_value)) {
+            if (++work > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+               conflict = true;
+               reason = HK_HOST_QRESET_CONFLICT_BUDGET;
+               break;
+            }
+            continue;
+         }
+         const bool untracked = accesses[i].handle == 0;
+         if (!untracked &&
+             !(handle_mask & BITFIELD64_BIT(accesses[i].handle & 63u))) {
+            if (++work > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+               conflict = true;
+               reason = HK_HOST_QRESET_CONFLICT_BUDGET;
+               break;
+            }
+            continue;
+         }
+         if (!untracked) {
+            if (work + count > HK_QUERY_STAMPS_CONFLICT_BUDGET) {
+               conflict = true;
+               reason = HK_HOST_QRESET_CONFLICT_BUDGET;
+               break;
+            }
+            work += count;
+            if (!hk_query_range_overlaps_resets(
+                   accesses[i].handle, accesses[i].start_B, accesses[i].end_B,
+                   resets, count))
+               continue;
+         }
+         bool allow_query =
+            hk_query_queue_set_take(&queried, accesses[i].queue);
+         if (!hk_query_gpu_access_done_locked(dev, &accesses[i], allow_query)) {
+            conflict = true;
+            reason = HK_HOST_QRESET_CONFLICT_GPU_ACCESS;
+            break;
+         }
+      }
+   }
+
+   hk_query_queue_set_fini(&queried);
+   simple_mtx_unlock(&dev->query_stamps.lock);
+   if (reason_out)
+      *reason_out = reason;
+   return conflict;
+}
+
+bool
+hk_cmd_is_pure_ts_qreset(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd || cmd->ts_qreset_overflow || cmd->ts_qreset_inline_count == 0 ||
+       cmd->state.uses_events || cmd->uses_heap ||
+       cmd->sync.pending_start_ts.handle || cmd->sync.lead_ts.handle ||
+       cmd->sync.has_unordered_start_ts || cmd->sync.stamp_copy_count ||
+       cmd->sync.host_flush_kinds ||
+       cmd->state.deferred_clear_count || cmd->sync_pass_records.size != 0 ||
+       cmd->oq_ends.size != 0 || cmd->render_pack.empty_resume ||
+       cmd->render_pack.empty_suspend ||
+       !list_is_singular(&cmd->control_streams))
+      return false;
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (cmd->sync.req[k][sq].cut || cmd->sync.req[k][sq].prior)
+            return false;
+      }
+   }
+
+   const struct hk_cs *cs =
+      list_first_entry(&cmd->control_streams, struct hk_cs, node);
+   if (cs->type != HK_CS_CDM || cs->sync.kind != HK_SYNC_QRESET ||
+       !cs->query_access || cs->query_access_untracked ||
+       cs->query_reset_pending || cs->stats.calls != 0 || cs->stats.cmds == 0 ||
+       cs->stats.query_reset_dispatches != cs->stats.cmds ||
+       cs->stats.query_reset_dispatches != cmd->ts_qreset_inline_count ||
+       cs->stats.query_copy_dispatches != 0 ||
+       cs->timestamp.start.handle || cs->timestamp.end.handle ||
+       cs->timestamp.vtx_end.handle || cs->imm_writes.size != 0 ||
+       cs->imm_write_query_ranges.size != 0 || cs->imm_write_query_untracked ||
+       cs->pending_indirect.size != 0 || cs->as_build ||
+       cs->cdm_barrier_split || cs->calls_stream || cs->stream_linked ||
+       cs->sync.dep[HK_SYNC_VDM].cut != NULL ||
+       cs->sync.dep[HK_SYNC_CDM].cut != NULL)
+      return false;
+
+   for (unsigned i = 0; i < cmd->ts_qreset_inline_count; ++i) {
+      const struct hk_ts_query_reset *r = &cmd->ts_qreset_inline[i];
+      if (!r->pool || r->pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP ||
+          !r->pool->handle || r->pool->query_start != 0 ||
+          r->pool->query_stride != sizeof(uint64_t) || !r->query_count ||
+          !hk_query_range_valid(r->pool, r->first_query, r->query_count))
+         return false;
+      void *map = hk_query_pool_map(r->pool);
+      if (!map || ((uintptr_t)map & (alignof(uint64_t) - 1u)) != 0)
+         return false;
+   }
+
+   return true;
+}
+
+/* Host-side equivalent of LIBAGX_RESET_QUERY_1 for VK_QUERY_TYPE_TIMESTAMP:
+ * writes aligned 64-bit LIBAGX_QUERY_UNAVAILABLE sentinels into the coherent
+ * UMA timestamp BO followed by a release fence before any subsequent submit or
+ * syncobj signal transfer. */
+void
+hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
+                                unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_ts_query_reset *r = &resets[i];
+      if (!r->pool || !r->query_count ||
+          !hk_query_range_valid(r->pool, r->first_query, r->query_count))
+         continue;
+      char *pool_map = hk_query_pool_map(r->pool);
+      if (!pool_map)
+         continue;
+      assert(r->pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP);
+      assert(r->pool->query_start == 0 &&
+             r->pool->query_stride == sizeof(uint64_t));
+      uint64_t *slots =
+         (uint64_t *)(pool_map + hk_query_offset(r->pool, r->first_query));
+      for (uint32_t q = 0; q < r->query_count; ++q)
+         __atomic_store_n(&slots[q], LIBAGX_QUERY_UNAVAILABLE, __ATOMIC_RELAXED);
+   }
+   __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
 void
 hk_query_stamps_note_cs(struct hk_device *dev, struct hk_queue *queue,
                         uint64_t point, const struct hk_cs *cs)
@@ -2276,36 +2727,76 @@ hk_query_stamps_note_cs(struct hk_device *dev, struct hk_queue *queue,
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
       return;
 
-   bool any = cs->timestamp.start.handle || cs->timestamp.end.handle ||
-              cs->timestamp.vtx_end.handle;
-   if (!any && cs->type == HK_CS_VDM) {
+   bool any_stamps = cs->timestamp.start.handle || cs->timestamp.end.handle ||
+                     cs->timestamp.vtx_end.handle;
+   if (!any_stamps && cs->type == HK_CS_VDM) {
       for (unsigned i = 0; i < ARRAY_SIZE(cs->oq_stamp); ++i) {
          if (cs->oq_stamp[i].handle) {
-            any = true;
+            any_stamps = true;
             break;
          }
       }
    }
-   if (!any)
+   const bool any_gpu_access =
+      (cs->type == HK_CS_CDM &&
+       (cs->query_access_untracked || cs->query_access_ranges.size > 0)) ||
+      cs->imm_write_query_untracked || cs->imm_write_query_ranges.size > 0;
+   if (!any_stamps && !any_gpu_access)
       return;
 
    simple_mtx_lock(&dev->query_stamps.lock);
-   hk_query_stamps_note_one_locked(dev, queue, point,
-                                   cs->timestamp.start.handle,
-                                   cs->timestamp.start.offset_B);
-   hk_query_stamps_note_one_locked(dev, queue, point,
-                                   cs->timestamp.end.handle,
-                                   cs->timestamp.end.offset_B);
-   hk_query_stamps_note_one_locked(dev, queue, point,
-                                   cs->timestamp.vtx_end.handle,
-                                   cs->timestamp.vtx_end.offset_B);
-   if (cs->type == HK_CS_VDM) {
-      for (unsigned i = 0; i < ARRAY_SIZE(cs->oq_stamp); ++i) {
-         hk_query_stamps_note_one_locked(dev, queue, point,
-                                         cs->oq_stamp[i].handle,
-                                         cs->oq_stamp[i].offset_B);
+   if (any_stamps) {
+      hk_query_stamps_note_one_locked(dev, queue, point,
+                                      cs->timestamp.start.handle,
+                                      cs->timestamp.start.offset_B);
+      hk_query_stamps_note_one_locked(dev, queue, point,
+                                      cs->timestamp.end.handle,
+                                      cs->timestamp.end.offset_B);
+      hk_query_stamps_note_one_locked(dev, queue, point,
+                                      cs->timestamp.vtx_end.handle,
+                                      cs->timestamp.vtx_end.offset_B);
+      if (cs->type == HK_CS_VDM) {
+         for (unsigned i = 0; i < ARRAY_SIZE(cs->oq_stamp); ++i) {
+            hk_query_stamps_note_one_locked(dev, queue, point,
+                                            cs->oq_stamp[i].handle,
+                                            cs->oq_stamp[i].offset_B);
+         }
       }
    }
+   if (any_gpu_access) {
+      if ((cs->type == HK_CS_CDM && cs->query_access_untracked) ||
+          cs->imm_write_query_untracked) {
+         hk_query_stamps_note_gpu_access_locked(dev, queue, point, 0, 0,
+                                                UINT64_MAX);
+      } else {
+         if (cs->type == HK_CS_CDM) {
+            util_dynarray_foreach(&cs->query_access_ranges,
+                                  struct hk_query_access_range, r) {
+               hk_query_stamps_note_gpu_access_locked(dev, queue, point,
+                                                      r->handle, r->start_B,
+                                                      r->end_B);
+            }
+         }
+         util_dynarray_foreach(&cs->imm_write_query_ranges,
+                               struct hk_query_access_range, r) {
+            hk_query_stamps_note_gpu_access_locked(dev, queue, point, r->handle,
+                                                   r->start_B, r->end_B);
+         }
+      }
+   }
+   simple_mtx_unlock(&dev->query_stamps.lock);
+}
+
+void
+hk_query_stamps_note_untracked_access(struct hk_device *dev,
+                                      struct hk_queue *queue, uint64_t point)
+{
+   if (!dev->query_stamps.ready ||
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
+      return;
+
+   simple_mtx_lock(&dev->query_stamps.lock);
+   hk_query_stamps_note_gpu_access_locked(dev, queue, point, 0, 0, UINT64_MAX);
    simple_mtx_unlock(&dev->query_stamps.lock);
 }
 

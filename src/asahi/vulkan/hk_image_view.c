@@ -255,7 +255,7 @@ hk_image_view_can_raw32_bg(const struct hk_device *dev,
    const struct ail_layout *layout = &image->planes[image_plane].layout;
    const struct hk_3d denom = view_denominator(view);
 
-   return agx_chip_native_or_m5(dev->dev.chip) && !layout->compressed &&
+   return agx_chip_agx3_path(dev->dev.chip) && !layout->compressed &&
           view->vk.image->samples == 1 &&
           format_for_plane(view, view_plane) == PIPE_FORMAT_R11G11B10_FLOAT &&
           denom.x == 1 && denom.y == 1;
@@ -286,7 +286,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       p_format = packed_ycbcr == 8 ? PIPE_FORMAT_R8G8B8A8_UNORM :
                                     PIPE_FORMAT_R16G16B16A16_UNORM;
    const bool padded_rgb =
-      agx_chip_native_or_m5(dev->dev.chip) &&
+      agx_chip_agx3_path(dev->dev.chip) &&
                           hk_padded_image_format(p_format) != p_format;
    if (padded_rgb)
       p_format = hk_padded_image_format(p_format);
@@ -570,7 +570,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    unsigned layer = view->vk.base_array_layer;
 
    enum pipe_format p_format = format_for_plane(view, view_plane);
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       p_format = hk_padded_image_format(p_format);
       enum pipe_format integer = hk_scaled_texture_format(p_format);
       if (integer != PIPE_FORMAT_NONE)
@@ -880,14 +880,17 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
                memset(store_window_out, 0, HK_M5_STORE_WINDOW_SIZE);
             return false;
          }
-         /* Gen9 multisampled storage views write through a linear buffer PBE
-          * whose width is AGX_TEXTURE_BUFFER_WIDTH rather than the source
-          * image's width. Store the aligned pixel width at
+         /* Gen9 and Gen10 multisampled storage views write through a linear
+          * buffer PBE whose width is AGX_TEXTURE_BUFFER_WIDTH rather than the
+          * source image's width. Store the aligned pixel width at
           * HK_M5_STORE_WINDOW_OFFSET (matching
           * AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET) and the per-layer sample stride
-          * right after it for formatless layered stores. Gen9 does not use
-          * M5 store windows, so these words never alias. */
-         if (generation == 9 && msaa && !eot && store_window_out) {
+          * right after it for formatless layered stores. Multisampled images
+          * do not use M5 store windows, so these words never alias. */
+         if ((generation == 9 ||
+              (generation == 10 &&
+               agx_chip_has_storage_image_multisample(dev->dev.chip))) &&
+             msaa && !eot && store_window_out) {
             const unsigned blocksize_B = util_format_get_blocksize(p_format);
             store_window_out[0] = align(u_minify(layout->width_px, level),
                                         layout->tilesize_el[level].width_el);
@@ -1179,7 +1182,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                view->planes[p].emrt_pbe_valid = pack_pbe(
                   dev, view, p, HK_DESC_USAGE_EMRT, &view->planes[p].emrt_pbe,
                   &view->planes[p].emrt_atomic_sw, NULL);
-               if (agx_chip_native_or_m5(dev->dev.chip) &&
+               if (agx_chip_agx3_path(dev->dev.chip) &&
                    (view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
                    view->planes[p].emrt_pbe_valid) {
                   const struct ail_layout *layout =

@@ -25,6 +25,11 @@
  *      The result must hold the inverted right half on the left and the
  *      untouched upload on the right.
  *
+ *   same-image-ordered-halves (strict)
+ *      Both queues render to one subresource.  Queue 1 waits on queue 0's
+ *      timeline signal before touching the right halves.  The dependency
+ *      covers both loads and stores, so the left halves must survive.
+ *
  *   same-image-disjoint-tiles (compat)
  *      Two queues render texel-disjoint halves of every cell of one image
  *      with no dependency between them; each queue orders its own render
@@ -661,11 +666,29 @@ check_pixels(struct ctx *c, unsigned iteration, unsigned layer,
              uint32_t (*expected)(void *, unsigned, unsigned), void *data)
 {
    unsigned bad = 0;
+   unsigned min_x = W, min_y = H, max_x = 0, max_y = 0;
+   uint32_t first = 0;
+   bool same_value = true;
    for (unsigned y = 0; y < H; ++y) {
       for (unsigned x = 0; x < W; ++x) {
          const uint32_t want = expected(data, x, y);
          const uint32_t got = pixels[y * W + x];
-         if (got != want && bad++ < 8) {
+         if (got == want)
+            continue;
+
+         if (!bad)
+            first = got;
+         same_value &= got == first;
+         if (x < min_x)
+            min_x = x;
+         if (x > max_x)
+            max_x = x;
+         if (y < min_y)
+            min_y = y;
+         if (y > max_y)
+            max_y = y;
+
+         if (bad++ < 8) {
             fprintf(stderr,
                     "%s: iteration %u layer %u (%u, %u): %08x, expected "
                     "%08x\n",
@@ -676,6 +699,11 @@ check_pixels(struct ctx *c, unsigned iteration, unsigned layer,
    if (bad) {
       fprintf(stderr, "%s: iteration %u layer %u: %u of %u pixels wrong\n",
               c->name, iteration, layer, bad, W * H);
+      fprintf(stderr,
+              "%s: iteration %u layer %u: mismatch bounds (%u, %u) to "
+              "(%u, %u) inclusive, %s readback values\n",
+              c->name, iteration, layer, min_x, min_y, max_x, max_y,
+              same_value ? "identical" : "mixed");
    }
    return bad;
 }
@@ -1101,7 +1129,7 @@ run_feedback_loop_outside_area(struct ctx *c)
 }
 
 static int
-run_same_image_disjoint_tiles(struct ctx *c)
+run_same_image_halves(struct ctx *c, bool ordered)
 {
    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
    const VkImageLayout feedback =
@@ -1117,8 +1145,8 @@ run_same_image_disjoint_tiles(struct ctx *c)
    struct fill fill = create_fill(
       c, format, VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
 
-   /* Queue q renders half q of every cell of the one image, ordering its
-    * own render pass instances; nothing orders the two queues.
+   /* Queue q renders half q of every cell.  Both cases use the same
+    * barriers between render passes on each queue.
     */
    VkCommandBuffer work[2][2];
    for (unsigned q = 0; q < 2; ++q) {
@@ -1192,6 +1220,13 @@ run_same_image_disjoint_tiles(struct ctx *c)
             .signal_value = n,
          };
       }
+      if (ordered) {
+         /* Queue 0 already waits for the clear.  Chain queue 1 after its
+          * stores, keeping the two submitting threads concurrent.
+          */
+         s[1].wait[0] = done[0];
+         s[1].wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      }
       submit_concurrently(s);
 
       CHECK(submit(&(struct submission){
@@ -1223,6 +1258,18 @@ run_same_image_disjoint_tiles(struct ctx *c)
    return failed ? 1 : 0;
 }
 
+static int
+run_same_image_ordered_halves(struct ctx *c)
+{
+   return run_same_image_halves(c, true);
+}
+
+static int
+run_same_image_disjoint_tiles(struct ctx *c)
+{
+   return run_same_image_halves(c, false);
+}
+
 enum queue_need {
    /* Two queues of one graphics family. */
    TWO_GRAPHICS_QUEUES,
@@ -1244,6 +1291,8 @@ static const struct test_case cases[] = {
     run_layer_disjoint_queues, 200},
    {"feedback-loop-outside-area", "strict", GRAPHICS_AND_COPY_QUEUE, true,
     run_feedback_loop_outside_area, 200},
+   {"same-image-ordered-halves", "strict", TWO_GRAPHICS_QUEUES, true,
+    run_same_image_ordered_halves, 200},
    {"same-image-disjoint-tiles", "compat", TWO_GRAPHICS_QUEUES, true,
     run_same_image_disjoint_tiles, 200},
 };

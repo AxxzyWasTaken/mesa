@@ -699,6 +699,11 @@ test_boundary(void)
    struct hk_cs *as = first_cs(a), *bs = first_cs(b);
    T("adjacent splits pack", !boundary(a, b));
 
+   as->sync.usc_inval_elided = true;
+   T("usc_inval_elided tail refuses render pack",
+     !strcmp(boundary(a, b) ?: "", "usc inval needed"));
+   as->sync.usc_inval_elided = false;
+
    b->render_pack.head = false;
    T("no head refuses", boundary(a, b));
    b->render_pack.head = true;
@@ -1532,6 +1537,25 @@ test_pregfx_and_union_elision(void)
    T("driver pre_cs allowed when run_post == 0",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
                                    tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = HK_SYNC_GFX;
+   T("driver pre_cs allowed across fragment-only local tail barrier",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = 0;
+   hoist.writes_memory = true;
+   T("driver pre_cs refused after memory-writing render",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
+                                   tail_req, post_tail_req) != NULL);
+   hoist.writes_memory = false;
+   T("driver pre_cs allowed after attachment-only HK_SYNC_GFX_MEM render",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX)] = HK_SYNC_GFX;
+   T("driver pre_cs refused when earlier tail barrier orders VDM->GFX",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
+                                   tail_req, post_tail_req) != NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX)] = 0;
 
    pre->stats.calls = 1;
    pre->sync.kind = HK_SYNC_COMPUTE;

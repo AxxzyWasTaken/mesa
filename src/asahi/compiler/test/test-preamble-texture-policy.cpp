@@ -123,7 +123,7 @@ TEST(PreambleHandlePlacement, LoadBasesMoveBelowTheHandleLimit)
    }
 }
 
-TEST(PreambleTexturePolicy, AGX3CAvoidsZeroHiPackWhenPartnerIsDivergent)
+TEST(PreambleTexturePolicy, AGX3CKeepsZeroHiPackWhenPartnerIsDivergent)
 {
    for (bool divergent_partner : {false, true}) {
       SCOPED_TRACE(divergent_partner);
@@ -180,9 +180,11 @@ TEST(PreambleTexturePolicy, AGX3CAvoidsZeroHiPackWhenPartnerIsDivergent)
          }
       }
       if (divergent_partner) {
-         EXPECT_EQ(store32, 1u);
-         EXPECT_EQ(store64, 0u);
-         EXPECT_EQ(sizes[0], 10u);
+         /* AGX3C SMP can read a uniform sampler handle alongside a GPR
+          * texture handle, so keep the 64-bit handle in the preamble. */
+         EXPECT_EQ(store32, 0u);
+         EXPECT_EQ(store64, 1u);
+         EXPECT_EQ(sizes[0], 12u);
       } else {
          EXPECT_EQ(store64, 2u);
          EXPECT_EQ(sizes[0], 16u);

@@ -50,6 +50,7 @@ claim to be complete. CTS remains the authority on conformance.
 | --- | --- | --- |
 | `layer-disjoint-queues` | strict | Two queues of one family render 128 partial render areas each into different array layers of one image, submitted at the same time from two threads. Both layers must hold exactly their own colours. |
 | `feedback-loop-outside-area` | strict | Queue 0 uploads a new pattern each iteration; a graphics queue waits for it and renders the left half of every 32x32 cell in the feedback-loop layout while sampling the right half of the same image, outside the render area. The left halves must hold the inverted right halves and the right halves the upload. |
+| `same-image-ordered-halves` | strict | Queue 1 waits for the timeline signal from queue 0 before rendering the right half of each cell. Both halves must survive. |
 | `same-image-disjoint-tiles` | compat | Two queues render the left and right halves of every cell of one image with no dependency between them. Both halves must survive. |
 
 Each queue orders its own render pass instances with a barrier, because a
@@ -66,9 +67,15 @@ Submissions to two queues are made from two host threads released together.
 That makes the submissions concurrent; it does not prove that the GPU ran
 them at the same time, and the cases do not claim it.
 
+Compare `same-image-ordered-halves` with `same-image-disjoint-tiles` to
+isolate the cross-queue dependency. Both use the same commands and pixel
+checks. In the ordered case, queue 1 waits for queue 0 to finish rendering.
+In the compatibility case, both queues wait only for the initial clear.
+
 A case that needs a feature the device lacks exits 77 (`SKIP`).
-`layer-disjoint-queues` and `same-image-disjoint-tiles` need two queues in
-one graphics family. `feedback-loop-outside-area` uses a second queue of
+`layer-disjoint-queues`, `same-image-ordered-halves` and
+`same-image-disjoint-tiles` need two queues in one graphics family.
+`feedback-loop-outside-area` uses a second queue of
 another family when the graphics family has only one, with a concurrently
 shared image.
 

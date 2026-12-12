@@ -910,9 +910,19 @@ aspect_format(VkFormat fmt, VkImageAspectFlags aspect)
  * same compression class, and should roundtrip lossless (minifloat formats are
  * the unfortunate exception).
  */
-static enum pipe_format
-canonical_format_pipe(enum pipe_format fmt)
+enum pipe_format
+hk_canonical_copy_format_pipe(enum pipe_format fmt)
 {
+   /* Single-plane packed 4:2:2 formats are 2x1-blocked without an AIL pixel
+    * format entry. Map each 4- or 8-byte block to a raw integer word format
+    * so AGX2 compute meta-copies address blocks through view_denominator(). */
+   if (util_format_description(fmt)->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
+      unsigned size_B = util_format_get_blocksize(fmt);
+      assert(size_B == 4 || size_B == 8);
+
+      return size_B == 8 ? PIPE_FORMAT_R32G32_UINT : PIPE_FORMAT_R32_UINT;
+   }
+
    assert(ail_is_valid_pixel_format(fmt));
 
    if (util_format_is_compressed(fmt)) {
@@ -950,6 +960,12 @@ canonical_format_pipe(enum pipe_format fmt)
    assert(channels < ARRAY_SIZE(map) && "all valid channels handled");
    assert(map[channels] != PIPE_FORMAT_NONE && "all valid channels handled");
    return map[channels];
+}
+
+static enum pipe_format
+canonical_format_pipe(enum pipe_format fmt)
+{
+   return hk_canonical_copy_format_pipe(fmt);
 }
 
 /* An uncompressed view of a blocked image has its extent divided by the block
@@ -4636,7 +4652,33 @@ hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
-   vk_meta_resolve_rendering(&cmd->vk, &dev->meta, pRenderingInfo);
+
+   /* On AGX2, zs_emit with z = NaN discards the fragment even under
+    * AGX_ZS_FUNC_ALWAYS (the depth-NEVER side-effect workaround relies on
+    * this). When a combined D32_SFLOAT_S8_UINT pass resolves both depth and
+    * stencil in one draw, a NaN depth sample -- including an uninitialized
+    * compressed D32_SFLOAT tile -- kills the fragment and drops the stencil
+    * resolve. Split combined depth/stencil resolves on AGX2 so the stencil
+    * resolve runs without a depth export.
+    */
+   if (agx_chip_is_agx2(dev->dev.chip) &&
+       pRenderingInfo->pDepthAttachment &&
+       pRenderingInfo->pDepthAttachment->resolveMode != VK_RESOLVE_MODE_NONE &&
+       pRenderingInfo->pStencilAttachment &&
+       pRenderingInfo->pStencilAttachment->resolveMode != VK_RESOLVE_MODE_NONE) {
+      VkRenderingInfo depth_info = *pRenderingInfo;
+      depth_info.pStencilAttachment = NULL;
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, &depth_info);
+
+      VkRenderingInfo stencil_info = *pRenderingInfo;
+      stencil_info.colorAttachmentCount = 0;
+      stencil_info.pColorAttachments = NULL;
+      stencil_info.pDepthAttachment = NULL;
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, &stencil_info);
+   } else {
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, pRenderingInfo);
+   }
+
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 }
 
@@ -4683,23 +4725,54 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
    }
 }
 
-/* Several regions of one vkCmdCopyBuffer in one dispatch.
+/* Buffer copy regions in one dispatch: the regions of one vkCmdCopyBuffer
+ * call, and those of consecutive vkCmdCopyBuffer2 calls (hk_copy_pending).
  * vk_meta_copy_buffer_addresses() issues one dispatch per region; on G17P
  * each costs ~1.2-1.6 us of GPU time beyond its bytes (80 regions of 4 KiB
  * take ~100 us, the same bytes as one region ~6 us).
- * Workgroup row y copies region y; rows shorter than the widest region end
- * early. No source region of a copy command may overlap a destination region
- * (VUID-VkCopyBufferInfo2-pRegions-00117) and overlapping destinations go to
- * separate dispatches, so any order of a batch's chunks writes the same
- * bytes. Consecutive vkCmdCopyBuffer2 calls share a batch as well
- * (hk_copy_pending); a region that reads or writes bytes another region of
- * the batch writes, or writes bytes it reads, starts a new batch. */
+ *
+ * The regions are uploaded as a table (struct hk_copy_region). Each region
+ * gets the workgroups its bytes need, at 16 bytes per invocation, numbered
+ * from its wg_start; a workgroup finds its region by a binary search over
+ * wg_start. An invocation copies its 16 bytes with the widest accesses the
+ * region's addresses allow, so regions of any alignment and size share the
+ * dispatch, and the invocation holding the region's last bytes copies them
+ * one by one.
+ *
+ * No source region of a copy command may overlap a destination region
+ * (VUID-VkCopyBufferInfo2-pRegions-00117). A region that reads or writes
+ * bytes another region of the batch writes, or writes bytes it reads, starts
+ * a new batch (hk_copy_batch_conflicts()), so any order of a batch's
+ * invocations writes the same bytes. */
 struct hk_meta_copy_batch_key {
    enum hk_meta_object_key_type key_type;
-   uint32_t chunk_size;
 };
-static_assert(sizeof(struct hk_meta_copy_batch_info) <= HK_MAX_PUSH_SIZE,
-              "copy batch push data must fit the push constants");
+
+struct hk_meta_copy_batch_push {
+   uint64_t regions;
+   uint32_t count;
+};
+
+static_assert((HK_COPY_BATCH_REGIONS & (HK_COPY_BATCH_REGIONS - 1)) == 0,
+              "the region search halves the table");
+
+static nir_def *
+load_copy_region(nir_builder *b, nir_def *region, unsigned field,
+                 unsigned bit_size)
+{
+   return nir_load_global_constant(b, 1, bit_size,
+                                   nir_iadd_imm(b, region, field),
+                                   .align_mul = bit_size / 8);
+}
+
+static void
+copy_16B(nir_builder *b, nir_def *src, nir_def *dst, unsigned align)
+{
+   /* The backend splits the access to what the alignment allows
+    * (mem_access_size_align_cb()). */
+   nir_def *data = nir_load_global(b, 4, 32, src, .align_mul = align);
+   nir_store_global(b, data, dst, .align_mul = align);
+}
 
 static nir_shader *
 build_copy_batch_shader(const struct hk_device *dev,
@@ -4707,39 +4780,85 @@ build_copy_batch_shader(const struct hk_device *dev,
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
                                                   "hk-meta-copy-batch");
+   const uint32_t wg_size = vk_meta_buffer_access_wg_size(&dev->meta, 16);
 
-   b.shader->info.workgroup_size[0] =
-      vk_meta_buffer_access_wg_size(&dev->meta, key->chunk_size);
+   b.shader->info.workgroup_size[0] = wg_size;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
 
-   assert(util_is_power_of_two_nonzero(key->chunk_size));
-   const uint32_t bit_size = key->chunk_size <= 4 ? key->chunk_size * 8 : 32;
-   const uint32_t components = key->chunk_size <= 4 ? 1 : key->chunk_size / 4;
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *table = nir_load_push_constant(
+      &b, 1, 64, zero, .base = offsetof(struct hk_meta_copy_batch_push, regions));
+   nir_def *count = nir_load_push_constant(
+      &b, 1, 32, zero, .base = offsetof(struct hk_meta_copy_batch_push, count));
+   nir_def *wg = nir_channel(&b, nir_load_workgroup_id(&b), 0);
 
-   nir_def *global_id = nir_load_global_invocation_id(&b, 32);
-   nir_def *region = nir_channel(&b, nir_load_workgroup_id(&b), 1);
-   nir_def *offset32 =
-      nir_imul_imm(&b, nir_channel(&b, global_id, 0), key->chunk_size);
-   nir_def *size = nir_load_push_constant(
-      &b, 1, 32, nir_imul_imm(&b, region, sizeof(uint32_t)),
-      .base = offsetof(struct hk_meta_copy_batch_info, size));
+   /* The last region whose first workgroup is at most this one: k ends as
+    * the number of regions after the first with wg_start <= wg. Uniform
+    * across the workgroup, without a loop. */
+   nir_def *k = zero;
+   for (uint32_t step = HK_COPY_BATCH_REGIONS / 2; step; step /= 2) {
+      nir_def *next = nir_iadd_imm(&b, k, step);
+      nir_def *idx = nir_umin(&b, next, nir_iadd_imm(&b, count, -1));
+      nir_def *region = nir_iadd(
+         &b, table,
+         nir_u2u64(&b, nir_imul_imm(&b, idx, sizeof(struct hk_copy_region))));
+      nir_def *start = load_copy_region(
+         &b, region, offsetof(struct hk_copy_region, wg_start), 32);
+      k = nir_bcsel(&b, nir_iand(&b, nir_ult(&b, next, count),
+                                 nir_uge(&b, wg, start)),
+                    next, k);
+   }
 
-   nir_push_if(&b, nir_ult(&b, offset32, size));
+   nir_def *region = nir_iadd(
+      &b, table, nir_u2u64(&b, nir_imul_imm(&b, k, sizeof(struct hk_copy_region))));
+   nir_def *src = load_copy_region(&b, region,
+                                   offsetof(struct hk_copy_region, src), 64);
+   nir_def *dst = load_copy_region(&b, region,
+                                   offsetof(struct hk_copy_region, dst), 64);
+   nir_def *size = load_copy_region(&b, region,
+                                    offsetof(struct hk_copy_region, size), 32);
+   nir_def *wg_start = load_copy_region(
+      &b, region, offsetof(struct hk_copy_region, wg_start), 32);
+
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *offset = nir_imul_imm(
+      &b, nir_iadd(&b, nir_imul_imm(&b, nir_isub(&b, wg, wg_start), wg_size),
+                   lid),
+      16);
+
+   nir_push_if(&b, nir_ult(&b, offset, size));
    {
-      nir_def *addr_offset = nir_imul_imm(&b, region, sizeof(uint64_t));
-      nir_def *src_addr = nir_load_push_constant(
-         &b, 1, 64, addr_offset,
-         .base = offsetof(struct hk_meta_copy_batch_info, src_addr));
-      nir_def *dst_addr = nir_load_push_constant(
-         &b, 1, 64, addr_offset,
-         .base = offsetof(struct hk_meta_copy_batch_info, dst_addr));
-      nir_def *offset = nir_u2u64(&b, offset32);
-      nir_def *data = nir_load_global(&b, components, bit_size,
-                                      nir_iadd(&b, src_addr, offset),
-                                      .align_mul = key->chunk_size);
-      nir_store_global(&b, data, nir_iadd(&b, dst_addr, offset),
-                       .align_mul = key->chunk_size);
+      nir_def *src_addr = nir_iadd(&b, src, nir_u2u64(&b, offset));
+      nir_def *dst_addr = nir_iadd(&b, dst, nir_u2u64(&b, offset));
+      nir_def *bytes = nir_isub(&b, size, offset);
+      nir_def *align = nir_u2u32(&b, nir_ior(&b, src, dst));
+
+      nir_push_if(&b, nir_uge_imm(&b, bytes, 16));
+      {
+         nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, align, 15), 0));
+         copy_16B(&b, src_addr, dst_addr, 16);
+         nir_push_else(&b, NULL);
+         nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, align, 3), 0));
+         copy_16B(&b, src_addr, dst_addr, 4);
+         nir_push_else(&b, NULL);
+         copy_16B(&b, src_addr, dst_addr, 1);
+         nir_pop_if(&b, NULL);
+         nir_pop_if(&b, NULL);
+      }
+      nir_push_else(&b, NULL);
+      {
+         /* The region's last bytes, fewer than 16. */
+         for (unsigned i = 0; i < 15; ++i) {
+            nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, i), bytes));
+            nir_def *byte = nir_load_global(&b, 1, 8, nir_iadd_imm(&b, src_addr, i),
+                                            .align_mul = 1);
+            nir_store_global(&b, byte, nir_iadd_imm(&b, dst_addr, i),
+                             .align_mul = 1);
+            nir_pop_if(&b, NULL);
+         }
+      }
+      nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
    return b.shader;
@@ -4753,7 +4872,7 @@ get_copy_batch_pipeline(struct hk_device *dev,
    const VkPushConstantRange push_range = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
       .offset = 0,
-      .size = sizeof(struct hk_meta_copy_batch_info),
+      .size = sizeof(struct hk_meta_copy_batch_push),
    };
    VkResult result = vk_meta_get_pipeline_layout(
       &dev->vk, &dev->meta, NULL, &push_range, key, sizeof(*key), layout_out);
@@ -4787,48 +4906,52 @@ get_copy_batch_pipeline(struct hk_device *dev,
    return result;
 }
 
-static uint32_t
-hk_copy_chunk_size(uint64_t src, uint64_t dst, uint64_t size)
-{
-   /* As vk_meta_copy_buffer_addresses(): the largest power of two dividing
-    * both addresses and the size, at most a uvec4. */
-   return MIN2(16, 1u << (ffsll(src | dst | size) - 1));
-}
-
 static void
 hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint32_t count = batch->count, groups = batch->groups;
 
-   if (batch->count == 1) {
-      vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta,
-                                    batch->info.src_addr[0],
-                                    batch->info.dst_addr[0],
-                                    batch->info.size[0]);
-   } else if (batch->count > 1) {
-      const struct hk_meta_copy_batch_key key = {
-         .key_type = HK_META_OBJECT_KEY_BUFFER_COPY_BATCH,
-         .chunk_size = batch->chunk_size,
-      };
-      VkPipelineLayout layout;
-      VkPipeline pipeline;
-      VkResult result = get_copy_batch_pipeline(dev, &key, &layout, &pipeline);
-      if (unlikely(result != VK_SUCCESS)) {
-         vk_command_buffer_set_error(&cmd->vk, result);
-      } else {
-         const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
-         VkCommandBuffer command_buffer = vk_command_buffer_to_handle(&cmd->vk);
-         disp->CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                               pipeline);
-         disp->CmdPushConstants(command_buffer, layout,
-                                VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                sizeof(batch->info), &batch->info);
-         disp->CmdDispatch(command_buffer, batch->max_groups, batch->count, 1);
-      }
+   *batch = (struct hk_copy_batch){0};
+   if (!count)
+      return;
+
+   /* A lone region needs no table. */
+   if (count == 1) {
+      const struct hk_copy_region *r = &cmd->copy_regions[0];
+      vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, r->src, r->dst,
+                                    r->size);
+      return;
    }
-   batch->count = 0;
-   batch->max_groups = 0;
-   batch->groups = 0;
+
+   const struct hk_meta_copy_batch_key key = {
+      .key_type = HK_META_OBJECT_KEY_BUFFER_COPY_BATCH,
+   };
+   const struct hk_meta_copy_batch_push push = {
+      .regions = hk_pool_upload(cmd, cmd->copy_regions,
+                                count * sizeof(struct hk_copy_region), 8),
+      .count = count,
+   };
+   if (unlikely(!push.regions)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   VkResult result = get_copy_batch_pipeline(dev, &key, &layout, &pipeline);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkCommandBuffer command_buffer = vk_command_buffer_to_handle(&cmd->vk);
+   disp->CmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         pipeline);
+   disp->CmdPushConstants(command_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(push), &push);
+   disp->CmdDispatch(command_buffer, groups, 1, 1);
 }
 
 static inline bool
@@ -4837,46 +4960,77 @@ hk_ranges_overlap(uint64_t a, uint64_t b, uint64_t size_a, uint64_t size_b)
    return a < b + size_b && b < a + size_a;
 }
 
+/* A region whose bytes overlap the batch's bounds is checked against each
+ * queued region while the batch holds at most this many; past it the
+ * region starts a new batch, keeping the check's cost per region bounded. */
+#define HK_COPY_BATCH_SCAN 256
+
 /* The region writes bytes a queued region reads or writes, or reads bytes a
  * queued region writes: the two must stay in order. */
 static bool
-hk_copy_batch_conflicts(const struct hk_copy_batch *batch, uint64_t src,
+hk_copy_batch_conflicts(const struct hk_cmd_buffer *cmd,
+                        const struct hk_copy_batch *batch, uint64_t src,
                         uint64_t dst, uint64_t size)
 {
+   if (!hk_ranges_overlap(dst, batch->dst_lo, size,
+                          batch->dst_hi - batch->dst_lo) &&
+       !hk_ranges_overlap(src, batch->dst_lo, size,
+                          batch->dst_hi - batch->dst_lo) &&
+       !hk_ranges_overlap(dst, batch->src_lo, size,
+                          batch->src_hi - batch->src_lo))
+      return false;
+
+   if (batch->count > HK_COPY_BATCH_SCAN)
+      return true;
+
    for (unsigned i = 0; i < batch->count; i++) {
-      const uint64_t qsrc = batch->info.src_addr[i];
-      const uint64_t qdst = batch->info.dst_addr[i];
-      const uint64_t qsize = batch->info.size[i];
-      if (hk_ranges_overlap(dst, qdst, size, qsize) ||
-          hk_ranges_overlap(src, qdst, size, qsize) ||
-          hk_ranges_overlap(dst, qsrc, size, qsize))
+      const struct hk_copy_region *q = &cmd->copy_regions[i];
+      if (hk_ranges_overlap(dst, q->dst, size, q->size) ||
+          hk_ranges_overlap(src, q->dst, size, q->size) ||
+          hk_ranges_overlap(dst, q->src, size, q->size))
          return true;
    }
    return false;
 }
 
-/* The region can join the open batch: it has the batch's chunk size, does
- * not conflict with a queued region (so overlapping regions keep their
- * order) and the batch stays dense: the launched workgroups (widest region
- * times the rows) at most twice the ones that copy, plus one 64-group row of
- * slack (empty groups cost ~2 ns each). */
+static uint32_t
+hk_copy_groups(const struct hk_cmd_buffer *cmd, uint64_t size)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   return DIV_ROUND_UP(size, vk_meta_buffer_access_wg_size(&dev->meta, 16) * 16);
+}
+
+/* The region can join the open batch: the table and the dispatch have room
+ * and it does not conflict with a queued region, so overlapping regions keep
+ * their order. */
 static bool
-hk_copy_batch_fits(const struct hk_device *dev,
+hk_copy_batch_fits(const struct hk_cmd_buffer *cmd,
                    const struct hk_copy_batch *batch, uint64_t src,
                    uint64_t dst, uint64_t size)
 {
-   if (!batch->count)
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   return !batch->count ||
+          (batch->count < HK_COPY_BATCH_REGIONS &&
+           (uint64_t)batch->groups + hk_copy_groups(cmd, size) <=
+              dev->vk.physical->properties.maxComputeWorkGroupCount[0] &&
+           !hk_copy_batch_conflicts(cmd, batch, src, dst, size));
+}
+
+/* Larger regions gain nothing from a batch: vk_meta copies them. This keeps
+ * the shader's 32-bit offsets from wrapping. */
+#define HK_COPY_BATCH_MAX_SIZE (1u << 30)
+
+/* The batch region table, allocated with the first batched region. If the
+ * allocation fails, callers copy each region on its own instead. */
+static bool
+hk_copy_regions_alloc(struct hk_cmd_buffer *cmd)
+{
+   if (likely(cmd->copy_regions))
       return true;
 
-   const uint32_t chunk_size = hk_copy_chunk_size(src, dst, size);
-   const uint64_t bytes_per_group =
-      vk_meta_buffer_access_wg_size(&dev->meta, chunk_size) * chunk_size;
-   const uint64_t groups = DIV_ROUND_UP(size, bytes_per_group);
-   const uint64_t max_groups = MAX2(batch->max_groups, groups);
-   return chunk_size == batch->chunk_size &&
-          batch->count < HK_COPY_BATCH_REGIONS &&
-          max_groups * (batch->count + 1) <= 2 * (batch->groups + groups) + 64 &&
-          !hk_copy_batch_conflicts(batch, src, dst, size);
+   cmd->copy_regions =
+      malloc(HK_COPY_BATCH_REGIONS * sizeof(struct hk_copy_region));
+   return cmd->copy_regions != NULL;
 }
 
 /* Queues one region, dispatching the open batch first when the region
@@ -4890,30 +5044,37 @@ hk_copy_batch_add(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch,
    if (!size)
       return;
 
-   if (size > (1ull << 30)) {
-      /* Large regions gain nothing from batching and keep the shader's
-       * 32-bit offsets far from wrapping: vk_meta copies them (in several
-       * dispatches if needed). */
+   /* Every batch keeps its regions in the command buffer's table: one
+    * other than the queue's is only built while the queue is empty. */
+   assert(batch == &cmd->copy_pending.batch || !cmd->copy_pending.batch.count);
+   if (size > HK_COPY_BATCH_MAX_SIZE || !hk_copy_regions_alloc(cmd)) {
       hk_copy_batch_flush(cmd, batch);
       vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, src, dst, size);
       return;
    }
 
-   const uint32_t chunk_size = hk_copy_chunk_size(src, dst, size);
-   const uint64_t bytes_per_group =
-      vk_meta_buffer_access_wg_size(&dev->meta, chunk_size) * chunk_size;
-   const uint64_t groups = DIV_ROUND_UP(size, bytes_per_group);
-
-   if (!hk_copy_batch_fits(dev, batch, src, dst, size))
+   if (!hk_copy_batch_fits(cmd, batch, src, dst, size))
       hk_copy_batch_flush(cmd, batch);
 
    const uint32_t i = batch->count++;
-   batch->chunk_size = chunk_size;
-   batch->info.src_addr[i] = src;
-   batch->info.dst_addr[i] = dst;
-   batch->info.size[i] = size;
-   batch->max_groups = MAX2(batch->max_groups, groups);
-   batch->groups += groups;
+   cmd->copy_regions[i] = (struct hk_copy_region){
+      .src = src,
+      .dst = dst,
+      .size = size,
+      .wg_start = batch->groups,
+   };
+   batch->groups += hk_copy_groups(cmd, size);
+   if (!i) {
+      batch->src_lo = src;
+      batch->src_hi = src + size;
+      batch->dst_lo = dst;
+      batch->dst_hi = dst + size;
+   } else {
+      batch->src_lo = MIN2(batch->src_lo, src);
+      batch->src_hi = MAX2(batch->src_hi, src + size);
+      batch->dst_lo = MIN2(batch->dst_lo, dst);
+      batch->dst_hi = MAX2(batch->dst_hi, dst + size);
+   }
 }
 
 static bool
@@ -4925,7 +5086,8 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 {
    const struct hk_physical_device *pdev =
       (const struct hk_physical_device *)dev->vk.physical;
-   if (!agx_chip_native_or_m5(dev->dev.chip) || buffer->va ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
+       buffer->va ||
        size < min_size || ((address | offset | size) & 15) ||
        !address || size > UINT64_MAX - address ||
        size / 16 > pdev->vk.properties.maxTexelBufferElements)
@@ -5162,7 +5324,7 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
       VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
       struct hk_meta_save save;
@@ -8486,7 +8648,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                              const VkCopyImageInfo2 *info)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_m5(dev->dev.chip) || info->regionCount == 0 ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0 ||
        src->vk.image_type != dst->vk.image_type ||
        src->vk.samples != dst->vk.samples ||
        src->vk.mip_levels != dst->vk.mip_levels ||
@@ -8858,9 +9020,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
          continue;
       const uint8_t p = spans[i].plane;
       /* Large full-plane spans (e.g. D32 16 MiB + S8 4 MiB) saturate the GPU
-       * on their own; flushing them individually uses the single-region 128-bit
-       * copy kernel and avoids hk_copy_batch's max_groups * count wasted
-       * threads across mismatched plane sizes. */
+       * on their own and are copied individually. */
       if (spans[i].size >= (1u << 20)) {
          if (batch.count) {
             hk_copy_batch_flush(cmd, &batch);
@@ -9502,7 +9662,7 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       /* VK_WHOLE_SIZE fills only complete 32-bit words. */
       VkDeviceSize size =
          vk_buffer_range(&buffer->vk, dstOffset, dstRange) & ~(VkDeviceSize)3;
@@ -9852,7 +10012,7 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
               pending.crossed_barrier ? ", across a transfer barrier" : "");
 
    /* As hk_CmdCopyBuffer2() would for one call writing every destination. */
-   hk_sync_xfer_begin_dst(cmd, pending.dst_lo, pending.dst_hi,
+   hk_sync_xfer_begin_dst(cmd, pending.batch.dst_lo, pending.batch.dst_hi,
                           pending.device_address);
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -9886,17 +10046,9 @@ hk_copy_pending_add(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
 
    if (!size)
       return;
-   if (!hk_copy_batch_fits(hk_cmd_buffer_device(cmd), &p->batch, src, dst,
-                           size))
+   if (!hk_copy_batch_fits(cmd, &p->batch, src, dst, size))
       hk_copy_pending_flush(cmd);
 
-   if (!p->batch.count) {
-      p->dst_lo = dst;
-      p->dst_hi = dst + size;
-   } else {
-      p->dst_lo = MIN2(p->dst_lo, dst);
-      p->dst_hi = MAX2(p->dst_hi, dst + size);
-   }
    p->device_address |= device_address;
    /* An empty batch takes any region of at most HK_COPY_QUEUE_MAX_SIZE
     * without dispatching. */
@@ -9929,11 +10081,12 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info)
    VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
    VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
 
-   if (!agx_chip_native_or_m5(dev->dev.chip) || cmd->in_meta ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
        cmd->state.deferred_clear_count || info->regionCount != 1 ||
        info->pRegions[0].size > HK_COPY_QUEUE_MAX_SIZE ||
        !hk_copy_buffer_has_one_address(src_buffer) ||
-       !hk_copy_buffer_has_one_address(dst_buffer))
+       !hk_copy_buffer_has_one_address(dst_buffer) ||
+       !hk_copy_regions_alloc(cmd))
       return false;
 
    /* As hk_xfer_begin_buffer() */
@@ -9941,21 +10094,11 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info)
       (dst_buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
       dst_buffer->va;
 
-   VkBufferCopy2 region = info->pRegions[0];
-   uint64_t src = hk_buffer_address_rw(src_buffer, region.srcOffset);
-   uint64_t dst = vk_meta_buffer_address(&dev->vk, info->dstBuffer,
-                                         region.dstOffset, region.size);
-   /* The aligned 16-byte bulk and its scalar tail, as
-    * hk_xfer_copybuffer2(). */
-   if (region.size > 16 && ((src | dst) & 15) == 0 &&
-       (region.size & 15) != 0) {
-      const VkDeviceSize tail = region.size & 15;
-      hk_copy_pending_add(cmd, src, dst, region.size - tail, device_address);
-      src += region.size - tail;
-      dst += region.size - tail;
-      region.size = tail;
-   }
-   hk_copy_pending_add(cmd, src, dst, region.size, device_address);
+   const VkBufferCopy2 *region = &info->pRegions[0];
+   hk_copy_pending_add(cmd, hk_buffer_address_rw(src_buffer, region->srcOffset),
+                       vk_meta_buffer_address(&dev->vk, info->dstBuffer,
+                                              region->dstOffset, region->size),
+                       region->size, device_address);
    return true;
 }
 
