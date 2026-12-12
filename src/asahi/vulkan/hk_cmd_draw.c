@@ -19035,7 +19035,8 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                 uint32_t *alloc_B)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_g17_m5(dev->dev.chip) || cmd->uses_heap ||
+   if ((!agx_chip_g17_m5(dev->dev.chip) && dev->dev.chip != AGX_CHIP_G18G) ||
+       cmd->uses_heap ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
        (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq) ||
        draw->index_buffer_range_B > HK_ROBUST_INDEX_INLINE_MAX_B)
@@ -19998,10 +19999,11 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Only on the AGX3C/HAL300 helper dispatch path
-    * (hk_dispatch_precomp_m5()): the stream window and native queue handling
-    * below are that path's. The other paths keep a launch per draw. */
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   /* On the HAL300 helper dispatch paths (M5 hk_dispatch_precomp_m5() and
+    * G18G hk_dispatch_precomp()): the stream window and pre-graphics batching
+    * below launch up to 64 repairs in one libagx_draw_robust_index_jobs
+    * dispatch. Other paths keep a launch per draw. */
+   if (!agx_chip_g17_m5(dev->dev.chip) && dev->dev.chip != AGX_CHIP_G18G)
       return false;
 
    if (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq)
