@@ -792,6 +792,10 @@ test_visible_completion_feature(void)
       {17, 'S', 1, DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL |
                       DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, true},
       {18, 'G', 1, DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, true},
+      {18, 'G', 1, 0, false},
+      {18, 'G', 1, DRM_AURORA_FEAT_COMPUTE_RESOURCES, false},
+      /* Synthetic GET_INFO reply with firmware waits on two dies. */
+      {17, 'D', 2, DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION, true},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
