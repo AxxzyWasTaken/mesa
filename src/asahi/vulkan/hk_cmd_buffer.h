@@ -33,6 +33,7 @@
 #include "asahi/lib/agx_va_runtime_hole.h"
 #include "asahi/libagx/query.h"
 #include "hk_query_oq.h"
+#include "hk_query_pool.h"
 
 #include "hk_private.h"
 #include "hk_barrier.h"
@@ -519,6 +520,23 @@ hk_root_matches_for_fragment(const struct hk_root_descriptor_table *a,
    return hk_root_span_matches(ab, a_lim, bb, b_lim, at, sizeof(*a));
 }
 
+/* Per-line stipple setup writes one uint2 (8-byte) record per primitive.
+ * Pool allocations and GPU heap reservations are bounded by 32-bit byte
+ * counts, so draws with 2^29 or more lines cannot be represented. */
+#define HK_LINE_STIPPLE_RECORD_SIZE_B 8u
+
+static inline bool
+hk_line_stipple_table_size_B(uint32_t prims_per_inst, uint32_t inst_count,
+                             uint32_t *size_B_out)
+{
+   const uint64_t total_prims = (uint64_t)prims_per_inst * inst_count;
+   if (total_prims > UINT32_MAX / HK_LINE_STIPPLE_RECORD_SIZE_B)
+      return false;
+
+   *size_B_out = (uint32_t)(total_prims * HK_LINE_STIPPLE_RECORD_SIZE_B);
+   return true;
+}
+
 /* Whether two roots agree on their push-constant bytes. */
 static inline bool
 hk_root_matches_push(const struct hk_root_descriptor_table *a, size_t a_size,
@@ -712,6 +730,16 @@ struct hk_descriptor_state {
    /* Bitmask of 32-bit push-constant DWORDs written in this command buffer. */
    uint64_t push_written_dwords;
 };
+
+/* Snapshot a descriptor-table byte slice for G18G compute texture/sampler
+ * table materialization (agx3_g18_tables). Supports ordinary bound sets
+ * (excluding update-after-bind) and inline push descriptor sets; refuses
+ * descriptor-buffer sets whose memory may change after recording. */
+bool hk_g18g_descriptor_set_slice(enum agx_chip chip,
+                                  const struct hk_descriptor_state *descriptors,
+                                  unsigned set_idx, uint32_t offset_B,
+                                  uint32_t size_B, const uint8_t **out_ptr,
+                                  bool *out_native_sampler_indices);
 
 /* Reset a descriptor state whose unwritten regions are still zero:
  * - root.dynamic_buffers[dynamic_buffer_end..] (dynamic_buffer_end is monotonic)
@@ -2600,7 +2628,7 @@ struct hk_cs {
    struct agx_ppp_hal300_graphics_fields m5_ppp_emitted;
    struct agx_ppp_hal300_graphics_core m5_ppp_emitted_state;
 
-   /* The render_resources entry the last draw matched or appended; guarded by
+   /* The last render resource key or full mesh record, guarded by
     * m5_render_resources_last_size above. */
    uint8_t m5_render_resources_last[3 * sizeof(struct drm_asahi_render_program_v2)];
 
@@ -2649,6 +2677,39 @@ struct hk_cs {
    struct util_dynarray pending_indirect;
    struct util_dynarray scissor, depth_bias;
 };
+
+/* The size distinguishes the ordinary draw key from a complete mesh tuple.
+ * On stream reuse it is zero even if the previous bytes are still present.
+ */
+static inline bool
+hk_m5_update_render_resource_key(struct hk_cs *cs, const void *key, size_t size)
+{
+   assert(size <= sizeof(cs->m5_render_resources_last));
+   if (cs->m5_render_resources_last_size == size &&
+       !memcmp(cs->m5_render_resources_last, key, size))
+      return true;
+
+   memcpy(cs->m5_render_resources_last, key, size);
+   cs->m5_render_resources_last_size = size;
+   return false;
+}
+
+static inline bool
+hk_m5_repeated_draw_resources(struct hk_cs *cs, bool v2, uint32_t vertex,
+                              uint32_t secondary, uint32_t fragment)
+{
+   /* These are all the varying fields of the two non-mesh records, plus
+    * their layout. Keep this in sync with hk_m5_note_render_resources_slow.
+    */
+   const uint32_t key[] = {
+      vertex, secondary, fragment, cs->tile_resources.threadgroup_bytes,
+      cs->tile_resources.imageblock_bytes, cs->tile_resources.multisample_bytes,
+      v2,
+   };
+   static_assert(sizeof(key) < 3 * sizeof(struct drm_asahi_render_program_v2),
+                 "draw keys and mesh records must differ in size");
+   return hk_m5_update_render_resource_key(cs, key, sizeof(key));
+}
 
 struct hk_g17p_pending_indirect {
    struct agx3_compute_program launch;
@@ -3167,6 +3228,8 @@ struct hk_g17p_compute_launch_cache {
    uint64_t root_ptr;
    uint64_t texture_pointers;
    uint64_t non_push_generation;
+   uint64_t g18_cache_instance_id;
+   uint64_t g18_entry_gen;
    struct agx3_compute_program launch;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
@@ -3284,30 +3347,32 @@ struct hk_ioto_arena {
 
 #define HK_MAX_DEFERRED_CLEARS 8
 
-/* Several buffer copy regions in one compute dispatch (hk_cmd_meta.c). */
-#define HK_COPY_BATCH_REGIONS 10
+/* Buffer copy regions dispatched together (hk_cmd_meta.c). The regions
+ * live in hk_cmd_buffer::copy_regions and are uploaded as one table when the
+ * batch is dispatched. A bound on the table's size, not a tuned value. */
+#define HK_COPY_BATCH_REGIONS 1024
 
-struct hk_meta_copy_batch_info {
-   uint64_t src_addr[HK_COPY_BATCH_REGIONS];
-   uint64_t dst_addr[HK_COPY_BATCH_REGIONS];
-   uint32_t size[HK_COPY_BATCH_REGIONS];
+/* One region of the table; wg_start is the batch's first workgroup copying
+ * it. */
+struct hk_copy_region {
+   uint64_t src, dst;
+   uint32_t size, wg_start;
 };
 
+/* The batch's regions and workgroups, and the bounds of the bytes they read
+ * and write for the conflict check. */
 struct hk_copy_batch {
-   struct hk_meta_copy_batch_info info;
    uint32_t count;
-   uint32_t chunk_size;
-   uint32_t max_groups;
-   uint64_t groups;
+   uint32_t groups;
+   uint64_t src_lo, src_hi;
+   uint64_t dst_lo, dst_hi;
 };
 
 /* The copy batch of the vkCmdCopyBuffer2 calls recorded since the last
- * command that may observe them. dst_lo/dst_hi bound the destinations for
- * the transfer write tracking; crossed_barrier is set once a transfer-only
- * barrier was recorded after some of the regions. */
+ * command that may observe them; crossed_barrier is set once a
+ * transfer-only barrier was recorded after some of the regions. */
 struct hk_copy_pending {
    struct hk_copy_batch batch;
-   uint64_t dst_lo, dst_hi;
    bool device_address;
    bool crossed_barrier;
 };
@@ -3610,6 +3675,14 @@ struct hk_cmd_buffer {
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;
 
+   /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
+    * spec-strict host-side elision when a submission holds only pure timestamp
+    * resets and no in-flight GPU work overlaps them. */
+#define HK_CMD_TS_QRESET_INLINE 8u
+   struct hk_ts_query_reset ts_qreset_inline[HK_CMD_TS_QRESET_INLINE];
+   uint8_t ts_qreset_inline_count;
+   bool ts_qreset_overflow;
+
    /* Segment counters this command buffer owns (uint16_t), and the additions
     * not yet recorded (uint32_t, destination | source << 16). */
    struct util_dynarray oq_segments;
@@ -3655,6 +3728,9 @@ struct hk_cmd_buffer {
    bool uses_heap;
    bool heap_slot_assigned;
    uint8_t heap_slot;
+   /* Bytes reserved from the command buffer pool for non-heap robust-index
+    * fallback scratch buffers (hk_queue_robust_index()). */
+   uint32_t robust_index_inline_used_B;
    /* Geometry heap ring slots this recording leases, one bit per slot,
     * returned by hk_cmd_release_heap_slots() on reset or free. */
    uint8_t heap_leased;
@@ -3669,6 +3745,8 @@ struct hk_cmd_buffer {
    /* Buffer copy regions recorded but not yet dispatched, so consecutive
     * vkCmdCopyBuffer2 calls share one copy dispatch (hk_cmd_meta.c). */
    struct hk_copy_pending copy_pending;
+   /* HK_COPY_BATCH_REGIONS entries, allocated on the first batched copy. */
+   struct hk_copy_region *copy_regions;
 
    /* Owned BOs and retained references needed by recorded commands. */
    struct util_dynarray large_bos;

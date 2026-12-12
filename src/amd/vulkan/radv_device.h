@@ -85,6 +85,9 @@ struct radv_meta_state {
     */
    mtx_t mtx;
 
+   /* Memory of MSRTSS transient images shared by suspended render passes, protected by mtx. */
+   struct util_dynarray msrtss_transient_memory;
+
    struct {
       struct vk_acceleration_structure_build_ops build_ops;
       struct vk_acceleration_structure_build_args build_args;
@@ -214,6 +217,9 @@ struct radv_device {
    struct ac_sqtt sqtt;
    bool sqtt_enabled;
    bool sqtt_triggered;
+
+   simple_mtx_t sqtt_correlations_mtx;
+   struct hash_table_u64 *sqtt_correlations; /* API PSO hash -> set of correlated code objects */
 
    VkCommandBuffer sqtt_start_cmdbuf[2];
    VkCommandBuffer sqtt_stop_cmdbuf[2];

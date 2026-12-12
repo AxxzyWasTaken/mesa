@@ -116,7 +116,7 @@ TEST(AGX2Cmat, LowerWidensBf16AndKeepsF16Accum)
 
    for (const auto &tc : cases) {
       nir_shader *nir = build_cmat_muladd_shader(tc.ab, tc.c, 32);
-      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, true, false));
+      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, true, false, false));
       nir_validate_shader(nir, "after agx_nir_lower_cmat");
 
       unsigned muladds = 0;
@@ -161,7 +161,7 @@ TEST(AGX2Cmat, CompileAllAdvertised8x8Shapes)
 
    for (const auto &shape : shapes) {
       nir_shader *nir = build_cmat_muladd_shader(shape.ab, shape.c, 32);
-      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, true, false));
+      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, true, false, false));
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
                nir_address_format_64bit_global);
       agx_preprocess_nir(nir);
@@ -351,7 +351,7 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
    /* Robust mode: scalar 16-bit element loads + 64-bit offset overflow guard. */
    nir_shader *robust = build_cmat_ssbo_load_store_shader(
       16, 16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, 32);
-   ASSERT_TRUE(agx_nir_lower_cmat(robust, false, false, true));
+   ASSERT_TRUE(agx_nir_lower_cmat(robust, false, false, true, true));
    nir_validate_shader(robust, "after agx_nir_lower_cmat robust");
 
    unsigned deref_offsets = 0;
@@ -403,7 +403,7 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
     * overhead and lowers cleanly through bounded explicit IO. */
    nir_shader *fast = build_cmat_ssbo_load_store_shader(
       16, 16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, 32);
-   ASSERT_TRUE(agx_nir_lower_cmat(fast, false, false, false));
+   ASSERT_TRUE(agx_nir_lower_cmat(fast, false, false, true, false));
    nir_validate_shader(fast, "after agx_nir_lower_cmat fast");
 
    unsigned fast_deref_offsets = 0;
@@ -449,6 +449,62 @@ TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
    }
    EXPECT_GT(fast_bounded_u32_loads, 0u);
    ralloc_free(fast);
+
+   glsl_type_singleton_decref();
+}
+
+/* Without the 16x16 GEMM (four 8x8 tiles), robust access still bounds-checks
+ * each element: scalar 16-bit loads and stores behind the overflow guard. */
+TEST(AGX2Cmat, RobustSSBOTiled16LoadsScalar)
+{
+   glsl_type_singleton_init_or_ref();
+
+   nir_shader *nir = build_cmat_ssbo_load_store_shader(
+      16, 16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, 32);
+   ASSERT_TRUE(agx_nir_lower_cmat(nir, true, false, false, true));
+   nir_validate_shader(nir, "after agx_nir_lower_cmat robust tiled16");
+
+   unsigned deref_offsets = 0, stores = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_deref_buffer_offset)
+               ++deref_offsets;
+            if (intr->intrinsic == nir_intrinsic_store_deref &&
+                nir_deref_mode_is(nir_src_as_deref(intr->src[0]),
+                                  nir_var_mem_ssbo)) {
+               ++stores;
+               EXPECT_EQ(intr->src[1].ssa->num_components, 1u);
+            }
+         }
+      }
+   }
+   EXPECT_EQ(deref_offsets, 16u);
+   EXPECT_EQ(stores, 8u);
+
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+            nir_address_format_64bit_bounded_global);
+   nir_validate_shader(nir, "after explicit io robust tiled16");
+
+   unsigned loads = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_global_bounded) {
+               ++loads;
+               EXPECT_EQ(nir_instr_as_intrinsic(instr)->def.num_components, 1u);
+               EXPECT_EQ(nir_instr_as_intrinsic(instr)->def.bit_size, 16u);
+            }
+         }
+      }
+   }
+   EXPECT_EQ(loads, 8u);
+   ralloc_free(nir);
 
    glsl_type_singleton_decref();
 }

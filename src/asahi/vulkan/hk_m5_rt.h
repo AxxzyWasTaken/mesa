@@ -122,6 +122,18 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 #define HK_M5_RT_CAND_IS_AABB       (1u << 1)
 #define HK_M5_RT_CAND_OPAQUE        (1u << 2)
 
+/* Triangle hits pack the 64-byte-aligned 48-bit leaf record address plus the
+ * triangle-B selector bit (43 bits total) into the unused upper bits of s10's
+ * c1 vector ({geom, cflags, inst_lo, inst_hi}) without enlarging s10:
+ *   - c1.y bits [31:6]: leaf_va[31:6] (bits [5:0] are zero), bit [5]: tri_b
+ *   - c1.w bits [31:16]: leaf_va[47:32] (inst_va is 48-bit, bits [15:0] only)
+ * c1.y bits [2:0] retain HK_M5_RT_CAND_*. */
+#define HK_M5_RT_S10_LEAF_TRI_B     (1u << 5)
+#define HK_M5_RT_S10_LEAF_LO_MASK   (~0x3fu)
+#define HK_M5_RT_S10_LEAF_TAG_MASK  (~0x1fu)
+#define HK_M5_RT_S10_LEAF_HI_SHIFT  16u
+#define HK_M5_RT_S10_INST_HI_MASK   0xffffu
+
 /* Fixed compute uniform half-register slots reserved below root (u0..u39)
  * for M5 hardware ray traversal:
  *   u24..u27: 64-bit zeroed scratch VA (as_table_uniform + 64)

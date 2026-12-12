@@ -150,8 +150,9 @@ hk_drm_render_command_size(bool native, bool exact_prior)
 }
 
 bool
-hk_drm_compute_command_g18_pack(
+hk_drm_compute_command_g18_pack_priors(
    uint64_t kernel_features, const struct drm_asahi_cmd_compute *base,
+   uint64_t prior_vdm, uint64_t prior_cdm,
    const struct drm_asahi_g18_compute_resources *resources,
    struct drm_asahi_cmd_compute_g18 *out, uint16_t *size_out)
 {
@@ -164,6 +165,10 @@ hk_drm_compute_command_g18_pack(
    memset(&staged, 0, sizeof(staged));
    staged.base.legacy = *base;
    staged.base.legacy.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
+   if (kernel_features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) {
+      staged.base.prior_vdm = prior_vdm;
+      staged.base.prior_cdm = prior_cdm;
+   }
    if (resources)
       staged.resources = *resources;
    if (!staged.resources.version)
@@ -172,6 +177,16 @@ hk_drm_compute_command_g18_pack(
    *out = staged;
    *size_out = sizeof(*out);
    return true;
+}
+
+bool
+hk_drm_compute_command_g18_pack(
+   uint64_t kernel_features, const struct drm_asahi_cmd_compute *base,
+   const struct drm_asahi_g18_compute_resources *resources,
+   struct drm_asahi_cmd_compute_g18 *out, uint16_t *size_out)
+{
+   return hk_drm_compute_command_g18_pack_priors(kernel_features, base, 0, 0,
+                                                 resources, out, size_out);
 }
 
 static bool
@@ -185,8 +200,9 @@ hk_drm_g18_render_stage_valid(uint32_t registers_16, uint32_t scratch_bytes,
 }
 
 bool
-hk_drm_render_command_g18_pack(
+hk_drm_render_command_g18_pack_priors(
    uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
+   uint64_t prior_vdm, uint64_t prior_cdm,
    const struct drm_asahi_g18_render_resources *resources,
    struct drm_asahi_cmd_render_g18 *out, uint16_t *size_out)
 {
@@ -197,8 +213,7 @@ hk_drm_render_command_g18_pack(
 
    if (base->samples != 1u || base->layers != 1u ||
        base->utile_width_px != 32u || base->utile_height_px != 32u ||
-       base->sample_size_B == 0u ||
-       (uint32_t)base->sample_size_B * 32u * 32u > 8192u)
+       (base->sample_size_B != 0u && base->sample_size_B != 8u))
       return false;
 
    struct drm_asahi_g18_render_resources res = *resources;
@@ -229,12 +244,31 @@ hk_drm_render_command_g18_pack(
    struct drm_asahi_cmd_render_g18 staged;
    memset(&staged, 0, sizeof(staged));
    staged.legacy.legacy.legacy = *base;
+   /* Colour-free renders (attachmentless, transform-feedback, depth-only)
+    * publish Apple's 8-byte SPECLM spelling; promote sample_size_B to 8 so
+    * the kernel's one-page tile-storage plan matches. */
+   if (staged.legacy.legacy.legacy.sample_size_B == 0u)
+      staged.legacy.legacy.legacy.sample_size_B = 8u;
    staged.legacy.legacy.legacy.flags |= DRM_ASAHI_RENDER_G18_RESOURCES;
+   if (kernel_features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) {
+      staged.legacy.legacy.prior_vdm = prior_vdm;
+      staged.legacy.legacy.prior_cdm = prior_cdm;
+   }
    staged.resources = res;
 
    *out = staged;
    *size_out = sizeof(*out);
    return true;
+}
+
+bool
+hk_drm_render_command_g18_pack(
+   uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
+   const struct drm_asahi_g18_render_resources *resources,
+   struct drm_asahi_cmd_render_g18 *out, uint16_t *size_out)
+{
+   return hk_drm_render_command_g18_pack_priors(kernel_features, base, 0, 0,
+                                                resources, out, size_out);
 }
 
 void

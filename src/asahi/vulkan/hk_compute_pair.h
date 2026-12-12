@@ -310,13 +310,23 @@ struct hk_compute_pair_dispatch {
 };
 
 /* Chips whose queue can launch a fused compute pair
- * (hk_emit_fused_compute_dispatch()): the native AGX3 and M5 compute
+ * (hk_emit_fused_compute_dispatch()): the native AGX3, M5, and G18G compute
  * encodings, and the AGX2 (G13/G14) USC + CDM launch. */
 static inline bool
 hk_compute_pair_fusion_chip(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) ||
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
+/* Chips whose standalone compute-dispatch path compiles and selects compute
+ * alternate shaders (identity_copy4/im2col_vec4, tensor_op, depthwise_vec4,
+ * and gemm_cmat*). */
+static inline bool
+hk_compute_alt_chip(enum agx_chip chip)
+{
+   return agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2 ||
+          agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
 }
 
 bool hk_fused_compute_shader_eligible(const struct hk_device *dev,

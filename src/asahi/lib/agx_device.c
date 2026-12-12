@@ -1918,17 +1918,27 @@ agx_create_command_queue_with_render_scs(struct agx_device *dev,
 }
 
 uint32_t
-agx_create_async_command_queue(struct agx_device *dev,
-                               enum drm_asahi_priority priority, bool *async)
+agx_create_async_command_queue_with_render_scs(
+   struct agx_device *dev, enum drm_asahi_priority priority,
+   const uint64_t layouts[2], bool *async)
 {
-   const uint64_t layouts[2] = {0};
    const bool offered = dev->params.features & DRM_ASAHI_FEATURE_ASYNC_SUBMIT;
    uint32_t flags = 0;
    const uint32_t id =
       agx_create_queue(dev, priority, layouts,
                        offered ? DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT : 0, &flags);
-   *async = id != UINT32_MAX && (flags & DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
+   if (async)
+      *async = id != UINT32_MAX && (flags & DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
    return id;
+}
+
+uint32_t
+agx_create_async_command_queue(struct agx_device *dev,
+                               enum drm_asahi_priority priority, bool *async)
+{
+   const uint64_t layouts[2] = {0};
+   return agx_create_async_command_queue_with_render_scs(dev, priority, layouts,
+                                                         async);
 }
 
 int

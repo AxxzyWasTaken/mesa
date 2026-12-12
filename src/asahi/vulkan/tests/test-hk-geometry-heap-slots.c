@@ -256,7 +256,7 @@ test_queue_topology_gating(void)
 {
    const enum agx_chip chips[] = {
       AGX_CHIP_G13G, AGX_CHIP_G15S, AGX_CHIP_G16G,
-      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
@@ -929,6 +929,7 @@ test_heap_rodata_writeback(void)
       AGX_CHIP_G15S,
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
+      AGX_CHIP_G18G,
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
@@ -951,7 +952,7 @@ test_heap_rodata_writeback(void)
       f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
       f.dev.heap_slot_max_B = 512 * MIB;
       f.dev.rodata.heap_overflow[0] = 128;
-      if (agx_chip_native_or_m5(chips[c])) {
+      if (agx_chip_agx3_path(chips[c])) {
          CHECK(hk_device_grow_geometry_heap(&f.dev));
          CHECK(f.dev.heap_slot_size_B == 256 * MIB);
          CHECK(f.dev.rodata.heap_overflow[0] == 0);

@@ -423,6 +423,22 @@ test_g18_compute_resources_feature_gate(void)
    assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
    assert(out.resources.version == 1);
    assert(out.resources.registers_16 == 32);
+
+   /* Exact priors are gated on DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_compute_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES, &base, 17, 29, &res_v2, &out,
+      &size));
+   assert(out.base.prior_vdm == 0 && out.base.prior_cdm == 0);
+
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_compute_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+      &base, 17, 29, &res_v2, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
+   assert(out.base.prior_vdm == 17 && out.base.prior_cdm == 29);
+   assert(out.resources.version == 2 && out.resources.registers_16 == 64);
 }
 
 static void
@@ -476,6 +492,36 @@ test_g18_render_resources_feature_gate(void)
    assert(out.resources.tile_registers_16[0] == 24 &&
           out.resources.tile_registers_16[1] == 28 &&
           out.resources.tile_registers_16[2] == 0);
+
+   /* Exact priors are gated on DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, 41, 53, &res, &out,
+      &size));
+   assert(out.legacy.legacy.prior_vdm == 0 && out.legacy.legacy.prior_cdm == 0);
+
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+      &base, 41, 53, &res, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+   assert(out.legacy.legacy.prior_vdm == 41 && out.legacy.legacy.prior_cdm == 53);
+   assert(out.resources.version == 1 && out.resources.flags == 3);
+   assert(out.resources.vertex_registers_16 == 64 &&
+          out.resources.vertex_scratch_bytes == 528);
+
+   /* Colour-free single-sample 32x32 renders promote sample_size_B to 8
+    * (matching Apple's 8-byte SPECLM spelling for colour-free passes). */
+   struct drm_asahi_cmd_render colourless = base;
+   colourless.sample_size_B = 0;
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &colourless, &res, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+   assert(out.legacy.legacy.legacy.sample_size_B == 8);
+   assert(out.legacy.legacy.legacy.flags ==
+          (DRM_ASAHI_RENDER_RSRC_SPEC_HI | DRM_ASAHI_RENDER_G18_RESOURCES));
 
    /* Zero scratch across both stages is refused (keeps fixed policy). */
    struct drm_asahi_g18_render_resources no_scratch = res;

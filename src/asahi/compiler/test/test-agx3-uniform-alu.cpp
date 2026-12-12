@@ -1375,8 +1375,9 @@ TEST(AGX3PixelTests, EmptyExecutionSkipsShortAluArmOnAgx3)
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, MESA_SHADER_FRAGMENT, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, MESA_SHADER_COMPUTE, false, false},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, MESA_SHADER_COMPUTE, true, true},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, true, MESA_SHADER_FRAGMENT, false, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, true, MESA_SHADER_COMPUTE, true, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, true, MESA_SHADER_FRAGMENT, false, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, true, MESA_SHADER_COMPUTE, false, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, true, MESA_SHADER_COMPUTE, true, true},
    };
 
    for (const auto &c : cases) {
@@ -2216,17 +2217,13 @@ TEST(AGX3UniformALU, M5IntegerSelectPromotesConstantAndCanonicalizesUniformCmp)
       agx_instr *sel = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                       lhs, rhs, neg1, alt, AGX_ICOND_SLT);
       agx_opt_promote_constants(b->shader);
-      if (!g18) {
-         ASSERT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM);
-         uint32_t value = 0;
-         memcpy(&value,
-                &b->shader->rodata[sel->src[2].value -
-                                   b->shader->out->rodata.base_uniform],
-                sizeof(value));
-         EXPECT_EQ(value, 0xffffffffu);
-      } else {
-         EXPECT_EQ(sel->src[2].type, AGX_INDEX_NORMAL);
-      }
+      ASSERT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM);
+      uint32_t value = 0;
+      memcpy(&value,
+             &b->shader->rodata[sel->src[2].value -
+                                b->shader->out->rodata.base_uniform],
+             sizeof(value));
+      EXPECT_EQ(value, 0xffffffffu);
       ralloc_free(mem);
    }
 
@@ -2306,10 +2303,10 @@ TEST(AGX3UniformALU, M5IntegerSelectPromotesConstantAndCanonicalizesUniformCmp)
 
 TEST(AGX3UniformALU, M5HalfFcmpselPreservesSmallIntegerImmediate)
 {
-   /* 1. Verify AGX3C keeps inline 8-bit select immediates (including high
-    *    bytes 0x80 and 0xff, both select slots, and reversed imm-first
-    *    comparand) and packs byte-for-byte against agx3_alu_fcmp_select16_gpu1,
-    *    while G18G materializes them. */
+   /* 1. Verify AGX3C (including G18G) keeps inline 8-bit select immediates
+    *    (including high bytes 0x80 and 0xff, both select slots, and reversed
+    *    imm-first comparand) and packs byte-for-byte against
+    *    agx3_alu_fcmp_select16_gpu1. */
    const struct {
       bool reverse_cmp;
       bool imm_true;
@@ -2344,44 +2341,40 @@ TEST(AGX3UniformALU, M5HalfFcmpselPreservesSmallIntegerImmediate)
             tc.imm_true ? reg_sel : imm_sel, AGX_FCOND_LT);
          agx_materialize_agx3_alu_constants(b->shader);
          const unsigned imm_slot = tc.imm_true ? 2u : 3u;
-         if (!g18) {
-            ASSERT_EQ(sel->src[imm_slot].type, AGX_INDEX_IMMEDIATE);
-            EXPECT_EQ(sel->src[imm_slot].value, tc.sel_byte);
+         ASSERT_EQ(sel->src[imm_slot].type, AGX_INDEX_IMMEDIATE);
+         EXPECT_EQ(sel->src[imm_slot].value, tc.sel_byte);
 
-            sel->dest[0] = agx_register(0, AGX_SIZE_16);
-            if (tc.reverse_cmp) {
-               sel->src[1] = agx_register(2, AGX_SIZE_32);
-            } else {
-               sel->src[0] = agx_register(2, AGX_SIZE_32);
-               sel->src[1] = agx_register(4, AGX_SIZE_32);
-            }
-            sel->src[tc.imm_true ? 3u : 2u] = agx_register(6, AGX_SIZE_16);
-            agx_stop(b);
-
-            util_dynarray binary;
-            util_dynarray_init(&binary, mem);
-            ASSERT_TRUE(agx3_pack_binary(b->shader, &binary));
-
-            struct agx3_fsel32_gpu1_desc d = {};
-            d.dest = 0;
-            d.cmp0 = 2;
-            d.cmp1 = tc.reverse_cmp ? 0 : 4;
-            d.cmp1_immediate = tc.reverse_cmp;
-            d.sel_immediate[0] = tc.imm_true;
-            d.sel_immediate[1] = !tc.imm_true;
-            d.sel_integer = true;
-            d.sel[0] = tc.imm_true ? tc.sel_byte : 6;
-            d.sel[1] = tc.imm_true ? 6 : tc.sel_byte;
-            d.condition = tc.reverse_cmp ? AGX_FCOND_GT : AGX_FCOND_LT;
-            uint8_t expected[AGX3_ALU_MAX_LENGTH], expected_len = 0;
-            ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, expected,
-                                                    &expected_len));
-            ASSERT_GE(binary.size, expected_len);
-            EXPECT_EQ(memcmp(binary.data, expected, expected_len), 0);
-            util_dynarray_fini(&binary);
+         sel->dest[0] = agx_register(0, AGX_SIZE_16);
+         if (tc.reverse_cmp) {
+            sel->src[1] = agx_register(2, AGX_SIZE_32);
          } else {
-            EXPECT_EQ(sel->src[imm_slot].type, AGX_INDEX_NORMAL);
+            sel->src[0] = agx_register(2, AGX_SIZE_32);
+            sel->src[1] = agx_register(4, AGX_SIZE_32);
          }
+         sel->src[tc.imm_true ? 3u : 2u] = agx_register(6, AGX_SIZE_16);
+         agx_stop(b);
+
+         util_dynarray binary;
+         util_dynarray_init(&binary, mem);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &binary));
+
+         struct agx3_fsel32_gpu1_desc d = {};
+         d.dest = 0;
+         d.cmp0 = 2;
+         d.cmp1 = tc.reverse_cmp ? 0 : 4;
+         d.cmp1_immediate = tc.reverse_cmp;
+         d.sel_immediate[0] = tc.imm_true;
+         d.sel_immediate[1] = !tc.imm_true;
+         d.sel_integer = true;
+         d.sel[0] = tc.imm_true ? tc.sel_byte : 6;
+         d.sel[1] = tc.imm_true ? 6 : tc.sel_byte;
+         d.condition = tc.reverse_cmp ? AGX_FCOND_GT : AGX_FCOND_LT;
+         uint8_t expected[AGX3_ALU_MAX_LENGTH], expected_len = 0;
+         ASSERT_TRUE(agx3_alu_fcmp_select16_gpu1(&d, expected,
+                                                 &expected_len));
+         ASSERT_GE(binary.size, expected_len);
+         EXPECT_EQ(memcmp(binary.data, expected, expected_len), 0);
+         util_dynarray_fini(&binary);
          ralloc_free(mem);
       }
    }
@@ -2718,15 +2711,9 @@ TEST(AGX3UniformALU, M5PromoteIselLeftConstantAndFcmpselAndFmaPair)
       agx_instr *sel = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                       bound, x, t, f, AGX_ICOND_ULT);
       agx_opt_promote_constants(b->shader);
-      if (!g18) {
-         EXPECT_EQ(sel->src[0].type, AGX_INDEX_NORMAL);
-         EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
-         EXPECT_EQ(sel->icond, AGX_ICOND_UGT);
-      } else {
-         EXPECT_EQ(sel->src[0].type, AGX_INDEX_NORMAL);
-         EXPECT_EQ(sel->src[1].type, AGX_INDEX_NORMAL);
-         EXPECT_EQ(sel->icond, AGX_ICOND_ULT);
-      }
+      EXPECT_EQ(sel->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(sel->icond, AGX_ICOND_UGT);
       ralloc_free(mem);
    }
 
@@ -2877,8 +2864,9 @@ TEST(AGX3UniformALU, M5PromotedSelectsKeepTheirMeaning)
       EXPECT_EQ(I->icond, c[1]);
    }
 
-   /* The comparand moves into the uniform file on M5 and stays in a register
-    * on G18G, which has its own compare-select forms. */
+   /* The comparand moves into the uniform file on M5 across stages and on G18G
+    * fragment shaders, while G18G compute avoids promoting FCMPSEL float
+    * constants (native uniform operands remain supported). */
    for (bool g18g : {false, true}) {
       env e(g18g, 16);
       agx_instr *I = agx_fcmpsel_to(e.b, e.dst(),
@@ -2887,6 +2875,15 @@ TEST(AGX3UniformALU, M5PromotedSelectsKeepTheirMeaning)
       agx_opt_promote_constants(e.b->shader);
       EXPECT_EQ(I->src[0].type,
                 g18g ? AGX_INDEX_NORMAL : AGX_INDEX_UNIFORM);
+   }
+   {
+      env e(true, 16);
+      e.b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_instr *I = agx_fcmpsel_to(e.b, e.dst(),
+                                    agx_mov_imm(e.b, 32, fui(0.3f)), e.x,
+                                    agx_zero(), e.f, AGX_FCOND_GE);
+      agx_opt_promote_constants(e.b->shader);
+      EXPECT_EQ(I->src[0].type, AGX_INDEX_UNIFORM);
    }
 
    /* Two constants of one value share a uniform, but (x LTN c) ? x : c' takes
@@ -3413,6 +3410,124 @@ TEST(AGX3UniformALU, Agx3bHighUniformStoreAtomicAndLateFloatPromotion)
       agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c);
       agx_opt_promote_m5_float_constants(b->shader);
       EXPECT_EQ(add->src[1].type, AGX_INDEX_NORMAL);
+      ralloc_free(mem);
+   }
+}
+
+TEST(AGX3UniformALU, G18gSelectAndBranchUniformCopyElimination)
+{
+   /* 1. G18G ICMPSEL eliminates invert_cond, canonicalizes u op r -> r op' u,
+    *    and keeps maximal uniform subsets in place; 3-uniform FCMPSEL keeps 2
+    *    uniforms; tied min/max keeps the uniform operand in place; while
+    *    register-only FCMPSEL does not route through agx3_m5_fcmpsel_gpu1_desc. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index r = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index t = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index u0 = agx_uniform(16, AGX_SIZE_32);
+      agx_index u1 = agx_uniform(20, AGX_SIZE_32);
+      agx_index u2 = agx_uniform(24, AGX_SIZE_32);
+
+      agx_instr *inv = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                      u0, r, t, f, AGX_ICOND_ULT);
+      inv->invert_cond = true;
+      agx_instr *isel3 = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                        r, u0, u1, u2, AGX_ICOND_ULT);
+      agx_instr *fsel3 = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                        r, u0, u1, u2, AGX_FCOND_LT);
+      agx_instr *fmin_u = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                         r, u0, r, u0, AGX_FCOND_LTN);
+      agx_instr *reg_fsel = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                           r, t, r, f, AGX_FCOND_LT);
+      agx_lower_uniform_sources(b->shader);
+
+      EXPECT_FALSE(inv->invert_cond);
+      EXPECT_EQ(inv->icond, AGX_ICOND_UGT);
+      EXPECT_EQ(inv->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(inv->src[1].type, AGX_INDEX_UNIFORM);
+
+      EXPECT_EQ(isel3->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(isel3->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(isel3->src[3].type, AGX_INDEX_UNIFORM);
+
+      unsigned fsel_kept = 0;
+      for (unsigned i = 0; i < 4; ++i)
+         fsel_kept += fsel3->src[i].type == AGX_INDEX_UNIFORM;
+      EXPECT_EQ(fsel_kept, 2u);
+
+      EXPECT_EQ(fmin_u->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(fmin_u->src[3].type, AGX_INDEX_UNIFORM);
+
+      struct agx3_fsel32_gpu1_desc d = {};
+      EXPECT_TRUE(agx3_m5_fcmpsel_gpu1_desc(b->shader, fsel3, true, &d));
+      EXPECT_FALSE(agx3_m5_fcmpsel_gpu1_desc(b->shader, reg_fsel, true, &d));
+      ralloc_free(mem);
+   }
+
+   /* 2. G18G IF_ICMP / WHILE_ICMP / BREAK_IF_ICMP keep aligned low uniform
+    *    imm compares and canonicalize u op r -> r op' u across stages. */
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_COMPUTE, MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = stage;
+
+      agx_index r = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index u = agx_uniform(16, AGX_SIZE_32);
+      agx_block *target = agx_test_block(b->shader);
+      agx_instr *if_u_imm =
+         agx_if_icmp(b, u, agx_immediate(0), 1, AGX_ICOND_UEQ, false, target);
+      agx_instr *while_u_r =
+         agx_while_icmp(b, u, r, 1, AGX_ICOND_UGT, false, target);
+      agx_instr *brk_r_u =
+         agx_break_if_icmp(b, r, u, 1, 0, AGX_ICOND_ULT, target);
+      agx_lower_uniform_sources(b->shader);
+
+      EXPECT_EQ(if_u_imm->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(if_u_imm->src[1].type, AGX_INDEX_IMMEDIATE);
+
+      EXPECT_EQ(while_u_r->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(while_u_r->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(while_u_r->icond, AGX_ICOND_ULT);
+
+      EXPECT_EQ(brk_r_u->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(brk_r_u->src[1].type, AGX_INDEX_UNIFORM);
+      ralloc_free(mem);
+   }
+
+   /* 3. G18G compute FCMPSEL keeps already-uniform operands in place even
+    *    though constant promotion skips compute FCMPSEL float immediates. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index r = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index u0 = agx_uniform(16, AGX_SIZE_32);
+      agx_instr *fmin_u = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                         r, u0, r, u0, AGX_FCOND_LTN);
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(fmin_u->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(fmin_u->src[3].type, AGX_INDEX_UNIFORM);
       ralloc_free(mem);
    }
 }

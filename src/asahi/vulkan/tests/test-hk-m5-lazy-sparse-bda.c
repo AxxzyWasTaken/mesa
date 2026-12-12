@@ -1475,6 +1475,7 @@ main(void)
    check_agx2_lazy_border_min_lod(AGX_CHIP_G13G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G17P);
+   check_agx2_lazy_border_min_lod(AGX_CHIP_G18G);
    glsl_type_singleton_decref();
    printf("PASS hk_m5_lazy_sparse_bda_test\n");
    return 0;

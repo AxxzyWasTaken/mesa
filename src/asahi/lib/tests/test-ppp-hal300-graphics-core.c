@@ -411,6 +411,25 @@ main(void)
    f.fragment_varying_components = 3;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
 
+   /* G18G carries AGX_CAP_VARYING_OUTPUT_128 (max 125 user words, 139 UVS
+    * words) when the fragment stage consumes no varyings (e.g. transform
+    * feedback or rasterizer discard). */
+   {
+      struct agx_ppp_hal300_graphics_fields tf = {
+         .fragment_program = UINT64_C(0x10000170700),
+         .rasterizer_discard = true,
+         .point_size_output = true,
+         .layer_output = true,
+         .clip_distance_words = 8,
+         .vertex_varying_components = 125,
+      };
+      struct agx_ppp_hal300_graphics_core tf_out;
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &tf, &tf_out));
+      CHECK(tf_out.bytes[88] == 139);
+      tf.vertex_varying_components = 126;
+      CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &tf, &tf_out));
+   }
+
    /* Patching the fragment program of a packed core must give the bytes of a
     * full pack with only fragment_program changed, on each HAL300 graphics
     * layout: the G17G family's TI-spill template and G18G's depth-write one.

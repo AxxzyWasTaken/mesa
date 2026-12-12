@@ -223,3 +223,26 @@ hk_drm_sibling_prefix(uint64_t prior[2], const uint16_t barrier[2],
          *earlier = true;
    }
 }
+
+/* Serialized AGX2 (G13/G14) queues keep whole-engine prefixes in the command
+ * header, and may set DRM_ASAHI_RENDER_FRAGMENT_BARRIERS when the recorded
+ * command-buffer dependencies leave the render's vertex half free of earlier
+ * render dependencies. However, same-queue semaphore waits arrive as kernel
+ * input syncs that drm_sched drops on the same entity in favor of the queue's
+ * render barrier: when any kept input wait can reach vertex or transfer
+ * stages, the submission's first render (vdm_before == 0) must keep its
+ * render barrier on the vertex half so it waits for the preceding
+ * submission's fragment work. */
+static inline bool
+hk_drm_stage_overlap_fragment_barriers(bool stage_overlap, bool wait_blocks_vtx,
+                                       uint32_t vdm_before, bool ta_split,
+                                       uint16_t vdm_barrier, uint64_t vdm_prior,
+                                       uint16_t ta_vdm_barrier,
+                                       uint64_t ta_vdm_prior)
+{
+   if (!stage_overlap || (wait_blocks_vtx && vdm_before == 0))
+      return false;
+   return ta_split
+             ? ta_vdm_barrier == DRM_ASAHI_BARRIER_NONE && ta_vdm_prior == 0
+             : vdm_barrier == DRM_ASAHI_BARRIER_NONE && vdm_prior == 0;
+}

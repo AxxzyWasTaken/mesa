@@ -485,3 +485,62 @@ TEST(DenormPreserveLowering, CapabilityStagesAndEncodings)
       }
    }
 }
+
+/* On AGX2, agx_nir_lower_denorm_preserve() can split a fragment block after
+ * color export_agx intrinsics (e.g. Borealis's dynamic depth-bias fadd emitted
+ * after color outputs). AGX_OPCODE_EXPORT is a zero-byte pseudo-op whose live
+ * range ends at the instruction itself, so every export_agx must be sunk to
+ * one contiguous trailing group in the reconverged exit block before RA. */
+TEST(DenormPreserveFMA, Agx2FragmentExportsSurviveControlFlow)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx2 denorm preserve exports");
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_PRESERVE_FP32 |
+      FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32;
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_def *col = agx_test_load_preamble(&b, 1, 32, 4 + 2 * c);
+      nir_export_agx(&b, col, .base = (int)(8 + 2 * c));
+   }
+   nir_def *z = agx_test_load_preamble(&b, 1, 32, 12);
+   nir_def *bias = agx_test_load_preamble(&b, 1, 32, 14);
+   nir_def *biased = nir_fadd(&b, z, bias);
+   nir_export_agx(&b, biased, .base = 4);
+   b.shader->info.outputs_written =
+      BITFIELD64_BIT(FRAG_RESULT_DATA0) | BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   agx_preprocess_nir(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G13G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   key.fs.nr_samples = 1;
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_block *exit_block = nir_impl_last_block(impl);
+   unsigned export_count = 0;
+   bool seen_export = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         bool is_export = instr->type == nir_instr_type_intrinsic &&
+            nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_export_agx;
+         if (is_export) {
+            EXPECT_EQ(block, exit_block)
+               << "export_agx left outside reconverged exit block";
+            seen_export = true;
+            export_count++;
+         } else {
+            EXPECT_FALSE(seen_export)
+               << "non-export instruction emitted after export_agx";
+         }
+      }
+   }
+   EXPECT_EQ(export_count, 5u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}

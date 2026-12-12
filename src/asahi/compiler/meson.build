@@ -37,6 +37,9 @@ libasahi_agx_files = files(
   'agx_nir_opt_popcount_idiom.c',
   'agx_nir_opt_top2_min.c',
   'agx_nir_opt_factor_loop_mac.c',
+  'agx_nir_opt_uniform_affine_bcsel.c',
+  'agx_nir_opt_loop_accumulators.c',
+  'agx_nir_opt_guard_alu.c',
   'agx_nir_opt_merge_nested_early_exits.c',
   'agx_nir_opt_narrow_subword_loads.c',
   'agx_nir_opt_guard_chains.c',
@@ -692,6 +695,19 @@ if with_tests
   )
 
   test(
+    'agx3b_cmat16',
+    executable(
+      'agx3b_cmat16_test',
+      files('test/test-agx3b-cmat16.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_wide_imad',
     executable(
       'agx3_wide_imad_test',
@@ -896,6 +912,9 @@ if with_tests
          'test/test-opt-licm.cpp',
          'test/test-g17p-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
+         'test/test-uniform-affine-bcsel.cpp',
+         'test/test-nir-loop-accumulators.cpp',
+         'test/test-guard-alu.cpp',
          'test/test-ra-early-kill.cpp',
          'test/test-ra-uniform-phi.cpp',
          'test/test-rt-register-pressure.cpp',

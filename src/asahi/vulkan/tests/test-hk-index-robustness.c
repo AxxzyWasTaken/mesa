@@ -6,6 +6,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "agx_vdm_hal200_direct_draw_core.h"
+#include "libagx_dgc.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -341,6 +342,45 @@ main(void)
       assert(hk_needs_index_robustness(&cmd, &ind_u32, NULL) ==
              !hw_index_bounds);
       assert(hk_needs_index_robustness(&cmd, &direct_oob, NULL));
+   }
+
+   /* Non-heap robust-index inline shadow upper bound checks. */
+   {
+      uint32_t alloc_B = 0;
+      /* 66 B = 33 u16 indices -> max 65 u16 indices = 130 B -> aligned 144 B. */
+      assert(agx_robust_index_max_shadow_B(66, AGX_INDEX_SIZE_U16,
+                                           AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+      assert(alloc_B == 144);
+
+      /* 998 B = 499 u16 indices -> max 531 u16 indices = 1062 B -> aligned 1072 B. */
+      assert(agx_robust_index_max_shadow_B(998, AGX_INDEX_SIZE_U16,
+                                           AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+      assert(alloc_B == 1072);
+
+      /* Point lists are unbounded because zero indices remain visible points. */
+      assert(!agx_robust_index_max_shadow_B(66, AGX_INDEX_SIZE_U16,
+                                            AGX_PRIMITIVE_POINTS, &alloc_B));
+
+      /* Verify agx_robust_index_clamped_count + shadow sizes always fit in alloc_B. */
+      const enum agx_index_size sizes[] = {
+         AGX_INDEX_SIZE_U8, AGX_INDEX_SIZE_U16, AGX_INDEX_SIZE_U32,
+      };
+      for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+         const uint64_t ranges[] = {1, 2, 3, 66, 398, 998, 4096};
+         for (unsigned r = 0; r < ARRAY_SIZE(ranges); ++r) {
+            uint32_t max_B = 0;
+            assert(agx_robust_index_max_shadow_B(
+               ranges[r], sizes[s], AGX_PRIMITIVE_TRIANGLES, &max_B));
+            const uint32_t avail =
+               agx_robust_index_available(0, ranges[r], sizes[s]);
+            const uint32_t clamped = agx_robust_index_clamped_count(
+               UINT32_MAX, avail, AGX_PRIMITIVE_TRIANGLES);
+            uint32_t payload_B = 0, need_B = 0;
+            assert(agx_robust_index_shadow_sizes(clamped, sizes[s], &payload_B,
+                                                 &need_B));
+            assert(payload_B <= max_B && need_B <= max_B);
+         }
+      }
    }
 
    puts("hk_index_robustness: ok");
