@@ -126,10 +126,10 @@ k_relabelled(struct glsl_cmat_description desc)
    return cmatk.active && k_relabel_candidate(desc);
 }
 
-/* Whether the shader agx_nir_lower_cmat() is lowering targets hardware
- * without the 16x16 GEMM, where a 16x16 matrix is four 8x8 tiles
- * (layout_16_tiled) multiplied with the 8x8 matmad. Set only while that
- * shader is lowered; the other passes only run where the GEMM exists.
+/* Whether the shader being lowered targets hardware without the 16x16 GEMM,
+ * where a 16x16 matrix is four 8x8 tiles (layout_16_tiled) multiplied with
+ * the 8x8 matmad. Set during agx_nir_lower_cmat(), agx_nir_lower_cmat_calls(),
+ * and agx_nir_lower_cmat_tensor() when targeting a tiled16 encoding.
  */
 static _Thread_local bool tiled16;
 
@@ -1268,6 +1268,34 @@ lower_reduce(nir_builder *b, nir_cmat_call_instr *call)
    nir_def *v[8];
    unsigned done = reduce_elements(b, call->callee, src, sl, combined, v);
 
+   if ((reduce & NIR_CMAT_REDUCE_2X2) && tiled16 && sd.rows == 16 &&
+       dd.rows == 8) {
+      /* layout_16_tiled: element = {COL(0), ROW(3), COL(3)},
+       * lane = {COL(1), ROW(0), ROW(1), COL(2), ROW(2)}.
+       * After reducing ROW(0) and COL(0), lane bit 1 is redundant; carry dst
+       * ROW(2) (from src ROW(3)) in lane bit 1 and dst COL(2) (from src
+       * COL(3)) in element bit 0, then permute into layout_8.
+       */
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *row2 = nir_i2b(b, nir_iand_imm(b, lane, 1 << 1));
+      nir_def *pair[2] = {
+         nir_bcsel(b, row2, v[2], v[0]),
+         nir_bcsel(b, row2, v[6], v[4]),
+      };
+      struct cmat_layout reduced = {
+         .element_bits = 1,
+         .element = {COL(2)},
+         .lane = {COL(0), ROW(2), ROW(0), COL(1), ROW(1)},
+      };
+      nir_def *value = permute_matrix(b, nir_vec(b, pair, 2), reduced, dl);
+      nir_def *values[2] = {
+         nir_channel(b, value, 0),
+         nir_channel(b, value, 1),
+      };
+      build_matrix(b, dst, values, 2);
+      return;
+   }
+
    unsigned dst_count = 1 << dl->element_bits;
    nir_def *values[8] = {NULL};
    for (unsigned e = 0; e < dst_count; ++e) {
@@ -1361,6 +1389,36 @@ lower_reduce_2x2(nir_builder *b, nir_cmat_call_instr *call)
          nir_channel(b, value, 1),
       };
       build_matrix(b, dst, values, 2);
+      return;
+   }
+
+   if (sd.rows == 16 && tiled16) {
+      /* Each 16x16 tiled quarter reduces 2x2 like lower_reduce() above: lane
+       * bit 1 is redundant after reducing ROW(0), so carry dst ROW(2) (from
+       * src ROW(3)) in lane bit 1 and dst COL(2) (from src COL(3)) in element
+       * bit 0, with quarter index q supplying dst COL(3) and dst ROW(3).
+       */
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *row2 = nir_i2b(b, nir_iand_imm(b, lane, 1 << 1));
+      nir_def *w[8];
+      for (unsigned q = 0; q < 4; ++q) {
+         nir_def *v[8];
+         reduce_elements(b, call->callee,
+                         nir_src_as_deref(call->params[1 + q]),
+                         sl, combined, v);
+         w[2 * q] = nir_bcsel(b, row2, v[2], v[0]);
+         w[2 * q + 1] = nir_bcsel(b, row2, v[6], v[4]);
+      }
+      struct cmat_layout quarters = {
+         .element_bits = 3,
+         .element = {COL(2), COL(3), ROW(3)},
+         .lane = {COL(0), ROW(2), ROW(0), COL(1), ROW(1)},
+      };
+      nir_def *value = permute_matrix(b, nir_vec(b, w, 8), quarters, dl);
+      nir_def *values[8];
+      for (unsigned e = 0; e < 8; ++e)
+         values[e] = nir_channel(b, value, e);
+      build_matrix(b, dst, values, 8);
       return;
    }
 
@@ -1465,10 +1523,15 @@ reduce_layouts_match(nir_cmat_call_instr *call)
 {
    nir_deref_instr *dst = nir_src_as_deref(call->params[0]);
    nir_deref_instr *src = nir_src_as_deref(call->params[1]);
-   const struct cmat_layout *sl = matrix_layout(*glsl_get_cmat_description(src->type));
-   const struct cmat_layout *dl = matrix_layout(*glsl_get_cmat_description(dst->type));
+   struct glsl_cmat_description sd = *glsl_get_cmat_description(src->type);
+   struct glsl_cmat_description dd = *glsl_get_cmat_description(dst->type);
+   const struct cmat_layout *sl = matrix_layout(sd);
+   const struct cmat_layout *dl = matrix_layout(dd);
    nir_cmat_reduce reduce = nir_cmat_call_reduce_flags(call);
    if ((reduce & NIR_CMAT_REDUCE_ROW) && (reduce & NIR_CMAT_REDUCE_COLUMN))
+      return true;
+   if ((reduce & NIR_CMAT_REDUCE_2X2) && tiled16 && sd.rows == 16 &&
+       dd.rows == 8)
       return true;
 
    /* What the result needs is where it goes: each lane bit of the result
@@ -1515,7 +1578,7 @@ reduce_2x2_layouts_match(nir_cmat_call_instr *call)
       if (nir_src_as_deref(call->params[q])->type != type)
          return false;
    }
-   if (sd.rows == 8)
+   if (sd.rows == 8 || (sd.rows == 16 && tiled16))
       return true;
    const struct cmat_layout *sl = matrix_layout(sd);
    unsigned left = 0;
@@ -1534,11 +1597,12 @@ reduce_2x2_layouts_match(nir_cmat_call_instr *call)
  * shader, while the functions are still separate.
  */
 bool
-agx_nir_lower_cmat_calls(nir_shader *nir)
+agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
 
+   tiled16 = use_tiled16;
    bool progress = false;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
@@ -1568,6 +1632,7 @@ agx_nir_lower_cmat_calls(nir_shader *nir)
          progress = true;
       }
    }
+   tiled16 = false;
    if (!progress)
       return nir_no_progress(impl);
 
@@ -1641,8 +1706,13 @@ element_offset(struct glsl_cmat_description desc, unsigned e,
                unsigned *dr, unsigned *dc)
 {
    if (desc.rows == 16) {
-      *dr = e >> 2;
-      *dc = (desc.use == GLSL_CMAT_USE_A ? 2 : 1) * (e & 3);
+      if (tiled16) {
+         *dr = (e & 2) ? 8 : 0;
+         *dc = (e & 1) | ((e & 4) ? 8 : 0);
+      } else {
+         *dr = e >> 2;
+         *dc = (desc.use == GLSL_CMAT_USE_A ? 2 : 1) * (e & 3);
+      }
    } else {
       *dr = 0;
       *dc = e;
@@ -1961,7 +2031,7 @@ tensor_items(nir_builder *b, struct nir_calc_tensor_info *info,
                      fast->transposed ? col : row);
    it->x0 = nir_iadd(b, nir_channel(b, info->offsets, 1),
                      fast->transposed ? row : col);
-   it->parity = a && !fast->transposed && desc.rows == 16
+   it->parity = !tiled16 && a && !fast->transposed && desc.rows == 16
                    ? nir_iand_imm(b, c0, 1) : NULL;
 }
 
@@ -2804,16 +2874,19 @@ lower_tensor_block(nir_builder *b, nir_block *block, bool pairing,
 
 bool
 agx_nir_lower_cmat_tensor(nir_shader *nir, bool pairing, unsigned wg_sg_m,
-                          unsigned wg_sg_n)
+                          unsigned wg_sg_n, bool use_tiled16)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
 
+   tiled16 = use_tiled16;
    bool progress = false;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
    nir_foreach_block_safe(block, impl)
-      progress |= lower_tensor_block(&b, block, pairing, wg_sg_m, wg_sg_n);
+      progress |= lower_tensor_block(&b, block, pairing && !use_tiled16, wg_sg_m,
+                                     wg_sg_n);
+   tiled16 = false;
    if (!progress)
       return nir_no_progress(impl);
 
@@ -2990,7 +3063,7 @@ needs_16x16_pieces(nir_shader *nir)
  * 64 take K paired 64 deep (the tensor loads' comment).
  */
 bool
-agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing)
+agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing)
 {
    *pairing = false;
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
@@ -3013,7 +3086,7 @@ agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing)
       gran = 8;
    }
 
-   *pairing = gran == 16 && !k_order_visible(nir);
+   *pairing = allow_pairing && gran == 16 && !k_order_visible(nir);
 
    const struct nir_lower_coopmat_args args = {
       .m_gran = gran,
