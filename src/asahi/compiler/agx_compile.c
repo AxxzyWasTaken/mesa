@@ -25946,6 +25946,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 
    hoisted->options = original_options;
    struct agx_shader_key trial_key = *key;
+   /* The backend mutates NIR. Measure plain first so a vector live
+    * through both versions cannot by itself rule out a useful trial. */
+   const unsigned plain_live = agx_nir_hoist_live_halves(nir);
    const bool ok = agx_compile_backend(nir, key, out, progress, state.uses_scs,
                                        opt_select_shifted_half, cprog_rejected);
    /* A spill-free plain result sets the occupancy budget for the trial.
@@ -25954,7 +25957,8 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    const bool over_budget =
       ok && !agx_spill_ops(&info->stats) &&
       agx_round_registers(info->nr_gprs) < AGX_NUM_REGS &&
-      agx_nir_hoist_exceeds_budget(hoisted, agx_round_registers(info->nr_gprs));
+      agx_nir_hoist_live_halves(hoisted) >
+         MAX2(plain_live, agx_round_registers(info->nr_gprs));
    const bool trial_ok =
       !over_budget && agx_compile_backend(hoisted, &trial_key, trial, trial_progress,
                                          state.uses_scs, opt_select_shifted_half,

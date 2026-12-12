@@ -330,9 +330,9 @@ has_hoist_candidates(nir_shader *shader, unsigned required)
 nir_shader *
 agx_nir_try_hoist_repeated(nir_shader *shader)
 {
-   /* Four moves removed 728 of 808 extra backend compiles in a GTA V
-    * replay while retaining all of the final instruction savings. */
-   const unsigned min_hoists = 4;
+   /* A pair of moves can expose a much longer chain to CSE. Avoid
+    * paying for a second backend for an isolated instruction. */
+   const unsigned min_hoists = 2;
    if (!has_hoist_candidates(shader, min_hoists))
       return NULL;
 
@@ -353,18 +353,24 @@ agx_nir_try_hoist_repeated(nir_shader *shader)
  * scheduling and rematerialization can still change it, so use this only
  * to avoid an optional trial. Constants and preamble reads can be sourced
  * directly and do not count toward the general register budget. */
-bool
-agx_nir_hoist_exceeds_budget(nir_shader *shader, unsigned budget)
+unsigned
+agx_nir_hoist_live_halves(nir_shader *shader)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_live_defs);
    uint8_t *sizes = rzalloc_array(NULL, uint8_t, impl->ssa_alloc);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_load_const ||
-             (instr->type == nir_instr_type_intrinsic &&
-              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_preamble))
+         if (instr->type == nir_instr_type_load_const)
             continue;
+         if (instr->type == nir_instr_type_intrinsic) {
+            /* Pixel and centroid coordinates are implicit in load_vary. */
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_load_preamble ||
+                op == nir_intrinsic_load_barycentric_pixel ||
+                op == nir_intrinsic_load_barycentric_centroid)
+               continue;
+         }
 
          nir_def *def = nir_instr_def(instr);
          if (def)
@@ -372,17 +378,15 @@ agx_nir_hoist_exceeds_budget(nir_shader *shader, unsigned budget)
       }
    }
 
+   unsigned peak = 0;
    nir_foreach_block(block, impl) {
       unsigned live = 0;
       U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
          live += sizes[i];
-         if (live > budget) {
-            ralloc_free(sizes);
-            return true;
-         }
       }
+      peak = MAX2(peak, live);
    }
 
    ralloc_free(sizes);
-   return false;
+   return peak;
 }

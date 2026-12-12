@@ -272,7 +272,7 @@ test_hoist_trial(unsigned repeats)
       v = nir_iadd_imm(&b, v, 3 + i);
 
    nir_shader *trial = agx_nir_try_hoist_repeated(b.shader);
-   CHECK((trial != NULL) == (repeats == 4));
+   CHECK((trial != NULL) == (repeats >= 2));
    if (trial) {
       nir_validate_shader(trial, "hoisted trial");
       CHECK(run(trial, "no repeated moves left") == 0);
@@ -294,8 +294,20 @@ test_hoist_budget(void)
    nir_pop_if(&b, NULL);
 
    /* Two live 32-bit channels and one constant across the branch. */
-   CHECK(!agx_nir_hoist_exceeds_budget(b.shader, 4));
-   CHECK(agx_nir_hoist_exceeds_budget(b.shader, 3));
+   CHECK(agx_nir_hoist_live_halves(b.shader) == 4);
+   ralloc_free(b.shader);
+
+   /* Pixel coordinates are implicit even across control flow. */
+   b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &agx_nir_options,
+                                      "hoist_barycentrics");
+   nir_def *bary = nir_load_barycentric_pixel(
+      &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_push_if(&b, nir_load_front_face(&b, 1));
+   nir_load_interpolated_input(
+      &b, 4, 32, bary, nir_imm_int(&b, 0), .base = 0,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_pop_if(&b, NULL);
+   CHECK(agx_nir_hoist_live_halves(b.shader) == 0);
    ralloc_free(b.shader);
 }
 
@@ -310,7 +322,8 @@ main(void)
    test_hoist_past_jump(nir_jump_break);
    test_hoist_chain();
    test_hoist_budget();
-   test_hoist_trial(3);
+   test_hoist_trial(1);
+   test_hoist_trial(2);
    test_hoist_trial(4);
    test_load_speculation(false);
    test_load_speculation(true);
