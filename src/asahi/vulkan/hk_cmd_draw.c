@@ -5020,13 +5020,12 @@ hk_m5_attachments_exclude_descriptors(const struct hk_cmd_buffer *cmd,
       return false;
 
    if (info->pDepthAttachment && info->pDepthAttachment->imageView &&
-       !hk_pass_merge_depth_excludes_descriptor_hazard(
-          info->pDepthAttachment->imageLayout, info->pDepthAttachment->loadOp))
+       !hk_pass_merge_depth_excludes_descriptors(
+          info->pDepthAttachment->imageLayout))
       return false;
    if (info->pStencilAttachment && info->pStencilAttachment->imageView &&
-       !hk_pass_merge_stencil_excludes_descriptor_hazard(
-          info->pStencilAttachment->imageLayout,
-          info->pStencilAttachment->loadOp))
+       !hk_pass_merge_stencil_excludes_descriptors(
+          info->pStencilAttachment->imageLayout))
       return false;
    for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];

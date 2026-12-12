@@ -233,54 +233,21 @@ hk_pass_merge_layout_excludes_descriptors(VkImageLayout layout)
    }
 }
 
-/* A depth (or stencil) attachment cannot suffer a deferred-store descriptor
- * read hazard if either its aspect is in an attachment-only layout (which no
- * descriptor may name) or its aspect is in a read-only layout with
- * LOAD_OP_LOAD (in which case the first render-pass instance performs no
- * writes to that aspect, so memory is already up to date for descriptor
- * reads in later merged instances). */
+/* A later LOAD cannot prove that the producer dropped its store. Only
+ * accept the attachment-only aspect of a split depth/stencil layout.
+ */
 static inline bool
-hk_pass_merge_depth_excludes_descriptor_hazard(VkImageLayout layout,
-                                               VkAttachmentLoadOp load_op)
+hk_pass_merge_depth_excludes_descriptors(VkImageLayout layout)
 {
-   if (hk_pass_merge_layout_excludes_descriptors(layout) ||
-       layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)
-      return true;
-
-   if (load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
-      return false;
-
-   switch (layout) {
-   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
-      return true;
-   default:
-      return false;
-   }
+   return hk_pass_merge_layout_excludes_descriptors(layout) ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
 }
 
 static inline bool
-hk_pass_merge_stencil_excludes_descriptor_hazard(VkImageLayout layout,
-                                                 VkAttachmentLoadOp load_op)
+hk_pass_merge_stencil_excludes_descriptors(VkImageLayout layout)
 {
-   if (hk_pass_merge_layout_excludes_descriptors(layout) ||
-       layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL)
-      return true;
-
-   if (load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
-      return false;
-
-   switch (layout) {
-   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
-      return true;
-   default:
-      return false;
-   }
+   return hk_pass_merge_layout_excludes_descriptors(layout) ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
 }
 
 #define HK_PASS_MERGE_MAX_COLOR 8u
@@ -506,12 +473,10 @@ hk_pass_merge_resident_excludes_descriptors(
    if (!hk_pass_merge_layout_proof_supported(chip))
       return false;
    if (prev->depth.iview &&
-       !hk_pass_merge_depth_excludes_descriptor_hazard(prev->depth.layout,
-                                                       prev->depth.load_op))
+       !hk_pass_merge_depth_excludes_descriptors(prev->depth.layout))
       return false;
    if (prev->stencil.iview &&
-       !hk_pass_merge_stencil_excludes_descriptor_hazard(prev->stencil.layout,
-                                                         prev->stencil.load_op))
+       !hk_pass_merge_stencil_excludes_descriptors(prev->stencil.layout))
       return false;
    for (uint32_t i = 0; i < prev->color_count; ++i) {
       if (prev->color[i].iview &&

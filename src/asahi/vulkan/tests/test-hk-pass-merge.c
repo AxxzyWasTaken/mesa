@@ -227,50 +227,49 @@ main(void)
                                                  false, &lp) == NULL);
       CHECK(lp);
 
-      /* Case 6b: ordered barrier with read-only depth/stencil (LOAD_OP_LOAD)
-       * and attachment-only color -> ALLOWED with descriptor set / buffer bound
-       * because Pass 1 performs no writes to the read-only aspect. */
-      struct hk_pass_merge_pass_desc gbuf_ro_ds = gbuf;
-      struct hk_pass_merge_pass_desc p2_ro_ds = p2;
-      gbuf_ro_ds.depth.layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
-      gbuf_ro_ds.depth.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
-      gbuf_ro_ds.stencil.layout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
-      gbuf_ro_ds.stencil.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
-      p2_ro_ds.depth.layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
-      lp = false;
-      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_ro_ds, &p2_ro_ds,
-                                                 true, true, true, &lp) == NULL);
-      CHECK(lp);
-
-      /* Mixed split read-only/attachment layouts (depth RO + stencil att, and
-       * vice versa) must also prove descriptor-hazard safety when the RO aspect
-       * uses LOAD_OP_LOAD. */
-      gbuf_ro_ds.depth.layout =
+      /* A read-only LOAD cannot prove the previous store was dropped.
+       * Refuse descriptor-based proof in both producer load orders.
+       */
+      const VkImageLayout depth_att =
+         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+      const VkImageLayout stencil_att =
          VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
-      gbuf_ro_ds.stencil.layout =
-         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
-      gbuf_ro_ds.stencil.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
-      p2_ro_ds.depth.layout = gbuf_ro_ds.depth.layout;
+      CHECK(hk_pass_merge_depth_excludes_descriptors(depth_att));
+      CHECK(!hk_pass_merge_stencil_excludes_descriptors(depth_att));
+      CHECK(hk_pass_merge_stencil_excludes_descriptors(stencil_att));
+      CHECK(!hk_pass_merge_depth_excludes_descriptors(stencil_att));
+      CHECK(!hk_pass_merge_stencil_excludes_descriptors(
+         VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL));
+
+      struct hk_pass_merge_pass_desc producer = gbuf, next = p2;
+      producer.depth.layout = next.depth.layout =
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+      const VkAttachmentLoadOp loads[] = {VK_ATTACHMENT_LOAD_OP_LOAD,
+                                          VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                          VK_ATTACHMENT_LOAD_OP_DONT_CARE};
+      for (unsigned i = 0; i < 3; ++i) {
+         producer.depth.load_op = loads[i];
+         for (unsigned j = 0; j < 3; ++j) {
+            next.depth.load_op = loads[j];
+            lp = true;
+            CHECK(hk_pass_merge_ordered_subset_refusal(
+                     chip, &producer, &next, true, true, false, &lp) != NULL);
+            CHECK(!lp);
+            lp = true;
+            CHECK(hk_pass_merge_ordered_subset_refusal(
+                     chip, &producer, &next, true, false, true, &lp) != NULL);
+            CHECK(!lp);
+         }
+      }
+
+      next = p2;
+      producer = gbuf;
+      producer.depth.layout = next.depth.layout = depth_att;
+      producer.stencil = (struct hk_pass_merge_att_desc){0};
       lp = false;
-      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_ro_ds, &p2_ro_ds,
-                                                 true, true, true, &lp) == NULL);
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               chip, &producer, &next, true, true, true, &lp) == NULL);
       CHECK(lp);
-
-      /* Negative 0: read-only depth with LOAD_OP_CLEAR or LOAD_OP_DONT_CARE
-       * MUST NOT claim layout_proof (refuses with descriptor buffer bound). */
-      gbuf_ro_ds.depth.layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
-      gbuf_ro_ds.depth.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
-      p2_ro_ds.depth.layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
-      lp = true;
-      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_ro_ds, &p2_ro_ds,
-                                                 true, false, true, &lp) != NULL);
-      CHECK(!lp);
-
-      gbuf_ro_ds.depth.load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-      lp = true;
-      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_ro_ds, &p2_ro_ds,
-                                                 true, true, false, &lp) != NULL);
-      CHECK(!lp);
 
       /* Negative 1: ordered barrier where an INACTIVE resident RT (RT4) is in
        * GENERAL layout + descriptor set bound -> MUST REFUSE when att_available,
