@@ -25813,11 +25813,14 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
        vk_command_buffer_has_error(&cmd->vk))
       goto out;
 
-   /* link_words is on the stack, so hk_cmd_buffer_emit_cs_jump() only marked
-    * end_vdm_addr's BO. Mark every patchable span's BO and the control stream
-    * as linked. */
-   for (uint32_t s = 0; s < num_spans; ++s)
-      hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans[s].base_addr);
+   /* Packing the jump on the stack marks its target but misses the patch
+    * site. All spans in a stream_only BO share the first span's BO.
+    * hk_ensure_cs_has_space() allocates continuations from the main pool,
+    * which already publishes their full used extent.
+    */
+   assert(num_spans > 0);
+   if (hk_g17p_cached_cmd_memory(&dev->dev))
+      hk_cmd_buffer_mark_stream_linked_gpu(cmd, spans[0].base_addr);
    cs->stream_linked = true;
 
    struct agx_ptr state =

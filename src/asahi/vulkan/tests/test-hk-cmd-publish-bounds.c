@@ -612,14 +612,24 @@ test_stack_vdm_jump_marks_patch_bo_linked(void)
    assert((uint8_t *)end == (uint8_t *)skip_words + sizeof(skip_words));
    assert(!bo_patch->stream_linked);
 
+   /* Leave the CS unlinked in both cases. Otherwise publication marks its
+    * start BO independently and masks a missing patch-site mark.
+    */
+   assert(!cs->stream_linked);
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(find_flush(cs->start, 512 + HK_CS_SPACE_PADDING));
+   assert(!find_flush(bo_patch->map, root_sz));
+
    hk_cmd_buffer_mark_stream_linked_gpu(&f.cmd, s1_ptr.gpu + 128);
-   cs->stream_linked = true;
    assert(bo_patch->stream_linked);
 
    reset_flushes();
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
    assert(fence_count == 1);
    assert(find_flush(bo_patch->map, root_sz));
+   assert(!find_flush(cs->start, 512 + HK_CS_SPACE_PADDING));
 
    fixture_fini(&f);
    printf("PASS test_stack_vdm_jump_marks_patch_bo_linked\n");
