@@ -18,6 +18,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_m5_acceleration_structure.h"
 
 static bool force_next_chunk_switch;
@@ -621,6 +622,7 @@ test_agx3_war_and_layout_barrier_flushes(void)
       {AGX_CHIP_G17P, 17},
       {AGX_CHIP_G17G, 17},
       {AGX_CHIP_G17S, 17},
+      {AGX_CHIP_G17C, 17},
    };
 
    for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
@@ -1599,6 +1601,149 @@ test_g15s_flush_pending_indirect(void)
    fixture_fini(&f);
 }
 
+/* G18G in-pass barriers use hk_classify_pass_barrier() to keep non-splitting
+ * attachment/execution barriers inside the active render pass (splitting only
+ * on real split reasons), and outside-pass barriers update render-pack head
+ * and tail edges so cross-CB render packing tracks framebuffer-local barriers
+ * while refusing non-local ones. */
+static void
+test_g18g_inpass_and_render_pack_barriers(void)
+{
+   struct fixture f;
+   uint8_t gfx_buf[0x1000];
+   struct hk_cs gfx_cs;
+
+   /* 1. In-pass COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT (BY_REGION)
+    *    stays in the active G18G render pass without splitting. */
+   uint8_t upload_buf[0x1000];
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.cmd.uploader.main.map = upload_buf;
+   f.cmd.uploader.main.base = UINT64_C(0x100000);
+   f.cmd.uploader.main.capacity = sizeof(upload_buf);
+   f.cmd.current_cs.cs = NULL;
+   memset(&gfx_cs, 0, sizeof(gfx_cs));
+   memset(gfx_buf, 0, sizeof(gfx_buf));
+   gfx_cs.cmd = &f.cmd;
+   gfx_cs.type = HK_CS_VDM;
+   gfx_cs.start = gfx_buf;
+   gfx_cs.current = gfx_buf;
+   gfx_cs.end = gfx_buf + sizeof(gfx_buf);
+   gfx_cs.stats.cmds = 1;
+   gfx_cs.sync.seq = 1;
+   gfx_cs.sync.kind = HK_SYNC_GFX;
+   list_addtail(&gfx_cs.node, &f.cmd.control_streams);
+   f.cmd.current_cs.gfx = &gfx_cs;
+   f.cmd.sync.in_pass = true;
+   f.cmd.sync.pass_start_seq = 0;
+   f.cmd.sync.next_seq = 2;
+   f.cmd.sync.last[HK_SYNC_VDM][util_logbase2(HK_SYNC_GFX)] = &gfx_cs;
+
+   const VkMemoryBarrier2 local_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   const VkDependencyInfo local_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &local_mb,
+   };
+   const uint32_t epoch_before = f.cmd.sync.epoch;
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &local_dep);
+   assert(f.cmd.current_cs.gfx == &gfx_cs);
+   assert(f.cmd.state.barrier_stats.kept == 1);
+   assert(f.cmd.state.barrier_stats.splits == 0);
+   assert(!f.cmd.state.gfx.render.kept_local_read_barrier);
+   assert(f.cmd.sync.epoch == epoch_before + 1);
+
+   /* 2. In-pass non-local barrier (COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER
+    *    sampled read) still splits the active G18G render pass and records
+    *    pass_req against the closed stream. */
+   struct hk_image att_img = {0};
+   att_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   struct hk_image_view att_view = {0};
+   att_view.vk.image = &att_img.vk;
+   f.cmd.state.gfx.render.color_att_count = 1;
+   f.cmd.state.gfx.render.color_att[0].iview = &att_view;
+   f.cmd.state.gfx.render.color_att[0].layout =
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   f.cmd.state.gfx.render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+   const VkMemoryBarrier2 split_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo split_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &split_mb,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_dep);
+   assert(f.cmd.current_cs.gfx == NULL);
+   assert(f.cmd.state.barrier_stats.splits == 1);
+   assert(f.cmd.sync.pass_req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
+          &gfx_cs);
+   list_del(&gfx_cs.node);
+   fixture_fini(&f);
+
+   /* 3. Outside-pass render-pack edge barriers on G18G: framebuffer-local
+    *    barrier keeps head_open/tail_open and advances epochs; non-local
+    *    barrier closes tail_open and marks head_dep as END. */
+   fixture_init(&f, AGX_CHIP_G18G, 18, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.cmd.current_cs.cs = NULL;
+   f.cmd.render_pack.head_open = true;
+   f.cmd.render_pack.head_epoch = f.cmd.sync.epoch;
+   f.cmd.render_pack.tail_open = true;
+   f.cmd.render_pack.tail_epoch = f.cmd.sync.epoch;
+
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &local_dep);
+   assert(f.cmd.render_pack.head_open);
+   assert(f.cmd.render_pack.tail_open);
+   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_LOCAL);
+   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_LOCAL);
+   assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
+   assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
+
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &split_dep);
+   assert(f.cmd.render_pack.head_open);
+   assert(f.cmd.render_pack.tail_open);
+   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_ORDERED);
+   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_ORDERED);
+   assert(f.cmd.render_pack.head_epoch == f.cmd.sync.epoch);
+   assert(f.cmd.render_pack.tail_epoch == f.cmd.sync.epoch);
+
+   const VkBufferMemoryBarrier2 xfer_bb = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .srcQueueFamilyIndex = 0,
+      .dstQueueFamilyIndex = 1,
+   };
+   const VkDependencyInfo xfer_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &xfer_bb,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &xfer_dep);
+   assert(!f.cmd.render_pack.tail_open);
+   assert(f.cmd.render_pack.tail_dep == HK_M5_MERGE_DEP_END);
+   assert(f.cmd.render_pack.head_dep == HK_M5_MERGE_DEP_END);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -1612,6 +1757,7 @@ main(void)
    test_full_word_and_overrides();
    test_stream_open_limits();
    test_g18g_merge_control_streams_preserves_barrier_splits();
+   test_g18g_inpass_and_render_pack_barriers();
    test_defer_flush_g13(AGX_CHIP_G13G);
    test_defer_flush_g13(AGX_CHIP_G13X);
    test_defer_flush_g13(AGX_CHIP_G14G);

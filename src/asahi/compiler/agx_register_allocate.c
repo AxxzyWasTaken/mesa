@@ -3987,6 +3987,7 @@ agx3_register_budget(agx_context *ctx)
     * every fragment without such a read, keeps the whole file.
     */
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       !ctx->key->dev.emit_agx3d &&
        ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble) {
       agx_foreach_instr_global(ctx, I) {
          if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
@@ -4126,6 +4127,10 @@ agx_ra(agx_context *ctx)
    ctx->uniforms_written = agx_has_uniform_store(ctx);
    agx_lower_agx3b_atomic_returns(ctx);
 
+   /* Spill slots go directly above the program's own scratch. Set their base
+    * before allocation: agx_ra_mem_bound() reads it to bound the slots. */
+   ctx->spill_base_B = ctx->scratch_size_B;
+
    /* CEM has narrower destination fields than the M5 general register file.
     * Own its four words (magnitude/face and two coordinates) in the low bank,
     * reusing an axis word for packed array/LOD after the finalizers.
@@ -4135,8 +4140,12 @@ agx_ra(agx_context *ctx)
     * Register allocation and the rematerializing spiller both reserve it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       agx_foreach_instr_global(ctx, I) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-             (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)) {
+         if ((I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+              (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)) ||
+             (ctx->key->dev.emit_agx3d &&
+              (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+               I->op == AGX_OPCODE_IMAGE_LOAD) &&
+              I->dim == AGX_DIM_2D_MS_ARRAY)) {
             ctx->agx3_cem_low_scratch = true;
             break;
          }
@@ -4187,8 +4196,11 @@ agx_ra(agx_context *ctx)
       }
    }
 
-   bool force_spilling =
-      (agx_compiler_debug & AGX_DBG_SPILL) && ctx->key->has_scratch;
+   /* Forced spilling needs a spill slot. A program whose own scratch already
+    * fills the frame has none (128 u64vec4 locals are the whole 4 KiB G17P
+    * graphics frame), so it is allocated as usual. */
+   bool force_spilling = (agx_compiler_debug & AGX_DBG_SPILL) &&
+                         ctx->key->has_scratch && agx_ra_mem_bound(ctx) > 0;
 
    /* Determine maximum possible registers. We won't exceed this! */
    unsigned max_possible_regs = AGX_NUM_REGS;
@@ -5421,7 +5433,7 @@ agx_ra(agx_context *ctx)
    free(dest_read);
 
    ctx->max_reg = reg_count ? (reg_count - 1) : 0;
-   ctx->spill_base_B = ctx->scratch_size_B;
+   assert(ctx->spill_base_B == ctx->scratch_size_B);
    ctx->scratch_size_B += mem_slot_count * 2;
 
    /* Vertex shaders preload the vertex/instance IDs (r5, r6) even if the shader

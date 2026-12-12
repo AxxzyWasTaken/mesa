@@ -1015,8 +1015,8 @@ reuse_correctness(struct fixture *f)
       CHECK(hk_root_upload_needs_growth(desc->uploaded_root_size,
                                         hk_gfx_root_descriptor_size(cmd)));
    }
-   /* Native AGX3B (including M3 G15G/G15S) and AGX2 (M1/M2) trim graphics
-    * root uploads too; G18G keeps full graphics root uploads. */
+   /* Native AGX3B (including M3 G15G/G15S), M5, G18G, and AGX2 (M1/M2) all
+    * trim graphics root uploads. */
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
    f->fs_api->variants[0].root_descriptor_size = gfx_small_B;
    f->dev.dev.chip = AGX_CHIP_G15G;
@@ -1033,7 +1033,7 @@ reuse_correctness(struct fixture *f)
    CHECK(desc->uploaded_root_size == gfx_small_B);
    f->dev.dev.chip = AGX_CHIP_G18G;
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == sizeof(desc->root));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
 
    f->dev.dev.chip = AGX_CHIP_G17P;
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = 0;
@@ -1061,7 +1061,7 @@ reuse_correctness(struct fixture *f)
     * GPU generations, not only native AGX3. */
    const enum agx_chip retain_chips[] = {
       AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G,
-      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(retain_chips); ++i) {
       f->dev.dev.chip = retain_chips[i];
@@ -1095,7 +1095,7 @@ reuse_correctness(struct fixture *f)
 
    const enum agx_chip upload_reuse_chips[] = {
       AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
-      AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(upload_reuse_chips); ++i) {
       f->dev.dev.chip = upload_reuse_chips[i];
@@ -1143,24 +1143,6 @@ reuse_correctness(struct fixture *f)
       f->vs.constant_data_id = 1;
    }
 
-   /* G18G keeps uncached upload allocations. */
-   const enum agx_chip non_reuse_chips[] = {AGX_CHIP_G18G};
-   for (unsigned i = 0; i < ARRAY_SIZE(non_reuse_chips); ++i) {
-      f->dev.dev.chip = non_reuse_chips[i];
-      reset(f);
-      hk_cmd_upload_draw_params(cmd, 7, 3);
-      const uint64_t prev_params = cmd->state.gfx.draw_params;
-      hk_cmd_upload_draw_params(cmd, 7, 3);
-      CHECK(cmd->state.gfx.draw_params != prev_params);
-      hk_cmd_upload_draw_id(cmd, 1234);
-      const uint64_t prev_id = cmd->state.gfx.draw_id_ptr;
-      hk_cmd_upload_draw_id(cmd, 1234);
-      CHECK(cmd->state.gfx.draw_id_ptr != prev_id);
-      const uint64_t prev_data =
-         hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX);
-      CHECK(hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX) !=
-            prev_data);
-   }
    f->dev.dev.chip = AGX_CHIP_G17P;
 
    reset(f);

@@ -16,10 +16,8 @@ extern "C" {
  * one. AGX3B's half shift takes a register count, shared by every odd byte.
  *
  * Growing the payload of a compute shader that loads and uses N bytes by
- * one byte therefore costs AGX3B no more than AGX3C, for each payload width
- * and both kinds of consumer. The 32-bit form (a widen, a 32-bit shift, a
- * re-narrow and a mask per byte) is still what G18G uses, and it must still
- * compile.
+ * one byte therefore costs AGX3B and G18G no more than AGX3C, for each payload
+ * width and both kinds of consumer.
  */
 
 namespace {
@@ -182,7 +180,7 @@ TEST(AGX3BByteUnpack, OneHalfOperationPerByte)
    for (enum mem m : {MEM_GLOBAL, MEM_SHARED}) {
       for (enum use u : {USE_FLOAT, USE_INT}) {
          bool ok = false;
-         unsigned b[5] = {0}, c[5] = {0};
+         unsigned b[5] = {0}, c[5] = {0}, d[5] = {0};
          for (unsigned nr = 1; nr <= 4; ++nr) {
             for (unsigned i = 0; i < ARRAY_SIZE(agx3b_targets); ++i) {
                const unsigned n = compile_bytes(agx3b_targets[i], m, u, nr, &ok);
@@ -193,16 +191,22 @@ TEST(AGX3BByteUnpack, OneHalfOperationPerByte)
             }
             c[nr] = compile_bytes(agx3c, m, u, nr, &ok);
             ASSERT_TRUE(ok);
+            d[nr] = compile_bytes(g18, m, u, nr, &ok);
+            ASSERT_TRUE(ok);
          }
 
-         printf("%s %s: AGX3B u8x1..4 %u %u %u %u, AGX3C %u %u %u %u\n",
+         printf("%s %s: AGX3B u8x1..4 %u %u %u %u, AGX3C %u %u %u %u, G18G %u %u %u %u\n",
                 mem_name(m), use_name(u), b[1], b[2], b[3], b[4], c[1], c[2],
-                c[3], c[4]);
+                c[3], c[4], d[1], d[2], d[3], d[4]);
          const char *what = use_name(u);
          EXPECT_LE(b[3] - b[2], c[3] - c[2])
             << mem_name(m) << " " << what << ": even byte";
          EXPECT_LE(b[4] - b[3], c[4] - c[3])
             << mem_name(m) << " " << what << ": odd byte, shared count";
+         EXPECT_LE((int)d[3] - (int)d[2], (int)c[3] - (int)c[2])
+            << mem_name(m) << " " << what << ": G18G even byte";
+         EXPECT_LE((int)d[4] - (int)d[3], (int)c[4] - (int)c[3])
+            << mem_name(m) << " " << what << ": G18G odd byte";
       }
    }
 }

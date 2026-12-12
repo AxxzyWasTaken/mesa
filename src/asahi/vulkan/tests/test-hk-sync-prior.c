@@ -4248,11 +4248,12 @@ test_usc_inval_elision(void)
       .pMemoryBarriers = &frag_mb,
    };
 
-   /* 1. G17G and G17C with load_hazard_frag: ordered consecutive clean renders
-    * elide render-start USC invalidate once the anchor covers the same prior
-    * waits. */
+   /* 1. G17G, G17S, and G17C with load_hazard_frag: ordered consecutive clean
+    * renders elide render-start USC invalidate once the anchor covers the same
+    * prior waits. */
    {
-      const enum agx_chip enabled[] = {AGX_CHIP_G17G, AGX_CHIP_G17C};
+      const enum agx_chip enabled[] = {
+         AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
       for (unsigned i = 0; i < ARRAY_SIZE(enabled); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(enabled[i]);
          uint32_t b1 = 0, b2 = 0, b3 = 0;
@@ -4278,8 +4279,7 @@ test_usc_inval_elision(void)
    /* 2. Chips without AGX_CAP_VDM_USC_INVAL_ELIDE and !load_hazard_frag never
     * elide. */
    {
-      const enum agx_chip blocked[] = {
-         AGX_CHIP_G17S, AGX_CHIP_G17D, AGX_CHIP_G17P};
+      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G17P};
       for (unsigned i = 0; i < ARRAY_SIZE(blocked); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(blocked[i]);
          uint32_t b1 = 0, b2 = 0;
@@ -5672,6 +5672,38 @@ main(void)
         r1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
       T("agx2 stage_overlap r2 vertex barrier blocks tiling",
         r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2);
+
+      /* An uncompleted semaphore wait reaching vertex/transfer stages must
+       * keep the first render's barrier on the vertex half (issue #2370),
+       * while a second render in the same submission or a fragment-only wait
+       * (e.g. COLOR_ATTACHMENT_OUTPUT swapchain acquire) may still overlap. */
+      T("agx2 stage_overlap allows overlap without vertex wait",
+        hk_drm_stage_overlap_fragment_barriers(
+           true, false, 0, false, DRM_ASAHI_BARRIER_NONE, 0,
+           DRM_ASAHI_BARRIER_NONE, 0));
+      T("agx2 stage_overlap blocks first render on vertex-reaching wait",
+        !hk_drm_stage_overlap_fragment_barriers(
+           true, true, 0, false, DRM_ASAHI_BARRIER_NONE, 0,
+           DRM_ASAHI_BARRIER_NONE, 0));
+      T("agx2 stage_overlap blocks split first render on vertex-reaching wait",
+        !hk_drm_stage_overlap_fragment_barriers(
+           true, true, 0, true, 0, 0, DRM_ASAHI_BARRIER_NONE, 0));
+      T("agx2 stage_overlap allows second render after first waited",
+        hk_drm_stage_overlap_fragment_barriers(
+           true, true, 1, true, 1, 0, DRM_ASAHI_BARRIER_NONE, 0));
+      T("agx2 stage_overlap vertex wait stage classification",
+        (hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) &
+         (HK_SYNC_GFX | HK_SYNC_XFER)) != 0 &&
+        (hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) &
+         (HK_SYNC_GFX | HK_SYNC_XFER)) != 0 &&
+        (hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) &
+         (HK_SYNC_GFX | HK_SYNC_XFER)) != 0 &&
+        (hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_TRANSFER_BIT) &
+         (HK_SYNC_GFX | HK_SYNC_XFER)) != 0 &&
+        (hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) &
+         (HK_SYNC_GFX | HK_SYNC_XFER)) == 0 &&
+        (hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &
+         (HK_SYNC_GFX | HK_SYNC_XFER)) == 0);
    }
    {
       /* Per-slot sync_undo rollback restores hk_sync_queue byte-for-byte

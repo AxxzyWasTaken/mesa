@@ -3133,8 +3133,28 @@ static void test_native_asr32(void)
                               AGX3_ALU_HINT_NONE,false,0,bytes,&length));
    assert(!agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3C,1,0,1,
                               AGX3_ALU_HINT_NONE,false,0,bytes,&length));
-   assert(!agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3C,0,0,1,
+   assert(!agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3B,0,0,1,
                               AGX3_ALU_HINT_NONE,false,64,bytes,&length));
+   assert(!agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3C,0,0,1,
+                              AGX3_ALU_HINT_NONE,false,256,bytes,&length));
+   const uint16_t gpu1_waits[] = {64, 128, 0xff};
+   for (unsigned w = 0; w < sizeof(gpu1_waits) / sizeof(gpu1_waits[0]); ++w) {
+      uint8_t m5_bytes[AGX3_ALU_MAX_LENGTH], m5_length = 0;
+      assert(agx3_alu_asr_imm32(AGX_ISA_ENCODING_AGX3C,4,2,24,
+                                AGX3_ALU_HINT_CACHE,false,gpu1_waits[w],
+                                bytes,&length));
+      assert(agx3_alu_asr_imm_m5(4,2,false,false,24,
+                                 AGX3_ALU_HINT_CACHE,false,gpu1_waits[w],
+                                 m5_bytes,&m5_length));
+      assert(length == m5_length && memcmp(bytes,m5_bytes,length) == 0);
+      assert(agx3_alu_asr_imm16_to32(AGX_ISA_ENCODING_AGX3C,4,3,8,
+                                     AGX3_ALU_HINT_CACHE,false,gpu1_waits[w],
+                                     bytes,&length));
+      assert(agx3_alu_asr_imm_m5(4,3,false,true,8,
+                                 AGX3_ALU_HINT_CACHE,false,gpu1_waits[w],
+                                 m5_bytes,&m5_length));
+      assert(length == m5_length && memcmp(bytes,m5_bytes,length) == 0);
+   }
    puts("M5 ASR32:4 native vectors and invalid operands PASS");
 }
 
@@ -3146,6 +3166,17 @@ static void test_native_asr16(void)
    exact(bytes,length,"a7015602020404606200");
    assert(!agx3_alu_asr_imm16(AGX_ISA_ENCODING_AGX3B,2,2,16,
                                AGX3_ALU_HINT_DISCARD,false,32,bytes,&length));
+   assert(!agx3_alu_asr_imm16(AGX_ISA_ENCODING_AGX3B,2,2,1,
+                               AGX3_ALU_HINT_DISCARD,false,64,bytes,&length));
+   assert(!agx3_alu_asr_imm16(AGX_ISA_ENCODING_AGX3C,2,2,1,
+                               AGX3_ALU_HINT_DISCARD,false,256,bytes,&length));
+   uint8_t m5_bytes[AGX3_ALU_MAX_LENGTH], m5_length = 0;
+   assert(agx3_alu_asr_imm16(AGX_ISA_ENCODING_AGX3C,2,2,8,
+                              AGX3_ALU_HINT_DISCARD,false,128,bytes,&length));
+   assert(agx3_alu_asr_imm_m5(2,2,true,true,8,
+                              AGX3_ALU_HINT_DISCARD,false,128,
+                              m5_bytes,&m5_length));
+   assert(length == m5_length && memcmp(bytes,m5_bytes,length) == 0);
    puts("Native ASR16 exact Apple immediate/dead vector PASS");
 }
 

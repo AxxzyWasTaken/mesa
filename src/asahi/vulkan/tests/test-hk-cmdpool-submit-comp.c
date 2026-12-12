@@ -1300,6 +1300,33 @@ test_partial_reset_and_cs_create_poisoning(void)
           !vdm->fragment_attachments.complete);
    assert(vdm->render_resources.data == rr_data &&
           vdm->render_resources.size == 0);
+
+   /* A recycled payload can match the first draw byte for byte. */
+   memset(vdm->m5_render_resources_last, 0, sizeof(vdm->m5_render_resources_last));
+   assert(vdm->m5_render_resources_last_size == 0);
+   assert(!hk_m5_repeated_draw_resources(vdm, false, 0, 0, 0));
+   assert(hk_m5_repeated_draw_resources(vdm, false, 0, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 0, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.imageblock_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.threadgroup_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.multisample_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   assert(hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+
+   /* Exercise both directions of a draw/mesh switch with identical prefixes. */
+   struct drm_asahi_render_program_v2 mesh[3] = {0};
+   memcpy(mesh, vdm->m5_render_resources_last, vdm->m5_render_resources_last_size);
+   assert(!hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   assert(hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   mesh[2].threads++;
+   assert(!hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   assert(hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
    hk_cs_destroy(vdm);
 
    hk_cmd_buffer_ops.destroy(vk_cmd);

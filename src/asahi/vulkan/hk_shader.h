@@ -1168,14 +1168,7 @@ hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage)
 static inline bool
 hk_g17p_native_cprog_qualified(const struct agx_shader_info *info)
 {
-   return info->has_preamble && info->preamble_size &&
-          info->agx3_preamble_staging_known && info->nr_preamble_gprs &&
-          info->nr_preamble_gprs <= 256 &&
-          (info->preamble_scratch_size ==
-              info->agx3_preamble_inputs.storage_bytes ||
-           agx3_cprog_static_spill_info_valid(info)) &&
-          (!!info->agx3_preamble_inputs.count ==
-           info->agx3_preamble_tps_inputs);
+   return agx3_native_cprog_qualified(info);
 }
 
 /* Whether a compiled compute shader's constant program (preamble) satisfies
@@ -1275,6 +1268,16 @@ hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
 {
    return hk_m5_stage_prefixes(chip, features) && hw &&
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
+}
+
+/* Complete graphics pipelines without a fragment shader cannot consume user
+ * varyings (VAR0..VAR31) and can fix an empty interpolation contract so UVS
+ * outputs stay on immediate-index UVSW: every AGX3 path chip (native AGX3,
+ * M5, and G18G). */
+static inline bool
+hk_chip_prune_fragmentless_varyings(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
 }
 
 static inline enum agx_robustness_level
@@ -1501,6 +1504,9 @@ bool hk_nir_g16_merge_bounded_loads(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
 
+/* Clamp shader-written FRAG_RESULT_DEPTH to root fs_depth_clamp, preserving NaN. */
+bool hk_nir_clamp_frag_depth(nir_shader *nir);
+
 /* Lazily compile and cache the 1-thread compute shader for a hoistable AGX3
  * vertex preamble. Returns NULL if the vertex shader has no hoistable preamble
  * or compilation fails. */
@@ -1527,3 +1533,30 @@ bool hk_sampler_deref_known_no_custom_border(
    const struct hk_descriptor_set_layout *const *hk_layouts,
    struct vk_descriptor_set_layout *const *vk_layouts,
    uint32_t set_layout_count);
+
+/* Graphics stages whose launch-time uniform ranges publish uniform DMA spans
+ * (hk_g17p_graphics_uniform_ranges()): every AGX3 path chip (native AGX3, M5,
+ * and G18G). */
+static inline bool
+hk_chip_gfx_uniform_dma(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Chips whose hardware VS and FS trim root descriptor uploads to the highest
+ * accessed byte floored at offsetof(push) (hk_shader_root_descriptor_size()). */
+static inline bool
+hk_chip_gfx_trimmed_root(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ||
+          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
+/* Chips whose vertex attribute fetch lowers to raw device loads with native
+ * format unpack/normflt conversions (agx_nir_lower_vbo_raw /
+ * agx_nir_vs_prolog_raw): every AGX3 path chip (native AGX3, M5, and G18G). */
+static inline bool
+hk_chip_raw_vbo_fetch(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}

@@ -358,9 +358,9 @@ for src_t in [tint, tuint, tfloat, tbool]:
                                    dst_t + str(dst_bit_size), src_t, conv_expr)
           elif src_t == tfloat and dst_t in [tint, tuint]:
               # SPIRV specifies that OpConvertFToU and OpConvertFToS are UB if
-              # the input is out of range of the output.  glsl 4.60 just says
-              # "It is undefined to convert a negative floating-point value to
-              # an uint.", but we define the NIR opcodes the SPIRV way.
+              # the converted value is out of range of the output.  glsl 4.60
+              # just says "It is undefined to convert a negative floating-point
+              # value to an uint.", but we define the NIR opcodes the SPIRV way.
               if dst_t == tuint:
                    min = "0.0"
                    # 2^dst_bit_size is a power of 2 and exactly representable
@@ -372,7 +372,7 @@ for src_t in [tint, tuint, tfloat, tbool]:
                    # unlike i_intN_max() which rounds up when converted.
                    max = "{}.0".format(2 ** (dst_bit_size - 1))
               conv_expr = f"""
-                if (isnan(src0) || src0 < {min} || src0 >= {max}) {{
+                if (isnan(src0) || trunc(src0) < {min} || trunc(src0) >= {max}) {{
                    poison = true;
                    dst = 0;
                 }} else {{
@@ -1476,9 +1476,9 @@ binop("amul", tint, _2src_commutative + associative, "src0 * src1")
 # ir3-specific instruction that maps directly to mul-add shift high mix,
 # (IMADSH_MIX16 i.e. al * bh << 16 + c). It is used for lowering integer
 # multiplication (imul) on Freedreno backend..
-opcode("imadsh_mix16", 0, tint32,
+opcode("imadsh_mix16_ir3", 0, tint32,
        [0, 0, 0], [tint32, tint32, tint32], False, "", """
-dst = (((int32_t)(((uint32_t)src0 & 0x0000ffff) << 16) * (src1 & 0xffff0000)) >> 16) + src2;
+dst = (((uint32_t)src0 & 0xffff) * ((uint32_t)src1 >> 16) << 16) + src2;
 """)
 
 # ir3-specific instruction that maps directly to ir3 mad.s24.

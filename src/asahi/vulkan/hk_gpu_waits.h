@@ -79,7 +79,7 @@ struct hk_queue;
 #define HK_GPU_WAIT_TAGS 32
 #define HK_SYNC_DONE_TAGS 32
 #define HK_SYNC_DONE_HIST 8
-#define HK_GPU_WAIT_TIMELINES 64
+#define HK_GPU_WAIT_TIMELINES 128
 #define HK_GPU_WAIT_TIMELINE_RECORDS 4
 
 /* Which signals of a submission its ordinals cover, for
@@ -91,6 +91,11 @@ struct hk_queue;
 #define HK_GPU_WAITS_ORDERED_TIMELINE (1u << 1)
 #define HK_GPU_WAITS_ORDERED_ALL \
    (HK_GPU_WAITS_ORDERED_BINARY | HK_GPU_WAITS_ORDERED_TIMELINE)
+/* Signals of a submission whose causal wait cone contains no unsignalled host
+ * or external waits and no event waits (vkCmdWaitEvents). Valid across
+ * multiple queues of this device; used by host timestamp-reset elision to
+ * distinguish device-internal GPU waits from host-signalled/external waits. */
+#define HK_GPU_WAITS_PURE_GPU_INTERNAL (1u << 2)
 
 struct hk_gpu_wait_tag {
    const struct vk_sync *sync;
@@ -119,6 +124,15 @@ struct hk_gpu_wait_timeline {
    uint64_t lru;
    /* Never lowered again until destroyed (or initialized anew). */
    bool foreign;
+   /* Device-internal GPU signal provenance (valid across multiple queues of
+    * this device). gpu_only_perm_tainted is set permanently on shared/imported/
+    * exported/moved/copied/reset/failed/evicted payloads. Transient external
+    * waits on a GPU submission record gpu_only_ext_value, which clears once
+    * the timeline reaches that point on the host. Host vkSignalSemaphore
+    * resets gpu_only_value without permanently tainting future GPU signals. */
+   bool gpu_only_perm_tainted;
+   uint64_t gpu_only_value;
+   uint64_t gpu_only_ext_value;
    /* Records in increasing value order, oldest first. */
    uint8_t count;
    struct hk_gpu_wait_record records[HK_GPU_WAIT_TIMELINE_RECORDS];
@@ -136,6 +150,7 @@ struct hk_sync_done_tag {
    struct hk_queue *queue;
    bool is_timeline;
    bool multi_queue;
+   bool binary_gpu_only;
    uint64_t binary_point;
    uint64_t seq;
    uint8_t hist_next;
@@ -259,6 +274,21 @@ void hk_gpu_waits_end_submit(struct hk_device *dev, struct hk_queue *queue,
                              const struct vk_sync_signal *signals,
                              VkResult result, unsigned ordered,
                              uint64_t queue_point);
+
+/* Mark signals whose submission carried an unsignalled external/host wait or
+ * event wait as tainted for device-internal GPU provenance before the kernel
+ * installs their payloads. */
+void hk_gpu_waits_taint_signals(struct hk_device *dev, uint32_t signal_count,
+                                const struct vk_sync_signal *signals);
+
+/* Read-only check (consumes nothing): returns true iff this wait is guaranteed
+ * to be satisfied by an already-submitted device-internal GPU signal on this
+ * device whose causal wait cone contained no unsignalled host/external/event
+ * waits. Never returns true for host-signalled, shared, imported, exported, or
+ * tainted sync objects. */
+bool hk_gpu_waits_is_gpu_submitted(struct hk_device *dev,
+                                   const struct vk_sync *sync,
+                                   uint64_t wait_value);
 
 /* A queue is being destroyed: drop every record referencing it. */
 void hk_gpu_waits_clear_queue(struct hk_device *dev,

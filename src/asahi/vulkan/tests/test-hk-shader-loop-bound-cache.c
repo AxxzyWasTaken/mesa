@@ -255,7 +255,8 @@ check_chip(enum agx_chip chip)
    vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
 
    /* The chips that compile compute alternates, whose loop bounds count. */
-   const bool carried = agx_chip_native_or_m5(chip);
+   const bool carried =
+      agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
 
    /* A fragment shader carries no bound, on any chip. */
    in->info.stage = MESA_SHADER_FRAGMENT;
@@ -370,10 +371,10 @@ check_chip(enum agx_chip chip)
 int
 main(void)
 {
-   /* G17P (A18 Pro), M5, the native M3 and M4 parts, and AGX2. */
+   /* G17P (A18 Pro), M5, G18G (M6), the native M3 and M4 parts, and AGX2. */
    const enum agx_chip chips[] = {
-      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G16G,
-      AGX_CHIP_G15G, AGX_CHIP_G13G, AGX_CHIP_G14G,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G18G,
+      AGX_CHIP_G16G, AGX_CHIP_G15G, AGX_CHIP_G13G, AGX_CHIP_G14G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
       check_chip(chips[i]);

@@ -49,9 +49,10 @@ extern "C" {
  * AGX3 and classic move to 59 / 45 when GEN1 mesh shaders read mesh_launch
  * from rodata at (agx3_root_uniform - 4) and enable mesh uniform DMA. AGX3,
  * classic and AGX2 move to 60 / 46 / 42 when twin sources carry the line
- * stipple mode and vertex shaders may carry a software vertex source. */
-#define HK_AGX3_SHADER_BINARY_VERSION 60u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 46u
+ * stipple mode and vertex shaders may carry a software vertex source.
+ * AGX3 and classic move to 61 / 47 for independent Layer defaults. */
+#define HK_AGX3_SHADER_BINARY_VERSION 61u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 47u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, and the line stipple mode of twin sources. */
