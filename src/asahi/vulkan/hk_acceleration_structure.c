@@ -1553,37 +1553,52 @@ hk_vertex_table_publish(VkCommandBuffer commandBuffer, struct hk_device *dev,
    simple_mtx_unlock(&dev->gen1_as_lock);
 }
 
+/* Build the vertex tables of every state of a batch whose update-ness matches
+ * `updates`: all header writes, one barrier, then all table fills and
+ * publishes. The fills read the IR leaves, which the batch's leaf pass made
+ * visible, and the headers, which the barrier does; the directory entries are
+ * independent of the fills, so the build's own end-of-command sync covers
+ * both for ray queries. */
 static void
-hk_vertex_table_build(VkCommandBuffer commandBuffer,
-                      const struct vk_acceleration_structure_build_state *state,
-                      struct vk_acceleration_structure *dst)
+hk_vertex_tables_build(VkCommandBuffer commandBuffer,
+                       const struct vk_acceleration_structure_build_state *states,
+                       uint32_t build_count, bool updates)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct hk_vertex_table_layout table;
-   if (!hk_vertex_table_layout(dev, state, &table))
-      return;
-   if (table.offset + table.bytes > dst->size) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
-   }
-   const uint64_t table_va = hk_as_native_va(dst) + table.offset;
-   uint32_t header[4] = {AGX_GEN1_VERTEX_TABLE_MAGIC, table.geometry_count,
-                         table.vertices_offset, table.primitives};
-   hk_write_buffer_cp(commandBuffer, table_va, header, sizeof(header));
-   uint32_t bases[28];
-   uint32_t running = 0, pending = 0, first = 0;
-   for (uint32_t g = 0; g < table.geometry_count; ++g) {
-      bases[pending++] = running;
-      running += state->build_range_infos[g].primitiveCount;
-      if (pending == 28 || g + 1 == table.geometry_count) {
-         hk_write_buffer_cp(commandBuffer, table_va + 16 + (uint64_t)first * 4,
-                            bases, pending * 4);
-         first += pending;
-         pending = 0;
+   bool any = false;
+   for (uint32_t i = 0; i < build_count; ++i) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     state->build_info->dstAccelerationStructure);
+      struct hk_vertex_table_layout table;
+      if ((state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE) != updates ||
+          !hk_vertex_table_layout(dev, state, &table))
+         continue;
+      if (table.offset + table.bytes > dst->size) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
       }
+      /* The header and the per-geometry primitive bases are contiguous, so
+       * the first write carries the header and the first 24 bases. */
+      uint64_t va = hk_as_native_va(dst) + table.offset;
+      uint32_t words[28] = {AGX_GEN1_VERTEX_TABLE_MAGIC, table.geometry_count,
+                            table.vertices_offset, table.primitives};
+      uint32_t n = 4, running = 0;
+      for (uint32_t g = 0; g < table.geometry_count; ++g) {
+         words[n++] = running;
+         running += state->build_range_infos[g].primitiveCount;
+         if (n == ARRAY_SIZE(words) || g + 1 == table.geometry_count) {
+            hk_write_buffer_cp(commandBuffer, va, words, n * 4);
+            va += n * 4;
+            n = 0;
+         }
+      }
+      any = true;
    }
-   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+   if (!any)
+      return;
+
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkResult result = get_pipeline_spv(dev, "hk-vertex-table", vertex_table_spv,
@@ -1594,20 +1609,30 @@ hk_vertex_table_build(VkCommandBuffer commandBuffer,
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
-   const struct hk_vertex_table_args args = {
-      .leaves = state->build_info->scratchData.deviceAddress + state->scratch.ir_offset,
-      .table = table_va,
-      .leaf_count = table.primitives,
-      .geometry_count = table.geometry_count,
-      .vertices_offset = table.vertices_offset,
-      .leaf_stride = sizeof(struct vk_ir_triangle_node),
-   };
-   vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-   vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                              sizeof(args), &args);
-   hk_cmd_dispatch_unaligned(commandBuffer, table.primitives, 1, 1);
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
-   hk_vertex_table_publish(commandBuffer, dev, dst, &table);
+   for (uint32_t i = 0; i < build_count; ++i) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     state->build_info->dstAccelerationStructure);
+      struct hk_vertex_table_layout table;
+      if ((state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE) != updates ||
+          !hk_vertex_table_layout(dev, state, &table))
+         continue;
+      const struct hk_vertex_table_args args = {
+         .leaves = state->build_info->scratchData.deviceAddress + state->scratch.ir_offset,
+         .table = hk_as_native_va(dst) + table.offset,
+         .leaf_count = table.primitives,
+         .geometry_count = table.geometry_count,
+         .vertices_offset = table.vertices_offset,
+         .leaf_stride = sizeof(struct vk_ir_triangle_node),
+      };
+      /* Publishes in between are write dispatches with their own pipeline. */
+      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+      vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                 sizeof(args), &args);
+      hk_cmd_dispatch_unaligned(commandBuffer, table.primitives, 1, 1);
+      hk_vertex_table_publish(commandBuffer, dev, dst, &table);
+   }
 }
 
 static void
@@ -1764,13 +1789,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
          /* Keep the jobs of any full builds that can be updated, step by step
           * together across the batch. */
          hk_agx3_refit_save_batch(commandBuffer, states, build_count);
-         for (uint32_t i = 0; i < build_count; ++i) {
-            if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
-               continue;
-            VK_FROM_HANDLE(vk_acceleration_structure, dst,
-                           states[i].build_info->dstAccelerationStructure);
-            hk_vertex_table_build(commandBuffer, &states[i], dst);
-         }
+         hk_vertex_tables_build(commandBuffer, states, build_count, false);
       } else if (items != stack_items) {
          free(items);
       }
@@ -2949,11 +2968,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       }
    }
 
-   for (uint32_t i = 0; i < build_count; ++i) {
-      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
-         hk_vertex_table_build(commandBuffer, &states[i],
-            vk_acceleration_structure_from_handle(states[i].build_info->dstAccelerationStructure));
-   }
+   hk_vertex_tables_build(commandBuffer, states, build_count, true);
    result = VK_SUCCESS;
 out:
    if (items != stack_items)
