@@ -8123,11 +8123,12 @@ agx3_emit_subgroup_ballot(struct util_dynarray *emission,
          return false;
    }
 
-   /* The native ballot itself has no witnessed scoreboard field.  A ballot
-    * predicate may still come directly from an asynchronous SSBO/device
-    * load, so retire those exact producer slots with the existing synchronous
-    * identity prelude before issuing the unchanged no-wait ballot. */
-   const bool direct_wait = enc == AGX_ISA_ENCODING_AGX3C && !is_float && !quad;
+   /* AGX3B integer SIMD ballots and AGX3C integer SIMD ballots carry their
+    * scoreboard waits directly in f46..f51 (AGX3B) / f46..f53 (AGX3C). Float
+    * and quad ballots keep the synchronous identity prelude. */
+   const bool direct_wait =
+      (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+      !is_float && !quad;
    if (!direct_wait && wait_mask != 0 &&
        !agx3_retire_result_wait(emission, enc, I, wait_mask))
       return false;
@@ -8144,7 +8145,9 @@ agx3_emit_subgroup_ballot(struct util_dynarray *emission,
       .dest_cache = I->dest[0].cache,
       .src_live = !I->src[0].discard,
       .condition = condition,
-      .invert = compare_immediate && !direct_wait ? false : I->invert_cond,
+      .invert = (compare_immediate && enc == AGX_ISA_ENCODING_AGX3B)
+                   ? false
+                   : I->invert_cond,
       .wait_mask = direct_wait ? wait_mask : 0,
    };
    uint8_t bytes[AGX3_SUBGROUP_MAX_LENGTH], length = 0;

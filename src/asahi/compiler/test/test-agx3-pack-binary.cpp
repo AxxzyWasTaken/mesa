@@ -5338,14 +5338,15 @@ TEST_F(AGX3PackBinary, G17PBallotKeepsLiveMask)
 
 TEST_F(AGX3PackBinary, G17PBallotUnsignedImmediate)
 {
+   /* Plain register source (no pending scoreboard slot): f46 = 0 (byte 1 = 0x07). */
    static const uint8_t native_lt16[] = {
-      0x17, 0x17, 0x54, 0x00, 0x02, 0x04, 0x40, 0x18, 0x22, 0x0c,
+      0x17, 0x07, 0x54, 0x00, 0x02, 0x04, 0x40, 0x18, 0x22, 0x0c,
    };
    static const uint8_t native_gt15[] = {
-      0x17, 0x17, 0x54, 0x00, 0x02, 0x04, 0x3c, 0x18, 0x22, 0x0a,
+      0x17, 0x07, 0x54, 0x00, 0x02, 0x04, 0x3c, 0x18, 0x22, 0x0a,
    };
    static const uint8_t native_eq0[] = {
-      0x17, 0x17, 0x54, 0x00, 0x02, 0x04, 0x00, 0x18, 0x22, 0x02,
+      0x17, 0x07, 0x54, 0x00, 0x02, 0x04, 0x00, 0x18, 0x22, 0x02,
    };
 
    auto check = [this](enum agx_icond cond, unsigned imm, bool invert,
@@ -5369,6 +5370,63 @@ TEST_F(AGX3PackBinary, G17PBallotUnsignedImmediate)
    /* !(x < 16) is canonicalized to Apple's byte-exact x > 15 form. */
    check(AGX_ICOND_ULT, 16, true, native_gt15, sizeof(native_gt15));
    check(AGX_ICOND_UEQ, 0, false, native_eq0, sizeof(native_eq0));
+
+   /* When the ballot predicate arrives asynchronously on a scoreboard slot
+    * (device load on slot 6 or get_sr_coverage on slot 1), simdiballot carries
+    * the direct wait in f46..f51 without an intervening wait carrier. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, BITFIELD_MASK(1), 0, false);
+      agx_index source = agx_register(2, AGX_SIZE_32);
+      source.cache = true;
+      agx_icmp_ballot_to(b, agx_register(0, AGX_SIZE_32), source,
+                         agx_immediate(16), AGX_ICOND_ULT, false);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_GE(code.size(), 14u + 10u + 4u);
+      static const uint8_t native_lt16_wait6[] = {
+         0x17, 0x07, 0x56, 0x00, 0x02, 0x04, 0x40, 0x18, 0x22, 0x0c,
+      };
+      std::vector<uint8_t> want_tail(std::begin(native_lt16_wait6),
+                                     std::end(native_lt16_wait6));
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
+      append(want_tail, end.bytes, end.length);
+      EXPECT_EQ(code.size(), 14u + want_tail.size());
+      EXPECT_EQ(std::vector<uint8_t>(code.end() - want_tail.size(), code.end()),
+                want_tail);
+   }
+   {
+      /* Apple's metal-nt g17p simd_broadcast_first() sequence: active thread
+       * index from get_sr_coverage (slot 1) directly consumed by simdiballot
+       * with f46 = 1 (byte 1 = 0x17) and zero wait carrier. */
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      agx_get_sr_coverage_to(b, agx_register(4, AGX_SIZE_16),
+                             AGX_SR_ACTIVE_THREAD_INDEX_IN_SUBGROUP);
+      agx_index source = agx_register(4, AGX_SIZE_16);
+      source.discard = true;
+      agx_index dest = agx_register(4, AGX_SIZE_32);
+      dest.cache = true;
+      agx_icmp_ballot_to(b, dest, source, agx_immediate(0), AGX_ICOND_UEQ,
+                         false);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      static const uint8_t half_eq0_wait1[] = {
+         0x17, 0x17, 0x54, 0x04, 0x03, 0x08, 0x00, 0x48, 0x22, 0x02,
+      };
+      std::vector<uint8_t> want_tail(std::begin(half_eq0_wait1),
+                                     std::end(half_eq0_wait1));
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
+      append(want_tail, end.bytes, end.length);
+      ASSERT_EQ(code.size(), 4u + want_tail.size());
+      EXPECT_EQ(std::vector<uint8_t>(code.end() - want_tail.size(), code.end()),
+                want_tail);
+   }
 
    agx_builder *bad = builder(AGX_ISA_ENCODING_AGX3B);
    agx_icmp_quad_ballot_to(bad, agx_register(0, AGX_SIZE_32),
@@ -5409,9 +5467,10 @@ TEST_F(AGX3PackBinary, G17PBallotMaskStaysLiveThroughPopcount)
    agx_stop(b);
 
    /* applegpu-nt 32023.917, the exact ballot+popcount prefix generated for
-    * mask + popcount(mask), with both intermediate values still live. */
+    * mask + popcount(mask), with both intermediate values still live and no
+    * pending scoreboard slot (f46 = 0, byte 1 = 0x07). */
    static const uint8_t native[] = {
-      0x17, 0x17, 0x54, 0x00, 0x03, 0x04, 0x40, 0x18, 0x22, 0x0c,
+      0x17, 0x07, 0x54, 0x00, 0x03, 0x04, 0x40, 0x18, 0x22, 0x0c,
       0x27, 0x05, 0x54, 0x04, 0x03, 0x00, 0x4e, 0x04,
    };
    std::vector<uint8_t> want(std::begin(native), std::end(native));
