@@ -527,27 +527,33 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 {
    /* Matrices of flexible dimensions become 16x16 pieces, then tensor loads
     * and stores are lowered: they inline the decode functions they call,
-    * which the rest of the lowering must then see. The pieces of a matrix
-    * may pair K 64 deep, which the tensor loads then take. */
-   if (agx_chip_g17_m5(((struct hk_physical_device *)vk_pdev)->dev.chip)) {
+    * which the rest of the lowering must then see. On M5 (AGX3C), the pieces
+    * of a matrix may pair K 64 deep, which the tensor loads then take; G18G
+    * (AGX3D) uses the four-8x8-tile layout_16_tiled without K pairing. */
+   const enum agx_chip cmat_chip =
+      ((struct hk_physical_device *)vk_pdev)->dev.chip;
+   if (agx_chip_g17_m5(cmat_chip) || cmat_chip == AGX_CHIP_G18G) {
+      const bool cmat_tiled16 =
+         agx_chip_isa_encoding(cmat_chip) != AGX_ISA_ENCODING_AGX3C;
       unsigned wg_sg_m = 1, wg_sg_n = 1;
       NIR_PASS(_, nir, agx_nir_lower_cmat_workgroup, &wg_sg_m, &wg_sg_n);
       bool split = false, pairing = false;
-      NIR_PASS(split, nir, agx_nir_lower_cmat_flexible, &pairing);
+      NIR_PASS(split, nir, agx_nir_lower_cmat_flexible, &pairing,
+               !cmat_tiled16);
       if (split) {
          NIR_PASS(_, nir, nir_opt_deref);
          NIR_PASS(_, nir, nir_opt_dce);
          NIR_PASS(_, nir, nir_remove_dead_variables,
                   nir_var_function_temp | nir_var_shader_temp, NULL);
       }
-      NIR_PASS(_, nir, agx_nir_lower_cmat_tensor, pairing, wg_sg_m, wg_sg_n);
-   }
+      NIR_PASS(_, nir, agx_nir_lower_cmat_tensor, pairing, wg_sg_m, wg_sg_n,
+               cmat_tiled16);
 
-   /* Then, before anything else lowers the shader: the functions of matrix
-    * per-element operations and reductions are inlined here.
-    */
-   if (agx_chip_g17_m5(((struct hk_physical_device *)vk_pdev)->dev.chip))
-      NIR_PASS(_, nir, agx_nir_lower_cmat_calls);
+      /* Then, before anything else lowers the shader: the functions of matrix
+       * per-element operations and reductions are inlined here.
+       */
+      NIR_PASS(_, nir, agx_nir_lower_cmat_calls, cmat_tiled16);
+   }
 
    /* Must lower before io to temps */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {

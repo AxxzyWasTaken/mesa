@@ -2586,11 +2586,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * matrix inputs widen losslessly to FP16 on the hardware matrix paths. */
    supported_extensions.EXT_shader_float8 = true;
 
-   /* Most of VK_NV_cooperative_matrix2 (flexible dimensions, tensor
-    * addressing, block loads, per-element operations, reductions) is lowered
-    * for the M5 only, so an AGX3B part that enables the 8x8
-    * VK_KHR_cooperative_matrix does not advertise it. */
-   supported_extensions.NV_cooperative_matrix2 = m5_cmat;
+   /* VK_NV_cooperative_matrix2 (workgroup scope, flexible dimensions, tensor
+    * addressing, block loads, per-element operations, reductions, conversions)
+    * is lowered on M5 (AGX3C) and G18G (AGX3D tiled16); AGX3B stays off until
+    * hardware-verified. */
+   supported_extensions.NV_cooperative_matrix2 =
+      m5_cmat || pdev->dev.chip == AGX_CHIP_G18G;
 
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
@@ -3231,8 +3232,12 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixFlexibleDimensionsPropertiesNV,
                           out, pProperties, pPropertyCount);
+   const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
+   const bool gemm16 =
+      (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
+      mm_enc == AGX_ISA_ENCODING_AGX3C;
    if (!pdev->vk.supported_features.cooperativeMatrixFlexibleDimensions ||
-       !(pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX))
+       (!gemm16 && mm_enc != AGX_ISA_ENCODING_AGX3D))
       return vk_outarray_status(&out);
 
    const bool bf16 = pdev->vk.supported_features.shaderBFloat16CooperativeMatrix;
@@ -3262,6 +3267,9 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
+      if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
+         continue;
       if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                     configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
          continue;
@@ -3292,7 +3300,10 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       };
       for (unsigned w = 0; w < ARRAY_SIZE(wg_shapes); ++w) {
          for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
-            if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
+            if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
+         continue;
+      if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                           configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
                continue;
             if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
