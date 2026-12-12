@@ -282,6 +282,23 @@ test_hoist_trial(unsigned repeats)
    ralloc_free(b.shader);
 }
 
+static void
+test_hoist_budget(void)
+{
+   struct inputs in;
+   nir_builder b = start("hoist_budget", &in);
+   nir_def *constant = nir_imm_int(&b, 5);
+   push_if(&b, &in);
+   nir_iadd(&b, in.x, constant);
+   nir_iadd(&b, in.y, constant);
+   nir_pop_if(&b, NULL);
+
+   /* Two live 32-bit channels and one constant across the branch. */
+   CHECK(!agx_nir_hoist_exceeds_budget(b.shader, 4));
+   CHECK(agx_nir_hoist_exceeds_budget(b.shader, 3));
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -292,6 +309,7 @@ main(void)
    test_hoist_past_jump(nir_jump_continue);
    test_hoist_past_jump(nir_jump_break);
    test_hoist_chain();
+   test_hoist_budget();
    test_hoist_trial(3);
    test_hoist_trial(4);
    test_load_speculation(false);

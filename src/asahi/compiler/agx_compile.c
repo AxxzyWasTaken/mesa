@@ -25946,11 +25946,19 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 
    hoisted->options = original_options;
    struct agx_shader_key trial_key = *key;
-   const bool trial_ok = agx_compile_backend(
-      hoisted, &trial_key, trial, trial_progress, state.uses_scs,
-      opt_select_shifted_half, NULL);
    const bool ok = agx_compile_backend(nir, key, out, progress, state.uses_scs,
                                        opt_select_shifted_half, cprog_rejected);
+   /* A spill-free plain result sets the occupancy budget for the trial.
+    * At minimum occupancy, or when hoisting might reduce spills, always
+    * run the comparison. A failed plain compile also needs its fallback. */
+   const bool over_budget =
+      ok && !agx_spill_ops(&info->stats) &&
+      agx_round_registers(info->nr_gprs) < AGX_NUM_REGS &&
+      agx_nir_hoist_exceeds_budget(hoisted, agx_round_registers(info->nr_gprs));
+   const bool trial_ok =
+      !over_budget && agx_compile_backend(hoisted, &trial_key, trial, trial_progress,
+                                         state.uses_scs, opt_select_shifted_half,
+                                         NULL);
 
    /* A longer live range can lose resident threads. Compare the actual
     * backend results for the same unroll and indexing choice. */

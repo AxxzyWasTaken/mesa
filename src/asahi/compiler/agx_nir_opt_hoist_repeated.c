@@ -348,3 +348,41 @@ agx_nir_try_hoist_repeated(nir_shader *shader)
 
    return trial;
 }
+
+/* Estimate the register cost of values carried across control flow. Late
+ * scheduling and rematerialization can still change it, so use this only
+ * to avoid an optional trial. Constants and preamble reads can be sourced
+ * directly and do not count toward the general register budget. */
+bool
+agx_nir_hoist_exceeds_budget(nir_shader *shader, unsigned budget)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_live_defs);
+   uint8_t *sizes = rzalloc_array(NULL, uint8_t, impl->ssa_alloc);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_load_const ||
+             (instr->type == nir_instr_type_intrinsic &&
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_preamble))
+            continue;
+
+         nir_def *def = nir_instr_def(instr);
+         if (def)
+            sizes[def->index] = def->num_components * MAX2(def->bit_size / 16, 1);
+      }
+   }
+
+   nir_foreach_block(block, impl) {
+      unsigned live = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
+         live += sizes[i];
+         if (live > budget) {
+            ralloc_free(sizes);
+            return true;
+         }
+      }
+   }
+
+   ralloc_free(sizes);
+   return false;
+}
