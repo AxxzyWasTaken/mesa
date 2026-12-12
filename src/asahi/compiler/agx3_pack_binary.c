@@ -8161,20 +8161,22 @@ agx3_m5_texture_barrier(enum agx_isa_encoding enc, unsigned scope)
            scope == AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP);
 }
 
-/* Whether an M5 (G17) barrier is a workgroup barrier at which every load
- * still in flight is retired first: every invocation of the workgroup stops
- * there until all of them arrive. EXECUTION and THREADGROUP are the
- * workgroup barriers without and with threadgroup memory. TEXTURE also
- * carries the rendezvous, but the compiler emits it only right after a
- * DEVICE barrier, which already retires everything (a workgroup barrier over
- * image memory, fence_mem_to_tex_agx), and as the fragment shader's pixel
- * fence (fence_pbe_to_tex_pixel_agx), which has no workgroup. G18G, which
- * compiles with the same encoding, keeps its barriers as they are. */
+/* Whether a barrier is a workgroup rendezvous at which every load still in
+ * flight is retired first: every invocation of the workgroup stops there until
+ * all of them arrive. EXECUTION and THREADGROUP are the workgroup barriers
+ * without and with threadgroup memory. TEXTURE also carries the rendezvous,
+ * but the compiler emits it only right after a DEVICE barrier, which already
+ * retires everything (a workgroup barrier over image memory,
+ * fence_mem_to_tex_agx), and as the fragment shader's pixel fence
+ * (fence_pbe_to_tex_pixel_agx), which has no workgroup. Applies to M5 (AGX3C,
+ * excluding G18G) and to AGX3B non-preamble shaders so in-flight device or
+ * threadgroup loads never remain outstanding across a workgroup rendezvous. */
 static bool
 agx3_m5_rendezvous_barrier(const agx_context *ctx, enum agx_isa_encoding enc,
                            unsigned scope)
 {
-   return enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+   return ((enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d) ||
+           (enc == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble)) &&
           (scope == AGX3_BARRIER_SCOPE_EXECUTION ||
            scope == AGX3_BARRIER_SCOPE_THREADGROUP);
 }
@@ -9226,6 +9228,13 @@ agx3_retired_before_drains(const struct agx3_slot_instr *sl,
                                  .if_before = before};
 
    for (unsigned i = from; i < count; ++i) {
+      /* A barrier/fence drain retires every pending slot into res[i].wait_mask
+       * in agx3_slot_core.c, so check it before applying wait_mask. */
+      if (sl[i].drain) {
+         if (before && !(shared_drains && (live & ~before)))
+            return false;
+         live = before = 0;
+      }
       live &= (uint16_t)~res[i].wait_mask;
       before &= live;
       if (res[i].slot) {
@@ -9307,6 +9316,89 @@ agx3_break_keeps_state(const struct agx3_slot_instr *sl,
 {
    return agx3_retired_before_drains(sl, res, count, brk + 1,
                                      sl[brk].cf_break, live_at_break, true);
+}
+
+/*
+ * Whether any live slot carried out of its loop by sl[brk] reaches a
+ * post-loop drain (e.g. a workgroup rendezvous barrier or fence) before being
+ * retired on the post-loop path. When the loop lives inside a divergent arm
+ * (such as `if (lid == 0)`), letting an unretired break carry a dead load out
+ * across the enclosing pop forces every lane -- including subgroups that
+ * skipped the arm and never issued that slot -- to retire it after the arm.
+ * Draining at the break retires the slot inside the arm while only the issuing
+ * lanes are active.
+ */
+static bool
+agx3_break_escapes_to_drain(const struct agx3_slot_instr *sl,
+                            const struct agx3_slot_result *res, unsigned count,
+                            unsigned brk, uint16_t live_at_break)
+{
+   if (!live_at_break || !sl[brk].cf_break)
+      return false;
+
+   unsigned depth = sl[brk].cf_break;
+   unsigned loop_pop = count;
+   for (unsigned i = brk + 1; i < count; ++i) {
+      if (sl[i].cf_pop >= depth) {
+         loop_pop = i;
+         break;
+      }
+      depth -= sl[i].cf_pop;
+      depth += sl[i].cf_push;
+   }
+   if (loop_pop >= count)
+      return false;
+
+   struct post_level {
+      bool arm, has_else;
+      uint16_t if_carried, then_carried;
+   } levels[16];
+   unsigned post_depth = 0;
+   bool exited_outer = false;
+   uint16_t carried = live_at_break;
+
+   for (unsigned i = loop_pop + 1; i < count && carried; ++i) {
+      /* Check barrier/fence drains before wait_mask (agx3_slot_core.c puts all
+       * pending slots into wait_mask on I->drain). */
+      if (sl[i].drain)
+         return true;
+      carried &= (uint16_t)~res[i].wait_mask;
+      if (res[i].slot)
+         carried &= (uint16_t)~(1u << (res[i].slot - 1));
+      if (!carried)
+         return false;
+      if (sl[i].cf != AGX3_SLOT_CF_NONE) {
+         if (exited_outer)
+            return true;
+         carried = 0;
+         return false;
+      }
+      if (sl[i].cf_else && post_depth && levels[post_depth - 1].arm) {
+         levels[post_depth - 1].then_carried = carried;
+         levels[post_depth - 1].has_else = true;
+         carried |= levels[post_depth - 1].if_carried;
+      }
+      for (unsigned p = 0; p < sl[i].cf_pop; ++p) {
+         if (post_depth) {
+            const unsigned top = --post_depth;
+            if (levels[top].arm) {
+               carried |= levels[top].has_else ? levels[top].then_carried
+                                               : levels[top].if_carried;
+            }
+         } else {
+            exited_outer = true;
+         }
+      }
+      for (unsigned p = 0; p < sl[i].cf_push; ++p) {
+         if (post_depth >= ARRAY_SIZE(levels))
+            return true;
+         levels[post_depth++] = (struct post_level){
+            .arm = sl[i].cf_arm,
+            .if_carried = carried,
+         };
+      }
+   }
+   return false;
 }
 
 struct agx3_emit_level {
@@ -15302,9 +15394,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       /* Breaks first: whether a loop entry keeps its state depends on
        * whether the breaks in its body drain. */
       const bool cf_g18g = agx_is_g18g(&ctx->key->dev);
-      for (unsigned i = 0;
-           i < count && ctx->agx3_break_joins == AGX3_BREAKS_JOIN_GAINFUL;
-           ++i) {
+      for (unsigned i = 0; i < count; ++i) {
          const bool break_can_wait =
             !res[i].wait_mask ||
             agx3_cf_compare_can_wait(enc, ordered[i], res[i].wait_mask,
@@ -15312,11 +15402,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          const uint16_t live_after_break =
             res[i].pending_before & (uint16_t)~res[i].wait_mask;
          if (sl[i].cf == AGX3_SLOT_CF_NONE && sl[i].cf_break &&
-             break_can_wait && live_after_break &&
-             !agx3_break_keeps_state(sl, res, count, i, live_after_break)) {
-            sl[i].cf = AGX3_SLOT_CF_DRAIN;
-            ctx->agx3_refused_breaks++;
-            upgraded = true;
+             break_can_wait && live_after_break) {
+            if (agx3_break_escapes_to_drain(sl, res, count, i,
+                                            live_after_break)) {
+               sl[i].cf = AGX3_SLOT_CF_DRAIN;
+               upgraded = true;
+            } else if (ctx->agx3_break_joins == AGX3_BREAKS_JOIN_GAINFUL &&
+                       !agx3_break_keeps_state(sl, res, count, i,
+                                               live_after_break)) {
+               sl[i].cf = AGX3_SLOT_CF_DRAIN;
+               ctx->agx3_refused_breaks++;
+               upgraded = true;
+            }
          }
       }
       const bool breaks_upgraded = upgraded;

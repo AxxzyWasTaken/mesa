@@ -19418,6 +19418,162 @@ TEST_F(AGX3PackBinary, M5WorkgroupBarriersRetirePendingLoads)
    }
 }
 
+/* AGX3B workgroup barriers (THREADGROUP and EXECUTION) also retire pending
+ * loads before the workgroup rendezvous so no load remains in flight across
+ * the barrier. */
+TEST_F(AGX3PackBinary, G17PWorkgroupBarriersRetirePendingLoads)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   for (unsigned scope : {(unsigned)AGX3_BARRIER_SCOPE_THREADGROUP,
+                          (unsigned)AGX3_BARRIER_SCOPE_EXECUTION}) {
+      SCOPED_TRACE(scope);
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, BITFIELD_MASK(1), 0, false);
+      agx_scoped_barrier_agx3(b, scope);
+      agx_local_load_to(b, agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                        agx_immediate(0), AGX_FORMAT_I32, BITFIELD_MASK(1));
+      agx_stop(b);
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+
+      std::vector<uint8_t> want_tail;
+      uint8_t wait_bytes[AGX3_ALU_MAX_LENGTH], wait_len = 0;
+      ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, 0x01, wait_bytes,
+                                              &wait_len));
+      append(want_tail, wait_bytes, wait_len);
+      struct agx3_encoded_scoped_barrier barrier;
+      ASSERT_TRUE(agx3_pack_scoped_barrier(
+         enc, (enum agx3_barrier_scope)scope, &barrier));
+      append(want_tail, barrier.bytes, barrier.length);
+      struct agx3_local_desc ld = {
+         .data = 4,
+         .width = AGX3_MEM_W32,
+         .mask = 1,
+         .shift = AGX3_MEM_W32,
+         .base_kind = AGX3_LOCAL_BASE_IMMEDIATE,
+         .slot = 2,
+         .wait_mask = 0,
+      };
+      uint8_t ld_bytes[AGX3_LOCAL_TPS_MAX_LENGTH], ld_len = 0;
+      ASSERT_TRUE(agx3_local_encode_load(enc, &ld, ld_bytes, &ld_len));
+      append(want_tail, ld_bytes, ld_len);
+      struct agx3_encoded_end end;
+      ASSERT_TRUE(agx3_pack_end(enc, &end));
+      append(want_tail, end.bytes, end.length);
+
+      ASSERT_GE(code.size(), want_tail.size());
+      EXPECT_EQ(std::vector<uint8_t>(code.end() - want_tail.size(), code.end()),
+                want_tail);
+   }
+}
+
+/* A loop break nested inside a divergent arm (`if (lid == 0)`) must not carry
+ * an unretired dead load out of the loop and across the enclosing pop onto a
+ * post-arm workgroup rendezvous barrier / consumer (which inactive subgroups
+ * execute without ever having issued that load slot). Draining at the break
+ * folds the wait onto the break's own compare inside the arm, leaving zero
+ * wait carrier before the barrier and zero wait bits on the post-barrier ldtg.
+ */
+TEST_F(AGX3PackBinary, G17PBreakInsideDivergentArmDrainsBeforeRendezvousBarrier)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *b_arm = agx_test_block(b->shader);
+   agx_block *b_loop = agx_test_block(b->shader);
+   agx_block *b_brk = agx_test_block(b->shader);
+   agx_block *b_cont = agx_test_block(b->shader);
+   agx_block *b_arm_pop = agx_test_block(b->shader);
+   agx_block *b_after = agx_test_block(b->shader);
+
+   agx_begin_cf(b);
+   agx_if_icmp(b, agx_register(2, AGX_SIZE_32), agx_immediate(0), 1,
+               AGX_ICOND_UEQ, false, b_arm_pop);
+   agx_jmp_exec_none(b, b_arm_pop);
+
+   agx_builder ab = agx_init_builder(b->shader, agx_after_block(b_arm));
+   /* Loop entry push. */
+   agx_push_exec(&ab, 1);
+
+   agx_builder lb = agx_init_builder(b->shader, agx_after_block(b_loop));
+   /* Two coherent loads: r18 is tested, r10 is dead along the break path. */
+   agx_instr *ld_ro = agx_device_load_to(
+      &lb, agx_register(18, AGX_SIZE_32), agx_uniform(16, AGX_SIZE_64),
+      agx_immediate(0), AGX_FORMAT_I32, BITFIELD_MASK(1), 0, false);
+   ld_ro->coherent = true;
+   agx_instr *ld_wo = agx_device_load_to(
+      &lb, agx_register(10, AGX_SIZE_32), agx_uniform(20, AGX_SIZE_64),
+      agx_immediate(1), AGX_FORMAT_I32, BITFIELD_MASK(1), 0, false);
+   ld_wo->coherent = true;
+   agx_if_icmp(&lb, agx_register(18, AGX_SIZE_32), agx_uniform(52, AGX_SIZE_32),
+               1, AGX_ICOND_ULT, true, b_cont);
+
+   agx_builder bb = agx_init_builder(b->shader, agx_after_block(b_brk));
+   agx_break_if_icmp(&bb, agx_register(0, AGX_SIZE_16),
+                     agx_register(0, AGX_SIZE_16), 2, false, AGX_ICOND_UEQ,
+                     b_arm_pop);
+
+   agx_builder cb = agx_init_builder(b->shader, agx_after_block(b_cont));
+   agx_pop_exec(&cb, 1);
+   /* Normal path consumes r10 (slot 2) before looping back. */
+   agx_iadd_to(&cb, agx_register(14, AGX_SIZE_32), agx_register(18, AGX_SIZE_32),
+               agx_register(10, AGX_SIZE_32), 0);
+   agx_jmp_exec_any(&cb, b_loop);
+   agx_pop_exec(&cb, 1);
+
+   agx_builder pb = agx_init_builder(b->shader, agx_after_block(b_arm_pop));
+   agx_pop_exec(&pb, 1);
+
+   agx_builder eb = agx_init_builder(b->shader, agx_after_block(b_after));
+   agx_scoped_barrier_agx3(&eb, AGX3_BARRIER_SCOPE_THREADGROUP);
+   /* Overwrites r10 (the dead slot-2 register) across all subgroups. */
+   agx_local_load_to(&eb, agx_register(10, AGX_SIZE_32), agx_immediate(0),
+                     agx_immediate(3), AGX_FORMAT_I32, BITFIELD_MASK(1));
+   agx_stop(&eb);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty());
+
+   /* Tail must be: cndend (loop pop) -> cndend (if pop) -> barrier(TG) ->
+    * ldtg(wait_mask == 0) -> end, with NO wait carrier before the barrier! */
+   std::vector<uint8_t> want_tail;
+   uint8_t cnd_bytes[AGX3_CF_MAX_LENGTH], cnd_len = 0;
+   ASSERT_TRUE(agx3_cf_cndend(enc, 2, cnd_bytes, &cnd_len));
+   append(want_tail, cnd_bytes, cnd_len);
+   ASSERT_TRUE(agx3_cf_cndend(enc, 1, cnd_bytes, &cnd_len));
+   append(want_tail, cnd_bytes, cnd_len);
+   struct agx3_encoded_scoped_barrier barrier;
+   ASSERT_TRUE(agx3_pack_scoped_barrier(
+      enc, AGX3_BARRIER_SCOPE_THREADGROUP, &barrier));
+   append(want_tail, barrier.bytes, barrier.length);
+   struct agx3_local_desc ld = {
+      .data = 10,
+      .width = AGX3_MEM_W32,
+      .mask = 1,
+      .shift = AGX3_MEM_W32,
+      .base_kind = AGX3_LOCAL_BASE_IMMEDIATE,
+      .index = 3,
+      .slot = 3,
+      .wait_mask = 0,
+   };
+   uint8_t ld_bytes[AGX3_LOCAL_TPS_MAX_LENGTH], ld_len = 0;
+   ASSERT_TRUE(agx3_local_encode_load(enc, &ld, ld_bytes, &ld_len));
+   append(want_tail, ld_bytes, ld_len);
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(enc, &end));
+   append(want_tail, end.bytes, end.length);
+
+   ASSERT_GE(code.size(), want_tail.size());
+   EXPECT_EQ(std::vector<uint8_t>(code.end() - want_tail.size(), code.end()),
+             want_tail);
+}
+
 /* G18G compiles with the same encoding and keeps its workgroup barriers as
  * they were: the barrier is issued without a wait, and each store after it
  * waits for its own load's slot (the ninth load's slot is waited for by the
