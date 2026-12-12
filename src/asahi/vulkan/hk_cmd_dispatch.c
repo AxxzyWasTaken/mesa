@@ -1896,11 +1896,11 @@ hk_g17p_prewarm_linked_compute_shader(struct hk_device *dev,
          dev, NULL, s, linked, s->info.stage != MESA_SHADER_COMPUTE, kinds[i]);
 }
 
-/*
- * The helper that publishes an indirect grid's launch geometry. An
- * indirect-global grid holds threadgroup counts, which the grid helper
- * multiplies by the local size; an indirect-local grid already holds the
- * geometry, written by an earlier kernel, which the copy helper publishes.
+/* Select the native indirect grid helper for an indirect-global dispatch.
+ * An indirect-global grid holds threadgroup counts, which the grid helper
+ * multiplies by the local size. An indirect-local grid already holds the
+ * six-u32 launch geometry written by an earlier setup kernel and needs no
+ * helper launch.
  */
 static struct hk_shader *
 hk_g17p_indirect_helper(struct hk_device *dev, struct agx_grid grid,
@@ -1910,8 +1910,6 @@ hk_g17p_indirect_helper(struct hk_device *dev, struct agx_grid grid,
       grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL
          ? (sparse_map_addr ? dev->g17p_grid_helper_sparse
                             : dev->g17p_grid_helper)
-      : grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL
-         ? dev->g17p_geometry_copy_helper
          : NULL;
 
    return helper ? hk_only_variant(helper) : NULL;
@@ -1922,12 +1920,21 @@ hk_g17p_indirect_launch_supported(struct hk_device *dev, struct agx_grid grid,
                                   struct agx_workgroup local_size,
                                   uint64_t sparse_map_addr)
 {
+   if (grid.ptr == 0 || (grid.ptr & 3) != 0 ||
+       grid.ptr > (UINT64_C(1) << 48) - AGX3_G17P_INDIRECT_GEOMETRY_SIZE)
+      return false;
+
+   /* An indirect-local grid already carries the six-u32 geometry block
+    * {global[3], local[3]} produced and flushed by a prior kernel; the mode-2
+    * indirect launch consumes grid.ptr directly without a copy helper. */
+   if (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL)
+      return sparse_map_addr == 0;
+
    /* Without a helper program there is nothing to publish the geometry, so
     * refuse rather than record a launch whose dimensions never arrive. */
    struct hk_shader *helper =
       hk_g17p_indirect_helper(dev, grid, sparse_map_addr);
-   if (grid.ptr == 0 || (grid.ptr & 3) != 0 ||
-       !hk_g17p_compute_shader_supported(&dev->dev, helper,
+   if (!hk_g17p_compute_shader_supported(&dev->dev, helper,
                                          helper ? helper->only_linked : NULL,
                                          agx_chip_g17_m5(dev->dev.chip)
                                             ? AGX3_G17P_MAX_SPILL_B
@@ -1939,10 +1946,8 @@ hk_g17p_indirect_launch_supported(struct hk_device *dev, struct agx_grid grid,
     * geometry block it never wrote.  The product itself is the application's
     * responsibility -- the helper multiplies in wrapping 32-bit, exactly as
     * the AGX2 hardware indirect mode does, and Vulkan already bounds
-    * groupCount by maxComputeWorkGroupCount.  An indirect-local grid brings
-    * its own local size. */
-   return grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL ||
-          (local_size.x != 0 && local_size.y != 0 && local_size.z != 0);
+    * groupCount by maxComputeWorkGroupCount. */
+   return local_size.x != 0 && local_size.y != 0 && local_size.z != 0;
 }
 
 /*
@@ -2352,9 +2357,16 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          .data = (uint8_t *)cs->current,
          .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
       };
-      if (!hk_g17p_append_indirect_launch(cmd, cs, grid, local_size, 0,
-                                          &program, &sink))
+      if (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL) {
+         if (!agx3_g17p_native_indirect_compute_launch_append(
+                &program.launch, grid.ptr, 0, &sink)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+      } else if (!hk_g17p_append_indirect_launch(cmd, cs, grid, local_size, 0,
+                                                 &program, &sink)) {
          return;
+      }
 
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       /* The indirect pair ends in the deferred launch's own weak ordering
@@ -3517,8 +3529,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           "main", ranges, &range_count, &program_va, &program))
       return;
 
+   /* Indirect-local launches consume grid.ptr directly without a helper and
+    * need no helper batching. */
    const bool batch_indirect =
-      indirect && hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
+      indirect && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
+      hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
       !cmd->in_meta && !internal_graphics &&
       !cmd->state.as_build_recording && !cmd->m5_rt_capture &&
       !HK_PERF(dev, FULLCDMBARRIER);
@@ -3598,9 +3613,17 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    };
 
    if (indirect) {
-      if (!hk_g17p_append_indirect_launch(cmd, cs, grid, local_size,
-                                          sparse_map_addr, &program, &sink))
+      if (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL) {
+         if (!agx3_g17p_native_indirect_compute_launch_append(
+                &program.launch, grid.ptr, 0, &sink)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+         }
+      } else if (!hk_g17p_append_indirect_launch(cmd, cs, grid, local_size,
+                                                 sparse_map_addr, &program,
+                                                 &sink)) {
          return;
+      }
 
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       /* The indirect pair ends in the deferred launch's own weak ordering

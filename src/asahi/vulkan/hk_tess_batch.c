@@ -62,7 +62,7 @@ stage_batch_prepare(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
 
 static void
 stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
-                  void **dropped, bool *last_direct, unsigned count)
+                  void **dropped, bool *last_overlap, unsigned count)
 {
    /* Created by the first batched draw, and kept open until after this. */
    struct hk_cs *cs = cmd->current_cs.pre_gfx;
@@ -72,8 +72,8 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
       /* Every stage then ends in its last launch's weak barrier, which the
        * flush below strengthens in place. */
       stage_batch_restore(stages, dropped, i);
-      if (last_direct)
-         last_direct[i] = false;
+      if (last_overlap)
+         last_overlap[i] = false;
       struct hk_cs *stage = stages[i];
       stages[i] = NULL;
 
@@ -202,9 +202,25 @@ hk_gs_batch_dispatch_shader(struct hk_cmd_buffer *cmd,
    if (agx_is_shader_empty(&shader->b) || grid_is_empty_direct(grid))
       return;
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool direct = !agx_is_indirect(grid);
+   const struct hk_linked_shader *linked = shader->only_linked;
+   if (!linked && shader->info.stage == MESA_SHADER_VERTEX)
+      linked = cmd->state.gfx.linked[MESA_SHADER_VERTEX];
+   const uint32_t scratch =
+      MAX3(shader->b.info.scratch_size,
+           linked ? linked->b.scratch_size : 0,
+           linked ? linked->b.agx3_spectpr_scratch_size : 0);
+   const bool can_overlap =
+      direct ||
+      (grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL &&
+       agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+       !HK_PERF(dev, FULLCDMBARRIER) &&
+       !shader->b.info.uses_ray_traversal &&
+       scratch <= HK_M5_OVERLAP_MAX_SCRATCH_B);
+
    struct hk_cs *cs = stage_batch_prepare(cmd, batch->stages, batch->dropped,
-                                          stage, direct && batch->last_direct[stage]);
+                                          stage, can_overlap && batch->last_overlap[stage]);
    const uint32_t cmds_before = cs->stats.cmds;
    if (m5) {
       hk_dispatch_m5_native(cmd, cs, shader, grid, wg);
@@ -212,11 +228,11 @@ hk_gs_batch_dispatch_shader(struct hk_cmd_buffer *cmd,
       hk_reserve_scratch(cmd, cs, shader);
       hk_dispatch_g17p_native(cmd, cs, shader, grid, wg);
    }
-   /* Only update last_direct when a launch actually landed, so an early-return
-    * error or empty dispatch cannot overwrite a preceding indirect launch's
-    * last_direct=false and drop its required weak ordering barrier. */
+   /* Only update last_overlap when a launch actually landed, so an early-return
+    * error or empty dispatch cannot overwrite a preceding non-overlapping
+    * launch's last_overlap=false and drop its required weak ordering barrier. */
    if (cs->stats.cmds != cmds_before)
-      batch->last_direct[stage] = direct;
+      batch->last_overlap[stage] = can_overlap;
 }
 
 void
@@ -238,14 +254,14 @@ hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
       batch->recording = true;
       struct hk_cs *setup_cs = stage_batch_prepare(
          cmd, batch->stages, batch->dropped, HK_GS_STAGE_SETUP,
-         batch->last_direct[HK_GS_STAGE_SETUP]);
+         batch->last_overlap[HK_GS_STAGE_SETUP]);
       const uint32_t cmds_before = setup_cs->stats.cmds;
       cmd->current_cs.pre_gfx = setup_cs;
       libagx_gs_setup_indirect_struct(cmd, agx_1d(1), AGX_PREGFX, *gsi);
       cmd->current_cs.pre_gfx = pre_gfx;
       batch->recording = false;
       if (setup_cs->stats.cmds != cmds_before)
-         batch->last_direct[HK_GS_STAGE_SETUP] = true;
+         batch->last_overlap[HK_GS_STAGE_SETUP] = true;
    }
 
    hk_gs_batch_dispatch_shader(cmd, batch, HK_GS_STAGE_VS, vs, grid_vs, wg, m5);
@@ -267,7 +283,7 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    struct hk_gs_batch *gs = &cmd->gs_batch;
    if (gs->draws && !gs->recording) {
       gs->draws = 0;
-      stage_batch_flush(cmd, gs->stages, gs->dropped, gs->last_direct,
+      stage_batch_flush(cmd, gs->stages, gs->dropped, gs->last_overlap,
                         HK_GS_STAGES);
    }
 }
