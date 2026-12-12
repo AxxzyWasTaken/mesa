@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "asahi/lib/agx_vdm_index_list_core.h"
 #include "../hk_cmd_draw.c"
 
 #define CHECK(x)                                                               \
@@ -248,36 +249,83 @@ test_indirect_record_rollover_reemits_bind_tail(void)
 }
 
 static void
-test_indirect_multi_rollover_reemits_bind_tail(void)
+check_indirect_multi_rollover(size_t stream_size, size_t stream_used,
+                              uint32_t count)
 {
    struct bind_tail_fixture f;
-   /* Room for draw 1 in the old chunk, then draw 2 rolls to a new chunk. */
-   const size_t min_fit =
-      HK_GFX_DRAW_RESERVATION + AGX_VDM_STREAM_LINK_LENGTH + HK_CS_SPACE_PADDING;
-   fixture_init(&f, 32768, 32768 - min_fit);
+   fixture_init(&f, stream_size, stream_used);
 
-   uint8_t *old_chunk = f.cs.chunk.cpu;
-   struct agx_draw draw = agx_draw_indirect(UINT64_C(0x600000));
-   const uint32_t next =
-      hk_agx3_emit_indirect_multi(&f.cmd, &draw, UINT64_C(0x600000), 16, 1, 4,
-                                  NULL);
+   /* The last draw that fits the reservation still writes only its body. */
+   const size_t min_fit = HK_GFX_DRAW_RESERVATION + AGX_VDM_STREAM_LINK_LENGTH +
+                          HK_CS_SPACE_PADDING;
+   const size_t body_size = AGX_VDM_HAL200_INDIRECT_NONINDEXED_DRAW_LENGTH -
+                            AGX_VDM_HAL200_DRAW_STATE_POINTER_LENGTH;
+   CHECK(stream_size - stream_used >= min_fit);
+   const uint32_t before_link =
+      1 + (stream_size - stream_used - min_fit) / body_size;
+   CHECK(before_link < count);
+
+   /* hk_draw_indirect_inner() consumes at least two draws before trying
+    * the fast loop. Make the first address after the link carry into the
+    * high word.
+    */
+   const uint32_t start = 2;
+   const uint32_t stride = sizeof(VkDrawIndirectCommand);
+   const uint64_t buffer = (UINT64_C(1) << 32) - (before_link + start) * stride;
+   const uint8_t *first = f.cs.current;
+   struct agx_draw draw = agx_draw_indirect(buffer);
+   const uint32_t next = hk_agx3_emit_indirect_multi(
+      &f.cmd, &draw, buffer, stride, start, start + count, NULL);
 
    CHECK(!vk_command_buffer_has_error(&f.cmd.vk));
-   CHECK(next == 4);
-   CHECK(f.cs.chunk.cpu != old_chunk);
+   CHECK(next == start + count);
+   CHECK(f.cs.stats.cmds == count);
+   CHECK(f.cs.chunk.cpu != f.stream_mem);
+   CHECK(f.cs.stream_linked);
+   CHECK(f.stream_bo.stream_linked);
    CHECK(f.cs.g17p_bind_tail.valid);
 
-   /* New chunk starts with bind tail + selector + draw 2 (12 B) + draw 3 (12 B). */
+   uint64_t target;
+   CHECK(agx_vdm_stream_link_core_unpack(
+      f.dev.dev.chip, first + before_link * body_size,
+      AGX_VDM_STREAM_LINK_CORE_LENGTH, &target));
+   CHECK(target + AGX_G17P_VDM_USER_BASE == f.cs.chunk.gpu);
+
+   /* Exactly one tail and selector precede the remaining draws. */
    const uint8_t *new_chunk = f.cs.chunk.cpu;
    CHECK(memcmp(new_chunk, f.cmd.state.gfx.g17p_bind_tail.tail.bytes,
                 AGX_VDM_HAL200_BIND_TAIL_LENGTH) == 0);
    uint32_t selector = 0;
-   memcpy(&selector, new_chunk + AGX_VDM_HAL200_BIND_TAIL_LENGTH, 4);
+   const uint8_t *second = new_chunk + AGX_VDM_HAL200_BIND_TAIL_LENGTH;
+   memcpy(&selector, second, sizeof(selector));
    CHECK(selector == f.cs.g17p_draw_state.offset);
-   CHECK((size_t)((uint8_t *)f.cs.current - new_chunk) ==
-         AGX_VDM_HAL200_BIND_TAIL_LENGTH + 4 + 2 * 12);
+   second += sizeof(selector);
+   CHECK(f.cs.current == second + (count - before_link) * body_size);
+
+   for (uint32_t i = 0; i < count; ++i) {
+      const uint8_t *body = i < before_link
+                               ? first + i * body_size
+                               : second + (i - before_link) * body_size;
+      struct agx_vdm_index_list_indirect_nonindexed_info decoded;
+      CHECK(agx_vdm_index_list_indirect_nonindexed_unpack(f.dev.dev.chip, body,
+                                                          body_size, &decoded));
+      CHECK(decoded.primitive == AGX_PRIMITIVE_TRIANGLES);
+      CHECK(decoded.indirect_buffer == buffer + (start + i) * stride);
+   }
 
    fixture_fini(&f);
+}
+
+static void
+test_indirect_multi_rollover_reemits_bind_tail(void)
+{
+   /* Leave exactly one reservation so the second record forces a link. */
+   const size_t min_fit = HK_GFX_DRAW_RESERVATION + AGX_VDM_STREAM_LINK_LENGTH +
+                          HK_CS_SPACE_PADDING;
+   check_indirect_multi_rollover(HK_G17P_VDM_ROOT_SIZE,
+                                 HK_G17P_VDM_ROOT_SIZE - min_fit, 3);
+   /* Start with an empty 64 KiB chunk and force a link within one call. */
+   check_indirect_multi_rollover(HK_CS_ROOT_SIZE, 0, 5000);
 }
 
 static void
