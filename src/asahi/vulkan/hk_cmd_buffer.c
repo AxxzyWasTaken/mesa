@@ -7770,6 +7770,38 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    return hk_upload_usc_words_internal(cmd, s, linked);
 }
 
+/* Per-thread cache of re-encoded G18G precompiled helper Ioto programs
+ * (same TLS pattern as hk_g18_gfx_cache_get so initial-exec TLS stays tiny). */
+static tss_t hk_g18_precomp_cache_key;
+static once_flag hk_g18_precomp_cache_once = ONCE_FLAG_INIT;
+static bool hk_g18_precomp_cache_key_valid;
+static _Thread_local void *hk_g18_precomp_cache_tls;
+
+static void
+hk_g18_precomp_cache_key_init(void)
+{
+   hk_g18_precomp_cache_key_valid =
+      tss_create(&hk_g18_precomp_cache_key, free) == thrd_success;
+}
+
+static void *
+hk_g18_precomp_cache_get(size_t size)
+{
+   void *cache = hk_g18_precomp_cache_tls;
+   if (cache)
+      return cache;
+   call_once(&hk_g18_precomp_cache_once, hk_g18_precomp_cache_key_init);
+   if (!hk_g18_precomp_cache_key_valid)
+      return NULL;
+   cache = calloc(1, size);
+   if (cache && tss_set(hk_g18_precomp_cache_key, cache) != thrd_success) {
+      free(cache);
+      cache = NULL;
+   }
+   hk_g18_precomp_cache_tls = cache;
+   return cache;
+}
+
 static bool
 hk_g18_prepare_precomp_launch(
    struct hk_cmd_buffer *cmd, enum libagx_program idx,
@@ -7843,62 +7875,179 @@ hk_g18_prepare_precomp_launch(
       };
    }
 
-   struct agx_ptr program_t = hk_pool_usc_alloc(
-      cmd, AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE, AGX_IOTO_PROGRAM_ALIGNMENT);
+   struct g18_precomp_cache_key {
+      uint64_t shader_va;
+      uint32_t shader_binary_size;
+      uint32_t scratch_size;
+      uint32_t compiler_d;
+      uint32_t threadgroup_memory_size_B;
+      uint16_t nr_gprs;
+      uint8_t flags;
+      uint8_t range_count;
+      uint16_t start_halfs[2];
+      uint16_t size_halfs[2];
+      uint32_t hi[2];
+   };
+   struct g18_precomp_cache_entry {
+      struct g18_precomp_cache_key key;
+      struct agx3d_ioto_range_patch patch;
+      uint16_t len;
+      uint8_t valid;
+      uint8_t bytes[1024];
+   };
+   struct g18_precomp_cache {
+      struct g18_precomp_cache_entry entries[32];
+      unsigned next;
+      uint8_t last;
+   };
+
+   const uint64_t shader_va = prog->ptr + prog->entry_offset;
+   const uint32_t compiler_d = (uint32_t)prog->info.agx3_staging_halfs * 2u;
+   const uint8_t pkey_flags = prog->info.agx3_staging_known ? 1u : 0u;
+   uint64_t range_addrs[2] = {0};
+   uint16_t range_sizes[2] = {0};
+   for (unsigned r = 0; r < range_count; ++r) {
+      range_addrs[r] = ranges[r].address;
+      range_sizes[r] = ranges[r].size_halfs;
+   }
+
+   struct g18_precomp_cache *pcache = NULL;
+   struct g18_precomp_cache_key pkey;
+   bool pcache_eligible =
+      agx3d_ioto_ranges_patch_eligible(range_addrs, range_sizes, range_count);
+   if (pcache_eligible) {
+      pcache = hk_g18_precomp_cache_get(sizeof(*pcache));
+      pcache_eligible = pcache != NULL;
+   }
+   unsigned hit_slot = 0;
+   bool cached_hit = false;
+   if (pcache_eligible) {
+      memset(&pkey, 0, sizeof(pkey));
+      pkey.shader_va = shader_va;
+      pkey.shader_binary_size = prog->info.main_size;
+      pkey.scratch_size = scratch_bytes;
+      pkey.compiler_d = compiler_d;
+      pkey.threadgroup_memory_size_B = shared_bytes;
+      pkey.nr_gprs = prog->info.nr_gprs;
+      pkey.flags = pkey_flags;
+      pkey.range_count = (uint8_t)range_count;
+      for (unsigned r = 0; r < range_count; ++r) {
+         pkey.start_halfs[r] = ranges[r].start_halfs;
+         pkey.size_halfs[r] = range_sizes[r];
+         pkey.hi[r] = (uint32_t)(range_addrs[r] >> 32);
+      }
+      const unsigned start = pcache->last & 31u;
+      for (unsigned step = 0; step < 32; ++step) {
+         const unsigned e = (start + step) & 31u;
+         const struct g18_precomp_cache_entry *ce = &pcache->entries[e];
+         if (ce->valid && ce->len > 0 &&
+             ce->len <= AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE &&
+             !memcmp(&ce->key, &pkey, sizeof(pkey)) &&
+             agx3d_ioto_ranges_match_patch(&ce->patch, range_addrs,
+                                           range_count)) {
+            pcache->last = (uint8_t)e;
+            hit_slot = e;
+            cached_hit = true;
+            break;
+         }
+      }
+   }
+
+   const uint32_t alloc_size = cached_hit
+      ? pcache->entries[hit_slot].len
+      : AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE;
+   struct agx_ptr program_t =
+      hk_pool_usc_alloc(cmd, alloc_size, AGX_IOTO_PROGRAM_ALIGNMENT);
    if (!program_t.cpu) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return false;
    }
    if (!agx_va_in_usc_window(&dev->dev, program_t.gpu) ||
-       !agx_va_in_usc_window(&dev->dev, prog->ptr + prog->entry_offset)) {
+       !agx_va_in_usc_window(&dev->dev, shader_va)) {
       mesa_loge("hk: G18G helper %u: program %" PRIx64 " or entry %" PRIx64
                 " outside the USC window (base %" PRIx64 ")",
-                idx, (uint64_t)program_t.gpu,
-                (uint64_t)(prog->ptr + prog->entry_offset),
+                idx, (uint64_t)program_t.gpu, (uint64_t)shader_va,
                 (uint64_t)dev->dev.shader_base);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
       return false;
    }
-   const struct agx3_g17p_graphics_program_desc desc = {
-      .program_va = program_t.gpu,
-      .shader_va = prog->ptr + prog->entry_offset,
-      .uniform_ranges = ranges,
-      .uniform_range_count = range_count,
-      .shader_binary_size = prog->info.main_size,
-      .scratch_size = scratch_bytes,
-      .nr_gprs = prog->info.nr_gprs,
-      .compiler_d_valid = prog->info.agx3_staging_known,
-      .compiler_d = (uint32_t)prog->info.agx3_staging_halfs * 2,
-      .threadgroup_memory_size_B = shared_bytes,
-   };
-   struct agx3_g17p_graphics_program generated;
-   if (!agx3_g18g_compute_program_generate(&desc, &generated) ||
-       generated.length > AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE) {
-      mesa_loge("hk: G18G compute program %u generation failed", idx);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return false;
-   }
-   struct util_dynarray code;
-   util_dynarray_init(&code, NULL);
-   memcpy(util_dynarray_grow_bytes(&code, 1, generated.length),
-          generated.bytes, generated.length);
-   const struct agx3_transcode_ioto ioto = {
-      .api_program = true,
-      .shader_gprs = prog->info.nr_gprs,
-   };
-   const char *why = NULL;
-   unsigned at = 0;
-   const bool ok = agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) &&
-                   code.size <= AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE;
-   if (!ok) {
-      mesa_loge("hk: G18G compute program %u not re-encoded: %s at +0x%x", idx,
-                why ? why : "too long", at);
+
+   if (cached_hit) {
+      const struct g18_precomp_cache_entry *ce = &pcache->entries[hit_slot];
+      if (cmd->uploader.usc.cpu_cached) {
+         memcpy(program_t.cpu, ce->bytes, ce->len);
+         agx3d_ioto_apply_range_patch(program_t.cpu, &ce->patch, range_addrs);
+      } else {
+         uint8_t patched[sizeof(ce->bytes)];
+         memcpy(patched, ce->bytes, ce->len);
+         agx3d_ioto_apply_range_patch(patched, &ce->patch, range_addrs);
+         memcpy(program_t.cpu, patched, ce->len);
+      }
+   } else {
+      const struct agx3_g17p_graphics_program_desc desc = {
+         .program_va = program_t.gpu,
+         .shader_va = shader_va,
+         .uniform_ranges = ranges,
+         .uniform_range_count = range_count,
+         .shader_binary_size = prog->info.main_size,
+         .scratch_size = scratch_bytes,
+         .nr_gprs = prog->info.nr_gprs,
+         .compiler_d_valid = prog->info.agx3_staging_known,
+         .compiler_d = compiler_d,
+         .threadgroup_memory_size_B = shared_bytes,
+      };
+      struct agx3_g17p_graphics_program generated;
+      if (!agx3_g18g_compute_program_generate(&desc, &generated) ||
+          generated.length > AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE) {
+         mesa_loge("hk: G18G compute program %u generation failed", idx);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return false;
+      }
+      struct util_dynarray code;
+      util_dynarray_init(&code, NULL);
+      memcpy(util_dynarray_grow_bytes(&code, 1, generated.length),
+             generated.bytes, generated.length);
+      const struct agx3_transcode_ioto ioto = {
+         .api_program = true,
+         .shader_gprs = prog->info.nr_gprs,
+      };
+      const char *why = NULL;
+      unsigned at = 0;
+      const bool ok = agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) &&
+                      code.size > 0 &&
+                      code.size <= AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE;
+      if (!ok) {
+         mesa_loge("hk: G18G compute program %u not re-encoded: %s at +0x%x",
+                   idx, why ? why : "too long", at);
+         util_dynarray_fini(&code);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return false;
+      }
+      if (pcache_eligible &&
+          code.size <= sizeof(pcache->entries[0].bytes)) {
+         struct agx3d_ioto_range_patch patch;
+         if (agx3d_ioto_build_range_patch(code.data, code.size, range_addrs,
+                                          range_sizes, range_count, &patch)) {
+            const unsigned slot = pcache->next++ & 31u;
+            struct g18_precomp_cache_entry *ce = &pcache->entries[slot];
+            ce->key = pkey;
+            ce->patch = patch;
+            ce->len = (uint16_t)code.size;
+            memcpy(ce->bytes, code.data, code.size);
+            ce->valid = 1;
+            pcache->last = (uint8_t)slot;
+         }
+      }
+      memcpy(program_t.cpu, code.data, code.size);
+      struct hk_uploader *usc_up = &cmd->uploader.usc;
+      if (usc_up->map && code.size < alloc_size &&
+          usc_up->offset >= alloc_size &&
+          (uint8_t *)program_t.cpu + alloc_size ==
+             usc_up->map + usc_up->offset) {
+         usc_up->offset -= (alloc_size - (uint32_t)code.size);
+      }
       util_dynarray_fini(&code);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return false;
    }
-   memcpy(program_t.cpu, code.data, code.size);
-   util_dynarray_fini(&code);
 
    struct agx3_g17p_native_compute_program_desc bind_desc = {
       .chip = AGX_CHIP_G17G,
