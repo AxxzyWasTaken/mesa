@@ -2332,8 +2332,94 @@ cf_list_has_high_peak_loop(struct exec_list *list, const unsigned *block_peaks,
    return false;
 }
 
+static unsigned
+sink_uf_find(unsigned *parent, unsigned x)
+{
+   while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+   }
+   return x;
+}
+
+static void
+sink_uf_union(unsigned *parent, unsigned a, unsigned b)
+{
+   a = sink_uf_find(parent, a);
+   b = sink_uf_find(parent, b);
+   if (a != b)
+      parent[b] = a;
+}
+
+static bool
+sink_src_already_live_past_pre(const nir_def *src, const BITSET_WORD *sinkable,
+                               unsigned ssa_alloc, unsigned pre_limit)
+{
+   nir_foreach_use_including_if(use, src) {
+      nir_block *ub = nir_src_get_block(use);
+      if (nir_block_is_unreachable(ub))
+         continue;
+      if (!nir_src_is_if(use)) {
+         nir_def *pdef = nir_instr_def(nir_src_use_instr(use));
+         if (pdef && pdef->index < ssa_alloc &&
+             BITSET_TEST(sinkable, pdef->index))
+            continue;
+      }
+      if (ub->index > pre_limit)
+         return true;
+   }
+   return false;
+}
+
+struct sink_src_scan_ctx {
+   const struct licm_estimate *est;
+   const BITSET_WORD *sinkable;
+   const unsigned *cand_idx;
+   unsigned *first_reader;
+   unsigned *uf_parent;
+   unsigned *comp_added;
+   unsigned cur_idx;
+   unsigned pre_limit;
+   bool phase_add;
+};
+
+static bool
+sink_scan_src_cb(nir_src *src, void *state)
+{
+   struct sink_src_scan_ctx *ctx = state;
+   nir_def *def = src->ssa;
+   if (!def || def->index >= ctx->est->ssa_alloc)
+      return true;
+   if (BITSET_TEST(ctx->sinkable, def->index)) {
+      if (!ctx->phase_add)
+         sink_uf_union(ctx->uf_parent, ctx->cur_idx, ctx->cand_idx[def->index]);
+      return true;
+   }
+   nir_instr *dinstr = nir_def_instr(def);
+   if (dinstr->type == nir_instr_type_load_const ||
+       dinstr->type == nir_instr_type_undef ||
+       ctx->est->halves[def->index] == 0)
+      return true;
+   if (sink_src_already_live_past_pre(def, ctx->sinkable, ctx->est->ssa_alloc,
+                                      ctx->pre_limit))
+      return true;
+
+   if (!ctx->phase_add) {
+      if (ctx->first_reader[def->index] == UINT32_MAX)
+         ctx->first_reader[def->index] = ctx->cur_idx;
+      else
+         sink_uf_union(ctx->uf_parent, ctx->cur_idx,
+                       ctx->first_reader[def->index]);
+   } else if (ctx->first_reader[def->index] == ctx->cur_idx) {
+      unsigned root = sink_uf_find(ctx->uf_parent, ctx->cur_idx);
+      ctx->comp_added[root] += ctx->est->halves[def->index];
+      ctx->first_reader[def->index] = UINT32_MAX;
+   }
+   return true;
+}
+
 /*
- * Sink pure epilogue-only definitions past high-pressure compute loops (and
+ * Sink pure epilogue-only definitions past high-pressure loops (and
  * rematerialize pure system-value/uniform-rooted epilogue values after the
  * loop) so dead-inside-loop epilogue state does not occupy live-through
  * registers across the loop body.
@@ -2417,12 +2503,20 @@ agx_nir_opt_sink_past_loops_for_encoding(nir_shader *shader,
             continue;
          unsigned pre_limit = before_end->index;
 
-         /* Pass A: sink pure epilogue-only defs from pre-region blocks. */
+         /* Pass A: sink pure epilogue-only defs from pre-region blocks,
+          * skipping connected components whose external pre-loop inputs would
+          * cost more live half-registers across the loop than the sunk outputs
+          * free (e.g., narrowing 2->1 combines of impure loads). */
+         BITSET_WORD *sinkable = BITSET_RZALLOC(mem_ctx, est.ssa_alloc);
+         unsigned *cand_idx = ralloc_array(mem_ctx, unsigned, est.ssa_alloc);
+         struct util_dynarray cand_instrs = UTIL_DYNARRAY_INIT;
+
          nir_block *b = before_end;
          while (b) {
-            nir_foreach_instr_reverse_safe(instr, b) {
+            nir_foreach_instr_reverse(instr, b) {
                nir_def *def = nir_instr_def(instr);
-               if (!def || instr->type == nir_instr_type_load_const ||
+               if (!def || def->index >= est.ssa_alloc ||
+                   instr->type == nir_instr_type_load_const ||
                    instr->type == nir_instr_type_undef ||
                    !sink_instr_is_pure(instr))
                   continue;
@@ -2431,24 +2525,90 @@ agx_nir_opt_sink_past_loops_for_encoding(nir_shader *shader,
                bool all_after = true;
                nir_foreach_use_including_if(use, def) {
                   nir_block *ub = nir_src_get_block(use);
-                  if (nir_block_is_unreachable(ub) ||
-                      !nir_block_dominates(after, ub)) {
+                  if (nir_block_is_unreachable(ub)) {
                      all_after = false;
                      break;
                   }
+                  if (nir_block_dominates(after, ub))
+                     continue;
+                  if (!nir_src_is_if(use)) {
+                     nir_def *pdef = nir_instr_def(nir_src_use_instr(use));
+                     if (pdef && pdef->index < est.ssa_alloc &&
+                         BITSET_TEST(sinkable, pdef->index))
+                        continue;
+                  }
+                  all_after = false;
+                  break;
                }
                if (!all_after)
                   continue;
 
-               nir_instr_remove(instr);
-               nir_instr_insert(nir_after_phis(after), instr);
-               impl_progress = true;
+               unsigned idx = util_dynarray_num_elements(&cand_instrs, nir_instr *);
+               BITSET_SET(sinkable, def->index);
+               cand_idx[def->index] = idx;
+               util_dynarray_append(&cand_instrs, instr);
             }
             nir_cf_node *pnode = nir_cf_node_prev(&b->cf_node);
             b = (pnode && pnode->type == nir_cf_node_block)
                    ? nir_cf_node_as_block(pnode)
                    : NULL;
          }
+
+         unsigned ncand = util_dynarray_num_elements(&cand_instrs, nir_instr *);
+         if (ncand > 0) {
+            nir_instr **cands = util_dynarray_begin(&cand_instrs);
+            unsigned *uf_parent = ralloc_array(mem_ctx, unsigned, ncand);
+            unsigned *comp_saved = rzalloc_array(mem_ctx, unsigned, ncand);
+            unsigned *comp_added = rzalloc_array(mem_ctx, unsigned, ncand);
+            unsigned *first_reader = ralloc_array(mem_ctx, unsigned, est.ssa_alloc);
+            for (unsigned i = 0; i < ncand; i++)
+               uf_parent[i] = i;
+            memset(first_reader, 0xff, est.ssa_alloc * sizeof(unsigned));
+
+            struct sink_src_scan_ctx sctx = {
+               .est = &est,
+               .sinkable = sinkable,
+               .cand_idx = cand_idx,
+               .first_reader = first_reader,
+               .uf_parent = uf_parent,
+               .comp_added = comp_added,
+               .pre_limit = pre_limit,
+               .phase_add = false,
+            };
+            for (unsigned i = 0; i < ncand; i++) {
+               sctx.cur_idx = i;
+               nir_foreach_src(cands[i], sink_scan_src_cb, &sctx);
+            }
+            sctx.phase_add = true;
+            for (unsigned i = 0; i < ncand; i++) {
+               sctx.cur_idx = i;
+               nir_foreach_src(cands[i], sink_scan_src_cb, &sctx);
+
+               nir_def *def = nir_instr_def(cands[i]);
+               bool live_after = false;
+               nir_foreach_use_including_if(use, def) {
+                  nir_block *ub = nir_src_get_block(use);
+                  if (!nir_block_is_unreachable(ub) &&
+                      nir_block_dominates(after, ub)) {
+                     live_after = true;
+                     break;
+                  }
+               }
+               if (live_after)
+                  comp_saved[sink_uf_find(uf_parent, i)] +=
+                     est.halves[def->index];
+            }
+
+            for (unsigned i = 0; i < ncand; i++) {
+               unsigned root = sink_uf_find(uf_parent, i);
+               if (comp_added[root] <= comp_saved[root]) {
+                  nir_instr_remove(cands[i]);
+                  nir_instr_insert(nir_after_phis(after), cands[i]);
+                  impl_progress = true;
+               }
+            }
+         }
+         util_dynarray_fini(&cand_instrs);
 
          /* Pass B: rematerialize pure zero-reg-leaf trees live into after. */
          struct hash_table *clone_map = _mesa_pointer_hash_table_create(mem_ctx);

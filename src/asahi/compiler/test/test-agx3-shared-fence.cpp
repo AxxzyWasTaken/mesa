@@ -50,8 +50,9 @@ occurrences(const agx_shader_part &part, enum agx_isa_encoding encoding,
 }
 
 counts
-compile(enum agx_chip chip, enum agx_isa_encoding encoding, enum shape shape,
-        mesa_scope execution, mesa_scope memory, nir_variable_mode modes)
+compile(enum agx_chip chip, enum agx_isa_encoding encoding, bool emit_agx3d,
+        enum shape shape, mesa_scope execution, mesa_scope memory,
+        nir_variable_mode modes)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "shared fence");
@@ -81,10 +82,14 @@ compile(enum agx_chip chip, enum agx_isa_encoding encoding, enum shape shape,
    if (nif)
       nir_pop_if(&b, nif);
 
-   agx_preprocess_nir_native(b.shader, chip);
+   if (emit_agx3d)
+      agx_preprocess_nir_m5_chip(b.shader, chip);
+   else
+      agx_preprocess_nir_native(b.shader, chip);
    agx_shader_key key = {};
    key.dev.chip = chip;
    key.dev.encoding = encoding;
+   key.dev.emit_agx3d = emit_agx3d;
    key.reserved_preamble = 8;
    key.no_preamble = true;
    agx_shader_part part = {};
@@ -106,10 +111,12 @@ compile(enum agx_chip chip, enum agx_isa_encoding encoding, enum shape shape,
 const struct {
    enum agx_chip chip;
    enum agx_isa_encoding encoding;
+   bool emit_agx3d;
 } targets[] = {
-   {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B},
-   {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
-   {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+   {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false},
+   {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
+   {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false},
+   {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
 };
 
 /* The nonzero fields of one 6-byte barrier word. */
@@ -161,8 +168,9 @@ TEST(AGX3SharedFence, MemoryOnlyFenceIsNoRendezvous)
                                 SCOPE_QUEUE_FAMILY, SCOPE_DEVICE}) {
          SCOPED_TRACE(::testing::Message()
                       << "chip=" << t.chip << " memory=" << memory);
-         const counts c = compile(t.chip, t.encoding, DIVERGENT_FENCE,
-                                  SCOPE_NONE, memory, nir_var_mem_shared);
+         const counts c = compile(t.chip, t.encoding, t.emit_agx3d,
+                                  DIVERGENT_FENCE, SCOPE_NONE, memory,
+                                  nir_var_mem_shared);
          EXPECT_EQ(c.threadgroup, 0);
          EXPECT_EQ(c.execution, 0);
          EXPECT_EQ(c.threadgroup_fence, memory == SCOPE_SUBGROUP ? 0 : 1);
@@ -178,8 +186,8 @@ TEST(AGX3SharedFence, MemoryBarrierAllModesIsNoRendezvous)
       nir_var_mem_shared | nir_var_mem_global | nir_var_image);
    for (const auto &t : targets) {
       SCOPED_TRACE(::testing::Message() << "chip=" << t.chip);
-      const counts c = compile(t.chip, t.encoding, DIVERGENT_FENCE,
-                               SCOPE_NONE, SCOPE_DEVICE, all);
+      const counts c = compile(t.chip, t.encoding, t.emit_agx3d,
+                               DIVERGENT_FENCE, SCOPE_NONE, SCOPE_DEVICE, all);
       EXPECT_EQ(c.threadgroup, 0);
       EXPECT_EQ(c.execution, 0);
       EXPECT_GE(c.device_fence, 1);
@@ -192,9 +200,9 @@ TEST(AGX3SharedFence, WorkgroupBarrierKeepsRendezvous)
 {
    for (const auto &t : targets) {
       SCOPED_TRACE(::testing::Message() << "chip=" << t.chip);
-      const counts c = compile(t.chip, t.encoding, WORKGROUP_BARRIER,
-                               SCOPE_WORKGROUP, SCOPE_WORKGROUP,
-                               nir_var_mem_shared);
+      const counts c = compile(t.chip, t.encoding, t.emit_agx3d,
+                               WORKGROUP_BARRIER, SCOPE_WORKGROUP,
+                               SCOPE_WORKGROUP, nir_var_mem_shared);
       EXPECT_EQ(c.threadgroup, 1);
       EXPECT_EQ(c.execution, 0);
       EXPECT_EQ(c.threadgroup_fence, 0);
@@ -282,10 +290,14 @@ TEST(AGX3SharedFence, FenceMemToTexIsNoRendezvous)
                        .align_mul = 4);
       nir_pop_if(&b, nif);
 
-      agx_preprocess_nir_native(b.shader, t.chip);
+      if (t.emit_agx3d)
+         agx_preprocess_nir_m5_chip(b.shader, t.chip);
+      else
+         agx_preprocess_nir_native(b.shader, t.chip);
       agx_shader_key key = {};
       key.dev.chip = t.chip;
       key.dev.encoding = t.encoding;
+      key.dev.emit_agx3d = t.emit_agx3d;
       key.reserved_preamble = 8;
       key.no_preamble = true;
       agx_shader_part part = {};
@@ -312,7 +324,8 @@ TEST(AGX3SharedFence, DivergentSsboFenceEmitsDeviceFenceNoRendezvous)
 {
    for (const auto &t : targets) {
       SCOPED_TRACE(::testing::Message() << "chip=" << t.chip);
-      const counts c = compile(t.chip, t.encoding, DIVERGENT_FENCE, SCOPE_NONE,
+      const counts c = compile(t.chip, t.encoding, t.emit_agx3d,
+                               DIVERGENT_FENCE, SCOPE_NONE,
                                SCOPE_QUEUE_FAMILY, nir_var_mem_ssbo);
       EXPECT_EQ(c.threadgroup, 0);
       EXPECT_EQ(c.execution, 0);

@@ -2611,7 +2611,7 @@ struct hk_cs {
    struct agx_ppp_hal300_graphics_fields m5_ppp_emitted;
    struct agx_ppp_hal300_graphics_core m5_ppp_emitted_state;
 
-   /* The render_resources entry the last draw matched or appended; guarded by
+   /* The last render resource key or full mesh record, guarded by
     * m5_render_resources_last_size above. */
    uint8_t m5_render_resources_last[3 * sizeof(struct drm_asahi_render_program_v2)];
 
@@ -2660,6 +2660,39 @@ struct hk_cs {
    struct util_dynarray pending_indirect;
    struct util_dynarray scissor, depth_bias;
 };
+
+/* The size distinguishes the ordinary draw key from a complete mesh tuple.
+ * On stream reuse it is zero even if the previous bytes are still present.
+ */
+static inline bool
+hk_m5_update_render_resource_key(struct hk_cs *cs, const void *key, size_t size)
+{
+   assert(size <= sizeof(cs->m5_render_resources_last));
+   if (cs->m5_render_resources_last_size == size &&
+       !memcmp(cs->m5_render_resources_last, key, size))
+      return true;
+
+   memcpy(cs->m5_render_resources_last, key, size);
+   cs->m5_render_resources_last_size = size;
+   return false;
+}
+
+static inline bool
+hk_m5_repeated_draw_resources(struct hk_cs *cs, bool v2, uint32_t vertex,
+                              uint32_t secondary, uint32_t fragment)
+{
+   /* These are all the varying fields of the two non-mesh records, plus
+    * their layout. Keep this in sync with hk_m5_note_render_resources_slow.
+    */
+   const uint32_t key[] = {
+      vertex, secondary, fragment, cs->tile_resources.threadgroup_bytes,
+      cs->tile_resources.imageblock_bytes, cs->tile_resources.multisample_bytes,
+      v2,
+   };
+   static_assert(sizeof(key) < 3 * sizeof(struct drm_asahi_render_program_v2),
+                 "draw keys and mesh records must differ in size");
+   return hk_m5_update_render_resource_key(cs, key, sizeof(key));
+}
 
 struct hk_g17p_pending_indirect {
    struct agx3_compute_program launch;

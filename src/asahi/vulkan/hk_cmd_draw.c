@@ -2262,27 +2262,39 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
        gfx->render.m5_attachments_reach_memory)
       hk_sync_note_memory_write(cmd, cs);
    const bool v2 = dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
-   struct drm_asahi_render_program_v2 programs[3] = {
-      [1] = {
-         .legacy = {
-            .stage = 1,
-            .threadgroup_bytes = cs->tile_resources.threadgroup_bytes,
-            .imageblock_bytes = cs->tile_resources.imageblock_bytes,
-            .multisample_bytes = cs->tile_resources.multisample_bytes,
-         },
-      },
-   };
-   if (linked_vs) {
-      programs[0].legacy.primary_bytes = MAX2(linked_vs->b.scratch_size,
-                                               linked_vs->b.agx3_spectpr_scratch_size);
-      cs->m5_vertex_tps |= programs[0].legacy.primary_bytes != 0 ||
+   const uint32_t vertex = linked_vs
+      ? MAX2(linked_vs->b.scratch_size, linked_vs->b.agx3_spectpr_scratch_size)
+      : 0;
+   const uint32_t secondary =
+      linked_vs ? hk_m5_vertex_secondary_storage(&linked_vs->b) : 0;
+   const uint32_t fragment = linked_fs
+      ? MAX2(linked_fs->b.scratch_size, linked_fs->b.agx3_spectpr_scratch_size)
+      : 0;
+   if (linked_vs)
+      cs->m5_vertex_tps |= vertex != 0 ||
                            (vs && (vs->b.info.scratch_size ||
                                    vs->b.info.preamble_scratch_size));
-      programs[0].legacy.secondary_bytes = hk_m5_vertex_secondary_storage(&linked_vs->b);
-   }
-   if (linked_fs)
-      programs[1].legacy.primary_bytes = MAX2(linked_fs->b.scratch_size,
-                                               linked_fs->b.agx3_spectpr_scratch_size);
+
+   /* Track memory writes and vertex scratch on every draw. Check for a
+    * repeat before constructing the two full records on the common path.
+    */
+   if (!mesh &&
+       hk_m5_repeated_draw_resources(cs, v2, vertex, secondary, fragment))
+      return;
+
+   struct drm_asahi_render_program_v2 programs[3] = {
+      [0].legacy = {
+         .primary_bytes = vertex,
+         .secondary_bytes = secondary,
+      },
+      [1].legacy = {
+         .stage = 1,
+         .primary_bytes = fragment,
+         .threadgroup_bytes = cs->tile_resources.threadgroup_bytes,
+         .imageblock_bytes = cs->tile_resources.imageblock_bytes,
+         .multisample_bytes = cs->tile_resources.multisample_bytes,
+      },
+   };
    if (mesh) {
       if (!v2) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -2321,12 +2333,9 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const size_t bytes = v2 ? count * sizeof(programs[0]) : sizeof(legacy);
    static_assert(sizeof(cs->m5_render_resources_last) >= sizeof(programs),
                  "the last entry fits");
-   /* Consecutive draws mostly repeat the previous entry. */
-   if (cs->m5_render_resources_last_size == bytes &&
-       !memcmp(cs->m5_render_resources_last, values, bytes))
+   if (mesh && hk_m5_update_render_resource_key(cs, programs, sizeof(programs)))
       return;
-   memcpy(cs->m5_render_resources_last, values, bytes);
-   cs->m5_render_resources_last_size = bytes;
+
    for (size_t off = 0; off + bytes <= cs->render_resources.size; off += v2 ? sizeof(programs[0]) : sizeof(legacy[0])) {
       if (!memcmp((char *)cs->render_resources.data + off, values, bytes))
          return;
