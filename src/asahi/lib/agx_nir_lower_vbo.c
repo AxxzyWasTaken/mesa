@@ -450,18 +450,22 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *oob = nir_ult(b, bounds, el);
 
    /* Native vec3/vec4 fetches use the explicit zero-result path already used
-    * for scalar and vec2 fetches. Clamp their index too, so zeroing an invalid
-    * attribute does not depend on a load from the low soft-fault address range.
+    * for scalar and vec2 fetches rather than redirecting base to 0x0, so
+    * zeroing an invalid attribute never depends on soft-fault zero fill.
+    * When soft faults are enabled, the OOB load itself is still fault-safe,
+    * so the element index need not be clamped before stride multiplication;
+    * leaving it unclamped also lets same-binding attributes share el * stride.
     */
-   const bool soft_fault = ctx->rs.soft_fault &&
-                           !(ctx->native_raw && interchange_comps > 2);
+   const bool can_soft_fault = ctx->rs.soft_fault;
+   const bool rs_address_fixup =
+      interchange_comps > 2 && can_soft_fault && !ctx->native_raw;
 
    /* We clamp to handle GL robustness. This should be optimized further.
     * However, with the fix up after the load for D3D robustness, we don't need
     * this clamp if we can ignore the fault.
     */
    if (ctx->rs.level >= AGX_ROBUSTNESS_GL &&
-       !(ctx->rs.level >= AGX_ROBUSTNESS_D3D && soft_fault)) {
+       !(ctx->rs.level >= AGX_ROBUSTNESS_D3D && can_soft_fault)) {
 
       el = nir_bcsel(b, oob, nir_imm_int(b, 0), el);
    }
@@ -493,7 +497,23 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *stride_el_def = nir_imm_int(b, stride_el);
    if (ctx->dynamic_strides) {
       assert(stride_el == 0);
-      stride_el_def = nir_load_vbo_stride_agx(b, buf_handle);
+      unsigned stride_slot = index;
+      if (attrib.has_binding) {
+         for (unsigned prev = 0; prev < index; ++prev) {
+            const struct agx_velem_key *p = &attribs[prev];
+            if (!p->has_binding || p->binding != attrib.binding ||
+                p->unaligned || !p->format)
+               continue;
+            enum pipe_format p_ifmt = agx_vbo_internal_format(p->format);
+            if (p_ifmt != PIPE_FORMAT_NONE &&
+                util_format_get_blocksize(p_ifmt) == interchange_align) {
+               stride_slot = prev;
+               break;
+            }
+         }
+      }
+      stride_el_def =
+         nir_load_vbo_stride_agx(b, nir_imm_int(b, stride_slot));
    }
 
    nir_def *stride_offset_el = nir_imul(b, el, stride_el_def);
@@ -502,8 +522,6 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
     * it requires 2 instructions. It is implemented with a 64GiB carveout at the
     * bottom of memory, using soft fault to return zeroes.
     */
-   bool rs_address_fixup = interchange_comps > 2 && soft_fault;
-
    if (ctx->rs.level >= AGX_ROBUSTNESS_D3D && rs_address_fixup) {
       base = nir_bcsel(b, oob, nir_imm_int64(b, 0), base);
    }

@@ -10,7 +10,7 @@
 static inline bool
 hk_upload_caches_enabled(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) ||
+   return agx_chip_agx3_path(chip) ||
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
@@ -54,7 +54,8 @@ hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_is_agx3_single_die(dev->dev.chip))
+   if (!agx_chip_is_agx3_single_die(dev->dev.chip) &&
+       dev->dev.chip != AGX_CHIP_G18G)
       return hk_pool_alloc_from_cached(cmd, &cmd->uploader.main, size,
                                        alignment, HK_CMD_BO_MAIN,
                                        cpu_cached_out);
@@ -98,11 +99,22 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
-    * layout. Never read the uninitialized hole in an earlier upload. */
+    * layout. Never read the uninitialized hole in an earlier upload.
+    * Likewise, trimmed compute roots that reach push constants do not read
+    * the larger graphics-only union.draw padding between cs and push. */
    const size_t head_B = MIN2(root_size,
       hk_root_descriptor_offset(dynamic_buffers) +
       desc->dynamic_buffer_end * sizeof(root->dynamic_buffers[0]));
    const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
+   const size_t cs_end_B = hk_root_descriptor_offset(cs) + sizeof(root->cs);
+   const size_t push_off_B = hk_root_descriptor_offset(push);
+   static_assert(
+      hk_root_descriptor_offset(cs) + sizeof(root->cs) <=
+         hk_root_descriptor_offset(push),
+      "compute root arm precedes push constants");
+   const bool skip_draw_gap =
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && tail_B >= root_size &&
+      head_B > push_off_B;
    /* CPU-decoded descriptor programs use a new root identity to invalidate
     * their native program caches, even when only set memory changed. Reuse
     * compares directly only against CPU write-back (AGX_BO_WRITEBACK) roots. */
@@ -111,7 +123,13 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
        desc->generation == desc->uploaded_root_generation &&
        desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
       root->root_desc_addr = desc->uploaded_root.gpu;
-      if (memcmp(desc->uploaded_root.cpu, root, head_B) == 0 &&
+      const bool head_eq = skip_draw_gap
+         ? (memcmp(desc->uploaded_root.cpu, root, cs_end_B) == 0 &&
+            memcmp((const uint8_t *)desc->uploaded_root.cpu + push_off_B,
+                   (const uint8_t *)root + push_off_B,
+                   head_B - push_off_B) == 0)
+         : (memcmp(desc->uploaded_root.cpu, root, head_B) == 0);
+      if (head_eq &&
           (tail_B >= root_size ||
            memcmp((const uint8_t *)desc->uploaded_root.cpu + tail_B,
                   (const uint8_t *)root + tail_B, root_size - tail_B) == 0)) {
@@ -169,20 +187,32 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       hk_root_fragment_snapshot_publish(gfx, root_ptr.cpu, root, root_size);
    }
 
-   memcpy(root_ptr.cpu, root, head_B);
+   if (skip_draw_gap) {
+      memcpy(root_ptr.cpu, root, cs_end_B);
+      memcpy((uint8_t *)root_ptr.cpu + push_off_B,
+             (const uint8_t *)root + push_off_B, head_B - push_off_B);
+   } else {
+      memcpy(root_ptr.cpu, root, head_B);
+   }
    if (tail_B < root_size)
       memcpy((uint8_t *)root_ptr.cpu + tail_B, (const uint8_t *)root + tail_B,
              root_size - tail_B);
 
-   /* CPU write-back roots need explicit CPU-to-GPU publication. When the
-    * upload is contiguous (no unused dynamic_buffers hole) or the hole is
-    * small (<= 256 B), defer cleaning to hk_cmd_buffer_publish_cached_uploads()
-    * so adjacent roots clean each cache line once linearly after stores drain
+   /* CPU write-back roots need explicit CPU-to-GPU publication. When a
+    * trimmed compute root skips the dead union.draw gap, clean only its two
+    * written spans (cs prefix + push/dynamic tail). Otherwise, when the upload
+    * is contiguous (no unused dynamic_buffers hole) or the hole is small
+    * (<= 256 B), defer cleaning to hk_cmd_buffer_publish_cached_uploads() so
+    * adjacent roots clean each cache line once linearly after stores drain
     * instead of issuing two inline flushes per upload. Larger holes still
     * clean only the written head/tail inline. */
    if (root_cached && util_has_cache_ops()) {
       const size_t hole_B = tail_B > head_B ? tail_B - head_B : 0;
-      if (tail_B >= root_size || hole_B <= 256) {
+      if (skip_draw_gap) {
+         util_flush_range_no_fence(root_ptr.cpu, cs_end_B);
+         util_flush_range_no_fence((uint8_t *)root_ptr.cpu + push_off_B,
+                                   head_B - push_off_B);
+      } else if (tail_B >= root_size || hole_B <= 256) {
          struct hk_cmd_bo *root_bo =
             hk_uploader_find_bo(&cmd->uploader.root, root_ptr.cpu);
          if (likely(root_bo != NULL)) {
@@ -210,7 +240,10 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    desc->uploaded_dynamic_buffer_end = desc->dynamic_buffer_end;
    desc->uploaded_root_cpu_cached = root_cached;
    hk_upload_stat(cmd, root_uploads, 1);
-   hk_upload_stat(cmd, root_bytes, head_B + (tail_B < root_size ? root_size - tail_B : 0));
+   hk_upload_stat(cmd, root_bytes,
+                  skip_draw_gap
+                     ? cs_end_B + (head_B - push_off_B)
+                     : head_B + (tail_B < root_size ? root_size - tail_B : 0));
    return root_ptr.gpu;
 }
 

@@ -588,7 +588,7 @@ TEST(SpillSlots, FullCompileAtomicReturnRespectsTargetCeiling)
 TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
 {
    /* AGX3B returned atomic reserves 16 bytes above align(scratch_size_B, 4).
-    * With spill_base_B = 4080 and max_scratch_B = 4096, zero spill slots
+    * With 4080 bytes of scratch and max_scratch_B = 4096, zero spill slots
     * remain so any spill must fail closed with ra_mem_exhausted. */
    {
       void *mem = ralloc_context(NULL);
@@ -604,7 +604,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->nir = rzalloc(mem, nir_shader);
       b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
-      b->shader->spill_base_B = AGX3_G17P_MAX_SPILL_B - 16u;
+      b->shader->scratch_size_B = AGX3_G17P_MAX_SPILL_B - 16u;
 
       agx_index addr = agx_mov(b, agx_uniform(0, AGX_SIZE_64));
       agx_index val = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
@@ -620,7 +620,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
    }
 
    /* G18G aligns its published TPS frame to 16 bytes: under a 4088-byte limit,
-    * max aligned frame is 4080, so spill_base_B = 4080 leaves 0 spill slots. */
+    * max aligned frame is 4080, so 4080 bytes of scratch leave 0 spill slots. */
    {
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
@@ -636,7 +636,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->nir = rzalloc(mem, nir_shader);
       b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
-      b->shader->spill_base_B = 4080u;
+      b->shader->scratch_size_B = 4080u;
 
       build_live_rcp_chain(b, 200);
 
@@ -853,7 +853,7 @@ TEST_F(Agx3SpillConstantPhi, SameUniformAndGetSrCopiesJoin)
 TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
 {
    /* AGX2 stack_load/stack_store immediate byte offsets are 16-bit (< 64 KiB).
-    * When NIR scratch (spill_base_B) already consumes >= 64 KiB, RA_MEM must
+    * When NIR scratch (scratch_size_B) already consumes >= 64 KiB, RA_MEM must
     * fail closed instead of emitting an out-of-range stack immediate. */
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
@@ -868,7 +868,7 @@ TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
    b->shader->stage = MESA_SHADER_VERTEX;
    b->shader->nir = rzalloc(mem, nir_shader);
    b->shader->nir->info.stage = MESA_SHADER_VERTEX;
-   b->shader->spill_base_B = 0x10000u;
+   b->shader->scratch_size_B = 0x10000u;
 
    build_live_rcp_chain(b, 200);
 

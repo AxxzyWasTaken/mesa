@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #pragma once
+#include "asahi/lib/agx_chip_caps.h"
 #include "nir.h"
 #include "util/macros.h"
 
@@ -55,6 +56,15 @@ bool hk_split_workgroup_size_ex(const uint16_t api_local[3],
                                 const uint32_t grid_threads[3],
                                 uint64_t min_workgroups,
                                 uint16_t out_local[3]);
+
+/* Chips that reshape pure-global direct compute workgroups (coalescing small
+ * workgroups up to 256/512 threads and splitting large workgroups on narrow
+ * grids): single-die native AGX3/M5 plus single-die G18G. */
+static inline bool
+hk_chip_coalesces_workgroups(enum agx_chip chip)
+{
+   return agx_chip_is_agx3_single_die(chip) || chip == AGX_CHIP_G18G;
+}
 
 static inline bool
 hk_nir_dispatch_zero_base(const uint32_t base_group[3])

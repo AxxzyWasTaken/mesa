@@ -3441,6 +3441,11 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
                                     pAllocator);
          drm_image_params.num_modifiers = num_modifiers;
          drm_image_params.modifiers = (const uint64_t **)modifiers;
+         /* The first list is the window's: the modifiers the server can flip
+          * the window with, which with Xwayland also come from the
+          * compositor's scanout tranche for it.
+          */
+         drm_image_params.linear_scanout_fallback = true;
 
          wsi_x11_recompute_dri3_modifier_hash(&chain->dri3_modifier_hash, &drm_image_params);
       }

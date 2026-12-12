@@ -200,6 +200,21 @@ __wrap_vk_meta_copy_buffer_addresses(struct vk_command_buffer *cmd,
    precomp_dispatches++;
 }
 
+/* The batched copy kernel's region table: the command buffer here has no
+ * memory, and the stubbed dispatch reads nothing. */
+uint64_t __wrap_hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data,
+                               uint32_t size, uint32_t alignment);
+uint64_t
+__wrap_hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data,
+                      uint32_t size, uint32_t alignment)
+{
+   (void)cmd;
+   (void)data;
+   (void)size;
+   (void)alignment;
+   return 0x7000000000ull;
+}
+
 VkResult
 __wrap_vk_meta_get_pipeline_layout(
    struct vk_device *device, struct vk_meta_device *meta,

@@ -331,53 +331,60 @@ TEST(Agx3cBranchSink, EndToEndParticleShapePreservesIfAndSinksLoad)
 
 TEST(Agx3cBranchSink, JmpNoneWeightsSfuWithoutJumpingCheapBoundsChecks)
 {
-   void *mem_ctx = ralloc_context(NULL);
-   struct agx_shader_key key = agx3c_key();
-
-   auto count_jmps = [&](bool include_rsqrt, unsigned loads, unsigned alus) {
-      agx_builder *b = agx_test_builder(mem_ctx);
-      b->shader->key = &key;
-      agx_block *b0 = agx_start_block(b->shader);
-      agx_block *b1 = agx_test_block(b->shader);
-      agx_block *b2 = agx_test_block(b->shader);
-
-      b->cursor = agx_after_block(b0);
-      agx_if_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_LT, false, b2);
-
-      b->cursor = agx_after_block(b1);
-      for (unsigned i = 0; i < loads; ++i) {
-         agx_device_load_to(b, agx_register(2 * i, AGX_SIZE_32),
-                            agx_uniform(0, AGX_SIZE_64),
-                            agx_register(16, AGX_SIZE_32), AGX_FORMAT_I32, 0x3,
-                            1, false);
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d);
+      void *mem_ctx = ralloc_context(NULL);
+      struct agx_shader_key key = agx3c_key();
+      if (emit_agx3d) {
+         key.dev.chip = AGX_CHIP_G17G;
+         key.dev.emit_agx3d = true;
       }
-      if (include_rsqrt)
-         agx_rsqrt_to(b, agx_register(8, AGX_SIZE_32),
-                      agx_register(0, AGX_SIZE_32));
-      for (unsigned i = 0; i < alus; ++i)
-         agx_fadd_to(b, agx_register(10, AGX_SIZE_32),
-                     agx_register(10, AGX_SIZE_32),
-                     agx_register(8, AGX_SIZE_32));
 
-      b->cursor = agx_after_block(b2);
-      agx_pop_exec(b, 1);
+      auto count_jmps = [&](bool include_rsqrt, unsigned loads, unsigned alus) {
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->key = &key;
+         agx_block *b0 = agx_start_block(b->shader);
+         agx_block *b1 = agx_test_block(b->shader);
+         agx_block *b2 = agx_test_block(b->shader);
 
-      agx_opt_jmp_none(b->shader);
+         b->cursor = agx_after_block(b0);
+         agx_if_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_LT, false, b2);
 
-      unsigned jmps = 0;
-      agx_foreach_instr_global(b->shader, I) {
-         if (I->op == AGX_OPCODE_JMP_EXEC_NONE)
-            jmps++;
-      }
-      return jmps;
-   };
+         b->cursor = agx_after_block(b1);
+         for (unsigned i = 0; i < loads; ++i) {
+            agx_device_load_to(b, agx_register(2 * i, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64),
+                               agx_register(16, AGX_SIZE_32), AGX_FORMAT_I32,
+                               0x3, 1, false);
+         }
+         if (include_rsqrt)
+            agx_rsqrt_to(b, agx_register(8, AGX_SIZE_32),
+                         agx_register(0, AGX_SIZE_32));
+         for (unsigned i = 0; i < alus; ++i)
+            agx_fadd_to(b, agx_register(10, AGX_SIZE_32),
+                        agx_register(10, AGX_SIZE_32),
+                        agx_register(8, AGX_SIZE_32));
 
-   /* Particle collision body (1 load + rsqrt + 14 ALU = 40 >= 38) skips. */
-   EXPECT_EQ(count_jmps(true, 1, 14), 1u);
-   /* Cheap bounds check (2 loads + 5 ALU = 25 < 38) does not insert a jump. */
-   EXPECT_EQ(count_jmps(false, 2, 5), 0u);
+         b->cursor = agx_after_block(b2);
+         agx_pop_exec(b, 1);
 
-   ralloc_free(mem_ctx);
+         agx_opt_jmp_none(b->shader);
+
+         unsigned jmps = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_JMP_EXEC_NONE)
+               jmps++;
+         }
+         return jmps;
+      };
+
+      /* Particle collision body (1 load + rsqrt + 14 ALU = 40 >= 38) skips. */
+      EXPECT_EQ(count_jmps(true, 1, 14), 1u);
+      /* Cheap bounds check (2 loads + 5 ALU = 25 < 38) does not insert a jump. */
+      EXPECT_EQ(count_jmps(false, 2, 5), 0u);
+
+      ralloc_free(mem_ctx);
+   }
 }
 
 TEST(Agx3cBranchSink, Agx3bEndToEndParticleShapePreservesIfAndSinksLoad)

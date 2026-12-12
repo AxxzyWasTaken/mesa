@@ -535,6 +535,7 @@ main(void)
 
    static const enum agx_chip chips[] = {
       AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       struct hk_device dev;

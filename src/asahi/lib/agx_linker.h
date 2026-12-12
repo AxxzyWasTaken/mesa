@@ -161,6 +161,11 @@ struct agx_velem_key {
     * it a byte at a time (agx_nir_lower_vbo()).
     */
    bool unaligned : 1;
+
+   /* Optional Vulkan vertex input binding index for sharing dynamic stride
+    * loads across attributes of the same binding (agx_nir_lower_vbo()). */
+   bool has_binding : 1;
+   uint8_t binding : 5;
 };
 
 struct agx_vs_prolog_key {
