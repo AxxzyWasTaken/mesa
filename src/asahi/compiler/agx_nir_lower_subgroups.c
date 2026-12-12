@@ -672,11 +672,11 @@ lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 
    case nir_op_fmin:
    case nir_op_fmax:
-      /* Fresh G17P witnesses pin the native qRedfmin/qRedfmax forms. Keep
-       * every other target and non-quad shape on the established common
-       * lowering path. */
+      /* G17P and G18G (outside DenormPreserve 32) encode native 1-instruction
+       * qRedfmin/qRedfmax for FP32 cluster_size == 4 reductions. Keep every
+       * other target and non-quad shape on the established lowering path. */
       if (agx_options->g17p_clustered_float && cluster == 4 &&
-          intr->def.bit_size == 32)
+          intr->intrinsic == nir_intrinsic_reduce && intr->def.bit_size == 32)
          return false;
       /* M5's subgroup reduce takes float minimum and maximum: keep a
        * reduction over whole subgroups (no cluster, or one of 32 or more)
@@ -803,10 +803,10 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
    } else if (m5) {
       return (struct agx_subgroup_lower_options){
          .optimize_ballot_count = s->info.stage != MESA_SHADER_FRAGMENT,
-         .g17p_clustered_float = false,
-         .native_shuffle_xor = !g18g,
-         .m5_float_minmax = !g18g && !preserve32,
-         .native_quad = !g18g,
+         .g17p_clustered_float = g18g && !preserve32,
+         .native_shuffle_xor = true,
+         .m5_float_minmax = !preserve32,
+         .native_quad = true,
          .ftz16 = ftz16,
          .rtz16 = rtz16,
          .rtz32 = rtz32,
@@ -814,10 +814,10 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
    } else {
       return (struct agx_subgroup_lower_options){
          .optimize_ballot_count = true,
-         .g17p_clustered_float = false,
-         .native_shuffle_xor = false,
-         .m5_float_minmax = false,
-         .native_quad = !g18g,
+         .g17p_clustered_float = g18g && !preserve32,
+         .native_shuffle_xor = g18g,
+         .m5_float_minmax = g18g && !preserve32,
+         .native_quad = true,
          .ftz16 = ftz16,
          .rtz16 = rtz16,
          .rtz32 = rtz32,

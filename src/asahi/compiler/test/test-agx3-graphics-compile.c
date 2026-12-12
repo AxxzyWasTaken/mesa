@@ -10560,6 +10560,80 @@ test_g18g_storage_images_entry_limit(void)
    return ok;
 }
 
+static bool
+test_g18g_raw_vbo_packed_loads(void)
+{
+   /* Exercise the post-lowering forms emitted by agx_nir_lower_vbo_raw() and
+    * agx_nir_vs_prolog_raw() when compiled for AGX3D (G18G): packed W8/W16
+    * device loads, normalized normflt fetches, and packed RGB10A2/RG11B10F
+    * unpacks with explicit D3D-robustness zero-selects. */
+   const struct {
+      enum pipe_format fmt;
+      unsigned load_comps;
+      unsigned base_flags;
+      unsigned max_ic;
+   } cases[] = {
+      {PIPE_FORMAT_R8_UINT, 1, 4u << AGX_NIR_MEMORY_PACKED_COUNT_SHIFT, 1},
+      {PIPE_FORMAT_R16_UINT, 2, 4u << AGX_NIR_MEMORY_PACKED_COUNT_SHIFT, 2},
+      {PIPE_FORMAT_R8_UNORM, 4, 0, 1},
+      {PIPE_FORMAT_R16_SNORM, 4, 0, 2},
+      {PIPE_FORMAT_R10G10B10A2_UNORM, 4, 0, 1},
+      {PIPE_FORMAT_R11G11B10_FLOAT, 3, 0, 1},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "g18g-raw-vbo-fetch");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *bound = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *raw = nir_load_constant_agx(&b, cases[ci].load_comps, 32, base,
+                                           vid, .format = cases[ci].fmt,
+                                           .base = cases[ci].base_flags);
+      nir_def *oob = nir_ult(&b, bound, vid);
+      nir_def *val =
+         nir_bcsel(&b, oob, nir_imm_zero(&b, cases[ci].load_comps, 32), raw);
+
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *ch = c < cases[ci].load_comps
+                          ? nir_channel(&b, val, c)
+                          : nir_imm_float(&b, 1.0f);
+         nir_store_uvs_agx(&b, ch, nir_imm_intN_t(&b, c, 16));
+      }
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {0};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.reserved_preamble = 8;
+      key.agx3_native_cprog = true;
+      key.g17p_native_uniforms = true;
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      ralloc_free(b.shader);
+      if (!ok || part.info.binary_size == 0) {
+         fprintf(stderr, "g18g raw vbo case %u failed to compile\n", ci);
+         free(part.binary);
+         return false;
+      }
+      unsigned ic = part.info.stats.ic;
+      free(part.binary);
+      if (ic > cases[ci].max_ic) {
+         fprintf(stderr,
+                 "g18g raw vbo case %u: expected ic <= %u, got %u\n",
+                 ci, cases[ci].max_ic, ic);
+         return false;
+      }
+   }
+
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -11055,6 +11129,7 @@ main(int argc, char **argv)
    RUN(test_g18g_texture_gather_offsets);
    RUN(test_g18g_multisample_a2c_sample_mask);
    RUN(test_g18g_storage_images_entry_limit);
+   RUN(test_g18g_raw_vbo_packed_loads);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

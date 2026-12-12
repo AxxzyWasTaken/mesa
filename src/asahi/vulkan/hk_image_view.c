@@ -286,7 +286,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       p_format = packed_ycbcr == 8 ? PIPE_FORMAT_R8G8B8A8_UNORM :
                                     PIPE_FORMAT_R16G16B16A16_UNORM;
    const bool padded_rgb =
-      agx_chip_native_or_m5(dev->dev.chip) &&
+      agx_chip_agx3_path(dev->dev.chip) &&
                           hk_padded_image_format(p_format) != p_format;
    if (padded_rgb)
       p_format = hk_padded_image_format(p_format);
@@ -570,7 +570,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    unsigned layer = view->vk.base_array_layer;
 
    enum pipe_format p_format = format_for_plane(view, view_plane);
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       p_format = hk_padded_image_format(p_format);
       enum pipe_format integer = hk_scaled_texture_format(p_format);
       if (integer != PIPE_FORMAT_NONE)

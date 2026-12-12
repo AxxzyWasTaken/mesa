@@ -2202,3 +2202,436 @@ TEST_F(SpillRepeatPair, EvictsSourceFreeRepeatLoadForRepeatReloadRoom)
    EXPECT_EQ(n.stores, 0u);
    EXPECT_EQ(n.fills, 0u);
 }
+
+TEST_F(SpillRepeatPair, SharedMultiplierAcrossLoop)
+{
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   header->loop_header = true;
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, body);
+   agx_block_add_successor(header, exit);
+   agx_block_add_successor(body, header);
+
+   b->cursor = agx_after_block(entry);
+   agx_index c = leaf(0), x[3], v[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      x[i] = leaf(i + 1);
+      v[i] = agx_ffma(b, agx_neg(x[i]), c, x[i]);
+      agx_unit_test(b, v[i]);
+   }
+
+   b->cursor = agx_after_block(body);
+   agx_index t[4];
+   for (unsigned i = 0; i < 4; ++i)
+      t[i] = leaf(i + 4);
+   for (agx_index value : t)
+      agx_unit_test(b, value);
+
+   b->cursor = agx_after_block(exit);
+   for (unsigned i = 0; i < 3; ++i) {
+      agx_unit_test(b, agx_fmul(b, v[i], x[i]));
+      agx_unit_test(b, agx_fmul(b, v[i], u(10)));
+   }
+
+   spill();
+   unsigned repeated = 0;
+   agx_foreach_instr_in_block(exit, I) {
+      if (I->op != AGX_OPCODE_FFMA)
+         continue;
+      EXPECT_TRUE(I->src[0].neg);
+      EXPECT_EQ(I->src[0].value, I->src[2].value);
+      ++repeated;
+   }
+   EXPECT_EQ(repeated, 3u);
+}
+
+TEST_F(SpillRepeatPair, ShareAfterLoopAcrossBranchAndJoin)
+{
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *head = agx_test_block(b->shader);
+   agx_block *left = agx_test_block(b->shader);
+   agx_block *right = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, head);
+   agx_block_add_successor(head, left);
+   agx_block_add_successor(head, right);
+   agx_block_add_successor(left, join);
+   agx_block_add_successor(right, join);
+
+   b->cursor = agx_after_block(entry);
+   agx_index c = leaf(0), x[3], v[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      x[i] = leaf(i + 1);
+      v[i] = agx_ffma(b, agx_neg(x[i]), c, x[i]);
+      agx_unit_test(b, v[i]);
+   }
+
+   b->cursor = agx_after_block(loop);
+   agx_unit_test(b, leaf(4));
+   b->cursor = agx_after_block(left);
+   for (unsigned i = 0; i < 3; ++i)
+      agx_unit_test(b, agx_fmul(b, v[i], x[i]));
+   b->cursor = agx_after_block(right);
+   agx_unit_test(b, leaf(5));
+   b->cursor = agx_after_block(join);
+   for (unsigned i = 0; i < 3; ++i)
+      agx_unit_test(b, agx_fmul(b, v[i], x[i]));
+
+   spill();
+   unsigned copies = 0;
+   agx_foreach_instr_in_block(head, I) {
+      if (I->op == AGX_OPCODE_FFMA) {
+         EXPECT_TRUE(I->src[0].neg);
+         ++copies;
+      }
+   }
+   EXPECT_EQ(copies, 3u);
+   for (agx_block *consumer : {left, right, join}) {
+      agx_foreach_instr_in_block(consumer, I) {
+         EXPECT_NE(I->op, AGX_OPCODE_FFMA);
+      }
+   }
+}
+
+TEST_F(SpillRepeatPair, ShareFactorWithBiasedChannels)
+{
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index c = leaf(0), x[3], v[3], w[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      x[i] = leaf(i + 1);
+      v[i] = agx_ffma(b, agx_neg(x[i]), c, x[i]);
+      agx_index biased = agx_fadd(b, agx_abs(x[i]), agx_neg(u(10)));
+      w[i] = agx_ffma(b, agx_neg(biased), c, u(11));
+      agx_unit_test(b, v[i]);
+      agx_unit_test(b, w[i]);
+   }
+
+   /* Neither a second FFMA nor a dead channel is a repeatable bias. */
+   agx_index nested = agx_ffma(b, w[0], c, u(12));
+   agx_index dead = agx_ffma(b, agx_fadd(b, leaf(5), u(10)), c, u(11));
+   b->cursor = agx_after_block(loop);
+   agx_unit_test(b, leaf(4));
+   b->cursor = agx_after_block(exit);
+   for (unsigned i = 0; i < 3; ++i) {
+      agx_unit_test(b, agx_fmul(b, v[i], x[i]));
+      agx_unit_test(b, agx_fmul(b, w[i], x[i]));
+      agx_unit_test(b, agx_fmul(b, w[i], u(12)));
+   }
+   agx_unit_test(b, agx_fmul(b, nested, dead));
+
+   /* Isolate the cross-loop rewrite from local eviction decisions. */
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 128, false);
+   unsigned adds = 0, products = 0;
+   agx_foreach_instr_in_block(exit, I) {
+      if (I->op == AGX_OPCODE_FADD) {
+         EXPECT_TRUE(I->src[0].abs);
+         EXPECT_TRUE(I->src[1].neg);
+         ++adds;
+      } else if (I->op == AGX_OPCODE_FFMA) {
+         EXPECT_TRUE(I->src[0].neg);
+         if (I->src[2].type == AGX_INDEX_UNIFORM) {
+            ASSERT_NE(def(I->src[0]), nullptr);
+            EXPECT_EQ(def(I->src[0])->op, AGX_OPCODE_FADD);
+            EXPECT_EQ(I->src[2].value, u(11).value);
+         }
+         ++products;
+      }
+   }
+   EXPECT_EQ(adds, 3u);
+   EXPECT_EQ(products, 6u);
+}
+
+TEST_F(SpillRepeatPair, ShareFactorWithImmediateBias)
+{
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->any_cf = true;
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index c = leaf(0), x[3], v[3], w[3];
+   agx_index a = agx_mov_imm(b, 32, 0xbd23d70a);
+   agx_index bias = agx_mov_imm(b, 32, 0x3d23d70a);
+   for (unsigned i = 0; i < 3; ++i) {
+      x[i] = leaf(i + 1);
+      v[i] = agx_ffma(b, agx_neg(x[i]), c, x[i]);
+      w[i] = agx_ffma(b, agx_fadd(b, x[i], a), c, agx_neg(bias));
+      agx_unit_test(b, v[i]);
+      agx_unit_test(b, w[i]);
+   }
+   agx_index dynamic = leaf(4);
+   agx_index d0 = agx_ffma(b, agx_fadd(b, x[0], dynamic), c, bias);
+   agx_index d1 = agx_ffma(b, agx_fadd(b, x[1], a), c, dynamic);
+   b->cursor = agx_after_block(loop);
+   agx_unit_test(b, leaf(5));
+   b->cursor = agx_after_block(exit);
+   for (unsigned i = 0; i < 3; ++i) {
+      agx_unit_test(b, agx_fmul(b, v[i], x[i]));
+      agx_unit_test(b, agx_fmul(b, w[i], x[i]));
+   }
+   agx_unit_test(b, agx_fmul(b, d0, d1));
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 128, false);
+   unsigned adds = 0, products = 0;
+   agx_foreach_instr_in_block(exit, I) {
+      if (I->op == AGX_OPCODE_FADD) {
+         EXPECT_EQ(I->src[1].value, a.value);
+         ++adds;
+      } else if (I->op == AGX_OPCODE_FFMA) {
+         if (!I->src[0].neg) {
+            EXPECT_TRUE(I->src[2].neg);
+            EXPECT_EQ(I->src[2].value, bias.value);
+         }
+         ++products;
+      }
+   }
+   EXPECT_EQ(adds, 3u);
+   EXPECT_EQ(products, 6u);
+}
+
+TEST_F(SpillRepeatPair, ReleaseFloat3Padding)
+{
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   agx_index lo = leaf(1), hi = leaf(2);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = lo;
+   col->src[1] = hi;
+   agx_index data[5];
+   for (unsigned i = 0; i < 5; ++i) {
+      data[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_device_load_to(b, data[i], base,
+                         agx_immediate(i), AGX_FORMAT_I32, 0x7, 2, false);
+   }
+
+   agx_index lane[5][3];
+   for (unsigned i = 0; i < 5; ++i) {
+      agx_instr *split = agx_split(b, 3, data[i]);
+      for (unsigned j = 0; j < 3; ++j)
+         lane[i][j] = split->dest[j] = agx_temp(b->shader, AGX_SIZE_32);
+   }
+   for (auto &v : lane)
+      for (auto channel : v)
+         agx_unit_test(b, channel);
+
+   /* Five unsplit vectors consume the available 40 halves, leaving no
+    * space for the first split. After releasing padding the peak is
+    * four scalar triples plus one padded triple and its three lanes.
+    */
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 48, false);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_EQ(count().stores, 0u);
+   EXPECT_EQ(count().fills, 0u);
+   unsigned loads = 0, splits = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         EXPECT_EQ(splits, loads);
+         EXPECT_EQ(I->src[1].value, loads);
+         ++loads;
+      } else if (I->op == AGX_OPCODE_SPLIT) {
+         ++splits;
+         EXPECT_EQ(splits, loads);
+      }
+   }
+   EXPECT_EQ(loads, 5u);
+   EXPECT_EQ(splits, 5u);
+}
+
+TEST_F(SpillRepeatPair, KeepSharedAndIndexedTriples)
+{
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   agx_index lo = leaf(1), hi = leaf(2);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = lo;
+   col->src[1] = hi;
+   agx_index index = leaf(0);
+   agx_index data[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      data[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_index addr = i == 2 ? agx_uniform(0, AGX_SIZE_64) : base;
+      agx_device_load_to(b, data[i], addr, i == 1 ? index : agx_immediate(1),
+                         AGX_FORMAT_I32, 0x7, 2, false);
+   }
+
+   agx_instr *first = agx_split(b, 3, data[0]);
+   first->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+   first->dest[1] = first->dest[2] = agx_null();
+   agx_unit_test(b, first->dest[0]);
+   for (auto v : data) {
+      agx_instr *split = agx_split(b, 3, v);
+      for (unsigned j = 0; j < 3; ++j)
+         split->dest[j] = agx_temp(b->shader, AGX_SIZE_32);
+      for (unsigned j = 0; j < 3; ++j)
+         agx_unit_test(b, split->dest[j]);
+   }
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 64, false);
+   ASSERT_FALSE(b->shader->ra_failed);
+   unsigned loads = 0, splits = 0;
+   bool used = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         ++loads;
+      if (I->op == AGX_OPCODE_UNIT_TEST)
+         used = true;
+      if (I->op == AGX_OPCODE_SPLIT) {
+         EXPECT_EQ(loads, 3u);
+         EXPECT_EQ(used, splits > 0);
+         ++splits;
+      }
+   }
+   EXPECT_EQ(splits, 4u);
+}
+
+TEST_F(SpillRepeatPair, SplitIndexedQuadWithUnusedChannel)
+{
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   agx_index index = leaf(2);
+   agx_index v[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      v[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_device_load_to(b, v[i], agx_uniform(4 * i, AGX_SIZE_64), index,
+                         AGX_FORMAT_I32, 0xf, 2, false);
+   }
+   agx_unit_test(b, index);
+   for (unsigned i = 0; i < 2; ++i) {
+      agx_instr *split = agx_split(b, 4, v[i]);
+      for (unsigned j = 0; j < 4; ++j) {
+         split->dest[j] = (i == 0 && j == 2) ? agx_null()
+                                              : agx_temp(b->shader, AGX_SIZE_32);
+      }
+      for (unsigned j = 0; j < 4; ++j) {
+         if (!agx_is_null(split->dest[j]))
+            agx_unit_test(b, split->dest[j]);
+      }
+   }
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 64, false);
+   ASSERT_FALSE(b->shader->ra_failed);
+   unsigned loads = 0, splits = 0;
+   bool used = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         ++loads;
+      if (I->op == AGX_OPCODE_UNIT_TEST)
+         used = true;
+      if (I->op == AGX_OPCODE_SPLIT) {
+         EXPECT_EQ(loads, 1u + splits);
+         EXPECT_EQ(used, splits == 1);
+         ++splits;
+      }
+   }
+   EXPECT_EQ(splits, 2u);
+}
+
+TEST_F(SpillRepeatPair, G18GRepeatsSharedFfmasAndSplitsPaddedLoads)
+{
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index c = leaf(0);
+   agx_index x[3], v[3], w[3];
+   agx_index a = agx_mov_imm(b, 32, 0xbd23d70a);
+   agx_index bias = agx_mov_imm(b, 32, 0x3d23d70a);
+   for (unsigned i = 0; i < 3; ++i) {
+      x[i] = leaf(i + 1);
+      v[i] = agx_ffma(b, agx_neg(x[i]), c, x[i]);
+      w[i] = agx_ffma(b, agx_fadd(b, x[i], a), c, agx_neg(bias));
+      agx_unit_test(b, v[i]);
+      agx_unit_test(b, w[i]);
+   }
+   b->cursor = agx_after_block(loop);
+   agx_unit_test(b, leaf(5));
+   b->cursor = agx_after_block(exit);
+   for (unsigned i = 0; i < 3; ++i) {
+      agx_unit_test(b, agx_fmul(b, v[i], x[i]));
+      agx_unit_test(b, agx_fmul(b, w[i], x[i]));
+   }
+
+   /* Also verify padded float3 device loads split immediately on G18G. */
+   agx_index lo = leaf(10), hi = leaf(11);
+   agx_index base = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *col = agx_collect_to(b, base, 2);
+   col->src[0] = lo;
+   col->src[1] = hi;
+   agx_index data[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      data[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_device_load_to(b, data[i], base, agx_immediate(i), AGX_FORMAT_I32,
+                         0x7, 2, false);
+   }
+   agx_index lane[3][3];
+   for (unsigned i = 0; i < 3; ++i) {
+      agx_instr *split = agx_split(b, 3, data[i]);
+      for (unsigned j = 0; j < 3; ++j)
+         lane[i][j] = split->dest[j] = agx_temp(b->shader, AGX_SIZE_32);
+   }
+   for (auto &vec : lane)
+      for (auto ch : vec)
+         agx_unit_test(b, ch);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 128, false);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned adds = 0, products = 0, loads = 0, splits = 0;
+   agx_foreach_instr_in_block(exit, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         ++adds;
+      else if (I->op == AGX_OPCODE_FFMA)
+         ++products;
+      else if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         EXPECT_EQ(splits, loads);
+         ++loads;
+      } else if (I->op == AGX_OPCODE_SPLIT) {
+         ++splits;
+         EXPECT_EQ(splits, loads);
+      }
+   }
+   EXPECT_EQ(adds, 3u);
+   EXPECT_EQ(products, 6u);
+   EXPECT_EQ(loads, 3u);
+   EXPECT_EQ(splits, 3u);
+}

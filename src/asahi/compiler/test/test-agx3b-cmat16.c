@@ -10,6 +10,7 @@
  */
 
 #include "agx3_compose/agx3_decode.h"
+#include "asahi/isa/disasm.h"
 #include "agx_compile.h"
 #include "agx_compiler.h"
 #include "agx_nir.h"
@@ -185,27 +186,24 @@ check_products(nir_shader *nir, bool trace, unsigned bits, const char *name)
 }
 
 static unsigned
-count_matmad8(const struct agx_shader_part *part)
+count_matmad8(const struct agx_shader_part *part, bool g18g,
+              enum agx3_mnemonic expected_mn)
 {
+   const agx3_table *tbl = g18g ? &agx3d_table : &agx3b_table;
    unsigned matches = 0;
    uint64_t f[AGX3_MAX_FIELDS];
    const uint8_t *bin = (const uint8_t *)part->binary;
    for (unsigned off = 0; off + 2 <= part->info.binary_size;) {
-      unsigned step = 0;
-      for (unsigned sz = 2; sz <= 14 && off + sz <= part->info.binary_size;
-           sz += 2) {
-         int32_t form = agx3_decode(&agx3b_table, bin + off, sz,
-                                    AGX3_MN_NONE, f);
-         if (form >= 0) {
-            step = sz;
-            enum agx3_mnemonic mn = agx3b_table.forms[form].mnemonic;
-            matches += mn == AGX3_MN_f32matmad8x8 || mn == AGX3_MN_f16matmad8x8;
-            break;
-         }
-      }
-      if (!step)
+      const signed len = g18g
+         ? agx3d_instr_length(bin + off, part->info.binary_size - off, NULL)
+         : agx3b_instr_length(bin + off, part->info.binary_size - off, NULL);
+      if (len <= 0)
          break;
-      off += step;
+      int32_t form = agx3_decode(tbl, bin + off, (unsigned)len,
+                                 expected_mn, f);
+      if (form >= 0)
+         matches++;
+      off += (unsigned)len;
    }
    return matches;
 }
@@ -214,33 +212,46 @@ static bool
 run(enum glsl_base_type ta, enum glsl_base_type tb, enum glsl_base_type tc,
     bool trace, unsigned bits, const char *name)
 {
-   nir_shader *nir = build(ta, tb, tc);
-   bool ok = agx_nir_lower_cmat(nir, true, false, false, false);
-   if (!ok)
-      fprintf(stderr, "%s: lowering did not run\n", name);
-   nir_validate_shader(nir, "after agx_nir_lower_cmat");
-   ok = ok && check_products(nir, trace, bits, name);
+   const enum agx3_mnemonic expected_mn =
+      bits == 16 ? AGX3_MN_f16matmad8x8 : AGX3_MN_f32matmad8x8;
+   bool all_ok = true;
 
-   if (ok) {
-      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
-               nir_address_format_64bit_global);
-      agx_preprocess_nir(nir);
-      struct agx_shader_key key = {0};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.no_preamble = true;
-      struct agx_shader_part part = {0};
-      ok = agx_compile_shader_nir(nir, &key, &part) && part.binary;
-      unsigned mm = ok ? count_matmad8(&part) : 0;
-      if (mm != 8) {
-         fprintf(stderr, "%s: %u 8x8 matmads in the binary, expected 8\n",
-                 name, mm);
-         ok = false;
+   for (unsigned target = 0; target < 2; ++target) {
+      const bool g18g = target == 1;
+      nir_shader *nir = build(ta, tb, tc);
+      bool ok = agx_nir_lower_cmat(nir, true, false, false, false);
+      if (!ok)
+         fprintf(stderr, "%s (%s): lowering did not run\n",
+                 name, g18g ? "G18G" : "AGX3B");
+      nir_validate_shader(nir, "after agx_nir_lower_cmat");
+      ok = ok && check_products(nir, trace, bits, name);
+
+      if (ok) {
+         NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+                  nir_address_format_64bit_global);
+         agx_preprocess_nir(nir);
+         struct agx_shader_key key = {0};
+         key.dev.encoding =
+            g18g ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+         key.dev.emit_agx3d = g18g;
+         key.no_preamble = true;
+         struct agx_shader_part part = {0};
+         ok = agx_compile_shader_nir(nir, &key, &part) && part.binary;
+         unsigned mm = ok ? count_matmad8(&part, g18g, expected_mn) : 0;
+         if (mm != 8) {
+            fprintf(stderr,
+                    "%s (%s): %u 8x8 matmads in the binary, expected 8\n",
+                    name, g18g ? "G18G" : "AGX3B", mm);
+            ok = false;
+         }
+         free(part.binary);
       }
-      free(part.binary);
+      printf("%s %s (%s)\n", ok ? "PASS" : "FAIL", name,
+             g18g ? "G18G" : "AGX3B");
+      ralloc_free(nir);
+      all_ok &= ok;
    }
-   printf("%s %s\n", ok ? "PASS" : "FAIL", name);
-   ralloc_free(nir);
-   return ok;
+   return all_ok;
 }
 
 int

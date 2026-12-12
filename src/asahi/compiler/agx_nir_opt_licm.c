@@ -2522,3 +2522,136 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
    return agx_nir_opt_sink_past_loops_for_encoding(shader,
                                                    AGX_ISA_ENCODING_AGX3B);
 }
+
+/* A loop with several samples of the same texture can still have its
+ * coordinate scale load in the header if global LICM would
+ * hoist too many unrelated values. Restrict this to constant memory addressed
+ * directly by literals or preamble words. Neither input costs a live GPR.
+ */
+static bool
+sample_uniform(nir_def *def)
+{
+   nir_instr *i = nir_def_instr(def);
+   return i->type == nir_instr_type_load_const ||
+          (i->type == nir_instr_type_intrinsic &&
+           nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_load_preamble);
+}
+
+static void
+move_sample_setup(nir_block *header, nir_block *pre, nir_instr *instr)
+{
+   if (instr->block != header)
+      return;
+
+   for (unsigned j = 0; j < 2; ++j) {
+      nir_src *src = instr->type == nir_instr_type_alu
+                        ? &nir_instr_as_alu(instr)->src[j].src
+                        : &nir_instr_as_intrinsic(instr)->src[j];
+      nir_instr *producer = nir_def_instr(src->ssa);
+      if (producer->block == header) {
+         assert(sample_uniform(src->ssa));
+         nir_instr_move(nir_after_block(pre), producer);
+      }
+   }
+   nir_instr_move(nir_after_block(pre), instr);
+}
+
+static bool
+hoist_sample_setup(nir_loop *loop)
+{
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_def *handle = NULL;
+   nir_def *scale = NULL;
+   unsigned samples = 0;
+
+   /* Nothing can exit between entry and these loads. A header may be
+    * inside a branch or an outer loop, so never promote to the preamble.
+    */
+   nir_foreach_instr(i, header) {
+      if (i->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(i);
+         int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+         if (tex->op != nir_texop_txl || idx < 0)
+            return false;
+         nir_def *offset = tex->src[idx].src.ssa;
+         if (handle && handle != offset)
+            return false;
+         handle = offset;
+         samples++;
+      } else if (i->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
+         if (intr->intrinsic == nir_intrinsic_load_preamble)
+            continue;
+         if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+             !nir_intrinsic_can_reorder(intr) ||
+             (nir_intrinsic_access(intr) & ACCESS_COHERENT) ||
+             !sample_uniform(intr->src[0].ssa) ||
+             !sample_uniform(intr->src[1].ssa))
+            return false;
+         if (intr->def.num_components > 1) {
+            if (scale || intr->def.num_components > 4 || intr->def.bit_size != 32 ||
+                !(nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE))
+               return false;
+            scale = &intr->def;
+         }
+      }
+   }
+
+   if (samples < 4 || !scale)
+      return false;
+
+   /* Hoist a single record with up to two scalar products. */
+   unsigned moved = 0;
+   nir_foreach_instr_safe(i, header) {
+      if (i->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(i);
+      if (alu->op != nir_op_fmul || alu->def.num_components != 1)
+         continue;
+      nir_def *a = alu->src[0].src.ssa, *b = alu->src[1].src.ssa;
+      if ((a == scale && sample_uniform(b)) ||
+          (b == scale && sample_uniform(a))) {
+         move_sample_setup(header, pre, nir_def_instr(scale));
+         move_sample_setup(header, pre, i);
+         if (++moved == 2)
+            break;
+      }
+   }
+
+   /* The header scan already proved that every load here is a reorderable
+    * constant load with invariant operands. Pull out the descriptor index
+    * read, but leave the zero-extension next to the samples. Carrying the
+    * whole 64-bit handle across the back edge can force spills.
+    */
+   if (moved && nir_def_instr(handle)->type == nir_instr_type_alu) {
+      nir_alu_instr *pack = nir_instr_as_alu(nir_def_instr(handle));
+      if (pack->op == nir_op_pack_64_2x32_split &&
+          pack->src[1].src.ssa->num_components == 1 &&
+          nir_src_is_const(pack->src[1].src) &&
+          nir_src_as_uint(pack->src[1].src) == 0) {
+         nir_intrinsic_instr *lo = nir_src_as_intrinsic(pack->src[0].src);
+         if (lo && lo->intrinsic == nir_intrinsic_load_constant_agx &&
+             lo->instr.block == header && lo->def.num_components == 1 &&
+             lo->def.bit_size == 32 && list_is_singular(&lo->def.uses) &&
+             !(nir_intrinsic_access(lo) & ACCESS_VOLATILE))
+            move_sample_setup(header, pre, &lo->instr);
+      }
+   }
+   return moved > 0;
+}
+
+bool
+agx_nir_opt_sample_setup(nir_shader *shader)
+{
+   nir_shader_preserve_all_metadata(shader);
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_loop *loop = nir_get_loop_from_first_loop_block(block);
+      if (loop && loop_preheader_is_reachable(loop) && nir_loop_has_back_edge(loop))
+         progress |= hoist_sample_setup(loop);
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}

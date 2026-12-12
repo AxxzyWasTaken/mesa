@@ -228,7 +228,7 @@ nouveau_ws_video_context_init(struct nouveau_ws_device *dev,
 
    ret = nouveau_ws_context_query_classes(dev->fd, req.channel, classes);
    if (ret)
-      return ret;
+      goto fail_subchan;
 
    const uint32_t base = (0xbeef + req.channel) << 16;
 

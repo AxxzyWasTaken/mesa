@@ -346,5 +346,97 @@ main(void)
       CHECK(agx3_reencode_template_fast_ldimms(NULL) == 0);
       CHECK(!agx3_reencode_template_emit(NULL, NULL, &bad));
    }
+
+   /* Real G18G compute + vertex Ioto range-patch validation:
+    * - A later 16-byte chunk crossing another earlier materialized base must
+    *   be refused (both delta-shared and self-owned ranges).
+    * - A valid delta-shared layout replays byte-for-byte identically to fresh
+    *   generation + agx3d re-encoding. */
+   for (unsigned is_compute = 0; is_compute < 2; ++is_compute) {
+      struct agx3_g17p_graphics_program_desc desc = {
+         .program_va = UINT64_C(0x1000000000),
+         .shader_va = UINT64_C(0x10000000400),
+         .shader_binary_size = 128,
+         .nr_gprs = 16,
+         .compiler_d_valid = true,
+         .compiler_d = 32,
+         .usc_clusters = 10,
+      };
+      const struct agx3_transcode_ioto api_ioto = {
+         .api_program = true,
+         .shader_gprs = 16,
+      };
+      struct agx3_g17p_graphics_program prog;
+      struct agx3d_ioto_range_patch plan = {0};
+
+      const struct agx3_ioto_uniform_range cross_delta[4] = {
+         {.start_halfs = 0, .size_halfs = 8, .address = UINT64_C(0x4000100000)},
+         {.start_halfs = 8, .size_halfs = 4, .address = UINT64_C(0x4000200008)},
+         {.start_halfs = 12, .size_halfs = 4, .address = UINT64_C(0x40001fff00)},
+         {.start_halfs = 16, .size_halfs = 16, .address = UINT64_C(0x4000200000)},
+      };
+      const uint64_t cd_addrs[4] = {
+         cross_delta[0].address, cross_delta[1].address,
+         cross_delta[2].address, cross_delta[3].address,
+      };
+      const uint16_t cd_sizes[4] = {8, 4, 4, 16};
+      desc.uniform_ranges = cross_delta;
+      desc.uniform_range_count = 4;
+      CHECK(is_compute ? agx3_g18g_compute_program_generate(&desc, &prog)
+                       : agx3_g18g_graphics_program_generate(&desc, &prog));
+      CHECK(agx3_reencode_program(&prog, &api_ioto, NULL, NULL));
+      CHECK(!agx3d_ioto_build_range_patch(prog.bytes, prog.length, cd_addrs,
+                                          cd_sizes, 4, &plan));
+
+      const struct agx3_ioto_uniform_range cross_self[2] = {
+         {.start_halfs = 0, .size_halfs = 4, .address = UINT64_C(0x4000200010)},
+         {.start_halfs = 4, .size_halfs = 16, .address = UINT64_C(0x4000200000)},
+      };
+      const uint64_t cs_addrs[2] = {
+         cross_self[0].address, cross_self[1].address,
+      };
+      const uint16_t cs_sizes[2] = {4, 16};
+      desc.uniform_ranges = cross_self;
+      desc.uniform_range_count = 2;
+      CHECK(is_compute ? agx3_g18g_compute_program_generate(&desc, &prog)
+                       : agx3_g18g_graphics_program_generate(&desc, &prog));
+      CHECK(agx3_reencode_program(&prog, &api_ioto, NULL, NULL));
+      CHECK(!agx3d_ioto_build_range_patch(prog.bytes, prog.length, cs_addrs,
+                                          cs_sizes, 2, &plan));
+
+      struct agx3_ioto_uniform_range valid[3] = {
+         {.start_halfs = 0, .size_halfs = 16, .address = UINT64_C(0x4000100000)},
+         {.start_halfs = 16, .size_halfs = 8, .address = UINT64_C(0x4000100300)},
+         {.start_halfs = 24, .size_halfs = 16, .address = UINT64_C(0x4000200000)},
+      };
+      const uint64_t v_addrs0[3] = {
+         valid[0].address, valid[1].address, valid[2].address,
+      };
+      const uint16_t v_sizes[3] = {16, 8, 16};
+      desc.uniform_ranges = valid;
+      desc.uniform_range_count = 3;
+      CHECK(is_compute ? agx3_g18g_compute_program_generate(&desc, &prog)
+                       : agx3_g18g_graphics_program_generate(&desc, &prog));
+      CHECK(agx3_reencode_program(&prog, &api_ioto, NULL, NULL));
+      CHECK(agx3d_ioto_build_range_patch(prog.bytes, prog.length, v_addrs0,
+                                         v_sizes, 3, &plan));
+
+      const uint64_t v_addrs1[3] = {
+         UINT64_C(0x4000400000), UINT64_C(0x4000400300),
+         UINT64_C(0x4000800000),
+      };
+      CHECK(agx3d_ioto_ranges_match_patch(&plan, v_addrs1, 3));
+      agx3d_ioto_apply_range_patch(prog.bytes, &plan, v_addrs1);
+
+      valid[0].address = v_addrs1[0];
+      valid[1].address = v_addrs1[1];
+      valid[2].address = v_addrs1[2];
+      struct agx3_g17p_graphics_program fresh;
+      CHECK(is_compute ? agx3_g18g_compute_program_generate(&desc, &fresh)
+                       : agx3_g18g_graphics_program_generate(&desc, &fresh));
+      CHECK(agx3_reencode_program(&fresh, &api_ioto, NULL, NULL));
+      CHECK(prog.length == fresh.length &&
+            memcmp(prog.bytes, fresh.bytes, prog.length) == 0);
+   }
    return 0;
 }

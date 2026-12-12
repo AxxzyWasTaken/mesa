@@ -580,6 +580,95 @@ test_root_bo_small_hole_deferred_bounds(void)
    printf("PASS test_root_bo_small_hole_deferred_bounds\n");
 }
 
+static void
+test_g18g_cached_cmd_memory_and_uploaders(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = AGX_CHIP_G18G;
+
+   assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
+
+   /* Control-stream roots allocate from uploader.streams (stream_only BO). */
+   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, 4096, 1024);
+   assert(s_ptr.cpu != NULL && s_ptr.gpu != 0);
+   struct hk_cmd_bo *s_bo = f.cmd.uploader.streams.current_bo;
+   assert(s_bo && s_bo->stream_only && !s_bo->stream_linked);
+   assert(f.cmd.uploader.main.current_bo == NULL);
+
+   /* Root descriptor tables allocate from CPU-cached uploader.root and reuse
+    * identical uploads without allocating a second root. */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS;
+   f.cmd.state.cs.descriptors.generation = 1;
+   uint64_t r1 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r1 != 0);
+   struct hk_cmd_bo *root_bo = f.cmd.uploader.root.current_bo;
+   assert(root_bo != NULL && f.cmd.uploader.root.cpu_cached);
+   assert(f.cmd.uploader.root.needs_clean);
+   assert(flush_count == 0);
+
+   uint64_t r2 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r2 == r1);
+
+   /* Verify both sides of the 256-byte dynamic_buffers hole boundary on G18G:
+    * dynamic_buffer_end = 48 (256-byte gap) defers; 47 (272-byte gap) and 0
+    * clean head + tail inline without widening [dirty_start, dirty_end). */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 16;
+   f.cmd.state.cs.descriptors.generation = 2;
+   uint64_t r_256 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_256 != 0 && flush_count == 0);
+   const uint32_t dirty_end_256 = root_bo->dirty_end;
+
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17;
+   f.cmd.state.cs.descriptors.generation = 3;
+   uint64_t r_272 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_272 != 0 && flush_count == 2);
+   assert(root_bo->dirty_end == dirty_end_256);
+
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = 0;
+   f.cmd.state.cs.descriptors.generation = 4;
+   uint64_t r_0 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_0 != 0 && flush_count == 2);
+   assert(root_bo->dirty_end == dirty_end_256);
+
+   /* Trimmed compute root with push constants skips the unused union.draw gap:
+    * only [0, cs_end) and [push, head_B) are copied and cleaned, and reuse
+    * compares those two spans without reading the gap. */
+   struct hk_shader push_cs = {0};
+   const size_t cs_end_B =
+      hk_root_descriptor_offset(cs) +
+      sizeof(f.cmd.state.cs.descriptors.root.cs);
+   const size_t push_off_B = hk_root_descriptor_offset(push);
+   push_cs.root_descriptor_size = (uint32_t)(push_off_B + 16);
+   reset_flushes();
+   f.cmd.state.cs.descriptors.root.push[0] = 0x5a;
+   f.cmd.state.cs.descriptors.generation = 5;
+   uint64_t r_push1 = hk_cmd_buffer_upload_compute_root(&f.cmd, &push_cs);
+   assert(r_push1 != 0 && flush_count == 2);
+   assert(root_bo->dirty_end == dirty_end_256);
+   const uint8_t *r_push1_cpu =
+      (const uint8_t *)root_bo->map + (r_push1 - root_bo->addr);
+   assert(find_flush(r_push1_cpu, cs_end_B));
+   assert(find_flush(r_push1_cpu + push_off_B, 16));
+
+   /* Reuse hits when cs + push match, even if unwritten gap differs. */
+   reset_flushes();
+   uint64_t r_push2 = hk_cmd_buffer_upload_compute_root(&f.cmd, &push_cs);
+   assert(r_push2 == r_push1 && flush_count == 0);
+
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flush_count >= 1);
+   assert(!f.cmd.uploader.root.needs_clean);
+
+   fixture_fini(&f);
+   printf("PASS test_g18g_cached_cmd_memory_and_uploaders\n");
+}
+
 int
 main(void)
 {
@@ -588,5 +677,6 @@ main(void)
    test_per_bo_stream_linked_isolation();
    test_root_bo_inline_vs_deferred_bounds();
    test_root_bo_small_hole_deferred_bounds();
+   test_g18g_cached_cmd_memory_and_uploaders();
    return 0;
 }

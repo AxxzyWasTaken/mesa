@@ -1156,6 +1156,16 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_large_map', executable('hk_large_map_test',
+    files('tests/test-hk-large-map.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=agx_bo_bind',
+      '-Wl,--wrap=os_get_available_system_memory',
+      '-Wl,--wrap=os_get_total_physical_memory']),
+    suite : ['asahi'])
   test('hk_memory_oom', executable('hk_memory_oom_test',
     files('tests/test-hk-memory-oom.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1321,6 +1331,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_large_constants', executable('hk_large_constants_test',
+    files('tests/test-hk-large-constants.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_fs_may_kill', executable('hk_fs_may_kill_test',
     files('tests/test-hk-fs-may-kill.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1337,6 +1353,22 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_shared_atomic64_root', executable('hk_shared_atomic64_root_test',
+    files('tests/test-hk-shared-atomic64-root.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
+  test('hk_async_submit_error', executable('hk_async_submit_error_test',
+    files('tests/test-hk-async-submit-error.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=drmSyncobjCreate', '-Wl,--wrap=drmSyncobjReset',
+      '-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmSyncobjExportSyncFile',
+      '-Wl,--wrap=ioctl']), suite : ['asahi'])
   test('hk_m5_lazy_sparse_bda', executable('hk_m5_lazy_sparse_bda_test',
     files('tests/test-hk-m5-lazy-sparse-bda.c'), hk_bvh_spv,
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

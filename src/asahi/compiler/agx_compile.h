@@ -815,6 +815,7 @@ void agx_preprocess_nir_g17p(nir_shader *nir);
 void agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_g18g(nir_shader *nir);
+void agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir);
 /* Fast second-stage preprocessing for shaders already preprocessed once before
  * simple I/O or push-constant lowering. Falls back to full preprocessing if any
  * temporary variables were introduced. */
@@ -1019,6 +1020,9 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_hadd = true,
    .has_amul = true,
    .has_isub = true,
+   /* agx_nir_lower_float8() lowers it bit-exactly, cheaper than
+    * f2e4m3fn_sat behind the isinf(x) ? NaN : x that vkd3d-proton emits. */
+   .has_f2e4m3fn_satfn = true,
    .has_load_global_bounded = true,
    .support_16bit_alu = true,
    .max_unroll_iterations = 32,

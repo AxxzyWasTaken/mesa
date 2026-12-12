@@ -661,11 +661,29 @@ check_pixels(struct ctx *c, unsigned iteration, unsigned layer,
              uint32_t (*expected)(void *, unsigned, unsigned), void *data)
 {
    unsigned bad = 0;
+   unsigned min_x = W, min_y = H, max_x = 0, max_y = 0;
+   uint32_t first = 0;
+   bool same_value = true;
    for (unsigned y = 0; y < H; ++y) {
       for (unsigned x = 0; x < W; ++x) {
          const uint32_t want = expected(data, x, y);
          const uint32_t got = pixels[y * W + x];
-         if (got != want && bad++ < 8) {
+         if (got == want)
+            continue;
+
+         if (!bad)
+            first = got;
+         same_value &= got == first;
+         if (x < min_x)
+            min_x = x;
+         if (x > max_x)
+            max_x = x;
+         if (y < min_y)
+            min_y = y;
+         if (y > max_y)
+            max_y = y;
+
+         if (bad++ < 8) {
             fprintf(stderr,
                     "%s: iteration %u layer %u (%u, %u): %08x, expected "
                     "%08x\n",
@@ -676,6 +694,11 @@ check_pixels(struct ctx *c, unsigned iteration, unsigned layer,
    if (bad) {
       fprintf(stderr, "%s: iteration %u layer %u: %u of %u pixels wrong\n",
               c->name, iteration, layer, bad, W * H);
+      fprintf(stderr,
+              "%s: iteration %u layer %u: mismatch bounds (%u, %u) to "
+              "(%u, %u) inclusive, %s readback values\n",
+              c->name, iteration, layer, min_x, min_y, max_x, max_y,
+              same_value ? "identical" : "mixed");
    }
    return bad;
 }

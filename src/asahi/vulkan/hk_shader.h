@@ -1270,6 +1270,16 @@ hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
 }
 
+/* Complete graphics pipelines without a fragment shader cannot consume user
+ * varyings (VAR0..VAR31) and can fix an empty interpolation contract so UVS
+ * outputs stay on immediate-index UVSW: every AGX3 path chip (native AGX3,
+ * M5, and G18G). */
+static inline bool
+hk_chip_prune_fragmentless_varyings(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
 static inline enum agx_robustness_level
 hk_vertex_robustness_from_vk(VkPipelineRobustnessBufferBehaviorEXT behavior)
 {
@@ -1523,3 +1533,30 @@ bool hk_sampler_deref_known_no_custom_border(
    const struct hk_descriptor_set_layout *const *hk_layouts,
    struct vk_descriptor_set_layout *const *vk_layouts,
    uint32_t set_layout_count);
+
+/* Graphics stages whose launch-time uniform ranges publish uniform DMA spans
+ * (hk_g17p_graphics_uniform_ranges()): every AGX3 path chip (native AGX3, M5,
+ * and G18G). */
+static inline bool
+hk_chip_gfx_uniform_dma(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Chips whose hardware VS and FS trim root descriptor uploads to the highest
+ * accessed byte floored at offsetof(push) (hk_shader_root_descriptor_size()). */
+static inline bool
+hk_chip_gfx_trimmed_root(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ||
+          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
+/* Chips whose vertex attribute fetch lowers to raw device loads with native
+ * format unpack/normflt conversions (agx_nir_lower_vbo_raw /
+ * agx_nir_vs_prolog_raw): every AGX3 path chip (native AGX3, M5, and G18G). */
+static inline bool
+hk_chip_raw_vbo_fetch(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}

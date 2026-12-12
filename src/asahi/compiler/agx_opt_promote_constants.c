@@ -664,7 +664,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                }
             }
             if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+                !ctx->is_preamble &&
                 I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4 &&
                 probe_uniform < 512) {
                unsigned avail = 0;
@@ -685,7 +685,9 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                }
             }
             if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+                !(ctx->key->dev.emit_agx3d &&
+                  ctx->stage == MESA_SHADER_COMPUTE) &&
+                !ctx->is_preamble &&
                 I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
                 probe_uniform < 512) {
                if (agx_fcmpsel_is_tied_minmax(I)) {
@@ -1013,7 +1015,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             }
          }
          if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+             !ctx->is_preamble &&
              I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4) {
             unsigned avail = 0;
             unsigned uniforms[4] = {0};
@@ -1046,7 +1048,9 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             }
          }
          if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+             !(ctx->key->dev.emit_agx3d &&
+               ctx->stage == MESA_SHADER_COMPUTE) &&
+             !ctx->is_preamble &&
              I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4) {
             if (agx_fcmpsel_is_tied_minmax(I)) {
                const bool imm0 = I->src[0].type == AGX_INDEX_NORMAL &&

@@ -3100,15 +3100,16 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
          };
       }
       /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only. AGX3B builds 16x16 floating-point products from four
-       * 8x8 tiles of its 8x8 matmad (agx_nir_lower_cmat); its integer
-       * products are the GEMM's alone. AGX3D has the 8x8 matmad too and gets
-       * the same tiles, but stays at 8 until the tiles are tested there. */
+       * AGX3C (M5) only. AGX3B and AGX3D (G18G) build 16x16 floating-point
+       * products from four 8x8 tiles of their 8x8 matmad (agx_nir_lower_cmat);
+       * integer products remain GEMM16-only. */
       const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
       const bool gemm16 =
          (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
          mm_enc == AGX_ISA_ENCODING_AGX3C;
-      unsigned max_size = gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ? 16 : 8;
+      unsigned max_size =
+         gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ||
+         mm_enc == AGX_ISA_ENCODING_AGX3D ? 16 : 8;
       if (gemm16) {
          const struct {
             VkComponentTypeKHR a, b, c;
@@ -3175,12 +3176,14 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                continue;
             /* An 8x8 accumulator of the 16-bit input type takes half the
              * registers of an f32 one. AGX2 uses simd_matrix_fmadd16, while
-             * AGX3B and M5 (AGX3C) use native f16matmad8x8 (with 16x16 f16
-             * accumulators on M5 widened through fGeMM16x16x16 and rounded). */
+             * AGX3B, M5 (AGX3C), and G18G (AGX3D) use native f16matmad8x8
+             * (with 16x16 f16 accumulators on M5 widened through fGeMM16x16x16
+             * and rounded). */
             const enum agx_isa_encoding enc = agx_chip_isa_encoding(pdev->dev.chip);
             const bool f16_accum = enc == AGX_ISA_ENCODING_AGX2 ||
                                    enc == AGX_ISA_ENCODING_AGX3B ||
-                                   enc == AGX_ISA_ENCODING_AGX3C;
+                                   enc == AGX_ISA_ENCODING_AGX3C ||
+                                   enc == AGX_ISA_ENCODING_AGX3D;
             unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR || f16_accum) ? 2 : 1;
             for (unsigned accum = 0; accum < modes; ++accum) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {

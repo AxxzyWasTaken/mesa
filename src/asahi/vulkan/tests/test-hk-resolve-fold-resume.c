@@ -155,10 +155,14 @@ test_resolve_fold_fs_barriers(void)
    /* Ryan's WAR scenario: 4x pass with FS sampling dst, followed by a
     * COLOR_ATTACHMENT_OUTPUT -> TRANSFER image barrier transitioning src to
     * TRANSFER_SRC and dst SHADER_READ_ONLY -> TRANSFER_DST, then full-image
-    * vkCmdResolveImage2. The barrier orders FS reads, so folding must refuse. */
-   {
+    * vkCmdResolveImage2. The barrier orders FS reads, so folding must refuse
+    * on both native AGX3/M5 and G18G (whose barrier path returns before the
+    * native dependency tracker). */
+   static const enum agx_chip war_chips[] = { AGX_CHIP_G17P, AGX_CHIP_G18G };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(war_chips); ++ci) {
       struct test_fixture f;
       fixture_init(&f);
+      f.dev.dev.chip = war_chips[ci];
       arm_pending_resolve(&f, &src, true);
 
       VkImageMemoryBarrier2 img_bars[2] = {

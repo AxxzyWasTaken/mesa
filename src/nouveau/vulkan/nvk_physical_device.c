@@ -113,11 +113,9 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
                           bool has_tiled_bos,
                           struct vk_device_extension_table *ext)
 {
-   const bool h264dec = nvk_video_enabled(instance, info);
-   /* The queue and the maintenance extensions are not codec specific, so
-    * they follow whether any decode codec is built.
-    */
-   const bool video = h264dec;
+   const bool video = nvk_video_enabled(instance, info);
+   const bool h264dec = video && VIDEO_CODEC_H264DEC;
+   const bool h265dec = video && VIDEO_CODEC_H265DEC;
 
    *ext = (struct vk_device_extension_table) {
       .KHR_8bit_storage = true,
@@ -223,6 +221,7 @@ nvk_get_device_extensions(const struct nvk_instance *instance,
       .KHR_video_queue = video,
       .KHR_video_decode_queue = video,
       .KHR_video_decode_h264 = h264dec,
+      .KHR_video_decode_h265 = h265dec,
       .KHR_video_maintenance1 = video,
       .KHR_video_maintenance2 = video,
       .KHR_vulkan_memory_model = info->cls_eng3d >= MAXWELL_A,
@@ -1926,10 +1925,15 @@ nvk_GetPhysicalDeviceQueueFamilyProperties2(
 
             case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: {
                VkQueueFamilyVideoPropertiesKHR *p = (void *)ext;
-               if (queue_family->queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR &&
-                   VIDEO_CODEC_H264DEC)
-                  p->videoCodecOperations =
-                     VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+               p->videoCodecOperations = 0;
+               if (queue_family->queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
+                  if (VIDEO_CODEC_H264DEC)
+                     p->videoCodecOperations |=
+                        VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+                  if (VIDEO_CODEC_H265DEC)
+                     p->videoCodecOperations |=
+                        VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+               }
                break;
             }
 

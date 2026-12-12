@@ -123,6 +123,7 @@ static unsigned checks;
    ROW(agx_chip_agx3_path(c), "0000 01110 0100 101111 1 0")                     \
    ROW(agx_chip_native_or_m5(c), "0000 01110 0100 101111 0 0")                  \
    ROW(agx_chip_native_or_g18g(c), "0000 01110 0100 100000 1 0")                \
+   ROW(agx_chip_direct_compute_uniform_dma(c), "0000 01110 0100 100000 1 0")    \
    ROW(agx_chip_g17p_or_m5(c), "0000 00000 0000 101111 0 0")                    \
    /* Capabilities and quirks. */                                              \
    ROW(agx_chip_has_native_render_context(c), "0000 00000 0000 100000 0 0")     \
@@ -422,6 +423,8 @@ test_chip_sets(void)
       CHECK(agx_chip_agx3_path(c) == (native || m5 || c == AGX_CHIP_G18G));
       CHECK(agx_chip_native_or_m5(c) == (native || m5));
       CHECK(agx_chip_native_or_g18g(c) == (native || c == AGX_CHIP_G18G));
+      CHECK(agx_chip_direct_compute_uniform_dma(c) ==
+            (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_g17p_or_m5(c) == (c == AGX_CHIP_G17P || m5));
       CHECK(m5 == (c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
                    c == AGX_CHIP_G17C || c == AGX_CHIP_G17D));

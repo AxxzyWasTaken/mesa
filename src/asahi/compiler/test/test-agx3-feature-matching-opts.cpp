@@ -2208,3 +2208,225 @@ TEST(FeatureMatchingOpts, ForwardMergeAndGuardSelectedLoadsG18GCompile)
       ralloc_free(b.shader);
    }
 }
+
+/* Verify that G18G runs agx_nir_opt_guard_selected_loads on non-helper,
+ * non-internal fragment and vertex shaders and inserts the fallback guard. */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsG18GFragmentAndVertex)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      SCOPED_TRACE(stage);
+      nir_builder b = nir_builder_init_simple_shader(
+         stage, &agx_nir_options, "g18g-guard-selected-loads-gfx");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      if (stage == MESA_SHADER_FRAGMENT)
+         b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *flag = load_preamble_base(&b, 1, 32, 4);
+      nir_def *x = stage == MESA_SHADER_FRAGMENT
+                      ? nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0))
+                      : nir_load_vertex_id(&b);
+      nir_def *y = nir_iadd_imm(&b, x, 1);
+
+      enum gl_access_qualifier acc =
+         (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+      nir_def *base_val = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                       .format = PIPE_FORMAT_R32_UINT);
+      nir_def *fallback = nir_imm_int(&b, 0);
+      nir_def *l1 = nir_load_agx(&b, 1, 32, base, y, .access = acc,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *l2 = nir_load_agx(&b, 1, 32, base, nir_iadd_imm(&b, x, 2),
+                                 .access = acc, .format = PIPE_FORMAT_R32_UINT);
+      /* Two selects sharing fallback so nir_opt_algebraic keeps a chain. */
+      nir_def *sel0 = nir_bcsel(&b, nir_ine_imm(&b, flag, 0), base_val, fallback);
+      nir_def *c1 = nir_ult_imm(&b, l1, 16);
+      nir_def *c2 = nir_ult_imm(&b, l2, 16);
+      nir_def *sel1 = nir_bcsel(&b, c1, sel0, fallback);
+      nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+
+      if (stage == MESA_SHADER_FRAGMENT) {
+         nir_store_local_pixel_agx(&b, root, nir_imm_intN_t(&b, 0xff, 16),
+                                   nir_undef(&b, 2, 16), .base = 0,
+                                   .write_mask = 1,
+                                   .format = PIPE_FORMAT_R32_UINT);
+      } else {
+         nir_store_uvs_agx(&b, root, nir_imm_intN_t(&b, 0, 16));
+      }
+
+      struct agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+
+      unsigned ifs = 0;
+      foreach_list_typed(nir_cf_node, node, node,
+                         &nir_shader_get_entrypoint(b.shader)->body) {
+         if (node->type == nir_cf_node_if)
+            ++ifs;
+      }
+      EXPECT_GE(ifs, 1u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* G18G compute forms no constant program, so enabling g17p_uniform_dma lowers
+ * constant-offset root/push loads into launch-time uniform DMA spans and packs
+ * cleanly as AGX3D without leaving a main-shader root uniform dependency. */
+TEST(AGX3FeatureMatchingOpts, G18gComputeUniformDmaLowersRootLoads)
+{
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   key.g17p_uniform_dma = true;
+   key.g17p_dma_root = 0;
+   key.reserved_preamble = 8;
+
+   nir_builder b = make_compute("g18g-uniform-dma-cs");
+   nir_def *root = load_preamble_base(&b, 1, 64, 0);
+   nir_def *out = load_preamble_base(&b, 1, 64, 4);
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   nir_def *push = nir_load_global_constant(
+      &b, 1, 32, nir_iadd_imm(&b, root, 768), .align_mul = 4);
+   nir_store_agx(&b, nir_iadd(&b, idx, push), out, idx,
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_FALSE(part.info.has_preamble);
+   EXPECT_GT(part.info.binary_size, 0u);
+   ASSERT_EQ(part.info.agx3_uniform_dma_count, 1u);
+   EXPECT_EQ(part.info.agx3_uniform_dma[0].source, AGX3_UNIFORM_DMA_POINTER);
+   EXPECT_EQ(part.info.agx3_uniform_dma[0].offset_B, 768u);
+   EXPECT_EQ(part.info.agx3_uniform_dma[0].halfs, 2u);
+   EXPECT_TRUE(part.info.agx3_root_uniform_usage_valid);
+   EXPECT_FALSE(part.info.agx3_main_uses_root_uniform);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+/* G18G graphics stages (VS and FS) form no constant program, so enabling
+ * g17p_uniform_dma lowers constant-offset root/push and static-set UBO loads
+ * into launch-time uniform DMA spans and packs cleanly as AGX3D without
+ * leaving a main-shader root uniform dependency. */
+TEST(AGX3FeatureMatchingOpts, G18gGraphicsUniformDmaLowersRootAndStaticUboLoads)
+{
+   /* 1. Hardware vertex shader reading push constant + static set 0 UBO. */
+   {
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      key.g17p_dma_set_mask = 1u;
+      key.g17p_dma_static_set_mask = 1u;
+      key.reserved_preamble = 8;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "g18g-uniform-dma-vs");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *root = load_preamble_base(&b, 1, 64, 0);
+      nir_def *push = nir_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, root, 768), .align_mul = 4);
+      nir_def *ubo_ptr = buffer_addr(&b, nir_imm_int(&b, 0), 4);
+      nir_def *ubo_val = nir_load_global_constant(&b, 1, 32, ubo_ptr, .align_mul = 4);
+      nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+      nir_def *vx = nir_fadd(&b, vid, nir_fadd(&b, push, ubo_val));
+      nir_def *pos[4] = {vx, push, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)};
+      for (unsigned c = 0; c < 4; ++c)
+         nir_store_uvs_agx(&b, pos[c], nir_imm_intN_t(&b, c, 16));
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_FALSE(part.info.has_preamble);
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      ASSERT_EQ(part.info.agx3_uniform_dma_count, 2u);
+      bool saw_root_push = false, saw_static_ubo = false;
+      for (unsigned i = 0; i < part.info.agx3_uniform_dma_count; ++i) {
+         const struct agx3_uniform_dma_span *sp = &part.info.agx3_uniform_dma[i];
+         if (sp->source == AGX3_UNIFORM_DMA_POINTER && sp->pointer == 0 &&
+             sp->offset_B == 768u && sp->halfs == 2u)
+            saw_root_push = true;
+         if (sp->source == AGX3_UNIFORM_DMA_BUFFER && sp->pointer == 4 &&
+             sp->descriptor_B == 0u && sp->offset_B == 0u && sp->halfs == 2u)
+            saw_static_ubo = true;
+      }
+      EXPECT_TRUE(saw_root_push);
+      EXPECT_TRUE(saw_static_ubo);
+      EXPECT_TRUE(part.info.agx3_root_uniform_usage_valid);
+      EXPECT_FALSE(part.info.agx3_main_uses_root_uniform);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Fragment shader reading push constant + static set 0 UBO. */
+   {
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.no_preamble = true;
+      key.no_stop = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = AGX_ABI_FUNI_ROOT;
+      key.g17p_dma_set_mask = 1u;
+      key.g17p_dma_static_set_mask = 1u;
+      key.reserved_preamble = AGX_ABI_FUNI_ROOT + 8;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g-uniform-dma-fs");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      nir_def *root = load_preamble_base(&b, 1, 64, AGX_ABI_FUNI_ROOT);
+      nir_def *push = nir_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, root, 768), .align_mul = 4);
+      nir_def *ubo_ptr = buffer_addr(&b, nir_imm_int(&b, 0), AGX_ABI_FUNI_ROOT + 4);
+      nir_def *ubo_val = nir_load_global_constant(&b, 4, 32, ubo_ptr, .align_mul = 4);
+      nir_export_agx(&b, nir_fadd(&b, push, ubo_val), .base = 0);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_FALSE(part.info.has_preamble);
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      ASSERT_EQ(part.info.agx3_uniform_dma_count, 2u);
+      bool saw_root_push = false, saw_static_ubo = false;
+      for (unsigned i = 0; i < part.info.agx3_uniform_dma_count; ++i) {
+         const struct agx3_uniform_dma_span *sp = &part.info.agx3_uniform_dma[i];
+         if (sp->source == AGX3_UNIFORM_DMA_POINTER &&
+             sp->pointer == AGX_ABI_FUNI_ROOT &&
+             sp->offset_B == 768u && sp->halfs == 8u)
+            saw_root_push = true;
+         if (sp->source == AGX3_UNIFORM_DMA_BUFFER &&
+             sp->pointer == AGX_ABI_FUNI_ROOT + 4 &&
+             sp->descriptor_B == 0u && sp->offset_B == 0u && sp->halfs == 8u)
+            saw_static_ubo = true;
+      }
+      EXPECT_TRUE(saw_root_push);
+      EXPECT_TRUE(saw_static_ubo);
+      EXPECT_TRUE(part.info.agx3_root_uniform_usage_valid);
+      EXPECT_FALSE(part.info.agx3_main_uses_root_uniform);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

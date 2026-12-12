@@ -508,9 +508,9 @@ TEST(U8x4Hsum, Pack324x8G18GZeroCopyAndFallbackCompile)
 
    /* Device-memory u8x4/u8x3 horizontal sums compile via agx_nir_opt_u8x4_hsum()
     * / agx_nir_fold_w8_byte_sum() + zero-copy load_agx on G18G, shrinking
-    * below an unfolded 2-channel scalar sum. */
+    * below an unfolded 2-channel scalar sum of the same byte count. */
    {
-      auto compile_sum = [&](unsigned chans_per_word) -> unsigned {
+      auto compile_sum = [&](unsigned chans_per_word, unsigned words) -> unsigned {
          nir_builder b = make_compute_shader("u8x4_hsum_g18g_device");
          nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
          nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
@@ -518,7 +518,7 @@ TEST(U8x4Hsum, Pack324x8G18GZeroCopyAndFallbackCompile)
          nir_def *acc = nir_load_preamble(&b, 1, 32, .base = 10);
 
          nir_def *s = acc;
-         for (unsigned w = 0; w < 4; ++w) {
+         for (unsigned w = 0; w < words; ++w) {
             nir_def *ld = nir_load_agx(&b, 4, 8, base,
                                        nir_iadd_imm(&b, idx, w * 4),
                                        .format = PIPE_FORMAT_R8_UINT);
@@ -537,11 +537,12 @@ TEST(U8x4Hsum, Pack324x8G18GZeroCopyAndFallbackCompile)
          return size;
       };
 
-      unsigned swar_16b_size = compile_sum(4);
-      unsigned swar_12b_size = compile_sum(3);
-      unsigned scalar_8b_size = compile_sum(2);
-      EXPECT_LT(swar_16b_size, scalar_8b_size);
-      EXPECT_LT(swar_12b_size, scalar_8b_size);
+      unsigned swar_16b_size = compile_sum(4, 4);
+      unsigned swar_12b_size = compile_sum(3, 4);
+      unsigned scalar_16b_size = compile_sum(2, 8);
+      unsigned scalar_12b_size = compile_sum(2, 6);
+      EXPECT_LT(swar_16b_size, scalar_16b_size);
+      EXPECT_LT(swar_12b_size, scalar_12b_size);
    }
 }
 

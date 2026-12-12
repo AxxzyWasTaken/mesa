@@ -923,6 +923,73 @@ TEST(GemmMatch, DirectCRejectsNonAdjacentGuardedIfs)
    ralloc_free(b.shader);
 }
 
+/* G18G (AGX3C with emit_agx3d) supports 8x8 f32 matmad and runs the 32x32
+ * FP32 shared-memory GEMM matcher during compute compilation. */
+TEST(GemmMatch, G18GLowersAndTranscodesToAgx3dMatmad)
+{
+   nir_builder b = build_gemm_shader(GemmMutation::None);
+   b.shader->info.internal = false;
+   b.shader->info.shared_element_index_agx = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_builder lb = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+               lb.cursor = nir_before_instr(instr);
+               int off = (int)(nir_src_as_uint(intr->src[0]) / 2);
+               nir_def *u = nir_load_preamble(&lb, 1, 32, .base = off);
+               nir_def_replace(&intr->def, u);
+            } else if (intr->intrinsic == nir_intrinsic_load_shared ||
+                       intr->intrinsic == nir_intrinsic_store_shared) {
+               unsigned src_idx =
+                  intr->intrinsic == nir_intrinsic_store_shared ? 1 : 0;
+               unsigned base = (unsigned)nir_intrinsic_base(intr);
+               lb.cursor = nir_before_instr(instr);
+               nir_def *byte_off = nir_iadd_imm(
+                  &lb, nir_ishl_imm(&lb, nir_u2u32(&lb, intr->src[src_idx].ssa), 2),
+                  base);
+               nir_src_rewrite(&intr->src[src_idx], byte_off);
+               nir_intrinsic_set_base(intr, 0);
+            }
+         }
+      }
+   }
+
+   agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
+
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   key.reserved_preamble = 8;
+   key.no_preamble = true;
+   struct agx_shader_part out = {};
+
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+   EXPECT_NE(out.binary, nullptr);
+   EXPECT_GT(out.info.stats.instrs, 1u);
+   EXPECT_EQ(out.info.stats.spills, 0u);
+
+   unsigned cmat_ops = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_cmat_muladd_agx)
+               ++cmat_ops;
+         }
+      }
+   }
+   EXPECT_EQ(cmat_ops, 16u);
+
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
 /* Lowering bit size first (as agx_preprocess_nir() and deferred AGX3 compute
  * lowering do) and then running agx_nir_lower_shared_element_index() must
  * chase through u2u16 in 32 bits so constant byte addends still fold into

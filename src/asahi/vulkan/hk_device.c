@@ -62,7 +62,7 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
 {
 #define PREWARM(program, args)                                                \
    do {                                                                        \
-      if (agx_chip_g17_m5(dev->dev.chip)                                       \
+      if (agx_chip_hal300_path(dev->dev.chip)                                  \
              ? !agx_get_precompiled(&dev->bg_eot, program)                     \
              : !hk_g17p_compute_program_cache_prewarm(                         \
                   dev, program, sizeof(struct args)))                          \
@@ -83,8 +83,8 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
 
 #undef PREWARM
 
-   /* M5 resets the geometry heap with an immediate-write kernel. */
-   if (agx_chip_g17_m5(dev->dev.chip) &&
+   /* M5 and G18G reset the geometry heap with an immediate-write kernel. */
+   if (agx_chip_hal300_path(dev->dev.chip) &&
        !agx_get_precompiled(&dev->bg_eot, LIBAGX_WRITE_U32S))
       return false;
 
@@ -695,6 +695,9 @@ hk_check_status(struct vk_device *device)
          return vk_device_set_lost(&dev->vk, "GPU VM %u failed: %s",
                                     status.vm_id, strerror(-status.error));
    }
+   VkResult async_status = hk_device_check_async_fences(dev);
+   if (async_status != VK_SUCCESS)
+      return async_status;
    return vk_check_printf_status(&dev->vk, &dev->dev.printf);
 }
 
@@ -1201,7 +1204,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * in hk_sampler.c); without the emulation that border samples as the
     * clamp-to-1 plane's opaque white. */
    if (instance->drirc.misc.disable_border_emulation &&
-       !agx_chip_native_or_m5(pdev->dev.chip)) {
+       !agx_chip_agx3_path(pdev->dev.chip)) {
       dev->perftest |= HK_PERF_NOBORDER;
    }
 
@@ -1243,6 +1246,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
+   simple_mtx_init(&dev->async_fences.lock, mtx_plain);
+   list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
    dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
       ? hk_gpu_waits_copy_sync_payloads
@@ -1370,7 +1375,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * M5. Upload their immutable internal kernels with the device instead of
     * making the first vkCmdDraw that needs each kernel serialize on the
     * cache lock and allocate its executable image. */
-   if (agx_chip_native_or_m5(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        !hk_g17p_prewarm_poly_kernels(dev)) {
       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       goto fail_bg_eot;
@@ -1515,6 +1520,7 @@ fail_dev:
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->async_fences.lock);
    goto fail_init;
 fail_fd:
    close(dev->dev.fd);
@@ -1578,6 +1584,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_device_finish(&dev->vk);
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->async_fences.lock);
 
    /* All submit workers/queues are gone. No command bytes can be handed to
     * a new recording during teardown. Kernel job pins retain failed work. */

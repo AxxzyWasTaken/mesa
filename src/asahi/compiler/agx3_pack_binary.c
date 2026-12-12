@@ -12340,14 +12340,17 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
                           bool ssa, struct agx3_fsel32_gpu1_desc *d)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || I->op != AGX_OPCODE_FCMPSEL ||
+       I->op != AGX_OPCODE_FCMPSEL ||
        I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
        !agx3_m5_fsel_register(I->dest[0], ssa, false) ||
        agx_channels(I->dest[0]) != 1)
       return false;
+   bool any_uniform = false;
    for (unsigned i = 0; i < 4; ++i) {
       const agx_index x = I->src[i];
       const bool compared = i < 2;
+      if (x.type == AGX_INDEX_UNIFORM)
+         any_uniform = true;
       /* Nor does an immediate take a modifier: a minifloat's sign is in its
        * bits. */
       const bool immediate =
@@ -12358,6 +12361,11 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
           !agx3_m5_fsel_uniform(x, compared))
          return false;
    }
+   /* G18G keeps its existing register-only compare-select forms untouched;
+    * route uniform-bearing and minifloat-select (fself32) selects through the
+    * shared GPU1 form. */
+   if (ctx->key->dev.emit_agx3d && !any_uniform && !I->fcmpsel_minifloat_select)
+      return false;
    if (I->src[2].type == AGX_INDEX_IMMEDIATE &&
        I->src[3].type == AGX_INDEX_IMMEDIATE)
       return false;
@@ -14160,8 +14168,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
     */
    bool g17p_blend_protocol =
       (enc == AGX_ISA_ENCODING_AGX3B ||
-       (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
-        (ctx->key->m5_uniform_blend ||
+       (enc == AGX_ISA_ENCODING_AGX3C &&
+        ((!ctx->key->dev.emit_agx3d && ctx->key->m5_uniform_blend) ||
          (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND)) &&
         !ctx->key->secondary && !ctx->key->no_stop &&
         ctx->key->fs.nr_samples == 1)) &&
@@ -14200,7 +14208,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                        P->op == AGX_OPCODE_ST_TILE) {
                const bool load = P->op == AGX_OPCODE_LD_TILE;
                const bool m5_inline_format =
-                  enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+                  enc == AGX_ISA_ENCODING_AGX3C &&
                   !ctx->key->m5_uniform_blend &&
                   agx3_tile_format_width(P->format) >= 0 &&
                   P->mask >= 1 && P->mask <= 15;
@@ -14521,9 +14529,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (batch_device_loads &&
              I->op == AGX_OPCODE_DEVICE_LOAD &&
              (I->format == AGX_FORMAT_I32 ||
-              (!ctx->key->dev.emit_agx3d &&
-               (I->format == AGX_FORMAT_F16 || I->format == AGX_FORMAT_I16 ||
-                I->format == AGX_FORMAT_I8))) &&
+              I->format == AGX_FORMAT_F16 || I->format == AGX_FORMAT_I16 ||
+              I->format == AGX_FORMAT_I8) &&
              !I->coherent && !I->agx3_tex_coord_start) {
             e->join_class = 1;
             e->join_limit = 8;
@@ -19732,10 +19739,11 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             continue;
          }
 
-         /* Keep the uniform half of a native tied min/max in the uniform file.
-          * Canonicalize just as the register/minifloat path below does.
-          * G18G keeps its own compare-select forms below. */
-         if (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+         /* AGX3C (including G18G via agx3_transcode) encodes 16-bit and 32-bit
+          * float compare-selects with 8-bit integer select immediates (and
+          * optional minifloat compare immediates) via
+          * agx3_alu_fcmp_select{16,32}_gpu1(). */
+         if (enc == AGX_ISA_ENCODING_AGX3C &&
              I->op == AGX_OPCODE_FCMPSEL &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              !I->fcmpsel_minifloat_select &&
@@ -20317,6 +20325,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           */
          if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
              I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              !I->invert_cond &&
              (I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
@@ -20386,6 +20395,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           */
          if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
              I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory &&
              agx_channels(I->dest[0]) == 1 &&
@@ -20615,6 +20625,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           */
          if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
              I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
              agx3_vary_reg32(I->dest[0]) && agx_channels(I->dest[0]) == 1 &&
              ((agx3_vary_reg32(I->src[0]) &&
@@ -20836,6 +20847,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
           * that agx3_alu_fcmp_select_reg_imm() performs. */
          if ((enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d) &&
              I->op == AGX_OPCODE_FCMPSEL &&
+             !I->fcmpsel_minifloat_select &&
              I->nr_dests==1 && I->nr_srcs==4 &&
              agx3_src_is_register(I->dest[0]) && !I->dest[0].memory && agx_channels(I->dest[0])==1 &&
              (I->dest[0].size==AGX_SIZE_16 || I->dest[0].size==AGX_SIZE_32) &&
@@ -22606,8 +22618,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             }
          }
 
-         if ((enc == AGX_ISA_ENCODING_AGX3B ||
-              (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
+         if ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
              (I->op == AGX_OPCODE_F2BF_AGX3 ||
               I->op == AGX_OPCODE_FADD_BF16_AGX3 ||
               I->op == AGX_OPCODE_FMUL_BF16_AGX3 ||

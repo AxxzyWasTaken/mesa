@@ -199,9 +199,7 @@ struct hk_vs_key {
    bool static_strides;
    bool kill_psiz;
 
-   /** Compiled together with a fragment shader that never reads gl_Layer:
-    * no default layer output (agx_nir_lower_default_layer()) is needed.
-    */
+   /* Layer is unused or the independent fragment shader supplies zero. */
    bool no_default_layer;
 };
 static_assert(sizeof(struct hk_vs_key) == 260, "packed");
@@ -603,9 +601,9 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
-   /* G17P has no legacy USC constant-data upload.  Lower compute, vertex and
-    * fragment constants to load_constant so the private native path can
-    * address the immutable blob through its root descriptor
+   /* AGX3 (including G17P and G18G) has no legacy USC constant-data upload.
+    * Lower compute, vertex and fragment constants to load_constant so the
+    * AGX3 path can address the immutable blob through its root descriptor
     * (hk_nir_lower_descriptors.c lower_load_constant).  hk_cmd_dispatch.c
     * uploads a compute blob per dispatch and hk_flush_shaders() publishes the
     * bound vertex and fragment blobs.  This is also Apple's shape: metal-nt
@@ -625,7 +623,7 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    const enum agx_chip const_chip =
       ((struct hk_physical_device *)vk_pdev)->dev.chip;
    if (agx_chip_isa_encoding(const_chip) == AGX_ISA_ENCODING_AGX2 ||
-       agx_chip_native_or_m5(const_chip)) {
+       agx_chip_agx3_path(const_chip)) {
       if (nir->info.stage == MESA_SHADER_COMPUTE) {
          NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
       } else if ((nir->info.stage == MESA_SHADER_VERTEX ||
@@ -673,8 +671,12 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       else
          agx_preprocess_nir_native(nir, pre_chip);
    }
-   else if (((struct hk_physical_device *)vk_pdev)->dev.chip == AGX_CHIP_G18G)
-      agx_preprocess_nir_g18g(nir);
+   else if (((struct hk_physical_device *)vk_pdev)->dev.chip == AGX_CHIP_G18G) {
+      if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
+         agx_preprocess_nir_g18g_defer_idiv(nir);
+      else
+         agx_preprocess_nir_g18g(nir);
+   }
    else if (agx_chip_g17_m5(pre_chip)) {
       if (nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
          agx_preprocess_nir_m5_defer_idiv_chip(nir, pre_chip);
@@ -779,7 +781,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES))
       key->m5_position_samples = state->ms->rasterization_samples;
 
-   if (agx_chip_native_or_m5(chip) &&
+   if (agx_chip_agx3_path(chip) &&
        state->ms != NULL &&
        !BITSET_TEST(state->dynamic,
                     MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) &&
@@ -788,7 +790,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
       key->static_tests = true;
 
    key->dynamic_tests =
-      agx_chip_native_or_m5(chip) && !key->static_tests &&
+      agx_chip_agx3_path(chip) && !key->static_tests &&
       (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
@@ -848,7 +850,7 @@ hk_populate_fs_key(struct hk_fs_key *key,
    /* A fragment library without output-interface state may acquire color
     * attachments later. Alpha-to-coverage also consumes color even without
     * an attachment, so require it to be statically disabled. */
-   if (agx_chip_native_or_m5(chip) &&
+   if (agx_chip_agx3_path(chip) &&
        state->rp &&
        (state->cal || BITSET_TEST(state->dynamic,
                                    MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP)) &&
@@ -1296,10 +1298,9 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
       _mesa_blake3_update(&blake3_ctx, &is_multiview, sizeof(is_multiview));
    }
 
-   /* AGX3 (native and M5) removes user varyings from fragmentless pipelines,
-    * and every AGX3-path chip leaves the default layer out of a fragmentless
-    * pipeline's vertex shader, so the same pre-rasterization shader compiles
-    * differently for a library. */
+   /* Every AGX3-path chip removes user varyings and omits the default layer
+    * from fragmentless pipelines, so the same pre-rasterization shader
+    * compiles differently for a library. */
    if (agx_chip_agx3_path(((struct hk_physical_device *)device)->dev.chip) &&
        !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
       const bool no_fragment_shader = hk_pipeline_has_no_fragment_shader(state);
@@ -11286,20 +11287,16 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
-/*
- * In Vulkan, the VIEWPORT should read 0 in the fragment shader if it is not
- * written by the vertex shader, but in our implementation, the varying would
- * otherwise be undefined. This small pass predicates VIEWPORT reads based on
- * whether the hardware vertex shader writes the VIEWPORT (nonzero UVS index).
- */
+/* An absent ViewportIndex or Layer reads as zero. The draw root already
+ * records a zero UVS index for outputs missing from the bound producer. */
 static bool
-lower_viewport_fs(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+lower_default_input_fs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_input)
       return false;
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-   if (sem.location != VARYING_SLOT_VIEWPORT)
+   if (sem.location != *(const gl_varying_slot *)data)
       return false;
 
    b->cursor = nir_after_instr(&intr->instr);
@@ -12522,7 +12519,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    } else if (agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
-               cmat_enc == AGX_ISA_ENCODING_AGX3C, false,
+               cmat_enc == AGX_ISA_ENCODING_AGX3C ||
+               cmat_enc == AGX_ISA_ENCODING_AGX3D, false,
                cmat_enc == AGX_ISA_ENCODING_AGX3C, robust_cmat_ssbo);
    }
 
@@ -12623,7 +12621,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
-   if (agx_chip_native_or_m5(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
       const struct hk_sampler_bias_lookup lookup = {
          .known = hk_immutable_sampler_bias,
@@ -12943,8 +12941,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
 
    bool lowered_viewport = false;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      gl_varying_slot viewport = VARYING_SLOT_VIEWPORT;
       NIR_PASS(lowered_viewport, nir, nir_shader_intrinsics_pass,
-               lower_viewport_fs, nir_metadata_control_flow, NULL);
+               lower_default_input_fs, nir_metadata_control_flow, &viewport);
    }
 
    /* Before softfloat lowering, so the float operation in each loop is
@@ -15165,7 +15164,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * unconditional testing coverage update of the native form instead of
        * a uniform branch between a testing and a killing one. */
       const bool fold_tests =
-         agx_chip_native_or_m5(dev->dev.chip) &&
+         agx_chip_agx3_path(dev->dev.chip) &&
          key && (key->fs.static_tests || a2c_in_main) &&
          !shader->info.fs.epilog_key.write_z &&
          !shader->info.fs.epilog_key.write_s;
@@ -15345,7 +15344,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                      nir_metadata_control_flow, NULL);
          }
          if (sw_stage == MESA_SHADER_VERTEX &&
-             agx_chip_native_or_m5(dev->dev.chip))
+             agx_chip_agx3_path(dev->dev.chip))
             NIR_PASS(_, nir, agx_nir_preserve_position_order);
          hk_lower_hw_vs(dev, nir, shader, kill_psiz,
                         agx_chip_agx3_path(dev->dev.chip),
@@ -15408,17 +15407,25 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          nir, vertex_uniform_base + AGX_ABI_VUNI_BASE_INSTANCE(nr_vbos),
          vertex_uniform_base + AGX_ABI_VUNI_DRAW_ID(nr_vbos));
    }
+   /* Lower 64-bit shared atomics before root-use metadata and
+    * root_descriptor_size are measured so shaders on the 32 KiB overflow path
+    * record their root table read (agx3_uses_root, agx3_root_reads, and
+    * root_descriptor_size). */
+   NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+            hk_root_descriptor_offset(shared_atomic64_locks));
+
    /* Stage lowering can introduce driver sysvals (for example discard's
-    * no_epilog_discard mask). hk_lower_uvs_index turns those into root
-    * accesses, so gather the resource requirement after that pass and before
-    * lower_uniforms removes the load_root_agx markers.
+    * no_epilog_discard mask), and shared-atomic64 overflow lowering can add a
+    * load_root_agx for shared_atomic64_locks. hk_lower_uvs_index turns sysvals
+    * into root accesses, so gather the resource requirement after both passes
+    * and before lower_uniforms removes the load_root_agx markers.
     *
     * G18G publishes its graphics and compute uniforms through the same
     * range builders (hk_g17p_graphics_uniform_ranges(), which G18G's
     * hk_upload_usc_words_internal() calls), so it needs the flag too:
     * without it a shader that reads the root but binds no descriptor set --
-    * push constants -- got no root range and read its push constants from
-    * address 0 + offset, i.e. as zero. */
+    * push constants or overflow 64-bit shared-atomic locks -- got no root
+    * range and read the root from address 0 + offset. */
    bool wg_coalesce_cand = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       bool cs_reads_group_count = true;
@@ -15430,7 +15437,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       if (sw_stage == MESA_SHADER_COMPUTE &&
           nir->info.stage == MESA_SHADER_COMPUTE && !cs_reads_group_count)
          shader->info.agx3_root_reads |= HK_ROOT_PROVEN_CS_NO_GROUP_COUNT;
-      if (agx_chip_is_agx3_single_die(dev->dev.chip) &&
+      if (hk_chip_coalesces_workgroups(dev->dev.chip) &&
           sw_stage == MESA_SHADER_COMPUTE &&
           hk_nir_can_coalesce_workgroup(nir))
          wg_coalesce_cand = true;
@@ -15449,15 +15456,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * every driver-synthesized root load while trimming unused push-constant,
     * dynamic-buffer and trailing tail bytes. Round up for native
     * uniform/global load granularity. Every other stage keeps the whole table. */
-   /* Lower 64-bit shared atomics before root_descriptor_size is measured so
-    * shaders on the 32 KiB overflow path record their root table read. */
-   NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
-            hk_root_descriptor_offset(shared_atomic64_locks));
-
-   const bool gfx_trimmed_root =
-      agx_chip_native_or_m5(dev->dev.chip) ||
-      agx_chip_command_stream_generation(dev->dev.chip) ==
-         AGX_CS_GENERATION_AGX2;
+   const bool gfx_trimmed_root = hk_chip_gfx_trimmed_root(dev->dev.chip);
    shader->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
    if (sw_stage == MESA_SHADER_COMPUTE ||
        (gfx_trimmed_root &&
@@ -15614,12 +15613,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                        nir->info.stage == MESA_SHADER_VERTEX;
    /* An ordinary compute pipeline forms no preamble, so without copies
     * every thread loads its push data, dispatch base and descriptors from
-    * memory, one dependent load after another. On native AGX3 its launch
-    * copies them like a graphics stage's (hk_g17p_compute_uniform_ranges()),
-    * including meta compute pipelines; on M5 one with a native constant
-    * program does (hk_m5_compute_uniform_dma_ranges()). Compute-stage
-    * programs of graphics keep their own launch ABI; precompiled library
-    * helpers do not use this shader path. */
+    * memory, one dependent load after another. On native AGX3 and G18G its
+    * launch copies them like a graphics stage's
+    * (hk_g17p_compute_uniform_ranges()), including meta compute pipelines; on
+    * M5 one with a native constant program does
+    * (hk_m5_compute_uniform_dma_ranges()). Compute-stage programs of graphics
+    * keep their own launch ABI; precompiled library helpers do not use this
+    * shader path. */
    const bool cs_dma = sw_stage == MESA_SHADER_COMPUTE &&
                        nir->info.stage == MESA_SHADER_COMPUTE;
    const bool fs_dma = backend_key.no_preamble &&
@@ -15628,10 +15628,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool ms_dma = backend_key.no_preamble &&
                        sw_stage == MESA_SHADER_MESH && hw &&
                        nir->info.stage == MESA_SHADER_MESH;
-   if ((agx_chip_native_agx3(dev->dev.chip) &&
-        (fs_dma || vs_dma || cs_dma || ms_dma)) ||
-       (agx_chip_g17_m5(dev->dev.chip) &&
-        (fs_dma || vs_dma || ms_dma || (cs_dma && m5_compute_cprog)))) {
+   if ((hk_chip_gfx_uniform_dma(dev->dev.chip) && (fs_dma || vs_dma || ms_dma)) ||
+       (agx_chip_g17_m5(dev->dev.chip) && cs_dma && m5_compute_cprog) ||
+       (agx_chip_direct_compute_uniform_dma(dev->dev.chip) && cs_dma)) {
       backend_key.g17p_uniform_dma = true;
       backend_key.g17p_dma_root = root;
       if (vs_dma)
@@ -15693,7 +15692,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       !nir->info.fs.uses_sample_shading &&
       !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
    const bool capture_g17p_preopt_mono =
-      keep_mono && !preserve_raw_mono && agx_chip_native_or_m5(dev->dev.chip) &&
+      keep_mono && !preserve_raw_mono && agx_chip_agx3_path(dev->dev.chip) &&
       (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND) &&
       sw_stage == MESA_SHADER_FRAGMENT &&
       nir->info.stage == MESA_SHADER_FRAGMENT &&
@@ -18450,7 +18449,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    bool need_border_source = false;
    bool border_emulating = false;
    const bool allow_lazy_border =
-      agx_chip_native_or_m5(dev->dev.chip) ||
+      agx_chip_agx3_path(dev->dev.chip) ||
       (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
        (twin_of ||
         !hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
@@ -19414,7 +19413,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT),
                };
 
-               if (agx_chip_native_or_m5(dev->dev.chip))
+               if (hk_chip_raw_vbo_fetch(dev->dev.chip))
                   agx_nir_lower_vbo_raw(clone, attribs, agx_rs,
                                         !key->vs.static_strides);
                else
@@ -20727,8 +20726,7 @@ hk_compile_identity_copy4(struct hk_device *dev,
 {
    *im2col_vec4_out = NULL;
    *fadd_dual_out = NULL;
-   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
-        !agx_chip_native_or_m5(dev->dev.chip)) ||
+   if (!hk_compute_alt_chip(dev->dev.chip) ||
        info->stage != MESA_SHADER_COMPUTE || info->nir->info.internal ||
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts) ||
        !hk_nir_copy_identity4_may_match(info->nir))
@@ -20753,6 +20751,7 @@ hk_compile_identity_copy4(struct hk_device *dev,
    if (copy && path.kind == HK_IDENTITY_COPY4_IM2COL_1X1 && path.im2col_vec4_ok)
       im2col4 = hk_nir_im2col_vec4_with_bound(candidate, &im2col4_lb);
    if (copy && path.kind == HK_IDENTITY_COPY4_LINEAR_FADD &&
+       hk_compute_pair_fusion_chip(dev->dev.chip) &&
        hk_dual_write_push_offset(path.push_bytes) +
           sizeof(struct hk_dual_copy_push) <= HK_MAX_PUSH_SIZE) {
       struct hk_identity_copy4 dual_path = {0};
@@ -20793,8 +20792,7 @@ hk_compile_tensor_op(struct hk_device *dev,
                      struct hk_shader **secondary_out)
 {
    *secondary_out = NULL;
-   if ((agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2 &&
-        !agx_chip_native_or_m5(dev->dev.chip)) ||
+   if (!hk_compute_alt_chip(dev->dev.chip) ||
        info->stage != MESA_SHADER_COMPUTE || info->nir->info.internal ||
        hk_set_layouts_use_buffers(info->set_layout_count, info->set_layouts) ||
        !hk_nir_tensor_op_may_match(info->nir))
@@ -21037,11 +21035,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                                   &tensor_op_secondary);
 
       if (shader_count == 1 && info->stage == MESA_SHADER_COMPUTE &&
-          !nir->info.internal &&
-          (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 ||
-           agx_chip_native_or_m5(dev->dev.chip))) {
+          !nir->info.internal && hk_compute_alt_chip(dev->dev.chip)) {
          /* The queue fuses pairs wherever it can launch the fused shader
-          * (hk_emit_fused_compute_dispatch()), AGX2 included. */
+          * (hk_emit_fused_compute_dispatch()), AGX2 and G18G included. */
          const bool pair_chip = hk_compute_pair_fusion_chip(dev->dev.chip);
          const struct spirv_to_nir_options spirv = hk_get_spirv_options(
             &hk_device_physical(dev)->vk, info->stage, info->robustness);
@@ -21161,7 +21157,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     *
     * Do not apply this to pipeline libraries: their pre-raster shader can be
     * linked with a fragment library later. */
-   if (agx_chip_native_or_m5(dev->dev.chip) && shader_count > 0 &&
+   if (hk_chip_prune_fragmentless_varyings(dev->dev.chip) && shader_count > 0 &&
        hk_pipeline_has_no_fragment_shader(state)) {
       nir_shader *last = shaders[shader_count - 1];
       if (last->info.stage <= MESA_SHADER_GEOMETRY)
@@ -21233,7 +21229,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    /* Only a complete pipeline known to have no fragment shader can fix an
     * empty interpolation contract. A pre-raster library or shader object
     * must retain draw-time UVS indices for its eventual fragment consumer. */
-   if (agx_chip_native_or_m5(dev->dev.chip) && shader_count > 0 &&
+   if (hk_chip_prune_fragmentless_varyings(dev->dev.chip) && shader_count > 0 &&
        hk_pipeline_has_no_fragment_shader(state)) {
       nir_shader *last = shaders[shader_count - 1];
       if (last->info.stage <= MESA_SHADER_GEOMETRY) {
@@ -21248,8 +21244,13 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     * else consumes the output, and its UVS words would be stored for every
     * vertex. A complete pipeline without a fragment shader is the same case:
     * it draws with the empty null_fs (hk_cmd_bind_graphics_shader()). A
-    * vertex shader compiled alone keeps it for whichever fragment shader it
-    * meets. */
+    * vertex shader compiled alone normally keeps it for a later consumer.
+    * At the API limit Position and the declared varyings can fill the entire
+    * raster interface. In that case the independent fragment shader supplies
+    * zero, leaving the packed layer/viewport and clip offsets consistent. */
+   const bool independent_layer =
+      agx_chip_agx3_path(dev->dev.chip) &&
+      agx_chip_has_cap(dev->dev.chip, AGX_CAP_VARYING_OUTPUT_128);
    bool fs_reads_layer = !hk_pipeline_has_no_fragment_shader(state);
    bool has_fragment = false;
    for (uint32_t i = 0; i < shader_count; i++) {
@@ -21261,6 +21262,14 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             (shaders[i]->info.inputs_read & VARYING_BIT_LAYER) ||
             BITSET_TEST(shaders[i]->info.system_values_read,
                         SYSTEM_VALUE_LAYER_ID);
+         if (independent_layer && shader_count == 1 && fs_reads_layer) {
+            gl_varying_slot layer = VARYING_SLOT_LAYER;
+            NIR_PASS(_, shaders[i], nir_shader_intrinsics_pass,
+                     lower_default_input_fs, nir_metadata_control_flow, &layer);
+            if (lr_nirs[i])
+               NIR_PASS(_, lr_nirs[i], nir_shader_intrinsics_pass,
+                        lower_default_input_fs, nir_metadata_control_flow, &layer);
+         }
       }
    }
 
@@ -21274,9 +21283,18 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       !hk_pipeline_has_no_fragment_shader(state);
 
    for (uint32_t i = 0; i < shader_count; i++) {
+      const bool full_interface =
+         independent_layer && !has_fragment &&
+         infos[i].stage == MESA_SHADER_VERTEX &&
+         !(shaders[i]->info.outputs_written & VARYING_BIT_LAYER) &&
+         4 * util_bitcount64(shaders[i]->info.outputs_written) >=
+            agx_chip_max_vgt_output_components(dev->dev.chip) - 4 &&
+         agx_nir_user_words(shaders[i]) ==
+            agx_chip_max_vgt_output_components(dev->dev.chip) - 4;
       const bool no_default_layer =
-         !fs_reads_layer && infos[i].stage == MESA_SHADER_VERTEX &&
-         infos[i].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT;
+         full_interface ||
+         (!fs_reads_layer && infos[i].stage == MESA_SHADER_VERTEX &&
+          infos[i].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT);
       const bool no_grid_record =
          m5_no_grid_record && (infos[i].stage == MESA_SHADER_TASK ||
                                infos[i].stage == MESA_SHADER_MESH);
@@ -21430,12 +21448,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
    }
 
-   /* G17P and M5 link a fragment shader with its epilog into one program, a
-    * full compile, and a vertex prolog is compiled on its first use. Do both
-    * now rather than at the first draw on the recording thread: for the state
-    * a complete pipeline fixes, or for the most common state when compiling
-    * shader objects. */
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   /* Native AGX3, M5, and G18G link a fragment shader with its epilog into one
+    * program, a full compile, and a vertex prolog is compiled on its first use.
+    * Do both now rather than at the first draw on the recording thread: for the
+    * state a complete pipeline fixes, or for the most common state when
+    * compiling shader objects. */
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       struct hk_api_shader *api[MESA_SHADER_MESH + 1] = {NULL};
       for (uint32_t i = 0; i < shader_count; i++) {
          if (infos[i].stage <= MESA_SHADER_MESH)
@@ -21494,7 +21512,8 @@ enum hk_serialized_variant {
 static bool
 hk_shader_has_pack_loop_bound(enum agx_chip chip, mesa_shader_stage stage)
 {
-   return stage == MESA_SHADER_COMPUTE && agx_chip_native_or_m5(chip);
+   return stage == MESA_SHADER_COMPUTE &&
+          (agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G);
 }
 
 static void
@@ -22267,11 +22286,10 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
         (!has_compute_pair || !agx_chip_cooperative_matrix_supported(dev->dev.chip))) ||
        ((has_compute_pair || has_identity_copy4 || has_tensor_op) &&
         (stage != MESA_SHADER_COMPUTE ||
-         (!agx_chip_native_or_m5(dev->dev.chip) &&
-          agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2))) ||
+         !hk_compute_alt_chip(dev->dev.chip))) ||
        (has_fbl_source && stage != MESA_SHADER_FRAGMENT) ||
        (has_static_tests_variant &&
-        (stage != MESA_SHADER_FRAGMENT || !agx_chip_native_or_m5(dev->dev.chip))) ||
+        (stage != MESA_SHADER_FRAGMENT || !agx_chip_agx3_path(dev->dev.chip))) ||
        (has_byte_stencil && stage != MESA_SHADER_COMPUTE) ||
        (has_stencil_2d && stage != MESA_SHADER_COMPUTE) ||
        (has_compute_opt && stage != MESA_SHADER_COMPUTE) ||
@@ -22289,7 +22307,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                                 ? !m5_sample_variants
                                 : !agx_chip_native_or_g18g(dev->dev.chip)))) ||
        (has_mono && (stage != MESA_SHADER_FRAGMENT ||
-                     (!agx_chip_native_or_m5(dev->dev.chip) &&
+                     (!agx_chip_agx3_path(dev->dev.chip) &&
                       agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2))))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
@@ -24020,7 +24038,7 @@ hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
                                       const VkGraphicsPipelineCreateInfo *info,
                                       VkPipeline pipeline_handle)
 {
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        pipeline_handle == VK_NULL_HANDLE)
       return;
 
