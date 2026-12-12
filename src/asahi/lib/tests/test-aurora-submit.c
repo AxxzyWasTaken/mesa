@@ -1995,6 +1995,10 @@ test_bind_cached_default(void)
    check_bind_cached("0", NULL, false);
    check_bind_cached("1", NULL, true);
    check_bind_cached("1", "1", false);
+   check_bind_cached("10", NULL, false);
+   check_bind_cached("1x", NULL, false);
+   check_bind_cached("", NULL, false);
+   check_bind_cached("1", "10", true);
    check_bind_cached(NULL, "1", false);
    check_bind_cached(NULL, "0", false);
 }

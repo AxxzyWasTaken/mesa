@@ -92,7 +92,7 @@ agx_aurora_v2_open_device(struct agx_device *dev)
     * Use the same memory attribute for initial and later bindings. */
    const char *u = getenv("AURORA_GPU_UNCACHED");
    const char *c = getenv("AURORA_GPU_CACHED");
-   st->gpu_cached = !(u && u[0] == '1') && c && c[0] == '1';
+   st->gpu_cached = c && !strcmp(c, "1") && (!u || strcmp(u, "1"));
 
    dev->aurora_v2 = st;
    return true;
