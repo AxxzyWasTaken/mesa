@@ -47,6 +47,7 @@ struct lower_descriptors_ctx {
    nir_address_format ssbo_addr_format;
    uint64_t sparse_ro_offset;
    unsigned descriptor_generation;
+   bool border_swizzle_from_image;
    bool scaled_sampling;
    /* Whether the hardware sampler word applies the API LOD bias. */
    bool sampler_has_lod_bias;
@@ -735,6 +736,12 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                            .image_dim = dim,
                                            .image_array = array);
    nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      nir_def *samples = nir_bindless_image_samples(b, 32, texture,
+                                                    .image_dim = dim,
+                                                    .image_array = array);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
+   }
    nir_def *zero = nir_imm_zero(b, channels, 32);
 
    nir_push_if(b, in_bounds);
@@ -788,7 +795,14 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                            nir_imm_int(b, 0),
                                            .image_dim = dim,
                                            .image_array = array);
-   nir_push_if(b, nir_ball(b, nir_ult(b, coord, size)));
+   nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      nir_def *samples = nir_bindless_image_samples(b, 32, texture,
+                                                    .image_dim = dim,
+                                                    .image_array = array);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
+   }
+   nir_push_if(b, in_bounds);
    nir_def *address = nir_bindless_image_texel_address(
       b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
       .image_array = array, .format = format, .access = access);
@@ -1230,6 +1244,33 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       nir_def_rewrite_uses(&intrin->def, addr);
       return true;
    }
+
+   case nir_intrinsic_load_line_stipple_buf_agx:
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def_rewrite_uses(
+         &intrin->def,
+         load_root(b, 1, 64,
+                   nir_imm_int(b, hk_root_descriptor_offset(draw.line_stipple_buf)),
+                   8));
+      return true;
+
+   case nir_intrinsic_load_line_stipple_params_agx:
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def_rewrite_uses(
+         &intrin->def,
+         load_root(b, 1, 32,
+                   nir_imm_int(b, hk_root_descriptor_offset(draw.line_stipple_params)),
+                   4));
+      return true;
+
+   case nir_intrinsic_load_line_stipple_recip_agx:
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def_rewrite_uses(
+         &intrin->def,
+         load_root(b, 1, 32,
+                   nir_imm_int(b, hk_root_descriptor_offset(draw.line_stipple_recip)),
+                   4));
+      return true;
 
    default:
       return false;
@@ -1745,6 +1786,17 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
 
    b->cursor = nir_before_instr(&tex->instr);
 
+   /* nir_lower_input_attachments passes the input attachment array index as
+    * a texture offset, but the attachment array deref already encodes it
+    * (it is part of the texture handle), so drop the offset. It also sets
+    * texture_index to the attachment index; our bindful (table index) fetch
+    * path and the AGX texture passes read texture_index, so reset it too.
+    */
+   if (tex->input_attachment_index) {
+      nir_steal_tex_src(tex, nir_tex_src_texture_offset);
+      tex->texture_index = 0;
+   }
+
    nir_def *texture = nir_steal_tex_src(tex, nir_tex_src_texture_deref);
    nir_def *sampler = nir_steal_tex_src(tex, nir_tex_src_sampler_deref);
    if (!texture) {
@@ -1873,7 +1925,8 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       }
       /* See hk_border_swizzle_word(). A combined image sampler applied the
        * mapping when it was written. */
-      if (ctx->descriptor_generation == 9 && texture != sampler) {
+      if ((ctx->descriptor_generation == 9 || ctx->border_swizzle_from_image) &&
+          texture != sampler) {
          nir_def *word = load_resource_deref_desc(
             b, 1, 32, nir_src_as_deref(nir_src_for_ssa(texture)),
             plane_offset_B + native.texture + 32 +
@@ -2173,6 +2226,7 @@ is_buffer_deref_access(nir_intrinsic_op op)
    case nir_intrinsic_deref_atomic:
    case nir_intrinsic_deref_atomic_swap:
    case nir_intrinsic_deref_buffer_array_length:
+   case nir_intrinsic_deref_buffer_offset:
       return true;
    default:
       return false;
@@ -2224,12 +2278,14 @@ binding_in(const struct util_dynarray *bindings, int64_t binding)
 /* A store dropped by an unmapped page stays visible in the cache to later
  * reads of the same address, so a store needs a residency guard when the
  * shader can read its binding back. Collect those stores before descriptor
- * lowering hides the binding. */
-static void
+ * lowering hides the binding, or with stores == NULL only report whether
+ * there is one. */
+static bool
 collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
 {
    struct util_dynarray read = UTIL_DYNARRAY_INIT;
    bool read_unknown = false;
+   bool found = false;
 
    for (unsigned pass = 0; pass < 2; ++pass) {
       nir_foreach_function_impl(impl, nir) {
@@ -2263,6 +2319,9 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
                } else if (pass == 1 && store &&
                           (read_unknown || binding < 0 ||
                            binding_in(&read, binding))) {
+                  found = true;
+                  if (!stores)
+                     goto out;
                   _mesa_set_add(stores, intr);
                }
             }
@@ -2270,7 +2329,15 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
       }
    }
 
+out:
    util_dynarray_fini(&read);
+   return found;
+}
+
+bool
+hk_nir_has_sparse_guarded_ssbo_stores(nir_shader *nir)
+{
+   return collect_sparse_guarded_stores(nir, NULL);
 }
 
 /* Rebuild the derefs from root to deref on top of lowered.
@@ -2525,6 +2592,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
          assert(!ctx.descriptor_generation ||
                 ctx.descriptor_generation == generation);
          ctx.descriptor_generation = generation;
+         ctx.border_swizzle_from_image |=
+            ctx.set_layouts[s]->border_swizzle_from_image;
       }
    }
 

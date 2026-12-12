@@ -78,6 +78,20 @@ struct hk_oq_end {
    uint32_t query;
 };
 
+struct hk_ts_query_reset {
+   struct hk_query_pool *pool;
+   uint32_t first_query;
+   uint32_t query_count;
+};
+
+enum hk_host_qreset_conflict {
+   HK_HOST_QRESET_OK = 0,
+   HK_HOST_QRESET_CONFLICT_UNAVAILABLE,
+   HK_HOST_QRESET_CONFLICT_STAMP,
+   HK_HOST_QRESET_CONFLICT_GPU_ACCESS,
+   HK_HOST_QRESET_CONFLICT_BUDGET,
+};
+
 /* Record the queue timeline point that the submission of cmd signals. */
 void hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                           uint64_t point);
@@ -95,11 +109,20 @@ void hk_query_stamps_unbind(struct hk_device *dev, uint32_t handle);
 void hk_query_stamps_clear_queue(struct hk_device *dev, struct hk_queue *queue);
 bool hk_query_stamps_conflict(struct hk_device *dev, struct hk_queue *queue,
                               uint64_t current_point, const struct hk_cs *cs);
+bool hk_query_stamps_host_reset_conflict(
+   struct hk_device *dev, const struct hk_ts_query_reset *resets,
+   unsigned count, enum hk_host_qreset_conflict *reason_out);
 void hk_query_stamps_note_cs(struct hk_device *dev, struct hk_queue *queue,
                              uint64_t point, const struct hk_cs *cs);
 void hk_query_stamps_note_req(struct hk_device *dev, struct hk_queue *queue,
                               uint64_t point, uint32_t handle,
                               uint32_t offset_B);
+void hk_query_stamps_note_untracked_access(struct hk_device *dev,
+                                           struct hk_queue *queue,
+                                           uint64_t point);
+bool hk_cmd_is_pure_ts_qreset(const struct hk_cmd_buffer *cmd);
+void hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
+                                     unsigned count);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_query_pool, vk.base, VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)

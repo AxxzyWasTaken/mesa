@@ -7,22 +7,36 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_physical_device.h"
 #include "hk_query_pool.h"
 #include "hk_queue.h"
 #include "vk_alloc.h"
+#include "vk_drm_syncobj.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
+#include "vk_sync.h"
 #include "asahi/libagx/query.h"
 
 #undef NDEBUG
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
 #define MOCK_SYNCOBJ_MAX 128u
 static uint64_t mock_syncobj_points[MOCK_SYNCOBJ_MAX];
+static bool mock_syncobj_binary_signalled[MOCK_SYNCOBJ_MAX];
 static unsigned mock_syncobj_calls[MOCK_SYNCOBJ_MAX];
 static unsigned mock_syncobj_total_calls;
+
+struct mock_syncobj_transfer {
+   uint32_t dst_handle;
+   uint64_t dst_point;
+   uint32_t src_handle;
+   uint64_t src_point;
+};
+static struct mock_syncobj_transfer mock_transfers[32];
+static unsigned mock_transfer_count;
 
 int
 drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
@@ -39,12 +53,51 @@ drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
    return 0;
 }
 
+int
+drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
+               int64_t timeout_nsec, unsigned flags,
+               uint32_t *first_signaled)
+{
+   (void)fd;
+   (void)timeout_nsec;
+   (void)flags;
+   for (unsigned i = 0; i < num_handles; ++i) {
+      if (handles[i] == 0 || handles[i] >= MOCK_SYNCOBJ_MAX)
+         return -EINVAL;
+      if (!mock_syncobj_binary_signalled[handles[i]])
+         return -ETIME;
+   }
+   if (first_signaled)
+      *first_signaled = 0;
+   return 0;
+}
+
+int
+drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
+                   uint32_t src_handle, uint64_t src_point, uint32_t flags)
+{
+   (void)fd;
+   (void)flags;
+   if (mock_transfer_count < ARRAY_SIZE(mock_transfers)) {
+      mock_transfers[mock_transfer_count++] = (struct mock_syncobj_transfer){
+         .dst_handle = dst_handle,
+         .dst_point = dst_point,
+         .src_handle = src_handle,
+         .src_point = src_point,
+      };
+   }
+   return 0;
+}
+
 static void
 reset_mock_syncobj(void)
 {
    memset(mock_syncobj_points, 0, sizeof(mock_syncobj_points));
+   memset(mock_syncobj_binary_signalled, 0,
+          sizeof(mock_syncobj_binary_signalled));
    memset(mock_syncobj_calls, 0, sizeof(mock_syncobj_calls));
    mock_syncobj_total_calls = 0;
+   mock_transfer_count = 0;
 }
 
 static void
@@ -71,7 +124,7 @@ init_vdm_cs(struct hk_cs *cs)
 
 struct query_test_env {
    struct vk_instance inst;
-   struct vk_physical_device phys;
+   struct hk_physical_device pdev;
    struct hk_device dev;
 };
 
@@ -85,10 +138,10 @@ query_test_env_init(struct query_test_env *env, enum agx_chip chip)
    mtx_init(&env->inst.debug_utils.callbacks_mutex, mtx_plain);
    list_inithead(&env->inst.debug_report.callbacks);
    mtx_init(&env->inst.debug_report.callbacks_mutex, mtx_plain);
-   env->phys.instance = &env->inst;
+   env->pdev.vk.instance = &env->inst;
    env->dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
    env->dev.vk.base.device = &env->dev.vk;
-   env->dev.vk.physical = &env->phys;
+   env->dev.vk.physical = &env->pdev.vk;
    env->dev.vk.alloc = *vk_default_allocator();
    list_inithead(&env->dev.vk.queues);
    env->dev.dev.fd = -1;
@@ -416,6 +469,602 @@ check_victim_not_ready(void)
    query_test_env_fini(&env);
 }
 
+static void
+init_pure_ts_qreset_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                        struct hk_device *dev, struct hk_query_pool *pool,
+                        uint32_t first_query, uint32_t query_count)
+{
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+   list_inithead(&cmd->control_streams);
+
+   init_cdm_cs(cs);
+   cs->cmd = cmd;
+   cs->sync.kind = HK_SYNC_QRESET;
+   cs->query_access = true;
+   cs->stats.cmds = 1;
+   cs->stats.calls = 0;
+   cs->stats.query_reset_dispatches = 1;
+   cs->stats.query_reset_queries = query_count;
+   list_addtail(&cs->node, &cmd->control_streams);
+
+   cmd->sync.has_gpu_query_reset = true;
+   cmd->ts_qreset_inline[0] = (struct hk_ts_query_reset){
+      .pool = pool,
+      .first_query = first_query,
+      .query_count = query_count,
+   };
+   cmd->ts_qreset_inline_count = 1;
+}
+
+static VkResult
+mock_sync_init(struct vk_device *vk, struct vk_sync *sync,
+               uint64_t initial_value)
+{
+   struct vk_drm_syncobj *so = container_of(sync, struct vk_drm_syncobj, base);
+   if (sync->flags & VK_SYNC_IS_TIMELINE)
+      mock_syncobj_points[so->syncobj] = initial_value;
+   else
+      mock_syncobj_binary_signalled[so->syncobj] = initial_value != 0;
+   return VK_SUCCESS;
+}
+
+static VkResult
+mock_sync_signal(struct vk_device *vk, struct vk_sync *sync, uint64_t value)
+{
+   struct vk_drm_syncobj *so = container_of(sync, struct vk_drm_syncobj, base);
+   if (sync->flags & VK_SYNC_IS_TIMELINE)
+      mock_syncobj_points[so->syncobj] = value;
+   else
+      mock_syncobj_binary_signalled[so->syncobj] = true;
+   return VK_SUCCESS;
+}
+
+static VkResult
+mock_sync_reset(struct vk_device *vk, struct vk_sync *sync)
+{
+   struct vk_drm_syncobj *so = container_of(sync, struct vk_drm_syncobj, base);
+   mock_syncobj_binary_signalled[so->syncobj] = false;
+   return VK_SUCCESS;
+}
+
+static void
+check_host_qreset_elision(void)
+{
+   static const struct vk_sync_type base_sync_type = {
+      .size = sizeof(struct vk_drm_syncobj),
+      .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_TIMELINE |
+                  VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_CPU_WAIT |
+                  VK_SYNC_FEATURE_CPU_SIGNAL | VK_SYNC_FEATURE_CPU_RESET |
+                  VK_SYNC_FEATURE_WAIT_ANY,
+      .init = mock_sync_init,
+      .finish = vk_drm_syncobj_finish,
+      .signal = mock_sync_signal,
+      .reset = mock_sync_reset,
+   };
+
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17S);
+   env.dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                                 DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   env.pdev.syncobj_base_type = base_sync_type;
+   env.pdev.syncobj_sync_type = base_sync_type;
+   hk_gpu_waits_wrap_type(&env.pdev.syncobj_sync_type,
+                          &env.pdev.syncobj_base_type);
+   hk_query_stamps_init(&env.dev);
+   hk_gpu_waits_init(&env.dev);
+
+   reset_mock_syncobj();
+   struct hk_queue q1, q2;
+   init_fake_queue(&q1, 1, 10);
+   q1.drm.timeline_value = 15;
+   q1.drm.empty_wait_syncobj = 3;
+   init_fake_queue(&q2, 2, 20);
+   q2.drm.timeline_value = 25;
+   q2.drm.empty_wait_syncobj = 4;
+   mock_syncobj_points[1] = 10;
+   mock_syncobj_points[2] = 20;
+
+   alignas(8) uint64_t ts_slots[4] = {0x1111, 0x2222, 0x3333, 0x4444};
+   struct hk_query_pool ts_pool;
+   memset(&ts_pool, 0, sizeof(ts_pool));
+   ts_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   ts_pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   ts_pool.vk.query_count = 4;
+   ts_pool.query_start = 0;
+   ts_pool.query_stride = sizeof(uint64_t);
+   ts_pool.handle = 42;
+   ts_pool.bo_map = ts_slots;
+
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   struct hk_cs cs;
+   init_pure_ts_qreset_cmd(cmd, &cs, &env.dev, &ts_pool, 1, 2);
+   assert(hk_cmd_is_pure_ts_qreset(cmd));
+
+   /* 1. Idle pool, no waits -> host-zeroes [1..3) and elides GPU kick. */
+   struct vk_command_buffer *cbs[1] = {&cmd->vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+   unsigned elided = 0;
+   bool untouched = true;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1 && !untouched);
+   assert(ts_slots[0] == 0x1111);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE);
+   assert(ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+   assert(ts_slots[3] == 0x4444);
+
+   /* 2. Pending GPU timestamp write on same range -> falls back to GPU (WAW). */
+   ts_slots[1] = 0xaaaa;
+   ts_slots[2] = 0xbbbb;
+   struct hk_cs stamp_prod;
+   init_cdm_cs(&stamp_prod);
+   stamp_prod.timestamp.end = (struct agx_timestamp_req){
+      .handle = 42,
+      .offset_B = 2 * sizeof(uint64_t),
+   };
+   hk_query_stamps_note_cs(&env.dev, &q2, 22, &stamp_prod);
+
+   enum hk_host_qreset_conflict reason = HK_HOST_QRESET_OK;
+   assert(hk_query_stamps_host_reset_conflict(
+      &env.dev, cmd->ts_qreset_inline, 1, &reason));
+   assert(reason == HK_HOST_QRESET_CONFLICT_STAMP);
+
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xaaaa && ts_slots[2] == 0xbbbb);
+
+   /* Disjoint timestamp reset [0..1) on same pool still elides cleanly. */
+   struct hk_cmd_buffer *cmd0 = calloc(1, sizeof(*cmd0));
+   assert(cmd0);
+   struct hk_cs cs0;
+   init_pure_ts_qreset_cmd(cmd0, &cs0, &env.dev, &ts_pool, 0, 1);
+   struct vk_command_buffer *cbs0[1] = {&cmd0->vk};
+   struct vk_queue_submit submit0 = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs0,
+   };
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit0, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[0] == LIBAGX_QUERY_UNAVAILABLE);
+   assert(ts_slots[1] == 0xaaaa && ts_slots[2] == 0xbbbb);
+
+   /* Once q2 retires point 22 (via drmSyncobjQuery), [1..3) elides again. */
+   mock_syncobj_points[2] = 22;
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* 3. Pending GPU copy reading same range -> falls back to GPU (WAR). */
+   ts_slots[1] = 0xcccc;
+   ts_slots[2] = 0xdddd;
+   struct hk_cs copy_cs;
+   init_cdm_cs(&copy_cs);
+   copy_cs.query_access = true;
+   hk_cs_note_query_range(&copy_cs, 42, 1 * sizeof(uint64_t), sizeof(uint64_t));
+   hk_query_stamps_note_cs(&env.dev, &q1, 14, &copy_cs);
+   util_dynarray_fini(&copy_cs.query_access_ranges);
+
+   reason = HK_HOST_QRESET_OK;
+   assert(hk_query_stamps_host_reset_conflict(
+      &env.dev, cmd->ts_qreset_inline, 1, &reason));
+   assert(reason == HK_HOST_QRESET_CONFLICT_GPU_ACCESS);
+
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q2, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcccc && ts_slots[2] == 0xdddd);
+
+   /* Disjoint range [3..4) is not blocked by GPU copy of [1..2). */
+   struct hk_cs cs3;
+   init_pure_ts_qreset_cmd(cmd0, &cs3, &env.dev, &ts_pool, 3, 1);
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q2, &submit0, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[3] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* Untracked GPU query access fails closed until its queue point retires. */
+   mock_syncobj_points[1] = 14;
+   struct hk_cs untracked_cs;
+   init_cdm_cs(&untracked_cs);
+   untracked_cs.query_access = true;
+   untracked_cs.query_access_untracked = true;
+   hk_query_stamps_note_cs(&env.dev, &q1, 15, &untracked_cs);
+
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcccc);
+
+   mock_syncobj_points[1] = 15;
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* 4. Pending wait semaphores -> falls back to GPU reset. */
+   struct vk_drm_syncobj bin_wait = {
+      .base = {.type = &env.pdev.syncobj_sync_type, .flags = 0},
+      .syncobj = 50,
+   };
+   struct vk_drm_syncobj tl_wait = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 51,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &bin_wait.base, 0) ==
+          VK_SUCCESS);
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &tl_wait.base, 0) ==
+          VK_SUCCESS);
+   struct vk_sync_wait waits[2] = {
+      {.sync = &bin_wait.base, .wait_value = 0},
+      {.sync = &tl_wait.base, .wait_value = 7},
+   };
+   submit.wait_count = 1;
+   submit.waits = &waits[0];
+   ts_slots[1] = 0x5555;
+   mock_syncobj_binary_signalled[50] = false;
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x5555);
+
+   /* Timeline wait below wait_value (never GPU-submitted) -> falls back. */
+   submit.waits = &waits[1];
+   mock_syncobj_points[51] = 6;
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x5555);
+
+   /* Earlier empty_wait_external_point pending on queue -> falls back. */
+   submit.wait_count = 0;
+   submit.waits = NULL;
+   q1.drm.empty_wait_point = 3;
+   q1.drm.empty_wait_external_point = 3;
+   mock_syncobj_points[3] = 2;
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x5555);
+   mock_syncobj_points[3] = 3;
+
+   /* Earlier external_wait_point pending on queue -> falls back until retired. */
+   q1.drm.external_wait_point = 16;
+   mock_syncobj_points[1] = 15;
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x5555);
+   mock_syncobj_points[1] = 16;
+
+   /* Both waits already signalled on host -> elides cleanly. */
+   mock_syncobj_binary_signalled[50] = true;
+   mock_syncobj_points[51] = 7;
+   submit.wait_count = 2;
+   submit.waits = waits;
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE);
+   /* Drain mock empty_wait_point created by queue_submit_empty(). */
+   mock_syncobj_points[3] = q1.drm.empty_wait_point;
+   submit.wait_count = 0;
+   submit.waits = NULL;
+
+   /* 5. Non-timestamp query pools (occlusion, pipeline-stats) & mixed CBs ->
+    * fall back to GPU reset. */
+   struct hk_query_pool oq_pool = ts_pool;
+   oq_pool.vk.query_type = VK_QUERY_TYPE_OCCLUSION;
+   struct hk_cs oq_cs;
+   init_pure_ts_qreset_cmd(cmd0, &oq_cs, &env.dev, &oq_pool, 0, 1);
+   assert(!hk_cmd_is_pure_ts_qreset(cmd0));
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit0, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+
+   struct hk_query_pool ps_pool = ts_pool;
+   ps_pool.vk.query_type = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+   init_pure_ts_qreset_cmd(cmd0, &oq_cs, &env.dev, &ps_pool, 0, 1);
+   assert(!hk_cmd_is_pure_ts_qreset(cmd0));
+
+   /* Mixed CBs (attached timestamp, barrier tail, events, user dispatch). */
+   init_pure_ts_qreset_cmd(cmd0, &oq_cs, &env.dev, &ts_pool, 0, 1);
+   oq_cs.timestamp.end.handle = 42;
+   assert(!hk_cmd_is_pure_ts_qreset(cmd0));
+   oq_cs.timestamp.end.handle = 0;
+   cmd0->sync.req[0][HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   assert(!hk_cmd_is_pure_ts_qreset(cmd0));
+   cmd0->sync.req[0][HK_SYNC_CDM].prior = 0;
+   cmd0->state.uses_events = true;
+   assert(!hk_cmd_is_pure_ts_qreset(cmd0));
+   cmd0->state.uses_events = false;
+   oq_cs.stats.calls = 1;
+   assert(!hk_cmd_is_pure_ts_qreset(cmd0));
+
+   /* 6. Submit with signal semaphore and VkFence (binary + timeline) ->
+    * host-zeroes and forwards queue->drm.syncobj@timeline_value to both. */
+   struct vk_drm_syncobj sig_fence = {
+      .base = {.type = &env.pdev.syncobj_sync_type, .flags = 0},
+      .syncobj = 60,
+   };
+   struct vk_drm_syncobj sig_tl = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 61,
+   };
+   struct vk_sync_signal signals[2] = {
+      {.sync = &sig_fence.base, .signal_value = 0},
+      {.sync = &sig_tl.base, .signal_value = 99},
+   };
+   submit.signal_count = 2;
+   submit.signals = signals;
+   ts_slots[1] = 0x7777;
+   ts_slots[2] = 0x8888;
+   mock_transfer_count = 0;
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+   assert(mock_transfer_count == 2);
+   assert(mock_transfers[0].dst_handle == 60 &&
+          mock_transfers[0].dst_point == 0 &&
+          mock_transfers[0].src_handle == q1.drm.syncobj &&
+          mock_transfers[0].src_point == q1.drm.timeline_value);
+   assert(mock_transfers[1].dst_handle == 61 &&
+          mock_transfers[1].dst_point == 99 &&
+          mock_transfers[1].src_handle == q1.drm.syncobj &&
+          mock_transfers[1].src_point == q1.drm.timeline_value);
+
+   /* 7. Leading-prefix elision in a multi-CB submission: [reset, compute]
+    * elides prefix=1 (host-zeroes without signalling prematurely so remaining
+    * compute CB still runs and carries signals), while [compute, reset] never
+    * elides the trailing reset ahead of the compute CB. */
+   struct hk_cmd_buffer *comp_cmd = calloc(1, sizeof(*comp_cmd));
+   assert(comp_cmd);
+   struct hk_cs comp_cs;
+   init_pure_ts_qreset_cmd(comp_cmd, &comp_cs, &env.dev, &ts_pool, 0, 1);
+   comp_cs.sync.kind = HK_SYNC_COMPUTE;
+   comp_cs.stats.calls = 1;
+   comp_cmd->ts_qreset_inline_count = 0;
+   assert(!hk_cmd_is_pure_ts_qreset(comp_cmd));
+
+   struct vk_command_buffer *prefix_cbs[2] = {&cmd->vk, &comp_cmd->vk};
+   struct vk_queue_submit prefix_submit = {
+      .command_buffer_count = 2,
+      .command_buffers = prefix_cbs,
+      .signal_count = 2,
+      .signals = signals,
+   };
+   ts_slots[1] = 0x9999;
+   ts_slots[2] = 0x8888;
+   mock_transfer_count = 0;
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+   /* Signals must NOT be forwarded when trailing CBs remain for GPU submit. */
+   assert(mock_transfer_count == 0);
+
+   struct vk_command_buffer *trailing_cbs[2] = {&comp_cmd->vk, &cmd->vk};
+   struct vk_queue_submit trailing_submit = {
+      .command_buffer_count = 2,
+      .command_buffers = trailing_cbs,
+   };
+   ts_slots[1] = 0x1234;
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &trailing_submit,
+                                         &elided, &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0x1234);
+
+   /* 8. Pending GPU-submitted device-internal timeline wait (same-queue AND
+    * cross-queue) elides on an idle range while still blocking on WAW/WAR
+    * conflicts, host signals, tainted signals, shared syncs, and uses_events. */
+   struct vk_drm_syncobj gpu_tl = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 70,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &gpu_tl.base, 0) ==
+          VK_SUCCESS);
+   mock_syncobj_points[70] = 0;
+
+   /* Pure GPU submit on q1 signals (gpu_tl, 10). */
+   struct vk_sync_signal gpu_tl_sig = {.sync = &gpu_tl.base, .signal_value = 10};
+   uint64_t tok = hk_gpu_waits_begin_submit(&env.dev, 1, &gpu_tl_sig);
+   hk_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &gpu_tl_sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL |
+                              HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                           17);
+   assert(hk_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 10));
+   assert(!hk_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 11));
+
+   /* Second queue q2 also signals (gpu_tl, 12): single-queue ordinal lowering
+    * disqualifies it (foreign), yet multi-queue GPU provenance stays valid. */
+   gpu_tl_sig.signal_value = 12;
+   tok = hk_gpu_waits_begin_submit(&env.dev, 1, &gpu_tl_sig);
+   hk_gpu_waits_end_submit(&env.dev, &q2, tok, 1, &gpu_tl_sig, VK_SUCCESS,
+                           HK_GPU_WAITS_PURE_GPU_INTERNAL, 26);
+   assert(hk_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 12));
+
+   /* Leading-prefix [reset, compute] waiting on pending (gpu_tl, 12) elides! */
+   struct vk_sync_wait gpu_tl_wait = {.sync = &gpu_tl.base, .wait_value = 12};
+   prefix_submit.wait_count = 1;
+   prefix_submit.waits = &gpu_tl_wait;
+   ts_slots[1] = 0xfeed;
+   ts_slots[2] = 0xbeef;
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* Same pending (gpu_tl, 12) wait when q2 has an in-flight stamp write on
+    * [1..3) MUST still fall back (WAW safe!). */
+   ts_slots[1] = 0xcafe;
+   ts_slots[2] = 0xbabe;
+   hk_query_stamps_note_cs(&env.dev, &q2, 26, &stamp_prod);
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcafe && ts_slots[2] == 0xbabe);
+   mock_syncobj_points[2] = 26;
+
+   /* In-flight uses_events untracked access blocks host-zero until retired. */
+   hk_query_stamps_note_untracked_access(&env.dev, &q2, 27);
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcafe);
+   mock_syncobj_points[2] = 27;
+
+   /* Host vkSignalSemaphore clears prior gpu_only_value (unsignalled 14 fails),
+    * while a later pure GPU signal of 15 recovers cleanly on the same timeline
+    * (and unsignalled 16 still fails). */
+   assert(env.pdev.syncobj_sync_type.signal(&env.dev.vk, &gpu_tl.base, 13) ==
+          VK_SUCCESS);
+   assert(!hk_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 12));
+   gpu_tl_wait.wait_value = 14;
+   elided = 99;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 0);
+   assert(ts_slots[1] == 0xcafe);
+
+   gpu_tl_sig.signal_value = 15;
+   tok = hk_gpu_waits_begin_submit(&env.dev, 1, &gpu_tl_sig);
+   hk_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &gpu_tl_sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL |
+                              HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                           18);
+   assert(hk_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 15));
+   assert(!hk_gpu_waits_is_gpu_submitted(&env.dev, &gpu_tl.base, 16));
+   gpu_tl_wait.wait_value = 15;
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   /* Transient taint via hk_gpu_waits_taint_signals (external wait in causal
+    * cone at point 5) blocks both 5 and a later pure GPU signal 6 while
+    * point 5 is still pending, then recovers once point 5 retires on host. */
+   struct vk_drm_syncobj tainted_tl = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 71,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &tainted_tl.base, 0) ==
+          VK_SUCCESS);
+   mock_syncobj_points[71] = 0;
+   struct vk_sync_signal tainted_sig = {
+      .sync = &tainted_tl.base,
+      .signal_value = 5,
+   };
+   hk_gpu_waits_taint_signals(&env.dev, 1, &tainted_sig);
+   tok = hk_gpu_waits_begin_submit(&env.dev, 1, &tainted_sig);
+   hk_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &tainted_sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 19);
+   assert(!hk_gpu_waits_is_gpu_submitted(&env.dev, &tainted_tl.base, 5));
+
+   tainted_sig.signal_value = 6;
+   tok = hk_gpu_waits_begin_submit(&env.dev, 1, &tainted_sig);
+   hk_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &tainted_sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL |
+                              HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                           20);
+   /* Still blocked while external-wait point 5 hasn't retired on host. */
+   assert(!hk_gpu_waits_is_gpu_submitted(&env.dev, &tainted_tl.base, 6));
+   /* Once point 5 reaches host, pure GPU signal 6 is cleanly accepted! */
+   mock_syncobj_points[71] = 5;
+   assert(hk_gpu_waits_is_gpu_submitted(&env.dev, &tainted_tl.base, 6));
+   assert(!hk_gpu_waits_is_gpu_submitted(&env.dev, &tainted_tl.base, 7));
+
+   /* Shared timeline never counts as device-internal GPU-submitted. */
+   struct vk_drm_syncobj shared_tl = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHARED},
+      .syncobj = 72,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &shared_tl.base, 0) ==
+          VK_SUCCESS);
+   struct vk_sync_signal shared_sig = {
+      .sync = &shared_tl.base,
+      .signal_value = 5,
+   };
+   tok = hk_gpu_waits_begin_submit(&env.dev, 1, &shared_sig);
+   hk_gpu_waits_end_submit(&env.dev, &q1, tok, 1, &shared_sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL |
+                              HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                           20);
+   assert(!hk_gpu_waits_is_gpu_submitted(&env.dev, &shared_tl.base, 5));
+
+   /* Pure GPU-submitted binary semaphore wait also elides on idle pool. */
+   struct vk_drm_syncobj gpu_bin = {
+      .base = {.type = &env.pdev.syncobj_sync_type, .flags = 0},
+      .syncobj = 73,
+   };
+   assert(env.pdev.syncobj_sync_type.init(&env.dev.vk, &gpu_bin.base, 0) ==
+          VK_SUCCESS);
+   mock_syncobj_binary_signalled[73] = false;
+   struct vk_sync_signal gpu_bin_sig = {.sync = &gpu_bin.base, .signal_value = 0};
+   tok = hk_gpu_waits_begin_submit(&env.dev, 1, &gpu_bin_sig);
+   hk_gpu_waits_end_submit(&env.dev, &q2, tok, 1, &gpu_bin_sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL |
+                              HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                           28);
+   assert(hk_gpu_waits_is_gpu_submitted(&env.dev, &gpu_bin.base, 0));
+   struct vk_sync_wait gpu_bin_wait = {.sync = &gpu_bin.base, .wait_value = 0};
+   prefix_submit.waits = &gpu_bin_wait;
+   ts_slots[1] = 0x4242;
+   ts_slots[2] = 0x4343;
+   elided = 0;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &prefix_submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+          ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE);
+
+   free(comp_cmd);
+   free(cmd0);
+   free(cmd);
+   hk_gpu_waits_finish(&env.dev);
+   hk_query_stamps_finish(&env.dev);
+   query_test_env_fini(&env);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -430,6 +1079,8 @@ main(int argc, char **argv)
          check_copy_agx2_bounds();
       } else if (strcmp(argv[1], "--check-victim-not-ready") == 0) {
          check_victim_not_ready();
+      } else if (strcmp(argv[1], "--check-host-qreset-elision") == 0) {
+         check_host_qreset_elision();
       } else {
          fprintf(stderr, "unknown option: %s\n", argv[1]);
          return 2;
@@ -994,6 +1645,7 @@ main(int argc, char **argv)
    check_begin_indexed_oob();
    check_copy_agx2_bounds();
    check_victim_not_ready();
+   check_host_qreset_elision();
    puts("hk_query_stamps: ok");
    return 0;
 }

@@ -188,10 +188,19 @@ hk_m5_backend_CreateAccelerationStructureKHR(VkDevice device,
    const VkAccelerationStructureCreateInfoKHR *info,
    const VkAllocationCallbacks *alloc, VkAccelerationStructureKHR *out)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VkAccelerationStructureCreateInfoKHR native_info;
+   const VkDeviceAddress replay_address =
+      dev->m5_native_as ? info->deviceAddress : 0;
+   if (replay_address) {
+      native_info = *info;
+      native_info.deviceAddress = 0;
+      info = &native_info;
+   }
    VkResult result = vk_common_CreateAccelerationStructureKHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
-   return hk_m5_backend_register_as(device, alloc, out);
+   return hk_m5_backend_register_as(device, alloc, out, replay_address);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -203,18 +212,26 @@ hk_m5_backend_CreateAccelerationStructure2KHR(
       vk_common_CreateAccelerationStructure2KHR(device, info, alloc, out);
    if (result != VK_SUCCESS)
       return result;
-   return hk_m5_backend_register_as(device, alloc, out);
+   return hk_m5_backend_register_as(device, alloc, out, 0);
 }
 
 /* Gives a new structure its ID in the native table; destroys it on failure. */
 VkResult
 hk_m5_backend_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
-                          VkAccelerationStructureKHR *out)
+                          VkAccelerationStructureKHR *out,
+                          VkDeviceAddress replay_address)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    if (!dev->m5_native_as)
       return VK_SUCCESS;
    VK_FROM_HANDLE(vk_acceleration_structure, as, *out);
+   if (replay_address &&
+       ((as->buffer && as->buffer->device_address == 0) ||
+        vk_acceleration_structure_get_va(as) != replay_address)) {
+      vk_common_DestroyAccelerationStructureKHR(device, *out, alloc);
+      *out = VK_NULL_HANDLE;
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   }
    bool inserted = false;
    simple_mtx_lock(&dev->m5_as_lock);
    unsigned index = 0;
@@ -1938,6 +1955,7 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
+      states[i].leaf_node_count = 0;
       const VkAccelerationStructureBuildGeometryInfoKHR *info = states[i].build_info;
       uint64_t scratch = info->scratchData.deviceAddress;
       struct leaf_args leaf = {
@@ -1953,6 +1971,9 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
             ? &info->pGeometries[j] : info->ppGeometries[j];
          leaf.geom_data = vk_fill_geometry_data(info->type, states[i].leaf_node_count,
                                                 j, geom, range);
+         leaf.indirect = states[i].indirect_addr
+            ? states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride
+            : 0;
          for (uint64_t first = 0; first < range->primitiveCount; first += 32)
             tasks[next++] = (struct hk_leaf_task) {
                .leaf = leaf, .first = first,
@@ -2125,6 +2146,7 @@ hk_device_finish_accel_struct_state(struct hk_device *dev)
 {
    if (!agx_chip_g17_m5(dev->dev.chip))
       return;
+   hk_host_as_device_finish(dev);
    hk_m5_rt_finish(dev);
    bool table_unmapped = true;
    unsigned page = 0;
@@ -2181,11 +2203,13 @@ hk_m5_backend_GetAccelerationStructureBuildSizesKHR(
                          pSizeInfo, &dev->accel_struct_args);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_m5_backend_CmdBuildAccelerationStructuresKHR(
+static void
+hk_m5_cmd_build_acceleration_structures(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
-   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos,
+   const VkDeviceAddress *pIndirectDeviceAddresses,
+   const uint32_t *pIndirectStrides)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -2232,12 +2256,22 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    const uint32_t nonempty_count = infoCount - empty_count;
    VkAccelerationStructureBuildGeometryInfoKHR *nonempty_infos = NULL;
    const VkAccelerationStructureBuildRangeInfoKHR **nonempty_ranges = NULL;
+   VkDeviceAddress *nonempty_indirect = NULL;
+   uint32_t *nonempty_strides = NULL;
    if (empty_count && nonempty_count) {
       nonempty_infos = malloc(nonempty_count * sizeof(*nonempty_infos));
       nonempty_ranges = malloc(nonempty_count * sizeof(*nonempty_ranges));
-      if (!nonempty_infos || !nonempty_ranges) {
+      if (pIndirectDeviceAddresses) {
+         nonempty_indirect = malloc(nonempty_count * sizeof(*nonempty_indirect));
+         nonempty_strides = malloc(nonempty_count * sizeof(*nonempty_strides));
+      }
+      if (!nonempty_infos || !nonempty_ranges ||
+          (pIndirectDeviceAddresses &&
+           (!nonempty_indirect || !nonempty_strides))) {
          free(nonempty_infos);
          free(nonempty_ranges);
+         free(nonempty_indirect);
+         free(nonempty_strides);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
@@ -2250,6 +2284,14 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    hk_sync_end_cs_if_gfx_waits(cmd);
    const bool was_sync_as_build = cmd->sync.as_build;
    cmd->sync.as_build = true;
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = dev->m5_native_as;
+   /* Launches of separate build calls, or of a build and the application's
+    * work before it, never overlap (hk_dispatch_m5_native()). */
+   if (cmd->current_cs.cs) {
+      cmd->current_cs.cs->app_dispatch_end = NULL;
+      cmd->current_cs.cs->overlap_precomp_end = NULL;
+   }
 
    /* A build binds its own compute pipelines and push constants, so the
     * application's compute state has to survive it. */
@@ -2277,6 +2319,10 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
                                header + header_words,
                                sizeof(header) - header_words * sizeof(header[0]));
          } else if (nonempty_infos) {
+            if (nonempty_indirect) {
+               nonempty_indirect[n] = pIndirectDeviceAddresses[i];
+               nonempty_strides[n] = pIndirectStrides[i];
+            }
             nonempty_infos[n] = pInfos[i];
             nonempty_ranges[n++] = ppBuildRangeInfos[i];
          }
@@ -2284,16 +2330,70 @@ hk_m5_backend_CmdBuildAccelerationStructuresKHR(
    }
    /* Keep all remaining structures in one common build batch. */
    if (nonempty_count)
-      vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta,
-         nonempty_count, nonempty_infos ? nonempty_infos : pInfos,
+      vk_cmd_build_acceleration_structures_indirect(
+         commandBuffer, &dev->vk, &dev->meta, nonempty_count,
+         nonempty_infos ? nonempty_infos : pInfos,
          nonempty_ranges ? nonempty_ranges : ppBuildRangeInfos,
+         nonempty_indirect ? nonempty_indirect : pIndirectDeviceAddresses,
+         nonempty_strides ? nonempty_strides : pIndirectStrides,
          &dev->accel_struct_args);
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   cmd->state.as_build_recording = was_as_build;
    cmd->sync.as_build = was_sync_as_build;
+   if (cmd->current_cs.cs) {
+      cmd->current_cs.cs->app_dispatch_end = NULL;
+      cmd->current_cs.cs->overlap_precomp_end = NULL;
+   }
    hk_sync_note_as_build_end(cmd);
    free(nonempty_infos);
    free(nonempty_ranges);
+   free(nonempty_indirect);
+   free(nonempty_strides);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_m5_backend_CmdBuildAccelerationStructuresKHR(
+   VkCommandBuffer commandBuffer, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+{
+   hk_m5_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,
+                                           ppBuildRangeInfos, NULL, NULL);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_m5_backend_CmdBuildAccelerationStructuresIndirectKHR(
+   VkCommandBuffer commandBuffer, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkDeviceAddress *pIndirectDeviceAddresses,
+   const uint32_t *pIndirectStrides,
+   const uint32_t *const *ppMaxPrimitiveCounts)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   uint32_t geometry_count = 0;
+   for (uint32_t i = 0; i < infoCount; ++i)
+      geometry_count += pInfos[i].geometryCount;
+   VkAccelerationStructureBuildRangeInfoKHR *ranges =
+      calloc(MAX2(geometry_count, 1), sizeof(*ranges));
+   const VkAccelerationStructureBuildRangeInfoKHR **range_ptrs =
+      malloc(MAX2(infoCount, 1) * sizeof(*range_ptrs));
+   if (!ranges || !range_ptrs) {
+      free(ranges);
+      free(range_ptrs);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   for (uint32_t i = 0, k = 0; i < infoCount; ++i) {
+      range_ptrs[i] = &ranges[k];
+      for (uint32_t g = 0; g < pInfos[i].geometryCount; ++g)
+         ranges[k++].primitiveCount = ppMaxPrimitiveCounts[i][g];
+   }
+   hk_m5_cmd_build_acceleration_structures(commandBuffer, infoCount, pInfos,
+                                           range_ptrs, pIndirectDeviceAddresses,
+                                           pIndirectStrides);
+   free(ranges);
+   free(range_ptrs);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2467,53 +2567,4 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    libagx_agx3_as_relink(cmd, relink_grid, AGX_BARRIER_NONE,
                          hk_as_native_va(dst), info->src.deviceAddress,
                          table, count);
-}
-
-/*
- * Host-side builds and copies are unimplemented and unadvertised:
- * accelerationStructureHostCommands
- * stays false, so a conformant application never reaches them.  They fail
- * loudly rather than silently returning success on an untouched structure.
- */
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_BuildAccelerationStructuresKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   uint32_t infoCount,
-   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
-   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyAccelerationStructureKHR(VkDevice _device,
-                                VkDeferredOperationKHR deferredOperation,
-                                const VkCopyAccelerationStructureInfoKHR *pInfo)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyMemoryToAccelerationStructureKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_CopyAccelerationStructureToMemoryKHR(
-   VkDevice _device, VkDeferredOperationKHR deferredOperation,
-   const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_m5_backend_WriteAccelerationStructuresPropertiesKHR(
-   VkDevice _device, uint32_t accelerationStructureCount,
-   const VkAccelerationStructureKHR *pAccelerationStructures,
-   VkQueryType queryType, size_t dataSize, void *pData, size_t stride)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
 }

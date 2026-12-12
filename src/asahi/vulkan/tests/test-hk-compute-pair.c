@@ -2000,6 +2000,31 @@ test_gemm_cmat_certify_and_build(void)
       ralloc_free(cmat_m5);
       ralloc_free(m5);
 
+      /* G18G defers constant-divisor idiv/mod on compute shaders so
+       * hk_nir_match_gemm_output() sees raw (K + 31) / 32 loops and builds
+       * standalone cmat alternates. */
+      nir_shader *g18g = nir_shader_clone(NULL, orig);
+      rewrite_ssbo_desc_comps(g18g, 5);
+      nir_lower_system_values(g18g);
+      agx_preprocess_nir_g18g_defer_idiv(g18g);
+      nir_lower_load_const_to_scalar(g18g);
+      nir_lower_compute_system_values_options g18g_csv = {
+         .has_base_workgroup_id = true,
+      };
+      nir_lower_compute_system_values(g18g, &g18g_csv);
+      struct hk_nir_gemm_output m_g18g = {0};
+      HK_EVAL_CHECK(hk_nir_match_gemm_output(
+         g18g, nir_address_format_64bit_global_32bit_offset_map, &m_g18g));
+      HK_EVAL_CHECK(m_g18g.cmat_valid);
+      HK_EVAL_CHECK(m_g18g.desc_comps == 5);
+      nir_shader *cmat_g18g =
+         hk_nir_build_gemm_cmat(g18g, &m_g18g, 64, NULL, HK_COMPUTE_PAIR_DUAL_NONE);
+      HK_EVAL_CHECK(cmat_g18g);
+      nir_validate_shader(cmat_g18g, "gemm_cmat_g18g");
+      HK_EVAL_CHECK(shader_has_cmat_muladd(cmat_g18g));
+      ralloc_free(cmat_g18g);
+      ralloc_free(g18g);
+
       ralloc_free(orig);
    }
 

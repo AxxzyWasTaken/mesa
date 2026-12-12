@@ -138,9 +138,44 @@ struct agx3_slot_instr {
     * never sees those registers. Loads latch their address at issue and keep
     * this clear, which the native corpus requires. */
    bool latches_srcs;
+   /* This asynchronous instruction reads memory through the texture unit
+    * that a later write of the shader may alias: an image load. */
+   bool texture_read;
+   /* This instruction writes memory: an image store through the pixel
+    * backend, or a device store or atomic. Neither path is ordered with the
+    * texture unit, so a texture read issued earlier but still in flight can
+    * return the value this write stores. Retire every slot holding a
+    * texture_read generation before the write. */
+   bool after_texture_reads;
+   /* Retire this asynchronous instruction before the next instruction that
+    * changes the execution mask: an if (or loop) push, an else, a pop or a
+    * break. Set for stack (thread-private storage) loads and stores, and for
+    * a returned G17P device atomic, whose result comes back through the same
+    * TPS reload. A spill-heavy G17P ray tracing kernel that kept them in
+    * flight across such boundaries returned wrong values on hardware, and
+    * passed when the boundaries drained (mesa#2029). Where none is in
+    * flight, the joins keep other results in flight as before. */
+   bool retire_before_cf;
+   /* This asynchronous instruction completes before a later threadgroup
+    * store issues. Set on AGX3B for stack (thread-private storage) loads and
+    * stores, including the TPS reload of a returned G17P atomic. On G16G, a
+    * threadgroup store issued while one of them was still in flight
+    * intermittently left wrong data in threadgroup memory under forced
+    * spilling (mesa#2338). Retiring the stack accesses alone cleared it;
+    * draining at barriers, branches or threadgroup loads did not. The
+    * hardware mechanism is not known, so this wait is the narrowest one
+    * shown to work on hardware, not a redundant one. Threadgroup atomics
+    * and device loads are left out: no failing case needed them. */
+   bool before_local_store;
+   /* A threadgroup store: it first retires every before_local_store
+    * generation still in flight. */
+   bool local_store;
    /* Selected sources read through completion, independently of ordinary
-    * issue-time GPR inputs. Native SMP uses this for its staging group while
-    * its descriptor operands retain the existing issue-time contract. */
+    * issue-time GPR inputs, so a later write of one waits for this
+    * instruction. Native SMP uses this for its staging group, and AGX3C for
+    * register texture and sampler descriptors of SMP and, without
+    * emit_agx3d, the register texture descriptor of TEX
+    * (agx3_pack_binary.c). */
    uint32_t late_src_mask;
    uint8_t preferred_slot; /* 0=round-robin, otherwise required slot */
    /* 0 = any slot. Otherwise the round-robin choice is limited to slots

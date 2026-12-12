@@ -43,6 +43,9 @@ struct vk_shader_module {
    struct nir_shader *nir;
    blake3_hash hash;
    uint32_t size;
+   /* Lazy SPIR-V scan cache: 0 = unscanned, 1 = no discard/SampleMask,
+    * 2 = may discard or write SampleMask. Keeps data[] 4-byte aligned. */
+   uint32_t spirv_fs_discard;
    char data[0];
 };
 

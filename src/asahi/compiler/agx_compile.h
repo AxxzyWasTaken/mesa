@@ -55,6 +55,10 @@ struct agx_cf_binding {
    uint8_t pad;
 };
 
+/* Internal flat varying slot carrying per-line Bresenham stipple setup
+ * ({start_coord, (s0 << 1) | is_y_major}) from VS/GS/Mesh to the FS prolog. */
+#define AGX_LINE_STIPPLE_SLOT VARYING_SLOT_BFC0
+
 /* Conservative bound, * 4 due to offsets (TODO: maybe worth eliminating
  * coefficient register aliasing?)
  */
@@ -362,6 +366,7 @@ struct agx_shader_info {
    uint32_t ra_spill_bytes;
    uint32_t device_loads;
    uint32_t shared_loads;
+   bool sampled_cap_dense;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -650,6 +655,16 @@ struct agx_shader_key {
     * compiling threads read. */
    bool g17p_native_uniforms;
 
+   /* Preflight checks applied right after compiling a native AGX3 constant
+    * program (preamble) and before compiling the main program, so an
+    * unlaunchable constant program fails fast without compiling the main
+    * shader body.
+    */
+   bool agx3_cprog_require_qualified;
+   bool agx3_cprog_reject_tex_state;
+   uint32_t agx3_cprog_max_spill_B;
+   uint32_t agx3_cprog_max_local_B;
+
    /* G17P uniform DMA: copy constant-index loads into driver-published
     * uniform ranges (agx_shader_info::agx3_uniform_dma) when they read
     * through the 64-bit pointer uniform at g17p_dma_root (the root table) or
@@ -800,6 +815,7 @@ void agx_preprocess_nir_g17p(nir_shader *nir);
 void agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_g18g(nir_shader *nir);
+void agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir);
 /* Fast second-stage preprocessing for shaders already preprocessed once before
  * simple I/O or push-constant lowering. Falls back to full preprocessing if any
  * temporary variables were introduced. */
@@ -866,6 +882,22 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 #define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
+
+/* The bounded native CProg shape graphics and G17P compute stages admit:
+ * imported uniform inputs stored in, and exactly filling, the preamble's TPS
+ * frame (or a certified static-spill frame), with a known staging footprint. */
+static inline bool
+agx3_native_cprog_qualified(const struct agx_shader_info *info)
+{
+   return info->has_preamble && info->preamble_size &&
+          info->agx3_preamble_staging_known && info->nr_preamble_gprs &&
+          info->nr_preamble_gprs <= 256 &&
+          (info->preamble_scratch_size ==
+              info->agx3_preamble_inputs.storage_bytes ||
+           agx3_cprog_static_spill_info_valid(info)) &&
+          (!!info->agx3_preamble_inputs.count ==
+           info->agx3_preamble_tps_inputs);
+}
 
 struct blob;
 
@@ -956,8 +988,6 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_bitfield_insert = true,
    .lower_ifind_msb = true,
    .lower_find_lsb = true,
-   .lower_uadd_carry = true,
-   .lower_usub_borrow = true,
    .lower_fisnormal = true,
    .lower_scmp = true,
    .lower_isign = true,
@@ -982,6 +1012,7 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_unpack_unorm_4x8 = true,
    .lower_unpack_snorm_4x8 = true,
    .lower_extract_byte = true,
+   .keep_masked_nibble_bytes = true,
    .lower_insert_byte = true,
    .lower_insert_word = true,
    .has_cs_global_id = true,
@@ -989,6 +1020,9 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_hadd = true,
    .has_amul = true,
    .has_isub = true,
+   /* agx_nir_lower_float8() lowers it bit-exactly, cheaper than
+    * f2e4m3fn_sat behind the isinf(x) ? NaN : x that vkd3d-proton emits. */
+   .has_f2e4m3fn_satfn = true,
    .has_load_global_bounded = true,
    .support_16bit_alu = true,
    .max_unroll_iterations = 32,

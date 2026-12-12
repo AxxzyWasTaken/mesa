@@ -472,6 +472,8 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    const uint8_t dep = MAX2(ea->tail_dep, eb->head_dep);
    if (dep >= HK_M5_MERGE_DEP_END)
       return "dependency";
+   if (first->sync.usc_inval_elided)
+      return "usc inval needed";
 
    const bool ordered = run_ordered(run, a, b, bs);
    const bool non_local_src = run_non_local_src(run, a, b, bs);
@@ -594,8 +596,25 @@ hk_render_pack_pre_cs_refusal(
       }
    }
 
-   if (bs_pre->stats.calls == 0)
+   if (bs_pre->stats.calls == 0 &&
+       bs_pre->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM)) {
+      /* Driver pre-graphics compute (e.g. robust-index or indirect draw prep)
+       * reads application buffers before VDM runs. It may hoist past earlier
+       * attachment-only renders (even when their heap shares HK_SYNC_GFX_MEM),
+       * but not past an earlier render that wrote memory, or when a barrier
+       * ordered an earlier render before pre-rasterization work. */
+      if (state->writes_memory)
+         return "pre-graphics after memory write";
+      const uint8_t non_att_vdm = run_vdm_kinds & ~HK_SYNC_GFX;
+      if ((bs_pre->sync.dep[HK_SYNC_VDM].prior & non_att_vdm) ||
+          (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & non_att_vdm))
+         return "pre-graphics depends on render";
+      u_foreach_bit(k, bs_pre->sync.kind) {
+         if (run_vdm_tail_req[k] & run_vdm_kinds)
+            return "pre-graphics ordered after render";
+      }
       return NULL;
+   }
 
    /* Hoisting an API compute stream ahead of earlier render members in this
     * packed run requires that earlier members only wrote attachments (no
@@ -1398,6 +1417,13 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * the stream is the first member's, which the packet only reads. */
    memcpy(cs, first, sizeof(*cs));
    cs->render_resources = resources;
+   /* hk_render_pack_add() gives the render each member's vertex-end and
+    * fragment-end stamps, the first member's included. Copied here too, the
+    * first member's stamps would already hold their slots when it is added,
+    * and the packet would carry them a second time as overflow stamps that
+    * hk_render_pack_runs() never counted. */
+   cs->timestamp.vtx_end = (struct agx_timestamp_req){0};
+   cs->timestamp.end = (struct agx_timestamp_req){0};
    if (elided_diff) {
       if (first->render_pack_elided) {
          cs->cr.bg.main = first->render_pack_full_bg_main;
@@ -1581,6 +1607,8 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->tile_resources.secondary_bytes =
       MAX2(cs->tile_resources.secondary_bytes,
            item->tile_resources.secondary_bytes);
+   hk_g18_merge_render_resources(&cs->g18_render_resources,
+                                 &item->g18_render_resources);
    if (memcmp(&cs->cr.zls_control, &item->cr.zls_control,
               sizeof(cs->cr.zls_control))) {
       agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, za);

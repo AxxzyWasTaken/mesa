@@ -360,6 +360,7 @@ struct hk_shader {
 
    const void *code_ptr;
    uint32_t code_size;
+   bool code_is_bo_mapped;
 
    const void *data_ptr;
    uint32_t data_size;
@@ -675,6 +676,10 @@ struct hk_api_shader {
     * known at draw time: what its zs_self_dep twin compiles from. */
    struct hk_border_source *fbl_source;
 
+   /* Non-NULL for a vertex/TES shader whose software variant for stippled
+    * Bresenham lines is built lazily on first stippled draw (hk_sw_vs_twin). */
+   struct hk_border_source *sw_vs_source;
+
    /* Non-NULL for a compute shader matched as a separable 1D byte-image
     * stencil: holds the dispatch validation plan and compiled tiled variant. */
    struct hk_byte_stencil_variant *byte_stencil;
@@ -914,6 +919,12 @@ struct hk_linked_shader {
     * the descriptor root even when the application fragment shader does not. */
    bool g17p_prolog_uses_root;
 
+   /* The fragment program is an inline-blend program on the API shader's
+    * layout that reads uniforms the API shader's compile does not record as
+    * read (hk_g17p_inline_blend_reads_recorded()), so the API shader's
+    * root-uniform usage does not describe it. */
+   bool g17p_unrecorded_reads;
+
    /* Linked fragment executable reads color input attachments directly from
     * on-chip tile memory instead of texture descriptors. */
    bool uses_local_read_tile;
@@ -1109,6 +1120,8 @@ struct hk_shader *
 hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
                                         const struct hk_shader *api,
                                         struct agx_shader_part *part);
+void hk_g17p_layout_shader_destroy(struct hk_device *dev,
+                                   struct hk_shader *layout);
 
 struct hk_linked_shader *hk_fast_link(struct hk_device *dev, bool fragment,
                                       struct hk_shader *main,
@@ -1155,14 +1168,7 @@ hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage)
 static inline bool
 hk_g17p_native_cprog_qualified(const struct agx_shader_info *info)
 {
-   return info->has_preamble && info->preamble_size &&
-          info->agx3_preamble_staging_known && info->nr_preamble_gprs &&
-          info->nr_preamble_gprs <= 256 &&
-          (info->preamble_scratch_size ==
-              info->agx3_preamble_inputs.storage_bytes ||
-           agx3_cprog_static_spill_info_valid(info)) &&
-          (!!info->agx3_preamble_inputs.count ==
-           info->agx3_preamble_tps_inputs);
+   return agx3_native_cprog_qualified(info);
 }
 
 /* Whether a compiled compute shader's constant program (preamble) satisfies
@@ -1264,6 +1270,16 @@ hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
 }
 
+/* Complete graphics pipelines without a fragment shader cannot consume user
+ * varyings (VAR0..VAR31) and can fix an empty interpolation contract so UVS
+ * outputs stay on immediate-index UVSW: every AGX3 path chip (native AGX3,
+ * M5, and G18G). */
+static inline bool
+hk_chip_prune_fragmentless_varyings(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
 static inline enum agx_robustness_level
 hk_vertex_robustness_from_vk(VkPipelineRobustnessBufferBehaviorEXT behavior)
 {
@@ -1317,6 +1333,16 @@ hk_ssbo_addr_has_map(enum agx_chip chip)
 {
    return agx_chip_g17p_or_m5(chip) ||
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
+static inline bool
+hk_cmat_robust_ssbo(bool feature_enabled,
+                    const struct vk_pipeline_robustness_state *rs)
+{
+   return feature_enabled &&
+          (rs->storage_buffers !=
+              VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+           rs->null_storage_buffer_descriptor);
 }
 
 static inline nir_address_format
@@ -1393,6 +1419,11 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          bool m5_store_window,
                          bool lower_array_cube_lod_query,
                          bool gen5_shadow_gather_border);
+
+/* Whether a sparse-residency soft-fault device guards any storage-buffer
+ * store of this shader before its descriptors are lowered: a store whose
+ * binding the shader can read back (hk_nir_lower_descriptors_ex()). */
+bool hk_nir_has_sparse_guarded_ssbo_stores(nir_shader *nir);
 
 bool
 hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
@@ -1473,11 +1504,18 @@ bool hk_nir_g16_merge_bounded_loads(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
 
+/* Clamp shader-written FRAG_RESULT_DEPTH to root fs_depth_clamp, preserving NaN. */
+bool hk_nir_clamp_frag_depth(nir_shader *nir);
+
 /* Lazily compile and cache the 1-thread compute shader for a hoistable AGX3
  * vertex preamble. Returns NULL if the vertex shader has no hoistable preamble
  * or compilation fails. */
 struct hk_shader *hk_shader_get_preamble_cs(struct hk_device *dev,
                                             struct hk_shader *vs);
+
+struct hk_api_shader *hk_sw_vs_twin(struct hk_device *dev,
+                                    struct hk_api_shader *obj);
+struct hk_shader *hk_api_shader_sw_vs(struct hk_api_shader *api);
 
 struct blob;
 struct blob_reader;
@@ -1495,3 +1533,30 @@ bool hk_sampler_deref_known_no_custom_border(
    const struct hk_descriptor_set_layout *const *hk_layouts,
    struct vk_descriptor_set_layout *const *vk_layouts,
    uint32_t set_layout_count);
+
+/* Graphics stages whose launch-time uniform ranges publish uniform DMA spans
+ * (hk_g17p_graphics_uniform_ranges()): every AGX3 path chip (native AGX3, M5,
+ * and G18G). */
+static inline bool
+hk_chip_gfx_uniform_dma(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Chips whose hardware VS and FS trim root descriptor uploads to the highest
+ * accessed byte floored at offsetof(push) (hk_shader_root_descriptor_size()). */
+static inline bool
+hk_chip_gfx_trimmed_root(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ||
+          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
+/* Chips whose vertex attribute fetch lowers to raw device loads with native
+ * format unpack/normflt conversions (agx_nir_lower_vbo_raw /
+ * agx_nir_vs_prolog_raw): every AGX3 path chip (native AGX3, M5, and G18G). */
+static inline bool
+hk_chip_raw_vbo_fetch(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 use crate::ffi;
+use crate::video::catch_panic;
+use crate::Result;
 use nv_push_rs;
 use nvidia_headers::classes::cl906f::mthd as cl906f;
-use nvidia_headers::classes::clc5b0::NVC5B0_VIDEO_DECODER;
 use nvidia_headers::Mthd;
 
 mod h264;
+mod h265;
 
 struct SessionData {
     decoder: Box<dyn VideoDecoder>,
@@ -25,24 +27,30 @@ pub(crate) trait VideoDecoder {
         &mut self,
         cmd: &mut ffi::nvk_cmd_buffer,
         frame_info: &ffi::VkVideoDecodeInfoKHR,
-    ) -> Result<(), ffi::VkResult>;
+    ) -> Result;
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nvk_video_create_video_session(
     vid: &mut ffi::nvk_video_session,
 ) {
-    vid.rust = Box::into_raw(Box::new(SessionData {
-        decoder: Box::new(h264::Decoder::default()),
-    }))
-    .cast();
+    let decoder: Box<dyn VideoDecoder> = match vid.vk.op {
+        ffi::VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR => {
+            Box::new(h264::Decoder::default())
+        }
+        ffi::VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR => {
+            Box::new(h265::Decoder::default())
+        }
+        op => panic!("Unsupported video codec operation {op:#x}"),
+    };
+    vid.rust = Box::into_raw(Box::new(SessionData { decoder })).cast();
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nvk_video_destroy_video_session(
     vid: &mut ffi::nvk_video_session,
 ) {
-    drop(unsafe { Box::from_raw(vid.rust as *mut SessionData) });
+    drop(unsafe { Box::from_raw(vid.rust.cast::<SessionData>()) });
 }
 
 /// Cast the opaque `nvk_video_session::rust` pointer to a mutable reference to
@@ -56,7 +64,7 @@ pub extern "C" fn nvk_video_destroy_video_session(
 fn to_session<'a>(cmd_buf: *mut ffi::nvk_cmd_buffer) -> &'a mut SessionData {
     unsafe {
         let video = (*cmd_buf).state.video;
-        let rust_ptr = (*video.vid).rust as *mut SessionData;
+        let rust_ptr = (*video.vid).rust.cast::<SessionData>();
 
         // SAFETY: Vulkan requires external synchronization for the command
         // buffer being recorded and for the video session bound to it
@@ -72,15 +80,16 @@ fn to_session<'a>(cmd_buf: *mut ffi::nvk_cmd_buffer) -> &'a mut SessionData {
 pub extern "C" fn nvk_push_video_decode_state_init(
     _queue: &mut ffi::nvk_queue,
     p: *mut ffi::nv_push,
+    cls_vdec: u16,
 ) -> ffi::VkResult {
     let mut push = nv_push_rs::Push::new();
 
     let set_object = cl906f::SetObject {
-        nvclass: NVC5B0_VIDEO_DECODER.into(),
+        nvclass: cls_vdec.into(),
         engine: cl906f::SetObjectEngine::Sw,
     };
     push.push_mthd_bits(
-        nv_push_rs::class_to_subc(NVC5B0_VIDEO_DECODER),
+        nv_push_rs::class_to_subc(cls_vdec),
         cl906f::SetObject::ADDR,
         set_object.to_bits(),
     );
@@ -100,10 +109,14 @@ pub extern "C" fn nvk_cmd_buffer_begin_video_decode(
 pub extern "C" fn nvk_video_cmd_begin_video_coding_khr(
     cmd: &mut ffi::nvk_cmd_buffer,
     begin_info: &ffi::VkVideoBeginCodingInfoKHR,
-) {
-    let session = to_session(cmd);
+) -> ffi::VkResult {
+    catch_panic(|| {
+        let session = to_session(cmd);
 
-    session.decoder.begin(cmd, &begin_info);
+        session.decoder.begin(cmd, &begin_info);
+        ffi::VK_SUCCESS
+    })
+    .unwrap_or(ffi::VK_ERROR_UNKNOWN)
 }
 
 #[unsafe(no_mangle)]
@@ -111,11 +124,14 @@ pub extern "C" fn nvk_video_cmd_decode_video_khr(
     cmd: &mut ffi::nvk_cmd_buffer,
     frame_info: &ffi::VkVideoDecodeInfoKHR,
 ) -> ffi::VkResult {
-    let session = to_session(cmd);
+    catch_panic(|| {
+        let session = to_session(cmd);
 
-    session
-        .decoder
-        .decode(cmd, &frame_info)
-        .err()
-        .unwrap_or(ffi::VK_SUCCESS)
+        session
+            .decoder
+            .decode(cmd, &frame_info)
+            .err()
+            .unwrap_or(ffi::VK_SUCCESS)
+    })
+    .unwrap_or(ffi::VK_ERROR_UNKNOWN)
 }

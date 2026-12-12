@@ -127,11 +127,12 @@ hk_cmd_bo_create(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
    bo->addr = bo->bo->va->addr;
    bo->size = bo->bo->size;
 
-   /* G17P and M5 command recording must not take first-write faults midway
-    * through a draw. These BOs are recycled by the command pool, so populate
-    * and initialize their shared mappings once at creation; subsequent command
-    * buffers reuse already-resident pages without adding per-draw work. */
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   /* Native AGX3, M5, and G18G command recording must not take first-write
+    * faults midway through a draw. These BOs are recycled by the command pool,
+    * so populate and initialize their shared mappings once at creation;
+    * subsequent command buffers reuse already-resident pages without adding
+    * per-draw work. */
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       memset(bo->map, 0, bo->bo->size);
       if (flags & AGX_BO_WRITEBACK)
          util_flush_range(bo->map, bo->bo->size);
@@ -949,6 +950,7 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
     * submission falls back to per-syncobj polling. */
    const bool vm_clean =
       dev->vm_status_mirror.word != NULL &&
+      !queue->drm.async_submit &&
       !vk_device_is_lost_no_report(&dev->vk) &&
       __atomic_load_n(dev->vm_status_mirror.word, __ATOMIC_ACQUIRE) == 0;
 

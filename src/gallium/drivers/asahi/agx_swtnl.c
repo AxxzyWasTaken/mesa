@@ -1764,7 +1764,6 @@ swtnl_draw_options(void)
       options.lower_unpack_half_2x16 = true;
       options.lower_extract_byte = options.lower_extract_word = true;
       options.lower_insert_byte = options.lower_insert_word = true;
-      options.lower_uadd_carry = options.lower_usub_borrow = true;
       options.lower_mul_2x32_64 = true;
       options.lower_ifind_msb = true;
       options.lower_fquantize2f16 = true;

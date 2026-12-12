@@ -954,7 +954,7 @@ m5_native_isel_uniform(const agx_context *ctx, const agx_instr *I)
 bool
 agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I)
 {
-   return !ctx->key->dev.emit_agx3d && m5_native_isel_uniform(ctx, I);
+   return m5_native_isel_uniform(ctx, I);
 }
 
 static bool
@@ -999,8 +999,7 @@ m5_isel_best_keep(const agx_context *ctx, const agx_instr *I, bool keep[4])
 {
    memset(keep, 0, 4 * sizeof(*keep));
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
-       I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4)
+       ctx->is_preamble || I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4)
       return 0;
 
    unsigned avail = 0;
@@ -1041,8 +1040,8 @@ static void
 m5_canonicalize_isel_uniform_cmp(const agx_context *ctx, agx_instr *I)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
-       I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4 || I->saturate)
+       ctx->is_preamble || I->op != AGX_OPCODE_ICMPSEL || I->nr_srcs != 4 ||
+       I->saturate)
       return;
 
    bool any_uniform = false;
@@ -1213,8 +1212,7 @@ bool
 agx3_m5_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
-       I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
+       ctx->is_preamble || I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
       return false;
    struct agx3_fsel32_gpu1_desc d;
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
@@ -1232,8 +1230,7 @@ m5_fsel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
 {
    memset(keep, 0, 4 * sizeof(*keep));
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->key->dev.emit_agx3d || ctx->is_preamble ||
-       I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
+       ctx->is_preamble || I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
       return;
 
    unsigned avail = 0;
@@ -1515,7 +1512,7 @@ agx_lower_uniform_sources(agx_context *ctx)
        * `r op' u` so it stays in the uniform file without a copy. */
       if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !ctx->key->dev.emit_agx3d && !ctx->is_preamble)) &&
+            !ctx->is_preamble)) &&
           (I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_WHILE_ICMP ||
            I->op == AGX_OPCODE_BREAK_IF_ICMP) &&
           I->nr_srcs == 2 &&
@@ -1545,22 +1542,31 @@ agx_lower_uniform_sources(agx_context *ctx)
          I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
          agx3_tex_uniform_pair_unwitnessed(ctx, I, I->src[3], I->src[4]);
 
-      /* M5 fragment and compute SMP read both the texture and the sampler
-       * handle from aligned 64-bit uniforms (f97/f103=3 and f126/f132=3)
-       * when Metal passes them through an argument buffer; the native
-       * G17G compiler compiles texture2d::sample, level and bias that way,
-       * and so samples in compute kernels.
-       * Only that pair is witnessed: keep both or copy both. */
-      bool m5_tex_uniform_pair =
-         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         (ctx->stage == MESA_SHADER_FRAGMENT ||
-          ctx->stage == MESA_SHADER_COMPUTE) && !ctx->is_preamble &&
-         I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs >= 5;
-      for (unsigned j = 3; m5_tex_uniform_pair && j < 5; ++j) {
-         const agx_index x = I->src[j];
-         m5_tex_uniform_pair = x.type == AGX_INDEX_UNIFORM &&
-            x.size == AGX_SIZE_64 && !(x.value & 3) && x.value <= 252 &&
-            !x.abs && !x.neg && !x.memory;
+      /* Non-G18G AGX3C fragment and compute SMP can read either the texture
+       * or the sampler handle independently from an aligned low-file 64-bit
+       * uniform (u0..u252) alongside a GPR or uniform partner. G18G keeps
+       * uniform handles paired. */
+      bool keep_m5_tex_uniform[2] = {false, false};
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          (ctx->stage == MESA_SHADER_FRAGMENT ||
+           ctx->stage == MESA_SHADER_COMPUTE) && !ctx->is_preamble &&
+          I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs >= 5) {
+         bool ok[2] = {false, false};
+         for (unsigned j = 0; j < 2; ++j) {
+            const agx_index x = I->src[3 + j];
+            ok[j] = x.type == AGX_INDEX_UNIFORM && x.size == AGX_SIZE_64 &&
+                    !(x.value & 3) && x.value <= 252 && !x.abs && !x.neg &&
+                    !x.memory;
+         }
+         if (ctx->key->dev.emit_agx3d) {
+            keep_m5_tex_uniform[0] = keep_m5_tex_uniform[1] = ok[0] && ok[1];
+         } else {
+            for (unsigned j = 0; j < 2; ++j) {
+               const agx_index partner = I->src[4 - j];
+               keep_m5_tex_uniform[j] =
+                  ok[j] && partner.type != AGX_INDEX_IMMEDIATE;
+            }
+         }
       }
 
       /* Exports end the block and admit no instruction between them; place
@@ -1631,7 +1637,7 @@ agx_lower_uniform_sources(agx_context *ctx)
          const bool uniform_imm_compare =
             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
              (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              !ctx->key->dev.emit_agx3d && !ctx->is_preamble)) &&
+              !ctx->is_preamble)) &&
             is_int_compare && I->nr_srcs == 2 &&
             I->src[s].type == AGX_INDEX_UNIFORM &&
             I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1) &&
@@ -1646,7 +1652,7 @@ agx_lower_uniform_sources(agx_context *ctx)
              I->src[0].size != AGX_SIZE_32 || I->src[0].abs ||
              I->src[0].neg ||
              (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              (ctx->key->dev.emit_agx3d || ctx->is_preamble)));
+              ctx->is_preamble));
          const bool copy_tex = copy_tex_uniform && (s == 3 || s == 4);
          /* A G17P select compares a uniform (a half, or an aligned word)
           * against an immediate zero directly, as Apple does for constant
@@ -1741,7 +1747,7 @@ agx_lower_uniform_sources(agx_context *ctx)
                 (s < 3 && keep_m5_float_uniform[s]) ||
                 (s < 4 && keep_isel_uniform[s]) ||
                 (s < 4 && keep_m5_fsel_uniform[s]) ||
-                (m5_tex_uniform_pair && (s == 3 || s == 4)) ||
+                ((s == 3 || s == 4) && keep_m5_tex_uniform[s - 3]) ||
                 (m5_fsel_uniform && s == 0) ||
                 agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s,
                                          I->src[s].value, I->src[s].size)))) {

@@ -360,6 +360,23 @@ hk_host_vma_is_memfd(uint64_t major, uint64_t minor, uint64_t inode,
           starts_with(path, path_len, "/memfd:");
 }
 
+/* Regular filesystem file outside special/device/IPC/memfd namespaces.
+ * Excludes /memfd: so mixed memfd+file ranges never bypass memfd extent
+ * tracking against writable /memfd: imports. */
+static bool
+hk_host_vma_is_regular_file(uint64_t major, uint64_t minor, uint64_t inode,
+                            const char *path, size_t path_len)
+{
+   return inode != 0 && (major != 0 || minor != 0) && path_len > 0 &&
+          path[0] == '/' &&
+          !starts_with(path, path_len, "/dev/") &&
+          !starts_with(path, path_len, "/dmabuf") &&
+          !starts_with(path, path_len, "/SYSV") &&
+          !starts_with(path, path_len, "/memfd:") &&
+          !starts_with(path, path_len, "/proc/") &&
+          !starts_with(path, path_len, "/sys/");
+}
+
 static int
 hk_host_extent_cmp(const void *va, const void *vb)
 {
@@ -454,6 +471,7 @@ hk_host_map_info_fini(struct hk_host_map_info *info)
    info->extents = NULL;
    info->extent_count = 0;
    info->memfd_tracked = false;
+   info->ro_file_safe = false;
 }
 
 bool
@@ -476,6 +494,7 @@ struct hk_host_inspect_acc {
    uintptr_t start, end, next;
    enum hk_host_map_class cls;
    bool memfd_ok;
+   bool ro_file_safe;
    bool done;
    struct hk_host_extent *extents;
    uint32_t count;
@@ -493,6 +512,7 @@ hk_host_inspect_acc_init(struct hk_host_inspect_acc *a, uintptr_t start,
    a->done = start >= end;
    a->cls = a->done ? HK_HOST_MAP_OTHER : HK_HOST_MAP_PRIVATE_ANON;
    a->memfd_ok = !a->done;
+   a->ro_file_safe = !a->done;
 }
 
 static void
@@ -563,6 +583,7 @@ hk_host_inspect_acc_feed_vma(struct hk_host_inspect_acc *a, uintptr_t lo,
    if (lo > a->next) {
       a->cls = HK_HOST_MAP_OTHER;
       hk_host_inspect_acc_fail_memfd(a);
+      a->ro_file_safe = false;
       a->done = true;
       return true;
    }
@@ -571,6 +592,11 @@ hk_host_inspect_acc_feed_vma(struct hk_host_inspect_acc *a, uintptr_t lo,
       hk_host_maps_classify_vma(shared, major, minor, inode, path, path_len);
    if (vma_cls > a->cls)
       a->cls = vma_cls;
+
+   if (a->ro_file_safe && vma_cls != HK_HOST_MAP_PRIVATE_ANON &&
+       !hk_host_vma_is_regular_file(major, minor, inode, path, path_len)) {
+      a->ro_file_safe = false;
+   }
 
    if (a->memfd_ok) {
       if (vma_cls == HK_HOST_MAP_PRIVATE_ANON) {
@@ -593,7 +619,8 @@ hk_host_inspect_acc_feed_vma(struct hk_host_inspect_acc *a, uintptr_t lo,
    }
 
    a->next = hi;
-   a->done = a->next >= a->end || (!a->memfd_ok && a->cls == HK_HOST_MAP_OTHER);
+   a->done = a->next >= a->end ||
+             (!a->memfd_ok && !a->ro_file_safe && a->cls == HK_HOST_MAP_OTHER);
    return a->done;
 }
 
@@ -608,6 +635,7 @@ hk_host_inspect_acc_finish(struct hk_host_inspect_acc *a,
       return;
    }
    out->cls = a->cls;
+   out->ro_file_safe = a->ro_file_safe;
    if (a->memfd_ok && hk_host_extents_finalize(a->extents, &a->count)) {
       out->memfd_tracked = true;
       out->extents = a->extents;
@@ -681,6 +709,7 @@ hk_host_inspect_acc_feed_line(struct hk_host_inspect_acc *a, const char *line,
                                     &major, &minor, &inode, &path, &path_len)) {
       a->cls = HK_HOST_MAP_OTHER;
       hk_host_inspect_acc_fail_memfd(a);
+      a->ro_file_safe = false;
       a->done = true;
       return true;
    }
@@ -745,6 +774,7 @@ hk_host_maps_inspect_fd_procmap(int fd, uintptr_t start, uintptr_t end,
          }
          a.cls = HK_HOST_MAP_OTHER;
          hk_host_inspect_acc_fail_memfd(&a);
+         a.ro_file_safe = false;
          a.done = true;
          break;
       }
@@ -754,6 +784,7 @@ hk_host_maps_inspect_fd_procmap(int fd, uintptr_t start, uintptr_t end,
           q.vma_name_size > sizeof(name)) {
          a.cls = HK_HOST_MAP_OTHER;
          hk_host_inspect_acc_fail_memfd(&a);
+         a.ro_file_safe = false;
          a.done = true;
          break;
       }

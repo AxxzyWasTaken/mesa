@@ -557,6 +557,53 @@ TEST(PressureCSE, BoundedCapHandlesMemoryOpsAndDemandCeiling)
    ralloc_free(mem);
 }
 
+static agx_index
+test_vec(agx_builder *b, enum agx_size size, unsigned n, uint32_t base)
+{
+   agx_index v = agx_vec_temp(b->shader, size, n);
+   agx_instr *collect = agx_collect_to(b, v, n);
+   for (unsigned i = 0; i < n; ++i)
+      collect->src[i] = agx_mov_imm(b, agx_size_align_16(size) * 16, base + i);
+   return v;
+}
+
+/* Two accumulating matmad16_agx3 with the same accumulator each overwrite
+ * their own copy of it (agx_lower_agx3_matrix_sources()). The post-spill CSE
+ * must keep both copies: merged, the first matmad16 would overwrite a value
+ * the second one still reads, and RA refuses the shader (M5 J813,
+ * matrixmuladd_stride0 floate4m3_float32 tensorlayout). */
+TEST(PressureCSE, BoundedCapKeepsMatmad16AccumulatorCopies)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_index acc = test_vec(b, AGX_SIZE_32, 8, 0x100);
+   agx_index a0 = test_vec(b, AGX_SIZE_16, 8, 0x200);
+   agx_index a1 = test_vec(b, AGX_SIZE_16, 8, 0x300);
+   agx_index mb = test_vec(b, AGX_SIZE_16, 8, 0x400);
+
+   agx_index t0 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_index t1 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_mov_to(b, t0, acc);
+   agx_mov_to(b, t1, acc);
+   agx_index r0 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_index r1 = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+   agx_instr *m0 = agx_matmad16_agx3_to(b, r0, a0, mb, t0, 0x11);
+   agx_instr *m1 = agx_matmad16_agx3_to(b, r1, a1, mb, t1, 0x11);
+   agx_unit_test(b, r0);
+   agx_unit_test(b, r1);
+
+   agx_opt_cse_bounded_cap(b->shader, 256);
+   EXPECT_FALSE(agx_is_equiv(m0->src[2], m1->src[2]));
+
+   unsigned copies = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      copies += I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_NORMAL &&
+                I->src[0].value == acc.value;
+   }
+   EXPECT_EQ(copies, 2u);
+   ralloc_free(mem);
+}
+
 TEST(PressureCSE, BoundedCapRespectsUniformWritesTexStagingAndMultiDest)
 {
    /* 1. uniforms_written blocks CSE of uniform reads, and staged texture-coord

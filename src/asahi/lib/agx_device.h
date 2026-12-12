@@ -26,6 +26,7 @@
 
 #include "agx_bo.h"
 #include "agx_chip.h"
+#include "agx_chip_caps.h"
 #include "agx_drm_names.h"
 #include "agx_pack.h"
 #include "decode.h"
@@ -681,9 +682,12 @@ uint32_t agx_create_command_queue_with_render_scs(struct agx_device *dev,
    enum drm_asahi_priority priority, const uint64_t layouts[2]);
 /* As agx_create_command_queue(), but submissions with output syncs may return
  * before they retire where the kernel offers that
- * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT); *async says whether the queue does.
- * The caller waits for those outputs before it reads anything the
- * submissions write. */
+ * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT); *async (when non-NULL) says whether
+ * the queue does. The caller waits for those outputs before it reads anything
+ * the submissions write. */
+uint32_t agx_create_async_command_queue_with_render_scs(
+   struct agx_device *dev, enum drm_asahi_priority priority,
+   const uint64_t layouts[2], bool *async);
 uint32_t agx_create_async_command_queue(struct agx_device *dev,
                                         enum drm_asahi_priority priority,
                                         bool *async);
@@ -873,6 +877,24 @@ static inline bool
 agx_g18_compute_resources(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES) != 0;
+}
+
+/*
+ * Whether the kernel accepts the G18 render resource suffix
+ * (DRM_ASAHI_RENDER_G18_RESOURCES, struct drm_asahi_cmd_render_g18) for
+ * graphics shaders that use a thread-private scratch frame.
+ */
+static inline bool
+agx_g18_graphics_scratch(const struct agx_device *dev)
+{
+   return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
+}
+
+static inline bool
+agx_has_descriptor_buffer(const struct agx_device *dev)
+{
+   return agx_chip_has_cap(dev->chip, AGX_CAP_DESCRIPTOR_BUFFER) &&
+          (dev->chip != AGX_CHIP_G18G || agx_g18_graphics_scratch(dev));
 }
 
 /* Size of the render command passed to the kernel. drm_asahi_cmd_render grew

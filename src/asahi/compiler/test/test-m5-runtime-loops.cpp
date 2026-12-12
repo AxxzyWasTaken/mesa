@@ -3039,3 +3039,126 @@ TEST(M5RuntimeLoops, Agx3bOuterSpillsKeepUnrolledInnerLoop)
    free(out.binary);
    ralloc_free(b.shader);
 }
+
+TEST(M5RuntimeLoops, G18GUnrollsRuntimeLoopByEight)
+{
+   nir_builder b = compute_shader("g18g-runtime-unroll-8");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 8);
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+      nir_def *v = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, ptr, nir_u2u64(&b, nir_ishl_imm(&b, i, 2))),
+         .align_mul = 4);
+      nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), v), 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc), out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.reserved_preamble = 16;
+   key.no_preamble = true;
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(b.shader, &key, &out, NULL,
+                                                 &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+   EXPECT_GE(count_loops(post_opt), 1u);
+   /* 8 fadds in the unrolled main loop (the <8 remainder tail unrolls out). */
+   EXPECT_GE(count_alu_in_loops(post_opt, nir_op_fadd), 8u);
+   ralloc_free(post_opt);
+   free(out.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(M5RuntimeLoops, G18GComputeOptsUnrollAndJamNestedLoop)
+{
+   nir_builder b = compute_shader("g18g-unroll-and-jam");
+   nir_def *a_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *b_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *ny = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *nx = nir_load_preamble(&b, 1, 32, .base = 14);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *row = nir_iand_imm(&b, gid, 63);
+
+   nir_variable *yv = nir_local_variable_create(b.impl, glsl_uint_type(), "y");
+   nir_variable *xv = nir_local_variable_create(b.impl, glsl_uint_type(), "x");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_store_var(&b, yv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *y = nir_load_var(&b, yv);
+      nir_break_if(&b, nir_uge(&b, y, ny));
+      nir_def *w = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, b_ptr, nir_u2u64(&b, nir_ishl_imm(&b, y, 2))),
+         .align_mul = 4);
+      nir_def *row_off = nir_ishl_imm(&b, nir_iadd(&b, row, y), 6);
+      nir_store_var(&b, xv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *x = nir_load_var(&b, xv);
+         nir_break_if(&b, nir_uge(&b, x, nx));
+         nir_def *idx = nir_iadd(&b, row_off, x);
+         nir_def *av = nir_load_global(
+            &b, 1, 32,
+            nir_iadd(&b, a_ptr, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2))),
+            .align_mul = 4);
+         nir_store_var(&b, acc, nir_ffma(&b, av, w, nir_load_var(&b, acc)), 1);
+         nir_store_var(&b, xv, nir_iadd_imm(&b, x, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_var(&b, yv, nir_iadd_imm(&b, y, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(
+      &b, nir_load_var(&b, acc),
+      nir_iadd(&b, out_ptr, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2))),
+      .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(b.shader, &key, &out, NULL,
+                                                 &post_opt));
+   ASSERT_NE(out.binary, nullptr);
+   ASSERT_NE(post_opt, nullptr);
+   /* Unroll-and-jam creates a jammed outer loop plus a remainder loop, raising
+    * the total loop count well above the 2 original loops (or 3 with inner
+    * unroll only). */
+   EXPECT_GT(count_loops(post_opt), 4u);
+   ralloc_free(post_opt);
+   free(out.binary);
+   ralloc_free(b.shader);
+}

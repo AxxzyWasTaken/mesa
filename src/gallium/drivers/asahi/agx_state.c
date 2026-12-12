@@ -19626,6 +19626,10 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
    batch->vdm.current = out;
    r->vdm_end = out;
    agx_dirty_reset_graphics(ctx);
+   /* A replayed draw rasterizes primitives like any other: count them, or a
+    * batch of many replays keeps the first draw's count and is submitted with
+    * DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
+   agx_batch_note_draw_prims(batch, info, draw);
    batch->draws++;
 
    if (unlikely(dev->debug & AGX_DBG_PERF))
@@ -21199,6 +21203,7 @@ agx_init_state_functions(struct pipe_context *ctx)
    ctx->sampler_view_release = u_default_sampler_view_release;
    ctx->resource_release = u_default_resource_release;
    ctx->draw_vbo = agx_draw_vbo;
+   ctx->draw_vbo_buffers = util_draw_vbo_buffers;
    ctx->launch_grid = agx_launch_grid;
    ctx->set_global_binding = agx_set_global_binding;
    ctx->texture_barrier = agx_texture_barrier;

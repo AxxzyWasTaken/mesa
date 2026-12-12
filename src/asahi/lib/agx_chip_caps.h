@@ -68,6 +68,22 @@ enum agx_chip_cap {
     * G17P, G16G, and G15S; other chips stay on per-dispatch indirect launches until
     * verified on hardware. */
    AGX_CAP_CDM_BATCHED_INDIRECT = 1u << 9,
+
+   /* Pure compute-stream SSBO dependencies (no VA aliasing, no prior image
+    * writes, no open graphics/transfer/AS work) stay coherent under the weak
+    * 0x60000160 CDM ordering record while deferring strong visibility flushes
+    * to image, texel-buffer, indirect, transfer, meta, VA-alias, and
+    * stream-end consumers. Enabled on G17P, G16G, G15S, G17G, G17S,
+    * and G17C; other chips emit a strong flush immediately until qualified. */
+   AGX_CAP_CDM_PURE_SSBO_WEAK = 1u << 10,
+
+   /* Clean render passes ordered after an earlier clean render in the same
+    * command buffer (with no intervening compute, memory-write, host-source
+    * barrier, or event) may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their
+    * initial VDM barrier word (hk_sync_stream_created()). Qualified on G17G,
+    * G17S, and G17C; G17D keeps unconditional USC invalidates until verified
+    * on hardware. */
+   AGX_CAP_VDM_USC_INVAL_ELIDE = 1u << 11,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -82,7 +98,7 @@ enum agx_chip_cap {
    (AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |   \
     AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |                   \
     AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_CDM_BATCHED_INDIRECT |                \
-    AGX_CAP_PBE_QUEUED_BUFFER_COPY)
+    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_CDM_PURE_SSBO_WEAK)
 
 /* What the M5 parts (G17G, G17S, G17C, G17D) share. */
 #define AGX_CAPS_M5                                                            \
@@ -107,7 +123,7 @@ enum agx_chip_cap {
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
-        AGX_CAP_CDM_BATCHED_INDIRECT,                                          \
+        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
      __VA_ARGS__)                                                              \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15D, 0, __VA_ARGS__)                                                     \
@@ -116,17 +132,30 @@ enum agx_chip_cap {
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
-        AGX_CAP_CDM_BATCHED_INDIRECT,                                          \
+        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
      __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \
    X(G17P, AGX_CAPS_G17P, __VA_ARGS__)                                         \
    X(G17A, 0, __VA_ARGS__)                                                     \
-   X(G17G, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
-   X(G17S, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
-   X(G17C, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
+   X(G17G,                                                                     \
+     AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
+        AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE,              \
+     __VA_ARGS__)                                                              \
+   X(G17S,                                                                     \
+     AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
+        AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE,              \
+     __VA_ARGS__)                                                              \
+   X(G17C,                                                                     \
+     AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
+        AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE,              \
+     __VA_ARGS__)                                                              \
    X(G17D, AGX_CAPS_M5, __VA_ARGS__)                                           \
-   X(G18G, AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG,       \
+   X(G18G,                                                                     \
+     AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_SPARSE_BINDING |                      \
+        AGX_CAP_SPARSE_RESIDENCY_3D | AGX_CAP_ZLS_FULL_RENDER_BOUNDS |         \
+        AGX_CAP_NATIVE_MIXED_EPILOG | AGX_CAP_VARYING_OUTPUT_128 |             \
+        AGX_CAP_PBE_QUEUED_BUFFER_COPY,                                        \
      __VA_ARGS__)
 
 /* Like agx_chip_has_record(), a test of the table expands to comparisons, so
