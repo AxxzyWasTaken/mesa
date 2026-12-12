@@ -14271,6 +14271,31 @@ agx_nir_opt_bitmask_to_ubfe(nir_shader *nir)
 static __thread bool agx_hoist_repeated_wanted;
 static __thread bool agx_hoist_repeated_fired;
 
+/* Check for a possible first move before cloning the whole shader. Only
+ * ALU and intrinsic instructions after a conditional can be hoisted. */
+static bool
+agx_has_repeated_hoist_source(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_if *nif = nir_block_get_following_if(block);
+         if (!nif)
+            continue;
+
+         nir_cf_node *next = nir_cf_node_next(&nif->cf_node);
+         if (!next || next->type != nir_cf_node_block)
+            continue;
+
+         nir_foreach_instr(instr, nir_cf_node_as_block(next)) {
+            if (instr->type == nir_instr_type_alu ||
+                instr->type == nir_instr_type_intrinsic)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static void
 agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
                            bool agx3b, bool m5, bool g18_scans,
@@ -14350,6 +14375,7 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
     * the branch. Runs ahead of the final sink, which leaves a value used on
     * both sides where it is. */
    if (agx_hoist_repeated_wanted && !late_single_block &&
+       agx_has_repeated_hoist_source(nir) &&
        !should_skip_nir("agx_nir_opt_hoist_repeated")) {
       /* The pass rearranges constants even when it moves nothing, so find out
        * on a clone and leave the shader alone in that case. */
@@ -25859,7 +25885,8 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
                                 struct blob *pre_preamble_blob,
                                 nir_shader **post_opt_nir_out,
                                 bool opt_select_shifted_half,
-                                const struct agx_pre_unroll_state *pre)
+                                const struct agx_pre_unroll_state *pre,
+                                const nir_shader *hoist_backup)
 {
    if ((key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
         key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
@@ -25868,13 +25895,17 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
          nir, NULL, pre, key, out, pre_preamble_blob, post_opt_nir_out,
          opt_select_shifted_half, true, NULL, NULL);
 
-   nir_shader *clone = nir_shader_clone(NULL, nir);
+   /* The outer hoist trial already saved this exact pre-unroll input.
+    * Unroll alternatives only read it. Copy it for a mutable retry only
+    * if shifted indexing actually fired and reduced occupancy. */
+   nir_shader *clone = hoist_backup ? NULL : nir_shader_clone(NULL, nir);
+   const nir_shader *original = hoist_backup ? hoist_backup : clone;
    const struct agx_shader_key saved_key = *key;
    const size_t blob_start = pre_preamble_blob ? pre_preamble_blob->size : 0;
    bool fired = false;
    bool cprog_rejected = false;
    bool ok = agx_compile_shader_nir_unroll_choice(
-      nir, clone, pre, key, out, pre_preamble_blob, post_opt_nir_out,
+      nir, original, pre, key, out, pre_preamble_blob, post_opt_nir_out,
       opt_select_shifted_half, true, &fired, &cprog_rejected);
    const unsigned full = agx_occupancy_for_register_count(0).max_threads;
    const unsigned first =
@@ -25886,6 +25917,8 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
       struct blob plain_blob;
       blob_init(&plain_blob);
       nir_shader *plain_post_opt = NULL;
+      if (hoist_backup)
+         clone = nir_shader_clone(NULL, hoist_backup);
       *key = saved_key;
       const bool plain_ok = agx_compile_shader_nir_unroll_choice(
          clone, NULL, pre, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
@@ -25972,7 +26005,7 @@ agx_compile_shader_nir_hoist_choice(nir_shader *nir, struct agx_shader_key *key,
        agx_nir_is_single_block(nir))
       return agx_compile_shader_nir_unrolled(nir, key, out, pre_preamble_blob,
                                              post_opt_nir_out,
-                                             opt_select_shifted_half, &pre);
+                                             opt_select_shifted_half, &pre, NULL);
 
    nir_shader *clone = nir_shader_clone(NULL, nir);
    const struct agx_shader_key saved_key = *key;
@@ -25982,7 +26015,7 @@ agx_compile_shader_nir_hoist_choice(nir_shader *nir, struct agx_shader_key *key,
    agx_hoist_repeated_fired = false;
    bool ok = agx_compile_shader_nir_unrolled(nir, key, out, pre_preamble_blob,
                                              post_opt_nir_out,
-                                             opt_select_shifted_half, &pre);
+                                             opt_select_shifted_half, &pre, clone);
    agx_hoist_repeated_wanted = false;
 
    if (agx_hoist_repeated_fired) {
@@ -25994,7 +26027,7 @@ agx_compile_shader_nir_hoist_choice(nir_shader *nir, struct agx_shader_key *key,
       *key = saved_key;
       const bool plain_ok = agx_compile_shader_nir_unrolled(
          clone, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
-         post_opt_nir_out ? &plain_post_opt : NULL, opt_select_shifted_half, &pre);
+         post_opt_nir_out ? &plain_post_opt : NULL, opt_select_shifted_half, &pre, NULL);
 
       if (plain_ok && !agx_hoist_repeated_keep(ok, out, plain_ok, &plain)) {
          if (ok)
@@ -26065,7 +26098,7 @@ agx_compile_shader_nir_preoptimized(nir_shader *nir, struct agx_shader_key *key,
                                     bool epilog_has_alu,
                                     bool preamble_newly_enabled)
 {
-   if (!agx_hoist_repeated_candidate(nir, key))
+   if (!agx_hoist_repeated_candidate(nir, key) || agx_nir_is_single_block(nir))
       return agx_compile_shader_nir_internal(nir, key, out, NULL, NULL, true,
                                              false, epilog_has_alu,
                                              preamble_newly_enabled, 4, NULL,
