@@ -691,6 +691,19 @@ if with_tests
   )
 
   test(
+    'agx3b_cmat16',
+    executable(
+      'agx3b_cmat16_test',
+      files('test/test-agx3b-cmat16.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'agx3_wide_imad',
     executable(
       'agx3_wide_imad_test',

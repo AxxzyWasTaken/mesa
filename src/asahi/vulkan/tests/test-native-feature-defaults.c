@@ -1,7 +1,9 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#include "agx_tilebuffer.h"
 #include "hk_device.h"
+#include "hk_image.h"
 #include "hk_private.h"
 #include "hk_queue.h"
 #include "hk_shader.h"
@@ -120,7 +122,7 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_feedback_loop_dynamic_state(elide_chips[i]));
    assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G18G));
-   assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13G));
+   assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13G));
    assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G14X));
 
    /* NIR-lowered VK_EXT_depth_clip_control is enabled across AGX2, native
@@ -142,14 +144,56 @@ main(void)
    assert(!agx_chip_has_unified_image_layouts(AGX_CHIP_G15P));
 
    /* Shader-reconstructed packed 4:2:2 YCbCr and 10/12-bit plane UNORM range
-    * normalization apply across native AGX3, M5, and AGX3D (G18G), keeping
-    * AGX2 off. */
+    * normalization apply across native AGX3, M5, AGX3D (G18G), and
+    * hardware-verified G13G (M1), keeping other AGX2 parts off. */
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_packed_ycbcr(elide_chips[i]));
-   assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G13G));
+   assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G13G));
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G14X));
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G15P));
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G18G));
+
+   /* AGX2 compute meta-copies map subsampled 4:2:2 packed formats to raw 32- or
+    * 64-bit integer word formats matching each 2x1 block size, while retaining
+    * existing compressed and plain format canonicalization. */
+   static const struct {
+      VkFormat format;
+      enum pipe_format expected;
+   } packed_copy_cases[] = {
+      {VK_FORMAT_G8B8G8R8_422_UNORM, PIPE_FORMAT_R32_UINT},
+      {VK_FORMAT_B8G8R8G8_422_UNORM, PIPE_FORMAT_R32_UINT},
+      {VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_G16B16G16R16_422_UNORM, PIPE_FORMAT_R32G32_UINT},
+      {VK_FORMAT_B16G16R16G16_422_UNORM, PIPE_FORMAT_R32G32_UINT},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(packed_copy_cases); ++i) {
+      enum pipe_format p_fmt = hk_format_to_pipe_format(packed_copy_cases[i].format);
+      enum pipe_format canonical = hk_canonical_copy_format_pipe(p_fmt);
+      assert(canonical == packed_copy_cases[i].expected);
+      assert(ail_is_valid_pixel_format(canonical));
+      assert(ail_pixel_format[canonical].renderable != PIPE_FORMAT_NONE);
+      assert(util_format_get_blocksize(canonical) ==
+             util_format_get_blocksize(p_fmt));
+   }
+   assert(hk_canonical_copy_format_pipe(PIPE_FORMAT_R8G8B8A8_UNORM) ==
+          PIPE_FORMAT_R8G8B8A8_UINT);
+   assert(hk_canonical_copy_format_pipe(PIPE_FORMAT_DXT1_RGBA) ==
+          PIPE_FORMAT_R32G32_UINT);
+   assert(hk_canonical_copy_format_pipe(PIPE_FORMAT_BPTC_RGBA_UNORM) ==
+          PIPE_FORMAT_R32G32B32A32_UINT);
+
+   /* VK_EXT_ycbcr_2plane_444_formats is enabled on native AGX3 (G15/G16/G17P),
+    * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
+    * until qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_ycbcr_2plane_444(elide_chips[i]));
+   assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G18G));
+   assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G13G));
+   assert(!agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G14X));
+   assert(!agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G15P));
 
    /* VK_EXT_ycbcr_image_arrays is enabled on native AGX3 (G15/G16/G17P),
     * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
@@ -162,14 +206,25 @@ main(void)
    assert(!agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G15P));
 
    /* VK_KHR_maintenance7 separateDepthStencilAttachmentAccess relies on split
-    * depth/stencil planes and per-aspect ZLS store elision across native AGX3
-    * and M5, keeping AGX2 (forced ZLS stores) and AGX3D (G18G) off. */
+    * depth/stencil planes and per-aspect ZLS store elision across native AGX3,
+    * M5, AGX3D (G18G), and hardware-verified G13G (M1), keeping unverified
+    * AGX2 parts off. */
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_separate_ds_attachment_access(elide_chips[i]));
-   assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13G));
+   assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
+   assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13G));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14X));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G15P));
-   assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
+
+   /* Background programs skip spilled attachment clears on every AGX3 path
+    * (including G18G), so hk_begin_rendering() must emit draw-based clears
+    * for spilled attachments on those exact same chips. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(hk_chip_clears_spilled_attachments_by_draw(elide_chips[i]));
+   assert(hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G18G));
+   assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G13G));
+   assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G14X));
+   assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G15P));
 
    /* Native AGX3 (Gen9: G15/G16/G17P), G17G (M5), and G18G (M6) derive
     * border color swizzling from the VkImageView without requiring a sampler
@@ -181,30 +236,28 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(native_border_swizzle_chips); ++i)
       assert(agx_chip_has_border_color_swizzle_from_image(
          native_border_swizzle_chips[i]));
-   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
+   assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14X));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G15P));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17S));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17C));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17D));
 
-   /* Multisampled storage images use the Gen9/Gen10 linear buffer PBE and
-    * tile-geometry sideband on native AGX3 (G15/G16/G17P) and G17G; AGX2 and
-    * other HAL300 chips (G17S/C/D, G18G) stay off until qualified on their
-    * hardware. */
+   /* Multisampled storage images use the AGX2 PBE words 4/5 or Gen9/Gen10
+    * linear buffer PBE and tile-geometry sideband on native AGX3
+    * (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
+    * HAL300 chips (G17S/C/D) stay off until qualified on their hardware. */
    static const enum agx_chip native_ms_storage_chips[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(native_ms_storage_chips); ++i)
       assert(agx_chip_has_storage_image_multisample(native_ms_storage_chips[i]));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G13G));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G14X));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G15P));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17S));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17C));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17D));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G18G));
 
    /* VK_EXT_conditional_rendering is enabled on native AGX3 (G15/G16/G17P),
     * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
@@ -254,6 +307,95 @@ main(void)
    assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G14X));
    assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G15P));
    assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G18G));
+
+   /* G18G custom sample locations are gated on kernel feature bit 54 so older
+    * G18G kernels that refuse non-default sample positions stay gated off. */
+   static_assert(DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS == (1ULL << 54),
+                 "DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS matches kernel UAPI");
+   {
+      struct agx_device g18_old = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = 0,
+      };
+      struct agx_device g18_new = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
+      };
+      struct agx_device g14x_bit = {
+         .chip = AGX_CHIP_G14X,
+         .params.features = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
+      };
+      assert(!hk_dev_has_sample_locations(&g18_old));
+      assert(!hk_dev_has_variable_sample_locations(&g18_old));
+      assert(hk_dev_has_sample_locations(&g18_new));
+      assert(hk_dev_has_variable_sample_locations(&g18_new));
+      assert(hk_dev_has_sample_locations(&g14x_bit));
+      assert(!hk_dev_has_variable_sample_locations(&g14x_bit));
+   }
+
+   /* G18G layered 48-byte MSAA tile budget is gated on kernel feature bit 55
+    * so older G18G kernels preserve 16-byte layouts (e.g. 2x RGB565 + RGBA8
+    * packs as 6+6+4 = 16B under 32B/32 KiB instead of 8+8+4 -> 24B -> 48B). */
+   static_assert(DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B == (1ULL << 55),
+                 "DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B matches kernel UAPI");
+   {
+      struct agx_device g18_old = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = 0,
+      };
+      struct agx_device g18_new = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B,
+      };
+      struct agx_device g17g_bit = {
+         .chip = AGX_CHIP_G17G,
+         .params.features = DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B,
+      };
+      assert(!hk_dev_has_g18_layered_msaa_48b(&g18_old));
+      assert(hk_dev_has_g18_layered_msaa_48b(&g18_new));
+      assert(!hk_dev_has_g18_layered_msaa_48b(&g17g_bit));
+   }
+
+   /* G18G precise final ZLS store elision (zls_precise) is gated on kernel
+    * feature bit 56 so older G18G kernels without forced partial depth stores
+    * retain forced depth stores on passes that may overflow TVB. */
+   static_assert(DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE == (1ULL << 56),
+                 "DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE matches kernel UAPI");
+   {
+      struct agx_device g18_old = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = 0,
+      };
+      struct agx_device g18_new = {
+         .chip = AGX_CHIP_G18G,
+         .params.features = DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE,
+      };
+      struct agx_device g17g_bit = {
+         .chip = AGX_CHIP_G17G,
+         .params.features = DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE,
+      };
+      assert(!hk_dev_has_g18_partial_depth_store(&g18_old));
+      assert(hk_dev_has_g18_partial_depth_store(&g18_new));
+      assert(!hk_dev_has_g18_partial_depth_store(&g17g_bit));
+   }
+   {
+
+      const enum pipe_format mixed_565[3] = {
+         PIPE_FORMAT_R5G6B5_UNORM,
+         PIPE_FORMAT_R5G6B5_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      for (unsigned samples = 2; samples <= 4; samples += 2) {
+         struct agx_tilebuffer_layout old_tib =
+            agx_build_tilebuffer_layout_resident(mixed_565, 3, samples, true,
+                                                 32, 32768, 2048, 0);
+         struct agx_tilebuffer_layout new_tib =
+            agx_build_tilebuffer_layout_resident(mixed_565, 3, samples, true,
+                                                 48, 98304, 2048, 0);
+         assert(!agx_tilebuffer_spills(&old_tib) && old_tib.sample_size_B == 16);
+         assert(!agx_tilebuffer_spills(&new_tib) && new_tib.sample_size_B == 24);
+      }
+   }
 
    /* Hardware ASTC HDR decode is enabled across AGX2, native AGX3, M5,
     * and AGX3D (G18G). */
@@ -442,14 +584,14 @@ main(void)
     * AGX3 (G15/G16/G17P), G17G (M5), and G18G (M6); AGX2 and other M5 parts
     * stay off until qualified on their hardware. */
    static const enum agx_chip vmm_chains_on[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(vmm_chains_on); ++i)
       assert(agx_chip_has_vmm_avail_vis_chains(vmm_chains_on[i]));
 
    static const enum agx_chip vmm_chains_off[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P,
+      AGX_CHIP_G14X, AGX_CHIP_G15P,
       AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(vmm_chains_off); ++i)
@@ -485,34 +627,34 @@ main(void)
    assert(!agx_chip_has_sparse_image_float32_atomics(AGX_CHIP_G15P));
 
    /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on native
-    * AGX3 (G15/G16/G17P) and G17G (M5); AGX2 and other HAL300 chips stay off
-    * until qualified on their hardware. */
+    * AGX3 (G15/G16/G17P), G17G (M5), G13G (M1), and G18G (M6); other AGX2 and
+    * HAL300 chips stay off until qualified on their hardware. */
    static const enum agx_chip lr_ds_on[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-      AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
       assert(agx_chip_has_local_read_depth_stencil(lr_ds_on[i]));
 
    static const enum agx_chip lr_ds_off[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+      AGX_CHIP_G14X, AGX_CHIP_G15P,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
       assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
 
    /* cooperativeMatrixRobustBufferAccess is qualified on native AGX3
-    * (G15/G16/G17P) and G17G (M5); AGX2 (M1/M2) and other HAL300 chips
-    * (G17S/C/D, G18G) stay off until hardware-verified on their boards. */
+    * (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
+    * HAL300 chips (G17S/C/D) stay off until hardware-verified on their boards. */
    static const enum agx_chip cmat_rba_on[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-      AGX_CHIP_G17P, AGX_CHIP_G17G,
+      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cmat_rba_on); ++i)
       assert(agx_chip_has_cooperative_matrix_robust_buffer_access(cmat_rba_on[i]));
    static const enum agx_chip cmat_rba_off[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+      AGX_CHIP_G14X, AGX_CHIP_G15P,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cmat_rba_off); ++i)
       assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(cmat_rba_off[i]));
@@ -598,6 +740,12 @@ main(void)
    assert(agx_has_descriptor_buffer(&g18_db_on));
    assert(agx_has_descriptor_buffer(&g17g_db));
    assert(agx_has_descriptor_buffer(&g13g_db));
+
+   /* storageInputOutput16 is enabled on AGX2, native AGX3, M5, and G18G. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_storage_input_output_16(elide_chips[i]));
+   assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G13G));
+   assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G18G));
 
    puts("native feature defaults: ok");
    return 0;

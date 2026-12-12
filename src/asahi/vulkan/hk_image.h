@@ -438,3 +438,4 @@ void hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
 void hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd,
                                    struct hk_image *image,
                                    const VkImageSubresourceRange *range);
+enum pipe_format hk_canonical_copy_format_pipe(enum pipe_format fmt);

@@ -216,6 +216,39 @@ test_fragment_attachment_ranges(void)
 }
 
 static void
+test_fragment_attachment_cover(void)
+{
+   /* Reverse VA order, with depth appended last at the highest address.
+    * The first four gaps are the cheapest. Leave the wide depth gap open.
+    */
+   const uint64_t top = UINT64_C(1) << 48;
+   for (unsigned count = 17; count <= HK_DRM_MAX_FRAGMENT_ATTACHMENTS; ++count) {
+      struct hk_drm_attachment_set set = {0};
+      hk_drm_attachment_set_init(&set);
+      for (unsigned i = count - 1; i > 0; --i) {
+         const uint64_t va = i <= 5 ? 0x2000 * i : 0x10000 * i;
+         assert(hk_drm_attachment_set_add(&set, va, 0x1000));
+      }
+      assert(hk_drm_attachment_set_add(&set, top - 0x4000, 0x4000));
+
+      const struct hk_drm_attachment_set before = set;
+      struct drm_asahi_attachment out[17] = {0};
+      hk_drm_attachment_cover(&set, 16, out);
+      assert(set.count == before.count && set.complete == before.complete);
+      assert(!memcmp(set.list, before.list, count * sizeof(set.list[0])));
+      assert(out[0].pointer == 0x2000);
+      assert(out[0].size == 0x1000 + (count - 16) * 0x2000);
+      assert(out[15].pointer == top - 0x4000 && out[15].size == 0x4000);
+      assert(!out[16].size);
+      for (unsigned i = 0; i < 16; ++i) {
+         assert(!out[i].pad && !out[i].flags);
+         if (i)
+            assert(out[i - 1].pointer + out[i - 1].size < out[i].pointer);
+      }
+   }
+}
+
+static void
 test_attachment_set_can_add_limit(void)
 {
    struct hk_drm_attachment_set set;
@@ -423,6 +456,22 @@ test_g18_compute_resources_feature_gate(void)
    assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
    assert(out.resources.version == 1);
    assert(out.resources.registers_16 == 32);
+
+   /* Exact priors are gated on DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_compute_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES, &base, 17, 29, &res_v2, &out,
+      &size));
+   assert(out.base.prior_vdm == 0 && out.base.prior_cdm == 0);
+
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_compute_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+      &base, 17, 29, &res_v2, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
+   assert(out.base.prior_vdm == 17 && out.base.prior_cdm == 29);
+   assert(out.resources.version == 2 && out.resources.registers_16 == 64);
 }
 
 static void
@@ -476,6 +525,36 @@ test_g18_render_resources_feature_gate(void)
    assert(out.resources.tile_registers_16[0] == 24 &&
           out.resources.tile_registers_16[1] == 28 &&
           out.resources.tile_registers_16[2] == 0);
+
+   /* Exact priors are gated on DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, 41, 53, &res, &out,
+      &size));
+   assert(out.legacy.legacy.prior_vdm == 0 && out.legacy.legacy.prior_cdm == 0);
+
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+      &base, 41, 53, &res, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+   assert(out.legacy.legacy.prior_vdm == 41 && out.legacy.legacy.prior_cdm == 53);
+   assert(out.resources.version == 1 && out.resources.flags == 3);
+   assert(out.resources.vertex_registers_16 == 64 &&
+          out.resources.vertex_scratch_bytes == 528);
+
+   /* Colour-free single-sample 32x32 renders promote sample_size_B to 8
+    * (matching Apple's 8-byte SPECLM spelling for colour-free passes). */
+   struct drm_asahi_cmd_render colourless = base;
+   colourless.sample_size_B = 0;
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &colourless, &res, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+   assert(out.legacy.legacy.legacy.sample_size_B == 8);
+   assert(out.legacy.legacy.legacy.flags ==
+          (DRM_ASAHI_RENDER_RSRC_SPEC_HI | DRM_ASAHI_RENDER_G18_RESOURCES));
 
    /* Zero scratch across both stages is refused (keeps fixed policy). */
    struct drm_asahi_g18_render_resources no_scratch = res;
@@ -1084,6 +1163,7 @@ main(int argc, char **argv)
    test_g17p_zls_pixels_follow_backing_storage();
    test_g17p_inactive_zls_uses_neutral_depth();
    test_fragment_attachment_ranges();
+   test_fragment_attachment_cover();
    test_attachment_set_can_add_limit();
    test_hardware_command_spans_skip_attachment_commands();
    test_legacy_kernel_command_boundaries();

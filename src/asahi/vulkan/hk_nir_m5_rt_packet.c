@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_nir_m5_rt_packet.h"
+#include "nir_builtin_builder.h"
 
 #include <float.h>
 
@@ -88,8 +89,9 @@ hk_m5_rt_setup(nir_builder *b, const struct hk_m5_rt_ray *ray)
    nir_def *d = nir_fmax(b, lo, hi);
    d = nir_fmax(b, nir_channel(b, d, 0),
                 nir_fmax(b, nir_channel(b, d, 1), nir_channel(b, d, 2)));
-   /* An empty structure's NaN bounds give no distance. */
-   d = nir_bcsel(b, nir_feq(b, d, d), d, nir_imm_float(b, 0.0));
+   /* An empty structure's NaN bounds give no distance. Use nir_fisnan()
+    * (nir_fp_preserve_nan) so nir_opt_algebraic does not fold the check away. */
+   d = nir_bcsel(b, nir_fisnan(b, d), nir_imm_float(b, 0.0), d);
    nir_def *bound = nir_fmul_imm(b, d, HK_M5_RT_BOUND_SCALE);
    /* One ulp outward. */
    bound = nir_iadd_imm(b, bound, 1);

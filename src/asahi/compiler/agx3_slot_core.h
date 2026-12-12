@@ -147,6 +147,29 @@ struct agx3_slot_instr {
     * return the value this write stores. Retire every slot holding a
     * texture_read generation before the write. */
    bool after_texture_reads;
+   /* Retire this asynchronous instruction before the next instruction that
+    * changes the execution mask: an if (or loop) push, an else, a pop or a
+    * break. Set for stack (thread-private storage) loads and stores, and for
+    * a returned G17P device atomic, whose result comes back through the same
+    * TPS reload. A spill-heavy G17P ray tracing kernel that kept them in
+    * flight across such boundaries returned wrong values on hardware, and
+    * passed when the boundaries drained (mesa#2029). Where none is in
+    * flight, the joins keep other results in flight as before. */
+   bool retire_before_cf;
+   /* This asynchronous instruction completes before a later threadgroup
+    * store issues. Set on AGX3B for stack (thread-private storage) loads and
+    * stores, including the TPS reload of a returned G17P atomic. On G16G, a
+    * threadgroup store issued while one of them was still in flight
+    * intermittently left wrong data in threadgroup memory under forced
+    * spilling (mesa#2338). Retiring the stack accesses alone cleared it;
+    * draining at barriers, branches or threadgroup loads did not. The
+    * hardware mechanism is not known, so this wait is the narrowest one
+    * shown to work on hardware, not a redundant one. Threadgroup atomics
+    * and device loads are left out: no failing case needed them. */
+   bool before_local_store;
+   /* A threadgroup store: it first retires every before_local_store
+    * generation still in flight. */
+   bool local_store;
    /* Selected sources read through completion, independently of ordinary
     * issue-time GPR inputs, so a later write of one waits for this
     * instruction. Native SMP uses this for its staging group, and AGX3C for

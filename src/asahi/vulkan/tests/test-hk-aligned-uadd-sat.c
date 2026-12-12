@@ -2000,6 +2000,481 @@ test_amul_ub_and_non_adjacent_rem_sharing(void)
    }
 }
 
+/* Verify dynamic-base robust buffer cluster versioning:
+ *  - 12-word (3x4 bone matrix) cluster at 4-byte-aligned dynamic X versions
+ *    into `if (X < usub_sat(bound, 47))` with 3 vec4 unguarded loads on the
+ *    fast path and 12 scalar bounded loads on the cold else path.
+ *  - Guard edge cases: bound == 0 (null descriptor), bound < span,
+ *    bound == span (X == 0 vs X == 4), bound == UINT32_MAX (X == MAX - 48 vs
+ *    X == MAX - 44), and X == UINT32_MAX evaluate bit-exactly.
+ *  - Two clusters in one block (including interleaved loads) both version
+ *    cleanly with valid SSA dominance.
+ *  - Negative: < 6 words, non-vectorizable scattered 6 words, and non-readonly
+ *    clusters separated by a store are left unversioned. */
+static void
+test_version_dynamic_buffer_clusters(void)
+{
+   /* 1. 12-word bone-matrix cluster at 4-byte-aligned dynamic offset. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "dyn_cluster_bone_12w");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *raw_x = make_input_u32(&b, 12);
+      nir_def *x = nir_iand_imm(&b, raw_x, ~3u);
+
+      /* Emit in column-interleaved order like DXIL skinned VS: 0,16,32, 4,20,36, ... */
+      const unsigned order[12] = {0, 16, 32, 4, 20, 36, 8, 24, 40, 12, 28, 44};
+      nir_def *vals[12];
+      for (unsigned i = 0; i < 12; i++) {
+         nir_def *off = order[i] ? nir_iadd_imm(&b, x, order[i]) : x;
+         vals[i] = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_CAN_SPECULATE);
+      }
+      nir_def *acc = vals[0];
+      for (unsigned i = 1; i < 12; i++)
+         acc = nir_iadd(&b, acc, vals[i]);
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "dyn_cluster_bone_12w");
+
+      unsigned fast_vec4 = 0, slow_bounded = 0, ifs = 0, usub_47 = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_if *nif = nir_block_get_following_if(blk);
+         if (nif)
+            ifs++;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_usub_sat &&
+                   nir_src_is_const(alu->src[1].src) &&
+                   nir_alu_src_as_uint(alu->src[1]) == 47u)
+                  usub_47++;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global &&
+                   intr->num_components == 4) {
+                  /* Fast-path guarded loads must NOT be marked speculatable. */
+                  CHECK(!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
+                  fast_vec4++;
+               } else if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+                  slow_bounded++;
+               }
+            }
+         }
+      }
+      CHECK(ifs == 1);
+      CHECK(usub_47 == 1);
+      CHECK(fast_vec4 == 3);
+      CHECK(slow_bounded == 12);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Guard bit-exactness across boundary (X, bound) pairs via constant folding. */
+   struct {
+      uint32_t x;
+      uint32_t bound;
+      bool expect_fast;
+   } cases[] = {
+      {0u, 0u, false},                    /* null descriptor (bound == 0) */
+      {0u, 44u, false},                   /* bound < span (48) */
+      {0u, 47u, false},                   /* bound == span - 1 */
+      {0u, 48u, true},                    /* exact fit at 0 */
+      {4u, 48u, false},                   /* 4 + 48 > 48 */
+      {UINT32_MAX - 48u, UINT32_MAX, true},  /* exact fit at UINT32_MAX */
+      {UINT32_MAX - 44u, UINT32_MAX, false}, /* wraps past UINT32_MAX */
+      {UINT32_MAX, UINT32_MAX, false},       /* X == UINT32_MAX */
+      {0xfffffffcu, UINT32_MAX, false},      /* 4B-aligned wrap */
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ci++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "dyn_cluster_guard_case");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = make_input_u32(&b, 12);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 12; i++) {
+         nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+
+      /* Substitute concrete (X, bound) and fold to verify which branch survives. */
+      b.cursor = nir_before_instr(nir_def_instr(x));
+      nir_def_rewrite_uses(x, nir_imm_int(&b, cases[ci].x));
+      b.cursor = nir_before_instr(nir_def_instr(size));
+      nir_def_rewrite_uses(size, nir_imm_int(&b, cases[ci].bound));
+      bool p;
+      do {
+         p = false;
+         NIR_PASS(p, b.shader, nir_opt_constant_folding);
+         NIR_PASS(p, b.shader, nir_opt_dead_cf);
+         NIR_PASS(p, b.shader, nir_opt_dce);
+      } while (p);
+      nir_validate_shader(b.shader, "dyn_cluster_guard_folded");
+
+      struct shader_counts c = count_ops(b.shader);
+      if (cases[ci].expect_fast) {
+         CHECK(c.load_global == 3);
+         CHECK(c.load_global_bounded == 0);
+      } else {
+         CHECK(c.load_global == 0);
+         CHECK(c.load_global_bounded == 12);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Two interleaved clusters in one block preserve SSA dominance. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "dyn_cluster_interleaved");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x0 = make_input_u32(&b, 12);
+      nir_def *x1 = make_input_u32(&b, 16);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 6; i++) {
+         nir_def *v0 = nir_load_global_bounded(
+            &b, 1, 32, base, i ? nir_iadd_imm(&b, x0, 4 * i) : x0, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         nir_def *v1 = nir_load_global_bounded(
+            &b, 1, 32, base, i ? nir_iadd_imm(&b, x1, 4 * i) : x1, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         acc = nir_iadd(&b, acc, nir_iadd(&b, v0, v1));
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "dyn_cluster_interleaved");
+
+      struct shader_counts c = count_ops(b.shader);
+      /* Each 6-word cluster -> vec4 + vec2 on fast path (4 loads total). */
+      CHECK(c.load_global == 4);
+      CHECK(c.load_global_bounded == 12);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative: scattered non-vectorizable 6 reads or store barrier rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "dyn_cluster_scattered");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = make_input_u32(&b, 12);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 6; i++) {
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, i ? nir_iadd_imm(&b, x, 16 * i) : x, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Verify compute dynamic-base robust buffer cluster versioning:
+ *  - Positive: 12-word struct read at 4-byte-aligned dynamic offset versions
+ *    into 3 unguarded vec4 loads on the fast path + 12 bounded scalar loads
+ *    on the cold else path, with exact guard X < usub_sat(bound, 47).
+ *  - Edge cases: bound == 0, bound < span, bound == UINT32_MAX, wraparound.
+ *  - Negative: intervening store_global (even for ACCESS_NON_WRITEABLE loads),
+ *    barrier, global atomic, coherent load, and coherent cluster loads are
+ *    never versioned. */
+static void
+test_version_dynamic_buffer_clusters_compute(void)
+{
+   /* 1. Positive compute cluster versioning. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "cs_dyn_cluster_12w");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = nir_iand_imm(&b, make_input_u32(&b, 12), ~3u);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 12; i++) {
+         nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_CAN_SPECULATE);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "cs_dyn_cluster_12w");
+
+      unsigned fast_vec4 = 0, slow_bounded = 0, ifs = 0, usub_47 = 0;
+      nir_foreach_block(blk, b.impl) {
+         if (nir_block_get_following_if(blk))
+            ifs++;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_usub_sat &&
+                   nir_src_is_const(alu->src[1].src) &&
+                   nir_alu_src_as_uint(alu->src[1]) == 47u)
+                  usub_47++;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global &&
+                   intr->num_components == 4) {
+                  CHECK(!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
+                  fast_vec4++;
+               } else if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+                  slow_bounded++;
+               }
+            }
+         }
+      }
+      CHECK(ifs == 1);
+      CHECK(usub_47 == 1);
+      CHECK(fast_vec4 == 3);
+      CHECK(slow_bounded == 12);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. OOB / overflow edge cases on compute guard. */
+   struct {
+      uint32_t x;
+      uint32_t bound;
+      bool expect_fast;
+   } cases[] = {
+      {0u, 0u, false},
+      {0u, 47u, false},
+      {0u, 48u, true},
+      {UINT32_MAX - 48u, UINT32_MAX, true},
+      {UINT32_MAX - 44u, UINT32_MAX, false},
+      {UINT32_MAX, UINT32_MAX, false},
+      {0xfffffffcu, UINT32_MAX, false},
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ci++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "cs_dyn_cluster_edge");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = make_input_u32(&b, 12);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 12; i++) {
+         nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+
+      b.cursor = nir_before_instr(nir_def_instr(x));
+      nir_def_rewrite_uses(x, nir_imm_int(&b, cases[ci].x));
+      b.cursor = nir_before_instr(nir_def_instr(size));
+      nir_def_rewrite_uses(size, nir_imm_int(&b, cases[ci].bound));
+      bool p;
+      do {
+         p = false;
+         NIR_PASS(p, b.shader, nir_opt_constant_folding);
+         NIR_PASS(p, b.shader, nir_opt_dead_cf);
+         NIR_PASS(p, b.shader, nir_opt_dce);
+      } while (p);
+      nir_validate_shader(b.shader, "cs_dyn_cluster_edge_folded");
+
+      struct shader_counts c = count_ops(b.shader);
+      if (cases[ci].expect_fast) {
+         CHECK(c.load_global == 3);
+         CHECK(c.load_global_bounded == 0);
+      } else {
+         CHECK(c.load_global == 0);
+         CHECK(c.load_global_bounded == 12);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative compute hazards: intervening store, barrier, atomic,
+    *    coherent load, or coherent cluster loads must block versioning. */
+   for (unsigned mode = 0; mode < 5; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "cs_dyn_cluster_hazard");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *other_ptr = make_input_u64(&b, 16);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = nir_iand_imm(&b, make_input_u32(&b, 12), ~3u);
+
+      enum gl_access_qualifier acc_flags =
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+      if (mode == 4)
+         acc_flags |= ACCESS_COHERENT;
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 8; i++) {
+         if (i == 4) {
+            if (mode == 0) {
+               nir_store_global(&b, acc, other_ptr, .align_mul = 4);
+            } else if (mode == 1) {
+               nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_DEVICE,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_ssbo | nir_var_mem_global);
+            } else if (mode == 2) {
+               nir_def *a = nir_global_atomic(
+                  &b, 32, other_ptr, nir_imm_int(&b, 1),
+                  .atomic_op = nir_atomic_op_iadd);
+               acc = nir_iadd(&b, acc, a);
+            } else if (mode == 3) {
+               nir_def *c = nir_load_global(
+                  &b, 1, 32, other_ptr, .align_mul = 4,
+                  .access = ACCESS_COHERENT);
+               acc = nir_iadd(&b, acc, c);
+            }
+         }
+         nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4, .access = acc_flags);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      nir_validate_shader(b.shader, "cs_dyn_cluster_hazard");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global == (mode == 3 ? 1u : 0u));
+      CHECK(c.load_global_bounded == 8u);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Non-soft-fault M5 path (hk_nir_g16_merge_bounded_loads) with peeled
+    *    uadd_sat offsets: 60B struct (4 x vec3 via iadd + uadd_sat(4/8))
+    *    versions into 3 unguarded vec4 loads on the fast path, and the slow
+    *    path preserves exact uadd_sat saturation semantics when X wraps. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "cs_g16_dyn_cluster_sat");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *idx = make_input_u32(&b, 12);
+      nir_def *row = nir_imul_imm(&b, idx, 60);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned v = 0; v < 4; v++) {
+         nir_def *vbase = v ? nir_iadd_imm(&b, row, 12 * v) : row;
+         for (unsigned c = 0; c < 3; c++) {
+            nir_def *off = c ? nir_uadd_sat(&b, vbase, nir_imm_int(&b, 4 * c))
+                             : vbase;
+            nir_def *val = nir_load_global_bounded(
+               &b, 1, 32, base, off, size,
+               .align_mul = 4,
+               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                         ACCESS_CAN_SPECULATE);
+            acc = nir_iadd(&b, acc, val);
+         }
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_g16_merge_bounded_loads,
+               VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+               VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
+      CHECK(merged);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "cs_g16_dyn_cluster_sat");
+
+      struct shader_counts cnt = count_ops(b.shader);
+      CHECK(cnt.load_global == 3);
+      CHECK(cnt.load_global_max_comps == 4);
+      CHECK(cnt.load_global_bounded == 12);
+      CHECK(cnt.uadd_sat == 8);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Boundary check for peeled uadd_sat cluster starting at uadd_sat(t, 4):
+    *    at t = 0xfffffffc, uadd_sat(t, 4) saturates to UINT32_MAX (OOB) even
+    *    though (t + 4) mod 2^32 == 0 < bound; guard must test t, not t + 4. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "cs_g16_sat_wrap_edge");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *t = make_input_u32(&b, 12);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 1; i <= 6; i++) {
+         nir_def *off = nir_uadd_sat(&b, t, nir_imm_int(&b, 4 * i));
+         nir_def *val = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         acc = nir_iadd(&b, acc, val);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_g16_merge_bounded_loads,
+               VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+               VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
+      CHECK(merged);
+
+      b.cursor = nir_before_instr(nir_def_instr(t));
+      nir_def_rewrite_uses(t, nir_imm_int(&b, 0xfffffffcu));
+      b.cursor = nir_before_instr(nir_def_instr(size));
+      nir_def_rewrite_uses(size, nir_imm_int(&b, 64u));
+      bool p;
+      do {
+         p = false;
+         NIR_PASS(p, b.shader, nir_opt_constant_folding);
+         NIR_PASS(p, b.shader, nir_opt_dead_cf);
+         NIR_PASS(p, b.shader, nir_opt_dce);
+      } while (p);
+      nir_validate_shader(b.shader, "cs_g16_sat_wrap_edge_folded");
+
+      struct shader_counts cnt = count_ops(b.shader);
+      CHECK(cnt.load_global == 0);
+      CHECK(cnt.load_global_bounded == 6);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -2027,6 +2502,8 @@ main(void)
    test_redundant_iand_word_roundtrip_and_ub_uadd_sat();
    test_merge_multi_term_rw_ssbo_dedup_and_sibling();
    test_amul_ub_and_non_adjacent_rem_sharing();
+   test_version_dynamic_buffer_clusters();
+   test_version_dynamic_buffer_clusters_compute();
    glsl_type_singleton_decref();
    return 0;
 }

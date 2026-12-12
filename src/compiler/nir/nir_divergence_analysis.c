@@ -438,6 +438,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_rt_conversion_pan:
    case nir_intrinsic_subgroup_barrier_index_intel:
    case nir_intrinsic_load_fs_meta_pco:
+   case nir_intrinsic_load_sysval_etna:
       is_divergent = false;
       break;
 
@@ -746,6 +747,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_nv:
    case nir_intrinsic_load_agx:
    case nir_intrinsic_load_global_pan:
+   case nir_intrinsic_load_etna:
    case nir_intrinsic_load_deref: {
       if (load_may_tear(state, instr)) {
          is_divergent = true;
@@ -874,6 +876,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_quad_vote_all:
    case nir_intrinsic_load_shared2_amd:
    case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_constant_etna:
    case nir_intrinsic_load_global_amd:
    case nir_intrinsic_load_uniform:
    case nir_intrinsic_load_constant:
@@ -944,6 +947,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_reg:
    case nir_intrinsic_load_constant_agx:
    case nir_intrinsic_load_texture_handle_agx:
+   case nir_intrinsic_load_bindless_texture_descriptor_etna:
    case nir_intrinsic_load_from_texture_handle_agx:
    case nir_intrinsic_load_vbo_base_agx:
    case nir_intrinsic_load_attrib_clamp_agx:
@@ -1117,6 +1121,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_global_atomic_pan:
    case nir_intrinsic_global_atomic_swap:
    case nir_intrinsic_global_atomic_swap_pan:
+   case nir_intrinsic_atomic_etna:
+   case nir_intrinsic_atomic_swap_etna:
    case nir_intrinsic_alpha_to_coverage:
    case nir_intrinsic_global_atomic_amd:
    case nir_intrinsic_global_atomic_agx:

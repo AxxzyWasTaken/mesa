@@ -6,6 +6,7 @@
  */
 #include "hk_cmd_pool.h"
 #include "asahi/lib/agx_bo.h"
+#include "asahi/lib/agx_device_aurora.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_va_runtime_hole.h"
 #include "drm-uapi/asahi_drm.h"
@@ -878,7 +879,15 @@ hk_cmd_pending_poll(struct hk_device *dev, struct hk_cmd_pending *p, bool wait)
       if (drmSyncobjExportSyncFile(dev->dev.fd, p->signals[i], &fd))
          return errno == EINVAL ? HK_PENDING_FAILED : HK_PENDING_BUSY;
 
+      /* A completed private Aurora signal has one payload. Ask for its
+       * status in the same call, since a chain head can hide cancellation.
+       */
+      struct sync_fence_info payload;
       struct sync_file_info info = {0};
+      if (dev->dev.aurora_v2) {
+         info.num_fences = 1;
+         info.sync_fence_info = (uintptr_t)&payload;
+      }
       int ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
       close(fd);
       if (ret || info.status == 0)
@@ -940,17 +949,18 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
-   /* The kernel stores any sticky VM error into vm_status_mirror before
-    * signalling that job's fence (hk_init_vm_status_mirror()). An acquire load
-    * after observing the reached timeline point guarantees every single-chunk
-    * submission up to `reached` completed without error, avoiding three
-    * syscalls (ExportSyncFile + SYNC_IOC_FILE_INFO + close) per retired
-    * submission. Any non-zero error word, lost device, or multi-chunk
-    * submission falls back to per-syncobj polling. */
+   /* A deferred KICK can fail without faulting its VM. Aurora clears
+    * deferred_ok before signalling that output. Read it after the point.
+    */
+   const struct agx_aurora_v2_state *aurora = dev->dev.aurora_v2;
    const bool vm_clean =
       dev->vm_status_mirror.word != NULL &&
+      !queue->drm.async_submit &&
       !vk_device_is_lost_no_report(&dev->vk) &&
-      __atomic_load_n(dev->vm_status_mirror.word, __ATOMIC_ACQUIRE) == 0;
+      __atomic_load_n(dev->vm_status_mirror.word, __ATOMIC_ACQUIRE) == 0 &&
+      (!aurora || (aurora->vm_status &&
+                   __atomic_load_n(&aurora->vm_status->deferred_ok,
+                                   __ATOMIC_ACQUIRE)));
 
    if (oldest->point <= reached)
       queue->cmd_stalled = 0;

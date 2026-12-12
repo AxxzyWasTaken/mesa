@@ -704,6 +704,9 @@ hk_check_status(struct vk_device *device)
          return vk_device_set_lost(&dev->vk, "GPU VM %u failed: %s",
                                     status.vm_id, strerror(-status.error));
    }
+   VkResult async_status = hk_device_check_async_fences(dev);
+   if (async_status != VK_SUCCESS)
+      return async_status;
    return vk_check_printf_status(&dev->vk, &dev->dev.printf);
 }
 
@@ -1252,6 +1255,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
+   simple_mtx_init(&dev->async_fences.lock, mtx_plain);
+   list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
    dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
       ? hk_gpu_waits_copy_sync_payloads
@@ -1524,6 +1529,7 @@ fail_dev:
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->async_fences.lock);
    goto fail_init;
 fail_fd:
    close(dev->dev.fd);
@@ -1587,6 +1593,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_device_finish(&dev->vk);
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->async_fences.lock);
 
    /* All submit workers/queues are gone. No command bytes can be handed to
     * a new recording during teardown. Kernel job pins retain failed work. */

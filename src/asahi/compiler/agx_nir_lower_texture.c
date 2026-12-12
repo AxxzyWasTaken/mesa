@@ -2046,8 +2046,12 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_bindless_image_load:
    case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_bindless_image_store: {
-      /* Legalize MSAA index */
-      nir_src_rewrite(&intr->src[2], nir_u2u16(b, intr->src[2].ssa));
+      /* Legalize MSAA index; non-multisample images ignore it and SPIR-V
+       * passes undef, which later AGX3 matchers expect folded to 0. */
+      nir_src_rewrite(&intr->src[2],
+                      nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS
+                         ? nir_u2u16(b, intr->src[2].ssa)
+                         : nir_imm_intN_t(b, 0, 16));
 
       /* AGX3's imgwci storage image store encoding requires 32-bit data
        * channels. Widen sub-32-bit values (such as lowp/mediump spilled MRT
@@ -2624,6 +2628,26 @@ lower_agx3d_runtime_offset(const nir_instr *instr, UNUSED const void *data)
  *  - non-gather runtime texel offsets (folded into normalized coordinates,
  *    scaled by the sampled mip level for explicit LOD)
  */
+/* Lower nir_tex_src_min_lod introduced after agx_nir_lower_agx3d_texture_early
+ * (e.g. by VK_EXT_image_view_min_lod eager or lazy twin lowering) to explicit
+ * LOD, since AGX3D does not encode hardware min_lod on implicit/biased/gradient
+ * samples. */
+bool
+agx_nir_lower_agx3d_min_lod(nir_shader *s)
+{
+   bool progress = false;
+
+   NIR_PASS(progress, s, nir_shader_tex_pass, lower_agx3d_implicit_min_lod,
+            nir_metadata_control_flow, NULL);
+
+   NIR_PASS(progress, s, nir_lower_tex,
+            &(nir_lower_tex_options){
+               .lower_txd_clamp = true,
+            });
+
+   return progress;
+}
+
 bool
 agx_nir_lower_agx3d_texture_early(nir_shader *s, bool support_lod_bias,
                                   bool sampler_has_lod_bias)

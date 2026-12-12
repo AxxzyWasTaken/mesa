@@ -1060,6 +1060,67 @@ TEST(AGX3SubgroupShuffle, UubUniformSharedAtomicXchg)
    ralloc_free(b.shader);
 }
 
+TEST(AGX3SubgroupShuffle, G18GUniformAtomicsComputeElectsAndFragmentStaysDirect)
+{
+   for (unsigned is_frag = 0; is_frag < 2; ++is_frag) {
+      SCOPED_TRACE(is_frag ? "fragment" : "compute");
+      nir_builder b = nir_builder_init_simple_shader(
+         is_frag ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE,
+         &agx_nir_options,
+         is_frag ? "g18g-uniform-atomic-frag" : "g18g-uniform-atomic-comp");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      if (!is_frag) {
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         b.shader->info.max_subgroup_size = 32;
+         b.shader->info.min_subgroup_size = 32;
+      }
+
+      nir_def *cnt_addr = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *old = nir_global_atomic(&b, 32, cnt_addr, nir_imm_int(&b, 1),
+                                       .atomic_op = nir_atomic_op_iadd);
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, old, 2));
+      nir_store_global(&b, old, nir_iadd(&b, out_addr, off), .align_mul = 4);
+
+      agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
+      struct agx_shader_key key = agx3c_key(true);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.reserved_preamble = 32;
+      struct agx_shader_part out = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+      EXPECT_NE(out.binary, nullptr);
+
+      bool saw_atomic = false;
+      bool saw_guarded_atomic = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_global_atomic ||
+                   intr->intrinsic == nir_intrinsic_global_atomic_agx) {
+                  saw_atomic = true;
+                  for (nir_cf_node *cf = block->cf_node.parent; cf;
+                       cf = cf->parent) {
+                     if (cf->type == nir_cf_node_if)
+                        saw_guarded_atomic = true;
+                  }
+               }
+            }
+         }
+      }
+      EXPECT_TRUE(saw_atomic);
+      EXPECT_EQ(saw_guarded_atomic, !is_frag);
+
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 struct agx3b_decoded_counts {
    unsigned instrs;
    unsigned srediadd;
@@ -1719,6 +1780,25 @@ TEST(Agx3cSubgroupReduce, JumpTerminatedProdBlockRefused)
    EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader));
    nir_validate_shader(b.shader, "jump-terminated prod if");
    ralloc_free(b.shader);
+}
+
+TEST(Agx3cSubgroupReduce, G18GSharedTreeReduceEliminatesSharedMemory)
+{
+   for (unsigned wg : {32u, 64u}) {
+      SCOPED_TRACE(wg);
+      nir_builder e2e = build_tree_reduction(wg, false, false, false, false, false);
+      agx_preprocess_nir_g18g(e2e.shader);
+      struct agx_shader_key key = agx3c_key(true);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      if (wg == 32u)
+         EXPECT_EQ(part.info.local_size, 0u);
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(e2e.shader);
+   }
 }
 
 } /* namespace */

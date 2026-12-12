@@ -126,6 +126,22 @@ k_relabelled(struct glsl_cmat_description desc)
    return cmatk.active && k_relabel_candidate(desc);
 }
 
+/* Whether the shader agx_nir_lower_cmat() is lowering targets hardware
+ * without the 16x16 GEMM, where a 16x16 matrix is four 8x8 tiles
+ * (layout_16_tiled) multiplied with the 8x8 matmad. Set only while that
+ * shader is lowered; the other passes only run where the GEMM exists.
+ */
+static _Thread_local bool tiled16;
+
+/* Whether the matrix's elements are placed by its layout table alone
+ * (layout_coord()), not by the closed forms of matrix_row()/matrix_col().
+ */
+static bool
+layout_from_table(struct glsl_cmat_description desc)
+{
+   return k_relabelled(desc) || (tiled16 && desc.rows == 16);
+}
+
 /* Whether a K-relabelled B operand is kept in the register layout a 16x16
  * GEMM with transpose_b reads (layout_16_btk), where K is placed as in A.
  */
@@ -147,7 +163,7 @@ static nir_def *
 matrix_row(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
-   if (k_relabelled(desc))
+   if (layout_from_table(desc))
       return layout_coord(b, matrix_layout(desc), lane, element, false);
    if (desc.rows == 16) {
       nir_def *base = nir_ior(b, nir_iand_imm(b, lane, 6),
@@ -162,7 +178,7 @@ static nir_def *
 matrix_col(nir_builder *b, nir_def *lane,
            struct glsl_cmat_description desc, unsigned element)
 {
-   if (k_relabelled(desc))
+   if (layout_from_table(desc))
       return layout_coord(b, matrix_layout(desc), lane, element, true);
    if (desc.cols == 16) {
       if (desc.use == GLSL_CMAT_USE_A) {
@@ -186,9 +202,9 @@ matrix_col(nir_builder *b, nir_def *lane,
 /* Where a matrix's elements are: bit i of an element's index within its lane
  * and bit j of its lane's subgroup invocation each hold one bit of its row
  * (ROW(k)) or of its column (COL(k)), as matrix_row() and matrix_col() place
- * them. The accumulator and B layouts of a 16x16 matrix are the same; A
- * differs only in where its column bits are. All uses of an 8x8 matrix share
- * one layout.
+ * them. The accumulator and B layouts of a 16x16 GEMM matrix are the same;
+ * A differs only in where its column bits are. All uses of an 8x8 matrix, and
+ * of a 16x16 one without the GEMM (layout_16_tiled), share one layout.
  */
 #define ROW(k)       (k)
 #define COL(k)       (8 + (k))
@@ -240,6 +256,14 @@ static const struct cmat_layout layout_16_btk = {
 static const struct cmat_layout layout_8 = {
    1, {COL(0)}, {COL(1), ROW(0), ROW(1), COL(2), ROW(2)},
 };
+/* A 16x16 matrix without the GEMM (tiled16): tile (ROW(3), COL(3)) is an 8x8
+ * matrix in layout_8's lanes, held in elements 2 ROW(3) + 4 COL(3) and the
+ * next, the two registers an 8x8 matmad takes. All uses share it, so a 16x16
+ * product is eight 8x8 ones on whole tiles, with no exchange between lanes.
+ */
+static const struct cmat_layout layout_16_tiled = {
+   3, {COL(0), ROW(3), COL(3)}, {COL(1), ROW(0), ROW(1), COL(2), ROW(2)},
+};
 
 static const struct cmat_layout *
 matrix_layout(struct glsl_cmat_description desc)
@@ -247,6 +271,8 @@ matrix_layout(struct glsl_cmat_description desc)
    assert((desc.rows == 8 || desc.rows == 16) && desc.cols == desc.rows);
    if (desc.rows == 8)
       return &layout_8;
+   if (tiled16)
+      return &layout_16_tiled;
    if (k_relabelled(desc)) {
       if (desc.use == GLSL_CMAT_USE_A)
          return &layout_16_ak;
@@ -556,7 +582,7 @@ convert_matrix_value(nir_builder *b, nir_def *value,
    return nir_build_alu1(b, op, value);
 }
 
-/* The run of a lane's elements along memory of a K-relabelled layout: the
+/* The run of a lane's elements along memory of a layout_from_table() one: the
  * element bit that holds bit 0 of the coordinate memory runs along, and the
  * next one if it holds bit 1, as `width` elements `step` apart.
  */
@@ -686,6 +712,30 @@ pack_8x8_to_2x32(nir_builder *b, nir_def *v)
    return nir_vec2(b, w[0], w[1]);
 }
 
+/* A 16x16 product in layout_16_tiled: C(i, j) += A(i, k) B(k, j) over the
+ * tiles, one 8x8 matmad each, summed over k in order.
+ */
+static nir_def *
+tiled_muladd(nir_builder *b, nir_def *a, nir_def *bb, nir_def *c,
+             nir_alu_type src_type, nir_alu_type src_type2)
+{
+   nir_def *out[8];
+   for (unsigned i = 0; i < 2; ++i) {
+      for (unsigned j = 0; j < 2; ++j) {
+         nir_def *acc = nir_channels(b, c, 3u << (2 * i + 4 * j));
+         for (unsigned k = 0; k < 2; ++k) {
+            acc = nir_cmat_muladd_agx(
+               b, nir_channels(b, a, 3u << (2 * i + 4 * k)),
+               nir_channels(b, bb, 3u << (2 * k + 4 * j)), acc,
+               .src_type = src_type, .src_type2 = src_type2);
+         }
+         out[2 * i + 4 * j] = nir_channel(b, acc, 0);
+         out[2 * i + 4 * j + 1] = nir_channel(b, acc, 1);
+      }
+   }
+   return nir_vec(b, out, 8);
+}
+
 static bool
 lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                    bool native_f16_accum8, bool widen_bf16_inputs,
@@ -723,7 +773,8 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * is relabelled.
        */
       const bool alternate = desc.rows == 16 && row_major &&
-                             desc.use == GLSL_CMAT_USE_A && !k_relabelled(desc);
+                             desc.use == GLSL_CMAT_USE_A &&
+                             !layout_from_table(desc);
       unsigned width = desc.rows == 8 ? (row_major ? 2 : 1)
          : (!row_major ? 2 : desc.use == GLSL_CMAT_USE_A ? 1 : 4);
       unsigned component_step = desc.rows == 16 && !row_major ? 4 : 1;
@@ -734,9 +785,10 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * layout. The runs start a multiple of their length into a row
        * (column), and coopMatLoad's pointer and stride are aligned to 16
        * bytes, so each run is aligned to its size, as the loop below already
-       * takes for a row-major B in the usual layout.
+       * takes for a row-major B in the usual layout. layout_16_tiled loads
+       * pairs of a row like layout_8 does.
        */
-      if (k_relabelled(desc))
+      if (layout_from_table(desc))
          layout_run(matrix_layout(desc), row_major, &width, &component_step);
       /* With robust storage buffer access, keep every SSBO load/store scalar
        * in the matrix element type so nir_lower_explicit_io bounds-checks each
@@ -854,7 +906,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          matrix_desc(intr->src[0]).element_type, signed_mask & NIR_CMAT_RESULT_SIGNED);
       const unsigned rows = matrix_desc(intr->src[1]).rows;
       if (input == GLSL_TYPE_INT8 || input == GLSL_TYPE_UINT8) {
-         assert(rows == 16 &&
+         assert(rows == 16 && !tiled16 &&
                 (input_b == GLSL_TYPE_INT8 || input_b == GLSL_TYPE_UINT8) &&
                 (accum == GLSL_TYPE_INT || accum == GLSL_TYPE_UINT) &&
                 result == accum &&
@@ -887,15 +939,18 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          b->fp_math_ctrl = nir_fp_fast_math;
          input_b = GLSL_TYPE_FLOAT16;
       }
+      /* Whether the product is made of 8x8 matmads: an 8x8 one, or a 16x16
+       * one in tiles (tiled16). */
+      const bool mma8 = rows == 8 || tiled16;
       /* 8x8 matmad has a single input-type field, so mixed A/B types
        * cannot be encoded. f16 and bf16 both widen to f32 exactly;
        * promote both operands to f32 and use that form. 16x16 gemm
        * keeps mixed f16/bf16 (it has separate type fields). */
-      const bool mixed_8x8 = rows == 8 && input != input_b;
+      const bool mixed_8x8 = mma8 && input != input_b;
       assert((input == GLSL_TYPE_FLOAT16 || input == GLSL_TYPE_BFLOAT16 ||
-              (input == GLSL_TYPE_FLOAT && rows == 8)) &&
+              (input == GLSL_TYPE_FLOAT && mma8)) &&
              (input_b == GLSL_TYPE_FLOAT16 || input_b == GLSL_TYPE_BFLOAT16 ||
-              (input_b == GLSL_TYPE_FLOAT && rows == 8)) &&
+              (input_b == GLSL_TYPE_FLOAT && mma8)) &&
              (input_b == input || mixed_8x8 ||
               (rows == 16 &&
                 ((input == GLSL_TYPE_FLOAT16 && input_b == GLSL_TYPE_BFLOAT16) ||
@@ -904,7 +959,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
               accum == GLSL_TYPE_BFLOAT16 || accum == GLSL_TYPE_FLOAT_E4M3FN ||
               accum == GLSL_TYPE_FLOAT_E5M2) && result == accum);
       const bool widen_bf16 =
-         widen_bf16_inputs && rows == 8 &&
+         widen_bf16_inputs && mma8 &&
          (input == GLSL_TYPE_BFLOAT16 || input_b == GLSL_TYPE_BFLOAT16);
       if (mixed_8x8 || widen_bf16) {
          a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT, false);
@@ -919,20 +974,25 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       b->fp_math_ctrl = nir_fp_exact;
       /* AGX2's simd_matrix_fmadd16 and AGX3B's f16matmad8x8 take an f16
        * accumulator as it is */
-      const bool native = native_f16_accum8 && rows == 8 &&
+      const bool native = native_f16_accum8 && mma8 &&
                           input == GLSL_TYPE_FLOAT16 &&
                           input_b == GLSL_TYPE_FLOAT16 &&
                           accum == GLSL_TYPE_FLOAT16;
       nir_def *c = load_matrix(b, intr->src[3]);
       if (!native)
          c = convert_matrix_value(b, c, accum, GLSL_TYPE_FLOAT, false);
-      nir_def *value = nir_cmat_muladd_agx(b, a, bb, c, .src_type =
+      const nir_alu_type src_type =
          input == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
-         input == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
-         .src_type2 = input_b == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
-         input_b == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16,
-         .saturate = b_transposed(matrix_desc(intr->src[2]))
-                        ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0);
+         input == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16;
+      const nir_alu_type src_type2 =
+         input_b == GLSL_TYPE_BFLOAT16 ? nir_type_uint16 :
+         input_b == GLSL_TYPE_FLOAT ? nir_type_float32 : nir_type_float16;
+      nir_def *value = rows == 16 && tiled16
+         ? tiled_muladd(b, a, bb, c, src_type, src_type2)
+         : nir_cmat_muladd_agx(b, a, bb, c, .src_type = src_type,
+                               .src_type2 = src_type2,
+                               .saturate = b_transposed(matrix_desc(intr->src[2]))
+                                              ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0);
       if (!native)
          value = convert_matrix_value(b, value, GLSL_TYPE_FLOAT, result, false);
       store_matrix(b, intr->src[0], value);
@@ -1022,14 +1082,18 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
    return true;
 }
 
+/* gemm16: whether the hardware has the 16x16 GEMM; without it a 16x16 matrix
+ * is four 8x8 tiles (tiled16).
+ */
 bool
 agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
-                   bool widen_bf16_inputs, bool robust_ssbo)
+                   bool widen_bf16_inputs, bool gemm16, bool robust_ssbo)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
    bool b_bt = false;
-   cmatk.active = !(agx_get_compiler_debug() & AGX_DBG_NOCMATK) &&
+   tiled16 = !gemm16;
+   cmatk.active = gemm16 && !(agx_get_compiler_debug() & AGX_DBG_NOCMATK) &&
                   k_relabel_legal(nir, &b_bt);
    cmatk.b_transposed = cmatk.active && b_bt;
    struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
@@ -1048,6 +1112,7 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
    }
    cmatk.active = false;
    cmatk.b_transposed = false;
+   tiled16 = false;
    _mesa_hash_table_destroy(types, NULL);
    return true;
 }

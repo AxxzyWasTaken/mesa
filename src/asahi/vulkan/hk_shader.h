@@ -1168,14 +1168,7 @@ hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage)
 static inline bool
 hk_g17p_native_cprog_qualified(const struct agx_shader_info *info)
 {
-   return info->has_preamble && info->preamble_size &&
-          info->agx3_preamble_staging_known && info->nr_preamble_gprs &&
-          info->nr_preamble_gprs <= 256 &&
-          (info->preamble_scratch_size ==
-              info->agx3_preamble_inputs.storage_bytes ||
-           agx3_cprog_static_spill_info_valid(info)) &&
-          (!!info->agx3_preamble_inputs.count ==
-           info->agx3_preamble_tps_inputs);
+   return agx3_native_cprog_qualified(info);
 }
 
 /* Whether a compiled compute shader's constant program (preamble) satisfies
@@ -1500,6 +1493,9 @@ bool hk_nir_share_bound_limits(nir_shader *nir);
 bool hk_nir_g16_merge_bounded_loads(
    nir_shader *nir, VkPipelineRobustnessBufferBehaviorEXT ssbo_robust,
    VkPipelineRobustnessBufferBehaviorEXT ubo_robust);
+
+/* Clamp shader-written FRAG_RESULT_DEPTH to root fs_depth_clamp, preserving NaN. */
+bool hk_nir_clamp_frag_depth(nir_shader *nir);
 
 /* Lazily compile and cache the 1-thread compute shader for a hoistable AGX3
  * vertex preamble. Returns NULL if the vertex shader has no hoistable preamble

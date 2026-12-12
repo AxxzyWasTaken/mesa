@@ -3732,9 +3732,9 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3C)
       enum agx_round round;
       bool expect_fold;
    } cases[] = {
-      /* Positive cases: AGX3C (non-AGX3D) U8_TO_F f32, S8_TO_F f16/f32, and
-       * U16_TO_F f32 with exact 0xff mask; AGX3B preserves exact-0xff #657
-       * U8_TO_F/U16_TO_F f32 folds */
+      /* Positive cases: AGX3C (including AGX3D/G18G) U8_TO_F f32, S8_TO_F
+       * f16/f32, and U16_TO_F f32 with exact 0xff mask; AGX3B preserves
+       * exact-0xff #657 U8_TO_F/U16_TO_F f32 folds */
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
@@ -3743,6 +3743,14 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3C)
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
+       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
+       AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U8_TO_F,
@@ -3750,20 +3758,24 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3C)
       /* Wider mask still preserves low 8 bits for native byte converts on AGX3B/AGX3C */
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, true},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
        AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, true},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_S8_TO_F, AGX_CONVERT_S8_TO_F,
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, true},
-      /* Negative cases: U8_TO_F f16, U16_TO_F with >8-bit mask, AGX3D,
+      /* Negative cases: U8_TO_F f16, U16_TO_F with >8-bit mask,
        * narrow mask, sat/round */
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
+       AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U16_TO_F,
        AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, false},
-      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
-       AGX_SIZE_32, 0xff, false, AGX_ROUND_RTE, false},
+      {AGX_ISA_ENCODING_AGX3C, true, AGX_CONVERT_U16_TO_F, AGX_CONVERT_U16_TO_F,
+       AGX_SIZE_32, 0x3ff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3B, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,
        AGX_SIZE_16, 0xff, false, AGX_ROUND_RTE, false},
       {AGX_ISA_ENCODING_AGX3C, false, AGX_CONVERT_U8_TO_F, AGX_CONVERT_U8_TO_F,

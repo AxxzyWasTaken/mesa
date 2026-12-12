@@ -357,11 +357,13 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
                 peeked.type == AGX_INDEX_UNIFORM ||
                 peeked.type == AGX_INDEX_IMMEDIATE)
                other = peeked;
+            /* Native agx3_falu_add_mod_runtime accepts a plain f16 GPR
+             * alongside an f32 GPR with optional .abs/.neg. */
             allow_agx3b_fadd_gpr =
                (other.type == AGX_INDEX_NORMAL ||
                 other.type == AGX_INDEX_REGISTER) &&
                !other.memory && other.size == AGX_SIZE_32 &&
-               agx_channels(other) == 1 && !other.abs && !other.neg;
+               agx_channels(other) == 1;
          }
          if (!allow_half_uniform && !allow_agx3b_ffma_gpr &&
              !allow_agx3b_fmul_gpr && !allow_agx3b_fadd_gpr)
@@ -642,8 +644,7 @@ agx_optimizer_convert_u8(agx_context *ctx, agx_instr **defs, agx_instr *I)
       return;
 
    const bool is_agx2 = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2;
-   const bool is_agx3 =
-      agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d;
+   const bool is_agx3 = agx_isa_is_agx3(ctx->key->dev.encoding);
    if (!is_agx2 && !is_agx3)
       return;
 
@@ -988,6 +989,12 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (((I->op == AGX_OPCODE_DEVICE_LOAD && s == 1) ||
            (I->op == AGX_OPCODE_DEVICE_STORE && s == 2)) &&
           !device_immediate_index_fits(I, def->imm))
+         continue;
+      /* An AGX3 device atomic takes an immediate 32-bit element index only as
+       * its signed 16-bit byte displacement; past that it needs a register. */
+      if (I->op == AGX_OPCODE_ATOMIC && s == 2 && ctx->key &&
+          agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          ((uint64_t)def->imm << 2) > INT16_MAX)
          continue;
       if (I->op == AGX_OPCODE_SPLIT)
          continue;
@@ -2311,10 +2318,12 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    }
 
    /* Likewise for a quad ballot, whose witnessed register form takes a 16-bit
-    * predicate. */
+    * predicate (AGX3B and G18G; non-G18G AGX3C encodes boolean immediates
+    * directly via agx3_subgroup_encode_quad_ballot_imm()). */
    if (I->op == AGX_OPCODE_QUAD_BALLOT && ctx->key &&
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-      I->src[0].type == AGX_INDEX_IMMEDIATE) {
+       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+        agx_is_g18g(&ctx->key->dev)) &&
+       I->src[0].type == AGX_INDEX_IMMEDIATE) {
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
       agx_index predicate = agx_temp(ctx, AGX_SIZE_16);
       agx_mov_imm_to(&b, predicate, I->src[0].value);

@@ -249,6 +249,16 @@ agx_vm_status_word(struct agx_device *dev)
    return dev->aurora_v2 ? agx_aurora_v2_vm_status_word(dev) : NULL;
 }
 
+/* Whether compute commands may carry shader-context scratch and intersection
+ * tables: on the native path, where the kernel's own driver takes them with
+ * every compute command, and on drm/aurora where it reports
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY. */
+bool
+agx_compute_ray_query(const struct agx_device *dev)
+{
+   return !dev->aurora_v2 || agx_aurora_v2_compute_ray_query(dev);
+}
+
 static int
 agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                 uint32_t count)
@@ -1963,17 +1973,27 @@ agx_create_command_queue_with_render_scs(struct agx_device *dev,
 }
 
 uint32_t
-agx_create_async_command_queue(struct agx_device *dev,
-                               enum drm_asahi_priority priority, bool *async)
+agx_create_async_command_queue_with_render_scs(
+   struct agx_device *dev, enum drm_asahi_priority priority,
+   const uint64_t layouts[2], bool *async)
 {
-   const uint64_t layouts[2] = {0};
    const bool offered = dev->params.features & DRM_ASAHI_FEATURE_ASYNC_SUBMIT;
    uint32_t flags = 0;
    const uint32_t id =
       agx_create_queue(dev, priority, layouts,
                        offered ? DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT : 0, &flags);
-   *async = id != UINT32_MAX && (flags & DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
+   if (async)
+      *async = id != UINT32_MAX && (flags & DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
    return id;
+}
+
+uint32_t
+agx_create_async_command_queue(struct agx_device *dev,
+                               enum drm_asahi_priority priority, bool *async)
+{
+   const uint64_t layouts[2] = {0};
+   return agx_create_async_command_queue_with_render_scs(dev, priority, layouts,
+                                                         async);
 }
 
 int

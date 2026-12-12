@@ -183,6 +183,7 @@ bool agx_nir_lower_g17p_texture_early(struct nir_shader *s,
 bool agx_nir_lower_agx3d_texture_early(struct nir_shader *s,
                                       bool support_lod_bias,
                                       bool sampler_has_lod_bias);
+bool agx_nir_lower_agx3d_min_lod(struct nir_shader *s);
 bool agx_nir_lower_texture(struct nir_shader *s);
 /* G18G (M6) shares the G17G family's Gen10 descriptors, but keeps the texture
  * lowering forms the J873 GL 4.6 campaign qualified. A G18G caller ORs this
@@ -443,7 +444,8 @@ struct nir_def *agx_nir_fma_rte_fixup(struct nir_builder *b, struct nir_def *a,
                                     struct nir_def *c, struct nir_def *z,
                                     struct nir_def *native);
 bool agx_nir_lower_cmat(struct nir_shader *s, bool native_f16_accum8,
-                        bool widen_bf16_inputs, bool robust_ssbo);
+                        bool widen_bf16_inputs, bool gemm16,
+                        bool robust_ssbo);
 bool agx_nir_lower_cmat_sw(struct nir_shader *s, bool robust_ssbo);
 bool agx_nir_lower_cmat_calls(struct nir_shader *s);
 bool agx_nir_cmat_supported(struct nir_shader *s);

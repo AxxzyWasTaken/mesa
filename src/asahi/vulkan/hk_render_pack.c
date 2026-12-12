@@ -596,8 +596,25 @@ hk_render_pack_pre_cs_refusal(
       }
    }
 
-   if (bs_pre->stats.calls == 0)
+   if (bs_pre->stats.calls == 0 &&
+       bs_pre->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM)) {
+      /* Driver pre-graphics compute (e.g. robust-index or indirect draw prep)
+       * reads application buffers before VDM runs. It may hoist past earlier
+       * attachment-only renders (even when their heap shares HK_SYNC_GFX_MEM),
+       * but not past an earlier render that wrote memory, or when a barrier
+       * ordered an earlier render before pre-rasterization work. */
+      if (state->writes_memory)
+         return "pre-graphics after memory write";
+      const uint8_t non_att_vdm = run_vdm_kinds & ~HK_SYNC_GFX;
+      if ((bs_pre->sync.dep[HK_SYNC_VDM].prior & non_att_vdm) ||
+          (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & non_att_vdm))
+         return "pre-graphics depends on render";
+      u_foreach_bit(k, bs_pre->sync.kind) {
+         if (run_vdm_tail_req[k] & run_vdm_kinds)
+            return "pre-graphics ordered after render";
+      }
       return NULL;
+   }
 
    /* Hoisting an API compute stream ahead of earlier render members in this
     * packed run requires that earlier members only wrote attachments (no

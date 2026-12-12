@@ -7595,9 +7595,9 @@ TEST(NativeForms, CooperativeMatrixDefaultsFollowTheImplementedEncoding)
       EXPECT_TRUE(agx_chip_cooperative_matrix_supported(chip));
    }
 
-   /* M5 has the AGX3C path; G18G has no cooperative-matrix implementation. */
+   /* M5 has the AGX3C path; G18G has the AGX3D 8x8 matmad path. */
    EXPECT_TRUE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G17G));
-   EXPECT_FALSE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G18G));
+   EXPECT_TRUE(agx_chip_cooperative_matrix_supported(AGX_CHIP_G18G));
 }
 
 /* An AGX3B 2D-array comparison keeps a nonzero constant level or bias in a
@@ -9334,7 +9334,13 @@ TEST(NativeForms, Agx3bMixedFloatModifierFoldingOrder)
             has_half |= alu->src[s].size == AGX_SIZE_16;
             has_mod |= alu->src[s].abs || alu->src[s].neg;
          }
-         EXPECT_FALSE(has_half && has_mod);
+         if (op_idx == 1) {
+            /* AGX3B FADD natively encodes plain f16 + modified f32 via
+             * agx3_falu_add_mod_runtime regardless of operand order. */
+            EXPECT_TRUE(has_half && has_mod);
+         } else {
+            EXPECT_FALSE(has_half && has_mod);
+         }
          ralloc_free(mem);
       }
    }
@@ -9997,6 +10003,171 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
       EXPECT_EQ(loads[0].byte_off, 128u);
       EXPECT_EQ(loads[1].byte_off, 192u);
       EXPECT_EQ(loads[2].byte_off, 0u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* 16-bit BFI/BFEIL with an immediate value operand (such as `1u16 << count`
+ * from 16-bit bitfield mask generation) must materialize src[1] before RA
+ * whenever the target encoding does not match the scalar-half `1 << count32`
+ * immediate-one form. On G18G, half shifts subdivide the shift count to
+ * AGX_SIZE_16 and pack via agx3_alu_{sll,srl}_reg_g18g, which requires a
+ * register value operand. */
+TEST(AGX3NativeFormRegressions, Materialize16BitShiftImmediateSrc1)
+{
+   /* 1. G18G all-half BFI(0, #1, h) and BFEIL(0, #0xffff, h) materialize src[1]. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+
+      agx_index count = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_instr *shl = agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                  agx_immediate(0), agx_immediate(1), count, 0);
+      agx_instr *shr = agx_bfeil_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                    agx_immediate(0), agx_immediate(0xffff),
+                                    count, 0);
+      agx_unit_test(b, shl->dest[0]);
+      agx_unit_test(b, shr->dest[0]);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_EQ(shl->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shl->src[1].size, AGX_SIZE_16);
+      EXPECT_EQ(shr->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shr->src[1].size, AGX_SIZE_16);
+      ralloc_free(mem);
+   }
+
+   /* 2. G17P and G17G preserve immediate #1 for `1u16 << count32`
+    * (agx3_alu_sll_one_{reg32,m5}), while materializing other 16-bit
+    * immediates and BFEIL. */
+   for (bool g17g : {false, true}) {
+      SCOPED_TRACE(g17g ? "g17g" : "g17p");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding =
+         g17g ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = g17g ? AGX_CHIP_G17G : AGX_CHIP_G17P;
+      b->shader->key = &key;
+
+      agx_index count32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_instr *shl_one = agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                      agx_immediate(0), agx_immediate(1),
+                                      count32, 0);
+      agx_instr *shl_three = agx_bfi_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                        agx_immediate(0), agx_immediate(3),
+                                        count32, 0);
+      agx_instr *shr_mask = agx_bfeil_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                         agx_immediate(0),
+                                         agx_immediate(0xffff), count32, 0);
+      agx_unit_test(b, shl_one->dest[0]);
+      agx_unit_test(b, shl_three->dest[0]);
+      agx_unit_test(b, shr_mask->dest[0]);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      EXPECT_EQ(shl_one->src[1].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(shl_one->src[1].value, 1u);
+      EXPECT_EQ(shl_three->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shl_three->src[1].size, AGX_SIZE_16);
+      EXPECT_EQ(shr_mask->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(shr_mask->src[1].size, AGX_SIZE_16);
+      ralloc_free(mem);
+   }
+
+   /* 3. End-to-end G18G NIR compute shader compiling 16-bit `1u16 << count`
+    * and `0xffffu16 >> count` through packing and AGX3D transcoding. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g imm16 shift");
+      b.shader->info.workgroup_size[0] = 64;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cnt = _nir_build_load_agx(
+         &b, 1, 32, base, gid,
+         {.access = ACCESS_CAN_REORDER, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+      nir_def *shl = nir_ishl(&b, nir_imm_intN_t(&b, 1, 16), cnt);
+      nir_def *shr = nir_ushr(&b, nir_imm_intN_t(&b, 0xffff, 16), cnt);
+      nir_def *out = nir_u2u32(&b, nir_ixor(&b, shl, shr));
+      _nir_build_store_agx(
+         &b, out, base, gid,
+         {.access = ACCESS_COHERENT, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+
+      agx_preprocess_nir_m5(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.reserved_preamble = 8;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.main_size, 0u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NativeForms, G18GSecondaryFragmentLayerIdUsesBackgroundSR)
+{
+   for (bool secondary : {true, false}) {
+      SCOPED_TRACE(secondary);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g_frag_layer_id");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *layer = nir_u2u32(&b, nir_load_layer_id(&b));
+      nir_store_global(&b, layer, base, .align_mul = 4);
+      agx_preprocess_nir_m5(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.emit_agx3d = true;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.no_preamble = true;
+      key.secondary = secondary;
+      key.g17p_emrt = false;
+      key.fs.nr_samples = 2;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+
+      const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+      unsigned off = 0;
+      bool saw_bg_layer_sr = false;
+      bool saw_grid_z_sr = false;
+      while (off < part.info.main_size) {
+         const int len =
+            agx3d_instr_length(code + off, part.info.main_size - off, NULL);
+         ASSERT_GT(len, 0) << "failed to step AGX3D instruction at " << off;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3d_table, code + off, (unsigned)len,
+                         AGX3_MN_rld, f) >= 0) {
+            if (f[21] == 12)
+               saw_bg_layer_sr = true;
+            else if (f[21] == 28)
+               saw_grid_z_sr = true;
+         }
+         off += (unsigned)len;
+      }
+
+      if (secondary) {
+         EXPECT_TRUE(saw_bg_layer_sr);
+         EXPECT_FALSE(saw_grid_z_sr);
+      } else {
+         EXPECT_FALSE(saw_bg_layer_sr);
+         EXPECT_TRUE(saw_grid_z_sr);
+      }
 
       free(part.binary);
       ralloc_free(b.shader);

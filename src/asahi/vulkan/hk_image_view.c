@@ -255,7 +255,7 @@ hk_image_view_can_raw32_bg(const struct hk_device *dev,
    const struct ail_layout *layout = &image->planes[image_plane].layout;
    const struct hk_3d denom = view_denominator(view);
 
-   return agx_chip_native_or_m5(dev->dev.chip) && !layout->compressed &&
+   return agx_chip_agx3_path(dev->dev.chip) && !layout->compressed &&
           view->vk.image->samples == 1 &&
           format_for_plane(view, view_plane) == PIPE_FORMAT_R11G11B10_FLOAT &&
           denom.x == 1 && denom.y == 1;
@@ -1182,7 +1182,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                view->planes[p].emrt_pbe_valid = pack_pbe(
                   dev, view, p, HK_DESC_USAGE_EMRT, &view->planes[p].emrt_pbe,
                   &view->planes[p].emrt_atomic_sw, NULL);
-               if (agx_chip_native_or_m5(dev->dev.chip) &&
+               if (agx_chip_agx3_path(dev->dev.chip) &&
                    (view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
                    view->planes[p].emrt_pbe_valid) {
                   const struct ail_layout *layout =

@@ -134,6 +134,40 @@ test_pass_type_selection(void)
    CHECK(opq == 0x0f);
 }
 
+static void
+test_mrt_cutout_coverage(void)
+{
+   const bool order =
+      hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 1, 5, false);
+   CHECK(order);
+   CHECK(hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 1, 2, false));
+   CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 1, 1, false));
+   CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 4, 5, false));
+   CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17S, 1, 5, true));
+   CHECK(!hk_mrt_needs_ordered_punch_through(AGX_CHIP_G17P, 1, 5, false));
+
+   /* The background stays opaque. A cutout with the same export mask must
+    * commit that background before discarding any of its own fragments.
+    */
+   uint8_t opq = 0;
+   CHECK(hk_partial_mrt_hsr_select_pass_type(AGX_PASS_TYPE_OPAQUE, false, false,
+                                             false, false, order, 0x1f, 0,
+                                             &opq) == AGX_PASS_TYPE_OPAQUE);
+   CHECK(opq == 0x1f);
+   CHECK(hk_partial_mrt_hsr_select_pass_type(
+            AGX_PASS_TYPE_PUNCH_THROUGH, false, false, false, false, order,
+            0x1f, 0x1f, &opq) == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+   CHECK(opq == 0);
+
+   /* A partial draw eligible for promotion needs the same ordering. */
+   opq = 0x0f;
+   CHECK(hk_partial_mrt_hsr_select_pass_type(
+            AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH, true, false, false, false,
+            order, 0x0f, 0x0f,
+            &opq) == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH);
+   CHECK(opq == 0);
+}
+
 static unsigned
 count_tile_stores(const nir_shader *s)
 {
@@ -357,6 +391,7 @@ main(void)
 {
    test_classify_clear_value();
    test_pass_type_selection();
+   test_mrt_cutout_coverage();
    test_epilog_clear_fill_nir();
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

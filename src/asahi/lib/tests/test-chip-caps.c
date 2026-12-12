@@ -266,33 +266,36 @@ test_cdm_pure_ssbo_weak(void)
    }
 }
 
-/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G17C where render-start USC cache
- * invalidate elision across clean ordered renders has been hardware-qualified;
- * other M5 chips stay unconditionally invalidated until verified. */
+/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G17G, G17S, and G17C where
+ * render-start USC cache invalidate elision across clean ordered renders has
+ * been hardware-qualified; other M5 chips stay unconditionally invalidated
+ * until verified. */
 static void
 test_vdm_usc_inval_elide(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VDM_USC_INVAL_ELIDE) ==
-                    (c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
+                     c == AGX_CHIP_G17C),
                  c);
    }
 }
 
-/* shaderSharedInt64Atomics is exposed on both AGX3 paths: native AGX3 (G15G,
- * G15S, G15C, G16G, G17P), the M5 parts and G18G. */
+/* shaderSharedInt64Atomics is exposed on both AGX3 paths (native AGX3, M5,
+ * and G18G) and G13G (M1). */
 static void
 test_shared_int64_atomics(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_shared_int64_atomics(c) ==
-                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-                     c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
-                     c == AGX_CHIP_G17D || c == AGX_CHIP_G18G),
+                    (c == AGX_CHIP_G13G || c == AGX_CHIP_G15G ||
+                     c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
+                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
+                     c == AGX_CHIP_G17C || c == AGX_CHIP_G17D ||
+                     c == AGX_CHIP_G18G),
                  c);
    }
 }

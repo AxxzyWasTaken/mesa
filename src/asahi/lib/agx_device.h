@@ -685,9 +685,12 @@ uint32_t agx_create_command_queue_with_render_scs(struct agx_device *dev,
    enum drm_asahi_priority priority, const uint64_t layouts[2]);
 /* As agx_create_command_queue(), but submissions with output syncs may return
  * before they retire where the kernel offers that
- * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT); *async says whether the queue does.
- * The caller waits for those outputs before it reads anything the
- * submissions write. */
+ * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT); *async (when non-NULL) says whether
+ * the queue does. The caller waits for those outputs before it reads anything
+ * the submissions write. */
+uint32_t agx_create_async_command_queue_with_render_scs(
+   struct agx_device *dev, enum drm_asahi_priority priority,
+   const uint64_t layouts[2], bool *async);
 uint32_t agx_create_async_command_queue(struct agx_device *dev,
                                         enum drm_asahi_priority priority,
                                         bool *async);
@@ -695,6 +698,7 @@ int agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id);
 bool agx_probe_high_priority(struct agx_device *dev);
 bool agx_device_vm_failed(struct agx_device *dev);
 const int32_t *agx_vm_status_word(struct agx_device *dev);
+bool agx_compute_ray_query(const struct agx_device *dev);
 
 int agx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd);
 int agx_export_sync_file(struct agx_device *dev, struct agx_bo *bo);

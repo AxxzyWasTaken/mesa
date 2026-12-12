@@ -5,6 +5,7 @@
 
 #include "hk_drm_render_core.h"
 
+#include <assert.h>
 #include <string.h>
 
 #define HK_DRM_GPU_VA_LIMIT (UINT64_C(1) << 48)
@@ -150,8 +151,9 @@ hk_drm_render_command_size(bool native, bool exact_prior)
 }
 
 bool
-hk_drm_compute_command_g18_pack(
+hk_drm_compute_command_g18_pack_priors(
    uint64_t kernel_features, const struct drm_asahi_cmd_compute *base,
+   uint64_t prior_vdm, uint64_t prior_cdm,
    const struct drm_asahi_g18_compute_resources *resources,
    struct drm_asahi_cmd_compute_g18 *out, uint16_t *size_out)
 {
@@ -164,6 +166,10 @@ hk_drm_compute_command_g18_pack(
    memset(&staged, 0, sizeof(staged));
    staged.base.legacy = *base;
    staged.base.legacy.flags |= DRM_ASAHI_COMPUTE_G18_RESOURCES;
+   if (kernel_features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) {
+      staged.base.prior_vdm = prior_vdm;
+      staged.base.prior_cdm = prior_cdm;
+   }
    if (resources)
       staged.resources = *resources;
    if (!staged.resources.version)
@@ -172,6 +178,16 @@ hk_drm_compute_command_g18_pack(
    *out = staged;
    *size_out = sizeof(*out);
    return true;
+}
+
+bool
+hk_drm_compute_command_g18_pack(
+   uint64_t kernel_features, const struct drm_asahi_cmd_compute *base,
+   const struct drm_asahi_g18_compute_resources *resources,
+   struct drm_asahi_cmd_compute_g18 *out, uint16_t *size_out)
+{
+   return hk_drm_compute_command_g18_pack_priors(kernel_features, base, 0, 0,
+                                                 resources, out, size_out);
 }
 
 static bool
@@ -185,8 +201,9 @@ hk_drm_g18_render_stage_valid(uint32_t registers_16, uint32_t scratch_bytes,
 }
 
 bool
-hk_drm_render_command_g18_pack(
+hk_drm_render_command_g18_pack_priors(
    uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
+   uint64_t prior_vdm, uint64_t prior_cdm,
    const struct drm_asahi_g18_render_resources *resources,
    struct drm_asahi_cmd_render_g18 *out, uint16_t *size_out)
 {
@@ -197,8 +214,7 @@ hk_drm_render_command_g18_pack(
 
    if (base->samples != 1u || base->layers != 1u ||
        base->utile_width_px != 32u || base->utile_height_px != 32u ||
-       base->sample_size_B == 0u ||
-       (uint32_t)base->sample_size_B * 32u * 32u > 8192u)
+       (base->sample_size_B != 0u && base->sample_size_B != 8u))
       return false;
 
    struct drm_asahi_g18_render_resources res = *resources;
@@ -229,12 +245,31 @@ hk_drm_render_command_g18_pack(
    struct drm_asahi_cmd_render_g18 staged;
    memset(&staged, 0, sizeof(staged));
    staged.legacy.legacy.legacy = *base;
+   /* Colour-free renders (attachmentless, transform-feedback, depth-only)
+    * publish Apple's 8-byte SPECLM spelling; promote sample_size_B to 8 so
+    * the kernel's one-page tile-storage plan matches. */
+   if (staged.legacy.legacy.legacy.sample_size_B == 0u)
+      staged.legacy.legacy.legacy.sample_size_B = 8u;
    staged.legacy.legacy.legacy.flags |= DRM_ASAHI_RENDER_G18_RESOURCES;
+   if (kernel_features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) {
+      staged.legacy.legacy.prior_vdm = prior_vdm;
+      staged.legacy.legacy.prior_cdm = prior_cdm;
+   }
    staged.resources = res;
 
    *out = staged;
    *size_out = sizeof(*out);
    return true;
+}
+
+bool
+hk_drm_render_command_g18_pack(
+   uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
+   const struct drm_asahi_g18_render_resources *resources,
+   struct drm_asahi_cmd_render_g18 *out, uint16_t *size_out)
+{
+   return hk_drm_render_command_g18_pack_priors(kernel_features, base, 0, 0,
+                                                resources, out, size_out);
 }
 
 void
@@ -304,6 +339,48 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
    };
    hk_drm_attachment_set_copy(set, &staged);
    return true;
+}
+
+/* A set built by hk_drm_attachment_set_add has disjoint, non-adjacent
+ * ranges, in no particular order. Bridge the smallest gaps first. Each
+ * merge removes just one gap, so this covers the fewest extra bytes for
+ * the given slot count. Never modify a recorded command on submission.
+ */
+void
+hk_drm_attachment_cover(const struct hk_drm_attachment_set *set,
+                        uint32_t limit, void *dst)
+{
+   struct drm_asahi_attachment spans[HK_DRM_MAX_FRAGMENT_ATTACHMENTS];
+   assert(limit && limit < set->count &&
+          set->count <= HK_DRM_MAX_FRAGMENT_ATTACHMENTS);
+
+   for (uint32_t i = 0; i < set->count; ++i) {
+      uint32_t j = i;
+      while (j && spans[j - 1].pointer > set->list[i].pointer) {
+         spans[j] = spans[j - 1];
+         --j;
+      }
+      spans[j] = set->list[i];
+   }
+
+   for (uint32_t n = set->count; n > limit; --n) {
+      uint32_t best = 1;
+      uint64_t smallest = UINT64_MAX;
+      for (uint32_t i = 1; i < n; ++i) {
+         const uint64_t gap =
+            spans[i].pointer - (spans[i - 1].pointer + spans[i - 1].size);
+         if (gap < smallest) {
+            best = i;
+            smallest = gap;
+         }
+      }
+
+      spans[best - 1].size =
+         spans[best].pointer + spans[best].size - spans[best - 1].pointer;
+      memmove(&spans[best], &spans[best + 1], (n - best - 1) * sizeof(spans[0]));
+   }
+
+   memcpy(dst, spans, limit * sizeof(spans[0]));
 }
 
 bool

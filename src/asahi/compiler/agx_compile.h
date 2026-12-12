@@ -366,6 +366,7 @@ struct agx_shader_info {
    uint32_t ra_spill_bytes;
    uint32_t device_loads;
    uint32_t shared_loads;
+   bool sampled_cap_dense;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -654,6 +655,16 @@ struct agx_shader_key {
     * compiling threads read. */
    bool g17p_native_uniforms;
 
+   /* Preflight checks applied right after compiling a native AGX3 constant
+    * program (preamble) and before compiling the main program, so an
+    * unlaunchable constant program fails fast without compiling the main
+    * shader body.
+    */
+   bool agx3_cprog_require_qualified;
+   bool agx3_cprog_reject_tex_state;
+   uint32_t agx3_cprog_max_spill_B;
+   uint32_t agx3_cprog_max_local_B;
+
    /* G17P uniform DMA: copy constant-index loads into driver-published
     * uniform ranges (agx_shader_info::agx3_uniform_dma) when they read
     * through the 64-bit pointer uniform at g17p_dma_root (the root table) or
@@ -871,6 +882,22 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
 
+/* The bounded native CProg shape graphics and G17P compute stages admit:
+ * imported uniform inputs stored in, and exactly filling, the preamble's TPS
+ * frame (or a certified static-spill frame), with a known staging footprint. */
+static inline bool
+agx3_native_cprog_qualified(const struct agx_shader_info *info)
+{
+   return info->has_preamble && info->preamble_size &&
+          info->agx3_preamble_staging_known && info->nr_preamble_gprs &&
+          info->nr_preamble_gprs <= 256 &&
+          (info->preamble_scratch_size ==
+              info->agx3_preamble_inputs.storage_bytes ||
+           agx3_cprog_static_spill_info_valid(info)) &&
+          (!!info->agx3_preamble_inputs.count ==
+           info->agx3_preamble_tps_inputs);
+}
+
 struct blob;
 
 bool agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
@@ -992,6 +1019,9 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_hadd = true,
    .has_amul = true,
    .has_isub = true,
+   /* agx_nir_lower_float8() lowers it bit-exactly, cheaper than
+    * f2e4m3fn_sat behind the isinf(x) ? NaN : x that vkd3d-proton emits. */
+   .has_f2e4m3fn_satfn = true,
    .has_load_global_bounded = true,
    .support_16bit_alu = true,
    .max_unroll_iterations = 32,

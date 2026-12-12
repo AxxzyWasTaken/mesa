@@ -1159,6 +1159,21 @@ agx_chip_native_or_g18g(enum agx_chip chip)
    return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G18G;
 }
 
+/* Chips whose ordinary compute shaders publish launch-time uniform DMA spans
+ * directly through the shared compute range builder
+ * (hk_g17p_compute_uniform_ranges()): native AGX3 and AGX3D+HAL300 (G18G).
+ * M5 (AGX3C+HAL300) instead routes compute uniform DMA through
+ * hk_m5_compute_uniform_dma_ranges() when a native constant program is built. */
+static inline bool
+agx_chip_direct_compute_uniform_dma(enum agx_chip chip)
+{
+   const struct agx_chip_info *info = agx_chip_info(chip);
+
+   return agx_chip_native_agx3(chip) ||
+          (info->encoding == AGX_ISA_ENCODING_AGX3D &&
+           info->cs_generation == AGX_CS_GENERATION_HAL300);
+}
+
 /* G17P or an M5 part. Not the other native chips and not G18G. */
 static inline bool
 agx_chip_g17p_or_m5(enum agx_chip chip)
@@ -1169,12 +1184,12 @@ agx_chip_g17p_or_m5(enum agx_chip chip)
 /*
  * Whether Borealis exposes Vulkan 1.2 shaderSharedInt64Atomics. The compiler
  * runs agx_nir_lower_shared_atomic64() on every chip; it is hardware-qualified
- * on both AGX3 paths: native AGX3, the M5 parts and G18G.
+ * on both AGX3 paths (native AGX3, M5, and G18G) and G13G (M1).
  */
 static inline bool
 agx_chip_has_shared_int64_atomics(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip);
+   return agx_chip_agx3_path(chip) || chip == AGX_CHIP_G13G;
 }
 
 /* Whether hardware/firmware orders command start stamps after a command's
@@ -1208,7 +1223,8 @@ agx_chip_elide_app_dispatch_barrier(enum agx_chip chip)
 static inline bool
 agx_chip_has_feedback_loop_dynamic_state(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
 }
 
 /* Whether VK_EXT_depth_clip_control (and
@@ -1225,12 +1241,27 @@ agx_chip_has_depth_clip_control(enum agx_chip chip)
 /* Whether Borealis enables shader-reconstructed single-plane packed 4:2:2
  * YCbCr formats (8/10/12/16-bit views backed by plain RGBA word textures and
  * reconstructed in NIR) and 10/12-bit YCbCr plane UNORM range restoration.
- * Shared across native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), and
- * AGX3D (G18G); AGX2 keeps its existing path. */
+ * Shared across native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D
+ * (G18G), and hardware-verified G13G (M1); other AGX2 parts stay off until
+ * qualified on their hardware. */
 static inline bool
 agx_chip_has_packed_ycbcr(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
+          chip == AGX_CHIP_G13G;
+}
+
+/* Whether Borealis exposes VK_EXT_ycbcr_2plane_444_formats (multi-plane
+ * 2-plane 4:4:4 8/10/12/16-bit YCbCr formats and 10/12-bit plane UNORM range
+ * restoration). Multi-plane 2-plane 4:4:4 views use the standard multi-plane
+ * YCbCr descriptor path and do not depend on single-plane packed 4:2:2 YCbCr.
+ * Enabled on native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D
+ * (G18G), and hardware-verified G13G (M1); other AGX2 parts stay off until
+ * qualified on their hardware. */
+static inline bool
+agx_chip_has_ycbcr_2plane_444(enum agx_chip chip)
+{
+   return agx_chip_has_packed_ycbcr(chip);
 }
 
 /* Whether Borealis exposes VK_EXT_ycbcr_image_arrays. Multi-plane YCbCr
@@ -1242,21 +1273,21 @@ agx_chip_has_packed_ycbcr(enum agx_chip chip)
 static inline bool
 agx_chip_has_ycbcr_image_arrays(enum agx_chip chip)
 {
-   return agx_chip_has_packed_ycbcr(chip) || chip == AGX_CHIP_G13G;
+   return agx_chip_has_packed_ycbcr(chip);
 }
 
 /* Whether Borealis exposes VK_KHR_maintenance7
  * separateDepthStencilAttachmentAccess. Combined depth/stencil formats
  * (D16_UNORM_S8_UINT, D32_SFLOAT_S8_UINT) are always split into independent
  * depth and stencil planes (hk_split_depth_stencil()), and native AGX3
- * (G15/G16/G17P) and M5 (G17G/G17S/G17C/G17D) elide ZLS stores on untouched
- * and read-only aspects independently across all streams of a pass. AGX2
- * still forces z_store/s_store in hk_pack_zls_control(), and AGX3D (G18G)
- * stays off until qualified on its hardware. */
+ * (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), AGX3D (G18G), and hardware-verified
+ * G13G (M1) elide ZLS stores on untouched and read-only aspects independently
+ * across all streams of a pass; other AGX2 parts stay off until verified on
+ * hardware. */
 static inline bool
 agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3_path(chip) || chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_border_color_swizzle's
@@ -1270,21 +1301,22 @@ agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 static inline bool
 agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
-          chip == AGX_CHIP_G18G;
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G13G ||
+          chip == AGX_CHIP_G17G || chip == AGX_CHIP_G18G;
 }
 
 /* Whether Borealis exposes shaderStorageImageMultisample and multisampled
  * storageImageSampleCounts. Multisampled storage views read via the native
  * multisampled texture descriptor and write via a linear 2D buffer PBE paired
- * with the Gen9/Gen10 software tile-geometry sideband (atomic_sw + aligned
- * width and sample layer stride). Qualified on native AGX3 (G15/G16/G17P) and
- * G17G; AGX2 keeps its existing gate and other HAL300 chips (G17S/C/D, G18G)
- * stay off until qualified on their hardware. */
+ * with the AGX2 PBE words 4/5 or Gen9/Gen10 software tile-geometry sideband
+ * (atomic_sw + aligned width and sample layer stride). Qualified on native
+ * AGX3 (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
+ * HAL300 chips (G17S/C/D) stay off until qualified on their hardware. */
 static inline bool
 agx_chip_has_storage_image_multisample(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
+          chip == AGX_CHIP_G18G || chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_conditional_rendering (predicated graphics
@@ -1322,15 +1354,16 @@ agx_chip_has_variable_sample_locations(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
- * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P)
- * and G17G (M5), where agx_nir_lower_cmat() has been hardware-verified with
- * CTS and OOB probes; AGX2 (M1/M2, including the agx_nir_lower_cmat_sw()
- * partial-subgroup path) and other HAL300 chips (G17S/C/D, G18G) stay gated
- * off until verified on their hardware. */
+ * cooperativeMatrixRobustBufferAccess. Exposed on native AGX3 (G15/G16/G17P),
+ * G17G (M5), G18G (M6), and G13G (M1), where both full-subgroup
+ * agx_nir_lower_cmat() and partial-subgroup agx_nir_lower_cmat_sw() have been
+ * hardware-verified with CTS; other AGX2 (M1/M2) and HAL300 chips (G17S/C/D)
+ * stay gated off until verified on their hardware. */
 static inline bool
 agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
+          chip == AGX_CHIP_G18G || chip == AGX_CHIP_G13G;
 }
 
 /* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
@@ -1365,14 +1398,15 @@ agx_chip_has_astc_hdr(enum agx_chip chip)
  * AGX3_BARRIER_SCOPE_TEXTURE_FENCE[_WAIT] fences (plus
  * AGX3_BARRIER_SCOPE_THREADGROUP_FENCE for shared memory) so availability and
  * visibility operations compose transitively across invocations and scopes.
- * Qualified on native AGX3 (G15/G16/G17P), G17G (M5), and G18G (M6); AGX2
- * and other M5 parts (G17S/C/D) stay off until qualified on their hardware.
+ * Qualified on native AGX3 (G15/G16/G17P), G13G (M1), G17G (M5), and G18G
+ * (M6); other AGX2 and M5 parts (G14X/G15P/G17S/C/D) stay off until qualified
+ * on their hardware.
  */
 static inline bool
 agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
-          chip == AGX_CHIP_G18G;
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G13G ||
+          chip == AGX_CHIP_G17G || chip == AGX_CHIP_G18G;
 }
 
 /*
@@ -1480,7 +1514,7 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
  * (AGX_NIR_TEXTURE_HW_TXF_BOUNDS), instead of predicating every fetch on
  * the descriptor's spatial size.
  *
- * Enabled for the M5 Gen10 texture unit (G17G, G17S, G17C):
+ * Enabled for the M5/M6 Gen10 texture unit (G17G, G17S, G17C, G18G):
  *   - G17C (J716c): established by robustness and texelFetch Vulkan CTS
  *     suites plus a 33-case out-of-range probe (LOD and sample 65536/-65536,
  *     layer 65536, negative and large x/y/z, restricted subresource views,
@@ -1489,14 +1523,13 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
  *     measurement (be91d344340: out-of-view 2D-array layer returns zero and
  *     layer 65536 wraps to layer 0) agrees with G17C. Full probe and CTS
  *     verification on M5 Pro (G17S) / M5 (G17G) is the merge gate.
+ *   - G18G (J873g): verified on bare metal with robustness/texelFetch CTS and
+ *     an out-of-range texelFetch probe (2D, 2D-array, 3D, 2D-MS, restricted
+ *     subresource views, null descriptors, missing alpha, wide layer/LOD/sample).
  *
  * Off elsewhere:
  *   - G17D (M5 Ultra) keeps the software predicate until measured on the
  *     J775D.
- *   - G18G uses the Gen10 descriptor layout too, but its texture lowering
- *     (agx_nir_lower_texture_for_generation) always applies the software
- *     predicate and its behaviour is not measured, so it stays off so that
- *     no caller can skip the predicate there.
  *   - Gen9 parts (G15, G16, G17P) keep the software bounds: native 2D
  *     accesses outside the view alias other texels of the image on G17P
  *     (agx_chip_explicit_robust_image_bounds and the G17P lowering).
@@ -1504,7 +1537,8 @@ agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
 static inline bool
 agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
 {
-   return agx_chip_g17_m5(chip) && chip != AGX_CHIP_G17D;
+   return (agx_chip_g17_m5(chip) && chip != AGX_CHIP_G17D) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /*
@@ -1585,21 +1619,22 @@ agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether a native fragment program may merge triangles across the
  * linker's other merge-disabling cases: memory writes and wide subgroup
- * operations. Shared across all single-die AGX3B and AGX3C parts. */
+ * operations. Shared across all single-die AGX3B, AGX3C, and AGX3D (G18G)
+ * parts. */
 static inline bool
 agx_chip_tri_merge_across_side_effects(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip);
+   return agx_chip_is_agx3_single_die(chip) || chip == AGX_CHIP_G18G;
 }
 
 /* Whether an AGX3 chip supplies the quad ballot/shuffle encodings and
  * draw-time triangle-merge control required by VK_KHR_shader_quad_control.
- * Native AGX3B (G15/G16/G17P) and M5 AGX3C (G17G/G17S/G17C) share both;
- * AGX2 uses its legacy path and bring-up G18G stays off. */
+ * Native AGX3B (G15/G16/G17P), M5 AGX3C (G17G/G17S/G17C/G17D), and AGX3D
+ * (G18G) all share both; AGX2 uses its legacy path. */
 static inline bool
 agx_chip_agx3_shader_quad_control(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether Vulkan VK_KHR_shader_quad_control / shaderQuadControl is supported
@@ -1754,15 +1789,16 @@ bool agx_chip_needs_scheduling_stalls(enum agx_chip chip);
 
 /* AGX2 (G13/G14 via simd_matrix_fmadd and software fallback for partial
  * subgroups; G15P is an uncharacterized A16 part), every AGX3B part
- * (8x8 matmad), and M5 (AGX3C matrix16/matmad8) support subgroup-scope
- * cooperative matrices. */
+ * (8x8 matmad), M5 (AGX3C matrix16/matmad8), and G18G (AGX3D 8x8 matmad)
+ * support subgroup-scope cooperative matrices. */
 static inline bool
 agx_chip_cooperative_matrix_supported(enum agx_chip chip)
 {
    const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
    return (enc == AGX_ISA_ENCODING_AGX2 && chip != AGX_CHIP_G15P) ||
           enc == AGX_ISA_ENCODING_AGX3B ||
-          agx_chip_g17_m5(chip);
+          agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /* Whether Borealis exposes VK_EXT_memory_budget (sysinfo-based heap usage and
@@ -1820,27 +1856,35 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
  * hk_local_read_descriptors_match() requires a color attachment view), and
  * hk_barrier_classify_ex() splits the pass on any depth/stencil BY_REGION
  * barrier so DRAM holds the rendered values before the consumer draw.
- * Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G)
- * stay off until qualified on their hardware.
+ * Qualified on native AGX3 (G15/G16/G17P), G17G (M5), G13G (M1), and G18G
+ * (M6); other AGX2 and HAL300 chips (G17S/C/D) stay off until qualified on
+ * their hardware.
  */
 static inline bool
 agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
+          chip == AGX_CHIP_G13G || chip == AGX_CHIP_G18G;
 }
 
 /*
  * Whether the varying coefficient table selects perspective-correct
  * interpolation with shade model 5 instead of AGX2's 7.
  *
- * HAL300 parts (M5 G17G/G17S/G17C and M6 G18G) treat shade model 7 as linear,
- * so smooth perspective bindings must be rewritten to shade model 5 via
- * agx_cf_bindings_select_perspective().
+ * M5 parts (G17G/G17S/G17C/G17D) rewrite smooth perspective bindings to shade
+ * model 5 via agx_cf_bindings_select_perspective().
+ *
+ * M6 (G18G) keeps shade model 7 (AGX_SHADE_MODEL_PERSPECTIVE): with native
+ * projective multiplication (agx_persp_mul_agx3 / f32mul.ep4) and
+ * cf_constant_marker() lowering, shade model 7 handles both non-unit W
+ * perspective interpolation and hardware constant-plane bypass, avoiding the
+ * 1-3 ULP plane-equation quantization error observed on constant lines under
+ * shade model 5.
  */
 static inline bool
 agx_chip_uses_shade_model_5(enum agx_chip chip)
 {
-   return agx_chip_hal300_path(chip);
+   return agx_chip_g17_m5(chip);
 }
 
 /* Whether Borealis exposes stippledBresenhamLines and
@@ -1864,6 +1908,17 @@ agx_chip_has_shared_float64_atomics(enum agx_chip chip)
 {
    return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G ||
           chip == AGX_CHIP_G13G;
+}
+
+/* Whether Borealis exposes Vulkan 1.1 storageInputOutput16 (16-bit shader
+ * interface varyings widened into 32-bit UVS words via
+ * hk_nir_widen_16bit_varyings() and hk_widen_integer_io()). Qualified on AGX2,
+ * native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C/G17D), and G18G (M6). */
+static inline bool
+agx_chip_has_storage_input_output_16(enum agx_chip chip)
+{
+   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /* Stable name for diagnostics, e.g. "G15G". Never NULL. */
