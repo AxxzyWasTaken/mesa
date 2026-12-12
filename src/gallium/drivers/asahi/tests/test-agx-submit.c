@@ -944,7 +944,10 @@ submit_storage_dispatch(struct agx_context *ctx, struct agx_batch *batch,
    batch->storage_dispatches = 1;
    batch->storage_min_threads = threads;
    batch->coherent_writes = coherent;
-   if (agx_m5_render_resources(agx_device(ctx->base.screen))) {
+   /* M5 drops compute batches without a recorded dispatch, even when the
+    * kernel does not advertise render resources.
+    */
+   if (agx_chip_g17_m5(agx_device(ctx->base.screen)->chip)) {
       struct agx_cdm_dispatch dispatch = {.end = 4};
       util_dynarray_append(&batch->cdm_dispatch, dispatch);
    }
