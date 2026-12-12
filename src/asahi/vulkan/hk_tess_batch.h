@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include "asahi/lib/agx_chip.h"
 #include "libagx_dgc.h"
+#include "util/u_dynarray.h"
 
 struct hk_cmd_buffer;
 struct hk_cs;
@@ -116,6 +117,7 @@ struct hk_gs_batch {
    unsigned draws;
    void *dropped[HK_GS_STAGES];
    bool last_overlap[HK_GS_STAGES];
+   struct util_dynarray setup_jobs;
    bool recording;
 };
 
