@@ -14349,7 +14349,7 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
    /* A value computed in a branch and again after it: compute it once, before
     * the branch. Runs ahead of the final sink, which leaves a value used on
     * both sides where it is. */
-   if (agx_hoist_repeated_wanted &&
+   if (agx_hoist_repeated_wanted && !late_single_block &&
        !should_skip_nir("agx_nir_opt_hoist_repeated")) {
       /* The pass rearranges constants even when it moves nothing, so find out
        * on a clone and leave the shader alone in that case. */
@@ -14358,7 +14358,11 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
       agx_nir_opt_hoist_repeated(probe, &moved);
       ralloc_free(probe);
 
-      if (moved) {
+      /* A second backend compile needs enough work to amortize it.
+       * In the GTA V replay, requiring four moves removed 728 of 808
+       * retries without losing any of the final instruction savings. */
+      const unsigned min_hoists = 4;
+      if (moved >= min_hoists) {
          moved = 0;
          NIR_PASS(_, nir, agx_nir_opt_hoist_repeated, &moved);
          if (moved)
@@ -25854,21 +25858,14 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
                                 struct agx_shader_part *out,
                                 struct blob *pre_preamble_blob,
                                 nir_shader **post_opt_nir_out,
-                                bool opt_select_shifted_half)
+                                bool opt_select_shifted_half,
+                                const struct agx_pre_unroll_state *pre)
 {
-   struct agx_pre_unroll_state pre;
-   if (!agx_prepare_nir_before_unroll(nir, key, &pre)) {
-      if (post_opt_nir_out)
-         *post_opt_nir_out = NULL;
-      memset(out, 0, sizeof(*out));
-      return false;
-   }
-
    if ((key->dev.encoding != AGX_ISA_ENCODING_AGX3C &&
         key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
        !agx_nir_has_loop(nir))
       return agx_compile_shader_nir_unroll_choice(
-         nir, NULL, &pre, key, out, pre_preamble_blob, post_opt_nir_out,
+         nir, NULL, pre, key, out, pre_preamble_blob, post_opt_nir_out,
          opt_select_shifted_half, true, NULL, NULL);
 
    nir_shader *clone = nir_shader_clone(NULL, nir);
@@ -25877,7 +25874,7 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
    bool fired = false;
    bool cprog_rejected = false;
    bool ok = agx_compile_shader_nir_unroll_choice(
-      nir, clone, &pre, key, out, pre_preamble_blob, post_opt_nir_out,
+      nir, clone, pre, key, out, pre_preamble_blob, post_opt_nir_out,
       opt_select_shifted_half, true, &fired, &cprog_rejected);
    const unsigned full = agx_occupancy_for_register_count(0).max_threads;
    const unsigned first =
@@ -25891,7 +25888,7 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
       nir_shader *plain_post_opt = NULL;
       *key = saved_key;
       const bool plain_ok = agx_compile_shader_nir_unroll_choice(
-         clone, NULL, &pre, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
+         clone, NULL, pre, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
          post_opt_nir_out ? &plain_post_opt : NULL, opt_select_shifted_half,
          false, NULL, NULL);
       const unsigned plain_occ =
@@ -25929,7 +25926,7 @@ agx_compile_shader_nir_unrolled(nir_shader *nir, struct agx_shader_key *key,
 /* agx_nir_opt_hoist_repeated() removes instructions, but a hoisted value stays
  * live across the conditional it was hoisted above, so it can cost registers:
  * resident threads, or spills around a loop. Fragment shaders on AGX3C are
- * compiled with the pass; when it moved something, they are compiled again
+ * compiled with the pass for sufficiently large groups of hoists and again
  * without it, and the hoisted program is kept only if its AIR instruction
  * count is lower and the thread occupancy its register count allows is no
  * lower. The caller's shader, pre_preamble_blob and *post_opt_nir_out then
@@ -25961,10 +25958,21 @@ agx_compile_shader_nir_hoist_choice(nir_shader *nir, struct agx_shader_key *key,
                                     nir_shader **post_opt_nir_out,
                                     bool opt_select_shifted_half)
 {
-   if (!agx_hoist_repeated_candidate(nir, key))
+   /* Neither choice changes the lowering or the pre-unroll passes. Clone
+    * their output so even a successful trial pays for them only once. */
+   struct agx_pre_unroll_state pre;
+   if (!agx_prepare_nir_before_unroll(nir, key, &pre)) {
+      if (post_opt_nir_out)
+         *post_opt_nir_out = NULL;
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
+
+   if (!opt_select_shifted_half || !agx_hoist_repeated_candidate(nir, key) ||
+       agx_nir_is_single_block(nir))
       return agx_compile_shader_nir_unrolled(nir, key, out, pre_preamble_blob,
                                              post_opt_nir_out,
-                                             opt_select_shifted_half);
+                                             opt_select_shifted_half, &pre);
 
    nir_shader *clone = nir_shader_clone(NULL, nir);
    const struct agx_shader_key saved_key = *key;
@@ -25974,7 +25982,7 @@ agx_compile_shader_nir_hoist_choice(nir_shader *nir, struct agx_shader_key *key,
    agx_hoist_repeated_fired = false;
    bool ok = agx_compile_shader_nir_unrolled(nir, key, out, pre_preamble_blob,
                                              post_opt_nir_out,
-                                             opt_select_shifted_half);
+                                             opt_select_shifted_half, &pre);
    agx_hoist_repeated_wanted = false;
 
    if (agx_hoist_repeated_fired) {
@@ -25986,7 +25994,7 @@ agx_compile_shader_nir_hoist_choice(nir_shader *nir, struct agx_shader_key *key,
       *key = saved_key;
       const bool plain_ok = agx_compile_shader_nir_unrolled(
          clone, key, &plain, pre_preamble_blob ? &plain_blob : NULL,
-         post_opt_nir_out ? &plain_post_opt : NULL, opt_select_shifted_half);
+         post_opt_nir_out ? &plain_post_opt : NULL, opt_select_shifted_half, &pre);
 
       if (plain_ok && !agx_hoist_repeated_keep(ok, out, plain_ok, &plain)) {
          if (ok)
@@ -26107,7 +26115,7 @@ bool
 agx_compile_shader_nir_without_select_shifted_half(
    nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
 {
-   return agx_compile_shader_nir_unrolled(nir, key, out, NULL, NULL, false);
+   return agx_compile_shader_nir_hoist_choice(nir, key, out, NULL, NULL, false);
 }
 
 bool
