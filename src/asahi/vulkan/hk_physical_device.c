@@ -1269,13 +1269,12 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
       agx_chip_agx3_path(dev->chip);
-   /* Gen1 mesh on G15C stays capped at 256 until larger workgroups
-    * are qualified there; G15G, G15S, G16G and G17P are qualified up to 1024
+   /* Gen1 mesh on G15G, G15S, G15C, G16G and G17P is qualified up to 1024
     * invocations per workgroup. */
    const uint32_t mesh_threads =
       (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P &&
        dev->chip != AGX_CHIP_G15G && dev->chip != AGX_CHIP_G15S &&
-       dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
+       dev->chip != AGX_CHIP_G15C && dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1993,12 +1992,12 @@ hk_get_device_properties(const struct agx_device *dev,
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
-   /* G15G, G16G, and G18G map unbound pages to a writable fill page, so stores
-    * or copies into unbound pages can be read back and do not satisfy Vulkan
-    * sparseResidencyNonResidentStrict. Keep the property false regardless of
-    * drirc overrides until unbound writes are discarded. */
-   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G16G ||
-       dev->chip == AGX_CHIP_G18G)
+   /* G15G, G15C, G16G, and G18G map unbound pages to a writable fill page, so
+    * stores or copies into unbound pages can be read back and do not satisfy
+    * Vulkan sparseResidencyNonResidentStrict. Keep the property false
+    * regardless of drirc overrides until unbound writes are discarded. */
+   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G15C ||
+       dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G18G)
       properties->sparseResidencyNonResidentStrict = false;
 
    /* G13 and G14 back the writable alias of an unbound page with the shared

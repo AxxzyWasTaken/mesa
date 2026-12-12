@@ -157,6 +157,7 @@ run(unsigned mode)
                      : mode == 6 ? AGX_CHIP_G16G
                      : mode == 7 ? AGX_CHIP_G15G
                      : mode == 8 ? AGX_CHIP_G18G
+                     : mode == 9 ? AGX_CHIP_G15C
                                  : AGX_CHIP_G17C;
    f.dev->dev.ops.bo_bind = bo_bind;
    f.dev->dev.sparse_ro_offset = 1ull << 38;
@@ -219,7 +220,7 @@ main(void)
 {
    CHECK(mtx_init(&lock, mtx_plain) == thrd_success);
    CHECK(cnd_init(&cond) == thrd_success);
-   for (unsigned mode = 0; mode < 9; mode++)
+   for (unsigned mode = 0; mode < 10; mode++)
       run(mode);
    cnd_destroy(&cond);
    mtx_destroy(&lock);
