@@ -629,6 +629,49 @@ test_g18g_fused_emit(void)
                                                   &exp_sink));
    CHECK((size_t)((uint8_t *)cs.current - second_start) == exp_sink.length);
    CHECK(memcmp(second_start, exp_cs, exp_sink.length) == 0);
+
+   /* Third launch with the same shader state and a shifted root_va hits the
+    * per-thread G18G Ioto cache and patches the range address in place. */
+   p.root_va += 0x400;
+   memset(ioto_buf, 0xdd, sizeof(ioto_buf));
+   size_t ioto_used3 = 0;
+   CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va,
+                                        sizeof(ioto_buf), &ioto_used3));
+   CHECK(cs.stats.cmds == 3 && cs.stats.flushes == 3);
+   struct agx3_ioto_uniform_range range3 = {0};
+   CHECK(hk_agx3_g17p_root_range(s.info.agx3_root_uniform, s.info.set_count,
+                                 p.root_va, hk_shader_root_size(&s), &range3));
+   struct agx3_g17p_graphics_program_desc exp_desc3 = {
+      .program_va = ioto_va,
+      .shader_va = linked_va.addr + linked.b.entry_offset,
+      .uniform_ranges = &range3,
+      .uniform_range_count = 1,
+      .shader_binary_size = linked.b.size,
+      .scratch_size = 0,
+      .nr_gprs = linked.b.nr_gprs,
+      .compiler_d_valid = true,
+      .compiler_d = 24,
+      .threadgroup_memory_size_B = 0,
+      .usc_clusters = dev.dev.params.num_clusters_total,
+   };
+   struct agx3_g17p_graphics_program *exp_prog3 = calloc(1, sizeof(*exp_prog3));
+   CHECK(exp_prog3);
+   CHECK(agx3_g18g_compute_program_generate(&exp_desc3, exp_prog3));
+   struct util_dynarray exp_code3;
+   util_dynarray_init(&exp_code3, NULL);
+   memcpy(util_dynarray_grow_bytes(&exp_code3, 1, exp_prog3->length),
+          exp_prog3->bytes, exp_prog3->length);
+   const struct agx3_transcode_ioto ti3 = {
+      .api_program = true,
+      .shader_gprs = linked.b.nr_gprs,
+   };
+   const char *why3 = NULL;
+   unsigned at3 = 0;
+   CHECK(agx3_transcode_agx3d_ioto(&exp_code3, 0, &ti3, &why3, &at3));
+   CHECK(ioto_used3 == exp_code3.size);
+   CHECK(memcmp(ioto_buf, exp_code3.data, ioto_used3) == 0);
+   util_dynarray_fini(&exp_code3);
+   free(exp_prog3);
 }
 
 int
