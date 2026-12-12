@@ -25924,16 +25924,17 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
+   /* A NIR validation pass can replace the shader and all its ralloc
+    * children. Keep the backend result independent of that lifetime. */
    struct agx_shader_part *trial = NULL;
    bool trial_progress = false;
    if (hoisted) {
-      trial = rzalloc(hoisted, struct agx_shader_part);
+      trial = rzalloc(NULL, struct agx_shader_part);
       trial->info = *info;
       nir_shader *dma_hoisted = NULL;
       trial_progress = agx_prepare_backend(hoisted, key, &trial->info,
                                            state.source_imul64, &dma_hoisted);
       if (dma_hoisted) {
-         ralloc_steal(dma_hoisted, trial);
          ralloc_free(hoisted);
          hoisted = dma_hoisted;
       }
@@ -25948,7 +25949,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 
    if (!trial) {
       /* The first hoist was after DMA. The capture and DMA layout agree. */
-      trial = rzalloc(hoisted, struct agx_shader_part);
+      trial = rzalloc(NULL, struct agx_shader_part);
       trial->info = *info;
       trial_progress = progress;
    }
@@ -25982,6 +25983,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    }
 
    free(trial->binary);
+   ralloc_free(trial);
    ralloc_free(hoisted_post);
    ralloc_free(hoisted);
    return ok;
