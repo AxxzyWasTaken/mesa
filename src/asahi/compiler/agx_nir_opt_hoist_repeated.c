@@ -302,3 +302,49 @@ agx_nir_opt_hoist_repeated(nir_shader *shader, unsigned *moved)
    ralloc_free(mem_ctx);
    return progress;
 }
+
+/* Each move consumes an instruction from the block following an if. Check
+ * this upper bound before paying for a clone or computing dominance. */
+static bool
+has_hoist_candidates(nir_shader *shader, unsigned required)
+{
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_if *nif = nir_block_get_following_if(block);
+         if (!nif)
+            continue;
+
+         nir_cf_node *next = nir_cf_node_next(&nif->cf_node);
+         if (!next || next->type != nir_cf_node_block)
+            continue;
+
+         nir_foreach_instr(instr, nir_cf_node_as_block(next)) {
+            if (is_candidate(instr) && --required == 0)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+nir_shader *
+agx_nir_try_hoist_repeated(nir_shader *shader)
+{
+   /* Four moves removed 728 of 808 extra backend compiles in a GTA V
+    * replay while retaining all of the final instruction savings. */
+   const unsigned min_hoists = 4;
+   if (!has_hoist_candidates(shader, min_hoists))
+      return NULL;
+
+   /* Even a failed trial can rearrange constants. Leave the original
+    * intact and use the successful probe itself for code generation. */
+   unsigned moved = 0;
+   nir_shader *trial = nir_shader_clone(NULL, shader);
+   agx_nir_opt_hoist_repeated(trial, &moved);
+   if (moved < min_hoists) {
+      ralloc_free(trial);
+      return NULL;
+   }
+
+   return trial;
+}

@@ -255,6 +255,33 @@ test_nothing_repeated(void)
    ralloc_free(b.shader);
 }
 
+/* A failed probe must not share constants in the original. A successful
+ * one must return the optimized shader, leaving the plain input available. */
+static void
+test_hoist_trial(unsigned repeats)
+{
+   struct inputs in;
+   nir_builder b = start("hoist_trial", &in);
+   push_if(&b, &in);
+   nir_def *v = in.x;
+   for (unsigned i = 0; i < repeats; ++i)
+      v = nir_iadd_imm(&b, v, 3 + i);
+   nir_pop_if(&b, NULL);
+   v = in.x;
+   for (unsigned i = 0; i < 4; ++i)
+      v = nir_iadd_imm(&b, v, 3 + i);
+
+   nir_shader *trial = agx_nir_try_hoist_repeated(b.shader);
+   CHECK((trial != NULL) == (repeats == 4));
+   if (trial) {
+      nir_validate_shader(trial, "hoisted trial");
+      CHECK(run(trial, "no repeated moves left") == 0);
+      ralloc_free(trial);
+   }
+   CHECK(run(b.shader, "original still has every move") == repeats);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -265,6 +292,8 @@ main(void)
    test_hoist_past_jump(nir_jump_continue);
    test_hoist_past_jump(nir_jump_break);
    test_hoist_chain();
+   test_hoist_trial(3);
+   test_hoist_trial(4);
    test_load_speculation(false);
    test_load_speculation(true);
    test_nothing_repeated();
