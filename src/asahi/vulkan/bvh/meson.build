@@ -72,7 +72,8 @@ foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
              ['agx3_plan.comp', 'hk_agx3_gen1_plan_pairs', '-DHK_AGX3_PLAN_PAIRS=1'],
              ['agx3_plan.comp', 'hk_agx3_gen1_plan_fused', '-DHK_AGX3_PLAN_FUSED=1'],
              ['agx3_plan.comp', 'hk_agx3_gen1_plan_fused_pairs', '-DHK_AGX3_PLAN_FUSED_PAIRS=1'],
-             ['vertex_table.comp', 'hk_vertex_table']]
+             ['vertex_table.comp', 'hk_vertex_table'],
+             ['vertex_table_geometry.comp', 'hk_vertex_table_geometry']]
   command = [
     prog_glslang, '-V',
     '-I' + vk_bvh_include_dir,
