@@ -1746,9 +1746,6 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
        *
        * A uniform the program writes must still be read at the start.
        */
-      if (I->src[s].type == AGX_INDEX_UNDEF)
-         continue;
-
       if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
           (I->src[s].type == AGX_INDEX_UNIFORM &&
            !ctx->shader->uniforms_written)) {
@@ -1967,8 +1964,7 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
              */
             if (I->src[s].type != AGX_INDEX_NORMAL) {
                assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                      I->src[s].type == AGX_INDEX_UNIFORM ||
-                      I->src[s].type == AGX_INDEX_UNDEF);
+                      I->src[s].type == AGX_INDEX_UNIFORM);
 
                continue;
             }

@@ -584,9 +584,8 @@ resolve_phi_repl(const agx_index *replacement, agx_index idx)
 /*
  * Deduplicate identical same-block phis and fold trivial SSA phis to a
  * fixpoint. agx_opt_cse skips phis because they cannot reorder, leaving
- * identical phis (for example after undef-to-AGX_INDEX_UNDEF lowering or
- * constant/copy folding) that inflate register pressure, stack frame size,
- * and spill traffic.
+ * identical phis after constant or copy folding. Redundant phis can
+ * increase register pressure, stack frame size and spill traffic.
  */
 bool
 agx_opt_dedup_phis(agx_context *ctx)
@@ -596,6 +595,12 @@ agx_opt_dedup_phis(agx_context *ctx)
 
    struct set *phi_set = _mesa_set_create(NULL, hash_phi, phis_equal);
    agx_index *replacement = calloc(ctx->alloc, sizeof(*replacement));
+   if (!phi_set || !replacement) {
+      _mesa_set_destroy(phi_set, NULL);
+      free(replacement);
+      return false;
+   }
+
    bool changed = false;
 
    for (;;) {

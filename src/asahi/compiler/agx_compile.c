@@ -11375,10 +11375,7 @@ agx_emit_phi_deferred(agx_context *ctx, agx_block *block, agx_instr *I)
       unsigned i = agx_predecessor_index(block, pred);
       assert(i < I->nr_srcs);
 
-      if (nir_def_instr(src->src.ssa)->type == nir_instr_type_undef)
-         I->src[i] = agx_undef(I->dest[0].size);
-      else
-         I->src[i] = agx_src_index(&src->src);
+      I->src[i] = agx_src_index(&src->src);
    }
 }
 
