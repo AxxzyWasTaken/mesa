@@ -7918,13 +7918,13 @@ hk_g18_prepare_precomp_launch(
    const uint32_t main_scratch =
       MAX2(prog->info.scratch_size, prog->info.agx3_tps_size);
    *res_out = (struct drm_asahi_g18_compute_resources){
-      .version = 1,
+      .version = 2,
       .flags = 1u,
       .registers_16 = prog->info.nr_gprs,
       .scratch_bytes = main_scratch,
       .spectpr_scratch_bytes = prog->info.agx3_spectpr_scratch_size,
       .staging_16 = prog->info.agx3_staging_halfs,
-      .local_bytes = prog->info.local_size,
+      .local_bytes = shared_bytes,
       .imageblock_stride = prog->info.imageblock_stride,
       .local_size = {prog->b.workgroup.x, prog->b.workgroup.y,
                      prog->b.workgroup.z},
@@ -8129,19 +8129,14 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
       if (*target && (*target)->imm_writes.size && !cmd->sync.pin_cs)
          hk_dispatch_imm_writes(cmd, *target);
-      if (*target && (*target)->stats.cmds > 0 &&
-          !(*target)->g18_dispatch_sealed && (*target)->imm_writes.size == 0)
-         *target = NULL;
       struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
       if (!cs)
          return;
       if (!(barrier & (AGX_PREGFX | AGX_POSTGFX)))
          cs->render_pack_compute_internal = true;
+      if (cs->compute_pair)
+         hk_cs_invalidate_compute_pair(cs);
 
-      const uint32_t shared_bytes =
-         prog->info.local_size
-            ? MAX2(256u, ALIGN_POT(prog->info.local_size * 4u, 64u))
-            : 0;
       hk_ensure_cs_has_space(cmd, cs, 0x200);
       struct agx3_compute_dispatch_sink sink = {
          .data = cs->current,
@@ -8160,56 +8155,32 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       };
       if (prog->info.local_size && direct.size[1] < 2 && direct.size[2] < 2)
          launch.launch_template.word0 &= UINT32_C(0xfff1ffff);
-      const bool launched = agx3_g17g_native_compute_dispatch_append(
-         &launch, &direct, 5, &sink);
-      uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
-      if (!launched ||
-          !agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
-          sink.capacity - sink.length < sizeof(terminate)) {
-         mesa_loge("hk: G18G compute program %u dispatch append failed",
-                   idx);
-         vk_command_buffer_set_error(&cmd->vk,
-                                     VK_ERROR_FEATURE_NOT_PRESENT);
+      if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5,
+                                                    &sink)) {
+         mesa_loge("hk: G18G compute program %u dispatch append failed", idx);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      memcpy(sink.data + sink.length, terminate, sizeof(terminate));
-      sink.length += sizeof(terminate);
-      cs->current = sink.data + sink.length;
-      const bool had_cmds = cs->stats.cmds > 0;
-      cs->stats.cmds++;
-      cs->g18_dispatch_sealed = true;
-      if (!had_cmds) {
-         cs->g18_compute_resources = prog_res;
-      } else {
-         const uint32_t prod = prog->b.workgroup.x * prog->b.workgroup.y *
-                               prog->b.workgroup.z;
-         const uint32_t prev_prod = cs->g18_compute_resources.local_size[0] *
-                                    cs->g18_compute_resources.local_size[1] *
-                                    cs->g18_compute_resources.local_size[2];
-         cs->g18_compute_resources.registers_16 =
-            MAX2(cs->g18_compute_resources.registers_16, prog_res.registers_16);
-         cs->g18_compute_resources.scratch_bytes =
-            MAX2(cs->g18_compute_resources.scratch_bytes,
-                 prog_res.scratch_bytes);
-         cs->g18_compute_resources.spectpr_scratch_bytes =
-            MAX2(cs->g18_compute_resources.spectpr_scratch_bytes,
-                 prog_res.spectpr_scratch_bytes);
-         cs->g18_compute_resources.staging_16 =
-            MAX2(cs->g18_compute_resources.staging_16, prog_res.staging_16);
-         const uint32_t helper_local =
-            cs->g18_compute_resources.version == 2 ? shared_bytes
-                                                   : prog_res.local_bytes;
-         cs->g18_compute_resources.local_bytes =
-            MAX2(cs->g18_compute_resources.local_bytes, helper_local);
-         cs->g18_compute_resources.imageblock_stride =
-            MAX2(cs->g18_compute_resources.imageblock_stride,
-                 prog_res.imageblock_stride);
-         if (prod >= prev_prod) {
-            cs->g18_compute_resources.local_size[0] = prog->b.workgroup.x;
-            cs->g18_compute_resources.local_size[1] = prog->b.workgroup.y;
-            cs->g18_compute_resources.local_size[2] = prog->b.workgroup.z;
+      uint8_t *after_launch = (uint8_t *)cs->current + sink.length;
+      cs->strong_flush_end = after_launch;
+      cs->weak_barrier_end = NULL;
+      hk_g18_merge_compute_resources(&cs->g18_compute_resources, &prog_res);
+      if (cs->stats.cmds + 1 >= HK_G18_BATCH_LAUNCHES) {
+         uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+         if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
+             sink.capacity - sink.length < sizeof(terminate)) {
+            mesa_loge("hk: G18G compute program %u dispatch append failed",
+                      idx);
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
          }
+         memcpy(sink.data + sink.length, terminate, sizeof(terminate));
+         sink.length += sizeof(terminate);
+         cs->g18_dispatch_sealed = true;
       }
+      cs->current = (uint8_t *)cs->current + sink.length;
+      cs->stats.cmds++;
       hk_cmd_buffer_retain_bo(cmd, prog->bo);
       return;
    }
