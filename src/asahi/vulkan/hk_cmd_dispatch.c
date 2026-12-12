@@ -3517,11 +3517,14 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           "main", ranges, &range_count, &program_va, &program))
       return;
 
+   /* An acceleration-structure build orders every launch that depends on
+    * another with a pipeline barrier, which flushes the batch, so its
+    * indirect launches batch like an application's (one step of several
+    * builds: node encoding, refit levels). */
    const bool batch_indirect =
       indirect && hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
-      !cmd->in_meta && !internal_graphics &&
-      !cmd->state.as_build_recording && !cmd->m5_rt_capture &&
-      !HK_PERF(dev, FULLCDMBARRIER);
+      (!cmd->in_meta || cmd->state.as_build_recording) && !internal_graphics &&
+      !cmd->m5_rt_capture && !HK_PERF(dev, FULLCDMBARRIER);
    if (unlikely(cs->pending_indirect.size) &&
        (!batch_indirect ||
         util_dynarray_num_elements(&cs->pending_indirect,
@@ -6794,7 +6797,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       grid = agx_grid_indirect(patched);
    }
 
-   const bool indirect_batch_acquire = agx_is_indirect(grid) && !cmd->in_meta;
+   /* Keep a batch of indirect launches open (hk_dispatch_g17p_native()). */
+   const bool indirect_batch_acquire =
+      agx_is_indirect(grid) && (!cmd->in_meta || cmd->state.as_build_recording);
    if (indirect_batch_acquire)
       cmd->state.pending_indirect_recording = true;
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);

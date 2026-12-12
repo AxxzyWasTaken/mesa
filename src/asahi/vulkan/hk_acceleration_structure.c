@@ -3953,8 +3953,11 @@ hk_cmd_build_acceleration_structures(
    const bool was_as_build = cmd->state.as_build_recording;
    cmd->state.as_build_recording = agx_chip_gen1_rt(dev->dev.chip);
    /* Launches of separate build calls, or of a build and the application's
-    * work before it, never overlap (hk_dispatch_g17p_native()). */
+    * work before it, never overlap (hk_dispatch_g17p_native()), nor share a
+    * batch of indirect launches. */
    if (cmd->current_cs.cs) {
+      if (cmd->current_cs.cs->pending_indirect.size)
+         hk_flush_pending_indirect(cmd, cmd->current_cs.cs);
       cmd->current_cs.cs->app_dispatch_end = NULL;
       cmd->current_cs.cs->overlap_precomp_end = NULL;
    }
@@ -4003,6 +4006,8 @@ hk_cmd_build_acceleration_structures(
    cmd->state.as_build_recording = was_as_build;
    cmd->sync.as_build = was_sync_as_build;
    if (cmd->current_cs.cs) {
+      if (cmd->current_cs.cs->pending_indirect.size)
+         hk_flush_pending_indirect(cmd, cmd->current_cs.cs);
       cmd->current_cs.cs->app_dispatch_end = NULL;
       cmd->current_cs.cs->overlap_precomp_end = NULL;
    }
