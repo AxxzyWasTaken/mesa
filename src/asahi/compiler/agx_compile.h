@@ -1020,6 +1020,14 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_hadd = true,
    .has_amul = true,
    .has_isub = true,
+   /* agx_nir_lower_dot_4x8() splits operands with word masks for the
+    * 16x16+32 imad instead of extracting each byte. */
+   .has_sdot_4x8 = true,
+   .has_udot_4x8 = true,
+   .has_sudot_4x8 = true,
+   .has_sdot_4x8_sat = true,
+   .has_udot_4x8_sat = true,
+   .has_sudot_4x8_sat = true,
    /* agx_nir_lower_float8() lowers it bit-exactly, cheaper than
     * f2e4m3fn_sat behind the isinf(x) ? NaN : x that vkd3d-proton emits. */
    .has_f2e4m3fn_satfn = true,

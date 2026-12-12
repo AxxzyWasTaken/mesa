@@ -24048,6 +24048,8 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
    }
    NIR_PASS(_, nir, agx_nir_lower_float8);
+   NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
+            agx_native_half_imad(&key->dev));
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_dce);
 #ifndef NDEBUG
@@ -24902,6 +24904,8 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
          NIR_PASS(_, nir, agx_nir_lower_shared_element_index);
 
       NIR_PASS(_, nir, agx_nir_lower_float8);
+      NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
+               agx_native_half_imad(&key->dev));
    }
 
    if (is_agx3) {
