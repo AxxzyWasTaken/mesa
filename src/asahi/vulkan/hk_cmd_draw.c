@@ -3804,22 +3804,75 @@ hk_merge_render_iview(struct hk_rendering_state *render,
    }
 }
 
+static inline bool
+hk_layout_allows_shader_read(VkImageLayout layout, VkImageAspectFlags aspects)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      return false;
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+      return aspects != VK_IMAGE_ASPECT_DEPTH_BIT;
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+      return aspects != VK_IMAGE_ASPECT_STENCIL_BIT;
+   default:
+      return true;
+   }
+}
+
 static inline void
 hk_note_render_footprint(struct hk_cmd_buffer *cmd,
-                         const struct hk_image_view *view, VkRect2D area,
-                         uint32_t layers, bool preserve_layers,
-                         bool preserve_load)
+                         const struct hk_image_view *view,
+                         VkImageLayout layout, VkRect2D area, uint32_t layers,
+                         bool preserve_layers, bool preserve_load)
 {
    if (!view)
       return;
 
    const struct vk_image *image = view->vk.image;
+   const struct hk_image *hk_img = container_of(image, struct hk_image, vk);
    const uint32_t level = view->vk.base_mip_level;
    const uint32_t first_layer = view->vk.base_array_layer;
-   hk_sync_pass_footprint(cmd, image, level, first_layer, first_layer + layers,
-                          u_minify(image->extent.width, level),
-                          u_minify(image->extent.height, level), area,
-                          preserve_layers, preserve_load);
+   const VkImageCreateFlags sparse_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   bool va_exact = !hk_img->swapchain_memory && !hk_img->ax03 &&
+                   !hk_img->disjoint && !image->external_handle_types &&
+                   image->tiling != VK_IMAGE_TILING_LINEAR &&
+                   image->image_type == VK_IMAGE_TYPE_2D &&
+                   !(image->create_flags & sparse_flags) &&
+                   hk_img->plane_count > 0;
+   uint64_t lo = UINT64_MAX, hi = 0;
+   if (va_exact) {
+      for (unsigned p = 0; p < hk_img->plane_count; ++p) {
+         const struct hk_image_plane *plane = &hk_img->planes[p];
+         if (plane->va || plane->ax03.enabled || !plane->addr ||
+             !plane->layout.size_B ||
+             plane->addr + plane->layout.size_B <= plane->addr) {
+            va_exact = false;
+            break;
+         }
+         lo = MIN2(lo, plane->addr);
+         hi = MAX2(hi, plane->addr + plane->layout.size_B);
+      }
+      if (hi <= lo)
+         va_exact = false;
+   }
+   const VkImageUsageFlags shader_read_usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   const bool aliased = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+   const bool war_eligible =
+      aliased || (image->usage & shader_read_usage) != 0;
+   hk_sync_pass_footprint_va_layout(
+      cmd, image, level, first_layer, first_layer + layers,
+      u_minify(image->extent.width, level),
+      u_minify(image->extent.height, level), area, preserve_layers,
+      preserve_load, va_exact, war_eligible,
+      aliased || hk_layout_allows_shader_read(layout, image->aspects),
+      va_exact ? lo : 0, va_exact ? hi : 0);
 }
 
 static void
@@ -6690,21 +6743,24 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    const uint32_t footprint_layers = MAX2(layer_count, 1);
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       const struct hk_attachment *att = &render->color_att[i];
-      hk_note_render_footprint(cmd, att->iview, render->area, footprint_layers,
-                               preserve_layers,
+      hk_note_render_footprint(cmd, att->iview, att->layout, render->area,
+                               footprint_layers, preserve_layers,
                                att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
-      hk_note_render_footprint(cmd, att->resolve_iview, render->area,
+      hk_note_render_footprint(cmd, att->resolve_iview,
+                               VK_IMAGE_LAYOUT_GENERAL, render->area,
                                footprint_layers, preserve_layers, false);
    }
 
    const struct hk_attachment *depth = &render->depth_att;
    const struct hk_attachment *stencil = &render->stencil_att;
-   hk_note_render_footprint(cmd, depth->iview, render->area, footprint_layers,
-                            preserve_layers,
+   hk_note_render_footprint(cmd, depth->iview, depth->layout, render->area,
+                            footprint_layers, preserve_layers,
                             depth->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
-   hk_note_render_footprint(cmd, stencil->iview, render->area, footprint_layers,
-                            preserve_layers,
+   hk_note_render_footprint(cmd, stencil->iview, stencil->layout, render->area,
+                            footprint_layers, preserve_layers,
                             stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+   if (depth->resolve_iview || stencil->resolve_iview)
+      hk_sync_pass_footprint_inexact(cmd);
    hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
@@ -20322,16 +20378,56 @@ static inline void
 hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (!hk_sync_image_class(cmd) ||
-       (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch))
+   if (!hk_sync_image_class(cmd))
       return;
 
    const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   if (!hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
-       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-       gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
-       gfx->shaders[MESA_SHADER_MESH]) {
+   const struct hk_shader *fs = hk_bound_fs(cmd);
+   const bool non_vs_pre_raster =
+      !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
+      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+      gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
+      gfx->shaders[MESA_SHADER_MESH];
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   /* Record the bloom of images read by any graphics stage of this render so
+    * narrowed COLOR_ATTACHMENT_OUTPUT barriers preserve WAR execution order
+    * when a later render writes one of those images as an attachment. */
+   if (hk_cmd_buffer_device(cmd)->load_hazard_frag &&
+       cs->sync.read_img_bloom != UINT64_MAX &&
+       (non_vs_pre_raster || hw_vs->info.reads_images ||
+        (fs && fs->info.reads_images))) {
+      if (non_vs_pre_raster || desc->buffer_active) {
+         cs->sync.read_img_bloom = UINT64_MAX;
+      } else {
+         uint64_t gfx_bloom = 0;
+         for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+            if (desc->push_active & BITFIELD_BIT(s)) {
+               if (!desc->push[s] || desc->push[s]->gfx_img_unsafe) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |= desc->push[s]->gfx_img_bloom;
+            } else if (desc->sets[s]) {
+               const struct hk_descriptor_set *set = desc->sets[s];
+               if (!set->layout || set->layout->has_uab_gfx_images ||
+                   __atomic_load_n(&set->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+                  gfx_bloom = UINT64_MAX;
+                  break;
+               }
+               gfx_bloom |=
+                  __atomic_load_n(&set->gfx_img_bloom, __ATOMIC_RELAXED);
+            }
+         }
+         cs->sync.read_img_bloom |= gfx_bloom;
+      }
+   }
+
+   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch)
+      return;
+
+   if (non_vs_pre_raster) {
       hk_sync_vertex_images(cmd, cs);
       return;
    }
@@ -20339,7 +20435,6 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (!hw_vs->info.reads_images)
       return;
 
-   const struct hk_descriptor_state *desc = &gfx->descriptors;
    if (desc->buffer_active) {
       hk_sync_vertex_images(cmd, cs);
       return;
