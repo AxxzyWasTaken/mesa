@@ -3070,7 +3070,16 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    util_dynarray_init(&ctx->global_buffers, ctx);
    util_dynarray_init(&ctx->pending.batches, ctx);
 
-   pctx->stream_uploader = u_upload_create_default(pctx);
+   /* PIPE_RESOURCE_FLAG_DRV_PRIV marks upload memory: each range is written
+    * by whoever allocates it, before it is used, and never again. That lets
+    * agx_fs_inline_uniforms compile in values from a constant buffer bound
+    * there. u_threaded_context's uploaders are clones and keep the flag.
+    */
+   pctx->stream_uploader = u_upload_create(
+      pctx, 1024 * 1024,
+      PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
+         PIPE_BIND_CONSTANT_BUFFER,
+      PIPE_USAGE_STREAM, PIPE_RESOURCE_FLAG_DRV_PRIV);
    if (!pctx->stream_uploader) {
       ralloc_free(ctx);
       return NULL;

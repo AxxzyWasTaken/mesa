@@ -488,6 +488,17 @@ struct agx_uncompiled_shader {
        */
       uint8_t image_records;
 
+      /* Uniforms of a fragment shader worth compiling in (from
+       * nir_find_inlinable_uniforms), as dword offsets into constant buffer 0.
+       */
+      uint8_t nr_inlinable_uniforms;
+      uint16_t inlinable_uniform_dw_offsets[MAX_INLINABLE_UNIFORMS];
+
+      /* Fragment variants compiled with inlined uniforms, capped so that
+       * uniforms that change every frame do not compile every frame.
+       */
+      uint8_t inlined_variants;
+
    } info;
 
    struct hash_table *variants;
@@ -1005,17 +1016,22 @@ struct agx_vertex_elements {
 
 struct asahi_fs_shader_key {
    enum pipe_format rt_formats[PIPE_MAX_COLOR_BUFS];
+
+   /* Values of the uniforms nir_find_inlinable_uniforms picked, valid if
+    * inline_uniforms is set.
+    */
+   uint32_t inlined_uniforms[MAX_INLINABLE_UNIFORMS];
    uint8_t nr_samples;
    bool custom_borders;
    /* G17G: keep colour output g17g_mrt_output - 1 alone, at location 0
     * (agx_g17g_split_mrt). Zero keeps every output. */
    uint8_t g17g_mrt_output;
-   bool padding;
+   bool inline_uniforms;
    /* Samplers among agx_uncompiled_shader::info.lod_bias_samplers whose
     * LOD bias is zero, compiled with that bias as a constant. */
    uint32_t zero_lod_bias;
 };
-static_assert(sizeof(struct asahi_fs_shader_key) == 40, "no holes");
+static_assert(sizeof(struct asahi_fs_shader_key) == 56, "no holes");
 
 struct asahi_cs_shader_key {
    bool custom_borders;

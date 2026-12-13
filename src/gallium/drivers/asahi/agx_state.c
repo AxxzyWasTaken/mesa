@@ -3688,6 +3688,14 @@ agx_compile_variant(struct agx_device *dev,
    blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
    nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
 
+   if (so->type == MESA_SHADER_FRAGMENT && key_->fs.inline_uniforms) {
+      NIR_PASS(_, nir, nir_inline_uniforms, nir->info.num_inlinable_uniforms,
+               key_->fs.inlined_uniforms,
+               nir->info.inlinable_uniform_dw_offsets);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+   }
+
    /* Compiler statistics are GL_DEBUG_SOURCE_SHADER_COMPILER notifications.
     * Report them for application shaders only. Utility shaders (u_blitter,
     * state-tracker and driver meta/passthrough shaders) are created lazily and
@@ -4322,6 +4330,9 @@ agx_get_shader_variant(struct agx_screen *screen,
 {
    struct agx_compiled_shader *compiled =
       agx_disk_cache_retrieve(screen, so, key);
+
+   if (so->type == MESA_SHADER_FRAGMENT && key->fs.inline_uniforms)
+      so->info.inlined_variants++;
 
    if (!compiled) {
       compiled = agx_compile_variant(&screen->dev, debug_cb, so, key);
@@ -5852,6 +5863,14 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       nir->info.vs.tes_poly = true;
    }
 
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_find_inlinable_uniforms(nir);
+      so->info.nr_inlinable_uniforms = nir->info.num_inlinable_uniforms;
+      memcpy(so->info.inlinable_uniform_dw_offsets,
+             nir->info.inlinable_uniform_dw_offsets,
+             sizeof(so->info.inlinable_uniform_dw_offsets));
+   }
+
    blob_init(&so->serialized_nir);
    nir_serialize(&so->serialized_nir, nir, true);
    _mesa_blake3_compute(so->serialized_nir.data, so->serialized_nir.size,
@@ -7151,6 +7170,55 @@ agx_fs_launch_shader(const struct agx_context *ctx)
    return ctx->fs;
 }
 
+#define AGX_MAX_INLINED_VARIANTS 8
+
+/*
+ * Uber-shaders choose their path with uniforms: Hyprland's colour management
+ * switches on transfer-function uniforms. Each level of such an if-ladder costs
+ * every pixel a compare, jump and exec-mask pop, so compile the current values
+ * in, as radeonsi and zink do with the same NIR passes. The values come from
+ * constant buffer 0 as bound for this draw, and only when it is upload memory
+ * (PIPE_RESOURCE_FLAG_DRV_PRIV, agx_create_context): mesa/st writes every
+ * uniform change into a fresh upload and binds it, which raises
+ * AGX_STAGE_DIRTY_CONST. Any other buffer can change while it stays bound.
+ */
+static void
+agx_fs_inline_uniforms(struct agx_context *ctx,
+                       struct agx_uncompiled_shader *so,
+                       struct asahi_fs_shader_key *key)
+{
+   const struct agx_stage *s = &ctx->stage[MESA_SHADER_FRAGMENT];
+   const struct pipe_constant_buffer *cb = &s->cb[0];
+   unsigned n = so->info.nr_inlinable_uniforms;
+
+   if (!n || !(s->cb_mask & BITFIELD_BIT(0)) || !cb->buffer ||
+       !(cb->buffer->flags & PIPE_RESOURCE_FLAG_DRV_PRIV))
+      return;
+
+   /* Upload memory is always CPU-mapped */
+   struct agx_resource *rsrc = agx_resource(cb->buffer);
+   const uint8_t *map = (const uint8_t *)agx_bo_map(rsrc->bo) +
+                        rsrc->layout.level_offsets_B[0] + cb->buffer_offset;
+   uint32_t values[MAX_INLINABLE_UNIFORMS];
+   for (unsigned i = 0; i < n; ++i) {
+      unsigned offset_B = so->info.inlinable_uniform_dw_offsets[i] * 4;
+      if (offset_B + 4 > cb->buffer_size)
+         return;
+
+      memcpy(&values[i], map + offset_B, 4);
+   }
+
+   memcpy(key->inlined_uniforms, values, n * 4);
+   key->inline_uniforms = true;
+
+   /* Past the cap, keep using the variants already built but build no more */
+   if (so->info.inlined_variants >= AGX_MAX_INLINED_VARIANTS &&
+       !_mesa_hash_table_search(so->variants, key)) {
+      memset(key->inlined_uniforms, 0, sizeof(key->inlined_uniforms));
+      key->inline_uniforms = false;
+   }
+}
+
 static bool
 agx_update_fs(struct agx_batch *batch)
 {
@@ -7164,10 +7232,15 @@ agx_update_fs(struct agx_batch *batch)
     * sample_mask: SAMPLE_MASK
     * reduced_prim: PRIM
     */
+   struct agx_uncompiled_shader *so = ctx->stage[MESA_SHADER_FRAGMENT].shader;
+   bool inlined_changed =
+      so->info.nr_inlinable_uniforms &&
+      (ctx->stage[MESA_SHADER_FRAGMENT].dirty & AGX_STAGE_DIRTY_CONST);
+
    if (!(ctx->dirty & (AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG | AGX_DIRTY_RS |
                        AGX_DIRTY_BLEND | AGX_DIRTY_SAMPLE_MASK |
                        AGX_DIRTY_PRIM | AGX_DIRTY_QUERY)) &&
-       !ctx->stage[MESA_SHADER_GEOMETRY].dirty)
+       !ctx->stage[MESA_SHADER_GEOMETRY].dirty && !inlined_changed)
       return false;
 
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -7222,6 +7295,8 @@ agx_update_fs(struct agx_batch *batch)
 
    if (ctx->g17g_mrt_split)
       key.g17g_mrt_output = ctx->g17g_mrt_rt + 1;
+
+   agx_fs_inline_uniforms(ctx, so, &key);
 
    agx_update_shader(ctx, &ctx->fs, MESA_SHADER_FRAGMENT,
                      (union asahi_shader_key *)&key);
