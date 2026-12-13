@@ -669,6 +669,23 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
 #define AGX_REPEAT_DAG_MAX       14
 #define AGX_REPEAT_DAG_MAX_LOADS 3
 
+/* AGX3C (G17S/G17C) repeats DAGs of at most 10 nodes. Over a 14,107-program
+ * G17C shader corpus, 14 traded 235 spills and fills for 2,666 more
+ * instructions, 354 more device loads and three lost thread tiers, and gave
+ * a spill-free volumetric fog kernel two spills. 10 left that kernel
+ * spill-free and gained two thread tiers without losing any, for 18 fewer
+ * spills and fills and 250 more instructions. */
+#define AGX3C_REPEAT_DAG_MAX     10
+
+static unsigned
+repeat_dag_max(const struct spill_ctx *ctx)
+{
+   const struct agx_device_key *dev = &ctx->shader->key->dev;
+   return dev->encoding == AGX_ISA_ENCODING_AGX3C && !dev->emit_agx3d
+             ? AGX3C_REPEAT_DAG_MAX
+             : AGX_REPEAT_DAG_MAX;
+}
+
 struct repeat_plan {
    /* Repeatable DAG in topological order (root last). Each node in tree[] is
     * defined by ctx->repeat[tree[t]]; tree_remat_mask[t] marks SSA source
@@ -693,9 +710,9 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
 
    /* All `depth` ancestors on the recursion stack and `node` itself are
     * distinct from each other and from the `*len` already-completed nodes in
-    * `tree`, so recursing further cannot stay within AGX_REPEAT_DAG_MAX.
+    * `tree`, so recursing further cannot stay within repeat_dag_max().
     */
-   if (*len + depth >= AGX_REPEAT_DAG_MAX)
+   if (*len + depth >= repeat_dag_max(ctx))
       return false;
 
    const agx_instr *I = ctx->repeat[node];
@@ -734,7 +751,7 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
          return false;
    }
 
-   if (*len >= AGX_REPEAT_DAG_MAX)
+   if (*len >= repeat_dag_max(ctx))
       return false;
 
    tree[*len] = node;
