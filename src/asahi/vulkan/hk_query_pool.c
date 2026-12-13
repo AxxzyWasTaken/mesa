@@ -266,7 +266,8 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
             metadata, hk_query_report_addr(dev, pool, firstQuery + i),
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ? 0 :
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ? 1 :
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3);
+            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3,
+            hk_vertex_table_entry(cmd, as), as->size);
       } else {
          libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
             ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),

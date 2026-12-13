@@ -3023,10 +3023,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * app_dispatch_end and keeps the preceding ordering record in place), so
     * independent launches within one build phase run side by side as well.
     * Unlike G17P (which emits a grid-helper launch ahead of indirect dispatches
-    * and keeps the barrier on indirect launches inside a build), M5 indirect
-    * launches are single hardware records whose argument buffers are written
-    * before the preceding phase barrier, consistent with M5 indirect
-    * application dispatches. Explicit API barriers and ray-tracing pipelines
+    * and batches a build's indirect launches like an application's, through
+    * pending_indirect), M5 indirect launches are single hardware records whose
+    * argument buffers are written before the preceding phase barrier,
+    * consistent with M5 indirect application dispatches. Explicit API barriers and ray-tracing pipelines
     * still force a full CDM barrier. */
    const bool app_dispatch =
       (!cmd->in_meta || cmd->state.as_build_recording) && !internal &&

@@ -775,13 +775,6 @@ hk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
    VK_FROM_HANDLE(vk_acceleration_structure, as, handle);
    if (as && dev->g17p_native_as) {
       simple_mtx_lock(&dev->gen1_as_lock);
-      if (dev->gen1_vertex_tables) {
-         struct hash_entry *entry = _mesa_hash_table_search(dev->gen1_vertex_tables, as);
-         if (entry) {
-            free(entry->data);
-            _mesa_hash_table_remove(dev->gen1_vertex_tables, entry);
-         }
-      }
       struct hash_entry *entry = dev->gen1_as_ids
          ? _mesa_hash_table_search(dev->gen1_as_ids, as) : NULL;
       if (entry) {
@@ -1137,6 +1130,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
 
    uint32_t needed_mask = 0;
    uint32_t plan_count[STAGE_PLAN_FUSED_PAIRS + 1] = {0};
+   /* Workgroups of a batched plan's widest phase (phase 0: node_bound). */
+   uint64_t plan_groups[STAGE_PLAN_FUSED_PAIRS + 1] = {0};
    uint32_t step_batch_env_count[2] = {0, 0};
    bool any_unfused = false;
    bool any_need_step_barrier = false;
@@ -1152,6 +1147,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       else
          step_batch_env_count[instances ? 0 : 1]++;
       plan_count[hk_agx3_plan_stage(args)]++;
+      plan_groups[hk_agx3_plan_stage(args)] +=
+         DIV_ROUND_UP(hk_agx3_plan_threads(args, 0), 64);
       if (!fused || args->node_bound > 0) {
          needed_mask |= 1u << (args->pairs ? STAGE_NODE_PAIRS
                                : instances ? STAGE_NODE_INSTANCES
@@ -1176,7 +1173,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    bool plan_batched[STAGE_PLAN_FUSED_PAIRS + 1] = {false};
    for (unsigned st = 0; st <= STAGE_PLAN_FUSED_PAIRS; ++st) {
       plan_batched[st] = st <= STAGE_PLAN_PAIRS && plan_count[st] > 1 &&
-                         plan_count[st] <= UINT32_MAX / sizeof(struct hk_agx3_plan_args);
+                         plan_count[st] <= UINT32_MAX / sizeof(struct hk_agx3_plan_args) &&
+                         plan_groups[st] <= max_wg_x;
       if (plan_count[st])
          needed_mask |= 1u << (plan_batched[st] ? st + STAGE_PLAN_BATCHED : st);
    }
@@ -1485,12 +1483,19 @@ hk_agx3_retained_offset(const struct vk_acceleration_structure_build_state *stat
           ? (uint64_t)state->leaf_node_count * 80 : 0), 8);
 }
 
+/* Whether any structure of the device can have a vertex table. */
+static bool
+hk_vertex_tables_enabled(const struct hk_device *dev)
+{
+   return dev->g17p_native_as && dev->gen1_vertex_directory &&
+          dev->vk.enabled_features.rayTracingPositionFetch;
+}
+
 static bool
 hk_vertex_table_wanted(const struct hk_device *dev,
                        const struct vk_acceleration_structure_build_state *state)
 {
-   return dev->g17p_native_as && dev->gen1_vertex_directory &&
-          dev->vk.enabled_features.rayTracingPositionFetch &&
+   return hk_vertex_tables_enabled(dev) &&
           vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
           /* Hit-object position fetch is part of invocation reorder and does
            * not require the position-fetch AS build flag. Retain the same
@@ -1624,13 +1629,14 @@ static void hk_agx3_dispatch_batched_groups(VkCommandBuffer, struct vk_device *,
                                             VkPipeline, VkPipelineLayout, uint64_t,
                                             uint64_t, uint32_t, uint32_t, uint32_t);
 
-/* Record `table` as the structure's vertex table for clones and return the
- * address of its directory entry, or 0 with the command buffer's error set. */
-static uint64_t
-hk_vertex_table_directory(struct hk_cmd_buffer *cmd, struct hk_device *dev,
-                          struct vk_acceleration_structure *as,
-                          const struct hk_vertex_table_layout *table)
+/* The address of the structure's vertex directory entry, or 0 if it has none
+ * or the device has no vertex tables (which spares copies the entry checks). */
+uint64_t
+hk_vertex_table_entry(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!hk_vertex_tables_enabled(dev))
+      return 0;
    const uint32_t id = hk_gen1_as_id(dev, as);
    void *directory_entry = NULL;
    if (id) {
@@ -1638,32 +1644,30 @@ hk_vertex_table_directory(struct hk_cmd_buffer *cmd, struct hk_device *dev,
       directory_entry = hk_gen1_sparse_entry(dev, &dev->gen1_vertex_directory_pages, id);
       simple_mtx_unlock(&dev->gen1_as_lock);
    }
-   if (!directory_entry) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   if (!directory_entry)
       return 0;
-   }
    hk_cmd_buffer_retain_bo(cmd, dev->gen1_vertex_directory);
-   simple_mtx_lock(&dev->gen1_as_lock);
-   if (dev->gen1_vertex_tables) {
-      struct hash_entry *existing = _mesa_hash_table_search(dev->gen1_vertex_tables, as);
-      struct hk_vertex_table_layout *copy = existing ? existing->data : malloc(sizeof(*copy));
-      if (copy) {
-         *copy = *table;
-         if (!existing)
-            _mesa_hash_table_insert(dev->gen1_vertex_tables, as, copy);
-      }
-   }
-   simple_mtx_unlock(&dev->gen1_as_lock);
    return AGX_GEN1_VERTEX_DIRECTORY_VA + (uint64_t)id * 16;
 }
 
+/* As hk_vertex_table_entry(), for a structure that gets a table: 0 with the
+ * command buffer's error set if it has no entry. */
+static uint64_t
+hk_vertex_table_directory(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as)
+{
+   const uint64_t directory = hk_vertex_table_entry(cmd, as);
+   if (!directory)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   return directory;
+}
+
 static void
-hk_vertex_table_publish(VkCommandBuffer commandBuffer, struct hk_device *dev,
+hk_vertex_table_publish(VkCommandBuffer commandBuffer,
                         struct vk_acceleration_structure *as,
                         const struct hk_vertex_table_layout *table)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   const uint64_t directory = hk_vertex_table_directory(cmd, dev, as, table);
+   const uint64_t directory = hk_vertex_table_directory(cmd, as);
    if (!directory)
       return;
    const uint64_t table_va = hk_as_native_va(as) + table->offset;
@@ -1726,7 +1730,7 @@ hk_vertex_tables_from_geometry(VkCommandBuffer commandBuffer,
          continue;
       VK_FROM_HANDLE(vk_acceleration_structure, dst,
                      state->build_info->dstAccelerationStructure);
-      const uint64_t directory = hk_vertex_table_directory(cmd, dev, dst, &table);
+      const uint64_t directory = hk_vertex_table_directory(cmd, dst);
       if (!directory)
          return;
       const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
@@ -1738,7 +1742,7 @@ hk_vertex_tables_from_geometry(VkCommandBuffer commandBuffer,
                info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g], range),
             .table = hk_as_native_va(dst) + table.offset,
             .directory = g == 0 ? directory : 0,
-            .header = {AGX_GEN1_VERTEX_TABLE_MAGIC, table.geometry_count,
+            .header = {LIBAGX_GEN1_VERTEX_TABLE_MAGIC, table.geometry_count,
                        table.vertices_offset, table.primitives},
             .primitive_count = range->primitiveCount,
          };
@@ -1790,7 +1794,7 @@ hk_vertex_tables_build(VkCommandBuffer commandBuffer,
       /* The header and the per-geometry primitive bases are contiguous, so
        * the first write carries the header and the first 24 bases. */
       uint64_t va = hk_as_native_va(dst) + table.offset;
-      uint32_t words[28] = {AGX_GEN1_VERTEX_TABLE_MAGIC, table.geometry_count,
+      uint32_t words[28] = {LIBAGX_GEN1_VERTEX_TABLE_MAGIC, table.geometry_count,
                             table.vertices_offset, table.primitives};
       uint32_t n = 4, running = 0;
       for (uint32_t g = 0; g < table.geometry_count; ++g) {
@@ -1844,7 +1848,7 @@ hk_vertex_tables_build(VkCommandBuffer commandBuffer,
       vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                  sizeof(args), &args);
       hk_cmd_dispatch_unaligned(commandBuffer, table.primitives, 1, 1);
-      hk_vertex_table_publish(commandBuffer, dev, dst, &table);
+      hk_vertex_table_publish(commandBuffer, dst, &table);
    }
 }
 
@@ -3526,12 +3530,6 @@ hk_gen1_rq_finish(struct hk_device *dev)
    dev->gen1_native_rq=false;
    dev->gen1_vertex_directory = NULL;
    hk_gen1_sparse_finish(dev, &dev->gen1_vertex_directory_pages);
-   if (dev->gen1_vertex_tables) {
-      hash_table_foreach(dev->gen1_vertex_tables, entry)
-         free(entry->data);
-      _mesa_hash_table_destroy(dev->gen1_vertex_tables, NULL);
-      dev->gen1_vertex_tables = NULL;
-   }
    hk_host_as_device_finish(dev);
    if (dev->gen1_as_lock_ready) {
       util_dynarray_fini(&dev->gen1_ases);
@@ -3753,7 +3751,6 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       util_dynarray_init(&dev->gen1_as_windows, NULL);
       dev->gen1_as_free_head = UINT32_MAX;
       dev->gen1_as_lock_ready=true;
-      dev->gen1_vertex_tables = _mesa_pointer_hash_table_create(NULL);
       dev->gen1_as_ids = _mesa_pointer_hash_table_create(NULL);
       if (hk_gen1_sparse_init(dev, &dev->gen1_vertex_directory_pages, 16,
                               AGX_GEN1_VERTEX_DIRECTORY_VA, 0,
@@ -4259,24 +4256,12 @@ hk_CmdCopyAccelerationStructureKHR(
    libagx_gen1_as_copy(cmd, agx_1d(DIV_ROUND_UP(src->size, 16)),
                       AGX_BARRIER_ALL, hk_as_native_va(dst),
                       hk_as_native_va(src), dst_metadata, src_metadata, dst_id,
-                      info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR);
+                      info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
+                      hk_vertex_table_entry(cmd, dst), hk_vertex_table_entry(cmd, src),
+                      dst->size, src->size);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size,
                      hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src),
                      hk_as_native_va(src), false, src_metadata);
-   if (info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR &&
-       dev->gen1_vertex_tables) {
-      struct hk_vertex_table_layout table;
-      bool found = false;
-      simple_mtx_lock(&dev->gen1_as_lock);
-      struct hash_entry *entry = _mesa_hash_table_search(dev->gen1_vertex_tables, src);
-      if (entry) {
-         table = *(struct hk_vertex_table_layout *)entry->data;
-         found = true;
-      }
-      simple_mtx_unlock(&dev->gen1_as_lock);
-      if (found && table.offset + table.bytes <= dst->size)
-         hk_vertex_table_publish(commandBuffer, dev, dst, &table);
-   }
 }
 
 static uint64_t
