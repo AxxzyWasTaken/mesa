@@ -3186,6 +3186,7 @@ test_g17p_cube_array_shadow_min_lod(void)
    tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
    tex->is_array = true;
    tex->is_shadow = true;
+   tex->is_new_style_shadow = true;
    tex->dest_type = nir_type_float32;
    tex->coord_components = 4;
    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
