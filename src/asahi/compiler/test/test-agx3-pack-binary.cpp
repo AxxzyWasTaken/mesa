@@ -158,6 +158,103 @@ int_dest_cache(void)
    return true;
 }
 
+TEST_F(AGX3PackBinary, ExactSelectThresholds)
+{
+   for (unsigned arch = 0; arch < 3; ++arch) {
+      const auto enc = arch ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      key.dev.emit_agx3d = arch == 2;
+      for (auto cond : {AGX_FCOND_LTN, AGX_FCOND_GTN, AGX_FCOND_LE}) {
+         for (bool first : {false, true}) {
+            SCOPED_TRACE(arch);
+            SCOPED_TRACE(cond);
+            agx_builder *b = builder(enc);
+            agx_context *ctx = b->shader;
+            ctx->stage = MESA_SHADER_VERTEX;
+            ctx->nir = nir_shader_create(mem_ctx, ctx->stage, &agx_nir_options);
+            ctx->out = rzalloc(mem_ctx, struct agx_shader_info);
+            agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+            agx_index y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+            const bool tied = cond != AGX_FCOND_LE;
+            const float k = cond == AGX_FCOND_LTN ? 0.96875f :
+                            cond == AGX_FCOND_GTN ? 0.03125f : -3.0f;
+            agx_index c = agx_mov_imm(b, 32, fui(k));
+            agx_index a = first ? c : x, d = first ? x : c;
+            agx_instr *sel = agx_fcmpsel_to(b, agx_temp(ctx, AGX_SIZE_32),
+                                            a, d, tied ? a : x, tied ? d : y, cond);
+            /* Legalization of an inlined AGX3B clamp leaves this flag set. */
+            sel->fcmpsel_minifloat_select = arch == 0 && tied && !first;
+            agx_unit_test(b, sel->dest[0]);
+            agx_stop(b);
+            ASSERT_TRUE(agx_opt_agx3_fsel_immediates(ctx));
+            EXPECT_EQ(sel->fcmpsel_minifloat_select, tied);
+            const unsigned slot = first && !tied ? 0 : 1;
+            EXPECT_TRUE(agx_is_equiv(sel->src[slot], agx_immediate_f(k)));
+            EXPECT_TRUE(agx_is_equiv(sel->src[2], x));
+            EXPECT_TRUE(agx_is_equiv(sel->src[3], tied ? agx_immediate_f(k) : y));
+            if (arch && tied)
+               EXPECT_EQ(sel->fcond, cond == AGX_FCOND_GTN ? AGX_FCOND_GT : AGX_FCOND_LT);
+            else
+               EXPECT_EQ(sel->fcond, cond);
+
+            agx_dce(ctx, true);
+            agx_ra(ctx);
+            ASSERT_FALSE(ctx->ra_failed);
+            agx_lower_pseudo(ctx);
+            agx_opt_register_cache(ctx);
+            agx_foreach_instr_global_safe(ctx, I) {
+               ASSERT_NE(I->op, AGX_OPCODE_MOV_IMM);
+               if (I->op == AGX_OPCODE_UNIT_TEST)
+                  agx_remove_instruction(I);
+            }
+            util_dynarray bin = UTIL_DYNARRAY_INIT;
+            ASSERT_TRUE(agx3_pack_binary(ctx, &bin)) << agx3_last_pack_refusal();
+            if (key.dev.emit_agx3d) {
+               const char *why = nullptr;
+               unsigned off = 0;
+               ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off)) << why;
+            }
+            const auto *code = static_cast<const uint8_t *>(bin.data);
+            const auto *table = arch == 0 ? &agx3b_table :
+                                arch == 1 ? &agx3c_table : &agx3d_table;
+            const auto length = arch == 0 ? agx3b_instr_length :
+                                arch == 1 ? agx3c_instr_length : agx3d_instr_length;
+            const auto op = arch == 0 ? AGX3_MN_fsel :
+                            tied ? AGX3_MN_fself32 : AGX3_MN_fseli32;
+            const int len = length(code, bin.size, nullptr);
+            ASSERT_GT(len, 0);
+            uint64_t f[AGX3_MAX_FIELDS] = {};
+            ASSERT_GE(agx3_decode(table, code, len, op, f), 0);
+            EXPECT_EQ(f[arch == 0 ? 51 : tied ? 34 : 32], agx_minifloat_encode(k));
+            if (tied)
+               EXPECT_EQ(f[arch == 0 ? 85 : 68], agx_minifloat_encode(k));
+            const unsigned expected = first && !tied ? AGX_FCOND_GE : sel->fcond;
+            EXPECT_EQ(f[arch == 0 ? 110 : tied ? 94 : 86], expected);
+            util_dynarray_fini(&bin);
+         }
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, KeepUnrepresentableOrUntiedThresholds)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   for (float k : {0.0f, -0.0f, 0.1f, 32.0f, INFINITY, NAN}) {
+      agx_index c = agx_mov_imm(b, 32, fui(k));
+      agx_fcmpsel(b, x, c, x, c, AGX_FCOND_GTN);
+   }
+   agx_index one = agx_mov_imm(b, 32, fui(1.0f));
+   agx_fcmpsel(b, x, one, one, x, AGX_FCOND_GTN);
+   agx_fcmpsel(b, agx_abs(x), one, x, one, AGX_FCOND_GTN);
+   agx_fcmpsel(b, x, one, x, agx_zero(), AGX_FCOND_LT);
+
+   /* A raw integer consumer keeps the load live. */
+   agx_index three = agx_mov_imm(b, 32, fui(3.0f));
+   agx_fcmpsel(b, x, three, x, three, AGX_FCOND_LTN);
+   agx_icmpsel(b, x, agx_immediate(202), three, x, AGX_ICOND_UEQ);
+   EXPECT_FALSE(agx_opt_agx3_fsel_immediates(b->shader));
+}
+
 TEST_F(AGX3PackBinary, MeshExportFencesUseExactLivePhaseMasks)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
@@ -7524,6 +7621,80 @@ decode_m5_samples(const uint8_t *code, size_t size)
       at += len;
    }
    return samples;
+}
+
+TEST_F(AGX3PackBinary, ShadowPublishesXYForColour)
+{
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (unsigned change = 0; change < 3; ++change) {
+         SCOPED_TRACE(change);
+         /* Exercise the cache outside the pixel-entry transaction. */
+         key.fs.ignore_tib_dependencies = true;
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_instr *depth = m5_xy_sample(b, 32, AGX_GATHER_NONE);
+         depth->shadow = true;
+         depth->mask = 1;
+         depth->dest[0].channels_m1 = 0;
+         depth->src[5] = agx_register(14, AGX_SIZE_32);
+         if (change == 1)
+            agx_mov_imm_to(b, agx_register(9, AGX_SIZE_16), 1);
+
+         agx_instr *colour = m5_xy_sample(b, 40, AGX_GATHER_NONE);
+         colour->src[3] = agx_uniform(24, AGX_SIZE_64);
+         if (change == 2) {
+            colour->shadow = true;
+            colour->mask = 1;
+            colour->dest[0].channels_m1 = 0;
+            colour->src[5] = agx_register(16, AGX_SIZE_32);
+         }
+         agx_stop(b);
+         agx3_lower_texture_publications(b->shader);
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.staging_copies, change == 0 ? 3u : 4u + change);
+
+         if (enc == AGX_ISA_ENCODING_AGX3C) {
+            const auto samples = decode_m5_samples(code.data(), code.size());
+            ASSERT_EQ(samples.size(), 2u);
+            EXPECT_EQ(samples[0].kill, change != 0);
+            EXPECT_EQ(samples[1].wait == 0, change == 0);
+            if (!change)
+               EXPECT_EQ(samples[0].coord, samples[1].coord);
+         }
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, ScalarShadowPublicationKeepsReference)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   agx_index x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index ref = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index ref2 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index xy = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *collect = agx_collect_to(b, xy, 2);
+   collect->src[0] = x;
+   collect->src[1] = y;
+   auto sample = [&](agx_index z) {
+      return agx_texture_sample_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), xy, agx_zero(), agx_zero(),
+         agx_immediate(2), agx_immediate(3), z, AGX_DIM_2D,
+         AGX_LOD_MODE_AUTO_LOD, 1, false, !agx_is_null(z), false,
+         AGX_GATHER_NONE, false);
+   };
+   auto *depth = sample(ref);
+   auto *colour = sample(agx_null());
+   auto *again = sample(ref);
+   auto *other = sample(ref2);
+   ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+   EXPECT_EQ(agx_texture_resource(depth), agx_texture_resource(colour));
+   EXPECT_EQ(agx_texture_resource(depth), agx_texture_resource(again));
+   EXPECT_NE(agx_texture_resource(depth), agx_texture_resource(other));
+   EXPECT_EQ(agx_channels(depth->src[0]), 3u);
+   EXPECT_EQ(agx_channels(colour->src[0]), 2u);
 }
 
 TEST_F(AGX3PackBinary, M5SampleXYRGBGathersKeepIndependentReaders)

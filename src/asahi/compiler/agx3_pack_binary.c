@@ -12345,6 +12345,16 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
        !agx3_m5_fsel_register(I->dest[0], ssa, false) ||
        agx_channels(I->dest[0]) != 1)
       return false;
+   /* A nonzero minifloat compares against a full register. The selected
+    * pair is either two words (fseli32), or that same register and the
+    * minifloat (fself32). Keep the uniform and half domains unchanged.
+    */
+   const bool float_threshold =
+      !ssa && agx3_fcond_witnessed_select(I->fcond) &&
+      ((agx3_vary_reg32(I->src[2]) && agx3_vary_reg32(I->src[3])) ||
+       (I->fcmpsel_minifloat_select &&
+        agx_is_equiv(I->src[0], I->src[2]) &&
+        agx_is_equiv(I->src[1], I->src[3])));
    bool any_uniform = false;
    for (unsigned i = 0; i < 4; ++i) {
       const agx_index x = I->src[i];
@@ -12354,9 +12364,11 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
       /* Nor does an immediate take a modifier: a minifloat's sign is in its
        * bits. */
       const bool immediate =
-         !x.abs && !x.neg &&
-         (compared ? agx3_src_is_zero_imm(x)
-                   : x.type == AGX_INDEX_IMMEDIATE && x.value <= UINT8_MAX);
+         !x.abs && !x.neg && x.type == AGX_INDEX_IMMEDIATE &&
+         x.value <= UINT8_MAX &&
+         (!compared || agx3_src_is_zero_imm(x) ||
+          (float_threshold && agx3_plain_immediate(x) &&
+           agx3_vary_reg32(I->src[i ^ 1])));
       if (!immediate && !agx3_m5_fsel_register(x, ssa, compared) &&
           !agx3_m5_fsel_uniform(x, compared))
          return false;
