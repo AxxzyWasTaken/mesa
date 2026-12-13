@@ -12373,6 +12373,19 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
  * which a target-zero clear value would otherwise overlap. This is the
  * Gallium form of hk_build_g17p_mixed_bg_eot().
  */
+/* On native AGX3 (Gen9), store R11G11B10_FLOAT through its own PBE class
+ * (channels 0x25) paired with the packed-32-bit IMGWBLK lane class (0x75,
+ * same as R10G10B10A2_UNORM), matching Borealis's hk_eot_pbe_format() /
+ * hk_eot_key_format(). This allows Gen9 lossless compression of
+ * R11G11B10_FLOAT render targets. */
+static enum pipe_format
+agx_gallium_g17p_eot_pbe_format(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R11G11B10_FLOAT
+             ? format
+             : agx_g17p_rt0_pbe_format(format);
+}
+
 static struct asahi_bg_eot
 agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
                             const struct agx_bg_eot_key *framebuffer_key,
@@ -12490,7 +12503,7 @@ agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
          agx_pool_alloc_aligned(&batch->pool, descriptor_size * count, 32);
       for (unsigned i = 0; i < count; ++i) {
          struct pipe_image_view view = image_view_for_surface(surfs[i]);
-         view.format = agx_g17p_rt0_pbe_format(view.format);
+         view.format = agx_gallium_g17p_eot_pbe_format(view.format);
          const bool no_compress =
             batch->feedback & (PIPE_CLEAR_COLOR0 << rts[i]);
          if (!agx_batch_upload_pbe(
@@ -13158,6 +13171,12 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       return agx_build_native_g17g_bg_eot(batch, &key, store, partial_render);
 
    if (agx_chip_native_agx3(dev->chip)) {
+      if (store) {
+         for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt) {
+            if (key.tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT)
+               key.tib.logical_format[rt] = PIPE_FORMAT_R10G10B10A2_UNORM;
+         }
+      }
       if (agx_tilebuffer_spills(&key.tib)) {
          bool active = false;
          for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt) {
@@ -13360,7 +13379,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                agx_rejected_unless_oom(batch, "end-of-tile MRT attachment",
                                        (struct asahi_bg_eot){0});
             struct pipe_image_view view = image_view_for_surface(attachment);
-            view.format = agx_g17p_rt0_pbe_format(view.format);
+            view.format = agx_gallium_g17p_eot_pbe_format(view.format);
             const bool no_compress =
                batch->feedback & (PIPE_CLEAR_COLOR0 << rt);
             struct agx_gallium_pbe_descriptor *argument =
@@ -13375,7 +13394,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                agx_rejected_unless_oom(batch, "source-preserving resolve",
                                        (struct asahi_bg_eot){0});
             struct pipe_image_view view = image_view_for_surface(&resolve_surf);
-            view.format = agx_g17p_rt0_pbe_format(view.format);
+            view.format = agx_gallium_g17p_eot_pbe_format(view.format);
             struct agx_gallium_pbe_descriptor *argument =
                agx_pbe_descriptor_at(pbe.cpu, descriptor_size, pbe_index++);
             if (!agx_batch_upload_pbe(batch, argument, &view, true, true,
