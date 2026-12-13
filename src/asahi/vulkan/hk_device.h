@@ -578,6 +578,9 @@ enum hk_perftest {
    HK_PERF_WEAKBARRIER = BITFIELD_BIT(5),
    /* Force the full CDM barrier word on every chip (perftest only). */
    HK_PERF_FULLCDMBARRIER = BITFIELD_BIT(11),
+   /* Precompile additional fragment links during offline pipeline replay. */
+   HK_PERF_PRELINKFS = BITFIELD_BIT(12),
+   HK_PERF_PRELINKR8 = BITFIELD_BIT(13),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

@@ -181,6 +181,79 @@ check_draw(struct hk_cmd_buffer *cmd, enum kill_mode mode)
    hk_api_shader_destroy(&dev->vk, &fs->vk, &dev->vk.alloc);
 }
 
+/* Compare the ID-only program to the former key with an input mask. */
+static void
+check_vs_prolog_binary(struct hk_device *dev, struct agx_vs_prolog_key key)
+{
+   struct agx_shader_part parts[2] = {0};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (i) {
+         key.uniform_base = AGX_ABI_G17P_TEXTURE_POINTER_HALFS;
+         BITSET_SET_RANGE(key.component_mask, 0, 31);
+      }
+      nir_builder b = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
+      if (hk_chip_raw_vbo_fetch(dev->dev.chip))
+         agx_nir_vs_prolog_raw(&b, &key);
+      else
+         agx_nir_vs_prolog(&b, &key);
+      struct agx_shader_key backend = {
+         .dev = agx_gather_device_key(&dev->dev),
+         .secondary = true,
+         .no_stop = true,
+      };
+      CHECK(agx_compile_shader_nir(b.shader, &backend, &parts[i]));
+      ralloc_free(b.shader);
+   }
+   CHECK(parts[0].info.binary_size == parts[1].info.binary_size);
+   CHECK(memcmp(parts[0].binary, parts[1].binary, parts[0].info.binary_size) == 0);
+   free(parts[0].binary);
+   free(parts[1].binary);
+}
+
+/* Exercise the draw and prelink key builder on the same fake devices. */
+static void
+check_vs_prolog_mask(struct hk_device *dev)
+{
+   struct hk_shader vs = {0};
+   vs.info.agx3_indexed_sampler_valid = true;
+   vs.info.vs.attribs_read = BITFIELD_BIT(0);
+   BITSET_SET(vs.info.vs.attrib_components_read, 1);
+   const struct vk_vertex_input_state vi = {
+      .bindings_valid = 1,
+      .attributes_valid = 1,
+      .attributes[0].format = VK_FORMAT_R32G32_SFLOAT,
+   };
+   const uint16_t strides[MESA_VK_MAX_VERTEX_BINDINGS] = {8};
+
+   const struct {
+      bool hw, fetch, expect_mask;
+      enum mesa_prim prim;
+   } cases[] = {
+      {true, false, false, MESA_PRIM_TRIANGLES},
+      {false, false, true, MESA_PRIM_TRIANGLES},
+      {true, true, true, MESA_PRIM_TRIANGLES},
+      {true, false, hk_vs_link_key_uses_topology(dev), MESA_PRIM_LINES_ADJACENCY},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      vs.info.vs.use_prolog = cases[i].fetch;
+      struct hk_fast_link_key_vs key;
+      hk_vs_link_key_build(
+         dev, &vs, cases[i].hw, cases[i].prim, false, AGX_INDEX_SIZE_U32,
+         false, &vi, strides, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      if (cases[i].expect_mask) {
+         CHECK(key.prolog.uniform_base == AGX_ABI_G17P_TEXTURE_POINTER_HALFS);
+         CHECK(BITSET_EQUAL(key.prolog.component_mask,
+                            vs.info.vs.attrib_components_read));
+      } else {
+         CHECK(key.prolog.uniform_base == 0);
+         CHECK(BITSET_IS_EMPTY(key.prolog.component_mask));
+         check_vs_prolog_binary(dev, key.prolog);
+      }
+   }
+}
+
 static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
@@ -201,6 +274,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
    dev->vk.physical = &pdev->vk;
    dev->vk.alloc = *vk_default_allocator();
    dev->dev = pdev->dev;
+   check_vs_prolog_mask(dev);
    agx_bg_eot_init(&dev->bg_eot, &dev->dev);
    dev->rodata.bo = __wrap_agx_bo_create(&dev->dev, 4096, 0, 0, NULL);
 

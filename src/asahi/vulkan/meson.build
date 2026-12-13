@@ -1073,7 +1073,7 @@ libhk = static_library(
     include_directories('.'),
   ],
   link_with : [libasahi_lib, libasahi_layout, libasahi_compiler],
-  c_args : ['-Wno-c2x-extensions'],
+  c_args : [borealis_lto_args, '-Wno-c2x-extensions'],
   dependencies : [hk_deps],
   gnu_symbol_visibility : 'hidden',
 )
@@ -1422,7 +1422,7 @@ endif
 libvulkan_asahi = shared_library(
   'vulkan_asahi',
   link_whole : [libhk],
-  link_args: [ld_args_build_id],
+  link_args: [ld_args_build_id, borealis_lto_link],
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
