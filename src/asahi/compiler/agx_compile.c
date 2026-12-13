@@ -9441,16 +9441,78 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       }
 
       /* Only saturation through -0.0h and 1.0h - x have grounded immediate
-       * half-add forms. Materialize every other minifloat operand so general
-       * mediump offsets use the exact register-register add encoding. */
+       * half-add forms on AGX3B (plus general unsaturated minifloats on M5).
+       * Fold immediate modifiers, lower disallowed register sign modifiers
+       * (any .abs, any saturating .neg on AGX3B, and saturating .neg beside
+       * -0.0h on AGX3C), and materialize every remaining immediate operand. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_HADD && I->nr_srcs == 2) {
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+               continue;
+            if (I->src[s].abs) {
+               I->src[s].value &= 0x7f;
+               I->src[s].abs = false;
+            }
+            if (I->src[s].neg) {
+               I->src[s].value ^= 0x80;
+               I->src[s].neg = false;
+            }
+         }
+
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
+                I->src[s].size != AGX_SIZE_16)
+               continue;
+
+            /* Neither saturating -0.0h nor any AGX3B saturating HADD/HFMA form
+             * encodes a negated register source. Lowering .neg via exact
+             * binary16 XOR before immediate materialization keeps clamp(-x, 0,
+             * 1) in native hadd.sat r, #-0.0 and keeps saturating AGX3B
+             * subtractions in native saturating HADD instead of unencodable
+             * saturating HFMA. */
+            const bool lower_neg =
+               I->saturate &&
+               (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                (I->src[s ^ 1].type == AGX_INDEX_IMMEDIATE &&
+                 I->src[s ^ 1].value == UINT8_C(0x80)));
+
+            if (lower_neg && (I->src[s].abs || I->src[s].neg)) {
+               I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
+            } else if (I->src[s].abs) {
+               const bool negate = I->src[s].neg;
+               agx_index source = I->src[s];
+               source.neg = false;
+               agx_index absolute = agx3c_apply_f16_sign_mods(&b, source);
+               absolute.neg = negate;
+               I->src[s] = absolute;
+            }
+         }
+
+         /* Canonicalize commuted -0.0h saturate and AGX3B 1.0h - x so the
+          * immediate sits in src[1], where the native encoders require it. */
+         if (I->src[0].type == AGX_INDEX_IMMEDIATE &&
+             I->src[1].type != AGX_INDEX_IMMEDIATE &&
+             ((I->saturate && I->src[0].value == UINT8_C(0x80) &&
+               !I->src[1].abs && !I->src[1].neg) ||
+              (!I->saturate &&
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+               I->src[0].value == UINT8_C(0x30) && I->src[1].neg &&
+               !I->src[1].abs))) {
+            const agx_index tmp = I->src[0];
+            I->src[0] = I->src[1];
+            I->src[1] = tmp;
+         }
+
          const bool saturate_negzero =
-            I->saturate && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+            I->saturate && I->src[0].type != AGX_INDEX_IMMEDIATE &&
+            I->src[0].size == AGX_SIZE_16 && !I->src[0].abs && !I->src[0].neg &&
+            I->src[1].type == AGX_INDEX_IMMEDIATE &&
             I->src[1].value == UINT8_C(0x80);
          const bool one_minus =
             !I->saturate && I->src[0].type != AGX_INDEX_IMMEDIATE &&
-            I->src[0].neg && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+            I->src[0].size == AGX_SIZE_16 && I->src[0].neg && !I->src[0].abs &&
+            I->src[1].type == AGX_INDEX_IMMEDIATE &&
             I->src[1].value == UINT8_C(0x30);
          const bool m5_minifloat =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
@@ -9478,35 +9540,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                if (I->src[s].type != AGX_INDEX_IMMEDIATE)
                   continue;
 
-               float value = agx_minifloat_decode(I->src[s].value);
-               if (I->src[s].abs)
-                  value = fabsf(value);
-               if (I->src[s].neg)
-                  value = -value;
                I->src[s] =
-                  agx_mov_imm(&b, 16, _mesa_float_to_half(value));
+                  agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_16);
             }
-         }
-      }
-
-      /* Half add has no register absolute field. Materialize abs by clearing
-       * the sign bit, retaining a following negate for the FMA subtraction
-       * lowering below. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
-          I->op == AGX_OPCODE_HADD && I->nr_srcs == 2) {
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE || !I->src[s].abs)
-               continue;
-
-            const bool negate = I->src[s].neg;
-            agx_index source = I->src[s];
-            source.abs = false;
-            source.neg = false;
-            agx_index mask = agx_mov_imm(&b, 16, UINT16_C(0x7fff));
-            agx_index absolute = agx_temp(ctx, AGX_SIZE_16);
-            agx_bitop_to(&b, absolute, source, mask, 0x8 /* AND */);
-            absolute.neg = negate;
-            I->src[s] = absolute;
          }
       }
 
@@ -9514,9 +9550,11 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * field. Preserve signed sums through the witnessed FMA form:
        * a - b = fma(a, 1.0h, -b), while -a - b uses both grounded FMA sign
        * bits. Do this after materializing constants so terrain's 0.5h - x
-       * shape reaches the same register FMA path. */
+       * shape reaches the same register FMA path. AGX3B has no saturating
+       * HFMA encoding, so saturating AGX3B HADD negates are lowered above. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_HADD && I->nr_srcs == 2 &&
+          (!I->saturate || ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           (I->src[0].neg || I->src[1].neg) && !I->src[0].abs &&
           !I->src[1].abs && I->src[0].type != AGX_INDEX_IMMEDIATE &&
           I->src[1].type != AGX_INDEX_IMMEDIATE) {
