@@ -25690,8 +25690,9 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    if (is_agx3b || (is_agx3 && key->g17p_uniform_dma)) {
       const bool track_root = is_agx3 && key->g17p_uniform_dma;
       const unsigned root_base = key->g17p_dma_root;
-      if (is_agx3b)
-         info->agx3_uniform_halfs_valid = true;
+      const bool track_halfs =
+         is_agx3b || (track_root && stage == MESA_SHADER_VERTEX);
+      info->agx3_uniform_halfs_valid = track_halfs;
       if (track_root) {
          info->agx3_root_uniform_usage_valid = true;
          info->agx3_main_uses_root_uniform = false;
@@ -25726,7 +25727,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                   else
                      info->agx3_main_uses_root_uniform = true;
                }
-               if (!is_agx3b)
+               if (!track_halfs)
                   continue;
                if (base >= AGX3_CPROG_INPUT_HALVES ||
                    halves > AGX3_CPROG_INPUT_HALVES - base) {
