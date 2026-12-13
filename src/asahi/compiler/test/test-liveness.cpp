@@ -11,10 +11,11 @@
 #include <vector>
 #include <gtest/gtest.h>
 
-/* Large CFGs (blocks x SSA words past the dense slab cap) take the delta
- * propagation path of agx_compute_liveness(). Check it against a plain
- * round-robin solve of the same equations on a random CFG with loops and
- * phis: live_in, live_out and every source's kill flag. */
+/* Large CFGs (blocks x SSA words past the dense slab cap) take the per-value
+ * path of agx_compute_liveness(). Check it against a plain round-robin solve
+ * of the same equations on a random CFG with loops and phis: live_in,
+ * live_out and every source's kill flag. Then move the extra uses and solve
+ * again, which rebuilds every live set from the nodes of the old one. */
 TEST(Liveness, LargeCfgMatchesReference)
 {
    void *mem = ralloc_context(NULL);
@@ -65,25 +66,24 @@ TEST(Liveness, LargeCfgMatchesReference)
    }
    ASSERT_GT((uint64_t)ctx->num_blocks * BITSET_WORDS(ctx->alloc), 1048576u);
 
-   agx_compute_liveness(ctx);
-
-   /* Reference: iterate every block until nothing changes. */
-   const unsigned n = ctx->alloc;
-   std::vector<std::vector<bool>> in(nr_blocks, std::vector<bool>(n)),
-      out(nr_blocks, std::vector<bool>(n));
-   auto walk = [&](agx_block *blk, std::vector<bool> live, bool mark) {
-      agx_foreach_instr_in_block_rev(blk, I) {
-         if (I->op == AGX_OPCODE_PHI)
-            continue;
-         agx_foreach_ssa_dest(I, d)
-            live[I->dest[d].value] = false;
-         agx_foreach_ssa_src(I, s) {
-            if (mark)
-               EXPECT_EQ(I->src[s].kill, !live[I->src[s].value]);
-            live[I->src[s].value] = true;
+   auto check = [&]() {
+      /* Reference: iterate every block until nothing changes. */
+      const unsigned n = ctx->alloc;
+      std::vector<std::vector<bool>> in(nr_blocks, std::vector<bool>(n)),
+         out(nr_blocks, std::vector<bool>(n));
+      auto walk = [&](agx_block *blk, std::vector<bool> live, bool mark) {
+         agx_foreach_instr_in_block_rev(blk, I) {
+            if (I->op == AGX_OPCODE_PHI)
+               continue;
+            agx_foreach_ssa_dest(I, d)
+               live[I->dest[d].value] = false;
+            agx_foreach_ssa_src(I, s) {
+               if (mark)
+                  EXPECT_EQ(I->src[s].kill, !live[I->src[s].value]);
+               live[I->src[s].value] = true;
+            }
          }
-      }
-      return live;
+         return live;
    };
    for (bool progress = true; progress;) {
       progress = false;
@@ -122,6 +122,23 @@ TEST(Liveness, LargeCfgMatchesReference)
             EXPECT_FALSE(phi->src[s].kill);
       }
    }
+   };
+
+   agx_compute_liveness(ctx);
+   check();
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op == AGX_OPCODE_UNIT_TEST)
+         agx_remove_instruction(I);
+   }
+   for (unsigned i = 1; i < nr_blocks; ++i) {
+      if (rng() % 3 == 0) {
+         b->cursor = agx_after_block(blocks[i]);
+         agx_unit_test(b, pick());
+      }
+   }
+   agx_compute_liveness(ctx);
+   check();
 
    ralloc_free(mem);
 }

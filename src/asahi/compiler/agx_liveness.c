@@ -74,15 +74,50 @@ value_lists_build(struct value_lists *l, const struct util_dynarray *pairs,
    return true;
 }
 
-/* Sets bit v of a sparse set that only ever receives increasing bits: the
- * last node takes it unless v starts a new one. */
+/* The nodes of the live sets being replaced, kept for the same block's new
+ * sets: block b's are nodes[next[b]] up to nodes[end[b]]. Each stays a ralloc
+ * child of its block. */
+struct node_pool {
+   struct util_dynarray nodes;
+   uint32_t *next, *end;
+};
+
+static void
+node_pool_take(struct node_pool *pool, unsigned b, struct u_sparse_bitset *s,
+               agx_block *block, unsigned capacity)
+{
+   if (!_u_sparse_bitset_is_small(s) && s->mem_ctx == block) {
+      rb_tree_foreach(struct u_sparse_bitset_node, node, &s->tree, node)
+         util_dynarray_append_typed(&pool->nodes,
+                                    struct u_sparse_bitset_node *, node);
+   } else {
+      u_sparse_bitset_free(s);
+   }
+   u_sparse_bitset_init(s, capacity, block);
+   pool->end[b] =
+      util_dynarray_num_elements(&pool->nodes, struct u_sparse_bitset_node *);
+}
+
+/* Sets bit v of block b's sparse set s, which only ever receives increasing
+ * bits: the last node takes it unless v starts a new one, which is then the
+ * largest and cannot exist yet. */
 static inline void
 set_increasing(struct u_sparse_bitset *s, struct u_sparse_bitset_node **last,
-               unsigned v)
+               unsigned v, struct node_pool *pool, unsigned b)
 {
    const unsigned offset = v & U_SPARSE_BITSET_OFFSET_MASK;
-   if (unlikely(!*last || (*last)->offset != offset))
-      *last = _u_sparse_bitset_get_or_add_node(s, offset);
+   if (unlikely(!*last || (*last)->offset != offset)) {
+      if (pool->next[b] < pool->end[b]) {
+         struct u_sparse_bitset_node *node = *util_dynarray_element(
+            &pool->nodes, struct u_sparse_bitset_node *, pool->next[b]++);
+         memset(node->vals, 0, sizeof(node->vals));
+         node->offset = offset;
+         rb_tree_insert(&s->tree, &node->node, _u_sparse_bitset_node_compare);
+         *last = node;
+      } else {
+         *last = _u_sparse_bitset_get_or_add_node(s, offset);
+      }
+   }
    BITSET_SET((*last)->vals, v & U_SPARSE_BITSET_BIT_INDEX_MASK);
 }
 
@@ -120,7 +155,13 @@ agx_compute_liveness_paths(agx_context *ctx)
    struct value_lists lists[4] = {{0}};
    struct util_dynarray touched = UTIL_DYNARRAY_INIT;
    struct util_dynarray stack = UTIL_DYNARRAY_INIT;
-   bool ok = state && by_index && last_in && last_out && stamp_of && pred_off;
+   struct node_pool pool = {
+      .nodes = UTIL_DYNARRAY_INIT,
+      .next = calloc(nb, sizeof(uint32_t)),
+      .end = calloc(nb, sizeof(uint32_t)),
+   };
+   bool ok = state && by_index && last_in && last_out && stamp_of &&
+             pred_off && pool.next && pool.end;
    if (!ok)
       goto out;
 
@@ -152,10 +193,10 @@ agx_compute_liveness_paths(agx_context *ctx)
    agx_foreach_block(ctx, block) {
       const unsigned b = block->index;
       by_index[b] = block;
-      u_sparse_bitset_free(&block->live_in);
-      u_sparse_bitset_free(&block->live_out);
-      u_sparse_bitset_init(&block->live_in, alloc, block);
-      u_sparse_bitset_init(&block->live_out, alloc, block);
+      pool.next[b] = util_dynarray_num_elements(&pool.nodes,
+                                                struct u_sparse_bitset_node *);
+      node_pool_take(&pool, b, &block->live_in, block, alloc);
+      node_pool_take(&pool, b, &block->live_out, block, alloc);
 
       agx_foreach_instr_in_block_rev(block, I) {
          if (I->op == AGX_OPCODE_PHI)
@@ -224,7 +265,7 @@ agx_compute_liveness_paths(agx_context *ctx)
             if (stamp_of[b].out == stamp)
                continue;
             stamp_of[b].out = stamp;
-            set_increasing(&by_index[b]->live_out, &last_out[b], v);
+            set_increasing(&by_index[b]->live_out, &last_out[b], v, &pool, b);
             if (stamp_of[b].kill == stamp)
                continue;
          }
@@ -232,7 +273,7 @@ agx_compute_liveness_paths(agx_context *ctx)
          if (stamp_of[b].in == stamp)
             continue;
          stamp_of[b].in = stamp;
-         set_increasing(&by_index[b]->live_in, &last_in[b], v);
+         set_increasing(&by_index[b]->live_in, &last_in[b], v, &pool, b);
          if (stamp_of[b].phi == stamp)
             continue;
          for (uint32_t e = pred_off[b]; e < pred_off[b + 1]; ++e)
@@ -269,6 +310,18 @@ agx_compute_liveness_paths(agx_context *ctx)
    }
 
 out:
+   /* Nodes the new sets did not need. Taking stops at a block on failure,
+    * so only blocks with a range hold any. */
+   if (pool.next && pool.end) {
+      for (unsigned b = 0; b < nb; ++b) {
+         for (uint32_t i = pool.next[b]; i < pool.end[b]; ++i)
+            ralloc_free(*util_dynarray_element(
+               &pool.nodes, struct u_sparse_bitset_node *, i));
+      }
+   }
+   util_dynarray_fini(&pool.nodes);
+   free(pool.end);
+   free(pool.next);
    for (unsigned l = 0; l < 4; ++l) {
       free(lists[l].off);
       free(lists[l].blk);
