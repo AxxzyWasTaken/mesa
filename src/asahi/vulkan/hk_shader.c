@@ -2568,6 +2568,60 @@ g16_emit_global_load(nir_builder *b, bool constant, unsigned comps,
 #define M5_DYN_CLUSTER_CS_MAX_READS        12u
 #define M5_DYN_CLUSTER_CS_MAX_SPAN_B       64u
 #define M5_DYN_CLUSTER_CS_MAX_INTERVENING  32u
+#define M5_DYN_CLUSTER_FS_MAX_READS        12u
+#define M5_DYN_CLUSTER_FS_MAX_SPAN_B       64u
+#define M5_DYN_CLUSTER_FS_MAX_INTERVENING  24u
+#define M5_DYN_CLUSTER_FS_MAX_CLUSTERS     2u
+
+static bool
+m5_has_intervening_tex(nir_instr *first, nir_instr *last)
+{
+   for (nir_instr *instr = nir_instr_next(first); instr != last;
+        instr = nir_instr_next(instr)) {
+      if (instr->type == nir_instr_type_tex)
+         return true;
+   }
+   return false;
+}
+
+/* Clear untrusted 32-bit no-wrap flags and demote 32-bit amul to wrapping
+ * imul on an offset expression whose wrapped 32-bit value was bounds-checked
+ * by `x < limit`, so backend address lowering on the fast path never peels
+ * a wrapping multiply/shift past the checked 32-bit value. */
+static void
+m5_clear_checked_nowrap(nir_def *def, unsigned depth)
+{
+   if (!def || def->bit_size != 32)
+      return;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_amul:
+      alu->op = nir_op_imul;
+      FALLTHROUGH;
+   case nir_op_imul:
+   case nir_op_ishl:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_mov:
+   case nir_op_uadd_sat:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+      alu->no_unsigned_wrap = false;
+      alu->no_signed_wrap = false;
+      if (depth > 0) {
+         const unsigned n = nir_op_infos[alu->op].num_inputs;
+         for (unsigned i = 0; i < n; i++)
+            m5_clear_checked_nowrap(alu->src[i].src.ssa, depth - 1);
+      }
+      break;
+   default:
+      break;
+   }
+}
 
 static bool
 m5_block_in_loop(const nir_block *block)
@@ -2626,9 +2680,9 @@ m5_dyn_cluster_cmp(const void *pa, const void *pb)
    return 0;
 }
 
-/* Version vertex and compute clusters of >= 6 dynamic-base 32-bit robust
- * buffer loads that failed static no-wrap merging (for example 3x4 bone
- * matrices or compute light/volume structs at 4-byte-aligned dynamic offsets)
+/* Version vertex, fragment, and compute clusters of >= 6 dynamic-base 32-bit
+ * robust buffer loads that failed static no-wrap merging (for example 3x4 bone
+ * matrices or light/material/volume structs at 4-byte-aligned dynamic offsets)
  * with one exact range guard:
  *
  *    X < usub_sat(bound, span_bytes - 1)
@@ -2646,6 +2700,9 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
    bool versioned = false;
    const bool is_compute =
       impl->function->shader->info.stage == MESA_SHADER_COMPUTE;
+   const bool is_fragment =
+      impl->function->shader->info.stage == MESA_SHADER_FRAGMENT;
+   unsigned fs_versioned_clusters = 0;
    nir_index_ssa_defs(impl);
    nir_index_instrs(impl);
 
@@ -2658,6 +2715,8 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
       util_dynarray_append(&blocks, block);
 
    util_dynarray_foreach(&blocks, nir_block *, bp) {
+      if (is_fragment && fs_versioned_clusters >= M5_DYN_CLUSTER_FS_MAX_CLUSTERS)
+         break;
       nir_block *block = *bp;
       util_dynarray_clear(&reads);
       util_dynarray_clear(&clusters);
@@ -2712,15 +2771,19 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
             (nir_intrinsic_access(r[g].load) & ACCESS_NON_WRITEABLE) != 0;
 
          const unsigned max_reads =
-            is_compute ? M5_DYN_CLUSTER_CS_MAX_READS : M5_DYN_CLUSTER_MAX_READS;
+            is_compute ? M5_DYN_CLUSTER_CS_MAX_READS
+                       : (is_fragment ? M5_DYN_CLUSTER_FS_MAX_READS
+                                      : M5_DYN_CLUSTER_MAX_READS);
          const uint32_t max_span =
-            is_compute ? M5_DYN_CLUSTER_CS_MAX_SPAN_B : M5_DYN_CLUSTER_MAX_SPAN_B;
+            is_compute ? M5_DYN_CLUSTER_CS_MAX_SPAN_B
+                       : (is_fragment ? M5_DYN_CLUSTER_FS_MAX_SPAN_B
+                                      : M5_DYN_CLUSTER_MAX_SPAN_B);
 
-         /* On compute shaders, drop isolated non-adjacent scalar loads before
-          * clustering so distant single-word reads never stretch live ranges
-          * across peak-pressure ALU without vectorizing. */
+         /* On compute and fragment shaders, drop isolated non-adjacent scalar
+          * loads before clustering so distant single-word reads never stretch
+          * live ranges across peak-pressure ALU without vectorizing. */
          unsigned fg_end = g_end;
-         if (is_compute) {
+         if (is_compute || is_fragment) {
             unsigned dst = g;
             uint32_t prev_off = 0;
             bool has_prev = false;
@@ -2787,21 +2850,30 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
                   last = k;
             }
 
-            if (is_compute &&
+            if ((is_compute || is_fragment) &&
                 m5_count_intervening_compute_instrs(&r[first].load->instr,
                                                     &r[last].load->instr) >
-                   M5_DYN_CLUSTER_CS_MAX_INTERVENING) {
+                   (is_fragment ? M5_DYN_CLUSTER_FS_MAX_INTERVENING
+                                : M5_DYN_CLUSTER_CS_MAX_INTERVENING)) {
+               c_start = c_end;
+               continue;
+            }
+            if (is_fragment &&
+                m5_has_intervening_tex(&r[first].load->instr,
+                                       &r[last].load->instr)) {
                c_start = c_end;
                continue;
             }
 
-            /* On compute shaders, refuse to reorder across any global/SSBO
-             * store (even for ACCESS_NON_WRITEABLE bindings that could alias
-             * another descriptor) as well as barriers, atomics, and coherent
-             * or volatile accesses. */
+            /* On compute shaders (and fragment SSBOs), refuse to reorder across
+             * any global/SSBO store (even for ACCESS_NON_WRITEABLE bindings
+             * that could alias another descriptor) as well as barriers,
+             * atomics, and coherent or volatile accesses. */
             if (!g16_bounded_can_move(&r[first].load->instr,
                                       &r[last].load->instr,
-                                      is_compute ? false : grp_readonly)) {
+                                      is_compute ? false
+                                                 : (is_fragment ? grp_constant
+                                                                : grp_readonly))) {
                c_start = c_end;
                continue;
             }
@@ -2833,7 +2905,8 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
          util_dynarray_num_elements(&clusters, struct m5_dyn_cluster);
       if (!nr_clusters)
          continue;
-      if (is_compute && nr_clusters > 1 && !m5_block_in_loop(block))
+      if ((is_compute || is_fragment) && nr_clusters > 1 &&
+          !m5_block_in_loop(block))
          continue;
 
       /* Process clusters in strictly increasing program order of first_load:
@@ -2843,6 +2916,9 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
       qsort(carr, nr_clusters, sizeof(*carr), m5_dyn_cluster_cmp);
 
       for (unsigned ci = 0; ci < nr_clusters; ci++) {
+         if (is_fragment &&
+             fs_versioned_clusters >= M5_DYN_CLUSTER_FS_MAX_CLUSTERS)
+            break;
          struct m5_dyn_cluster *c = &carr[ci];
          nir_def *base = c->first_load->src[0].ssa;
          nir_def *first_off = c->first_load->src[1].ssa;
@@ -2864,6 +2940,7 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
          nir_def *limit =
             nir_usub_sat(&b, bound, nir_imm_int(&b, c->span_bytes - 1));
          nir_def *in_bounds = nir_ult(&b, x, limit);
+         m5_clear_checked_nowrap(x, 4);
 
          nir_def *fast_vals[M5_DYN_CLUSTER_MAX_READS];
          nir_def *slow_vals[M5_DYN_CLUSTER_MAX_READS];
@@ -2878,7 +2955,8 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
 
             nir_intrinsic_instr *low = c->loads[k];
             enum gl_access_qualifier access =
-               nir_intrinsic_access(low) & ~ACCESS_CAN_SPECULATE;
+               (nir_intrinsic_access(low) & ~ACCESS_CAN_SPECULATE) |
+               ACCESS_IN_BOUNDS;
             if (c->grp_constant)
                access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
 
@@ -2927,6 +3005,8 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl)
          }
 
          versioned = true;
+         if (is_fragment)
+            fs_versioned_clusters++;
       }
    }
 
@@ -3418,6 +3498,7 @@ hk_nir_merge_buffer_words(nir_shader *nir)
          }
       }
       bool versioned = (nir->info.stage == MESA_SHADER_VERTEX ||
+                        nir->info.stage == MESA_SHADER_FRAGMENT ||
                         nir->info.stage == MESA_SHADER_COMPUTE) &&
                        has_unmerged_dynamic_cluster &&
                        m5_version_dynamic_buffer_clusters(impl);
@@ -7287,11 +7368,19 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
       nir_intrinsic_instr *cintr = nir_def_as_intrinsic(cdef);
       nir_builder lb = nir_builder_at(nir_before_instr(&cintr->instr));
 
-      enum gl_access_qualifier access = nir_intrinsic_access(cintr);
+      enum gl_access_qualifier access =
+         nir_intrinsic_access(cintr) | ACCESS_IN_BOUNDS;
       const bool is_const =
          cintr->intrinsic == nir_intrinsic_load_global_constant_bounded;
       if (is_const)
          access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+
+      /* g16_build_ub64() short-circuits workgroup-uniform offset terms to
+       * their wrapped 32-bit values without proving inner amul/imul/ishl/iadd
+       * terms cannot overflow u32. Clear untrusted 32-bit no-wrap flags and
+       * demote 32-bit amul on the checked offset before tagging ACCESS_IN_BOUNDS
+       * so backend address lowering never widens past 32-bit wrap. */
+      m5_clear_checked_nowrap(cintr->src[1].ssa, 6);
 
       nir_def *addr = g16_emit_unbounded_addr(
          &lb, cintr->src[0].ssa,
@@ -7771,8 +7860,10 @@ g16_version_aligned_robust_loops(
                                   : nir_imul_imm(&fb, ib_val, stride);
                }
                nir_def *vbase, *vblock;
-               if (reqs[arr[g].req_idx].max_end > 0 &&
-                   reqs[arr[g].req_idx].max_end <= UINT32_MAX) {
+               const bool proved_in_bounds =
+                  reqs[arr[g].req_idx].max_end > 0 &&
+                  reqs[arr[g].req_idx].max_end <= UINT32_MAX;
+               if (proved_in_bounds) {
                   /* Pre-loop check proved bound >= (ib_ub + 1) * stride:
                    * every access is unconditionally in-bounds, keeping the
                    * original preamble base intact with zero extra GPRs. */
@@ -7822,6 +7913,8 @@ g16_version_aligned_robust_loops(
                   }
 
                   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+                  if (proved_in_bounds)
+                     access |= ACCESS_IN_BOUNDS;
                   const bool is_const =
                      intr->intrinsic ==
                      nir_intrinsic_load_global_constant_bounded;
@@ -9299,7 +9392,7 @@ lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
             nir_iadd_imm(b, address, byte),
             .align_mul = align_mul,
             .align_offset = (align_offset + byte) % align_mul,
-            .access = nir_intrinsic_access(intr));
+            .access = nir_intrinsic_access(intr) | ACCESS_IN_BOUNDS);
          if (bits == 1)
             direct[c] = nir_ine_imm(b, direct[c], 0);
       }
@@ -11735,6 +11828,47 @@ hk_ubo_loads_reorderable(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* Mark memory deref accesses whose variable mode is exclusively in `modes`
+ * with ACCESS_IN_BOUNDS before nir_lower_explicit_io() lowers them to global
+ * memory intrinsics. Used for PhysicalStorageBuffer (nir_var_mem_global, where
+ * Vulkan buffer robustness never applies) and for explicitly unbounded UBO/SSBO
+ * bindings when another buffer class in the same shader enables robustness. */
+static bool
+hk_mark_derefs_in_bounds_instr(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
+{
+   const nir_variable_mode modes = *(const nir_variable_mode *)data;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_load_deref_block_intel:
+   case nir_intrinsic_store_deref_block_intel:
+      break;
+   default:
+      return false;
+   }
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || !nir_deref_mode_is(deref, modes))
+      return false;
+
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & ACCESS_IN_BOUNDS)
+      return false;
+
+   nir_intrinsic_set_access(intr, access | ACCESS_IN_BOUNDS);
+   return true;
+}
+
+static bool
+hk_mark_derefs_in_bounds(nir_shader *nir, nir_variable_mode modes)
+{
+   return nir_shader_intrinsics_pass(nir, hk_mark_derefs_in_bounds_instr,
+                                     nir_metadata_all, &modes);
+}
+
 /* See image_load_needs_memory_path() in hk_nir_lower_descriptors.c: the
  * multi-cluster AGX2 GPUs (G13 and G14 Pro/Max/Ultra). */
 static bool
@@ -12112,10 +12246,14 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, hk_nir_pre_lower_vectorize, nir_var_mem_ssbo,
                robust_ssbo ? nir_var_mem_ssbo : 0, false, robust_ssbo);
    }
+   NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
    NIR_PASS(_, nir, hk_nir_lower_bounded_ssbo_vector_stores,
             rs->storage_buffers, ssbo_addr_format);
+   if (ssbo_addr_format == nir_address_format_64bit_global_32bit_offset ||
+       ssbo_addr_format == nir_address_format_64bit_global_32bit_offset_map)
+      NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_ssbo);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo, ssbo_addr_format);
 
    hk_lower_nir_buffer_bounds(dev, nir, rs, true, false);
@@ -12908,6 +13046,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             gen5_shadow_gather_border);
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
+      NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
       NIR_PASS(lowered_global_io, nir, nir_lower_explicit_io, nir_var_mem_global,
                nir_address_format_64bit_global);
    }
@@ -12949,6 +13088,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          hk_ssbo_addr_has_map(dev->dev.chip));
       NIR_PASS(lowered_buf_io, nir, hk_nir_lower_bounded_ssbo_vector_stores,
                rs->storage_buffers, ssbo_addr_format);
+      if (ssbo_addr_format == nir_address_format_64bit_global_32bit_offset ||
+          ssbo_addr_format == nir_address_format_64bit_global_32bit_offset_map)
+         NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_ssbo);
       NIR_PASS(lowered_buf_io, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
                ssbo_addr_format);
    }
@@ -12958,8 +13100,12 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          hk_static_set_mask(set_layout_count, set_layouts);
       NIR_PASS(lowered_buf_io, nir, hk_lower_aligned_ubo_nir, static_set_mask);
    }
+   const nir_address_format ubo_addr_format =
+      hk_ubo_addr_format(rs->uniform_buffers);
+   if (ubo_addr_format == nir_address_format_64bit_global_32bit_offset)
+      NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_ubo);
    NIR_PASS(lowered_buf_io, nir, nir_lower_explicit_io, nir_var_mem_ubo,
-            hk_ubo_addr_format(rs->uniform_buffers));
+            ubo_addr_format);
 
    /* Ray queries lower to a software traversal loop of ALU and global loads.
     * It has to run after descriptor lowering, because rq_initialize's

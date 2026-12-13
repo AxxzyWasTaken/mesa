@@ -4,6 +4,7 @@
  */
 
 #include "hk_shader.h"
+#include "asahi/compiler/agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 #include <stdio.h>
 
@@ -1702,6 +1703,161 @@ run_stride_top_tested_header_case(void)
    return ok;
 }
 
+/* Negative robustness test: a workgroup-uniform amul(u, 16) or ishl.nuw(u2, 4)
+ * inside g16_try_version_bounded_loop() is bounds-checked on its 32-bit wrapped
+ * value (e.g. u = 0x10000001u -> 16u <= bound). Tagging the fast-arm load with
+ * ACCESS_IN_BOUNDS must still clear untrusted 32-bit no-wrap flags and demote
+ * 32-bit amul to imul so agx_nir_lower_address_ex() cannot widen u * 16 into a
+ * 64-bit out-of-bounds offset. */
+static bool
+run_uniform_wrapping_amul_case(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+                                                  "uniform_wrapping_amul");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   nir_def *base_ptr = nir_imm_int64(&b, 0x100000000ULL);
+   nir_def *u = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                       .base = 0, .range = 4);
+   nir_def *u2 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4),
+                                        .base = 4, .range = 4);
+   nir_def *bound = nir_imm_int(&b, 0x1000u);
+   nir_def *k_lim = nir_imm_int(&b, 16u);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+   nir_phi_instr *k_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(k_phi, preheader, zero);
+   b.cursor = nir_after_phis(header);
+
+   nir_push_if(&b, nir_uge(&b, &k_phi->def, k_lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   /* Define workgroup-uniform amul(u, 16) and ishl.nuw(u2, 4) inside the loop
+    * body so the cloned fast-arm defs exclusively feed ACCESS_IN_BOUNDS loads. */
+   nir_def *u_amul = nir_amul(&b, u, nir_imm_int(&b, 16u));
+   nir_def *u_shl = nir_ishl_imm(&b, u2, 4u);
+   nir_def_as_alu(u_shl)->no_unsigned_wrap = true;
+
+   nir_def *v_amul = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, u_amul,
+                                                      bound, .align_mul = 4);
+   nir_def *v_shl = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, u_shl,
+                                                     bound, .align_mul = 4);
+   nir_def *acc = nir_iadd(&b, v_amul, v_shl);
+   for (unsigned i = 0; i < 4; i++) {
+      nir_def *off = nir_iadd_imm(&b, nir_imul_imm(&b, &k_phi->def, 16u), i * 4u);
+      nir_def *v = nir_load_global_constant_bounded(&b, 1, 32, base_ptr, off,
+                                                    bound, .align_mul = 4);
+      acc = nir_iadd(&b, acc, v);
+   }
+   nir_store_global(&b, acc, base_ptr, .align_mul = 4);
+   nir_def *k_next = nir_iadd_imm(&b, &k_phi->def, 1u);
+   nir_phi_instr_add_src(k_phi, nir_cursor_current_block(b.cursor), k_next);
+   nir_instr_insert(nir_before_block(header), &k_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before uniform_wrapping_amul");
+   bool changed = hk_nir_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, false);
+   nir_validate_shader(b.shader, "after uniform_wrapping_amul");
+   if (!changed) {
+      fprintf(stderr, "FAIL uniform_wrapping_amul: expected loop versioning\n");
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   nir_if *guard = NULL;
+   foreach_list_typed(nir_cf_node, cn, node, &b.impl->body) {
+      if (cn->type == nir_cf_node_if) {
+         guard = nir_cf_node_as_if(cn);
+         break;
+      }
+   }
+   if (!guard) {
+      fprintf(stderr, "FAIL uniform_wrapping_amul: missing guard if\n");
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   /* Fast arm must have 0 amul ops and 0 no_unsigned_wrap shifts on u/u2. */
+   unsigned fast_amul = 0, fast_nuw_shl = 0, fast_inbounds_loads = 0;
+   foreach_list_typed(nir_cf_node, cn, node, &guard->then_list) {
+      nir_foreach_block_in_cf_node(blk, cn) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_amul)
+                  fast_amul++;
+               if (alu->op == nir_op_ishl && alu->no_unsigned_wrap)
+                  fast_nuw_shl++;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                   (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+                  fast_inbounds_loads++;
+            }
+         }
+      }
+   }
+   if (fast_amul != 0 || fast_nuw_shl != 0 || fast_inbounds_loads != 6) {
+      fprintf(stderr,
+              "FAIL uniform_wrapping_amul: fast_amul=%u fast_nuw_shl=%u "
+              "fast_inbounds_loads=%u (want 0, 0, 6)\n",
+              fast_amul, fast_nuw_shl, fast_inbounds_loads);
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   /* Lower addresses with checked_offsets=true (matching robust Vulkan) and
+    * verify neither u nor u2 is widened past 32-bit wrap via a shifted index
+    * or 64-bit LEA. */
+   agx_nir_lower_address_ex(b.shader, true, true, true, false);
+   nir_validate_shader(b.shader, "after lower_address uniform_wrapping_amul");
+
+   bool widened_uniform = false;
+   unsigned fast_agx_loads = 0;
+   foreach_list_typed(nir_cf_node, cn, node, &guard->then_list) {
+      nir_foreach_block_in_cf_node(blk, cn) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_ulea_agx || alu->op == nir_op_ilea_agx) {
+                  nir_def *idx_def = nir_scalar_resolved(alu->src[1].src.ssa, 0).def;
+                  if (idx_def == u || idx_def == u2)
+                     widened_uniform = true;
+               }
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_constant_agx ||
+                   intr->intrinsic == nir_intrinsic_load_agx) {
+                  fast_agx_loads++;
+                  nir_def *idx_def = nir_scalar_resolved(intr->src[1].ssa, 0).def;
+                  if (idx_def == u || idx_def == u2)
+                     widened_uniform = true;
+               }
+            }
+         }
+      }
+   }
+   bool ok = !widened_uniform && fast_agx_loads == 6;
+   if (!ok) {
+      fprintf(stderr,
+              "FAIL uniform_wrapping_amul: widened_uniform=%d fast_agx_loads=%u "
+              "(want 0, 6)\n",
+              widened_uniform, fast_agx_loads);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1738,8 +1894,9 @@ main(void)
    ok &= run_stride_swizzle_and_vec_case();
    ok &= run_stride_amul_to_imul_case();
    ok &= run_stride_top_tested_header_case();
+   ok &= run_uniform_wrapping_amul_case();
    if (!ok)
       return 1;
-   printf("PASS: hk_bounded_loop (22/22 cases)\n");
+   printf("PASS: hk_bounded_loop (23/23 cases)\n");
    return 0;
 }

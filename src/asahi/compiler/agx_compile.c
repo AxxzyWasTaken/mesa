@@ -15375,16 +15375,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       NIR_PASS(_, nir, agx_nir_opt_m5_narrow_to_float);
 
    /* Consecutive words read together, such as the unrolled iterations' reads
-    * of one array, become one vector load. Leave bounds-checked (robust)
-    * shaders alone: with soft faults, robust buffer reads are plain reads
-    * followed by a bounds select, so a read past the end is defined rather
-    * than undefined behaviour. Non-robust shaders remain safe even when soft
-    * faults are active because set_speculate() has not run yet. */
-   if (runtime_loop_opts && !checked_offsets) {
+    * of one array, become one vector load. Under checked_offsets (robust
+    * buffers), gate per-instruction on ACCESS_IN_BOUNDS so raw BDA accesses
+    * and proven-in-bounds fast paths still optimize while robust buffer reads
+    * with wrapping 32-bit offsets remain strictly untouched. */
+   if (runtime_loop_opts) {
       bool merged = false;
-      NIR_PASS(merged, nir, agx_nir_merge_global_words);
+      NIR_PASS(merged, nir, agx_nir_merge_global_words_ex, checked_offsets);
       if (has_loops)
-         NIR_PASS(merged, nir, agx_nir_hoist_readonly_loop_loads);
+         NIR_PASS(merged, nir, agx_nir_hoist_readonly_loop_loads_ex,
+                  checked_offsets);
       if (merged) {
          NIR_PASS(_, nir, nir_opt_algebraic);
          NIR_PASS(_, nir, nir_opt_cse);
@@ -15395,7 +15395,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
        * performs, and after merging words, which would otherwise merge the
        * reads of different unrolled iterations into wide loads that stay
        * live across the whole loop body. */
-      if ((agx3b || m5) && shifted_index) {
+      if (!checked_offsets && (agx3b || m5) && shifted_index) {
          /* (x + 256 * k) & 31 is x & 31: one term for every iteration. */
          bool masks;
          do {
@@ -15557,16 +15557,18 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    }
 
    /* Constant index addends that agx_nir_lower_address cannot see through
-    * its LEA fusion go to native byte offsets first. Skip when offsets are
-    * bounds-checked (robustness); with soft faults on non-robust shaders,
-    * agx_nir_fold_m5_offsets_ex() sign-extends speculative byte-sibling indices
-    * so wrapping past 2^32 cannot shift an executed lane. On AGX3B (4 GiB
-    * bindings), pass full_u32_range = true so only provably non-wrapping
-    * scaled array elements (stride >= 4 any sign, stride == 2 sibling groups
-    * and non-negative lone offsets) are folded. */
-   if ((agx3b || m5) && !checked_offsets) {
+    * its LEA fusion go to native byte offsets first. Under checked_offsets,
+    * gate per-instruction on ACCESS_IN_BOUNDS so robust wrapping offsets are
+    * never folded while BDA and proven-in-bounds accesses still fold. With
+    * soft faults on non-robust shaders, agx_nir_fold_m5_offsets_checked()
+    * sign-extends speculative byte-sibling indices so wrapping past 2^32
+    * cannot shift an executed lane. On AGX3B (4 GiB bindings), pass
+    * full_u32_range = true so only provably non-wrapping scaled array elements
+    * and byte-sibling groups are folded. */
+   if (agx3b || m5) {
       bool folded = false;
-      NIR_PASS(folded, nir, agx_nir_fold_m5_offsets_ex, soft_fault, agx3b);
+      NIR_PASS(folded, nir, agx_nir_fold_m5_offsets_checked, soft_fault, agx3b,
+               checked_offsets);
       if (folded)
          NIR_PASS(_, nir, nir_opt_dce);
    }
