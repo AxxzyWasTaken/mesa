@@ -6657,8 +6657,28 @@ hk_g17p_cs_collect_set_relocs(const struct hk_g17p_loader *l,
 }
 
 static void
+dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                          struct agx_grid grid, bool in_threads);
+
+static void
 dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                      struct agx_grid grid, bool in_threads)
+{
+   /* An application's shader writes through the buffers and storage images
+    * it is given and nothing else (hk_zclear_write_shader()). The driver's
+    * own shaders, which run inside a meta operation or a transfer, keep the
+    * default. */
+   const bool app = !cmd->in_meta && !cmd->sync.xfer_depth;
+   if (app)
+      cmd->zclear.shader_depth++;
+   dispatch_grid_shader_impl(cmd, s, grid, in_threads);
+   if (app)
+      cmd->zclear.shader_depth--;
+}
+
+static void
+dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                          struct agx_grid grid, bool in_threads)
 {
    if (agx_is_shader_empty(&s->b))
       return;
@@ -8111,8 +8131,11 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    if (likely(hk_agx3_try_fast_direct_dispatch_inline(
           cmd, baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY,
-          groupCountZ)))
+          groupCountZ))) {
+      if (!cmd->in_meta && !cmd->sync.xfer_depth)
+         hk_zclear_write_shader(cmd);
       return;
+   }
 
    hk_copy_pending_drain(cmd);
    hk_cmd_split_query_access_cs(cmd);

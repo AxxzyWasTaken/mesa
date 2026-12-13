@@ -814,6 +814,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    cmd->state.cs.cdm_stream_has_images = true;
    cmd->g17p_cs_cache.valid = false;
    cmd->g17p_cs_fast.valid = false;
+   hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
    /* Secondary command buffers are materialized by replaying their common
     * command queues into the primary.  Their last bound state is therefore
@@ -837,6 +838,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       hk_copy_pending_drain(cmd);
       cmd->state.conditional = primary_conditional;
    }
+   hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
    hk_cmd_invalidate_graphics_state(cmd);
    hk_cmd_invalidate_compute_state(cmd);
@@ -1325,6 +1327,15 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       list_addtail(&cmd->dirty_link, &hk_cmd_buffer_pool(cmd)->dirty_cmds);
    cmd->usage_flags = pBeginInfo->flags;
    p_atomic_set(&cmd->pack_gen, 0);
+   /* A secondary command buffer is replayed into its primary, which then
+    * tracks what it records. One that may be pending twice at once has no
+    * single submission to decide its passes for. */
+   cmd->zclear = (struct hk_zclear_state){
+      .enabled = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                 !(pBeginInfo->flags &
+                   VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+                 hk_zclear_device_enabled(hk_cmd_buffer_device(cmd)),
+   };
 
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       if (pBeginInfo->pInheritanceInfo) {
@@ -9329,6 +9340,8 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
    if (!hk_deferred_clear_eligible(cmd, image, aspects, range_count, ranges))
       return false;
 
+   /* The clear is recorded here, whenever it is emitted. */
+   hk_zclear_write_image(cmd, image);
    cmd->state.pending_msaa_resolve.cs = NULL;
 
    /* The deferred clear overwrites the whole image, whether it becomes a

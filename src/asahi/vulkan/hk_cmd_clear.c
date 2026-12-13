@@ -68,6 +68,10 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
          ? AGX_BARRIER_OVERLAP
          : AGX_BARRIER_ALL;
 
+   /* The fills below write the layers they are given and nothing else
+    * (struct hk_zclear_state). */
+   hk_zclear_internal_begin(cmd);
+
    for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
       struct ail_layout *layout = &image->planes[plane].layout;
       if (compressed_only && !layout->compressed)
@@ -163,10 +167,25 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                bytes[i] = bytes[i % blocksize_B];
             }
          }
+         /* The packed depth, which is also the background depth word of a
+          * pass that starts from it. */
+         const bool depth_fill =
+            !compressed_only &&
+            (format == PIPE_FORMAT_R16_UNORM
+                ? layout->format == PIPE_FORMAT_Z16_UNORM
+                : format == PIPE_FORMAT_R32_FLOAT &&
+                     layout->format == PIPE_FORMAT_Z32_FLOAT);
+         const uint32_t depth_word =
+            format == PIPE_FORMAT_R16_UNORM ? (c[0] & 0xffff) : c[0];
 
          uint64_t address =
             image->planes[plane].addr +
             ail_get_layer_level_B(layout, base_array_layer, level);
+
+         hk_zclear_write_layers(
+            cmd, image, plane,
+            image->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : base_array_layer,
+            image->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : layer_count);
 
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          const uint64_t layer_stride_uint4_64 = layout->layer_stride_B / 16;
@@ -228,6 +247,11 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                     samples_log2, c[0], c[1], c[2], c[3], word);
                }
             }
+            if (depth_fill && level == 0 &&
+                !vk_command_buffer_has_error(&cmd->vk)) {
+               hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,
+                             depth_word);
+            }
          } else if (size_uint4 <= UINT32_MAX &&
                     hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
                                             layer_count)) {
@@ -255,6 +279,8 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
          }
       }
    }
+
+   hk_zclear_internal_end(cmd);
 }
 
 void
