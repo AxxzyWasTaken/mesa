@@ -1487,13 +1487,17 @@ agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
       nir_divergence_analysis(nir);
       options.avoid_instr_cb = agx3b_avoid_instr;
       /* On AGX3B fragment shaders, agx_opt_promote_constants stops at
-       * AGX3_FRAGMENT_UNIFORM_END (252), so halves 480..512 cannot hold
-       * promoted constants at all. On other AGX3B stages, leaving 8 halves
-       * instead of 32 gives overflowing compute shaders 24 more uniform halves
-       * for memory loads while keeping promoted constants for non-overflowing
-       * shaders untouched. */
+       * AGX3_FRAGMENT_UNIFORM_END (252), so halves 480..500 cannot hold
+       * promoted constants. Reserve the trailing 12 halves (500..512) for the
+       * Borealis fragment epilog tail (4-half aligned eMRT spill heap pointer
+       * plus 8-half relocated blend constants in the Borealis draw path). On
+       * other AGX3B stages, leaving 8 halves instead of 32 gives overflowing
+       * compute shaders 24 more uniform halves for memory loads while keeping
+       * promoted constants for non-overflowing shaders untouched. */
       options.preamble_storage_size[nir_preamble_class_general] =
-         nir->info.stage == MESA_SHADER_FRAGMENT ? 512 : 504;
+         nir->info.stage == MESA_SHADER_FRAGMENT
+            ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
+            : 504;
       branches = surviving_branches(nir, &options, sizes, flatten);
       weight_ctx.branches = branches;
       options.cb_data = &weight_ctx;
@@ -2140,7 +2144,8 @@ find_slot(struct preamble_slot *slots, unsigned n, unsigned half)
 bool
 agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                                    unsigned exports_end,
-                                   unsigned *allocated_inout, bool load_bases,
+                                   unsigned *allocated_inout,
+                                   unsigned max_allocated, bool load_bases,
                                    bool store_bases, bool branch_flags,
                                    bool select_flags, bool reg_cmp_flags)
 {
@@ -2148,7 +2153,8 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
    if (!nir_shader_get_entrypoint(nir)->preamble || allocated > 512 ||
        exports_end > allocated)
       return false;
-   const unsigned limit = exports_end < allocated ? exports_end : 512;
+   const unsigned file_limit = MIN2(max_allocated, 512u);
+   const unsigned limit = exports_end < allocated ? exports_end : file_limit;
 
    struct preamble_slot slots[512];
    unsigned n = 0;

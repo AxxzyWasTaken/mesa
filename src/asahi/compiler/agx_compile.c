@@ -25730,12 +25730,17 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          is_agx3b ||
          (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
           (!key->dev.emit_agx3d || nir->info.stage == MESA_SHADER_COMPUTE));
+      const unsigned max_preamble_allocated =
+         (is_agx3b && nir->info.stage == MESA_SHADER_FRAGMENT)
+            ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
+            : 512u;
       NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_handles_low,
                key->reserved_preamble,
                info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
                                             : push_count,
-               &push_count, false, place_store_bases_low,
-               place_branch_flags_low, is_agx3b, place_store_bases_low);
+               &push_count, max_preamble_allocated, false,
+               place_store_bases_low, place_branch_flags_low, is_agx3b,
+               place_store_bases_low);
       info->push_count = push_count;
       if ((is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !key->dev.emit_agx3d) {
