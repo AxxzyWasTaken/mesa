@@ -308,7 +308,7 @@ def run_parallel(case, cases, bindir, timeout, iteration):
         status = "HARNESS_ERROR"
     elif "FAIL" in statuses:
         status = "FAIL"
-    elif statuses == {"SKIP"}:
+    elif "SKIP" in statuses:
         status = "SKIP"
     else:
         status = "PASS"
