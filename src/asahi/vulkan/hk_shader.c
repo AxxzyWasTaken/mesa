@@ -7334,19 +7334,28 @@ g16_version_aligned_robust_loops(
    struct util_dynarray escaping;
    util_dynarray_init(&escaping, NULL);
 
+   /* Whether the indices and divergence of the shader as it is now are
+    * known. A loop this pass leaves alone (a failed attempt removes what it
+    * built) keeps them. */
+   bool analysed = false;
    util_dynarray_foreach(&loops, nir_loop *, loop_ptr) {
       nir_loop *loop = *loop_ptr;
       if (_mesa_set_search(skip_loops, loop))
          continue;
 
-      nir_index_ssa_defs(impl);
       _mesa_hash_table_clear(ranges, NULL);
-      nir_index_instrs(impl);
-      nir_index_blocks(impl);
+      if (!analysed) {
+         nir_index_ssa_defs(impl);
+         nir_index_instrs(impl);
+         nir_index_blocks(impl);
+      }
       nir_metadata_require(impl, nir_metadata_dominance);
-      nir_divergence_analysis_impl(
-         impl, nir->options->divergence_analysis_options |
-                  nir_divergence_across_subgroups);
+      if (!analysed) {
+         nir_divergence_analysis_impl(
+            impl, nir->options->divergence_analysis_options |
+                     nir_divergence_across_subgroups);
+         analysed = true;
+      }
       nir_block *before_loop =
          nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
       nir_cf_node *next_node = nir_cf_node_next(&loop->cf_node);
@@ -7407,6 +7416,7 @@ g16_version_aligned_robust_loops(
       if ((!soft_fault || instr_count > 450) && !has_escaping &&
           nir->info.stage == MESA_SHADER_COMPUTE &&
           g16_try_version_bounded_loop(nir, impl, loop, loop_blocks)) {
+         analysed = false;
          for (nir_cf_node *p = loop->cf_node.parent; p; p = p->parent) {
             if (p->type == nir_cf_node_loop)
                _mesa_set_add(skip_loops, nir_cf_node_as_loop(p));
@@ -7509,6 +7519,7 @@ g16_version_aligned_robust_loops(
       }
 
       /* Emit uniform bound alignment checks before the loop. */
+      analysed = false;
       nir_builder b = nir_builder_at(nir_before_cf_node(&loop->cf_node));
       nir_def *all_aligned = NULL;
       for (unsigned r = 0; r < num_reqs; r++) {

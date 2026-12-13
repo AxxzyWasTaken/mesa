@@ -910,6 +910,7 @@ if with_tests
          'test/test-agx-register-cache.cpp',
          'test/test-agx3c-collect-split.cpp',
          'test/test-opt-licm.cpp',
+         'test/test-liveness.cpp',
          'test/test-g17p-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
          'test/test-uniform-affine-bcsel.cpp',
