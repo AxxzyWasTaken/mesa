@@ -2309,6 +2309,18 @@ struct hk_cs {
     * stream close) still emits a strong flush. */
    bool pending_ssbo_image_flush;
 
+   /* Per-stream flag set when a transfer write is recorded into this CDM stream
+    * (hk_sync_note_xfer_write()) and cleared when a strong CDM flush executes
+    * on this stream. Keeps earlier retired or other-stream transfers from
+    * poisoning subsequent pure-SSBO compute barriers. */
+   bool has_unflushed_xfer_write;
+
+   /* AGX3 CDM: sticky deferred visibility obligation from a TRANSFER_WRITE ->
+    * non-TRANSFER barrier recorded while this stream holds transfer writes.
+    * Skipped by subsequent independent CopyBufferToImage uploads and flushed
+    * before the first non-upload dispatch or at stream close. */
+   bool pending_xfer_visibility_flush;
+
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
     * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
@@ -3184,6 +3196,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->has_unflushed_xfer_write = false;
+      a->pending_xfer_visibility_flush = false;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -3200,6 +3214,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->overlap_precomp_end = NULL;
       a->pending_ssbo_barrier_end = NULL;
       a->pending_ssbo_image_flush = false;
+      a->has_unflushed_xfer_write = false;
+      a->pending_xfer_visibility_flush = false;
    }
 
    a->alias_sites += b->alias_sites;
@@ -3713,6 +3729,14 @@ struct hk_cmd_buffer {
 
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
+
+      /* Scoped around independent transfer meta dispatches (e.g. tiled uploads)
+       * whose consecutive launches may overlap on AGX3 CDM. */
+      bool meta_overlap;
+
+      /* Scoped around pure Buffer->Image transfer uploads so consecutive
+       * independent uploads can skip a deferred TRANSFER -> non-TRANSFER flush. */
+      bool xfer_upload_recording;
 
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or
@@ -4969,6 +4993,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       (*ptr)->sync.xfer_img_bloom |=
          cmd->sync.xfer_dst.img_bloom_known ? cmd->sync.xfer_dst.img_bloom
                                             : UINT64_MAX;
+      (*ptr)->has_unflushed_xfer_write = true;
       if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
           hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
           hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
