@@ -167,6 +167,9 @@ void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
 
+void hk_init_memory_types(struct hk_physical_device *pdev,
+                          uint32_t sysmem_heap_idx);
+
 uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit);
 
 /* Size Borealis's UMA system-memory heap from the kernel's exported memacct

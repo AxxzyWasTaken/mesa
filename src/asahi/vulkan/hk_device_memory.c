@@ -212,7 +212,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    }
 
    uint32_t type_bits = 0;
-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
+   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))

@@ -1167,6 +1167,19 @@ if with_tests
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory']),
     suite : ['asahi'])
+  hk_memory_types_env = environment()
+  hk_memory_types_env.set('DRIRC_CONFIGDIR', meson.current_source_dir())
+  hk_memory_types_env.unset('HOME')
+  hk_memory_types_env.unset('hk_device_local_only_memory_type')
+  hk_memory_types_env.unset('force_vk_vendor')
+  test('hk_memory_types', executable('hk_memory_types_test',
+    files('tests/test-hk-memory-types.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_import']),
+    env : hk_memory_types_env, suite : ['asahi'])
   test('hk_memory_oom', executable('hk_memory_oom_test',
     files('tests/test-hk-memory-oom.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
