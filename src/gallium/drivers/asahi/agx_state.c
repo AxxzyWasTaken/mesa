@@ -3052,6 +3052,31 @@ agx_g17p_fs_cprog_qualified(const struct agx_shader_info *info)
            info->agx3_preamble_tps_inputs);
 }
 
+/* hk_g17p_compile_vs_cprog() + hk_agx3_g17p_vertex_program_info(): native
+ * AGX3B vertex constant program launch contract (G15* with spill launch,
+ * G16G, G17P). */
+static bool
+agx_g17p_vs_cprog_qualified(enum agx_chip chip,
+                            const struct agx_shader_info *info,
+                            bool g17p_texture_resources)
+{
+   struct agx_vdm_state_update_template_info ti = {0};
+   return agx_chip_native_agx3(chip) &&
+          agx_g17p_fs_cprog_qualified(info) &&
+          info->texture_state_count == 0 && !info->uses_sampler_heap &&
+          (info->sampler_state_count == 0 ||
+           (g17p_texture_resources && info->sampler_state_count == 1)) &&
+          !(info->preamble_offset & 1) && !(info->preamble_size & 1) &&
+          info->preamble_offset <= info->binary_size &&
+          info->preamble_size <= info->binary_size - info->preamble_offset &&
+          (!info->agx3_preamble_tps_inputs ||
+           info->preamble_scratch_size >=
+              info->agx3_preamble_inputs.storage_bytes) &&
+          agx_vdm_state_update_vertex_ti_resources(
+             chip, info->preamble_scratch_size,
+             (uint32_t)info->agx3_preamble_staging_halfs * 2u, &ti);
+}
+
 /* hk_agx3_compute_cprog_supported(): native AGX3 compute constant program
  * launch contract (G17P). */
 static bool
@@ -3381,13 +3406,20 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
        !nir->info.fs.uses_sample_shading && !nir->info.fs.uses_fbfetch_output)
       agx_keep_inline_blend_nir(compiled, nir, &key);
 
-   /* G17P fragment and compute constant programs, mirroring Borealis: a
-    * shader that reads descriptor-backed memory compiles a clone with the
+   /* G17P vertex, fragment and compute constant programs, mirroring Borealis:
+    * a shader that reads descriptor-backed memory compiles a clone with the
     * native constant program and keeps it only when the native launch protocol
     * admits it; anything else compiles as before, without a preamble. */
    bool cprog_done = false;
    const bool try_fs_cprog =
       agx_dev_native_graphics_preamble(dev) && stage == MESA_SHADER_FRAGMENT &&
+      !secondary && !internal_kernel && key.no_preamble &&
+      (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
+       nir->info.num_images);
+   const bool try_vs_cprog =
+      agx_chip_native_agx3(dev->chip) &&
+      agx_dev_native_graphics_preamble(dev) &&
+      stage == MESA_SHADER_VERTEX && nir->info.stage == MESA_SHADER_VERTEX &&
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
@@ -3397,19 +3429,31 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
-   if (try_fs_cprog || try_cs_cprog) {
+   if (try_fs_cprog || try_vs_cprog || try_cs_cprog) {
       nir_shader *attempt = nir_shader_clone(NULL, nir);
       struct agx_shader_key ckey = key;
       ckey.no_preamble = false;
       ckey.g17p_native_uniforms = true;
-      if (try_cs_cprog)
+      if (try_vs_cprog || try_cs_cprog)
          ckey.agx3_native_cprog = true;
+      if (try_vs_cprog) {
+         ckey.agx3_cprog_require_qualified = true;
+         ckey.agx3_cprog_reject_tex_state = true;
+      }
       const struct agx_shader_key cprog_key = ckey;
       if (attempt && agx_compile_shader_nir(attempt, &ckey, &compiled->b)) {
          bool qualified =
             !compiled->b.info.has_preamble ||
             (try_fs_cprog
                 ? agx_g17p_fs_cprog_qualified(&compiled->b.info)
+                : try_vs_cprog
+                ? (agx_g17p_vs_cprog_qualified(
+                      dev->chip, &compiled->b.info,
+                      compiled->g17p_texture_resources) &&
+                   (!compiled->b.info.agx3_preamble_tps_inputs ||
+                    compiled->push_range_count ||
+                    compiled->g17p_texture_resources ||
+                    compiled->b.info.rodata.size_16))
                 : (agx_g17p_cs_cprog_qualified(&compiled->b.info) &&
                    (!compiled->b.info.agx3_preamble_tps_inputs ||
                     compiled->push_range_count ||
@@ -8331,6 +8375,7 @@ struct agx_g17p_graphics_template {
    struct agx_g17p_graphics_template *next;
    struct agx3_g17p_graphics_program_desc desc;
    struct agx3_ioto_uniform_range ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct agx3_cprog_inputs cprog_inputs;
    struct agx3_g17p_graphics_program_template program;
    bool has_plan;
    struct hk_g17p_patch_plan plan;
@@ -8344,8 +8389,8 @@ agx_g17p_graphics_desc_supports_plan(
    const struct agx3_g17p_graphics_program_desc *desc)
 {
    return !desc->preshader && !desc->preloaded_root &&
-          !desc->constant_program.code_size &&
-          !(desc->cprog_inputs && desc->cprog_inputs->count);
+          (!desc->constant_program.code_size ||
+           desc->constant_program.absolute_branch);
 }
 
 static inline bool
@@ -8364,7 +8409,25 @@ agx_g17p_graphics_template_matches_shape(
        a->colour_classes != desc->colour_classes ||
        a->imageblock.sample_size_B != desc->imageblock.sample_size_B ||
        a->imageblock.nr_samples != desc->imageblock.nr_samples ||
-       a->imageblock.tile_size_px != desc->imageblock.tile_size_px)
+       a->imageblock.tile_size_px != desc->imageblock.tile_size_px ||
+       a->constant_program.code_size != desc->constant_program.code_size ||
+       a->constant_program.code_va != desc->constant_program.code_va ||
+       a->constant_program.force_external !=
+          desc->constant_program.force_external ||
+       a->constant_program.request_prelude !=
+          desc->constant_program.request_prelude ||
+       a->constant_program.suppress_prelude !=
+          desc->constant_program.suppress_prelude ||
+       a->constant_program.absolute_branch !=
+          desc->constant_program.absolute_branch)
+      return false;
+
+   static const struct agx3_cprog_inputs empty;
+   const struct agx3_cprog_inputs *ai = a->cprog_inputs ? a->cprog_inputs : &empty;
+   const struct agx3_cprog_inputs *bi =
+      desc->cprog_inputs ? desc->cprog_inputs : &empty;
+   if (ai->count != bi->count || ai->storage_bytes != bi->storage_bytes ||
+       (ai->count && memcmp(ai->halves, bi->halves, sizeof(ai->halves))))
       return false;
 
    for (unsigned i = 0; i < desc->uniform_range_count; ++i) {
@@ -8401,8 +8464,8 @@ agx_g17p_graphics_template_emit_plan(
 
    /* Patch in cached stack memory before one sequential write into the
     * write-combined pipeline pool for ordinary program sizes. */
-   if (likely(len <= 512)) {
-      uint8_t buf[512];
+   if (likely(len <= 2048)) {
+      uint8_t buf[2048];
       memcpy(buf, entry->program.program.bytes, len);
       hk_g17p_patch_plan_apply(&entry->plan, ranges, buf);
       memcpy(output, buf, len);
@@ -8513,6 +8576,10 @@ agx_g17p_graphics_program_generate_cached(
    memcpy(entry->ranges, desc->uniform_ranges,
           desc->uniform_range_count * sizeof(entry->ranges[0]));
    entry->desc.uniform_ranges = entry->ranges;
+   if (desc->cprog_inputs) {
+      entry->cprog_inputs = *desc->cprog_inputs;
+      entry->desc.cprog_inputs = &entry->cprog_inputs;
+   }
 
    /* A layout whose ranges keep moving relative to each other gets one
     * address-independent template (each range its own 8-byte LDIMM base),
@@ -8835,6 +8902,29 @@ agx_draw_repeat_record_program(struct agx_batch *batch,
    r->program_ok = true;
 }
 
+/* Whether the uniform ranges a program loads cover every input half of its
+ * constant program. */
+static bool
+agx_cprog_inputs_covered(const struct agx3_cprog_inputs *inputs,
+                         const struct agx3_ioto_uniform_range *ranges,
+                         size_t count)
+{
+   for (unsigned half = 0; half < AGX3_CPROG_INPUT_HALVES; ++half) {
+      if (!(inputs->halves[half / 64] & BITFIELD64_BIT(half % 64)))
+         continue;
+
+      bool covered = false;
+      for (size_t i = 0; i < count && !covered; ++i) {
+         covered = half >= ranges[i].start_halfs &&
+                   half - ranges[i].start_halfs < ranges[i].size_halfs;
+      }
+      if (!covered)
+         return false;
+   }
+
+   return true;
+}
+
 static uint32_t
 agx_build_g17p_graphics_program(struct agx_batch *batch,
                                 struct agx_compiled_shader *cs,
@@ -8843,21 +8933,25 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
-   /* Only a fragment constant program the native protocol launches */
+   const struct agx_shader_info *pi = &cs->b.info;
+   /* Only a graphics constant program the native protocol launches */
    const bool fs_cprog = cs->stage == MESA_SHADER_FRAGMENT &&
-                         cs->b.info.has_preamble &&
-                         agx_g17p_fs_cprog_qualified(&cs->b.info);
+                         pi->has_preamble &&
+                         agx_g17p_fs_cprog_qualified(pi);
+   const bool vs_cprog = cs->stage == MESA_SHADER_VERTEX &&
+                         pi->has_preamble &&
+                         agx_g17p_vs_cprog_qualified(
+                            dev->chip, pi, cs->g17p_texture_resources);
+   const bool cprog = fs_cprog || vs_cprog;
    if (!linked || !linked->bo || !linked->bo->va || !linked->size ||
-       ((cs->b.info.has_preamble || cs->b.info.preamble_scratch_size) &&
-        !fs_cprog))
+       ((pi->has_preamble || pi->preamble_scratch_size) && !cprog))
       return 0;
-   if (fs_cprog && (!cs->bo || !cs->bo->va ||
-                    cs->b.info.preamble_offset > cs->b.info.binary_size ||
-                    cs->b.info.preamble_size >
-                       cs->b.info.binary_size - cs->b.info.preamble_offset ||
-                    (cs->b.info.agx3_preamble_tps_inputs &&
-                     cs->b.info.preamble_scratch_size <
-                        cs->b.info.agx3_preamble_inputs.storage_bytes)))
+   if (cprog && (!cs->bo || !cs->bo->va ||
+                 pi->preamble_offset > pi->binary_size ||
+                 pi->preamble_size > pi->binary_size - pi->preamble_offset ||
+                 (pi->agx3_preamble_tps_inputs &&
+                  pi->preamble_scratch_size <
+                     pi->agx3_preamble_inputs.storage_bytes)))
       return 0;
 
    /* Indirect records change their vertex parameters, not their fragment
@@ -8889,6 +8983,10 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
                                                  vertex ? range_table : NULL))
       return 0;
 
+   if (cprog && pi->agx3_preamble_tps_inputs &&
+       !agx_cprog_inputs_covered(&pi->agx3_preamble_inputs, ranges, count))
+      return 0;
+
    if (!agx_va_in_usc_window(dev, linked->bo->va->addr + linked->entry_offset))
       return 0;
 
@@ -8918,17 +9016,32 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
          .tile_size_px = batch->tilebuffer_layout.tile_size,
       },
    };
+   if (cprog) {
+      /* As hk_upload_g17p_graphics_program(): the main shader's own upload
+       * holds the constant program; linking relocates only the main part.
+       * Absolute branches keep patch-plan relocation independent of
+       * program_va. */
+      desc.constant_program = (struct agx_ioto_constant_program){
+         .code_size = pi->preamble_size,
+         .code_va = cs->bo->va->addr + pi->preamble_offset,
+         .force_external = true,
+         .absolute_branch = true,
+         .request_prelude = pi->agx3_preamble_uniform_inputs,
+      };
+      if (pi->agx3_preamble_tps_inputs)
+         desc.cprog_inputs = &pi->agx3_preamble_inputs;
+   }
 
    struct agx_bo *program_bo = NULL;
    struct agx_ptr t;
    size_t program_length = 0;
 
-   /* Without a constant program suffix, relocation does not depend on
+   /* With absolute constant-program branches, relocation does not depend on
     * program_va. Try the cached patch plan before computing a conservative size
     * bound so plan hits allocate the exact program size with no 6 KiB staging
     * buffer. */
    bool relocated = false;
-   if (!fs_cprog && linked->g17p_graphics_templates) {
+   if (linked->g17p_graphics_templates) {
       const struct agx_g17p_graphics_template *plan =
          agx_g17p_graphics_program_find_plan(linked, &desc);
       if (plan) {
@@ -8953,11 +9066,11 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
                                              &capacity))
          return 0;
 
-      const uint8_t *cprog_code = NULL;
-      if (fs_cprog) {
-         cprog_code = agx_bo_map(cs->bo);
+      if (cprog) {
+         const uint8_t *cprog_code = agx_bo_map(cs->bo);
          if (!cprog_code)
             return 0;
+         desc.constant_program.code = cprog_code + pi->preamble_offset;
          /* The bound above excludes the constant program's TPS input copies,
           * prelude, and branch (agx3_g17p_graphics_program_generate()).
           * Reserve the full maximum program size, matching
@@ -8972,21 +9085,6 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
          return 0;
 
       desc.program_va = t.gpu;
-      if (fs_cprog) {
-         /* As hk_upload_g17p_graphics_program(): the main shader's own upload
-          * holds the constant program; linking relocates only the main part. */
-         const struct agx_shader_info *pi = &cs->b.info;
-         desc.constant_program = (struct agx_ioto_constant_program){
-            .code = cprog_code + pi->preamble_offset,
-            .code_size = pi->preamble_size,
-            .code_va = cs->bo->va->addr + pi->preamble_offset,
-            .absolute_branch = true,
-            .request_prelude = pi->agx3_preamble_uniform_inputs,
-         };
-         if (pi->agx3_preamble_tps_inputs)
-            desc.cprog_inputs = &pi->agx3_preamble_inputs;
-      }
-
       if (!agx_g17p_graphics_program_cached(dev->chip, linked, &desc, t.cpu,
                                             capacity, &program_length))
          return 0;
@@ -9585,29 +9683,6 @@ agx_m5_graphics_program_cached(struct agx_device *dev,
    free(composed);
    simple_mtx_unlock(&agx_m5_template_lock);
    return created != NULL;
-}
-
-/* Whether the uniform ranges a program loads cover every input half of its
- * constant program. */
-static bool
-agx_cprog_inputs_covered(const struct agx3_cprog_inputs *inputs,
-                         const struct agx3_ioto_uniform_range *ranges,
-                         size_t count)
-{
-   for (unsigned half = 0; half < AGX3_CPROG_INPUT_HALVES; ++half) {
-      if (!(inputs->halves[half / 64] & BITFIELD64_BIT(half % 64)))
-         continue;
-
-      bool covered = false;
-      for (size_t i = 0; i < count && !covered; ++i) {
-         covered = half >= ranges[i].start_halfs &&
-                   half - ranges[i].start_halfs < ranges[i].size_halfs;
-      }
-      if (!covered)
-         return false;
-   }
-
-   return true;
 }
 
 static uint32_t
@@ -15938,11 +16013,38 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    return out;
 }
 
+/* Encode a native AGX3B vertex constant program's thread-invariant spill and
+ * staging-IPR quad counts into VDM State Update word 0 and pipeline template,
+ * matching agx_g17p_vertex_program_info() / Borealis. Without a preamble,
+ * preserve the existing word 0 and zero pipeline template. */
+static bool
+agx_g17p_vs_ti_words(enum agx_chip chip, const struct agx_compiled_shader *vs,
+                     uint32_t fallback_word0, uint32_t *word0_out,
+                     uint32_t *pipeline_template_out)
+{
+   if (!vs->b.info.has_preamble) {
+      *word0_out = fallback_word0;
+      *pipeline_template_out = 0;
+      return true;
+   }
+
+   struct agx_vdm_state_update_template_info ti = {0};
+   if (!agx_vdm_state_update_vertex_ti_resources(
+          chip, vs->b.info.preamble_scratch_size,
+          (uint32_t)vs->b.info.agx3_preamble_staging_halfs * 2u, &ti))
+      return false;
+
+   *word0_out = (uint32_t)ti.raw_state_load_count_12 << 8;
+   *pipeline_template_out = ti.raw_state_load_count_18 << 3;
+   return true;
+}
+
 static uint8_t *
 agx_g17p_emit_vs_state_update(struct agx_batch *batch, uint8_t *out,
                               const struct agx_compiled_shader *vs,
-                              uint32_t raw_word0, uint64_t pipeline,
-                              uint32_t outputs_out[2])
+                              uint32_t raw_word0,
+                              uint32_t raw_pipeline_template,
+                              uint64_t pipeline, uint32_t outputs_out[2])
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -15956,7 +16058,7 @@ agx_g17p_emit_vs_state_update(struct agx_batch *batch, uint8_t *out,
    const struct agx_vdm_state_update_info info = {
       .raw_vertex_shader_word0 = raw_word0,
       .pipeline = pipeline,
-      .raw_pipeline_template = 0,
+      .raw_pipeline_template = raw_pipeline_template,
       .raw_vertex_outputs = {outputs[0], outputs[1]},
       .raw_vertex_unknown = 0,
    };
@@ -16039,6 +16141,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    bool vs_emitted = false;
    uint32_t vs_word0 = 0;
+   uint32_t vs_pipeline_template = 0;
    uint32_t vs_outputs[2] = {0, 0};
 
    /* HAL200 retains the vertex state update independently of its bind tail
@@ -16065,9 +16168,12 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
                                             NULL))
             return NULL;
 
-         vs_word0 = counts.opaque[0];
+         if (!agx_g17p_vs_ti_words(dev->chip, vs, counts.opaque[0], &vs_word0,
+                                   &vs_pipeline_template))
+            return NULL;
          out = agx_g17p_emit_vs_state_update(batch, out, vs, vs_word0,
-                                             pipeline, vs_outputs);
+                                             vs_pipeline_template, pipeline,
+                                             vs_outputs);
          if (!out)
             return NULL;
          vs_emitted = true;
@@ -16114,6 +16220,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
          (vs_emitted &&
           (!batch->g17p_have_latched_vs ||
            vs_word0 != batch->g17p_latched_vs_word0 ||
+           vs_pipeline_template != batch->g17p_latched_vs_pipeline_template ||
            vs_outputs[0] != batch->g17p_latched_vs_outputs[0] ||
            vs_outputs[1] != batch->g17p_latched_vs_outputs[1]));
       if (!need_bind_tail)
@@ -16128,6 +16235,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       if (vs_emitted) {
          batch->g17p_have_latched_vs = true;
          batch->g17p_latched_vs_word0 = vs_word0;
+         batch->g17p_latched_vs_pipeline_template = vs_pipeline_template;
          batch->g17p_latched_vs_outputs[0] = vs_outputs[0];
          batch->g17p_latched_vs_outputs[1] = vs_outputs[1];
       }
@@ -18837,6 +18945,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
    size_t vs_capacity = 0;
    struct agx3_g17p_graphics_program_desc vs_desc = {0};
    uint32_t vs_word0 = 0;
+   uint32_t vs_pipeline_template = 0;
    uint64_t draw_id_gpu = 0;
    unsigned draw_id_start = 0;
    unsigned draw_id_end = 0;
@@ -19037,6 +19146,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                         clean->g17p_have_latched_vs = true;
                         clean->g17p_latched_vs_shader = ctx->vs;
                         clean->g17p_latched_vs_word0 = vs_word0;
+                        clean->g17p_latched_vs_pipeline_template = vs_pipeline_template;
                         clean->g17p_latched_vs_outputs[0] = vs_outputs_tpl[0];
                         clean->g17p_latched_vs_outputs[1] = vs_outputs_tpl[1];
                      }
@@ -19067,7 +19177,8 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                                          program_length);
                      uint32_t vs_outputs[2] = {0, 0};
                      out = agx_g17p_emit_vs_state_update(
-                        clean, out, ctx->vs, vs_word0, t.gpu, vs_outputs);
+                        clean, out, ctx->vs, vs_word0, vs_pipeline_template,
+                        t.gpu, vs_outputs);
                      if (!out) {
                         fast = false;
                      } else {
@@ -19082,6 +19193,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                               clean->g17p_have_latched_vs = true;
                               clean->g17p_latched_vs_shader = ctx->vs;
                               clean->g17p_latched_vs_word0 = vs_word0;
+                              clean->g17p_latched_vs_pipeline_template = vs_pipeline_template;
                               clean->g17p_latched_vs_outputs[0] = vs_outputs[0];
                               clean->g17p_latched_vs_outputs[1] = vs_outputs[1];
                            }
@@ -19243,13 +19355,31 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
          if (needs_vs_update) {
             struct agx_compiled_shader *vs = ctx->vs;
             struct agx_linked_shader *linked = ctx->linked.vs;
+            const struct agx_shader_info *vpi = &vs->b.info;
+            const bool vs_cprog =
+               vpi->has_preamble &&
+               agx_g17p_vs_cprog_qualified(dev->chip, vpi,
+                                           vs->g17p_texture_resources);
+            const bool vs_cprog_ok =
+               !vs_cprog ||
+               (vs->bo && vs->bo->va &&
+                vpi->preamble_offset <= vpi->binary_size &&
+                vpi->preamble_size <= vpi->binary_size - vpi->preamble_offset &&
+                (!vpi->agx3_preamble_tps_inputs ||
+                 vpi->preamble_scratch_size >=
+                    vpi->agx3_preamble_inputs.storage_bytes));
             if (!linked || !linked->bo || !linked->bo->va || !linked->size ||
-                vs->b.info.has_preamble || vs->b.info.preamble_scratch_size ||
+                ((vpi->has_preamble || vpi->preamble_scratch_size) &&
+                 !vs_cprog) ||
+                !vs_cprog_ok ||
                 !agx_va_in_usc_window(dev,
                                       linked->bo->va->addr +
                                          linked->entry_offset) ||
                 !agx_g17p_collect_graphics_uniform_ranges(
                    clean, vs, linked, ranges, &range_count, &locs, NULL) ||
+                (vs_cprog && vpi->agx3_preamble_tps_inputs &&
+                 !agx_cprog_inputs_covered(&vpi->agx3_preamble_inputs, ranges,
+                                           range_count)) ||
                 (uses_draw_id && locs.uses_indirect_root) ||
                 !agx3_g17p_graphics_program_bound(dev->chip, ranges,
                                                   range_count, &vs_capacity)) {
@@ -19259,6 +19389,8 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                        (!uses_base_param || locs.params_range < 0)) {
                needs_vs_update = false;
             } else {
+               if (vs_cprog)
+                  vs_capacity = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
                struct agx_vdm_state_vertex_shader_word_0_packed counts;
                agx_pack(&counts, VDM_STATE_VERTEX_SHADER_WORD_0, cfg) {
                   cfg.uniform_register_count = vs->b.info.push_count;
@@ -19268,44 +19400,60 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                   cfg.sampler_state_register_count =
                      translate_sampler_state_count(ctx, vs->stage);
                }
-               vs_word0 = counts.opaque[0];
-               const uint32_t provoking =
-                  ctx->rast->base.flatshade_first ? 0 : 2;
-               vs_outputs_tpl[0] =
-                  vs->uvs.vdm.opaque[0] +
-                  (clean->generate_primitive_id ? UINT32_C(0x100) : 0);
-               vs_outputs_tpl[1] =
-                  (ctx->rast->base.rasterizer_discard ? 0x30 + provoking
-                                                      : provoking) |
-                  (clean->generate_primitive_id ? UINT32_C(0x40) : 0);
-               const struct agx_vdm_state_update_info vs_info = {
-                  .raw_vertex_shader_word0 = vs_word0,
-                  .pipeline = AGX_IOTO_PROGRAM_ALIGNMENT,
-                  .raw_pipeline_template = 0,
-                  .raw_vertex_outputs = {vs_outputs_tpl[0], vs_outputs_tpl[1]},
-                  .raw_vertex_unknown = 0,
-               };
-               vs_state_tpl_valid =
-                  agx_vdm_state_update_pack(dev->chip, &vs_info, &vs_state_tpl);
-               vs_desc = (struct agx3_g17p_graphics_program_desc){
-                  .shader_va = linked->bo->va->addr + linked->entry_offset,
-                  .uniform_ranges = ranges,
-                  .uniform_range_count = range_count,
-                  .shader_binary_size = linked->size,
-                  .scratch_size = MAX2(linked->scratch_size,
-                                       linked->agx3_spectpr_scratch_size),
-                  .nr_gprs = linked->nr_gprs,
-                  .compiler_d_valid = linked->g17p_compiler_d_valid,
-                  .compiler_d = linked->g17p_compiler_d,
-                  .fragment = false,
-                  .writes_sample_mask = false,
-                  .colour_classes = linked->g17p_colour_classes,
-                  .imageblock = {
-                     .sample_size_B = clean->tilebuffer_layout.sample_size_B,
-                     .nr_samples = clean->tilebuffer_layout.nr_samples,
-                     .tile_size_px = clean->tilebuffer_layout.tile_size,
-                  },
-               };
+               if (!agx_g17p_vs_ti_words(dev->chip, vs, counts.opaque[0],
+                                         &vs_word0, &vs_pipeline_template)) {
+                  clean = NULL;
+                  can_skip = 0;
+               } else {
+                  const uint32_t provoking =
+                     ctx->rast->base.flatshade_first ? 0 : 2;
+                  vs_outputs_tpl[0] =
+                     vs->uvs.vdm.opaque[0] +
+                     (clean->generate_primitive_id ? UINT32_C(0x100) : 0);
+                  vs_outputs_tpl[1] =
+                     (ctx->rast->base.rasterizer_discard ? 0x30 + provoking
+                                                         : provoking) |
+                     (clean->generate_primitive_id ? UINT32_C(0x40) : 0);
+                  const struct agx_vdm_state_update_info vs_info = {
+                     .raw_vertex_shader_word0 = vs_word0,
+                     .pipeline = AGX_IOTO_PROGRAM_ALIGNMENT,
+                     .raw_pipeline_template = vs_pipeline_template,
+                     .raw_vertex_outputs = {vs_outputs_tpl[0], vs_outputs_tpl[1]},
+                     .raw_vertex_unknown = 0,
+                  };
+                  vs_state_tpl_valid =
+                     agx_vdm_state_update_pack(dev->chip, &vs_info, &vs_state_tpl);
+                  vs_desc = (struct agx3_g17p_graphics_program_desc){
+                     .shader_va = linked->bo->va->addr + linked->entry_offset,
+                     .uniform_ranges = ranges,
+                     .uniform_range_count = range_count,
+                     .shader_binary_size = linked->size,
+                     .scratch_size = MAX2(linked->scratch_size,
+                                          linked->agx3_spectpr_scratch_size),
+                     .nr_gprs = linked->nr_gprs,
+                     .compiler_d_valid = linked->g17p_compiler_d_valid,
+                     .compiler_d = linked->g17p_compiler_d,
+                     .fragment = false,
+                     .writes_sample_mask = false,
+                     .colour_classes = linked->g17p_colour_classes,
+                     .imageblock = {
+                        .sample_size_B = clean->tilebuffer_layout.sample_size_B,
+                        .nr_samples = clean->tilebuffer_layout.nr_samples,
+                        .tile_size_px = clean->tilebuffer_layout.tile_size,
+                     },
+                  };
+                  if (vs_cprog) {
+                     vs_desc.constant_program = (struct agx_ioto_constant_program){
+                        .code_size = vpi->preamble_size,
+                        .code_va = vs->bo->va->addr + vpi->preamble_offset,
+                        .force_external = true,
+                        .absolute_branch = true,
+                        .request_prelude = vpi->agx3_preamble_uniform_inputs,
+                     };
+                     if (vpi->agx3_preamble_tps_inputs)
+                        vs_desc.cprog_inputs = &vpi->agx3_preamble_inputs;
+                  }
+               }
             }
          }
       }
@@ -19606,9 +19754,9 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
       agx_bo_assert_range(program_bo, t.gpu - program_bo->va->addr,
                           program_length);
 
-      out = agx_g17p_emit_vs_state_update(batch, out, ctx->vs,
-                                          batch->g17p_latched_vs_word0, t.gpu,
-                                          NULL);
+      out = agx_g17p_emit_vs_state_update(
+         batch, out, ctx->vs, batch->g17p_latched_vs_word0,
+         batch->g17p_latched_vs_pipeline_template, t.gpu, NULL);
       if (!out)
          return false;
 

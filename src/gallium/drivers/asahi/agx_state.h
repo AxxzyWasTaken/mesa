@@ -663,6 +663,7 @@ struct agx_batch {
    bool g17p_have_latched_vs;
    const struct agx_compiled_shader *g17p_latched_vs_shader;
    uint32_t g17p_latched_vs_word0;
+   uint32_t g17p_latched_vs_pipeline_template;
    uint32_t g17p_latched_vs_outputs[2];
 
    /* Batch-local upload of the stage texture and sampler table addresses. */

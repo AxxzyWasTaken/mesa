@@ -484,6 +484,7 @@ agx_batch_init(struct agx_context *ctx,
    memset(batch->g17p_resource_pair, 0, sizeof(batch->g17p_resource_pair));
    batch->g17p_have_latched_vs = false;
    batch->g17p_latched_vs_shader = NULL;
+   batch->g17p_latched_vs_pipeline_template = 0;
    batch->repeat.valid = false;
    batch->repeat.program_ok = false;
 
