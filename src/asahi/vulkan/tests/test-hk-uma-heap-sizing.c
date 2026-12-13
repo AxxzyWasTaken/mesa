@@ -6,6 +6,7 @@
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
+#include "util/os_time.h"
 
 #include <assert.h>
 #include <math.h>
@@ -20,6 +21,7 @@
 extern const agx_device_ops_t agx_device_drm_ops;
 
 __typeof__(drmIoctl) __wrap_drmIoctl;
+__typeof__(os_time_get_nano) __wrap_os_time_get_nano;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
 
