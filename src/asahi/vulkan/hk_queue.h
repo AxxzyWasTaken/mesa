@@ -29,6 +29,11 @@ struct hk_render_packet;
 /* Kernel queues one hk_queue may spread its independent work over. */
 #define HK_QUEUE_SIBLINGS_MAX 4
 
+/* Per-queue ring of private binary syncobjs tracking asynchronous submissions
+ * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT), sized above the kernel's per-queue
+ * depth (32). Must be a power of two. */
+#define HK_ASYNC_FENCE_RING 64u
+
 /* Render stages with ray-query scratch, in drm_asahi_queue_create
  * render_scs_layout order. */
 #define HK_RENDER_RQ_VERTEX   (1u << 0)
@@ -48,6 +53,10 @@ struct hk_queue {
        * GPU core count, and the kernel places every queue's free list as
        * one contiguous block in one bounded window. */
       uint8_t render_rq;
+
+      /* Whether the active kernel queue accepted
+       * DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT. */
+      bool async_submit;
 
       /* Timeline syncobj backing the queue */
       uint32_t syncobj;
@@ -71,10 +80,31 @@ struct hk_queue {
       uint64_t signalled_ns;
       uint64_t signalled_ns_point;
 
-      /* Latest timeline point that received the waits of a submission
-       * without control streams (queue_submit_empty()), 0 once it is known
-       * complete. Later kernel submissions of this queue wait for it. */
+      /* Dedicated timeline syncobj holding waits from submissions without
+       * control streams (queue_submit_empty()). Keeping them off
+       * queue->drm.syncobj prevents this queue's own prior GPU work from
+       * chaining into an empty wait's fence and forcing self-waits. */
+      uint32_t empty_wait_syncobj;
+
+      /* Current maximum timeline value for empty_wait_syncobj. */
+      uint64_t empty_wait_value;
+
+      /* Latest point on empty_wait_syncobj that received the waits of a
+       * submission without control streams (queue_submit_empty()), 0 once it
+       * is known complete. Later kernel submissions of this queue wait for it. */
       uint64_t empty_wait_point;
+
+      /* Highest empty_wait_point already folded into queue->drm.syncobj by an
+       * empty submission that also signalled outputs. */
+      uint64_t empty_wait_folded_point;
+
+      /* Latest empty_wait_syncobj point transferred from an unsignalled wait
+       * not proven pure device-internal GPU-submitted; 0 once complete. */
+      uint64_t empty_wait_external_point;
+
+      /* Latest queue->drm.syncobj point submitted with an unsignalled wait not
+       * proven pure device-internal GPU-submitted; 0 once complete. */
+      uint64_t external_wait_point;
 
       /* Latest timeline point of a submission carrying commands on each
        * subqueue (VDM / CDM), cleared to 0 once observed complete. Used so a
@@ -106,6 +136,24 @@ struct hk_queue {
    struct list_head cmd_pending;
    struct list_head cmd_link;
    unsigned cmd_stalled;
+
+   /* In-flight asynchronous submissions (guarded by dev->async_fences.lock).
+    * Each async ioctl publishes syncobjs[tail & (RING - 1)] before issuing
+    * DRM_IOCTL_ASAHI_SUBMIT and appends it as a binary out_sync;
+    * hk_device_check_async_fences() inspects entries from head so late worker
+    * errors surface as VK_ERROR_DEVICE_LOST even when vm_status_mirror stays
+    * zero, no further submission follows, or a concurrent waiter observes the
+    * API signal before the submit ioctl returns. */
+   struct {
+      struct list_head link;
+      uint32_t syncobjs[HK_ASYNC_FENCE_RING];
+      bool has_fence[HK_ASYNC_FENCE_RING];
+      bool submitting[HK_ASYNC_FENCE_RING];
+      bool checked[HK_ASYNC_FENCE_RING];
+      uint64_t head;
+      uint64_t tail;
+      bool linked;
+   } async_fences;
 
    /* Device-lifetime command storage for the G17P SSTT maintenance encoder.
     * Sparse image remaps submit this record before their signal operations. */
@@ -215,6 +263,8 @@ struct hk_queue {
       uint32_t next;
       /* Sibling kernel queue IDs ([0] unused), UINT32_MAX until first use. */
       uint32_t id[HK_QUEUE_SIBLINGS_MAX];
+      /* Whether each sibling kernel queue accepted ASYNC_SUBMIT. */
+      bool async_submit[HK_QUEUE_SIBLINGS_MAX];
       /* Commands submitted to each kernel queue, per subqueue. */
       uint64_t submitted[HK_QUEUE_SIBLINGS_MAX][HK_SYNC_NUM_SQ];
       /* A sibling has run work since the primary kernel queue started, so
@@ -314,7 +364,7 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
 static inline VkResult
 hk_queue_finish_submit_signals(
    struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
-   uint64_t gpu_waits_token, VkResult result, bool binary_eligible,
+   uint64_t gpu_waits_token, VkResult result, unsigned ordered,
    uint64_t queue_point,
    VkResult (*forward)(struct hk_device *, struct hk_queue *,
                        struct vk_queue_submit *))
@@ -335,8 +385,7 @@ hk_queue_finish_submit_signals(
    }
 
    hk_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
-                           submit->signals, result, binary_eligible,
-                           queue_point);
+                           submit->signals, result, ordered, queue_point);
    return result;
 }
 
@@ -377,6 +426,12 @@ hk_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit);
 
 VkResult hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                             struct vk_queue_submit *submission);
+
+VkResult hk_queue_try_host_reset_submit(struct hk_device *dev,
+                                        struct hk_queue *queue,
+                                        struct vk_queue_submit *submit,
+                                        unsigned *elided_prefix,
+                                        bool *untouched);
 
 uint32_t hk_queue_independent_budget(struct hk_device *dev);
 

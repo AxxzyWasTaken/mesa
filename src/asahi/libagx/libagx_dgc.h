@@ -1012,6 +1012,27 @@ agx_robust_index_shadow_sizes(uint32_t count, enum agx_index_size index_size,
    return true;
 }
 
+/* Record-time upper bound on the zero-padded shadow index buffer required for
+ * any indirect draw against a binding of range_B bytes. Only bounded for
+ * non-point topologies where agx_robust_index_clamped_count() caps extension
+ * at +32 indices. */
+static inline bool
+agx_robust_index_max_shadow_B(uint64_t range_B, enum agx_index_size index_size,
+                              enum agx_primitive topology,
+                              uint32_t *allocation_B)
+{
+   if (topology == AGX_PRIMITIVE_POINTS || index_size > AGX_INDEX_SIZE_U32)
+      return false;
+
+   const uint64_t max_avail = range_B >> index_size;
+   if (max_avail > 0xffffffffu - 32)
+      return false;
+
+   uint32_t payload_B = 0;
+   return agx_robust_index_shadow_sizes((uint32_t)(max_avail + 32), index_size,
+                                        &payload_B, allocation_B);
+}
+
 /*
  * Robust indexed draws are generated on the GPU after the indirect argument
  * record is visible.  G17P's HAL200 direct indexed body is not just the
@@ -1139,8 +1160,9 @@ struct libagx_robust_index_job {
    uint32_t render_state_emitted;
    uint64_t index_buffer;
    uint64_t index_buffer_range_B;
+   uint64_t scratch;
 };
-static_assert(sizeof(struct libagx_robust_index_job) == 48,
+static_assert(sizeof(struct libagx_robust_index_job) == 56,
               "robust index job host/device ABI");
 
 /* G17P indirect mesh draw tail-skip job (libagx_g17p_patch_mesh_skip). */

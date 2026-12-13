@@ -107,10 +107,21 @@ struct hk_descriptor_pool {
    struct vk_object_base base;
 
    struct list_head sets;
+   /* Recycled zero-dynamic-descriptor set objects, returned on free/reset. */
+   struct list_head free_sets;
 
    struct agx_bo *bo;
    uint8_t *mapped_ptr;
    struct util_vma_heap heap;
+
+   /* Pools without VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT allocate
+    * monotonically from linear_offset and reset to 0 on vkResetDescriptorPool. */
+   bool linear;
+   uint64_t linear_offset;
+
+   /* True on pools created by hk_CreateDescriptorPool() whose free_sets list is
+    * initialized and drained on destruction. */
+   bool recycle_sets;
 
    /* The pool BO is CPU-cached: every CPU write is cleaned to the point of
     * coherency as it is made, and queue submission fences those cleans. */
@@ -144,12 +155,15 @@ struct hk_descriptor_set {
    /* mapped_ptr is in a CPU-cached pool BO (hk_descriptor_pool::cpu_cached). */
    bool cpu_cached;
 
-   /* Exact-image bloom filter for vertex-visible image descriptors written
-    * into this set (monotonic OR of hk_sync_image_bloom(plane->addr)).
-    * vs_img_unsafe is set if any such descriptor is a texel buffer or an
-    * image that may alias, is linear/external/sparse, or uses swapchain memory. */
+   /* Exact-image bloom filters for vertex-visible and graphics-visible image
+    * descriptors written into this set (monotonic OR of
+    * hk_sync_image_bloom(plane->addr)). The *_unsafe flag is set if any such
+    * descriptor is a texel buffer or an image that may alias, is
+    * linear/external/sparse, or uses swapchain memory. */
    uint64_t vs_img_bloom;
+   uint64_t gfx_img_bloom;
    bool vs_img_unsafe;
+   bool gfx_img_unsafe;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
@@ -187,7 +201,9 @@ struct hk_push_descriptor_set {
    /* True whenever push_set->data or layout size changed since last upload. */
    bool data_dirty;
    uint64_t vs_img_bloom;
+   uint64_t gfx_img_bloom;
    bool vs_img_unsafe;
+   bool gfx_img_unsafe;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };
 

@@ -271,6 +271,8 @@ main(void)
    glsl_type_singleton_init_or_ref();
    check_chip(AGX_CHIP_G15S, 2);
    check_chip(AGX_CHIP_G16G, 1);
+   check_chip(AGX_CHIP_G17G, 1);
+   check_chip(AGX_CHIP_G18G, 1);
    glsl_type_singleton_decref();
    return 0;
 }

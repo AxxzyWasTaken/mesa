@@ -55,9 +55,11 @@ hk_descriptor_type_valid(VkDescriptorType type)
 }
 
 static bool
-hk_binding_is_vs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+hk_binding_is_image_for_stages(VkShaderStageFlags stage_flags,
+                               VkShaderStageFlags target_stages,
+                               VkDescriptorType type)
 {
-   return (stage_flags & VK_SHADER_STAGE_VERTEX_BIT) &&
+   return (stage_flags & target_stages) &&
           (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
            type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
            type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
@@ -65,6 +67,20 @@ hk_binding_is_vs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
            type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
            type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
            type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+}
+
+static bool
+hk_binding_is_vs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   return hk_binding_is_image_for_stages(stage_flags, VK_SHADER_STAGE_VERTEX_BIT,
+                                         type);
+}
+
+static bool
+hk_binding_is_gfx_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   return hk_binding_is_image_for_stages(
+      stage_flags, VK_SHADER_STAGE_ALL_GRAPHICS, type);
 }
 
 /* Converted immutable samplers reserve one native record per image plane. */
@@ -435,6 +451,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->descriptor_generation =
       agx_chip_descriptor_generation(pdev->dev.chip);
    layout->native_sampler_indices = agx_chip_agx3_path(pdev->dev.chip);
+   layout->border_swizzle_from_image =
+      agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -507,19 +525,31 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
       const bool is_vs_image_binding =
          hk_binding_is_vs_image(binding->stageFlags, binding->descriptorType);
+      const bool is_gfx_image_binding =
+         hk_binding_is_gfx_image(binding->stageFlags, binding->descriptorType);
 
       layout->binding[b].flags = binding_flags;
       if (layout->binding[b].flags & late_binding_flags) {
          layout->has_update_after_bind = true;
          if (is_vs_image_binding)
             layout->has_uab_vs_images = true;
+         if (is_gfx_image_binding)
+            layout->has_uab_gfx_images = true;
       }
-      if (is_vs_image_binding &&
-          (pCreateInfo->flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
-         layout->has_uab_vs_images = true;
+      if (pCreateInfo->flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
+         if (is_vs_image_binding)
+            layout->has_uab_vs_images = true;
+         if (is_gfx_image_binding)
+            layout->has_uab_gfx_images = true;
+      }
 
       layout->binding[b].array_size = binding->descriptorCount;
+
+      if (!pCreateInfo->flags &&
+          binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          !layout->binding[b].flags && binding->descriptorCount == 1)
+         layout->has_compute_storage_backing = true;
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          if (binding->descriptorCount > UINT8_MAX - dynamic_buffer_count) {
@@ -547,6 +577,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       }
 
       if (binding_has_immutable_samplers(binding)) {
+         layout->has_immutable_samplers = true;
          layout->binding[b].immutable_samplers = samplers;
          for (uint32_t i = 0; i < binding->descriptorCount; i++)
             *samplers++ = hk_sampler_from_handle(binding->pImmutableSamplers[i]);
@@ -965,6 +996,8 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    layout->vk.destroy = hk_descriptor_set_layout_destroy;
    layout->descriptor_generation = descriptor_generation;
    layout->native_sampler_indices = native_sampler_indices;
+   layout->border_swizzle_from_image =
+      agx_chip_has_border_color_swizzle_from_image(chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -1031,15 +1064,27 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
 
       const bool is_vs_image =
          hk_binding_is_vs_image(binding->stage_flags, binding->type);
+      const bool is_gfx_image =
+         hk_binding_is_gfx_image(binding->stage_flags, binding->type);
       if (binding->flags & late_binding_flags) {
          layout->has_update_after_bind = true;
          if (is_vs_image)
             layout->has_uab_vs_images = true;
+         if (is_gfx_image)
+            layout->has_uab_gfx_images = true;
       }
-      if (is_vs_image &&
-          (info.flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
-         layout->has_uab_vs_images = true;
+      if (info.flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
+         if (is_vs_image)
+            layout->has_uab_vs_images = true;
+         if (is_gfx_image)
+            layout->has_uab_gfx_images = true;
+      }
+
+      if (!info.flags &&
+          binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          !binding->flags && binding->array_size == 1)
+         layout->has_compute_storage_backing = true;
    }
 
    hk_descriptor_set_layout_hash(layout);

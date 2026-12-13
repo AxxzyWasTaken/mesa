@@ -3727,9 +3727,9 @@ agx3_alu_shift_reg(enum agx3_mnemonic mnemonic, enum agx_isa_encoding enc,
    return agx3_bind_compose(enc, mnemonic, 0, base, nb, fields, n, out, len);
 }
 
-/* G18G (M6), which compiles as agx3c: the all-half register shift below
- * half 128, with the shift count's cache hint (f40). Used by
- * agx3_alu_sll_reg_g18g and agx3_alu_srl_reg_g18g. */
+/* G18G (M6), which compiles as agx3c: the all-half register shift across the
+ * full 8-bit register file (0..255), with the shift count's cache hint (f40).
+ * Used by agx3_alu_sll_reg_g18g and agx3_alu_srl_reg_g18g. */
 static bool
 agx3_alu_shift_reg_g18g(enum agx3_mnemonic mnemonic, enum agx_isa_encoding enc,
                         uint16_t dest, bool dest_16, bool dest_cache,
@@ -3738,7 +3738,7 @@ agx3_alu_shift_reg_g18g(enum agx3_mnemonic mnemonic, enum agx_isa_encoding enc,
                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
-   const unsigned limit = gpu1 ? 128 : 256;
+   const unsigned limit = 256;
    if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || !src || !src_16 ||
        !hints || !out || !len ||
        (gpu1 && (!dest_16 || !src_16[0] || !src_16[1])) ||
@@ -4074,10 +4074,12 @@ agx3_alu_asr_imm32_source(enum agx_isa_encoding enc, uint16_t dest,
                    uint8_t *length)
 {
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
-   /* AGX3B names word registers below 192. GPU1 (M5, and G18G, which packs
-    * through this form) addresses the whole 256-half file, as
+   /* AGX3B names word registers below 192 and six scoreboard wait slots.
+    * GPU1 (M5, and G18G, which packs through this form) addresses the whole
+    * 256-half file and all eight wait slots (f45..f52), as
     * agx3_alu_asr_imm_m5() does with the same sra fields. */
    const unsigned word_regs = gpu1 ? 256 : 192;
+   const unsigned waits = gpu1 ? 8 : 6;
    if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || !out || !length ||
        dest >= word_regs || (dest & 1) ||
        source >= (source_half ? 256 : word_regs) ||
@@ -4085,7 +4087,7 @@ agx3_alu_asr_imm32_source(enum agx_isa_encoding enc, uint16_t dest,
        (source_half && !gpu1) ||
        shift < 1 || shift > (source_half ? 15 : 31) ||
        (unsigned)hint > AGX3_ALU_HINT_CACHE ||
-       (wait_mask & ~0x3fu))
+       (wait_mask & ~(gpu1 ? 0xffu : 0x3fu)))
       return false;
    const struct agx3_field_kv base[] = {
       {9,2},{10,2},{23,2},{24,source_half ? 1 : 2},{38,1},{39,2},
@@ -4093,14 +4095,14 @@ agx3_alu_asr_imm32_source(enum agx_isa_encoding enc, uint16_t dest,
        * GPU1 operation tag; reusing AGX3b's zero defaults is invalid. */
       {43,3},{44,167},
    };
-   struct agx3_field_kv fields[13] = {
+   struct agx3_field_kv fields[15] = {
       {2,dest},{11,dest_cache},{16,source},{30,shift},
       {25,hint == AGX3_ALU_HINT_CACHE},{27,hint == AGX3_ALU_HINT_DISCARD},
       {28,1},
    };
-   for (unsigned i=0;i<6;i++)
+   for (unsigned i=0;i<waits;i++)
       fields[7+i]=(struct agx3_field_kv){45+i,!!(wait_mask & (1u<<i))};
-   return agx3_bind_compose(enc,AGX3_MN_sra,0,base,gpu1 ? 8 : 6,fields,13,out,length);
+   return agx3_bind_compose(enc,AGX3_MN_sra,0,base,gpu1 ? 8 : 6,fields,7+waits,out,length);
 }
 
 /* Metal532: runtime int and short shifts. The full-word value uses a
@@ -4192,22 +4194,24 @@ agx3_alu_asr_imm16(enum agx_isa_encoding enc, uint16_t dest, uint16_t source,
                    uint8_t *length)
 {
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned waits = gpu1 ? 8 : 6;
    if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || !out || !length ||
        dest >= 256 || source >= 256 || shift < 1 || shift > 15 ||
-       (unsigned)hint > AGX3_ALU_HINT_CACHE || (wait_mask & ~0x3fu))
+       (unsigned)hint > AGX3_ALU_HINT_CACHE ||
+       (wait_mask & ~(gpu1 ? 0xffu : 0x3fu)))
       return false;
    const struct agx3_field_kv base[] = {
       {9,2},{10,1},{23,2},{24,1},{38,1},{39,2},
       {43,3},{44,167},
    };
-   struct agx3_field_kv fields[13] = {
+   struct agx3_field_kv fields[15] = {
       {2,dest},{11,dest_cache},{16,source},{30,shift},
       {25,hint == AGX3_ALU_HINT_CACHE},{27,hint == AGX3_ALU_HINT_DISCARD},
       {28,1},
    };
-   for (unsigned i=0;i<6;i++)
+   for (unsigned i=0;i<waits;i++)
       fields[7+i]=(struct agx3_field_kv){45+i,!!(wait_mask & (1u<<i))};
-   return agx3_bind_compose(enc,AGX3_MN_sra,0,base,gpu1 ? 8 : 6,fields,13,out,length);
+   return agx3_bind_compose(enc,AGX3_MN_sra,0,base,gpu1 ? 8 : 6,fields,7+waits,out,length);
 }
 
 bool agx3_alu_fcmp_select_reg_imm(enum agx_isa_encoding enc, uint16_t dest,

@@ -398,3 +398,109 @@ TEST(RAUniformPhi, SpilledPhiAgreementIgnoresDirectGprSource)
    EXPECT_EQ(else_stack_loads, 0u);
    ralloc_free(mem);
 }
+
+/* On G18G, TEXTURE_LOAD and IMAGE_LOAD always stage their coordinates through
+ * the seven-bit 128-half COPY bank, while only TEXTURE_SAMPLE requires direct
+ * coordinate bases <= 60 (64-half bank). Keeping 12 live 3-component 2D-array
+ * IMAGE_LOAD coordinates (72 halves > 64) must allocate cleanly below half 128
+ * instead of failing RA against the 64-half sample-coordinate bank. */
+TEST(RAUniformPhi, G18GImageLoadCoordsUse128HalfBank)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index handle = agx_mov_imm(b, 64, 0);
+   agx_index coords[12];
+   for (unsigned i = 0; i < ARRAY_SIZE(coords); ++i) {
+      agx_index x = agx_iadd(b, seed, agx_immediate(i * 3 + 0), 0);
+      agx_index y = agx_iadd(b, seed, agx_immediate(i * 3 + 1), 0);
+      agx_index z = agx_iadd(b, seed, agx_immediate(i * 3 + 2), 0);
+      coords[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *col = agx_collect_to(b, coords[i], 3);
+      col->src[0] = x;
+      col->src[1] = y;
+      col->src[2] = z;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(coords); ++i) {
+      agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *I = agx_image_load_to(
+         b, dst, coords[i], agx_immediate(0), agx_uniform(0, AGX_SIZE_64),
+         handle, agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_AUTO_LOD, 15, false, false, false);
+      I->mask = 15;
+      agx_unit_test(b, dst);
+   }
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_IMAGE_LOAD) {
+         EXPECT_LE(I->src[0].value + 6u, 128u);
+         loads++;
+      }
+   }
+   EXPECT_EQ(loads, ARRAY_SIZE(coords));
+   ralloc_free(mem);
+}
+
+/* G18G TEXTURE_SAMPLE direct coordinates must still stay within the 64-half
+ * bank (base <= 60) even when live values fill more than 64 halves. */
+TEST(RAUniformPhi, G18GTextureSampleCoordsStayBelow64)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index live[40];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
+
+   agx_index x = agx_iadd(b, seed, agx_immediate(100), 0);
+   agx_index y = agx_iadd(b, seed, agx_immediate(101), 0);
+   agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coord, 2);
+   col->src[0] = x;
+   col->src[1] = y;
+   agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *S = agx_texture_sample_to(
+      b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+      agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15,
+      false, false, false, AGX_GATHER_NONE, false);
+   S->mask = 15;
+   agx_unit_test(b, dst);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      agx_unit_test(b, live[i]);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned samples = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         EXPECT_LE(I->src[0].value + 4u, 64u);
+         samples++;
+      }
+   }
+   EXPECT_EQ(samples, 1u);
+   ralloc_free(mem);
+}

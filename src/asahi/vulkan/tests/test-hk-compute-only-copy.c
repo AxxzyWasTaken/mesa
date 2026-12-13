@@ -200,6 +200,21 @@ __wrap_vk_meta_copy_buffer_addresses(struct vk_command_buffer *cmd,
    precomp_dispatches++;
 }
 
+/* The batched copy kernel's region table: the command buffer here has no
+ * memory, and the stubbed dispatch reads nothing. */
+uint64_t __wrap_hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data,
+                               uint32_t size, uint32_t alignment);
+uint64_t
+__wrap_hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data,
+                      uint32_t size, uint32_t alignment)
+{
+   (void)cmd;
+   (void)data;
+   (void)size;
+   (void)alignment;
+   return 0x7000000000ull;
+}
+
 VkResult
 __wrap_vk_meta_get_pipeline_layout(
    struct vk_device *device, struct vk_meta_device *meta,
@@ -1285,6 +1300,25 @@ test_zero_init_compressed_transition(enum agx_chip chip)
          assert(fast_clear_dispatches[l].grid.count[1] ==
                 ail_metadata_height_tl(&color->planes[0].layout, l));
       }
+
+      /* The image read as zero before the transition, so every later
+       * command waits for the initialization, as if the barrier had named
+       * ALL_COMMANDS: the CTS samples the image in a fragment shader after
+       * a barrier whose only destination stage is the compute shader
+       * (memory.zero_initialize_device_memory.image_transition.
+       * *_sampled_shader_frag_*). */
+      VkImageMemoryBarrier2 all = bar;
+      all.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      uint8_t all_src = 0, all_dst = 0;
+      brl_sync_image_barrier_kinds(&all, hk_sync_image_class(cmd), &all_src,
+                                   &all_dst);
+      bar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      assert(brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds));
+      assert(dst_kinds == all_dst);
+      assert(dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG));
+      assert(dst_kinds & HK_SYNC_XFER);
+      brl_discard_init_record(cmd, &dep, dst_kinds);
+      bar.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 
       /* Transitions covering only uncompressed tail mips skip init. */
       bar.subresourceRange.baseMipLevel = 5;

@@ -396,7 +396,7 @@ int
 main(void)
 {
    const int errors[] = {EBUSY, ENOSPC, ENOMEM, EIO, EPERM, EACCES};
-   const enum agx_chip chips[] = {AGX_CHIP_G17C, AGX_CHIP_G17P};
+   const enum agx_chip chips[] = {AGX_CHIP_G17C, AGX_CHIP_G17P, AGX_CHIP_G18G};
    for (unsigned c = 0; c < ARRAY_SIZE(chips); c++)
       for (unsigned mode = 0; mode < 5; mode++)
          for (unsigned temp = 0; temp < 2; temp++)

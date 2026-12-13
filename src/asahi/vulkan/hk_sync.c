@@ -20,6 +20,7 @@
 #include "hk_queue.h"
 
 #include "agx_chip_caps.h"
+#include "agx_vdm_barrier_core.h"
 #include "libagx_dgc.h"
 
 #include "drm-uapi/asahi_drm.h"
@@ -63,6 +64,10 @@ req_for_kinds(const struct hk_cmd_buffer *cmd, uint8_t kinds,
          if (cmd->sync.in_pass)
             dep_max(&dep[sq], &cmd->sync.pass_req[k][sq]);
       }
+   }
+   if ((kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET)) && cmd->sync.att_barrier_vdm) {
+      const struct hk_sync_dep att = {.cut = cmd->sync.att_barrier_vdm};
+      dep_max(&dep[HK_SYNC_VDM], &att);
    }
 }
 
@@ -165,11 +170,36 @@ footprints_whole_tiles(const struct hk_sync_footprint *a,
    return !a->partial && !b->partial;
 }
 
+/* Exact attachment overlap for pure COLOR_ATTACHMENT_OUTPUT ->
+ * COLOR_ATTACHMENT_OUTPUT memory barriers: covers RAW, WAR, and WAW
+ * regardless of preserve/load state. Two footprints on the same image plane
+ * overlap iff they share a mip level and at least one layer (disjoint mip
+ * levels and array layers have cacheline-aligned disjoint pixel data and
+ * compression metadata in ail_layout); footprints on different images or
+ * planes overlap iff their complete plane GPU VA spans intersect. */
+static bool
+footprints_overlap_att(const struct hk_sync_footprint *a,
+                       const struct hk_sync_footprint *b)
+{
+   if (!a->va_exact || !b->va_exact)
+      return true;
+   if (a->image == b->image && a->va_start == b->va_start &&
+       a->va_end == b->va_end) {
+      return a->level == b->level && a->layer0 < b->layer1 &&
+             b->layer0 < a->layer1;
+   }
+   return a->va_start < b->va_end && b->va_start < a->va_end;
+}
+
 void
-hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
-                       uint32_t level, uint32_t layer0, uint32_t layer1,
-                       uint32_t level_width, uint32_t level_height,
-                       VkRect2D area, bool preserve_layers, bool preserve_load)
+hk_sync_pass_footprint_va_layout(struct hk_cmd_buffer *cmd, const void *image,
+                                 uint32_t level, uint32_t layer0,
+                                 uint32_t layer1, uint32_t level_width,
+                                 uint32_t level_height, VkRect2D area,
+                                 bool preserve_layers, bool preserve_load,
+                                 bool va_exact, bool war_eligible,
+                                 bool shader_read_layout, uint64_t va_start,
+                                 uint64_t va_end)
 {
    struct hk_sync_state *st = &cmd->sync;
    const int64_t w = level_width, h = level_height;
@@ -179,8 +209,14 @@ hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
    const int64_t y1 = MIN2((int64_t)area.offset.y + area.extent.height, h);
    const int64_t cell = 1 << HK_SYNC_TILE_CELL_LOG2;
 
-   if (!image || layer1 <= layer0 || x1 <= x0 || y1 <= y0)
+   if (!va_exact || va_end <= va_start)
+      st->pass_fp_exact = false;
+
+   if (!image || layer1 <= layer0 || x1 <= x0 || y1 <= y0) {
+      if (image)
+         st->pass_fp_exact = false;
       return;
+   }
 
    /* Retain complete writes too: a later sparse multiview pass may reload
     * and store these layers even though its API writes are disjoint. */
@@ -189,12 +225,17 @@ hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                         (y1 % cell && y1 != h);
 
    assert(st->pass_fp_count < HK_SYNC_MAX_PASS_FOOTPRINTS);
-   if (st->pass_fp_count >= HK_SYNC_MAX_PASS_FOOTPRINTS)
+   if (st->pass_fp_count >= HK_SYNC_MAX_PASS_FOOTPRINTS) {
+      st->pass_fp_exact = false;
       return;
+   }
 
    st->pass_fp[st->pass_fp_count++] = (struct hk_sync_footprint){
       .preserve = partial || preserve_load,
       .partial = partial,
+      .va_exact = va_exact && va_end > va_start,
+      .war_eligible = war_eligible,
+      .shader_read_layout = shader_read_layout,
       .image = image,
       .level = level,
       .layer0 = layer0,
@@ -203,7 +244,40 @@ hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
       .cx1 = (int32_t)((x1 - 1) >> HK_SYNC_TILE_CELL_LOG2),
       .cy0 = (int32_t)(y0 >> HK_SYNC_TILE_CELL_LOG2),
       .cy1 = (int32_t)((y1 - 1) >> HK_SYNC_TILE_CELL_LOG2),
+      .va_start = va_exact && va_end > va_start ? va_start : 0,
+      .va_end = va_exact && va_end > va_start ? va_end : 0,
    };
+}
+
+void
+hk_sync_pass_footprint_va(struct hk_cmd_buffer *cmd, const void *image,
+                          uint32_t level, uint32_t layer0, uint32_t layer1,
+                          uint32_t level_width, uint32_t level_height,
+                          VkRect2D area, bool preserve_layers,
+                          bool preserve_load, bool va_exact, uint64_t va_start,
+                          uint64_t va_end)
+{
+   hk_sync_pass_footprint_va_layout(cmd, image, level, layer0, layer1,
+                                    level_width, level_height, area,
+                                    preserve_layers, preserve_load, va_exact,
+                                    true, true, va_start, va_end);
+}
+
+void
+hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
+                       uint32_t level, uint32_t layer0, uint32_t layer1,
+                       uint32_t level_width, uint32_t level_height,
+                       VkRect2D area, bool preserve_layers, bool preserve_load)
+{
+   hk_sync_pass_footprint_va(cmd, image, level, layer0, layer1, level_width,
+                             level_height, area, preserve_layers, preserve_load,
+                             false, 0, 0);
+}
+
+void
+hk_sync_pass_footprint_inexact(struct hk_cmd_buffer *cmd)
+{
+   cmd->sync.pass_fp_exact = false;
 }
 
 /* Two renders that each write a tile whole need no wait between them: the
@@ -240,19 +314,56 @@ void
 hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
 {
    struct hk_sync_state *st = &cmd->sync;
+   struct hk_cs *att_wait = NULL;
+   if (st->att_barrier_vdm &&
+       (!st->pass_fp_exact || !st->pass_fp_count || cmd->state.uses_events)) {
+      att_wait = st->att_barrier_vdm;
+   }
    if (!cmd->sync_pass_records.size) {
       memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
       st->pass_tile_wait_frag = NULL;
+      st->pass_att_wait = att_wait;
       return;
    }
    const bool frag_ok = hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd));
    struct hk_cs *wait[HK_SYNC_NUM_SQ] = {0};
    struct hk_cs *frag = NULL;
+   const bool check_att = st->att_barrier_vdm && !att_wait;
+   uint64_t pass_att_bloom = 0;
+   if (check_att) {
+      for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+         if (!st->pass_fp[i].va_exact || !st->pass_fp[i].war_eligible)
+            continue;
+         const uint64_t fp_bloom = hk_sync_image_bloom(st->pass_fp[i].va_start);
+         if (st->pass_fp[i].shader_read_layout ||
+             (st->att_transition_bloom & fp_bloom))
+            pass_att_bloom |= fp_bloom;
+      }
+   }
    util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record, rec) {
       if (!rec->last)
          continue;
       const unsigned sq = hk_sync_sq(rec->last);
-      if (wait[sq] && rec->last->sync.seq <= wait[sq]->sync.seq)
+      const bool need_tile = !wait[sq] || rec->last->sync.seq > wait[sq]->sync.seq;
+      const bool need_att =
+         check_att && rec->last->type == HK_CS_VDM &&
+         rec->last->sync.seq <= st->att_barrier_vdm->sync.seq &&
+         (!att_wait || rec->last->sync.seq > att_wait->sync.seq);
+      if (!need_tile && !need_att)
+         continue;
+      if (need_att) {
+         if (rec->last->sync.read_img_bloom & pass_att_bloom) {
+            att_wait = hk_sync_later(att_wait, rec->last);
+         } else {
+            for (unsigned i = 0; i < st->pass_fp_count; ++i) {
+               if (footprints_overlap_att(&rec->fp, &st->pass_fp[i])) {
+                  att_wait = hk_sync_later(att_wait, rec->last);
+                  break;
+               }
+            }
+         }
+      }
+      if (!need_tile)
          continue;
       /* A render that shares only whole, loaded tiles with the instance
        * needs the fragment half ordered (hk_sync_stream_created()). */
@@ -277,6 +388,7 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
                frag->sync.seq > wait[HK_SYNC_VDM]->sync.seq)
          ? frag
          : NULL;
+   st->pass_att_wait = att_wait;
 }
 
 /* Record the footprints of the pass instance that ends, with its streams. */
@@ -299,8 +411,10 @@ pass_footprints_commit(struct hk_cmd_buffer *cmd)
    }
 
    st->pass_fp_count = 0;
+   st->pass_fp_exact = false;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
+   st->pass_att_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
 }
 
@@ -330,6 +444,18 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
          const unsigned sq = hk_sync_sq(to);
          cmd->sync.pass_tile_wait[sq] =
             hk_sync_later(cmd->sync.pass_tile_wait[sq], to);
+      }
+   }
+   if (cmd->sync.pass_att_wait == from) {
+      cmd->sync.pass_att_wait = NULL;
+      if (to) {
+         if (to->type == HK_CS_VDM) {
+            cmd->sync.pass_att_wait = to;
+         } else {
+            const unsigned sq = hk_sync_sq(to);
+            cmd->sync.pass_tile_wait[sq] =
+               hk_sync_later(cmd->sync.pass_tile_wait[sq], to);
+         }
       }
    }
    if (cmd->sync.pass_tile_first == from)
@@ -779,6 +905,8 @@ hk_sync_xfer_match_slow(const struct hk_cmd_buffer *cmd, uint64_t lo,
    return hk_sync_later(best, st->xfer_any);
 }
 
+static void usc_inval_update_coverage(struct hk_cs *cs);
+
 void
 hk_sync_order_xfer(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -791,10 +919,14 @@ hk_sync_order_xfer(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_sync_after_stream(cmd, cs, HK_SYNC_GFX);
    if (st->in_pass) {
       const struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {{0}, {.cut = cs}};
-      if (cmd->current_cs.gfx)
+      if (cmd->current_cs.gfx) {
+         hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
          hk_sync_stream_wait(cmd->current_cs.gfx, dep);
+         usc_inval_update_coverage(cmd->current_cs.gfx);
+      }
       if (cmd->current_cs.pre_gfx)
          hk_sync_stream_wait(cmd->current_cs.pre_gfx, dep);
+      st->usc_inval_vdm = NULL;
    }
    xfer_forget_upto(st, cs->sync.seq);
 }
@@ -805,6 +937,7 @@ barrier_source_dependencies_from_req(
    uint64_t xfer_img_bloom,
    const struct hk_sync_dep req_snap[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
    const struct hk_sync_dep pass_req_snap[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ],
+   struct hk_cs *att_barrier_vdm,
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
 {
    hk_sync_src_dep(cmd, src_kinds, NULL, dep);
@@ -867,6 +1000,10 @@ barrier_source_dependencies_from_req(
             dep_max(&dep[sq], &pass_req_snap[k][sq]);
       }
    }
+   if (att_barrier_vdm && (src_kinds & HK_SYNC_GFX)) {
+      dep[HK_SYNC_VDM].cut =
+         hk_sync_later(dep[HK_SYNC_VDM].cut, att_barrier_vdm);
+   }
 }
 
 static void
@@ -876,10 +1013,13 @@ barrier_source_dependencies(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
 {
    barrier_source_dependencies_from_req(
       cmd, src_kinds, img_bloom, 0, cmd->sync.req,
-      cmd->sync.in_pass ? cmd->sync.pass_req : NULL, dep);
+      cmd->sync.in_pass ? cmd->sync.pass_req : NULL,
+      cmd->sync.att_barrier_vdm, dep);
 }
 
 static void note_last(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+static void stream_wait_frag(struct hk_cs *cs,
+                             const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
 
 /* The latest HK_SYNC_GFX_MEM stream at or before a cut: a prefix wait on it
  * covers every such stream the cut covers. */
@@ -890,12 +1030,204 @@ memory_cut(struct hk_cs *cut)
                                                      : cut->sync.prev_mem;
 }
 
+static void
+usc_inval_update_coverage(struct hk_cs *cs)
+{
+   struct hk_cs *ta_cdm = cs->sync.dep_ta[HK_SYNC_CDM].cut;
+   uint8_t ta_prior[HK_SYNC_NUM_SQ] = {
+      cs->sync.dep_ta[0].prior,
+      cs->sync.dep_ta[1].prior,
+   };
+   uint8_t ta_carry =
+      cs->sync.brl_transition
+         ? cs->sync.brl_carry
+         : (cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0));
+   struct hk_cs *v_ta = cs->sync.dep_ta[HK_SYNC_VDM].cut;
+   if (v_ta) {
+      ta_cdm = hk_sync_later(ta_cdm, v_ta->sync.frag_cdm_covered);
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         ta_prior[sq] |= v_ta->sync.frag_prior_covered[sq];
+      ta_carry |= v_ta->sync.frag_carry_covered;
+   }
+   cs->sync.ta_cdm_covered = ta_cdm;
+   memcpy(cs->sync.ta_prior_covered, ta_prior, sizeof(ta_prior));
+   cs->sync.ta_carry_covered = ta_carry;
+
+   struct hk_cs *frag_cdm =
+      hk_sync_later(ta_cdm, cs->sync.dep[HK_SYNC_CDM].cut);
+   uint8_t frag_prior[HK_SYNC_NUM_SQ] = {
+      ta_prior[0] | cs->sync.dep[0].prior,
+      ta_prior[1] | cs->sync.dep[1].prior,
+   };
+   uint8_t frag_carry = hk_sync_stream_carry(&cs->sync, cs->sync.kind) | ta_carry;
+   struct hk_cs *frag_vdm_mem =
+      (cs->sync.kind & HK_SYNC_GFX_MEM) ? cs : NULL;
+   if (v_ta)
+      frag_vdm_mem = hk_sync_later(frag_vdm_mem, v_ta->sync.frag_vdm_mem_covered);
+   struct hk_cs *v_frag = cs->sync.dep[HK_SYNC_VDM].cut;
+   if (v_frag) {
+      frag_cdm = hk_sync_later(frag_cdm, v_frag->sync.frag_cdm_covered);
+      frag_vdm_mem =
+         hk_sync_later(frag_vdm_mem, v_frag->sync.frag_vdm_mem_covered);
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         frag_prior[sq] |= v_frag->sync.frag_prior_covered[sq];
+      frag_carry |= v_frag->sync.frag_carry_covered;
+   }
+   cs->sync.frag_cdm_covered = frag_cdm;
+   cs->sync.frag_vdm_mem_covered = frag_vdm_mem;
+   memcpy(cs->sync.frag_prior_covered, frag_prior, sizeof(frag_prior));
+   cs->sync.frag_carry_covered = frag_carry;
+}
+
+/* The anchor's render-start USC invalidate runs at the start of its VDM
+ * (tiling) stream, so it is ordered after anchor->sync.ta_cdm_covered,
+ * anchor->sync.ta_prior_covered, and anchor->sync.ta_carry_covered (direct
+ * dep_ta waits and submit-time carry kinds plus transitive fragment waits and
+ * carries of any earlier render whose 3D completion anchor's TA waits on).
+ * Both TA-stage and fragment-stage CDM cuts, prior waits, and carry kinds of
+ * cs must be covered by the anchor's corresponding coverage masks. */
+static bool
+usc_inval_waits_covered(const struct hk_cs *cs, const struct hk_cs *anchor)
+{
+   if ((cs->sync.ta_carry_covered & ~anchor->sync.ta_carry_covered) ||
+       (cs->sync.frag_carry_covered & ~anchor->sync.frag_carry_covered))
+      return false;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (cs->sync.ta_prior_covered[sq] & ~anchor->sync.ta_prior_covered[sq])
+         return false;
+      if (cs->sync.frag_prior_covered[sq] &
+          ~anchor->sync.frag_prior_covered[sq])
+         return false;
+   }
+
+   const struct hk_cs *cs_ta_cdm = cs->sync.ta_cdm_covered;
+   const struct hk_cs *an_ta_cdm = anchor->sync.ta_cdm_covered;
+   if (cs_ta_cdm && (!an_ta_cdm || an_ta_cdm->sync.seq < cs_ta_cdm->sync.seq))
+      return false;
+
+   const struct hk_cs *cs_frag_cdm = cs->sync.frag_cdm_covered;
+   const struct hk_cs *an_frag_cdm = anchor->sync.frag_cdm_covered;
+   if (cs_frag_cdm &&
+       (!an_frag_cdm || an_frag_cdm->sync.seq < cs_frag_cdm->sync.seq))
+      return false;
+   return true;
+}
+
+static bool
+usc_anchor_strictly_better_coverage(const struct hk_cs *old_anchor,
+                                    const struct hk_cs *cand)
+{
+   if ((old_anchor->sync.ta_carry_covered & ~cand->sync.ta_carry_covered) ||
+       (old_anchor->sync.frag_carry_covered & ~cand->sync.frag_carry_covered))
+      return true;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (old_anchor->sync.ta_prior_covered[sq] &
+          ~cand->sync.ta_prior_covered[sq])
+         return true;
+      if (old_anchor->sync.frag_prior_covered[sq] &
+          ~cand->sync.frag_prior_covered[sq])
+         return true;
+   }
+   if (old_anchor->sync.ta_cdm_covered &&
+       (!cand->sync.ta_cdm_covered ||
+        cand->sync.ta_cdm_covered->sync.seq <
+           old_anchor->sync.ta_cdm_covered->sync.seq))
+      return true;
+   if (old_anchor->sync.frag_cdm_covered &&
+       (!cand->sync.frag_cdm_covered ||
+        cand->sync.frag_cdm_covered->sync.seq <
+           old_anchor->sync.frag_cdm_covered->sync.seq))
+      return true;
+   return false;
+}
+
+void
+hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (cs && cs->sync.usc_inval_elided) {
+      if (cs->agx3_vdm_barrier_ptr) {
+         uint32_t word;
+         memcpy(&word, cs->agx3_vdm_barrier_ptr, sizeof(word));
+         word |= AGX_VDM_BARRIER_CORE_USC_INVAL;
+         memcpy(cs->agx3_vdm_barrier_ptr, &word, sizeof(word));
+      }
+      cs->sync.usc_inval_elided = false;
+   }
+   if (cmd && cmd->sync.usc_inval_vdm == cs)
+      cmd->sync.usc_inval_vdm = NULL;
+}
+
+void
+hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd)
+{
+   cmd->sync.usc_inval_vdm = NULL;
+}
+
+void
+hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd)
+{
+   struct hk_sync_state *st = &cmd->sync;
+   if (!st->att_barrier_vdm)
+      return;
+   const struct hk_sync_dep dep = {.cut = st->att_barrier_vdm};
+   dep_max(&st->req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM], &dep);
+   st->att_barrier_vdm = NULL;
+   st->epoch++;
+}
+
+static inline void
+note_non_exact_gfx_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (cs->type == HK_CS_VDM && (cs->sync.kind & HK_SYNC_GFX))
+      cmd->sync.last_non_exact_gfx_vdm =
+         hk_sync_later(cmd->sync.last_non_exact_gfx_vdm, cs);
+}
+
+void
+hk_sync_note_pass_query(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *gfx = cmd->current_cs.gfx;
+   if (!gfx) {
+      /* A query begun outside a render pass may span later passes: fold any
+       * deferred attachment barrier so those passes keep execution order. */
+      hk_sync_fold_att_barrier(cmd);
+      return;
+   }
+   gfx->sync.att_exact = false;
+   note_non_exact_gfx_vdm(cmd, gfx);
+   if (cmd->sync.att_barrier_vdm &&
+       gfx->sync.seq <= cmd->sync.att_barrier_vdm->sync.seq)
+      hk_sync_fold_att_barrier(cmd);
+   if (!gfx->sync.att_barrier_fallback)
+      return;
+   const struct hk_sync_dep fb[HK_SYNC_NUM_SQ] = {
+      {.cut = gfx->sync.att_barrier_fallback}, {0}};
+   stream_wait_frag(gfx, fb);
+   gfx->sync.att_barrier_fallback = NULL;
+   cmd->sync.epoch++;
+}
+
 void
 hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   if (cs->sync.att_barrier_fallback) {
+      const struct hk_sync_dep fb[HK_SYNC_NUM_SQ] = {
+         {.cut = cs->sync.att_barrier_fallback}, {0}};
+      stream_wait_frag(cs, fb);
+      cs->sync.att_barrier_fallback = NULL;
+   }
+   cs->sync.att_exact = false;
+   note_non_exact_gfx_vdm(cmd, cs);
+   if (cmd->sync.att_barrier_vdm &&
+       cs->sync.seq <= cmd->sync.att_barrier_vdm->sync.seq)
+      hk_sync_fold_att_barrier(cmd);
+   hk_sync_restore_usc_inval(cmd, cs);
+   cmd->sync.usc_inval_vdm = NULL;
    if (cs->sync.kind & HK_SYNC_GFX_MEM)
       return;
    cs->sync.kind |= HK_SYNC_GFX_MEM;
+   if (cs->type == HK_CS_VDM)
+      cs->sync.frag_vdm_mem_covered = cs;
    note_last(cmd, cs);
 }
 
@@ -960,6 +1292,13 @@ sync_barrier_with_dep_bloom(struct hk_cmd_buffer *cmd,
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
          dep_max(&cmd->sync.req[d][sq], &dep[sq]);
    }
+   if ((dst_kinds & HK_SYNC_GFX_FRAG) && cmd->sync.att_barrier_vdm) {
+      struct hk_cs *frag_cut =
+         cmd->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut;
+      if (frag_cut &&
+          frag_cut->sync.seq >= cmd->sync.att_barrier_vdm->sync.seq)
+         cmd->sync.att_barrier_vdm = NULL;
+   }
    if ((dst_kinds & HK_SYNC_GFX_IMG) &&
        (dep[HK_SYNC_CDM].cut || dep[HK_SYNC_CDM].prior))
       cmd->sync.cdm_img_bloom |= cdm_img_bloom;
@@ -1019,6 +1358,22 @@ hk_image_att_bloom(const struct vk_image *image)
 }
 
 
+static bool
+barrier_is_color_att_only(const VkMemoryBarrier2 *b)
+{
+   if (!b->srcStageMask || !b->dstStageMask)
+      return false;
+   if ((b->srcStageMask & ~VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) ||
+       (b->dstStageMask & ~VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT))
+      return false;
+   const VkAccessFlags2 att_access =
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   if ((b->srcAccessMask & ~att_access) || (b->dstAccessMask & ~att_access))
+      return false;
+   return true;
+}
+
 static void
 sync_collect_dependency_barriers(const VkDependencyInfo *info,
                                  bool image_class,
@@ -1026,11 +1381,17 @@ sync_collect_dependency_barriers(const VkDependencyInfo *info,
                                  uint64_t vdm_bloom_for_dst[HK_SYNC_NUM_KINDS],
                                  uint64_t xfer_bloom_for_dst[HK_SYNC_NUM_KINDS],
                                  uint64_t *cdm_img_bloom_out,
-                                 uint64_t *cdm_gfx_img_bloom_out)
+                                 uint64_t *cdm_gfx_img_bloom_out,
+                                 bool *color_att_only_mem_out,
+                                 uint64_t *att_transition_bloom_out)
 {
    memset(src_for_dst, 0, HK_SYNC_NUM_KINDS);
    memset(vdm_bloom_for_dst, 0, HK_SYNC_NUM_KINDS * sizeof(uint64_t));
    memset(xfer_bloom_for_dst, 0, HK_SYNC_NUM_KINDS * sizeof(uint64_t));
+   if (color_att_only_mem_out)
+      *color_att_only_mem_out = false;
+   if (att_transition_bloom_out)
+      *att_transition_bloom_out = 0;
    bool vdm_bloom_ok[HK_SYNC_NUM_KINDS];
    bool xfer_bloom_ok[HK_SYNC_NUM_KINDS];
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
@@ -1046,10 +1407,15 @@ sync_collect_dependency_barriers(const VkDependencyInfo *info,
       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
-      const uint8_t s = hk_sync_kinds_src(info->pMemoryBarriers[i].srcStageMask);
-      const uint8_t d = hk_sync_kinds_dst(info->pMemoryBarriers[i].dstStageMask);
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      const uint8_t s = hk_sync_kinds_src(b->srcStageMask);
+      const uint8_t d = hk_sync_kinds_dst(b->dstStageMask);
       if (!s || !d)
          continue;
+      if (color_att_only_mem_out && barrier_is_color_att_only(b)) {
+         *color_att_only_mem_out = true;
+         continue;
+      }
       u_foreach_bit(k, d) {
          src_for_dst[k] |= s;
          if (s & HK_SYNC_GFX)
@@ -1087,13 +1453,19 @@ sync_collect_dependency_barriers(const VkDependencyInfo *info,
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       uint8_t s = 0, d = 0;
       brl_sync_image_barrier_kinds(b, image_class, &s, &d);
+      const bool att_only =
+         b->srcStageMask && !(b->srcStageMask & ~attachment_stages) &&
+         b->srcQueueFamilyIndex == b->dstQueueFamilyIndex;
+      if (att_transition_bloom_out && b->oldLayout != b->newLayout &&
+          !((s & HK_SYNC_GFX) && !att_only && (d & HK_SYNC_GFX_FRAG))) {
+         VK_FROM_HANDLE(vk_image, t_img, b->image);
+         *att_transition_bloom_out |=
+            t_img ? hk_image_att_bloom(t_img) : UINT64_MAX;
+      }
       if (!s || !d)
          continue;
       VK_FROM_HANDLE(vk_image, img, b->image);
       const uint64_t b_bloom = img ? hk_image_att_bloom(img) : UINT64_MAX;
-      const bool att_only =
-         b->srcStageMask && !(b->srcStageMask & ~attachment_stages) &&
-         b->srcQueueFamilyIndex == b->dstQueueFamilyIndex;
       const bool xfer_only =
          b->srcStageMask &&
          !(b->srcStageMask & ~(HK_SYNC_XFER_STAGES | attachment_stages)) &&
@@ -1130,6 +1502,26 @@ sync_collect_dependency_barriers(const VkDependencyInfo *info,
    *cdm_gfx_img_bloom_out = gfx_img_bloom ? gfx_img_bloom : UINT64_MAX;
 }
 
+static bool
+dependency_has_host_src(const VkDependencyInfo *info)
+{
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      if (info->pMemoryBarriers[i].srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)
+         return true;
+   }
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      if (info->pBufferMemoryBarriers[i].srcStageMask &
+          VK_PIPELINE_STAGE_2_HOST_BIT)
+         return true;
+   }
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      if (info->pImageMemoryBarriers[i].srcStageMask &
+          VK_PIPELINE_STAGE_2_HOST_BIT)
+         return true;
+   }
+   return false;
+}
+
 void
 hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *info, bool image_class)
@@ -1138,15 +1530,34 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
       hk_flush_oq_pending(cmd);
    if (cmd->sync.lead_ts_vdm && cmd->sync.lead_ts_vdm != cmd->current_cs.gfx)
       hk_sync_resolve_lead_ts(cmd, false);
+   if (cmd->sync.usc_inval_vdm && unlikely(dependency_has_host_src(info)))
+      cmd->sync.usc_inval_vdm = NULL;
 
    uint8_t src_for_dst[HK_SYNC_NUM_KINDS];
    uint64_t vdm_bloom_for_dst[HK_SYNC_NUM_KINDS];
    uint64_t xfer_bloom_for_dst[HK_SYNC_NUM_KINDS];
    uint64_t cdm_img_bloom = 0;
    uint64_t cdm_gfx_img_bloom = UINT64_MAX;
+   const bool in_pass = cmd->sync.in_pass;
+   /* Image start addresses cannot rule out a read through an overlapping
+    * buffer or a shifted image binding. Keep the full wait unless the
+    * kernel already orders fragment work across renders.
+    */
+   const bool narrow_att =
+      !in_pass && image_class && hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd));
+   bool color_att_only_mem = false;
+   uint64_t att_transition_bloom = 0;
    sync_collect_dependency_barriers(info, image_class, src_for_dst,
                                     vdm_bloom_for_dst, xfer_bloom_for_dst,
-                                    &cdm_img_bloom, &cdm_gfx_img_bloom);
+                                    &cdm_img_bloom, &cdm_gfx_img_bloom,
+                                    narrow_att ? &color_att_only_mem : NULL,
+                                    narrow_att ? &att_transition_bloom : NULL);
+   if (narrow_att) {
+      const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
+      if ((src_for_dst[frag_k] & HK_SYNC_GFX) && !vdm_bloom_for_dst[frag_k])
+         cmd->sync.att_transition_bloom = 0;
+      cmd->sync.att_transition_bloom |= att_transition_bloom;
+   }
 
    /* Snapshot pre-barrier requirements so independent barriers batched into
     * one vkCmdPipelineBarrier2() neither form a Cartesian product across
@@ -1154,9 +1565,9 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
    struct hk_sync_dep req_snap[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    memcpy(req_snap, cmd->sync.req, sizeof(req_snap));
    struct hk_sync_dep pass_req_snap[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
-   const bool in_pass = cmd->sync.in_pass;
    if (in_pass)
       memcpy(pass_req_snap, cmd->sync.pass_req, sizeof(pass_req_snap));
+   struct hk_cs *att_vdm_snap = cmd->sync.att_barrier_vdm;
 
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       if (!src_for_dst[k])
@@ -1165,11 +1576,56 @@ hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
       barrier_source_dependencies_from_req(
          cmd, src_for_dst[k], vdm_bloom_for_dst[k], xfer_bloom_for_dst[k],
-         req_snap, in_pass ? pass_req_snap : NULL, dep);
+         req_snap, in_pass ? pass_req_snap : NULL, att_vdm_snap, dep);
       const uint64_t bloom = (d == HK_SYNC_GFX_IMG) ? cdm_img_bloom
                            : (d == HK_SYNC_GFX)     ? cdm_gfx_img_bloom
                                                     : UINT64_MAX;
       sync_barrier_with_dep_bloom(cmd, dep, src_for_dst[k], d, true, bloom);
+   }
+
+   if (color_att_only_mem && !cmd->sync.as_build) {
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+      barrier_source_dependencies_from_req(
+         cmd, HK_SYNC_GFX, 0, 0, req_snap, NULL, att_vdm_snap, dep);
+
+      struct hk_cs *vdm_cut = dep[HK_SYNC_VDM].cut;
+      struct hk_cs *must_vdm = NULL;
+      u_foreach_bit(k, full_kinds(HK_SYNC_GFX))
+         must_vdm = hk_sync_later(must_vdm, req_snap[k][HK_SYNC_VDM].cut);
+      if (vdm_cut && !cmd->state.uses_events) {
+         struct hk_cs *ne = cmd->sync.last_non_exact_gfx_vdm;
+         if (!ne) {
+            /* No non-exact graphics VDM stream exists in this command buffer. */
+         } else if (ne->sync.seq <= vdm_cut->sync.seq) {
+            must_vdm = hk_sync_later(must_vdm, ne);
+         } else {
+            list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+               if (it->type != HK_CS_VDM || it->sync.seq > vdm_cut->sync.seq)
+                  continue;
+               if (must_vdm && it->sync.seq <= must_vdm->sync.seq)
+                  continue;
+               if ((it->sync.kind & HK_SYNC_GFX) &&
+                   ((it->sync.kind & HK_SYNC_GFX_MEM) || !it->sync.att_exact))
+                  must_vdm = it;
+            }
+         }
+      } else {
+         must_vdm = vdm_cut;
+      }
+
+      if (vdm_cut && (!must_vdm || vdm_cut->sync.seq > must_vdm->sync.seq)) {
+         cmd->sync.att_barrier_vdm =
+            hk_sync_later(cmd->sync.att_barrier_vdm, vdm_cut);
+         dep[HK_SYNC_VDM].cut = must_vdm;
+      }
+
+      if (dep[HK_SYNC_VDM].cut || dep[HK_SYNC_VDM].prior ||
+          dep[HK_SYNC_CDM].cut || dep[HK_SYNC_CDM].prior) {
+         sync_barrier_with_dep_bloom(cmd, dep, HK_SYNC_GFX, HK_SYNC_GFX_FRAG,
+                                     true, UINT64_MAX);
+      } else {
+         cmd->sync.epoch++;
+      }
    }
 }
 
@@ -1212,6 +1668,8 @@ hk_sync_pass_pipeline_barrier(struct hk_cmd_buffer *cmd,
    assert(st->in_pass);
    if (st->lead_ts_vdm && st->lead_ts_vdm != cmd->current_cs.gfx)
       hk_sync_resolve_lead_ts(cmd, false);
+   if (st->usc_inval_vdm && unlikely(dependency_has_host_src(info)))
+      st->usc_inval_vdm = NULL;
    st->epoch++;
 
    uint8_t src_for_dst[HK_SYNC_NUM_KINDS];
@@ -1221,7 +1679,8 @@ hk_sync_pass_pipeline_barrier(struct hk_cmd_buffer *cmd,
    uint64_t cdm_gfx_img_bloom = UINT64_MAX;
    sync_collect_dependency_barriers(info, image_class, src_for_dst,
                                     vdm_bloom_for_dst, xfer_bloom_for_dst,
-                                    &cdm_img_bloom, &cdm_gfx_img_bloom);
+                                    &cdm_img_bloom, &cdm_gfx_img_bloom, NULL,
+                                    NULL);
 
    struct hk_sync_dep pass_req_snap[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    memcpy(pass_req_snap, st->pass_req, sizeof(pass_req_snap));
@@ -1233,7 +1692,8 @@ hk_sync_pass_pipeline_barrier(struct hk_cmd_buffer *cmd,
       barrier_source_dependencies_from_req(cmd, src_for_dst[k],
                                            vdm_bloom_for_dst[k],
                                            xfer_bloom_for_dst[k], st->req,
-                                           pass_req_snap, dep);
+                                           pass_req_snap, st->att_barrier_vdm,
+                                           dep);
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          dep[sq].prior = 0;
          if (dep[sq].cut && dep[sq].cut->sync.seq <= st->pass_start_seq)
@@ -1391,6 +1851,11 @@ hk_sync_stream_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 void
 hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   /* Vertex-stage image sampling retroactively mutates dep_ta (which may
+    * introduce new waits not covered by the USC anchor) and may observe image
+    * layouts or pre-raster/xfb paths outside fragment texture-cache coverage;
+    * restore render-start USC invalidate on cs and drop cs as anchor. */
+   hk_sync_restore_usc_inval(cmd, cs);
    /* Requirements only grow when the epoch advances. */
    if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch)
       return;
@@ -1406,12 +1871,16 @@ hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
    hk_sync_stream_wait(cs, dep);
+   usc_inval_update_coverage(cs);
 }
 
 void
 hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             uint64_t bloom)
 {
+   /* See hk_sync_vertex_images(): retroactive dep_ta mutation and pre-raster
+    * image reads restore render-start USC invalidate on cs. */
+   hk_sync_restore_usc_inval(cmd, cs);
    if (cs->sync.vtx_img_unsafe) {
       hk_sync_vertex_images(cmd, cs);
       return;
@@ -1466,6 +1935,7 @@ hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_sync_later(cs->sync.dep_ta[HK_SYNC_VDM].cut, best);
    }
    cs->sync.dep_ta_img_prior |= dep[HK_SYNC_VDM].prior;
+   usc_inval_update_coverage(cs);
 }
 
 void
@@ -1597,9 +2067,15 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->sync.kind |= HK_SYNC_GFX_MEM;
    else if (!compute && cmd->state.gfx.render.m5_attachments_alias_image)
       cs->sync.alias_image_render = true;
-   if (!compute)
+   if (!compute) {
       cs->sync.att_bloom =
          st->in_pass ? cmd->state.gfx.render.att_bloom : UINT64_MAX;
+      cs->sync.att_exact =
+         st->in_pass && st->pass_fp_exact && st->pass_fp_count > 0 &&
+         !(cs->sync.kind & HK_SYNC_GFX_MEM);
+      if (!cs->sync.att_exact)
+         note_non_exact_gfx_vdm(cmd, cs);
+   }
    cs->sync.prev_mem =
       st->last[util_logbase2(HK_SYNC_GFX_MEM)][hk_sync_sq(cs)];
 
@@ -1642,6 +2118,15 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       u_foreach_bit(k, classes) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
             dep_max(&dep[sq], &st->req[k][sq]);
+      }
+      if (classes & HK_SYNC_GFX_FRAG) {
+         if (st->pass_att_wait) {
+            const struct hk_sync_dep att = {.cut = st->pass_att_wait};
+            dep_max(&dep[HK_SYNC_VDM], &att);
+         } else if (!st->in_pass && st->att_barrier_vdm) {
+            const struct hk_sync_dep att = {.cut = st->att_barrier_vdm};
+            dep_max(&dep[HK_SYNC_VDM], &att);
+         }
       }
    } else if (heap_reset_only) {
       /* A pure ring-heap-slot reset depends only on the render using its slot
@@ -1713,11 +2198,40 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          const struct hk_sync_dep load[HK_SYNC_NUM_SQ] = {
             {.cut = st->pass_tile_wait_frag}, {0}};
          stream_wait_frag(cs, load);
+
+         if (st->att_barrier_vdm && st->att_barrier_vdm != cs &&
+             cmd->state.gfx.render.m5_attachments_reach_memory) {
+            /* Attachments aliasing buffer memory may overwrite buffers read by
+             * earlier renders' vertex or fragment stages: take full wait. */
+            const struct hk_sync_dep att[HK_SYNC_NUM_SQ] = {
+               {.cut = st->att_barrier_vdm}, {0}};
+            stream_wait_frag(cs, att);
+         } else {
+            if (st->pass_att_wait) {
+               const struct hk_sync_dep att[HK_SYNC_NUM_SQ] = {
+                  {.cut = st->pass_att_wait}, {0}};
+               stream_wait_frag(cs, att);
+            }
+            if (st->att_barrier_vdm && st->att_barrier_vdm != cs &&
+                (!st->pass_att_wait ||
+                 st->att_barrier_vdm->sync.seq > st->pass_att_wait->sync.seq))
+               cs->sync.att_barrier_fallback = st->att_barrier_vdm;
+         }
+      } else if (st->att_barrier_vdm && st->att_barrier_vdm != cs) {
+         const struct hk_sync_dep att[HK_SYNC_NUM_SQ] = {
+            {.cut = st->att_barrier_vdm}, {0}};
+         stream_wait_frag(cs, att);
       }
       if (st->in_pass && (st->pass_tile_last || st->resume_pending)) {
          struct hk_sync_dep cont[HK_SYNC_NUM_SQ] = {0};
-         if (st->pass_tile_last)
+         if (st->pass_tile_last) {
             cont[hk_sync_sq(st->pass_tile_last)].cut = st->pass_tile_last;
+            /* Pass records consult only the last stream for shader reads.
+             * Carry reads made before a split through each continuation.
+             */
+            if (st->pass_tile_last->type == HK_CS_VDM)
+               cs->sync.read_img_bloom |= st->pass_tile_last->sync.read_img_bloom;
+         }
          /* An empty suspended instance may have been replaced by compute
           * clears (hk_optimize_empty_vdm()), so graphics work on either
           * subqueue can be a producer of what this instance continues. */
@@ -1834,6 +2348,75 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (st->stamp_copy_count) {
          st->stamp_copy_after[HK_SYNC_VDM] =
             hk_sync_later(st->stamp_copy_after[HK_SYNC_VDM], cs);
+      }
+   }
+
+   /* Render-start USC cache invalidate elision on chips advertising
+    * AGX_CAP_VDM_USC_INVAL_ELIDE (currently G17C):
+    * When an earlier plain-graphics clean render in this same command buffer
+    * already ran a render-start USC cache invalidate (st->usc_inval_vdm), no
+    * compute stream, HK_SYNC_GFX_MEM write, host-source barrier, or event
+    * intervened, this render is ordered after that anchor on VDM (the G17
+    * kernel preserves tiling-prefix order across render pairs via
+    * tiling_prefix whenever wait_through[0] covers the anchor, implied by
+    * load_hazard_frag together with RENDER_STAGE_PREFIXES_V2), and the
+    * anchor's TA/fragment coverage covers cs's waits, the USC cache holds no
+    * stale data from recycled or externally modified memory and bit 3 of the
+    * initial VDM barrier word can be cleared in place. Restricting anchors and
+    * elision to plain HK_SYNC_GFX non-BRL renders guarantees identical
+    * submit-time TA carry kinds; pure attachment-only XFER/BRL renders keep
+    * their own invalidate without disturbing an existing plain-GFX anchor.
+    * Fragment texture sampling reads through the texture cache, so clean
+    * attachment writes followed by fragment texture reads do not invalidate
+    * the anchor. */
+   if (!compute) {
+      usc_inval_update_coverage(cs);
+      const bool non_sim =
+         !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+      const bool plain_gfx =
+         cs->sync.kind == HK_SYNC_GFX && !cs->sync.brl_transition;
+      const bool clean_render =
+         plain_gfx && cs->agx3_vdm_barrier_ptr && non_sim &&
+         !cmd->state.uses_events && !cmd->current_cs.pre_gfx &&
+         !(cs->sync.kind & HK_SYNC_GFX_MEM) && !cs->sync.vtx_images;
+      /* To become an anchor after an earlier GFX_MEM render, this render's
+       * VDM/TA start (where its USC invalidate executes) must transitively
+       * wait for that memory writer's 3D completion (via dep_ta[VDM]). */
+      struct hk_cs *v_ta = cs->sync.dep_ta[HK_SYNC_VDM].cut;
+      const bool anchor_covers_prev_mem =
+         !cs->sync.prev_mem ||
+         (v_ta && v_ta->sync.frag_vdm_mem_covered &&
+          v_ta->sync.frag_vdm_mem_covered->sync.seq >=
+             cs->sync.prev_mem->sync.seq);
+      const bool can_elide =
+         clean_render && dev &&
+         agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+         dev->load_hazard_frag &&
+         (dev->dev.params.features &
+          DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+         st->usc_inval_vdm && cs->sync.dep[HK_SYNC_VDM].cut &&
+         cs->sync.dep[HK_SYNC_VDM].cut->sync.seq >=
+            st->usc_inval_vdm->sync.seq &&
+         usc_inval_waits_covered(cs, st->usc_inval_vdm);
+      if (can_elide) {
+         uint32_t word;
+         memcpy(&word, cs->agx3_vdm_barrier_ptr, sizeof(word));
+         word &= ~AGX_VDM_BARRIER_CORE_USC_INVAL;
+         memcpy(cs->agx3_vdm_barrier_ptr, &word, sizeof(word));
+         cs->sync.usc_inval_elided = true;
+         st->has_usc_inval_elided = true;
+      } else if (clean_render && anchor_covers_prev_mem) {
+         if (!st->usc_inval_vdm ||
+             !usc_anchor_strictly_better_coverage(st->usc_inval_vdm, cs))
+            st->usc_inval_vdm = cs;
+      } else if (plain_gfx || (cs->sync.kind & HK_SYNC_GFX_MEM)) {
+         st->usc_inval_vdm = NULL;
+      }
+   } else {
+      st->usc_inval_vdm = NULL;
+      if (pre_gfx && gfx) {
+         hk_sync_restore_usc_inval(cmd, gfx);
+         usc_inval_update_coverage(gfx);
       }
    }
 }
@@ -2323,11 +2906,16 @@ stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
        cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
       return;
 
-   /* On native AGX3 (G17P), a strong CDM barrier (flags=0x5) followed by
-    * stream terminate (emitted at command buffer end) is a valid executable
-    * timestamp carrier (matching queue->ts_carrier_bo), avoiding a 64-thread
-    * meta-fill shader dispatch and scratch pool allocation per stamp. */
-   if (agx_chip_native_agx3(dev->dev.chip) && cs->current && cs->end &&
+   /* Where the chip completes a compute command that holds nothing but a
+    * strong CDM barrier (flags=0x5) and the stream terminate (emitted at
+    * command buffer end), that is the carrier (matching
+    * queue->ts_carrier_bo), avoiding a 64-thread meta-fill shader dispatch and
+    * scratch pool allocation per stamp. Elsewhere the carrier keeps the
+    * launch: on G15S the barrier-only command never completes
+    * (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND). */
+   if (agx_chip_has_record(dev->dev.chip,
+                           AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+       cs->current && cs->end &&
        (size_t)(cs->end - cs->current) >= AGX3_CDM_BARRIER_SIZE) {
       const struct agx3_cdm_barrier_info barrier = {
          .chip = dev->dev.chip,
@@ -2502,6 +3090,27 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    replace_pointer(&st->brl_event_poll, cs, prev);
    replace_pointer(&st->stamp_copy_after[sq], cs, prev);
    replace_pointer(&st->pass_vdm, cs, NULL);
+   replace_pointer(&st->att_barrier_vdm, cs, prev);
+   if (st->last_non_exact_gfx_vdm == cs) {
+      struct hk_cs *rebuilt = NULL;
+      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+         if (it == cs || it->type != HK_CS_VDM)
+            continue;
+         if ((it->sync.kind & HK_SYNC_GFX) &&
+             ((it->sync.kind & HK_SYNC_GFX_MEM) || !it->sync.att_exact))
+            rebuilt = hk_sync_later(rebuilt, it);
+      }
+      st->last_non_exact_gfx_vdm = rebuilt;
+   }
+   if (st->usc_inval_vdm == cs || cs->type == HK_CS_VDM)
+      st->usc_inval_vdm = NULL;
+   if (cs->type == HK_CS_VDM && st->has_usc_inval_elided) {
+      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+         if (it->type == HK_CS_VDM && it->sync.seq > cs->sync.seq &&
+             it->sync.usc_inval_elided)
+            hk_sync_restore_usc_inval(cmd, it);
+      }
+   }
    xfer_replace_stream(st, cs, prev);
    if (st->pass_tile_first == cs) {
       st->pass_tile_first = st->pass_tile_last = NULL;
@@ -2515,6 +3124,16 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       replace_pointer(&it->sync.dep[sq].cut, cs, prev);
       replace_pointer(&it->sync.dep_ta[sq].cut, cs, prev);
       replace_pointer(&it->sync.prev_mem, cs, cs->sync.prev_mem);
+      if (sq == HK_SYNC_CDM) {
+         replace_pointer(&it->sync.ta_cdm_covered, cs, prev);
+         replace_pointer(&it->sync.frag_cdm_covered, cs, prev);
+      } else {
+         replace_pointer(&it->sync.att_barrier_fallback, cs, prev);
+         replace_pointer(&it->sync.frag_vdm_mem_covered, cs,
+                         cs->sync.prev_mem);
+         if (it->type == HK_CS_VDM && it->sync.seq > cs->sync.seq)
+            usc_inval_update_coverage(it);
+      }
    }
 
    /* A pre-graphics or continuation stream that was waiting on nothing but
@@ -2580,6 +3199,7 @@ hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
 
    if (st->lead_ts_vdm == from)
       hk_sync_resolve_lead_ts(cmd, false);
+   st->usc_inval_vdm = NULL;
    st->epoch++;
    hk_sync_stream_wait(first, from->sync.dep);
    if (st->pass_tile_first == from)
@@ -2596,6 +3216,10 @@ hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       tile[sq].cut = st->pass_tile_wait[sq];
    tile[HK_SYNC_VDM].cut =
       hk_sync_later(tile[HK_SYNC_VDM].cut, st->pass_tile_wait_frag);
+   tile[HK_SYNC_VDM].cut =
+      hk_sync_later(tile[HK_SYNC_VDM].cut, st->pass_att_wait);
+   tile[HK_SYNC_VDM].cut =
+      hk_sync_later(tile[HK_SYNC_VDM].cut, from->sync.att_barrier_fallback);
    hk_sync_stream_wait(first, tile);
 }
 
@@ -2678,6 +3302,11 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.brl_transition = true;
    }
    into->sync.kind |= from->sync.kind;
+   /* A pure ring-heap-slot reset that takes in other work, such as the query
+    * availability written after its render or a query copy, is no longer
+    * pure: submission must not defer it behind later CDM work, which may
+    * wait for what the other work writes (a WAIT copy polls availability). */
+   into->sync.heap_reset_only &= from->sync.heap_reset_only;
    into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
    if (from->sync.heap_slot) {
       assert(!into->sync.heap_slot ||
@@ -2685,6 +3314,24 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.heap_slot = from->sync.heap_slot;
    }
    into->sync.att_bloom |= from->sync.att_bloom;
+   into->sync.read_img_bloom |= from->sync.read_img_bloom;
+   into->sync.att_exact &= from->sync.att_exact;
+   if (!into->sync.att_exact || (into->sync.kind & HK_SYNC_GFX_MEM))
+      note_non_exact_gfx_vdm(cmd, into);
+   struct hk_cs *fb = from->sync.att_barrier_fallback;
+   if (fb == into)
+      fb = previous_on_sq(cmd, into);
+   into->sync.att_barrier_fallback =
+      hk_sync_later(into->sync.att_barrier_fallback, fb);
+   if ((into->sync.usc_inval_elided && !from->sync.usc_inval_elided) ||
+       (from->sync.kind & HK_SYNC_GFX_MEM))
+      hk_sync_restore_usc_inval(cmd, into);
+   if (from->sync.kind & HK_SYNC_GFX_MEM)
+      st->usc_inval_vdm = NULL;
+   else if (st->usc_inval_vdm == from)
+      st->usc_inval_vdm = into->sync.usc_inval_elided ? NULL : into;
+   if (into->type == HK_CS_VDM)
+      usc_inval_update_coverage(into);
    into->sync.vtx_images |= from->sync.vtx_images;
    into->sync.vtx_img_bloom |= from->sync.vtx_img_bloom;
    into->sync.xfer_img_bloom |= from->sync.xfer_img_bloom;
@@ -2711,6 +3358,10 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    replace_pointer(&st->brl_event_poll, from, into);
    replace_pointer(&st->stamp_copy_after[sq], from, into);
    replace_pointer(&st->pass_heap_last[sq], from, into);
+   if (sq == HK_SYNC_VDM) {
+      replace_pointer(&st->att_barrier_vdm, from, into);
+      replace_pointer(&st->last_non_exact_gfx_vdm, from, into);
+   }
    for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
       replace_pointer(&st->last_heap_slot[hs][sq], from, into);
    records_replace_stream(cmd, from, into, false);
@@ -2721,6 +3372,13 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
          replace_pointer(&it->sync.dep[sq].cut, from, into);
          replace_pointer(&it->sync.dep_ta[sq].cut, from, into);
          replace_pointer(&it->sync.prev_mem, from, into);
+         if (sq == HK_SYNC_CDM) {
+            replace_pointer(&it->sync.ta_cdm_covered, from, into);
+            replace_pointer(&it->sync.frag_cdm_covered, from, into);
+         } else {
+            replace_pointer(&it->sync.att_barrier_fallback, from, into);
+            replace_pointer(&it->sync.frag_vdm_mem_covered, from, into);
+         }
       }
    }
 }
@@ -3201,6 +3859,8 @@ hk_sync_flush_stamp_copies(struct hk_cmd_buffer *cmd)
 static bool
 sync_state_has_req(const struct hk_sync_state *st)
 {
+   if (st->att_barrier_vdm)
+      return true;
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          if (st->req[k][sq].cut || st->req[k][sq].prior)
@@ -3905,8 +4565,10 @@ hk_sync_begin_rendering(struct hk_cmd_buffer *cmd, bool resuming)
    st->resume_pending = resuming;
    st->heap_pass = false;
    st->pass_fp_count = 0;
+   st->pass_fp_exact = !resuming;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
+   st->pass_att_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
 
    /* A resuming instance is the same render pass instance as the suspended
@@ -3958,6 +4620,17 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_sync_state *st = &cmd->sync;
    assert(!st->in_pass && cs->type == HK_CS_VDM);
    assert(cs == list_last_entry(&cmd->control_streams, struct hk_cs, node));
+   hk_sync_fold_att_barrier(cmd);
+   cs->sync.att_exact = false;
+   note_non_exact_gfx_vdm(cmd, cs);
+   if (cs->sync.att_barrier_fallback) {
+      const struct hk_sync_dep fb[HK_SYNC_NUM_SQ] = {
+         {.cut = cs->sync.att_barrier_fallback}, {0}};
+      stream_wait_frag(cs, fb);
+      cs->sync.att_barrier_fallback = NULL;
+   }
+   if (!st->usc_inval_vdm)
+      hk_sync_restore_usc_inval(cmd, cs);
    st->epoch++;
 
    /* What a render stream created now would wait on
@@ -3973,6 +4646,10 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_sync_stream_wait(cs, ta);
    if (st->internal_active)
       hk_sync_stream_wait(cs, st->internal);
+   usc_inval_update_coverage(cs);
+   if (cs->sync.usc_inval_elided &&
+       (!st->usc_inval_vdm || !usc_inval_waits_covered(cs, st->usc_inval_vdm)))
+      hk_sync_restore_usc_inval(cmd, cs);
    /* The reopened stream's earlier draws read images in its vertex half,
     * which also runs the continuation's draws. */
    cs->sync.att_bloom |= cmd->state.gfx.render.att_bloom;
@@ -3999,8 +4676,10 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    st->heap_pass = false;
    flush_pass_heap_slot(st);
    st->pass_fp_count = 0;
+   st->pass_fp_exact = false;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
    st->pass_tile_wait_frag = NULL;
+   st->pass_att_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = cs;
    st->suspended_last = NULL;
 }
@@ -4016,8 +4695,12 @@ hk_sync_heap_used(struct hk_cmd_buffer *cmd)
 
    /* The streams of this pass already created wait like the ones still to
     * come. */
-   if (cmd->current_cs.gfx)
+   if (cmd->current_cs.gfx) {
+      hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
       hk_sync_stream_wait_all(cmd, cmd->current_cs.gfx);
+      usc_inval_update_coverage(cmd->current_cs.gfx);
+   }
+   st->usc_inval_vdm = NULL;
    if (cmd->current_cs.pre_gfx)
       hk_sync_stream_wait_all(cmd, cmd->current_cs.pre_gfx);
    if (cmd->current_cs.post_gfx) {
@@ -4059,11 +4742,16 @@ hk_sync_heap_slot_used(struct hk_cmd_buffer *cmd, uint8_t slot)
       struct hk_cs *s = streams[i];
       if (!s)
          continue;
+      if (s->type == HK_CS_VDM)
+         hk_sync_restore_usc_inval(cmd, s);
       s->sync.heap_slot = slot + 1;
       hk_sync_stream_wait(s, hdep);
+      if (s->type == HK_CS_VDM)
+         usc_inval_update_coverage(s);
       const unsigned sq = hk_sync_sq(s);
       st->pass_heap_last[sq] = hk_sync_later(st->pass_heap_last[sq], s);
    }
+   st->usc_inval_vdm = NULL;
 }
 
 void
@@ -4147,6 +4835,18 @@ hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    util_dynarray_append(&cmd->sync_pass_records, rec);
 
    cs->sync.att_bloom |= hk_image_att_bloom(&dst_image->vk);
+   cs->sync.att_exact = false;
+   note_non_exact_gfx_vdm(cmd, cs);
+   if (cs->sync.att_barrier_fallback) {
+      const struct hk_sync_dep fb[HK_SYNC_NUM_SQ] = {
+         {.cut = cs->sync.att_barrier_fallback}, {0}};
+      stream_wait_frag(cs, fb);
+      cs->sync.att_barrier_fallback = NULL;
+   }
+   if (st->att_barrier_vdm && cs->sync.seq <= st->att_barrier_vdm->sync.seq)
+      hk_sync_fold_att_barrier(cmd);
+   hk_sync_restore_usc_inval(cmd, cs);
+   st->usc_inval_vdm = NULL;
 
    cs->sync.kind |= HK_SYNC_XFER;
    cs->sync.xfer_img_bloom |= hk_image_att_bloom(&dst_image->vk);
@@ -4757,6 +5457,9 @@ resolve_exact_vdm_ta_bloom(const struct submit_state *ss,
    uint64_t v_base = resolve_absolute(ss, t, HK_SYNC_VDM);
    u_foreach_bit(k, kind)
       v_base = MAX2(v_base, ss->carry_abs[k][HK_SYNC_VDM]);
+   /* A semaphore wait lowered to the floor (hk_gpu_waits.h) orders the vertex
+    * half too: no input sync holds it, and no image barrier need name it. */
+   v_base = MAX2(v_base, q->wait_floor[HK_SYNC_VDM]);
 
    uint64_t v_img_cap =
       ss->carry_abs[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM];
@@ -4979,12 +5682,15 @@ resolve_submit_single_stream(struct hk_queue *queue,
    bool tail_changed = false;
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
-         const struct hk_sync_dep *req = &cmd->sync.req[k][d];
-         if (!req->cut && !req->prior)
+         struct hk_sync_dep req = cmd->sync.req[k][d];
+         if (d == HK_SYNC_VDM && BITFIELD_BIT(k) == HK_SYNC_GFX_FRAG &&
+             cmd->sync.att_barrier_vdm)
+            req.cut = hk_sync_later(req.cut, cmd->sync.att_barrier_vdm);
+         if (!req.cut && !req.prior)
             continue;
          const uint64_t dbase = q->submitted[d];
-         uint64_t v = req->cut ? dbase + 1 : 0;
-         u_foreach_bit(j, req->prior)
+         uint64_t v = req.cut ? dbase + 1 : 0;
+         u_foreach_bit(j, req.prior)
             v = MAX2(v, q->last_absolute[j][d]);
          if (d == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG && v) {
             const uint64_t bloom = cmd->sync.cdm_img_bloom ?: UINT64_MAX;
@@ -5360,6 +6066,14 @@ resolve_submit_general(struct hk_queue *queue,
          cmd->sync.has_alias_image_render &&
          cmd->sync.buffer_alias_mem_gen !=
             p_atomic_read(&hk_cmd_buffer_device(cmd)->buffer_alias_mem_gen);
+      if (!simultaneous && unlikely(alias_mem_stale) &&
+          cmd->sync.has_usc_inval_elided) {
+         list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+            if (it->sync.usc_inval_elided)
+               hk_sync_restore_usc_inval(cmd, it);
+         }
+         cmd->sync.has_usc_inval_elided = false;
+      }
 
       assert(!cmd->sync.lead_ts_vdm);
       if (cmd->sync.heap_pass && defer_count) {
@@ -5435,6 +6149,9 @@ resolve_submit_general(struct hk_queue *queue,
              * the firmware times it out). Clamp to the latest earlier
              * stream on that subqueue and say so. */
             struct hk_sync_dep d = cs->sync.dep[sq];
+            if (sq == HK_SYNC_VDM && unlikely(alias_mem_stale) &&
+                cs->sync.att_barrier_fallback)
+               d.cut = hk_sync_later(d.cut, cs->sync.att_barrier_fallback);
             if (d.cut && d.cut != cs && d.cut->sync.seq > cs->sync.seq) {
                mesa_logw_once("hk_sync: forward wait clamped (stream seq %u "
                               "waited on seq %u)", cs->sync.seq,
@@ -5649,11 +6366,14 @@ resolve_submit_general(struct hk_queue *queue,
        * against the streams before this command buffer. */
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-            const struct hk_sync_dep *req = &cmd->sync.req[k][sq];
-            if (!req->cut && !req->prior)
+            struct hk_sync_dep req = cmd->sync.req[k][sq];
+            if (sq == HK_SYNC_VDM && BITFIELD_BIT(k) == HK_SYNC_GFX_FRAG &&
+                cmd->sync.att_barrier_vdm)
+               req.cut = hk_sync_later(req.cut, cmd->sync.att_barrier_vdm);
+            if (!req.cut && !req.prior)
                continue;
             if (queue->sync.exact_prior) {
-               const uint64_t v = resolve_absolute(&ss, req, sq);
+               const uint64_t v = resolve_absolute(&ss, &req, sq);
                if (sq == HK_SYNC_CDM && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG && v) {
                   const uint64_t bloom = cmd->sync.cdm_img_bloom ?: UINT64_MAX;
                   if (ss.carry_abs[k][sq] == 0)
@@ -5671,7 +6391,7 @@ resolve_submit_general(struct hk_queue *queue,
                }
             } else {
                ss.carry[k][sq] = value_max(
-                  ss.carry[k][sq], resolve_dep(&ss, req, sq));
+                  ss.carry[k][sq], resolve_dep(&ss, &req, sq));
             }
          }
       }

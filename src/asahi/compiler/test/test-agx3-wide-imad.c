@@ -441,6 +441,33 @@ binary_contains_imad_form(const struct agx_shader_part *part, uint8_t want_b8,
    return false;
 }
 
+/* Scan an AGX3D shader binary for 12-byte or 14-byte `imadd64` instructions
+ * (agx3d_tables.txt: word0&0x003f==0x002b, word2&0x0007==0x0002,
+ * word3&0xc000 in {0x8000, 0xc000}, word4&0x0010==0x0010). */
+static unsigned
+count_agx3d_imadd64(const struct agx_shader_part *part)
+{
+   const uint8_t *p = (const uint8_t *)part->binary;
+   if (!p || part->info.binary_size < 12)
+      return 0;
+
+   const size_t n = part->info.binary_size;
+   unsigned found = 0;
+   for (size_t i = 0; i + 12 <= n; i += 2) {
+      uint16_t w0 = (uint16_t)p[i] | ((uint16_t)p[i + 1] << 8);
+      uint16_t w2 = (uint16_t)p[i + 4] | ((uint16_t)p[i + 5] << 8);
+      uint16_t w3 = (uint16_t)p[i + 6] | ((uint16_t)p[i + 7] << 8);
+      uint16_t w4 = (uint16_t)p[i + 8] | ((uint16_t)p[i + 9] << 8);
+      if ((w0 & 0x003f) == 0x002b && (w2 & 0x0007) == 0x0002 &&
+          ((w3 & 0xc000) == 0x8000 || (w3 & 0xc000) == 0xc000) &&
+          (w4 & 0x0010) == 0x0010) {
+         ++found;
+         i += ((w3 & 0xc000) == 0xc000 ? 14 : 12) - 2;
+      }
+   }
+   return found;
+}
+
 /* Create a minimal single-block AGX3B IR context, lower one wide `imad` via
  * agx_lower_agx3_widening_int(), bind deterministic physical registers, pack
  * the resulting `imad` through agx_pack_binary(), and verify its exact 12 bytes
@@ -782,20 +809,107 @@ test_wide_multiply_shaders(void)
       }
    }
 
-   /* G18G: signed and unsigned 32x32->64 multiplies by a byte immediate must
-    * materialize the constant with matching sign extension so agx3_imad_encode_g18g()
-    * does not reject mixed-sign products. */
+   /* G18G: native 32x32->64 imadd64 emission for unsigned/signed 32x32->64,
+    * 64x64->64 imul, byte/16-bit immediates, and widened 16-bit sources. */
    {
-      nir_builder b = begin_compute("G18G wide multiply signed/unsigned imm8");
+      struct agx_shader_key g18_key = {
+         .dev.chip = AGX_CHIP_G18G,
+         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+         .dev.emit_agx3d = true,
+         .reserved_preamble = 8,
+         .no_preamble = true,
+      };
+
+      /* Signed and unsigned 32x32->64 multiplies by byte/16-bit immediates
+       * must materialize the constant with matching sign extension and emit
+       * native imadd64. */
+      {
+         nir_builder b = begin_compute("G18G wide multiply signed/unsigned imm");
+         nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *x = nir_load_global(&b, 1, 32, in, .align_mul = 4);
+         nir_def *y =
+            nir_load_global(&b, 1, 32, nir_iadd_imm(&b, in, 4), .align_mul = 4);
+         nir_store_global(&b, nir_imul_2x32_64(&b, x, nir_imm_int(&b, 253)), out,
+                          .align_mul = 8);
+         nir_store_global(&b, nir_umul_2x32_64(&b, y, nir_imm_int(&b, 253)),
+                          nir_iadd_imm(&b, out, 8), .align_mul = 8);
+         nir_store_global(&b, nir_umul_2x32_64(&b, x, nir_imm_int(&b, 0x1234)),
+                          nir_iadd_imm(&b, out, 16), .align_mul = 8);
+         nir_store_global(&b, nir_imul_2x32_64(&b, nir_imm_int(&b, 0x1234), y),
+                          nir_iadd_imm(&b, out, 24), .align_mul = 8);
+         agx_preprocess_nir_g17p(b.shader);
+
+         struct agx_shader_part part = {0};
+         CHECK(agx_compile_shader_nir(b.shader, &g18_key, &part));
+         CHECK(part.binary != NULL && part.info.binary_size > 0);
+         CHECK(count_agx3d_imadd64(&part) >= 4);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+
+      /* 64x64->64 imul must emit native imadd64 for the low 32x32->64 term. */
+      {
+         nir_builder b = begin_compute("G18G native 64x64->64 imul");
+         nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *x = nir_load_global(&b, 1, 64, in, .align_mul = 8);
+         nir_def *y =
+            nir_load_global(&b, 1, 64, nir_iadd_imm(&b, in, 8), .align_mul = 8);
+         nir_store_global(&b, nir_imul(&b, x, y), out, .align_mul = 8);
+         agx_preprocess_nir_g17p(b.shader);
+
+         struct agx_shader_part part = {0};
+         CHECK(agx_compile_shader_nir(b.shader, &g18_key, &part));
+         CHECK(part.binary != NULL && part.info.binary_size > 0);
+         CHECK(count_agx3d_imadd64(&part) >= 1);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+
+      /* 16-bit unsigned and signed sources widened into 32x32->64 must
+       * legalize cleanly and emit native imadd64. */
+      {
+         nir_builder b = begin_compute("G18G wide multiply from 16-bit sources");
+         nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *h = nir_load_global(&b, 1, 16, in, .align_mul = 2);
+         nir_def *y =
+            nir_load_global(&b, 1, 32, nir_iadd_imm(&b, in, 4), .align_mul = 4);
+         nir_store_global(&b, nir_umul_2x32_64(&b, nir_u2u32(&b, h), y), out,
+                          .align_mul = 8);
+         nir_store_global(&b, nir_imul_2x32_64(&b, nir_i2i32(&b, h), y),
+                          nir_iadd_imm(&b, out, 8), .align_mul = 8);
+         agx_preprocess_nir_g17p(b.shader);
+
+         struct agx_shader_part part = {0};
+         CHECK(agx_compile_shader_nir(b.shader, &g18_key, &part));
+         CHECK(part.binary != NULL && part.info.binary_size > 0);
+         CHECK(count_agx3d_imadd64(&part) >= 2);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* G18G: 16-bit imad only encodes register multiplicands and either a zero
+    * addend or a 16-bit register addend (g17_narrow_product). Materialize
+    * immediate multipliers and nonzero/negated immediate addends so shaders
+    * such as FP8 E4M3 conversion (a * 128 + c) compile cleanly. */
+   {
+      nir_builder b = begin_compute("G18G narrow 16-bit imad immediate operands");
       nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
       nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
-      nir_def *x = nir_load_global(&b, 1, 32, in, .align_mul = 4);
-      nir_def *y =
-         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, in, 4), .align_mul = 4);
-      nir_store_global(&b, nir_imul_2x32_64(&b, x, nir_imm_int(&b, 253)), out,
-                       .align_mul = 8);
-      nir_store_global(&b, nir_umul_2x32_64(&b, y, nir_imm_int(&b, 253)),
-                       nir_iadd_imm(&b, out, 8), .align_mul = 8);
+      nir_def *a = nir_load_global(&b, 1, 16, in, .align_mul = 2);
+      nir_def *bval =
+         nir_load_global(&b, 1, 16, nir_iadd_imm(&b, in, 2), .align_mul = 2);
+      nir_def *c =
+         nir_load_global(&b, 1, 16, nir_iadd_imm(&b, in, 4), .align_mul = 2);
+      nir_def *r0 = nir_iadd(&b, nir_imul(&b, a, nir_imm_intN_t(&b, 129, 16)), c);
+      nir_def *r1 = nir_iadd_imm(&b, nir_imul(&b, a, nir_imm_intN_t(&b, 131, 16)), 15);
+      nir_def *r2 = nir_iadd_imm(&b, nir_imul(&b, a, bval), -15);
+      nir_store_global(&b, r0, out, .align_mul = 2);
+      nir_store_global(&b, r1, nir_iadd_imm(&b, out, 2), .align_mul = 2);
+      nir_store_global(&b, r2, nir_iadd_imm(&b, out, 4), .align_mul = 2);
       agx_preprocess_nir_g17p(b.shader);
 
       struct agx_shader_key key = {

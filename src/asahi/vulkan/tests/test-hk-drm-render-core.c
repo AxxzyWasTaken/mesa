@@ -423,6 +423,138 @@ test_g18_compute_resources_feature_gate(void)
    assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
    assert(out.resources.version == 1);
    assert(out.resources.registers_16 == 32);
+
+   /* Exact priors are gated on DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_compute_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES, &base, 17, 29, &res_v2, &out,
+      &size));
+   assert(out.base.prior_vdm == 0 && out.base.prior_cdm == 0);
+
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_compute_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+      &base, 17, 29, &res_v2, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_compute_g18));
+   assert(out.base.prior_vdm == 17 && out.base.prior_cdm == 29);
+   assert(out.resources.version == 2 && out.resources.registers_16 == 64);
+}
+
+static void
+test_g18_render_resources_feature_gate(void)
+{
+   const struct drm_asahi_cmd_render base = {
+      .flags = DRM_ASAHI_RENDER_RSRC_SPEC_HI,
+      .vdm_ctrl_stream_base = UINT64_C(0x10000),
+      .width_px = 64,
+      .height_px = 64,
+      .layers = 1,
+      .utile_width_px = 32,
+      .utile_height_px = 32,
+      .samples = 1,
+      .sample_size_B = 8,
+   };
+   const struct drm_asahi_g18_render_resources res = {
+      .version = 1,
+      .flags = 3,
+      .vertex_registers_16 = 64,
+      .vertex_scratch_bytes = 528,
+      .vertex_staging_16 = 8,
+      .fragment_registers_16 = 48,
+      .fragment_scratch_bytes = 0,
+      .fragment_staging_16 = 4,
+      .tile_registers_16 = {24, 28, 0, 0},
+      .tile_staging_16 = {4, 4, 0, 0},
+   };
+   struct drm_asahi_cmd_render_g18 out;
+   uint16_t size = 0;
+
+   /* Feature gate required. */
+   assert(!hk_drm_render_command_g18_pack(0, &base, &res, &out, &size));
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES, &base, &res, &out, &size));
+
+   /* Valid single-sample 32x32 8B/sample render packs to 528 bytes. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, &res, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+   assert(size == 528);
+   assert(out.legacy.legacy.legacy.flags ==
+          (DRM_ASAHI_RENDER_RSRC_SPEC_HI | DRM_ASAHI_RENDER_G18_RESOURCES));
+   assert(out.legacy.legacy.prior_vdm == 0 && out.legacy.legacy.prior_cdm == 0);
+   assert(out.resources.version == 1 && out.resources.flags == 3);
+   assert(out.resources.vertex_registers_16 == 64 &&
+          out.resources.vertex_scratch_bytes == 528);
+   assert(out.resources.fragment_registers_16 == 48 &&
+          out.resources.fragment_scratch_bytes == 0);
+   assert(out.resources.tile_registers_16[0] == 24 &&
+          out.resources.tile_registers_16[1] == 28 &&
+          out.resources.tile_registers_16[2] == 0);
+
+   /* Exact priors are gated on DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, 41, 53, &res, &out,
+      &size));
+   assert(out.legacy.legacy.prior_vdm == 0 && out.legacy.legacy.prior_cdm == 0);
+
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack_priors(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+      &base, 41, 53, &res, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+   assert(out.legacy.legacy.prior_vdm == 41 && out.legacy.legacy.prior_cdm == 53);
+   assert(out.resources.version == 1 && out.resources.flags == 3);
+   assert(out.resources.vertex_registers_16 == 64 &&
+          out.resources.vertex_scratch_bytes == 528);
+
+   /* Colour-free single-sample 32x32 renders promote sample_size_B to 8
+    * (matching Apple's 8-byte SPECLM spelling for colour-free passes). */
+   struct drm_asahi_cmd_render colourless = base;
+   colourless.sample_size_B = 0;
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &colourless, &res, &out, &size));
+   assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+   assert(out.legacy.legacy.legacy.sample_size_B == 8);
+   assert(out.legacy.legacy.legacy.flags ==
+          (DRM_ASAHI_RENDER_RSRC_SPEC_HI | DRM_ASAHI_RENDER_G18_RESOURCES));
+
+   /* Zero scratch across both stages is refused (keeps fixed policy). */
+   struct drm_asahi_g18_render_resources no_scratch = res;
+   no_scratch.vertex_scratch_bytes = 0;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, &no_scratch, &out, &size));
+
+   /* Unaligned scratch or bad envelope is refused. */
+   struct drm_asahi_g18_render_resources bad_align = res;
+   bad_align.vertex_scratch_bytes = 24;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, &bad_align, &out, &size));
+
+   struct drm_asahi_cmd_render msaa = base;
+   msaa.samples = 4;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &msaa, &res, &out, &size));
+
+   struct drm_asahi_cmd_render wide_sample = base;
+   wide_sample.sample_size_B = 16;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &wide_sample, &res, &out, &size));
+
+   struct drm_asahi_cmd_render layered = base;
+   layered.layers = 2;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &layered, &res, &out, &size));
+
+   struct drm_asahi_g18_render_resources bad_tile = res;
+   bad_tile.tile_registers_16[2] = 0;
+   bad_tile.tile_staging_16[2] = 4;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, &bad_tile, &out, &size));
 }
 
 static int
@@ -1002,6 +1134,7 @@ main(int argc, char **argv)
    test_hardware_command_spans_skip_attachment_commands();
    test_legacy_kernel_command_boundaries();
    test_g18_compute_resources_feature_gate();
+   test_g18_render_resources_feature_gate();
    assert(check_null_guards() == 0);
    assert(check_zls_pixel_bounds() == 0);
    assert(check_attachment_count_oob() == 0);

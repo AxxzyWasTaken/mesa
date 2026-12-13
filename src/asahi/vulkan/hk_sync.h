@@ -283,6 +283,23 @@ struct hk_sync_footprint {
     * a sparse view mask skips. A footprint that preserves only because it
     * loads its attachment covers whole tiles of every layer it names. */
    bool partial;
+   /* True when [va_start, va_end) covers this attachment plane's complete GPU
+    * VA span (data and metadata) with no sparse/external/swapchain/linear/3D
+    * aliasing outside it, allowing exact overlap checks for attachment-only
+    * barriers. */
+   bool va_exact;
+   /* True when this attachment has shader-read usage (or ALIAS_BIT), so a
+    * narrowed attachment barrier (including a depth/stencil image barrier
+    * batched with a pure COLOR_ATTACHMENT_OUTPUT memory barrier) must check
+    * earlier renders' read_img_bloom for WAR ordering. */
+   bool war_eligible;
+   /* True when this attachment's VkImageLayout permits shader image reads
+    * (e.g. GENERAL, FEEDBACK_LOOP, LOCAL_READ) without an intervening layout
+    * transition, so narrowed COLOR_ATTACHMENT_OUTPUT barriers must check
+    * earlier renders' read_img_bloom for WAR ordering. Attachment-optimal
+    * layouts (COLOR_ATTACHMENT_OPTIMAL, etc.) cannot legally be sampled
+    * without an explicit VkImageMemoryBarrier2 transition. */
+   bool shader_read_layout;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
    uint32_t level;
@@ -290,6 +307,8 @@ struct hk_sync_footprint {
    uint32_t layer0, layer1;
    /* Inclusive 32x32 cell bounds. */
    int32_t cx0, cx1, cy0, cy1;
+   /* Complete attachment plane GPU VA span [va_start, va_end) when va_exact. */
+   uint64_t va_start, va_end;
 };
 
 /* A pass footprint and its first and last attachment-producing streams. */
@@ -421,6 +440,11 @@ struct hk_sync_stream {
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
    uint64_t xfer_img_bloom;
+   /* Bloom of images read by graphics shaders in this render stream (or
+    * UINT64_MAX when descriptor buffers, update-after-bind images, or
+    * potentially aliased/unsafe images are read), used to preserve WAR
+    * execution ordering across narrowed COLOR_ATTACHMENT_OUTPUT barriers. */
+   uint64_t read_img_bloom;
 
    /* A layout transition the driver records as work
     * (brl_sync_transition_begin()), or a stream one was merged into: a
@@ -440,6 +464,31 @@ struct hk_sync_stream {
     * work, queries, markers, or timestamps, so barriers do not wait on it and
     * submission can defer it behind disjoint-slot CDM work. */
    bool heap_reset_only;
+   /* Render stream whose attachment footprints have exact VA coverage and no
+    * non-attachment writes, queries, or events, so a pure
+    * COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT memory barrier only
+    * orders later renders whose attachments overlap its attachments or read
+    * images. */
+   bool att_exact;
+   /* Watermark deferred from pure color-attachment-only barriers when this
+    * render started, applied retroactively if an in-pass query/timestamp
+    * requires execution ordering. */
+   struct hk_cs *att_barrier_fallback;
+   /* Render-start USC cache invalidate bit was cleared in place because an
+    * ordered earlier render in this command buffer already invalidated USC
+    * with no intervening memory writes or compute streams. */
+   bool usc_inval_elided;
+   /* Latest intra-CB CDM cut, GFX_MEM VDM cut, prior wait masks, and submit
+    * carry-kind masks provably ordered before this VDM stream's fragment (3D)
+    * completion, and before its tiling (TA) start (where bit 3 USC invalidate
+    * executes). */
+   struct hk_cs *frag_cdm_covered;
+   struct hk_cs *ta_cdm_covered;
+   struct hk_cs *frag_vdm_mem_covered;
+   uint8_t frag_prior_covered[HK_SYNC_NUM_SQ];
+   uint8_t ta_prior_covered[HK_SYNC_NUM_SQ];
+   uint8_t frag_carry_covered;
+   uint8_t ta_carry_covered;
    /* A render packet can use several disjoint slots in one VDM stream. */
    uint8_t packed_heap_slots;
 };
@@ -619,11 +668,40 @@ struct hk_sync_state {
     * render stream it shares a tile with. The command buffer keeps the
     * recorded instances (hk_cmd_buffer::sync_pass_records). */
    uint8_t pass_fp_count;
+   bool pass_fp_exact;
    struct hk_cs *pass_tile_wait[HK_SYNC_NUM_SQ];
    /* The latest earlier render that only the fragment half waits for: it
     * shares only whole tiles with the instance, which loads them
     * (hk_sync_queue::load_hazard_frag). */
    struct hk_cs *pass_tile_wait_frag;
+   /* Latest earlier VDM render whose attachment overlaps this pass instance
+    * across a deferred COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
+    * memory barrier. */
+   struct hk_cs *pass_att_wait;
+   /* Latest intra-CB VDM render covered only by pure
+    * COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT memory barriers,
+    * resolved against exact attachment overlap on later renders and folded
+    * into req[HK_SYNC_GFX_FRAG][VDM] on non-attachment barriers, timestamps,
+    * events, and command buffer end. */
+   struct hk_cs *att_barrier_vdm;
+   /* Bloom of images transitioned via a VkImageMemoryBarrier2 whose own
+    * stages did not force an unnarrowed GFX -> GFX_FRAG VDM wait (e.g.,
+    * srcStageMask = NONE or attachment-only paired with a color-attachment
+    * memory barrier), so narrowed attachment barriers still check WAR
+    * against read_img_bloom for those images even in attachment-optimal
+    * layouts. */
+   uint64_t att_transition_bloom;
+   /* Watermark of the latest graphics VDM stream whose writes or footprints
+    * are not att_exact (HK_SYNC_GFX_MEM, inexact footprint, out-of-pass VDM,
+    * in-pass query, or folded resolve), for O(1) must_vdm resolution. */
+   struct hk_cs *last_non_exact_gfx_vdm;
+   /* Latest intra-CB VDM render that executed a render-start USC cache
+    * invalidate with no intervening compute stream, HK_SYNC_GFX_MEM write,
+    * host-source barrier, or event since. */
+   struct hk_cs *usc_inval_vdm;
+   /* True if any VDM render in this command buffer elided its render-start
+    * USC cache invalidate. */
+   bool has_usc_inval_elided;
    /* Attachment producers, including a compute replacement of a clear. */
    struct hk_cs *pass_tile_first, *pass_tile_last;
    /* The last attachment producer of a suspended pass instance, which the
@@ -963,6 +1041,8 @@ void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);
 bool hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *post_gfx, uint8_t scope);
 void hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
@@ -1082,6 +1162,24 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             uint32_t level_width, uint32_t level_height,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
+void hk_sync_pass_footprint_va_layout(struct hk_cmd_buffer *cmd,
+                                      const void *image, uint32_t level,
+                                      uint32_t layer0, uint32_t layer1,
+                                      uint32_t level_width,
+                                      uint32_t level_height, VkRect2D area,
+                                      bool preserve_layers, bool preserve_load,
+                                      bool va_exact, bool war_eligible,
+                                      bool shader_read_layout,
+                                      uint64_t va_start, uint64_t va_end);
+void hk_sync_pass_footprint_va(struct hk_cmd_buffer *cmd, const void *image,
+                               uint32_t level, uint32_t layer0, uint32_t layer1,
+                               uint32_t level_width, uint32_t level_height,
+                               VkRect2D area, bool preserve_layers,
+                               bool preserve_load, bool va_exact,
+                               uint64_t va_start, uint64_t va_end);
+void hk_sync_pass_footprint_inexact(struct hk_cmd_buffer *cmd);
+void hk_sync_fold_att_barrier(struct hk_cmd_buffer *cmd);
+void hk_sync_note_pass_query(struct hk_cmd_buffer *cmd);
 void hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd);
 /* The open pass instance's clear of the layers [layer0, layer1) of this
  * attachment level is done as a compute fill, before

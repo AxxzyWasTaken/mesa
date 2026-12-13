@@ -341,7 +341,12 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
 {
    if (!vk_img || !set->layout || binding >= set->layout->binding_count)
       return;
-   if (!(set->layout->binding[binding].stage_flags & VK_SHADER_STAGE_VERTEX_BIT))
+   const VkShaderStageFlags stages = set->layout->binding[binding].stage_flags;
+   const bool vs = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
+                   !set->layout->has_uab_vs_images;
+   const bool gfx = (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
+                    !set->layout->has_uab_gfx_images;
+   if (!vs && !gfx)
       return;
    const struct hk_image *image = container_of(vk_img, struct hk_image, vk);
    const VkImageCreateFlags unsafe_flags =
@@ -351,19 +356,29 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
        vk_img->tiling == VK_IMAGE_TILING_LINEAR || image->swapchain_memory ||
        image->plane_count == 0 ||
        image->plane_count > ARRAY_SIZE(image->planes)) {
-      __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (vs)
+         __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (gfx)
+         __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
       return;
    }
    uint64_t bloom = 0;
    for (uint8_t p = 0; p < image->plane_count; ++p) {
       if (!image->planes[p].addr) {
-         __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+         if (vs)
+            __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+         if (gfx)
+            __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
          return;
       }
       bloom |= hk_sync_image_bloom(image->planes[p].addr);
    }
-   if (bloom)
-      __atomic_fetch_or(&set->vs_img_bloom, bloom, __ATOMIC_RELAXED);
+   if (bloom) {
+      if (vs)
+         __atomic_fetch_or(&set->vs_img_bloom, bloom, __ATOMIC_RELAXED);
+      if (gfx)
+         __atomic_fetch_or(&set->gfx_img_bloom, bloom, __ATOMIC_RELAXED);
+   }
 }
 
 /* hk_descriptor_set_note_vs_image() for each image an array write names. */
@@ -374,8 +389,14 @@ hk_descriptor_set_note_vs_image_infos(struct hk_descriptor_set *set,
                                       VkDescriptorType descriptor_type)
 {
    if (!data || !set->layout || binding >= set->layout->binding_count ||
-       descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
-       !(set->layout->binding[binding].stage_flags & VK_SHADER_STAGE_VERTEX_BIT))
+       descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER)
+      return;
+   const VkShaderStageFlags stages = set->layout->binding[binding].stage_flags;
+   const bool need_vs = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
+                        !set->layout->has_uab_vs_images;
+   const bool need_gfx = (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
+                         !set->layout->has_uab_gfx_images;
+   if (!need_vs && !need_gfx)
       return;
 
    for (uint32_t i = 0; i < count; ++i) {
@@ -397,6 +418,7 @@ hk_sampler_index_encode(bool native_sampler_indices, uint16_t heap_index)
 static inline bool
 write_sampled_image_view_desc_agx3_single(
    unsigned generation, bool native_sampler_indices,
+   bool border_swizzle_from_image,
    struct hk_sampler *const *immutable_samplers, uint32_t immutable_count,
    const VkDescriptorImageInfo *info, uint32_t elem,
    VkDescriptorType descriptor_type,
@@ -489,7 +511,7 @@ write_sampled_image_view_desc_agx3_single(
    };
    if (sampler)
       write_g17p_sampler_bias(&desc.sw, sampler, 0);
-   else if (gen9)
+   else if (gen9 || border_swizzle_from_image)
       desc.sw.border[0] = hk_border_swizzle_word(view);
 
    memcpy(dst, &desc, sizeof(desc));
@@ -542,7 +564,7 @@ write_sampled_image_view_desc_general(
 
             desc[plane].sw.min_lod_fp16 = view->sampled_min_lod_fp16;
             desc[plane].sw.min_lod_uint16 = view->sampled_min_lod_uint16;
-            if (generation == 9 &&
+            if ((generation == 9 || layout->border_swizzle_from_image) &&
                 descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
                desc[plane].sw.border[0] = hk_border_swizzle_word(view);
             const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);
@@ -657,7 +679,7 @@ write_sampled_image_view_desc_general(
             memcpy(desc[0].sw.border, sampler->custom_border.uint32,
                    sizeof(sampler->custom_border));
 
-            if (generation == 9 &&
+            if ((generation == 9 || layout->border_swizzle_from_image) &&
                 descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
                 info && info->imageView != VK_NULL_HANDLE) {
                VK_FROM_HANDLE(hk_image_view, view, info->imageView);
@@ -767,6 +789,7 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
       if (!agx3_fast ||
           !write_sampled_image_view_desc_agx3_single(
              generation, layout->native_sampler_indices,
+             layout->border_swizzle_from_image,
              binding_layout->immutable_samplers, binding_layout->array_size,
              info, elem, descriptor_type,
              has_null_tex ? &null_tex : NULL, dst, available, &written)) {
@@ -835,7 +858,6 @@ write_storage_image_view_desc_one(
       const bool native_basic =
          ctx->native_pbe_hw &&
          view->vk.image != NULL &&
-         view->vk.image->samples == VK_SAMPLE_COUNT_1_BIT &&
          view->planes[0].storage_pbe_valid;
       supported = ctx->native_pbe || native_basic;
       /* A readable native texture does not require a writable PBE. In
@@ -1324,12 +1346,18 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
        binding >= set->layout->binding_count)
       return;
 
-   /* A texel buffer read by the vertex stage has no image to narrow by. */
+   /* A texel buffer read by a graphics stage has no image to narrow by. */
    if (data &&
-       (set->layout->binding[binding].stage_flags & VK_SHADER_STAGE_VERTEX_BIT)) {
+       (set->layout->binding[binding].stage_flags &
+        VK_SHADER_STAGE_ALL_GRAPHICS)) {
+      const bool vs =
+         (set->layout->binding[binding].stage_flags &
+          VK_SHADER_STAGE_VERTEX_BIT) != 0;
       for (uint32_t i = 0; i < count; ++i) {
          if (*(const VkBufferView *)((const uint8_t *)data + i * data_stride)) {
-            __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+            if (vs)
+               __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+            __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
             break;
          }
       }
@@ -1545,6 +1573,19 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                   __atomic_fetch_or(&dst->vs_img_bloom, b, __ATOMIC_RELAXED);
             }
          }
+         if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) &&
+             hk_descriptor_type_is_image(dst_binding_layout->type)) {
+            if (src->layout->has_uab_gfx_images ||
+                !(src_binding_layout->stage_flags &
+                  VK_SHADER_STAGE_ALL_GRAPHICS) ||
+                __atomic_load_n(&src->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&dst->gfx_img_unsafe, true, __ATOMIC_RELAXED);
+            } else {
+               uint64_t b = __atomic_load_n(&src->gfx_img_bloom, __ATOMIC_RELAXED);
+               if (b)
+                  __atomic_fetch_or(&dst->gfx_img_bloom, b, __ATOMIC_RELAXED);
+            }
+         }
 
          if (last_dst != NULL && last_dst != dst)
             hk_desc_publish_batch_bump(&batch, last_dst);
@@ -1712,7 +1753,9 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
              sizeof(push_set->layout_hash)) != 0;
    if (hash_changed) {
       push_set->vs_img_bloom = 0;
+      push_set->gfx_img_bloom = 0;
       push_set->vs_img_unsafe = false;
+      push_set->gfx_img_unsafe = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
       push_set->data_dirty = true;
@@ -1742,7 +1785,9 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .size = sizeof(push_set->data),
       .mapped_ptr = push_set->data,
       .vs_img_bloom = push_set->vs_img_bloom,
+      .gfx_img_bloom = push_set->gfx_img_bloom,
       .vs_img_unsafe = push_set->vs_img_unsafe,
+      .gfx_img_unsafe = push_set->gfx_img_unsafe,
    };
    return true;
 }
@@ -1888,7 +1933,9 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
    }
 
    push_set->vs_img_bloom |= set.vs_img_bloom;
+   push_set->gfx_img_bloom |= set.gfx_img_bloom;
    push_set->vs_img_unsafe |= set.vs_img_unsafe;
+   push_set->gfx_img_unsafe |= set.gfx_img_unsafe;
    return true;
 }
 
@@ -1898,16 +1945,24 @@ static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
 static void
 hk_descriptor_set_destroy(struct hk_device *dev,
                           struct hk_descriptor_pool *pool,
-                          struct hk_descriptor_set *set)
+                          struct hk_descriptor_set *set, bool recycle)
 {
    list_del(&set->link);
-   if (set->size > 0)
+   if (set->size > 0 && !pool->linear)
       hk_descriptor_pool_free(pool, set->addr, set->size);
+   const bool can_recycle =
+      recycle && pool->recycle_sets && set->layout &&
+      set->layout->vk.dynamic_descriptor_count == 0;
    if (set->layout)
       vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    free(set->storage_backings);
 
-   vk_object_free(&dev->vk, NULL, set);
+   if (can_recycle) {
+      vk_object_base_finish(&set->base);
+      list_add(&set->link, &pool->free_sets);
+   } else {
+      vk_object_free(&dev->vk, NULL, set);
+   }
 }
 
 static void
@@ -1916,7 +1971,15 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
                            struct hk_descriptor_pool *pool)
 {
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set);
+      hk_descriptor_set_destroy(dev, pool, set, false);
+
+   if (pool->recycle_sets) {
+      list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->free_sets,
+                               link) {
+         list_del(&set->link);
+         vk_free(&dev->vk.alloc, set);
+      }
+   }
 
    util_vma_heap_finish(&pool->heap);
    agx_bo_unreference(&dev->dev, pool->bo);
@@ -1946,6 +2009,10 @@ hk_CreateDescriptorPool(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    list_inithead(&pool->sets);
+   list_inithead(&pool->free_sets);
+   pool->recycle_sets = true;
+   pool->linear =
+      !(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
 
    /* The heap must be a valid empty heap before anything can fail: the error
     * paths below run hk_destroy_descriptor_pool(), which calls
@@ -2066,9 +2133,11 @@ hk_CreateDescriptorPool(VkDevice _device,
       /* The BO may be larger thanks to GPU page alignment.  We may as well
        * make that extra space available to the client.
        */
-      /* Re-initialising is safe: the heap above was created empty, so there
-       * are no holes to leak here. */
-      util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
+      if (!pool->linear) {
+         /* Re-initialising is safe: the heap above was created empty, so there
+          * are no holes to leak here. */
+         util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
+      }
    }
 
    *pDescriptorPool = hk_descriptor_pool_to_handle(pool);
@@ -2081,6 +2150,17 @@ hk_descriptor_pool_alloc(struct hk_descriptor_pool *pool, uint64_t size,
 {
    if (!pool || !pool->bo || !pool->bo->va || !pool->mapped_ptr || size == 0)
       return VK_ERROR_OUT_OF_POOL_MEMORY;
+
+   if (pool->linear) {
+      const uint64_t offset = align64(pool->linear_offset, alignment);
+      if (offset < pool->linear_offset || offset > pool->bo->size ||
+          size > pool->bo->size - offset)
+         return VK_ERROR_OUT_OF_POOL_MEMORY;
+      pool->linear_offset = offset + size;
+      *addr_out = pool->bo->va->addr + offset;
+      *map_out = pool->mapped_ptr + offset;
+      return VK_SUCCESS;
+   }
 
    uint64_t addr = util_vma_heap_alloc(&pool->heap, size, alignment);
    if (addr == 0)
@@ -2119,18 +2199,27 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    if (!dev || !pool || !layout || !out_set || !cleaned_out)
       return VK_ERROR_INITIALIZATION_FAILED;
 
-   size_t dyn_bytes = 0;
-   size_t mem_size = 0;
-   if (__builtin_mul_overflow((size_t)layout->vk.dynamic_descriptor_count,
-                              sizeof(struct hk_buffer_address), &dyn_bytes) ||
-       __builtin_add_overflow(sizeof(struct hk_descriptor_set), dyn_bytes,
-                              &mem_size))
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (layout->vk.dynamic_descriptor_count == 0 && pool->recycle_sets &&
+       !list_is_empty(&pool->free_sets)) {
+      set = list_first_entry(&pool->free_sets, struct hk_descriptor_set, link);
+      list_del(&set->link);
+      memset(set, 0, sizeof(*set));
+      vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   } else {
+      size_t dyn_bytes = 0;
+      size_t mem_size = 0;
+      if (__builtin_mul_overflow((size_t)layout->vk.dynamic_descriptor_count,
+                                 sizeof(struct hk_buffer_address),
+                                 &dyn_bytes) ||
+          __builtin_add_overflow(sizeof(struct hk_descriptor_set), dyn_bytes,
+                                 &mem_size))
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   set =
-      vk_object_zalloc(&dev->vk, NULL, mem_size, VK_OBJECT_TYPE_DESCRIPTOR_SET);
-   if (!set)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      set = vk_object_zalloc(&dev->vk, NULL, mem_size,
+                             VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      if (!set)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    uint64_t set_size = layout->non_variable_descriptor_buffer_size;
 
@@ -2178,18 +2267,13 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
 
-   /* Record what backs each ordinary storage buffer binding on every chip:
-    * the compute alternates and pair fusion check it before they take a
-    * dispatch (hk_check_storage_backing()), and gate themselves per chip. */
-   if (layout->binding_count && !layout->vk.flags) {
-      for (uint32_t b = 0; b < layout->binding_count; ++b) {
-         const struct hk_descriptor_set_binding_layout *binding = &layout->binding[b];
-         if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !binding->flags &&
-             binding->array_size == 1) {
-            set->storage_backings = calloc(layout->binding_count, sizeof(*set->storage_backings));
-            break;
-         }
-      }
+   /* Record what backs each ordinary compute-visible storage buffer binding on
+    * every chip: the compute alternates and pair fusion check it before they
+    * take a dispatch (hk_check_storage_backing()), and gate themselves per
+    * chip. */
+   if (layout->has_compute_storage_backing) {
+      set->storage_backings =
+         calloc(layout->binding_count, sizeof(*set->storage_backings));
    }
 
    const bool zero_whole_set =
@@ -2199,23 +2283,26 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 
    struct hk_desc_publish_batch batch = {0};
 
-   for (uint32_t b = 0; b < layout->binding_count; b++) {
-      const struct hk_descriptor_set_binding_layout *binding =
-         &layout->binding[b];
-      if (binding->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
-          binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-         continue;
+   if (layout->has_immutable_samplers) {
+      for (uint32_t b = 0; b < layout->binding_count; b++) {
+         const struct hk_descriptor_set_binding_layout *binding =
+            &layout->binding[b];
+         if (binding->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+             binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+            continue;
 
-      if (binding->immutable_samplers == NULL)
-         continue;
+         if (binding->immutable_samplers == NULL)
+            continue;
 
-      uint32_t array_size = binding->array_size;
-      if (binding->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
-         array_size = MIN2(variable_count, binding->array_size);
+         uint32_t array_size = binding->array_size;
+         if (binding->flags &
+             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+            array_size = MIN2(variable_count, binding->array_size);
 
-      write_sampled_image_view_desc_array(
-         set, NULL, 0, b, 0, array_size, binding->type,
-         zero_whole_set ? NULL : &batch);
+         write_sampled_image_view_desc_array(
+            set, NULL, 0, b, 0, array_size, binding->type,
+            zero_whole_set ? NULL : &batch);
+      }
    }
 
    if (zero_whole_set) {
@@ -2254,6 +2341,7 @@ hk_AllocateDescriptorSets(VkDevice device,
    VkResult result = VK_SUCCESS;
    bool cleaned = false;
    uint32_t i;
+   const uint64_t saved_linear_offset = pool->linear_offset;
 
    struct hk_descriptor_set *set = NULL;
 
@@ -2288,8 +2376,13 @@ hk_AllocateDescriptorSets(VkDevice device,
    }
 
    if (result != VK_SUCCESS) {
-      hk_FreeDescriptorSets(device, pAllocateInfo->descriptorPool, i,
-                            pDescriptorSets);
+      for (uint32_t j = 0; j < i; j++) {
+         VK_FROM_HANDLE(hk_descriptor_set, rolled, pDescriptorSets[j]);
+         if (rolled)
+            hk_descriptor_set_destroy(dev, pool, rolled, false);
+      }
+      if (pool->linear)
+         pool->linear_offset = saved_linear_offset;
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
@@ -2313,7 +2406,7 @@ hk_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
       VK_FROM_HANDLE(hk_descriptor_set, set, pDescriptorSets[i]);
 
       if (set)
-         hk_descriptor_set_destroy(dev, pool, set);
+         hk_descriptor_set_destroy(dev, pool, set, true);
    }
    return VK_SUCCESS;
 }
@@ -2341,7 +2434,8 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
       return VK_SUCCESS;
 
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set);
+      hk_descriptor_set_destroy(dev, pool, set, true);
+   pool->linear_offset = 0;
 
    return VK_SUCCESS;
 }
@@ -2488,7 +2582,9 @@ hk_push_descriptor_set_update_template(
    if (track_whole && memcmp(prev, push_set->data, push_set->size) != 0)
       push_set->data_dirty = true;
    push_set->vs_img_bloom |= tmp_set.vs_img_bloom;
+   push_set->gfx_img_bloom |= tmp_set.gfx_img_bloom;
    push_set->vs_img_unsafe |= tmp_set.vs_img_unsafe;
+   push_set->gfx_img_unsafe |= tmp_set.gfx_img_unsafe;
    return true;
 }
 
@@ -2524,6 +2620,8 @@ hk_get_sampled_descriptor_fallback(struct hk_device *dev,
    struct hk_descriptor_set_layout layout = {
       .descriptor_generation = generation,
       .native_sampler_indices = agx_chip_agx3_path(dev->dev.chip),
+      .border_swizzle_from_image =
+         agx_chip_has_border_color_swizzle_from_image(dev->dev.chip),
    };
    struct hk_descriptor_set_binding_layout binding = {
       .type = type,
@@ -2619,7 +2717,9 @@ hk_GetDescriptorEXT(VkDevice _device,
             null_tex_ptr = &null_tex;
 
          if (likely(write_sampled_image_view_desc_agx3_single(
-                generation, agx_chip_agx3_path(dev->dev.chip), NULL, 0, info, 0,
+                generation, agx_chip_agx3_path(dev->dev.chip),
+                agx_chip_has_border_color_swizzle_from_image(dev->dev.chip),
+                NULL, 0, info, 0,
                 type, null_tex_ptr, pDescriptor, MIN2(dataSize, UINT32_MAX),
                 &written))) {
             hk_get_descriptor_zero_tail(pDescriptor, written, dataSize);

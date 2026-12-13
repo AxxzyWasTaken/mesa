@@ -703,15 +703,17 @@ int main(int argc, char **argv)
       assert(!hk_split_workgroup_size_ex(wg32x3, g2d_odd, 80, out) &&
              out[0] == 32 && out[1] == 3 && out[2] == 1);
 
-      /* Single-die AGX3 (native AGX3B and single-die M5) enable workgroup
-       * coalescing; AGX2, G17D, and G18G stay off. */
+      /* Single-die AGX3 (native AGX3B, single-die M5, and G18G) enable
+       * workgroup coalescing; AGX2 and multi-die G17D stay off. */
       for (int chip = AGX_CHIP_G13G; chip <= AGX_CHIP_UNKNOWN; ++chip) {
          const enum agx_chip c = (enum agx_chip)chip;
-         const bool expected = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-                               c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
-                               c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                               c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
-         assert(agx_chip_is_agx3_single_die(c) == expected);
+         const bool expected_single = c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
+                                      c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                                      c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+                                      c == AGX_CHIP_G17S || c == AGX_CHIP_G17C;
+         assert(agx_chip_is_agx3_single_die(c) == expected_single);
+         assert(hk_chip_coalesces_workgroups(c) ==
+                (expected_single || c == AGX_CHIP_G18G));
       }
    }
 

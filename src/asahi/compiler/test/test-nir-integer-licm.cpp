@@ -535,3 +535,85 @@ TEST(AGX2PureNirOpts, ComputeSelectSinkAndSharedCseSkipRayQueries)
       }
    }
 }
+
+TEST(NirSampleSetup, RepeatedConstantLoadsStayInsideEntryGuard)
+{
+   enum Case {
+      Uniform, Volatile, Coherent, Mutable, Varying, Conditional, Short,
+      NonzeroHigh, CoherentIndex, VolatileIndex, VaryingIndex, MutableIndex,
+   };
+   for (Case c : {Uniform, Volatile, Coherent, Mutable, Varying, Conditional,
+                  Short, NonzeroHigh, CoherentIndex, VolatileIndex,
+                  VaryingIndex, MutableIndex}) {
+      SCOPED_TRACE(c);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "setup");
+      b.shader->info.num_textures = 1;
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *take = nir_ine_imm(&b, id, 0);
+      nir_def *table = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_push_if(&b, take);
+      nir_loop *loop = nir_push_loop(&b);
+      if (c == Conditional)
+         nir_push_if(&b, take);
+      nir_def *index = c == Varying ? id : nir_imm_int(&b, 8);
+      gl_access_qualifier access = (gl_access_qualifier)(
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+         (c == Volatile ? ACCESS_VOLATILE : c == Coherent ? ACCESS_COHERENT : 0));
+      nir_def *scale = c == Mutable
+         ? nir_load_agx(&b, 4, 32, table, index, .base = 2,
+                        .format = PIPE_FORMAT_R32_UINT)
+         : nir_load_constant_agx(&b, 4, 32, table, index, .access = access,
+                                 .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *factor = nir_fmul(&b, nir_channel(&b, scale, 2),
+                                 nir_load_preamble(&b, 1, 32, .base = 4));
+      nir_def *offset = c == VaryingIndex ? id : nir_load_preamble(&b, 1, 32,
+                                                                   .base = 6);
+      gl_access_qualifier flags = (gl_access_qualifier)(
+         c == CoherentIndex ? ACCESS_COHERENT :
+         c == VolatileIndex ? ACCESS_VOLATILE : 0);
+      nir_def *lo = c == MutableIndex
+         ? nir_load_agx(&b, 1, 32, table, offset, .base = 2,
+                        .format = PIPE_FORMAT_R32_UINT)
+         : nir_load_constant_agx(&b, 1, 32, table, offset, .access = flags,
+                                 .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *handle = nir_pack_64_2x32_split(&b, lo,
+                                               nir_imm_int(&b, c == NonzeroHigh));
+      nir_block *body = nir_def_block(handle);
+      for (int i = 0; i < (c == Short ? 2 : 4); ++i) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_vec2(&b, factor, nir_imm_float(&b, i)));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, handle);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, table);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+      }
+      if (c == Conditional)
+         nir_pop_if(&b, NULL);
+      nir_push_if(&b, take);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, loop);
+      nir_pop_if(&b, NULL);
+      nir_opt_copy_prop(b.shader);
+      nir_validate_shader(b.shader, "before sample setup");
+      bool hoist_scale = c == Uniform || c == NonzeroHigh;
+      EXPECT_EQ(agx_nir_opt_sample_setup(b.shader), hoist_scale);
+      nir_validate_shader(b.shader, "after sample setup");
+      nir_block *expected = hoist_scale ? nir_loop_predecessor_block(loop) : body;
+      EXPECT_EQ(nir_def_block(lo), c == Uniform ? expected : body);
+      EXPECT_EQ(nir_def_block(offset), c == VaryingIndex ? nir_def_block(id) :
+                c == Uniform ? expected : body);
+      EXPECT_EQ(nir_def_block(handle), body);
+      EXPECT_EQ(nir_def_block(scale), expected);
+      EXPECT_EQ(nir_def_block(factor), expected);
+      EXPECT_FALSE(agx_nir_opt_sample_setup(b.shader));
+      ralloc_free(b.shader);
+   }
+}

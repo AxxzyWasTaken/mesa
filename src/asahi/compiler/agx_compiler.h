@@ -434,6 +434,10 @@ typedef struct {
     * of the subgroup. */
    bool uniform_cond : 1;
 
+   /* jmp_exec_none_after targeting a loop footer's exit pop (AGX3
+    * loop_exit_offset) rather than the block's final instruction. */
+   bool loop_exit : 1;
+
    /*
     * G17P carries a texture coordinate offset as an immediate field in the
     * sample instruction (f43), while the depth comparator is a staged
@@ -781,8 +785,11 @@ typedef struct {
       AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
    } sample_sched_mode;
 
-   /* Run agx_hoist_loads on this M5 vertex or fragment program. */
-   bool m5_hoist_loads;
+   /* Run agx_hoist_loads on this M5 vertex, fragment, or compute program with
+    * this instruction-window cap (0 disables M5 load hoisting). */
+   unsigned m5_hoist_window;
+   /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
+   unsigned m5_hoist_max_dist;
 
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -879,6 +886,9 @@ typedef struct {
     * that has no legal region left at all leaves RA through it (a
     * jmp_buf *), see find_best_region_to_evict(). */
    void *ra_abort;
+   /* nir_alu_instr * (bcsel) already folded onto packed raw word(s) before
+    * AGX3 normflt/unpack in agx_emit_load(). */
+   struct set *folded_norm_bcsels;
 } agx_context;
 
 static inline void
@@ -1461,7 +1471,22 @@ void agx_opt_promote_constants(agx_context *ctx);
 void agx_opt_promote_m5_float_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
-void agx_hoist_loads(agx_context *ctx);
+#define AGX_HOIST_WINDOW 64
+bool agx_hoist_loads(agx_context *ctx);
+
+/* A refused compile does not report its hoist distance. Only a successful
+ * compile with no loads moved proves the unhoisted schedule is redundant.
+ */
+static inline bool
+agx_needs_unhoisted_trial(unsigned window, bool compiled, unsigned max_dist)
+{
+   return window != 0 && (!compiled || max_dist != 0);
+}
+
+bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
+                                 int64_t *end_out, unsigned *total_shift_out);
+bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
+bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
@@ -1541,8 +1566,7 @@ agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding) &&
-          !ctx->key->dev.emit_agx3d && I->op == AGX_OPCODE_SPLIT &&
-          I->src[0].kill;
+          I->op == AGX_OPCODE_SPLIT && I->src[0].kill;
 }
 
 bool agx_remat_high_pressure_chains(agx_context *ctx);
@@ -1796,6 +1820,9 @@ void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
                           bool agx3c,
                           const nir_opt_peephole_select_options *flatten);
+bool agx_nir_opt_preamble_ex(nir_shader *s, unsigned *sizes, bool g17p,
+                             bool agx3c, bool agx3d,
+                             const nir_opt_peephole_select_options *flatten);
 bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);
 bool agx_nir_cancel_preamble_fneg(nir_shader *s, unsigned reserved);
 bool agx_nir_remove_unused_preamble_exports(nir_shader *s, unsigned reserved);
@@ -1813,8 +1840,9 @@ bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserv
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
-                                         bool load_bases, bool branch_flags,
-                                         bool select_flags);
+                                         bool load_bases, bool store_bases,
+                                         bool branch_flags, bool select_flags,
+                                         bool reg_cmp_flags);
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);
@@ -1823,6 +1851,7 @@ bool agx_should_place_preamble_bases_low(const nir_shader *nir,
                                          bool form_preamble,
                                          unsigned push_count);
 agx_block *agx_reconverged_mrt_tail(agx_context *ctx);
+bool agx_nir_opt_bitmask_to_ubfe(nir_shader *shader);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);
 bool agx_nir_lower_shared_bitsize(nir_shader *shader, bool element_indices);

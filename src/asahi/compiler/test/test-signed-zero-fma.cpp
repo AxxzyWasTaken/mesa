@@ -415,9 +415,10 @@ TEST(SignedZeroFMA, AGX3CHalfOperandsAfterTwoLegalizations)
    }
 }
 
-/* G18G compiles as AGX3C and re-encodes as agx3d; it keeps its own half
- * widening: a 32-bit FFMA's plain half operands are widened even when two
- * FFMAs read them, and a 16-bit FFMA is left as it is. */
+/* G18G compiles as AGX3C and re-encodes as agx3d; unmodified all-scalar-GPR
+ * 32-bit FFMAs keep their plain half operands native (agx3_falu_fma_mod_runtime
+ * encodes independent per-operand f16/f32 widths), and a 16-bit FFMA is left
+ * as it is. */
 TEST(SignedZeroFMA, G18GKeepsItsHalfWidening)
 {
    for (unsigned dest_size : {32u, 16u}) {
@@ -439,9 +440,7 @@ TEST(SignedZeroFMA, G18GKeepsItsHalfWidening)
       }
       agx_lower_agx3_fma_sources(b->shader);
       for (unsigned f = 0; f < 2; ++f) {
-         EXPECT_EQ(F[f]->src[0].size,
-                   dest_size == 32 ? AGX_SIZE_32 : AGX_SIZE_16)
-            << f;
+         EXPECT_EQ(F[f]->src[0].size, AGX_SIZE_16) << f;
       }
       ralloc_free(mem);
    }
