@@ -250,7 +250,14 @@ hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
 
    if (gsi) {
-      const struct libagx_gs_setup_indirect_job job = {
+      struct libagx_gs_setup_indirect_job *job = util_dynarray_grow(
+         &batch->setup_jobs, struct libagx_gs_setup_indirect_job, 1);
+      if (unlikely(job == NULL)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+
+      *job = (struct libagx_gs_setup_indirect_job){
          .index_buffer = gsi->index_buffer,
          .draw = gsi->draw,
          .vp = gsi->vp,
@@ -264,7 +271,6 @@ hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
          .max_indices = gsi->max_indices,
          .shape = gsi->shape,
       };
-      util_dynarray_append(&batch->setup_jobs, job);
    }
 
    hk_gs_batch_dispatch_shader(cmd, batch, HK_GS_STAGE_VS, vs, grid_vs, wg, m5);
