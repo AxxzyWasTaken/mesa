@@ -1534,23 +1534,14 @@ check_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
    unsigned byte_size = bit_size / 8;
    unsigned load_size = byte_size * intr->num_components;
 
-   /* Try to bounds check in terms of elements */
-   nir_scalar offset_s = nir_scalar_resolved(offset, 0);
-   if (is_op(offset_s, nir_op_amul)) {
-      nir_scalar srcs[] = {nir_scalar_chase_alu_src(offset_s, 0),
-                           nir_scalar_chase_alu_src(offset_s, 1)};
-      unsigned i = nir_scalar_is_const(srcs[0]) ? 1 : 0;
-      if (nir_scalar_is_const(srcs[1 - i]) &&
-          nir_scalar_as_uint(srcs[1 - i]) == load_size) {
-
-         nir_def *index = nir_mov_scalar(b, srcs[i]);
-         return nir_ult(b, index, nir_udiv_imm(b, bound, load_size));
-      }
-   }
-
    /* Byte offsets below bound - (size - 1) fit the whole load. The
     * saturating subtraction rejects every offset when the bound is smaller
     * than the load. Loads of the same width can share the adjusted bound.
+    *
+    * Do not shortcut amul(index, load_size) to index < bound / load_size:
+    * 32-bit SSBO byte offsets wrap mod 2^32 (e.g. index = 0x80000008,
+    * stride = 4 wraps to offset 32), which must stay in-bounds when
+    * offset < bound - (load_size - 1).
     */
    if (offset->bit_size == 32 && bound->bit_size == 32)
       return nir_ult(b, offset,
@@ -3596,22 +3587,26 @@ bounded_descriptor_always_valid(nir_def *base, nir_def *bound);
  * for bounded global addressing or whose offsets only became adjacent after CSE
  * and algebraic optimization.
  *
- * Fault-safety without soft faults (100% branchless):
+ * Fault-safety without soft faults:
  * - Unbounded loads: emit one vector load at base + u2u64(x).
  * - Bounded loads where only nullDescriptor requires bounds checking
  *   (robustness == DISABLED): check whole_valid = (x < usub_sat(bound, total_B - 1))
  *   once and redirect out-of-bounds loads to AGX_ZERO_PAGE_ADDRESS. Every byte
  *   read on the valid path lies strictly in [base, base + bound).
- * - Bounded loads under robustBufferAccess / robustBufferAccess2: without soft
- *   faults we enforce minStorageBufferOffsetAlignment = 16 and
- *   minUniformBufferOffsetAlignment = 64, and every buffer BO is mapped in
- *   16 KiB UAT pages. When total_B is a power of two <= 16 and x is statically
- *   proven aligned to total_B (whenever x < bound), [base + x, base + x + total_B)
- *   lies wholly within one mapped 16 KiB page. We check any_valid = (x < bound)
- *   once, redirect OOB to AGX_ZERO_PAGE_ADDRESS, and mask each element
- *   branchlessly against rem = usub_sat(bound, x). Non-page-aligned runs are
- *   trimmed to the largest page-safe power-of-two width (or left scalar), so no
- *   merged load can ever cross an unmapped page.
+ * - Bounded loads under robustBufferAccess / robustBufferAccess2:
+ *   minStorageBufferOffsetAlignment = 4 and minUniformBufferOffsetAlignment = 64,
+ *   and on !soft_fault every non-USC BO and buffer VA maps dev->zero_bo
+ *   read-only over its trailing dev->guard_size (16 KiB) guard page (both RW
+ *   and +sparse_ro_offset views). When total_B is a power of two <= 16 and x
+ *   is statically proven aligned to total_B (whenever x < bound), any
+ *   partial-OOB access starting at x < bound extends at most 15 B past the
+ *   buffer into mapped memory (the next bytes of the BO or the mapped zero
+ *   guard page) and cannot fault. We check any_valid = (x < bound) once,
+ *   redirect fully OOB loads to AGX_ZERO_PAGE_ADDRESS, and mask each element
+ *   branchlessly against rem = usub_sat(bound, x), with zero control flow and
+ *   ACCESS_CAN_SPECULATE preserved.
+ *   Non-aligned runs are trimmed to the largest aligned power-of-two width (or
+ *   left scalar) to avoid control-flow bloat in inner loops.
  */
 static struct m5_bounded_offset
 g16_bounded_offset(nir_scalar s, unsigned depth, nir_def **unsat_base_out,
@@ -10603,6 +10598,17 @@ has_custom_border(nir_builder *b, nir_tex_instr *tex)
                                   1, nir_type_bool1, false, false);
 }
 
+static nir_def *
+has_custom_border_alt(nir_builder *b, nir_tex_instr *tex)
+{
+   nir_def *alt = nir_build_texture_query(
+      b, tex, nir_texop_has_custom_border_color_agx, 1, nir_type_bool1, false,
+      false);
+   nir_instr_as_tex(nir_def_instr(alt))->backend_flags |=
+      HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+   return alt;
+}
+
 static nir_deref_instr *
 hk_tex_sampler_deref(const nir_tex_instr *tex)
 {
@@ -10883,7 +10889,8 @@ hk_find_dom_has_custom(const struct util_dynarray *dom_cache,
 static bool
 hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
                                const struct lower_ycbcr_state *layouts,
-                               struct util_dynarray *dom_cache)
+                               struct util_dynarray *dom_cache,
+                               bool g17p_alt_clamp1)
 {
    bool progress = false;
 
@@ -10892,23 +10899,23 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(cf);
          const unsigned saved = dom_cache->size;
-         progress |= hk_lower_custom_border_cf_list(b, &nif->then_list, layouts,
-                                                    dom_cache);
+         progress |= hk_lower_custom_border_cf_list(
+            b, &nif->then_list, layouts, dom_cache, g17p_alt_clamp1);
          dom_cache->size = saved;
-         progress |= hk_lower_custom_border_cf_list(b, &nif->else_list, layouts,
-                                                    dom_cache);
+         progress |= hk_lower_custom_border_cf_list(
+            b, &nif->else_list, layouts, dom_cache, g17p_alt_clamp1);
          dom_cache->size = saved;
          break;
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(cf);
          const unsigned saved = dom_cache->size;
-         progress |= hk_lower_custom_border_cf_list(b, &loop->body, layouts,
-                                                    dom_cache);
+         progress |= hk_lower_custom_border_cf_list(
+            b, &loop->body, layouts, dom_cache, g17p_alt_clamp1);
          dom_cache->size = saved;
          if (nir_loop_has_continue_construct(loop)) {
             progress |= hk_lower_custom_border_cf_list(
-               b, &loop->continue_list, layouts, dom_cache);
+               b, &loop->continue_list, layouts, dom_cache, g17p_alt_clamp1);
             dom_cache->size = saved;
          }
          break;
@@ -10986,6 +10993,31 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
 
             b->cursor = nir_after_instr(&group[count - 1]->instr);
             nir_if *nif = nir_push_if(b, has_custom);
+            nir_def *clamp_to_1_border[HK_BORDER_COALESCE_MAX];
+            for (unsigned i = 0; i < count; ++i)
+               clamp_to_1_border[i] = orig[i];
+            if (g17p_alt_clamp1) {
+               /* A deferred G17P FLOAT_OPAQUE_BLACK standalone sampler keeps
+                * native OPAQUE_BLACK in sampler_index for border-free shaders
+                * and stores its OPAQUE_WHITE clamp-to-1 heap index in
+                * lod_bias_fp16 / min_lod_fp16. Re-sample clamp-to-1 from that
+                * index when border emulation is live. */
+               nir_def *use_alt = has_custom_border_alt(b, group[0]);
+               nir_push_if(b, use_alt);
+               nir_def *alt_defs[HK_BORDER_COALESCE_MAX];
+               for (unsigned i = 0; i < count; ++i) {
+                  nir_instr *alt_instr =
+                     nir_instr_clone(b->shader, &group[i]->instr);
+                  nir_builder_instr_insert(b, alt_instr);
+                  nir_tex_instr *tex_alt = nir_instr_as_tex(alt_instr);
+                  tex_alt->backend_flags |= HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+                  alt_defs[i] = &tex_alt->def;
+               }
+               nir_pop_if(b, NULL);
+               for (unsigned i = 0; i < count; ++i)
+                  clamp_to_1_border[i] = nir_if_phi(b, alt_defs[i], orig[i]);
+            }
+
             nir_def *replaced[HK_BORDER_COALESCE_MAX];
             for (unsigned i = 0; i < count; ++i) {
                nir_tex_instr *tex = group[i];
@@ -11017,15 +11049,17 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
                    *
                    * Linear filtering is linear (duh), so lerping is compatible.
                    */
-                  replaced[i] = nir_flrp(b, clamp_to_0, orig[i], border);
+                  replaced[i] =
+                     nir_flrp(b, clamp_to_0, clamp_to_1_border[i], border);
                   b->shader->info.flrp_lowered = false;
                } else {
                   /* For integers, just select componentwise since there is no
                    * linear filtering. Gathers also use this path since they are
                    * unfiltered in each component.
                    */
-                  replaced[i] = nir_bcsel(
-                     b, nir_ieq(b, clamp_to_0, orig[i]), clamp_to_0, border);
+                  replaced[i] =
+                     nir_bcsel(b, nir_ieq(b, clamp_to_0, clamp_to_1_border[i]),
+                               clamp_to_0, border);
                }
             }
             nir_pop_if(b, nif);
@@ -11050,7 +11084,8 @@ hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
 
 static bool
 agx_nir_lower_custom_border(nir_shader *nir,
-                            const struct lower_ycbcr_state *layouts)
+                            const struct lower_ycbcr_state *layouts,
+                            bool g17p_alt_clamp1)
 {
    bool progress = false;
 
@@ -11058,7 +11093,7 @@ agx_nir_lower_custom_border(nir_shader *nir,
       nir_builder b = nir_builder_create(impl);
       struct util_dynarray dom_cache = UTIL_DYNARRAY_INIT;
       bool impl_progress = hk_lower_custom_border_cf_list(
-         &b, &impl->body, layouts, &dom_cache);
+         &b, &impl->body, layouts, &dom_cache, g17p_alt_clamp1);
       util_dynarray_fini(&dom_cache);
       progress |= nir_progress(impl_progress, impl, nir_metadata_none);
    }
@@ -11086,8 +11121,11 @@ hk_is_border_emulation_if(nir_if *nif, nir_tex_instr *tex_0,
 
    nir_scalar mask = nir_scalar_chase_alu_src(index, 1);
    nir_scalar c = nir_scalar_chase_alu_src(index, 0);
+   const uint32_t expected_mask =
+      descriptor_generation == 9 ? HK_BORDER_INDEX_MASK
+                                 : HK_BORDER_IS_INT_BIT - 1;
    if (!nir_scalar_is_const(mask) ||
-       nir_scalar_as_uint(mask) != HK_BORDER_IS_INT_BIT - 1)
+       nir_scalar_as_uint(mask) != expected_mask)
       return false;
 
    nir_scalar cond =
@@ -12818,7 +12856,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          }
       }
       bool lowered_border = false;
-      NIR_PASS(lowered_border, nir, agx_nir_lower_custom_border, &layouts);
+      NIR_PASS(lowered_border, nir, agx_nir_lower_custom_border, &layouts,
+               agx_chip_native_agx3(dev->dev.chip));
       if (lowered_border) {
          NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
          lowered_complex = true;
@@ -24771,7 +24810,7 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
    if (!part || !part->binary || !part->info.binary_size ||
        part->info.preamble_offset > part->info.binary_size ||
        part->info.preamble_size > part->info.binary_size - part->info.preamble_offset ||
-       !agx_chip_g17_m5(dev->dev.chip) ||
+       !agx_chip_native_or_m5(dev->dev.chip) ||
        !hk_g17p_native_cprog_qualified(&part->info))
       return NULL;
 

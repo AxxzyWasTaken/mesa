@@ -289,6 +289,59 @@ test_root_reads(void)
    CHECK(root_cs_reads_group_count(packed_offset, bg_B, 4));
 }
 
+static bool
+eval_check_in_bounds_amul(uint32_t index, uint32_t stride, uint32_t bound)
+{
+   nir_builder b = make_shader("check-in-bounds-wrap");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *offset = nir_amul(&b, nir_imm_int(&b, index),
+                              nir_imm_int(&b, stride));
+   nir_def *v = nir_load_global_bounded(&b, 1, 32, base, offset,
+                                        nir_imm_int(&b, bound), .align_mul = 4);
+   nir_intrinsic_instr *bounded = nir_def_as_intrinsic(v);
+   nir_def *in_bounds = check_in_bounds(&b, bounded);
+   nir_store_global(&b, nir_b2i32(&b, in_bounds),
+                    nir_load_preamble(&b, 1, 64, .base = 8), .align_mul = 4);
+   nir_instr_remove(&bounded->instr);
+   nir_validate_shader(b.shader, "check-in-bounds-wrap setup");
+
+   nir_opt_constant_folding(b.shader);
+   nir_validate_shader(b.shader, "check-in-bounds-wrap folded");
+
+   bool found = false;
+   uint32_t result = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+         if (st->intrinsic != nir_intrinsic_store_global)
+            continue;
+         CHECK(!found);
+         found = true;
+         CHECK(nir_src_is_const(st->src[0]));
+         result = nir_src_as_uint(st->src[0]);
+      }
+   }
+   CHECK(found);
+   ralloc_free(b.shader);
+   return result != 0;
+}
+
+static void
+test_check_in_bounds_wrap(void)
+{
+   /* 0x80000008 * 4 wraps mod 2^32 to byte offset 32, which is in-bounds of
+    * a 4096-byte SSBO for a 4-byte load. */
+   CHECK(eval_check_in_bounds_amul(0x80000008u, 4, 4096));
+   /* 0x800003ff * 4 wraps to 4092 (last valid 4-byte load in 4096 bytes). */
+   CHECK(eval_check_in_bounds_amul(0x800003ffu, 4, 4096));
+   /* 0x80000400 * 4 wraps to 4096 (out-of-bounds). */
+   CHECK(!eval_check_in_bounds_amul(0x80000400u, 4, 4096));
+   /* Bound smaller than load_size must always reject. */
+   CHECK(!eval_check_in_bounds_amul(0u, 4, 2));
+}
+
 int
 main(void)
 {
@@ -296,6 +349,7 @@ main(void)
    test_bounded_descriptor_pack();
    test_pbe_record();
    test_root_reads();
+   test_check_in_bounds_wrap();
    glsl_type_singleton_decref();
    printf("hk_scalar_chase: PASS\n");
    return 0;
