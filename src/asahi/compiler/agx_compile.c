@@ -6903,6 +6903,60 @@ agx3c_apply_f16_sign_mods(agx_builder *b, agx_index src)
    return src;
 }
 
+/* AGX3 HMUL encodes register/minifloat (unsaturated, plain operands only) and
+ * register/register (optional .abs on AGX3B and M5 including saturating,
+ * unsaturated-only .abs on G18G; never .neg). Fold modifiers into minifloat
+ * immediates, materialize immediates that cannot stay inline, and lower any
+ * .neg (or saturating G18G .abs) to exact binary16 sign-bit ops while keeping
+ * supported .abs modifiers native. */
+static bool
+agx3_legalize_hmul(agx_context *ctx, agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_HMUL || I->nr_dests != 1 || I->nr_srcs != 2 ||
+       I->dest[0].size != AGX_SIZE_16)
+      return false;
+
+   const bool g18g = ctx->key->dev.emit_agx3d;
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   bool progress = false;
+
+   /* Lower register modifiers that no HMUL form encodes (.neg on any AGX3,
+    * and saturating .abs on G18G) first, so an unsaturated register/minifloat
+    * HMUL whose only modifier was .neg keeps its inline minifloat. */
+   for (unsigned s = 0; s < 2; ++s) {
+      if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
+          I->src[s].size != AGX_SIZE_16)
+         continue;
+      if (I->src[s].neg || (g18g && I->saturate && I->src[s].abs)) {
+         I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
+         progress = true;
+      }
+   }
+
+   for (unsigned s = 0; s < 2; ++s) {
+      if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+         continue;
+      if (I->src[s].abs) {
+         I->src[s].value &= 0x7f;
+         I->src[s].abs = false;
+         progress = true;
+      }
+      if (I->src[s].neg) {
+         I->src[s].value ^= 0x80;
+         I->src[s].neg = false;
+         progress = true;
+      }
+      const agx_index other = I->src[s ^ 1];
+      if (I->saturate || other.type == AGX_INDEX_IMMEDIATE ||
+          other.abs || other.neg) {
+         I->src[s] = agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_16);
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
 static agx_index
 agx3c_widen_f16_to_f32(agx_builder *b, agx_index src)
 {
@@ -7292,37 +7346,8 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
       /* HMUL encodes register/minifloat (unsat, plain) and register/register
        * (optional abs on M5 including saturating, unsat-only abs on G18G;
        * no neg). */
-      if (I->op == AGX_OPCODE_HMUL && I->nr_srcs == 2 &&
-          I->dest[0].size == AGX_SIZE_16) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
-               if (I->src[s].abs) {
-                  I->src[s].value &= 0x7f;
-                  I->src[s].abs = false;
-                  progress = true;
-               }
-               if (I->src[s].neg) {
-                  I->src[s].value ^= 0x80;
-                  I->src[s].neg = false;
-                  progress = true;
-               }
-               if (I->saturate || I->src[s ^ 1].type == AGX_INDEX_IMMEDIATE) {
-                  I->src[s] =
-                     agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_16);
-                  progress = true;
-               }
-            }
-         }
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                I->src[s].size != AGX_SIZE_16)
-               continue;
-            if (I->src[s].neg || (g18g && I->saturate && I->src[s].abs)) {
-               I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
-               progress = true;
-            }
-         }
+      if (I->op == AGX_OPCODE_HMUL) {
+         progress |= agx3_legalize_hmul(ctx, I);
          continue;
       }
 
@@ -8625,32 +8650,14 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->src[0].type != AGX_INDEX_IMMEDIATE &&
          I->src[1].type != AGX_INDEX_IMMEDIATE;
 
-      /* A modified half multiplier beside a literal has no native form.
-       * Keep half multiplication and its rounding, but use two registers
-       * with the exact sign-bit operations shared by the half add/select. */
-      const bool half_mul =
-         agx_isa_is_agx3(ctx->key->dev.encoding) &&
-         I->op == AGX_OPCODE_HMUL && I->nr_srcs == 2 && !I->saturate &&
-         I->dest[0].size == AGX_SIZE_16 &&
-         ((I->src[0].type == AGX_INDEX_IMMEDIATE &&
-           I->src[1].size == AGX_SIZE_16 &&
-           (I->src[1].abs || I->src[1].neg)) ||
-          (I->src[1].type == AGX_INDEX_IMMEDIATE &&
-           I->src[0].size == AGX_SIZE_16 &&
-           (I->src[0].abs || I->src[0].neg)));
-      if (half_mul) {
-         const unsigned imm = I->src[0].type == AGX_INDEX_IMMEDIATE ? 0 : 1;
-         float value = agx_minifloat_decode(I->src[imm].value);
-         if (I->src[imm].abs)
-            value = fabsf(value);
-         if (I->src[imm].neg)
-            value = -value;
-         I->src[imm] = agx_mov_imm(&b, 16, _mesa_float_to_half(value));
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_HMUL) {
+         agx3_legalize_hmul(ctx, I);
+         continue;
       }
 
-      if (half_fsel || half_round || half_add || half_mul) {
-         const unsigned source_count = half_fsel ? 4
-                                       : half_add || half_mul ? 2 : 1;
+      if (half_fsel || half_round || half_add) {
+         const unsigned source_count = half_fsel ? 4 : half_add ? 2 : 1;
          for (unsigned s = 0; s < source_count; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].size != AGX_SIZE_16 ||

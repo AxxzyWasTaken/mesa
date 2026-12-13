@@ -13,6 +13,14 @@
       "description": "Two queues render partial areas of different array layers of one image at once."
     },
     {
+      "name": "layer-shared-secondary",
+      "tier": "strict",
+      "executable": "borealis-sync",
+      "args": ["--iterations", "300", "layer-shared-secondary"],
+      "timeout": 240,
+      "description": "Two queues execute shared secondary draws into separate layers and check both layers."
+    },
+    {
       "name": "same-image-ordered-halves",
       "tier": "strict",
       "executable": "borealis-sync",

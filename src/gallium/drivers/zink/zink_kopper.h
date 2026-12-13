@@ -168,6 +168,23 @@ zink_kopper_clip_present_rect(const struct pipe_box *box,
    out->layer = box->z > 0 ? (uint32_t)box->z : 0;
 }
 
+/* Keep the visible damage in input order. A clipped-out box would
+ * otherwise become a zero-sized VkRectLayerKHR at the origin.
+ */
+static inline unsigned
+zink_kopper_present_rects(const struct pipe_box *boxes, unsigned count,
+                          VkExtent2D extent, VkRectLayerKHR *rects)
+{
+   unsigned written = 0;
+   for (unsigned i = 0; i < count; i++) {
+      VkRectLayerKHR *rect = &rects[written];
+      zink_kopper_clip_present_rect(&boxes[i], extent.width, extent.height, rect);
+      if (rect->extent.width && rect->extent.height)
+         written++;
+   }
+   return written;
+}
+
 static inline void
 zink_clamp_render_area_to_extent(VkRect2D *area, uint32_t width, uint32_t height)
 {
