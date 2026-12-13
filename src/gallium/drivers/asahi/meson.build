@@ -1140,4 +1140,31 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+
+  asahi_shade_model_uvs_test = executable(
+    'asahi-shade-model-uvs',
+    files('tests/test-agx-shade-model-uvs.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g13g', 'g17p', 'g17s', 'g18g']
+    test(
+      'asahi-' + chip + '-shade-model-uvs',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_shade_model_uvs_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
 endif
