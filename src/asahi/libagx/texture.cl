@@ -508,7 +508,7 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
     * into the preamble instead of splitting control flow around each texel
     * fetch. Every field read below lies in the same 32-byte descriptor.
     */
-   const bool is_null = d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS;
+   const bool is_null = (d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -550,7 +550,7 @@ libagx_texture_samples_gen9(constant struct agx_texture_gen9_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
    /* As above */
-   return (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS) ? 0u : (2u << d.samples);
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS)) ? 0u : (2u << d.samples);
 }
 
 /* Gen10 widens the dimensions and moves the sample field. Decode the
@@ -566,7 +566,7 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
     */
-   const bool is_null = d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS;
+   const bool is_null = (d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -613,7 +613,7 @@ libagx_texture_samples_gen10(constant struct agx_texture_gen10_packed *ptr)
       d.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
       d.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
    const uint samples = multisampled ? (2u << d.samples) : 1u;
-   return (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS) ? 0u : samples;
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS)) ? 0u : samples;
 }
 
 uint
@@ -621,7 +621,7 @@ libagx_texture_levels_gen10(constant struct agx_texture_gen10_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
 
-   return (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS)
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS))
              ? 0u
              : ((d.last_level - d.first_level) + 1u);
 }
@@ -642,7 +642,7 @@ libagx_texture_levels_gen9(constant struct agx_texture_gen9_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
-   return (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS)
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS))
              ? 0u
              : ((d.last_level - d.first_level) + 1u);
 }
