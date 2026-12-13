@@ -4422,6 +4422,46 @@ test_color_att_only_barrier_narrowing(void)
         r2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
    }
 
+   /* Full writes via shifted bindings. The last page of one plane can
+    * alias the first page of the next even though the image starts differ.
+    * A neighboring plane that only touches the end is disjoint.
+    */
+   const struct {
+      uint64_t start, end;
+      bool ordered, wait;
+   } bindings[] = {
+      {0x1fc000, 0x2fc000, true, true},
+      {0x004000, 0x104000, true, true},
+      {0x140000, 0x180000, true, true},
+      {0x200000, 0x300000, true, false},
+      {0x200000, 0x300000, false, true},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bindings); ++i) {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = bindings[i].ordered;
+      q->sync.load_hazard_frag = bindings[i].ordered;
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img1_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, 0x100000, 0x200000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *producer = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va(cmd, &img2_obj, 0, 0, 1, 256, 128, area_full,
+                                false, false, true, bindings[i].start,
+                                bindings[i].end);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *consumer = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("shifted attachment bindings resolve", submit(q, cmd));
+      T("only adjacent planes with ordered fragments can skip the wait",
+        producer->sync.resolved.index == 1 &&
+        (bindings[i].wait ? consumer->sync.resolved.barrier[HK_SYNC_VDM] == 1
+                          : waits_on_nothing(consumer, HK_SYNC_VDM)));
+   }
+
    /* 5. Inexact footprints (producer or consumer): MUST wait. */
    {
       struct hk_queue *q = new_queue(true);
