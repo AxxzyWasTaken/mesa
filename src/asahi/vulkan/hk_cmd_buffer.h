@@ -3759,6 +3759,20 @@ struct hk_copy_pending {
    bool qcopy_dst_untracked;
 };
 
+struct hk_qcopy_dst_capture {
+   bool active;
+   const struct hk_cs *cdm, *vdm;
+   uint32_t before_seq, stop_seq;
+   uint32_t cdm_cmds, vdm_cmds;
+   size_t imm_size;
+};
+
+struct hk_qcopy_dst_capture
+hk_qcopy_dst_capture_begin(struct hk_cmd_buffer *cmd, bool active);
+void hk_qcopy_dst_capture_note(struct hk_cmd_buffer *cmd,
+                               const struct hk_qcopy_dst_capture *cap,
+                               uint64_t addr, uint64_t size, bool untracked);
+
 struct hk_image;
 bool hk_copy_image_to_buffer_region_size(const struct hk_image *src_image,
                                          const VkBufferImageCopy2 *region,

@@ -4828,6 +4828,97 @@ test_usc_inval_elision(void)
    }
 }
 
+/* Use the same resolver and strip mask as the all-host queue bypass. */
+static void
+submit_host_copy(struct hk_queue *q, struct hk_cmd_buffer *cmd)
+{
+   const bool strip = true;
+   bool raised = false;
+   uint32_t cdm = 1;
+   const uint64_t base = q->sync.submitted[HK_SYNC_CDM];
+   T("reserve host copy scratch", hk_sync_prepare_host_qcopies(q, 1, cdm));
+   T("resolve all-host copy",
+     hk_sync_resolve_host_qcopies(q, &cmd, 1, false, false, 0, &cdm, 1, &strip,
+                                  1, &raised));
+   T("host copy consumes no GPU ordinal",
+     !cdm && q->sync.submitted[HK_SYNC_CDM] == base);
+   util_dynarray_fini(&q->sync_resolved);
+   util_dynarray_fini(&q->qcopy_remap);
+}
+
+static void
+test_host_copy_tails(void)
+{
+   struct hk_image image = {0};
+   image.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   image.plane_count = 1;
+   image.planes[0].addr = 0x20000000;
+   const uint64_t bloom = hk_image_att_bloom(&image.vk);
+   const VkImageMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      .image = hk_image_to_handle(&image),
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &barrier,
+   };
+
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *producer = new_cmd();
+   add(producer, true);
+   q->drm.timeline_value = 1;
+   T("submit compute image writer", submit(q, producer));
+
+   struct hk_cmd_buffer *copy = new_cmd();
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(copy, HK_SYNC_QUERY_SCOPE, NULL, dep);
+   copy->sync.kind_override = HK_SYNC_ALL;
+   hk_sync_apply_dep(copy, add(copy, true), dep);
+   hk_sync_pipeline_barrier_info(copy, &info, true);
+   submit_host_copy(q, copy);
+   T("host copy preserves compute image barrier and bloom",
+     q->sync.tail[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_CDM] == 1 &&
+     q->sync.tail_cdm_img_bloom == bloom && bloom && bloom != UINT64_MAX);
+   T("retirement still names the actual GPU command",
+     q->sync.retired_count == 1 && q->sync.retired[0].ord[HK_SYNC_CDM] == 1);
+
+   struct hk_cmd_buffer *reader = new_cmd();
+   struct hk_cs *render = add(reader, false);
+   hk_sync_vertex_images_bloom(reader, render, bloom);
+   T("matching vertex read waits for the compute image writer",
+     submit(q, reader) && render->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+   /* Isolate the XFER carry: no direct graphics source on the copy. */
+   q = new_queue(true);
+   producer = new_cmd();
+   add(producer, false);
+   hk_sync_barrier(producer, HK_SYNC_GFX, HK_SYNC_XFER);
+   const unsigned xfer = util_logbase2(HK_SYNC_XFER);
+   const unsigned compute = util_logbase2(HK_SYNC_COMPUTE);
+   T("GFX raises only the transfer tail",
+     submit(q, producer) && q->sync.tail[xfer][HK_SYNC_VDM] == 1 &&
+     !q->sync.last_absolute[xfer][HK_SYNC_VDM] &&
+     !q->sync.tail[compute][HK_SYNC_VDM]);
+
+   copy = new_cmd();
+   copy->sync.kind_override = HK_SYNC_XFER;
+   struct hk_cs *transfer = add(copy, true);
+   hk_sync_barrier(copy, HK_SYNC_XFER, HK_SYNC_COMPUTE);
+   T("transfer barrier cuts at the copy",
+     copy->sync.req[compute][HK_SYNC_CDM].cut == transfer);
+   submit_host_copy(q, copy);
+   T("removed transfer forwards the VDM carry",
+     q->sync.tail[compute][HK_SYNC_VDM] == 1 &&
+     !q->sync.tail[compute][HK_SYNC_CDM]);
+   reader = new_cmd();
+   struct hk_cs *dispatch = add(reader, true);
+   T("later compute waits for the original render",
+     submit(q, reader) && dispatch->sync.resolved.prior[HK_SYNC_VDM] == 1);
+}
+
 int
 main(void)
 {
@@ -4836,6 +4927,7 @@ main(void)
    if (!test_context)
       return EXIT_FAILURE;
    test_submit_stream_count();
+   test_host_copy_tails();
    test_retired_history();
    test_precise_tile_evictions();
    test_direct_single_footprints();

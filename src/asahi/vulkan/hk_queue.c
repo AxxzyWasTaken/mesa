@@ -4372,7 +4372,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    uint32_t host_alias_gen = 0;
    if (dev->host_qcopy_enabled && has_host_qcopy_candidates && !bound &&
        !flush_sstt && !any_uses_events && queue->sync.exact_prior &&
-       !queue->sync.serialize && !hk_device_has_active_events(dev)) {
+       !queue->sync.serialize && !hk_device_has_active_events(dev) &&
+       hk_sync_prepare_host_qcopies(queue, stream_count,
+                                    sq_count[HK_SYNC_CDM])) {
       if (unlikely(stream_count > ARRAY_SIZE(strip_mask_stack))) {
          strip_mask_heap =
             malloc(stream_count * (sizeof(*strip_mask_heap) + sizeof(uint8_t)));
@@ -4435,35 +4437,14 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             struct hk_cmd_buffer *const *cmds =
                (struct hk_cmd_buffer *const *)submit->command_buffers;
             bool tail_raised = false;
-            for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
-               if (list_is_empty(&cmds[i]->control_streams)) {
-                  if (cmds[i]->sync.epoch != 0) {
-                     bool cb_tail = false;
-                     if (!hk_sync_resolve_submit_ex(queue, &cmds[i], 1, false,
-                                                    false, 0, NULL, &cb_tail)) {
-                        hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
-                        free(strip_mask_heap);
-                        return vk_device_set_lost(
-                           &dev->vk, "Borealis command ordinal overflow");
-                     }
-                     tail_raised |= cb_tail;
-                  }
-               } else {
-                  for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-                     for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
-                        const uint8_t prior = cmds[i]->sync.req[k][sq].prior;
-                        if (!prior)
-                           continue;
-                        uint64_t v = queue->sync.tail[k][sq];
-                        u_foreach_bit(sk, prior)
-                           v = MAX2(v, queue->sync.last_absolute[sk][sq]);
-                        if (v > queue->sync.tail[k][sq]) {
-                           queue->sync.tail[k][sq] = v;
-                           tail_raised = true;
-                        }
-                     }
-                  }
-               }
+            if (!hk_sync_resolve_host_qcopies(
+                   queue, cmds, submit->command_buffer_count, false, false, 0,
+                   &sq_count[HK_SYNC_CDM], stream_count, strip_mask,
+                   stripped_qcopy, &tail_raised)) {
+               hk_host_qcopy_cancel_unarmed(dev, queue, empty_job);
+               free(strip_mask_heap);
+               return vk_device_set_lost(&dev->vk,
+                                         "Borealis sync resolution failed");
             }
             if (tail_raised) {
                uint64_t sq_pt = MAX2(queue->drm.last_sq_point[HK_SYNC_VDM],
@@ -4734,7 +4715,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
        stripped_qcopy > 0 ||
        (((const struct hk_cmd_buffer *)submit->command_buffers[0])->usage_flags &
         VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
-   if (need_resolved &&
+   if (need_resolved && !stripped_qcopy &&
        !util_dynarray_resize(&queue->sync_resolved, struct hk_sync_resolved,
                              resolved_count)) {
       if (host_job)
@@ -5033,7 +5014,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                             "pending_timeline=%u signals=%u commands=%u",
                             submit->wait_count, timeline, pending,
                             pending_timeline, submit->signal_count,
-                            command_count);
+                            post_strip_command_count);
    }
 
    /* Now setup the command structs */
@@ -5108,25 +5089,22 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    if (may_refuse)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
-   const bool sync_ok = !resolve || hk_sync_resolve_submit_ex(queue,
-                          (struct hk_cmd_buffer *const *)submit->command_buffers,
-                          submit->command_buffer_count, prepend_cdm,
-                          chain_first, completed,
-                          need_resolved ? queue->sync_resolved.data : NULL,
-                          &tail_raised);
-   unsigned emitted_command_count = command_count;
-   if (sync_ok && resolve && stripped_qcopy > 0) {
-      const unsigned actually_stripped = hk_sync_strip_host_qcopies(
-         &queue->sync, (struct hk_cmd_buffer *const *)submit->command_buffers,
-         submit->command_buffer_count, prepend_cdm, prior_base,
-         &sq_count[HK_SYNC_CDM], queue->sync_resolved.data, resolved_count,
-         strip_mask);
-      assert(actually_stripped == stripped_qcopy);
-      emitted_command_count -= actually_stripped;
-      if (unlikely(anatomy)) {
+   struct hk_cmd_buffer *const *cmds =
+      (struct hk_cmd_buffer *const *)submit->command_buffers;
+   bool sync_ok;
+   if (stripped_qcopy) {
+      sync_ok = hk_sync_resolve_host_qcopies(
+         queue, cmds, submit->command_buffer_count, prepend_cdm, chain_first,
+         completed, &sq_count[HK_SYNC_CDM], resolved_count, strip_mask,
+         stripped_qcopy, &tail_raised);
+      if (sync_ok && unlikely(anatomy))
          hk_frame_anatomy_note(dev, "host qcopy stripped=%u ops=%u",
-                               actually_stripped, host_op_count);
-      }
+                               stripped_qcopy, host_op_count);
+   } else {
+      sync_ok = !resolve || hk_sync_resolve_submit_ex(
+         queue, cmds, submit->command_buffer_count, prepend_cdm, chain_first,
+         completed, need_resolved ? queue->sync_resolved.data : NULL,
+         &tail_raised);
    }
    if (may_refuse)
       hk_sync_queue_undo_end(&queue->sync);
@@ -5141,7 +5119,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
       free(strip_mask_heap);
       free(syncs_heap);
-      return vk_device_set_lost(&dev->vk, "Borealis command ordinal overflow");
+      return vk_device_set_lost(&dev->vk, "Borealis sync resolution failed");
    }
 
    /* The deferred host flush follows the first scopes of the dependencies
@@ -6008,7 +5986,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool refused = false;
    const bool target_async = sib_target ? queue->sib.async_submit[sib_target]
                                         : queue->drm.async_submit;
-   if (emitted_command_count <= max_commands_per_submit(dev)) {
+   if (post_strip_command_count <= max_commands_per_submit(dev)) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
       assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
@@ -6050,7 +6028,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       }
    } else {
       result = queue_submit_looped(dev, queue, &submit_ioctl, sync_cap,
-                                   emitted_command_count,
+                                   post_strip_command_count,
                                    queue->drm.virt_ring_idx, kq_base,
                                    chunk_timelines, first_chunk_point, anatomy,
                                    pending, target_async,
@@ -13366,6 +13344,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    agx_bo_unreference(&dev->dev, queue->host_flush_bo);
    hk_pack_cache_fini(dev, queue);
    util_dynarray_fini(&queue->sync_resolved);
+   util_dynarray_fini(&queue->qcopy_remap);
    util_dynarray_fini(&queue->submit_payload);
    hk_queue_pack_free_packets(queue);
    hk_queue_rpack_free_packets(queue);

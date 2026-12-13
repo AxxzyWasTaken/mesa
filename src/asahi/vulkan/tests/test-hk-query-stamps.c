@@ -1709,6 +1709,80 @@ init_host_qcopy_test_cs(struct hk_cs *cs, struct hk_cmd_buffer *cmd,
    util_dynarray_append(&cs->host_qcopies, *op);
 }
 
+/* Fail each scratch allocation in turn, without affecting worker threads. */
+static _Thread_local unsigned fail_realloc;
+void *__real_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size);
+
+void *
+__wrap_realloc(void *ptr, size_t size)
+{
+   if (fail_realloc && --fail_realloc == 0)
+      return NULL;
+   return __real_realloc(ptr, size);
+}
+
+static void
+check_large_host_qcopy(struct hk_device *dev, const struct hk_host_qcopy_op *op)
+{
+   enum { count = 130, copy = 127 };
+   struct hk_cmd_buffer *cmd = alloc_test_cmdbuf(dev);
+   struct hk_cs *cs = calloc(count, sizeof(*cs));
+   assert(cs);
+   for (unsigned i = 0; i < count; ++i) {
+      if (i == copy) {
+         init_host_qcopy_test_cs(&cs[i], cmd, op, 5, false);
+      } else {
+         init_cdm_cs(&cs[i]);
+         list_addtail(&cs[i].node, &cmd->control_streams);
+      }
+      cmd->sync.kind_override = i == copy ? HK_SYNC_ALL : HK_SYNC_COMPUTE;
+      hk_sync_stream_created(cmd, &cs[i], &cmd->current_cs.cs, true);
+      if (i)
+         cs[i].sync.dep[HK_SYNC_CDM].cut = &cs[i - 1];
+   }
+
+   struct hk_queue q = {0};
+   q.sync.exact_prior = true;
+   fail_realloc = 1;
+   assert(!hk_sync_prepare_host_qcopies(&q, count, count));
+   assert(!fail_realloc && !q.qcopy_remap.data && !q.sync_resolved.data);
+   fail_realloc = 2;
+   assert(!hk_sync_prepare_host_qcopies(&q, count, count));
+   assert(!fail_realloc && q.qcopy_remap.data && !q.sync_resolved.data);
+   assert(!q.sync.submitted[HK_SYNC_CDM]);
+
+   /* Failed preflight leaves the full GPU path usable, with the copy in
+    * the prefix. A later successful submit must remove exactly one slot. */
+   assert(hk_sync_resolve_submit(&q, &cmd, 1, false, false, 0, NULL));
+   assert(q.sync.submitted[HK_SYNC_CDM] == count);
+   assert(cs[copy + 1].sync.resolved.barrier[HK_SYNC_CDM] == copy + 1);
+   assert(cs[count - 1].sync.resolved.barrier[HK_SYNC_CDM] == count - 1);
+
+   assert(hk_sync_prepare_host_qcopies(&q, count, count));
+   bool mask[count], raised;
+   unsigned ops;
+   const unsigned stripped =
+      hk_host_qcopy_select_streams(&cmd, 1, 5, mask, count, &ops);
+   assert(stripped == 1 && mask[copy] && ops == 1);
+   uint32_t cdm = count;
+   assert(hk_sync_resolve_host_qcopies(&q, &cmd, 1, false, false, 0, &cdm,
+                                       count, mask, stripped, &raised));
+   const struct hk_sync_resolved *res = q.sync_resolved.data;
+   assert(cdm == count - stripped);
+   assert(q.sync.submitted[HK_SYNC_CDM] == count + cdm);
+   assert(!res[copy].index && res[count - 1].index == cdm);
+   assert(res[copy + 1].barrier[HK_SYNC_CDM] == copy);
+   assert(res[count - 1].barrier[HK_SYNC_CDM] == cdm - 1);
+   util_dynarray_fini(&q.sync_resolved);
+   util_dynarray_fini(&q.qcopy_remap);
+   util_dynarray_fini(&cs[copy].query_access_ranges);
+   util_dynarray_fini(&cs[copy].host_qcopies);
+   util_dynarray_fini(&cs[copy].qcopy_dst_writes);
+   free(cs);
+   free(cmd);
+}
+
 static void
 check_host_qcopy(void)
 {
@@ -1882,6 +1956,8 @@ check_host_qcopy(void)
       .dst_size = 16,
    };
 
+   check_large_host_qcopy(&dev, &base_op);
+
    struct hk_cmd_buffer *cb_work = alloc_test_cmdbuf(&dev);
    struct hk_cs work_cs;
    init_cdm_cs(&work_cs);
@@ -1987,6 +2063,42 @@ check_host_qcopy(void)
           1);
    util_dynarray_fini(&after_cs.imm_writes);
    after_cs.sync.kind = HK_SYNC_COMPUTE;
+
+   /* A graphics fallback for a raw-address upload reads the same VA as
+    * the host copy writes. Exercise both selection and the conflict mask
+    * used when waiting for a previously submitted copy. */
+   {
+      struct hk_cmd_buffer *upload = alloc_test_cmdbuf(&dev);
+      struct hk_cmd_buffer *batch[] = {cb_hcopy, upload};
+      struct hk_qcopy_dst_capture cap =
+         hk_qcopy_dst_capture_begin(upload, true);
+      struct hk_cs gfx;
+      init_vdm_cs(&gfx);
+      list_addtail(&gfx.node, &upload->control_streams);
+      upload->current_cs.gfx = &gfx;
+      upload->sync.kind_override = HK_SYNC_XFER;
+      hk_sync_stream_created(upload, &gfx, &upload->current_cs.gfx, false);
+      gfx.stats.cmds++;
+      hk_qcopy_dst_capture_note(upload, &cap, base_op.dst_va + 8, 8, false);
+      assert(hk_host_qcopy_select_streams_ex(
+                batch, 2, 5, strip_mask, fb_reasons, 2, &op_cnt) == 0);
+      assert(!strip_mask[0] && fb_reasons[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      assert(hk_host_qcopy_ops_conflict_mask(&base_op, 1, 5, 5, &upload, 1,
+                                             NULL, 0) ==
+             HK_HOST_QCOPY_CONFLICT_WAW_DST_RANGE);
+
+      util_dynarray_clear(&gfx.qcopy_dst_writes);
+      cap = hk_qcopy_dst_capture_begin(upload, true);
+      hk_qcopy_dst_capture_note(upload, &cap, base_op.dst_va, 8, false);
+      assert(!gfx.qcopy_dst_writes.size);
+      gfx.stats.cmds++;
+      hk_qcopy_dst_capture_note(upload, &cap, base_op.dst_va + 16, 8, false);
+      assert(!hk_host_qcopy_ops_conflict(&base_op, 1, 5, 5, &upload, 1));
+      hk_qcopy_dst_capture_note(upload, &cap, base_op.dst_va, 8, false);
+      assert(hk_host_qcopy_ops_conflict(&base_op, 1, 5, 5, &upload, 1));
+      util_dynarray_fini(&gfx.qcopy_dst_writes);
+      free(upload);
+   }
 
    struct hk_cmd_buffer *cb_hcopy2 = alloc_test_cmdbuf(&dev);
    struct hk_cs hcopy2_cs;
@@ -2209,8 +2321,9 @@ check_host_qcopy(void)
       uint32_t cdm_cnt = 2;
       struct hk_cmd_buffer *seq_cmds[] = {cb_seq};
 
+      struct hk_sync_cdm_remap map[3];
       assert(hk_sync_strip_host_qcopies(&sq, seq_cmds, 1, false, base, &cdm_cnt,
-                                        res, 3, s_mask) == 1);
+                                        res, 3, s_mask, map) == 1);
       assert(cdm_cnt == 1);
       assert(sq.submitted[HK_SYNC_CDM] == 21);
       assert(res[2].barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
@@ -2986,8 +3099,10 @@ check_host_qcopy_reset_before_copy(void)
       assert(hk_sync_resolve_submit_ex(&q1, cmds, 1, false, false, 0, resolved,
                                        NULL));
       uint32_t cdm_cnt = 3;
-      assert(hk_sync_strip_host_qcopies(&q1.sync, cmds, 1, false, prior_base,
-                                        &cdm_cnt, resolved, 3, strip_mask) == 1);
+      struct hk_sync_cdm_remap map[4];
+      assert(hk_sync_strip_host_qcopies(
+                &q1.sync, cmds, 1, false, prior_base, &cdm_cnt, resolved, 3,
+                strip_mask, map) == 1);
       assert(cdm_cnt == 2);
       assert(resolved[1].barrier[HK_SYNC_CDM] == 1);
 
@@ -3101,9 +3216,10 @@ check_host_qcopy_reset_before_copy(void)
       assert(hk_sync_resolve_submit_ex(&q_same, all, 3, false, false, 0,
                                        res_same, NULL));
       uint32_t cdm_same = 3;
-      assert(hk_sync_strip_host_qcopies(&q_same.sync, all, 3, false, base_same,
-                                        &cdm_same, res_same, 3, strip_mask) ==
-             1);
+      struct hk_sync_cdm_remap map[4];
+      assert(hk_sync_strip_host_qcopies(
+                &q_same.sync, all, 3, false, base_same, &cdm_same, res_same, 3,
+                strip_mask, map) == 1);
       assert(cdm_same == 2);
       assert(res_same[1].barrier[HK_SYNC_CDM] == 1);
 
@@ -3129,7 +3245,7 @@ check_host_qcopy_reset_before_copy(void)
                                        NULL));
       uint32_t cdm_sep = 2;
       assert(hk_sync_strip_host_qcopies(&q_sep.sync, sub2, 2, false, base_sep,
-                                        &cdm_sep, res2, 2, strip2) == 1);
+                                        &cdm_sep, res2, 2, strip2, map) == 1);
       assert(cdm_sep == 1);
       assert(res2[0].prior[HK_SYNC_CDM] == 1);
 

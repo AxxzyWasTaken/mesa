@@ -231,6 +231,8 @@ struct hk_queue {
    /* Scratch for queue_submit: the resolved sync fields of each stream
     * occurrence of the submission being built (hk_sync_resolve_submit()). */
    struct util_dynarray sync_resolved;
+   /* CDM ordinal and dependency map for host query copy removal. */
+   struct util_dynarray qcopy_remap;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it

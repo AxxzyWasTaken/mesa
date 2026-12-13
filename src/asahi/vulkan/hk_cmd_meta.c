@@ -10099,56 +10099,50 @@ hk_copy_pending_barrier_keeps(const VkDependencyInfo *dep)
    return true;
 }
 
-struct hk_qcopy_dst_capture {
-   bool active;
-   const struct hk_cs *before_cs;
-   uint32_t before_seq;
-   uint32_t before_cs_seq;
-   uint32_t before_cmds;
-   size_t before_imm_size;
-};
-
-static inline struct hk_qcopy_dst_capture
+struct hk_qcopy_dst_capture
 hk_qcopy_dst_capture_begin(struct hk_cmd_buffer *cmd, bool active)
 {
    struct hk_qcopy_dst_capture cap = {.active = active};
    if (!active)
       return cap;
-   cap.before_seq = cmd->sync.next_seq;
-   if (cmd->current_cs.cs) {
-      cap.before_cs = cmd->current_cs.cs;
-      cap.before_cs_seq = cmd->current_cs.cs->sync.seq;
-      cap.before_cmds = cmd->current_cs.cs->stats.cmds;
-      cap.before_imm_size = cmd->current_cs.cs->imm_writes.size;
+
+   cap.before_seq = cap.stop_seq = cmd->sync.next_seq;
+   cap.cdm = cmd->current_cs.cs;
+   cap.vdm = cmd->current_cs.gfx;
+   if (cap.cdm) {
+      cap.stop_seq = MIN2(cap.stop_seq, cap.cdm->sync.seq);
+      cap.cdm_cmds = cap.cdm->stats.cmds;
+      cap.imm_size = cap.cdm->imm_writes.size;
+   }
+   if (cap.vdm) {
+      cap.stop_seq = MIN2(cap.stop_seq, cap.vdm->sync.seq);
+      cap.vdm_cmds = cap.vdm->stats.cmds;
    }
    return cap;
 }
 
-static inline void
+void
 hk_qcopy_dst_capture_note(struct hk_cmd_buffer *cmd,
                           const struct hk_qcopy_dst_capture *cap,
                           uint64_t addr, uint64_t size, bool untracked)
 {
    if (!cap->active || (!size && !untracked))
       return;
-   const uint32_t stop_seq =
-      cap->before_cs ? MIN2(cap->before_seq, cap->before_cs_seq) : cap->before_seq;
+
+   /* A raw-address upload can read the copy destination from a graphics
+    * fallback. Track both newly created streams and work appended to an
+    * already open stream on either engine. */
    list_for_each_entry_rev(struct hk_cs, cs, &cmd->control_streams, node) {
-      if (cs->type != HK_CS_CDM) {
-         if (cs->sync.seq < stop_seq)
-            break;
-         continue;
-      }
+      if (cs->sync.seq < cap->stop_seq)
+         break;
       if (cs->sync.seq > cap->before_seq ||
-          (cs == cap->before_cs &&
-           (cs->stats.cmds != cap->before_cmds ||
-            cs->imm_writes.size != cap->before_imm_size))) {
+          (cs == cap->cdm && (cs->stats.cmds != cap->cdm_cmds ||
+                             cs->imm_writes.size != cap->imm_size)) ||
+          (cs == cap->vdm && cs->stats.cmds != cap->vdm_cmds)) {
          if (untracked)
             cs->qcopy_dst_write_untracked = true;
          else
             hk_cs_note_qcopy_dst_write(cs, addr, size);
-      } else if (cs->sync.seq < stop_seq) {
-         break;
       }
    }
 }
