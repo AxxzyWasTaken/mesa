@@ -1163,6 +1163,184 @@ check_pre_gfx_no_forward_wait(void)
    }
 }
 
+static void
+check_pre_gfx_rotated_order(void)
+{
+   struct hk_device dev = {0};
+
+   /* 1. Rotated pre_gfx streams for the same non-m5_ordered render share
+    *    sync.seq and are ordered by sync.pre_seq. A dependency recorded on
+    *    pre1 via hk_sync_after_stream() must be retained by pre2 while still
+    *    clamping the forward wait on gfx. */
+   {
+      struct hk_cmd_buffer *cb = alloc_test_cmdbuf(&dev);
+      cb->sync.next_seq = 4;
+      hk_sync_begin_rendering(cb, false);
+
+      struct hk_cs gfx_cs;
+      init_vdm_cs(&gfx_cs);
+      gfx_cs.cmd = cb;
+      list_addtail(&gfx_cs.node, &cb->control_streams);
+      cb->current_cs.gfx = &gfx_cs;
+      hk_sync_stream_created(cb, &gfx_cs, &cb->current_cs.gfx, false);
+      assert(gfx_cs.sync.seq == 6);
+      assert(!gfx_cs.m5_ordered);
+
+      hk_sync_pass_barrier(cb, HK_SYNC_GFX, HK_SYNC_GFX);
+
+      struct hk_cs pre1;
+      init_cdm_cs(&pre1);
+      pre1.cmd = cb;
+      list_addtail(&pre1.node, &gfx_cs.node);
+      cb->current_cs.pre_gfx = &pre1;
+      hk_sync_stream_created(cb, &pre1, &cb->current_cs.pre_gfx, true);
+      assert(pre1.sync.seq == 5 && pre1.sync.pre_seq == 1);
+      assert(pre1.sync.dep[HK_SYNC_VDM].cut == NULL);
+      assert(gfx_cs.sync.dep[HK_SYNC_CDM].cut == &pre1);
+
+      hk_sync_after_stream(cb, &pre1, HK_SYNC_GFX);
+
+      /* Rotate pre_gfx (e.g. g18_dispatch_sealed) for the same render. */
+      struct hk_cs pre2;
+      init_cdm_cs(&pre2);
+      pre2.cmd = cb;
+      list_addtail(&pre2.node, &gfx_cs.node);
+      cb->current_cs.pre_gfx = &pre2;
+      hk_sync_stream_created(cb, &pre2, &cb->current_cs.pre_gfx, true);
+      assert(pre2.sync.seq == 5 && pre2.sync.pre_seq == 2);
+      assert(pre2.sync.dep[HK_SYNC_CDM].cut == &pre1);
+      assert(pre2.sync.dep_ta[HK_SYNC_CDM].cut == &pre1);
+      assert(pre2.sync.dep[HK_SYNC_VDM].cut == NULL);
+      assert(pre2.sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+      assert(gfx_cs.sync.dep[HK_SYNC_CDM].cut == &pre2);
+      free(cb);
+   }
+
+   /* 2. latest_before() and st->internal clamping compare (sync.seq, pre_seq):
+    *    clamping a later CDM cut falls back to the latest earlier pre_gfx
+    *    (pre2, not pre1 or an earlier CDM stream), and an st->internal cut on
+    *    an earlier pre_gfx is preserved without mutating st->internal. */
+   {
+      struct hk_cmd_buffer *cb = alloc_test_cmdbuf(&dev);
+
+      struct hk_cs early_cdm;
+      init_cdm_cs(&early_cdm);
+      early_cdm.cmd = cb;
+      list_addtail(&early_cdm.node, &cb->control_streams);
+      cb->current_cs.cs = &early_cdm;
+      hk_sync_stream_created(cb, &early_cdm, &cb->current_cs.cs, true);
+      assert(early_cdm.sync.seq == 1);
+      cb->current_cs.cs = NULL;
+
+      hk_sync_begin_rendering(cb, false);
+
+      struct hk_cs gfx_cs;
+      init_vdm_cs(&gfx_cs);
+      gfx_cs.cmd = cb;
+      list_addtail(&gfx_cs.node, &cb->control_streams);
+      cb->current_cs.gfx = &gfx_cs;
+      hk_sync_stream_created(cb, &gfx_cs, &cb->current_cs.gfx, false);
+      assert(gfx_cs.sync.seq == 3);
+
+      struct hk_cs pre1;
+      init_cdm_cs(&pre1);
+      pre1.cmd = cb;
+      list_addtail(&pre1.node, &gfx_cs.node);
+      cb->current_cs.pre_gfx = &pre1;
+      hk_sync_stream_created(cb, &pre1, &cb->current_cs.pre_gfx, true);
+      assert(pre1.sync.seq == 2 && pre1.sync.pre_seq == 1);
+
+      struct hk_cs pre2;
+      init_cdm_cs(&pre2);
+      pre2.cmd = cb;
+      list_addtail(&pre2.node, &gfx_cs.node);
+      cb->current_cs.pre_gfx = &pre2;
+      hk_sync_stream_created(cb, &pre2, &cb->current_cs.pre_gfx, true);
+      assert(pre2.sync.seq == 2 && pre2.sync.pre_seq == 2);
+
+      struct hk_cs post_cs;
+      init_cdm_cs(&post_cs);
+      post_cs.cmd = cb;
+      list_addtail(&post_cs.node, &cb->control_streams);
+      cb->current_cs.post_gfx = &post_cs;
+      hk_sync_stream_created(cb, &post_cs, &cb->current_cs.post_gfx, true);
+      assert(post_cs.sync.seq == 4);
+
+      cb->sync.internal_active = true;
+      cb->sync.internal[HK_SYNC_VDM].cut = &gfx_cs;
+      cb->sync.internal[HK_SYNC_CDM].cut = &post_cs;
+
+      struct hk_cs pre3;
+      init_cdm_cs(&pre3);
+      pre3.cmd = cb;
+      list_addtail(&pre3.node, &gfx_cs.node);
+      cb->current_cs.pre_gfx = &pre3;
+      hk_sync_stream_created(cb, &pre3, &cb->current_cs.pre_gfx, true);
+      assert(pre3.sync.seq == 2 && pre3.sync.pre_seq == 3);
+      assert(pre3.sync.dep[HK_SYNC_CDM].cut == &pre2);
+      assert(pre3.sync.dep[HK_SYNC_VDM].cut == NULL);
+      assert(cb->sync.internal[HK_SYNC_CDM].cut == &post_cs);
+      assert(cb->sync.internal[HK_SYNC_VDM].cut == &gfx_cs);
+
+      cb->sync.internal[HK_SYNC_CDM].cut = &pre2;
+
+      struct hk_cs pre4;
+      init_cdm_cs(&pre4);
+      pre4.cmd = cb;
+      list_addtail(&pre4.node, &gfx_cs.node);
+      cb->current_cs.pre_gfx = &pre4;
+      hk_sync_stream_created(cb, &pre4, &cb->current_cs.pre_gfx, true);
+      assert(pre4.sync.seq == 2 && pre4.sync.pre_seq == 4);
+      assert(pre4.sync.dep[HK_SYNC_CDM].cut == &pre2);
+      assert(pre4.sync.dep[HK_SYNC_VDM].cut == NULL);
+      free(cb);
+   }
+
+   /* 3. hk_sync_order_xfer() compares (sync.seq, pre_seq): an earlier pre_gfx
+    *    orders a later pre_gfx on the same render, while a later pre_gfx does
+    *    not create a forward wait on an earlier one. */
+   {
+      struct hk_cmd_buffer *cb = alloc_test_cmdbuf(&dev);
+      cb->sync.next_seq = 4;
+      hk_sync_begin_rendering(cb, false);
+
+      struct hk_cs gfx_cs;
+      init_vdm_cs(&gfx_cs);
+      gfx_cs.cmd = cb;
+      list_addtail(&gfx_cs.node, &cb->control_streams);
+      cb->current_cs.gfx = &gfx_cs;
+      hk_sync_stream_created(cb, &gfx_cs, &cb->current_cs.gfx, false);
+      assert(gfx_cs.sync.seq == 6);
+
+      struct hk_cs pre1;
+      init_cdm_cs(&pre1);
+      pre1.cmd = cb;
+      list_addtail(&pre1.node, &gfx_cs.node);
+      cb->current_cs.pre_gfx = &pre1;
+      hk_sync_stream_created(cb, &pre1, &cb->current_cs.pre_gfx, true);
+      assert(pre1.sync.seq == 5 && pre1.sync.pre_seq == 1);
+
+      struct hk_cs pre2;
+      init_cdm_cs(&pre2);
+      pre2.cmd = cb;
+      list_addtail(&pre2.node, &gfx_cs.node);
+      cb->current_cs.pre_gfx = &pre2;
+      hk_sync_stream_created(cb, &pre2, &cb->current_cs.pre_gfx, true);
+      assert(pre2.sync.seq == 5 && pre2.sync.pre_seq == 2);
+      assert(pre2.sync.dep[HK_SYNC_CDM].cut == NULL);
+
+      hk_sync_order_xfer(cb, &pre1);
+      assert(pre2.sync.dep[HK_SYNC_CDM].cut == &pre1);
+      assert(pre2.sync.dep_ta[HK_SYNC_CDM].cut == &pre1);
+
+      cb->current_cs.pre_gfx = &pre1;
+      hk_sync_order_xfer(cb, &pre2);
+      assert(pre1.sync.dep[HK_SYNC_CDM].cut == NULL);
+      assert(pre1.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      free(cb);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1745,6 +1923,7 @@ main(int argc, char **argv)
    check_victim_not_ready();
    check_host_qreset_elision();
    check_pre_gfx_no_forward_wait();
+   check_pre_gfx_rotated_order();
    puts("hk_query_stamps: ok");
    return 0;
 }

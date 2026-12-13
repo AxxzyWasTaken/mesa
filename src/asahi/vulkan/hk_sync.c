@@ -29,6 +29,17 @@
 #include "util/u_debug.h"
 #include "util/log.h"
 
+/* Whether non-NULL stream a precedes b in recording/list order, matching
+ * hk_sync_later(). */
+static inline bool
+hk_sync_before(const struct hk_cs *a, const struct hk_cs *b)
+{
+   assert(a && b);
+   if (a->sync.seq != b->sync.seq)
+      return a->sync.seq < b->sync.seq;
+   return a->sync.pre_seq < b->sync.pre_seq;
+}
+
 static inline void
 dep_max(struct hk_sync_dep *a, const struct hk_sync_dep *b)
 {
@@ -794,13 +805,13 @@ hk_sync_order_xfer(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_sync_after_stream(cmd, cs, HK_SYNC_GFX);
    if (st->in_pass) {
       const struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {{0}, {.cut = cs}};
-      if (cmd->current_cs.gfx && cs->sync.seq < cmd->current_cs.gfx->sync.seq) {
+      if (cmd->current_cs.gfx && hk_sync_before(cs, cmd->current_cs.gfx)) {
          hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
          hk_sync_stream_wait(cmd->current_cs.gfx, dep);
          usc_inval_update_coverage(cmd->current_cs.gfx);
       }
       if (cmd->current_cs.pre_gfx &&
-          cs->sync.seq < cmd->current_cs.pre_gfx->sync.seq)
+          hk_sync_before(cs, cmd->current_cs.pre_gfx))
          hk_sync_stream_wait(cmd->current_cs.pre_gfx, dep);
       st->usc_inval_vdm = NULL;
    }
@@ -1526,15 +1537,14 @@ stream_wait_frag(struct hk_cs *cs, const struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
 }
 
 /* The latest stream on subqueue sq positioned before cs in the list. Stream
- * positions follow sync.seq (see hk_sync_stream_created). */
+ * positions follow (sync.seq, sync.pre_seq) (see hk_sync_stream_created). */
 static struct hk_cs *
 latest_before(struct hk_cmd_buffer *cmd, unsigned sq, const struct hk_cs *cs)
 {
    struct hk_cs *best = NULL;
    list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
-      if (hk_sync_sq(it) == sq && it->sync.seq < cs->sync.seq &&
-          (!best || it->sync.seq > best->sync.seq))
-         best = it;
+      if (hk_sync_sq(it) == sq && hk_sync_before(it, cs))
+         best = hk_sync_later(best, it);
    }
    return best;
 }
@@ -1546,9 +1556,8 @@ clamp_dep_before(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       if (!dep[sq].cut)
          continue;
-      if (exclude_self ? (dep[sq].cut->sync.seq >= cs->sync.seq)
-                       : (dep[sq].cut != cs &&
-                          dep[sq].cut->sync.seq > cs->sync.seq))
+      if (exclude_self ? !hk_sync_before(dep[sq].cut, cs)
+                       : hk_sync_before(cs, dep[sq].cut))
          dep[sq].cut = latest_before(cmd, sq, cs);
    }
 }
@@ -1563,10 +1572,7 @@ hk_sync_stream_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * positioned after it -- a pass's pre-graphics stream precedes its render,
     * and hk_sync_heap_used reorders already-created streams -- and waiting
     * on those would be a dependency on later commands of the submission. */
-   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      if (dep[sq].cut && dep[sq].cut->sync.seq >= cs->sync.seq)
-         dep[sq].cut = latest_before(cmd, sq, cs);
-   }
+   clamp_dep_before(cmd, cs, dep, true);
 
    hk_sync_stream_wait(cs, dep);
 }
@@ -5775,7 +5781,7 @@ resolve_submit_general(struct hk_queue *queue,
              * the firmware times it out). Clamp to the latest earlier
              * stream on that subqueue and say so. */
             struct hk_sync_dep d = cs->sync.dep[sq];
-            if (d.cut && d.cut != cs && d.cut->sync.seq > cs->sync.seq) {
+            if (d.cut && hk_sync_before(cs, d.cut)) {
                mesa_logw_once("hk_sync: forward wait clamped (stream seq %u "
                               "waited on seq %u)", cs->sync.seq,
                               d.cut->sync.seq);
@@ -5783,7 +5789,7 @@ resolve_submit_general(struct hk_queue *queue,
             }
             /* The vertex half's requirement is part of the whole one. */
             struct hk_sync_dep t = cs->sync.dep_ta[sq];
-            if (t.cut && t.cut != cs && t.cut->sync.seq > cs->sync.seq)
+            if (t.cut && hk_sync_before(cs, t.cut))
                t.cut = latest_before(cmd, sq, cs);
 
             /* The whole render waits on the carried requirements of all its
