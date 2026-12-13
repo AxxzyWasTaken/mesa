@@ -714,6 +714,39 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
    }
 }
 
+static nir_def *
+agx3_pbe_blocksize_valid(nir_builder *b, nir_def *pbe,
+                         unsigned descriptor_generation, unsigned blocksize_B)
+{
+   if (descriptor_generation != AGX_DESCRIPTOR_GENERATION_9 &&
+       descriptor_generation != AGX_DESCRIPTOR_GENERATION_10)
+      return nir_imm_true(b);
+
+   nir_def *desc = nir_load_from_texture_handle_agx(b, pbe);
+   nir_def *w0 = nir_load_global_constant(b, 1, 32, desc, .align_mul = 4);
+   nir_def *w3 = nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, desc, 12),
+                                          .align_mul = 4);
+   nir_def *layout = nir_iand_imm(b, nir_ushr_imm(b, w0, 4), 0x3u);
+   nir_def *channels = nir_iand_imm(b, nir_ushr_imm(b, w0, 6), 0x7fu);
+   nir_def *not_extended = nir_ieq_imm(b, nir_iand_imm(b, w3, 1u << 31), 0);
+   nir_def *not_interchange = nir_ine_imm(b, layout, AGX_LAYOUT_INTERCHANGE);
+
+   nir_def *fmt_ok;
+   if (blocksize_B == 4) {
+      fmt_ok = nir_iand(b, nir_uge_imm(b, channels, AGX_CHANNELS_R32),
+                        nir_ule_imm(b, channels, AGX_CHANNELS_R8G8B8A8));
+   } else if (blocksize_B == 8) {
+      fmt_ok = nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R32G32),
+                       nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16));
+   } else if (blocksize_B == 16) {
+      fmt_ok = nir_ieq_imm(b, channels, AGX_CHANNELS_R32G32B32A32);
+   } else {
+      fmt_ok = nir_imm_false(b);
+   }
+
+   return nir_iand(b, nir_iand(b, not_extended, not_interchange), fmt_ok);
+}
+
 static void
 lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
                              enum pipe_format format,
@@ -744,6 +777,10 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                                     .image_array = array);
       in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
    }
+   in_bounds = nir_iand(
+      b, in_bounds,
+      agx3_pbe_blocksize_valid(b, pbe, ctx->descriptor_generation,
+                               util_format_get_blocksize(format)));
    nir_def *zero = nir_imm_zero(b, channels, 32);
 
    nir_push_if(b, in_bounds);
@@ -804,6 +841,10 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                                     .image_array = array);
       in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
    }
+   in_bounds = nir_iand(
+      b, in_bounds,
+      agx3_pbe_blocksize_valid(b, pbe, ctx->descriptor_generation,
+                               util_format_get_blocksize(format)));
    nir_push_if(b, in_bounds);
    nir_def *address = nir_bindless_image_texel_address(
       b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,

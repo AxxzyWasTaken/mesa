@@ -126,3 +126,130 @@ TEST(ImageAtomicMetadata, SidebandLeavesBufferAtomics)
       ralloc_free(b.shader);
    }
 }
+
+static unsigned
+count_global_atomics_for_pbe(unsigned generation, enum pipe_format format,
+                             unsigned bit_size, uint32_t pbe_w0,
+                             uint32_t pbe_w3)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "pbe atomic blocksize guard");
+   nir_def *coord =
+      nir_pad_vector(&b, nir_load_global_invocation_id(&b, 32), 4);
+   nir_def *res = nir_bindless_image_atomic(
+      &b, bit_size, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+      nir_imm_intN_t(&b, 1, bit_size), .image_dim = GLSL_SAMPLER_DIM_2D,
+      .image_array = false, .format = format, .atomic_op = nir_atomic_op_ior);
+   nir_store_global(&b, res, nir_imm_int64(&b, 0x200000), .align_mul = 4);
+
+   agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false, 0,
+                                              false);
+
+   const uint64_t base = 0x100000;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_from_texture_handle_agx) {
+            b.cursor = nir_before_instr(instr);
+            nir_def_rewrite_uses(&intr->def, nir_imm_int64(&b, base));
+         }
+      }
+   }
+   while (nir_opt_constant_folding(b.shader)) {}
+
+   /* Substitute the PBE's word 0 (layout/channels) and word 3 (extended) so
+    * constant folding + dead-CF can evaluate the guard statically. */
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+             !nir_src_is_const(intr->src[0]) || intr->def.bit_size != 32 ||
+             intr->def.num_components != 1)
+            continue;
+         const uint64_t addr = nir_src_as_uint(intr->src[0]);
+         if (addr == base) {
+            b.cursor = nir_before_instr(instr);
+            nir_def_rewrite_uses(&intr->def, nir_imm_int(&b, pbe_w0));
+         } else if (addr == base + 12) {
+            b.cursor = nir_before_instr(instr);
+            nir_def_rewrite_uses(&intr->def, nir_imm_int(&b, pbe_w3));
+         }
+      }
+   }
+
+   bool progress;
+   do {
+      progress = false;
+      progress |= nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_algebraic(b.shader);
+      progress |= nir_opt_dead_cf(b.shader);
+      progress |= nir_opt_dce(b.shader);
+   } while (progress);
+
+   unsigned atomics = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_global_atomic)
+            atomics++;
+      }
+   }
+   nir_validate_shader(b.shader, "pbe atomic blocksize guard");
+   ralloc_free(b.shader);
+   return atomics;
+}
+
+TEST(ImageAtomicMetadata, GuardsMismatchedPbeBlocksize)
+{
+   const uint32_t tiled = 2u << 4; /* AGX_LAYOUT_GPU */
+   const uint32_t interchange = 3u << 4; /* AGX_LAYOUT_INTERCHANGE */
+   const uint32_t ch_r8 = 0x00u << 6;
+   const uint32_t ch_r16 = 0x09u << 6;
+   const uint32_t ch_r32 = 0x21u << 6;
+   const uint32_t ch_rgba8 = 0x28u << 6;
+   const uint32_t ch_r32g32 = 0x31u << 6;
+   const uint32_t extended = 1u << 31;
+
+   for (unsigned generation : {9u, 10u}) {
+      SCOPED_TRACE(generation);
+      /* 32-bit atomic: only 4-byte-per-texel uncompressed non-extended PBEs
+       * may run; R8/R16/zeroed/R32G32/extended/interchange are dropped. */
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R32_UINT,
+                                             32, tiled | ch_r32, 0),
+                1u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R32_UINT,
+                                             32, tiled | ch_rgba8, 0),
+                1u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R32_UINT,
+                                             32, tiled | ch_r8, 0),
+                0u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R32_UINT,
+                                             32, tiled | ch_r16, 0),
+                0u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R32_UINT,
+                                             32, 0, 0),
+                0u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R32_UINT,
+                                             32, tiled | ch_r32g32, 0),
+                0u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R32_UINT,
+                                             32, tiled | ch_r32, extended),
+                0u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R32_UINT,
+                                             32, interchange | ch_r32, 0),
+                0u);
+
+      /* 64-bit atomic: accepts 8-byte-per-texel PBE, rejects 4-byte R32. */
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R64_UINT,
+                                             64, tiled | ch_r32g32, 0),
+                1u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, PIPE_FORMAT_R64_UINT,
+                                             64, tiled | ch_r32, 0),
+                0u);
+   }
+}
