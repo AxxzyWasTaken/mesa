@@ -431,8 +431,10 @@ test_set_guards_events_duplicates_and_sparse(void)
    assert(!hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G18G;
    assert(!hk_zclear_device_enabled(&f.dev));
-   f.dev.dev.chip = AGX_CHIP_G17S;
+   f.dev.dev.chip = AGX_CHIP_G17G;
    assert(!hk_zclear_device_enabled(&f.dev));
+   f.dev.dev.chip = AGX_CHIP_G17S;
+   assert(hk_zclear_device_enabled(&f.dev));
    f.dev.dev.chip = AGX_CHIP_G17C;
    assert(hk_zclear_device_enabled(&f.dev));
 }
