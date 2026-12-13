@@ -1404,6 +1404,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
+      /* Recent shaders outlive their pipelines for other pipelines that use
+       * them, such as vkd3d-proton's, each created with its own empty cache.
+       * 1/256 of the heap: 144 MiB of a 36 GiB heap.
+       */
+      .lru_bytes = pdev->mem_heaps[0].size / 256,
    };
    dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
    if (dev->vk.mem_cache == NULL) {
@@ -1550,6 +1555,9 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * application did not wait for. Bounded, so a submission that cannot
     * complete does not hang teardown. */
    hk_device_wait_submitted(dev, HK_DESTROY_WAIT_NS);
+
+   /* Shaders kept only by the cache's LRU go before what they use. */
+   vk_pipeline_cache_trim(dev->vk.mem_cache);
 
    util_dynarray_fini(&dev->external_bos.counts);
    util_dynarray_fini(&dev->external_bos.list);
