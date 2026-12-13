@@ -100,6 +100,11 @@ struct nir_shader;
 #define BARRIER_RENDER  (1 << DRM_ASAHI_SUBQUEUE_RENDER)
 #define BARRIER_COMPUTE (1 << DRM_ASAHI_SUBQUEUE_COMPUTE)
 
+/* bo_bind failed after applying a prefix of the array. errno describes
+ * the failed ioctl, but the caller cannot retry the batch as a whole.
+ */
+#define AGX_BO_BIND_PARTIAL 1
+
 struct agx_submit_virt {
    uint32_t extres_count;
    struct asahi_ccmd_submit_res *extres;

@@ -237,8 +237,8 @@ agx_device_vm_failed(struct agx_device *dev)
 }
 
 static int
-agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
-                uint32_t count)
+agx_drm_bo_bind_batch(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                      uint32_t count)
 {
    struct drm_asahi_vm_bind vm_bind = {
       .num_binds = count,
@@ -281,6 +281,27 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    }
 
    return ret;
+}
+
+static int
+agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                uint32_t count)
+{
+   /* Match MAX_BINDS in the kernel's g16/params.rs. */
+   const uint32_t limit = 4096;
+   if (dev->chip != AGX_CHIP_G16G || count <= limit)
+      return agx_drm_bo_bind_batch(dev, ops, count);
+
+   for (uint32_t first = 0; first < count;) {
+      const uint32_t n = MIN2(count - first, limit);
+      int ret = agx_drm_bo_bind_batch(dev, ops + first, n);
+      if (ret)
+         return first ? AGX_BO_BIND_PARTIAL : ret;
+
+      first += n;
+   }
+
+   return 0;
 }
 
 uint64_t
