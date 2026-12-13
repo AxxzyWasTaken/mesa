@@ -3118,6 +3118,86 @@ test_g17p_robust_texel_fetch_value(void)
    return true;
 }
 
+static bool
+test_g17p_robust_txf_branchless_extent(void)
+{
+   /* Gen9 2D txf with explicit lod == 0 must hit AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT
+    * without branches; Gen9 2D_ARRAY with dynamic layer must stay branchless;
+    * Gen10 2D_ARRAY with constant-zero layer in a nir_vec3 must drop the layer
+    * bounds check and use AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT without branches. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         mode == 0 ? "Gen9 robust 2D txf"
+                   : (mode == 1 ? "Gen9 robust 2D array txf"
+                                : "Gen10 robust 2D array zero-layer txf"));
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *in = nir_load_ssbo(&b, 3, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 16);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = mode != 0;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = mode != 0 ? 3 : 2;
+      nir_def *coord =
+         mode == 0 ? nir_trim_vector(&b, in, 2)
+                   : (mode == 1 ? in
+                                : nir_vec3(&b, nir_channel(&b, in, 0),
+                                           nir_channel(&b, in, 1),
+                                           nir_imm_int(&b, 0)));
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                     .write_mask = 15, .align_mul = 16);
+      b.shader->info.num_ssbos = 1;
+
+      const unsigned gen = mode == 2 ? 10 : 9;
+      agx_nir_lower_texture_with_buffer_metadata(
+         b.shader, gen | AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT, true, 0, false);
+      nir_opt_constant_folding(b.shader);
+      nir_opt_dead_cf(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "test_g17p_robust_txf_branchless_extent");
+
+      unsigned if_count = 0;
+      bool saw_extent_load = false;
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if)
+            if_count++;
+      }
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                nir_scalar_is_alu(nir_scalar_resolved(intr->src[0].ssa, 0))) {
+               nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
+               if (nir_scalar_alu_op(addr) == nir_op_iadd) {
+                  for (unsigned k = 0; k < 2; k++) {
+                     nir_scalar s = nir_scalar_chase_alu_src(addr, k);
+                     if (nir_scalar_is_const(s) &&
+                         nir_scalar_as_uint(s) == AGX_GEN10_IMAGE_EXTENT_OFFSET)
+                        saw_extent_load = true;
+                  }
+               }
+            }
+         }
+      }
+
+      ralloc_free(b.shader);
+      if (if_count != 0 || (mode != 1 && !saw_extent_load))
+         return false;
+   }
+   return true;
+}
+
 struct buffer_metadata_fixture {
    uint32_t elements, tail, coord;
    uint32_t sparse_word;
@@ -11278,6 +11358,11 @@ main(int argc, char **argv)
 
    if (!test_g17p_storage_read_zero_lod_compile()) {
       fputs("storage-image constant level zero used runtime LOD staging\n", stderr);
+      all_ok = false;
+   }
+
+   if (!test_g17p_robust_txf_branchless_extent()) {
+      fputs("robust txf branchless extent lowering mismatch\n", stderr);
       all_ok = false;
    }
 
