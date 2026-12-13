@@ -154,47 +154,76 @@ TEST_F(G17PMSAAEpilog, SharedEdgeColourEpilog)
    fs.link.colour_comps = 15;
    fs.rt_formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
    fs.blend.rt[0].colormask = 15;
-   fs.blend.rt[0].mode = agx_pack_blend_standard(
-      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
-      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
-   agx_fs_epilog_apply_device_policy(AGX_CHIP_G17P, &fs);
-
+   enum Mode { Replace, Add, FramebufferFetch };
    for (bool gallium : {false, true}) {
       SCOPED_TRACE(gallium);
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "shared edge epilog");
-      if (gallium) {
-         agx_nir_fs_epilog(&b, &fs);
+      for (Mode mode : {Replace, Add, FramebufferFetch}) {
+         SCOPED_TRACE(mode);
+         const auto dst =
+            mode == Replace ? PIPE_BLENDFACTOR_ZERO : PIPE_BLENDFACTOR_ONE;
+         fs.blend.rt[0].mode = agx_pack_blend_standard(
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, dst,
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, dst);
+         agx_fs_epilog_apply_device_policy(AGX_CHIP_G17P, &fs);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "shared edge epilog");
+         if (gallium) {
+            agx_nir_fs_epilog(&b, &fs);
+            agx_nir_lower_g17p_tile_samples(b.shader, 4);
+         } else {
+            agx_nir_fs_epilog_g17p(&b, &fs);
+         }
+         agx_preprocess_nir(b.shader);
          agx_nir_lower_g17p_tile_samples(b.shader, 4);
-      } else {
-         agx_nir_fs_epilog_g17p(&b, &fs);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         key.dev.chip = AGX_CHIP_G17P;
+         key.no_preamble = true;
+         key.secondary = true;
+         key.fs.nr_samples = 4;
+         key.fs.generated_blend = mode != FramebufferFetch;
+         BITSET_SET(key.g17p_tile_partitions, 0);
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         agx_linked_shader linked = {};
+         linked.msaa_tri_merge_safe = part.info.msaa_tri_merge_safe;
+         EXPECT_EQ(part.info.reads_tib, mode != Replace);
+         EXPECT_EQ(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link),
+                   mode == FramebufferFetch);
+         fs.link.write_z = true;
+         EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
+         fs.link.write_z = false;
+         fs.link.write_s = true;
+         EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
+         fs.link.write_s = false;
+         fs.link.sample_shading = true;
+         EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
+         fs.link.sample_shading = false;
+
+         /* A destination read must not supply a different sample's store. */
+         if (mode == Add) {
+            ASSERT_TRUE(agx_nir_msaa_tri_merge_safe(b.shader, true));
+            nir_def *first = nullptr;
+            nir_foreach_block(block, b.impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  auto *io = nir_instr_as_intrinsic(instr);
+                  if (io->intrinsic != nir_intrinsic_store_local_pixel_agx)
+                     continue;
+                  if (!first)
+                     first = io->src[0].ssa;
+                  else
+                     nir_src_rewrite(&io->src[0], first);
+               }
+            }
+            ASSERT_NE(first, nullptr);
+            EXPECT_FALSE(agx_nir_msaa_tri_merge_safe(b.shader, true));
+         }
+         free(part.binary);
+         ralloc_free(b.shader);
       }
-      agx_preprocess_nir(b.shader);
-      agx_nir_lower_g17p_tile_samples(b.shader, 4);
-      agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = AGX_CHIP_G17P;
-      key.no_preamble = true;
-      key.secondary = true;
-      key.fs.nr_samples = 4;
-      BITSET_SET(key.g17p_tile_partitions, 0);
-      agx_shader_part part = {};
-      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-         << agx_last_compile_refusal();
-      agx_linked_shader linked = {};
-      linked.msaa_tri_merge_safe = part.info.msaa_tri_merge_safe;
-      EXPECT_FALSE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
-      fs.link.write_z = true;
-      EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
-      fs.link.write_z = false;
-      fs.link.write_s = true;
-      EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
-      fs.link.write_s = false;
-      fs.link.sample_shading = true;
-      EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
-      fs.link.sample_shading = false;
-      free(part.binary);
-      ralloc_free(b.shader);
    }
 }
 

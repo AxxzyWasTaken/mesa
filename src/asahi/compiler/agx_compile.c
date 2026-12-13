@@ -23840,21 +23840,48 @@ agx_validate_scs_nir(nir_shader *nir, const struct agx_shader_key *key,
    return true;
 }
 
-/* The tile store uses the current coverage, narrowed to 16 bits. Consuming
- * that mask as data or control flow would make the result primitive-specific.
+/* The generated blend loop selects one sample of live coverage. A
+ * multi-bit load could broadcast one sample's colour to its neighbours.
  */
 static bool
-agx_coverage_only_masks_stores(nir_def *def)
+agx_single_sample_mask(nir_def *mask)
+{
+   if (!nir_def_is_alu(mask) || mask->num_components != 1)
+      return false;
+
+   nir_alu_instr *alu = nir_def_as_alu(mask);
+   if (alu->op != nir_op_iand)
+      return false;
+
+   unsigned c = nir_src_is_const(alu->src[0].src) ? 0 : 1;
+   nir_alu_src *bit = &alu->src[c];
+   nir_def *coverage = alu->src[1 - c].src.ssa;
+   if (!nir_src_is_const(bit->src) ||
+       !util_is_power_of_two_nonzero(nir_alu_src_as_uint(*bit)) ||
+       !nir_def_is_alu(coverage) || nir_def_as_alu(coverage)->op != nir_op_u2u16)
+      return false;
+
+   nir_def *live = nir_def_as_alu(coverage)->src[0].src.ssa;
+   return nir_def_is_intrinsic(live) &&
+          nir_def_as_intrinsic(live)->intrinsic == nir_intrinsic_load_sample_mask;
+}
+
+/* Follow destination colour only through blend arithmetic to a store to
+ * the same attachment and sample. Bound the walk even on a shared ALU DAG.
+ */
+static bool
+agx_blend_stays_in_sample(nir_intrinsic_instr *load, nir_def *def,
+                          unsigned *budget)
 {
    nir_foreach_use_including_if(src, def) {
-      if (nir_src_is_if(src))
+      if (!*budget || nir_src_is_if(src))
          return false;
+      --*budget;
 
       nir_instr *use = nir_src_use_instr(src);
       if (use->type == nir_instr_type_alu) {
-         nir_alu_instr *alu = nir_instr_as_alu(use);
-         if (alu->op != nir_op_u2u16 || def->bit_size <= 16 ||
-             !agx_coverage_only_masks_stores(&alu->def))
+         if (!agx_blend_stays_in_sample(load, &nir_instr_as_alu(use)->def,
+                                        budget))
             return false;
          continue;
       }
@@ -23864,7 +23891,42 @@ agx_coverage_only_masks_stores(nir_def *def)
 
       nir_intrinsic_instr *store = nir_instr_as_intrinsic(use);
       if (store->intrinsic != nir_intrinsic_store_local_pixel_agx ||
-          src != &store->src[1])
+          src != &store->src[0] || store->src[1].ssa != load->src[0].ssa ||
+          nir_intrinsic_target(store) != nir_intrinsic_target(load) ||
+          nir_intrinsic_base(store) != nir_intrinsic_base(load))
+         return false;
+   }
+   return true;
+}
+
+/* The tile store uses the current coverage, narrowed to 16 bits. Consuming
+ * that mask as data or control flow would make the result primitive-specific.
+ */
+static bool
+agx_coverage_only_masks_tile_io(nir_def *def, bool blend)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(use);
+         bool narrow = alu->op == nir_op_u2u16 && def->bit_size > 16;
+         if (!(narrow || (blend && agx_single_sample_mask(&alu->def))) ||
+             !agx_coverage_only_masks_tile_io(&alu->def, blend))
+            return false;
+         continue;
+      }
+
+      if (use->type != nir_instr_type_intrinsic)
+         return false;
+
+      nir_intrinsic_instr *io = nir_instr_as_intrinsic(use);
+      if (blend && io->intrinsic == nir_intrinsic_load_local_pixel_agx)
+         continue;
+      if (io->intrinsic != nir_intrinsic_store_local_pixel_agx ||
+          src != &io->src[1])
          return false;
    }
    return true;
@@ -23878,9 +23940,10 @@ agx_coverage_only_masks_stores(nir_def *def)
  * Unknown intrinsics (including quad/subgroup ops and side effects) fail
  * closed. The linker checks every part, including the source of imports.
  */
-static bool
-agx_msaa_tri_merge_safe(nir_shader *nir)
+bool
+agx_nir_msaa_tri_merge_safe(nir_shader *nir, bool blend)
 {
+   bool reads_destination = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -23903,9 +23966,17 @@ agx_msaa_tri_merge_safe(nir_shader *nir)
                   return false;
                break;
             case nir_intrinsic_load_sample_mask:
-               if (!agx_coverage_only_masks_stores(&intr->def))
+               if (!agx_coverage_only_masks_tile_io(&intr->def, blend))
                   return false;
                break;
+            case nir_intrinsic_load_local_pixel_agx: {
+               unsigned budget = 64;
+               if (!blend || !agx_single_sample_mask(intr->src[0].ssa) ||
+                   !agx_blend_stays_in_sample(intr, &intr->def, &budget))
+                  return false;
+               reads_destination = true;
+               break;
+            }
             case nir_intrinsic_store_local_pixel_agx:
                if (nir_intrinsic_explicit_coord(intr))
                   return false;
@@ -23916,7 +23987,7 @@ agx_msaa_tri_merge_safe(nir_shader *nir)
          }
       }
    }
-   return true;
+   return !nir->info.fs.uses_fbfetch_output || reads_destination;
 }
 
 /* Whether a fragment shader takes a derivative: ddx/ddy or a texture
@@ -26036,8 +26107,8 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       info->msaa_tri_merge_safe =
          agx_chip_native_agx3(key->dev.chip) && !info->disable_tri_merging &&
          !info->needs_full_quads && !nir->info.fs.uses_sample_shading &&
-         !info->writes_sample_mask && !nir->info.fs.uses_fbfetch_output &&
-         agx_msaa_tri_merge_safe(nir);
+         !info->writes_sample_mask &&
+         agx_nir_msaa_tri_merge_safe(nir, key->fs.generated_blend);
 
       /* Writing the sample mask requires tag writes */
       info->tag_write_disable &= !info->writes_sample_mask;

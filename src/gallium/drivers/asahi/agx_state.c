@@ -3226,6 +3226,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
            stage == MESA_SHADER_FRAGMENT),
       .no_stop = !terminal,
       .secondary = secondary,
+      .fs.generated_blend = epilog != NULL,
       .g17p_emrt = epilog && epilog->native_spills,
        /* G17P binds the linked executable through a native Ioto program with
         * no executable preshader contract. Keep all stages monolithic,
@@ -6032,6 +6033,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
     * tile partitions. */
    struct agx_shader_key bkey = main->inline_blend_key;
    bkey.no_stop = false;
+   bkey.fs.generated_blend = !main->b.info.reads_tib;
    agx_epilog_tile_partitions(ekey, samples, &bkey);
    if (m5) {
       /* The M5 main compiles without a preamble: this program forms its own

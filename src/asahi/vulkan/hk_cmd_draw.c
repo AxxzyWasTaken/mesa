@@ -10336,6 +10336,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
    struct agx_shader_key backend_key = {
       .dev = agx_gather_device_key(&dev->dev),
       .fs.nr_samples = nr_samples,
+      .fs.generated_blend = builder == build_g17p_fs_epilog,
       .secondary = true,
       .no_stop = !stop,
    };
@@ -11492,6 +11493,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
 
    struct agx_shader_key key = shader->g17p_mono_key;
    key.fs.nr_samples = samples;
+   key.fs.generated_blend = !shader->b.info.reads_tib;
    if (inline_samples)
       key.fs.inside_sample_loop = false;
    key.no_stop = false;

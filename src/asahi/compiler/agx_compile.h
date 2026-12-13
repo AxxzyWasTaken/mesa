@@ -512,6 +512,11 @@ struct agx_fs_shader_key {
     */
    bool inside_sample_loop;
 
+   /* The only tile reads come from a generated colour epilog. For an
+    * inlined epilog the API shader must not already read the framebuffer.
+    */
+   bool generated_blend;
+
    /* Base coefficient register. 0 for API shaders but nonzero for FS prolog */
    uint8_t cf_base;
 
