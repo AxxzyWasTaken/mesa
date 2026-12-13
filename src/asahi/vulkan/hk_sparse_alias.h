@@ -1,0 +1,72 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <vulkan/vulkan_core.h>
+
+#include "util/simple_mtx.h"
+
+struct hk_buffer;
+struct hk_device;
+struct hk_device_memory;
+struct hk_sparse_bo_entry;
+struct hk_sparse_va_chunk;
+
+/* Lazy 2-level 4 MiB chunked VA-to-BO page binding table for a tracked
+ * single-VA binding-only sparse buffer. Unbound regions allocate zero chunks. */
+struct hk_sparse_va_table {
+   struct hk_sparse_va_chunk **chunks;
+   uint32_t num_chunks;
+};
+
+/* Device-wide exact tracker for single-VA binding-only sparse buffer page
+ * bindings.
+ *
+ * Lock order: sparse_alias.lock is never held across hk_device_alias_began().
+ */
+struct hk_sparse_alias {
+   bool initialized;
+   /* Atomic count of live tracked sparse buffers; gates zero-overhead fast
+    * bypass on ordinary non-sparse direct bind paths. */
+   uint32_t active_objects;
+   /* Atomic mirror of bo_count; gates zero-overhead fast bypass in
+    * hk_FreeMemory() even after all tracked sparse buffers are destroyed. */
+   uint32_t bo_entries_live;
+
+   simple_mtx_t lock;
+   struct hk_sparse_bo_entry **bo_table;
+   uint32_t bo_capacity;
+   uint32_t bo_count;
+   uint32_t bo_used;
+   uint64_t next_bo_epoch;
+
+   /* Sum of doubly-mapped BO pages (refs >= 2) plus BOs mixing sparse and
+    * non-sparse direct bindings. */
+   uint64_t alias_events;
+   /* Number of in-flight vkQueueBindSparse transactions that unbound or
+    * replaced sparse VA slots and have not yet finished kernel VM_BIND. */
+   uint32_t pending_unbind_txns;
+   bool sparse_alias_raised;
+   bool sparse_overflow;
+};
+
+void hk_sparse_alias_init(struct hk_sparse_alias *sa);
+void hk_sparse_alias_fini(struct hk_sparse_alias *sa);
+
+void hk_sparse_va_table_fini(struct hk_device *dev,
+                             struct hk_sparse_va_table *tbl);
+
+void hk_sparse_alias_bind_buffer(struct hk_device *dev,
+                                 struct hk_buffer *buffer,
+                                 const VkSparseBufferMemoryBindInfo *bind,
+                                 bool *deferred_drop);
+void hk_sparse_alias_commit_drop(struct hk_device *dev);
+void hk_sparse_alias_mark_overflow(struct hk_device *dev, bool had_pending_txn);
+
+void hk_sparse_alias_note_direct_bind(struct hk_device *dev,
+                                      struct hk_device_memory *mem);
+void hk_sparse_alias_memory_free(struct hk_device *dev,
+                                 struct hk_device_memory *mem);

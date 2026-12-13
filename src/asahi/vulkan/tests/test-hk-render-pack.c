@@ -1457,6 +1457,57 @@ test_pregfx_and_union_elision(void)
      !strcmp(hk_render_pack_member_refusal(c) ?: "", "aux submission patch"));
    pre->alias_sites = pre->sparse_sites = 0;
 
+   /* post_gfx commonly inherits a CDM cut on its own pre_gfx (same heap slot). */
+   post->sync.dep[HK_SYNC_CDM].cut = pre;
+   post->sync.dep_ta[HK_SYNC_CDM].cut = pre;
+   got_vdm = hk_render_pack_member_streams(c, false, &got_pre, &got_post);
+   T("driver-only [pre, VDM, post] with post CDM cut on own pre is a member",
+     got_vdm == vdm && got_pre == pre && got_post == post);
+
+   struct hk_cs *other_cdm = test_alloc(sizeof(*other_cdm));
+   post->sync.dep[HK_SYNC_CDM].cut = other_cdm;
+   T("post CDM cut on unrelated stream is still refused",
+     !strcmp(hk_render_pack_member_refusal(c) ?: "", "post in-buffer dependency"));
+   post->sync.dep[HK_SYNC_CDM].cut = NULL;
+   post->sync.dep_ta[HK_SYNC_CDM].cut = NULL;
+
+   /* Packed post_cs cuts rebind onto the merged render and last hoisted pre_cs. */
+   struct hk_cs packed_pre[2] = {0}, packed_render = {0}, packed_post = {0};
+   hk_render_pack_bind_post_cuts(&packed_post, &packed_render, packed_pre, 2);
+   T("packed post_cs VDM cut binds to merged render and CDM cut to last hoisted pre",
+     packed_post.sync.dep[HK_SYNC_VDM].cut == &packed_render &&
+     packed_post.sync.dep_ta[HK_SYNC_VDM].cut == &packed_render &&
+     packed_post.sync.dep[HK_SYNC_CDM].cut == &packed_pre[1] &&
+     packed_post.sync.dep_ta[HK_SYNC_CDM].cut == &packed_pre[1]);
+
+   memset(&packed_post, 0, sizeof(packed_post));
+   hk_render_pack_bind_post_cuts(&packed_post, &packed_render, packed_pre, 0);
+   T("packed post_cs leaves CDM cut NULL when no pre_cs was hoisted",
+     packed_post.sync.dep[HK_SYNC_VDM].cut == &packed_render &&
+     packed_post.sync.dep[HK_SYNC_CDM].cut == NULL &&
+     packed_post.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+
+   /* A later member that dropped z_load via fullscreen depth_covered packs
+    * cleanly after a head that loads depth, whereas an unelided !z_load fails. */
+   struct hk_cs z_head = *vdm, z_tail = *vdm;
+   agx_pack(&z_head.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = true;
+      cfg.z_store = true;
+      cfg.z_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+      cfg.z_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+   }
+   agx_pack(&z_tail.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = false;
+      cfg.z_store = true;
+      cfg.z_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+   }
+   z_tail.render_pack_zls_elided_load = 0;
+   T("later member with unelided !z_load after z_load head is refused",
+     hk_render_pack_streams_match(&z_head, &z_tail) != NULL);
+   z_tail.render_pack_zls_elided_load = VK_IMAGE_ASPECT_DEPTH_BIT;
+   T("later member with depth_covered-elided z_load packs after z_load head",
+     hk_render_pack_streams_match(&z_head, &z_tail) == NULL);
+
    pre->stats.calls = 1;
    pre->sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM;
    T("API compute dispatch before VDM is admitted",

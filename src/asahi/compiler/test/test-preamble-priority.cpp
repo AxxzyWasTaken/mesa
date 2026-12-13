@@ -169,3 +169,51 @@ TEST_F(PreamblePriority, FreeSlotsStillTakeAUniformSelect)
    EXPECT_EQ(main_loads(b.shader, 4), 0u);
    ralloc_free(b.shader);
 }
+
+/* Uniform loads executed or used inside a loop outbid top-level scalar loads
+ * when the uniform file overflows on AGX3B. */
+TEST_F(PreamblePriority, LoopBeatsTopLevelOnAGX3B)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "loop");
+   for (unsigned i = 0; i < 280; ++i)
+      consume(&b, ubo_load(&b, 1, 4096 + 4 * i));
+
+   /* Pre-loop vec4 load used inside the loop. */
+   nir_def *pre_vec = ubo_load(&b, 4, 16);
+
+   nir_push_loop(&b);
+   consume(&b, pre_vec);
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *v = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 32 + 16 * i),
+                                .access = ACCESS_CAN_SPECULATE,
+                                .align_mul = 4, .range = 1 << 16);
+      consume(&b, v);
+   }
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, NULL);
+
+   unsigned sizes[] = {0, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+   EXPECT_EQ(main_loads(b.shader, 4), 0u);
+   EXPECT_GT(main_loads(b.shader, 1), 0u);
+   ralloc_free(b.shader);
+}
+
+/* On AGX3B fragment shaders, agx_opt_promote_constants stops at
+ * AGX3_FRAGMENT_UNIFORM_END (252), so the preamble can use all 512 halves. */
+TEST_F(PreamblePriority, FragmentUsesFullUniformFileOnAGX3B)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "frag512");
+   for (unsigned i = 0; i < 252; ++i)
+      consume(&b, ubo_load(&b, 1, 4 * i));
+
+   unsigned sizes[] = {0, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+   EXPECT_EQ(main_loads(b.shader, 1), 0u);
+   EXPECT_GT(sizes[0], 480u);
+   EXPECT_LE(sizes[0], 512u);
+   ralloc_free(b.shader);
+}

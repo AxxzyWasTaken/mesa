@@ -19,6 +19,10 @@
 #define HK_CMD_POOL_BO_MAX 32
 #define HK_G17P_CMD_POOL_MAIN_BO_MAX 256
 #define HK_CMD_POOL_PUSH_SET_CACHE_MAX 8u
+#define HK_CMD_POOL_SCALE_THRESHOLD 4u
+#define HK_CMD_DEVICE_MAIN_BO_MAX 256u
+#define HK_CMD_DEVICE_ROOT_BO_MAX 64u
+#define HK_CMD_DEVICE_USC_BO_MAX 32u
 
 /* A recording with no recycled BO starts each uploader on a span of a shared
  * slab: one tile upload writes under 8 KiB in total, and a whole BO per
@@ -28,13 +32,6 @@
 /* Two G17P render stream roots, or one compute root. */
 #define HK_CMD_STREAM_SPAN_SIZE (64 * 1024)
 #define HK_CMD_SLAB_MAX_SIZE (4 * 1024 * 1024)
-
-enum hk_cmd_bo_type {
-   HK_CMD_BO_MAIN,
-   HK_CMD_BO_USC,
-   HK_CMD_BO_ROOT,
-   HK_CMD_BO_TYPE_COUNT,
-};
 
 enum hk_cmd_span_bucket {
    HK_CMD_SPAN_BUCKET_SMALL,
@@ -95,6 +92,43 @@ static inline unsigned
 hk_cmd_pool_vdm_span_cache_max(const struct agx_device *dev)
 {
    return hk_cmd_pool_ioto_span_cache_max(dev);
+}
+
+/*
+ * Scale per-pool cache limits down once a device has more than a handful of
+ * command pools alive, keeping aggregate idle memory bounded across hundreds
+ * or thousands of pools (e.g. D3D12 command allocators). Few-pool workloads
+ * (<= HK_CMD_POOL_SCALE_THRESHOLD) retain their full lock-free per-pool caps.
+ */
+static inline unsigned
+hk_cmd_pool_scaled_max(unsigned base_max, uint32_t num_pools)
+{
+   if (num_pools <= HK_CMD_POOL_SCALE_THRESHOLD)
+      return base_max;
+
+   /* Divide the capacity of four full pools among all live pools.
+    * Virtio scales its smaller local cache too, but discards overflow.
+    */
+   return (base_max * HK_CMD_POOL_SCALE_THRESHOLD) / num_pools;
+}
+
+static inline unsigned
+hk_cmd_device_bo_cache_max(const struct agx_device *dev,
+                           enum hk_cmd_bo_type type)
+{
+   if (dev->is_virtio)
+      return 0;
+
+   switch (type) {
+   case HK_CMD_BO_MAIN:
+      return HK_CMD_DEVICE_MAIN_BO_MAX;
+   case HK_CMD_BO_ROOT:
+      return HK_CMD_DEVICE_ROOT_BO_MAX;
+   case HK_CMD_BO_USC:
+      return HK_CMD_DEVICE_USC_BO_MAX;
+   default:
+      return 0;
+   }
 }
 
 /* Recyclable command buffer BO, used for both push buffers and upload */
@@ -245,6 +279,8 @@ void hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
 void hk_device_free_span(struct hk_device *dev,
                          struct hk_vdm_allocation *allocation);
 void hk_device_finish_vdm_slabs(struct hk_device *dev);
+void hk_device_init_cmd_bos(struct hk_device *dev);
+void hk_device_finish_cmd_bos(struct hk_device *dev);
 
 /* Command-memory retirement, independent of API semaphores:
  * - Driver-owned packed compute stream buffers (extra_bo) have no application

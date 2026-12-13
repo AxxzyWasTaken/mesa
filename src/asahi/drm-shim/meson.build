@@ -3,7 +3,7 @@
 
 libasahi_noop_drm_shim = shared_library(
   'asahi_noop_drm_shim',
-  ['asahi_noop.c', 'asahi_g15s_stream_gate.c',
+  ['asahi_noop.c', 'aurora_noop.c', 'asahi_g15s_stream_gate.c',
    'asahi_g17p_stream_validator.c', 'asahi_m5_submit_gate.c'],
   objects : libasahi_decode.extract_objects(
     'agx3_cdm_decode_core.c',
@@ -24,13 +24,28 @@ libasahi_noop_drm_shim = shared_library(
     'agx_vdm_tessellate_core.c',
   ),
   include_directories: [inc_include, inc_src, inc_asahi],
-  dependencies: [dep_drm_shim, dep_valgrind],
+  dependencies: [dep_drm_shim, dep_valgrind, idep_agx_pack],
   link_with : [libagx3b_disasm],
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
 
 if with_tests
+  aurora_kick_test = executable(
+    'asahi-aurora-kick', 'test-aurora-kick.c',
+    include_directories : [inc_include],
+    dependencies : [dep_libdrm],
+  )
+  foreach features : ['0x3', '0x747']
+    test(
+      'asahi-aurora-kick-' + features, prog_python,
+      args : [files('../../gallium/drivers/asahi/tests/run-shim.py'),
+              libasahi_noop_drm_shim, aurora_kick_test],
+      env : ['ASAHI_SHIM_AURORA=1', 'ASAHI_SHIM_AURORA_FEAT=' + features],
+      suite : ['asahi'],
+    )
+  endforeach
+
   asahi_vm_limits_test = executable(
     'asahi-vm-limits', 'test-vm-limits.c',
     include_directories : [inc_include],

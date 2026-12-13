@@ -24,6 +24,7 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_compile.h"
+#include "agx_device_aurora.h"
 #include "agx_device_virtio.h"
 #include "agx_scratch.h"
 #include "decode.h"
@@ -190,6 +191,12 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
    if (bo->prime_fd != -1)
       close(bo->prime_fd);
 
+   if (bo->live_counted) {
+      bo->live_counted = false;
+      if (dev->live_bo_size_counter)
+         p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+   }
+
    /* Reset the handle. This has to happen before the GEM close to avoid a race.
     */
    memset(bo, 0, sizeof(*bo));
@@ -211,6 +218,9 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
 static bool
 agx_drm_vm_status(struct agx_device *dev, int32_t *error)
 {
+   if (dev->aurora_v2)
+      return agx_aurora_v2_vm_failed(dev, error);
+
    if (!(dev->params.features & DRM_ASAHI_FEATURE_VM_STATUS))
       return false;
 
@@ -237,6 +247,25 @@ agx_device_vm_failed(struct agx_device *dev)
    int32_t error = 0;
 
    return agx_drm_vm_status(dev, &error) && error != 0;
+}
+
+/* A word the kernel keeps equal to this device's VM error and that is mapped
+ * without registration, read as DRM_ASAHI_FEATURE_VM_STATUS_MIRROR's: the
+ * status page drm/aurora maps for every VM. NULL where there is none. */
+const int32_t *
+agx_vm_status_word(struct agx_device *dev)
+{
+   return dev->aurora_v2 ? agx_aurora_v2_vm_status_word(dev) : NULL;
+}
+
+/* Whether compute commands may carry shader-context scratch and intersection
+ * tables: on the native path, where the kernel's own driver takes them with
+ * every compute command, and on drm/aurora where it reports
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY. */
+bool
+agx_compute_ray_query(const struct agx_device *dev)
+{
+   return !dev->aurora_v2 || agx_aurora_v2_compute_ray_query(dev);
 }
 
 static int
@@ -620,6 +649,9 @@ static int
 agx_drm_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
                    bool read_only, uint32_t *handle)
 {
+   if (dev->aurora_v2)
+      return agx_aurora_v2_bo_userptr(dev, ptr, size, read_only, handle);
+
    struct drm_asahi_gem_userptr args = {
       .userptr = (uintptr_t)ptr,
       .size = size,
@@ -733,6 +765,9 @@ agx_bo_set_resident(struct agx_device *dev, struct agx_bo *bo, bool keep)
 {
    if (!agx_has_residency_control(dev))
       return -EOPNOTSUPP;
+
+   if (dev->aurora_v2)
+      return agx_aurora_v2_bo_set_resident(dev, bo->uapi_handle, keep);
 
    struct drm_asahi_gem_residency args = {
       .handle = bo->uapi_handle,
@@ -1214,6 +1249,8 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
       vdrm_device_close(dev->vdrm);
       dev->vdrm = NULL;
    }
+   if (dev->aurora_v2)
+      agx_aurora_v2_close_device(dev);
 }
 
 bool
@@ -1239,7 +1276,28 @@ agx_open_device(void *memctx, struct agx_device *dev)
          goto fail;
       }
 
-      if (agx_is_native_drm_driver(version->name)) {
+      /* drm/aurora reports "aurora-agx" and takes UAPI 3 (aurora_drm.h) from
+       * 3.1 (3.0 refuses its render and compute flags); a later major is
+       * refused. Stock drm/asahi reports "aurora" (or "asahi") at any major
+       * and takes the native asahi_drm.h path below. */
+      const bool aurora_v2 =
+         !strcmp(version->name, AGX_DRM_DRIVER_NAME_AURORA);
+      if (aurora_v2 &&
+          (version->version_major != 3 || version->version_minor < 1)) {
+         fprintf(stderr, "Unsupported Aurora DRM UAPI version %d.%d\n",
+                 version->version_major, version->version_minor);
+         drmFreeVersion(version);
+         goto fail;
+      } else if (aurora_v2) {
+         dev->is_virtio = false;
+         dev->render_rsrc_spec_hi = true;
+         dev->ops = agx_aurora_v2_ops;
+         if (!agx_aurora_v2_open_device(dev)) {
+            fprintf(stderr, "Error initializing Aurora DRM backend\n");
+            drmFreeVersion(version);
+            goto fail;
+         }
+      } else if (agx_is_native_drm_driver(version->name)) {
          dev->is_virtio = false;
          /* The 0.2 rule describes the "asahi" numbering only. The "aurora"
           * kernel versions its UAPI separately and gates the high dwords on
@@ -1926,6 +1984,9 @@ agx_close_device(struct agx_device *dev)
    if (agx_chip_native_agx3(dev->chip))
       util_vma_heap_finish(&dev->g17p_vdm_alias_heap);
    glsl_type_singleton_decref();
+
+   if (dev->aurora_v2)
+      agx_aurora_v2_close_device(dev);
 
    close(dev->fd);
    dev->fd = -1;

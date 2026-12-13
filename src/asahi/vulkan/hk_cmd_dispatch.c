@@ -817,8 +817,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
        * flush lacks strengthens the record in place below. */
       const bool upgrade_strong = cs->current == cs->strong_flush_end;
       if (upgrade_strong &&
-          (!memory_scope || cs->current == cs->memory_flush_end))
+          (!memory_scope || cs->current == cs->memory_flush_end)) {
+         cs->pending_xfer_visibility_flush = false;
          return;
+      }
 
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (!hk_cdm_pack_visibility_flush(dev, memory, packed)) {
@@ -855,6 +857,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->weak_barrier_end = NULL;
          cs->pending_ssbo_barrier_end = NULL;
          cs->pending_ssbo_image_flush = false;
+         cs->has_unflushed_xfer_write = false;
+         cs->pending_xfer_visibility_flush = false;
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
          if (cs == cs->cmd->current_cs.cs)
             cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -870,6 +876,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->weak_barrier_end = NULL;
       cs->pending_ssbo_barrier_end = NULL;
       cs->pending_ssbo_image_flush = false;
+      cs->has_unflushed_xfer_write = false;
+      cs->pending_xfer_visibility_flush = false;
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
       if (cs == cs->cmd->current_cs.cs)
          cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -987,9 +997,13 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          barrier_pending = true;
       }
    }
-   const bool ssbo_image_flush = cs->pending_ssbo_image_flush;
+   const bool ssbo_image_flush =
+      cs->pending_ssbo_image_flush || cs->has_unflushed_xfer_write ||
+      cs->pending_xfer_visibility_flush;
    cs->pending_ssbo_barrier_end = NULL;
    cs->pending_ssbo_image_flush = false;
+   cs->has_unflushed_xfer_write = false;
+   cs->pending_xfer_visibility_flush = false;
    if (barrier_pending || flush_pending) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       hk_cdm_cache_flush(dev, cs);
@@ -2229,19 +2243,21 @@ void
 hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 bool needs_flush, bool writes_images)
 {
-   if (needs_flush) {
-      if (cs->current == cs->pending_ssbo_barrier_end ||
-          cs->pending_ssbo_image_flush) {
-         struct hk_device *dev = hk_cmd_buffer_device(cmd);
-         const bool alias_scope = hk_cmd_alias_scope(cmd);
-         if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
-            hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-            hk_cdm_visibility_flush(dev, cs, alias_scope);
-         }
-         if (!alias_scope)
-            hk_cdm_note_alias_site(cmd, cs);
-         cs->pending_ssbo_image_flush = false;
+   const bool flush_xfer =
+      cs->pending_xfer_visibility_flush && !cmd->state.xfer_upload_recording;
+   if (flush_xfer ||
+       (needs_flush && (cs->current == cs->pending_ssbo_barrier_end ||
+                        cs->pending_ssbo_image_flush))) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, alias_scope);
       }
+      if (!alias_scope)
+         hk_cdm_note_alias_site(cmd, cs);
+      cs->pending_ssbo_image_flush = false;
+      cs->pending_xfer_visibility_flush = false;
    }
    if (writes_images && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;
@@ -3035,19 +3051,28 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * app_dispatch_end and keeps the preceding ordering record in place), so
     * independent launches within one build phase run side by side as well.
     * Unlike G17P (which emits a grid-helper launch ahead of indirect dispatches
-    * and keeps the barrier on indirect launches inside a build), M5 indirect
-    * launches are single hardware records whose argument buffers are written
-    * before the preceding phase barrier, consistent with M5 indirect
-    * application dispatches. Explicit API barriers and ray-tracing pipelines
+    * and batches a build's indirect launches like an application's, through
+    * pending_indirect), M5 indirect launches are single hardware records whose
+    * argument buffers are written before the preceding phase barrier,
+    * consistent with M5 indirect application dispatches. Explicit API barriers and ray-tracing pipelines
     * still force a full CDM barrier. */
-   const bool app_dispatch =
-      (!cmd->in_meta || cmd->state.as_build_recording) && !internal &&
-      !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+   const bool overlap_meta =
+      cmd->state.meta_overlap && !internal &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
-   if (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end &&
-       cs->current == cs->weak_barrier_end) {
+   const bool app_dispatch =
+      (!cmd->in_meta || cmd->state.as_build_recording ||
+       cmd->state.meta_overlap) && !internal &&
+      (cmd->state.meta_overlap ||
+       !cmd->state.cs.descriptors.root.cs.trace_rays_addr) &&
+      desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const bool elide_prev =
+      (app_dispatch && cs->app_dispatch_end &&
+       cs->current == cs->app_dispatch_end) ||
+      (overlap_meta && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end);
+   if (elide_prev && cs->current == cs->weak_barrier_end) {
       cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
       sink.data = (uint8_t *)cs->current;
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
@@ -3062,7 +3087,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
-   cs->overlap_precomp_end = NULL;
+   cs->overlap_precomp_end = overlap_meta ? cs->current : NULL;
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
@@ -3530,13 +3555,15 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    /* Indirect-local launches consume grid.ptr directly without a helper and
-    * need no helper batching. */
+    * need no helper batching. An acceleration-structure build orders every
+    * launch that depends on another with a pipeline barrier, which flushes
+    * the batch, so its indirect-global launches batch like an application's
+    * (one step of several builds: node encoding, refit levels). */
    const bool batch_indirect =
       indirect && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
       hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
-      !cmd->in_meta && !internal_graphics &&
-      !cmd->state.as_build_recording && !cmd->m5_rt_capture &&
-      !HK_PERF(dev, FULLCDMBARRIER);
+      (!cmd->in_meta || cmd->state.as_build_recording) && !internal_graphics &&
+      !cmd->m5_rt_capture && !HK_PERF(dev, FULLCDMBARRIER);
    if (unlikely(cs->pending_indirect.size) &&
        (!batch_indirect ||
         util_dynarray_num_elements(&cs->pending_indirect,
@@ -3682,23 +3709,33 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * unlike M5's single-record hardware indirect launch in
     * hk_dispatch_m5_native()), ray-tracing kernels, and kernels with a large
     * per-thread scratch frame keep their barrier. */
+   const bool overlap_meta =
+      cmd->state.meta_overlap && linked &&
+      MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+           linked->b.agx3_spectpr_scratch_size) <=
+         HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
       !s->b.info.uses_ray_traversal &&
-      !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
-      ((!cmd->in_meta && linked &&
-        MAX3(s->b.info.scratch_size, linked->b.scratch_size,
-             linked->b.agx3_spectpr_scratch_size) <=
-           HK_M5_OVERLAP_MAX_SCRATCH_B &&
-        agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) ||
-       /* An acceleration-structure build orders every launch that depends on
-        * another with a pipeline barrier, which strengthens the earlier
-        * launch's tail; launches with none between them (one step of several
-        * builds, the fills after the leaves) run side by side. */
-       cmd->state.as_build_recording);
-   if (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end &&
-       cs->current == cs->weak_barrier_end) {
+      (overlap_meta ||
+       (!cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+        ((!cmd->in_meta && linked &&
+          MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+               linked->b.agx3_spectpr_scratch_size) <=
+             HK_M5_OVERLAP_MAX_SCRATCH_B &&
+          agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) ||
+         /* An acceleration-structure build orders every launch that depends on
+          * another with a pipeline barrier, which strengthens the earlier
+          * launch's tail; launches with none between them (one step of several
+          * builds, the fills after the leaves) run side by side. */
+         cmd->state.as_build_recording)));
+   const bool elide_prev =
+      (app_dispatch && cs->app_dispatch_end &&
+       cs->current == cs->app_dispatch_end) ||
+      (overlap_meta && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end);
+   if (elide_prev && cs->current == cs->weak_barrier_end) {
       cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
       sink.data = (uint8_t *)cs->current;
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
@@ -3719,7 +3756,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->weak_barrier_end = cs->current;
    }
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
-   cs->overlap_precomp_end = NULL;
+   cs->overlap_precomp_end = overlap_meta ? cs->current : NULL;
    cs->stats.cmds++;
 }
 
@@ -4068,8 +4105,9 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    };
    bool g18_fast_hit = false;
    struct g18_cs_cache *g18_cs_cache = NULL;
+   struct hk_rt_stack_replay *rt_replay = NULL;
 
-   if (g18 && !internal && !texture_pointers &&
+   if (g18 && !internal && !texture_pointers && !cmd->rt_stack_replay_size &&
        cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.s == s &&
        cmd->g17p_cs_cache.linked == linked &&
        cmd->g17p_cs_cache.texture_pointers == 0 &&
@@ -4282,6 +4320,37 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                break;
             }
          }
+         if (g18 && cmd->rt_stack_replay_size) {
+            if (range_count > HK_G17P_COMPUTE_MAX_RANGES) {
+               vk_command_buffer_set_error(&cmd->vk,
+                                           VK_ERROR_FEATURE_NOT_PRESENT);
+               return;
+            }
+            rt_replay = calloc(1, sizeof(*rt_replay));
+            if (!rt_replay) {
+               vk_command_buffer_set_error(&cmd->vk,
+                                           VK_ERROR_OUT_OF_HOST_MEMORY);
+               return;
+            }
+            rt_replay->stack_bytes = cmd->rt_stack_replay_size;
+            rt_replay->orig_root_va = root;
+            rt_replay->root = descriptors->root;
+            memcpy(rt_replay->ranges, ranges,
+                   range_count * sizeof(ranges[0]));
+            rt_replay->range_count = (uint8_t)range_count;
+            rt_replay->root_range_mask = range_meta.root_range_mask;
+            rt_replay->shader_va = desc.shader_va;
+            rt_replay->shader_binary_size = desc.shader_binary_size;
+            rt_replay->scratch_size = desc.scratch_size;
+            rt_replay->nr_gprs = desc.nr_gprs;
+            rt_replay->compiler_d_valid = desc.compiler_d_valid;
+            rt_replay->compiler_d = desc.compiler_d;
+            rt_replay->threadgroup_memory_size_B =
+               desc.threadgroup_memory_size_B;
+            rt_replay->usc_clusters = desc.usc_clusters;
+            rt_replay->uses_resource_info_query =
+               s->b.info.uses_resource_info_query;
+         }
       }
 
       /* Pool the Ioto program: the command buffer's USC pool sub-allocates
@@ -4295,12 +4364,14 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       program_t = hk_pool_usc_alloc(cmd, alloc_size,
                                     AGX_IOTO_PROGRAM_ALIGNMENT);
       if (!program_t.cpu) {
+         free(rt_replay);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
       if (!agx_va_in_usc_window(&dev->dev, program_t.gpu) ||
           !agx_va_in_usc_window(&dev->dev, shader_va) ||
           linked->b.size > AGX_USC_WINDOW_SIZE - (shader_va - dev->dev.shader_base)) {
+         free(rt_replay);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
@@ -4317,6 +4388,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           !agx3_cdm_direct_template_sources_compute(s->b.info.uses_resource_info_query,
                                                     false, false, &launch_desc.launch_sources) ||
           !agx3_g17g_native_compute_program_bind(&launch_desc, &launch)) {
+         free(rt_replay);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
@@ -4339,6 +4411,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
          util_dynarray_fini(&code);
          if (!ok) {
+            free(rt_replay);
             mesa_loge("G18G compute Ioto not re-encoded: %s at +0x%x",
                       why ? why : "too long", at);
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -4429,6 +4502,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if (g18_indirect) {
+      free(rt_replay);
       if (s->b.info.local_size)
          launch.launch_template.word0 |= UINT32_C(1) << 23;
       const uint32_t main_scratch =
@@ -4478,12 +4552,20 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * standalone flush word in hk_cdm_cache_flush, whose only grounded G18G
     * encoding is the flag-free tail. */
    if (g18) {
-      if (direct.size[1] < 2 && direct.size[2] < 2)
-         launch.launch_template.word0 &= UINT32_C(0xfff1ffff);
-      if (s->b.info.local_size)
-         launch.launch_template.word0 |= UINT32_C(1) << 23;
+      const uint32_t word0_and =
+         (direct.size[1] < 2 && direct.size[2] < 2) ? UINT32_C(0xfff1ffff)
+                                                    : UINT32_MAX;
+      const uint32_t word0_or = s->b.info.local_size ? (UINT32_C(1) << 23) : 0;
+      launch.launch_template.word0 &= word0_and;
+      launch.launch_template.word0 |= word0_or;
+      if (rt_replay) {
+         rt_replay->direct = direct;
+         rt_replay->word0_and = word0_and;
+         rt_replay->word0_or = word0_or;
+      }
    }
    if (!agx3_g17g_native_compute_dispatch_append(&launch, &direct, 5, &sink)) {
+      free(rt_replay);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -4525,11 +4607,15 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       };
       hk_g18_merge_compute_resources(&cs->g18_compute_resources, &launch_res);
       /* Launch-count cap only (the rel30 code cap is retired: the gate
-       * showed generation streams never approach the code boundary). */
-      if (cs->stats.cmds + 1 >= batch_limit) {
+       * showed generation streams never approach the code boundary).
+       * Simultaneous-use RT global-stack launches also seal into a dedicated
+       * single-launch stream so vkQueueSubmit() can materialize a fresh stack
+       * and launch without sharing across concurrent submissions. */
+      if (cs->stats.cmds + 1 >= batch_limit || rt_replay) {
          uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
          if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
              sink.capacity - sink.length < sizeof(terminate)) {
+            free(rt_replay);
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
             return;
@@ -4538,9 +4624,121 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          sink.length += sizeof(terminate);
          cs->g18_dispatch_sealed = true;
       }
+      if (rt_replay) {
+         assert(!cs->rt_stack_replay);
+         cs->rt_stack_replay = rt_replay;
+         cmd->has_rt_stack_replay = true;
+      }
+   } else {
+      free(rt_replay);
    }
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->stats.cmds++;
+}
+
+bool
+hk_g18_materialize_rt_stack_launch(
+   struct hk_device *dev, const struct hk_rt_stack_replay *replay,
+   uint64_t stack_va, uint8_t *root_cpu, uint64_t root_va,
+   uint8_t *ioto_cpu, uint64_t ioto_va, size_t ioto_cap,
+   size_t *ioto_len_out, uint8_t *stream_cpu, size_t stream_cap,
+   size_t *stream_len_out)
+{
+   if (!dev || !replay || !stack_va || !root_cpu || !root_va ||
+       !ioto_cpu || !ioto_va || !stream_cpu || !ioto_len_out ||
+       !stream_len_out ||
+       replay->range_count > HK_G17P_COMPUTE_MAX_RANGES ||
+       !agx_va_in_usc_window(&dev->dev, ioto_va) ||
+       !agx_va_in_usc_window(&dev->dev, replay->shader_va))
+      return false;
+
+   struct hk_root_descriptor_table root = replay->root;
+   root.root_desc_addr = root_va;
+   root.cs.rt_stack_addr = stack_va;
+   memcpy(root_cpu, &root, sizeof(root));
+
+   struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
+   for (unsigned r = 0; r < replay->range_count; ++r) {
+      ranges[r] = replay->ranges[r];
+      if (replay->root_range_mask & BITFIELD_BIT(r)) {
+         if (ranges[r].address < replay->orig_root_va)
+            return false;
+         const uint64_t off = ranges[r].address - replay->orig_root_va;
+         if (off > UINT64_MAX - root_va)
+            return false;
+         ranges[r].address = root_va + off;
+      }
+   }
+
+   struct agx3_g17p_graphics_program_desc desc = {
+      .program_va = ioto_va,
+      .shader_va = replay->shader_va,
+      .uniform_ranges = ranges,
+      .uniform_range_count = replay->range_count,
+      .shader_binary_size = replay->shader_binary_size,
+      .scratch_size = replay->scratch_size,
+      .nr_gprs = replay->nr_gprs,
+      .compiler_d_valid = replay->compiler_d_valid,
+      .compiler_d = replay->compiler_d,
+      .threadgroup_memory_size_B = replay->threadgroup_memory_size_B,
+      .usc_clusters = replay->usc_clusters,
+   };
+   struct agx3_g17p_graphics_program program;
+   if (!agx3_g18g_compute_program_generate(&desc, &program))
+      return false;
+
+   struct util_dynarray code;
+   util_dynarray_init(&code, NULL);
+   memcpy(util_dynarray_grow_bytes(&code, 1, program.length),
+          program.bytes, program.length);
+   const struct agx3_transcode_ioto ioto = {
+      .api_program = true,
+      .shader_gprs = replay->nr_gprs,
+   };
+   const char *why = NULL;
+   unsigned at = 0;
+   const bool ok = agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at) &&
+                   code.size <= ioto_cap &&
+                   code.size <= sizeof(program.bytes) &&
+                   agx_va_in_usc_window(&dev->dev, ioto_va + code.size - 1);
+   if (ok) {
+      memcpy(ioto_cpu, code.data, code.size);
+      *ioto_len_out = code.size;
+   }
+   util_dynarray_fini(&code);
+   if (!ok)
+      return false;
+
+   struct agx3_g17p_native_compute_program_desc launch_desc = {
+      .chip = AGX_CHIP_G17G,
+      .program_va = ioto_va,
+      .shader_va = replay->shader_va,
+   };
+   struct agx3_compute_program launch;
+   if (!agx3_cdm_direct_template_sources_compute(
+          replay->uses_resource_info_query, false, false,
+          &launch_desc.launch_sources) ||
+       !agx3_g17g_native_compute_program_bind(&launch_desc, &launch))
+      return false;
+
+   launch.launch_template.word0 &= replay->word0_and;
+   launch.launch_template.word0 |= replay->word0_or;
+
+   struct agx3_compute_dispatch_sink sink = {
+      .data = stream_cpu,
+      .capacity = stream_cap,
+   };
+   if (!agx3_g17g_native_compute_dispatch_append(
+          &launch, &replay->direct, 5, &sink))
+      return false;
+
+   uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+   if (!agx3_cdm_stream_terminate_pack(dev->dev.chip, terminate) ||
+       sink.capacity - sink.length < sizeof(terminate))
+      return false;
+   memcpy(sink.data + sink.length, terminate, sizeof(terminate));
+   *stream_len_out = sink.length + sizeof(terminate);
+   return true;
 }
 
 static bool
@@ -6817,7 +7015,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       grid = agx_grid_indirect(patched);
    }
 
-   const bool indirect_batch_acquire = agx_is_indirect(grid) && !cmd->in_meta;
+   /* Keep a batch of indirect launches open (hk_dispatch_g17p_native()). */
+   const bool indirect_batch_acquire =
+      agx_is_indirect(grid) && (!cmd->in_meta || cmd->state.as_build_recording);
    if (indirect_batch_acquire)
       cmd->state.pending_indirect_recording = true;
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
@@ -8018,7 +8218,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cs->current != fast->expected_cs_current ||
                 cs->app_dispatch_end != cs->current ||
                 cs->weak_barrier_end != cs->current ||
-                cs->g18_dispatch_sealed || cs->imm_writes.size != 0 ||
+                cs->g18_dispatch_sealed || cs->pending_xfer_visibility_flush ||
+                cs->imm_writes.size != 0 ||
                 cs->pending_indirect.size != 0 ||
                 hk_cs_has_query_access(cs) ||
                 cs->timestamp.end.handle != 0 ||
@@ -8373,8 +8574,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
  */
 void
 hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
-                     uint64_t record_addr, uint64_t group_count_addr,
-                     struct agx_grid grid)
+                     uint64_t record_addr, uint64_t rt_stack_addr,
+                     uint64_t group_count_addr, struct agx_grid grid)
 {
    struct hk_descriptor_state *rt = &cmd->rt.descriptors;
 
@@ -8394,6 +8595,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    desc->root.cs.group_count_addr = group_count_addr;
    desc->root.cs.grid_helper_sparse_map_addr = 0;
    desc->root.cs.trace_rays_addr = record_addr;
+   desc->root.cs.rt_stack_addr = rt_stack_addr;
    hk_root_mark_dirty(desc);
 
    /* Conditional rendering predicates draws, dispatches and attachment
@@ -8411,6 +8613,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
     * flush above allocated stays owned by the ray-tracing state. */
    *rt = cmd->state.cs.descriptors;
    rt->root.cs.trace_rays_addr = 0;
+   rt->root.cs.rt_stack_addr = 0;
 
    const bool cdm_barrier_pending = cmd->state.cs.cdm_barrier_pending;
    const bool cdm_barrier_full_needed = cmd->state.cs.cdm_barrier_full_needed;

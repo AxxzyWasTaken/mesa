@@ -13,13 +13,50 @@ gen1_serial_handles(global uint64_t *image,
    return *(global uint32_t *)((global uint8_t *)image + image[14]);
 }
 
+/* The size of the vertex table that a structure's vertex directory entry
+ * names, and its offset in the structure, or 0 if the entry names none: it
+ * must lie inside the structure, past its image and retained jobs, with a
+ * header that matches the entry. Builds without a table do not clear the
+ * entry, so a stale one passes only while those bytes still hold the old
+ * table, where copying it is harmless.
+ */
+static inline uint64_t
+gen1_vertex_table(global uint32_t *entry, uint64_t image, uint64_t image_bytes,
+                  struct libagx_gen1_as_metadata live, uint64_t *offset)
+{
+   if (!entry)
+      return 0;
+   uint64_t table = entry[0] | ((uint64_t)entry[1] << 32);
+   uint32_t geometries = entry[2], primitives = entry[3];
+   uint64_t vertices = (16 + 4 * (uint64_t)geometries + 15) & ~(uint64_t)15;
+   uint64_t bytes = vertices + 36 * (uint64_t)primitives;
+   if (table < image || (table & 15) || table - image < live.storage_bytes ||
+       table - image > image_bytes || bytes > image_bytes - (table - image) ||
+       vertices > UINT32_MAX)
+      return 0;
+   global uint32_t *header = (global uint32_t *)table;
+   if (header[0] != LIBAGX_GEN1_VERTEX_TABLE_MAGIC || header[1] != geometries ||
+       header[2] != vertices || header[3] != primitives)
+      return 0;
+   *offset = table - image;
+   return bytes;
+}
+
+static inline uint64_t
+gen1_compacted_table_offset(struct libagx_gen1_as_metadata live)
+{
+   return (libagx_gen1_as_compacted_span(&live) + 15) & ~(uint64_t)15;
+}
+
 /* kind 0: compacted storage; kind 1: current storage span. The image needs
  * no alignment prefix: it is valid at any slot-aligned destination.
  * Live GPU metadata includes retained topology, not CPU-last-recorded flags.
+ * Both spans include the vertex table (gen1_vertex_table_copy()).
  */
 KERNEL(1)
 libagx_gen1_as_property(global uint64_t *image, global uint64_t *metadata,
-                       global uint64_t *report, uint32_t kind)
+                       global uint64_t *report, uint32_t kind,
+                       global uint32_t *table_entry, uint64_t image_bytes)
 {
    global struct libagx_gen1_as_metadata *entry =
       (global struct libagx_gen1_as_metadata *)metadata;
@@ -30,9 +67,52 @@ libagx_gen1_as_property(global uint64_t *image, global uint64_t *metadata,
    else if (kind == 3)
       *report = handles;
    else {
-      uint64_t span = kind == 0 ? libagx_gen1_as_compacted_span(&live)
-                                : live.storage_bytes;
-      *report = span;
+      uint64_t offset = 0;
+      uint64_t table = gen1_vertex_table(table_entry, (uint64_t)image,
+                                         image_bytes, live, &offset);
+      if (kind == 0)
+         *report = table ? gen1_compacted_table_offset(live) + table
+                         : libagx_gen1_as_compacted_span(&live);
+      else
+         *report = table ? max(live.storage_bytes, offset + table)
+                         : live.storage_bytes;
+   }
+}
+
+/* Copy the source's vertex table and point the destination's directory entry
+ * at it, or clear the entry if there is none: a clone keeps the table's
+ * offset, a compacted copy puts it 16-aligned after the compacted span, as
+ * libagx_gen1_as_property() sized it. One thread per 16 bytes of the source,
+ * which copies the table's bytes among them; only the tail past the storage
+ * can hold a table, so the threads below it skip the entry.
+ */
+static inline void
+gen1_vertex_table_copy(global uint32_t *destination, global uint32_t *source,
+                       struct libagx_gen1_as_metadata live,
+                       global uint32_t *destination_entry,
+                       global uint32_t *source_entry,
+                       uint64_t destination_bytes, uint64_t source_bytes,
+                       uint32_t compact)
+{
+   uint64_t first = (uint64_t)cl_global_id.x * 16;
+   if (cl_global_id.x != 0 && first + 16 <= live.storage_bytes)
+      return;
+   uint64_t offset = 0;
+   uint64_t bytes = gen1_vertex_table(source_entry, (uint64_t)source,
+                                      source_bytes, live, &offset);
+   uint64_t target = compact ? gen1_compacted_table_offset(live) : offset;
+   if (target > destination_bytes || bytes > destination_bytes - target)
+      bytes = 0;
+   for (uint64_t at = first; at < first + 16; at += 4) {
+      if (at >= offset && at - offset < bytes)
+         destination[(target + at - offset) / 4] = source[at / 4];
+   }
+   if (cl_global_id.x == 0 && destination_entry) {
+      uint64_t table = bytes ? (uint64_t)destination + target : 0;
+      destination_entry[0] = (uint32_t)table;
+      destination_entry[1] = (uint32_t)(table >> 32);
+      destination_entry[2] = bytes ? source_entry[2] : 0;
+      destination_entry[3] = bytes ? source_entry[3] : 0;
    }
 }
 
@@ -179,10 +259,15 @@ KERNEL(32)
 libagx_gen1_as_copy(global uint64_t *destination, global uint64_t *source,
                   global uint64_t *destination_metadata,
                   global uint64_t *source_metadata, uint32_t destination_id,
-                  uint32_t compact)
+                  uint32_t compact, global uint32_t *destination_table_entry,
+                  global uint32_t *source_table_entry,
+                  uint64_t destination_bytes, uint64_t source_bytes)
 {
    struct libagx_gen1_as_metadata live =
       *(global struct libagx_gen1_as_metadata *)source_metadata;
+   gen1_vertex_table_copy((global uint32_t *)destination, (global uint32_t *)source,
+                          live, destination_table_entry, source_table_entry,
+                          destination_bytes, source_bytes, compact);
    uint64_t retained_offset = compact
       ? libagx_gen1_as_compacted_retained_offset(live.image_bytes)
       : live.retained_offset;

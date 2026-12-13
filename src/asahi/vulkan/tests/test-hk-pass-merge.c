@@ -236,6 +236,50 @@ main(void)
                                                  false, &lp) == NULL);
       CHECK(lp);
 
+      /* A read-only LOAD cannot prove the previous store was dropped.
+       * Refuse descriptor-based proof in both producer load orders.
+       */
+      const VkImageLayout depth_att =
+         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+      const VkImageLayout stencil_att =
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+      CHECK(hk_pass_merge_depth_excludes_descriptors(depth_att));
+      CHECK(!hk_pass_merge_stencil_excludes_descriptors(depth_att));
+      CHECK(hk_pass_merge_stencil_excludes_descriptors(stencil_att));
+      CHECK(!hk_pass_merge_depth_excludes_descriptors(stencil_att));
+      CHECK(!hk_pass_merge_stencil_excludes_descriptors(
+         VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL));
+
+      struct hk_pass_merge_pass_desc producer = gbuf, next = p2;
+      producer.depth.layout = next.depth.layout =
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+      const VkAttachmentLoadOp loads[] = {VK_ATTACHMENT_LOAD_OP_LOAD,
+                                          VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                          VK_ATTACHMENT_LOAD_OP_DONT_CARE};
+      for (unsigned i = 0; i < 3; ++i) {
+         producer.depth.load_op = loads[i];
+         for (unsigned j = 0; j < 3; ++j) {
+            next.depth.load_op = loads[j];
+            lp = true;
+            CHECK(hk_pass_merge_ordered_subset_refusal(
+                     chip, &producer, &next, true, true, false, &lp) != NULL);
+            CHECK(!lp);
+            lp = true;
+            CHECK(hk_pass_merge_ordered_subset_refusal(
+                     chip, &producer, &next, true, false, true, &lp) != NULL);
+            CHECK(!lp);
+         }
+      }
+
+      next = p2;
+      producer = gbuf;
+      producer.depth.layout = next.depth.layout = depth_att;
+      producer.stencil = (struct hk_pass_merge_att_desc){0};
+      lp = false;
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               chip, &producer, &next, true, true, true, &lp) == NULL);
+      CHECK(lp);
+
       /* Negative 1: ordered barrier where an INACTIVE resident RT (RT4) is in
        * GENERAL layout + descriptor set bound -> MUST REFUSE when att_available,
        * ALLOWED when !att_available! */

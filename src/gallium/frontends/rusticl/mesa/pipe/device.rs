@@ -109,10 +109,12 @@ fn parse_enabled_devs(enabled_devs: &str) -> HashMap<String, u32> {
         res.insert("panthor".to_owned(), res["panfrost"]);
     }
 
-    if let Some(&mask) = res.get("asahi") {
-        res.entry("aurora".to_owned()).or_insert(mask);
-    } else if let Some(&mask) = res.get("aurora") {
-        res.entry("asahi".to_owned()).or_insert(mask);
+    // The AGX GPU's kernel drivers: drm/asahi ("asahi", "aurora") and drm/aurora ("aurora-agx").
+    const AGX: [&str; 3] = ["asahi", "aurora", "aurora-agx"];
+    if let Some(mask) = AGX.iter().find_map(|n| res.get(*n).copied()) {
+        for n in AGX {
+            res.entry(n.to_owned()).or_insert(mask);
+        }
     }
 
     res
@@ -167,6 +169,12 @@ mod tests {
         let from_aurora = parse_enabled_devs("aurora");
         assert_eq!(from_aurora.get("aurora"), Some(&!0));
         assert_eq!(from_aurora.get("asahi"), Some(&!0));
+        assert_eq!(from_aurora.get("aurora-agx"), Some(&!0));
+
+        let from_agx = parse_enabled_devs("aurora-agx:1");
+        assert_eq!(from_agx.get("aurora-agx"), Some(&2));
+        assert_eq!(from_agx.get("asahi"), Some(&2));
+        assert_eq!(from_agx.get("aurora"), Some(&2));
     }
 
     #[test]
@@ -187,5 +195,6 @@ mod tests {
         assert_eq!(lp.get("swrast"), Some(&!0));
         assert!(!lp.contains_key("asahi"));
         assert!(!lp.contains_key("aurora"));
+        assert!(!lp.contains_key("aurora-agx"));
     }
 }

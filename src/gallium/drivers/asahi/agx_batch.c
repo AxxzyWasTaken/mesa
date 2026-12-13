@@ -472,6 +472,8 @@ agx_batch_init(struct agx_context *ctx,
    batch->g17p_resolve_blit_attached = false;
    batch->seqnum = ++ctx->batches.seqnum;
    batch->submit_seq = 0;
+   batch->waited_flush_seqid = 0;
+   batch->waited_flush_gen = 0;
    batch->g17p_fragment_program = 0;
    batch->vs_root_valid = false;
    batch->uploaded_attribs = 0;
@@ -484,6 +486,7 @@ agx_batch_init(struct agx_context *ctx,
    memset(batch->g17p_resource_pair, 0, sizeof(batch->g17p_resource_pair));
    batch->g17p_have_latched_vs = false;
    batch->g17p_latched_vs_shader = NULL;
+   batch->g17p_latched_vs_pipeline_template = 0;
    batch->repeat.valid = false;
    batch->repeat.program_ok = false;
 
@@ -761,6 +764,8 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    util_dynarray_clear(&batch->bo_list.list);
    util_dynarray_clear(&batch->bo_list.written);
    batch->submit_seq = 0;
+   batch->waited_flush_seqid = 0;
+   batch->waited_flush_gen = 0;
    util_dynarray_fini(&batch->cdm_dispatch);
    util_dynarray_fini(&batch->scissor);
    util_dynarray_fini(&batch->depth_bias);
@@ -817,6 +822,15 @@ agx_retire_batch(struct agx_context *ctx, struct agx_batch *batch,
    agx_check_batch_fence(ctx, batch);
 
    if (completed) {
+      if (!ctx->any_faults && batch->waited_flush_seqid) {
+         if (batch->waited_flush_gen > ctx->flush_retired_gen) {
+            ctx->flush_retired_gen = batch->waited_flush_gen;
+            ctx->flush_retired_seqid = batch->waited_flush_seqid;
+         } else if (batch->waited_flush_gen == ctx->flush_retired_gen) {
+            ctx->flush_retired_seqid =
+               MAX2(ctx->flush_retired_seqid, batch->waited_flush_seqid);
+         }
+      }
       if (batch->exported_fence)
          p_atomic_set(&batch->exported_fence->signaled, true);
       if (ctx->last_submit_batch == batch)
@@ -1234,34 +1248,68 @@ static void agx_batch_reads_internal(struct agx_batch *batch,
                                      struct agx_resource *rsrc,
                                      uint64_t start, uint64_t end);
 
+static bool
+agx_batch_written_has_bo(const struct agx_batch *batch, const struct agx_bo *bo)
+{
+   util_dynarray_foreach(&batch->bo_list.written, struct agx_bo *, entry) {
+      if (*entry == bo)
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx_bo_needs_vtx_render_barrier(struct agx_batch *batch, struct agx_bo *bo)
+{
+   struct agx_context *ctx = batch->ctx;
+
+   if (bo->flags & AGX_BO_SHARED)
+      return true;
+
+   /* Active, queued, or submitted writer on this context. */
+   struct agx_batch *writer = agx_writer_get(ctx, bo->handle);
+   if (writer && writer != batch)
+      return true;
+
+   /* Another unretired render batch on this context may still have written
+    * this BO even if writer tracking has moved on (e.g. to @batch itself). */
+   unsigned i;
+   foreach_queued(ctx, i) {
+      struct agx_batch *other = &ctx->batches.slots[i];
+      if (other != batch && !agx_batch_is_compute(other) &&
+          agx_batch_written_has_bo(other, bo))
+         return true;
+   }
+   foreach_submitted(ctx, i) {
+      struct agx_batch *other = &ctx->batches.slots[i];
+      if ((other->submitted_has_vdm || other->submit_quarantined) &&
+          agx_batch_written_has_bo(other, bo))
+         return true;
+   }
+
+   /* Foreign-queue writer within the same screen. */
+   uint64_t bw = p_atomic_read(&bo->writer);
+   if (agx_bo_writer_syncobj(bw) != 0 &&
+       agx_bo_writer_queue(bw) != ctx->queue_id)
+      return true;
+
+   return false;
+}
+
 void
 agx_batch_note_vtx_read(struct agx_batch *batch, struct agx_resource *rsrc)
 {
    if (batch->vtx_needs_render_barrier || !rsrc || !rsrc->bo)
       return;
 
-   if (p_atomic_read_relaxed(&rsrc->render_written) ||
-       (rsrc->separate_stencil &&
-        p_atomic_read_relaxed(&rsrc->separate_stencil->render_written))) {
+   if (agx_bo_needs_vtx_render_barrier(batch, rsrc->bo)) {
       batch->vtx_needs_render_barrier = true;
       return;
    }
 
-   struct agx_bo *bo = rsrc->bo;
-   struct agx_batch *writer = agx_writer_get(batch->ctx, bo->handle);
-   if ((writer && writer != batch) || (bo->flags & AGX_BO_SHARED) ||
-       agx_bo_writer_syncobj(p_atomic_read(&bo->writer)) != 0) {
+   if (rsrc->separate_stencil && rsrc->separate_stencil->bo &&
+       agx_bo_needs_vtx_render_barrier(batch, rsrc->separate_stencil->bo)) {
       batch->vtx_needs_render_barrier = true;
-      return;
-   }
-
-   if (rsrc->separate_stencil && rsrc->separate_stencil->bo) {
-      struct agx_bo *sbo = rsrc->separate_stencil->bo;
-      struct agx_batch *swriter = agx_writer_get(batch->ctx, sbo->handle);
-      if ((swriter && swriter != batch) || (sbo->flags & AGX_BO_SHARED) ||
-          agx_bo_writer_syncobj(p_atomic_read(&sbo->writer)) != 0) {
-         batch->vtx_needs_render_barrier = true;
-      }
    }
 }
 
@@ -1337,8 +1385,6 @@ agx_batch_writes_internal(struct agx_batch *batch, struct agx_resource *rsrc,
                                   false, start, end);
 
    agx_resource_set_valid(rsrc, level);
-   if (!agx_batch_is_compute(batch))
-      p_atomic_set(&rsrc->render_written, true);
 
    /* Nothing to do if we're already writing */
    if (writer == batch) {
@@ -1436,6 +1482,71 @@ agx_ordered_fragment_barriers(const struct agx_device *dev)
    const uint64_t needed = DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
                            DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS;
    return (dev->params.features & needed) == needed;
+}
+
+static bool
+agx_batch_overlaps_render(const struct agx_batch *prev,
+                          const struct agx_batch *batch)
+{
+   if (prev->bo_list.written.size) {
+      util_dynarray_foreach(&prev->bo_list.written, struct agx_bo *, entry) {
+         if (_mesa_set_search(batch->bo_list.set, *entry))
+            return true;
+      }
+   }
+
+   if (batch->bo_list.written.size) {
+      util_dynarray_foreach(&batch->bo_list.written, struct agx_bo *, entry) {
+         if (_mesa_set_search(prev->bo_list.set, *entry))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+/* On M5 (AGX3C), TA(B) must not overlap 3D(A) whenever render B depends on
+ * render A's fragment output, touches an overlapping attachment/BO, or uses
+ * vertex-stage thread-private storage (TPS). Independent render passes keep
+ * full TA-over-3D overlap. */
+static bool
+agx_m5_render_blocks_fragment_barriers(
+   struct agx_context *ctx, struct agx_batch *batch,
+   const struct agx_pending_batch *prior_pending, unsigned prior_count)
+{
+   if (batch->vs_scratch || batch->vs_preamble_scratch > 0)
+      return true;
+
+   util_dynarray_foreach(&batch->m5_render_programs,
+                         struct drm_asahi_render_program_v2, prog) {
+      if (prog->legacy.stage == 0 && prog->legacy.primary_bytes != 0)
+         return true;
+   }
+
+   if (ctx->global_buffers.size > 0)
+      return true;
+
+   unsigned i;
+   foreach_submitted(ctx, i) {
+      struct agx_batch *prev = &ctx->batches.slots[i];
+      if (!prev->submitted_has_vdm && !prev->submit_quarantined)
+         continue;
+      if (prev->submit_quarantined ||
+          prev->seqnum <= ctx->batches.barrier_seqnum ||
+          agx_batch_overlaps_render(prev, batch))
+         return true;
+   }
+
+   for (unsigned j = 0; j < prior_count; ++j) {
+      if (!prior_pending[j].has_render)
+         continue;
+      struct agx_batch *prev = prior_pending[j].batch;
+      if (prev->seqnum <= ctx->batches.barrier_seqnum ||
+          agx_batch_overlaps_render(prev, batch))
+         return true;
+   }
+
+   return false;
 }
 
 /* Compute inter-submission VDM/CDM barriers for @batch on native AGX3 queues.
@@ -2320,6 +2431,42 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
    return true;
 }
 
+static uint64_t
+agx_context_flush_wait_seqid(struct agx_context *ctx,
+                             struct agx_batch *debug_batch,
+                             uint64_t *wait_gen_out)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   simple_mtx_lock(&screen->flush_seqid_lock);
+   uint64_t wait_seqid = p_atomic_read(&screen->flush_wait_seqid);
+   uint64_t wait_gen = p_atomic_read(&screen->flush_pub_gen);
+   simple_mtx_unlock(&screen->flush_seqid_lock);
+
+   /* Elide syncing against our own queue only when no foreign flush
+    * published after ours. */
+   if (wait_seqid && wait_seqid == ctx->flush_my_seqid &&
+       wait_gen == ctx->flush_my_gen) {
+      if (debug_batch) {
+         batch_debug(debug_batch,
+                     "Wait sync point %" PRIu64 " is ours, waiting on %" PRIu64
+                     " instead",
+                     wait_seqid, ctx->flush_other_seqid);
+      }
+      wait_seqid = ctx->flush_other_seqid;
+      wait_gen = ctx->flush_other_gen;
+   }
+
+   /* Only elide a retired wait_seqid when the screen publication generation
+    * still matches the generation observed when that wait retired. */
+   if (wait_seqid && wait_gen == ctx->flush_retired_gen &&
+       wait_seqid <= ctx->flush_retired_seqid)
+      wait_seqid = 0;
+
+   *wait_gen_out = wait_seqid ? wait_gen : 0;
+   return wait_seqid;
+}
+
 void
 agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                  struct drm_asahi_cmd_compute *compute,
@@ -2370,18 +2517,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       return;
    }
 
-   uint64_t wait_seqid = p_atomic_read(&screen->flush_wait_seqid);
+   uint64_t wait_gen = 0;
+   uint64_t wait_seqid =
+      agx_context_flush_wait_seqid(ctx, batch, &wait_gen);
 
    struct agx_submit_virt virt = {.ring_idx = ctx->virt_ring_idx};
-
-   /* Elide syncing against our own queue */
-   if (wait_seqid && wait_seqid == ctx->flush_my_seqid) {
-      batch_debug(batch,
-                  "Wait sync point %" PRIu64 " is ours, waiting on %" PRIu64
-                  " instead",
-                  wait_seqid, ctx->flush_other_seqid);
-      wait_seqid = ctx->flush_other_seqid;
-   }
 
    uint64_t seqid = p_atomic_inc_return(&screen->flush_cur_seqid);
    assert(seqid > wait_seqid);
@@ -3051,8 +3191,10 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       const bool native_vdm_wait = waits_vdm &&
          (dev->params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS) &&
          agx_chip_submission_model(dev->chip) != AGX_SUBMISSION_MODEL_CLASSIC;
+      const bool m5_blocks = agx_chip_g17_m5(dev->chip) &&
+         agx_m5_render_blocks_fragment_barriers(ctx, batch, NULL, 0);
       if ((ordered_wait || native_vdm_wait) && !compute && !in_sync_count &&
-          !batch->vtx_needs_render_barrier)
+          !batch->vtx_needs_render_barrier && !m5_blocks)
          render->flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
       /* G18G takes the full drm_asahi_cmd_render. */
       header.size = dev->chip == AGX_CHIP_G18G
@@ -3296,6 +3438,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    batch->submitted_has_vdm = render != NULL;
    batch->barrier_untracked = untracked_current;
    batch->submit_seq = seqid;
+   batch->waited_flush_seqid = wait_seqid;
+   batch->waited_flush_gen = wait_gen;
    agx_batch_mark_submitted(batch);
 
    agx_publish_batch_query_state(ctx, batch, false);
@@ -3432,11 +3576,10 @@ agx_submit_pending(struct agx_context *ctx)
       return;
    }
 
-   uint64_t wait_seqid = p_atomic_read(&screen->flush_wait_seqid);
+   uint64_t wait_gen = 0;
+   uint64_t wait_seqid =
+      agx_context_flush_wait_seqid(ctx, NULL, &wait_gen);
    struct agx_submit_virt virt = {.ring_idx = ctx->virt_ring_idx};
-
-   if (wait_seqid && wait_seqid == ctx->flush_my_seqid)
-      wait_seqid = ctx->flush_other_seqid;
 
    uint64_t seqid = p_atomic_inc_return(&screen->flush_cur_seqid);
    assert(seqid > wait_seqid);
@@ -3674,8 +3817,11 @@ agx_submit_pending(struct agx_context *ctx)
          const uint16_t render_cdm = nr_cdm ? nr_cdm : prior_cdm;
          struct drm_asahi_cmd_header header =
             agx_cmd_header(false, render_vdm, render_cdm);
+         const bool m5_blocks = agx_chip_g17_m5(dev->chip) &&
+            agx_m5_render_blocks_fragment_barriers(ctx, batch, entries, k);
          if (agx_ordered_fragment_barriers(dev) &&
-             !batch_compute_cmds && !batch->vtx_needs_render_barrier &&
+             !batch_compute_cmds && !in_sync_count &&
+             !batch->vtx_needs_render_barrier && !m5_blocks &&
              (render_vdm != DRM_ASAHI_BARRIER_NONE ||
               render_cdm != DRM_ASAHI_BARRIER_NONE))
             entry->render.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
@@ -3787,6 +3933,8 @@ agx_submit_pending(struct agx_context *ctx)
       batch->submitted_has_vdm = entries[k].has_render;
       batch->barrier_untracked = entries[k].untracked;
       batch->submit_seq = seqid;
+      batch->waited_flush_seqid = wait_seqid;
+      batch->waited_flush_gen = wait_gen;
       agx_batch_mark_submitted(batch);
       agx_publish_batch_query_state(ctx, batch, false);
       if (ctx->batch == batch)

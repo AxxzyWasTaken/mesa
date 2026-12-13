@@ -4,6 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_buffer_view.h"
 #include "hk_frame_anatomy.h"
@@ -102,6 +103,17 @@ static const struct debug_named_value hk_perf_options[] = {
    {"weakbarrier", HK_PERF_WEAKBARRIER, "Keep ordering-only barriers between compute dispatches"},
    {"fullcdmbarrier", HK_PERF_FULLCDMBARRIER,
     "Force the full CDM barrier word on every chip"},
+   DEBUG_NAMED_VALUE_END
+};
+
+/* These options select extra entries to populate, never different code
+ * for an existing cache key. Keep them separate from BRL_PERFTEST.
+ */
+static const struct debug_named_value hk_prelink_options[] = {
+   {"fragment", HK_PERF_PRELINKFS,
+    "Prelink static fragment state on pipeline cache hits during replay"},
+   {"unusedr8", HK_PERF_PRELINKR8,
+    "Also prelink masked unused color slots with R8 UNORM during replay"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -522,6 +534,15 @@ hk_init_vm_status_mirror(struct hk_device *dev)
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_VM_STATUS_MIRROR))
       return;
 
+   /* drm/aurora keeps the word in the status page every VM maps: read it
+    * there. hk_finish_vm_status_mirror() drops it before agx_close_device()
+    * destroys the VM and unmaps the page. */
+   const int32_t *direct = agx_vm_status_word(&dev->dev);
+   if (direct) {
+      dev->vm_status_mirror.word = (int32_t *)direct;
+      return;
+   }
+
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, 16384, 0, AGX_BO_WRITEBACK, "VM status mirror");
    if (!bo)
@@ -544,7 +565,7 @@ hk_init_vm_status_mirror(struct hk_device *dev)
       .pointer = (uintptr_t)&mirror,
       .size = sizeof(mirror),
    };
-   if (drmIoctl(dev->dev.fd, DRM_IOCTL_ASAHI_GET_PARAMS, &query)) {
+   if (dev->dev.ops.simple_ioctl(&dev->dev, DRM_IOCTL_ASAHI_GET_PARAMS, &query)) {
       agx_bo_unreference(&dev->dev, bo);
       return;
    }
@@ -690,7 +711,7 @@ hk_check_status(struct vk_device *device)
       };
       /* A DRM syncobj can signal an error fence successfully. The kernel
        * publishes this sticky VM error before signaling such a fence. */
-      if (drmIoctl(dev->dev.fd, DRM_IOCTL_ASAHI_GET_PARAMS, &query))
+      if (dev->dev.ops.simple_ioctl(&dev->dev, DRM_IOCTL_ASAHI_GET_PARAMS, &query))
          return vk_device_set_lost(&dev->vk, "VM status query failed: %m");
       if (status.error)
          return vk_device_set_lost(&dev->vk, "GPU VM %u failed: %s",
@@ -1119,6 +1140,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
+   hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */
    dev->host_alias.trace = hk_va_tagged_caches(pdev->dev.chip) &&
       (pdev->dev.debug & AGX_DBG_HKTRACE);
@@ -1167,6 +1189,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    const char *perftest_env =
       os_get_option("BRL_PERFTEST") != NULL ? "BRL_PERFTEST" : "HK_PERFTEST";
    dev->perftest = debug_get_flags_option(perftest_env, hk_perf_options, 0);
+   dev->perftest |= debug_get_flags_option("BRL_PRELINK", hk_prelink_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
@@ -1206,9 +1229,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.enabled_features.descriptorBufferCaptureReplay;
 
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
-    * vkFreeMemory, so include their bytes across every logical device. */
+    * vkFreeMemory, and driver-internal live BOs consume the same heap, so
+    * include both across every logical device. */
    assert(pdev->mem_heap_count == 1);
    dev->dev.bo_cache.size_counter = pdev->mem_heaps[0].cached;
+   dev->dev.live_bo_size_counter = pdev->mem_heaps[0].internal;
    bool succ = agx_open_device(NULL, &dev->dev);
    drmFreeDevice(&drm_device);
    if (!succ) {
@@ -1385,6 +1410,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
+      /* Recent shaders outlive their pipelines for other pipelines that use
+       * them, such as vkd3d-proton's, each created with its own empty cache.
+       * 1/256 of the heap: 144 MiB of a 36 GiB heap.
+       */
+      .lru_bytes = pdev->mem_heaps[0].size / 256,
    };
    dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
    if (dev->vk.mem_cache == NULL) {
@@ -1426,6 +1456,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_cmd_pending_init(dev);
    hk_query_stamps_init(dev);
    hk_events_init(dev);
+   hk_device_init_cmd_bos(dev);
    simple_mtx_init(&dev->vdm.lock, mtx_plain);
    for (unsigned class = 0; class < HK_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev->vdm.slabs[class]);
@@ -1456,7 +1487,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 fail_null_fs:
    hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
 fail_meta:
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
       hk_gen1_rq_finish(dev);
    hk_device_finish_meta(dev);
 fail_accel_struct:
@@ -1506,6 +1537,7 @@ fail_dev:
 fail_fd:
    close(dev->dev.fd);
 fail_init:
+   hk_sparse_alias_fini(&dev->sparse_alias);
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
@@ -1532,11 +1564,14 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * complete does not hang teardown. */
    hk_device_wait_submitted(dev, HK_DESTROY_WAIT_NS);
 
+   /* Shaders kept only by the cache's LRU go before what they use. */
+   vk_pipeline_cache_trim(dev->vk.mem_cache);
+
    util_dynarray_fini(&dev->external_bos.counts);
    util_dynarray_fini(&dev->external_bos.list);
    u_rwlock_destroy(&dev->external_bos.lock);
 
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
       hk_gen1_rq_finish(dev);
    hk_device_finish_meta(dev);
    hk_shader_binary_cache_finish(dev);
@@ -1573,6 +1608,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->cmd_pending_lock);
    hk_events_finish(dev);
    hk_query_stamps_finish(dev);
+   hk_device_finish_cmd_bos(dev);
    hk_device_finish_vdm_slabs(dev);
    simple_mtx_destroy(&dev->vdm.lock);
 
@@ -1607,6 +1643,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
+   hk_sparse_alias_fini(&dev->sparse_alias);
    hk_host_imports_fini(&dev->host_alias.imports);
    simple_mtx_destroy(&dev->host_alias.lock);
    simple_mtx_destroy(&dev->host_alias.cmd_lock);

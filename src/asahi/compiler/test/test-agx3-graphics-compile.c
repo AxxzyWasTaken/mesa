@@ -37,6 +37,7 @@
 #include "agx3_tex_core.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
+#include "asahi/isa/disasm.h"
 #include "asahi/lib/agx_abi.h"
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
@@ -10005,6 +10006,168 @@ test_g17p_gallium_vertex_param_abi(void)
           AGX_ABI_VUNI_VERTEX_PARAMS(2) == 20;
 }
 
+/* A symmetric filter reads the same samples in opposite orders. Unrolling
+ * exposes CSE across iterations but keeps the samples live through the
+ * middle of the filter. The nonlinear vec4 recurrence magnifies the cost.
+ */
+static bool
+test_agx3_filter_loop(unsigned taps, unsigned steps, bool rolled)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_FRAGMENT);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, options, "AGX3 filter loop");
+   b.shader->info.internal = false;
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *sum = nir_local_variable_create(b.impl, glsl_vec4_type(), "sum");
+   nir_def *uv = nir_u2f32(&b, nir_load_pixel_coord(&b));
+   nir_def *depth = nir_load_frag_coord_z(&b);
+   nir_def *base = nir_tex(&b, nir_fmul(&b, uv, depth),
+                           .dim = GLSL_SAMPLER_DIM_2D,
+                           .dest_type = nir_type_float32);
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, sum, base, 0xf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *i = nir_load_var(&b, iv);
+   nir_push_if(&b, nir_uge_imm(&b, i, taps));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *coord = nir_fadd(&b, uv, nir_u2f32(&b, i));
+   nir_def *sample = nir_tex(&b, coord, .dim = GLSL_SAMPLER_DIM_2D,
+                             .dest_type = nir_type_float32);
+   nir_def *j = nir_isub(&b, nir_imm_int(&b, taps - 1), i);
+   nir_def *other = nir_tex(&b, nir_fadd(&b, uv, nir_u2f32(&b, j)),
+                            .dim = GLSL_SAMPLER_DIM_2D,
+                            .dest_type = nir_type_float32);
+   nir_def *v = nir_fadd(&b, nir_load_var(&b, sum), sample);
+   for (unsigned k = 0; k < steps; ++k)
+      v = nir_fsin(&b, nir_fadd(&b, v, other));
+   nir_store_var(&b, sum, nir_fadd(&b, other, v), 0xf);
+   nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   nir_pop_loop(&b, loop);
+   nir_def *res = nir_fadd(&b, base, nir_load_var(&b, sum));
+   nir_def *x = nir_channel(&b, uv, 0);
+   nir_def *y = nir_channel(&b, uv, 1);
+   fs_store_colour(&b, nir_ffma(&b, res, nir_vec4(&b, x, y, x, y), depth));
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   /* The linker can unroll before either scalarization or trig lowering. */
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_dce(b.shader);
+   nir_opt_loop_unroll(b.shader);
+   bool ok = agx_nir_has_loop(b.shader) == rolled;
+   if (ok && rolled)
+      ok &= loop->control == nir_loop_control_dont_unroll;
+   NIR_PASS(_, b.shader, agx_nir_lower_texture);
+   agx_preprocess_nir_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3B);
+   fs_lower(b.shader);
+   NIR_PASS(_, b.shader, agx_nir_lower_texture);
+   struct agx_shader_key key = {
+      .dev.encoding = AGX_ISA_ENCODING_AGX3B,
+      .no_preamble = true,
+   };
+   struct agx_shader_part part = {0};
+   ok &= agx_compile_shader_nir(b.shader, &key, &part);
+   const struct agx2_stats *stats = &part.info.stats;
+   ok &= stats->loops == (unsigned)rolled && stats->threads == 1024 &&
+         !stats->spills && !stats->fills && !stats->scratch &&
+         stats->instrs < 1024 &&
+         stats->texture_operations == (rolled ? 3 : taps + 1);
+   if (!ok)
+      agx2_stats_fprintf(stderr, "unexpected filter loop", stats);
+   free(part.binary);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+static bool
+test_agx3_trig_branch(unsigned waves)
+{
+   const nir_shader_compiler_options *options =
+      agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_VERTEX);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, options, "AGX3 guarded waves");
+   b.shader->info.internal = false;
+   nir_def *id = nir_load_vertex_id(&b);
+   nir_def *x = nir_u2f32(&b, nir_load_instance_id(&b));
+   nir_push_if(&b, nir_ieq_imm(&b, id, 108));
+   nir_def *v = x;
+   for (unsigned i = 0; i < waves; ++i) {
+      nir_def *phase = nir_ffma(&b, v, nir_imm_float(&b, 0.75f), x);
+      nir_def *wave = nir_fsin(&b, nir_fmul_imm(&b, phase, 0.1f));
+      v = nir_ffma(&b, wave, nir_imm_float(&b, 0.25f), v);
+   }
+   nir_pop_if(&b, NULL);
+   nir_def *result = nir_if_phi(&b, v, x);
+   for (unsigned c = 0; c < 4; ++c)
+      nir_store_uvs_agx(&b, c ? nir_imm_float(&b, c == 3) : result,
+                        nir_imm_intN_t(&b, c, 16));
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   const nir_opt_peephole_select_options link = {
+      .limit = 8,
+      .expensive_alu_ok = true,
+   };
+   nir_opt_peephole_select(b.shader, &link);
+   agx_preprocess_nir_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3B);
+   struct agx_shader_key key = {
+      .dev.encoding = AGX_ISA_ENCODING_AGX3B,
+      .no_preamble = true,
+   };
+   struct agx_shader_part part = {0};
+   bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+
+   /* Check the actual exec-mask skip and both SFU operations after all
+    * late select passes. A single cheap wave should still flatten.
+    */
+   bool compare = false, guarded = false;
+   unsigned skips = 0, sincs = 0;
+   const uint8_t *code = part.binary;
+   for (unsigned off = 0; code && off < part.info.binary_size;) {
+      const char *op = NULL;
+      int len = agx3b_instr_length(code + off, part.info.binary_size - off, &op);
+      if (len <= 0 || !op) {
+         ok = false;
+         break;
+      }
+      if (!strncmp(op, "icmp", 4))
+         compare = true;
+      if (!strncmp(op, "bn", 2) && (op[2] == ' ' || !op[2])) {
+         guarded = compare;
+         skips++;
+      }
+      if (!strncmp(op, "cndend", 6))
+         guarded = false;
+      if (!strncmp(op, "f32sinc", 7)) {
+         ok &= guarded == (waves == 2);
+         sincs++;
+      }
+      off += len;
+   }
+   ok &= sincs == waves && skips == (waves == 2);
+   if (!ok)
+      fprintf(stderr, "%u waves: %u sincs, %u skips\n", waves, sincs, skips);
+   free(part.binary);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+static bool
+test_agx3_graphics_costs(void)
+{
+   /* One vec4 sine per tap needs the expansion estimate to cross the
+    * budget. A cheap loop above the short-loop cutoff still unrolls.
+    */
+   return test_agx3_filter_loop(20, 9, true) &&
+          test_agx3_filter_loop(16, 1, true) &&
+          test_agx3_filter_loop(10, 0, false) &&
+          test_agx3_filter_loop(8, 0, false) &&
+          test_agx3_filter_loop(4, 0, false) &&
+          test_agx3_trig_branch(2) && test_agx3_trig_branch(1);
+}
+
 static bool
 test_agx3_heavy_branch_loop_unroll_limit(void)
 {
@@ -11606,6 +11769,7 @@ main(int argc, char **argv)
    RUN(test_g17p_half_rgb10_epilog);
    RUN(test_g17p_frag_sidefx_late_depth_once);
    RUN(test_agx3_heavy_branch_loop_unroll_limit);
+   RUN(test_agx3_graphics_costs);
    RUN(test_g17c_txf_layer_saturation);
    RUN(test_agx3_tiny_push_vertex_preamble_inlined);
    RUN(test_agx3_vertex_set_pointer_uniform_halfs);

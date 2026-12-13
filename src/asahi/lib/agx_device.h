@@ -96,6 +96,7 @@ enum agx_dbg {
 
 /* Forward decl only, do not pull in all of NIR */
 struct nir_shader;
+struct agx_aurora_v2_state;
 
 #define BARRIER_RENDER  (1 << DRM_ASAHI_SUBQUEUE_RENDER)
 #define BARRIER_COMPUTE (1 << DRM_ASAHI_SUBQUEUE_COMPUTE)
@@ -205,6 +206,8 @@ struct agx_device {
 
    /* vdrm device */
    struct vdrm_device *vdrm;
+   /* Pure v2.0 UAPI state (drivers/gpu/drm/aurora, aurora_drm.h) */
+   struct agx_aurora_v2_state *aurora_v2;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
    const uint32_t *async_errors;
@@ -322,6 +325,10 @@ struct agx_device {
       /* First cached object whose purge advice still needs checking. */
       uint32_t next_unadvised;
    } bo_cache;
+
+   /* Optional frontend-wide counter of live (published, non-imported) BO
+    * bytes, shared by logical devices for VK_EXT_memory_budget accounting. */
+   p_atomic_uint64_t *live_bo_size_counter;
 
    struct agxdecode_ctx *agxdecode;
 
@@ -708,6 +715,8 @@ uint32_t agx_create_async_command_queue(struct agx_device *dev,
 int agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id);
 bool agx_probe_high_priority(struct agx_device *dev);
 bool agx_device_vm_failed(struct agx_device *dev);
+const int32_t *agx_vm_status_word(struct agx_device *dev);
+bool agx_compute_ray_query(const struct agx_device *dev);
 
 int agx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd);
 int agx_export_sync_file(struct agx_device *dev, struct agx_bo *bo);

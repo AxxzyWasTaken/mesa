@@ -6,6 +6,8 @@
  * Structures at unaligned offsets exercise traversal-base windows.
  */
 #undef NDEBUG
+#include "hk_acceleration_structure.h"
+#include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_buffer.h"
 #include "hk_entrypoints.h"
@@ -124,6 +126,64 @@ static VkResult create(VkAccelerationStructureKHR *out)
 static void destroy(VkAccelerationStructureKHR as)
 {
    hk_DestroyAccelerationStructureKHR(hk_device_to_handle(&dev), as, NULL);
+}
+static void vertex_directory_oom(VkAccelerationStructureKHR src)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   vk_object_base_init(&dev.vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   VkAccelerationStructureKHR dst;
+   assert(create_at(&dst, 0x3000000000, 0) == VK_SUCCESS);
+   const VkCopyAccelerationStructureInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+      .src = src, .dst = dst, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
+   };
+
+   /* With position fetch disabled, no directory entry is needed. */
+   uint64_t entry = UINT64_MAX;
+   assert(hk_vertex_table_entry(cmd, vk_acceleration_structure_from_handle(dst),
+                                &entry));
+   assert(entry == 0 && !vk_command_buffer_has_error(&cmd->vk));
+
+   /* Metadata is already resident. Fail the first vertex directory page
+    * and require the copy to stop before recording a dispatch.
+    */
+   struct agx_bo directory = {0};
+   dev.gen1_as_lock_ready = true;
+   dev.gen1_vertex_directory = &directory;
+   dev.vk.enabled_features.rayTracingPositionFetch = true;
+   init_table(&dev.gen1_vertex_directory_pages, 16);
+   fail_page = pages + 1;
+   hk_CmdCopyAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd), &info);
+   assert(pages == fail_page);
+   assert(cmd->vk.record_result == VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* A compacted-size query must also stop before writing its result or
+    * marking it available. Supply an empty compute stream but no query BO.
+    */
+   cmd->vk.record_result = VK_SUCCESS;
+   struct hk_cs cs = {.cmd = cmd, .type = HK_CS_CDM};
+   cmd->current_cs.cs = &cs;
+   cs.sync.kind = hk_sync_general_cs_kind(cmd);
+   struct hk_query_pool pool = {0};
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_QUERY_POOL);
+   pool.vk.query_type = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+   pool.vk.query_count = 1;
+   fail_page = pages + 1;
+   hk_CmdWriteAccelerationStructuresPropertiesKHR(
+      hk_cmd_buffer_to_handle(cmd), 1, &src, pool.vk.query_type,
+      hk_query_pool_to_handle(&pool), 0);
+   assert(pages == fail_page);
+   assert(cmd->vk.record_result == VK_ERROR_OUT_OF_HOST_MEMORY);
+   vk_object_base_finish(&pool.vk.base);
+   fail_page = 0;
+   finish_table(&dev.gen1_vertex_directory_pages);
+   dev.vk.enabled_features.rayTracingPositionFetch = false;
+   dev.gen1_vertex_directory = NULL;
+   dev.gen1_as_lock_ready = false;
+   destroy(dst);
+   vk_object_base_finish(&cmd->vk.base);
+   free(cmd);
 }
 static uint64_t table_entry(unsigned as_id)
 {
@@ -302,6 +362,7 @@ int main(void)
    assert(create(&as) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(dev.gen1_as_free_head == 0);
    assert(create(&as) == VK_SUCCESS && id(as) == 1);
+   vertex_directory_oom(as);
    destroy(as);
    const unsigned counts[] = {65536, 1048577};
    for (unsigned iteration = 0; iteration < 2; ++iteration) {

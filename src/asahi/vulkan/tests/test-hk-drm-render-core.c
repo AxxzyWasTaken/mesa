@@ -216,6 +216,39 @@ test_fragment_attachment_ranges(void)
 }
 
 static void
+test_fragment_attachment_cover(void)
+{
+   /* Reverse VA order, with depth appended last at the highest address.
+    * The first four gaps are the cheapest. Leave the wide depth gap open.
+    */
+   const uint64_t top = UINT64_C(1) << 48;
+   for (unsigned count = 17; count <= HK_DRM_MAX_FRAGMENT_ATTACHMENTS; ++count) {
+      struct hk_drm_attachment_set set = {0};
+      hk_drm_attachment_set_init(&set);
+      for (unsigned i = count - 1; i > 0; --i) {
+         const uint64_t va = i <= 5 ? 0x2000 * i : 0x10000 * i;
+         assert(hk_drm_attachment_set_add(&set, va, 0x1000));
+      }
+      assert(hk_drm_attachment_set_add(&set, top - 0x4000, 0x4000));
+
+      const struct hk_drm_attachment_set before = set;
+      struct drm_asahi_attachment out[17] = {0};
+      hk_drm_attachment_cover(&set, 16, out);
+      assert(set.count == before.count && set.complete == before.complete);
+      assert(!memcmp(set.list, before.list, count * sizeof(set.list[0])));
+      assert(out[0].pointer == 0x2000);
+      assert(out[0].size == 0x1000 + (count - 16) * 0x2000);
+      assert(out[15].pointer == top - 0x4000 && out[15].size == 0x4000);
+      assert(!out[16].size);
+      for (unsigned i = 0; i < 16; ++i) {
+         assert(!out[i].pad && !out[i].flags);
+         if (i)
+            assert(out[i - 1].pointer + out[i - 1].size < out[i].pointer);
+      }
+   }
+}
+
+static void
 test_attachment_set_can_add_limit(void)
 {
    struct hk_drm_attachment_set set;
@@ -1130,6 +1163,7 @@ main(int argc, char **argv)
    test_g17p_zls_pixels_follow_backing_storage();
    test_g17p_inactive_zls_uses_neutral_depth();
    test_fragment_attachment_ranges();
+   test_fragment_attachment_cover();
    test_attachment_set_can_add_limit();
    test_hardware_command_spans_skip_attachment_commands();
    test_legacy_kernel_command_boundaries();

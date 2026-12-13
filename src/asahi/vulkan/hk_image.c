@@ -1166,12 +1166,28 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       sampleCounts &= attachmentSampleCounts;
    }
 
-   /* Residency sample counts must agree with the feature bits. In
-    * particular, exposing ordinary 2x/4x attachments does not enable sparse
-    * multisampling. The sparse format query delegates to this query too.
+   /* Residency sample counts must agree with the feature bits. The sparse
+    * format query delegates to this query too.
     */
-   if (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)
-      sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+   if (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
+      const struct vk_features *supported = &pdev->vk.supported_features;
+      VkSampleCountFlags sparse_samples = VK_SAMPLE_COUNT_1_BIT;
+      if (pImageFormatInfo->type == VK_IMAGE_TYPE_2D) {
+         if (supported->sparseResidency2Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_2_BIT;
+         if (supported->sparseResidency4Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_4_BIT;
+         if (supported->sparseResidency8Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_8_BIT;
+         if (supported->sparseResidency16Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_16_BIT;
+      }
+      if ((pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          !(pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) &&
+          pdev->vk.properties.storageImageSampleCounts)
+         sparse_samples &= pdev->vk.properties.storageImageSampleCounts;
+      sampleCounts &= sparse_samples;
+   }
 
    /* From the Vulkan 1.2.199 spec:
     *
@@ -1398,10 +1414,19 @@ hk_fill_sparse_image_fmt_props(enum pipe_format format, unsigned samples,
       1,
    };
 
+   /* For 2x MSAA, 8/32/128-bit formats produce a 2:1 (wider-than-tall) tile
+    * while Vulkan's standard 2x MSAA block shapes are 1:2 (taller-than-wide);
+    * 16/64-bit 2x MSAA and all 4x MSAA formats match the standard table.
+    */
+   const bool nonstandard =
+      sliced_3d || (samples == 2 && ail_size.width_el != ail_size.height_el);
+
    return (VkSparseImageFormatProperties){
       .aspectMask = aspects,
       .flags = VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT |
-               (sliced_3d ? VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT : 0),
+               (nonstandard
+                   ? VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT
+                   : 0),
       .imageGranularity = granularity,
    };
 }
@@ -2435,8 +2460,17 @@ static bool
 hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                     struct hk_device_memory *mem, uint64_t memory_offset_B)
 {
-   if (plane->ax03.enabled)
-      return hk_ax03_plane_bind(plane, mem, memory_offset_B);
+   if (plane->ax03.enabled) {
+      if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
+         return false;
+      if (!p_atomic_read(&mem->has_image_binding)) {
+         p_atomic_set(&mem->has_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
+      if (p_atomic_read(&dev->sparse_alias.active_objects))
+         hk_sparse_alias_note_direct_bind(dev, mem);
+      return true;
+   }
 
    if (plane->va) {
 #if 0
@@ -2466,6 +2500,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
+      if (p_atomic_read(&dev->sparse_alias.active_objects)) {
+         hk_sparse_alias_note_direct_bind(dev, mem);
       }
    }
 

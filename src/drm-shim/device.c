@@ -166,6 +166,8 @@ void drm_shim_fd_unregister(int fd)
    if (!p_atomic_dec_zero(&shim_fd->refcount))
       return;
 
+   if (shim_device.driver_fd_close)
+      shim_device.driver_fd_close(shim_fd);
    _mesa_hash_table_destroy(shim_fd->handles, handle_delete_fxn);
    free(shim_fd);
 }

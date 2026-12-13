@@ -19,6 +19,7 @@
 #include "asahi/lib/agx_ppp_hal200_graphics_core.h"
 #include "asahi/lib/agx_vdm_hal200_bind_tail_core.h"
 #include "asahi/lib/agx_vdm_state_core.h"
+#include "asahi/lib/agx_vdm_state_update_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -228,6 +229,77 @@ build_simple_vs(void)
                     .io_semantics.location = VARYING_SLOT_POS);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
+}
+
+static nir_shader *
+build_ubo_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "g15_vs_preamble");
+   b.shader->info.internal = false;
+   b.shader->info.next_stage = MESA_SHADER_FRAGMENT;
+   b.shader->info.num_ubos = 1;
+
+   nir_def *u0 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                              nir_imm_int(&b, 0), .align_mul = 16,
+                              .range_base = 0, .range = 64);
+   nir_def *u1 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                              nir_imm_int(&b, 16), .align_mul = 16,
+                              .range_base = 0, .range = 64);
+   nir_def *uniform_pos = nir_fadd(&b, nir_fmul(&b, u0, u1), u0);
+   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+   nir_def *pos = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, uniform_pos, 0), vid),
+                           nir_channel(&b, uniform_pos, 1),
+                           nir_channel(&b, uniform_pos, 2),
+                           nir_channel(&b, uniform_pos, 3));
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static void
+check_hal200_vs_ti_resources(struct agx_device *dev, const uint8_t *vdm_start,
+                             const uint8_t *vdm_end,
+                             const struct agx_compiled_shader *launched_vs,
+                             bool expect_ti_nonzero)
+{
+   struct agx_vdm_state_update_info update = {0};
+   bool found = false;
+
+   for (const uint8_t *p = vdm_start;
+        p + AGX_VDM_STATE_UPDATE_LENGTH <= vdm_end; p += 4) {
+      struct agx_vdm_state_update_info candidate;
+      if (agx_vdm_state_update_unpack(dev->chip, p, AGX_VDM_STATE_UPDATE_LENGTH,
+                                      &candidate)) {
+         update = candidate;
+         found = true;
+      }
+   }
+   CHECK(found);
+   CHECK(update.pipeline != 0);
+
+   const uint32_t expected_spill_quads =
+      launched_vs->b.info.has_preamble
+         ? ((launched_vs->b.info.preamble_scratch_size + 3u) >> 2)
+         : 0u;
+   const uint32_t expected_ipr_quads =
+      launched_vs->b.info.has_preamble
+         ? ((((uint32_t)launched_vs->b.info.agx3_preamble_staging_halfs * 2u +
+              3u) >>
+             2) +
+            1u) &
+              ~1u
+         : 0u;
+
+   if (expect_ti_nonzero)
+      CHECK(expected_spill_quads > 0 || expected_ipr_quads > 0);
+   if (launched_vs->b.info.has_preamble) {
+      CHECK(update.raw_vertex_shader_word0 == (expected_ipr_quads << 8));
+      CHECK(update.raw_pipeline_template == (expected_spill_quads << 3));
+   } else {
+      CHECK(update.raw_pipeline_template == 0);
+   }
 }
 
 static uint32_t
@@ -518,6 +590,62 @@ main(void)
    check_hal200_fs_ti_resources(dev, gfx_batch, large_vdm_start,
                                 gfx_batch->vdm.current, large_fs, expect_spill);
 
+   /* Verify vertex shader constant program and VDM state update TI resources
+    * also follow agx_dev_native_graphics_preamble(), including cached patch
+    * plan replay on a subsequent UBO rebind. */
+   struct pipe_shader_state ubo_vs_templ = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = build_ubo_vs(),
+   };
+   void *ubo_vs_cso = pctx->create_vs_state(pctx, &ubo_vs_templ);
+   CHECK(ubo_vs_cso);
+   pctx->bind_vs_state(pctx, ubo_vs_cso);
+   pctx->bind_fs_state(pctx, fs_cso);
+   pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, &cb);
+
+   const uint8_t *vs_vdm_start = gfx_batch->vdm.current;
+   const unsigned vs_draws_before = gfx_batch->draws;
+   const unsigned vs_refused_before = ctx->skipped_no_program;
+   pctx->draw_vbo(pctx, &dinfo, 0, NULL, &dsc, 1);
+
+   struct agx_uncompiled_shader *ubo_vs_so = ubo_vs_cso;
+   CHECK(ubo_vs_so->variants &&
+         _mesa_hash_table_num_entries(ubo_vs_so->variants) == 1);
+   struct hash_entry *ventry =
+      _mesa_hash_table_next_entry(ubo_vs_so->variants, NULL);
+   CHECK(ventry);
+   struct agx_compiled_shader *ubo_vs = ventry->data;
+   CHECK(ubo_vs && !ubo_vs->failed);
+   CHECK(ubo_vs->b.info.has_preamble == expect_spill);
+   CHECK(ctx->batch == gfx_batch && gfx_batch->draws == vs_draws_before + 1);
+   CHECK(ctx->skipped_no_program == vs_refused_before);
+   check_hal200_vs_ti_resources(dev, vs_vdm_start, gfx_batch->vdm.current,
+                                ubo_vs, expect_spill);
+
+   struct pipe_constant_buffer cb2 = cb;
+   cb2.buffer_offset = 64;
+   cb2.buffer_size = 64;
+   pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, &cb2);
+   const uint8_t *vs_vdm_start2 = gfx_batch->vdm.current;
+   pctx->draw_vbo(pctx, &dinfo, 0, NULL, &dsc, 1);
+   CHECK(ctx->batch == gfx_batch && gfx_batch->draws == vs_draws_before + 2);
+   CHECK(ctx->skipped_no_program == vs_refused_before);
+   check_hal200_vs_ti_resources(dev, vs_vdm_start2, gfx_batch->vdm.current,
+                                ubo_vs, expect_spill);
+
+   /* Third draw exercises agx_draw_vbo_repeat() with a vertex constant
+    * program (or without one on legacy G15). */
+   struct pipe_constant_buffer cb3 = cb;
+   cb3.buffer_offset = 128;
+   cb3.buffer_size = 64;
+   pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, &cb3);
+   const uint8_t *vs_vdm_start3 = gfx_batch->vdm.current;
+   pctx->draw_vbo(pctx, &dinfo, 0, NULL, &dsc, 1);
+   CHECK(ctx->batch == gfx_batch && gfx_batch->draws == vs_draws_before + 3);
+   CHECK(ctx->skipped_no_program == vs_refused_before);
+   check_hal200_vs_ti_resources(dev, vs_vdm_start3, gfx_batch->vdm.current,
+                                ubo_vs, expect_spill);
+
    pctx->flush(pctx, NULL, 0);
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
@@ -525,6 +653,7 @@ main(void)
    pctx->bind_blend_state(pctx, NULL);
    pctx->bind_depth_stencil_alpha_state(pctx, NULL);
    pctx->bind_vertex_elements_state(pctx, NULL);
+   pctx->delete_vs_state(pctx, ubo_vs_cso);
    pctx->delete_vs_state(pctx, vs_cso);
    pctx->delete_fs_state(pctx, large_fs_cso);
    pctx->delete_fs_state(pctx, fs_cso);
