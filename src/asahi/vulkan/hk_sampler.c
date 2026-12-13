@@ -178,7 +178,7 @@ translate_max_anisotropy(bool enable, float max_anisotropy)
 }
 
 static bool
-pack_sampler(const struct hk_physical_device *pdev,
+pack_sampler(struct hk_physical_device *pdev,
              const struct VkSamplerCreateInfo *info, bool custom_to_1,
              bool workaround_rgba4, bool int_border_custom,
              VkSamplerReductionMode reduction_mode,
@@ -222,6 +222,17 @@ pack_sampler(const struct hk_physical_device *pdev,
        info->minFilter == VK_FILTER_NEAREST &&
        info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
        !info->anisotropyEnable && !info->compareEnable)
+      point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
+
+   /* With fake_minmax, approximate unsupported MIN/MAX with ordinary
+    * filtering. Unlike point sampling, this can change the result.
+    */
+   if ((point_state.reduction_mode == HK_SAMPLER_REDUCTION_MINIMUM ||
+        point_state.reduction_mode == HK_SAMPLER_REDUCTION_MAXIMUM) &&
+       hk_physical_device_instance(pdev)->drirc.misc.fake_minmax &&
+       !hk_sampler_reduction_supported(
+          agx_chip_sampler_generation(pdev->dev.chip),
+          point_state.reduction_mode))
       point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
 
    return hk_pack_native_sampler(pdev->dev.chip, out, &point_state);
