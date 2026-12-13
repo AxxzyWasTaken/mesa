@@ -503,11 +503,10 @@ hk_get_device_features(
       .shaderResourceMinLod = true,
       .sparseBinding = sparse,
 
-      /* We probably could advertise multisampled sparse but we don't have a use
-       * case yet and it isn't trivial.
-       */
-      .sparseResidency2Samples = false,
-      .sparseResidency4Samples = false,
+      .sparseResidency2Samples =
+         sparse && agx_chip_has_sparse_residency_msaa(dev->chip),
+      .sparseResidency4Samples =
+         sparse && agx_chip_has_sparse_residency_msaa(dev->chip),
       .sparseResidency8Samples = false,
       .sparseResidencyAliased = sparse && dev->chip != AGX_CHIP_G18G,
       .sparseResidencyImage2D = sparse,

@@ -1215,6 +1215,16 @@ agx_chip_elide_app_dispatch_barrier(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/* Whether Borealis exposes sparseResidency2Samples and sparseResidency4Samples.
+ * Native AGX3 (G15/G16/G17P, AGX3B) handles multisampled sparse tile
+ * addressing, SSTT residency maps, and AGX3B sparse multisample fetches.
+ * AGX2 and M5 (G17G/G17S/G17C/G17D) stay off until qualified on their hardware. */
+static inline bool
+agx_chip_has_sparse_residency_msaa(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether the Borealis graphics path supplies the depth/stencil feedback-loop
  * shader twin (hk_fbl_twin()) and draw-time dynamic transition
  * (hk_select_fbl_fs()) required for VK_EXT_attachment_feedback_loop_dynamic_state.
