@@ -33,6 +33,8 @@ libasahi_lib_files = files(
   'agx_border.c',
   'agx_chip.c',
   'agx_device.c',
+  'agx_device_aurora.c',
+  'agx_device_aurora.h',
   'agx_bytes.h',
   'agx_linker.c',
   'agx_bg_eot.c',
@@ -928,4 +930,15 @@ if with_tests
     ['tests/test-scs-layout.c', 'agx_scs_layout.c'],
     c_args: ['-UNDEBUG'],
     include_directories: include_directories('.')), suite: ['asahi'])
+  test('agx_aurora_submit', executable('agx_aurora_submit',
+    'tests/test-aurora-submit.c',
+    c_args: ['-UNDEBUG'],
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_agx_pack, idep_mesautil, dep_libdrm, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout]), suite: ['asahi'])
 endif

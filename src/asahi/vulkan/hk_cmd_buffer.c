@@ -20,6 +20,7 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "asahi/lib/agx_device_aurora.h"
 #include "agx_linker.h"
 #include "agx_tilebuffer.h"
 #include "agx_usc.h"
@@ -8576,9 +8577,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    hk_drm_attachment_set_init(&cs->fragment_attachments);
 
-   /* Only the native AGX3 path submits the spans (hk_queue.c). G18G
-    * submits them too, as it did before the paths were split. */
-   if (agx_chip_native_or_g18g(dev->dev.chip))
+   if (agx_uses_fragment_attachments(&dev->dev))
       hk_cs_capture_fragment_attachments(dev, render, cs);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {

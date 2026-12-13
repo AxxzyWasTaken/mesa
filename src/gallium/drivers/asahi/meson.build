@@ -759,22 +759,26 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
-  foreach chip : ['g17s-kernel', 't6041']
+  foreach profile, sync_env : {
+    'g17s-kernel' : ['ASAHI_SHIM_CHIP=g17s-kernel'],
+    't6041' : ['ASAHI_SHIM_CHIP=t6041'],
+    'aurora-g17s' : ['ASAHI_SHIM_AURORA=1', 'ASAHI_SHIM_AURORA_FEAT=0x3'],
+  }
     test(
-      'asahi-' + chip + '-gallium-server-wait',
+      'asahi-' + profile + '-gallium-server-wait',
       prog_python,
       args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_submit_test,
               'server-wait'],
-      env : ['ASAHI_SHIM_CHIP=' + chip],
+      env : sync_env,
       suite : ['asahi'],
     )
     foreach prior : ['read', 'write']
       test(
-        'asahi-' + chip + '-gallium-memory-barrier-after-' + prior,
+        'asahi-' + profile + '-gallium-memory-barrier-after-' + prior,
         prog_python,
         args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_submit_test,
                 'memory-barrier', prior],
-        env : ['ASAHI_SHIM_CHIP=' + chip],
+        env : sync_env,
         suite : ['asahi'],
       )
     endforeach

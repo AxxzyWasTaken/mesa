@@ -84,6 +84,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
    &panfrost_driver_descriptor,
    &panthor_driver_descriptor,
    &aurora_driver_descriptor,
+   &aurora_agx_driver_descriptor,
    &asahi_driver_descriptor,
    &etnaviv_driver_descriptor,
    &rocket_driver_descriptor,
