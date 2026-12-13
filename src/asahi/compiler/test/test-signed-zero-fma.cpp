@@ -146,69 +146,80 @@ TEST(SignedZeroFMA, NegatedMultiplicandFoldsIntoImmediate)
       {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
    };
    const float xs[] = {0.0f, -0.0f, 1.5f, -3.0f, 1e-40f, -1e-40f,
-                       3.4e38f, INFINITY, -INFINITY};
+                       3.4e38f, INFINITY, -INFINITY, NAN};
    for (auto part : parts) {
       for (unsigned k : {0x00u, 0x80u, 0x30u, 0x40u, 0xb0u, 0x7fu, 0xffu}) {
-         for (bool swap : {false, true}) {
-            for (bool absolute : {false, true}) {
-               SCOPED_TRACE(part.chip);
-               SCOPED_TRACE(k);
-               SCOPED_TRACE(swap);
-               SCOPED_TRACE(absolute);
-               void *mem = ralloc_context(NULL);
-               agx_builder *b = agx_test_builder(mem);
-               agx_shader_key key = {};
-               key.dev.chip = part.chip;
-               key.dev.encoding = part.encoding;
-               b->shader->key = &key;
-               agx_index x = agx_temp(b->shader, AGX_SIZE_32);
-               agx_index mx = agx_neg(absolute ? agx_abs(x) : x);
-               agx_instr *I = agx_ffma_to(
-                  b, agx_temp(b->shader, AGX_SIZE_32),
-                  swap ? agx_immediate(k) : mx, swap ? mx : agx_immediate(k),
-                  agx_immediate(0x30) /* 1.0 */);
-               agx_lower_agx3_fma_sources(b->shader);
+         for (unsigned add_imm : {0x30u, 0x80u}) {
+            for (bool swap : {false, true}) {
+               for (bool absolute : {false, true}) {
+                  SCOPED_TRACE(part.chip);
+                  SCOPED_TRACE(k);
+                  SCOPED_TRACE(add_imm);
+                  SCOPED_TRACE(swap);
+                  SCOPED_TRACE(absolute);
+                  void *mem = ralloc_context(NULL);
+                  agx_builder *b = agx_test_builder(mem);
+                  agx_shader_key key = {};
+                  key.dev.chip = part.chip;
+                  key.dev.encoding = part.encoding;
+                  b->shader->key = &key;
+                  agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+                  agx_index mx = agx_neg(absolute ? agx_abs(x) : x);
+                  agx_instr *I = agx_ffma_to(
+                     b, agx_temp(b->shader, AGX_SIZE_32),
+                     swap ? agx_immediate(k) : mx,
+                     swap ? mx : agx_immediate(k),
+                     agx_immediate(add_imm));
+                  agx_lower_agx3_fma_sources(b->shader);
 
-               const unsigned r = swap ? 1 : 0;
-               ASSERT_EQ(I->op, AGX_OPCODE_FFMA);
-               EXPECT_FALSE(I->src[r].neg);
-               EXPECT_FALSE(I->src[r].abs);
-               if (!absolute) {
-                  EXPECT_EQ(I->src[r].type, AGX_INDEX_NORMAL);
-                  EXPECT_EQ(I->src[r].value, x.value);
-               }
-               EXPECT_EQ(I->src[1 - r].type, AGX_INDEX_IMMEDIATE);
-               EXPECT_EQ(I->src[1 - r].value, k ^ 0x80);
-               EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
-               EXPECT_EQ(I->src[2].value, 0x30u);
-
-               unsigned mov_imm = 0, bitop = 0, others = 0;
-               agx_foreach_instr_global(b->shader, J) {
-                  if (J == I)
-                     continue;
-                  if (J->op == AGX_OPCODE_MOV_IMM) {
-                     EXPECT_EQ(J->imm, UINT32_C(0x7fffffff));
-                     mov_imm++;
-                  } else if (J->op == AGX_OPCODE_BITOP) {
-                     EXPECT_EQ(J->truth_table, 0x8u);
-                     bitop++;
-                  } else {
-                     others++;
+                  const unsigned r = swap ? 1 : 0;
+                  const bool native_abs =
+                     part.encoding == AGX_ISA_ENCODING_AGX3C;
+                  ASSERT_EQ(I->op, AGX_OPCODE_FFMA);
+                  EXPECT_FALSE(I->src[r].neg);
+                  EXPECT_EQ(I->src[r].abs, native_abs && absolute);
+                  if (!absolute || native_abs) {
+                     EXPECT_EQ(I->src[r].type, AGX_INDEX_NORMAL);
+                     EXPECT_EQ(I->src[r].value, x.value);
                   }
-               }
-               EXPECT_EQ(mov_imm, absolute ? 1u : 0u);
-               EXPECT_EQ(bitop, absolute ? 1u : 0u);
-               EXPECT_EQ(others, 0u);
+                  EXPECT_EQ(I->src[1 - r].type, AGX_INDEX_IMMEDIATE);
+                  EXPECT_EQ(I->src[1 - r].value, k ^ 0x80);
+                  EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
+                  EXPECT_EQ(I->src[2].value, add_imm);
 
-               const float pk = agx_minifloat_decode(k);
-               const float nk = agx_minifloat_decode(k ^ 0x80);
-               for (float v : xs) {
-                  const float a = absolute ? fabsf(v) : v;
-                  const float want = fmaf(-a, pk, 1.0f);
-                  const float got = fmaf(a, nk, 1.0f);
-                  EXPECT_EQ(memcmp(&want, &got, sizeof(want)), 0) << v;
+                  unsigned mov_imm = 0, bitop = 0, others = 0;
+                  agx_foreach_instr_global(b->shader, J) {
+                     if (J == I)
+                        continue;
+                     if (J->op == AGX_OPCODE_MOV_IMM) {
+                        EXPECT_EQ(J->imm, UINT32_C(0x7fffffff));
+                        mov_imm++;
+                     } else if (J->op == AGX_OPCODE_BITOP) {
+                        EXPECT_EQ(J->truth_table, 0x8u);
+                        bitop++;
+                     } else {
+                        others++;
+                     }
+                  }
+                  const bool materialize_abs = absolute && !native_abs;
+                  EXPECT_EQ(mov_imm, materialize_abs ? 1u : 0u);
+                  EXPECT_EQ(bitop, materialize_abs ? 1u : 0u);
+                  EXPECT_EQ(others, 0u);
+
+                  const float pk = agx_minifloat_decode(k);
+                  const float nk = agx_minifloat_decode(k ^ 0x80);
+                  const float c = agx_minifloat_decode(add_imm);
+                  for (float v : xs) {
+                     const float a = absolute ? fabsf(v) : v;
+                     const float want = fmaf(-a, pk, c);
+                     const float got = fmaf(a, nk, c);
+                     if (isnan(want))
+                        EXPECT_TRUE(isnan(got)) << v;
+                     else
+                        EXPECT_EQ(memcmp(&want, &got, sizeof(want)), 0) << v;
+                  }
+                  ralloc_free(mem);
                }
-               ralloc_free(mem);
             }
          }
       }

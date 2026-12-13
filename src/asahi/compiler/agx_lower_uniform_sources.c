@@ -397,7 +397,8 @@ agx3_lower_m5_modified_fma_immediates(agx_context *ctx, agx_instr *I,
             I->src[imm_idx].value ^= 0x80;
             I->src[reg_idx].neg = false;
          }
-         if (!I->saturate && !I->src[reg_idx].abs &&
+         if (!I->saturate &&
+             (!I->src[reg_idx].abs || !ctx->key->dev.emit_agx3d) &&
              I->dest[0].size == AGX_SIZE_32 &&
              I->src[reg_idx].size == AGX_SIZE_32)
             return;

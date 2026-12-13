@@ -6811,19 +6811,22 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
       if (!mixed || !has_modifier || unsupported_modifier)
          continue;
 
-      /* Two mixed shapes have native modifier-bearing encodings that the
-       * packer emits directly, so keep their modifiers fused instead of
-       * spending a MOV-immediate and a BITOP per modified source:
+      const bool m5 = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !g18g;
+
+      /* Mixed shapes that have native modifier-bearing encodings in the
+       * packer keep their modifiers fused instead of spending a MOV-immediate
+       * and a BITOP per modified source:
        *
        *  - two F32 register multiplicands with abs/neg and a plain minifloat
-       *    addend (agx3_falu_fma_addend_imm_mod; Apple G17P emits
-       *    fma(-a, b, 1.0f) as one f32fma, 3903060121b002c8);
+       *    addend (agx3_falu_fma_addend_imm_mod / _narrow_m5);
        *  - one plain minifloat multiplier with a modified register
        *    multiplicand and addend of either width
-       *    (agx3_falu_fma_mul_imm_mod).
+       *    (agx3_falu_fma_mul_imm_mod / _narrow_m5).
        *
        * Both still round once, exactly like the materialized sign bits. */
-      if (I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
+      if (I->nr_dests == 1 &&
+          (I->dest[0].size == AGX_SIZE_32 ||
+           (m5 && I->dest[0].size == AGX_SIZE_16)) &&
           agx_channels(I->dest[0]) == 1) {
          const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
          const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
@@ -6855,8 +6858,7 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
       /* A minifloat multiplier takes the other multiplicand's negation in its
        * sign bit. The exact product's sign is the XOR of the operand signs
        * and the FMA still rounds once, so fma(-x, #k, c) is fma(x, #-k, c)
-       * for every x, including zeros, infinities and NaNs. Only an absolute
-       * value is left to materialize below. */
+       * for every x, including zeros, infinities and NaNs. */
       for (unsigned s = 0; s < 2; ++s) {
          agx_index *imm = &I->src[1 - s];
          if (I->src[s].neg && I->src[s].type != AGX_INDEX_IMMEDIATE &&
@@ -6865,6 +6867,28 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
             I->src[s].neg = false;
             imm->value ^= 0x80;
          }
+      }
+
+      /* On M5, two-immediate FFMA (agx3_falu_fma_two_imm_m5 / _narrow_m5)
+       * encodes src.abs directly via f30 once any negation has folded into the
+       * multiplier immediate above. */
+      if (m5 && I->nr_dests == 1 &&
+          (I->dest[0].size == AGX_SIZE_32 ||
+           I->dest[0].size == AGX_SIZE_16) &&
+          agx_channels(I->dest[0]) == 1 &&
+          I->src[2].type == AGX_INDEX_IMMEDIATE &&
+          (I->src[0].type == AGX_INDEX_IMMEDIATE) !=
+             (I->src[1].type == AGX_INDEX_IMMEDIATE)) {
+         const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+         const agx_index imm = I->src[imm0 ? 0 : 1];
+         const agx_index reg = I->src[imm0 ? 1 : 0];
+         if (imm.value <= 0xff && !imm.memory && !imm.abs && !imm.neg &&
+             I->src[2].value <= 0xff && !I->src[2].memory &&
+             !I->src[2].abs && !I->src[2].neg &&
+             reg.size == AGX_SIZE_32 && !reg.memory && !reg.neg &&
+             agx_channels(reg) == 1 &&
+             (!I->saturate || I->dest[0].size == AGX_SIZE_16))
+            continue;
       }
 
       agx_foreach_src(I, s) {
@@ -10485,8 +10509,13 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       return agx_##aop##_to(b, dst, s0, s1);
 
    switch (instr->op) {
-      UNOP(f2f16, fmov);
-      UNOP(f2f16_rtne, fmov);
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtne: {
+      agx_instr *I = agx_fmov_to(b, dst, s0);
+      I->no_contraction =
+         nir_alu_instr_no_contract(instr) || nir_alu_instr_is_exact(instr);
+      return I;
+   }
       UNOP(f2f32, fmov);
    case nir_op_f2bf: {
       assert(src_sz == 32 && sz == 16);
@@ -19717,15 +19746,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (key->dev.encoding != AGX_ISA_ENCODING_AGX2)
       agx_materialize_agx3_alu_constants(ctx);
 
-   /* M5 (AGX3C): an f16-destination FADD/FFMA whose sources are 32-bit
-    * registers or immediates has no grounded encoding (the packer refused
-    * `ffma d16, r32, #imm16, r32` in RayTracedGL1's IndirectInit raygen).
-    * agx_optimizer's fold guard only sees immediates that exist at fold
-    * time; a constant inlined afterwards by agx_opt_compact_constants slips
-    * through.  Compute such an operation at its sources' width and narrow
-    * the result with the explicit f32-to-f16 move the optimizer would have
-    * kept, which rounds once exactly as the unfused sequence did. */
+   /* AGX3C: split an f16-destination FADD/FFMA with wide and immediate sources
+    * only when no grounded narrowing encoding covers it.
+    *
+    * Plain `fadd d16, r32, #-0.0` (f2f16) is native on both M5 and G18G
+    * (agx3_falu_narrow_f32), and M5 also grounds immediate-bearing narrowing
+    * FADD and FFMA shapes (agx3c_native_narrow_imm_falu). Split only the
+    * remaining ungrounded shapes (e.g. two-immediate-multiplier FFMA, or
+    * non-fmov immediate narrowing on G18G). */
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+      const bool agx3d = key->dev.emit_agx3d;
       agx_foreach_instr_global_safe(ctx, I) {
          if ((I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_FADD) ||
              I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_16 ||
@@ -19740,7 +19770,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                      I->src[s].size == AGX_SIZE_32)
                wide = true;
          }
-         if (!(wide && immediate))
+         if (!(wide && immediate) || agx3c_native_narrow_imm_falu(I, agx3d))
             continue;
 
          agx_index narrow = I->dest[0];

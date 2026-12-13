@@ -1896,6 +1896,74 @@ bool agx3_coalesce_uniform_half_stores(agx_context *ctx);
 bool agx_lower_agx3_device_atomic_sources(agx_context *ctx);
 nir_alu_type agx_image_store_base_type(const nir_intrinsic_instr *intr);
 
+static inline bool
+agx3c_narrow_reg_src_ok(agx_index src, bool allow_half)
+{
+   return (src.type == AGX_INDEX_NORMAL || src.type == AGX_INDEX_REGISTER ||
+           src.type == AGX_INDEX_UNIFORM) &&
+          !src.memory && agx_channels(src) == 1 &&
+          (src.size == AGX_SIZE_32 || (allow_half && src.size == AGX_SIZE_16));
+}
+
+/*
+ * True when an immediate-bearing FADD/FFMA with a scalar 16-bit destination
+ * has a grounded single-instruction AGX3C narrowing encoding:
+ *  - Plain f2f16 (`fadd d16, r32, #-0.0`) on both M5 and G18G
+ *    (agx3_falu_narrow_f32).
+ *  - On M5 (!g18g), `fadd d16, r32, #imm` (agx3_falu_add_imm_narrow_m5) and
+ *    `ffma d16` with an immediate addend, one immediate multiplier, or one
+ *    immediate multiplier plus an immediate addend
+ *    (agx3_falu_fma_{addend,mul,two}_imm_narrow_m5).
+ */
+static inline bool
+agx3c_native_narrow_imm_falu(const agx_instr *I, bool emit_agx3d)
+{
+   if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2) {
+      const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+      const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
+      if (imm0 == imm1)
+         return false;
+      const agx_index imm = I->src[imm0 ? 0 : 1];
+      const agx_index reg = I->src[imm0 ? 1 : 0];
+      const bool plain_imm = imm.value <= UINT8_MAX && !imm.memory &&
+                             !imm.abs && !imm.neg && agx_channels(imm) == 1;
+      const bool plain_f2f16 = imm.value == 0x80 && !reg.abs && !reg.neg;
+      if (!plain_imm || !agx3c_narrow_reg_src_ok(reg, false))
+         return false;
+      if (plain_f2f16)
+         return true;
+      return !emit_agx3d && !I->no_contraction;
+   }
+
+   if (!emit_agx3d && !I->no_contraction && I->op == AGX_OPCODE_FFMA &&
+       I->nr_srcs == 3) {
+      const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+      const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
+      const bool imm2 = I->src[2].type == AGX_INDEX_IMMEDIATE;
+      if (imm2 && !imm0 && !imm1) {
+         return I->src[2].value <= UINT8_MAX && !I->src[2].memory &&
+                agx3c_narrow_reg_src_ok(I->src[0], true) &&
+                agx3c_narrow_reg_src_ok(I->src[1], true);
+      }
+      if (imm0 != imm1 && !imm2) {
+         const agx_index imm = I->src[imm0 ? 0 : 1];
+         const agx_index reg = I->src[imm0 ? 1 : 0];
+         return imm.value <= UINT8_MAX && !imm.memory &&
+                agx3c_narrow_reg_src_ok(reg, true) &&
+                agx3c_narrow_reg_src_ok(I->src[2], true);
+      }
+      if (imm0 != imm1 && imm2) {
+         const agx_index imm = I->src[imm0 ? 0 : 1];
+         const agx_index reg = I->src[imm0 ? 1 : 0];
+         return imm.value <= UINT8_MAX && !imm.memory &&
+                I->src[2].value <= UINT8_MAX && !I->src[2].memory &&
+                agx3c_narrow_reg_src_ok(reg, false);
+      }
+   }
+
+   return false;
+}
+
 #ifdef __cplusplus
 } /* extern C */
 #endif
