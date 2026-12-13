@@ -615,12 +615,14 @@ hk_get_device_features(
       /* Capture/replay exists for native GEN1 and M5 structures; host builds
        * remain GEN1-only, and the software format (M1-M4) has neither. */
       .accelerationStructureCaptureReplay =
-         (hk_gen1_as_enabled(dev) || agx_chip_g17_m5(dev->chip)) &&
+         (hk_gen1_as_enabled(dev) ||
+          hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) &&
             supported_extensions->KHR_acceleration_structure,
       .accelerationStructureIndirectBuild =
          supported_extensions->KHR_acceleration_structure,
       .accelerationStructureHostCommands =
-         (hk_gen1_as_enabled(dev) || agx_chip_g17_m5(dev->chip)) &&
+         (hk_gen1_as_enabled(dev) ||
+          hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) &&
             supported_extensions->KHR_acceleration_structure,
       .descriptorBindingAccelerationStructureUpdateAfterBind =
          supported_extensions->KHR_acceleration_structure,
@@ -1415,7 +1417,8 @@ hk_get_device_properties(const struct agx_device *dev,
        * can launch, since the launch is exactly a compute dispatch. */
       .shaderGroupHandleSize = HK_RAY_TRACING_GROUP_HANDLE_SIZE,
       .maxRayRecursionDepth =
-         (hk_gen1_rt_chip(dev) || hk_m5_rt_supported(dev)) ?
+         (hk_gen1_rt_chip(dev) ||
+          hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) ?
             HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
       .shaderGroupBaseAlignment = 64,
@@ -2557,17 +2560,23 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* M5 structures have a software query lowering in every shader stage.
-    * With the compute traversal resources, trace-rays kernels can also lower
-    * their scene traversal through the M5 query path. */
+   /* M5-format structures (G17G/S/C/D and G18G) have a software query
+    * lowering in every shader stage; when compute traversal resources are
+    * present, compute queries and trace-rays kernels also use the hardware
+    * intersector. */
    if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
       supported_extensions.KHR_ray_query = true;
       supported_extensions.KHR_ray_tracing_pipeline =
-         hk_m5_rt_supported(&pdev->dev);
+         pdev->dev.chip == AGX_CHIP_G18G || hk_m5_rt_supported(&pdev->dev);
       supported_extensions.KHR_ray_tracing_maintenance1 =
          supported_extensions.KHR_ray_tracing_pipeline;
+      if (pdev->dev.chip == AGX_CHIP_G18G) {
+         supported_extensions.KHR_ray_tracing_position_fetch = true;
+         supported_extensions.EXT_pipeline_library_group_handles = true;
+         supported_extensions.EXT_ray_tracing_invocation_reorder = true;
+      }
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */

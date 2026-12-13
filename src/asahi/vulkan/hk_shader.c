@@ -73,6 +73,7 @@
 #include "pipe/p_defines.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_image.h"
 #include "hk_native_descriptor.h"
@@ -21752,7 +21753,8 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
     * one of its allocations failed. That device has the cache keys of one
     * that traverses in hardware: miss here, so the pipeline is compiled for
     * the software traversal. */
-   if (b_info.uses_ray_traversal && agx_chip_g17_m5(dev->dev.chip) &&
+   if (b_info.uses_ray_traversal &&
+       hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5 &&
        !dev->m5_rt.enabled)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
