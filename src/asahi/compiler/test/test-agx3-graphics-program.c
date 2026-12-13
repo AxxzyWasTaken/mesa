@@ -929,6 +929,18 @@ main(void)
    CHECK(agx3_g17p_fragment_blend_constant_base(AGX_CHIP_G17P, 504,
                                                  &blend_base));
    CHECK(blend_base == 504);
+
+   /* Gallium must qualify the main before it knows whether the draw spills. */
+   uint16_t spill_base;
+   CHECK(agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 497, &spill_base));
+   CHECK(spill_base == 500);
+   CHECK(agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 500, &spill_base));
+   CHECK(spill_base == 500);
+   CHECK(!agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 501, &spill_base));
+   CHECK(!agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 504, &spill_base));
+   CHECK(!agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 512, &spill_base));
+   CHECK(spill_base == 500);
+
    const uint16_t valid_blend_base = blend_base;
    CHECK(!agx3_g17p_fragment_blend_constant_base(AGX_CHIP_G17P, 505,
                                                   &blend_base));

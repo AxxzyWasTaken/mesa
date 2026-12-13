@@ -353,3 +353,8 @@ bool agx3_g17p_graphics_program_write_unpublished(
 bool agx3_g17p_fragment_blend_constant_base(enum agx_chip chip,
                                              unsigned occupied_halfs,
                                              uint16_t *base);
+
+/* A spilling fragment epilog needs an aligned heap pointer followed by
+ * eight halves of blend constants. */
+bool agx3_g17p_fragment_spill_base(enum agx_chip chip, unsigned occupied_halfs,
+                                   uint16_t *base);

@@ -3028,6 +3028,16 @@ agx_nir_lower_g18_image_index(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+static unsigned
+agx_g17p_fragment_uniform_end(const struct agx_shader_info *info)
+{
+   if (!info->rodata.size_16)
+      return info->push_count;
+
+   return MAX2(info->push_count,
+               (unsigned)info->rodata.base_uniform + info->rodata.size_16);
+}
+
 /* hk_g17p_native_cprog_qualified(): the bounded native protocol launches it */
 static bool
 agx_g17p_fs_cprog_qualified(const struct agx_shader_info *info)
@@ -3396,7 +3406,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
          ckey.agx3_native_cprog = true;
       const struct agx_shader_key cprog_key = ckey;
       if (attempt && agx_compile_shader_nir(attempt, &ckey, &compiled->b)) {
-         const bool qualified =
+         bool qualified =
             !compiled->b.info.has_preamble ||
             (try_fs_cprog
                 ? agx_g17p_fs_cprog_qualified(&compiled->b.info)
@@ -3405,6 +3415,15 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
                     compiled->push_range_count ||
                     compiled->g17p_texture_resources ||
                     compiled->b.info.rodata.size_16)));
+
+         /* The same fragment variant may later link with a spilling epilog.
+          * Fall back now if the heap pointer and blend constants won't fit. */
+         if (try_fs_cprog && agx_chip_native_agx3(dev->chip)) {
+            uint16_t base;
+            qualified &= agx3_g17p_fragment_spill_base(
+               dev->chip, agx_g17p_fragment_uniform_end(&compiled->b.info), &base);
+         }
+
          if (qualified) {
             cprog_done = true;
             if (try_fs_cprog)
@@ -6461,14 +6480,8 @@ agx_g17p_fragment_blend_constant_base(enum agx_chip chip,
    if (!cs || !base)
       return false;
 
-   unsigned occupied_halfs = cs->b.info.push_count;
-   if (cs->b.info.rodata.size_16) {
-      const unsigned rodata_end = (unsigned)cs->b.info.rodata.base_uniform +
-                                  cs->b.info.rodata.size_16;
-      occupied_halfs = MAX2(occupied_halfs, rodata_end);
-   }
-
-   return agx3_g17p_fragment_blend_constant_base(chip, occupied_halfs, base);
+   return agx3_g17p_fragment_blend_constant_base(
+      chip, agx_g17p_fragment_uniform_end(&cs->b.info), base);
 }
 
 /* Tessellation ignored here due to the hard rebinding we do atm */
@@ -6733,13 +6746,13 @@ agx_update_fs(struct agx_batch *batch)
                                       agx_tilebuffer_spills(&batch->tilebuffer_layout);
    if (link_key.epilog.fs.native_spills) {
       uint16_t base;
-      if (!agx_g17p_fragment_blend_constant_base(dev->chip, ctx->fs, &base) ||
-          ALIGN_POT(base, 4) > 512 - 12) {
+      if (!agx3_g17p_fragment_spill_base(
+             dev->chip, agx_g17p_fragment_uniform_end(&ctx->fs->b.info), &base)) {
          mesa_loge("aurora: G17P spill table exceeds the native uniform file");
          ctx->linked.fs = NULL;
          return true;
       }
-      link_key.epilog.fs.emrt_heap_base = ALIGN_POT(base, 4);
+      link_key.epilog.fs.emrt_heap_base = base;
       link_key.epilog.fs.blend_constant_base =
          link_key.epilog.fs.emrt_heap_base + 4;
       link_key.epilog.fs.link.rt_spill_base = 0;
