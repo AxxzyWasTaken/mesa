@@ -287,6 +287,118 @@ vk_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache,
    return object;
 }
 
+static uint32_t
+vk_pipeline_cache_object_size(struct vk_pipeline_cache *cache,
+                              struct vk_pipeline_cache_object *object)
+{
+   uint32_t size = p_atomic_read(&object->data_size);
+   if (size == 0 && object->ops->serialize != NULL) {
+      struct blob blob;
+      blob_init_fixed(&blob, NULL, SIZE_MAX);
+      if (!vk_pipeline_cache_object_serialize(cache, object, &blob, &size))
+         size = 0;
+      blob_finish(&blob);
+   }
+   return size;
+}
+
+/* Drops the oldest LRU references until the LRU fits in budget */
+static void
+vk_pipeline_cache_lru_trim(struct vk_pipeline_cache *cache, uint64_t budget)
+{
+   while (true) {
+      struct vk_pipeline_cache_object *object = NULL;
+
+      vk_pipeline_cache_lock(cache);
+      if (!list_is_empty(&cache->lru) &&
+          (budget == 0 || cache->lru_bytes > budget)) {
+         object = list_last_entry(&cache->lru, struct vk_pipeline_cache_object,
+                                  lru_link);
+         list_del(&object->lru_link);
+         cache->lru_bytes -= object->lru_size;
+      }
+      vk_pipeline_cache_unlock(cache);
+
+      if (object == NULL)
+         return;
+
+      /* Not under the lock: the last unref of a weak_ref object takes it */
+      vk_pipeline_cache_object_unref(cache->base.device, object);
+   }
+}
+
+void
+vk_pipeline_cache_trim(struct vk_pipeline_cache *cache)
+{
+   vk_pipeline_cache_lru_trim(cache, 0);
+}
+
+/* Makes object the most recently used one in the LRU */
+static void
+vk_pipeline_cache_lru_touch(struct vk_pipeline_cache *cache,
+                            struct vk_pipeline_cache_object *object)
+{
+   if (cache->lru_budget == 0)
+      return;
+
+   const uint32_t size = vk_pipeline_cache_object_size(cache, object);
+   if (size == 0 || size > cache->lru_budget)
+      return;
+
+   vk_pipeline_cache_lock(cache);
+   if (object->lru_link.next != NULL) {
+      list_del(&object->lru_link);
+   } else {
+      vk_pipeline_cache_object_ref(object);
+      object->lru_size = size;
+      cache->lru_bytes += size;
+   }
+   list_add(&object->lru_link, &cache->lru);
+   vk_pipeline_cache_unlock(cache);
+
+   vk_pipeline_cache_lru_trim(cache, cache->lru_budget);
+}
+
+static struct vk_pipeline_cache *
+vk_pipeline_cache_shared(struct vk_pipeline_cache *cache)
+{
+   struct vk_pipeline_cache *shared = cache->base.device->mem_cache;
+   if (shared == cache || shared == NULL || shared->object_cache == NULL)
+      return NULL;
+
+   return shared;
+}
+
+static struct vk_pipeline_cache_object *
+vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
+                                struct vk_pipeline_cache_object *object);
+
+/* Adds object to vk_device::mem_cache, see vk_pipeline_cache_lookup_object() */
+static void
+vk_pipeline_cache_share(struct vk_pipeline_cache *cache,
+                        struct vk_pipeline_cache_object *object)
+{
+   struct vk_pipeline_cache *shared = vk_pipeline_cache_shared(cache);
+   if (shared == NULL) {
+      vk_pipeline_cache_lru_touch(cache, object);
+      return;
+   }
+
+   /* A weak_ref cache takes neither not-yet-deserialized blobs nor objects
+    * of another weak_ref cache.
+    */
+   struct vk_pipeline_cache *owner = p_atomic_read(&object->weak_owner);
+   if (object->ops == &vk_raw_data_cache_object_ops ||
+       (shared->weak_ref && owner != NULL && owner != shared))
+      return;
+
+   struct vk_pipeline_cache_object *shared_object =
+      vk_pipeline_cache_insert_object(shared,
+                                      vk_pipeline_cache_object_ref(object));
+   vk_pipeline_cache_lru_touch(shared, shared_object);
+   vk_pipeline_cache_object_unref(cache->base.device, shared_object);
+}
+
 static struct vk_pipeline_cache_object *
 vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
                                 struct vk_pipeline_cache_object *object)
@@ -364,6 +476,23 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
       vk_pipeline_cache_unlock(cache);
    }
 
+   struct vk_pipeline_cache *shared =
+      object == NULL ? vk_pipeline_cache_shared(cache) : NULL;
+   if (shared != NULL) {
+      vk_pipeline_cache_lock(shared);
+      struct set_entry *entry =
+         _mesa_set_search_pre_hashed(shared->object_cache, hash, &key);
+      if (entry && ((struct vk_pipeline_cache_object *)entry->key)->ops == ops)
+         object = vk_pipeline_cache_object_ref((void *)entry->key);
+      vk_pipeline_cache_unlock(shared);
+
+      if (object != NULL) {
+         object = vk_pipeline_cache_insert_object(cache, object);
+         vk_pipeline_cache_lru_touch(shared, object);
+         return object;
+      }
+   }
+
    if (object == NULL) {
       struct disk_cache *disk_cache = get_disk_cache(cache);
       if (!cache->skip_disk_cache && disk_cache && cache->object_cache) {
@@ -379,7 +508,9 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
                                                           ops);
             free(data);
             if (object != NULL) {
-               return vk_pipeline_cache_insert_object(cache, object);
+               object = vk_pipeline_cache_insert_object(cache, object);
+               vk_pipeline_cache_share(cache, object);
+               return object;
             }
 
             /* Deserialization failed, there is likely an issue with the disk
@@ -424,6 +555,8 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
 
    assert(object->ops == ops);
 
+   vk_pipeline_cache_share(cache, object);
+
    return object;
 }
 
@@ -444,7 +577,10 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
          struct blob blob;
          blob_init(&blob);
 
-         if (object->ops->serialize(object, &blob) && !blob.out_of_memory) {
+         if (object->ops->serialize(object, &blob) && !blob.out_of_memory &&
+             blob.size <= UINT32_MAX) {
+            p_atomic_set(&object->data_size, (uint32_t)blob.size);
+
             cache_key cache_key;
             disk_cache_compute_key(disk_cache, object->key_data,
                                    object->key_size, cache_key);
@@ -456,7 +592,80 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
       }
    }
 
+   vk_pipeline_cache_share(cache, inserted);
+
    return inserted;
+}
+
+struct vk_pipeline_cache_compile {
+   /* Only key_data and key_size, for object_key_hash() */
+   struct vk_pipeline_cache_object key;
+   uint8_t key_data[];
+};
+
+bool
+vk_pipeline_cache_begin_compile(struct vk_pipeline_cache *cache,
+                                const void *key_data, size_t key_size)
+{
+   struct vk_pipeline_cache_object key = {
+      .key_data = key_data,
+      .key_size = key_size,
+   };
+   const uint32_t hash = object_key_hash(&key);
+   bool waited = false;
+
+   mtx_lock(&cache->compile_lock);
+   while (cache->compiling != NULL &&
+          _mesa_set_search_pre_hashed(cache->compiling, hash, &key)) {
+      cnd_wait(&cache->compile_done, &cache->compile_lock);
+      waited = true;
+   }
+
+   if (!waited) {
+      if (cache->compiling == NULL) {
+         cache->compiling = _mesa_set_create(NULL, object_key_hash,
+                                             object_keys_equal);
+      }
+
+      /* Out of memory, compile without the claim */
+      struct vk_pipeline_cache_compile *claim =
+         malloc(sizeof(*claim) + key_size);
+      if (claim != NULL && cache->compiling != NULL) {
+         memcpy(claim->key_data, key_data, key_size);
+         claim->key = (struct vk_pipeline_cache_object) {
+            .key_data = claim->key_data,
+            .key_size = key_size,
+         };
+         if (!_mesa_set_add_pre_hashed(cache->compiling, hash, &claim->key))
+            free(claim);
+      } else {
+         free(claim);
+      }
+   }
+   mtx_unlock(&cache->compile_lock);
+
+   return !waited;
+}
+
+void
+vk_pipeline_cache_end_compile(struct vk_pipeline_cache *cache,
+                              const void *key_data, size_t key_size)
+{
+   struct vk_pipeline_cache_object key = {
+      .key_data = key_data,
+      .key_size = key_size,
+   };
+
+   mtx_lock(&cache->compile_lock);
+   struct set_entry *entry = cache->compiling == NULL ? NULL :
+      _mesa_set_search_pre_hashed(cache->compiling, object_key_hash(&key),
+                                  &key);
+   if (entry != NULL) {
+      free(container_of(entry->key, struct vk_pipeline_cache_compile, key));
+      _mesa_set_remove(cache->compiling, entry);
+      cnd_broadcast(&cache->compile_done);
+   }
+   mtx_unlock(&cache->compile_lock);
 }
 
 struct vk_pipeline_cache_object *
@@ -657,6 +866,10 @@ vk_pipeline_cache_create(struct vk_device *device,
    memcpy(cache->header.uuid, pdevice_props.pipelineCacheUUID, VK_UUID_SIZE);
 
    simple_mtx_init(&cache->lock, mtx_plain);
+   list_inithead(&cache->lru);
+   cache->lru_budget = info->lru_bytes;
+   mtx_init(&cache->compile_lock, mtx_plain);
+   cnd_init(&cache->compile_done);
 
    if (info->force_enable ||
        debug_get_bool_option("VK_ENABLE_PIPELINE_CACHE", true)) {
@@ -676,6 +889,8 @@ void
 vk_pipeline_cache_destroy(struct vk_pipeline_cache *cache,
                           const VkAllocationCallbacks *pAllocator)
 {
+   vk_pipeline_cache_trim(cache);
+
    if (cache->object_cache) {
       if (!cache->weak_ref) {
          set_foreach(cache->object_cache, entry) {
@@ -686,6 +901,10 @@ vk_pipeline_cache_destroy(struct vk_pipeline_cache *cache,
       }
       _mesa_set_destroy(cache->object_cache, NULL);
    }
+   assert(cache->compiling == NULL || cache->compiling->entries == 0);
+   _mesa_set_destroy(cache->compiling, NULL);
+   cnd_destroy(&cache->compile_done);
+   mtx_destroy(&cache->compile_lock);
    simple_mtx_destroy(&cache->lock);
    vk_object_free(cache->base.device, pAllocator, cache);
 }

@@ -26,6 +26,8 @@
 #include "vk_object.h"
 #include "vk_util.h"
 
+#include "c11/threads.h"
+#include "util/list.h"
 #include "util/simple_mtx.h"
 
 #ifdef __cplusplus
@@ -113,6 +115,12 @@ struct vk_pipeline_cache_object {
    uint32_t data_size;
    const void *key_data;
    uint32_t key_size;
+
+   /** Link in vk_pipeline_cache::lru and the size it was charged there,
+    * protected by that cache's lock.
+    */
+   struct list_head lru_link;
+   uint32_t lru_size;
 };
 
 static inline void
@@ -159,10 +167,21 @@ struct vk_pipeline_cache {
 
    struct vk_pipeline_cache_header header;
 
-   /** Protects object_cache */
+   /** Protects object_cache and the LRU */
    simple_mtx_t lock;
 
    struct set *object_cache;
+
+   /** Strong references to the most recently used objects, see
+    * vk_pipeline_cache_create_info::lru_bytes.  Newest first.
+    */
+   struct list_head lru;
+   uint64_t lru_bytes, lru_budget;
+
+   /** Keys being compiled, see vk_pipeline_cache_begin_compile() */
+   mtx_t compile_lock;
+   cnd_t compile_done;
+   struct set *compiling;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(vk_pipeline_cache, base, VkPipelineCache,
@@ -202,6 +221,13 @@ struct vk_pipeline_cache_create_info {
 
    /** If non-NULL, use this disk cache object instead of the default one. */
    struct disk_cache *disk_cache;
+
+   /** Keep strong references to the most recently used objects, up to this
+    * many serialized bytes.  This lets a weak_ref cache keep shaders whose
+    * last pipeline was just destroyed for the next pipeline that needs them.
+    * Only one cache per device may set it, normally vk_device::mem_cache.
+    */
+   uint64_t lru_bytes;
 };
 
 struct vk_pipeline_cache *
@@ -212,10 +238,20 @@ void
 vk_pipeline_cache_destroy(struct vk_pipeline_cache *cache,
                           const VkAllocationCallbacks *pAllocator);
 
+/** Drops the strong references kept for vk_pipeline_cache_create_info::lru_bytes */
+void
+vk_pipeline_cache_trim(struct vk_pipeline_cache *cache);
+
 /** Attempts to look up an object in the cache by key
  *
  * If an object is found in the cache matching the given key, *cache_hit is
  * set to true and a reference to that object is returned.
+ *
+ * If it is not in the cache but in vk_device::mem_cache, it is added to the
+ * cache and returned with *cache_hit left false.  Every object returned by
+ * this function or vk_pipeline_cache_add_object() is also added to
+ * vk_device::mem_cache, so that pipelines created with different caches share
+ * their shaders.
  *
  * If the driver sets vk_device.disk_cache, we attempt to look up any missing
  * objects in the disk cache before declaring failure.  If an object is found
@@ -264,6 +300,27 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
 struct vk_pipeline_cache_object * MUST_CHECK
 vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
                              struct vk_pipeline_cache_object *object);
+
+/** Claims the compile of the object with the given key
+ *
+ * Used on a device-wide cache (vk_device::mem_cache) so that threads creating
+ * pipelines with the same shaders compile them once.  Returns true if the
+ * caller must compile the object, add it to a cache that shares with this one
+ * and then call vk_pipeline_cache_end_compile(), even if the compile failed.
+ * Returns false after another thread finished compiling it: the caller should
+ * look the object up again, and claim it again if that misses.
+ *
+ * A thread holding a claim may only wait for another one if no thread can
+ * wait in the opposite order, such as for a driver-internal shader compiled
+ * inside an application shader's compile.
+ */
+bool
+vk_pipeline_cache_begin_compile(struct vk_pipeline_cache *cache,
+                                const void *key_data, size_t key_size);
+
+void
+vk_pipeline_cache_end_compile(struct vk_pipeline_cache *cache,
+                              const void *key_data, size_t key_size);
 
 /** Creates and inserts an object into the pipeline cache
  *

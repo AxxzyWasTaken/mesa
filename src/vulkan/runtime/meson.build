@@ -350,6 +350,21 @@ if with_tests
   )
 endif
 
+if with_tests
+  test(
+    'vk_pipeline_cache_dedup',
+    executable(
+      'vk_pipeline_cache_dedup_test',
+      'tests/vk_pipeline_cache_dedup_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    ),
+    suite : ['vulkan'],
+    timeout : 30,
+  )
+endif
+
 if with_tests and dep_libdrm.found()
   test(
     'vk_drm_syncobj_pending_wait',
