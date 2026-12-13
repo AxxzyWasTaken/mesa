@@ -1715,6 +1715,18 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
  * without availability or visibility accesses do not require a strong cache
  * flush. */
 static bool
+hk_g17p_defer_xfer_barrier_disabled(void)
+{
+   static int disabled = -1;
+   int v = p_atomic_read_relaxed(&disabled);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_NO_DEFER_XFER_BARRIER", false) ? 1 : 0;
+      p_atomic_set(&disabled, v);
+   }
+   return v != 0;
+}
+
+static bool
 hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
                                 const VkDependencyInfo *info)
 {
@@ -2284,6 +2296,25 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       }
       if (!no_cache_flush)
          hk_cdm_note_alias_site(cmd, cs);
+   } else if (cs && cs->has_unflushed_xfer_write &&
+              !agx_chip_cdm_wide_visibility(dev->dev.chip) &&
+              !HK_PERF(dev, FULLCDMBARRIER) &&
+              !hk_g17p_defer_xfer_barrier_disabled() &&
+              hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
+              !cmd->state.as_build_recording && !cs->as_build &&
+              !cmd->copy_pending.batch.count && !cs->imm_writes.size &&
+              !hk_sync_dependency_has_host_access(pDependencyInfo) &&
+              (cs->current == cs->weak_barrier_end ||
+               cs->current == cs->strong_flush_end) &&
+              hk_dependency_is_deferrable_xfer_visibility(pDependencyInfo)) {
+      /* Defer a TRANSFER_WRITE -> non-TRANSFER visibility barrier across
+       * subsequent independent CopyBufferToImage uploads in the same CDM
+       * stream. Materialized with full alias/memory scope before the first
+       * non-upload dispatch (hk_agx3_prepare_cdm_dispatch_ex()) or at stream
+       * close (hk_cdm_end_stream_flush()), keeping app_dispatch_end and
+       * overlap_precomp_end intact so adjacent uploads overlap on AGX3 CDM. */
+      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope))
+         cs->pending_xfer_visibility_flush = true;
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
               !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&

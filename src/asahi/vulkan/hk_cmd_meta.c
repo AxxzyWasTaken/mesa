@@ -8424,10 +8424,13 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
        hk_g17p_copy_uncompressed_buffer_to_image_supported(
           dev, src_buffer, dst_image, pCopyBufferToImageInfo)) {
       struct hk_meta_save save;
+      const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+      cmd->state.xfer_upload_recording = true;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       hk_g17p_copy_uncompressed_buffer_to_image(
          cmd, src_buffer, dst_image, pCopyBufferToImageInfo);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->state.xfer_upload_recording = was_xfer_upload;
       return;
    }
 
@@ -8436,10 +8439,13 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
    if (hk_agx3_compressed_buffer_to_image_supported(
           dev, src_buffer, dst_image, pCopyBufferToImageInfo)) {
       struct hk_meta_save save;
+      const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+      cmd->state.xfer_upload_recording = true;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       hk_agx3_compressed_buffer_to_image(
          cmd, src_buffer, dst_image, pCopyBufferToImageInfo);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->state.xfer_upload_recording = was_xfer_upload;
       return;
    }
 
@@ -8471,12 +8477,15 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
       }
       if (hk_g17p_block_copy_format(dev, dst_image->vk.format)) {
          struct hk_meta_save save;
+         const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+         cmd->state.xfer_upload_recording = true;
          hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
          if (!hk_g17p_copy_compressed_buffer_to_image(
                 cmd, dst_image, pCopyBufferToImageInfo))
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
          hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         cmd->state.xfer_upload_recording = was_xfer_upload;
          return;
       }
       /* Upload compressed HAL200/AGX3B 2D levels through the compute
@@ -8484,19 +8493,25 @@ hk_xfer_copybuffertoimage2(VkCommandBuffer commandBuffer,
       if (hk_g17p_block_upload_supported(dev, src_buffer, dst_image,
                                          pCopyBufferToImageInfo)) {
          struct hk_meta_save save;
+         const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+         cmd->state.xfer_upload_recording = true;
          hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
          hk_g17p_block_upload(cmd, src_buffer, dst_image,
                               pCopyBufferToImageInfo);
          hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         cmd->state.xfer_upload_recording = was_xfer_upload;
          return;
       }
       if (hk_g17p_copy_uncompressed_buffer_to_image_supported(
              dev, src_buffer, dst_image, pCopyBufferToImageInfo)) {
          struct hk_meta_save save;
+         const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+         cmd->state.xfer_upload_recording = true;
          hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
          hk_g17p_copy_uncompressed_buffer_to_image(
             cmd, src_buffer, dst_image, pCopyBufferToImageInfo);
          hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+         cmd->state.xfer_upload_recording = was_xfer_upload;
          return;
       }
       /* The raw path takes all regions or none. A depth/stencil upload

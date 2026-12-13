@@ -112,6 +112,12 @@ bool hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep);
  * queue-family ownership transfers. */
 bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
 
+/* Whether a sync2 dependency only publishes transfer writes to non-transfer,
+ * non-host GPU consumers (optionally batched with empty-source layout-init
+ * transitions), so its CDM cache flush can be deferred across consecutive
+ * independent CopyBufferToImage uploads in the same AGX3 CDM stream. */
+bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
+
 const char *hk_barrier_split_reason_name(enum hk_barrier_split_reason reason);
 
 bool hk_barrier_image_may_alias(VkImageCreateFlags2KHR flags,

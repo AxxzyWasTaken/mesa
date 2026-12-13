@@ -817,8 +817,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
        * flush lacks strengthens the record in place below. */
       const bool upgrade_strong = cs->current == cs->strong_flush_end;
       if (upgrade_strong &&
-          (!memory_scope || cs->current == cs->memory_flush_end))
+          (!memory_scope || cs->current == cs->memory_flush_end)) {
+         cs->pending_xfer_visibility_flush = false;
          return;
+      }
 
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (!hk_cdm_pack_visibility_flush(dev, memory, packed)) {
@@ -855,6 +857,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->weak_barrier_end = NULL;
          cs->pending_ssbo_barrier_end = NULL;
          cs->pending_ssbo_image_flush = false;
+         cs->has_unflushed_xfer_write = false;
+         cs->pending_xfer_visibility_flush = false;
+         cs->app_dispatch_end = NULL;
+         cs->overlap_precomp_end = NULL;
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
          if (cs == cs->cmd->current_cs.cs)
             cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -870,6 +876,10 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->weak_barrier_end = NULL;
       cs->pending_ssbo_barrier_end = NULL;
       cs->pending_ssbo_image_flush = false;
+      cs->has_unflushed_xfer_write = false;
+      cs->pending_xfer_visibility_flush = false;
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
       cs->memory_flush_end = memory_scope ? cs->current : NULL;
       if (cs == cs->cmd->current_cs.cs)
          cs->cmd->state.cs.cdm_stream_has_images = false;
@@ -987,9 +997,13 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          barrier_pending = true;
       }
    }
-   const bool ssbo_image_flush = cs->pending_ssbo_image_flush;
+   const bool ssbo_image_flush =
+      cs->pending_ssbo_image_flush || cs->has_unflushed_xfer_write ||
+      cs->pending_xfer_visibility_flush;
    cs->pending_ssbo_barrier_end = NULL;
    cs->pending_ssbo_image_flush = false;
+   cs->has_unflushed_xfer_write = false;
+   cs->pending_xfer_visibility_flush = false;
    if (barrier_pending || flush_pending) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       hk_cdm_cache_flush(dev, cs);
@@ -2163,19 +2177,21 @@ void
 hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 bool needs_flush, bool writes_images)
 {
-   if (needs_flush) {
-      if (cs->current == cs->pending_ssbo_barrier_end ||
-          cs->pending_ssbo_image_flush) {
-         struct hk_device *dev = hk_cmd_buffer_device(cmd);
-         const bool alias_scope = hk_cmd_alias_scope(cmd);
-         if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
-            hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
-            hk_cdm_visibility_flush(dev, cs, alias_scope);
-         }
-         if (!alias_scope)
-            hk_cdm_note_alias_site(cmd, cs);
-         cs->pending_ssbo_image_flush = false;
+   const bool flush_xfer =
+      cs->pending_xfer_visibility_flush && !cmd->state.xfer_upload_recording;
+   if (flush_xfer ||
+       (needs_flush && (cs->current == cs->pending_ssbo_barrier_end ||
+                        cs->pending_ssbo_image_flush))) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, alias_scope);
       }
+      if (!alias_scope)
+         hk_cdm_note_alias_site(cmd, cs);
+      cs->pending_ssbo_image_flush = false;
+      cs->pending_xfer_visibility_flush = false;
    }
    if (writes_images && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_images = true;
@@ -2936,6 +2952,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * before the preceding phase barrier, consistent with M5 indirect
     * application dispatches. Explicit API barriers and ray-tracing pipelines
     * still force a full CDM barrier. */
+   const bool overlap_meta =
+      cmd->state.meta_overlap && !internal &&
+      desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool app_dispatch =
       (!cmd->in_meta || cmd->state.as_build_recording ||
        cmd->state.meta_overlap) && !internal &&
@@ -2943,9 +2963,12 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !cmd->state.cs.descriptors.root.cs.trace_rays_addr) &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
-   if (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end &&
-       cs->current == cs->weak_barrier_end) {
+   const bool elide_prev =
+      (app_dispatch && cs->app_dispatch_end &&
+       cs->current == cs->app_dispatch_end) ||
+      (overlap_meta && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end);
+   if (elide_prev && cs->current == cs->weak_barrier_end) {
       cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
       sink.data = (uint8_t *)cs->current;
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
@@ -2960,7 +2983,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
-   cs->overlap_precomp_end = NULL;
+   cs->overlap_precomp_end = overlap_meta ? cs->current : NULL;
    hk_m5_compute_resources(cs, desc.scratch_size, 0,
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
@@ -3588,9 +3611,12 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           * launch's tail; launches with none between them (one step of several
           * builds, the fills after the leaves) run side by side. */
          cmd->state.as_build_recording)));
-   if (app_dispatch && cs->app_dispatch_end &&
-       cs->current == cs->app_dispatch_end &&
-       cs->current == cs->weak_barrier_end) {
+   const bool elide_prev =
+      (app_dispatch && cs->app_dispatch_end &&
+       cs->current == cs->app_dispatch_end) ||
+      (overlap_meta && cs->overlap_precomp_end &&
+       cs->current == cs->overlap_precomp_end);
+   if (elide_prev && cs->current == cs->weak_barrier_end) {
       cs->current = (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
       sink.data = (uint8_t *)cs->current;
       sink.capacity += AGX3_CDM_BARRIER_SIZE;
@@ -3611,7 +3637,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->weak_barrier_end = cs->current;
    }
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
-   cs->overlap_precomp_end = NULL;
+   cs->overlap_precomp_end = overlap_meta ? cs->current : NULL;
    cs->stats.cmds++;
 }
 
@@ -7908,7 +7934,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cs->current != fast->expected_cs_current ||
                 cs->app_dispatch_end != cs->current ||
                 cs->weak_barrier_end != cs->current ||
-                cs->g18_dispatch_sealed || cs->imm_writes.size != 0 ||
+                cs->g18_dispatch_sealed || cs->pending_xfer_visibility_flush ||
+                cs->imm_writes.size != 0 ||
                 cs->pending_indirect.size != 0 ||
                 hk_cs_has_query_access(cs) ||
                 cs->timestamp.end.handle != 0 ||
