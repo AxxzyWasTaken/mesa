@@ -2923,8 +2923,11 @@ hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
 }
 
 void
-hk_sync_flushed_fill(struct hk_cmd_buffer *cmd, const struct list_head *after,
-                     const void *image, uint32_t width, uint32_t height)
+hk_sync_flushed_fill_subresource(struct hk_cmd_buffer *cmd,
+                                 const struct list_head *after,
+                                 const void *image, uint32_t level,
+                                 uint32_t layer, uint32_t width,
+                                 uint32_t height)
 {
    struct hk_cs *last, *first = chain_fills(cmd, after, &last);
    if (!first || !width || !height)
@@ -2941,7 +2944,9 @@ hk_sync_flushed_fill(struct hk_cmd_buffer *cmd, const struct list_head *after,
    const struct hk_sync_footprint fp = {
       .preserve = true,
       .image = image,
-      .layer1 = 1,
+      .level = level,
+      .layer0 = layer,
+      .layer1 = layer + 1,
       .cx1 = (int32_t)((width - 1) >> HK_SYNC_TILE_CELL_LOG2),
       .cy1 = (int32_t)((height - 1) >> HK_SYNC_TILE_CELL_LOG2),
    };
@@ -2962,6 +2967,13 @@ hk_sync_flushed_fill(struct hk_cmd_buffer *cmd, const struct list_head *after,
       .last = last,
    };
    util_dynarray_append(&cmd->sync_pass_records, rec);
+}
+
+void
+hk_sync_flushed_fill(struct hk_cmd_buffer *cmd, const struct list_head *after,
+                     const void *image, uint32_t width, uint32_t height)
+{
+   hk_sync_flushed_fill_subresource(cmd, after, image, 0, 0, width, height);
 }
 
 void
