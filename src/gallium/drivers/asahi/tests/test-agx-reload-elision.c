@@ -102,6 +102,47 @@ build_fs_quad_fan_vs(bool bowtie)
 }
 
 static nir_shader *
+build_fs_verts_vs(const float (*verts)[4], unsigned count, const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "%s", name);
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *comp[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      comp[c] = nir_imm_float(&b, verts[count - 1][c]);
+      for (int i = (int)count - 2; i >= 0; --i) {
+         nir_def *eq = nir_ieq_imm(&b, vid, (unsigned)i);
+         comp[c] = nir_bcsel(&b, eq, nir_imm_float(&b, verts[i][c]), comp[c]);
+      }
+   }
+   nir_def *pos = nir_vec4(&b, comp[0], comp[1], comp[2], comp[3]);
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   return b.shader;
+}
+
+static nir_shader *
+build_vbo_passthrough_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vbo-passthrough-vs");
+
+   nir_variable *in_pos = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_vec4_type(), "vaPosition");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   b.shader->info.inputs_read = BITFIELD64_BIT(VERT_ATTRIB_GENERIC0);
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   return b.shader;
+}
+
+static nir_shader *
 build_fs_quad6_vs(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -271,6 +312,142 @@ check_nir_analyzers(void)
                                          &z01, &zm11) == 1);
    CHECK(z01 && zm11);
    ralloc_free(vs_quad6);
+
+   /* Regression: large half-screen fan/quad along y = x must be rejected
+    * despite binary32 cancellation (M +/- 1 rounding to M at M = 2^26).
+    * Test both 4-vertex TRIANGLE_FAN and 6-vertex TRIANGLES (0,1,2,0,2,3)
+    * across M = 2^26, M = 1e7, M = 2^20, and M = 1e5 (within the 1e6 NDC
+    * coordinate bound). */
+   static const float halfscreen_scales[] = {
+      67108864.0f, /* 2^26 */
+      1e7f,
+      1048576.0f,  /* 2^20 */
+      1e5f,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(halfscreen_scales); ++i) {
+      const float m = halfscreen_scales[i];
+      const float fan_v[4][4] = {
+         {-m, -m, 0.0f, 1.0f},
+         { m,  m, 0.0f, 1.0f},
+         { m, 3.0f * m, 0.0f, 1.0f},
+         {-m,  m, 0.0f, 1.0f},
+      };
+      const float tri6_v[6][4] = {
+         {-m, -m, 0.0f, 1.0f},
+         { m,  m, 0.0f, 1.0f},
+         { m, 3.0f * m, 0.0f, 1.0f},
+         {-m, -m, 0.0f, 1.0f},
+         { m, 3.0f * m, 0.0f, 1.0f},
+         {-m,  m, 0.0f, 1.0f},
+      };
+      nir_shader *vs_half_fan = build_fs_verts_vs(fan_v, 4, "halfscreen-fan4");
+      CHECK(agx_nir_analyze_fullscreen_quad(vs_half_fan, MESA_PRIM_TRIANGLE_FAN,
+                                            4, &z01, &zm11) == 0);
+      ralloc_free(vs_half_fan);
+
+      nir_shader *vs_half_q6 = build_fs_verts_vs(tri6_v, 6, "halfscreen-q6");
+      CHECK(agx_nir_analyze_fullscreen_quad(vs_half_q6, MESA_PRIM_TRIANGLES,
+                                            6, &z01, &zm11) == 0);
+      ralloc_free(vs_half_q6);
+   }
+
+   /* Regression: ill-conditioned giant quads exceeding the 1e6 NDC bound
+    * (M = 2^20 and M = 1e7) are conservatively rejected. */
+   static const float extreme_scales[] = {1048576.0f, 1e7f};
+   for (unsigned i = 0; i < ARRAY_SIZE(extreme_scales); ++i) {
+      const float m = extreme_scales[i];
+      const float giant_v[4][4] = {
+         {-m, -m, 0.0f, 1.0f},
+         { m, -m, 0.0f, 1.0f},
+         { m,  m, 0.0f, 1.0f},
+         {-m,  m, 0.0f, 1.0f},
+      };
+      nir_shader *vs_giant = build_fs_verts_vs(giant_v, 4, "giant-fan4");
+      CHECK(agx_nir_analyze_fullscreen_quad(vs_giant, MESA_PRIM_TRIANGLE_FAN,
+                                            4, &z01, &zm11) == 0);
+      ralloc_free(vs_giant);
+   }
+
+   /* Regression: near-boundary quads missing [-1, 1]^2 by 1 fp32 ULP or via
+    * non-unit w must be rejected, as must near-zero/non-positive w. */
+   {
+      const float near_miss[4][4] = {
+         {-1.0f, -1.0f, 0.0f, 1.0f},
+         {1.0f - 1.0f / 8388608.0f, -1.0f, 0.0f, 1.0f},
+         {1.0f - 1.0f / 8388608.0f,  1.0f, 0.0f, 1.0f},
+         {-1.0f,  1.0f, 0.0f, 1.0f},
+      };
+      nir_shader *vs_miss = build_fs_verts_vs(near_miss, 4, "near-miss-fan4");
+      CHECK(agx_nir_analyze_fullscreen_quad(vs_miss, MESA_PRIM_TRIANGLE_FAN,
+                                            4, &z01, &zm11) == 0);
+      ralloc_free(vs_miss);
+
+      const float near_miss_w3[4][4] = {
+         {-3.0f, -3.0f, 0.0f, 3.0f},
+         {3.0f - 1e-6f, -3.0f, 0.0f, 3.0f},
+         {3.0f - 1e-6f,  3.0f, 0.0f, 3.0f},
+         {-3.0f,  3.0f, 0.0f, 3.0f},
+      };
+      nir_shader *vs_miss_w3 =
+         build_fs_verts_vs(near_miss_w3, 4, "near-miss-w3");
+      CHECK(agx_nir_analyze_fullscreen_quad(vs_miss_w3, MESA_PRIM_TRIANGLE_FAN,
+                                            4, &z01, &zm11) == 0);
+      ralloc_free(vs_miss_w3);
+
+      static const float bad_ws[] = {0.0f, -1.0f, 1e-20f, 1e-10f};
+      for (unsigned i = 0; i < ARRAY_SIZE(bad_ws); ++i) {
+         const float w = bad_ws[i];
+         const float bad_w_v[4][4] = {
+            {-1.0f, -1.0f, 0.0f, w},
+            { 1.0f, -1.0f, 0.0f, w},
+            { 1.0f,  1.0f, 0.0f, w},
+            {-1.0f,  1.0f, 0.0f, w},
+         };
+         nir_shader *vs_bad_w = build_fs_verts_vs(bad_w_v, 4, "bad-w-fan4");
+         CHECK(agx_nir_analyze_fullscreen_quad(vs_bad_w, MESA_PRIM_TRIANGLE_FAN,
+                                               4, &z01, &zm11) == 0);
+         ralloc_free(vs_bad_w);
+      }
+   }
+
+   /* Legitimate fullscreen quads ([-1,1] with w=3, [-1,3], [-2,2], [-100,100])
+    * must still be accepted cleanly. */
+   {
+      const struct {
+         float x0, y0, x1, y1, w;
+      } valid_quads[] = {
+         {-3.0f, -3.0f, 3.0f, 3.0f, 3.0f},
+         {-1.0f, -1.0f, 3.0f, 3.0f, 1.0f},
+         {-2.0f, -2.0f, 2.0f, 2.0f, 1.0f},
+         {-100.0f, -100.0f, 100.0f, 100.0f, 1.0f},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(valid_quads); ++i) {
+         const float x0 = valid_quads[i].x0, y0 = valid_quads[i].y0;
+         const float x1 = valid_quads[i].x1, y1 = valid_quads[i].y1;
+         const float w = valid_quads[i].w;
+         const float fan_v[4][4] = {
+            {x0, y0, 0.0f, w},
+            {x1, y0, 0.0f, w},
+            {x1, y1, 0.0f, w},
+            {x0, y1, 0.0f, w},
+         };
+         const float tri6_v[6][4] = {
+            {x0, y0, 0.0f, w}, {x1, y0, 0.0f, w}, {x1, y1, 0.0f, w},
+            {x0, y0, 0.0f, w}, {x1, y1, 0.0f, w}, {x0, y1, 0.0f, w},
+         };
+         nir_shader *vs_ok_fan = build_fs_verts_vs(fan_v, 4, "valid-fan4");
+         CHECK(agx_nir_analyze_fullscreen_quad(
+                  vs_ok_fan, MESA_PRIM_TRIANGLE_FAN, 4, &z01, &zm11) == 1);
+         CHECK(z01 && zm11);
+         ralloc_free(vs_ok_fan);
+
+         nir_shader *vs_ok_q6 = build_fs_verts_vs(tri6_v, 6, "valid-q6");
+         CHECK(agx_nir_analyze_fullscreen_quad(
+                  vs_ok_q6, MESA_PRIM_TRIANGLES, 6, &z01, &zm11) == 1);
+         CHECK(z01 && zm11);
+         ralloc_free(vs_ok_q6);
+      }
+   }
 
    bool uses_discard = false;
    nir_shader *fs_mrt = build_color_fs(0x5, false, false);
@@ -784,6 +961,228 @@ check_draw_elision(void)
          pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
          CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) != 0);
          pctx->flush(pctx, NULL, 0);
+      }
+
+      /* Draw-time regression: RyanTheTide's M = 2^26 half-screen fan/quad
+       * counterexample (both 4-vertex TRIANGLE_FAN and 6-vertex TRIANGLES
+       * 012023), plus M = 2^20, M = 1e7, M = 1e5, and 1-ULP near-boundary miss
+       * must NOT elide COLOR0 reload; legitimate [-1,3], [-2,2], [-100,100]
+       * fullscreen quads STILL elide COLOR0 reload. */
+      {
+         pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, NULL);
+         pctx->set_vertex_buffers(pctx, 0, NULL);
+         pctx->bind_vertex_elements_state(pctx, ve);
+
+         static const float bad_scales[] = {
+            67108864.0f, /* 2^26 */
+            1048576.0f,  /* 2^20 */
+            1e7f,
+            1e5f,
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(bad_scales); ++i) {
+            const float m = bad_scales[i];
+            const float fan_v[4][4] = {
+               {-m, -m, 0.0f, 1.0f},
+               { m,  m, 0.0f, 1.0f},
+               { m, 3.0f * m, 0.0f, 1.0f},
+               {-m,  m, 0.0f, 1.0f},
+            };
+            const float tri6_v[6][4] = {
+               {-m, -m, 0.0f, 1.0f},
+               { m,  m, 0.0f, 1.0f},
+               { m, 3.0f * m, 0.0f, 1.0f},
+               {-m, -m, 0.0f, 1.0f},
+               { m, 3.0f * m, 0.0f, 1.0f},
+               {-m,  m, 0.0f, 1.0f},
+            };
+            struct pipe_shader_state f_cso = {
+               .type = PIPE_SHADER_IR_NIR,
+               .ir.nir = build_fs_verts_vs(fan_v, 4, "draw-half-fan4"),
+            };
+            void *vs_hf = pctx->create_vs_state(pctx, &f_cso);
+            pctx->bind_vs_state(pctx, vs_hf);
+            struct pipe_draw_info df = {
+               .mode = MESA_PRIM_TRIANGLE_FAN,
+               .instance_count = 1,
+            };
+            struct pipe_draw_start_count_bias d4 = {.start = 0, .count = 4};
+            pctx->draw_vbo(pctx, &df, 0, NULL, &d4, 1);
+            CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) != 0);
+            pctx->flush(pctx, NULL, 0);
+            pctx->bind_vs_state(pctx, NULL);
+            pctx->delete_vs_state(pctx, vs_hf);
+
+            struct pipe_shader_state q_cso = {
+               .type = PIPE_SHADER_IR_NIR,
+               .ir.nir = build_fs_verts_vs(tri6_v, 6, "draw-half-q6"),
+            };
+            void *vs_hq = pctx->create_vs_state(pctx, &q_cso);
+            pctx->bind_vs_state(pctx, vs_hq);
+            struct pipe_draw_info dq = {
+               .mode = MESA_PRIM_TRIANGLES,
+               .instance_count = 1,
+            };
+            struct pipe_draw_start_count_bias d6 = {.start = 0, .count = 6};
+            pctx->draw_vbo(pctx, &dq, 0, NULL, &d6, 1);
+            CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) != 0);
+            pctx->flush(pctx, NULL, 0);
+            pctx->bind_vs_state(pctx, NULL);
+            pctx->delete_vs_state(pctx, vs_hq);
+         }
+
+         /* Near-boundary 1-ULP miss keeps COLOR0 reload. */
+         {
+            const float miss_v[4][4] = {
+               {-1.0f, -1.0f, 0.0f, 1.0f},
+               {1.0f - 1.0f / 8388608.0f, -1.0f, 0.0f, 1.0f},
+               {1.0f - 1.0f / 8388608.0f,  1.0f, 0.0f, 1.0f},
+               {-1.0f,  1.0f, 0.0f, 1.0f},
+            };
+            struct pipe_shader_state m_cso = {
+               .type = PIPE_SHADER_IR_NIR,
+               .ir.nir = build_fs_verts_vs(miss_v, 4, "draw-miss-fan4"),
+            };
+            void *vs_m = pctx->create_vs_state(pctx, &m_cso);
+            pctx->bind_vs_state(pctx, vs_m);
+            struct pipe_draw_info dm = {
+               .mode = MESA_PRIM_TRIANGLE_FAN,
+               .instance_count = 1,
+            };
+            struct pipe_draw_start_count_bias d4 = {.start = 0, .count = 4};
+            pctx->draw_vbo(pctx, &dm, 0, NULL, &d4, 1);
+            CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) != 0);
+            pctx->flush(pctx, NULL, 0);
+            pctx->bind_vs_state(pctx, NULL);
+            pctx->delete_vs_state(pctx, vs_m);
+         }
+
+         /* Legitimate fullscreen quads ([-1,3], [-2,2], [-100,100]) still
+          * elide COLOR0 reload. */
+         const struct {
+            float x0, y0, x1, y1;
+         } ok_quads[] = {
+            {-1.0f, -1.0f, 3.0f, 3.0f},
+            {-2.0f, -2.0f, 2.0f, 2.0f},
+            {-100.0f, -100.0f, 100.0f, 100.0f},
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(ok_quads); ++i) {
+            const float x0 = ok_quads[i].x0, y0 = ok_quads[i].y0;
+            const float x1 = ok_quads[i].x1, y1 = ok_quads[i].y1;
+            const float fan_v[4][4] = {
+               {x0, y0, 0.0f, 1.0f},
+               {x1, y0, 0.0f, 1.0f},
+               {x1, y1, 0.0f, 1.0f},
+               {x0, y1, 0.0f, 1.0f},
+            };
+            struct pipe_shader_state ok_cso = {
+               .type = PIPE_SHADER_IR_NIR,
+               .ir.nir = build_fs_verts_vs(fan_v, 4, "draw-ok-fan4"),
+            };
+            void *vs_ok = pctx->create_vs_state(pctx, &ok_cso);
+            pctx->bind_vs_state(pctx, vs_ok);
+            struct pipe_draw_info dok = {
+               .mode = MESA_PRIM_TRIANGLE_FAN,
+               .instance_count = 1,
+            };
+            struct pipe_draw_start_count_bias d4 = {.start = 0, .count = 4};
+            pctx->draw_vbo(pctx, &dok, 0, NULL, &d4, 1);
+            CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) == 0);
+            pctx->flush(pctx, NULL, 0);
+            pctx->bind_vs_state(pctx, NULL);
+            pctx->delete_vs_state(pctx, vs_ok);
+         }
+
+         /* VBO-backed M = 2^26 half-screen counterexample (4-vert TRIANGLE_FAN
+          * and indexed 6-vert TRIANGLES 012023) keeps COLOR0 reload, while
+          * VBO-backed [-100, 100] fullscreen quad elides COLOR0 reload. */
+         struct pipe_shader_state pt_cso = {
+            .type = PIPE_SHADER_IR_NIR,
+            .ir.nir = build_vbo_passthrough_vs(),
+         };
+         void *vs_pt = pctx->create_vs_state(pctx, &pt_cso);
+         struct pipe_vertex_element ve_v4 = {
+            .src_offset = 0,
+            .src_stride = 16,
+            .vertex_buffer_index = 0,
+            .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+         };
+         void *ve_pt = pctx->create_vertex_elements_state(pctx, 1, &ve_v4);
+         pctx->bind_vertex_elements_state(pctx, ve_pt);
+         pctx->bind_vs_state(pctx, vs_pt);
+
+         const float m26 = 67108864.0f;
+         const float bad_vbo_verts[4][4] = {
+            {-m26, -m26, 0.0f, 1.0f},
+            { m26,  m26, 0.0f, 1.0f},
+            { m26, 3.0f * m26, 0.0f, 1.0f},
+            {-m26,  m26, 0.0f, 1.0f},
+         };
+         struct pipe_resource *vbo_bad = pipe_buffer_create(
+            screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_IMMUTABLE,
+            sizeof(bad_vbo_verts));
+         CHECK(vbo_bad);
+         pipe_buffer_write(pctx, vbo_bad, 0, sizeof(bad_vbo_verts),
+                           bad_vbo_verts);
+         struct pipe_vertex_buffer vb_bad = {.buffer.resource = vbo_bad};
+         pctx->set_vertex_buffers(pctx, 1, &vb_bad);
+
+         {
+            struct pipe_draw_info dinfo = {
+               .mode = MESA_PRIM_TRIANGLE_FAN,
+               .instance_count = 1,
+            };
+            struct pipe_draw_start_count_bias d = {.start = 0, .count = 4};
+            pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
+            CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) != 0);
+            pctx->flush(pctx, NULL, 0);
+         }
+         {
+            struct pipe_draw_info dinfo = {
+               .mode = MESA_PRIM_TRIANGLES,
+               .index_size = 2,
+               .index.resource = ibo_quad,
+               .instance_count = 1,
+            };
+            struct pipe_draw_start_count_bias d = {.start = 0, .count = 6};
+            pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
+            CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) != 0);
+            pctx->flush(pctx, NULL, 0);
+         }
+
+         const float ok100_verts[4][4] = {
+            {-100.0f, -100.0f, 0.0f, 1.0f},
+            { 100.0f, -100.0f, 0.0f, 1.0f},
+            { 100.0f,  100.0f, 0.0f, 1.0f},
+            {-100.0f,  100.0f, 0.0f, 1.0f},
+         };
+         struct pipe_resource *vbo_ok100 = pipe_buffer_create(
+            screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_IMMUTABLE,
+            sizeof(ok100_verts));
+         CHECK(vbo_ok100);
+         pipe_buffer_write(pctx, vbo_ok100, 0, sizeof(ok100_verts),
+                           ok100_verts);
+         struct pipe_vertex_buffer vb_ok100 = {.buffer.resource = vbo_ok100};
+         pctx->set_vertex_buffers(pctx, 1, &vb_ok100);
+         {
+            struct pipe_draw_info dinfo = {
+               .mode = MESA_PRIM_TRIANGLES,
+               .index_size = 2,
+               .index.resource = ibo_quad,
+               .instance_count = 1,
+            };
+            struct pipe_draw_start_count_bias d = {.start = 0, .count = 6};
+            pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
+            CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) == 0);
+            pctx->flush(pctx, NULL, 0);
+         }
+
+         pctx->set_vertex_buffers(pctx, 0, NULL);
+         pctx->bind_vertex_elements_state(pctx, ve);
+         pctx->delete_vertex_elements_state(pctx, ve_pt);
+         pctx->bind_vs_state(pctx, NULL);
+         pctx->delete_vs_state(pctx, vs_pt);
+         pipe_resource_reference(&vbo_bad, NULL);
+         pipe_resource_reference(&vbo_ok100, NULL);
       }
 
       pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, NULL);

@@ -1043,13 +1043,10 @@ TEST(Tilebuffer, G17PCompressedColourNeverSpills)
       EXPECT_TRUE(ail_can_compress(format, 16, 16, 1)) << name;
       EXPECT_FALSE(ail_can_compress(format, 15, 16, 1)) << name;
 
-      /* The end-of-tile store class is the image's own class (R11G11B10_FLOAT
-       * uses its own PBE class on both Gen9 and Gen10 in Gallium). */
-      const enum pipe_format eot_pbe =
-         format == PIPE_FORMAT_R11G11B10_FLOAT
-            ? format
-            : agx_g17p_rt0_pbe_format(util_format_linear(format));
-      EXPECT_TRUE(ail_formats_compatible(format, eot_pbe)) << name;
+      /* The end-of-tile store class is the image's own class. */
+      EXPECT_TRUE(ail_formats_compatible(
+         format, agx_g17p_rt0_pbe_format(util_format_linear(format))))
+         << name;
 
       enum pipe_format one[AGX_MAX_RENDER_TARGETS] = {format};
       EXPECT_LE(g17p_single_sample_layout(one, 1, false).sample_size_B, 8u)
@@ -1073,10 +1070,8 @@ TEST(Tilebuffer, G17PCompressedColourNeverSpills)
    }
 
    /* Honeykrisp's 46 Vulkan formats are 41 pipe formats (the five
-    * A8B8G8R8 PACK32 formats are R8G8B8A8); Gallium adds 12 X variants plus
-    * R11G11B10_FLOAT. */
-   EXPECT_EQ(admitted, 54u);
-   EXPECT_TRUE(agx_g17p_compression_color_format(PIPE_FORMAT_R11G11B10_FLOAT));
+    * A8B8G8R8 PACK32 formats are R8G8B8A8); Gallium adds 12 X variants. */
+   EXPECT_EQ(admitted, 53u);
 
    /* An X variant is its A variant's channel class, type and tilebuffer
     * format, so it compresses identically. */
@@ -1108,9 +1103,9 @@ TEST(Tilebuffer, G17PCompressedColourNeverSpills)
                 util_format_get_blocksize(pair[1])) << name;
    }
 
-   /* No shared-exponent, 16-byte, depth or stencil format. */
+   /* No packed-float, shared-exponent, 16-byte, depth or stencil format. */
    static const enum pipe_format refused[] = {
-      PIPE_FORMAT_R9G9B9E5_FLOAT,
+      PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R9G9B9E5_FLOAT,
       PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_UINT,
       PIPE_FORMAT_Z32_FLOAT, PIPE_FORMAT_Z16_UNORM, PIPE_FORMAT_S8_UINT,
       PIPE_FORMAT_R4G4B4A4_UNORM, PIPE_FORMAT_B5G5R5A1_UNORM,

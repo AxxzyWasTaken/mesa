@@ -251,27 +251,11 @@ main(void)
       pipe_resource_reference(&z16, NULL);
    }
 
-   /* R11G11B10_FLOAT compresses at 1x on Gen10 (M5) and stays plain at 2x/4x. */
-   for (unsigned i = 0; i < ARRAY_SIZE(sample_counts); ++i) {
-      const unsigned samples = sample_counts[i];
-      struct pipe_resource *r11 =
-         create(screen, PIPE_FORMAT_R11G11B10_FLOAT, samples,
-                PIPE_BIND_RENDER_TARGET);
-      struct pipe_resource *z32 =
-         create(screen, PIPE_FORMAT_Z32_FLOAT, samples,
-                PIPE_BIND_DEPTH_STENCIL);
-      CHECK(compressed(r11) == (samples == 1));
-      render(screen, pipe, r11, z32);
-      pipe_resource_reference(&r11, NULL);
-      pipe_resource_reference(&z32, NULL);
-   }
-
    static const enum pipe_format transfer_formats[] = {
-      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R11G11B10_FLOAT,
-      PIPE_FORMAT_R8_SNORM,       PIPE_FORMAT_R8G8_SNORM,
-      PIPE_FORMAT_R8G8B8A8_SNORM, PIPE_FORMAT_R8G8B8X8_SNORM,
-      PIPE_FORMAT_R16_SNORM,      PIPE_FORMAT_R16G16_SNORM,
-      PIPE_FORMAT_R16G16B16A16_SNORM,
+      PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8_SNORM,
+      PIPE_FORMAT_R8G8_SNORM,     PIPE_FORMAT_R8G8B8A8_SNORM,
+      PIPE_FORMAT_R8G8B8X8_SNORM, PIPE_FORMAT_R16_SNORM,
+      PIPE_FORMAT_R16G16_SNORM,   PIPE_FORMAT_R16G16B16A16_SNORM,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(transfer_formats); ++i)
       transfer(screen, pipe, transfer_formats[i]);

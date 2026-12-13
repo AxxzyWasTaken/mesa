@@ -7,6 +7,7 @@
  */
 #include "agx_state.h"
 #include <errno.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "asahi/compiler/agx_compile.h"
@@ -4604,26 +4605,150 @@ struct agx_fsq_pos_prog {
    struct agx_fsq_instr ops[AGX_FSQ_MAX_OPS];
 };
 
+/* Reject extreme/ill-conditioned clip-space w and NDC coordinates where
+ * fp32 rasterizer precision degrades or perspective division can overflow. */
+#define AGX_FSQ_MAX_NDC 1e6
+#define AGX_FSQ_MIN_W   1e-12
+#define AGX_FSQ_MAX_W   1e30
+
 static bool
-agx_clip_to_ndc(const float clip[4], float ndc[3], bool *z_in_01,
+agx_clip_to_ndc(const float clip[4], double ndc[3], bool *z_in_01,
                 bool *z_in_m11)
 {
    for (unsigned c = 0; c < 4; ++c) {
       if (!isfinite(clip[c]))
          return false;
    }
-   if (!(clip[3] > 0.0f))
+
+   const double w = (double)clip[3];
+   if (!(w >= AGX_FSQ_MIN_W && w <= AGX_FSQ_MAX_W))
       return false;
 
-   ndc[0] = clip[0] / clip[3];
-   ndc[1] = clip[1] / clip[3];
-   ndc[2] = clip[2] / clip[3];
-   if (!isfinite(ndc[0]) || !isfinite(ndc[1]) || !isfinite(ndc[2]))
+   ndc[0] = (double)clip[0] / w;
+   ndc[1] = (double)clip[1] / w;
+   ndc[2] = (double)clip[2] / w;
+   if (!isfinite(ndc[0]) || !isfinite(ndc[1]) || !isfinite(ndc[2]) ||
+       !(fabs(ndc[0]) <= AGX_FSQ_MAX_NDC) ||
+       !(fabs(ndc[1]) <= AGX_FSQ_MAX_NDC))
       return false;
 
-   *z_in_01 &= (ndc[2] >= 0.0f && ndc[2] <= 1.0f);
-   *z_in_m11 &= (ndc[2] >= -1.0f && ndc[2] <= 1.0f);
+   /* Evaluate clip-space depth bounds directly without division rounding. */
+   *z_in_01 &= ((double)clip[2] >= 0.0 && (double)clip[2] <= w);
+   *z_in_m11 &= ((double)clip[2] >= -w && (double)clip[2] <= w);
    return true;
+}
+
+/* Knuth TwoSum: exact a + b = s + e in IEEE 754 round-to-nearest-even. */
+static inline void
+agx_two_sum(double a, double b, double *s, double *e)
+{
+   const double x = a + b;
+   const double bv = x - a;
+   *e = (a - (x - bv)) + (b - bv);
+   *s = x;
+}
+
+/* Exact sign (-1, 0, +1) of the sum of six exact doubles via Shewchuk's
+ * non-overlapping Grow-Expansion. Callers pass exact float*float products
+ * (<= 48-bit significands, exponent range [-298, 256]), so double overflow
+ * and underflow are impossible. */
+static int
+agx_exact_sum6_sign(const double t[6])
+{
+   double h[6];
+   unsigned len = 0;
+   for (unsigned k = 0; k < 6; ++k) {
+      double q = t[k];
+      if (q == 0.0)
+         continue;
+      unsigned out = 0;
+      for (unsigned i = 0; i < len; ++i) {
+         double s, e;
+         agx_two_sum(q, h[i], &s, &e);
+         q = s;
+         if (e != 0.0)
+            h[out++] = e;
+      }
+      if (q != 0.0)
+         h[out++] = q;
+      len = out;
+   }
+   if (len == 0)
+      return 0;
+   return h[len - 1] > 0.0 ? 1 : -1;
+}
+
+/* Exact sign (-1, 0, +1) of the NDC edge determinant
+ * (p1.x - p0.x) * (cy - p0.y) - (p1.y - p0.y) * (cx - p0.x)
+ * via the homogeneous determinant H = w0 * w1 * det (valid for w0, w1 > 0):
+ *   H = (x0*y1 - y0*x1) + cx*(y0*w1 - w0*y1) + cy*(w0*x1 - x0*w1)
+ * Every product of two finite binary32 floats uses at most 48 significand bits
+ * and is therefore exact in IEEE 754 double; cx, cy in {-1, +1} only flip
+ * the sign bit. */
+static int
+agx_exact_corner_edge_sign(const float clip0[4], const float clip1[4],
+                           double cx, double cy)
+{
+   const double x0 = (double)clip0[0];
+   const double y0 = (double)clip0[1];
+   const double w0 = (double)clip0[3];
+   const double x1 = (double)clip1[0];
+   const double y1 = (double)clip1[1];
+   const double w1 = (double)clip1[3];
+
+   const double terms[6] = {
+      x0 * y1,
+      -(y0 * x1),
+      cx * (y0 * w1),
+      -cx * (w0 * y1),
+      cy * (w0 * x1),
+      -cy * (x0 * w1),
+   };
+   return agx_exact_sum6_sign(terms);
+}
+
+/* Compute (p1 - p0) x (p2 - p0) in fp64 along with a strict lower bound on
+ * |cross| required to guarantee both non-degeneracy and an exact sign.
+ * Including clip-to-NDC division rounding (u = 2^-53 = DBL_EPSILON / 2),
+ * |fl(cross) - exact| <= 48.06 * u * scale^2 < 64 * DBL_EPSILON * scale^2. */
+static double
+agx_ndc_cross(const double p0[3], const double p1[3], const double p2[3],
+              double *out_min_mag)
+{
+   const double cross =
+      (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+   const double s0 = fmax(fabs(p0[0]), fabs(p0[1]));
+   const double s1 = fmax(fabs(p1[0]), fabs(p1[1]));
+   const double s2 = fmax(fabs(p2[0]), fabs(p2[1]));
+   const double scale = fmax(1.0, fmax(s0, fmax(s1, s2)));
+   *out_min_mag = fmax(1e-4, 64.0 * DBL_EPSILON * scale * scale);
+   return cross;
+}
+
+static bool
+agx_edge_contains_corner(const double p0[3], const double p1[3],
+                         const float clip0[4], const float clip1[4],
+                         double cx, double cy, bool ccw)
+{
+   const double edge =
+      (p1[0] - p0[0]) * (cy - p0[1]) - (p1[1] - p0[1]) * (cx - p0[0]);
+   const double scale =
+      fmax(1.0, fmax(fmax(fabs(p0[0]), fabs(p0[1])),
+                     fmax(fabs(p1[0]), fabs(p1[1]))));
+   const double err = 64.0 * DBL_EPSILON * scale * scale;
+   if (ccw) {
+      if (edge > err)
+         return true;
+      if (edge < -err)
+         return false;
+      return agx_exact_corner_edge_sign(clip0, clip1, cx, cy) >= 0;
+   } else {
+      if (edge < -err)
+         return true;
+      if (edge > err)
+         return false;
+      return agx_exact_corner_edge_sign(clip0, clip1, cx, cy) <= 0;
+   }
 }
 
 /* Check whether a single clip-space triangle covers the entire NDC square
@@ -4632,7 +4757,7 @@ static uint8_t
 agx_tri_covers_ndc_square(const float pos[3][4], bool *out_z_in_01,
                           bool *out_z_in_m11)
 {
-   float ndc[3][3];
+   double ndc[3][3];
    bool z_in_01 = true;
    bool z_in_m11 = true;
    for (unsigned i = 0; i < 3; ++i) {
@@ -4640,27 +4765,25 @@ agx_tri_covers_ndc_square(const float pos[3][4], bool *out_z_in_01,
          return 0;
    }
 
-   const float area2 = (ndc[1][0] - ndc[0][0]) * (ndc[2][1] - ndc[0][1]) -
-                       (ndc[1][1] - ndc[0][1]) * (ndc[2][0] - ndc[0][0]);
-   if (!(fabsf(area2) > 1e-4f))
+   double min_area2 = 0.0;
+   const double area2 = agx_ndc_cross(ndc[0], ndc[1], ndc[2], &min_area2);
+   if (!(fabs(area2) > min_area2))
       return 0;
 
-   const bool ccw = area2 > 0.0f;
-   static const float corners[4][2] = {
-      {-1.0f, -1.0f},
-      {1.0f, -1.0f},
-      {1.0f, 1.0f},
-      {-1.0f, 1.0f},
+   const bool ccw = area2 > 0.0;
+   static const double corners[4][2] = {
+      {-1.0, -1.0},
+      {1.0, -1.0},
+      {1.0, 1.0},
+      {-1.0, 1.0},
    };
 
    for (unsigned c = 0; c < 4; ++c) {
       for (unsigned e = 0; e < 3; ++e) {
          const unsigned a = e;
          const unsigned b = (e + 1) % 3;
-         const float edge =
-            (ndc[b][0] - ndc[a][0]) * (corners[c][1] - ndc[a][1]) -
-            (ndc[b][1] - ndc[a][1]) * (corners[c][0] - ndc[a][0]);
-         if (ccw ? !(edge >= 0.0f) : !(edge <= 0.0f))
+         if (!agx_edge_contains_corner(ndc[a], ndc[b], pos[a], pos[b],
+                                       corners[c][0], corners[c][1], ccw))
             return 0;
       }
    }
@@ -4683,7 +4806,7 @@ static uint8_t
 agx_quad_pair_covers_ndc_square(const float a[3][4], const float b[3][4],
                                 bool *out_z_in_01, bool *out_z_in_m11)
 {
-   float na[3][3], nb[3][3];
+   double na[3][3], nb[3][3];
    bool z_in_01 = true;
    bool z_in_m11 = true;
    for (unsigned i = 0; i < 3; ++i) {
@@ -4692,11 +4815,10 @@ agx_quad_pair_covers_ndc_square(const float a[3][4], const float b[3][4],
          return 0;
    }
 
-   const float area2_a = (na[1][0] - na[0][0]) * (na[2][1] - na[0][1]) -
-                         (na[1][1] - na[0][1]) * (na[2][0] - na[0][0]);
-   const float area2_b = (nb[1][0] - nb[0][0]) * (nb[2][1] - nb[0][1]) -
-                         (nb[1][1] - nb[0][1]) * (nb[2][0] - nb[0][0]);
-   if (!(fabsf(area2_a) > 1e-4f) || !(fabsf(area2_b) > 1e-4f))
+   double min_area2_a = 0.0, min_area2_b = 0.0;
+   const double area2_a = agx_ndc_cross(na[0], na[1], na[2], &min_area2_a);
+   const double area2_b = agx_ndc_cross(nb[0], nb[1], nb[2], &min_area2_b);
+   if (!(fabs(area2_a) > min_area2_a) || !(fabs(area2_b) > min_area2_b))
       return 0;
 
    /* Find two distinct shared vertices forming the interior diagonal. Exact
@@ -4726,58 +4848,62 @@ agx_quad_pair_covers_ndc_square(const float a[3][4], const float b[3][4],
 
    const unsigned uniq_a = 3 - shared_a[0] - shared_a[1];
    const unsigned uniq_b = 3 - shared_b[0] - shared_b[1];
-   const float *d0 = na[shared_a[0]];
-   const float *d1 = na[shared_a[1]];
-   const float *u0 = na[uniq_a];
-   const float *u1 = nb[uniq_b];
+   const double *d0 = na[shared_a[0]];
+   const double *d1 = na[shared_a[1]];
+   const double *u0 = na[uniq_a];
+   const double *u1 = nb[uniq_b];
 
    /* The two opposite vertices must lie strictly on opposite sides of D0->D1. */
-   const float dx = d1[0] - d0[0];
-   const float dy = d1[1] - d0[1];
-   const float s0 = dx * (u0[1] - d0[1]) - dy * (u0[0] - d0[0]);
-   const float s1 = dx * (u1[1] - d0[1]) - dy * (u1[0] - d0[0]);
-   if (!(fabsf(s0) > 1e-4f) || !(fabsf(s1) > 1e-4f) || !(s0 * s1 < 0.0f))
+   double min_s0 = 0.0, min_s1 = 0.0;
+   const double s0 = agx_ndc_cross(d0, d1, u0, &min_s0);
+   const double s1 = agx_ndc_cross(d0, d1, u1, &min_s1);
+   if (!(fabs(s0) > min_s0) || !(fabs(s1) > min_s1) ||
+       (s0 > 0.0) == (s1 > 0.0))
       return 0;
 
    /* Perimeter order (D0, U0, D1, U1) must be strictly convex. */
-   const float *q[4] = {d0, u0, d1, u1};
-   float first_cross = 0.0f;
+   const double *q[4] = {d0, u0, d1, u1};
+   const float *q_clip[4] = {
+      a[shared_a[0]],
+      a[uniq_a],
+      a[shared_a[1]],
+      b[uniq_b],
+   };
+   bool first_pos = false;
    for (unsigned i = 0; i < 4; ++i) {
-      const float *p0 = q[i];
-      const float *p1 = q[(i + 1) & 3];
-      const float *p2 = q[(i + 2) & 3];
-      const float cross = (p1[0] - p0[0]) * (p2[1] - p1[1]) -
-                          (p1[1] - p0[1]) * (p2[0] - p1[0]);
-      if (!(fabsf(cross) > 1e-4f))
+      const double *p0 = q[i];
+      const double *p1 = q[(i + 1) & 3];
+      const double *p2 = q[(i + 2) & 3];
+      double min_cross = 0.0;
+      const double cross = agx_ndc_cross(p0, p1, p2, &min_cross);
+      if (!(fabs(cross) > min_cross))
          return 0;
       if (i == 0)
-         first_cross = cross;
-      else if ((cross > 0.0f) != (first_cross > 0.0f))
+         first_pos = cross > 0.0;
+      else if ((cross > 0.0) != first_pos)
          return 0;
    }
 
-   const bool q_ccw = first_cross > 0.0f;
-   static const float corners[4][2] = {
-      {-1.0f, -1.0f},
-      {1.0f, -1.0f},
-      {1.0f, 1.0f},
-      {-1.0f, 1.0f},
+   const bool q_ccw = first_pos;
+   static const double corners[4][2] = {
+      {-1.0, -1.0},
+      {1.0, -1.0},
+      {1.0, 1.0},
+      {-1.0, 1.0},
    };
 
    for (unsigned c = 0; c < 4; ++c) {
       for (unsigned e = 0; e < 4; ++e) {
-         const float *p0 = q[e];
-         const float *p1 = q[(e + 1) & 3];
-         const float edge = (p1[0] - p0[0]) * (corners[c][1] - p0[1]) -
-                            (p1[1] - p0[1]) * (corners[c][0] - p0[0]);
-         if (q_ccw ? !(edge >= 0.0f) : !(edge <= 0.0f))
+         const unsigned next = (e + 1) & 3;
+         if (!agx_edge_contains_corner(q[e], q[next], q_clip[e], q_clip[next],
+                                       corners[c][0], corners[c][1], q_ccw))
             return 0;
       }
    }
 
    *out_z_in_01 = z_in_01;
    *out_z_in_m11 = z_in_m11;
-   return (uint8_t)((area2_a > 0.0f ? 1u : 2u) | (area2_b > 0.0f ? 1u : 2u));
+   return (uint8_t)((area2_a > 0.0 ? 1u : 2u) | (area2_b > 0.0 ? 1u : 2u));
 }
 
 static uint8_t
@@ -12846,19 +12972,6 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
  * which a target-zero clear value would otherwise overlap. This is the
  * Gallium form of hk_build_g17p_mixed_bg_eot().
  */
-/* On native AGX3 (Gen9), store R11G11B10_FLOAT through its own PBE class
- * (channels 0x25) paired with the packed-32-bit IMGWBLK lane class (0x75,
- * same as R10G10B10A2_UNORM), matching Borealis's hk_eot_pbe_format() /
- * hk_eot_key_format(). This allows Gen9 lossless compression of
- * R11G11B10_FLOAT render targets. */
-static enum pipe_format
-agx_gallium_g17p_eot_pbe_format(enum pipe_format format)
-{
-   return format == PIPE_FORMAT_R11G11B10_FLOAT
-             ? format
-             : agx_g17p_rt0_pbe_format(format);
-}
-
 static struct asahi_bg_eot
 agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
                             const struct agx_bg_eot_key *framebuffer_key,
@@ -12976,7 +13089,7 @@ agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
          agx_pool_alloc_aligned(&batch->pool, descriptor_size * count, 32);
       for (unsigned i = 0; i < count; ++i) {
          struct pipe_image_view view = image_view_for_surface(surfs[i]);
-         view.format = agx_gallium_g17p_eot_pbe_format(view.format);
+         view.format = agx_g17p_rt0_pbe_format(view.format);
          const bool no_compress =
             batch->feedback & (PIPE_CLEAR_COLOR0 << rts[i]);
          if (!agx_batch_upload_pbe(
@@ -13644,12 +13757,6 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       return agx_build_native_g17g_bg_eot(batch, &key, store, partial_render);
 
    if (agx_chip_native_agx3(dev->chip)) {
-      if (store) {
-         for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt) {
-            if (key.tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT)
-               key.tib.logical_format[rt] = PIPE_FORMAT_R10G10B10A2_UNORM;
-         }
-      }
       if (agx_tilebuffer_spills(&key.tib)) {
          bool active = false;
          for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt) {
@@ -13852,7 +13959,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                agx_rejected_unless_oom(batch, "end-of-tile MRT attachment",
                                        (struct asahi_bg_eot){0});
             struct pipe_image_view view = image_view_for_surface(attachment);
-            view.format = agx_gallium_g17p_eot_pbe_format(view.format);
+            view.format = agx_g17p_rt0_pbe_format(view.format);
             const bool no_compress =
                batch->feedback & (PIPE_CLEAR_COLOR0 << rt);
             struct agx_gallium_pbe_descriptor *argument =
@@ -13867,7 +13974,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                agx_rejected_unless_oom(batch, "source-preserving resolve",
                                        (struct asahi_bg_eot){0});
             struct pipe_image_view view = image_view_for_surface(&resolve_surf);
-            view.format = agx_gallium_g17p_eot_pbe_format(view.format);
+            view.format = agx_g17p_rt0_pbe_format(view.format);
             struct agx_gallium_pbe_descriptor *argument =
                agx_pbe_descriptor_at(pbe.cpu, descriptor_size, pbe_index++);
             if (!agx_batch_upload_pbe(batch, argument, &view, true, true,
