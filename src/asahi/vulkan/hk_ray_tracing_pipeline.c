@@ -353,6 +353,7 @@ struct hk_rt_compiler {
    bool native_agx;
    bool m5_rt;
    bool callable_dispatch;
+   bool has_hit_object_frame;
 
    struct hk_rt_shader_state state;
    nir_variable *native_query;
@@ -1671,6 +1672,10 @@ hk_trace_ray(nir_builder *b, struct hk_rt_compiler *compiler,
 
    nir_store_var(b, state->shader_call_data_offset,
                  nir_iadd_imm(b, payload, -(int32_t)stack_size), 0x1);
+   /* Traversal writes hit attributes at the callee frame base even when no
+    * closest-hit shader has scratch of its own. */
+   compiler->sizes.closest_hit =
+      MAX2(compiler->sizes.closest_hit, HK_RAY_HIT_ATTRIBS_SIZE);
 
    hk_rt_emit_traversal(b, compiler, accel_struct, flags, cull_mask,
                         sbt_offset, sbt_stride, miss_index, origin, tmin, dir,
@@ -1925,6 +1930,13 @@ hk_hobj_push_frame(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_store_var(b, state->stack_ptr, nir_iadd_imm(b, stack_ptr, stack_size), 0x1);
    nir_store_var(b, state->shader_call_data_offset,
                  nir_iadd_imm(b, payload, -(int32_t)stack_size), 0x1);
+   /* hitObjectTraceRayEXT and hitObjectExecuteShaderEXT read/write
+    * HK_HOBJ_ATTRIBUTE_WORDS at the pushed callee frame base even when no
+    * closest-hit shader runs or has scratch of its own. Reserve that window
+    * so nir_lower_vars_to_scratch() places megakernel locals above it. */
+   compiler->sizes.closest_hit =
+      MAX2(compiler->sizes.closest_hit, HK_HOBJ_ATTRIBUTE_WORDS * 4u);
+   compiler->has_hit_object_frame = true;
 }
 
 static void
@@ -4095,9 +4107,12 @@ hk_compile_rt_kernel(
     * Continuation frames move at run time, so keep them 16-byte aligned.
     * Each kernel reserves exactly what its own raygen needs; the pipeline
     * reports the maximum over its kernels. */
+   const uint32_t stack_depth = compiler.has_hit_object_frame
+      ? MAX2(create_info->maxPipelineRayRecursionDepth, 1u)
+      : create_info->maxPipelineRayRecursionDepth;
    const uint32_t stack_size = compiler.continuation ? compiler.cont_stack_size :
       hk_rt_pipeline_stack_size(
-         &compiler.sizes, create_info->maxPipelineRayRecursionDepth,
+         &compiler.sizes, stack_depth,
          compiler.callable_dispatch);
    uint32_t stack_base = 0, total_scratch = 0;
    if (!hk_rt_total_scratch_size(b->shader->scratch_size, stack_size,
