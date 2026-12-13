@@ -129,6 +129,11 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL: independent compute packets on
  * one queue can run on different firmware channels. A compute dependency
  * on earlier dispatches must be explicit, including for end timestamps.
+ *
+ * DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS: DRM_IOCTL_AURORA_KICK accepts
+ * DRM_AURORA_KICK_NO_QUERY_ACCESS in flags when no command of the submission
+ * reads or writes query buffers, allowing cross-queue firmware waits even
+ * when the producer queue has pending host-written timestamps.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -145,6 +150,8 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL		= 1ULL << 12,
 	DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR		= 1ULL << 13,
 	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
+	/* Bits 15..16 reserved for EXACT_RENDER_PRIOR / COMPUTE_ATTACHMENTS. */
+	DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS		= 1ULL << 17,
 };
 
 enum drm_aurora_sched_tier {
@@ -414,13 +421,19 @@ struct drm_aurora_queue_destroy {
  *   resyncs its producer offset to progress->ring_cons and reports the
  *   submission as failed.
  */
+enum drm_aurora_kick_flags {
+	/* No command of this KICK reads or writes query buffers
+	 * (DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS). */
+	DRM_AURORA_KICK_NO_QUERY_ACCESS		= 1ULL << 0,
+};
+
 struct drm_aurora_kick {
 	__u32 queue_id;
 	__u32 prod_bytes;		/* Target monotonic ring producer offset */
 	__u32 in_sync_count;
 	__u32 out_sync_count;
 	__u64 syncs_ptr;		/* Pointer to drm_aurora_sync[in + out] (may be 0) */
-	__u64 flags;			/* MBZ */
+	__u64 flags;			/* enum drm_aurora_kick_flags */
 };
 
 /* =========================================================================

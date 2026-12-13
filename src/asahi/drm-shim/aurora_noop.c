@@ -800,8 +800,12 @@ aurora_ioctl_kick(int fd, unsigned long request, void *arg)
    if (aurora_wrong(request, DRM_IOCTL_AURORA_KICK, "KICK"))
       return -1;
    struct drm_aurora_kick *k = arg;
+   uint64_t valid_flags = (aurora.feat & DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
+                             ? DRM_AURORA_KICK_NO_QUERY_ACCESS
+                             : 0;
    uint64_t total = (uint64_t)k->in_sync_count + k->out_sync_count;
-   if (k->flags || total > AURORA_MAX_KICK_SYNCS || (total && !k->syncs_ptr))
+   if ((k->flags & ~valid_flags) || total > AURORA_MAX_KICK_SYNCS ||
+       (total && !k->syncs_ptr))
       return aurora_refuse(EINVAL, "KICK flags %#" PRIx64 " syncs %" PRIu64,
                            k->flags, total);
 

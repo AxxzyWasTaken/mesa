@@ -1051,6 +1051,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    /* The render packets of the submission so far, which a compute command's
     * barrier counts back over (agx_aurora_v2_prior_render). */
    uint32_t renders = 0;
+   bool has_cmds = false;
+   bool kick_no_query_access = true;
 
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
@@ -1396,6 +1398,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
          renders++;
+         has_cmds = true;
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute c;
          memset(&c, 0, sizeof(c));
@@ -1425,6 +1428,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          if ((c.flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS) &&
              (st->info.feat_compat & DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS))
             cflags |= DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
+         if (!(c.flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS))
+            kick_no_query_access = false;
          pkt.body.compute_flags = cflags;
 
          uint64_t prior_vdm = 0, prior_cdm = 0;
@@ -1518,6 +1523,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
+         has_cmds = true;
       }
 
       ptr += hdr.size;
@@ -1528,12 +1534,17 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       /* One KICK takes the whole submission with its in- and out-syncs
        * (struct drm_aurora_kick); EAGAIN and EINTR are retried and go on
        * where they stopped. */
+      uint64_t kick_flags = 0;
+      if (has_cmds && kick_no_query_access &&
+          (st->info.feat_compat & DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS))
+         kick_flags |= DRM_AURORA_KICK_NO_QUERY_ACCESS;
       struct drm_aurora_kick kick = {
          .queue_id = q->queue_id,
          .prod_bytes = q->prod_bytes,
          .in_sync_count = submit->in_sync_count,
          .out_sync_count = submit->out_sync_count,
          .syncs_ptr = (uintptr_t)v2_syncs,
+         .flags = kick_flags,
       };
       ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &kick);
       if (ret) {

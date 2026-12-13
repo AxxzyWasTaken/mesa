@@ -43,6 +43,7 @@ struct mock_kick_ctx {
    uint32_t last_in_sync_count;
    uint32_t last_out_sync_count;
    uint64_t last_syncs_ptr;
+   uint64_t last_kick_flags;
 
    /* Index of each committed compute packet (from its stream base). */
    unsigned executed_ids[128];
@@ -106,6 +107,7 @@ mock_ioctl(int fd, unsigned long req, void *arg, void *user)
    m->last_in_sync_count = k->in_sync_count;
    m->last_out_sync_count = k->out_sync_count;
    m->last_syncs_ptr = k->syncs_ptr;
+   m->last_kick_flags = k->flags;
    unsigned limit = (idx < m->script_len) ? m->commit_pkts[idx] : UINT32_MAX;
    int err = (idx < m->script_len) ? m->fail_errno[idx] : 0;
    if (!err)
@@ -1924,6 +1926,67 @@ test_render_prior(void)
    }
 }
 
+static void
+test_kick_no_query_access_flag(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   /* Without the compat bit, kick flags stay 0 even for NO_QUERY_ACCESS work. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_cmd_compute c_nqa = {
+      .flags = DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS,
+      .cdm_ctrl_stream_base = 0x10000,
+      .cdm_ctrl_stream_end = 0x10080,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c_nqa, sizeof(c_nqa));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == 0);
+   teardown_device_and_queue(&dev);
+
+   /* With the compat bit: pure NO_QUERY_ACCESS compute and render kicks set the
+    * flag; any query-accessing compute or empty kick leaves it 0. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS |
+                                     DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS;
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c_nqa, sizeof(c_nqa));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == DRM_AURORA_KICK_NO_QUERY_ACCESS);
+
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_cmd_render r = {
+      .width_px = 64,
+      .height_px = 64,
+      .layers = 1,
+      .samples = 1,
+      .sample_size_B = 4,
+      .utile_width_px = 16,
+      .utile_height_px = 16,
+      .vdm_ctrl_stream_base = 0x20000,
+      .isp_scissor_base = 0x21000,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == DRM_AURORA_KICK_NO_QUERY_ACCESS);
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c_nqa, sizeof(c_nqa));
+   stream_compute(&cs, 1); /* lacks DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS */
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == 0);
+
+   memset(&cs, 0, sizeof(cs));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == 0);
+
+   teardown_device_and_queue(&dev);
+}
 int
 main(void)
 {
@@ -1958,6 +2021,7 @@ main(void)
    test_render_attachments();
    test_ray_queries();
    test_render_prior();
+   test_kick_no_query_access_flag();
    printf("ok\n");
    return 0;
 }
