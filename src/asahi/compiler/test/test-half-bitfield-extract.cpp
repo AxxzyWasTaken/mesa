@@ -889,3 +889,159 @@ TEST(HalfBitfieldExtract, DirectLowHalfAsrAndMostlyFoldCrossBlockSignext)
       ralloc_free(b.shader);
    }
 }
+
+TEST(HalfBitfieldExtract, NarrowSignedHalfManyCandidatesAndChainedImadshl)
+{
+   /* Regression test for narrowed bitset bounds and narrowed-addend tracking:
+    * - Narrow >= 32 earlier candidates so newly created half/ext/rep SSA
+    *   indices exceed the initial impl->ssa_alloc bitset size.
+    * - Narrow v_acc and v_acc2 via mostly_fold_all so their rewritten ext
+    *   defs (index >= initial ssa_alloc) feed downstream imadshl_agx both as
+    *   shift=0 addend (src[2]) and shift=2 accumulator (acc); downstream
+    *   candidates v_mul and v_shl must detect ext as narrowed without OOB and
+    *   NOT narrow themselves.
+    * - Rewrite self-scaled imadshl_agx(v_self, 1, v_self, 2) immediately after
+    *   v_self into a 32-bit rep = imul(ext_self, 5) (index >= initial
+    *   ssa_alloc); downstream v_after_rep using rep as addend/acc must still
+    *   narrow cleanly without OOB. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "narrow-s16-many-chained");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *c0 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *c1 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 8), 0);
+
+   nir_def *sum = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 36; ++i) {
+      nir_def *x = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, base, i * 4u), .align_mul = 4);
+      nir_def *v = nir_ishr_imm(&b, x, 24);
+      nir_def *t0 = nir_imul_imm(&b, v, 3);
+      nir_def *t1 = nir_imul_imm(&b, v, 5);
+      sum = nir_iadd(&b, sum, nir_iadd(&b, t0, t1));
+   }
+
+   /* Self-scaled imadshl_agx immediately after v_self produces 32-bit rep with
+    * index >= initial ssa_alloc. */
+   nir_def *x_self = nir_load_global(
+      &b, 1, 32, nir_iadd_imm(&b, base, 144), .align_mul = 4);
+   nir_def *v_self = nir_ishr_imm(&b, x_self, 16);
+   nir_def *self_scaled = nir_imadshl_agx(
+      &b, v_self, nir_imm_int(&b, 1), v_self, nir_imm_int(&b, 2));
+   nir_def *self_mul = nir_imul_imm(&b, v_self, 7);
+   sum = nir_iadd(&b, sum, self_mul);
+
+   nir_def *x_after_rep = nir_load_global(
+      &b, 1, 32, nir_iadd_imm(&b, base, 148), .align_mul = 4);
+   nir_def *v_after_rep = nir_ishr_imm(&b, x_after_rep, 24);
+   nir_def *after_rep_mad0 = nir_imadshl_agx(
+      &b, v_after_rep, nir_imm_int(&b, 11), self_scaled, nir_imm_int(&b, 0));
+   nir_def *after_rep_shl0 = nir_imadshl_agx(
+      &b, self_scaled, nir_imm_int(&b, 1), v_after_rep, nir_imm_int(&b, 2));
+   sum = nir_iadd(&b, sum, nir_iadd(&b, after_rep_mad0, after_rep_shl0));
+
+   /* v_acc and v_acc2 narrow via mostly_fold_all across two blocks while also
+    * feeding downstream imadshl_agx addend/acc slots. */
+   nir_def *x_acc = nir_load_global(
+      &b, 1, 32, nir_iadd_imm(&b, base, 152), .align_mul = 4);
+   nir_def *v_acc = nir_ishr_imm(&b, x_acc, 24);
+   nir_def *x_acc2 = nir_load_global(
+      &b, 1, 32, nir_iadd_imm(&b, base, 156), .align_mul = 4);
+   nir_def *v_acc2 = nir_ishr_imm(&b, x_acc2, 24);
+
+   nir_push_if(&b, c0);
+   nir_def *a0 = nir_iadd(&b, nir_iadd(&b, nir_imul_imm(&b, v_acc, 3),
+                                       nir_imul_imm(&b, v_acc, 5)),
+                          nir_iadd(&b, nir_imul_imm(&b, v_acc, 7),
+                                   nir_imul_imm(&b, v_acc, 9)));
+   nir_def *b0 = nir_iadd(&b, nir_iadd(&b, nir_imul_imm(&b, v_acc2, 3),
+                                       nir_imul_imm(&b, v_acc2, 5)),
+                          nir_iadd(&b, nir_imul_imm(&b, v_acc2, 7),
+                                   nir_imul_imm(&b, v_acc2, 9)));
+   nir_store_global(&b, nir_iadd(&b, a0, b0), nir_iadd_imm(&b, base, 160),
+                    .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_def *v_mul = NULL;
+   nir_def *mad0 = NULL;
+   nir_def *v_shl = NULL;
+   nir_def *shl0 = NULL;
+
+   nir_push_if(&b, c1);
+   nir_def *a1 = nir_iadd(&b, nir_iadd(&b, nir_imul_imm(&b, v_acc, 11),
+                                       nir_imul_imm(&b, v_acc, 13)),
+                          nir_iadd(&b, nir_imul_imm(&b, v_acc, 17),
+                                   nir_imul_imm(&b, v_acc, 19)));
+   nir_def *b1 = nir_iadd(&b, nir_iadd(&b, nir_imul_imm(&b, v_acc2, 11),
+                                       nir_imul_imm(&b, v_acc2, 13)),
+                          nir_iadd(&b, nir_imul_imm(&b, v_acc2, 17),
+                                   nir_imul_imm(&b, v_acc2, 19)));
+
+   nir_def *x_mul = nir_load_global(
+      &b, 1, 32, nir_iadd_imm(&b, base, 164), .align_mul = 4);
+   v_mul = nir_ishr_imm(&b, x_mul, 24);
+   mad0 = nir_imadshl_agx(
+      &b, v_mul, nir_imm_int(&b, 11), v_acc, nir_imm_int(&b, 0));
+   nir_def *mad1 = nir_imadshl_agx(
+      &b, v_mul, nir_imm_int(&b, 13), v_acc, nir_imm_int(&b, 0));
+
+   nir_def *x_shl = nir_load_global(
+      &b, 1, 32, nir_iadd_imm(&b, base, 168), .align_mul = 4);
+   v_shl = nir_ishr_imm(&b, x_shl, 24);
+   shl0 = nir_imadshl_agx(
+      &b, v_acc2, nir_imm_int(&b, 1), v_shl, nir_imm_int(&b, 2));
+   nir_def *shl1 = nir_imadshl_agx(
+      &b, v_acc2, nir_imm_int(&b, 1), v_shl, nir_imm_int(&b, 3));
+
+   nir_store_global(&b,
+                    nir_iadd(&b, nir_iadd(&b, a1, b1),
+                             nir_iadd(&b, nir_iadd(&b, mad0, mad1),
+                                      nir_iadd(&b, shl0, shl1))),
+                    nir_iadd_imm(&b, base, 172), .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_store_global(&b, sum, nir_iadd_imm(&b, base, 176), .align_mul = 4);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_index_ssa_defs(impl);
+   const unsigned initial_ssa_alloc = impl->ssa_alloc;
+
+   EXPECT_TRUE(agx_nir_opt_narrow_signed_half(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "narrow-s16-many-chained");
+
+   /* 36 loop candidates + v_self + v_after_rep + v_acc + v_acc2 = 40. */
+   EXPECT_EQ(count_alu(b.shader, nir_op_i2i32), 40u);
+
+   /* Verify rewritten addend/acc defs exceeded initial ssa_alloc and were
+    * tracked accurately: v_mul and v_shl stay 32-bit, while v_after_rep
+    * narrows cleanly against 32-bit rep. */
+   nir_alu_instr *mad0_alu = nir_def_as_alu(mad0);
+   nir_alu_instr *shl0_alu = nir_def_as_alu(shl0);
+   nir_alu_instr *after_rep_mad0_alu = nir_def_as_alu(after_rep_mad0);
+   nir_alu_instr *after_rep_shl0_alu = nir_def_as_alu(after_rep_shl0);
+
+   EXPECT_GE(mad0_alu->src[2].src.ssa->index, initial_ssa_alloc);
+   EXPECT_EQ(nir_def_as_alu(mad0_alu->src[2].src.ssa)->op, nir_op_i2i32);
+   EXPECT_EQ(mad0_alu->src[0].src.ssa, v_mul);
+
+   EXPECT_GE(shl0_alu->src[0].src.ssa->index, initial_ssa_alloc);
+   EXPECT_EQ(nir_def_as_alu(shl0_alu->src[0].src.ssa)->op, nir_op_i2i32);
+   EXPECT_EQ(shl0_alu->src[2].src.ssa, v_shl);
+
+   EXPECT_GE(after_rep_mad0_alu->src[2].src.ssa->index, initial_ssa_alloc);
+   EXPECT_EQ(nir_def_as_alu(after_rep_mad0_alu->src[2].src.ssa)->op, nir_op_imul);
+   EXPECT_NE(after_rep_mad0_alu->src[0].src.ssa, v_after_rep);
+   EXPECT_EQ(nir_def_as_alu(after_rep_mad0_alu->src[0].src.ssa)->op, nir_op_i2i32);
+   EXPECT_EQ(nir_def_as_alu(after_rep_shl0_alu->src[2].src.ssa)->op, nir_op_i2i32);
+
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.reserved_preamble = 12;
+   key.no_preamble = true;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   free(part.binary);
+   ralloc_free(b.shader);
+}

@@ -2831,19 +2831,51 @@ min_algorithm(struct spill_ctx *ctx)
                      evict_prio[pos] = prio;
                      evict_dist[pos] = d;
                   }
-                  unsigned freed = 0, take = 0;
-                  while (take < n_cand && room + freed < deficit + needed)
-                     freed += node_size(ctx, evict_cand[take++]);
+                  unsigned selected[16];
+                  uint8_t selected_prio[16];
+                  unsigned n_selected = 0;
+                  unsigned freed = 0;
+                  for (unsigned e = 0; e < n_cand && room + freed < deficit + needed;
+                       ++e) {
+                     unsigned ew = evict_cand[e];
+                     bool newly_pinned = false;
+                     if (ctx->remat_pinned && !ctx->remat[ew] &&
+                         keep_in_registers(ctx, ew)) {
+                        for (unsigned p = 0; p < n_selected && !newly_pinned; ++p) {
+                           unsigned pw = selected[p];
+                           if (ctx->allow_remat_only_repeat &&
+                               keep_in_registers(ctx, pw) &&
+                               is_safe_remat_only_repeat_alu(ctx, pw) &&
+                               ctx->repeat[pw]) {
+                              const agx_instr *PI = ctx->repeat[pw];
+                              agx_foreach_ssa_src(PI, s) {
+                                 if (PI->src[s].value == ew) {
+                                    newly_pinned = true;
+                                    break;
+                                 }
+                              }
+                           }
+                        }
+                     }
+                     if (newly_pinned)
+                        continue;
+                     selected[n_selected] = ew;
+                     selected_prio[n_selected] = evict_prio[e];
+                     n_selected++;
+                     freed += node_size(ctx, ew);
+                  }
                   if (room + freed >= deficit + needed) {
-                     for (unsigned e = 0; e < take; ++e) {
-                        unsigned ew = evict_cand[e];
+                     for (unsigned e = 0; e < n_selected; ++e) {
+                        unsigned ew = selected[e];
+                        if (ctx->remat_pinned && BITSET_TEST(ctx->remat_pinned, ew))
+                           continue;
                         if (ctx->allow_remat_only_repeat &&
                             keep_in_registers(ctx, ew) &&
                             is_safe_remat_only_repeat_alu(ctx, ew))
                            pin_remat_only_alu_srcs(ctx, ew);
-                        if (evict_prio[e] == 3) {
+                        if (selected_prio[e] == 3) {
                            insert_S(ctx, ew);
-                        } else if (evict_prio[e] == 1 &&
+                        } else if (selected_prio[e] == 1 &&
                                    !BITSET_TEST(ctx->S, ew)) {
                            agx_builder sb = agx_init_builder(
                               ctx->shader,

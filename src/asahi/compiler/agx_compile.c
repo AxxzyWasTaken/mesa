@@ -19676,6 +19676,8 @@ agx_opt_fuse_imad_add(agx_context *ctx)
                      I->src[1] = x;
                      I->shift = util_logbase2(m.value);
                      uses[src.value]--;
+                     if (x.value < ctx->alloc)
+                        uses[x.value]++;
                      progress = true;
                      fused = true;
                      continue;

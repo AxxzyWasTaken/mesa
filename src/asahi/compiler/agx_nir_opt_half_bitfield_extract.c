@@ -704,6 +704,24 @@ agx_nir_opt_bypass_packed_byte_extract(nir_shader *shader)
    return progress;
 }
 
+static bool
+ssa_is_narrowed_half(const nir_def *ssa, const BITSET_WORD *narrowed,
+                     unsigned ssa_alloc)
+{
+   if (narrowed && ssa->index < ssa_alloc && BITSET_TEST(narrowed, ssa->index))
+      return true;
+
+   const nir_instr *def_instr = nir_def_instr(ssa);
+   if (def_instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *def_alu = nir_instr_as_alu(def_instr);
+      if ((def_alu->op == nir_op_i2i32 || def_alu->op == nir_op_u2u32) &&
+          def_alu->src[0].src.ssa->bit_size == 16)
+         return true;
+   }
+
+   return false;
+}
+
 /*
  * Check whether every use of a 32-bit scalar value in [-32768, 32767] natively
  * accepts a sign-extended 16-bit half operand on AGX3B without emitting an
@@ -711,7 +729,7 @@ agx_nir_opt_bypass_packed_byte_extract(nir_shader *shader)
  */
 static bool
 use_folds_agx3b_s16_sext(const nir_def *def, const nir_src *use,
-                         const BITSET_WORD *narrowed)
+                         const BITSET_WORD *narrowed, unsigned ssa_alloc)
 {
    if (nir_src_is_if(use))
       return false;
@@ -767,8 +785,8 @@ use_folds_agx3b_s16_sext(const nir_def *def, const nir_src *use,
             uint32_t c = nir_alu_src_as_uint(alu->src[2]);
             if (c != 0 && c <= 255)
                return false;
-         } else if (narrowed &&
-                    BITSET_TEST(narrowed, alu->src[2].src.ssa->index)) {
+         } else if (ssa_is_narrowed_half(alu->src[2].src.ssa, narrowed,
+                                         ssa_alloc)) {
             return false;
          }
          return true;
@@ -796,7 +814,7 @@ use_folds_agx3b_s16_sext(const nir_def *def, const nir_src *use,
          if (use != &alu->src[2].src || nir_src_is_const(acc->src) ||
              acc->src.ssa == def)
             return false;
-         if (narrowed && BITSET_TEST(narrowed, acc->src.ssa->index))
+         if (ssa_is_narrowed_half(acc->src.ssa, narrowed, ssa_alloc))
             return false;
          return true;
       }
@@ -923,13 +941,15 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
 
    nir_foreach_function_impl(impl, shader) {
       nir_index_ssa_defs(impl);
+      const unsigned ssa_alloc = impl->ssa_alloc;
       BITSET_WORD *narrowed =
-         rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->ssa_alloc));
+         rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(ssa_alloc));
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 
       nir_foreach_block(block, impl) {
-         nir_foreach_instr_safe(instr, block) {
+         for (nir_instr *instr = nir_block_first_instr(block); instr;
+              instr = nir_instr_next(instr)) {
             if (instr->type != nir_instr_type_alu)
                continue;
 
@@ -962,7 +982,7 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
                nir_block *ub = nir_src_get_block(use);
                const bool is_cross = nir_src_is_if(use) || ub != block;
                const bool folds =
-                  use_folds_agx3b_s16_sext(&alu->def, use, narrowed);
+                  use_folds_agx3b_s16_sext(&alu->def, use, narrowed, ssa_alloc);
                if (!folds) {
                   all_fold = false;
                   non_fold_total++;
@@ -1018,7 +1038,7 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
             if (!rewrite_all && !rewrite_cross_only)
                continue;
 
-            if (rewrite_all)
+            if (rewrite_all && alu->def.index < ssa_alloc)
                BITSET_SET(narrowed, alu->def.index);
 
             b.cursor = nir_after_instr(instr);
@@ -1094,6 +1114,9 @@ agx_nir_opt_narrow_signed_half(nir_shader *shader)
             }
 
             impl_progress = true;
+            /* Advance past newly inserted half/ext instructions; removing a
+             * downstream self-scaled imadshl_agx never removes ext. */
+            instr = nir_def_instr(ext);
          }
       }
 

@@ -2609,7 +2609,7 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
                continue;
             bool has_after_use = false;
             nir_foreach_use_including_if(use, def) {
-               nir_block *ub = nir_src_get_block(use);
+               nir_block *ub = src_use_block_for_dom(use);
                if (!nir_block_is_unreachable(ub) &&
                    nir_block_dominates(after, ub)) {
                   has_after_use = true;
@@ -2634,7 +2634,7 @@ sink_past_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
 
             nir_def *rep = clone_sink_remat_def(shader, def, clone_map);
             nir_foreach_use_including_if_safe(use, def) {
-               nir_block *ub = nir_src_get_block(use);
+               nir_block *ub = src_use_block_for_dom(use);
                if (!nir_block_is_unreachable(ub) &&
                    nir_block_dominates(after, ub))
                   nir_src_rewrite(use, rep);
