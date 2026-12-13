@@ -24360,3 +24360,154 @@ TEST_F(AGX3PackBinary, G18GNarrowDeviceLoadsBatchOntoSharedSlots)
       EXPECT_TRUE(waited);
    }
 }
+
+TEST_F(AGX3PackBinary, SelectWaitRetiresWarLateReaderOnDest)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index coord = agx_register(12, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   agx_publish_texture_agx3(b, coord, agx_null(), 1);
+
+   agx_index loaded = agx_register(22, AGX_SIZE_32);
+   agx_device_load_to(b, loaded, agx_register(36, AGX_SIZE_64),
+                      agx_immediate(0), AGX_FORMAT_I32, 1, 2, false);
+
+   /* Overwriting r6 (half 12) while the texture publication still late-reads
+    * it (slot 1) and reading r11 (half 22, slot 2) gives ICMPSEL a 2-slot
+    * wait: slot 1 is a WAR dependency on dest, slot 2 is a RAW on src. */
+   agx_icmpsel_to(b, agx_register(12, AGX_SIZE_32),
+                  agx_register(18, AGX_SIZE_32), agx_register(20, AGX_SIZE_32),
+                  agx_register(16, AGX_SIZE_32), loaded, AGX_ICOND_UEQ);
+
+   agx_index sample_dst = agx_register(4, AGX_SIZE_32);
+   sample_dst.channels_m1 = 3;
+   agx_instr *sample = agx_texture_sample_to(
+      b, sample_dst, coord, agx_immediate_f(0.0f), agx_immediate(0),
+      agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+      AGX_LOD_MODE_AUTO_LOD, 0, false, false, false, AGX_GATHER_NONE, false);
+   sample->mask = 15;
+   sample->src[0] = agx_get_vec_index(1, AGX_SIZE_32, 2);
+   sample->src[0].type = AGX_INDEX_RESOURCE;
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+   const uint16_t war_src[] = {12, 12};
+   const uint16_t raw_src[] = {22, 22};
+   const enum agx3_alu_hint hints[] = {
+      AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+   uint8_t war_carrier[AGX3_ALU_MAX_LENGTH], raw_carrier[AGX3_ALU_MAX_LENGTH];
+   uint8_t war_len = 0, raw_len = 0;
+   ASSERT_TRUE(agx3_alu_bit_reg(enc, AGX3_ALU_BAND, 12, war_src, hints, 1,
+                                war_carrier, &war_len));
+   ASSERT_TRUE(agx3_alu_bit_reg(enc, AGX3_ALU_BAND, 22, raw_src, hints, 2,
+                                raw_carrier, &raw_len));
+   EXPECT_NE(std::search(code.begin(), code.end(), war_carrier,
+                         war_carrier + war_len),
+             code.end());
+   EXPECT_NE(std::search(code.begin(), code.end(), raw_carrier,
+                         raw_carrier + raw_len),
+             code.end());
+
+   const struct agx3_isel_desc desc = {
+      .dest = 12,
+      .cmp0 = 18,
+      .cmp1 = 20,
+      .cond = AGX3_ISEL_ICOND_EQ,
+      .explicit_hints = true,
+      .true_kind = AGX3_ISEL_REGISTER,
+      .false_kind = AGX3_ISEL_REGISTER,
+      .sel_true = 16,
+      .sel_false = 22,
+      .wait_mask = 0,
+   };
+   uint8_t isel[AGX3_ISEL_MAX_LENGTH], isel_len = 0;
+   ASSERT_TRUE(agx3_isel_encode(enc, &desc, isel, &isel_len));
+   EXPECT_NE(std::search(code.begin(), code.end(), isel, isel + isel_len),
+             code.end());
+}
+
+TEST_F(AGX3PackBinary, ExtraWaitRetiresAgx3cLateSrcMaskWarOnDest)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.emit_agx3d = false;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index coord = agx_register(0, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   agx_index img_dst = agx_register(4, AGX_SIZE_32);
+   img_dst.channels_m1 = 3;
+   agx_index tex_desc = agx_register(16, AGX_SIZE_64);
+   agx_image_load_to(b, img_dst, coord, agx_immediate(0),
+                     agx_uniform(12, AGX_SIZE_64), tex_desc, agx_immediate(0),
+                     agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15, false,
+                     false, false);
+
+   agx_index loaded = agx_register(22, AGX_SIZE_16);
+   agx_device_load_to(b, loaded, agx_uniform(24, AGX_SIZE_64),
+                      agx_immediate(0), AGX_FORMAT_I16, 1, 1, false);
+
+   /* Saturating 16-bit add overwrites half 16 (late-read by slot 1's register
+    * texture descriptor) and reads half 22 (written by slot 2). */
+   agx_instr *add = agx_iadd_to(b, agx_register(16, AGX_SIZE_16), loaded,
+                                agx_register(24, AGX_SIZE_16), 0);
+   add->saturate = true;
+   agx_stop(b);
+
+   const auto code = pack(b);
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+   const uint16_t war_src[] = {16, 16};
+   const enum agx3_alu_hint hints[] = {
+      AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
+   uint8_t war_carrier[AGX3_ALU_MAX_LENGTH], war_len = 0;
+   ASSERT_TRUE(agx3_alu_bit_reg16(enc, AGX3_ALU_BAND, 16, war_src, hints, 1,
+                                  war_carrier, &war_len));
+   EXPECT_NE(std::search(code.begin(), code.end(), war_carrier,
+                         war_carrier + war_len),
+             code.end());
+}
+
+TEST_F(AGX3PackBinary, ExtraWaitRefusesMultiplePendingWarReadersSameHalf)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.emit_agx3d = false;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index coord = agx_register(0, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   agx_index tex_desc = agx_register(16, AGX_SIZE_64);
+
+   agx_index img_dst0 = agx_register(4, AGX_SIZE_32);
+   img_dst0.channels_m1 = 3;
+   agx_image_load_to(b, img_dst0, coord, agx_immediate(0),
+                     agx_uniform(12, AGX_SIZE_64), tex_desc, agx_immediate(0),
+                     agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15, false,
+                     false, false);
+
+   agx_index img_dst1 = agx_register(28, AGX_SIZE_32);
+   img_dst1.channels_m1 = 3;
+   agx_image_load_to(b, img_dst1, coord, agx_immediate(0),
+                     agx_uniform(12, AGX_SIZE_64), tex_desc, agx_immediate(0),
+                     agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15, false,
+                     false, false);
+
+   /* Both slot 1 and slot 2 late-read half 16: retiring slot 1 via an identity
+    * write to half 16 while slot 2 is still reading it must fail closed. */
+   agx_instr *add = agx_iadd_to(b, agx_register(16, AGX_SIZE_16),
+                                agx_register(24, AGX_SIZE_16),
+                                agx_register(26, AGX_SIZE_16), 0);
+   add->saturate = true;
+   agx_stop(b);
+
+   EXPECT_TRUE(pack(b, false).empty());
+}
