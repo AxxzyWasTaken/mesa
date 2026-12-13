@@ -3676,6 +3676,32 @@ agx_nir_fold_zero_lod_bias(nir_shader *nir, uint32_t zero_lod_bias)
                                        &zero_lod_bias);
 }
 
+/* In compatibility-profile GL, glShadeModel(GL_FLAT) and
+ * GL_VERTEX_PROGRAM_TWO_SIDE are lowered in st/mesa on the fragment shader
+ * variant at draw time, after nir_opt_varyings has copied link-time
+ * interpolation qualifiers into the producer.
+ *
+ * When a producer writes legacy colour outputs whose draw-time interpolation
+ * can still change -- non-flat COL0/COL1 (which glShadeModel(GL_FLAT) turns
+ * flat) or BFC0/BFC1 (which are absent from link-time perspective_varyings
+ * because the link-time FS does not read them, so agx_nir_lower_uvs would
+ * group them as flat even under GL_SMOOTH) -- forget the stale link-time
+ * qualifiers so agx_nir_lower_uvs uses draw-time uvs_index uniforms instead
+ * of baking mismatched UVS offsets into the producer.
+ */
+static void
+agx_forget_shade_model_qualifiers(nir_shader *nir)
+{
+   const uint64_t front_color_slots = VARYING_BIT_COL0 | VARYING_BIT_COL1;
+   const uint64_t back_color_slots = VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
+
+   if (nir->info.known_interpolation_qualifiers &&
+       ((nir->info.outputs_written & front_color_slots &
+         (nir->info.perspective_varyings | nir->info.linear_varyings)) ||
+        (nir->info.outputs_written & back_color_slots)))
+      nir->info.known_interpolation_qualifiers = false;
+}
+
 /* Does not take ownership of key. Clones if necessary. */
 
 static struct agx_compiled_shader *
@@ -3780,6 +3806,8 @@ agx_compile_variant(struct agx_device *dev,
             nir->info.linear_varyings = key->linear_varyings;
             nir->info.perspective_varyings =
                ~(key->flat_varyings | key->linear_varyings);
+         } else {
+            agx_forget_shade_model_qualifiers(nir);
          }
          if (key->g17g_fs_inputs) {
             uint64_t read = key->g17g_fs_inputs;
@@ -4272,6 +4300,8 @@ agx_compile_variant(struct agx_device *dev,
          gs_copy->info.linear_varyings = key_->gs.linear_varyings;
          gs_copy->info.perspective_varyings =
             ~(key_->gs.flat_varyings | key_->gs.linear_varyings);
+      } else {
+         agx_forget_shade_model_qualifiers(gs_copy);
       }
 
       struct agx_unlinked_uvs_layout uvs = {0};
