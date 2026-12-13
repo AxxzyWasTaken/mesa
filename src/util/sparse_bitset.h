@@ -325,12 +325,17 @@ _u_sparse_bitset_next_set_dense(BITSET_WORD *set, unsigned size, unsigned from)
       return from + ffs(set[i] >> offset) - 1;
    }
 
-   /* Else look for the next node */
-   for (i++; i < BITSET_WORDS(size); ++i) {
-      if (set[i]) {
-         return (i * BITSET_WORDBITS) + ffs(set[i]) - 1;
-      }
+   /* Else look for the next set word, two at a time: most words of a sparse
+    * set are zero. */
+   const unsigned words = BITSET_WORDS(size);
+   for (i++; i + 1 < words; i += 2) {
+      const uint64_t w = set[i] | ((uint64_t)set[i + 1] << 32);
+      if (w)
+         return (i * BITSET_WORDBITS) + ffsll(w) - 1;
    }
+
+   if (i < words && set[i])
+      return (i * BITSET_WORDBITS) + ffs(set[i]) - 1;
 
    return UINT_MAX;
 }
