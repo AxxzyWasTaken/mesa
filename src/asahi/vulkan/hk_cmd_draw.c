@@ -10336,6 +10336,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
    struct agx_shader_key backend_key = {
       .dev = agx_gather_device_key(&dev->dev),
       .fs.nr_samples = nr_samples,
+      .fs.generated_blend = builder == build_g17p_fs_epilog,
       .secondary = true,
       .no_stop = !stop,
    };
@@ -11492,6 +11493,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
 
    struct agx_shader_key key = shader->g17p_mono_key;
    key.fs.nr_samples = samples;
+   key.fs.generated_blend = !shader->b.info.reads_tib;
    if (inline_samples)
       key.fs.inside_sample_loop = false;
    key.no_stop = false;
@@ -13264,7 +13266,6 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
 
    /* Apple G17P shader metadata leaves bit26 clear for texture gradients,
     * storage writes, framebuffer fetch, sample-rate execution, and shadows.
-    * Multisampled depth/depth-stencil variants set it.
     *
     * A shader that takes implicit quad derivatives still needs it on this
     * stack. Triangle merging shades a 2x2 quad straddling the shared edge
@@ -13300,18 +13301,23 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
     * coherence, and Apple's metadata leaves bit 26 clear for both. */
    state->shader_tri_merge_disable =
       fs->b.info.needs_quad_derivatives ||
-      (render->tilebuffer.nr_samples > 1 && fs->info.fs.epilog_key.write_z) ||
       /* The linker's own merge-disable bit. */
       (!agx_chip_tri_merge_across_side_effects(dev->dev.chip) &&
        fc.disable_tri_merging);
 
    /* Native forces bit26 for type 2, and for type 3 only in a multisampled
     * pass: Metal on the M4 Pro clears it for single-sample type 3 in every
-    * state tried, and a 1x/4x pair differs in this bit alone. */
+    * state tried, and a 1x/4x pair differs in this bit alone.
+    *
+    * At 4x a merged shared-edge pixel gets one gl_PrimitiveID for all
+    * four samples instead of a 2/2 split. Only merge if every linked
+    * part gives the same result for either primitive. */
    state->coverage_tri_merge_disable =
       fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
       (fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH &&
-       render->tilebuffer.nr_samples > 1);
+       render->tilebuffer.nr_samples > 1) ||
+      agx_hal200_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
+                                       &linked_fs->b, &fs->info.fs.epilog_key);
 
    /* This describes the program actually launched by the Index List.
     * Ordinary draws use the API vertex shader, while GS/XFB draws use the

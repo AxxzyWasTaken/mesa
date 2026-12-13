@@ -3262,6 +3262,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
            stage == MESA_SHADER_FRAGMENT),
       .no_stop = !terminal,
       .secondary = secondary,
+      .fs.generated_blend = epilog != NULL,
       .g17p_emrt = epilog && epilog->native_spills,
        /* G17P binds the linked executable through a native Ioto program with
         * no executable preshader contract. Keep all stages monolithic,
@@ -6693,6 +6694,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
     * tile partitions. */
    struct agx_shader_key bkey = main->inline_blend_key;
    bkey.no_stop = false;
+   bkey.fs.generated_blend = !main->b.info.reads_tib;
    agx_epilog_tile_partitions(ekey, samples, &bkey);
    if (m5) {
       /* The M5 main compiles without a preamble: this program forms its own
@@ -15442,14 +15444,14 @@ agx_g17p_draw_state(struct agx_batch *batch,
    }
    state->shader_tri_merge_disable =
       ctx->fs->b.info.needs_quad_derivatives ||
-      (batch->tilebuffer_layout.nr_samples > 1 &&
-       ctx->fs->epilog_key.write_z) ||
       /* The linker's own merge-disable bit. */
       (!agx_chip_tri_merge_across_side_effects(dev->chip) &&
        (linked_control & (UINT32_C(1) << 26)));
    state->coverage_tri_merge_disable =
       pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
-      pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
+      pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH ||
+      agx_hal200_msaa_tri_merge_disable(batch->tilebuffer_layout.nr_samples,
+                                       fs, &ctx->fs->epilog_key);
 
    /* The output select carries the vertex program's clip-distance planes,
     * point size and viewport/layer selectors alongside the fragment bits;

@@ -462,6 +462,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    bool reads_tib = false, writes_sample_mask = false,
         disable_tri_merging = false, tag_write_disable = true;
    bool sampled_fragment = false;
+   bool msaa_tri_merge_safe = fragment;
 
    if (nr_samples_shaded) {
       size += sizeof(sample_loop_header);
@@ -489,6 +490,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       reads_tib |= part->info.reads_tib;
       writes_sample_mask |= part->info.writes_sample_mask;
       disable_tri_merging |= part->info.disable_tri_merging;
+      msaa_tri_merge_safe &= part->info.msaa_tri_merge_safe;
       linked->uses_base_param |= part->info.uses_base_param;
       linked->uses_txf |= part->info.uses_txf;
       sampled_fragment |= part->info.g17p_sampled_fragment;
@@ -767,6 +769,8 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          cfg.unk_4 = 0x2;
          cfg.unk_5 = 0x0;
       }
+
+      linked->msaa_tri_merge_safe = msaa_tri_merge_safe;
 
       /* If we skip the fragment shader, we can optimize the pass type */
       if (tag_write_disable) {
