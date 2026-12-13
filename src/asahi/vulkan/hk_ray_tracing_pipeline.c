@@ -45,6 +45,7 @@
 #include "hk_buffer.h"
 #include "hk_bvh.h"
 #include "hk_cmd_buffer.h"
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_nir_ray_tracing.h"
@@ -3657,7 +3658,7 @@ hk_compile_ray_tracing_stages(
                nir_address_format_64bit_global);
 
       hk_park_ray_query_vars(nir, false);
-      hk_retype_hit_objects(nir, dev->m5_rt.enabled);
+      hk_retype_hit_objects(nir, dev->m5_native_as);
 
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                hk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
@@ -3947,9 +3948,9 @@ hk_compile_rt_kernel(
       .flags = vk_rt_pipeline_create_flags(create_info),
       .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch,
       .invocation_reorder = dev->vk.enabled_features.rayTracingInvocationReorder,
-      .native_agx = dev->m5_rt.enabled ||
+      .native_agx = dev->m5_native_as ||
                     (dev->gen1_native_rq && dev->gen1_rq_instances),
-      .m5_rt = dev->m5_rt.enabled,
+      .m5_rt = dev->m5_native_as,
       .callable_dispatch = hk_callable_dispatch_needed(pipeline),
       .max_depth = create_info->maxPipelineRayRecursionDepth,
    };
@@ -3970,8 +3971,15 @@ hk_compile_rt_kernel(
    compiler.binding_vars = _mesa_pointer_set_create(b->shader);
 
    /* Deeper pipelines run as continuations unless a ray query or hit object
-    * lives across a call; those keep the inlined megakernel. */
-   if (compiler.max_depth > HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH &&
+    * lives across a call; those keep the inlined megakernel.  Software M5
+    * traversal expands every trace site into a full BVH traversal loop, so
+    * drop its inline threshold to 1 to avoid exponential code-size blowup on
+    * recursive pipelines. */
+   const unsigned inline_max_depth =
+      (dev->m5_native_as && !dev->m5_rt.enabled)
+         ? 1
+         : HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH;
+   if (compiler.max_depth > inline_max_depth &&
        hk_rt_cont_split(&compiler, b->shader, raygen_group)) {
       if (compiler.cont_stack_size > HK_RT_CONT_MAX_STACK_SIZE) {
          ralloc_free(b->shader);
@@ -4056,7 +4064,8 @@ hk_compile_rt_kernel(
     * a substitute for the advertised depth bound. Legacy generations are
     * unchanged.
     */
-   if ((hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) &&
+   if ((hk_gen1_rt_chip(&dev->dev) ||
+        hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) &&
        !hk_rt_inlining_fits(b->shader, 1u << 20)) {
       ralloc_free(b->shader);
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -4289,7 +4298,8 @@ enum hk_rt_binary_executable {
 static bool
 hk_rt_binaries_native(const struct hk_device *dev)
 {
-   return hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip);
+   return hk_gen1_rt_chip(&dev->dev) ||
+          hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5;
 }
 
 static VkResult
@@ -4943,7 +4953,8 @@ hk_create_ray_tracing_pipeline(
    /* Keep the existing defensive ceiling before key construction or NIR
     * cloning. G17P and M5 advertise 31 levels; legacy generations three. */
    const uint32_t max_depth =
-      (hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) ?
+      (hk_gen1_rt_chip(&dev->dev) ||
+       hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) ?
          HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH;
    if (create_info->maxPipelineRayRecursionDepth > max_depth)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
