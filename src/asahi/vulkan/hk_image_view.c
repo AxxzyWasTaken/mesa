@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_image_view.h"
+#include "hk_nir_lower_image_view_min_lod.h"
 #include <math.h>
 #include "util/u_debug.h"
 #include "util/half_float.h"
@@ -984,6 +985,61 @@ hk_image_view_heap_remove(struct hk_device *dev,
       hk_descriptor_table_remove(dev, &dev->sampled_images, index);
 }
 
+uint32_t
+hk_image_view_min_lod_class_mask(VkImageViewType view_type, VkFormat format,
+                                 VkImageAspectFlags aspects, uint32_t samples)
+{
+   enum hk_min_lod_dim dim;
+   if (samples > 1) {
+      dim = HK_MIN_LOD_DIM_MS;
+   } else {
+      switch (view_type) {
+      case VK_IMAGE_VIEW_TYPE_1D:
+         dim = HK_MIN_LOD_DIM_1D;
+         break;
+      case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+         dim = HK_MIN_LOD_DIM_1D_ARRAY;
+         break;
+      case VK_IMAGE_VIEW_TYPE_2D:
+         dim = HK_MIN_LOD_DIM_2D;
+         break;
+      case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+         dim = HK_MIN_LOD_DIM_2D_ARRAY;
+         break;
+      case VK_IMAGE_VIEW_TYPE_3D:
+         dim = HK_MIN_LOD_DIM_3D;
+         break;
+      case VK_IMAGE_VIEW_TYPE_CUBE:
+         dim = HK_MIN_LOD_DIM_CUBE;
+         break;
+      case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+         dim = HK_MIN_LOD_DIM_CUBE_ARRAY;
+         break;
+      default:
+         return HK_MIN_LOD_ALL_MASK;
+      }
+   }
+
+   uint32_t mask = 0;
+   if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      /* A depth view can be sampled either as a shadow sampler (is_shadow) or
+       * as a regular float sampler (OpImageSample* / OpImageFetch). */
+      mask |= HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_FLOAT) |
+              HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_SHADOW);
+   }
+   if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+      mask |= HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_INT);
+   }
+   if (aspects & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+      if (vk_format_is_int(format))
+         mask |= HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_INT);
+      else
+         mask |= HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_FLOAT);
+   }
+
+   return mask ? mask : HK_MIN_LOD_ALL_MASK;
+}
+
 static VkResult
 hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                    const VkImageViewCreateInfo *pCreateInfo)
@@ -1017,9 +1073,15 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       min_lod >= (float)UINT16_MAX ? UINT16_MAX : (uint16_t)min_lod;
    if (unlikely(min_lod > 0.0f)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
-      if (!p_atomic_read(&pdev->min_lod_emulation) &&
-          p_atomic_cmpxchg(&pdev->min_lod_emulation, 0, 1) == 0)
-         hk_min_lod_emulation_remember(pdev);
+      const uint32_t bits = hk_image_view_min_lod_class_mask(
+         view->vk.view_type, view->vk.format, view->vk.aspects,
+         image->vk.samples);
+      if ((hk_physical_device_min_lod_mask(pdev) & bits) != bits) {
+         const uint32_t prev = __atomic_fetch_or(
+            &pdev->min_lod_emulation_mask, bits, __ATOMIC_RELEASE);
+         if ((prev & bits) != bits)
+            hk_min_lod_emulation_remember(pdev);
+      }
    }
 
    {

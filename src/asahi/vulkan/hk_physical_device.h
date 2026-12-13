@@ -137,13 +137,14 @@ struct hk_physical_device {
    uint32_t has_rgba4_image;
    uint32_t has_rgba4_border_sampler;
 
-   /* Set once a device of this GPU creates an image view with a non-zero
-    * relative minLod (hk_image_view_init). Shaders compiled before then leave
-    * image-view minLod emulation out and are replaced by emulating twins when
-    * bound (hk_min_lod_twin); hk_deserialize_api_shader_impl() eagerly promotes
-    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
-    * demotions while shaders without minLod-eligible sampling stay cached. */
-   uint32_t min_lod_emulation;
+   /* Bitmask of HK_MIN_LOD_CLASS_BIT(dim, type) classes for which a device of
+    * this GPU has created an image view with a non-zero relative minLod
+    * (hk_image_view_init). Shaders compiled before a matching class bit is set
+    * leave emulation for that class out and switch to an emulating twin when
+    * bound (hk_min_lod_twin); hk_deserialize_api_shader_impl() eagerly
+    * promotes deferred-twin entries for active matching classes and refuses
+    * demotions while shaders without matching sampling stay cached. */
+   uint32_t min_lod_emulation_mask;
 
    /* Set once a device of this GPU creates a sparse-residency buffer
     * (hk_CreateBuffer). M5 shaders compiled before then leave sparse-buffer
@@ -180,6 +181,12 @@ void hk_cache_identity(const uint8_t build_sha[32],
                        const struct agx_device *dev, uint64_t compiler_flags,
                        uint64_t env_hash, uint8_t uuid[VK_UUID_SIZE],
                        uint64_t *disk_cache_id);
+
+static inline uint32_t
+hk_physical_device_min_lod_mask(const struct hk_physical_device *pdev)
+{
+   return __atomic_load_n(&pdev->min_lod_emulation_mask, __ATOMIC_ACQUIRE);
+}
 
 void hk_border_emulation_recall(struct hk_physical_device *pdev);
 void hk_border_emulation_remember(struct hk_physical_device *pdev);

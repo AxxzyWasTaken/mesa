@@ -1099,6 +1099,11 @@ struct hk_fs_sample_source {
 /* What a shader compiled without custom-border emulation needs to compile
  * its emulating twin: its NIR after hk_lower_nir(), emulation included, and
  * the other inputs of hk_compile_shader_impl(). */
+struct hk_retired_twin {
+   struct hk_api_shader *shader;
+   struct hk_retired_twin *next;
+};
+
 struct hk_border_source {
    simple_mtx_t lock;
    void *nir;
@@ -1118,9 +1123,12 @@ struct hk_border_source {
     * source from its own NIR. */
    uint8_t line_stipple_mode;
 
-   /* Built by hk_border_twin() and owned by this source; published with
-    * p_atomic_set once complete. */
+   /* Built by hk_border_twin() / hk_min_lod_twin() and owned by this source;
+    * published with __ATOMIC_RELEASE once complete. Superseded twins (when
+    * min_lod_emulation_mask grows) stay alive in retired_twins until this
+    * source is destroyed so in-flight command buffers never UAF. */
    struct hk_api_shader *twin;
+   struct hk_retired_twin *retired_twins;
 };
 
 /* A fragment twin built for one G17P mesh per-primitive record layout. */
@@ -12414,16 +12422,16 @@ hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
 static bool
 hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                       const struct vk_pipeline_robustness_state *rs,
-                      bool lower_min_lod, bool lower_sparse_texel,
+                      uint32_t min_lod_mask, bool lower_sparse_texel,
                       bool can_post_lower)
 {
    if (HK_PERF(dev, NOROBUST))
       rs = &vk_robustness_disabled;
 
    bool lowered_complex = false;
-   if (lower_min_lod) {
-      NIR_PASS(_, nir, hk_nir_lower_image_view_min_lod_post_desc,
-               agx_chip_descriptor_generation(dev->dev.chip));
+   if (min_lod_mask) {
+      NIR_PASS(_, nir, hk_nir_lower_image_view_min_lod_post_desc_masked,
+               agx_chip_descriptor_generation(dev->dev.chip), min_lod_mask);
       if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D)
          NIR_PASS(lowered_complex, nir, agx_nir_lower_agx3d_min_lod);
    }
@@ -13170,7 +13178,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    }
 
    const bool post_lower =
-      hk_lower_nir_post_tex(dev, nir, rs, false, true, can_post_lower);
+      hk_lower_nir_post_tex(dev, nir, rs, 0u, true, can_post_lower);
    if (can_post_lower_out)
       *can_post_lower_out = post_lower;
 }
@@ -16728,6 +16736,12 @@ hk_border_source_destroy(struct hk_device *dev, struct hk_border_source *src)
       return;
    if (src->twin)
       hk_api_shader_destroy(&dev->vk, &src->twin->vk, NULL);
+   for (struct hk_retired_twin *node = src->retired_twins, *next; node;
+        node = next) {
+      next = node->next;
+      hk_api_shader_destroy(&dev->vk, &node->shader->vk, NULL);
+      free(node);
+   }
    simple_mtx_destroy(&src->lock);
    free(src->nir);
    free(src);
@@ -18661,7 +18675,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   const struct hk_local_read_info *lr_info_in,
                   bool has_ia_in,
                   bool deferred_min_lod_in,
-                  bool min_lod_lowered_in,
+                  uint32_t min_lod_candidate_mask_in,
+                  uint32_t min_lod_emulated_mask_in,
                   bool deferred_sparse_bda_in,
                   bool sparse_bda_lowered_in,
                   enum hk_twin_kind twin_kind,
@@ -18750,22 +18765,30 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    if (pack_loop_bound && pack_loop_bound->valid)
       local_pack_lb = *pack_loop_bound;
    bool deferred_min_lod = deferred_min_lod_in;
-   bool min_lod_emulating = min_lod_lowered_in;
+   uint32_t min_lod_candidate_mask = min_lod_candidate_mask_in;
+   uint32_t min_lod_emulated_mask = min_lod_emulated_mask_in;
    bool deferred_sparse_bda = deferred_sparse_bda_in;
    bool sparse_bda_guarded = sparse_bda_lowered_in;
    bool can_post_lower = can_post_lower_in;
    if (!twin_of && !nir->info.io_lowered &&
        !deferred_min_lod_in && !deferred_sparse_bda_in) {
-      const bool want_lazy_min_lod =
+      const uint32_t cand_mask =
          !twin_of &&
          hk_lazy_min_lod_enabled(dev, nir, features, info->set_layout_count,
-                                 info->set_layouts) &&
-         hk_nir_needs_image_view_min_lod(nir);
-      if (want_lazy_min_lod) {
-         if (p_atomic_read(&hk_device_physical(dev)->min_lod_emulation))
-            min_lod_emulating = true;
-         else
+                                 info->set_layouts)
+            ? hk_nir_min_lod_candidate_mask(nir)
+            : 0u;
+      if (cand_mask) {
+         const uint32_t dev_mask =
+            hk_physical_device_min_lod_mask(hk_device_physical(dev));
+         const uint32_t active = dev_mask & cand_mask;
+         min_lod_candidate_mask = cand_mask;
+         if (active == cand_mask) {
+            min_lod_emulated_mask = cand_mask;
+         } else {
             deferred_min_lod = true;
+            min_lod_emulated_mask = active;
+         }
       }
       const bool want_lazy_sparse_bda =
          !twin_of && hk_lazy_sparse_bda_enabled(dev, nir) &&
@@ -18794,7 +18817,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                if (deferred_sparse_bda)
                   hk_lower_nir_post_sparse(dev, lr_nir, info->robustness, false);
                if (deferred_min_lod || deferred_sparse_bda)
-                  hk_lower_nir_post_tex(dev, lr_nir, info->robustness, false,
+                  hk_lower_nir_post_tex(dev, lr_nir, info->robustness,
+                                        deferred_min_lod ? min_lod_emulated_mask
+                                                         : 0u,
                                         !deferred_sparse_bda, lr_can_post_lower);
                NIR_PASS(_, lr_nir, hk_nir_widen_16bit_varyings,
                         HK_NIR_WIDEN_16BIT_INPUTS);
@@ -18838,38 +18863,59 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       need_post_tex = true;
    }
 
-   /* Defer image-view minLod emulation until the physical device creates an
-    * image view with minLod > baseMipLevel (hk_image_view_init). Until then,
-    * serialize the post-descriptor / pre-texture-lowering NIR to compile the
-    * minLod-emulating twin from, and finish texture lowering without minLod. */
+   /* Defer image-view minLod emulation per (dim, type) class until the
+    * physical device creates a matching view with minLod > baseMipLevel
+    * (hk_image_view_init). While any candidate class remains un-emulated,
+    * serialize the post-descriptor / pre-texture-lowering NIR to compile (or
+    * refresh) the minLod-emulating twin from, and lower only active classes. */
    void *min_lod_nir = NULL;
    size_t min_lod_nir_size = 0;
    if (twin_of && twin_kind == HK_TWIN_MIN_LOD) {
+      const uint32_t post_cand = hk_nir_min_lod_candidate_mask(nir);
+      const uint32_t target = min_lod_emulated_mask & post_cand;
+      min_lod_candidate_mask = post_cand;
+      min_lod_emulated_mask = target;
+      if (post_cand && target != post_cand && twin_of->nir &&
+          twin_of->nir_size) {
+         min_lod_nir = malloc(twin_of->nir_size);
+         if (!min_lod_nir) {
+            free(sparse_bda_nir);
+            ralloc_free(lr_nir);
+            ralloc_free(nir);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         memcpy(min_lod_nir, twin_of->nir, twin_of->nir_size);
+         min_lod_nir_size = twin_of->nir_size;
+      }
       const bool min_lod_sparse_texel =
          !agx_chip_g17p_or_m5(dev->dev.chip) || sparse_bda_guarded ||
          hk_sparse_bda_guarded(dev);
-      can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, true,
+      can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, target,
                                              min_lod_sparse_texel, false);
-      min_lod_emulating = true;
    } else if (deferred_min_lod) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
-      if (!sparse_bda_nir && p_atomic_read(&pdev->min_lod_emulation)) {
-         can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, true,
-                                                lower_sparse_texel, can_post_lower);
-         min_lod_emulating = true;
-      } else {
+      const uint32_t post_cand = hk_nir_min_lod_candidate_mask(nir);
+      const uint32_t dev_mask =
+         lr_nir ? min_lod_emulated_mask
+                : hk_physical_device_min_lod_mask(pdev);
+      const uint32_t target = sparse_bda_nir ? 0u : (dev_mask & post_cand);
+      min_lod_candidate_mask = post_cand;
+      min_lod_emulated_mask = target;
+      if (post_cand && target != post_cand) {
          if (!hk_serialize_nested_nir(nir, &min_lod_nir, &min_lod_nir_size)) {
             free(sparse_bda_nir);
             ralloc_free(lr_nir);
             ralloc_free(nir);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
-         can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, false,
-                                                lower_sparse_texel, can_post_lower);
       }
+      can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, target,
+                                             lower_sparse_texel,
+                                             can_post_lower);
    } else if (need_post_tex) {
-      can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, false,
-                                             lower_sparse_texel, can_post_lower);
+      can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, 0u,
+                                             lower_sparse_texel,
+                                             can_post_lower);
    }
 
    /* A G17P fragment shader compiled without its mesh shader cannot know
@@ -19141,7 +19187,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
    obj->g17p_sample_variants = sample_variant_count;
    obj->border_emulating = border_emulating;
-   obj->min_lod_emulating = min_lod_emulating;
+   obj->min_lod_candidate_mask = min_lod_candidate_mask;
+   obj->min_lod_emulated_mask = min_lod_emulated_mask;
+   obj->min_lod_emulating = min_lod_emulated_mask != 0;
    obj->sparse_bda_guarded = sparse_bda_guarded;
    /* Mesh shaders decide with the pipeline state (hk_mesh_clip_m1_1()). */
    obj->clip_m1_1 = info->stage == MESA_SHADER_MESH
@@ -20146,7 +20194,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             allocator, NULL, NULL, false, false,
                                             false, NULL, false, false, bs_ptr,
                                             s2d_ptr, co_ptr, NULL, NULL, false,
-                                            false, false, false, false,
+                                            false, 0u, 0u, false, false,
                                             HK_TWIN_BORDER, false, NULL, false,
                                             shader_out);
    if (bs_cand.tiled_nir)
@@ -20184,6 +20232,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                 const struct hk_border_source *src,
                 const struct agx_m5_mesh_varyings *mesh_fs,
                 enum hk_twin_kind twin_kind, bool keep_border_emu,
+                uint32_t target_min_lod_mask,
                 const VkAllocationCallbacks *pAllocator,
                 struct hk_api_shader **built)
 {
@@ -20198,7 +20247,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                       obj->min_lod_source->nir_size,
                                       obj->vk.stage);
       if (nir)
-         hk_lower_nir_post_tex(dev, nir, &src->robustness, false,
+         hk_lower_nir_post_tex(dev, nir, &src->robustness,
+                               obj->min_lod_emulated_mask,
                                obj->sparse_bda_source == NULL, false);
    }
    if (!nir)
@@ -20225,9 +20275,12 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    const bool twin_deferred_min_lod =
       twin_kind == HK_TWIN_SPARSE_BDA &&
       (obj->min_lod_source != NULL || obj->sparse_bda_deferred_min_lod);
-   const bool twin_min_lod_lowered =
-      twin_kind != HK_TWIN_MIN_LOD && !twin_deferred_min_lod &&
-      obj->min_lod_emulating;
+   const uint32_t twin_min_lod_cand =
+      twin_deferred_min_lod ? 0u : obj->min_lod_candidate_mask;
+   const uint32_t twin_min_lod_emu =
+      twin_kind == HK_TWIN_MIN_LOD ? target_min_lod_mask
+      : twin_deferred_min_lod      ? 0u
+                                   : obj->min_lod_emulated_mask;
    const bool twin_sparse_bda_lowered =
       twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
@@ -20236,7 +20289,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
                                             twin_deferred_min_lod,
-                                            twin_min_lod_lowered, false,
+                                            twin_min_lod_cand,
+                                            twin_min_lod_emu, false,
                                             twin_sparse_bda_lowered, twin_kind,
                                             keep_border_emu, NULL, false, &shader);
    if (result == VK_SUCCESS) {
@@ -20311,6 +20365,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
                             const struct hk_border_source *src,
                             enum hk_twin_kind twin_kind,
                             bool keep_border_emu,
+                            uint32_t target_min_lod_mask,
                             cache_key out)
 {
    struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
@@ -20319,13 +20374,14 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
 
    const bool effective_border =
       obj->border_source != NULL ? keep_border_emu : obj->border_emulating;
-   const bool effective_min_lod =
-      twin_kind == HK_TWIN_MIN_LOD ? true : obj->min_lod_emulating;
+   const uint32_t effective_min_lod_mask =
+      twin_kind == HK_TWIN_MIN_LOD ? target_min_lod_mask
+                                   : obj->min_lod_emulated_mask;
    const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
    const uint8_t stage = (uint8_t)obj->vk.stage;
    const uint8_t flags =
       (effective_border ? (1u << 0) : 0u) |
-      (effective_min_lod ? (1u << 1) : 0u) |
+      (effective_min_lod_mask ? (1u << 1) : 0u) |
       (obj->sparse_bda_guarded ? (1u << 2) : 0u) |
       (hk_sparse_bda_guarded(dev) ? (1u << 3) : 0u) |
       (obj->sparse_bda_deferred_min_lod ? (1u << 4) : 0u) |
@@ -20348,12 +20404,14 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   static const char tag[] = "hk emulation twin v2";
+   static const char tag[] = "hk emulation twin v3";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
    _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
    _mesa_blake3_update(&ctx, &stage, sizeof(stage));
    _mesa_blake3_update(&ctx, &flags, sizeof(flags));
    _mesa_blake3_update(&ctx, &flags2, sizeof(flags2));
+   _mesa_blake3_update(&ctx, &effective_min_lod_mask,
+                       sizeof(effective_min_lod_mask));
    hk_hash_border_source(&ctx, src);
    if (src != obj->min_lod_source)
       hk_hash_border_source(&ctx, obj->min_lod_source);
@@ -20366,7 +20424,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
 static bool
 hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
                        uint32_t binary_version, mesa_shader_stage stage,
-                       bool want_border, bool want_min_lod,
+                       bool want_border, uint32_t want_min_lod_mask,
                        const VkAllocationCallbacks *pAllocator,
                        struct hk_api_shader **out)
 {
@@ -20388,13 +20446,17 @@ hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
 
    struct hk_api_shader *twin =
       container_of(vk_shader, struct hk_api_shader, vk);
-   const bool ok = !reader.overrun && reader.current == reader.end &&
-                   twin->vk.stage == stage &&
-                   (!want_border || !twin->border_source) &&
-                   (want_border || !twin->border_emulating) &&
-                   (!want_min_lod || (twin->min_lod_emulating &&
-                                      !twin->min_lod_source)) &&
-                   (want_min_lod || !twin->min_lod_emulating);
+   const bool ok =
+      !reader.overrun && reader.current == reader.end &&
+      twin->vk.stage == stage &&
+      (!want_border || !twin->border_source) &&
+      (want_border || !twin->border_emulating) &&
+      twin->min_lod_emulated_mask == want_min_lod_mask &&
+      (want_min_lod_mask
+          ? (twin->min_lod_emulating &&
+             ((twin->min_lod_candidate_mask & ~want_min_lod_mask) == 0) ==
+                (twin->min_lod_source == NULL))
+          : !twin->min_lod_emulating);
    if (!ok) {
       hk_api_shader_destroy(&dev->vk, &twin->vk, pAllocator);
       return false;
@@ -20425,28 +20487,32 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
                                  const struct hk_border_source *src,
                                  enum hk_twin_kind twin_kind,
                                  bool keep_border_emu,
+                                 uint32_t target_min_lod_mask,
                                  const VkAllocationCallbacks *pAllocator,
                                  struct hk_api_shader **out)
 {
    *out = NULL;
    const bool want_border =
       obj->border_source != NULL ? keep_border_emu : obj->border_emulating;
-   const bool want_min_lod =
-      twin_kind == HK_TWIN_MIN_LOD ? true : obj->min_lod_emulating;
+   const uint32_t want_min_lod_mask =
+      twin_kind == HK_TWIN_MIN_LOD ? target_min_lod_mask
+                                   : obj->min_lod_emulated_mask;
    const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
 
    cache_key key;
    const bool have_key = hk_emulation_twin_cache_key(
-      dev, obj, src, twin_kind, keep_border_emu, key);
+      dev, obj, src, twin_kind, keep_border_emu, target_min_lod_mask, key);
    if (have_key &&
        hk_emulation_twin_load(dev, key, binary_version, obj->vk.stage,
-                              want_border, want_min_lod, pAllocator, out)) {
+                              want_border, want_min_lod_mask, pAllocator,
+                              out)) {
       p_atomic_set(&(*out)->prelink_pending, 1);
       return VK_SUCCESS;
    }
 
    VkResult result = hk_compile_twin(dev, obj, src, NULL, twin_kind,
-                                     keep_border_emu, pAllocator, out);
+                                     keep_border_emu, target_min_lod_mask,
+                                     pAllocator, out);
    if (result == VK_SUCCESS) {
       if (have_key)
          hk_emulation_twin_store(dev, *out, key);
@@ -20459,21 +20525,22 @@ static struct hk_api_shader *
 hk_source_twin(struct hk_device *dev, struct hk_api_shader *obj,
                struct hk_border_source *src, enum hk_twin_kind twin_kind)
 {
-   struct hk_api_shader *twin = p_atomic_read(&src->twin);
+   struct hk_api_shader *twin = __atomic_load_n(&src->twin, __ATOMIC_ACQUIRE);
    if (twin)
       return twin;
 
    simple_mtx_lock(&src->lock);
    if (!src->twin) {
       const bool use_emulation_cache =
-         (src == obj->border_source && twin_kind == HK_TWIN_BORDER) ||
-         (src == obj->min_lod_source && twin_kind == HK_TWIN_MIN_LOD);
+         src == obj->border_source && twin_kind == HK_TWIN_BORDER;
       if (use_emulation_cache)
          hk_get_or_compile_emulation_twin(dev, obj, src, twin_kind, true,
-                                          NULL, &twin);
+                                          obj->min_lod_emulated_mask, NULL,
+                                          &twin);
       else
-         hk_compile_twin(dev, obj, src, NULL, twin_kind, true, NULL, &twin);
-      p_atomic_set(&src->twin, twin);
+         hk_compile_twin(dev, obj, src, NULL, twin_kind, true,
+                         obj->min_lod_emulated_mask, NULL, &twin);
+      __atomic_store_n(&src->twin, twin, __ATOMIC_RELEASE);
    }
    twin = src->twin;
    simple_mtx_unlock(&src->lock);
@@ -20489,7 +20556,51 @@ hk_border_twin(struct hk_device *dev, struct hk_api_shader *obj)
 struct hk_api_shader *
 hk_min_lod_twin(struct hk_device *dev, struct hk_api_shader *obj)
 {
-   return hk_source_twin(dev, obj, obj->min_lod_source, HK_TWIN_MIN_LOD);
+   struct hk_border_source *src = obj->min_lod_source;
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   const uint32_t active =
+      hk_physical_device_min_lod_mask(pdev) & obj->min_lod_candidate_mask;
+   if (!src || (active & ~obj->min_lod_emulated_mask) == 0)
+      return obj;
+
+   struct hk_api_shader *twin = __atomic_load_n(&src->twin, __ATOMIC_ACQUIRE);
+   if (twin && (active & ~twin->min_lod_emulated_mask) == 0)
+      return twin;
+
+   simple_mtx_lock(&src->lock);
+   const uint32_t target =
+      hk_physical_device_min_lod_mask(pdev) & obj->min_lod_candidate_mask;
+   twin = src->twin;
+   if ((target & ~obj->min_lod_emulated_mask) == 0) {
+      twin = obj;
+   } else if (!twin || (target & ~twin->min_lod_emulated_mask) != 0) {
+      struct hk_api_shader *built = NULL;
+      VkResult res = hk_get_or_compile_emulation_twin(
+         dev, obj, src, HK_TWIN_MIN_LOD, true, target, NULL, &built);
+      if (res == VK_SUCCESS && built) {
+         if (twin) {
+            struct hk_retired_twin *node = malloc(sizeof(*node));
+            if (node) {
+               node->shader = twin;
+               node->next = src->retired_twins;
+               src->retired_twins = node;
+            } else {
+               hk_api_shader_destroy(&dev->vk, &built->vk, NULL);
+               built = NULL;
+            }
+         }
+         if (built) {
+            __atomic_store_n(&src->twin, built, __ATOMIC_RELEASE);
+            twin = built;
+         } else {
+            twin = NULL;
+         }
+      } else {
+         twin = NULL;
+      }
+   }
+   simple_mtx_unlock(&src->lock);
+   return twin;
 }
 
 struct hk_api_shader *
@@ -20541,7 +20652,8 @@ hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
       memcpy(layout.primitive_comps, comps, sizeof(twin->comps));
       agx_gen1_mesh_record_layout(&layout);
       result = hk_compile_twin(dev, obj, src, &layout, HK_TWIN_BORDER, true,
-                               NULL, &twin->shader);
+                               obj->min_lod_emulated_mask, NULL,
+                               &twin->shader);
       if (result == VK_SUCCESS) {
          memcpy(twin->comps, comps, sizeof(twin->comps));
          twin->next = obj->mesh_twins;
@@ -21370,12 +21482,14 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    struct hk_pack_loop_bound pack_loop_bounds[shader_count];
    memset(pack_loop_bounds, 0, sizeof(pack_loop_bounds));
    bool deferred_min_lod[shader_count];
-   bool min_lod_lowered[shader_count];
+   uint32_t min_lod_candidate_mask[shader_count];
+   uint32_t min_lod_emulated_mask[shader_count];
    bool deferred_sparse_bda[shader_count];
    bool sparse_bda_lowered[shader_count];
    bool can_post_lower[shader_count];
    memset(deferred_min_lod, 0, sizeof(deferred_min_lod));
-   memset(min_lod_lowered, 0, sizeof(min_lod_lowered));
+   memset(min_lod_candidate_mask, 0, sizeof(min_lod_candidate_mask));
+   memset(min_lod_emulated_mask, 0, sizeof(min_lod_emulated_mask));
    memset(deferred_sparse_bda, 0, sizeof(deferred_sparse_bda));
    memset(sparse_bda_lowered, 0, sizeof(sparse_bda_lowered));
    memset(can_post_lower, 0, sizeof(can_post_lower));
@@ -21458,15 +21572,22 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
              !hk_maybe_build_2d_stencil(dev, nir, info, &s2d_cands[i]))
             hk_maybe_build_compute_opt(dev, nir, info, &co_cands[i]);
       }
-      const bool want_lazy_min_lod =
+      const uint32_t cand_mask =
          hk_lazy_min_lod_enabled(dev, nir, hk_features, info->set_layout_count,
-                                 info->set_layouts) &&
-         hk_nir_needs_image_view_min_lod(nir);
-      if (want_lazy_min_lod) {
-         if (p_atomic_read(&hk_device_physical(dev)->min_lod_emulation))
-            min_lod_lowered[i] = true;
-         else
+                                 info->set_layouts)
+            ? hk_nir_min_lod_candidate_mask(nir)
+            : 0u;
+      if (cand_mask) {
+         const uint32_t dev_mask =
+            hk_physical_device_min_lod_mask(hk_device_physical(dev));
+         const uint32_t active = dev_mask & cand_mask;
+         min_lod_candidate_mask[i] = cand_mask;
+         if (active == cand_mask) {
+            min_lod_emulated_mask[i] = cand_mask;
+         } else {
             deferred_min_lod[i] = true;
+            min_lod_emulated_mask[i] = active;
+         }
       }
       const bool want_lazy_sparse_bda =
          hk_lazy_sparse_bda_enabled(dev, nir) &&
@@ -21495,9 +21616,10 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                   hk_lower_nir_post_sparse(dev, lr_nirs[i], info->robustness,
                                            false);
                if (deferred_min_lod[i] || deferred_sparse_bda[i])
-                  hk_lower_nir_post_tex(dev, lr_nirs[i], info->robustness,
-                                        false, !deferred_sparse_bda[i],
-                                        lr_can_post_lower);
+                  hk_lower_nir_post_tex(
+                     dev, lr_nirs[i], info->robustness,
+                     deferred_min_lod[i] ? min_lod_emulated_mask[i] : 0u,
+                     !deferred_sparse_bda[i], lr_can_post_lower);
                NIR_PASS(_, lr_nirs[i], hk_nir_widen_16bit_varyings,
                         HK_NIR_WIDEN_16BIT_INPUTS);
                NIR_PASS(_, lr_nirs[i], nir_shader_intrinsics_pass,
@@ -21787,7 +21909,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                 s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
                                 co_cands[i].opt_nir ? &co_cands[i] : NULL,
                                 lr_nirs[i], &lr_infos[i], has_ias[i],
-                                deferred_min_lod[i], min_lod_lowered[i],
+                                deferred_min_lod[i], min_lod_candidate_mask[i],
+                                min_lod_emulated_mask[i],
                                 deferred_sparse_bda[i], sparse_bda_lowered[i],
                                 HK_TWIN_BORDER, false, &pack_loop_bounds[i],
                                 can_post_lower[i],
@@ -22745,6 +22868,12 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool has_sparse_bda_source = (variant_flags4 & 8) != 0;
    const bool sparse_bda_guarded = (variant_flags4 & 16) != 0;
    const bool has_sw_vs_source = (variant_flags4 & 32) != 0;
+   uint32_t min_lod_candidate_mask = 0;
+   uint32_t min_lod_emulated_mask = 0;
+   if (has_min_lod_source || min_lod_emulating) {
+      min_lod_candidate_mask = blob_read_uint32(blob);
+      min_lod_emulated_mask = blob_read_uint32(blob);
+   }
    /* Graphics, compute, task and mesh stages. */
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
        (has_sw_vs_source &&
@@ -22755,7 +22884,13 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
         !agx_chip_g17p_or_m5(dev->dev.chip)) ||
        (has_sparse_bda_source && sparse_bda_guarded) ||
        (has_border_source && border_emulating) ||
-       (has_min_lod_source && min_lod_emulating) ||
+       ((min_lod_candidate_mask & ~HK_MIN_LOD_ALL_MASK) != 0) ||
+       ((min_lod_emulated_mask & ~min_lod_candidate_mask) != 0) ||
+       (min_lod_emulating != (min_lod_emulated_mask != 0)) ||
+       (has_min_lod_source &&
+        (min_lod_candidate_mask & ~min_lod_emulated_mask) == 0) ||
+       (!has_min_lod_source && min_lod_emulating &&
+        min_lod_emulated_mask != min_lod_candidate_mask) ||
        (has_mesh_source &&
         (stage != MESA_SHADER_FRAGMENT || !agx_chip_gen1_mesh(dev->dev.chip))) ||
        (has_im2col_vec4 && !has_identity_copy4) ||
@@ -22801,6 +22936,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
     * across every transition. */
    bool promote_border = false;
    bool promote_min_lod = false;
+   uint32_t promote_min_lod_mask = min_lod_emulated_mask;
    if (emu_mode == HK_DESER_EMU_PROMOTE) {
       const bool border_emu =
          p_atomic_read(&hk_device_physical(dev)->border_emulation) != 0;
@@ -22808,11 +22944,14 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
       promote_border = has_border_source && border_emu;
 
-      const bool min_lod_emu =
-         p_atomic_read(&hk_device_physical(dev)->min_lod_emulation) != 0;
-      if (min_lod_emulating && !min_lod_emu)
+      const uint32_t dev_min_lod_mask =
+         hk_physical_device_min_lod_mask(hk_device_physical(dev));
+      if ((min_lod_emulated_mask & ~dev_min_lod_mask) != 0)
          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-      promote_min_lod = has_min_lod_source && min_lod_emu;
+      promote_min_lod_mask = dev_min_lod_mask & min_lod_candidate_mask;
+      promote_min_lod =
+         has_min_lod_source &&
+         ((promote_min_lod_mask & ~min_lod_emulated_mask) != 0);
    }
 
    if (sparse_bda_guarded && !hk_sparse_bda_guarded(dev))
@@ -22842,7 +22981,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    obj->g17p_sample_variants = sample_variant_count;
    obj->border_emulating = border_emulating;
-   obj->min_lod_emulating = min_lod_emulating;
+   obj->min_lod_candidate_mask = min_lod_candidate_mask;
+   obj->min_lod_emulated_mask = min_lod_emulated_mask;
+   obj->min_lod_emulating = min_lod_emulated_mask != 0;
    obj->sparse_bda_guarded = sparse_bda_guarded;
    obj->clip_m1_1 = clip_z;
 
@@ -23304,9 +23445,12 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       const struct hk_border_source *src =
          promote_min_lod ? obj->min_lod_source : obj->border_source;
       const bool keep_border_emu = promote_border || obj->border_emulating;
+      const uint32_t target_min_lod_mask =
+         promote_min_lod ? promote_min_lod_mask : obj->min_lod_emulated_mask;
       struct hk_api_shader *promoted = NULL;
       VkResult promote_res = hk_get_or_compile_emulation_twin(
-         dev, obj, src, twin_kind, keep_border_emu, out_alloc, &promoted);
+         dev, obj, src, twin_kind, keep_border_emu, target_min_lod_mask,
+         out_alloc, &promoted);
       hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
       if (promote_res != VK_SUCCESS)
          return promote_res;
@@ -23343,6 +23487,7 @@ hk_border_source_clone(const struct hk_border_source *from)
    *src = *from;
    src->nir = nir;
    src->twin = NULL;
+   src->retired_twins = NULL;
    simple_mtx_init(&src->lock, mtx_plain);
    return src;
 }
@@ -23358,9 +23503,12 @@ hk_api_shader_matches_emulation(const struct hk_device *dev,
        (obj->border_source && border_emu))
       return false;
 
-   const bool min_lod_emu = p_atomic_read(&pdev->min_lod_emulation) != 0;
-   if ((obj->min_lod_emulating && !min_lod_emu) ||
-       (obj->min_lod_source && min_lod_emu))
+   const uint32_t dev_min_lod_mask = hk_physical_device_min_lod_mask(pdev);
+   if ((obj->min_lod_emulated_mask & ~dev_min_lod_mask) != 0)
+      return false;
+   if (obj->min_lod_source &&
+       ((dev_min_lod_mask & obj->min_lod_candidate_mask) &
+        ~obj->min_lod_emulated_mask) != 0)
       return false;
 
    if (obj->sparse_bda_guarded &&
@@ -23459,6 +23607,8 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
          obj->any_variant_combined_sampler = true;
    }
    obj->border_emulating = src_obj->border_emulating;
+   obj->min_lod_candidate_mask = src_obj->min_lod_candidate_mask;
+   obj->min_lod_emulated_mask = src_obj->min_lod_emulated_mask;
    obj->min_lod_emulating = src_obj->min_lod_emulating;
    obj->sparse_bda_guarded = src_obj->sparse_bda_guarded;
    obj->clip_m1_1 = src_obj->clip_m1_1;
@@ -23928,6 +24078,10 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
                              (obj->sparse_bda_source ? 8 : 0) |
                              (obj->sparse_bda_guarded ? 16 : 0) |
                              (obj->sw_vs_source ? 32 : 0));
+   if (obj->min_lod_source || obj->min_lod_emulating) {
+      blob_write_uint32(blob, obj->min_lod_candidate_mask);
+      blob_write_uint32(blob, obj->min_lod_emulated_mask);
+   }
    if (obj->compute_pair) {
       hk_compute_pair_info_serialize(blob, obj->compute_pair);
       if (!hk_write_compute_pair_producer(blob, obj->compute_pair_producer))

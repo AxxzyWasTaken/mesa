@@ -45,6 +45,9 @@ struct agx_texture_lower_options {
     * saturate wide layer, LOD and sample indices before 16-bit narrowing and
     * validate nonzero LODs and multisample indices against the view. */
    bool hw_txf_bounds;
+   /* Set by lower_regular_texture when a post-fetch zero-OOB bcsel was fused
+    * into g17p_txf_oob, so lower_texture() cleans up the dead bcsel. */
+   bool fused_txf_oob;
    /* Offset between a sparse resource's read/write mapping and its read-only
     * alias; see agx_device::sparse_ro_offset.  The residency map is indexed
     * from the primary mapping, so a descriptor that addresses the alias has
@@ -484,9 +487,9 @@ has_nonzero_lod(nir_tex_instr *tex)
  * descriptor records as a constant-one alpha swizzle.
  */
 static nir_def *
-g17p_robust_oob_value(nir_builder *b, nir_def *texture_descriptor,
-                      nir_alu_type dest_type, unsigned num_components,
-                      unsigned bit_size)
+g17p_robust_oob_value_ex(nir_builder *b, nir_def *texture_descriptor,
+                         nir_alu_type dest_type, unsigned num_components,
+                         unsigned bit_size, nir_def *zero_oob)
 {
    nir_def *zero = nir_imm_zero(b, num_components, bit_size);
    if (num_components != 4)
@@ -496,8 +499,77 @@ g17p_robust_oob_value(nir_builder *b, nir_def *texture_descriptor,
                      ? nir_imm_floatN_t(b, 1.0, bit_size)
                      : nir_imm_intN_t(b, 1, bit_size);
    nir_def *alpha_one = libagx_image_oob_alpha_one_gen9(b, texture_descriptor);
+   if (zero_oob)
+      alpha_one = nir_iand(b, alpha_one, nir_inot(b, zero_oob));
    return nir_vector_insert_imm(
       b, zero, nir_bcsel(b, alpha_one, one, nir_channel(b, zero, 3)), 3);
+}
+
+static nir_def *
+g17p_robust_oob_value(nir_builder *b, nir_def *texture_descriptor,
+                      nir_alu_type dest_type, unsigned num_components,
+                      unsigned bit_size)
+{
+   return g17p_robust_oob_value_ex(b, texture_descriptor, dest_type,
+                                   num_components, bit_size, NULL);
+}
+
+/* Match a sole-use same-block bcsel(zero_oob, 0, tex) after a texel fetch,
+ * such as hk_nir_lower_image_view_min_lod's integer minLod guard, whose
+ * scalar bool predicate already dominates tex. Fusing zero_oob into
+ * g17p_txf_oob avoids emitting a second 4-channel bcsel after the fetch while
+ * preserving all-zero results (including alpha=0) whenever zero_oob is true. */
+static nir_alu_instr *
+match_txf_zero_oob_bcsel(nir_tex_instr *tex)
+{
+   if (!list_is_singular(&tex->def.uses))
+      return NULL;
+
+   nir_src *use = list_first_entry(&tex->def.uses, nir_src, use_link);
+   if (nir_src_is_if(use))
+      return NULL;
+   nir_instr *parent = nir_src_use_instr(use);
+   if (parent->type != nir_instr_type_alu ||
+       parent->block != tex->instr.block)
+      return NULL;
+
+   nir_alu_instr *alu = nir_instr_as_alu(parent);
+   if (alu->op != nir_op_bcsel ||
+       alu->def.num_components != tex->def.num_components ||
+       alu->def.bit_size != tex->def.bit_size)
+      return NULL;
+
+   if (alu->src[0].src.ssa->bit_size != 1 ||
+       alu->src[0].src.ssa->num_components != 1)
+      return NULL;
+   if (alu->src[2].src.ssa != &tex->def)
+      return NULL;
+   for (unsigned c = 0; c < alu->def.num_components; ++c) {
+      if (alu->src[0].swizzle[c] != 0 || alu->src[2].swizzle[c] != c)
+         return NULL;
+   }
+
+   nir_const_value *zero = nir_src_as_const_value(alu->src[1].src);
+   if (!zero)
+      return NULL;
+   for (unsigned c = 0; c < alu->def.num_components; ++c) {
+      if (nir_const_value_as_uint(zero[alu->src[1].swizzle[c]],
+                                  alu->def.bit_size) != 0)
+         return NULL;
+   }
+
+   nir_instr *cond_instr = nir_def_instr(alu->src[0].src.ssa);
+   if (cond_instr->block == tex->instr.block) {
+      for (nir_instr *it = &tex->instr; it && it != &alu->instr;
+           it = nir_instr_next(it)) {
+         if (it == cond_instr)
+            return NULL;
+      }
+      if (cond_instr == &alu->instr)
+         return NULL;
+   }
+
+   return alu;
 }
 
 static bool
@@ -1171,6 +1243,10 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
    /* Apply txf workaround, see libagx_lower_txf_robustness */
    bool is_txf = ((tex->op == nir_texop_txf) || (tex->op == nir_texop_txf_ms));
    nir_def *g17p_txf_oob = NULL;
+   nir_alu_instr *g17p_txf_zero_oob_alu =
+      is_txf ? match_txf_zero_oob_bcsel(tex) : NULL;
+   nir_def *g17p_txf_zero_oob =
+      g17p_txf_zero_oob_alu ? g17p_txf_zero_oob_alu->src[0].src.ssa : NULL;
 
    /* G17P's raw integer fetch is memory-safe but does not return the Vulkan
     * robustness value for every out-of-view coordinate. Without image
@@ -1223,8 +1299,16 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
             b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
          g17p_txf_oob =
             nir_ior(b, g17p_txf_oob, nir_uge(b, lod, levels));
+         if (g17p_txf_zero_oob)
+            g17p_txf_oob = g17p_txf_oob
+               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
+               : g17p_txf_zero_oob;
          nir_src_rewrite(lod_src,
                          nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
+      } else if (g17p_txf_zero_oob) {
+         g17p_txf_oob = g17p_txf_oob
+               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
+               : g17p_txf_zero_oob;
       }
 
       coord = nir_bcsel(b, g17p_txf_oob,
@@ -1247,6 +1331,10 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
       nir_def *levels = nir_build_texture_query(
          b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
       g17p_txf_oob = nir_uge(b, lod, levels);
+      if (g17p_txf_zero_oob)
+         g17p_txf_oob = g17p_txf_oob
+               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
+               : g17p_txf_zero_oob;
       nir_src_rewrite(lod_src,
                       nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
    } else if (hw_txf_bounds && tex->op == nir_texop_txf_ms && ms_idx &&
@@ -1259,6 +1347,10 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
       nir_def *samples = nir_build_texture_query(
          b, tex, nir_texop_texture_samples, 1, nir_type_int32, false, false);
       g17p_txf_oob = nir_uge(b, sample, samples);
+      if (g17p_txf_zero_oob)
+         g17p_txf_oob = g17p_txf_oob
+               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
+               : g17p_txf_zero_oob;
       ms_idx = nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0, 16), ms_idx);
    }
 
@@ -1631,12 +1723,18 @@ offset_lowered:
 
    if (g17p_txf_oob) {
       b->cursor = nir_before_instr(instr);
-      nir_def *oob_value = g17p_robust_oob_value(
+      nir_def *oob_value = g17p_robust_oob_value_ex(
          b, texture_descriptor_ptr(b, tex), tex->dest_type,
-         tex->def.num_components, tex->def.bit_size);
+         tex->def.num_components, tex->def.bit_size, g17p_txf_zero_oob);
       b->cursor = nir_after_instr(instr);
       nir_def *robust = nir_bcsel(b, g17p_txf_oob, oob_value, &tex->def);
-      nir_def_rewrite_uses_after(&tex->def, robust);
+      if (g17p_txf_zero_oob_alu) {
+         nir_def_rewrite_uses(&g17p_txf_zero_oob_alu->def, robust);
+         if (options)
+            ((struct agx_texture_lower_options *)options)->fused_txf_oob = true;
+      } else {
+         nir_def_rewrite_uses_after(&tex->def, robust);
+      }
    }
 
    return true;
@@ -2861,7 +2959,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
       generation ? (enum agx_descriptor_generation)generation
                  : AGX_DESCRIPTOR_GENERATION_7;
    const bool gen9 = descriptor_generation == AGX_DESCRIPTOR_GENERATION_9;
-   const struct agx_texture_lower_options options = {
+   struct agx_texture_lower_options options = {
       .descriptor_generation = descriptor_generation,
       .gen9 = gen9,
       .gen10 = descriptor_generation == AGX_DESCRIPTOR_GENERATION_10,
@@ -2950,6 +3048,8 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    NIR_PASS(progress, s, lower_buffer_format_groups, &options);
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_regular_texture,
             nir_metadata_none, (void *)&options);
+   if (options.fused_txf_oob)
+      NIR_PASS(_, s, nir_opt_dce);
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_tex_crawl,
             nir_metadata_control_flow, (void *)&options);
 

@@ -64,6 +64,11 @@ bool hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
                            uint32_t mip_level, uint32_t base_layer,
                            struct hk_native_pbe_descriptor *out);
 
+uint32_t hk_image_view_min_lod_class_mask(VkImageViewType view_type,
+                                          VkFormat format,
+                                          VkImageAspectFlags aspects,
+                                          uint32_t samples);
+
 static inline uint32_t
 hk_compute_border_swizzle_word(const VkComponentMapping *swizzle)
 {
