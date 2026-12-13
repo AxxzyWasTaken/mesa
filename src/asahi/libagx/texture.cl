@@ -273,6 +273,47 @@ libagx_bound_image_texel_address(uint4 base, uint4 layout, uint4 coord,
    return address + offset;
 }
 
+/* Validate that a Gen9/Gen10 PBE descriptor describes an uncompressed,
+ * non-extended, non-interchange image whose texel blocksize matches the
+ * shader's bytes_per_sample_B.  Software-lowered image atomics and coherent
+ * memory-path image accesses multiply the tiled pixel index by the shader's
+ * bytes_per_sample_B; if a view with a smaller format (e.g. R8/R16), a null
+ * PBE (AGX_CHANNELS_R8), or a sampled-only/zeroed slot is bound, addressing
+ * through the PBE would stretch 2x-8x past the image BO into adjacent GPU
+ * allocations.
+ *
+ * Gen9 and Gen10 PBE descriptors share bit positions for Layout [5:4],
+ * Channels [12:6], and Extended [127].
+ */
+bool
+libagx_pbe_atomic_valid_gen9(constant const struct agx_pbe_gen9_packed *ptr,
+                             uint bytes_per_sample_B)
+{
+   const uint w0 = ptr->opaque[0];
+   const uint layout = (w0 >> 4) & 0x3u;
+   const uint channels = (w0 >> 6) & 0x7fu;
+   const bool extended = (ptr->opaque[3] & (1u << 31)) != 0;
+
+   if (extended || layout == AGX_LAYOUT_INTERCHANGE)
+      return false;
+
+   if (bytes_per_sample_B == 4)
+      return channels >= AGX_CHANNELS_R32 &&
+             channels <= AGX_CHANNELS_R8G8B8A8;
+   if (bytes_per_sample_B == 8)
+      return channels == AGX_CHANNELS_R32G32 ||
+             channels == AGX_CHANNELS_R16G16B16A16;
+   if (bytes_per_sample_B == 16)
+      return channels == AGX_CHANNELS_R32G32B32A32;
+   if (bytes_per_sample_B == 2)
+      return channels >= AGX_CHANNELS_R16 &&
+             channels <= AGX_CHANNELS_R5G5B5A1;
+   if (bytes_per_sample_B == 1)
+      return channels == AGX_CHANNELS_R8 &&
+             (ptr->opaque[2] != 0 || (ptr->opaque[3] & 0xfffu) != 0);
+   return false;
+}
+
 uint64_t
 libagx_image_texel_address_gen9(
    constant const struct agx_pbe_gen9_packed *ptr,
@@ -467,7 +508,7 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
     * into the preamble instead of splitting control flow around each texel
     * fetch. Every field read below lies in the same 32-byte descriptor.
     */
-   const bool is_null = d.address == AGX_ZERO_PAGE_ADDRESS;
+   const bool is_null = (d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -509,7 +550,7 @@ libagx_texture_samples_gen9(constant struct agx_texture_gen9_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
    /* As above */
-   return d.address == AGX_ZERO_PAGE_ADDRESS ? 0u : (2u << d.samples);
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS)) ? 0u : (2u << d.samples);
 }
 
 /* Gen10 widens the dimensions and moves the sample field. Decode the
@@ -525,7 +566,7 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
     */
-   const bool is_null = d.address == AGX_ZERO_PAGE_ADDRESS;
+   const bool is_null = (d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -572,7 +613,7 @@ libagx_texture_samples_gen10(constant struct agx_texture_gen10_packed *ptr)
       d.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
       d.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
    const uint samples = multisampled ? (2u << d.samples) : 1u;
-   return d.address == AGX_ZERO_PAGE_ADDRESS ? 0u : samples;
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS)) ? 0u : samples;
 }
 
 uint
@@ -580,7 +621,7 @@ libagx_texture_levels_gen10(constant struct agx_texture_gen10_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
 
-   return d.address == AGX_ZERO_PAGE_ADDRESS
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS))
              ? 0u
              : ((d.last_level - d.first_level) + 1u);
 }
@@ -601,7 +642,7 @@ libagx_texture_levels_gen9(constant struct agx_texture_gen9_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
-   return d.address == AGX_ZERO_PAGE_ADDRESS
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS))
              ? 0u
              : ((d.last_level - d.first_level) + 1u);
 }

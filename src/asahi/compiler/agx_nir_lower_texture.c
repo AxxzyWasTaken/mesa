@@ -1695,6 +1695,63 @@ txs_for_image(nir_builder *b, nir_intrinsic_instr *intr,
    return res;
 }
 
+static bool
+lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
+                                 UNUSED void *data)
+{
+   bool swap;
+   if (intr->intrinsic == nir_intrinsic_bindless_image_atomic)
+      swap = false;
+   else if (intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap)
+      swap = true;
+   else
+      return false;
+
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   if (dim == GLSL_SAMPLER_DIM_BUF)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   const nir_atomic_op atomic_op = nir_intrinsic_atomic_op(intr);
+   enum pipe_format format = nir_intrinsic_format(intr);
+   const unsigned num_comps = intr->def.num_components;
+   const unsigned bit_size = intr->def.bit_size;
+
+   if (format == PIPE_FORMAT_NONE) {
+      nir_alu_type type_ = nir_atomic_op_type(atomic_op);
+      enum util_format_type format_type =
+         type_ == nir_type_float ? UTIL_FORMAT_TYPE_FLOAT :
+         type_ == nir_type_int   ? UTIL_FORMAT_TYPE_SIGNED :
+                                   UTIL_FORMAT_TYPE_UNSIGNED;
+      format = util_format_get_array(format_type, bit_size, num_comps, false,
+                                     type_ != nir_type_float);
+   }
+
+   const unsigned blocksize_B = util_format_get_blocksize(format);
+   nir_def *desc_address = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
+   nir_def *valid =
+      libagx_pbe_atomic_valid_gen9(b, desc_address, nir_imm_int(b, blocksize_B));
+   nir_def *zero = nir_imm_zero(b, num_comps, bit_size);
+
+   nir_push_if(b, valid);
+   nir_def *address = nir_bindless_image_texel_address(
+      b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+      .image_dim = dim, .image_array = nir_intrinsic_image_array(intr),
+      .format = format, .access = nir_intrinsic_access(intr));
+   nir_def *global =
+      swap ? nir_global_atomic_swap(b, bit_size, address, intr->src[3].ssa,
+                                    intr->src[4].ssa, .atomic_op = atomic_op,
+                                    .access = nir_intrinsic_access(intr))
+           : nir_global_atomic(b, bit_size, address, intr->src[3].ssa,
+                               .atomic_op = atomic_op,
+                               .access = nir_intrinsic_access(intr));
+   nir_pop_if(b, NULL);
+
+   b->shader->info.use_lowered_image_to_global = true;
+   nir_def_replace(&intr->def, nir_if_phi(b, global, zero));
+   return true;
+}
+
 static nir_def *
 image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
                     bool return_index,
@@ -2835,6 +2892,11 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, fence_image,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, fence_image_atomics, is_image_atomic);
+
+   if (gen9 || options.gen10) {
+      NIR_PASS(progress, s, nir_shader_intrinsics_pass,
+               lower_agx3_bindless_image_atomic, nir_metadata_none, NULL);
+   }
 
    NIR_PASS(progress, s, nir_lower_image_atomics_to_global, NULL, NULL);
 
