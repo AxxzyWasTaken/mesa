@@ -142,6 +142,9 @@ bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops_for_encoding(struct nir_shader *shader,
                                               enum agx_isa_encoding encoding);
+bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
+                                    enum agx_isa_encoding encoding,
+                                    bool aggressive);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
