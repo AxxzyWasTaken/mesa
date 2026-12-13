@@ -24158,7 +24158,11 @@ hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
 
    const bool need_vs = vs && p_atomic_read(&vs->prelink_pending);
    const bool need_fs = fs && p_atomic_read(&fs->prelink_pending);
-   if (!need_vs && !need_fs)
+   /* Replay may reuse the main shader across multiple output states.
+    * Compile the requested links even when there was no shader promotion.
+    */
+   const bool replay_fs = fs && HK_PERF(dev, PRELINKFS);
+   if (!need_vs && !need_fs && !replay_fs)
       return;
 
    if ((vk_graphics_pipeline_create_flags(info) &
@@ -24167,7 +24171,8 @@ hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
       return;
 
    const bool prelink_vs = need_vs && p_atomic_xchg(&vs->prelink_pending, 0);
-   const bool prelink_fs = need_fs && p_atomic_xchg(&fs->prelink_pending, 0);
+   const bool prelink_fs =
+      (need_fs && p_atomic_xchg(&fs->prelink_pending, 0)) || replay_fs;
    if (!prelink_vs && !prelink_fs)
       return;
 

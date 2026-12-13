@@ -2101,6 +2101,9 @@ hk_codegen_env_hash(void)
          continue;
       const char *eq = strchr(*e, '=');
       const size_t name_len = eq ? (size_t)(eq - *e) : strlen(*e);
+      /* Offline prelinking only requests additional normal link keys. */
+      if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
+         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);

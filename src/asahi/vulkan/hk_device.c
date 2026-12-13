@@ -103,6 +103,17 @@ static const struct debug_named_value hk_perf_options[] = {
     "Force the full CDM barrier word on every chip"},
    DEBUG_NAMED_VALUE_END
 };
+
+/* These options select extra entries to populate, never different code
+ * for an existing cache key. Keep them separate from BRL_PERFTEST.
+ */
+static const struct debug_named_value hk_prelink_options[] = {
+   {"fragment", HK_PERF_PRELINKFS,
+    "Prelink static fragment state on pipeline cache hits during replay"},
+   {"unusedr8", HK_PERF_PRELINKR8,
+    "Also prelink masked unused color slots with R8 UNORM during replay"},
+   DEBUG_NAMED_VALUE_END
+};
 /* clang-format on */
 
 /*
@@ -1186,6 +1197,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    const char *perftest_env =
       os_get_option("BRL_PERFTEST") != NULL ? "BRL_PERFTEST" : "HK_PERFTEST";
    dev->perftest = debug_get_flags_option(perftest_env, hk_perf_options, 0);
+   dev->perftest |= debug_get_flags_option("BRL_PRELINK", hk_prelink_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
