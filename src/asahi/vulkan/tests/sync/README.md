@@ -114,7 +114,9 @@ fails stays visible. Names that are not in the suite are rejected.
 
 Runner exit status: 0 when everything passed, skipped or failed as
 expected; 1 on a failure or `XPASS`; 2 on a harness error or bad input; 77
-when everything was skipped.
+when everything was skipped. If a result cannot be written or flushed,
+the runner stops, reports the output error on stderr and exits 2. A reader
+may still close the pipe early with `--list`, which runs no tests.
 
 ## Cross-process pressure
 

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -349,6 +350,43 @@ class RunnerTest(unittest.TestCase):
         path.write_text(json.dumps({"passs": "typo"}), encoding="utf-8")
         with self.assertRaisesRegex(runner.HarnessError, "unknown cases: passs"):
             runner.load_xfails(path, cases)
+
+    def test_closed_result_pipe(self):
+        _, path = self.load([self.leaf("fail", "fail")])
+        command = [
+            sys.executable, runner.__file__, "--bindir", str(self.bindir),
+            "--cases", str(path),
+        ]
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as output:
+            for args, code in [
+                ([], 2),
+                (["--list"], 0),
+                (["unknown"], 2),
+                (["--list", "--cases", str(self.root / "missing.json")], 2),
+            ]:
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        command + args, stdout=output, stderr=subprocess.PIPE,
+                        text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, code)
+                    self.assertNotIn("Traceback", result.stderr)
+                    if code:
+                        self.assertIn("cannot write JSON results", result.stderr)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_full_results_file(self):
+        _, path = self.load([self.leaf("pass", "pass")])
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            code = runner.main(
+                ["--bindir", str(self.bindir), "--cases", str(path),
+                 "--jsonl", "/dev/full"]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("cannot write JSON results", errors.getvalue())
 
     def test_main_emits_json_lines(self):
         cases, path = self.load([self.leaf("pass", "pass")])
