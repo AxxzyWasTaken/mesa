@@ -2509,6 +2509,29 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          }
       }
 
+      /* A plane with a GPU address of its own can be written through that
+       * alternate address (regardless of image usage), and a storage image
+       * lets any compute shader write its BO byte range
+       * (struct hk_memory_shader_reach). Only tracked on devices where zclear
+       * load elision is enabled. */
+      if (hk_zclear_device_enabled(dev)) {
+         const bool storage_usage =
+            ((image->vk.usage | image->vk.stencil_usage) &
+             VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+            const struct hk_image_plane *p = &image->planes[plane];
+            if (p->mem != mem)
+               continue;
+            if (p->va) {
+               hk_device_memory_note_binding(mem, 0, 0, true);
+            } else if (storage_usage) {
+               hk_device_memory_note_binding(
+                  mem, p->bo_offset_B, p->bo_offset_B + p->layout.size_B,
+                  false);
+            }
+         }
+      }
+
       const VkBindMemoryStatusKHR *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
       if (status != NULL && status->pResult != NULL)

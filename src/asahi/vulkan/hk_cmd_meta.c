@@ -9940,6 +9940,12 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
 
+   /* Folded into the pass before it or not, the resolve is recorded here. */
+   {
+      VK_FROM_HANDLE(hk_image, dst, pResolveImageInfo->dstImage);
+      hk_zclear_write_image(cmd, dst);
+   }
+
    if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
       return;
 
