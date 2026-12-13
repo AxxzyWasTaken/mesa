@@ -562,6 +562,7 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_NORMFLT_AGX3:
    case AGX_OPCODE_PACK_RGB10A2_AGX3:
    case AGX_OPCODE_UNPACK_RGB10A2_AGX3:
+   case AGX_OPCODE_BITTEST_SELECT_AGX3:
       break;
    default:
       return false;
@@ -659,7 +660,7 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
 }
 
 #define AGX_REMAT_TREE_MAX_ALU   4
-#define AGX_REPEAT_DAG_MAX       8
+#define AGX_REPEAT_DAG_MAX       14
 #define AGX_REPEAT_DAG_MAX_LOADS 3
 
 struct repeat_plan {
@@ -4537,8 +4538,18 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          }
       }
 
-      if (can_remat(ctx, I))
+      if (can_remat(ctx, I)) {
          remat[I->dest[0].value] = I;
+      } else if (I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && I->nr_srcs == 1 &&
+                 I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+                 I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+                 !I->src[0].abs && !I->src[0].neg &&
+                 I->src[0].size == I->dest[0].size &&
+                 agx_channels(I->src[0]) == agx_channels(I->dest[0]) &&
+                 !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
+                 !I->agx3_tex_coord_start && remat[I->src[0].value]) {
+         remat[I->dest[0].value] = remat[I->src[0].value];
+      }
 
       if (is_uniform_mov(I) && agx_channels(I->dest[0]) > 1)
          uniform_vec[I->dest[0].value] = I;
