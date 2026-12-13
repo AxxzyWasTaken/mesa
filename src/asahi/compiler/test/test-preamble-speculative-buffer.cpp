@@ -106,7 +106,7 @@ TEST(PreambleSpeculativeBuffer, UnknownDescriptorStays)
 
 TEST(PreambleSpeculativeBuffer, StaysWhenStorageIsTaken)
 {
-   speculative_result r = run_speculative(VALID_DESCRIPTOR, 3, 478);
+   speculative_result r = run_speculative(VALID_DESCRIPTOR, 3, 510);
    EXPECT_EQ(r.main_loads, 1u);
    EXPECT_EQ(r.guarded, 0u);
    EXPECT_FALSE(r.main_speculatable);

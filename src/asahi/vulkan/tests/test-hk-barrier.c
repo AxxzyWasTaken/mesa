@@ -1181,6 +1181,113 @@ test_compute_stream_ssbo(void)
          hk_dependency_is_compute_stream_ssbo(&dep), 0);
 }
 
+static void
+test_deferrable_xfer_visibility(void)
+{
+   VkImageMemoryBarrier2 xfer_to_frag = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &xfer_to_frag,
+   };
+   check("COPY/TRANSFER_WRITE -> ALL_GRAPHICS|COMPUTE/SHADER_READ must defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 1);
+
+   /* Batched with an empty-source UNDEFINED -> TRANSFER_DST transition. */
+   VkImageMemoryBarrier2 batch[2] = {
+      xfer_to_frag,
+      {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      },
+   };
+   VkDependencyInfo batch_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 2,
+      .pImageMemoryBarriers = batch,
+   };
+   check("batched TRANSFER->SHADER_READ + empty-src UNDEFINED->TRANSFER_DST must defer", hk_dependency_is_deferrable_xfer_visibility(&batch_dep), 1);
+
+   /* Buffer barrier TRANSFER_WRITE -> VERTEX_INPUT defers. */
+   VkBufferMemoryBarrier2 buf_bar = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                       VK_ACCESS_2_INDEX_READ_BIT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   VkDependencyInfo buf_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &buf_bar,
+   };
+   check("buffer TRANSFER_WRITE -> VERTEX_INPUT must defer", hk_dependency_is_deferrable_xfer_visibility(&buf_dep), 1);
+
+   /* Negative cases: TRANSFER->TRANSFER RAW/WAW, ALL_COMMANDS, MEMORY_READ,
+    * HOST, QFOT, COMPUTE src, ZERO_INITIALIZED_EXT, empty-src-only. */
+   VkImageMemoryBarrier2 bad = xfer_to_frag;
+   bad.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   bad.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   dep.pImageMemoryBarriers = &bad;
+   check("TRANSFER -> TRANSFER_READ must NOT defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   bad = xfer_to_frag;
+   bad.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   bad.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   check("TRANSFER -> TRANSFER_WRITE (WAW) must NOT defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   bad = xfer_to_frag;
+   bad.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   check("dstStage ALL_COMMANDS must NOT defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   bad = xfer_to_frag;
+   bad.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("dstAccess MEMORY_READ must NOT defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   bad = xfer_to_frag;
+   bad.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+   bad.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   check("HOST read must NOT defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   bad = xfer_to_frag;
+   bad.srcQueueFamilyIndex = 2;
+   bad.dstQueueFamilyIndex = 0;
+   check("QFOT must NOT defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   bad = xfer_to_frag;
+   bad.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   bad.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   check("COMPUTE source must NOT defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   bad = xfer_to_frag;
+   bad.oldLayout = VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
+   check("ZERO_INITIALIZED_EXT must NOT defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+
+   /* Empty-source-only barrier without a transfer visibility entry returns false. */
+   dep.pImageMemoryBarriers = &batch[1];
+   check("empty-source-only barrier has no transfer visibility to defer", hk_dependency_is_deferrable_xfer_visibility(&dep), 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1216,6 +1323,7 @@ main(int argc, char **argv)
    test_local_read_zs_loop();
    test_pure_compute_ssbo();
    test_compute_stream_ssbo();
+   test_deferrable_xfer_visibility();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

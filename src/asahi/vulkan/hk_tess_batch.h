@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include "asahi/lib/agx_chip.h"
 #include "libagx_dgc.h"
+#include "util/u_dynarray.h"
 
 struct hk_cmd_buffer;
 struct hk_cs;
@@ -100,10 +101,9 @@ void hk_tess_batch_reset(struct hk_cmd_buffer *cmd);
  * 1 flush -> all SW GS -> 1 flush instead of flushing after every stage of
  * every draw.
  *
- * Consecutive direct launches within a stage drop the trailing weak barrier
- * so they overlap; indirect launches keep their trailing weak ordering barrier
- * (required by G17P's CDM stream validator) while eliminating the intervening
- * strong cache flushes.
+ * Consecutive overlap-eligible launches within a stage (direct launches, and
+ * low-scratch indirect-local launches on chips permitting barrier elision)
+ * drop the trailing weak barrier so they overlap across cores.
  */
 enum hk_gs_stage {
    HK_GS_STAGE_SETUP,
@@ -116,7 +116,8 @@ struct hk_gs_batch {
    struct hk_cs *stages[HK_GS_STAGES];
    unsigned draws;
    void *dropped[HK_GS_STAGES];
-   bool last_direct[HK_GS_STAGES];
+   bool last_overlap[HK_GS_STAGES];
+   struct util_dynarray setup_jobs;
    bool recording;
 };
 

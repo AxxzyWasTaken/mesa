@@ -3784,6 +3784,54 @@ test_cdm_overlap_splits(void)
            cmd->current_cs.cs == NULL);
       }
 
+      /* Deferred transfer-visibility uploads keep the CDM stream open across
+       * per-texture TRANSFER -> GFX barriers so flushes coalesce, while
+       * non-upload compute and already-recorded renders waiting on C1 still
+       * split normally. */
+      {
+         struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);
+         hk_sync_xfer_begin(cmd);
+         struct hk_cs *c1 = add(cmd, true);
+         cmd->current_cs.cs = c1;
+         c1->stats.cmds = 1;
+         hk_sync_xfer_end(cmd);
+         hk_sync_barrier(cmd, HK_SYNC_XFER, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+         c1->pending_xfer_visibility_flush = true;
+
+         hk_sync_xfer_begin(cmd);
+         cmd->state.xfer_upload_recording = true;
+         hk_sync_check_cs(cmd);
+         T("batched xfer upload keeps C1 open across deferred TRANSFER->GFX barrier",
+           cmd->current_cs.cs == c1);
+         cmd->state.xfer_upload_recording = false;
+         hk_sync_xfer_end(cmd);
+
+         /* Non-upload compute work after TRANSFER->GFX still splits C1. */
+         hk_sync_check_cs(cmd);
+         T("non-upload compute after deferred TRANSFER->GFX still splits C1",
+           cmd->current_cs.cs == NULL);
+
+         /* Once an actual VDM render waits on C2, even an xfer upload splits it. */
+         hk_sync_xfer_begin(cmd);
+         struct hk_cs *c2 = add(cmd, true);
+         cmd->current_cs.cs = c2;
+         c2->stats.cmds = 1;
+         hk_sync_xfer_end(cmd);
+         hk_sync_barrier(cmd, HK_SYNC_XFER, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+         c2->pending_xfer_visibility_flush = true;
+         struct hk_cs *r1 = add(cmd, false);
+         r1->stats.cmds = 1;
+         r1->sync.dep[HK_SYNC_CDM].cut = c2;
+         cmd->current_cs.cs = c2;
+         hk_sync_xfer_begin(cmd);
+         cmd->state.xfer_upload_recording = true;
+         hk_sync_check_cs(cmd);
+         T("recorded render waiting on C2 still splits even for xfer upload",
+           cmd->current_cs.cs == NULL);
+         cmd->state.xfer_upload_recording = false;
+         hk_sync_xfer_end(cmd);
+      }
+
       /* U2 re-merge: C1 -> bar(C->G) -> C2 -> bar(C->G) allows merging C1+C2 */
       {
          struct hk_cmd_buffer *cmd = timestamp_cmd(chip, true);

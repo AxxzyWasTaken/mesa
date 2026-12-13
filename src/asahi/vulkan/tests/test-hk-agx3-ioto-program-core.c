@@ -164,10 +164,11 @@ test_g17p_graphics_root_requirement(void)
    /* The root pointer itself (halves 12..15) is not a set pointer. */
    halfs[0] = BITFIELD64_RANGE(12, 4);
    CHECK(hk_agx3_g17p_graphics_live_set_count(halfs, 8, true, 12, 2) == 0);
-   /* Any half of any set pointer keeps all of them. */
+   /* Any half keeps the prefix through that set, including gaps. */
    for (unsigned h = 16; h < 24; ++h) {
       halfs[0] = BITFIELD64_BIT(h);
-      CHECK(hk_agx3_g17p_graphics_live_set_count(halfs, 8, true, 12, 2) == 2);
+      CHECK(hk_agx3_g17p_graphics_live_set_count(halfs, 8, true, 12, 2) ==
+            (h < 20 ? 1 : 2));
    }
    halfs[0] = BITFIELD64_BIT(24);
    CHECK(hk_agx3_g17p_graphics_live_set_count(halfs, 8, true, 12, 2) == 0);

@@ -519,8 +519,11 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
    assert(nr_comps <= 3);
 
    int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   nir_def *lod = lod_idx >= 0 ? nir_u2u16(b, tex->src[lod_idx].src.ssa)
-                               : nir_imm_intN_t(b, 0, 16);
+   const bool lod_is_zero =
+      lod_idx < 0 ||
+      nir_scalar_is_zero(nir_scalar_resolved(tex->src[lod_idx].src.ssa, 0));
+   nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
+                              : nir_u2u16(b, tex->src[lod_idx].src.ssa);
 
    nir_def *res;
    const bool gen9 = options && options->gen9;
@@ -528,13 +531,17 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
       res = load_buffer_view_size(b, ptr, buffer_uses_sideband_metadata(options),
                                   options);
    } else if (options && options->level_zero_extent && tex->op == nir_texop_txs &&
-              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
-              nr_comps == 2 && nir_scalar_is_zero(nir_get_scalar(lod, 0))) {
-      /* The packed word is zero for a null image. A Vulkan 2D view always
-       * has two nonzero dimensions, each at most 32768. */
+              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && lod_is_zero &&
+              ((!tex->is_array && nr_comps == 2) ||
+               (tex->is_array && nr_comps == 3 &&
+                !(nir_def_components_read(&tex->def) & BITFIELD_BIT(2))))) {
+      /* The packed word is zero for a null image. A Vulkan 2D or 2D_ARRAY view
+       * always has two nonzero spatial dimensions, each at most 32768. */
       nir_def *extent = load_buffer_metadata(b, ptr, AGX_GEN10_IMAGE_EXTENT_OFFSET, 32);
-      res = nir_vec2(b, nir_iand_imm(b, extent, 0xffff),
-                     nir_ushr_imm(b, extent, 16));
+      nir_def *w = nir_iand_imm(b, extent, 0xffff);
+      nir_def *h = nir_ushr_imm(b, extent, 16);
+      res = nr_comps == 3 ? nir_vec3(b, w, h, nir_undef(b, 1, 32))
+                          : nir_vec2(b, w, h);
    } else if (gen9 && tex->op == nir_texop_txs) {
       res = libagx_txs_gen9(b, ptr, lod, nir_imm_int(b, nr_comps),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
@@ -1189,7 +1196,7 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
          nir_def *size = NULL;
          g17p_txf_oob = nir_imm_false(b);
          for (unsigned c = 0; c < tex->coord_components; ++c) {
-            if (nir_scalar_is_zero(nir_get_scalar(coord, c)))
+            if (nir_scalar_is_zero(nir_scalar_resolved(coord, c)))
                continue;
 
             size = size ?: nir_get_texture_size(b, tex);
@@ -1686,6 +1693,63 @@ txs_for_image(nir_builder *b, nir_intrinsic_instr *intr,
    }
 
    return res;
+}
+
+static bool
+lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
+                                 UNUSED void *data)
+{
+   bool swap;
+   if (intr->intrinsic == nir_intrinsic_bindless_image_atomic)
+      swap = false;
+   else if (intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap)
+      swap = true;
+   else
+      return false;
+
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   if (dim == GLSL_SAMPLER_DIM_BUF)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   const nir_atomic_op atomic_op = nir_intrinsic_atomic_op(intr);
+   enum pipe_format format = nir_intrinsic_format(intr);
+   const unsigned num_comps = intr->def.num_components;
+   const unsigned bit_size = intr->def.bit_size;
+
+   if (format == PIPE_FORMAT_NONE) {
+      nir_alu_type type_ = nir_atomic_op_type(atomic_op);
+      enum util_format_type format_type =
+         type_ == nir_type_float ? UTIL_FORMAT_TYPE_FLOAT :
+         type_ == nir_type_int   ? UTIL_FORMAT_TYPE_SIGNED :
+                                   UTIL_FORMAT_TYPE_UNSIGNED;
+      format = util_format_get_array(format_type, bit_size, num_comps, false,
+                                     type_ != nir_type_float);
+   }
+
+   const unsigned blocksize_B = util_format_get_blocksize(format);
+   nir_def *desc_address = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
+   nir_def *valid =
+      libagx_pbe_atomic_valid_gen9(b, desc_address, nir_imm_int(b, blocksize_B));
+   nir_def *zero = nir_imm_zero(b, num_comps, bit_size);
+
+   nir_push_if(b, valid);
+   nir_def *address = nir_bindless_image_texel_address(
+      b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+      .image_dim = dim, .image_array = nir_intrinsic_image_array(intr),
+      .format = format, .access = nir_intrinsic_access(intr));
+   nir_def *global =
+      swap ? nir_global_atomic_swap(b, bit_size, address, intr->src[3].ssa,
+                                    intr->src[4].ssa, .atomic_op = atomic_op,
+                                    .access = nir_intrinsic_access(intr))
+           : nir_global_atomic(b, bit_size, address, intr->src[3].ssa,
+                               .atomic_op = atomic_op,
+                               .access = nir_intrinsic_access(intr));
+   nir_pop_if(b, NULL);
+
+   b->shader->info.use_lowered_image_to_global = true;
+   nir_def_replace(&intr->def, nir_if_phi(b, global, zero));
+   return true;
 }
 
 static nir_def *
@@ -2518,6 +2582,20 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
    return true;
 }
 
+/* AGX3B samples a cube comparison with a bias and a minimum LOD, but has no
+ * such form for a cube array comparison (agx3_emit_texture_sample()), so
+ * sample those at the clamped level. */
+static bool
+lower_agx3b_cube_array_shadow_min_lod(nir_builder *b, nir_tex_instr *tex,
+                                      void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || !tex->is_array ||
+       !tex->is_shadow)
+      return false;
+
+   return lower_agx3d_implicit_min_lod(b, tex, data);
+}
+
 static nir_def *
 agx3d_get_texture_levels(nir_builder *b, nir_tex_instr *tex)
 {
@@ -2815,12 +2893,35 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, fence_image_atomics, is_image_atomic);
 
+   if (gen9 || options.gen10) {
+      NIR_PASS(progress, s, nir_shader_intrinsics_pass,
+               lower_agx3_bindless_image_atomic, nir_metadata_none, NULL);
+   }
+
    NIR_PASS(progress, s, nir_lower_image_atomics_to_global, NULL, NULL);
 
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, legalize_image_lod,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_images,
             nir_metadata_control_flow, (void *)&options);
+   /* AGX3 samples in the explicit-level stages have no gradient form with a
+    * minimum LOD (the packers refuse it), so a clamped gradient sample there,
+    * from the API or from image view minLod, samples the clamped level its
+    * gradients select. */
+   if ((gen9 || options.gen10) &&
+       agx3_vertex_explicit_lod_stage(s->info.stage,
+                                      gen9 ? AGX_ISA_ENCODING_AGX3B
+                                           : AGX_ISA_ENCODING_AGX3C)) {
+      NIR_PASS(progress, s, nir_lower_tex,
+               &(nir_lower_tex_options){
+                  .lower_txd_clamp = true,
+               });
+   }
+   if (gen9) {
+      NIR_PASS(progress, s, nir_shader_tex_pass,
+               lower_agx3b_cube_array_shadow_min_lod,
+               nir_metadata_control_flow, NULL);
+   }
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_lod_clamp,
             nir_metadata_control_flow, NULL);
    if (hw_txf_bounds) {

@@ -630,6 +630,45 @@ test_agx3b_widening_int_legalization(void)
       false, AGX_OPCODE_MOV_IMM, true, want_umul_wide);
 }
 
+/* A 16x16+32 imad and a half + imm8 iadd, both encoded natively on AGX3B
+ * (test-agx3-iadd-core.c), keep their half sources there. AGX3C still widens
+ * them first. */
+static void
+check_native_half_operands(enum agx_isa_encoding encoding, bool want_native)
+{
+   void *mem = ralloc_context(NULL);
+   agx_context *ctx = rzalloc(mem, agx_context);
+   struct agx_shader_key key = {.dev.encoding = encoding};
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_COMPUTE;
+   list_inithead(&ctx->blocks);
+   agx_block *blk = rzalloc(ctx, agx_block);
+   list_inithead(&blk->instructions);
+   list_addtail(&blk->link, &ctx->blocks);
+
+   agx_builder b = agx_init_builder(ctx, agx_after_block(blk));
+   agx_instr *imad = agx_imad_to(&b, agx_temp(ctx, AGX_SIZE_32),
+                                 agx_temp(ctx, AGX_SIZE_16),
+                                 agx_temp(ctx, AGX_SIZE_16),
+                                 agx_temp(ctx, AGX_SIZE_32), 0);
+   agx_instr *iadd = agx_iadd_to(&b, agx_temp(ctx, AGX_SIZE_32),
+                                 agx_temp(ctx, AGX_SIZE_16), agx_immediate(2), 0);
+
+   CHECK(agx_lower_agx3_widening_int(ctx) == !want_native);
+   CHECK((list_length(&blk->instructions) == 2) == want_native);
+   CHECK((imad->src[0].size == AGX_SIZE_16) == want_native);
+   CHECK((imad->src[1].size == AGX_SIZE_16) == want_native);
+   CHECK((iadd->src[0].size == AGX_SIZE_16) == want_native);
+   ralloc_free(mem);
+}
+
+static void
+test_native_half_operands(void)
+{
+   check_native_half_operands(AGX_ISA_ENCODING_AGX3B, true);
+   check_native_half_operands(AGX_ISA_ENCODING_AGX3C, false);
+}
+
 static nir_builder
 begin_compute(const char *name)
 {
@@ -934,6 +973,7 @@ main(void)
    test_apple_wide_witnesses();
    test_domain_is_closed();
    test_agx3b_widening_int_legalization();
+   test_native_half_operands();
    test_wide_multiply_shaders();
 
    printf("agx3_wide_imad: %u checks, %u failures\n", checks, failures);

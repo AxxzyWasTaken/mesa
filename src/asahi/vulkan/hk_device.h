@@ -290,7 +290,6 @@ struct hk_device {
    struct agx_bo *gen1_rq_state;
    struct agx_va *gen1_rq_code_alias;
    struct agx_bo *gen1_vertex_directory;
-   struct hash_table *gen1_vertex_tables;
    uint64_t *gen1_rq_maps;
    unsigned gen1_rq_bound_maps;
    uint8_t *gen1_rq_user_image;
@@ -487,10 +486,6 @@ struct hk_device {
     * fails if it does not compile. */
    struct hk_api_shader *g17p_grid_helper;
 
-   /* The same contract for an indirect-local grid, which an earlier kernel
-    * already wrote as a launch geometry: this helper copies it. */
-   struct hk_api_shader *g17p_geometry_copy_helper;
-
    /* The same contract again, for an indirect-global grid whose arguments
     * live in a sparse residency buffer: identical except that it consults the
     * buffer's residency bitmap and publishes a zero grid for arguments in a
@@ -583,6 +578,9 @@ enum hk_perftest {
    HK_PERF_WEAKBARRIER = BITFIELD_BIT(5),
    /* Force the full CDM barrier word on every chip (perftest only). */
    HK_PERF_FULLCDMBARRIER = BITFIELD_BIT(11),
+   /* Precompile additional fragment links during offline pipeline replay. */
+   HK_PERF_PRELINKFS = BITFIELD_BIT(12),
+   HK_PERF_PRELINKR8 = BITFIELD_BIT(13),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

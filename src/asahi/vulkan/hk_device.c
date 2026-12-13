@@ -4,6 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_buffer_view.h"
 #include "hk_frame_anatomy.h"
@@ -70,6 +71,7 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
    } while (0)
 
    PREWARM(LIBAGX_GS_SETUP_INDIRECT, libagx_gs_setup_indirect_args);
+   PREWARM(LIBAGX_GS_SETUP_INDIRECT_BATCH, libagx_gs_setup_indirect_batch_args);
    PREWARM(LIBAGX_PREFIX_SUM_GEOM, libagx_prefix_sum_geom_args);
    PREWARM(LIBAGX_PREFIX_SUM_TESS_0, libagx_prefix_sum_tess_args);
    PREWARM(LIBAGX_PREFIX_SUM_TESS_1, libagx_prefix_sum_tess_args);
@@ -101,6 +103,17 @@ static const struct debug_named_value hk_perf_options[] = {
    {"weakbarrier", HK_PERF_WEAKBARRIER, "Keep ordering-only barriers between compute dispatches"},
    {"fullcdmbarrier", HK_PERF_FULLCDMBARRIER,
     "Force the full CDM barrier word on every chip"},
+   DEBUG_NAMED_VALUE_END
+};
+
+/* These options select extra entries to populate, never different code
+ * for an existing cache key. Keep them separate from BRL_PERFTEST.
+ */
+static const struct debug_named_value hk_prelink_options[] = {
+   {"fragment", HK_PERF_PRELINKFS,
+    "Prelink static fragment state on pipeline cache hits during replay"},
+   {"unusedr8", HK_PERF_PRELINKR8,
+    "Also prelink masked unused color slots with R8 UNORM during replay"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -854,16 +867,12 @@ hk_g17p_grid_helper_resident(nir_builder *b, nir_def *root, nir_def *grid_addr)
 static VkResult
 hk_build_g17p_grid_helper(struct hk_device *dev,
                           const VkAllocationCallbacks *pAllocator,
-                          bool copy_geometry, bool sparse,
-                          struct hk_api_shader **helper)
+                          bool sparse, struct hk_api_shader **helper)
 {
-   assert(!(copy_geometry && sparse));
-
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
-      copy_geometry ? "G17P indirect geometry copy"
-      : sparse      ? "G17P indirect grid helper (sparse)"
-                    : "G17P indirect grid helper");
+      sparse ? "G17P indirect grid helper (sparse)"
+             : "G17P indirect grid helper");
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -878,38 +887,26 @@ hk_build_g17p_grid_helper(struct hk_device *dev,
       nir_iadd_imm(&b, root,
                    hk_root_descriptor_offset(cs.grid_helper_geometry_addr)),
       .align_mul = 8);
-   nir_def *global, *local;
+   nir_def *local = nir_load_global(
+      &b, 3, 32,
+      nir_iadd_imm(&b, root,
+                   hk_root_descriptor_offset(cs.grid_helper_local_size)),
+      .align_mul = 4);
 
-   if (copy_geometry) {
-      /* An indirect-local grid is already a launch geometry, written by an
-       * earlier kernel in the layout the main record consumes. */
-      global = nir_load_global(&b, 3, 32, grid_addr, .align_mul = 4);
-      local = nir_load_global(
-         &b, 3, 32,
-         nir_iadd_imm(&b, grid_addr, AGX3_G17P_INDIRECT_GEOMETRY_LOCAL_OFFSET),
-         .align_mul = 4);
-   } else {
-      local = nir_load_global(
-         &b, 3, 32,
-         nir_iadd_imm(&b, root,
-                      hk_root_descriptor_offset(cs.grid_helper_local_size)),
-         .align_mul = 4);
+   /* VkDispatchIndirectCommand is exactly three u32 threadgroup counts. */
+   nir_def *groups = nir_load_global(&b, 3, 32, grid_addr, .align_mul = 4);
 
-      /* VkDispatchIndirectCommand is exactly three u32 threadgroup counts. */
-      nir_def *groups = nir_load_global(&b, 3, 32, grid_addr, .align_mul = 4);
-
-      /* sparseResidencyNonResidentStrict is advertised, so arguments in an
-       * unbound page must read as zero.  The primary mapping sends those
-       * reads to the scratch page instead, so substitute the zero grid here
-       * rather than relying on the read-only shadow. */
-      if (sparse) {
-         nir_def *resident =
-            hk_g17p_grid_helper_resident(&b, root, grid_addr);
-         groups = nir_bcsel(&b, resident, groups, nir_imm_zero(&b, 3, 32));
-      }
-
-      global = nir_imul(&b, groups, local);
+   /* sparseResidencyNonResidentStrict is advertised, so arguments in an
+    * unbound page must read as zero.  The primary mapping sends those
+    * reads to the scratch page instead, so substitute the zero grid here
+    * rather than relying on the read-only shadow. */
+   if (sparse) {
+      nir_def *resident =
+         hk_g17p_grid_helper_resident(&b, root, grid_addr);
+      groups = nir_bcsel(&b, resident, groups, nir_imm_zero(&b, 3, 32));
    }
+
+   nir_def *global = nir_imul(&b, groups, local);
 
    nir_store_global(&b, global, geometry_addr, .align_mul = 4);
    nir_store_global(&b, local,
@@ -931,7 +928,6 @@ hk_destroy_g17p_grid_helpers(struct hk_device *dev,
 {
    struct hk_api_shader **helpers[] = {
       &dev->g17p_grid_helper,
-      &dev->g17p_geometry_copy_helper,
       &dev->g17p_grid_helper_sparse,
    };
 
@@ -955,17 +951,14 @@ hk_init_g17p_grid_helper(struct hk_device *dev,
    if (!agx_chip_native_indirect_compute(dev->dev.chip))
       return VK_SUCCESS;
 
-   VkResult result = hk_build_g17p_grid_helper(dev, pAllocator, false, false,
+   VkResult result = hk_build_g17p_grid_helper(dev, pAllocator, false,
                                                &dev->g17p_grid_helper);
-   if (result == VK_SUCCESS)
-      result = hk_build_g17p_grid_helper(dev, pAllocator, true, false,
-                                         &dev->g17p_geometry_copy_helper);
 
    /* Only a sparse residency buffer can carry a residency bitmap, so only a
     * device that enabled the feature can ever select this helper; skip
     * compiling it otherwise. */
    if (result == VK_SUCCESS && dev->vk.enabled_features.sparseResidencyBuffer)
-      result = hk_build_g17p_grid_helper(dev, pAllocator, false, true,
+      result = hk_build_g17p_grid_helper(dev, pAllocator, true,
                                          &dev->g17p_grid_helper_sparse);
 
    if (result == VK_SUCCESS)
@@ -1186,6 +1179,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    const char *perftest_env =
       os_get_option("BRL_PERFTEST") != NULL ? "BRL_PERFTEST" : "HK_PERFTEST";
    dev->perftest = debug_get_flags_option(perftest_env, hk_perf_options, 0);
+   dev->perftest |= debug_get_flags_option("BRL_PRELINK", hk_prelink_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
@@ -1404,6 +1398,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
+      /* Recent shaders outlive their pipelines for other pipelines that use
+       * them, such as vkd3d-proton's, each created with its own empty cache.
+       * 1/256 of the heap: 144 MiB of a 36 GiB heap.
+       */
+      .lru_bytes = pdev->mem_heaps[0].size / 256,
    };
    dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
    if (dev->vk.mem_cache == NULL) {
@@ -1475,7 +1474,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 fail_null_fs:
    hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
 fail_meta:
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
       hk_gen1_rq_finish(dev);
    hk_device_finish_meta(dev);
 fail_accel_struct:
@@ -1551,11 +1550,14 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     * complete does not hang teardown. */
    hk_device_wait_submitted(dev, HK_DESTROY_WAIT_NS);
 
+   /* Shaders kept only by the cache's LRU go before what they use. */
+   vk_pipeline_cache_trim(dev->vk.mem_cache);
+
    util_dynarray_fini(&dev->external_bos.counts);
    util_dynarray_fini(&dev->external_bos.list);
    u_rwlock_destroy(&dev->external_bos.lock);
 
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
       hk_gen1_rq_finish(dev);
    hk_device_finish_meta(dev);
    hk_shader_binary_cache_finish(dev);

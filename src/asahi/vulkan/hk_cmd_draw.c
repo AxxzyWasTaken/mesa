@@ -10336,6 +10336,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
    struct agx_shader_key backend_key = {
       .dev = agx_gather_device_key(&dev->dev),
       .fs.nr_samples = nr_samples,
+      .fs.generated_blend = builder == build_g17p_fs_epilog,
       .secondary = true,
       .no_stop = !stop,
    };
@@ -11492,6 +11493,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
 
    struct agx_shader_key key = shader->g17p_mono_key;
    key.fs.nr_samples = samples;
+   key.fs.generated_blend = !shader->b.info.reads_tib;
    if (inline_samples)
       key.fs.inside_sample_loop = false;
    key.no_stop = false;
@@ -13264,7 +13266,6 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
 
    /* Apple G17P shader metadata leaves bit26 clear for texture gradients,
     * storage writes, framebuffer fetch, sample-rate execution, and shadows.
-    * Multisampled depth/depth-stencil variants set it.
     *
     * A shader that takes implicit quad derivatives still needs it on this
     * stack. Triangle merging shades a 2x2 quad straddling the shared edge
@@ -13300,18 +13301,23 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
     * coherence, and Apple's metadata leaves bit 26 clear for both. */
    state->shader_tri_merge_disable =
       fs->b.info.needs_quad_derivatives ||
-      (render->tilebuffer.nr_samples > 1 && fs->info.fs.epilog_key.write_z) ||
       /* The linker's own merge-disable bit. */
       (!agx_chip_tri_merge_across_side_effects(dev->dev.chip) &&
        fc.disable_tri_merging);
 
    /* Native forces bit26 for type 2, and for type 3 only in a multisampled
     * pass: Metal on the M4 Pro clears it for single-sample type 3 in every
-    * state tried, and a 1x/4x pair differs in this bit alone. */
+    * state tried, and a 1x/4x pair differs in this bit alone.
+    *
+    * At 4x a merged shared-edge pixel gets one gl_PrimitiveID for all
+    * four samples instead of a 2/2 split. Only merge if every linked
+    * part gives the same result for either primitive. */
    state->coverage_tri_merge_disable =
       fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
       (fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH &&
-       render->tilebuffer.nr_samples > 1);
+       render->tilebuffer.nr_samples > 1) ||
+      agx_hal200_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
+                                       &linked_fs->b, &fs->info.fs.epilog_key);
 
    /* This describes the program actually launched by the Index List.
     * Ordinary draws use the API vertex shader, while GS/XFB draws use the
@@ -15898,11 +15904,6 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
 {
    *key = (struct hk_fast_link_key_vs){
       .prolog.hw = hw,
-      .prolog.uniform_base = (sw_vs->info.agx3_indexed_sampler_valid
-                                 ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS
-                                 : 0) +
-                             (sw_vs->info.agx3_gen1_fragment_rq ? 168 : 0),
-
       .prolog.robustness.level =
          hk_vertex_robustness_level(dev, sw_vs, vi_robustness),
       .prolog.robustness.soft_fault = agx_has_soft_fault(&dev->dev),
@@ -15924,10 +15925,22 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
          indexed ? agx_index_size_to_B(index_size) : 0;
    }
 
-   static_assert(sizeof(key->prolog.component_mask) ==
-                 sizeof(sw_vs->info.vs.attrib_components_read));
-   BITSET_COPY(key->prolog.component_mask,
-               sw_vs->info.vs.attrib_components_read);
+   /* When the main shader fetches the attributes, a hardware prolog
+    * without adjacency only exports IDs. It reads no uniforms. Software
+    * indexing and adjacency still need the vertex parameter buffer, whose
+    * uniform offset depends on the attribute count and the ABI prefix.
+    */
+   if (sw_vs->info.vs.use_prolog || !hw || key->prolog.adjacency) {
+      key->prolog.uniform_base =
+         (sw_vs->info.agx3_indexed_sampler_valid
+             ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) +
+         (sw_vs->info.agx3_gen1_fragment_rq ? 168 : 0);
+
+      static_assert(sizeof(key->prolog.component_mask) ==
+                    sizeof(sw_vs->info.vs.attrib_components_read));
+      BITSET_COPY(key->prolog.component_mask,
+                  sw_vs->info.vs.attrib_components_read);
+   }
 
    if (sw_vs->info.vs.use_prolog) {
       agx_fill_velem_keys(vi, sw_vs->info.vs.attribs_read,
@@ -16534,7 +16547,12 @@ hk_prelink_fragment(struct hk_device *dev, struct hk_api_shader *fs_api,
    if (hk_fs_build_sample_variant(dev, fs_api, samples) != VK_SUCCESS)
       return;
    struct hk_shader *fs = hk_fs_variant(fs_api, samples);
-   if (fs->b.info.writes_sample_mask)
+   /* With one fixed sample the coverage variant is already known.
+    * Keep the draw-time selection path for all other sample counts.
+    */
+   if (fs->b.info.writes_sample_mask &&
+       !(HK_PERF(dev, PRELINKFS) && samples == 1 &&
+         fs->info.fs.g17p_samples == 1))
       return;
 
    struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
@@ -16601,12 +16619,33 @@ hk_prelink_pipeline_fragment(struct hk_device *dev,
    dyn.ms.sample_locations = &sl;
    vk_dynamic_graphics_state_fill(&dyn, state);
 
-   hk_prelink_fragment(
-      dev, fs_api, hw_vs, &dyn, state->rp->color_attachment_formats,
-      state->rp->color_attachment_count,
-      state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED,
-      state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED,
-      state->mv ? state->mv->view_mask : 0);
+   const struct vk_render_pass_state *rp = state->rp;
+   const bool depth = rp->depth_attachment_format != VK_FORMAT_UNDEFINED;
+   const bool stencil = rp->stencil_attachment_format != VK_FORMAT_UNDEFINED;
+   const uint32_t view_mask = state->mv ? state->mv->view_mask : 0;
+   hk_prelink_fragment(dev, fs_api, hw_vs, &dyn, rp->color_attachment_formats,
+                       rp->color_attachment_count, depth, stencil, view_mask);
+
+   /* An unused slot can have an attachment at draw time. Prelink one
+    * additional layout per masked hole, using the normal layout builder.
+    * Neither the pipeline nor the key used by an actual draw is modified.
+    */
+   if (!HK_PERF(dev, PRELINKR8) || dyn.ms.rasterization_samples != 1 ||
+       view_mask || rp->color_attachment_count > HK_MAX_RTS)
+      return;
+
+   for (unsigned i = 1; i < rp->color_attachment_count; ++i) {
+      if (rp->color_attachment_formats[i] != VK_FORMAT_UNDEFINED ||
+          i >= dyn.cb.attachment_count || dyn.cb.attachments[i].write_mask)
+         continue;
+
+      VkFormat formats[HK_MAX_RTS];
+      memcpy(formats, rp->color_attachment_formats,
+             rp->color_attachment_count * sizeof(*formats));
+      formats[i] = VK_FORMAT_R8_UNORM;
+      hk_prelink_fragment(dev, fs_api, hw_vs, &dyn, formats,
+                          rp->color_attachment_count, depth, stencil, view_mask);
+   }
 }
 
 /* A shader object has no state until it is drawn. Link a fragment shader for
