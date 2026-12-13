@@ -13252,13 +13252,18 @@ hk_shader_ensure_link_ht_locked(struct hk_shader *shader)
  * (root - 4) in lower_uniforms(). */
 #define HK_MESH_LAUNCH_PREAMBLE_SENTINEL 0xfff0u
 
+struct hk_uniform_layout {
+   unsigned root;
+   unsigned used_sets;
+};
+
 static bool
 lower_uniforms(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    /* Root is first, descriptor sets follow immediately. */
-   unsigned *root_ = data;
-   unsigned root = *root_;
-   unsigned sets = root + 4;
+   struct hk_uniform_layout *layout = data;
+   const unsigned root = layout->root;
+   const unsigned sets = root + 4;
 
    if (intr->intrinsic == nir_intrinsic_load_preamble &&
        nir_intrinsic_base(intr) == HK_MESH_LAUNCH_PREAMBLE_SENTINEL) {
@@ -13267,28 +13272,25 @@ lower_uniforms(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
-   if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+   unsigned base = root;
+   if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx ||
+       intr->intrinsic == nir_intrinsic_bindless_image_agx ||
        intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
-      /* Change of units from sets to uniforms */
-      nir_intrinsic_set_desc_set(intr,
-                                 sets + (nir_intrinsic_desc_set(intr) * 4));
-      return true;
-   }
-
-   if (intr->intrinsic != nir_intrinsic_load_root_agx &&
-       intr->intrinsic != nir_intrinsic_load_descriptor_set_agx)
+      /* Keep holes below the last set. Explicit loads and implicit heap
+       * bases both use the original Vulkan set number. */
+      const unsigned set = nir_intrinsic_desc_set(intr);
+      layout->used_sets = MAX2(layout->used_sets, set + 1);
+      base = sets + 4 * set;
+      if (intr->intrinsic != nir_intrinsic_load_descriptor_set_agx) {
+         nir_intrinsic_set_desc_set(intr, base);
+         return true;
+      }
+   } else if (intr->intrinsic != nir_intrinsic_load_root_agx) {
       return false;
+   }
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *rep;
-
-   if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx) {
-      unsigned s = nir_intrinsic_desc_set(intr);
-      rep = nir_load_preamble(b, 1, 64, .base = sets + (4 * s));
-   } else {
-      rep = nir_load_preamble(b, 1, 64, .base = root);
-   }
-
+   nir_def *rep = nir_load_preamble(b, 1, 64, .base = base);
    nir_def_replace(&intr->def, rep);
    return true;
 }
@@ -15506,7 +15508,6 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       root += texture_uniform_base;
    if (agx_chip_gen1_mesh(dev->dev.chip) && sw_stage == MESA_SHADER_MESH)
       root += 4;
-   shader->info.set_count = set_count;
    shader->info.agx3_root_uniform = root;
 
    /* XXX: rename */
@@ -15579,8 +15580,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          sizeof(struct hk_root_descriptor_table));
    }
 
+   struct hk_uniform_layout layout = {.root = root};
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniforms,
-            nir_metadata_control_flow, &root);
+            nir_metadata_control_flow, &layout);
+
+   /* The hardware VS reserves uniforms per vertex batch. Leave trailing
+    * sets used only by other stages out of both the reservation and Ioto.
+    * Dynamic descriptors use the root directly and need no set pointer. */
+   const bool vs_dma = sw_stage == MESA_SHADER_VERTEX && hw &&
+                       nir->info.stage == MESA_SHADER_VERTEX;
+   if (vs_dma && hk_chip_gfx_uniform_dma(dev->dev.chip))
+      set_count = MIN2(set_count, layout.used_sets);
+   shader->info.set_count = set_count;
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
@@ -15719,8 +15730,6 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * (hk_g17p_graphics_uniform_ranges publishes the spans). A hardware vertex
     * program copies into the uniforms its constant program leaves free; a
     * fragment program copies only when it forms none. */
-   const bool vs_dma = sw_stage == MESA_SHADER_VERTEX && hw &&
-                       nir->info.stage == MESA_SHADER_VERTEX;
    /* An ordinary compute pipeline forms no preamble, so without copies
     * every thread loads its push data, dispatch base and descriptors from
     * memory, one dependent load after another. On native AGX3 and G18G its
@@ -16926,8 +16935,9 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
       hk_nir_root_reads(nir, &meta.agx3_dynbuf_reads,
                         &meta.agx3_push_read_dwords, NULL);
 
+   struct hk_uniform_layout layout = {.root = root};
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniforms,
-            nir_metadata_control_flow, &root);
+            nir_metadata_control_flow, &layout);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_g17p_lower_storage_records,
             nir_metadata_control_flow, NULL);
 

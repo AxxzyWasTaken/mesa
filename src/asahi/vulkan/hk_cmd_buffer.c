@@ -4208,22 +4208,40 @@ hk_g17p_graphics_uniform_ranges(
       if (nr_attribs > AGX_MAX_VBUFS)
          return hk_g17p_graphics_ranges_refused(range_count, count);
 
-      if (nr_attribs != 0) {
-         if (!root_ptr)
-            return hk_g17p_graphics_ranges_refused(range_count, count);
+      const unsigned bases = uniform_base + AGX_ABI_VUNI_VBO_BASE(0);
+      const unsigned clamps =
+         uniform_base + AGX_ABI_VUNI_VBO_CLAMP(nr_attribs, 0);
 
+      /* With static vertex input the main shader and its preamble own all
+       * attribute reads. A separately compiled fetch prolog has its own
+       * reads, so keep both tables intact for it. */
+      const struct agx_shader_info *info = &s->b.info;
+      const bool known = !s->info.vs.use_prolog &&
+                         info->agx3_root_uniform_usage_valid &&
+                         info->agx3_uniform_halfs_valid;
+      const unsigned words = ARRAY_SIZE(info->agx3_uniform_halfs);
+      const unsigned base_count = hk_agx3_live_uniform_prefix(
+         info->agx3_uniform_halfs, words, known, bases, nr_attribs, 4);
+      const unsigned clamp_count = hk_agx3_live_uniform_prefix(
+         info->agx3_uniform_halfs, words, known, clamps, nr_attribs, 2);
+
+      if (nr_attribs && !root_ptr)
+         return hk_g17p_graphics_ranges_refused(range_count, count);
+
+      if (base_count) {
          sources[count] = HK_G17P_RANGE_SOURCE_ATTRIB_BASE;
          ranges[count++] = (struct agx3_ioto_uniform_range){
-            .start_halfs = uniform_base + AGX_ABI_VUNI_VBO_BASE(0),
-            .size_halfs = 4 * nr_attribs,
+            .start_halfs = bases,
+            .size_halfs = 4 * base_count,
             .address =
                root_ptr + hk_root_descriptor_offset(draw.attrib_base),
          };
+      }
+      if (clamp_count) {
          sources[count] = HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP;
          ranges[count++] = (struct agx3_ioto_uniform_range){
-            .start_halfs = uniform_base +
-                           AGX_ABI_VUNI_VBO_CLAMP(nr_attribs, 0),
-            .size_halfs = 2 * nr_attribs,
+            .start_halfs = clamps,
+            .size_halfs = 2 * clamp_count,
             .address =
                root_ptr + hk_root_descriptor_offset(draw.attrib_clamps),
          };
@@ -4467,7 +4485,7 @@ hk_g17p_graphics_uniform_ranges(
       if (!root_ptr)
          return hk_g17p_graphics_ranges_refused(range_count, count);
 
-      if (!hk_agx3_g17p_root_range(root_uniform, s->info.set_count, root_ptr,
+      if (!hk_agx3_g17p_root_range(root_uniform, live_set_count, root_ptr,
                                    hk_shader_root_size(s), &ranges[count]))
          return hk_g17p_graphics_ranges_refused(range_count, count);
       sources[count] = HK_G17P_RANGE_SOURCE_ROOT;
