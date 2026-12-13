@@ -101,7 +101,7 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
       return 0;
 
    enum pipe_format padded = hk_padded_image_format(p_format);
-   if (agx_chip_native_or_m5(pdev->dev.chip) &&
+   if (agx_chip_agx3_path(pdev->dev.chip) &&
        padded != p_format) {
       /* Linear and external modifier layouts must retain the API's packed
        * texel stride. This path is restricted to driver-owned optimal images. */
@@ -402,7 +402,7 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (ycbcr_info) {
       format = ycbcr_info->planes[plane].format;
       width /= ycbcr_info->planes[plane].denominator_scales[0];
-      height /= ycbcr_info->planes[plane].denominator_scales[0];
+      height /= ycbcr_info->planes[plane].denominator_scales[1];
    } else if (hk_split_depth_stencil(format)) {
       format = hk_depth_stencil_plane_format(format, plane);
    }
@@ -449,6 +449,16 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
                 VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
       perf_debug_dev(dev, "No compression: sparse");
+      return false;
+   }
+
+   /* A single-plane image aliasing a plane of a multi-planar image uses
+    * VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT (and the
+    * multi-planar image uses DISJOINT_BIT as well). AGX3 policies already
+    * exclude DISJOINT_BIT; keep AGX2 consistent so aliased R8 planes agree
+    * on an uncompressed layout with the multi-planar YCbCr image. */
+   if (flags & VK_IMAGE_CREATE_DISJOINT_BIT) {
+      perf_debug_dev(dev, "No compression: disjoint");
       return false;
    }
 
@@ -1021,16 +1031,21 @@ hk_GetPhysicalDeviceImageFormatProperties2(
         pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   /* From the Vulkan 1.3.279 spec:
+   /* From the Vulkan 1.4 / VK_KHR_maintenance9 spec:
     *
     *    VUID-VkImageCreateInfo-flags-09403
     *
-    *    "If flags contains VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, flags
-    *    must not include VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
-    *    VK_IMAGE_CREATE_SPARSE_BINDING_BIT, or
-    *    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
+    *    "If the image2DViewOf3DSparse property is VK_FALSE, and flags contains
+    *    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT or
+    *    VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, flags must not include
+    *    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+    *    or VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
     */
-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) &&
+   if ((!pdev->vk.properties.image2DViewOf3DSparse ||
+        pImageFormatInfo->type != VK_IMAGE_TYPE_3D) &&
+       (pImageFormatInfo->flags &
+        (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)) &&
        (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
                                    VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
@@ -1748,7 +1763,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       const enum pipe_format layout_format =
-         agx_chip_native_or_m5(dev->dev.chip) &&
+         agx_chip_agx3_path(dev->dev.chip) &&
                pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL
             ? hk_padded_image_format(p_format)
             : p_format;
@@ -2491,6 +2506,29 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
             if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
                return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                 "image plane %u exceeds bound memory", plane);
+         }
+      }
+
+      /* A plane with a GPU address of its own can be written through that
+       * alternate address (regardless of image usage), and a storage image
+       * lets any compute shader write its BO byte range
+       * (struct hk_memory_shader_reach). Only tracked on devices where zclear
+       * load elision is enabled. */
+      if (hk_zclear_device_enabled(dev)) {
+         const bool storage_usage =
+            ((image->vk.usage | image->vk.stencil_usage) &
+             VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+            const struct hk_image_plane *p = &image->planes[plane];
+            if (p->mem != mem)
+               continue;
+            if (p->va) {
+               hk_device_memory_note_binding(mem, 0, 0, true);
+            } else if (storage_usage) {
+               hk_device_memory_note_binding(
+                  mem, p->bo_offset_B, p->bo_offset_B + p->layout.size_B,
+                  false);
+            }
          }
       }
 

@@ -5,6 +5,7 @@
 
 #include "hk_render_pack.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "asahi/lib/agx_vdm_stream_link_core.h"
@@ -13,6 +14,8 @@
 #include "util/macros.h"
 #include "util/set.h"
 #include "hk_cmd_buffer.h"
+#include "hk_device_memory.h"
+#include "hk_image.h"
 
 static_assert(HK_RENDER_PACK_COLORS == HK_MAX_RTS,
               "one render pack slot per colour attachment");
@@ -472,6 +475,8 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    const uint8_t dep = MAX2(ea->tail_dep, eb->head_dep);
    if (dep >= HK_M5_MERGE_DEP_END)
       return "dependency";
+   if (first->sync.usc_inval_elided)
+      return "usc inval needed";
 
    const bool ordered = run_ordered(run, a, b, bs);
    const bool non_local_src = run_non_local_src(run, a, b, bs);
@@ -594,8 +599,25 @@ hk_render_pack_pre_cs_refusal(
       }
    }
 
-   if (bs_pre->stats.calls == 0)
+   if (bs_pre->stats.calls == 0 &&
+       bs_pre->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM)) {
+      /* Driver pre-graphics compute (e.g. robust-index or indirect draw prep)
+       * reads application buffers before VDM runs. It may hoist past earlier
+       * attachment-only renders (even when their heap shares HK_SYNC_GFX_MEM),
+       * but not past an earlier render that wrote memory, or when a barrier
+       * ordered an earlier render before pre-rasterization work. */
+      if (state->writes_memory)
+         return "pre-graphics after memory write";
+      const uint8_t non_att_vdm = run_vdm_kinds & ~HK_SYNC_GFX;
+      if ((bs_pre->sync.dep[HK_SYNC_VDM].prior & non_att_vdm) ||
+          (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & non_att_vdm))
+         return "pre-graphics depends on render";
+      u_foreach_bit(k, bs_pre->sync.kind) {
+         if (run_vdm_tail_req[k] & run_vdm_kinds)
+            return "pre-graphics ordered after render";
+      }
       return NULL;
+   }
 
    /* Hoisting an API compute stream ahead of earlier render members in this
     * packed run requires that earlier members only wrote attachments (no
@@ -1398,6 +1420,13 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * the stream is the first member's, which the packet only reads. */
    memcpy(cs, first, sizeof(*cs));
    cs->render_resources = resources;
+   /* hk_render_pack_add() gives the render each member's vertex-end and
+    * fragment-end stamps, the first member's included. Copied here too, the
+    * first member's stamps would already hold their slots when it is added,
+    * and the packet would carry them a second time as overflow stamps that
+    * hk_render_pack_runs() never counted. */
+   cs->timestamp.vtx_end = (struct agx_timestamp_req){0};
+   cs->timestamp.end = (struct agx_timestamp_req){0};
    if (elided_diff) {
       if (first->render_pack_elided) {
          cs->cr.bg.main = first->render_pack_full_bg_main;
@@ -1581,6 +1610,8 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->tile_resources.secondary_bytes =
       MAX2(cs->tile_resources.secondary_bytes,
            item->tile_resources.secondary_bytes);
+   hk_g18_merge_render_resources(&cs->g18_render_resources,
+                                 &item->g18_render_resources);
    if (memcmp(&cs->cr.zls_control, &item->cr.zls_control,
               sizeof(cs->cr.zls_control))) {
       agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, za);
@@ -1949,4 +1980,68 @@ hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs)
    u_foreach_bit(k, cs->sync.kind)
       packet->sync.last[k][HK_SYNC_VDM] = cs;
    packet->sync.last_any[HK_SYNC_VDM] = cs;
+}
+
+static bool
+hk_image_va_unknown_or_external(const struct hk_image *image)
+{
+   if (!image || image->ax03 || image->plane_count == 0 ||
+       image->plane_count > ARRAY_SIZE(image->planes))
+      return true;
+   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+      return true;
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      const struct hk_image_plane *plane = &image->planes[p];
+      const struct hk_device_memory *mem = plane->mem;
+      if (!mem || mem->alias_import || mem->alias_fd ||
+          mem->vk.export_handle_types != 0)
+         return true;
+      if (!plane->addr || !plane->layout.size_B)
+         return true;
+      if (plane->addr + plane->layout.size_B < plane->addr)
+         return true;
+   }
+   return false;
+}
+
+bool
+hk_images_va_overlap_exact(const struct hk_image *a, const struct hk_image *b)
+{
+   if (!a || !b || a == b)
+      return true;
+   if (hk_image_va_unknown_or_external(a) || hk_image_va_unknown_or_external(b))
+      return true;
+
+   for (unsigned pa = 0; pa < a->plane_count; ++pa) {
+      const uint64_t alo = a->planes[pa].addr;
+      const uint64_t ahi = alo + a->planes[pa].layout.size_B;
+      for (unsigned pb = 0; pb < b->plane_count; ++pb) {
+         const uint64_t blo = b->planes[pb].addr;
+         const uint64_t bhi = blo + b->planes[pb].layout.size_B;
+         if (alo < bhi && blo < ahi)
+            return true;
+      }
+   }
+   return false;
+}
+
+bool
+hk_render_pack_pass_aliases_image(const struct hk_render_pack_pass *pass,
+                                  const struct vk_image *image)
+{
+   if (!pass || !image)
+      return true;
+
+   const struct hk_image *img = container_of(image, struct hk_image, vk);
+   for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
+      if (pass->att[s].image &&
+          hk_images_va_overlap_exact(
+             container_of(pass->att[s].image, struct hk_image, vk), img))
+         return true;
+      if (pass->att[s].resolve_image &&
+          hk_images_va_overlap_exact(
+             container_of(pass->att[s].resolve_image, struct hk_image, vk), img))
+         return true;
+   }
+   return false;
 }

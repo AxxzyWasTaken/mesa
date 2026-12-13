@@ -1008,3 +1008,282 @@ TEST(SpillPhi, InLoopMergePhiUsesSpareEntryRoom)
       ralloc_free(mem);
    }
 }
+
+static agx_builder *
+build_wide_explicit_lod_sample_shader(void *mem, agx_shader_key *key,
+                                      bool remat_sources)
+{
+   agx_builder *b = agx_test_builder(mem);
+   *key = {};
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key->dev.chip = AGX_CHIP_G16G;
+   key->has_scratch = true;
+   b->shader->key = key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 32;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_index tex =
+      remat_sources ? agx_mov_imm(b, 64, 1) : agx_dfdx(b, agx_uniform(0, AGX_SIZE_64));
+   agx_index smp =
+      remat_sources ? agx_mov_imm(b, 64, 2) : agx_dfdx(b, agx_uniform(4, AGX_SIZE_64));
+   agx_index coords_x =
+      remat_sources ? agx_mov_imm(b, 32, 3) : agx_dfdx(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index coords_y =
+      remat_sources ? agx_mov_imm(b, 32, 4) : agx_dfdx(b, agx_uniform(10, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coords, 2);
+   col->src[0] = coords_x;
+   col->src[1] = coords_y;
+   agx_index lod =
+      remat_sources ? agx_mov_imm(b, 16, 0) : agx_dfdx(b, agx_uniform(12, AGX_SIZE_16));
+
+   /* Evict tex and smp under tight spill budgets so texture_sample reloads
+    * multiple sources while its late-kill sources (13 halves) plus vec4 dest
+    * (8 halves) exceed the legacy 24 - 8 = 16 half budget. */
+   agx_index spike[6];
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      spike[i] = agx_dfdx(b, agx_uniform(16 + 2 * i, AGX_SIZE_32));
+   for (agx_index s : spike)
+      agx_unit_test(b, s);
+
+   agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(b, dst, coords, lod, agx_immediate(0), tex, smp,
+                         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                         false, false, false, AGX_GATHER_NONE, false);
+   agx_instr *sp = agx_split(b, 4, dst);
+   for (unsigned c = 0; c < 4; ++c) {
+      sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_unit_test(b, sp->dest[c]);
+   }
+   return b;
+}
+
+TEST(SpillBudget, ForceSpillingFitsWideExplicitLodTextureSample)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, false);
+
+   EXPECT_EQ(agx_spill_min_registers(b->shader), 13u + 8u + 8u);
+
+   const unsigned saved_debug = agx_compiler_debug;
+   agx_compiler_debug |= AGX_DBG_SPILL;
+   agx_ra(b->shader);
+   agx_compiler_debug = saved_debug;
+
+   EXPECT_FALSE(b->shader->ra_failed);
+   ralloc_free(mem);
+}
+
+TEST(SpillBudget, InfeasibleBudgetFailsCleanlyWithoutEvictingSources)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, false);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 24, false);
+   EXPECT_TRUE(b->shader->ra_failed);
+   ralloc_free(mem);
+}
+
+TEST(SpillBudget, RematOnlyKeepsCurrentInstrRematSources)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, true);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16, true);
+   EXPECT_FALSE(b->shader->ra_failed);
+   ralloc_free(mem);
+}
+
+/* A value evicted on two of three branches is not anticipated along every
+ * path out of entry (so hoist_anticipated_spills() leaves both stores).
+ * Store a non-async value once right after its definition, but keep an
+ * asynchronous load's stores at its eviction points so latency can overlap
+ * other work. */
+enum spill_store_def_kind {
+   SPILL_DEF_ALU,
+   SPILL_DEF_ASYNC_SCALAR,
+   SPILL_DEF_ASYNC_SPLIT,
+   SPILL_DEF_PRELOAD,
+};
+
+static void
+run_partial_path_spill_store_test(enum spill_store_def_kind kind)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *a = agx_test_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block *b2 = agx_test_block(b->shader);
+   agx_block *c = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+
+   agx_block_add_successor(entry, a);
+   agx_block_add_successor(entry, b1);
+   agx_block_add_successor(b1, b2);
+   agx_block_add_successor(b1, c);
+   agx_block_add_successor(a, join);
+   agx_block_add_successor(b2, join);
+
+   b->cursor = agx_after_block(entry);
+   agx_index through;
+   if (kind == SPILL_DEF_ASYNC_SCALAR) {
+      through = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, through, agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(0), AGX_FORMAT_I32, 1, 0, true);
+   } else if (kind == SPILL_DEF_ASYNC_SPLIT) {
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_device_load_to(b, vec, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 0x3, 0, true);
+      agx_instr *split = agx_split(b, 2, vec);
+      split->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      split->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      through = split->dest[0];
+      agx_unit_test(b, split->dest[1]);
+   } else if (kind == SPILL_DEF_PRELOAD) {
+      through = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index other = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_unit_test(b, other);
+   } else {
+      through = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
+   }
+
+   /* Evict 'through' on branches a and b2, while branch c exits without
+    * using or spilling it, so antic_out is 0 at both b1 and entry and
+    * hoist_anticipated_spills() leaves both eviction stores in place. */
+   for (agx_block *block : {a, b2}) {
+      b->cursor = agx_after_block(block);
+      agx_index values[8];
+      for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+         values[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      for (agx_index value : values)
+         agx_unit_test(b, value);
+   }
+
+   b->cursor = agx_after_block(join);
+   agx_unit_test(b, through);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16 + 8, false);
+
+   unsigned entry_stores = 0, branch_stores = 0;
+   agx_foreach_block(b->shader, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_MOV || !I->dest[0].memory)
+            continue;
+         entry_stores += block == entry;
+         branch_stores += block == a || block == b2;
+      }
+   }
+
+   if (kind == SPILL_DEF_ASYNC_SCALAR || kind == SPILL_DEF_ASYNC_SPLIT) {
+      EXPECT_EQ(entry_stores, 0u);
+      EXPECT_EQ(branch_stores, 2u);
+   } else {
+      EXPECT_EQ(entry_stores, 1u);
+      EXPECT_EQ(branch_stores, 0u);
+   }
+   ralloc_free(mem);
+}
+
+TEST(SpillStore, PartialPathMultiplyEvictedValueIsStoredOnceAtDefinition)
+{
+   run_partial_path_spill_store_test(SPILL_DEF_ALU);
+}
+
+TEST(SpillStore, PartialPathLoadedValueKeepsItsStoresAtTheEvictions)
+{
+   run_partial_path_spill_store_test(SPILL_DEF_ASYNC_SCALAR);
+}
+
+TEST(SpillStore, PartialPathSplitLoadedValueKeepsItsStoresAtTheEvictions)
+{
+   run_partial_path_spill_store_test(SPILL_DEF_ASYNC_SPLIT);
+}
+
+TEST(SpillStore, PartialPathPreloadStoredOnceAfterPreloads)
+{
+   run_partial_path_spill_store_test(SPILL_DEF_PRELOAD);
+}
+
+TEST(SpillStore, LoopDefinedValueSpilledOutsideStaysOutsideLoop)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   agx_block *a = agx_test_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block *b2 = agx_test_block(b->shader);
+   agx_block *c = agx_test_block(b->shader);
+   agx_block *join = agx_test_block(b->shader);
+
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+   agx_block_add_successor(exit, a);
+   agx_block_add_successor(exit, b1);
+   agx_block_add_successor(b1, b2);
+   agx_block_add_successor(b1, c);
+   agx_block_add_successor(a, join);
+   agx_block_add_successor(b2, join);
+
+   b->cursor = agx_after_block(loop);
+   agx_index through = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
+
+   for (agx_block *block : {a, b2}) {
+      b->cursor = agx_after_block(block);
+      agx_index values[8];
+      for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+         values[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      for (agx_index value : values)
+         agx_unit_test(b, value);
+   }
+
+   b->cursor = agx_after_block(join);
+   agx_unit_test(b, through);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16 + 8, false);
+
+   unsigned loop_stores = 0, branch_stores = 0;
+   agx_foreach_block(b->shader, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_MOV || !I->dest[0].memory)
+            continue;
+         loop_stores += block == loop;
+         branch_stores += block == a || block == b2;
+      }
+   }
+
+   EXPECT_EQ(loop_stores, 0u);
+   EXPECT_EQ(branch_stores, 2u);
+   ralloc_free(mem);
+}

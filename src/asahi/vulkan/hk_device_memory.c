@@ -14,6 +14,7 @@
 #include "hk_physical_device.h"
 
 #include "asahi/lib/agx_bo.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
 
@@ -363,13 +364,16 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    const bool gpu_writes = !(mem->bo->flags & AGX_BO_READONLY);
    const bool memfd_ok = before_pin->memfd_tracked && after_pin.memfd_tracked &&
                          hk_host_map_extents_equal(before_pin, &after_pin);
+   const bool ro_file_ok =
+      !gpu_writes && before_pin->ro_file_safe && after_pin.ro_file_safe;
    const struct hk_host_import import = {
       .start = start,
       .end = end,
       .owner = mem,
       .gpu_writes = gpu_writes,
-      .maps_alias =
-         memfd_ok ? false : hk_host_import_maps_alias(gpu_writes, cls),
+      .maps_alias = (memfd_ok || ro_file_ok)
+                       ? false
+                       : hk_host_import_maps_alias(gpu_writes, cls),
       .extents = memfd_ok ? after_pin.extents : NULL,
       .extent_count = memfd_ok ? after_pin.extent_count : 0,
    };
@@ -573,8 +577,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (hk_host_import_tracks_alias(dev))
          hk_host_maps_inspect_self(host_info->pHostPointer, aligned_size,
                                    &host_maps_before_pin);
+      /* D3D12 promises 64 KiB alignment for heap addresses, including heaps
+       * opened over host memory, and this costs only virtual address space. */
       mem->bo = agx_bo_import_host_ptr(&dev->dev, host_info->pHostPointer,
-                                       pAllocateInfo->allocationSize, access);
+                                       pAllocateInfo->allocationSize,
+                                       64 * 1024, access);
       if (mem->bo == NULL) {
          const int err = errno;
          result = vk_errorf(dev,
@@ -737,6 +744,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       close(fd_info->fd);
    }
 
+   simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -827,6 +835,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
+   simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
 
@@ -1035,4 +1044,71 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
    VK_FROM_HANDLE(hk_device_memory, memory, pInfo->memory);
 
    return hk_device_memory_addr(memory);
+}
+
+/* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:
+ * a shader can write them from now on (struct hk_memory_shader_reach).
+ * other_address: the binding has a GPU address of its own. */
+void
+hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
+                              uint64_t hi, bool other_address)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   simple_mtx_lock(&r->lock);
+   if (other_address)
+      r->other_address = true;
+   if (!r->all && lo < hi) {
+      /* The kept ranges neither overlap nor touch, so the ones the new range
+       * takes in are found in one pass. */
+      unsigned kept = 0;
+      for (unsigned i = 0; i < r->count; ++i) {
+         if (r->ranges[i].lo <= hi && lo <= r->ranges[i].hi) {
+            lo = MIN2(lo, r->ranges[i].lo);
+            hi = MAX2(hi, r->ranges[i].hi);
+         } else {
+            r->ranges[kept++] = r->ranges[i];
+         }
+      }
+      if (kept == HK_MEMORY_SHADER_RANGES) {
+         r->all = true;
+      } else {
+         r->ranges[kept].lo = lo;
+         r->ranges[kept].hi = hi;
+         kept++;
+      }
+      r->count = kept;
+   }
+   simple_mtx_unlock(&r->lock);
+}
+
+/* Whether the writes command buffers record by GPU address are all the GPU
+ * writes bytes [lo, hi) of the memory's BO can get: false when the bytes are
+ * mapped at a second address or outside this device, and, with `shaders`,
+ * when a shader whose bindings are not known could write them. Only what is
+ * bound when this is asked counts, so it is asked when the work is
+ * submitted. */
+bool
+hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
+                                     uint64_t lo, uint64_t hi, bool shaders)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
+       mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_import || mem->host_alias_tracked ||
+       mem->alias_fd)
+      return false;
+
+   bool recorded = true;
+   simple_mtx_lock(&r->lock);
+   if (r->other_address) {
+      recorded = false;
+   } else if (shaders) {
+      recorded = !r->all;
+      for (unsigned i = 0; i < r->count && recorded; ++i)
+         recorded = !(r->ranges[i].lo < hi && lo < r->ranges[i].hi);
+   }
+   simple_mtx_unlock(&r->lock);
+   return recorded;
 }

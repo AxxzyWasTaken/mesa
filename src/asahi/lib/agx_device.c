@@ -541,12 +541,18 @@ agx_drm_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
  */
 struct agx_bo *
 agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
-                       enum agx_host_ptr_access access)
+                       unsigned align, enum agx_host_ptr_access access)
 {
    if (!agx_has_userptr(dev)) {
       errno = EOPNOTSUPP;
       return NULL;
    }
+
+   if (align && !util_is_power_of_two_nonzero(align)) {
+      errno = EINVAL;
+      return NULL;
+   }
+   align = MAX2(align, AIL_PAGESIZE);
 
    enum agx_bo_flags flags = AGX_BO_HOST_PTR | AGX_BO_NO_CACHE;
    uint32_t handle = 0;
@@ -575,7 +581,7 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
 
    bo->dev = dev;
    bo->size = size;
-   bo->align = AIL_PAGESIZE;
+   bo->align = align;
    bo->flags = flags;
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;
@@ -1565,18 +1571,23 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * capture and replay, on every chip that uses the common allocator: on
     * G13/G14 too, a captured address freed by the application is otherwise
     * handed to the next ordinary allocation, and replaying it fails.
-    * Reserve after all fixed firmware/alias holes; virtio owns its VA. */
-   if (!dev->is_virtio) {
+    * Reserve only when the caller enabled capture/replay (GL and ordinary
+    * Vulkan devices keep that VA in main_heap), after all fixed
+    * firmware/alias holes; virtio owns its VA. */
+   if (dev->reserve_capture_replay && !dev->is_virtio) {
       dev->replay_heap_initialized = agx_capture_replay_heap_init(
          &dev->main_heap, &dev->replay_heap, user_size);
       if (!dev->replay_heap_initialized) {
          fprintf(stderr, "Failed to reserve capture/replay GPU VA\n");
          goto fail;
       }
+   }
 
-      /* Ordinary non-sparse BOs do not bind a +sparse_ro_offset shadow, so
-       * expose the remaining user VA outside [user_start, user_start + 2 *
-       * user_size) as an overflow heap once main_heap is exhausted. */
+   /* Ordinary non-sparse BOs do not bind a +sparse_ro_offset shadow, so
+    * expose the remaining user VA outside [user_start, user_start + 2 *
+    * user_size) as an overflow heap once main_heap is exhausted. Every
+    * device has it, with or without capture/replay. */
+   if (!dev->is_virtio) {
       dev->extra_heap_initialized = agx_extra_user_heap_init(
          dev->chip, &dev->extra_heap, raw_user_start, user_limit, user_start,
          user_size);
@@ -1913,17 +1924,27 @@ agx_create_command_queue_with_render_scs(struct agx_device *dev,
 }
 
 uint32_t
-agx_create_async_command_queue(struct agx_device *dev,
-                               enum drm_asahi_priority priority, bool *async)
+agx_create_async_command_queue_with_render_scs(
+   struct agx_device *dev, enum drm_asahi_priority priority,
+   const uint64_t layouts[2], bool *async)
 {
-   const uint64_t layouts[2] = {0};
    const bool offered = dev->params.features & DRM_ASAHI_FEATURE_ASYNC_SUBMIT;
    uint32_t flags = 0;
    const uint32_t id =
       agx_create_queue(dev, priority, layouts,
                        offered ? DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT : 0, &flags);
-   *async = id != UINT32_MAX && (flags & DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
+   if (async)
+      *async = id != UINT32_MAX && (flags & DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
    return id;
+}
+
+uint32_t
+agx_create_async_command_queue(struct agx_device *dev,
+                               enum drm_asahi_priority priority, bool *async)
+{
+   const uint64_t layouts[2] = {0};
+   return agx_create_async_command_queue_with_render_scs(dev, priority, layouts,
+                                                         async);
 }
 
 int

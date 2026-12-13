@@ -105,21 +105,24 @@ main(void)
    q0.kick.watched = false;
    CHECK(hk_pack_atomics_allowed(dev, &q0));
 
-   /* M5 (G17C) shares the same single-kernel-queue invariant as G17P:
-    * default-on with one queue and dormant kicker, disabled with a second
+   /* M5 (G17C) and M6 (G18G) share the same single-kernel-queue invariant as
+    * G17P: default-on with one queue and dormant kicker, disabled with a second
     * non-emulated queue or active kick queue. */
-   dev->dev.chip = AGX_CHIP_G17C;
-   dev->compute_kick = (struct hk_compute_kick *)(uintptr_t)0x1;
-   q0.kick.watched = true;
-   CHECK(hk_pack_atomics_allowed(dev, &q0));
-   init_queue(dev, &q1, 1, UINT32_MAX);
-   CHECK(!hk_pack_atomics_allowed(dev, &q0));
-   vk_queue_finish(&q1.vk);
-   dev->compute_kick_queues = 1;
-   CHECK(!hk_pack_atomics_allowed(dev, &q0));
-   dev->compute_kick_queues = 0;
-   dev->compute_kick = NULL;
-   q0.kick.watched = false;
+   const enum agx_chip agx3_chips[] = { AGX_CHIP_G17C, AGX_CHIP_G18G };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3_chips); ++i) {
+      dev->dev.chip = agx3_chips[i];
+      dev->compute_kick = (struct hk_compute_kick *)(uintptr_t)0x1;
+      q0.kick.watched = true;
+      CHECK(hk_pack_atomics_allowed(dev, &q0));
+      init_queue(dev, &q1, 1, UINT32_MAX);
+      CHECK(!hk_pack_atomics_allowed(dev, &q0));
+      vk_queue_finish(&q1.vk);
+      dev->compute_kick_queues = 1;
+      CHECK(!hk_pack_atomics_allowed(dev, &q0));
+      dev->compute_kick_queues = 0;
+      dev->compute_kick = NULL;
+      q0.kick.watched = false;
+   }
 
    /* G16G serializes all compute commands of a VM on one firmware queue, so a
     * second VkQueue does not block packed atomics there. */

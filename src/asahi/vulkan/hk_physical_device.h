@@ -92,6 +92,12 @@ struct hk_physical_device {
    uint64_t sysmem;
    float sysmem_heap_percent;
 
+   struct {
+      simple_mtx_t lock;
+      int64_t when_ns;
+      uint64_t available;
+   } budget_sample;
+
    struct hk_queue_family queue_families[3];
    uint8_t queue_family_count;
 
@@ -106,6 +112,10 @@ struct hk_physical_device {
 
    simple_mtx_t debug_compile_lock;
 
+   /* Lazily initialized NIR library for software FP64 lowering. */
+   struct nir_shader *float64_shader;
+   simple_mtx_t float64_lock;
+
    /* Whether any [SU]SCALED format has sampled-image (or input-attachment)
     * features. Only then can a valid application descriptor carry a nonzero
     * hk_sampled_image_descriptor_sw::scaled_conversion kind. */
@@ -115,14 +125,17 @@ struct hk_physical_device {
    /* Set once a device of this GPU creates a sampler whose border colour G17P
     * shaders must emulate (hk_CreateSampler). Shaders compiled before then
     * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); the shader cache key carries it. Per physical device
-    * because the cache key is computed from it (hk_hash_graphics_state). */
+    * (hk_border_twin); hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without border-eligible sampling stay cached. */
    uint32_t border_emulation;
 
    /* Set once a device of this GPU creates an image view with a non-zero
     * relative minLod (hk_image_view_init). Shaders compiled before then leave
     * image-view minLod emulation out and are replaced by emulating twins when
-    * bound (hk_min_lod_twin); the shader cache key carries it. */
+    * bound (hk_min_lod_twin); hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without minLod-eligible sampling stay cached. */
    uint32_t min_lod_emulation;
 
    /* Set once a device of this GPU creates a sparse-residency buffer

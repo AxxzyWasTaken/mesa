@@ -17,7 +17,7 @@
  * input-attachment usage to B, which keeps it uncompressed: the copy then
  * goes from a compressed image to a plain one; `mixed-src` adds it to A.
  *
- * Exit 0 = PASS, 1 = FAIL. */
+ * Exit 0 = PASS, 1 = FAIL, 77 = SKIP (unsupported images). */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -67,6 +67,26 @@ bind_memory(VkMemoryRequirements req, VkMemoryPropertyFlags flags)
    return mem;
 }
 
+static bool
+supports_samples(VkPhysicalDevice pdev, VkFormat fmt, VkImageUsageFlags usage,
+                 VkSampleCountFlags samples)
+{
+   VkImageFormatProperties props;
+   VkResult r = vkGetPhysicalDeviceImageFormatProperties(
+      pdev, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &props);
+   if (r == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+      printf("SKIP: unsupported format %d with usage 0x%x\n", fmt, usage);
+      return false;
+   }
+   CHECK(r);
+   if ((props.sampleCounts & samples) == samples)
+      return true;
+
+   printf("SKIP: format %d, usage 0x%x needs sample mask 0x%x, got 0x%x\n",
+          fmt, usage, samples, props.sampleCounts);
+   return false;
+}
+
 static struct img
 make_image(VkFormat fmt, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
            VkImageAspectFlags aspect)
@@ -81,8 +101,7 @@ make_image(VkFormat fmt, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
       .arrayLayers = 1,
       .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .usage = usage,
    };
    CHECK(vkCreateImage(dev, &ci, NULL, &i.image));
    VkMemoryRequirements req;
@@ -180,6 +199,24 @@ main(int argc, char **argv)
       printf("FAIL: no physical device\n");
       return 1;
    }
+
+   /* The resolve and at least one 2x image use the base flags. Only a
+    * mixed copy requests an additional 2x input attachment. */
+   const VkImageUsageFlags transfer =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   const VkImageUsageFlags cu = transfer | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   const VkImageUsageFlags zu =
+      transfer | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+   const VkImageUsageFlags extra = a_usage | b_usage;
+   const VkSampleCountFlags both = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT;
+   if (!supports_samples(pdev, cfmt, cu, both) ||
+       !supports_samples(pdev, zfmt, zu, both) ||
+       (extra && (!supports_samples(pdev, cfmt, cu | extra, VK_SAMPLE_COUNT_2_BIT) ||
+                  !supports_samples(pdev, zfmt, zu | extra, VK_SAMPLE_COUNT_2_BIT)))) {
+      vkDestroyInstance(inst, NULL);
+      return 77;
+   }
+
    vkGetPhysicalDeviceMemoryProperties(pdev, &memprops);
    float prio = 1.0f;
    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -195,8 +232,6 @@ main(int argc, char **argv)
    VkQueue queue;
    vkGetDeviceQueue(dev, 0, 0, &queue);
 
-   const VkImageUsageFlags cu = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-   const VkImageUsageFlags zu = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
    struct img ca = make_image(cfmt, VK_SAMPLE_COUNT_2_BIT, cu | a_usage,
                               VK_IMAGE_ASPECT_COLOR_BIT);
    struct img cb_ = make_image(cfmt, VK_SAMPLE_COUNT_2_BIT, cu | b_usage,

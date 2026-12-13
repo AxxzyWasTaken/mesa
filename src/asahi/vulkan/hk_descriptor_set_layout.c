@@ -312,6 +312,11 @@ hk_descriptor_set_layout_destroy(struct vk_device *vk_dev,
    struct hk_descriptor_set_layout *layout =
       vk_to_hk_descriptor_set_layout(vk_layout);
 
+   if (layout->embedded_samplers_bo) {
+      struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+      agx_bo_unreference(&dev->dev, layout->embedded_samplers_bo);
+      layout->embedded_samplers_bo = NULL;
+   }
    vk_free(&vk_dev->alloc, layout->embedded_samplers);
    vk_descriptor_set_layout_destroy(vk_dev, vk_layout);
 }
@@ -356,6 +361,23 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
             (uint8_t *)layout->embedded_samplers + binding->offset +
                (size_t)i * binding->stride);
       }
+   }
+
+   if (dev->dev.ops.bo_alloc != NULL) {
+      const size_t bo_size = align64(size, AIL_PAGESIZE);
+      struct agx_bo *bo = agx_bo_create(
+         &dev->dev, bo_size, HK_MIN_UBO_ALIGNMENT,
+         AGX_BO_READONLY | AGX_BO_WRITEBACK, "Embedded immutable samplers");
+      if (!bo)
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      void *map = agx_bo_map(bo);
+      if (!map) {
+         agx_bo_unreference(&dev->dev, bo);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      memcpy(map, layout->embedded_samplers, size);
+      agx_bo_assert_range(bo, 0, size);
+      layout->embedded_samplers_bo = bo;
    }
    return VK_SUCCESS;
 }
@@ -435,6 +457,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->descriptor_generation =
       agx_chip_descriptor_generation(pdev->dev.chip);
    layout->native_sampler_indices = agx_chip_agx3_path(pdev->dev.chip);
+   layout->border_swizzle_from_image =
+      agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -521,6 +545,11 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
       layout->binding[b].array_size = binding->descriptorCount;
 
+      if (!pCreateInfo->flags &&
+          binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          !layout->binding[b].flags && binding->descriptorCount == 1)
+         layout->has_compute_storage_backing = true;
+
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          if (binding->descriptorCount > UINT8_MAX - dynamic_buffer_count) {
             for (uint32_t k = b + 1; k < num_bindings; k++)
@@ -547,6 +576,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       }
 
       if (binding_has_immutable_samplers(binding)) {
+         layout->has_immutable_samplers = true;
          layout->binding[b].immutable_samplers = samplers;
          for (uint32_t i = 0; i < binding->descriptorCount; i++)
             *samplers++ = hk_sampler_from_handle(binding->pImmutableSamplers[i]);
@@ -965,6 +995,8 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    layout->vk.destroy = hk_descriptor_set_layout_destroy;
    layout->descriptor_generation = descriptor_generation;
    layout->native_sampler_indices = native_sampler_indices;
+   layout->border_swizzle_from_image =
+      agx_chip_has_border_color_swizzle_from_image(chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -1040,6 +1072,11 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
           (info.flags &
            VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
          layout->has_uab_vs_images = true;
+
+      if (!info.flags &&
+          binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+          !binding->flags && binding->array_size == 1)
+         layout->has_compute_storage_backing = true;
    }
 
    hk_descriptor_set_layout_hash(layout);

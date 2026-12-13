@@ -24,6 +24,7 @@
 #include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_native_sampler.h"
+#include "hk_nir_lower_mesh.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -61,7 +62,7 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
 {
 #define PREWARM(program, args)                                                \
    do {                                                                        \
-      if (agx_chip_g17_m5(dev->dev.chip)                                       \
+      if (agx_chip_hal300_path(dev->dev.chip)                                  \
              ? !agx_get_precompiled(&dev->bg_eot, program)                     \
              : !hk_g17p_compute_program_cache_prewarm(                         \
                   dev, program, sizeof(struct args)))                          \
@@ -82,8 +83,8 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
 
 #undef PREWARM
 
-   /* M5 resets the geometry heap with an immediate-write kernel. */
-   if (agx_chip_g17_m5(dev->dev.chip) &&
+   /* M5 and G18G reset the geometry heap with an immediate-write kernel. */
+   if (agx_chip_hal300_path(dev->dev.chip) &&
        !agx_get_precompiled(&dev->bg_eot, LIBAGX_WRITE_U32S))
       return false;
 
@@ -124,7 +125,10 @@ hk_upload_rodata(struct hk_device *dev)
    /* Background reloads use the same two native texel-fetch selectors as
     * ordinary shaders: staged multisample reads name entry one. */
    const unsigned sampler_count = agx_chip_native_agx3(dev->dev.chip) ? 2 : 1;
-   const size_t rodata_size = align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t mesh_launch_offs =
+      align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t rodata_size =
+      mesh_launch_offs + HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
    dev->rodata.bo =
       agx_bo_create(&dev->dev, rodata_size, 0, 0, "Read only data");
 
@@ -158,6 +162,14 @@ hk_upload_rodata(struct hk_device *dev)
    for (unsigned i = 0; i < sampler_count; ++i)
       memcpy(map + offs + i * sampler_size, &txf, sampler_size);
    offs += sampler_count * sampler_size;
+
+   offs = align(offs, sizeof(uint64_t));
+   assert(offs == mesh_launch_offs);
+   uint32_t *launch_indices = (uint32_t *)(map + offs);
+   for (unsigned i = 0; i < HK_MESH_LAUNCHES_MAX; ++i)
+      launch_indices[i] = i;
+   dev->rodata.mesh_launch_indices = dev->rodata.bo->va->addr + offs;
+   offs += HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       const uint64_t pointers[2] = {
@@ -683,6 +695,9 @@ hk_check_status(struct vk_device *device)
          return vk_device_set_lost(&dev->vk, "GPU VM %u failed: %s",
                                     status.vm_id, strerror(-status.error));
    }
+   VkResult async_status = hk_device_check_async_fences(dev);
+   if (async_status != VK_SUCCESS)
+      return async_status;
    return vk_check_printf_status(&dev->vk, &dev->dev.printf);
 }
 
@@ -1181,11 +1196,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->cdm_barrier_default_mask =
       agx2_cdm_barrier_default_word(pdev->dev.chip);
 
-   /* Native graphics compiles the emulation in only once a custom border
-    * sampler exists, and most samples then pay one branch, so D3D content keeps
-    * its correct borders there. */
+   /* Native graphics and M5 compile the emulation in only once a custom
+    * border sampler exists (hk_shader.c, allow_lazy_border), and most samples
+    * then pay one branch, so D3D content keeps its correct borders there.
+    * DXVK and vkd3d-proton enable VK_EXT_custom_border_color, which also sends
+    * VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK down the custom path (workaround_rgba4
+    * in hk_sampler.c); without the emulation that border samples as the
+    * clamp-to-1 plane's opaque white. */
    if (instance->drirc.misc.disable_border_emulation &&
-       !agx_chip_native_agx3(pdev->dev.chip)) {
+       !agx_chip_agx3_path(pdev->dev.chip)) {
       dev->perftest |= HK_PERF_NOBORDER;
    }
 
@@ -1196,6 +1215,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.enabled_features.robustImageAccess2 = false;
       dev->vk.enabled_features.pipelineRobustness = false;
    }
+
+   /* Reserve the capture/replay VA subheap only when the device enables a
+    * feature that allocates from it (buffer device address or descriptor
+    * buffer capture/replay). */
+   dev->dev.reserve_capture_replay =
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplay ||
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT ||
+      dev->vk.enabled_features.descriptorBufferCaptureReplay;
 
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
     * vkFreeMemory, and driver-internal live BOs consume the same heap, so
@@ -1221,6 +1248,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
+   simple_mtx_init(&dev->async_fences.lock, mtx_plain);
+   list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
    dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
       ? hk_gpu_waits_copy_sync_payloads
@@ -1273,6 +1302,22 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
       memset(agx_bo_map(dev->sparse_fill), 0, AIL_PAGESIZE);
       if (agx_bo_sync_for_device(dev->sparse_fill, 0, AIL_PAGESIZE)) {
+         result = vk_error(dev, VK_ERROR_DEVICE_LOST);
+         goto fail_dev;
+      }
+   }
+
+   if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+      dev->shared_atomic64_locks =
+         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+                       "Shared atomic64 overflow locks");
+      if (!dev->shared_atomic64_locks ||
+          !agx_bo_map(dev->shared_atomic64_locks)) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto fail_dev;
+      }
+      memset(agx_bo_map(dev->shared_atomic64_locks), 0, AIL_PAGESIZE);
+      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0, AIL_PAGESIZE)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
       }
@@ -1332,7 +1377,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * M5. Upload their immutable internal kernels with the device instead of
     * making the first vkCmdDraw that needs each kernel serialize on the
     * cache lock and allocate its executable image. */
-   if (agx_chip_native_or_m5(dev->dev.chip) &&
+   if (agx_chip_agx3_path(dev->dev.chip) &&
        !hk_g17p_prewarm_poly_kernels(dev)) {
       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       goto fail_bg_eot;
@@ -1473,10 +1518,12 @@ fail_dev:
    hk_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->async_fences.lock);
    goto fail_init;
 fail_fd:
    close(dev->dev.fd);
@@ -1540,6 +1587,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_device_finish(&dev->vk);
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->async_fences.lock);
 
    /* All submit workers/queues are gone. No command bytes can be handed to
     * a new recording during teardown. Kernel job pins retain failed work. */
@@ -1579,6 +1627,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
    hk_host_imports_fini(&dev->host_alias.imports);

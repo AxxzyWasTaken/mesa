@@ -6,6 +6,7 @@
  */
 
 #include "util/compiler.h"
+#include "agx3_matrix_core.h"
 #include "agx_builder.h"
 
 /*
@@ -173,6 +174,23 @@ m5_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
           I->src[1].size == AGX_SIZE_16;
 }
 
+/* The source of I that must die at I, or -1. Besides the LOD above, an
+ * accumulating matmad16_agx3 writes its result over its accumulator, which
+ * agx_lower_agx3_matrix_sources() copies for each one: merging two of those
+ * copies leaves the first matmad16 nothing it may overwrite, and RA refuses
+ * the shader. */
+static int
+src_must_die(const agx_context *ctx, const agx_instr *I)
+{
+   if (m5_unpacked_scalar_lod(ctx, I))
+      return 1;
+   if (I->op == AGX_OPCODE_MATMAD16_AGX3 &&
+       !(I->matrix_type & AGX3_MATRIX_ZERO_ACCUM) &&
+       I->src[2].type == AGX_INDEX_NORMAL)
+      return 2;
+   return -1;
+}
+
 /* Determines what instructions the above routines have to handle */
 static bool
 instr_can_cse(const agx_context *ctx, const agx_instr *I)
@@ -276,17 +294,18 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
    unsigned *last = NULL;
    unsigned last_start = ctx->alloc;
    unsigned last_end = 0;
-   BITSET_WORD *pinned_lod = NULL;
+   BITSET_WORD *pinned = NULL;
    if (require_overlap) {
       last = calloc(ctx->alloc, sizeof(*last));
       agx_compute_liveness(ctx);
       agx_foreach_instr_global(ctx, I) {
          agx_foreach_ssa_src(I, s)
             I->src[s].kill = false;
-         if (m5_unpacked_scalar_lod(ctx, I)) {
-            if (!pinned_lod)
-               pinned_lod = BITSET_CALLOC(ctx->alloc);
-            BITSET_SET(pinned_lod, I->src[1].value);
+         const int s = src_must_die(ctx, I);
+         if (s >= 0) {
+            if (!pinned)
+               pinned = BITSET_CALLOC(ctx->alloc);
+            BITSET_SET(pinned, I->src[s].value);
          }
       }
    }
@@ -398,9 +417,8 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
                agx_foreach_ssa_dest(instr, d) {
                   const unsigned a = match->dest[d].value;
                   const unsigned b = instr->dest[d].value;
-                  if (pinned_lod &&
-                      (BITSET_TEST(pinned_lod, a) ||
-                       BITSET_TEST(pinned_lod, b)))
+                  if (pinned &&
+                      (BITSET_TEST(pinned, a) || BITSET_TEST(pinned, b)))
                      safe = false;
                   if (has_live_out)
                      safe &= !u_sparse_bitset_test(&block->live_out, b);
@@ -461,7 +479,7 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand)
       }
    }
 
-   free(pinned_lod);
+   free(pinned);
    free(last);
    free(sizes);
    free(all_pressure);

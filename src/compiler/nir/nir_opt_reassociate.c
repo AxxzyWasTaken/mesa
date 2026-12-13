@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <stdint.h>
+#include "util/bitset.h"
 #include "util/hash_table.h"
 #include "util/list.h"
 #include "util/ralloc.h"
@@ -156,14 +157,21 @@ lookup_pair_freq(struct hash_table *ht, struct pair_key key)
    return (uintptr_t)(_mesa_hash_table_search(ht, &key)->data);
 }
 
-/* Bound on the expression depth walked to prove a source loop-invariant. */
-#define MAX_INVARIANT_DEPTH 32
+struct loop_inv_frame {
+   nir_loop *loop;
+   BITSET_WORD *bits;
+};
 
 struct reassociate_state {
    nir_reassociate_options opts;
+   unsigned ssa_alloc;
 
-   /* Loop invariance memo: nir_def -> (loop << 1) | invariant. */
-   struct hash_table *invariant;
+   /* Enclosing loops for the current block (outermost to innermost) and
+    * recycled bitset buffers so each loop with reassociable chains is analyzed
+    * at most once in a single forward SSA pass.
+    */
+   struct util_dynarray loop_stack;
+   struct util_dynarray bitset_pool;
 };
 
 static nir_loop *
@@ -188,93 +196,126 @@ loop_contains(nir_loop *loop, nir_block *block)
    return false;
 }
 
-struct invariant_walk {
-   struct reassociate_state *state;
-   nir_loop *loop;
-   unsigned depth;
-
-   /* The depth bound cut the walk short somewhere below the current def. */
-   bool limited;
-};
-
-static bool def_loop_invariant(struct invariant_walk *w, nir_def *def);
-
 static bool
-src_loop_invariant(nir_src *src, void *data)
+src_in_bitset(nir_src *src, void *data)
 {
-   return def_loop_invariant(data, src->ssa);
+   const BITSET_WORD *invariant = data;
+   return BITSET_TEST(invariant, src->ssa->index);
 }
 
 /*
- * Whether def has the same value in every iteration of the loop: defined
- * outside it, or computed inside it without side effects from such values.
- * This only steers the order of a chain, so being conservative only costs
- * optimization.
+ * Compute which SSA defs have the same value in every iteration of `loop`:
+ * defined outside it, or computed inside it without side effects from such
+ * values. In SSA dominance order every non-PHI def inside the loop is visited
+ * before its uses, so a single forward pass is exact and O(loop size) without
+ * any expression-depth cap.
  */
-static bool
-def_loop_invariant(struct invariant_walk *w, nir_def *def)
+static void
+compute_loop_invariant(nir_loop *loop, BITSET_WORD *invariant,
+                       unsigned ssa_alloc)
 {
-   nir_instr *instr = nir_def_instr(def);
-   if (!loop_contains(w->loop, instr->block))
-      return true;
+   memset(invariant, 0xff, BITSET_WORDS(ssa_alloc) * sizeof(BITSET_WORD));
 
-   struct hash_entry *ent = _mesa_hash_table_search(w->state->invariant, def);
-   if (ent && ((uintptr_t)ent->data & ~(uintptr_t)1) == (uintptr_t)w->loop)
-      return (uintptr_t)ent->data & 1;
-
-   const bool outer_limited = w->limited;
-   w->limited = w->depth >= MAX_INVARIANT_DEPTH;
-
-   bool invariant = false;
-   if (!w->limited) {
-      switch (instr->type) {
-      case nir_instr_type_load_const:
-      case nir_instr_type_undef:
-         invariant = true;
-         break;
-      case nir_instr_type_intrinsic:
-         if (!nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr)))
-            break;
-         FALLTHROUGH;
-      case nir_instr_type_alu:
-      case nir_instr_type_tex:
-         w->depth++;
-         invariant = nir_foreach_src(instr, src_loop_invariant, w);
-         w->depth--;
-         break;
-      default:
-         break;
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def)
+            BITSET_CLEAR(invariant, def->index);
       }
    }
 
-   /* A result cut short by the depth bound is not final. */
-   if (invariant || !w->limited) {
-      _mesa_hash_table_insert(w->state->invariant, def,
-                              (void *)((uintptr_t)w->loop | invariant));
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def)
+            continue;
+
+         bool inv = false;
+         switch (instr->type) {
+         case nir_instr_type_load_const:
+         case nir_instr_type_undef:
+            inv = true;
+            break;
+         case nir_instr_type_intrinsic:
+            if (!nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr)))
+               break;
+            FALLTHROUGH;
+         case nir_instr_type_alu:
+         case nir_instr_type_tex:
+            inv = nir_foreach_src(instr, src_in_bitset, invariant);
+            break;
+         default:
+            break;
+         }
+
+         if (inv)
+            BITSET_SET(invariant, def->index);
+      }
+   }
+}
+
+static const BITSET_WORD *
+get_loop_invariant_bitset(struct reassociate_state *state, nir_loop *loop,
+                          nir_block *block)
+{
+   while (util_dynarray_num_elements(&state->loop_stack,
+                                     struct loop_inv_frame) > 0) {
+      struct loop_inv_frame *top =
+         util_dynarray_top_ptr(&state->loop_stack, struct loop_inv_frame);
+      if (top->loop == loop)
+         return top->bits;
+      if (loop_contains(top->loop, block))
+         break;
+
+      util_dynarray_append(&state->bitset_pool, top->bits);
+      (void)util_dynarray_pop(&state->loop_stack, struct loop_inv_frame);
    }
 
-   w->limited |= outer_limited;
-   return invariant;
+   BITSET_WORD *bits;
+   if (util_dynarray_num_elements(&state->bitset_pool, BITSET_WORD *) > 0) {
+      bits = util_dynarray_pop(&state->bitset_pool, BITSET_WORD *);
+   } else {
+      bits = malloc(BITSET_WORDS(MAX2(state->ssa_alloc, 1u)) *
+                    sizeof(BITSET_WORD));
+   }
+
+   compute_loop_invariant(loop, bits, state->ssa_alloc);
+   struct loop_inv_frame frame = {.loop = loop, .bits = bits};
+   util_dynarray_append(&state->loop_stack, frame);
+   return bits;
+}
+
+static void
+free_loop_invariant_state(struct reassociate_state *state)
+{
+   util_dynarray_foreach(&state->loop_stack, struct loop_inv_frame, f)
+      free(f->bits);
+   util_dynarray_clear(&state->loop_stack);
+
+   util_dynarray_foreach(&state->bitset_pool, BITSET_WORD *, bits)
+      free(*bits);
+   util_dynarray_clear(&state->bitset_pool);
 }
 
 static int
-rank(struct reassociate_state *state, nir_loop *loop, nir_scalar s)
+rank(struct reassociate_state *state, const BITSET_WORD *loop_inv, nir_scalar s,
+     bool prefer_convergent)
 {
    /* Constants are rank 0. This promotes constant folding. */
    if (nir_scalar_is_const(s))
       return 0;
 
    /* Convergent expressions rank below divergent ones, promoting preambles
-    * and scalar ALU.
+    * and scalar ALU, when the backend accelerates scalar math of this type.
     */
-   int r = s.def->divergent ? 2 : 1;
+   int r = (prefer_convergent && !s.def->divergent) ? 1 : 2;
 
    /* Optionally split each class by loop invariance, so the invariant part
     * of a chain inside a loop is computed first and can leave the loop.
     */
    if (state->opts & nir_reassociate_loop_invariant) {
-      struct invariant_walk w = { .state = state, .loop = loop };
-      r = 2 * r - (!loop || def_loop_invariant(&w, s.def) ? 1 : 0);
+      const bool invariant = !loop_inv || BITSET_TEST(loop_inv, s.def->index);
+      r = 2 * r - (invariant ? 1 : 0);
    }
 
    return r;
@@ -285,7 +326,7 @@ struct chain {
    unsigned length;
    nir_scalar srcs[MAX_CHAIN_LENGTH];
    int ranks[MAX_CHAIN_LENGTH];
-   bool do_global_cse;
+   bool do_global_cse, prefer_convergent;
    unsigned fp_math_ctrl;
 };
 
@@ -401,6 +442,9 @@ find_chains(nir_function_impl *impl, struct reassociate_state *state,
             struct util_dynarray *chains)
 {
    nir_foreach_block_reverse(block, impl) {
+      bool block_loop_checked = false;
+      const BITSET_WORD *loop_inv = NULL;
+
       nir_foreach_instr_reverse(instr, block) {
          if (instr->type != nir_instr_type_alu ||
              instr->pass_flags == PASS_FLAG_INTERIOR)
@@ -411,7 +455,20 @@ find_chains(nir_function_impl *impl, struct reassociate_state *state,
             continue;
 
          /* Find the chain rooted at `alu` */
-         struct chain c = {.root = alu, .length = 0};
+         struct chain c = {
+            .root = alu,
+            .length = 0,
+         };
+
+         nir_alu_type alu_type = nir_op_infos[alu->op].output_type;
+         if (nir_alu_type_get_base_type(alu_type) == nir_type_float) {
+            c.prefer_convergent =
+               (state->opts & nir_reassociate_scalar_float_math) != 0;
+         } else {
+            c.prefer_convergent =
+               (state->opts & nir_reassociate_scalar_int_math) != 0;
+         }
+
          build_chain(&c, nir_get_scalar(&alu->def, 0), 0);
 
          /* Record pairs even if we won't reassociate this chain, so we get
@@ -424,9 +481,15 @@ find_chains(nir_function_impl *impl, struct reassociate_state *state,
          if (c.length < 3)
             continue;
 
-         nir_loop *loop = innermost_loop(block);
+         if ((state->opts & nir_reassociate_loop_invariant) &&
+             !block_loop_checked) {
+            block_loop_checked = true;
+            nir_loop *loop = innermost_loop(block);
+            if (loop)
+               loop_inv = get_loop_invariant_bitset(state, loop, block);
+         }
          for (unsigned i = 0; i < c.length; ++i)
-            c.ranks[i] = rank(state, loop, c.srcs[i]);
+            c.ranks[i] = rank(state, loop_inv, c.srcs[i], c.prefer_convergent);
 
          /* Analyze the chain to feed our heuristic */
          unsigned lowest_rank = UINT32_MAX, nr_lowest = 0;
@@ -590,6 +653,76 @@ sort_by_rank(struct chain *c, unsigned first)
    }
 }
 
+struct chain_term {
+   nir_scalar src;
+   bool doubled;
+};
+
+static bool
+match_term_exact(nir_op op, unsigned fp_math_ctrl, nir_block *root_block,
+                 nir_scalar node, const struct chain_term *t)
+{
+   if (!t->doubled)
+      return nir_scalar_equal(node, t->src);
+
+   if (!nir_scalar_is_alu(node) || nir_scalar_alu_op(node) != op)
+      return false;
+
+   nir_alu_instr *alu = nir_def_as_alu(node.def);
+   if (alu->instr.pass_flags != PASS_FLAG_INTERIOR ||
+       alu->instr.block != root_block || alu->no_signed_wrap ||
+       alu->no_unsigned_wrap || alu->fp_math_ctrl != fp_math_ctrl)
+      return false;
+
+   return nir_scalar_equal(nir_scalar_chase_alu_src(node, 0), t->src) &&
+          nir_scalar_equal(nir_scalar_chase_alu_src(node, 1), t->src);
+}
+
+/* Check whether the existing expression tree rooted at `c->root` already has
+ * the exact canonical shape, operand order, block placement, and flags that
+ * reassociate_chain() would emit, so re-running on an already-canonical chain
+ * (e.g. second pass of nir_opt_reassociate_loop) is an exact no-op.
+ */
+static bool
+chain_matches_existing(const struct chain *c, const struct chain_term *terms,
+                       unsigned n_terms)
+{
+   assert(n_terms >= 2);
+   nir_op op = c->root->op;
+   unsigned fp_math_ctrl = c->fp_math_ctrl;
+   nir_block *root_block = c->root->instr.block;
+
+   if (c->root->no_signed_wrap || c->root->no_unsigned_wrap ||
+       c->root->fp_math_ctrl != fp_math_ctrl)
+      return false;
+
+   nir_scalar root_s = nir_get_scalar(&c->root->def, 0);
+   if (!match_term_exact(op, fp_math_ctrl, root_block,
+                         nir_scalar_chase_alu_src(root_s, 0),
+                         &terms[n_terms - 1]))
+      return false;
+
+   nir_scalar node = nir_scalar_chase_alu_src(root_s, 1);
+   for (unsigned k = n_terms - 2; k >= 1; --k) {
+      if (!nir_scalar_is_alu(node) || nir_scalar_alu_op(node) != op)
+         return false;
+
+      nir_alu_instr *alu = nir_def_as_alu(node.def);
+      if (alu->instr.pass_flags != PASS_FLAG_INTERIOR ||
+          alu->instr.block != root_block || alu->no_signed_wrap ||
+          alu->no_unsigned_wrap || alu->fp_math_ctrl != fp_math_ctrl)
+         return false;
+
+      if (!match_term_exact(op, fp_math_ctrl, root_block,
+                            nir_scalar_chase_alu_src(node, 1), &terms[k]))
+         return false;
+
+      node = nir_scalar_chase_alu_src(node, 0);
+   }
+
+   return match_term_exact(op, fp_math_ctrl, root_block, node, &terms[0]);
+}
+
 static bool
 reassociate_chain(struct chain *c, void *pair_freq)
 {
@@ -609,24 +742,36 @@ reassociate_chain(struct chain *c, void *pair_freq)
 
    sort_by_rank(c, pinned);
 
+   /* Group adjacent duplicates (for [x, y, y] -> (x + (y + y)) FMA fusion). */
+   struct chain_term terms[MAX_CHAIN_LENGTH];
+   unsigned n_terms = 0;
+   terms[n_terms++] = (struct chain_term){.src = c->srcs[0], .doubled = false};
+   for (unsigned i = 1; i < c->length; ++i) {
+      if (i < c->length - 1 && nir_scalar_equal(c->srcs[i], c->srcs[i + 1])) {
+         terms[n_terms++] =
+            (struct chain_term){.src = c->srcs[i], .doubled = true};
+         ++i;
+      } else {
+         terms[n_terms++] =
+            (struct chain_term){.src = c->srcs[i], .doubled = false};
+      }
+   }
+
+   if (chain_matches_existing(c, terms, n_terms))
+      return false;
+
    nir_builder b = nir_builder_at(nir_before_instr(&c->root->instr));
    b.fp_math_ctrl = c->fp_math_ctrl;
 
    /* Reassociate according to the new order */
-   nir_def *new_root = nir_mov_scalar(&b, c->srcs[0]);
+   nir_def *new_root = nir_mov_scalar(&b, terms[0].src);
    nir_def *last_src = NULL;
-   for (unsigned i = 1; i < c->length; ++i) {
-      nir_def *src = nir_mov_scalar(&b, c->srcs[i]);
-
-      /* If a source is duplicated in a chain, sort-by-rank groups the
-       * duplicates. Associate [x, y, y] as (x + (y + y)) to fuse FMA.
-       */
-      if (i < c->length - 1 && nir_scalar_equal(c->srcs[i], c->srcs[i + 1])) {
+   for (unsigned i = 1; i < n_terms; ++i) {
+      nir_def *src = nir_mov_scalar(&b, terms[i].src);
+      if (terms[i].doubled)
          src = nir_build_alu2(&b, c->root->op, src, src);
-         ++i;
-      }
 
-      if (i < c->length - 1)
+      if (i < n_terms - 1)
          new_root = nir_build_alu2(&b, c->root->op, new_root, src);
       else
          last_src = src;
@@ -658,9 +803,8 @@ nir_opt_reassociate(nir_shader *nir, nir_reassociate_options opts)
    linear_ctx *key_lin = pair_freq ? linear_context(pair_freq) : NULL;
    struct reassociate_state state = {
       .opts = opts,
-      .invariant = (opts & nir_reassociate_loop_invariant)
-                      ? _mesa_pointer_hash_table_create(NULL)
-                      : NULL,
+      .loop_stack = UTIL_DYNARRAY_INIT,
+      .bitset_pool = UTIL_DYNARRAY_INIT,
    };
    struct util_dynarray chains;
    bool progress = false;
@@ -679,12 +823,11 @@ nir_opt_reassociate(nir_shader *nir, nir_reassociate_options opts)
          nir_metadata_require(impl, nir_metadata_divergence);
 
       nir_index_ssa_defs(impl);
+      state.ssa_alloc = impl->ssa_alloc;
 
       bool impl_progress = false;
       if (pair_freq)
          _mesa_hash_table_clear(pair_freq, NULL);
-      if (state.invariant)
-         _mesa_hash_table_clear(state.invariant, NULL);
       util_dynarray_clear(&chains);
 
       /* Step 1: find all chains in the function */
@@ -695,12 +838,14 @@ nir_opt_reassociate(nir_shader *nir, nir_reassociate_options opts)
          impl_progress |= reassociate_chain(chain, pair_freq);
       }
 
+      free_loop_invariant_state(&state);
       nir_progress(impl_progress, impl, nir_metadata_control_flow);
       progress |= impl_progress;
    }
 
    ralloc_free(pair_freq);
-   ralloc_free(state.invariant);
+   util_dynarray_fini(&state.loop_stack);
+   util_dynarray_fini(&state.bitset_pool);
    util_dynarray_fini(&chains);
    return progress;
 }
@@ -721,10 +866,9 @@ nir_opt_reassociate_loop(nir_shader *nir, nir_reassociate_options in_opts)
    for (unsigned i = 0; i < 2; ++i) {
       nir_reassociate_options opts = in_opts;
       if (i >= 1) {
-         const nir_reassociate_options both =
-            nir_reassociate_cse_heuristic | nir_reassociate_scalar_math;
-         if ((in_opts & both) == both)
-            opts = in_opts & ~nir_reassociate_cse_heuristic;
+         if ((in_opts & nir_reassociate_cse_heuristic) &&
+             (in_opts & nir_reassociate_scalar_math))
+            opts &= ~nir_reassociate_cse_heuristic;
          else
             break;
       }

@@ -13,9 +13,29 @@
 #include "vk_device_memory.h"
 
 #include "util/list.h"
+#include "util/simple_mtx.h"
 
 struct hk_device;
 struct hk_image_plane;
+
+/* What a shader can write in a memory object through a binding it is given:
+ * the BO byte ranges of the buffers and storage images bound there. A range
+ * is never taken out again, and ranges that touch are kept as one. Guarded
+ * by this memory object's lock (hk_device_memory_note_binding()). */
+#define HK_MEMORY_SHADER_RANGES 16
+
+struct hk_memory_shader_reach {
+   simple_mtx_t lock;
+   /* More ranges than are kept: the whole memory. */
+   bool all;
+   /* A binding maps the memory at a GPU address that is not the memory's
+    * own. */
+   bool other_address;
+   uint8_t count;
+   struct {
+      uint64_t lo, hi;
+   } ranges[HK_MEMORY_SHADER_RANGES];
+};
 
 struct hk_device_memory {
    struct vk_device_memory vk;
@@ -55,6 +75,8 @@ struct hk_device_memory {
     * placed images in image-only heaps do not force HK_SYNC_GFX_MEM. */
    bool has_image_binding;
    bool has_buffer_binding;
+
+   struct hk_memory_shader_reach shader_reach;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
@@ -68,6 +90,13 @@ hk_device_memory_addr(const struct hk_device_memory *mem)
 }
 
 void *hk_device_memory_copy_map(struct hk_device_memory *mem);
+
+void hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
+                                   uint64_t hi, bool other_address);
+bool hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
+                                          uint64_t lo, uint64_t hi,
+                                          bool shaders);
+bool hk_zclear_device_enabled(const struct hk_device *dev);
 
 /* The free system memory vkAllocateMemory keeps, max(1 GiB, 2% of RAM). */
 uint64_t hk_memory_reserve(void);

@@ -97,6 +97,15 @@ struct hk_host_map_info {
     * clamped backing extents fit within HK_HOST_MAX_EXTENTS and do not
     * self-overlap. */
    bool memfd_tracked;
+   /* True when every VMA covering [start, end) is either private anonymous
+    * memory or a regular filesystem file (shared or private, non-zero device
+    * and inode, outside /dev/, /dmabuf, /SYSV, /memfd:, /proc/, and /sys/).
+    * A GPU-read-only host import of such mappings cannot alias a GPU write
+    * without either overlapping a CPU VA of a writable import, or another
+    * writable non-memfd file/dma-buf import already forcing alias_live > 0
+    * (a Linux memfd lives on kernel-private shm_mnt and never maps through a
+    * regular filesystem path). */
+   bool ro_file_safe;
    struct hk_host_extent *extents;
    uint32_t extent_count;
 };
@@ -122,7 +131,12 @@ bool hk_host_maps_inspect_fd_procmap(int fd, uintptr_t start, uintptr_t end,
  * memfd backing extent) of which at least one of the two is GPU-writable:
  * the same pages then have two GPU addresses, one of which the GPU writes.
  * Two read-only imports of the same pages never miss a write, since the GPU
- * writes neither. */
+ * writes neither.
+ *
+ * Precondition: the application keeps the imported virtual range's backing
+ * stable across vkAllocateMemory(); pre- and post-pin /proc/self/maps
+ * snapshots cannot detect a concurrent unmap/remap back to the same path
+ * while USERPTR pins different pages in between. */
 struct hk_host_import {
    uintptr_t start, end;
    const void *owner;
