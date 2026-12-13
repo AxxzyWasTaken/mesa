@@ -854,6 +854,128 @@ test_agx2_wc_cmd_spans(void)
    printf("PASS test_agx2_wc_cmd_spans\n");
 }
 
+/* 9. AGX2 control-stream roots allocate from uploader.streams (64 KiB WC
+ *    stream spans) at 16 KiB each, packing up to four streams per recording
+ *    with zero 128 KiB whole BOs, and link cleanly when a pass outgrows its
+ *    16 KiB root. */
+static void
+test_agx2_stream_spans_for_chip(enum agx_chip chip)
+{
+   struct fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = chip;
+   f.dev.dev.chip = chip;
+
+   assert(hk_cs_root_size(chip, false) == HK_AGX2_CS_ROOT_SIZE);
+   assert(hk_cs_root_size(chip, true) == HK_AGX2_CS_ROOT_SIZE);
+   assert(hk_cs_space_fits(HK_AGX2_CS_ROOT_SIZE, HK_GFX_DRAW_RESERVATION,
+                           AGX_VDM_STREAM_LINK_LENGTH));
+   assert(hk_cs_space_fits(HK_AGX2_CS_ROOT_SIZE, 0x2000,
+                           AGX_CDM_STREAM_LINK_LENGTH));
+
+   const unsigned live_before = bo_live_count;
+   bo_create_count = 0;
+   bo_create_bytes = 0;
+
+   struct hk_cmd_buffer cmds[16];
+   memset(cmds, 0, sizeof(cmds));
+   struct hk_cs *first_vdm = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      cmds[i].vk.base.device = &f.dev.vk;
+      cmds[i].vk.pool = &f.pool.vk;
+      list_inithead(&cmds[i].uploader.main.bos);
+      list_inithead(&cmds[i].uploader.usc.bos);
+      list_inithead(&cmds[i].uploader.root.bos);
+      list_inithead(&cmds[i].vdm_allocations);
+      list_inithead(&cmds[i].control_streams);
+
+      /* Typical small recording: MAIN + USC upload + up to 4 CS roots. */
+      assert(hk_pool_alloc(&cmds[i], 512, 16).cpu);
+      assert(hk_pool_usc_alloc(&cmds[i], 512, 16).cpu);
+
+      struct hk_cmd_bo *mbo = cmds[i].uploader.main.current_bo;
+      struct hk_cmd_bo *ubo = cmds[i].uploader.usc.current_bo;
+      assert(mbo && mbo->span != NULL && mbo->size == HK_CMD_SPAN_SIZE);
+      assert(ubo && ubo->span != NULL && ubo->size == HK_CMD_SPAN_SIZE);
+
+      struct hk_cmd_bo *sbo = NULL;
+      for (unsigned s = 0; s < 4; ++s) {
+         struct hk_cs *cs = hk_cs_create(&cmds[i], (s & 1) != 0);
+         assert(cs != NULL);
+         assert(cs->root_size == HK_AGX2_CS_ROOT_SIZE);
+         assert((cs->addr & 1023) == 0);
+         list_addtail(&cs->node, &cmds[i].control_streams);
+         if (i == 0 && s == 0)
+            first_vdm = cs;
+
+         if (s == 0) {
+            sbo = cmds[i].uploader.streams.current_bo;
+            assert(sbo && sbo != mbo && sbo->span != NULL);
+            assert(sbo->size == HK_CMD_STREAM_SPAN_SIZE);
+            assert(sbo->stream_only && !sbo->stream_linked);
+            assert((sbo->bo->flags & AGX_BO_WRITEBACK) == 0);
+         } else {
+            /* All four 16 KiB roots share the single 64 KiB stream span. */
+            assert(cmds[i].uploader.streams.current_bo == sbo);
+         }
+      }
+      assert(cmds[i].uploader.streams.offset == HK_CMD_STREAM_SPAN_SIZE);
+      /* MAIN span was never evicted or overflowed by CS roots. */
+      assert(cmds[i].uploader.main.current_bo == mbo);
+      assert(cmds[i].uploader.main.offset == 512);
+   }
+
+   /* Zero whole 128 KiB BOs were allocated for any of the 16 recordings:
+    * every MAIN BO on every cmd is a slab span (1 SMALL + 1 STREAM = 2). */
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      unsigned n_small = 0, n_stream = 0;
+      list_for_each_entry(struct hk_cmd_bo, bo, &cmds[i].uploader.main.bos,
+                          link) {
+         assert(bo->span != NULL);
+         if (bo->size == HK_CMD_SPAN_SIZE)
+            n_small++;
+         else if (bo->size == HK_CMD_STREAM_SPAN_SIZE)
+            n_stream++;
+         else
+            assert(!"unexpected BO size");
+      }
+      assert(n_small == 1 && n_stream == 1);
+   }
+
+   /* Outgrowing a 16 KiB AGX2 root links cleanly to a 64 KiB continuation. */
+   assert(first_vdm && !first_vdm->stream_linked);
+   first_vdm->current =
+      (uint8_t *)first_vdm->end - HK_GFX_DRAW_RESERVATION - HK_CS_SPACE_PADDING;
+   hk_ensure_cs_has_space(&cmds[0], first_vdm, HK_GFX_DRAW_RESERVATION);
+   assert(!vk_command_buffer_has_error(&cmds[0].vk));
+   assert(first_vdm->stream_linked);
+   assert((size_t)((uint8_t *)first_vdm->end - (uint8_t *)first_vdm->current) ==
+          65536u);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      list_for_each_entry_safe(struct hk_cs, cs, &cmds[i].control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[i].uploader.main.bos);
+      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[i].uploader.usc.bos);
+   }
+   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_STREAM] == 16);
+   assert(f.pool.num_free_spans[HK_CMD_BO_USC][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+
+   fixture_fini(&f);
+   assert(bo_live_count == live_before);
+}
+
+static void
+test_agx2_stream_spans(void)
+{
+   test_agx2_stream_spans_for_chip(AGX_CHIP_G13G);
+   test_agx2_stream_spans_for_chip(AGX_CHIP_G14G);
+   printf("PASS test_agx2_stream_spans\n");
+}
+
 int
 main(void)
 {
@@ -865,5 +987,6 @@ main(void)
    test_stack_vdm_jump_marks_patch_bo_linked();
    test_g18g_cached_cmd_memory_and_uploaders();
    test_agx2_wc_cmd_spans();
+   test_agx2_stream_spans();
    return 0;
 }
