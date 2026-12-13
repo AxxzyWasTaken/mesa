@@ -126,6 +126,30 @@ main(void)
    simple_mtx_destroy(&dev.usc_vma_lock);
    simple_mtx_destroy(&dev.vma_lock);
 
+   /* Render SCS variant: requests ASYNC_SUBMIT when offered (and tolerates
+    * async == NULL), sends 0 when not offered. */
+   reset(&dev, DRM_ASAHI_FEATURE_ASYNC_SUBMIT, 0);
+   const uint64_t layouts[2] = {0x1234u, 0x5678u};
+   async = false;
+   id = agx_create_async_command_queue_with_render_scs(
+      &dev, DRM_ASAHI_PRIORITY_MEDIUM, layouts, &async);
+   CHECK(id != UINT32_MAX && async &&
+         sent_flags == DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
+   id = agx_create_async_command_queue_with_render_scs(
+      &dev, DRM_ASAHI_PRIORITY_MEDIUM, layouts, NULL);
+   CHECK(id != UINT32_MAX &&
+         sent_flags == DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT);
+   simple_mtx_destroy(&dev.usc_vma_lock);
+   simple_mtx_destroy(&dev.vma_lock);
+
+   reset(&dev, 0, 0);
+   async = true;
+   id = agx_create_async_command_queue_with_render_scs(
+      &dev, DRM_ASAHI_PRIORITY_MEDIUM, layouts, &async);
+   CHECK(id != UINT32_MAX && !async && sent_flags == 0);
+   simple_mtx_destroy(&dev.usc_vma_lock);
+   simple_mtx_destroy(&dev.vma_lock);
+
    printf("async_queue: OK\n");
    return 0;
 }

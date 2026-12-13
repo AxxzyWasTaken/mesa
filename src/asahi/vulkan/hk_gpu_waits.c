@@ -6,6 +6,7 @@
 #include "hk_gpu_waits.h"
 
 #include <string.h>
+#include <xf86drm.h>
 
 #include "util/macros.h"
 #include "vk_drm_syncobj.h"
@@ -68,7 +69,7 @@ gw_timeline_find(struct hk_gpu_waits *gw, const struct vk_sync *sync)
  * lowered again. */
 static void
 gw_timeline_create_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync,
-                          uint64_t initial_value)
+                          uint64_t initial_value, bool shared)
 {
    struct hk_gpu_wait_timeline *slot = NULL;
    for (unsigned i = 0; i < HK_GPU_WAIT_TIMELINES; ++i) {
@@ -84,11 +85,29 @@ gw_timeline_create_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync,
       .sync = sync,
       .last_value = initial_value,
       .lru = ++gw->timeline_clock,
+      .gpu_only_perm_tainted = shared,
+      .gpu_only_value = shared ? 0 : initial_value,
+      .gpu_only_ext_value = 0,
    };
 }
 
-/* Lock held. The payload changed, or may change, in a way the records cannot
- * follow: the timeline is never lowered again until it is destroyed. */
+/* Lock held. Disqualify single-queue ordinal lowering only (e.g. a second
+ * queue of this device signalling the same timeline, or sibling queues). */
+static void
+gw_timeline_disqualify_single_queue_locked(struct hk_gpu_waits *gw,
+                                           const struct vk_sync *sync)
+{
+   struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, sync);
+   if (!tl)
+      return;
+   tl->foreign = true;
+   tl->queue = NULL;
+   tl->count = 0;
+}
+
+/* Lock held. The payload changed, or may change, in a way neither ordinal
+ * records nor device-internal GPU provenance can follow: disqualify both
+ * until destroyed (or initialized anew). */
 static void
 gw_timeline_disqualify_locked(struct hk_gpu_waits *gw,
                               const struct vk_sync *sync)
@@ -99,6 +118,9 @@ gw_timeline_disqualify_locked(struct hk_gpu_waits *gw,
    tl->foreign = true;
    tl->queue = NULL;
    tl->count = 0;
+   tl->gpu_only_perm_tainted = true;
+   tl->gpu_only_value = 0;
+   tl->gpu_only_ext_value = 0;
 }
 
 /* Lock held. The sync is destroyed, or initialized anew at this address. */
@@ -141,7 +163,7 @@ gw_timeline_note_signal_locked(struct hk_gpu_waits *gw,
    tl->lru = ++gw->timeline_clock;
    if (!ordered || !gw_timeline_eligible(r->wrapped, r->flags) ||
        (tl->queue && tl->queue != queue) || value <= tl->last_value) {
-      gw_timeline_disqualify_locked(gw, r->sync);
+      gw_timeline_disqualify_single_queue_locked(gw, r->sync);
       return;
    }
 
@@ -157,6 +179,34 @@ gw_timeline_note_signal_locked(struct hk_gpu_waits *gw,
    rec->generation = queue->gpu_wait_generation;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
       rec->submitted[sq] = queue->sync.submitted[sq];
+}
+
+/* Lock held. Update device-internal GPU provenance for a timeline signal. */
+static void
+gw_timeline_note_gpu_only_locked(struct hk_gpu_waits *gw,
+                                 const struct hk_gpu_wait_reservation *r,
+                                 uint64_t value, bool pure_gpu_internal)
+{
+   struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, r->sync);
+   if (!tl || tl->gpu_only_perm_tainted)
+      return;
+
+   if (!gw_timeline_eligible(r->wrapped, r->flags)) {
+      tl->gpu_only_perm_tainted = true;
+      tl->gpu_only_value = 0;
+      tl->gpu_only_ext_value = 0;
+      return;
+   }
+
+   tl->lru = ++gw->timeline_clock;
+   if (!pure_gpu_internal) {
+      if (value > tl->gpu_only_ext_value)
+         tl->gpu_only_ext_value = value;
+      return;
+   }
+
+   if (value > tl->gpu_only_value)
+      tl->gpu_only_value = value;
 }
 
 /* Lock held. A wait of a submission to queue for value: raise floor to the
@@ -267,10 +317,11 @@ gw_init(struct vk_device *vk, struct vk_sync *sync, uint64_t initial_value)
    VkResult result = gw_base(vk)->init(vk, sync, initial_value);
 
    struct hk_gpu_waits *gw = &gw_dev(vk)->gpu_waits;
-   if (result == VK_SUCCESS && gw->enabled &&
+   if (result == VK_SUCCESS && (gw->enabled || gw->done_enabled) &&
        (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE)) {
+      const bool shared = (vk_sync_get_flags(sync) & VK_SYNC_IS_SHARED) != 0;
       simple_mtx_lock(&gw->lock);
-      gw_timeline_create_locked(gw, sync, initial_value);
+      gw_timeline_create_locked(gw, sync, initial_value, shared);
       simple_mtx_unlock(&gw->lock);
    }
    return result;
@@ -279,6 +330,31 @@ gw_init(struct vk_device *vk, struct vk_sync *sync, uint64_t initial_value)
 /* The base payload operations call the DRM sync provider directly without
  * waiting for fences or calling back into the wrapper. Keep invalidation and
  * the operation under one lock so a submit cannot insert a tag between them. */
+/* Lock held. Host vkSignalSemaphore: disqualifies single-queue ordinal
+ * lowering and clears prior GPU-only watermark, without permanently tainting
+ * future GPU-submitted signals on this non-shared timeline. */
+static void
+gw_host_signal_locked(struct hk_gpu_waits *gw, const struct vk_sync *sync,
+                      uint64_t value)
+{
+   struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, sync);
+   if (tl) {
+      tl->foreign = true;
+      tl->queue = NULL;
+      tl->count = 0;
+      tl->gpu_only_value = 0;
+      if (value >= tl->gpu_only_ext_value)
+         tl->gpu_only_ext_value = 0;
+   }
+   gw_unreserve_locked(gw, sync);
+   struct hk_gpu_wait_tag *tag = gw_find(gw, sync);
+   if (tag)
+      tag->sync = NULL;
+   struct hk_sync_done_tag *dtag = gw_done_find(gw, sync);
+   if (dtag)
+      dtag->sync = NULL;
+}
+
 static VkResult
 gw_signal(struct vk_device *vk, struct vk_sync *sync, uint64_t value)
 {
@@ -287,7 +363,7 @@ gw_signal(struct vk_device *vk, struct vk_sync *sync, uint64_t value)
       return gw_base(vk)->signal(vk, sync, value);
 
    simple_mtx_lock(&gw->lock);
-   gw_forget_locked(gw, sync);
+   gw_host_signal_locked(gw, sync, value);
    VkResult result = gw_base(vk)->signal(vk, sync, value);
    simple_mtx_unlock(&gw->lock);
    return result;
@@ -303,7 +379,7 @@ gw_signal_many(struct vk_device *vk, uint32_t count,
 
    simple_mtx_lock(&gw->lock);
    for (uint32_t i = 0; i < count; ++i)
-      gw_forget_locked(gw, signals[i].sync);
+      gw_host_signal_locked(gw, signals[i].sync, signals[i].signal_value);
    VkResult result = gw_base(vk)->signal_many(vk, count, signals);
    simple_mtx_unlock(&gw->lock);
    return result;
@@ -793,7 +869,7 @@ static void
 gw_note_completion_locked(struct hk_gpu_waits *gw, struct hk_queue *queue,
                           uint64_t queue_point,
                           const struct hk_gpu_wait_reservation *r,
-                          uint64_t value)
+                          uint64_t value, bool pure_gpu_internal)
 {
    if (!gw->done_enabled)
       return;
@@ -886,6 +962,7 @@ gw_note_completion_locked(struct hk_gpu_waits *gw, struct hk_queue *queue,
    } else {
       tag->queue = queue;
       tag->multi_queue = false;
+      tag->binary_gpu_only = pure_gpu_internal;
       tag->binary_point = queue_point;
       tag->seq = p_atomic_inc_return(&gw->done_seq);
    }
@@ -1004,9 +1081,15 @@ hk_gpu_waits_end_submit(struct hk_device *dev, struct hk_queue *queue,
       if (result == VK_SUCCESS) {
          if (!r)
             continue;
+         const bool pure_gpu_internal =
+            (ordered & HK_GPU_WAITS_PURE_GPU_INTERNAL) != 0;
          gw_note_signal_locked(gw, queue, ordered, r, signals[i].signal_value);
+         if (!dev->dev.is_virtio && (r->flags & VK_SYNC_IS_TIMELINE)) {
+            gw_timeline_note_gpu_only_locked(gw, r, signals[i].signal_value,
+                                             pure_gpu_internal);
+         }
          gw_note_completion_locked(gw, queue, queue_point, r,
-                                   signals[i].signal_value);
+                                   signals[i].signal_value, pure_gpu_internal);
          r->sync = NULL;
          continue;
       }
@@ -1046,7 +1129,7 @@ hk_gpu_waits_clear_queue(struct hk_device *dev, const struct hk_queue *queue)
    for (unsigned i = 0; i < HK_GPU_WAIT_TIMELINES; ++i) {
       struct hk_gpu_wait_timeline *tl = &gw->timelines[i];
       if (tl->sync && tl->queue == queue)
-         gw_timeline_disqualify_locked(gw, tl->sync);
+         gw_timeline_disqualify_single_queue_locked(gw, tl->sync);
    }
    for (unsigned i = 0; i < HK_SYNC_DONE_TAGS; ++i) {
       if (gw->done_tags[i].queue == queue) {
@@ -1059,4 +1142,92 @@ hk_gpu_waits_clear_queue(struct hk_device *dev, const struct hk_queue *queue)
       }
    }
    simple_mtx_unlock(&gw->lock);
+}
+
+void
+hk_gpu_waits_taint_signals(struct hk_device *dev, uint32_t signal_count,
+                           const struct vk_sync_signal *signals)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (!signal_count || (!gw->enabled && !gw->done_enabled))
+      return;
+
+   simple_mtx_lock(&gw->lock);
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      const struct vk_sync *sync = signals[i].sync;
+      if (!sync)
+         continue;
+      struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, sync);
+      if (tl) {
+         if (signals[i].signal_value == 0) {
+            tl->gpu_only_perm_tainted = true;
+            tl->gpu_only_value = 0;
+            tl->gpu_only_ext_value = 0;
+         } else if (signals[i].signal_value > tl->gpu_only_ext_value) {
+            tl->gpu_only_ext_value = signals[i].signal_value;
+         }
+      }
+      struct hk_sync_done_tag *dtag = gw_done_find(gw, sync);
+      if (dtag && !dtag->is_timeline)
+         dtag->binary_gpu_only = false;
+   }
+   simple_mtx_unlock(&gw->lock);
+}
+
+bool
+hk_gpu_waits_is_gpu_submitted(struct hk_device *dev,
+                              const struct vk_sync *sync,
+                              uint64_t wait_value)
+{
+   struct hk_gpu_waits *gw = &dev->gpu_waits;
+   if (dev->dev.is_virtio || (!gw->enabled && !gw->done_enabled) ||
+       !sync || sync->type->signal != gw_signal)
+      return false;
+
+   const enum vk_sync_flags flags = vk_sync_get_flags(sync);
+   if (flags & VK_SYNC_IS_SHARED)
+      return false;
+
+   if (flags & VK_SYNC_IS_TIMELINE) {
+      uint64_t ext_val = 0;
+      bool candidate = false;
+      simple_mtx_lock(&gw->lock);
+      struct hk_gpu_wait_timeline *tl = gw_timeline_find(gw, sync);
+      if (tl && !tl->gpu_only_perm_tainted &&
+          tl->gpu_only_value >= wait_value) {
+         tl->lru = ++gw->timeline_clock;
+         ext_val = tl->gpu_only_ext_value;
+         candidate = true;
+      }
+      simple_mtx_unlock(&gw->lock);
+
+      if (!candidate)
+         return false;
+      if (!ext_val)
+         return true;
+
+      if (!vk_sync_type_is_drm_syncobj(sync->type))
+         return false;
+      uint32_t handle =
+         container_of(sync, const struct vk_drm_syncobj, base)->syncobj;
+      uint64_t done = 0;
+      if (drmSyncobjQuery(dev->dev.fd, &handle, &done, 1) != 0 ||
+          done < ext_val)
+         return false;
+
+      simple_mtx_lock(&gw->lock);
+      tl = gw_timeline_find(gw, sync);
+      if (tl && tl->gpu_only_ext_value <= done)
+         tl->gpu_only_ext_value = 0;
+      simple_mtx_unlock(&gw->lock);
+      return true;
+   }
+
+   bool ok = false;
+   simple_mtx_lock(&gw->lock);
+   struct hk_sync_done_tag *dtag = gw_done_find(gw, sync);
+   if (dtag && !dtag->is_timeline && dtag->binary_gpu_only)
+      ok = true;
+   simple_mtx_unlock(&gw->lock);
+   return ok;
 }

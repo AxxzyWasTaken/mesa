@@ -231,7 +231,8 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    if (nir_src_is_const(intr->src[1])) {
       unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
-      layout->components[loc] = MAX2(layout->components[loc], component + 1);
+      unsigned end = component + util_last_bit(nir_intrinsic_write_mask(intr));
+      layout->components[loc] = MAX2(layout->components[loc], end);
    } else {
       for (unsigned i = 0; i < sem.num_slots; ++i) {
          layout->components[sem.location + i] = 4;
@@ -239,6 +240,21 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    return false;
+}
+
+/* Count the same slot extents as UVS lowering, before scalarization. */
+unsigned
+agx_nir_user_words(nir_shader *s)
+{
+   struct agx_unlinked_uvs_layout layout = {0};
+   nir_shader_intrinsics_pass(s, gather_components, nir_metadata_all, &layout);
+
+   unsigned words = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(layout.components); ++i) {
+      if (group_for_varying(i) == UVS_VARYINGS)
+         words += layout.components[i];
+   }
+   return words;
 }
 
 bool
@@ -559,15 +575,13 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
 }
 
 /*
- * HAL300 varying tables (agx_chip_uses_shade_model_5(): M5 G17G/G17S/G17C and
- * M6 G18G) select perspective-correct coefficients with shade model 5. AGX2's
- * 7 sets them up linearly there, which only a
- * clip-space W other than 1 exposes: a constant colour reads back as c * W,
- * the shader's 1/W divide applied to an undivided coefficient (dEQP
- * fill_rules.projected; gpu/persp1.c measures 5 exact, 7/3/1/4 not). On G18G
- * es2gears' lit gears saturated to white and yellow and Google Maps' area
- * fills to the R11G11B10F maximum; against llvmpipe with constant and
- * per-vertex W at 1, 2 and 4 samples, 5 is exact.
+ * M5 varying tables (agx_chip_uses_shade_model_5(): G17G/G17S/G17C/G17D)
+ * rewrite smooth perspective bindings from shade model 7 to 5. On G18G (M6),
+ * shade model 7 stores unscaled constant planes tagged with the constant
+ * marker in A (which produced c * W before native projective f32mul.ep4
+ * landed), and with agx_persp_mul_agx3() + cf_constant_marker() shade model 7
+ * handles both non-unit W gradients and bit-exact constant planes without
+ * shade model 5's plane-equation quantization error.
  */
 void
 agx_cf_bindings_select_perspective(void *out, const struct agx_varyings_fs *fs)

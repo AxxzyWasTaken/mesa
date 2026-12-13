@@ -496,6 +496,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    hk_flush_deferred_clears(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.uses_events = true;
+   hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_COMPUTE);
    perf_debug(cmd, "Wait events");
 
    /* An event the host sets (hk_cmd_alias_scope()). */

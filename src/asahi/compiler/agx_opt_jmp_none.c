@@ -59,10 +59,7 @@ cost_instr(const agx_context *ctx, agx_instr *I)
        * with an SFU op plus a load and ~12+ ALU clear 38 and emit
        * jmp_exec_none, while short bounds checks (e.g. 2 loads + 5 ALU = 25)
        * and standalone SFU ops stay jump-free. */
-      return (agx_isa_is_agx3(ctx->key->dev.encoding) &&
-              !ctx->key->dev.emit_agx3d)
-                ? 16
-                : 1;
+      return agx_isa_is_agx3(ctx->key->dev.encoding) ? 16 : 1;
    default:
       return 1;
    }
@@ -176,8 +173,7 @@ try_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
    const bool low_cost_jmp =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
       ((ctx->stage == MESA_SHADER_FRAGMENT || from_I->uniform_cond) &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d);
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
    const uint32_t cost_jmp = low_cost_jmp ? COST_JMP_AGX3 : COST_JMP;
    if (!must_skip && cost_instructions < cost_jmp * inverse_probability)
       return;

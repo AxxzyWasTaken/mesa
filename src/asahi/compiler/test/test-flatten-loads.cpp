@@ -685,15 +685,17 @@ compile_guarded_load(bool emit_agx3d, bool dont_flatten)
    return binary;
 }
 
-TEST_F(FlattenLoadsKeeps, G18GKeepsTheIf)
+TEST_F(FlattenLoadsKeeps, G18GFlattensGuardedLoadAndHonorsDontFlatten)
 {
    const std::vector<uint8_t> m5 = compile_guarded_load(false, false);
    EXPECT_FALSE(m5.empty());
    EXPECT_NE(m5, compile_guarded_load(false, true));
 
    const std::vector<uint8_t> g18g = compile_guarded_load(true, false);
+   const std::vector<uint8_t> g18g_kept = compile_guarded_load(true, true);
    EXPECT_FALSE(g18g.empty());
-   EXPECT_EQ(g18g, compile_guarded_load(true, true));
+   EXPECT_FALSE(g18g_kept.empty());
+   EXPECT_NE(g18g, g18g_kept);
 }
 
 static nir_shader *

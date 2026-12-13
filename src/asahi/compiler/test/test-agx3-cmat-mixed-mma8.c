@@ -392,9 +392,10 @@ compile_mma8_loop_ra(enum agx_isa_encoding encoding, const char *name)
 }
 
 static bool
-compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
-                        bool neg_zero, bool expect_zero_accum,
-                        unsigned *instrs_out, const char *name)
+compile_zero_accum_case(enum agx_isa_encoding encoding, bool emit_agx3d,
+                        bool is_gemm16, bool f16_accum, bool neg_zero,
+                        bool expect_zero_accum, unsigned *instrs_out,
+                        const char *name)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "%s", name);
@@ -405,7 +406,9 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
 
    nir_def *lane = nir_load_subgroup_invocation(&b);
    const unsigned ncomp = is_gemm16 ? 8 : 2;
-   const uint32_t zero_bits = neg_zero ? 0x80000000u : 0x00000000u;
+   const unsigned acc_bits = f16_accum ? 16 : 32;
+   const uint32_t zero_bits =
+      neg_zero ? (f16_accum ? 0x8000u : 0x80000000u) : 0x00000000u;
 
    nir_def *a_mat, *b_mat;
    if (is_gemm16) {
@@ -434,6 +437,12 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
       };
       a_mat = nir_vec(&b, ac, 8);
       b_mat = nir_vec(&b, bc, 8);
+   } else if (f16_accum) {
+      a_mat = nir_load_shared(&b, 2, 16, nir_ishl_imm(&b, lane, 2),
+                              .align_mul = 4);
+      b_mat = nir_load_shared(
+         &b, 2, 16, nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 2), 256),
+         .align_mul = 4);
    } else {
       a_mat = nir_load_shared(&b, 2, 32, nir_ishl_imm(&b, lane, 3),
                               .align_mul = 8);
@@ -443,14 +452,20 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
    }
 
    nir_const_value cv[8] = {0};
-   for (unsigned i = 0; i < ncomp; ++i)
-      cv[i].u32 = zero_bits;
-   nir_def *c_mat = nir_build_imm(&b, ncomp, 32, cv);
+   for (unsigned i = 0; i < ncomp; ++i) {
+      if (f16_accum)
+         cv[i].u16 = (uint16_t)zero_bits;
+      else
+         cv[i].u32 = zero_bits;
+   }
+   nir_def *c_mat = nir_build_imm(&b, ncomp, acc_bits, cv);
 
+   const nir_alu_type src_type =
+      (is_gemm16 || f16_accum) ? nir_type_float16 : nir_type_float32;
    nir_def *res = nir_cmat_muladd_agx(
       &b, a_mat, b_mat, c_mat,
-      .src_type = is_gemm16 ? nir_type_float16 : nir_type_float32,
-      .src_type2 = is_gemm16 ? nir_type_float16 : nir_type_float32);
+      .src_type = src_type,
+      .src_type2 = src_type);
 
    if (is_gemm16) {
       nir_def *r_lo = nir_vec4(&b, nir_channel(&b, res, 0),
@@ -467,6 +482,10 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
       nir_store_shared(&b, r_hi,
                        nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 5), 1040),
                        .align_mul = 16, .write_mask = 0xf);
+   } else if (f16_accum) {
+      nir_store_shared(&b, res,
+                       nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 2), 1024),
+                       .align_mul = 4, .write_mask = 0x3);
    } else {
       nir_store_shared(&b, res,
                        nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 3), 1024),
@@ -477,6 +496,8 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
 
    struct agx_shader_key key = {0};
    key.dev.encoding = encoding;
+   key.dev.emit_agx3d = emit_agx3d;
+   key.no_preamble = emit_agx3d;
    struct agx_shader_part part = {0};
    if (!agx_compile_shader_nir(b.shader, &key, &part)) {
       fprintf(stderr, "%s: AGX3 compile failed\n", name);
@@ -485,9 +506,12 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
    }
 
    const agx3_table *tbl =
-      encoding == AGX_ISA_ENCODING_AGX3C ? &agx3c_table : &agx3b_table;
+      emit_agx3d ? &agx3d_table
+                 : (encoding == AGX_ISA_ENCODING_AGX3C ? &agx3c_table
+                                                       : &agx3b_table);
    const enum agx3_mnemonic target_mn =
-      is_gemm16 ? AGX3_MN_fGeMM16x16x16 : AGX3_MN_f32matmad8x8;
+      is_gemm16 ? AGX3_MN_fGeMM16x16x16
+                : (f16_accum ? AGX3_MN_f16matmad8x8 : AGX3_MN_f32matmad8x8);
    unsigned matches = 0;
    bool field_ok = true;
    uint64_t f[AGX3_MAX_FIELDS];
@@ -510,14 +534,24 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool is_gemm16,
                              name, f[7], (unsigned)expect_zero_accum);
                      field_ok = false;
                   }
+               } else if (f16_accum) {
+                  const uint64_t exp_c_kind = expect_zero_accum ? 1u : 2u;
+                  if (f[58] != exp_c_kind ||
+                      (expect_zero_accum && (f[50] != 0u || f[51] != 0u))) {
+                     fprintf(stderr,
+                             "%s: f16 mma8 c_kind=%" PRIu64 " c_imm=%" PRIu64
+                             " c=%" PRIu64 " expected kind=%" PRIu64 "\n",
+                             name, f[58], f[50], f[51], exp_c_kind);
+                     field_ok = false;
+                  }
                } else {
                   const uint64_t exp_c_kind = expect_zero_accum ? 1u : 2u;
                   if (f[59] != exp_c_kind ||
-                      (expect_zero_accum && f[52] != 0u)) {
+                      (expect_zero_accum && (f[51] != 0u || f[52] != 0u))) {
                      fprintf(stderr,
-                             "%s: mma8 c_kind=%" PRIu64 " c=%" PRIu64
-                             " expected kind=%" PRIu64 "\n",
-                             name, f[59], f[52], exp_c_kind);
+                             "%s: mma8 c_kind=%" PRIu64 " c_imm=%" PRIu64
+                             " c=%" PRIu64 " expected kind=%" PRIu64 "\n",
+                             name, f[59], f[51], f[52], exp_c_kind);
                      field_ok = false;
                   }
                }
@@ -585,24 +619,41 @@ main(void)
 
    unsigned g16_pos = 0, g16_neg = 0, m8_pos = 0, m8_neg = 0;
    unsigned m8_b_pos = 0, m8_b_neg = 0;
-   if (!compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, true,
-                                &g16_pos, "gemm16 +0.0 on AGX3C") ||
-       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, true, false,
-                                &g16_neg, "gemm16 -0.0 on AGX3C") ||
-       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, false, true,
-                                &m8_pos, "mma8 +0.0 on AGX3C") ||
+   unsigned m8_d_f32_pos = 0, m8_d_f32_neg = 0;
+   unsigned m8_d_f16_pos = 0, m8_d_f16_neg = 0;
+   if (!compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, true, false,
+                                false, true, &g16_pos, "gemm16 +0.0 on AGX3C") ||
        !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, true, false,
-                                &m8_neg, "mma8 -0.0 on AGX3C") ||
-       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, false, true,
-                                &m8_b_pos, "mma8 +0.0 on AGX3B") ||
-       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, true, false,
-                                &m8_b_neg, "mma8 -0.0 on AGX3B"))
+                                true, false, &g16_neg, "gemm16 -0.0 on AGX3C") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, false, false,
+                                false, true, &m8_pos, "mma8 +0.0 on AGX3C") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, false, false,
+                                true, false, &m8_neg, "mma8 -0.0 on AGX3C") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, false, false,
+                                false, true, &m8_b_pos, "mma8 +0.0 on AGX3B") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, false, false,
+                                true, false, &m8_b_neg, "mma8 -0.0 on AGX3B") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, false,
+                                false, true, &m8_d_f32_pos,
+                                "f32 mma8 +0.0 on G18G") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, false,
+                                true, false, &m8_d_f32_neg,
+                                "f32 mma8 -0.0 on G18G") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, true,
+                                false, true, &m8_d_f16_pos,
+                                "f16 mma8 +0.0 on G18G") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, true,
+                                true, false, &m8_d_f16_neg,
+                                "f16 mma8 -0.0 on G18G"))
       pass = false;
-   if (g16_pos >= g16_neg || m8_pos >= m8_neg || m8_b_pos >= m8_b_neg) {
+   if (g16_pos >= g16_neg || m8_pos >= m8_neg || m8_b_pos >= m8_b_neg ||
+       m8_d_f32_pos >= m8_d_f32_neg || m8_d_f16_pos >= m8_d_f16_neg) {
       fprintf(stderr,
               "FAIL zero_accum did not reduce instructions: "
-              "gemm16 %u vs %u, mma8 AGX3C %u vs %u, mma8 AGX3B %u vs %u\n",
-              g16_pos, g16_neg, m8_pos, m8_neg, m8_b_pos, m8_b_neg);
+              "gemm16 %u vs %u, mma8 AGX3C %u vs %u, mma8 AGX3B %u vs %u, "
+              "f32 mma8 G18G %u vs %u, f16 mma8 G18G %u vs %u\n",
+              g16_pos, g16_neg, m8_pos, m8_neg, m8_b_pos, m8_b_neg,
+              m8_d_f32_pos, m8_d_f32_neg, m8_d_f16_pos, m8_d_f16_neg);
       pass = false;
    }
 

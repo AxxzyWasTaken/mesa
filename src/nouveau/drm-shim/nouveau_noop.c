@@ -526,6 +526,10 @@ nouveau_ioctl_nvif(int fd, unsigned long request, void *arg)
       case 0x160:
          sclass->sclass.oclass[idx].oclass = NVC5B0_VIDEO_DECODER;
          break;
+      case 0x130:
+         if (device_info.chip_id >= 0x132)
+            sclass->sclass.oclass[idx].oclass = 0xc2b0;
+         break;
       default:
          break;
       }
@@ -579,8 +583,8 @@ drm_shim_driver_init(void)
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
 
    shim_device.version_major = 1;
-   shim_device.version_minor = 3;
-   shim_device.version_patchlevel = 1;
+   shim_device.version_minor = 4;
+   shim_device.version_patchlevel = 3;
 
    nouveau_driver_get_device_info();
 

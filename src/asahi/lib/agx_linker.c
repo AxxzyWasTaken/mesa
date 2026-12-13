@@ -413,10 +413,6 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          const uint32_t off = part->info.agx3_colour_link.entry_offset;
          if (entry_seen) {
             if (off != 0 && !part->info.agx3_colour_link.entry_unspanned) {
-               /* The NOP fill below is agx3b/agx3c bytes. G18G (agx3d)
-                * refuses a spanned later entry, as j873 did. */
-               if (dev->chip == AGX_CHIP_G18G)
-                  return false;
                nop_entry[i] = true;
             } else {
                drop_entry[i] = true;
@@ -623,8 +619,9 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          if (nop_entry[i]) {
             uint8_t *gate = linked_map + offset +
                             part->info.agx3_colour_link.entry_offset;
+            const uint8_t nop_lo = dev->chip == AGX_CHIP_G18G ? 0x08 : 0x06;
             for (unsigned h = 0; h < AGX3_PIXEL_MAX_LENGTH; h += 2) {
-               gate[h] = 0x06;
+               gate[h] = nop_lo;
                gate[h + 1] = 0x00;
             }
          }

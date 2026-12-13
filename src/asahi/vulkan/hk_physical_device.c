@@ -19,6 +19,7 @@
 #include "util/mesa-blake3.h"
 #include "util/u_process.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "git_sha1.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
@@ -366,9 +367,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_robustness2 = true,
-      /* The G18G kernel admission only accepts standard MSAA sample
-       * positions; custom sample locations are rejected with ENOTSUPP. */
-      .EXT_sample_locations = dev->chip != AGX_CHIP_G18G,
+      /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
+       * kernels that refuse non-default sample positions stay gated off. */
+      .EXT_sample_locations = hk_dev_has_sample_locations(dev),
       .EXT_sampler_filter_minmax = false,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -1269,13 +1270,12 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
       agx_chip_agx3_path(dev->chip);
-   /* Gen1 mesh on G15C stays capped at 256 until larger workgroups
-    * are qualified there; G15G, G15S, G16G and G17P are qualified up to 1024
+   /* Gen1 mesh on G15G, G15S, G15C, G16G and G17P is qualified up to 1024
     * invocations per workgroup. */
    const uint32_t mesh_threads =
       (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P &&
        dev->chip != AGX_CHIP_G15G && dev->chip != AGX_CHIP_G15S &&
-       dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
+       dev->chip != AGX_CHIP_G15C && dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1920,10 +1920,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      /* Qualified on native AGX3, M5, and G13G (AGX2); other AGX2 parts stay
-       * off until qualified on hardware; G18G has no EXT_sample_locations. */
-      .variableSampleLocations =
-         agx_chip_has_variable_sample_locations(dev->chip),
+      /* Qualified on native AGX3, M5, G13G (AGX2), and G18G kernels
+       * advertising DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS; other AGX2 parts
+       * stay off until qualified on hardware. */
+      .variableSampleLocations = hk_dev_has_variable_sample_locations(dev),
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = hk_shader_binary_version(dev->chip),
@@ -1993,12 +1993,12 @@ hk_get_device_properties(const struct agx_device *dev,
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
 
-   /* G15G, G16G, and G18G map unbound pages to a writable fill page, so stores
-    * or copies into unbound pages can be read back and do not satisfy Vulkan
-    * sparseResidencyNonResidentStrict. Keep the property false regardless of
-    * drirc overrides until unbound writes are discarded. */
-   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G16G ||
-       dev->chip == AGX_CHIP_G18G)
+   /* G15G, G15C, G16G, and G18G map unbound pages to a writable fill page, so
+    * stores or copies into unbound pages can be read back and do not satisfy
+    * Vulkan sparseResidencyNonResidentStrict. Keep the property false
+    * regardless of drirc overrides until unbound writes are discarded. */
+   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G15C ||
+       dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G18G)
       properties->sparseResidencyNonResidentStrict = false;
 
    /* G13 and G14 back the writable alias of an unbound page with the shared
@@ -2586,11 +2586,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * matrix inputs widen losslessly to FP16 on the hardware matrix paths. */
    supported_extensions.EXT_shader_float8 = true;
 
-   /* Most of VK_NV_cooperative_matrix2 (flexible dimensions, tensor
-    * addressing, block loads, per-element operations, reductions) is lowered
-    * for the M5 only, so an AGX3B part that enables the 8x8
-    * VK_KHR_cooperative_matrix does not advertise it. */
-   supported_extensions.NV_cooperative_matrix2 = m5_cmat;
+   /* VK_NV_cooperative_matrix2 (workgroup scope, flexible dimensions, tensor
+    * addressing, block loads, per-element operations, reductions, conversions)
+    * is lowered on M5 (AGX3C) and G18G (AGX3D tiled16); AGX3B stays off until
+    * hardware-verified. */
+   supported_extensions.NV_cooperative_matrix2 =
+      m5_cmat || pdev->dev.chip == AGX_CHIP_G18G;
 
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
@@ -2856,6 +2857,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    if (agx_compute_only(&pdev->dev))
       pdev->wsi_device.queue_supports_blit = 0;
 
+   simple_mtx_init(&pdev->budget_sample.lock, mtx_plain);
    simple_mtx_init(&pdev->debug_compile_lock, mtx_plain);
    simple_mtx_init(&pdev->float64_lock, mtx_plain);
    *pdev_out = &pdev->vk;
@@ -2889,6 +2891,7 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
    if (pdev->master_fd >= 0)
       close(pdev->master_fd);
 
+   simple_mtx_destroy(&pdev->budget_sample.lock);
    simple_mtx_destroy(&pdev->debug_compile_lock);
    if (pdev->float64_shader)
       ralloc_free(pdev->float64_shader);
@@ -2898,6 +2901,35 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
    agx_close_device(&pdev->dev);
    vk_physical_device_finish(&pdev->vk);
    vk_free(&pdev->vk.instance->alloc, pdev);
+}
+
+/* Only coalesce OS estimates for VK_EXT_memory_budget. Keep allocation
+ * checks live and never reuse estimates near the memory reserve. Date a
+ * sample from before the read, so a slow read cannot extend its lifetime.
+ */
+static bool
+hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
+                    uint64_t *available)
+{
+   /* Bound staleness to half a millisecond, well below a frame even at
+    * 120 Hz. Allow a full extra reserve of headroom on the reuse path.
+    */
+   const int64_t lifetime_ns = 500 * 1000;
+   simple_mtx_lock(&pdev->budget_sample.lock);
+   const int64_t now = os_time_get_nano();
+   const int64_t then = pdev->budget_sample.when_ns;
+   bool ok = true;
+   if (then > 0 && now >= then && now - then < lifetime_ns &&
+       pdev->budget_sample.available / 2 > reserve) {
+      *available = pdev->budget_sample.available;
+   } else {
+      ok = os_get_available_system_memory(available);
+      pdev->budget_sample.when_ns = ok ? now : 0;
+      if (ok)
+         pdev->budget_sample.available = *available;
+   }
+   simple_mtx_unlock(&pdev->budget_sample.lock);
+   return ok;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2966,8 +2998,8 @@ hk_GetPhysicalDeviceMemoryProperties2(
                 * cached BOs once they make up any shortfall below it. */
                uint64_t available;
                budget = 0;
-               if (os_get_available_system_memory(&available)) {
-                  uint64_t reserve = hk_memory_reserve();
+               const uint64_t reserve = hk_memory_reserve();
+               if (hk_budget_available(pdev, reserve, &available)) {
                   uint64_t shortfall = reserve - MIN2(reserve, available);
                   budget = vk_physical_device_heap_budget(
                      available - MIN2(available, reserve), percent,
@@ -3100,15 +3132,16 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
          };
       }
       /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only. AGX3B builds 16x16 floating-point products from four
-       * 8x8 tiles of its 8x8 matmad (agx_nir_lower_cmat); its integer
-       * products are the GEMM's alone. AGX3D has the 8x8 matmad too and gets
-       * the same tiles, but stays at 8 until the tiles are tested there. */
+       * AGX3C (M5) only. AGX3B and AGX3D (G18G) build 16x16 floating-point
+       * products from four 8x8 tiles of their 8x8 matmad (agx_nir_lower_cmat);
+       * integer products remain GEMM16-only. */
       const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
       const bool gemm16 =
          (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
          mm_enc == AGX_ISA_ENCODING_AGX3C;
-      unsigned max_size = gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ? 16 : 8;
+      unsigned max_size =
+         gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ||
+         mm_enc == AGX_ISA_ENCODING_AGX3D ? 16 : 8;
       if (gemm16) {
          const struct {
             VkComponentTypeKHR a, b, c;
@@ -3175,12 +3208,14 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                continue;
             /* An 8x8 accumulator of the 16-bit input type takes half the
              * registers of an f32 one. AGX2 uses simd_matrix_fmadd16, while
-             * AGX3B and M5 (AGX3C) use native f16matmad8x8 (with 16x16 f16
-             * accumulators on M5 widened through fGeMM16x16x16 and rounded). */
+             * AGX3B, M5 (AGX3C), and G18G (AGX3D) use native f16matmad8x8
+             * (with 16x16 f16 accumulators on M5 widened through fGeMM16x16x16
+             * and rounded). */
             const enum agx_isa_encoding enc = agx_chip_isa_encoding(pdev->dev.chip);
             const bool f16_accum = enc == AGX_ISA_ENCODING_AGX2 ||
                                    enc == AGX_ISA_ENCODING_AGX3B ||
-                                   enc == AGX_ISA_ENCODING_AGX3C;
+                                   enc == AGX_ISA_ENCODING_AGX3C ||
+                                   enc == AGX_ISA_ENCODING_AGX3D;
             unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR || f16_accum) ? 2 : 1;
             for (unsigned accum = 0; accum < modes; ++accum) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
@@ -3228,8 +3263,12 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixFlexibleDimensionsPropertiesNV,
                           out, pProperties, pPropertyCount);
+   const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
+   const bool gemm16 =
+      (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
+      mm_enc == AGX_ISA_ENCODING_AGX3C;
    if (!pdev->vk.supported_features.cooperativeMatrixFlexibleDimensions ||
-       !(pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX))
+       (!gemm16 && mm_enc != AGX_ISA_ENCODING_AGX3D))
       return vk_outarray_status(&out);
 
    const bool bf16 = pdev->vk.supported_features.shaderBFloat16CooperativeMatrix;
@@ -3259,6 +3298,9 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
+      if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
+         continue;
       if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                     configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
          continue;
@@ -3289,7 +3331,10 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       };
       for (unsigned w = 0; w < ARRAY_SIZE(wg_shapes); ++w) {
          for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
-            if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
+            if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
+         continue;
+      if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                           configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
                continue;
             if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||

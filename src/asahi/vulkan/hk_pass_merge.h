@@ -10,10 +10,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Whether intra-command-buffer render-pass continuation and pass merging are
+ * enabled on this chip. Shared across native AGX3B (G15/G16/G17P), M5 AGX3C
+ * (G17G/G17S/G17C), and G18G (M6). */
+static inline bool
+hk_pass_merge_supported(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+}
+
 /* Whether consecutive 2x/4x MSAA render-pass instances may continue in one
  * render stream.
  *
- * Both HAL200 (G16G, G17P) and HAL300/M5 (G17G, G17S, G17C) share the
+ * HAL200 (G16G, G17P), HAL300/M5 (G17G, G17S, G17C), and G18G (M6) share the
  * partial-render per-sample store/reload programs required by render-pass
  * continuation. On chips whose hardware multisample background reload drops
  * sample bytes above AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE on
@@ -27,7 +36,7 @@ hk_msaa_pass_merge_supported(enum agx_chip chip, uint32_t chip_id,
 {
    if (samples != 2 && samples != 4)
       return false;
-   if (!agx_chip_native_or_m5(chip))
+   if (!hk_pass_merge_supported(chip))
       return false;
    if (sample_size_B > AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE &&
        agx_chip_uncovered_tile_ms_reload_defect(chip, chip_id, samples))
@@ -37,11 +46,11 @@ hk_msaa_pass_merge_supported(enum agx_chip chip, uint32_t chip_id,
 
 /* Whether render-pass continuation may elide non-attachment layout transitions
  * and prove attachment-only layouts exclude descriptor reads. Shared across
- * native AGX3B and M5. */
+ * native AGX3B, M5, and G18G. */
 static inline bool
 hk_pass_merge_layout_proof_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return hk_pass_merge_supported(chip);
 }
 
 /* How one barrier of a dependency recorded between two render pass instances
@@ -206,12 +215,12 @@ hk_m5_barrier_makes_att_visible(VkPipelineStageFlags2 src_stages,
 /* Whether intra-CB render-pass continuation may merge a pass whose active
  * attachments are a strict subset of the preceding pass's tile-resident
  * attachments (keeping inactive resident attachments untouched in tile memory
- * until EOT/ZLS store). Shared across G15 (M3), G16 (M4), G17P (Neo), and
- * G17 (M5). */
+ * until EOT/ZLS store). Shared across G15 (M3), G16 (M4), G17P (Neo),
+ * G17 (M5), and G18G (M6). */
 static inline bool
 hk_pass_merge_subset_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return hk_pass_merge_supported(chip);
 }
 
 /* An image subresource accessed through a descriptor must be in the layout

@@ -626,7 +626,7 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
   # profile has independent queues, so Borealis exposes the two queues the
   # cases need.
   foreach sync_case : ['layer-disjoint-queues', 'feedback-loop-outside-area',
-                       'same-image-disjoint-tiles']
+                       'same-image-ordered-halves', 'same-image-disjoint-tiles']
     test(
       'borealis-sync-' + sync_case,
       prog_python,

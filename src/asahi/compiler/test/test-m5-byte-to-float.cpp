@@ -6,6 +6,8 @@
 extern "C" {
 #include "compiler/nir/nir_builder.h"
 #include "util/half_float.h"
+#include "agx3_compose/agx3_compose.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
 }
@@ -244,12 +246,99 @@ TEST(M5ByteToFloat, CompilesOnEachTarget)
    EXPECT_TRUE(ok);
    compile_bytes(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, &ok);
    EXPECT_TRUE(ok);
-   /* M5 and AGX3B (G16G/G17P) convert each of the eight bytes natively via
-    * int2flt; G18 keeps its halfword forms, at least one more instruction
-    * each. */
-   EXPECT_GE(g18, m5 + 8);
-   EXPECT_GE(g18, g16g + 8);
-   EXPECT_GE(g18, g17p + 8);
+   /* G18G now converts signed bytes natively via int2flt while keeping
+    * bitfield_u2f for packed unsigned word extracts (matching AGX3B / G16G /
+    * G17P instead of paying the old +8+ halfword-extended fallback). */
+   EXPECT_GT(m5, 0u);
+   EXPECT_LE(g18, g16g + 2u);
+   EXPECT_LE(g18, g17p + 2u);
+}
+
+TEST(M5ByteToFloat, G18GNativeByteToFloatEmitInt2flt)
+{
+   auto count_g18g_byte_int2flt = [](const agx_shader_part &part,
+                                     bool want_signed, bool want_f16) -> unsigned {
+      const uint8_t *p = static_cast<const uint8_t *>(part.binary);
+      unsigned found = 0;
+      for (size_t i = 0; i + 10 <= part.info.binary_size; i += 2) {
+         uint64_t fields[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3d_table, p + i, 10, AGX3_MN_int2flt, fields) >= 0) {
+            if (fields[15] == 1 && fields[26] == 0 &&
+                fields[30] == (want_signed ? 1u : 0u) &&
+                fields[10] == (want_f16 ? 1u : 2u)) {
+               ++found;
+               i += 8;
+            }
+         }
+      }
+      return found;
+   };
+
+   /* f32 signed byte extracts (5 patterns) and u2u8 unsigned bytes (3 patterns) */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "g18-b2f");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *w = nir_load_global(&b, 1, 32, addr);
+      nir_def *h = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, 4));
+      nir_def *out[8];
+      const enum pattern sps[5] = {S_H_LO, S_H_HI, S_W_B0, S_W_B1, S_W_B2};
+      for (unsigned i = 0; i < 5; ++i)
+         out[i] = nir_i2f32(&b, extract(&b, sps[i], h, w));
+      out[5] = nir_u2f32(&b, nir_u2u8(&b, h));
+      out[6] = nir_u2f32(&b, nir_u2u8(&b, w));
+      out[7] = nir_u2f32(&b, nir_u2u8(&b, nir_ushr_imm(&b, w, 16)));
+      nir_def *lo = nir_vec4(&b, out[0], out[1], out[2], out[3]);
+      nir_store_global(&b, lo, nir_iadd_imm(&b, addr, 16), .align_mul = 16);
+      nir_def *hi = nir_vec4(&b, out[4], out[5], out[6], out[7]);
+      nir_store_global(&b, hi, nir_iadd_imm(&b, addr, 32), .align_mul = 16);
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(count_g18g_byte_int2flt(part, true, false), 5u);
+      EXPECT_EQ(count_g18g_byte_int2flt(part, false, false), 3u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* f16 signed byte conversions */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "g18-s8-f16");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *w = nir_load_global(&b, 1, 32, addr);
+      nir_def *h = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, 4));
+      nir_def *f0 = nir_i2f16(&b, extract(&b, S_H_LO, h, w));
+      nir_def *f1 = nir_i2f16(&b, extract(&b, S_W_B2, h, w));
+      nir_store_global(&b, nir_vec2(&b, f0, f1), nir_iadd_imm(&b, addr, 16),
+                       .align_mul = 4);
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(count_g18g_byte_int2flt(part, true, true), 2u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 }
 
 /* Paired low/high u8-to-f32 unpacks on AGX3B and AGX3C (not AGX3D) fold into
@@ -314,16 +403,16 @@ TEST(M5ByteToFloat, AGX3NormfltBytePairsCompile)
 }
 
 /* Verify AGX IR selection directly: paired u8->f32 unpacks emit
- * normflt.f16 + hmul when consumed by all-register f32 FFMA, emit
- * normflt.f32 + fmul when consumed by non-FMA users (e.g. stores), and emit
- * no normflt at all when emit_agx3d is set. */
+ * normflt.f16 + hmul when consumed by all-register f32 FFMA on AGX3B/AGX3C,
+ * and emit normflt.f32 + fmul when consumed by non-FMA users (or on G18G/AGX3D
+ * where only 32-bit normflt destinations are encoded). */
 TEST(M5ByteToFloat, AGX3NormfltBytePairsSelectPath)
 {
    const struct {
       agx_isa_encoding encoding;
       agx_chip chip;
       bool emit_agx3d;
-      bool expect_normflt;
+      bool allow_f16;
    } targets[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, true},
@@ -386,12 +475,7 @@ TEST(M5ByteToFloat, AGX3NormfltBytePairsSelectPath)
             }
          }
 
-         if (!t.expect_normflt) {
-            EXPECT_EQ(normflt_f16, 0u);
-            EXPECT_EQ(normflt_f32, 0u);
-            EXPECT_EQ(hmul, 0u);
-            EXPECT_EQ(fmul, 0u);
-         } else if (fma_consumer) {
+         if (fma_consumer && t.allow_f16) {
             EXPECT_EQ(normflt_f16, 1u);
             EXPECT_EQ(normflt_f32, 0u);
             EXPECT_EQ(hmul, 2u);
@@ -417,7 +501,7 @@ TEST(M5ByteToFloat, AGX3NormfltHalfBitopAndDedupScale)
       agx_isa_encoding encoding;
       agx_chip chip;
       bool emit_agx3d;
-      bool expect_normflt;
+      bool allow_f16;
    } targets[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, true},
@@ -458,30 +542,45 @@ TEST(M5ByteToFloat, AGX3NormfltHalfBitopAndDedupScale)
 
       agx_opt_agx3_normflt_byte_pairs(b->shader);
 
-      unsigned normflt_f16 = 0, hmul = 0, scale_imm_255h = 0, converts = 0;
+      unsigned normflt_f16 = 0, normflt_f32 = 0, hmul = 0, fmul = 0;
+      unsigned scale_imm_255h = 0, scale_imm_255f = 0, converts = 0;
       agx_foreach_instr_global(b->shader, I) {
          if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
              I->dest[0].size == AGX_SIZE_16)
             normflt_f16++;
+         else if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+                  I->dest[0].size == AGX_SIZE_32)
+            normflt_f32++;
          else if (I->op == AGX_OPCODE_HMUL)
             hmul++;
+         else if (I->op == AGX_OPCODE_FMUL)
+            fmul++;
          else if (I->op == AGX_OPCODE_MOV_IMM &&
                   I->dest[0].size == AGX_SIZE_16 && I->imm == 0x5bf8)
             scale_imm_255h++;
+         else if (I->op == AGX_OPCODE_MOV_IMM &&
+                  I->dest[0].size == AGX_SIZE_32 && I->imm == fui(255.0f))
+            scale_imm_255f++;
          else if (I->op == AGX_OPCODE_CONVERT)
             converts++;
       }
 
-      if (t.expect_normflt) {
+      if (t.allow_f16) {
          EXPECT_EQ(normflt_f16, 2u);
+         EXPECT_EQ(normflt_f32, 0u);
          EXPECT_EQ(hmul, 4u);
+         EXPECT_EQ(fmul, 0u);
          EXPECT_EQ(scale_imm_255h, 1u);
+         EXPECT_EQ(scale_imm_255f, 0u);
          EXPECT_EQ(converts, 0u);
       } else {
          EXPECT_EQ(normflt_f16, 0u);
+         EXPECT_EQ(normflt_f32, 2u);
          EXPECT_EQ(hmul, 0u);
+         EXPECT_EQ(fmul, 4u);
          EXPECT_EQ(scale_imm_255h, 0u);
-         EXPECT_EQ(converts, 4u);
+         EXPECT_EQ(scale_imm_255f, 1u);
+         EXPECT_EQ(converts, 0u);
       }
       ralloc_free(mem);
    }
@@ -865,10 +964,10 @@ TEST(M5ByteToFloat, Unpack8WordToFloat)
 
 TEST(M5ByteToFloat, Unpack8WordNoMaskOnM5)
 {
-   /* Compare instruction counts on M5 (G17C) vs G18G (emit_agx3d) for unpacking
-    * all 4 unsigned bytes of a 32-bit word through u2u8 + u2f32 (the GLSL
-    * unpack8() lowering). M5 must eliminate the 0xff masks and 32-bit shifts,
-    * yielding strictly fewer instructions than the G18G fallback. */
+   /* Verify M5 (G17C) and G18G (emit_agx3d) both unpack all 4 bytes of a
+    * 32-bit word through u2u8 + u2f32/i2f32 (the GLSL unpack8() lowering)
+    * without 0xff masks or 32-bit shifts, matching the compact native
+    * int2flt instruction count (<= 10 instructions for load + unpack + store). */
    auto compile_for = [](agx_chip chip, bool emit_agx3d, bool is_signed_conv) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options,
@@ -907,7 +1006,8 @@ TEST(M5ByteToFloat, Unpack8WordNoMaskOnM5)
    for (bool is_signed_conv : {false, true}) {
       unsigned m5 = compile_for(AGX_CHIP_G17C, false, is_signed_conv);
       unsigned g18 = compile_for(AGX_CHIP_G18G, true, is_signed_conv);
-      EXPECT_LT(m5, g18) << "is_signed_conv=" << is_signed_conv;
+      EXPECT_LE(m5, 10u) << "is_signed_conv=" << is_signed_conv;
+      EXPECT_LE(g18, m5) << "is_signed_conv=" << is_signed_conv;
    }
 }
 

@@ -73,8 +73,8 @@ enum agx_chip_cap {
     * writes, no open graphics/transfer/AS work) stay coherent under the weak
     * 0x60000160 CDM ordering record while deferring strong visibility flushes
     * to image, texel-buffer, indirect, transfer, meta, VA-alias, and
-    * stream-end consumers. Hardware-verified on G17P, G16G, G15S, G17G, and
-    * G17S; other chips emit a strong flush immediately until qualified. */
+    * stream-end consumers. Enabled on G17P, G16G, G15S, G17G, G17S,
+    * and G17C; other chips emit a strong flush immediately until qualified. */
    AGX_CAP_CDM_PURE_SSBO_WEAK = 1u << 10,
 
    /* Clean render passes ordered after an earlier clean render in the same
@@ -84,6 +84,14 @@ enum agx_chip_cap {
     * G17S, and G17C; G17D keeps unconditional USC invalidates until verified
     * on hardware. */
    AGX_CAP_VDM_USC_INVAL_ELIDE = 1u << 11,
+
+   /* Compressed single-sample depth layers holding a tracked uniform clear
+    * value may start subsequent full-area depth-only LOAD passes from
+    * isp_bgobjdepth with z_load cleared (hk_zclear.c). Requires the HAL300
+    * render-resource draw-write hook (hk_m5_note_render_resources_slow()).
+    * Qualified on G17C; G17G, G17S, G17D, and G18G stay off until verified
+    * on hardware. */
+   AGX_CAP_ZCLEAR_DEPTH_LOAD = 1u << 12,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -125,7 +133,12 @@ enum agx_chip_cap {
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
         AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
      __VA_ARGS__)                                                              \
-   X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
+   X(G15C,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
+        AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
+        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
+        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
+     __VA_ARGS__)                                                              \
    X(G15D, 0, __VA_ARGS__)                                                     \
    X(G16P, 0, __VA_ARGS__)                                                     \
    X(G16G,                                                                     \
@@ -148,7 +161,8 @@ enum agx_chip_cap {
      __VA_ARGS__)                                                              \
    X(G17C,                                                                     \
      AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
-        AGX_CAP_VDM_USC_INVAL_ELIDE,                                           \
+        AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE |             \
+        AGX_CAP_ZCLEAR_DEPTH_LOAD,                                             \
      __VA_ARGS__)                                                              \
    X(G17D, AGX_CAPS_M5, __VA_ARGS__)                                           \
    X(G18G,                                                                     \

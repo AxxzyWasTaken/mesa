@@ -2046,8 +2046,12 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_bindless_image_load:
    case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_bindless_image_store: {
-      /* Legalize MSAA index */
-      nir_src_rewrite(&intr->src[2], nir_u2u16(b, intr->src[2].ssa));
+      /* Legalize MSAA index; non-multisample images ignore it and SPIR-V
+       * passes undef, which later AGX3 matchers expect folded to 0. */
+      nir_src_rewrite(&intr->src[2],
+                      nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS
+                         ? nir_u2u16(b, intr->src[2].ssa)
+                         : nir_imm_intN_t(b, 0, 16));
 
       /* AGX3's imgwci storage image store encoding requires 32-bit data
        * channels. Widen sub-32-bit values (such as lowp/mediump spilled MRT

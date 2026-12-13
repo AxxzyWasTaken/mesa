@@ -783,23 +783,26 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    for (unsigned rt = 0; rt < ARRAY_SIZE(rt_order); ++rt)
       rt_order[rt] = rt;
 
-   /* G18's grounded multisample protocol loads resident partitions in
-    * ascending order. Sharing the private descriptor ABI does not select
-    * Gen9's descending-load transaction order. */
-   if (key->native_spills && key->native_spill_generation != 10 &&
-       agx_tilebuffer_spills(&tib)) {
+   if (key->native_spills && agx_tilebuffer_spills(&tib)) {
       /* Spill stores introduce conditional image accesses. Emit those first,
        * then the resident attachments, so every sample finishes its tile
        * stores in one block. These outputs address distinct attachments;
        * sorting before blend lowering keeps each destination load with its
-       * own store and does not move accesses across sample iterations. */
+       * own store and does not move accesses across sample iterations.
+       *
+       * G18's grounded multisample protocol loads resident partitions in
+       * ascending order, so only Gen9 sorts resident targets descending. */
+      const bool gen9_desc = key->native_spill_generation != 10;
       for (unsigned i = 0; i < ARRAY_SIZE(rt_order); ++i) {
          for (unsigned j = i + 1; j < ARRAY_SIZE(rt_order); ++j) {
             unsigned a = rt_order[i], c = rt_order[j];
             if ((!tib.spilled[a] && tib.spilled[c]) ||
                 (!tib.spilled[a] && !tib.spilled[c] &&
-                 agx_tilebuffer_offset_B(&tib, a) <
-                    agx_tilebuffer_offset_B(&tib, c)))
+                 (gen9_desc
+                     ? agx_tilebuffer_offset_B(&tib, a) <
+                          agx_tilebuffer_offset_B(&tib, c)
+                     : agx_tilebuffer_offset_B(&tib, a) >
+                          agx_tilebuffer_offset_B(&tib, c))))
                SWAP(rt_order[i], rt_order[j]);
          }
       }
@@ -1219,10 +1222,14 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       NIR_PASS(_, b->shader, nir_shader_intrinsics_pass, lower_native_emrt_handle,
                nir_metadata_control_flow, (void *)key);
    }
-   /* G17G's spilled attachments use its Gen10 descriptors. */
+   /* G17G's spilled attachments use its Gen10 descriptors; G18G's native eMRT
+    * path uses Gen10 descriptors with G18G's private-table MSAA sideband. */
    const unsigned generation =
-      native_spills ? spill_generation : (key->rt0_resident && agx_tilebuffer_spills(&tib))
-                             ? 10 : 0;
+      native_spills
+         ? (spill_generation == 10
+               ? (10u | AGX_NIR_TEXTURE_GENERATION_G18G)
+               : spill_generation)
+         : (key->rt0_resident && agx_tilebuffer_spills(&tib)) ? 10 : 0;
    NIR_PASS(_, b->shader, agx_nir_lower_texture_for_generation, generation);
    NIR_PASS(_, b->shader, agx_nir_lower_multisampled_image_store_for_generation,
             generation);

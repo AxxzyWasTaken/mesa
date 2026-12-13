@@ -682,9 +682,12 @@ uint32_t agx_create_command_queue_with_render_scs(struct agx_device *dev,
    enum drm_asahi_priority priority, const uint64_t layouts[2]);
 /* As agx_create_command_queue(), but submissions with output syncs may return
  * before they retire where the kernel offers that
- * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT); *async says whether the queue does.
- * The caller waits for those outputs before it reads anything the
- * submissions write. */
+ * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT); *async (when non-NULL) says whether
+ * the queue does. The caller waits for those outputs before it reads anything
+ * the submissions write. */
+uint32_t agx_create_async_command_queue_with_render_scs(
+   struct agx_device *dev, enum drm_asahi_priority priority,
+   const uint64_t layouts[2], bool *async);
 uint32_t agx_create_async_command_queue(struct agx_device *dev,
                                         enum drm_asahi_priority priority,
                                         bool *async);

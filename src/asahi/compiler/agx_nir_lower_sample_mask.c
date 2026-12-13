@@ -1461,9 +1461,7 @@ struct g17p_tile_sample_state {
    unsigned samples;
    nir_def *coverage;
    nir_block *block;
-   /* msaa163: G18G reads the coverage as the 16-bit active-sample word (W16
-    * SR39); the agx3c encoder G18G compiles through has no load_sample_mask
-    * form. */
+   /* G18G also intersects dynamic non-coverage masks with live SR39. */
    bool g18;
 };
 
@@ -1537,7 +1535,7 @@ lower_g17p_tile_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
       b->cursor = nir_before_instr(&intr->instr);
       if (!state->coverage || state->block != intr->instr.block) {
-         state->coverage = nir_load_active_samples_agx(b);
+         state->coverage = nir_u2u16(b, nir_load_sample_mask(b));
          state->block = intr->instr.block;
       }
       nir_src_rewrite(&intr->src[src],
@@ -1569,10 +1567,9 @@ lower_g17p_tile_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    /* active_samples_agx is a loop system value: NIR may CSE it across
     * depth/stencil writes. At this point we need the hardware's *current*
     * coverage, including the tests for this particular unrolled sample.
-    * load_sample_mask is ordered and lowers to the same G17P SR39 read. */
+    * load_sample_mask is ordered and lowers to the same G17P/G18G SR39 read. */
    if (!state->coverage || state->block != intr->instr.block) {
-      state->coverage = state->g18 ? nir_load_active_samples_agx(b)
-                                   : nir_u2u16(b, nir_load_sample_mask(b));
+      state->coverage = nir_u2u16(b, nir_load_sample_mask(b));
       state->block = intr->instr.block;
    }
    nir_def *coverage = state->coverage;
