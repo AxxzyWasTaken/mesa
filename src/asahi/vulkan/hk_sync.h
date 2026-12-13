@@ -1124,6 +1124,11 @@ void hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
  * stream list write the whole of a single-level, single-layer image for a
  * clear-only pass instance that has ended (a deferred clear recorded as a
  * fill). Orders them against the other writers of the image's tiles. */
+void hk_sync_flushed_fill_subresource(struct hk_cmd_buffer *cmd,
+                                      const struct list_head *after,
+                                      const void *image, uint32_t level,
+                                      uint32_t layer, uint32_t width,
+                                      uint32_t height);
 void hk_sync_flushed_fill(struct hk_cmd_buffer *cmd,
                           const struct list_head *after, const void *image,
                           uint32_t width, uint32_t height);

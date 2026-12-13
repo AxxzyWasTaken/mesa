@@ -1981,6 +1981,131 @@ test_va_aware_alias_pack(void)
 }
 
 static void
+test_undef_alias_va_ranges(void)
+{
+   struct hk_device_memory local_mem = {0};
+   struct hk_device_memory import_mem = {0};
+   import_mem.alias_import = true;
+
+   /* Head attachment at [0x1000000, 0x1090000), resolve at [0x3000000, 0x3040000). */
+   struct hk_image att_img =
+      make_test_image(&local_mem, 0x1000000, 0x90000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image resolve_img =
+      make_test_image(&local_mem, 0x3000000, 0x40000, VK_IMAGE_CREATE_ALIAS_BIT);
+
+   struct hk_render_pack_pass pass = {0};
+   pass.color_count = 1;
+   pass.att[0].image = &att_img.vk;
+   pass.att[0].resolve_image = &resolve_img.vk;
+
+   /* 1. 80 distinct non-overlapping ALIAS_BIT UNDEFINED transitions (>2x old
+    * HK_RENDER_PACK_TRANSITIONS=32 cap), including touching boundaries right
+    * below and right above the attachment, out-of-order inserts, adjacent
+    * coalescing spans, duplicates, and multi-plane straddling images. */
+   struct util_dynarray ranges = UTIL_DYNARRAY_INIT;
+   bool overflow = false;
+
+   /* 20 contiguous images right below attachment: [0x0ec0000, 0x1000000). */
+   for (unsigned i = 0; i < 20; ++i) {
+      struct hk_image img = make_test_image(
+         &local_mem, 0x1000000 - (uint64_t)(i + 1) * 0x10000, 0x10000,
+         VK_IMAGE_CREATE_ALIAS_BIT);
+      hk_render_pack_note_undef_alias_image(&ranges, &overflow, &img.vk);
+   }
+   /* 20 contiguous images right above attachment: [0x1090000, 0x11d0000). */
+   for (unsigned i = 0; i < 20; ++i) {
+      struct hk_image img = make_test_image(
+         &local_mem, 0x1090000 + (uint64_t)i * 0x10000, 0x10000,
+         VK_IMAGE_CREATE_ALIAS_BIT);
+      hk_render_pack_note_undef_alias_image(&ranges, &overflow, &img.vk);
+   }
+   /* 40 disjoint-with-gaps images above resolve attachment. */
+   for (unsigned i = 0; i < 40; ++i) {
+      struct hk_image img = make_test_image(
+         &local_mem, 0x4000000 + (uint64_t)i * 0x30000, 0x10000,
+         VK_IMAGE_CREATE_ALIAS_BIT);
+      hk_render_pack_note_undef_alias_image(&ranges, &overflow, &img.vk);
+      /* Duplicate re-insertion must be idempotent. */
+      hk_render_pack_note_undef_alias_image(&ranges, &overflow, &img.vk);
+   }
+   /* Multi-plane image whose two planes straddle the attachment without overlap. */
+   struct hk_image straddle = {0};
+   straddle.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   straddle.plane_count = 2;
+   straddle.planes[0].mem = &local_mem;
+   straddle.planes[0].addr = 0x0500000;
+   straddle.planes[0].layout.size_B = 0x40000;
+   straddle.planes[1].mem = &local_mem;
+   straddle.planes[1].addr = 0x2000000;
+   straddle.planes[1].layout.size_B = 0x40000;
+   hk_render_pack_note_undef_alias_image(&ranges, &overflow, &straddle.vk);
+
+   const unsigned merged_count =
+      util_dynarray_num_elements(&ranges, struct hk_render_pack_va_range);
+   T("va_ranges: 81 non-overlapping ALIAS_BIT transitions coalesce without overflow",
+     !overflow && merged_count == 44 &&
+        !hk_render_pack_pass_aliases_va_ranges(&pass, &ranges, overflow));
+
+   /* 2. Adding an overlapping ALIAS_BIT transition (attachment payload,
+    * metadata tail, resolve target, or same image) strictly rejects. */
+   struct hk_image overlap_cases[] = {
+      make_test_image(&local_mem, 0x1000000, 0x90000, VK_IMAGE_CREATE_ALIAS_BIT),
+      make_test_image(&local_mem, 0x0ff0000, 0x20000, VK_IMAGE_CREATE_ALIAS_BIT),
+      make_test_image(&local_mem, 0x1088000, 0x10000, VK_IMAGE_CREATE_ALIAS_BIT),
+      make_test_image(&local_mem, 0x3030000, 0x20000, VK_IMAGE_CREATE_ALIAS_BIT),
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(overlap_cases); ++c) {
+      struct util_dynarray tmp = UTIL_DYNARRAY_INIT;
+      bool ov = false;
+      util_dynarray_append_dynarray(&tmp, &ranges);
+      hk_render_pack_note_undef_alias_image(&tmp, &ov, &overlap_cases[c].vk);
+      T("va_ranges: overlapping ALIAS_BIT transition after large batch rejects",
+        !ov && hk_render_pack_pass_aliases_va_ranges(&pass, &tmp, ov));
+      util_dynarray_fini(&tmp);
+   }
+
+   /* 3. Unknown/external/sparse/unbound VA on transitioned image fails closed. */
+   struct hk_image imported =
+      make_test_image(&import_mem, 0x9000000, 0x10000, VK_IMAGE_CREATE_ALIAS_BIT);
+   {
+      struct util_dynarray tmp = UTIL_DYNARRAY_INIT;
+      bool ov = false;
+      util_dynarray_append_dynarray(&tmp, &ranges);
+      hk_render_pack_note_undef_alias_image(&tmp, &ov, &imported.vk);
+      T("va_ranges: imported ALIAS_BIT image sets overflow and rejects",
+        ov && hk_render_pack_pass_aliases_va_ranges(&pass, &tmp, ov));
+      util_dynarray_fini(&tmp);
+   }
+
+   /* 4. Unknown/external VA on pass attachment fails closed when ranges non-empty,
+    * but stays false when no undef_alias transition was recorded. */
+   struct hk_render_pack_pass ext_pass = {0};
+   ext_pass.color_count = 1;
+   ext_pass.att[0].image = &imported.vk;
+   struct util_dynarray empty = UTIL_DYNARRAY_INIT;
+   T("va_ranges: external attachment passes with empty ranges and fails closed when non-empty",
+     !hk_render_pack_pass_aliases_va_ranges(&ext_pass, &empty, false) &&
+        hk_render_pack_pass_aliases_va_ranges(&ext_pass, &ranges, false));
+
+   /* 5. OOM during dynarray growth fails closed by setting overflow. */
+   {
+      struct util_dynarray oom_ranges = UTIL_DYNARRAY_INIT;
+      bool oom_ov = false;
+      struct hk_image extra = make_test_image(
+         &local_mem, 0x8000000, 0x10000, VK_IMAGE_CREATE_ALIAS_BIT);
+      fail_dynarray_grow_slow = true;
+      hk_render_pack_note_undef_alias_image(&oom_ranges, &oom_ov, &extra.vk);
+      fail_dynarray_grow_slow = false;
+      T("va_ranges: dynarray OOM fails closed",
+        oom_ov && hk_render_pack_pass_aliases_va_ranges(&pass, &oom_ranges,
+                                                        oom_ov));
+      util_dynarray_fini(&oom_ranges);
+   }
+
+   util_dynarray_fini(&ranges);
+}
+
+static void
 test_stamp_compatibility(void)
 {
    T("stamps_compatible: empty run accepts any slot",
@@ -2953,6 +3078,7 @@ main(int argc, char **argv)
    test_stamp_compatibility();
    test_note_image_unique();
    test_va_aware_alias_pack();
+   test_undef_alias_va_ranges();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));

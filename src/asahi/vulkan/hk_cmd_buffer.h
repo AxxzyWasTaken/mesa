@@ -3683,6 +3683,11 @@ struct hk_cmd_buffer {
    /* How the command buffer begins and ends, for submit-time render packing
     * (hk_render_pack.h). */
    struct hk_render_pack_edges render_pack;
+   /* Exact sorted, coalesced GPU VA intervals (`struct hk_render_pack_va_range`)
+    * of ALIAS_BIT images transitioned from UNDEFINED before the command
+    * buffer's first render pass. Kept outside `render_pack` so
+    * hk_render_pack_reset() never zeroes its owned dynarray buffer. */
+   struct util_dynarray render_pack_undef_alias_va;
 
    /* Per-recording compute group-count cache (384 B) lives outside `state` so
     * empty and graphics-only command buffer resets skip zeroing it. */
@@ -3824,6 +3829,9 @@ struct hk_cmd_buffer {
       struct hk_deferred_clear {
          struct hk_image *image;
          VkImageAspectFlags aspects;
+         uint32_t base_mip_level;
+         uint32_t base_array_layer;
+         VkFormat format;
          VkClearValue value;
          bool from_gfx;
          /* Finalized clear-only VDM stream kept alive when an empty clear
@@ -4696,6 +4704,8 @@ hk_kill_pending_z_store_aspects(struct hk_cmd_buffer *cmd,
    if (!p->aspects)
       p->cs = NULL;
 }
+bool hk_deferred_clear_barrier_flushes(const struct hk_cmd_buffer *cmd,
+                                       const VkDependencyInfo *info);
 void hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
                                     uint64_t size);
 bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,

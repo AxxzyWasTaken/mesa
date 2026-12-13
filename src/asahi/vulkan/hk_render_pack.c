@@ -2003,7 +2003,7 @@ hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs)
    packet->sync.last_any[HK_SYNC_VDM] = cs;
 }
 
-static bool
+bool
 hk_image_va_unknown_or_external(const struct hk_image *image)
 {
    if (!image || image->ax03 || image->plane_count == 0 ||
@@ -2020,6 +2020,130 @@ hk_image_va_unknown_or_external(const struct hk_image *image)
       if (!plane->addr || !plane->layout.size_B)
          return true;
       if (plane->addr + plane->layout.size_B < plane->addr)
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_render_pack_va_ranges_insert(struct util_dynarray *ranges, bool *overflow,
+                                uint64_t lo, uint64_t hi)
+{
+   struct hk_render_pack_va_range *r = ranges->data;
+   const unsigned n =
+      util_dynarray_num_elements(ranges, struct hk_render_pack_va_range);
+
+   /* First index whose interval ends at or after `lo` (touching or overlapping). */
+   unsigned l = 0, h = n;
+   while (l < h) {
+      const unsigned m = l + (h - l) / 2;
+      if (r[m].hi < lo)
+         l = m + 1;
+      else
+         h = m;
+   }
+   const unsigned first = l;
+
+   /* Coalesce every interval that overlaps or touches `[lo, hi)`. Merging
+    * adjacent intervals `[a, b)` and `[b, c)` into `[a, c)` is exact for all
+    * non-empty query intervals `[qlo, qhi)`. */
+   unsigned last = first;
+   while (last < n && r[last].lo <= hi) {
+      lo = MIN2(lo, r[last].lo);
+      hi = MAX2(hi, r[last].hi);
+      last++;
+   }
+
+   const unsigned merged = last - first;
+   if (merged == 0) {
+      if (!util_dynarray_grow(ranges, struct hk_render_pack_va_range, 1)) {
+         *overflow = true;
+         return;
+      }
+      r = ranges->data;
+      if (first < n)
+         memmove(&r[first + 1], &r[first], (n - first) * sizeof(*r));
+      r[first] = (struct hk_render_pack_va_range){.lo = lo, .hi = hi};
+   } else {
+      r[first] = (struct hk_render_pack_va_range){.lo = lo, .hi = hi};
+      if (merged > 1) {
+         if (last < n)
+            memmove(&r[first + 1], &r[last], (n - last) * sizeof(*r));
+         ranges->size -= (merged - 1) * sizeof(*r);
+      }
+   }
+}
+
+void
+hk_render_pack_note_undef_alias_image(struct util_dynarray *ranges,
+                                      bool *overflow,
+                                      const struct vk_image *image)
+{
+   if (!ranges || !overflow || *overflow)
+      return;
+   if (!image) {
+      *overflow = true;
+      return;
+   }
+
+   const struct hk_image *img = container_of(image, struct hk_image, vk);
+   if (hk_image_va_unknown_or_external(img)) {
+      *overflow = true;
+      return;
+   }
+
+   for (unsigned p = 0; p < img->plane_count && !*overflow; ++p) {
+      const uint64_t lo = img->planes[p].addr;
+      const uint64_t hi = lo + img->planes[p].layout.size_B;
+      hk_render_pack_va_ranges_insert(ranges, overflow, lo, hi);
+   }
+}
+
+static bool
+hk_image_overlaps_va_ranges(const struct vk_image *vk_img,
+                            const struct hk_render_pack_va_range *r, unsigned n)
+{
+   const struct hk_image *img = container_of(vk_img, struct hk_image, vk);
+   if (hk_image_va_unknown_or_external(img))
+      return true;
+
+   for (unsigned p = 0; p < img->plane_count; ++p) {
+      const uint64_t alo = img->planes[p].addr;
+      const uint64_t ahi = alo + img->planes[p].layout.size_B;
+      unsigned l = 0, h = n;
+      while (l < h) {
+         const unsigned m = l + (h - l) / 2;
+         if (r[m].hi <= alo)
+            l = m + 1;
+         else
+            h = m;
+      }
+      if (l < n && r[l].lo < ahi)
+         return true;
+   }
+   return false;
+}
+
+bool
+hk_render_pack_pass_aliases_va_ranges(const struct hk_render_pack_pass *pass,
+                                      const struct util_dynarray *ranges,
+                                      bool overflow)
+{
+   if (!pass || overflow || !ranges)
+      return true;
+
+   const unsigned n =
+      util_dynarray_num_elements(ranges, struct hk_render_pack_va_range);
+   if (n == 0)
+      return false;
+
+   const struct hk_render_pack_va_range *r = ranges->data;
+   for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
+      if (pass->att[s].image &&
+          hk_image_overlaps_va_ranges(pass->att[s].image, r, n))
+         return true;
+      if (pass->att[s].resolve_image &&
+          hk_image_overlaps_va_ranges(pass->att[s].resolve_image, r, n))
          return true;
    }
    return false;
