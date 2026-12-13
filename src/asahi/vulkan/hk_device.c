@@ -1246,6 +1246,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
+   const bool host_qcopy_env = debug_get_bool_option("HK_HOST_QCOPY", true);
+   dev->host_qcopy_enabled =
+      hk_queue_host_qcopy_supported(&dev->dev, host_qcopy_env);
+   dev->host_qcopy_stats =
+      dev->host_qcopy_enabled &&
+      (debug_get_bool_option("HK_HOST_QCOPY_STATS", false) ||
+       (dev->dev.debug & AGX_DBG_PERF) != 0);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
