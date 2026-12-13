@@ -6,6 +6,7 @@ libasahi_agx_files = files(
   'agx_compile.c',
   'agx_nir_lower_cmat.c',
   'agx_nir_lower_cmat_sw.c',
+  'agx_nir_lower_dot_4x8.c',
   'agx_nir_lower_float8.c',
   'agx_nir_match_gemm.c',
   'agx_dce.c',
@@ -1300,6 +1301,19 @@ if with_tests
     'agx_nir_licm_sparse_liveness',
     agx3_pso_compile_wave2_test,
     args : ['--licm-sparse-liveness'],
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_lower_dot_4x8',
+    executable(
+      'agx_lower_dot_4x8_test',
+      files('test/test-agx-lower-dot-4x8.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
     suite : ['asahi'],
   )
 

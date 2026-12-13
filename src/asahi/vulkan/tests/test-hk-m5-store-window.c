@@ -111,11 +111,8 @@ count(nir_shader *s)
    return c;
 }
 
-/* One store and one atomic on an image of the given dimension. With the
- * window lowering, layered ones check the record: a 2D store through the
- * window and the native store or atomic. Everything else is unchanged. */
-static void
-check_lowering(enum glsl_sampler_dim dim, bool array, bool window)
+static struct hk_descriptor_set_layout *
+storage_layout(void)
 {
    const unsigned generation = 10;
    const struct hk_storage_image_descriptor_layout native =
@@ -131,6 +128,16 @@ check_lowering(enum glsl_sampler_dim dim, bool array, bool window)
       .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
       .array_size = 4, .stride = HK_G17P_STORAGE_STRIDE, .offset = 0,
    };
+   return layout;
+}
+
+/* One store and one atomic on an image of the given dimension. With the
+ * window lowering, layered ones check the record: a 2D store through the
+ * window and the native store or atomic. Everything else is unchanged. */
+static void
+check_lowering(enum glsl_sampler_dim dim, bool array, bool window)
+{
+   struct hk_descriptor_set_layout *layout = storage_layout();
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -179,6 +186,88 @@ check_lowering(enum glsl_sampler_dim dim, bool array, bool window)
    free(layout);
 }
 
+/* Specialize a layered atomic to an in-bounds texel of a real window.
+ * A bad PBE must drop the access and return zero, never take the native arm.
+ */
+static void
+check_window_atomic(uint32_t w0, uint32_t w3, bool swap, bool valid)
+{
+   struct hk_descriptor_set_layout *layout = storage_layout();
+   struct vk_descriptor_set_layout *layouts[] = {&layout->vk};
+   const unsigned pbe = hk_storage_image_descriptor_layout(10).pbe;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "window atomic");
+   const enum glsl_sampler_dim dim = GLSL_SAMPLER_DIM_2D;
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_image, glsl_image_type(dim, true, GLSL_TYPE_UINT), "img");
+   var->data.image.format = PIPE_FORMAT_R32_UINT;
+   nir_def *img = &nir_build_deref_var(&b, var)->def;
+   nir_def *coord = nir_imm_ivec4(&b, 0, 0, 1, 0);
+   nir_def *sample = nir_undef(&b, 1, 32);
+   nir_def *old = swap
+      ? nir_image_deref_atomic_swap(&b, 32, img, coord, sample,
+           nir_imm_int(&b, 7), nir_imm_int(&b, 9), .image_dim = dim,
+           .image_array = true, .format = PIPE_FORMAT_R32_UINT,
+           .atomic_op = nir_atomic_op_cmpxchg)
+      : nir_image_deref_atomic(&b, 32, img, coord, sample, nir_imm_int(&b, 1),
+           .image_dim = dim, .image_array = true, .format = PIPE_FORMAT_R32_UINT,
+           .atomic_op = nir_atomic_op_iadd);
+   nir_intrinsic_instr *result =
+      nir_store_global(&b, old, nir_imm_int64(&b, 0x200000));
+
+   CHECK(hk_nir_lower_descriptors(b.shader, &vk_robustness_disabled, 1,
+      layouts, false, false, 0, false, false, false, false, true, false, false));
+   uint32_t rec[4];
+   CHECK(hk_pack_m5_store_window(4096, 128, 4, 1, 1, 1, 1, 6, rec));
+   nir_opt_constant_folding(b.shader);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+         if (load->intrinsic != nir_intrinsic_load_global_constant_offset)
+            continue;
+         CHECK(nir_src_is_const(load->src[1]));
+         unsigned offset = nir_src_as_uint(load->src[1]);
+         b.cursor = nir_before_instr(instr);
+         if (offset == HK_M5_STORE_WINDOW_OFFSET)
+            nir_def_rewrite_uses(&load->def,
+               nir_imm_ivec4(&b, rec[0], rec[1], rec[2], rec[3]));
+         else if (offset == pbe)
+            nir_def_rewrite_uses(&load->def, nir_imm_ivec4(&b, w0, 0, 0x10000, w3));
+      }
+   }
+
+   bool progress;
+   do {
+      progress = nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_dead_cf(b.shader);
+      progress |= nir_opt_remove_phis(b.shader);
+      progress |= nir_opt_dce(b.shader);
+   } while (progress);
+   nir_validate_shader(b.shader, "specialized window atomic");
+   struct counts c = count(b.shader);
+   CHECK(c.image_atomics == 0 && c.global_atomics == valid);
+   if (valid) {
+      nir_intrinsic_instr *op = nir_src_as_intrinsic(result->src[0]);
+      CHECK(op && op->intrinsic == (swap ? nir_intrinsic_global_atomic_swap
+                                         : nir_intrinsic_global_atomic));
+      CHECK(nir_intrinsic_atomic_op(op) ==
+            (swap ? nir_atomic_op_cmpxchg : nir_atomic_op_iadd));
+      CHECK(nir_src_is_const(op->src[0]) &&
+            nir_src_as_uint(op->src[0]) == 0x100000 + 4096);
+      if (swap) {
+         CHECK(nir_src_as_uint(op->src[1]) == 7);
+         CHECK(nir_src_as_uint(op->src[2]) == 9);
+      }
+   } else {
+      CHECK(nir_src_is_const(result->src[0]) &&
+            nir_src_as_uint(result->src[0]) == 0);
+   }
+   ralloc_free(b.shader);
+   free(layout);
+}
+
 static void
 check_m5_chip_predicates(void)
 {
@@ -210,6 +299,14 @@ main(void)
       check_lowering(GLSL_SAMPLER_DIM_1D, true, w);
       check_lowering(GLSL_SAMPLER_DIM_2D, false, w);
       check_lowering(GLSL_SAMPLER_DIM_3D, false, w);
+   }
+   const uint32_t linear = AGX_LAYOUT_LINEAR << 4;
+   const uint32_t r32 = AGX_CHANNELS_R32 << 6;
+   for (unsigned swap = 0; swap < 2; ++swap) {
+      check_window_atomic(linear | (AGX_CHANNELS_R32G32 << 6), 0, swap, false);
+      check_window_atomic(linear | r32, 0, swap, true);
+      check_window_atomic((AGX_LAYOUT_INTERCHANGE << 4) | r32, 0, swap, false);
+      check_window_atomic(linear | r32, 1u << 31, swap, false);
    }
    glsl_type_singleton_decref();
    return 0;
