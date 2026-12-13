@@ -1987,6 +1987,101 @@ test_kick_no_query_access_flag(void)
 
    teardown_device_and_queue(&dev);
 }
+
+static void
+test_exact_compute_prior(void)
+{
+   for (unsigned with = 0; with < 2; with++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.feat_compat =
+         with ? DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR : 0;
+
+      static struct cmd_stream cs;
+      memset(&cs, 0, sizeof(cs));
+      /* 3 compute commands: indices 1, 2, 3. */
+      stream_compute(&cs, 0);
+      stream_compute(&cs, 1);
+      stream_compute(&cs, 2);
+
+      /* Render 0: staged with ta_cdm_barrier = 1 (distance 3), frag cdm_barrier = 3 (distance 1). */
+      struct drm_asahi_cmd_render_staged rs = {
+         .render = {
+            .legacy = {
+               .legacy = {
+                  .width_px = 64,
+                  .height_px = 64,
+                  .layers = 1,
+                  .samples = 1,
+                  .sample_size_B = 4,
+                  .utile_width_px = 16,
+                  .utile_height_px = 16,
+                  .vdm_ctrl_stream_base = 0x20000,
+                  .isp_scissor_base = 0x21000,
+                  .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+               },
+            },
+         },
+         .stage_prefixes = {
+            .ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            .ta_cdm_barrier = 1,
+         },
+      };
+      size_t off0 = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &rs, sizeof(rs));
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, cs.buf + off0, sizeof(hdr));
+      hdr.cdm_barrier = 3;
+      memcpy(cs.buf + off0, &hdr, sizeof(hdr));
+
+      /* Render 1: staged with ta_cdm_barrier = NONE & ta_prior_cdm = 7 (earlier submit -> dist 4),
+       * frag cdm_barrier = 2 (distance 2). */
+      rs.stage_prefixes.ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+      rs.stage_prefixes.ta_prior_cdm = 7;
+      size_t off1 = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &rs, sizeof(rs));
+      memcpy(&hdr, cs.buf + off1, sizeof(hdr));
+      hdr.cdm_barrier = 2;
+      memcpy(cs.buf + off1, &hdr, sizeof(hdr));
+
+      /* Render 2: staged with TA = NONE (0), frag = 0 (earlier submit -> dist 4). */
+      rs.stage_prefixes.ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+      rs.stage_prefixes.ta_prior_cdm = 0;
+      size_t off2 = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &rs, sizeof(rs));
+      memcpy(&hdr, cs.buf + off2, sizeof(hdr));
+      hdr.cdm_barrier = 0;
+      memcpy(cs.buf + off2, &hdr, sizeof(hdr));
+
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(m.executed_count == 6);
+
+      /* Walk the ring and verify the 3 render packets' exact compute distances. */
+      uint32_t pos = 0;
+      unsigned r_idx = 0;
+      const uint64_t want_ta[2][3] = {{1, 1, 0}, {3, 4, 0}};
+      const uint64_t want_frag[2][3] = {{1, 1, 1}, {1, 2, 4}};
+      while (pos < dev.aurora_v2->queues[0].prod_bytes) {
+         struct drm_aurora_pkt_hdr ph;
+         memcpy(&ph, ring_buf + pos, sizeof(ph));
+         if (ph.type == DRM_AURORA_PKT_RENDER) {
+            struct drm_aurora_pkt_render rp;
+            memcpy(&rp, ring_buf + pos + sizeof(ph), sizeof(rp));
+            assert(r_idx < 3);
+            assert(rp.ta_prior_compute == want_ta[with][r_idx]);
+            assert(rp.frag_prior_compute == want_frag[with][r_idx]);
+            r_idx++;
+         }
+         pos += ph.size_bytes;
+      }
+      assert(r_idx == 3);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -2022,6 +2117,7 @@ main(void)
    test_ray_queries();
    test_render_prior();
    test_kick_no_query_access_flag();
+   test_exact_compute_prior();
    printf("ok\n");
    return 0;
 }
