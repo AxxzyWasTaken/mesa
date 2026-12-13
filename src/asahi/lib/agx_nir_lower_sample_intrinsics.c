@@ -119,7 +119,8 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
-   case nir_intrinsic_load_barycentric_sample: {
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_coord_sample: {
       /* Lower fragment varyings with "sample" interpolation to
        * interpolateAtSample() with the sample ID. If multisampling is disabled,
        * the sample ID is 0, so we don't need to mask unlike for
@@ -128,15 +129,21 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       b->cursor = nir_after_instr(&intr->instr);
       nir_def *old = &intr->def;
 
-      nir_def *lowered = nir_load_barycentric_at_sample(
-         b, intr->def.bit_size, nir_load_sample_id(b),
-         .interp_mode = nir_intrinsic_interp_mode(intr));
+      nir_def *lowered =
+         intr->intrinsic == nir_intrinsic_load_barycentric_sample
+            ? nir_load_barycentric_at_sample(
+                 b, intr->def.bit_size, nir_load_sample_id(b),
+                 .interp_mode = nir_intrinsic_interp_mode(intr))
+            : nir_load_barycentric_coord_at_sample(
+                 b, intr->def.bit_size, nir_load_sample_id(b),
+                 .interp_mode = nir_intrinsic_interp_mode(intr));
 
       nir_def_rewrite_uses_after(old, lowered);
       return true;
    }
 
-   case nir_intrinsic_load_barycentric_at_sample: {
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_coord_at_sample: {
       /*
        * In OpenGL, interpolateAtSample interpolates at the centre when
        * multisampling is disabled. Furthermore, results are undefined when

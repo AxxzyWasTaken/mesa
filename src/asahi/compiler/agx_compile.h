@@ -30,6 +30,13 @@
 #define AGX3B_CUBE_ARRAY_MAX_REGS (112)
 #define AGX3B_CUBE_MAX_REGS       (AGX3B_NUM_REGS - 8)
 
+/* Internal fragment-only varying slots used between agx_nir_lower_interpolation()
+ * and agx_compile.c to represent hardware-generated BARYCENTRIC_COORD bindings.
+ * These slots never appear in fragment inputs otherwise and consume 0 UVS words.
+ */
+#define AGX_BARYCENTRIC_PERSP_SLOT  VARYING_SLOT_TESS_LEVEL_OUTER
+#define AGX_BARYCENTRIC_LINEAR_SLOT VARYING_SLOT_TESS_LEVEL_INNER
+
 struct agx_cf_binding {
    /* Base coefficient register */
    uint8_t cf_base;
@@ -52,8 +59,18 @@ struct agx_cf_binding {
    /* Perspective correct interpolation */
    bool perspective : 1;
 
-   uint8_t pad;
+   /* Hardware-generated barycentric coordinate coefficient source (vec2) */
+   uint8_t barycentric : 1;
+
+   /* Explicit per-vertex flat binding (VK_KHR_fragment_shader_barycentric) */
+   uint8_t explicit_vertex : 1;
+
+   /* Logical vertex index (0, 1, or 2) when explicit_vertex is set */
+   uint8_t vertex : 2;
+
+   uint8_t pad : 4;
 };
+static_assert(sizeof(struct agx_cf_binding) == 4, "packed");
 
 /* Internal flat varying slot carrying per-line Bresenham stipple setup
  * ({start_coord, (s0 << 1) | is_y_major}) from VS/GS/Mesh to the FS prolog. */
