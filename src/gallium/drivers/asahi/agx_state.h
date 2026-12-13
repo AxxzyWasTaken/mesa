@@ -1696,6 +1696,7 @@ struct agx_sampler_view {
 
 struct agx_screen {
    struct pipe_screen pscreen;
+   nir_shader_compiler_options fs_options;
    struct agx_device dev;
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;

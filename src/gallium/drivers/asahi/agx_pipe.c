@@ -4100,16 +4100,19 @@ agx_screen_create(int fd, struct renderonly *ro,
       agx_is_parallel_shader_compilation_finished;
    screen->get_cl_cts_version = agx_get_cl_cts_version;
 
-   /* G17G iterates no varying with a register coefficient index: have
-    * nir_lower_io_passes lower dynamically indexed fragment inputs. */
-   static nir_shader_compiler_options g17g_nir_options;
-   g17g_nir_options = agx_nir_options;
-   g17g_nir_options.support_indirect_inputs &=
-      ~BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   const enum agx_isa_encoding encoding =
+      agx_chip_isa_encoding(agx_screen->dev.chip);
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
-      screen->nir_options[i] = agx_chip_g17_m5(agx_screen->dev.chip)
-                                  ? &g17g_nir_options
-                                  : &agx_nir_options;
+      screen->nir_options[i] = agx_get_nir_options(encoding, i);
+
+   /* G17G iterates no varying with a register coefficient index. Have
+    * nir_lower_io_passes lower dynamically indexed fragment inputs. */
+   if (agx_chip_g17_m5(agx_screen->dev.chip)) {
+      agx_screen->fs_options = *screen->nir_options[MESA_SHADER_FRAGMENT];
+      agx_screen->fs_options.support_indirect_inputs &=
+         ~BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+      screen->nir_options[MESA_SHADER_FRAGMENT] = &agx_screen->fs_options;
+   }
 
    screen->resource_create = u_transfer_helper_resource_create;
    screen->resource_destroy = u_transfer_helper_resource_destroy;
