@@ -641,6 +641,7 @@ struct agx_batch {
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint64_t submit_seq;
+   uint64_t waited_flush_seqid;
    uint32_t syncobj;
    /* A GL fence that took the private output of this exact submission. */
    struct pipe_fence_handle *exported_fence;
@@ -1406,6 +1407,7 @@ struct agx_context {
    uint64_t flush_last_seqid;
    uint64_t flush_my_seqid;
    uint64_t flush_other_seqid;
+   uint64_t flush_retired_seqid;
 
    struct agx_scratch scratch_vs;
    struct agx_scratch scratch_fs;
@@ -1771,11 +1773,6 @@ struct agx_resource {
     * times multiplied by the resource size.
     */
    size_t shadowed_bytes;
-
-   /* Set once any render batch in this context writes this resource (as a
-    * render target or via fragment shader image/SSBO stores). Used to avoid
-    * overlapping a later batch's vertex stage ahead of a render it reads. */
-   bool render_written;
 
    /* Monotonic generation bumped whenever backing storage or layout changes
     * (e.g., shadowing, decompression/reallocation, or separate stencil update).

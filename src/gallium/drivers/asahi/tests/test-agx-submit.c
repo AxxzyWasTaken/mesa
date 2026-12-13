@@ -496,7 +496,6 @@ run_coalesced_tests(struct pipe_screen *screen)
       struct pipe_resource *tex = screen->resource_create(screen, &templ);
       CHECK(tex);
       struct agx_resource *rsrc = agx_resource(tex);
-      CHECK(!rsrc->render_written);
 
       struct pipe_framebuffer_state fb = {
          .width = 16,
@@ -518,7 +517,6 @@ run_coalesced_tests(struct pipe_screen *screen)
       struct agx_batch *b0 = agx_get_batch(ctx);
       b0->initialized = true;
       agx_batch_writes(b0, rsrc, 0);
-      CHECK(rsrc->render_written);
       agx_batch_queue_or_submit(ctx, b0, NULL, &r);
 
       /* Render 1 has a prior render in this submit and no VS dep -> flag set. */
@@ -545,6 +543,88 @@ run_coalesced_tests(struct pipe_screen *screen)
               DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
       CHECK(!(coalesced_log[0].render_flags[3] &
               DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
+
+      /* Once the prior render retires, reading tex in VS no longer forces a
+       * stale render barrier. */
+      agx_sync_all(ctx, "retire render writer");
+      coalesced_calls = 0;
+      struct agx_batch *b_after = agx_get_batch(ctx);
+      agx_batch_note_vtx_read(b_after, rsrc);
+      CHECK(!b_after->vtx_needs_render_barrier);
+      agx_batch_queue_or_submit(ctx, b_after, NULL, &r);
+      struct agx_batch *b_after2 = agx_get_batch(ctx);
+      agx_batch_note_vtx_read(b_after2, rsrc);
+      CHECK(!b_after2->vtx_needs_render_barrier);
+      agx_batch_queue_or_submit(ctx, b_after2, NULL, &r);
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
+      CHECK(coalesced_log[0].render_flags[1] &
+            DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+
+      /* Dependent render pass (fragment-only read of prior render's output):
+       * M5 keeps TA(B) ordered after 3D(A), while other chips defer the wait
+       * to the fragment stage for TA/3D overlap. */
+      agx_sync_all(ctx, "retire before dependent pass check");
+      coalesced_calls = 0;
+      struct agx_batch *b_prod = agx_get_batch(ctx);
+      b_prod->initialized = true;
+      agx_batch_writes(b_prod, rsrc, 0);
+      agx_batch_queue_or_submit(ctx, b_prod, NULL, &r);
+      struct agx_batch *b_cons = agx_get_batch(ctx);
+      agx_batch_reads(b_cons, rsrc);
+      CHECK(!b_cons->vtx_needs_render_barrier);
+      agx_batch_queue_or_submit(ctx, b_cons, NULL, &r);
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
+      CHECK(!!(coalesced_log[0].render_flags[1] &
+               DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) ==
+            !agx_chip_g17_m5(dev->chip));
+
+      /* Stale inter-context wait_seqid (ctx->flush_other_seqid) is waited on
+       * once, retired on clean batch completion, and elided thereafter so it
+       * does not permanently suppress DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
+      agx_sync_all(ctx, "retire before flush_other_seqid check");
+      struct agx_screen *ascreen = agx_screen(screen);
+      const uint64_t other_seq = p_atomic_inc_return(&ascreen->flush_cur_seqid);
+      const uint64_t my_seq = p_atomic_inc_return(&ascreen->flush_cur_seqid);
+      p_atomic_set(&ascreen->flush_wait_seqid, my_seq);
+      ctx->flush_my_seqid = my_seq;
+      ctx->flush_other_seqid = other_seq;
+      ctx->flush_retired_seqid = 0;
+
+      coalesced_calls = 0;
+      struct agx_batch *b_w0 = agx_get_batch(ctx);
+      agx_batch_queue_or_submit(ctx, b_w0, NULL, &r);
+      struct agx_batch *b_w1 = agx_get_batch(ctx);
+      agx_batch_queue_or_submit(ctx, b_w1, NULL, &r);
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
+      CHECK(coalesced_log[0].in_sync_count == 1);
+      CHECK(!(coalesced_log[0].render_flags[0] &
+              DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
+      CHECK(!(coalesced_log[0].render_flags[1] &
+              DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
+
+      agx_sync_all(ctx, "retire waited flush seqid");
+      CHECK(ctx->flush_retired_seqid >= other_seq);
+
+      p_atomic_set(&ascreen->flush_wait_seqid, ctx->flush_my_seqid);
+      ctx->flush_other_seqid = other_seq;
+      coalesced_calls = 0;
+      struct agx_batch *b_w2 = agx_get_batch(ctx);
+      agx_batch_queue_or_submit(ctx, b_w2, NULL, &r);
+      struct agx_batch *b_w3 = agx_get_batch(ctx);
+      agx_batch_queue_or_submit(ctx, b_w3, NULL, &r);
+      pctx->flush(pctx, NULL, 0);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
+      CHECK(coalesced_log[0].in_sync_count == 0);
+      CHECK(coalesced_log[0].render_flags[1] &
+            DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+
+      p_atomic_set(&ascreen->flush_wait_seqid, 0);
+      ctx->flush_my_seqid = 0;
+      ctx->flush_other_seqid = 0;
+      ctx->flush_retired_seqid = 0;
 
       /* A kernel that accepts the flag but may drop the wait
        * (no ORDERED_FRAGMENT_BARRIERS) never gets it. */
