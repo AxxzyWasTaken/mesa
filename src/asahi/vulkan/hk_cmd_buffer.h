@@ -4058,6 +4058,8 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      bool writes_images);
 void hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool uses_images);
+bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
+                                       uint64_t sparse_map_addr);
 
 /* Writes the command buffer's patch sites, once. Callers ensure no reset
  * runs concurrently; two writers write the same words. */

@@ -2266,6 +2266,37 @@ hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, uses_images, uses_images);
 }
 
+static bool
+hk_g17p_indirect_weak_barrier_disabled(void)
+{
+   static int disabled = -1;
+   int v = p_atomic_read_relaxed(&disabled);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_NO_INDIRECT_WEAK_BARRIER", false) ? 1 : 0;
+      p_atomic_set(&disabled, v);
+   }
+   return v != 0;
+}
+
+/* On G17P/G16G, indirect compute launches run a 1-thread compute grid helper
+ * that reads the indirect args buffer via a normal compute global load
+ * (same coherency path as SSBO compute reads) and writes the mode-2 geometry
+ * block, which CDM fetches coherently under the weak 0x60000160 ordering
+ * record (!agx_chip_indirect_geometry_flush()). Skip forcing a strong CDM
+ * flush before non-sparse indirect dispatches on pure-SSBO weak-barrier chips;
+ * shader image/texel/ray consumers still flush via
+ * hk_agx3_shader_uses_images_for_cdm(). */
+bool
+hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
+                                  uint64_t sparse_map_addr)
+{
+   return hk_g17p_indirect_weak_barrier_disabled() ||
+          sparse_map_addr != 0 ||
+          agx_chip_indirect_geometry_flush(dev->dev.chip) ||
+          agx_chip_cdm_wide_visibility(dev->dev.chip) ||
+          !agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK);
+}
+
 void
 hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                          enum agx_barrier barrier, enum libagx_program idx,
@@ -3523,9 +3554,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            HK_G17P_MAX_PENDING_INDIRECT))
       hk_flush_pending_indirect(cmd, cs);
 
+   const bool indirect_needs_flush =
+      indirect && hk_g17p_indirect_needs_ssbo_flush(dev, sparse_map_addr);
    hk_agx3_prepare_cdm_dispatch_ex(
       cmd, cs,
-      indirect || internal_graphics ||
+      indirect_needs_flush || internal_graphics ||
          hk_agx3_shader_uses_images_for_cdm(cmd, s, linked),
       internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s));
 

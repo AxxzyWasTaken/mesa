@@ -22011,6 +22011,55 @@ TEST_F(AGX3PackBinary, Agx3bGraphicsDeviceLoadBatchingFragmentAndVertex)
       EXPECT_TRUE(shared_slot) << "8 loads must share AGX3B's 6 slots";
    }
 
+   /* AGX3B non-preamble compute shaders also batch non-coherent DEVICE_LOADs
+    * onto shared scoreboard slots with zero mid-batch stalls, while keeping
+    * coherent loads and internal compute shaders unjoined. */
+   {
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(b->shader, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      emit_8_loads(b, false);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto lddevs = decode_lddevs(code);
+      ASSERT_EQ(lddevs.size(), 8u);
+
+      unsigned slot_counts[7] = {0};
+      for (unsigned i = 0; i < lddevs.size(); ++i) {
+         EXPECT_GE(lddevs[i].slot, 1u);
+         EXPECT_LE(lddevs[i].slot, 6u);
+         EXPECT_EQ(lddevs[i].wait_mask, 0u)
+            << "compute load " << i << " must not stall mid-batch";
+         EXPECT_EQ(lddevs[i].coherent, 0u);
+         slot_counts[lddevs[i].slot]++;
+      }
+      bool shared_slot = false;
+      for (unsigned s = 1; s <= 6; ++s)
+         shared_slot |= slot_counts[s] >= 2;
+      EXPECT_TRUE(shared_slot) << "8 compute loads must share AGX3B's 6 slots";
+   }
+
+   for (bool test_internal : {false, true}) {
+      SCOPED_TRACE(test_internal);
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(b->shader, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.internal = test_internal;
+      emit_8_loads(b, !test_internal);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto lddevs = decode_lddevs(code);
+      ASSERT_EQ(lddevs.size(), 8u);
+      unsigned stalled = 0;
+      for (const auto &ld : lddevs)
+         stalled += ld.wait_mask != 0;
+      EXPECT_GE(stalled, 2u);
+   }
+
    /* Negative controls: coherent loads and internal shaders must not join. */
    for (bool test_internal : {false, true}) {
       SCOPED_TRACE(test_internal);

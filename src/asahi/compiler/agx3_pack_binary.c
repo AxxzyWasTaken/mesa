@@ -14492,7 +14492,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX))) ||
        (enc == AGX_ISA_ENCODING_AGX3B &&
         (ctx->stage == MESA_SHADER_FRAGMENT ||
-         (ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE) ||
+         ctx->stage == MESA_SHADER_COMPUTE ||
          (ctx->stage == MESA_SHADER_VERTEX && !g17p_position_protocol))));
    agx_foreach_block(ctx, slot_block) {
       agx_foreach_instr_in_block(slot_block, I) {

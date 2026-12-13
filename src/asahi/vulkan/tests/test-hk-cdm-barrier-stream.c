@@ -2083,6 +2083,74 @@ test_g17p_query_reset_skips_alias_site(void)
    fixture_fini(&f);
 }
 
+static void
+test_g17p_indirect_ssbo_weak_barrier(void)
+{
+   /* G17P and G16G elide the strong flush before non-sparse indirect compute
+    * launches when prior work is pure SSBO compute, while sparse indirect
+    * buffers, G15S (indirect geometry flush + wide vis), and chips without
+    * AGX_CAP_CDM_PURE_SSBO_WEAK keep flushing. */
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, 16, 0);
+   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0x10000));
+
+   /* Simulated pure-SSBO producer -> DRAW_INDIRECT barrier -> non-sparse
+    * indirect SSBO consumer keeps the weak barrier and flushes once at
+    * stream close. */
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   VkMemoryBarrier2 ind_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   VkDependencyInfo ind_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ind_bar,
+   };
+   agx3_reset_cs_with_weak_barrier(&f);
+   for (unsigned i = 0; i < 16; ++i) {
+      hk_CmdPipelineBarrier2(cb, &ind_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.pending_ssbo_image_flush);
+      const bool needs_flush = hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0);
+      assert(!needs_flush);
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, needs_flush, false);
+      assert(f.cs.stats.flushes == 0);
+      f.cs.current = f.stream + 64 + (i + 1) * 16;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.stats.cmds++;
+   }
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.stats.flushes == 1);
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+
+   fixture_init(&f, AGX_CHIP_G16G, 16, 0);
+   assert(!hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0));
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0x10000));
+   fixture_fini(&f);
+
+   fixture_init(&f, AGX_CHIP_G15S, 15, 0);
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0));
+   fixture_fini(&f);
+
+   fixture_init(&f, AGX_CHIP_G17D, 17, 0);
+   assert(hk_g17p_indirect_needs_ssbo_flush(&f.dev, 0));
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -2104,6 +2172,7 @@ main(void)
    test_defer_flush_g13(AGX_CHIP_G14X);
    test_agx3_war_and_layout_barrier_flushes();
    test_agx3_defer_xfer_visibility_flush();
+   test_g17p_indirect_ssbo_weak_barrier();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
