@@ -2374,7 +2374,8 @@ if with_tests
     files('tests/test-hk-query-stamps.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
-    dependencies : [hk_deps], link_with : [libhk]),
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_wrap_test_link_args, '-Wl,--wrap=realloc']),
     timeout : 30, suite : ['asahi'])
   test('hk_query_deferred_clear', executable('hk_query_deferred_clear_test',
     files('tests/test-hk-query-deferred-clear.c'),

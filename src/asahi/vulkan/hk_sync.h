@@ -1214,6 +1214,36 @@ void hk_sync_assign_submit_slots(struct hk_cmd_buffer *cmd);
 
 bool hk_sync_can_defer_unordered_start_ts(struct hk_cmd_buffer *cmd);
 
+/* For each old CDM prefix, the surviving prefix length and the absolute
+ * CDM and VDM dependencies inherited from removed copies. */
+struct hk_sync_cdm_remap {
+   uint32_t index;
+   uint64_t prior;
+   uint64_t vdm;
+};
+
+bool hk_sync_prepare_host_qcopies(struct hk_queue *queue, unsigned stream_count,
+                                  uint32_t cdm_count);
+
+bool hk_sync_resolve_host_qcopies(
+   struct hk_queue *queue, struct hk_cmd_buffer *const *cmdbufs, unsigned count,
+   bool first_cdm_is_flush, bool chain_first, uint64_t completed,
+   uint32_t *sq_cdm_count, unsigned stream_count, const bool *strip_mask,
+   unsigned stripped_count, bool *tail_raised_out);
+
+/* Strip CDM streams marked in strip_mask[] (host-CPU async query copies) from
+ * an exact-prior submission after hk_sync_resolve_submit_ex(). Remaps
+ * remaining CDM barriers/priors, propagates transitive VDM and earlier-submit
+ * CDM dependencies from stripped streams, and updates queue->sync ordinals and
+ * *sq_cdm_count. The caller supplies *sq_cdm_count + 1 map entries.
+ * Returns the number of stripped CDM streams. */
+unsigned hk_sync_strip_host_qcopies(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, bool first_cdm_is_flush,
+   const uint64_t prior_base[HK_SYNC_NUM_SQ], uint32_t *sq_cdm_count,
+   struct hk_sync_resolved *resolved, unsigned stream_count,
+   const bool *strip_mask, struct hk_sync_cdm_remap *map);
+
 /* Absorb bare CDM timestamp carriers into the immediately preceding CDM
  * command in the same submission when that command has a free end-timestamp
  * slot and already covers the carrier's VDM dependency. Must run immediately
