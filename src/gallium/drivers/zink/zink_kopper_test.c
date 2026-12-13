@@ -31,6 +31,28 @@ check_render_area_invariants(const VkRect2D *a, uint32_t w, uint32_t h)
 }
 
 static void
+test_present_rects(void)
+{
+   const VkExtent2D extent = {320, 240};
+   const struct pipe_box boxes[] = {
+      {.x = 400, .y = 300, .width = 20, .height = 20},
+      {.x = -10, .y = 220, .width = 60, .height = 50},
+      {.x = 320, .y = 10, .width = 1, .height = 1},
+      {.x = 300, .y = -15, .width = 50, .height = 40},
+      {.x = 0, .y = 240, .width = 1, .height = 1},
+   };
+   VkRectLayerKHR rects[ARRAY_SIZE(boxes)];
+   CHECK(zink_kopper_present_rects(boxes, ARRAY_SIZE(boxes), extent, rects) == 2);
+   CHECK(rects[0].offset.x == 0 && rects[0].offset.y == 0);
+   CHECK(rects[0].extent.width == 50 && rects[0].extent.height == 20);
+   CHECK(rects[1].offset.x == 300 && rects[1].offset.y == 215);
+   CHECK(rects[1].extent.width == 20 && rects[1].extent.height == 25);
+
+   /* Both boxes miss after a late shrink. */
+   CHECK(zink_kopper_present_rects(&boxes[3], 2, (VkExtent2D){160, 120}, rects) == 0);
+}
+
+static void
 test_present_rect_clipping(void)
 {
    VkRectLayerKHR out;
@@ -145,6 +167,7 @@ int
 main(void)
 {
    test_present_rect_clipping();
+   test_present_rects();
    test_render_area_clamping();
    return 0;
 }

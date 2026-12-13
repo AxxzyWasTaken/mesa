@@ -58,7 +58,7 @@
 
 static bool
 block_check_for_allowed_instrs(nir_block *block, unsigned *count,
-                               bool *expensive,
+                               bool *expensive, const nir_shader *shader,
                                const nir_opt_peephole_select_options *options)
 {
    bool alu_ok = options->limit != 0;
@@ -261,6 +261,16 @@ block_check_for_allowed_instrs(nir_block *block, unsigned *count,
       case nir_instr_type_alu: {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
          bool movelike = false;
+         if (alu_ok && shader->options && shader->options->expensive_select_cost) {
+            unsigned cost = shader->options->expensive_select_cost(alu);
+            if (cost) {
+               if (!options->expensive_alu_ok)
+                  return false;
+               *expensive = true;
+               *count += cost;
+               break;
+            }
+         }
 
          switch (alu->op) {
          case nir_op_mov:
@@ -491,7 +501,8 @@ nir_opt_collapse_if(nir_if *if_stmt, nir_shader *shader,
    nir_opt_peephole_select_options if_options = get_options_for_if(parent_if, options);
    unsigned count = 0;
    bool expensive = false;
-   if (!block_check_for_allowed_instrs(first, &count, &expensive, &if_options))
+   if (!block_check_for_allowed_instrs(first, &count, &expensive, shader,
+                                       &if_options))
       return false;
 
    if (!within_limits(count, expensive, &if_options))
@@ -572,9 +583,9 @@ nir_opt_peephole_select_block(nir_block *block, nir_shader *shader,
    /* ... and those blocks must only contain "allowed" instructions. */
    unsigned count = 0;
    bool expensive = false;
-   if (!block_check_for_allowed_instrs(then_block, &count, &expensive,
+   if (!block_check_for_allowed_instrs(then_block, &count, &expensive, shader,
                                        &if_options) ||
-       !block_check_for_allowed_instrs(else_block, &count, &expensive,
+       !block_check_for_allowed_instrs(else_block, &count, &expensive, shader,
                                        &if_options))
       return false;
 

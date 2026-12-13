@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <unordered_map>
+#include <optional>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
@@ -62,15 +62,21 @@ is_nan_u32(uint32_t u)
 static uint32_t
 eval_lowered_shader(const nir_shader *s, const uint32_t *inputs, bool ftz32)
 {
-   std::unordered_map<unsigned, uint64_t> vals;
+   /* The test builds one straight-line entrypoint. Its SSA indices fit in
+    * ssa_alloc, so avoid allocating a hash node per instruction for every
+    * input triple. An unset slot still diagnoses a missing definition.
+    */
+   std::vector<std::optional<uint64_t>> vals(nir_shader_get_entrypoint(s)->ssa_alloc);
    uint32_t result = 0;
    bool stored = false;
 
    auto get_src = [&](const nir_src &src, unsigned comp = 0) -> uint64_t {
       unsigned idx = src.ssa->index;
-      auto it = vals.find(idx);
-      EXPECT_NE(it, vals.end()) << "missing SSA %" << idx;
-      return it != vals.end() ? it->second : 0;
+      if (idx >= vals.size() || !vals[idx]) {
+         ADD_FAILURE() << "missing SSA %" << idx;
+         return 0;
+      }
+      return *vals[idx];
    };
 
    auto get_alu_u32 = [&](const nir_alu_src &src) -> uint32_t {

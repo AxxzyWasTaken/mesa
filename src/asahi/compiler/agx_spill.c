@@ -198,6 +198,12 @@ struct spill_ctx {
    /* |W| = Current register pressure */
    unsigned nW;
 
+   /* W and S as lists too, so that a block costs O(|W| + |S|) instead of
+    * O(SSA values) to clear and read out: W_pos[v] is v's slot in W_list,
+    * and S only grows within a block. */
+   unsigned *W_list, *W_pos, nW_list;
+   unsigned *S_list, nS_list;
+
    /* Local IPs of next-use */
    dist_t *next_uses;
 
@@ -567,6 +573,7 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    case AGX_OPCODE_NORMFLT_AGX3:
    case AGX_OPCODE_PACK_RGB10A2_AGX3:
    case AGX_OPCODE_UNPACK_RGB10A2_AGX3:
+   case AGX_OPCODE_BITTEST_SELECT_AGX3:
       break;
    default:
       return false;
@@ -664,7 +671,7 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
 }
 
 #define AGX_REMAT_TREE_MAX_ALU       4
-#define AGX_REPEAT_DAG_MAX           8
+#define AGX_REPEAT_DAG_MAX           14
 #define AGX_REPEAT_DAG_MAX_LOADS     3
 #define AGX_REPEAT_DAG_UBO_MAX_LOADS 4
 
@@ -1223,6 +1230,8 @@ insert_W(struct spill_ctx *ctx, unsigned v)
 
    BITSET_SET(ctx->W, v);
    ctx->nW += node_size(ctx, v);
+   ctx->W_pos[v] = ctx->nW_list;
+   ctx->W_list[ctx->nW_list++] = v;
 }
 
 /* Remove from the register file */
@@ -1234,6 +1243,26 @@ remove_W(struct spill_ctx *ctx, unsigned v)
 
    BITSET_CLEAR(ctx->W, v);
    ctx->nW -= node_size(ctx, v);
+   const unsigned last = ctx->W_list[--ctx->nW_list];
+   ctx->W_list[ctx->W_pos[v]] = last;
+   ctx->W_pos[last] = ctx->W_pos[v];
+}
+
+/* Add to the set of values with a copy in memory */
+static void
+insert_S(struct spill_ctx *ctx, unsigned v)
+{
+   if (!BITSET_TEST(ctx->S, v)) {
+      BITSET_SET(ctx->S, v);
+      ctx->S_list[ctx->nS_list++] = v;
+   }
+}
+
+static int
+cmp_unsigned(const void *a, const void *b)
+{
+   const unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+   return (x > y) - (x < y);
 }
 
 static void
@@ -1755,8 +1784,10 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
    struct candidate *candidates = alloca(ctx->nW * sizeof(struct candidate));
    unsigned j = 0;
 
-   int i;
-   BITSET_FOREACH_SET(i, ctx->W, ctx->n) {
+   /* cmp_dist() breaks ties by node, so the order of W_list does not matter */
+   unsigned i;
+   for (unsigned w = 0; w < ctx->nW_list; ++w) {
+      i = ctx->W_list[w];
       assert(j < ctx->nW);
 
       const dist_t raw_dist = ctx->next_uses[i] - ctx->ip;
@@ -1819,7 +1850,7 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
                   agx_before_instr_logical(ctx->shader, ctx->block, I));
                insert_spill(&b, ctx, v);
             }
-            BITSET_SET(ctx->S, v);
+            insert_S(ctx, v);
          }
 
          remove_W(ctx, v);
@@ -2811,7 +2842,7 @@ min_algorithm(struct spill_ctx *ctx)
                             is_safe_remat_only_repeat_alu(ctx, ew))
                            pin_remat_only_alu_srcs(ctx, ew);
                         if (evict_prio[e] == 3) {
-                           BITSET_SET(ctx->S, ew);
+                           insert_S(ctx, ew);
                         } else if (evict_prio[e] == 1 &&
                                    !BITSET_TEST(ctx->S, ew)) {
                            agx_builder sb = agx_init_builder(
@@ -2819,7 +2850,7 @@ min_algorithm(struct spill_ctx *ctx)
                               agx_before_instr_logical(ctx->shader, ctx->block,
                                                        I));
                            insert_spill(&sb, ctx, ew);
-                           BITSET_SET(ctx->S, ew);
+                           insert_S(ctx, ew);
                         }
                         assert(BITSET_TEST(ctx->S, ew));
                         remove_W(ctx, ew);
@@ -2921,17 +2952,18 @@ min_algorithm(struct spill_ctx *ctx)
 
    assert(next_use_cursor == 0 && "exactly sized");
 
-   int i;
-   BITSET_FOREACH_SET(i, ctx->W, ctx->n)
-      sblock->W_exit[sblock->nW_exit++] = i;
+   /* Read W and S out (users of W_exit and S_exit do not depend on their
+    * order) and leave both empty for the next block. */
+   for (unsigned w = 0; w < ctx->nW_list; ++w) {
+      sblock->W_exit[sblock->nW_exit++] = ctx->W_list[w];
+      BITSET_CLEAR(ctx->W, ctx->W_list[w]);
+   }
 
-   unsigned nS = __bitset_count(ctx->S, BITSET_WORDS(ctx->n));
-   sblock->S_exit = ralloc_array(ctx->memctx, unsigned, nS);
-
-   BITSET_FOREACH_SET(i, ctx->S, ctx->n)
-      sblock->S_exit[sblock->nS_exit++] = i;
-
-   assert(nS == sblock->nS_exit);
+   sblock->S_exit = ralloc_array(ctx->memctx, unsigned, ctx->nS_list);
+   for (unsigned i = 0; i < ctx->nS_list; ++i) {
+      sblock->S_exit[sblock->nS_exit++] = ctx->S_list[i];
+      BITSET_CLEAR(ctx->S, ctx->S_list[i]);
+   }
    util_dynarray_fini(&local_next_ip);
 }
 
@@ -3408,25 +3440,30 @@ compute_s_entry(struct spill_ctx *ctx)
          v = sp->S_exit[i];
 
          if (u_sparse_bitset_test(&ctx->block->live_in, v))
-            BITSET_SET(ctx->S, v);
+            insert_S(ctx, v);
       }
    }
 
    U_SPARSE_BITSET_FOREACH_SET(&ctx->block->live_in, v) {
       if (!BITSET_TEST(ctx->W, v))
-         BITSET_SET(ctx->S, v);
+         insert_S(ctx, v);
    }
 
-   /* Copy ctx->S to S_entry for later look-ups with coupling code */
+   /* Copy ctx->S to S_entry for later look-ups with coupling code, which
+    * spills along edges in S_entry order: ascending. Sort a short list, scan
+    * the set when that is cheaper. */
    struct spill_block *sb = spill_block(ctx, ctx->block);
-   unsigned nS = __bitset_count(ctx->S, BITSET_WORDS(ctx->n));
-   sb->S_entry = ralloc_array(ctx->memctx, unsigned, nS);
-
-   int i;
-   BITSET_FOREACH_SET(i, ctx->S, ctx->n)
-      sb->S_entry[sb->nS_entry++] = i;
-
-   assert(sb->nS_entry == nS);
+   sb->S_entry = ralloc_array(ctx->memctx, unsigned, ctx->nS_list);
+   if (ctx->nS_list * 8 < BITSET_WORDS(ctx->n)) {
+      memcpy(sb->S_entry, ctx->S_list, ctx->nS_list * sizeof(unsigned));
+      sb->nS_entry = ctx->nS_list;
+      qsort(sb->S_entry, sb->nS_entry, sizeof(unsigned), cmp_unsigned);
+   } else {
+      int i;
+      BITSET_FOREACH_SET(i, ctx->S, ctx->n)
+         sb->S_entry[sb->nS_entry++] = i;
+   }
+   assert(sb->nS_entry == ctx->nS_list);
 }
 
 struct block_local_defs {
@@ -4782,8 +4819,18 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          }
       }
 
-      if (can_remat(ctx, I))
+      if (can_remat(ctx, I)) {
          remat[I->dest[0].value] = I;
+      } else if (I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && I->nr_srcs == 1 &&
+                 I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+                 I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+                 !I->src[0].abs && !I->src[0].neg &&
+                 I->src[0].size == I->dest[0].size &&
+                 agx_channels(I->src[0]) == agx_channels(I->dest[0]) &&
+                 !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
+                 !I->agx3_tex_coord_start && remat[I->src[0].value]) {
+         remat[I->dest[0].value] = remat[I->src[0].value];
+      }
 
       if (is_uniform_mov(I) && agx_channels(I->dest[0]) > 1)
          uniform_vec[I->dest[0].value] = I;
@@ -4851,12 +4898,22 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    global_next_use_distances(ctx, memctx, blocks);
    validate_next_use_info(ctx, blocks);
 
-   /* Reserve a memory variable for every regular variable */
    unsigned n = ctx->alloc;
+
+   BITSET_WORD *W = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+   BITSET_WORD *S = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+   unsigned *W_list = ralloc_array(memctx, unsigned, n);
+   unsigned *W_pos = ralloc_array(memctx, unsigned, n);
+   unsigned *S_list = ralloc_array(memctx, unsigned, n);
+   if (!W || !S || !W_list || !W_pos || !S_list) {
+      ralloc_free(memctx);
+      ctx->ra_failed = true;
+      return;
+   }
+
+   /* Reserve a memory variable for every regular variable */
    ctx->alloc *= 2;
 
-   BITSET_WORD *W = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
-   BITSET_WORD *S = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    dist_t *local_nu = ralloc_array(memctx, dist_t, n);
    memset(local_nu, 0xff, n * sizeof(dist_t));
    unsigned *freq = rzalloc_array(memctx, unsigned, n);
@@ -5004,8 +5061,6 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                blocks[b2->index].nW_exit = 0;
                blocks[b2->index].nS_entry = 0;
                blocks[b2->index].nS_exit = 0;
-               memset(W, 0, BITSET_BYTES(n));
-               memset(S, 0, BITSET_BYTES(n));
                struct spill_ctx dctx = {
                   .memctx = memctx,
                   .shader = ctx,
@@ -5029,6 +5084,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                   .k = k,
                   .W = W,
                   .S = S,
+                  .W_list = W_list,
+                  .W_pos = W_pos,
+                  .S_list = S_list,
                   .spill_base = n,
                   .remat_only = remat_only,
                   .allow_repeat_load_evict = allow_repeat_load_evict,
@@ -5083,8 +5141,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          }
       }
 
-      memset(W, 0, BITSET_BYTES(n));
-      memset(S, 0, BITSET_BYTES(n));
+      /* min_algorithm() leaves W and S empty. */
+      assert(__bitset_is_empty(W, BITSET_WORDS(n)) &&
+             __bitset_is_empty(S, BITSET_WORDS(n)));
 
       struct spill_ctx sctx = {
          .memctx = memctx,
@@ -5110,6 +5169,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .k = k,
          .W = W,
          .S = S,
+         .W_list = W_list,
+         .W_pos = W_pos,
+         .S_list = S_list,
          .spill_base = n,
          .remat_only = remat_only,
          .allow_repeat_load_evict = allow_repeat_load_evict,

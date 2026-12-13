@@ -75,6 +75,12 @@ struct hk_physical_device {
    uint64_t sysmem;
    float sysmem_heap_percent;
 
+   struct {
+      simple_mtx_t lock;
+      int64_t when_ns;
+      uint64_t available;
+   } budget_sample;
+
    struct hk_queue_family queue_families[3];
    uint8_t queue_family_count;
 

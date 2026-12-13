@@ -211,7 +211,7 @@ TEST_F(SpillRepeatPair, RematerializesConstantOperand)
    }
 }
 
-TEST_F(SpillRepeatPair, RepeatsCopyWithRematerializableSource)
+TEST_F(SpillRepeatPair, RematerializesPlainCopyDirectly)
 {
    agx_index s = leaf(0), c = leaf(1);
    agx_index seed = agx_mov_imm(b, 32, 0x3f000000);
@@ -233,9 +233,40 @@ TEST_F(SpillRepeatPair, RepeatsCopyWithRematerializableSource)
       if (I->op != AGX_OPCODE_FFMA)
          continue;
 
+      agx_instr *S = def(I->src[2]);
+      ASSERT_NE(S, nullptr);
+      ASSERT_EQ(S->op, AGX_OPCODE_MOV_IMM);
+      EXPECT_EQ(S->imm, 0x3f000000u);
+      EXPECT_NE(S->dest[0].value, seed.value);
+   }
+}
+
+TEST_F(SpillRepeatPair, RepeatsCopyWithNegatedRematerializableSource)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index seed = agx_mov_imm(b, 32, 0x3f000000);
+   agx_index k = agx_mov_imm(b, 32, 0x3f7d70a4);
+   agx_index copy = agx_mov(b, agx_neg(seed));
+   agx_index v = agx_ffma(b, c, k, copy);
+   agx_index q[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+      q[i] = leaf(4 + i);
+
+   use_after_peak(v, s, c, q, ARRAY_SIZE(q), 3);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op != AGX_OPCODE_FFMA)
+         continue;
+
       agx_instr *C = def(I->src[2]);
       ASSERT_NE(C, nullptr);
       ASSERT_EQ(C->op, AGX_OPCODE_MOV);
+      EXPECT_TRUE(C->src[0].neg);
       EXPECT_NE(C->dest[0].value, copy.value);
       agx_instr *S = def(C->src[0]);
       ASSERT_NE(S, nullptr);
@@ -243,6 +274,39 @@ TEST_F(SpillRepeatPair, RepeatsCopyWithRematerializableSource)
       EXPECT_EQ(S->imm, 0x3f000000u);
       EXPECT_NE(S->dest[0].value, seed.value);
    }
+}
+
+TEST_F(SpillRepeatPair, RematerializesUniformCopyDirectly)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index ucopy = agx_mov(b, u(2));
+   agx_index copy = agx_mov(b, ucopy);
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   use_after_peak(copy, s, c, q, 4);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, RepeatsBittestSelectOnAgx3)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index v = agx_bittest_select_agx3(b, s, u(2), u(3), 3);
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   use_after_peak(v, s, c, q, 4);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
 }
 
 /* The leaf s is dead at the reload: computing the operand again would extend
@@ -278,14 +342,14 @@ TEST_F(SpillRepeatPair, DeadLeafIsFilled)
    EXPECT_EQ(n.fills, 1u);
 }
 
-/* A repeated DAG admits up to AGX_REPEAT_DAG_MAX (8) ops and stops once it
- * exceeds 8 ops.
+/* A repeated DAG admits up to AGX_REPEAT_DAG_MAX (14) ops and stops once it
+ * exceeds 14 ops.
  */
-TEST_F(SpillRepeatPair, EightLevelsAreRepeated)
+TEST_F(SpillRepeatPair, FourteenLevelsAreRepeated)
 {
    agx_index s = leaf(0), c = leaf(1);
    agx_index cur = s;
-   for (unsigned i = 0; i < 6; ++i)
+   for (unsigned i = 0; i < 12; ++i)
       cur = agx_fadd(b, cur, u(10 + i));
    agx_index t = agx_fmul(b, cur, u(2));
    agx_index v = agx_ffma(b, c, u(3), t);
@@ -301,11 +365,11 @@ TEST_F(SpillRepeatPair, EightLevelsAreRepeated)
    EXPECT_EQ(n.fills, 0u);
 }
 
-TEST_F(SpillRepeatPair, NineLevelsAreFilled)
+TEST_F(SpillRepeatPair, FifteenLevelsAreFilled)
 {
    agx_index s = leaf(0), c = leaf(1);
    agx_index cur = s;
-   for (unsigned i = 0; i < 7; ++i)
+   for (unsigned i = 0; i < 13; ++i)
       cur = agx_fadd(b, cur, u(10 + i));
    agx_index t = agx_fmul(b, cur, u(2));
    agx_index v = agx_ffma(b, c, u(3), t);

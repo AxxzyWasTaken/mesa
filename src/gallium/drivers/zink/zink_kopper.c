@@ -991,15 +991,13 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
       cpi->rinfo.pNext = NULL;
       cpi->rinfo.swapchainCount = 1;
       cpi->rinfo.pRegions = &cpi->region;
-      cpi->region.rectangleCount = nrects;
+      cpi->region.rectangleCount =
+         zink_kopper_present_rects(boxes, nrects, cdt->swapchain->scci.imageExtent,
+                                   cpi->regions);
       cpi->region.pRectangles = cpi->regions;
-      for (unsigned i = 0; i < nrects; i++) {
-         zink_kopper_clip_present_rect(&boxes[i],
-                                       cdt->swapchain->scci.imageExtent.width,
-                                       cdt->swapchain->scci.imageExtent.height,
-                                       &cpi->regions[i]);
-      }
-      cpi->info.pNext = &cpi->rinfo;
+      /* Fall back to a full present if nothing intersects the image. */
+      if (cpi->region.rectangleCount)
+         cpi->info.pNext = &cpi->rinfo;
    }
    /* Ex GLX_EXT_buffer_age:
     *

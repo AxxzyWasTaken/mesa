@@ -259,14 +259,16 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
                                    hk_query_report_addr(dev, pool, firstQuery + i));
       } else if (dev->g17p_native_as) {
          uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
-         if (!metadata)
+         uint64_t entry;
+         if (!metadata || !hk_vertex_table_entry(cmd, as, &entry))
             return;
          libagx_gen1_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
             vk_acceleration_structure_get_va(as),
             metadata, hk_query_report_addr(dev, pool, firstQuery + i),
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ? 0 :
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ? 1 :
-            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3);
+            queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3,
+            entry, as->size);
       } else {
          libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
             ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
@@ -401,6 +403,15 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * immediate writes do. */
    const bool pin = agx_chip_native_agx3(dev->dev.chip) ||
                     cs != cmd->current_cs.post_gfx;
+   /* A batch of heap resets writes the driver's heaps only. Any other write
+    * may be to application memory: besides where it was recorded, it counts
+    * as a write of anything here, where it is emitted
+    * (struct hk_zclear_state). */
+   bool heaps_only = true;
+   util_dynarray_foreach(&writes, struct libagx_imm_write, w)
+      heaps_only &= w->kind == LIBAGX_IMM_WRITE_HEAP_RESET;
+   if (heaps_only)
+      hk_zclear_internal_begin(cmd);
    if (pin) {
       /* End-of-stream writes belong to this exact stream. Pin it while the
        * common helper obtains its CDM stream so writes stay ordered in place. */
@@ -414,6 +425,8 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       } else {
          libagx_write_u32s(cmd, agx_1d(count), AGX_BARRIER_ALL, params);
       }
+      if (heaps_only)
+         hk_zclear_internal_end(cmd);
       struct hk_cs *dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
       cmd->current_cs.cs = (saved == cs) ? dst : saved;
       if (dst != cs && cmd->current_cs.post_gfx == cs)
@@ -440,6 +453,8 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       libagx_write_u32s(cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_POSTGFX,
                         params);
    }
+   if (heaps_only)
+      hk_zclear_internal_end(cmd);
    cmd->sync.heap_reset_recording = saved_heap_rec;
    struct hk_cs *dst = cmd->current_cs.post_gfx ? cmd->current_cs.post_gfx : cs;
    cmd->state.imm_write_recording = saved_imm_rec;
@@ -501,8 +516,11 @@ hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
    const bool fresh_ring_reset =
       !cmd->current_cs.post_gfx && cmd->sync.pass_heap_slot != 0;
    cmd->sync.heap_reset_recording = fresh_ring_reset;
+   /* Writes the driver's own heap. */
+   hk_zclear_internal_begin(cmd);
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+   hk_zclear_internal_end(cmd);
    cmd->sync.heap_reset_recording = false;
    if (!cs)
       return;

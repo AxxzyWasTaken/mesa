@@ -89,9 +89,11 @@ struct hk_descriptor_set_layout {
    uint32_t max_buffer_size;
 
    /* VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT: the
-    * set's descriptors (non_variable_descriptor_buffer_size bytes), uploaded
-    * by vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(). */
+    * set's descriptors (non_variable_descriptor_buffer_size bytes) and their
+    * device-lifetime GPU copy, bound by
+    * vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(). */
    void *embedded_samplers;
+   struct agx_bo *embedded_samplers_bo;
 
    /* Number of bindings in this descriptor set */
    uint32_t binding_count;

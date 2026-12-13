@@ -366,9 +366,9 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
 }
 
 static VkFormatFeatureFlags2
-vk_image_usage_to_format_features(VkImageUsageFlagBits usage_flag)
+vk_image_usage_to_format_features(VkImageUsageFlagBits2KHR usage_flag)
 {
-   assert(util_bitcount(usage_flag) == 1);
+   assert(util_bitcount64(usage_flag) == 1);
    switch (usage_flag) {
    case VK_IMAGE_USAGE_TRANSFER_SRC_BIT:
       return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
@@ -917,6 +917,10 @@ hk_GetPhysicalDeviceImageFormatProperties2(
 {
    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
 
+   const VkImageUsageFlags2KHR all_usage =
+      vk_image_format_info_2_usage(pImageFormatInfo) |
+      vk_image_format_info_2_stencil_usage(pImageFormatInfo);
+
    const VkPhysicalDeviceExternalImageFormatInfo *external_info =
       vk_find_struct_const(pImageFormatInfo->pNext,
                            PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
@@ -997,7 +1001,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    if (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
                                   VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
-       (pImageFormatInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+       (all_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (features == 0)
@@ -1180,8 +1184,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
     * different usage than the image so we can't always filter on usage.
     * There is one exception to this below for storage.
     */
-   const VkImageUsageFlags image_usage = pImageFormatInfo->usage;
-   VkImageUsageFlags view_usage = image_usage;
+   VkImageUsageFlags2KHR view_usage = all_usage;
    if (pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
       view_usage = 0;
 
@@ -1192,9 +1195,9 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       }
    }
 
-   u_foreach_bit(b, view_usage) {
+   u_foreach_bit64(b, view_usage) {
       VkFormatFeatureFlags2 usage_features =
-         vk_image_usage_to_format_features(1 << b);
+         vk_image_usage_to_format_features(1ull << b);
       if (usage_features && !(features & usage_features))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -2506,6 +2509,29 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
             if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
                return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                 "image plane %u exceeds bound memory", plane);
+         }
+      }
+
+      /* A plane with a GPU address of its own can be written through that
+       * alternate address (regardless of image usage), and a storage image
+       * lets any compute shader write its BO byte range
+       * (struct hk_memory_shader_reach). Only tracked on devices where zclear
+       * load elision is enabled. */
+      if (hk_zclear_device_enabled(dev)) {
+         const bool storage_usage =
+            ((image->vk.usage | image->vk.stencil_usage) &
+             VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+            const struct hk_image_plane *p = &image->planes[plane];
+            if (p->mem != mem)
+               continue;
+            if (p->va) {
+               hk_device_memory_note_binding(mem, 0, 0, true);
+            } else if (storage_usage) {
+               hk_device_memory_note_binding(
+                  mem, p->bo_offset_B, p->bo_offset_B + p->layout.size_B,
+                  false);
+            }
          }
       }
 

@@ -156,6 +156,27 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
    return page;
 }
 
+bool
+hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
+                             uint64_t size)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.map_count, __ATOMIC_ACQUIRE))
+      return false;
+
+   bool overlaps = false;
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   list_for_each_entry(struct hk_buffer, buffer, &dev->sparse_buffers.list,
+                       sparse_link) {
+      if (buffer->sparse_map && address < buffer->va->addr + buffer->vk.size &&
+          buffer->va->addr < address + size) {
+         overlaps = true;
+         break;
+      }
+   }
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
+   return overlaps;
+}
+
 const struct hk_buffer *
 hk_sparse_buffer_at(struct hk_device *dev, uint64_t address)
 {
@@ -777,6 +798,19 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
          if (p_atomic_read(&mem->has_image_binding))
             p_atomic_inc(&dev->buffer_alias_mem_gen);
+      }
+
+      /* A shader can write the memory through the buffer, whatever its
+       * usage says (struct hk_memory_shader_reach). Only tracked on devices
+       * where zclear load elision is enabled. */
+      if (mem) {
+         VK_FROM_HANDLE(hk_device, dev, device);
+         if (hk_zclear_device_enabled(dev)) {
+            hk_device_memory_note_binding(
+               mem, pBindInfos[i].memoryOffset,
+               pBindInfos[i].memoryOffset + buffer->vk.size,
+               buffer->va != NULL);
+         }
       }
 
       if (buffer->va) {

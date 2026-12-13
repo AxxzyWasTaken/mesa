@@ -2090,7 +2090,8 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
 VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
 {
-   dev->m5_native_as = agx_chip_g17_m5(dev->dev.chip);
+   dev->m5_native_as =
+      hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5;
    dev->accel_struct_args = (struct vk_acceleration_structure_build_args){
       .subgroup_size = 32,
       .bvh_bounds_offset = dev->m5_native_as ? 0x50 :
@@ -2144,7 +2145,7 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
 void
 hk_device_finish_accel_struct_state(struct hk_device *dev)
 {
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
       return;
    hk_host_as_device_finish(dev);
    hk_m5_rt_finish(dev);

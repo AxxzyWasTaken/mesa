@@ -2317,8 +2317,24 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
       simple_mtx_lock(&screen->flush_seqid_lock);
 
       uint64_t val = p_atomic_read(&screen->flush_wait_seqid);
-      if (val < ctx->flush_last_seqid)
-         p_atomic_set(&screen->flush_wait_seqid, ctx->flush_last_seqid);
+      uint64_t prev_gen = p_atomic_read(&screen->flush_pub_gen);
+      uint64_t new_gen = prev_gen;
+      bool published = false;
+
+      if (ctx->flush_last_seqid != ctx->flush_my_seqid ||
+          val < ctx->flush_last_seqid) {
+         if (val < ctx->flush_last_seqid)
+            p_atomic_set(&screen->flush_wait_seqid, ctx->flush_last_seqid);
+         /* Advance flush_pub_gen even when flush_last_seqid <= val: a
+          * context that reserved an older seqid and submitted late can
+          * still chain its fence onto the timeline at val, so other
+          * contexts must not treat an earlier retirement of val as
+          * covering this publication.
+          */
+         new_gen = prev_gen + 1;
+         p_atomic_set(&screen->flush_pub_gen, new_gen);
+         published = true;
+      }
 
       /* Note: it's possible for the max() logic above to be "wrong" due
        * to a race in agx_batch_submit causing out-of-order timeline point
@@ -2330,25 +2346,33 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
       simple_mtx_unlock(&screen->flush_seqid_lock);
 
       /* Optimization: Avoid serializing against our own queue by
-       * recording the last seen foreign seqid when flushing, and our own
-       * flush seqid. If we then try to sync against our own seqid, we'll
-       * instead sync against the last possible foreign one. This is *not*
-       * the `val` we got above, because another context might flush with a
-       * seqid between `val` and `flush_last_seqid` (which would not update
-       * `flush_wait_seqid` per the logic above). This is somewhat
-       * conservative: it means that if *any* foreign context flushes, then
-       * on next flush of this context we will start waiting for *all*
-       * prior submits on *all* contexts (even if unflushed) at that point,
-       * including any local submissions prior to the latest one. That's
-       * probably fine, it creates a one-time "wait for the second-previous
-       * batch" wait on this queue but that still allows for at least
-       * the previous batch to pipeline on the GPU and it's one-time
-       * until another foreign flush happens. Phew.
+       * recording the last seen foreign (seqid, pub_gen) when flushing,
+       * and our own (flush_my_seqid, flush_my_gen). If we then try to
+       * sync against our own (seqid, pub_gen) with no intervening foreign
+       * publication, we'll instead sync against the last possible foreign
+       * one. This is *not* just the `val` we got above, because another
+       * context might flush with a seqid between `val` and
+       * `flush_last_seqid` (which would not update `flush_wait_seqid` per
+       * the logic above). This is somewhat conservative: it means that if
+       * *any* foreign context flushes, then on next flush of this context
+       * we will start waiting for *all* prior submits on *all* contexts
+       * (even if unflushed) at that point, including any local submissions
+       * prior to the latest one. That's probably fine, it creates a
+       * one-time "wait for the second-previous batch" wait on this queue
+       * but that still allows for at least the previous batch to pipeline
+       * on the GPU and it's one-time until another foreign flush happens.
+       * Phew.
        */
-      if (val && val != ctx->flush_my_seqid)
-         ctx->flush_other_seqid = ctx->flush_last_seqid - 1;
+      if (published) {
+         if (val &&
+             (val != ctx->flush_my_seqid || prev_gen != ctx->flush_my_gen)) {
+            ctx->flush_other_seqid = MAX2(val, ctx->flush_last_seqid - 1);
+            ctx->flush_other_gen = prev_gen;
+         }
 
-      ctx->flush_my_seqid = ctx->flush_last_seqid;
+         ctx->flush_my_seqid = ctx->flush_last_seqid;
+         ctx->flush_my_gen = new_gen;
+      }
    }
 
    /* At this point all pending work has been submitted. Since jobs are
@@ -4076,16 +4100,19 @@ agx_screen_create(int fd, struct renderonly *ro,
       agx_is_parallel_shader_compilation_finished;
    screen->get_cl_cts_version = agx_get_cl_cts_version;
 
-   /* G17G iterates no varying with a register coefficient index: have
-    * nir_lower_io_passes lower dynamically indexed fragment inputs. */
-   static nir_shader_compiler_options g17g_nir_options;
-   g17g_nir_options = agx_nir_options;
-   g17g_nir_options.support_indirect_inputs &=
-      ~BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   const enum agx_isa_encoding encoding =
+      agx_chip_isa_encoding(agx_screen->dev.chip);
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
-      screen->nir_options[i] = agx_chip_g17_m5(agx_screen->dev.chip)
-                                  ? &g17g_nir_options
-                                  : &agx_nir_options;
+      screen->nir_options[i] = agx_get_nir_options(encoding, i);
+
+   /* G17G iterates no varying with a register coefficient index. Have
+    * nir_lower_io_passes lower dynamically indexed fragment inputs. */
+   if (agx_chip_g17_m5(agx_screen->dev.chip)) {
+      agx_screen->fs_options = *screen->nir_options[MESA_SHADER_FRAGMENT];
+      agx_screen->fs_options.support_indirect_inputs &=
+         ~BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+      screen->nir_options[MESA_SHADER_FRAGMENT] = &agx_screen->fs_options;
+   }
 
    screen->resource_create = u_transfer_helper_resource_create;
    screen->resource_destroy = u_transfer_helper_resource_destroy;

@@ -1440,6 +1440,7 @@ const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           bool allow_interleaved,
                                           bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);
@@ -1485,8 +1486,11 @@ bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
+signed agx_block_peak_pressure(agx_context *ctx, agx_block *block,
+                               const uint8_t *size16);
 bool agx3_lower_uniform_program(agx_context *ctx);
 /* Success/refusal, not a progress flag. Call only for AGX3B preambles. */
 bool agx3_lower_cprog_inputs(agx_context *ctx);
@@ -1855,6 +1859,7 @@ bool agx_nir_lower_shared_bitsize(nir_shader *shader, bool element_indices);
 bool agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p);
 void agx_lower_agx3_fma_sources(agx_context *ctx);
 void agx_lower_agx3_half_converts(agx_context *ctx);
+bool agx_opt_agx3_fsel_immediates(agx_context *ctx);
 void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);

@@ -742,6 +742,100 @@ agx_optimizer_minifloat_select(agx_context *ctx, agx_instr **defs,
    }
 }
 
+/* Legalization can leave the minifloat flag set after rematerializing
+ * AGX3B clamp operands. Match the final operands themselves. Only tied
+ * min/max selects interpret the same constant in both pairs as a float.
+ */
+static bool
+agx3_can_fold_fsel_threshold(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 ||
+       I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != 1 || I->saturate)
+      return false;
+
+   agx_foreach_src(I, s) {
+      const agx_index x = I->src[s];
+      if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+          x.memory || x.abs || x.neg || agx_channels(x) != 1)
+         return false;
+   }
+
+   return I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+          I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LE ||
+          I->fcond == AGX_FCOND_GE || agx_fcmpsel_is_tied_minmax(I);
+}
+
+bool
+agx_opt_agx3_fsel_immediates(agx_context *ctx)
+{
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
+      return false;
+
+   struct threshold {
+      uint32_t bits;
+      bool keep;
+   };
+   struct threshold *constants = calloc(ctx->alloc, sizeof(*constants));
+   if (!constants)
+      return false;
+
+   /* An immediate select can be longer. Avoid growing the program for a
+    * constant that still needs a register, e.g. for an integer select.
+    */
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1)
+         constants[I->dest[0].value].bits = I->imm;
+
+      const bool fold = agx3_can_fold_fsel_threshold(I);
+      const bool tied = fold && agx_fcmpsel_is_tied_minmax(I);
+      agx_foreach_ssa_src(I, s) {
+         if (!fold || (!tied && s >= 2))
+            constants[I->src[s].value].keep = true;
+      }
+   }
+
+   bool progress = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (!agx3_can_fold_fsel_threshold(I))
+         continue;
+
+      const bool tied = agx_fcmpsel_is_tied_minmax(I);
+      for (unsigned s = 0; s < 2; ++s) {
+         const struct threshold c = constants[I->src[s].value];
+         const float k = uif(c.bits);
+         if (c.keep || !isnormal(k) || !agx_minifloat_exact(k))
+            continue;
+
+         const agx_index imm = agx_immediate_f(k);
+         if (tied) {
+            /* AGX3B takes the minifloat twice. AGX3C/D fself32 takes
+             * an ordered comparison and a float alternative. Put k on
+             * the false arm so NaN x returns k. Equality is bit-exact
+             * because k is finite and nonzero, excluding signed-zero ties.
+             */
+            const agx_index x = I->src[s ^ 1];
+            I->src[0] = x;
+            I->src[1] = imm;
+            I->src[2] = x;
+            I->src[3] = imm;
+            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+               I->fcond = I->fcond == AGX_FCOND_GTN ? AGX_FCOND_GT
+                                                     : AGX_FCOND_LT;
+         } else {
+            /* Ordered comparisons select raw payloads. */
+            I->src[s] = imm;
+         }
+         I->fcmpsel_minifloat_select = tied;
+         progress = true;
+         break;
+      }
+   }
+
+   free(constants);
+   return progress;
+}
 
 /* Whether agx3_translate_mem() can encode an immediate index: with a byte
  * displacement it must fold into that displacement; without one it may also

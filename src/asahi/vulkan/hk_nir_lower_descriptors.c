@@ -436,8 +436,10 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
          nir_def_is_const(index) &&
          (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
           binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) &&
-         !(ctx->set_layouts[set]->vk.flags &
-           VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+         !((ctx->set_layouts[set]->vk.flags &
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+           !(ctx->set_layouts[set]->vk.flags &
+             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)) &&
          !(binding_layout->flags &
            (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
@@ -712,6 +714,46 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
    }
 }
 
+static nir_def *
+agx3_pbe_words_blocksize_valid(nir_builder *b, nir_def *w0, nir_def *w3,
+                               unsigned blocksize_B)
+{
+   nir_def *layout = nir_iand_imm(b, nir_ushr_imm(b, w0, 4), 0x3u);
+   nir_def *channels = nir_iand_imm(b, nir_ushr_imm(b, w0, 6), 0x7fu);
+   nir_def *not_extended = nir_ieq_imm(b, nir_iand_imm(b, w3, 1u << 31), 0);
+   nir_def *not_interchange = nir_ine_imm(b, layout, AGX_LAYOUT_INTERCHANGE);
+
+   nir_def *fmt_ok;
+   if (blocksize_B == 4) {
+      fmt_ok = nir_iand(b, nir_uge_imm(b, channels, AGX_CHANNELS_R32),
+                        nir_ule_imm(b, channels, AGX_CHANNELS_R8G8B8A8));
+   } else if (blocksize_B == 8) {
+      fmt_ok = nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R32G32),
+                       nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16));
+   } else if (blocksize_B == 16) {
+      fmt_ok = nir_ieq_imm(b, channels, AGX_CHANNELS_R32G32B32A32);
+   } else {
+      fmt_ok = nir_imm_false(b);
+   }
+
+   return nir_iand(b, nir_iand(b, not_extended, not_interchange), fmt_ok);
+}
+
+static nir_def *
+agx3_pbe_blocksize_valid(nir_builder *b, nir_def *pbe,
+                         unsigned descriptor_generation, unsigned blocksize_B)
+{
+   if (descriptor_generation != AGX_DESCRIPTOR_GENERATION_9 &&
+       descriptor_generation != AGX_DESCRIPTOR_GENERATION_10)
+      return nir_imm_true(b);
+
+   nir_def *desc = nir_load_from_texture_handle_agx(b, pbe);
+   nir_def *w0 = nir_load_global_constant(b, 1, 32, desc, .align_mul = 4);
+   nir_def *w3 = nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, desc, 12),
+                                          .align_mul = 4);
+   return agx3_pbe_words_blocksize_valid(b, w0, w3, blocksize_B);
+}
+
 static void
 lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
                              enum pipe_format format,
@@ -742,6 +784,10 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                                     .image_array = array);
       in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
    }
+   in_bounds = nir_iand(
+      b, in_bounds,
+      agx3_pbe_blocksize_valid(b, pbe, ctx->descriptor_generation,
+                               util_format_get_blocksize(format)));
    nir_def *zero = nir_imm_zero(b, channels, 32);
 
    nir_push_if(b, in_bounds);
@@ -802,6 +848,10 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                                     .image_array = array);
       in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
    }
+   in_bounds = nir_iand(
+      b, in_bounds,
+      agx3_pbe_blocksize_valid(b, pbe, ctx->descriptor_generation,
+                               util_format_get_blocksize(format)));
    nir_push_if(b, in_bounds);
    nir_def *address = nir_bindless_image_texel_address(
       b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
@@ -903,6 +953,18 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *in_bounds =
          nir_iand(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)),
                   nir_ult(b, z, layers));
+      /* Window atomics bypass bindless image atomic lowering. Check the
+       * linear PBE against the byte stride used for the global address.
+       */
+      const unsigned blocksize_B = atomic ? intr->def.bit_size / 8 : 0;
+      nir_def *desc = NULL;
+      if (atomic) {
+         desc = load_resource_deref_desc(b, 4, 32, deref, native.pbe, ctx);
+         nir_def *valid = agx3_pbe_words_blocksize_valid(
+            b, nir_channel(b, desc, 0), nir_channel(b, desc, 3),
+            blocksize_B);
+         in_bounds = nir_iand(b, in_bounds, valid);
+      }
       nir_def *zero = atomic ? nir_imm_zero(b, 1, intr->def.bit_size) : NULL;
 
       nir_push_if(b, in_bounds);
@@ -927,13 +989,13 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
       if (atomic) {
          /* The linear PBE keeps its address >> 4 in the low 40 bits of its
           * second 64-bit word (agx_pbe_agx3_2d_pack()). */
-         nir_def *pbe_word1 = load_resource_deref_desc(
-            b, 1, 64, deref, native.pbe + 8, ctx);
+         nir_def *pbe_word1 = nir_pack_64_2x32_split(
+            b, nir_channel(b, desc, 2), nir_channel(b, desc, 3));
          nir_def *base = nir_ishl_imm(
             b, nir_iand_imm(b, pbe_word1, UINT64_C(0xffffffffff)), 4);
          const unsigned bit_size = intr->def.bit_size;
          nir_def *address = nir_iadd(
-            b, base, nir_imul_imm(b, nir_u2u64(b, index), bit_size / 8));
+            b, base, nir_imul_imm(b, nir_u2u64(b, index), blocksize_B));
          const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
          const enum gl_access_qualifier access = nir_intrinsic_access(intr);
          if (intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {

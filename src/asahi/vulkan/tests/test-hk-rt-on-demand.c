@@ -174,7 +174,7 @@ rt_resources_released(const struct hk_device *dev)
           !dev->gen1_rq_bound_maps &&
           !dev->gen1_vertex_directory && !dev->gen1_as_metadata &&
           !dev->gen1_as_addresses && !dev->gen1_as_lock_ready &&
-          !dev->gen1_as_ids && !dev->gen1_vertex_tables &&
+          !dev->gen1_as_ids &&
           bo_live == 0 && va_live == 0;
 }
 

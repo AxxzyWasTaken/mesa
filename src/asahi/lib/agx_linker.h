@@ -95,6 +95,9 @@ struct agx_linked_shader {
     * epilog / monolithic fragment shader. */
    uint8_t color_rts_written;
 
+   /* Every linked fragment part permits shared-edge MSAA shading. */
+   bool msaa_tri_merge_safe;
+
    /* Coefficient register bindings */
    struct agx_varyings_fs cf;
 
@@ -382,6 +385,17 @@ struct agx_fs_epilog_link_info {
 };
 static_assert(sizeof(struct agx_fs_epilog_link_info) == 8, "packed");
 
+/* Keep the API sample-rate and Z/S contracts even when unrolling or
+ * splitting the shader removed them from the compiled main. */
+static inline bool
+agx_hal200_msaa_tri_merge_disable(unsigned samples,
+                                 const struct agx_linked_shader *linked,
+                                 const struct agx_fs_epilog_link_info *link)
+{
+   return samples > 1 && (!linked->msaa_tri_merge_safe || link->sample_shading ||
+                          link->write_z || link->write_s);
+}
+
 enum agx_epilog_clear_fill {
    AGX_EPILOG_CLEAR_FILL_NONE = 0,
    AGX_EPILOG_CLEAR_FILL_ZERO = 1,         /* (0, 0, 0, 0) */
@@ -480,6 +494,9 @@ struct agx_fs_epilog_key {
     * is written and the draw can keep OPAQUE/PUNCH_THROUGH HSR without relying
     * on the ISP background shader surviving covered tiles or partial renders. */
    uint16_t clear_fill_rt;
+
+   /* Emit the blend destination term first (nir_lower_blend_rt::dst_term_first). */
+   bool blend_dst_first;
 
    /* Render targets whose tile value must be stored back unchanged (colour
     * write disabled while raster coverage still makes the tile nonempty).
