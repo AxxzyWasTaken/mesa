@@ -432,11 +432,25 @@ struct agx_uncompiled_shader {
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
 
-      /* Static fullscreen-triangle coverage analysis for vertex shaders:
-       * 0 = none, 1 = CCW in NDC, 2 = CW in NDC. */
+      /* Static fullscreen-triangle and fullscreen-quad coverage analysis for
+       * inputless vertex shaders:
+       * bitmask: 0 = none, 1 = CCW in NDC, 2 = CW in NDC, 3 = mixed. */
       uint8_t fullscreen_tri_winding;
       bool fullscreen_tri_z_in_01;
       bool fullscreen_tri_z_in_m11;
+      uint8_t fullscreen_strip4_winding;
+      bool fullscreen_strip4_z_in_01;
+      bool fullscreen_strip4_z_in_m11;
+      uint8_t fullscreen_fan4_winding;
+      bool fullscreen_fan4_z_in_01;
+      bool fullscreen_fan4_z_in_m11;
+      uint8_t fullscreen_quad6_winding;
+      bool fullscreen_quad6_z_in_01;
+      bool fullscreen_quad6_z_in_m11;
+
+      /* Compact position evaluator for VBO-backed single-block vertex shaders
+       * used to prove fullscreen quad coverage at draw time. */
+      struct agx_fsq_pos_prog *fsq_pos;
 
       /* Fragment shader static opaque overwrite analysis: entry i holds the
        * 4-bit RGBA channel mask unconditionally written to colour attachment i
@@ -2339,6 +2353,9 @@ void agx_batch_note_vtx_read(struct agx_batch *batch,
 uint8_t agx_nir_analyze_fullscreen_tri(nir_shader *nir,
                                        bool *out_z_in_01,
                                        bool *out_z_in_m11);
+uint8_t agx_nir_analyze_fullscreen_quad(nir_shader *nir, enum mesa_prim mode,
+                                        unsigned count, bool *out_z_in_01,
+                                        bool *out_z_in_m11);
 uint8_t agx_nir_analyze_fs_color_outputs(nir_shader *nir,
                                          bool *out_uses_discard);
 void agx_nir_analyze_fs_color_output_masks(

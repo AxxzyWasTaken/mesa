@@ -56,6 +56,133 @@ build_fs_tri_vs(bool cw, float z_val, bool partial)
 }
 
 static nir_shader *
+build_fs_quad_strip_vs(bool partial)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "fullscreen-strip4-vs");
+
+   /* vid 0=(-1,-1), 1=(1,-1), 2=(-1,1), 3=(1,1) (or partial x in [-1, 0]). */
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *bx = nir_u2f32(&b, nir_iand_imm(&b, vid, 1));
+   nir_def *by = nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, vid, 1), 1));
+   nir_def *x = nir_fadd_imm(&b, nir_fmul_imm(&b, bx, partial ? 1.0f : 2.0f), -1.0f);
+   nir_def *y = nir_fadd_imm(&b, nir_fmul_imm(&b, by, 2.0f), -1.0f);
+   nir_def *pos = nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f),
+                           nir_imm_float(&b, 1.0f));
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   return b.shader;
+}
+
+static nir_shader *
+build_fs_quad_fan_vs(bool bowtie)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "fullscreen-fan4-vs");
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   /* Fan: 0=(-1,-1), 1=(1,-1), 2=(1,1), 3=(-1,1); bowtie swaps 2 and 3. */
+   nir_def *is0 = nir_ieq_imm(&b, vid, 0);
+   nir_def *is1 = nir_ieq_imm(&b, vid, 1);
+   nir_def *is2 = nir_ieq_imm(&b, vid, 2);
+   nir_def *x = nir_bcsel(&b, is0, nir_imm_float(&b, -1.0f),
+                          nir_bcsel(&b, is1, nir_imm_float(&b, 1.0f),
+                                    nir_bcsel(&b, is2,
+                                              nir_imm_float(&b, bowtie ? -1.0f : 1.0f),
+                                              nir_imm_float(&b, bowtie ? 1.0f : -1.0f))));
+   nir_def *y = nir_bcsel(&b, nir_ior(&b, is0, is1), nir_imm_float(&b, -1.0f),
+                          nir_imm_float(&b, 1.0f));
+   nir_def *pos = nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f),
+                           nir_imm_float(&b, 1.0f));
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   return b.shader;
+}
+
+static nir_shader *
+build_fs_quad6_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "fullscreen-quad6-vs");
+
+   /* 6-vertex TRIANGLES: (-1,-1),(1,-1),(1,1), (-1,-1),(1,1),(-1,1). */
+   static const float xs[6] = {-1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f};
+   static const float ys[6] = {-1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f};
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *x = nir_imm_float(&b, xs[5]);
+   nir_def *y = nir_imm_float(&b, ys[5]);
+   for (int i = 4; i >= 0; --i) {
+      nir_def *eq = nir_ieq_imm(&b, vid, i);
+      x = nir_bcsel(&b, eq, nir_imm_float(&b, xs[i]), x);
+      y = nir_bcsel(&b, eq, nir_imm_float(&b, ys[i]), y);
+   }
+   nir_def *pos = nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f),
+                           nir_imm_float(&b, 1.0f));
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   return b.shader;
+}
+
+static nir_shader *
+build_vbo_unit_quad_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vbo-unit-quad-vs");
+
+   nir_variable *in_pos = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_vec4_type(), "vaPosition");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_def *p = nir_load_var(&b, in_pos);
+   nir_def *x = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_channel(&b, p, 0), 2.0f), -1.0f);
+   nir_def *y = nir_fadd_imm(&b, nir_fmul_imm(&b, nir_channel(&b, p, 1), 2.0f), -1.0f);
+   nir_def *pos = nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f),
+                           nir_imm_float(&b, 1.0f));
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   b.shader->info.inputs_read = BITFIELD64_BIT(VERT_ATTRIB_GENERIC0);
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   return b.shader;
+}
+
+static nir_shader *
+build_vbo_mvp_quad_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "vbo-mvp-quad-vs");
+
+   nir_variable *in_pos = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_vec4_type(), "vaPosition");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   in_pos->data.driver_location = 0;
+
+   nir_def *p = nir_load_var(&b, in_pos);
+   /* Column-major mat4 in UBO 0 at byte offsets 0, 16, 32, 48. */
+   nir_def *c0 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                              .align_mul = 16, .range_base = 0, .range = 64);
+   nir_def *c1 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                              .align_mul = 16, .range_base = 0, .range = 64);
+   nir_def *c2 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32),
+                              .align_mul = 16, .range_base = 0, .range = 64);
+   nir_def *c3 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 48),
+                              .align_mul = 16, .range_base = 0, .range = 64);
+   nir_def *pos = nir_fmul(&b, c0, nir_channel(&b, p, 0));
+   pos = nir_fadd(&b, pos, nir_fmul(&b, c1, nir_channel(&b, p, 1)));
+   pos = nir_fadd(&b, pos, nir_fmul(&b, c2, nir_channel(&b, p, 2)));
+   pos = nir_fadd(&b, pos, nir_fmul(&b, c3, nir_channel(&b, p, 3)));
+   nir_store_output(&b, pos, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = VARYING_SLOT_POS);
+   b.shader->info.inputs_read = BITFIELD64_BIT(VERT_ATTRIB_GENERIC0);
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   b.shader->info.num_ubos = 1;
+   return b.shader;
+}
+
+static nir_shader *
 build_color_fs_masked(const uint8_t rt_wmask[PIPE_MAX_COLOR_BUFS],
                       bool discard, bool conditional)
 {
@@ -116,6 +243,34 @@ check_nir_analyzers(void)
    nir_shader *vs_partial = build_fs_tri_vs(false, 0.0f, true);
    CHECK(agx_nir_analyze_fullscreen_tri(vs_partial, &z01, &zm11) == 0);
    ralloc_free(vs_partial);
+
+   nir_shader *vs_strip4 = build_fs_quad_strip_vs(false);
+   CHECK(agx_nir_analyze_fullscreen_quad(vs_strip4, MESA_PRIM_TRIANGLE_STRIP, 4,
+                                         &z01, &zm11) == 1);
+   CHECK(z01 && zm11);
+   ralloc_free(vs_strip4);
+
+   nir_shader *vs_strip4_part = build_fs_quad_strip_vs(true);
+   CHECK(agx_nir_analyze_fullscreen_quad(vs_strip4_part, MESA_PRIM_TRIANGLE_STRIP,
+                                         4, &z01, &zm11) == 0);
+   ralloc_free(vs_strip4_part);
+
+   nir_shader *vs_fan4 = build_fs_quad_fan_vs(false);
+   CHECK(agx_nir_analyze_fullscreen_quad(vs_fan4, MESA_PRIM_TRIANGLE_FAN, 4,
+                                         &z01, &zm11) == 1);
+   CHECK(z01 && zm11);
+   ralloc_free(vs_fan4);
+
+   nir_shader *vs_bowtie = build_fs_quad_fan_vs(true);
+   CHECK(agx_nir_analyze_fullscreen_quad(vs_bowtie, MESA_PRIM_TRIANGLE_FAN, 4,
+                                         &z01, &zm11) == 0);
+   ralloc_free(vs_bowtie);
+
+   nir_shader *vs_quad6 = build_fs_quad6_vs();
+   CHECK(agx_nir_analyze_fullscreen_quad(vs_quad6, MESA_PRIM_TRIANGLES, 6,
+                                         &z01, &zm11) == 1);
+   CHECK(z01 && zm11);
+   ralloc_free(vs_quad6);
 
    bool uses_discard = false;
    nir_shader *fs_mrt = build_color_fs(0x5, false, false);
@@ -432,6 +587,225 @@ check_draw_elision(void)
    CHECK((run_first_draw_case(pctx, rt0, NULL, vs, fs_rgb, &base_rs, &base_bl,
                               &base_zs, &base_vp, &full_ss, 0xf, 3) &
           PIPE_CLEAR_COLOR0) != 0);
+
+   /* Inputless fullscreen quads: 4-vertex TRIANGLE_STRIP, 4-vertex
+    * TRIANGLE_FAN, and 6-vertex TRIANGLES all elide COLOR0 reload. */
+   {
+      struct pipe_shader_state strip_cso = {
+         .type = PIPE_SHADER_IR_NIR,
+         .ir.nir = build_fs_quad_strip_vs(false),
+      };
+      void *vs_strip = pctx->create_vs_state(pctx, &strip_cso);
+      struct pipe_shader_state fan_cso = {
+         .type = PIPE_SHADER_IR_NIR,
+         .ir.nir = build_fs_quad_fan_vs(false),
+      };
+      void *vs_fan = pctx->create_vs_state(pctx, &fan_cso);
+      struct pipe_shader_state q6_cso = {
+         .type = PIPE_SHADER_IR_NIR,
+         .ir.nir = build_fs_quad6_vs(),
+      };
+      void *vs_q6 = pctx->create_vs_state(pctx, &q6_cso);
+
+      void *rs_cso = pctx->create_rasterizer_state(pctx, &base_rs);
+      void *bl_cso = pctx->create_blend_state(pctx, &base_bl);
+      void *zs_cso = pctx->create_depth_stencil_alpha_state(pctx, &base_zs);
+      struct pipe_framebuffer_state fb = {
+         .width = rt0->width0,
+         .height = rt0->height0,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = rt0, .format = rt0->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb);
+      pctx->bind_rasterizer_state(pctx, rs_cso);
+      pctx->bind_blend_state(pctx, bl_cso);
+      pctx->bind_depth_stencil_alpha_state(pctx, zs_cso);
+      pctx->bind_fs_state(pctx, fs0);
+      pctx->set_viewport_states(pctx, 0, 1, &base_vp);
+      pctx->set_scissor_states(pctx, 0, 1, &full_ss);
+      pctx->set_sample_mask(pctx, 0xf);
+
+      struct {
+         void *vs_prog;
+         enum mesa_prim mode;
+         unsigned count;
+      } quad_cases[] = {
+         {vs_strip, MESA_PRIM_TRIANGLE_STRIP, 4},
+         {vs_fan, MESA_PRIM_TRIANGLE_FAN, 4},
+         {vs_q6, MESA_PRIM_TRIANGLES, 6},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(quad_cases); ++i) {
+         pctx->bind_vs_state(pctx, quad_cases[i].vs_prog);
+         struct pipe_draw_info dinfo = {
+            .mode = quad_cases[i].mode,
+            .instance_count = 1,
+         };
+         struct pipe_draw_start_count_bias d = {
+            .start = 0,
+            .count = quad_cases[i].count,
+         };
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
+         CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) == 0);
+         pctx->flush(pctx, NULL, 0);
+      }
+
+      /* VBO-backed fullscreen quads:
+       * (a) [0,1] strip quad with VS pos.xy * 2 - 1
+       * (b) Iris-style [0,1] quad with UBO ortho matrix + indexed TRIANGLES(6) */
+      struct pipe_shader_state unit_cso = {
+         .type = PIPE_SHADER_IR_NIR,
+         .ir.nir = build_vbo_unit_quad_vs(),
+      };
+      void *vs_unit = pctx->create_vs_state(pctx, &unit_cso);
+      struct pipe_shader_state mvp_cso = {
+         .type = PIPE_SHADER_IR_NIR,
+         .ir.nir = build_vbo_mvp_quad_vs(),
+      };
+      void *vs_mvp = pctx->create_vs_state(pctx, &mvp_cso);
+
+      struct pipe_vertex_element ve_pos = {
+         .src_offset = 0,
+         .src_stride = 12,
+         .vertex_buffer_index = 0,
+         .src_format = PIPE_FORMAT_R32G32B32_FLOAT,
+      };
+      void *ve_vbo = pctx->create_vertex_elements_state(pctx, 1, &ve_pos);
+      pctx->bind_vertex_elements_state(pctx, ve_vbo);
+
+      const float strip_verts[4][3] = {
+         {0.0f, 0.0f, 0.0f},
+         {1.0f, 0.0f, 0.0f},
+         {0.0f, 1.0f, 0.0f},
+         {1.0f, 1.0f, 0.0f},
+      };
+      struct pipe_resource *vbo_strip = pipe_buffer_create(
+         screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_IMMUTABLE,
+         sizeof(strip_verts));
+      CHECK(vbo_strip);
+      pipe_buffer_write(pctx, vbo_strip, 0, sizeof(strip_verts), strip_verts);
+      struct pipe_vertex_buffer vb = {.buffer.resource = vbo_strip};
+      pctx->set_vertex_buffers(pctx, 1, &vb);
+
+      pctx->bind_vs_state(pctx, vs_unit);
+      {
+         struct pipe_draw_info dinfo = {
+            .mode = MESA_PRIM_TRIANGLE_STRIP,
+            .instance_count = 1,
+         };
+         struct pipe_draw_start_count_bias d = {.start = 0, .count = 4};
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
+         CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) == 0);
+         pctx->flush(pctx, NULL, 0);
+      }
+
+      /* Iris-style [0,1] quad + ortho(0, 1, 0, 1, -1, 1) UBO + indexed 6-vert TRIANGLES */
+      const float quad_verts[4][3] = {
+         {0.0f, 0.0f, 0.0f},
+         {1.0f, 0.0f, 0.0f},
+         {1.0f, 1.0f, 0.0f},
+         {0.0f, 1.0f, 0.0f},
+      };
+      const uint16_t quad_idx[6] = {0, 1, 2, 0, 2, 3};
+      const float ortho_mvp[16] = {
+          2.0f,  0.0f,  0.0f, 0.0f,
+          0.0f,  2.0f,  0.0f, 0.0f,
+          0.0f,  0.0f, -1.0f, 0.0f,
+         -1.0f, -1.0f,  0.0f, 1.0f,
+      };
+      struct pipe_resource *vbo_quad = pipe_buffer_create(
+         screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_IMMUTABLE,
+         sizeof(quad_verts));
+      struct pipe_resource *ibo_quad = pipe_buffer_create(
+         screen, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_IMMUTABLE,
+         sizeof(quad_idx));
+      CHECK(vbo_quad && ibo_quad);
+      pipe_buffer_write(pctx, vbo_quad, 0, sizeof(quad_verts), quad_verts);
+      pipe_buffer_write(pctx, ibo_quad, 0, sizeof(quad_idx), quad_idx);
+
+      struct pipe_vertex_buffer vb_quad = {.buffer.resource = vbo_quad};
+      pctx->set_vertex_buffers(pctx, 1, &vb_quad);
+      struct pipe_constant_buffer cb = {
+         .user_buffer = ortho_mvp,
+         .buffer_size = sizeof(ortho_mvp),
+      };
+      pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, &cb);
+      pctx->bind_vs_state(pctx, vs_mvp);
+
+      /* Positive: indexed VBO + UBO quad elides COLOR0 reload. */
+      {
+         struct pipe_draw_info dinfo = {
+            .mode = MESA_PRIM_TRIANGLES,
+            .index_size = 2,
+            .index.resource = ibo_quad,
+            .instance_count = 1,
+         };
+         struct pipe_draw_start_count_bias d = {.start = 0, .count = 6};
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
+         CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) == 0);
+         pctx->flush(pctx, NULL, 0);
+      }
+
+      /* Negative: primitive restart on indexed draw keeps COLOR0 reload. */
+      {
+         struct pipe_draw_info dinfo = {
+            .mode = MESA_PRIM_TRIANGLES,
+            .index_size = 2,
+            .primitive_restart = true,
+            .restart_index = 0xffff,
+            .index.resource = ibo_quad,
+            .instance_count = 1,
+         };
+         struct pipe_draw_start_count_bias d = {.start = 0, .count = 6};
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
+         CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) != 0);
+         pctx->flush(pctx, NULL, 0);
+      }
+
+      /* Negative: partial VBO quad keeps COLOR0 reload. */
+      const float half_mvp[16] = {
+          1.0f,  0.0f,  0.0f, 0.0f,
+          0.0f,  2.0f,  0.0f, 0.0f,
+          0.0f,  0.0f, -1.0f, 0.0f,
+         -1.0f, -1.0f,  0.0f, 1.0f,
+      };
+      struct pipe_constant_buffer cb_half = {
+         .user_buffer = half_mvp,
+         .buffer_size = sizeof(half_mvp),
+      };
+      pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, &cb_half);
+      {
+         struct pipe_draw_info dinfo = {
+            .mode = MESA_PRIM_TRIANGLES,
+            .index_size = 2,
+            .index.resource = ibo_quad,
+            .instance_count = 1,
+         };
+         struct pipe_draw_start_count_bias d = {.start = 0, .count = 6};
+         pctx->draw_vbo(pctx, &dinfo, 0, NULL, &d, 1);
+         CHECK((agx_get_batch(agx_context(pctx))->load & PIPE_CLEAR_COLOR0) != 0);
+         pctx->flush(pctx, NULL, 0);
+      }
+
+      pctx->set_constant_buffer(pctx, MESA_SHADER_VERTEX, 0, NULL);
+      pctx->set_vertex_buffers(pctx, 0, NULL);
+      pctx->bind_vertex_elements_state(pctx, ve);
+      pctx->delete_vertex_elements_state(pctx, ve_vbo);
+      pctx->bind_rasterizer_state(pctx, NULL);
+      pctx->bind_blend_state(pctx, NULL);
+      pctx->bind_depth_stencil_alpha_state(pctx, NULL);
+      pctx->delete_rasterizer_state(pctx, rs_cso);
+      pctx->delete_blend_state(pctx, bl_cso);
+      pctx->delete_depth_stencil_alpha_state(pctx, zs_cso);
+      pctx->bind_vs_state(pctx, NULL);
+      pctx->delete_vs_state(pctx, vs_strip);
+      pctx->delete_vs_state(pctx, vs_fan);
+      pctx->delete_vs_state(pctx, vs_q6);
+      pctx->delete_vs_state(pctx, vs_unit);
+      pctx->delete_vs_state(pctx, vs_mvp);
+      pipe_resource_reference(&vbo_strip, NULL);
+      pipe_resource_reference(&vbo_quad, NULL);
+      pipe_resource_reference(&ibo_quad, NULL);
+   }
 
    pctx->bind_vertex_elements_state(pctx, NULL);
    pctx->delete_vertex_elements_state(pctx, ve);
