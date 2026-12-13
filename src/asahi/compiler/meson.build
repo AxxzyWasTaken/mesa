@@ -55,6 +55,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_unswitch_affine_bounds.c',
   'agx_nir_opt_sink_loop_sample_uses.c',
   'agx_nir_opt_sink_conditional_loads.c',
+  'agx_nir_opt_hoist_repeated.c',
   'agx_nir_opt_uniform_stride_chains.c',
   'agx_nir_lower_clip_m1_1.c',
   'agx_nir_lower_cull_distance.c',
@@ -260,6 +261,17 @@ if with_tests
     executable(
       'agx_nir_opt_dw_conv_3x3_test',
       files('test/test-dw-conv-3x3.c'),
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_opt_hoist_repeated',
+    executable(
+      'agx_nir_opt_hoist_repeated_test',
+      files('test/test-hoist-repeated.c'),
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
       include_directories : [inc_include, inc_src],
