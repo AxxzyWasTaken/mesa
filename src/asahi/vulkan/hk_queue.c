@@ -711,19 +711,31 @@ asahi_append_compute_attachments(struct hk_device *dev,
    if (!agx_chip_native_or_g18g(dev->dev.chip))
       return;
 
+   /* The kernel takes only mapped spans, and an unbound page of a sparse
+    * residency buffer may be unmapped. The spans name the buffers a dispatch
+    * writes for faster fills; nothing is ordered by them, so leave those
+    * buffers out. */
    const struct hk_drm_attachment_set *set = &cs->compute_attachments;
-   const uint32_t count = MIN2(set->count, dev->dev.params.max_attachments);
+   const bool unmapped = hk_sparse_buffer_unmapped(&dev->dev);
+   struct drm_asahi_attachment list[ARRAY_SIZE(set->list)];
+   uint32_t count = 0;
+   for (uint32_t i = 0;
+        i < set->count && count < dev->dev.params.max_attachments; ++i) {
+      if (!unmapped || !hk_sparse_residency_overlaps(dev, set->list[i].pointer,
+                                                     set->list[i].size))
+         list[count++] = set->list[i];
+   }
    const struct drm_asahi_cmd_header header = {
       .cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS,
-      .size = count * sizeof(set->list[0]),
+      .size = count * sizeof(list[0]),
       .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
       .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
    };
    /* Clear the preceding command's list even for an attachmentless dispatch. */
    util_dynarray_append(payload, header);
    if (count)
-      util_dynarray_append_array(payload, struct drm_asahi_attachment,
-                                 set->list, count);
+      util_dynarray_append_array(payload, struct drm_asahi_attachment, list,
+                                 count);
 }
 
 static void

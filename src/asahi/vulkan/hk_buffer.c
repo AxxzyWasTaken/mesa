@@ -156,6 +156,27 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
    return page;
 }
 
+bool
+hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
+                             uint64_t size)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.map_count, __ATOMIC_ACQUIRE))
+      return false;
+
+   bool overlaps = false;
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   list_for_each_entry(struct hk_buffer, buffer, &dev->sparse_buffers.list,
+                       sparse_link) {
+      if (buffer->sparse_map && address < buffer->va->addr + buffer->vk.size &&
+          buffer->va->addr < address + size) {
+         overlaps = true;
+         break;
+      }
+   }
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
+   return overlaps;
+}
+
 const struct hk_buffer *
 hk_sparse_buffer_at(struct hk_device *dev, uint64_t address)
 {

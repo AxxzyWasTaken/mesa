@@ -167,6 +167,10 @@ uint32_t hk_sparse_texel_word_at(struct hk_device *dev, uint64_t address,
  * hk_buffer_address::sparse_map_page carries it, 0 for none. */
 uint32_t hk_sparse_map_page_at(struct hk_device *dev, uint64_t address);
 bool hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address);
+/* Whether [address, address + size) reaches a sparse residency buffer, whose
+ * unbound pages may be unmapped (hk_sparse_buffer_unmapped()). */
+bool hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
+                                  uint64_t size);
 
 /* VK_KHR_device_address_commands names memory by address. The sparse buffer
  * holding address (sparse resident or not), or NULL. A buffer an application

@@ -454,6 +454,7 @@ bool agx_nir_lower_cmat(struct nir_shader *s, bool native_f16_accum8,
                         bool robust_ssbo);
 bool agx_nir_lower_cmat_sw(struct nir_shader *s, bool robust_ssbo);
 bool agx_nir_lower_cmat_calls(struct nir_shader *s, bool use_tiled16);
+bool agx_nir_fold_cmat_length(struct nir_shader *s);
 bool agx_nir_cmat_supported(struct nir_shader *s);
 bool agx_nir_lower_cmat_workgroup(struct nir_shader *s, unsigned *sg_m_out,
                                   unsigned *sg_n_out);

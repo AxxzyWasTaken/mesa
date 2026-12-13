@@ -407,7 +407,9 @@ nir_build_texture_query(nir_builder *b, nir_tex_instr *tex, nir_texop texop,
           tex->src[i].src_type == nir_tex_src_texture_offset ||
           tex->src[i].src_type == nir_tex_src_sampler_offset ||
           tex->src[i].src_type == nir_tex_src_texture_handle ||
-          tex->src[i].src_type == nir_tex_src_sampler_handle)
+          tex->src[i].src_type == nir_tex_src_sampler_handle ||
+          tex->src[i].src_type == nir_tex_src_texture_heap_offset ||
+          tex->src[i].src_type == nir_tex_src_sampler_heap_offset)
          num_srcs++;
    }
 
@@ -422,6 +424,7 @@ nir_build_texture_query(nir_builder *b, nir_tex_instr *tex, nir_texop texop,
    query->can_speculate = tex->can_speculate;
    query->texture_non_uniform = tex->texture_non_uniform;
    query->sampler_non_uniform = tex->sampler_non_uniform;
+   query->embedded_sampler = tex->embedded_sampler;
    query->dest_type = dest_type;
 
    if (include_coord) {
@@ -436,7 +439,9 @@ nir_build_texture_query(nir_builder *b, nir_tex_instr *tex, nir_texop texop,
           tex->src[i].src_type == nir_tex_src_texture_offset ||
           tex->src[i].src_type == nir_tex_src_sampler_offset ||
           tex->src[i].src_type == nir_tex_src_texture_handle ||
-          tex->src[i].src_type == nir_tex_src_sampler_handle) {
+          tex->src[i].src_type == nir_tex_src_sampler_handle ||
+          tex->src[i].src_type == nir_tex_src_texture_heap_offset ||
+          tex->src[i].src_type == nir_tex_src_sampler_heap_offset) {
          query->src[idx].src = nir_src_for_ssa(tex->src[i].src.ssa);
          query->src[idx].src_type = tex->src[i].src_type;
          idx++;

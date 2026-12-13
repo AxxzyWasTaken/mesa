@@ -37,8 +37,8 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
     * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
     * this just gets used internally for blits.
     */
-   if (is_2d && is_array && d.layout == AGX_LAYOUT_LINEAR)
-      size.z = d.depth_linear;
+   if (is_2d && is_array)
+      size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
    if (is_1d && is_array)
@@ -462,9 +462,12 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
    /* From the Vulkan spec:
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
+    *
+    * Keep this branchless so identical queries on one descriptor CSE and hoist
+    * into the preamble instead of splitting control flow around each texel
+    * fetch. Every field read below lies in the same 32-byte descriptor.
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
+   const bool is_null = d.address == AGX_ZERO_PAGE_ADDRESS;
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -475,8 +478,8 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
     * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
     * this just gets used internally for blits.
     */
-   if (is_2d && is_array && d.layout == AGX_LAYOUT_LINEAR)
-      size.z = d.depth_linear;
+   if (is_2d && is_array)
+      size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
    if (is_1d && is_array)
@@ -497,7 +500,7 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
    if (is_cube)
       size.y = size.x;
 
-   return size;
+   return is_null ? (uint3)(0) : size;
 }
 
 uint
@@ -506,11 +509,7 @@ libagx_texture_samples_gen9(constant struct agx_texture_gen9_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
    /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-
-   /* We may assume the input is multisampled, so just check the samples */
-   return 2u << d.samples;
+   return d.address == AGX_ZERO_PAGE_ADDRESS ? 0u : (2u << d.samples);
 }
 
 /* Gen10 widens the dimensions and moves the sample field. Decode the
@@ -526,8 +525,7 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
+   const bool is_null = d.address == AGX_ZERO_PAGE_ADDRESS;
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -538,8 +536,8 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
     * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
     * this just gets used internally for blits.
     */
-   if (is_2d && is_array && d.layout == AGX_LAYOUT_LINEAR)
-      size.z = d.depth_linear;
+   if (is_2d && is_array)
+      size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
    if (is_1d && is_array)
@@ -560,7 +558,7 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
    if (is_cube)
       size.y = size.x;
 
-   return size;
+   return is_null ? (uint3)(0) : size;
 }
 
 uint
@@ -568,16 +566,13 @@ libagx_texture_samples_gen10(constant struct agx_texture_gen10_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
 
-   /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-
    /* Single-sampled views use an ordinary 2D dimension; the sample field
     * encodes 2/4/8 only for multisampled dimensions. */
    const bool multisampled =
       d.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
       d.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
-   return multisampled ? (2u << d.samples) : 1u;
+   const uint samples = multisampled ? (2u << d.samples) : 1u;
+   return d.address == AGX_ZERO_PAGE_ADDRESS ? 0u : samples;
 }
 
 uint
@@ -585,10 +580,9 @@ libagx_texture_levels_gen10(constant struct agx_texture_gen10_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-   else
-      return (d.last_level - d.first_level) + 1;
+   return d.address == AGX_ZERO_PAGE_ADDRESS
+             ? 0u
+             : ((d.last_level - d.first_level) + 1u);
 }
 
 /* robustImageAccess2 reads outside a view return (0, 0, 0, 1) for a format
@@ -607,10 +601,9 @@ libagx_texture_levels_gen9(constant struct agx_texture_gen9_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-   else
-      return (d.last_level - d.first_level) + 1;
+   return d.address == AGX_ZERO_PAGE_ADDRESS
+             ? 0u
+             : ((d.last_level - d.first_level) + 1u);
 }
 
 /*
