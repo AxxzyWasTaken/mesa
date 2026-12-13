@@ -24,9 +24,10 @@ main(void)
 
    for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
       const enum agx_chip chip = (enum agx_chip)c;
-      const bool native_or_m5 = agx_chip_native_or_m5(chip);
+      const bool supported = hk_pass_merge_supported(chip);
 
-      CHECK(hk_pass_merge_layout_proof_supported(chip) == native_or_m5);
+      CHECK(supported == (agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G));
+      CHECK(hk_pass_merge_layout_proof_supported(chip) == supported);
 
       for (unsigned si = 0; si < sizeof(sample_counts) / sizeof(sample_counts[0]);
            ++si) {
@@ -41,7 +42,7 @@ main(void)
 
             /* Generic chip_id = 0 (conservative for reload defect). */
             const bool expect_generic =
-               native_or_m5 && valid_msaa &&
+               supported && valid_msaa &&
                !(wide && agx_chip_uncovered_tile_ms_reload_defect(chip, 0, s));
             CHECK(hk_msaa_pass_merge_supported(chip, 0, s, b) ==
                   expect_generic);
@@ -97,24 +98,32 @@ main(void)
    CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 2, 16));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G15S, 0x6030, 4, 16));
 
-   /* Non-AGX3B/non-M5 chips stay off. */
+   /* G18G (M6): merges 2x/4x at any sample size (no uncovered-tile defect). */
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 2, 8));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 4, 8));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 2, 16));
+   CHECK(hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 4, 32));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 1, 8));
+   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 8, 8));
+
+   /* Non-AGX3B/non-M5/non-G18G chips stay off. */
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G13G, 0, 2, 8));
    CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G14G, 0, 4, 8));
-   CHECK(!hk_msaa_pass_merge_supported(AGX_CHIP_G18G, 0, 4, 8));
 
    /* Attachment-subset pass merging policy across all chips. */
    for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c) {
       const enum agx_chip chip = (enum agx_chip)c;
-      CHECK(hk_pass_merge_subset_supported(chip) == agx_chip_native_or_m5(chip));
+      CHECK(hk_pass_merge_subset_supported(chip) == hk_pass_merge_supported(chip));
    }
 
    static const int view_tokens[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
    static const enum agx_chip supported_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G16G,
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G18G,
    };
    static const enum agx_chip unsupported_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G18G,
+      AGX_CHIP_G13G, AGX_CHIP_G14G,
    };
 
    /* Build canonical deferred G-Buffer Pass 1: 5 RTs + D32F + S8. */

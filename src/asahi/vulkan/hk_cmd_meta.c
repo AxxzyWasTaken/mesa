@@ -910,9 +910,19 @@ aspect_format(VkFormat fmt, VkImageAspectFlags aspect)
  * same compression class, and should roundtrip lossless (minifloat formats are
  * the unfortunate exception).
  */
-static enum pipe_format
-canonical_format_pipe(enum pipe_format fmt)
+enum pipe_format
+hk_canonical_copy_format_pipe(enum pipe_format fmt)
 {
+   /* Single-plane packed 4:2:2 formats are 2x1-blocked without an AIL pixel
+    * format entry. Map each 4- or 8-byte block to a raw integer word format
+    * so AGX2 compute meta-copies address blocks through view_denominator(). */
+   if (util_format_description(fmt)->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
+      unsigned size_B = util_format_get_blocksize(fmt);
+      assert(size_B == 4 || size_B == 8);
+
+      return size_B == 8 ? PIPE_FORMAT_R32G32_UINT : PIPE_FORMAT_R32_UINT;
+   }
+
    assert(ail_is_valid_pixel_format(fmt));
 
    if (util_format_is_compressed(fmt)) {
@@ -950,6 +960,12 @@ canonical_format_pipe(enum pipe_format fmt)
    assert(channels < ARRAY_SIZE(map) && "all valid channels handled");
    assert(map[channels] != PIPE_FORMAT_NONE && "all valid channels handled");
    return map[channels];
+}
+
+static enum pipe_format
+canonical_format_pipe(enum pipe_format fmt)
+{
+   return hk_canonical_copy_format_pipe(fmt);
 }
 
 /* An uncompressed view of a blocked image has its extent divided by the block
@@ -4636,7 +4652,33 @@ hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
-   vk_meta_resolve_rendering(&cmd->vk, &dev->meta, pRenderingInfo);
+
+   /* On AGX2, zs_emit with z = NaN discards the fragment even under
+    * AGX_ZS_FUNC_ALWAYS (the depth-NEVER side-effect workaround relies on
+    * this). When a combined D32_SFLOAT_S8_UINT pass resolves both depth and
+    * stencil in one draw, a NaN depth sample -- including an uninitialized
+    * compressed D32_SFLOAT tile -- kills the fragment and drops the stencil
+    * resolve. Split combined depth/stencil resolves on AGX2 so the stencil
+    * resolve runs without a depth export.
+    */
+   if (agx_chip_is_agx2(dev->dev.chip) &&
+       pRenderingInfo->pDepthAttachment &&
+       pRenderingInfo->pDepthAttachment->resolveMode != VK_RESOLVE_MODE_NONE &&
+       pRenderingInfo->pStencilAttachment &&
+       pRenderingInfo->pStencilAttachment->resolveMode != VK_RESOLVE_MODE_NONE) {
+      VkRenderingInfo depth_info = *pRenderingInfo;
+      depth_info.pStencilAttachment = NULL;
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, &depth_info);
+
+      VkRenderingInfo stencil_info = *pRenderingInfo;
+      stencil_info.colorAttachmentCount = 0;
+      stencil_info.pColorAttachments = NULL;
+      stencil_info.pDepthAttachment = NULL;
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, &stencil_info);
+   } else {
+      vk_meta_resolve_rendering(&cmd->vk, &dev->meta, pRenderingInfo);
+   }
+
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 }
 
@@ -5044,7 +5086,7 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 {
    const struct hk_physical_device *pdev =
       (const struct hk_physical_device *)dev->vk.physical;
-   if ((!agx_chip_native_or_m5(dev->dev.chip) && dev->dev.chip != AGX_CHIP_G18G) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        buffer->va ||
        size < min_size || ((address | offset | size) & 15) ||
        !address || size > UINT64_MAX - address ||
@@ -5282,7 +5324,7 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
       VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
       struct hk_meta_save save;
@@ -8606,7 +8648,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                              const VkCopyImageInfo2 *info)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_m5(dev->dev.chip) || info->regionCount == 0 ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0 ||
        src->vk.image_type != dst->vk.image_type ||
        src->vk.samples != dst->vk.samples ||
        src->vk.mip_levels != dst->vk.mip_levels ||
@@ -9620,7 +9662,7 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       /* VK_WHOLE_SIZE fills only complete 32-bit words. */
       VkDeviceSize size =
          vk_buffer_range(&buffer->vk, dstOffset, dstRange) & ~(VkDeviceSize)3;
@@ -9898,6 +9940,12 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
 
+   /* Folded into the pass before it or not, the resolve is recorded here. */
+   {
+      VK_FROM_HANDLE(hk_image, dst, pResolveImageInfo->dstImage);
+      hk_zclear_write_image(cmd, dst);
+   }
+
    if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
       return;
 
@@ -10039,7 +10087,7 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info)
    VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
    VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
 
-   if (!agx_chip_native_or_m5(dev->dev.chip) || cmd->in_meta ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
        cmd->state.deferred_clear_count || info->regionCount != 1 ||
        info->pRegions[0].size > HK_COPY_QUEUE_MAX_SIZE ||
        !hk_copy_buffer_has_one_address(src_buffer) ||

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "util/macros.h"
+#include "util/u_atomic.h"
 
 #include "util/list.h"
 #include "agx_abi.h"
@@ -33,6 +34,7 @@
 #include "asahi/lib/agx_va_runtime_hole.h"
 #include "asahi/libagx/query.h"
 #include "hk_query_oq.h"
+#include "hk_query_pool.h"
 
 #include "hk_private.h"
 #include "hk_barrier.h"
@@ -535,6 +537,23 @@ hk_root_matches_for_fragment(const struct hk_root_descriptor_table *a,
    HK_ROOT_FRAGMENT_HIDDEN_SPANS(HK_ROOT_COMPARE_BEFORE)
 #undef HK_ROOT_COMPARE_BEFORE
    return hk_root_span_matches(ab, a_lim, bb, b_lim, at, sizeof(*a));
+}
+
+/* Per-line stipple setup writes one uint2 (8-byte) record per primitive.
+ * Pool allocations and GPU heap reservations are bounded by 32-bit byte
+ * counts, so draws with 2^29 or more lines cannot be represented. */
+#define HK_LINE_STIPPLE_RECORD_SIZE_B 8u
+
+static inline bool
+hk_line_stipple_table_size_B(uint32_t prims_per_inst, uint32_t inst_count,
+                             uint32_t *size_B_out)
+{
+   const uint64_t total_prims = (uint64_t)prims_per_inst * inst_count;
+   if (total_prims > UINT32_MAX / HK_LINE_STIPPLE_RECORD_SIZE_B)
+      return false;
+
+   *size_B_out = (uint32_t)(total_prims * HK_LINE_STIPPLE_RECORD_SIZE_B);
+   return true;
 }
 
 /* Whether two roots agree on their push-constant bytes. */
@@ -2107,6 +2126,146 @@ enum hk_cs_type {
 struct hk_compute_pair_dispatch;
 
 
+/*
+ * Depth layers that hold one value.
+ *
+ * A whole-layer clear of a depth image, as an image clear or as the load-op
+ * clear of a pass that ends without a draw, leaves every texel of the layer
+ * at one value. A pass that then loads the layer gets that value back
+ * through a full depth load, which costs fragment time in proportion to the
+ * area the pass draws to. While nothing has written the layer in between,
+ * the tiles can start from the value instead: when the pass's first stream
+ * is submitted its hardware depth load is turned off and the background
+ * depth is set to the value. In every other respect the pass stays recorded
+ * as one that loads, so it waits for the clear and for everything else a
+ * loading pass waits for.
+ *
+ * "Nothing has written the layer" is tracked in recording order, per command
+ * buffer and by GPU address, so an alias of the memory counts:
+ *  - a clear notes the layers it filled (hk_zclear_set());
+ *  - every recorded write either names its address range, which drops the
+ *    layers the range overlaps (hk_zclear_write()), or drops them all
+ *    (hk_zclear_write_all()). Render passes name their attachments, and a
+ *    draw whose shaders can write memory drops everything. Compute streams
+ *    are refused by default: obtaining one drops everything, unless the work
+ *    is a transfer with a known destination, the caller declared that it
+ *    writes driver memory only (hk_zclear_internal_begin()), or it is a
+ *    dispatch of an application's compute shader (below);
+ *  - a qualifying pass takes the layer's value and, as a writer of its
+ *    attachment, drops the layer.
+ * A dispatch of an application's compute shader writes through the buffers
+ * and storage images it is given, and which those are is not known when it
+ * is recorded. It marks the filled layers as exposed
+ * (hk_zclear_write_shader()), and an exposed layer keeps its value only if,
+ * when the work is submitted, no buffer and no storage image is bound over
+ * the layer's bytes of its memory object (struct hk_memory_shader_reach).
+ * Whatever the dispatch wrote through was bound by then. Independently, no
+ * layer is used whose memory is mapped at a second GPU address or shared
+ * outside the device, where a write by address would not be seen.
+ *
+ * Work the driver emits later than it was recorded is noted when it is
+ * recorded (deferred clears, a folded resolve) and, for queued immediate
+ * writes other than heap resets, again where it is emitted; and no layer is
+ * set as filled inside an open pass, under conditional rendering, by a clear
+ * that runs inside other work or while an immediate write is still queued.
+ *
+ * A command buffer keeps the ranges it wrote and the layers it leaves
+ * filled, so one submission can carry a layer from the command buffer that
+ * cleared it to the passes of the command buffers after it
+ * (hk_zclear_resolve()). Nothing is carried between submissions, so work on
+ * another queue or the host cannot come in between unseen.
+ */
+struct hk_device_memory;
+
+#define HK_ZCLEAR_LAYERS 8
+#define HK_ZCLEAR_RANGES 24
+
+struct hk_zclear_range {
+   uint64_t lo, hi;
+};
+
+struct hk_zclear_layer {
+   /* The layer's texels and its compression metadata. */
+   struct hk_zclear_range data, meta;
+   /* The background depth word that equals what every texel holds. */
+   uint32_t value;
+   uint32_t width_px, height_px;
+   enum pipe_format format;
+   /* The memory object the layer is bound to. */
+   struct hk_device_memory *mem;
+   /* A shader whose bindings are not known ran since the fill; for a pass
+    * that takes the layer from an earlier command buffer, since its own
+    * command buffer began. */
+   bool exposed;
+};
+
+enum hk_zclear_use {
+   HK_ZCLEAR_USE_NONE = 0,
+   /* The layer was filled earlier in the same command buffer. */
+   HK_ZCLEAR_USE_LOCAL,
+   /* The command buffer has not written the layer before the pass: the pass
+    * can start from the value when the layer is filled where the command
+    * buffer starts in its submission. */
+   HK_ZCLEAR_USE_ENTRY,
+};
+
+/* On the first stream of a pass that loads a layer (hk_cs::zclear). */
+struct hk_zclear_pass {
+   uint8_t use;
+   /* The decision for the submission being built (hk_zclear_resolve()). */
+   bool start_from_value;
+   uint32_t value;
+   struct hk_zclear_layer layer;
+};
+
+struct hk_zclear_state {
+   bool enabled;
+   /* Some recorded work may have written anything. */
+   bool wrote_unknown;
+   /* An application's compute shader was dispatched. */
+   bool wrote_shader;
+   bool has_passes;
+   uint8_t internal_depth;
+   /* Inside a dispatch of an application's compute shader. */
+   uint8_t shader_depth;
+   /* Passes begun and not ended: no layer is set as filled meanwhile. */
+   uint8_t pass_depth;
+   uint8_t range_count, layer_count;
+   /* What the command buffer wrote, while !wrote_unknown. */
+   struct hk_zclear_range ranges[HK_ZCLEAR_RANGES];
+   /* The layers that are filled at this point of the recording. */
+   struct hk_zclear_layer layers[HK_ZCLEAR_LAYERS];
+   /* For the first stream of the pass being begun. */
+   struct hk_zclear_pass pending;
+};
+
+enum hk_zclear_stat {
+   HK_ZCLEAR_STAT_SET,
+   HK_ZCLEAR_STAT_PASS_LOCAL,
+   HK_ZCLEAR_STAT_PASS_ENTRY,
+   HK_ZCLEAR_STAT_PASS_NONE,
+   HK_ZCLEAR_STAT_SUBMIT_VALUE,
+   HK_ZCLEAR_STAT_SUBMIT_LOAD,
+   HK_ZCLEAR_STAT_ALL_COMPUTE,
+   HK_ZCLEAR_STAT_ALL_PRE_GFX,
+   HK_ZCLEAR_STAT_ALL_POST_GFX,
+   HK_ZCLEAR_STAT_ALL_SHADER,
+   HK_ZCLEAR_STAT_ALL_SECONDARY,
+   HK_ZCLEAR_STAT_ALL_RANGES,
+   HK_ZCLEAR_STAT_SHADER,
+   HK_ZCLEAR_STAT_SUBMIT_REACHED,
+   HK_ZCLEAR_STAT_COUNT,
+};
+extern uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+extern bool hk_zclear_stats_enabled;
+
+static inline void
+hk_zclear_stat_inc(enum hk_zclear_stat stat)
+{
+   if (unlikely(hk_zclear_stats_enabled))
+      p_atomic_inc(&hk_zclear_stats[stat]);
+}
+
 struct hk_cs {
    struct list_head node;
 
@@ -2560,6 +2719,9 @@ struct hk_cs {
    struct agx_tilebuffer_layout tib;
    struct drm_asahi_render_program tile_resources;
    struct drm_asahi_g18_render_resources g18_render_resources;
+   /* This stream begins a pass that loads a depth layer which may hold one
+    * value (struct hk_zclear_pass). Render streams only. */
+   struct hk_zclear_pass zclear;
 
    /* Per-render-stream memo of hoisted AGX3 vertex preamble outputs already
     * computed by a PREGFX dispatch for a given (vertex shader, root VA). */
@@ -2628,7 +2790,7 @@ struct hk_cs {
    struct agx_ppp_hal300_graphics_fields m5_ppp_emitted;
    struct agx_ppp_hal300_graphics_core m5_ppp_emitted_state;
 
-   /* The render_resources entry the last draw matched or appended; guarded by
+   /* The last render resource key or full mesh record, guarded by
     * m5_render_resources_last_size above. */
    uint8_t m5_render_resources_last[3 * sizeof(struct drm_asahi_render_program_v2)];
 
@@ -2677,6 +2839,39 @@ struct hk_cs {
    struct util_dynarray pending_indirect;
    struct util_dynarray scissor, depth_bias;
 };
+
+/* The size distinguishes the ordinary draw key from a complete mesh tuple.
+ * On stream reuse it is zero even if the previous bytes are still present.
+ */
+static inline bool
+hk_m5_update_render_resource_key(struct hk_cs *cs, const void *key, size_t size)
+{
+   assert(size <= sizeof(cs->m5_render_resources_last));
+   if (cs->m5_render_resources_last_size == size &&
+       !memcmp(cs->m5_render_resources_last, key, size))
+      return true;
+
+   memcpy(cs->m5_render_resources_last, key, size);
+   cs->m5_render_resources_last_size = size;
+   return false;
+}
+
+static inline bool
+hk_m5_repeated_draw_resources(struct hk_cs *cs, bool v2, uint32_t vertex,
+                              uint32_t secondary, uint32_t fragment)
+{
+   /* These are all the varying fields of the two non-mesh records, plus
+    * their layout. Keep this in sync with hk_m5_note_render_resources_slow.
+    */
+   const uint32_t key[] = {
+      vertex, secondary, fragment, cs->tile_resources.threadgroup_bytes,
+      cs->tile_resources.imageblock_bytes, cs->tile_resources.multisample_bytes,
+      v2,
+   };
+   static_assert(sizeof(key) < 3 * sizeof(struct drm_asahi_render_program_v2),
+                 "draw keys and mesh records must differ in size");
+   return hk_m5_update_render_resource_key(cs, key, sizeof(key));
+}
 
 struct hk_g17p_pending_indirect {
    struct agx3_compute_program launch;
@@ -3195,6 +3390,8 @@ struct hk_g17p_compute_launch_cache {
    uint64_t root_ptr;
    uint64_t texture_pointers;
    uint64_t non_push_generation;
+   uint64_t g18_cache_instance_id;
+   uint64_t g18_entry_gen;
    struct agx3_compute_program launch;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
@@ -3640,6 +3837,14 @@ struct hk_cmd_buffer {
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;
 
+   /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
+    * spec-strict host-side elision when a submission holds only pure timestamp
+    * resets and no in-flight GPU work overlaps them. */
+#define HK_CMD_TS_QRESET_INLINE 8u
+   struct hk_ts_query_reset ts_qreset_inline[HK_CMD_TS_QRESET_INLINE];
+   uint8_t ts_qreset_inline_count;
+   bool ts_qreset_overflow;
+
    /* Segment counters this command buffer owns (uint16_t), and the additions
     * not yet recorded (uint32_t, destination | source << 16). */
    struct util_dynarray oq_segments;
@@ -3666,6 +3871,9 @@ struct hk_cmd_buffer {
 
    /* True while hk_begin_rendering() records its pass-start clear draw. */
    bool in_begin_rendering_clear;
+
+   /* Depth layers that hold one value (struct hk_zclear_state). */
+   struct hk_zclear_state zclear;
 
    /* Single-kick vkCmdTraceRays* on M5: while set, hk_dispatch_m5_native
     * writes the kernel's launch record (40-byte direct launch + barrier) here
@@ -3839,6 +4047,88 @@ void hk_submit_patch_sparse_sites(struct hk_device *dev,
                                   struct vk_command_buffer *const *cmds,
                                   unsigned count);
 
+/* Depth layers that hold one value (struct hk_zclear_state). */
+struct hk_image;
+bool hk_zclear_device_enabled(const struct hk_device *dev);
+void hk_zclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi);
+void hk_zclear_write_image(struct hk_cmd_buffer *cmd,
+                           const struct hk_image *image);
+void hk_zclear_write_layers(struct hk_cmd_buffer *cmd,
+                            const struct hk_image *image, unsigned plane,
+                            unsigned first, unsigned count);
+void hk_zclear_set(struct hk_cmd_buffer *cmd, const struct hk_image *image,
+                   unsigned plane, unsigned first, unsigned count,
+                   uint32_t value);
+void hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
+                               const VkRenderingInfo *info);
+void hk_zclear_resolve_mode(struct hk_device *dev,
+                            struct vk_command_buffer *const *cmds,
+                            unsigned count, bool enabled);
+void hk_zclear_resolve(struct hk_device *dev,
+                       struct vk_command_buffer *const *cmds, unsigned count);
+
+static inline void
+hk_zclear_write_all(struct hk_cmd_buffer *cmd, enum hk_zclear_stat why)
+{
+   struct hk_zclear_state *z = &cmd->zclear;
+   if (!z->enabled)
+      return;
+   /* Unknown pre-graphics work runs ahead of the open render pass: do not
+    * let that pass skip its depth load. */
+   if (why == HK_ZCLEAR_STAT_ALL_PRE_GFX && cmd->current_cs.gfx)
+      cmd->current_cs.gfx->zclear.use = HK_ZCLEAR_USE_NONE;
+   if (z->wrote_unknown && !z->layer_count)
+      return;
+   hk_zclear_stat_inc(why);
+   z->wrote_unknown = true;
+   z->layer_count = 0;
+}
+
+/* An application's compute shader is dispatched: it may write whatever
+ * buffer or storage image it is given. */
+static inline void
+hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
+{
+   struct hk_zclear_state *z = &cmd->zclear;
+   if (!z->enabled)
+      return;
+   if (!z->wrote_shader)
+      hk_zclear_stat_inc(HK_ZCLEAR_STAT_SHADER);
+   z->wrote_shader = true;
+   for (unsigned i = 0; i < z->layer_count; ++i)
+      z->layers[i].exposed = true;
+}
+
+/* The compute work recorded until the matching end writes only memory the
+ * driver owns (its heaps, command memory, query pools), or ranges the
+ * caller passes to hk_zclear_write() itself. */
+static inline void
+hk_zclear_internal_begin(struct hk_cmd_buffer *cmd)
+{
+   cmd->zclear.internal_depth++;
+}
+
+static inline void
+hk_zclear_internal_end(struct hk_cmd_buffer *cmd)
+{
+   assert(cmd->zclear.internal_depth > 0);
+   cmd->zclear.internal_depth--;
+}
+
+/* Whether this render stream starts its depth tiles from the value its
+ * layer holds, for the submission hk_zclear_resolve() last ran for. */
+static inline bool
+hk_zclear_stream_starts(const struct hk_cs *cs)
+{
+   return cs->zclear.use && cs->zclear.start_from_value &&
+          cs->g17p_pass_begins && !cs->m5_continued_pass &&
+          !cs->m5_shader_writes_memory &&
+          cs->cr.depth.buffer == cs->zclear.layer.data.lo &&
+          cs->cr.depth.meta != 0 &&
+          (cs->zclear.layer.meta.lo == 0 ||
+           cs->cr.depth.meta == cs->zclear.layer.meta.lo);
+}
+
 /* Transfer entry points bracket their recording so the streams they create
  * belong to the transfer stage class (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT and
  * its sub-stages). Nesting is fine: meta helpers re-enter through the
@@ -3860,6 +4150,14 @@ hk_sync_xfer_begin_dst_bloom(struct hk_cmd_buffer *cmd, uint64_t lo,
                              uint64_t img_bloom)
 {
    struct hk_sync_xfer_dst *dst = &cmd->sync.xfer_dst;
+   /* The destination is written now in recording order, whenever the
+    * streams that write it run. A nested transfer keeps the outer transfer's
+    * destination range for sync tracking, and notes its own range here when
+    * lo < hi; an unknown-destination inner transfer falls back via the
+    * outermost transfer or write_all when it does not write inside the outer
+    * destination. */
+   if (lo < hi)
+      hk_zclear_write(cmd, lo, hi);
    if (cmd->sync.xfer_depth++ == 0) {
       *dst = (struct hk_sync_xfer_dst){
          .lo = lo,
@@ -4466,6 +4764,21 @@ static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                              bool compute)
 {
+   /* Compute work may write anything unless its caller says what it writes:
+    * a transfer with a known destination noted that range when it began. */
+   if (compute && !cmd->zclear.internal_depth &&
+       !(cmd->sync.xfer_depth && cmd->sync.xfer_dst.valid)) {
+      if (cmd->zclear.shader_depth && ptr == &cmd->current_cs.cs) {
+         hk_zclear_write_shader(cmd);
+      } else {
+         hk_zclear_write_all(cmd, ptr == &cmd->current_cs.pre_gfx
+                                     ? HK_ZCLEAR_STAT_ALL_PRE_GFX
+                                  : ptr == &cmd->current_cs.post_gfx
+                                     ? HK_ZCLEAR_STAT_ALL_POST_GFX
+                                     : HK_ZCLEAR_STAT_ALL_COMPUTE);
+      }
+   }
+
    /* Any recorded work may read an image with a deferred clear, or the
     * depth image of a pending store. */
    if (unlikely(cmd->state.deferred_clear_count) &&
@@ -4655,7 +4968,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
           hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
           hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S)
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S ||
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15C)
          hk_sync_note_xfer_write(cmd, *ptr);
    }
    return *ptr;

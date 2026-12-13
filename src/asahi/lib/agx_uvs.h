@@ -76,6 +76,8 @@ struct agx_unlinked_uvs_layout {
 };
 static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
 
+unsigned agx_nir_user_words(struct nir_shader *s);
+
 /* Supply the API's default Layer for drivers transporting it as a varying. */
 bool agx_nir_lower_default_layer(struct nir_shader *s);
 
@@ -123,7 +125,7 @@ void agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                              uint8_t sprite_coord_enable,
                              bool *generate_primitive_id);
 
-/* For a GPU where agx_chip_uses_shade_model_5() holds (HAL300 M5/M6 family),
+/* For a GPU where agx_chip_uses_shade_model_5() holds (M5 family),
  * rewrite the smooth perspective bindings of a table that
  * agx_link_varyings_vs_fs() linked into out from shade model 7 to 5.
  */

@@ -762,6 +762,10 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                    zls.z_format == AGX_ZLS_FORMAT_32F ? "z32f" : "z16",
                    zls.z_load ? 'L' : '-', zls.z_store ? 'S' : '-',
                    cs->cr.depth.meta ? 'c' : 'u');
+      /* The load above is recorded; the tiles start from a value the layer
+       * holds instead (struct hk_zclear_state). */
+      if (zls.z_load && hk_zclear_stream_starts(cs))
+         HK_FA_APPEND(" zstart=0x%x", cs->zclear.value);
    }
    if (cs->cr.stencil.buffer) {
       HK_FA_APPEND(" s=s8:%c%c:%c", zls.s_load ? 'L' : '-',
