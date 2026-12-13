@@ -2460,8 +2460,17 @@ static bool
 hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                     struct hk_device_memory *mem, uint64_t memory_offset_B)
 {
-   if (plane->ax03.enabled)
-      return hk_ax03_plane_bind(plane, mem, memory_offset_B);
+   if (plane->ax03.enabled) {
+      if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
+         return false;
+      if (!p_atomic_read(&mem->has_image_binding)) {
+         p_atomic_set(&mem->has_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
+      if (p_atomic_read(&dev->sparse_alias.active_objects))
+         hk_sparse_alias_note_direct_bind(dev, mem);
+      return true;
+   }
 
    if (plane->va) {
 #if 0
@@ -2491,6 +2500,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
+      if (p_atomic_read(&dev->sparse_alias.active_objects)) {
+         hk_sparse_alias_note_direct_bind(dev, mem);
       }
    }
 

@@ -1322,6 +1322,13 @@ hk_flush_bind(struct hk_bind_builder *b)
 
    util_dynarray_append(&b->binds, op);
 
+   /* Single-VA binding-only sparse buffers on soft-fault chips route both RW
+    * and RO accesses through the primary VA (hk_buffer_address_sparse_ro()),
+    * so the read-only shadow mapping is never addressed. Skip it to make that
+    * true by construction and halve the VM_BIND op count. */
+   if (b->buffer && hk_buffer_single_va_sparse(b->dev, b->buffer))
+      return VK_SUCCESS;
+
    /* Shadow a read-only mapping to the upper half */
    op.flags &= ~DRM_ASAHI_BIND_WRITE;
    op.addr = agx_rw_addr_to_ro(&b->dev->dev, op.addr);
@@ -1502,6 +1509,11 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 {
    VK_FROM_HANDLE(hk_buffer, buffer, bind->buffer);
 
+   bool deferred_alias_drop = false;
+   if (buffer->sparse_alias_tracked) {
+      hk_sparse_alias_bind_buffer(device, buffer, bind, &deferred_alias_drop);
+   }
+
    struct hk_bind_builder b =
       hk_bind_builder(device, &buffer->vk.base, buffer->va, buffer, NULL);
 
@@ -1515,7 +1527,17 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
                   bind->pBinds[i].size, bind->pBinds[i].memoryOffset);
    }
 
-   return hk_bind_builder_finish(&b);
+   VkResult result = hk_bind_builder_finish(&b);
+
+   if (buffer->sparse_alias_tracked) {
+      if (result == VK_SUCCESS) {
+         if (deferred_alias_drop)
+            hk_sparse_alias_commit_drop(device);
+      } else {
+         hk_sparse_alias_mark_overflow(device, deferred_alias_drop);
+      }
+   }
+   return result;
 }
 
 static VkResult

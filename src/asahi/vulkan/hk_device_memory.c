@@ -832,6 +832,9 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    hk_host_import_untrack(dev, mem);
    if (mem->alias_fd)
       hk_device_alias_put(dev, 1);
+   if (mem->sparse_direct_bind_counted ||
+       p_atomic_read(&dev->sparse_alias.bo_entries_live))
+      hk_sparse_alias_memory_free(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
