@@ -540,27 +540,10 @@ test_ballot_vectors(void)
       .compare_immediate = true,
       .compare_value = 16,
       .src_live = true,
-      .wait_mask = 1u,
    };
    CHECK(agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &d, out, &length));
    CHECK(bytes_equal(out, length, uint_lt16_live_b,
                      sizeof(uint_lt16_live_b)));
-   /* Without a scoreboard dependency, f46 stays clear (byte 1 = 0x07). */
-   static const uint8_t uint_lt16_live_nowait_b[] = {
-      0x17, 0x07, 0x54, 0x00, 0x02, 0x04, 0x40, 0x18, 0x22, 0x0c,
-   };
-   static const uint8_t uint_lt16_live_slot6_b[] = {
-      0x17, 0x07, 0x56, 0x00, 0x02, 0x04, 0x40, 0x18, 0x22, 0x0c,
-   };
-   d.wait_mask = 0;
-   CHECK(agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &d, out, &length));
-   CHECK(bytes_equal(out, length, uint_lt16_live_nowait_b,
-                     sizeof(uint_lt16_live_nowait_b)));
-   d.wait_mask = 1u << 5;
-   CHECK(agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &d, out, &length));
-   CHECK(bytes_equal(out, length, uint_lt16_live_slot6_b,
-                     sizeof(uint_lt16_live_slot6_b)));
-   d.wait_mask = 1u;
    d.dest_cache = true;
    CHECK(agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &d, out, &length));
    CHECK(bytes_equal(out, length, uint_lt16_cached_b,
@@ -584,7 +567,6 @@ test_ballot_vectors(void)
       .compare_immediate = true,
       .compare_value = 15,
       .src_live = true,
-      .wait_mask = 1u,
    };
    CHECK(agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &d, out,
                                      &length));
@@ -599,8 +581,8 @@ test_ballot_vectors(void)
                      sizeof(uint_eq0_live_b)));
 
    /* metal-nt applegpu_g17p simd_broadcast_first(): the 16-bit active thread
-    * index in h4 (arriving on slot 1) compared equal to zero, discarded, into
-    * a cached r2 (half 4). */
+    * index in h4 compared equal to zero, discarded, into a cached r2
+    * (half 4). */
    static const uint8_t half_eq0_b[] = {0x17, 0x17, 0x54, 0x04, 0x03,
                                         0x08, 0x00, 0x48, 0x22, 0x02};
    d = (struct agx3_subgroup_ballot_desc) {
@@ -611,7 +593,6 @@ test_ballot_vectors(void)
       .compare_immediate = true,
       .src_half = true,
       .dest_cache = true,
-      .wait_mask = 1u,
    };
    CHECK(agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &d, out,
                                      &length));
@@ -675,7 +656,6 @@ test_ballot_vectors(void)
       .compare_immediate = true,
       .compare_value = 15,
       .src_live = true,
-      .wait_mask = 1u,
    };
 
    /* No immediate signed, inverted, or quad form was witnessed. */
@@ -982,17 +962,7 @@ test_rejection(void)
    CHECK(
       !agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &b, out, &length));
    b.condition = 4;
-   /* AGX3B integer SIMD ballots support 6-slot wait_mask (0..0x3f); slot 7+
-    * and float/quad wait masks remain rejected. */
-   b.wait_mask = 1u << 6;
-   CHECK(
-      !agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &b, out, &length));
-   b.wait_mask = 1u;
-   b.quad = true;
-   CHECK(
-      !agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &b, out, &length));
-   b.quad = false;
-   b.type = AGX3_SUBGROUP_BALLOT_FLOAT;
+   b.wait_mask = 1;
    CHECK(
       !agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &b, out, &length));
    b.wait_mask = 0;

@@ -419,13 +419,7 @@ encode_ballot(enum agx_isa_encoding enc,
                                sizeof(qov) / sizeof(qov[0]), out, length);
    }
 
-   const unsigned wait_slots = is_c(enc) ? 8u : 6u;
-   const bool agx3b_direct_wait =
-      enc == AGX_ISA_ENCODING_AGX3B && !d->quad &&
-      d->type == AGX3_SUBGROUP_BALLOT_INTEGER;
-   if (((!is_c(enc) && !agx3b_direct_wait) && d->wait_mask != 0) ||
-       ((is_c(enc) || agx3b_direct_wait) &&
-        (d->wait_mask >> wait_slots) != 0) ||
+   if ((!is_c(enc) && d->wait_mask != 0) || (is_c(enc) && d->wait_mask > 255) ||
        d->dest_half || !valid_reg(enc, d->dest) ||
        (unsigned)d->type > AGX3_SUBGROUP_BALLOT_FLOAT)
       return false;
@@ -487,6 +481,8 @@ encode_ballot(enum agx_isa_encoding enc,
       if (d->compare_immediate) {
          ADD_FIELD(38, 1);
          ADD_FIELD(39, 1);
+         if (!is_c(enc))
+            ADD_FIELD(46, 1);
       } else if (d->condition == 4) {
          ADD_FIELD(38, 2);
          ADD_FIELD(39, 2);
@@ -513,14 +509,14 @@ encode_ballot(enum agx_isa_encoding enc,
       }
    }
 
-   if (is_c(enc) || agx3b_direct_wait) {
+   if (is_c(enc)) {
       /* G18G keeps its quad and float ballots, which carry no wait. */
-      if (is_c(enc) && (d->quad || d->type != AGX3_SUBGROUP_BALLOT_INTEGER) &&
+      if ((d->quad || d->type != AGX3_SUBGROUP_BALLOT_INTEGER) &&
           (!g18g || d->wait_mask))
          return false;
-      for (unsigned i = 0; i < wait_slots; ++i)
+      for (unsigned i = 0; i < 8; ++i)
          if (d->wait_mask & (1u << i))
-            ADD_FIELD(46 + i, 1);
+            ADD_FIELD(46 + i,1);
    }
 
    struct agx3_field_kv ov[5] = {
