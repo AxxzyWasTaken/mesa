@@ -410,6 +410,21 @@ struct hk_device {
       uint32_t next_size[HK_CMD_SLAB_COUNT];
    } vdm;
 
+   /* Active VkCommandPool count (atomic), used to bound per-pool idle caches
+    * when an application keeps many command pools alive at once. */
+   uint32_t num_cmd_pools;
+
+   /* Bounded device-wide cache of warm standalone hk_cmd_bo objects (mapped,
+    * zero-faulted, and retaining any VDM alias). Pools above their scaled
+    * local cache cap hand idle BOs here so multi-pool workloads reuse warm
+    * command memory without hoarding it per pool. */
+   struct {
+      bool ready;
+      simple_mtx_t lock;
+      struct list_head free_bos[HK_CMD_BO_TYPE_COUNT];
+      uint32_t num_free_bos[HK_CMD_BO_TYPE_COUNT];
+   } cmd_bos;
+
    bool cmd_pending_ready;
    /* Number of queues currently linked into cmd_pending_queues. */
    int cmd_pending_active;

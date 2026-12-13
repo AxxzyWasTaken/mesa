@@ -1219,9 +1219,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.enabled_features.descriptorBufferCaptureReplay;
 
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
-    * vkFreeMemory, so include their bytes across every logical device. */
+    * vkFreeMemory, and driver-internal live BOs consume the same heap, so
+    * include both across every logical device. */
    assert(pdev->mem_heap_count == 1);
    dev->dev.bo_cache.size_counter = pdev->mem_heaps[0].cached;
+   dev->dev.live_bo_size_counter = pdev->mem_heaps[0].internal;
    bool succ = agx_open_device(NULL, &dev->dev);
    drmFreeDevice(&drm_device);
    if (!succ) {
@@ -1444,6 +1446,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_cmd_pending_init(dev);
    hk_query_stamps_init(dev);
    hk_events_init(dev);
+   hk_device_init_cmd_bos(dev);
    simple_mtx_init(&dev->vdm.lock, mtx_plain);
    for (unsigned class = 0; class < HK_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev->vdm.slabs[class]);
@@ -1594,6 +1597,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->cmd_pending_lock);
    hk_events_finish(dev);
    hk_query_stamps_finish(dev);
+   hk_device_finish_cmd_bos(dev);
    hk_device_finish_vdm_slabs(dev);
    simple_mtx_destroy(&dev->vdm.lock);
 

@@ -318,6 +318,10 @@ struct agx_device {
       uint32_t next_unadvised;
    } bo_cache;
 
+   /* Optional frontend-wide counter of live (published, non-imported) BO
+    * bytes, shared by logical devices for VK_EXT_memory_budget accounting. */
+   p_atomic_uint64_t *live_bo_size_counter;
+
    struct agxdecode_ctx *agxdecode;
 
    /* Prepacked USC Sampler word to bind the txf sampler, used for

@@ -187,6 +187,12 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
    if (bo->prime_fd != -1)
       close(bo->prime_fd);
 
+   if (bo->live_counted) {
+      bo->live_counted = false;
+      if (dev->live_bo_size_counter)
+         p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+   }
+
    /* Reset the handle. This has to happen before the GEM close to avoid a race.
     */
    memset(bo, 0, sizeof(*bo));

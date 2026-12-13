@@ -43,6 +43,7 @@ struct hk_heap_usage {
    dev_t render_dev;
    unsigned refcount;
    uint64_t used[3];
+   p_atomic_uint64_t internal[3];
    p_atomic_uint64_t cached[3];
 };
 
@@ -50,9 +51,25 @@ struct hk_memory_heap {
    uint64_t size, allocation_limit;
    /* Point into the physical device's hk_heap_usage. */
    uint64_t *used;
+   p_atomic_uint64_t *internal;
    p_atomic_uint64_t *cached;
    VkMemoryHeapFlags flags;
 };
+
+static inline uint64_t
+hk_heap_internal(const struct hk_memory_heap *heap)
+{
+   return heap->internal ? p_atomic_read(&heap->internal->value) : 0;
+}
+
+/* The legacy app limit can be smaller than the advertised heap. Only the
+ * physical heap capacity is shared with driver allocations.
+ */
+static inline uint64_t
+hk_heap_app_limit(const struct hk_memory_heap *heap, uint64_t internal)
+{
+   return MIN2(heap->allocation_limit, heap->size - MIN2(heap->size, internal));
+}
 
 struct hk_physical_device {
    struct vk_physical_device vk;

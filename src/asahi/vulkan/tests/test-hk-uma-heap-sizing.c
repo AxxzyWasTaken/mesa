@@ -292,6 +292,7 @@ init_mock_pdev(struct hk_physical_device *pdev, struct hk_instance *instance,
    pdev->mem_heap_count = 1;
    pdev->mem_heaps[0] = (struct hk_memory_heap){
       .used = &usage->used[0],
+      .internal = &usage->internal[0],
       .cached = &usage->cached[0],
       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
    };
@@ -447,6 +448,65 @@ test_memory_budget_multi_pdev(void)
    assert(budget_sysmem.heapBudget[0] == 1);
    for (unsigned i = 1; i < VK_MAX_MEMORY_HEAPS; ++i)
       assert(budget_sysmem.heapBudget[i] == 0);
+
+   /* Driver-internal live BOs count in heapUsage alongside VkDeviceMemory
+    * allocations, while idle BO-cache entries only reduce heapBudget. */
+   fake_meminfo_ok = true;
+   fake_total_ram_B = GIB(64);
+   fake_avail_ram_B = GIB(48);
+   usage_a.used[0] = GIB(2);
+   p_atomic_set(&usage_a.internal[0].value, MIB(512));
+   p_atomic_set(&usage_a.cached[0].value, MIB(256));
+   {
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_int = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+      };
+      VkPhysicalDeviceMemoryProperties2 props_int = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+         .pNext = &budget_int,
+      };
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapUsage[0] == GIB(2) + MIB(512));
+      assert(budget_int.heapBudget[0] >= budget_int.heapUsage[0]);
+
+      /* Imported / re-imported app memory adds to used without disturbing
+       * internal bytes. */
+      usage_a.used[0] = GIB(3);
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapUsage[0] == GIB(3) + MIB(512));
+
+      /* Freeing the internal BOs drops heapUsage back to app allocations. */
+      p_atomic_set(&usage_a.internal[0].value, 0);
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapUsage[0] == GIB(3));
+
+      /* The legacy limit applies to the app alone. Internal allocations
+       * must leave the same headroom when the app limit binds.
+       */
+      pdev_a.mem_heaps[0].allocation_limit = GIB(4);
+      for (unsigned i = 0; i < 2; i++) {
+         uint64_t internal = i * MIB(512);
+         p_atomic_set(&usage_a.internal[0].value, internal);
+         for (unsigned app = 3; app <= 4; app++) {
+            usage_a.used[0] = GIB(app);
+            hk_GetPhysicalDeviceMemoryProperties2(
+               hk_physical_device_to_handle(&pdev_a), &props_int);
+            assert(budget_int.heapUsage[0] == GIB(app) + internal);
+            assert(budget_int.heapBudget[0] == GIB(4) + internal);
+            assert(budget_int.heapBudget[0] - budget_int.heapUsage[0] ==
+                   GIB(4 - app));
+         }
+      }
+
+      /* The advertised heap size remains an absolute budget ceiling. */
+      pdev_a.mem_heaps[0].size = GIB(4);
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapBudget[0] == GIB(4));
+   }
 
    simple_mtx_destroy(&pdev_a.budget_sample.lock);
    simple_mtx_destroy(&pdev_b.budget_sample.lock);

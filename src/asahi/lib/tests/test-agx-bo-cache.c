@@ -1494,6 +1494,78 @@ test_va_free_unbind_leak_and_guards(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_live_bo_size_counter_lifecycle(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+
+   p_atomic_uint64_t live_counter = {0};
+   p_atomic_uint64_t cached_counter = {0};
+   dev.live_bo_size_counter = &live_counter;
+   dev.bo_cache.size_counter = &cached_counter;
+
+   const size_t sz = 64 * 1024;
+
+   /* Internal BO increments live_bo_size_counter and transfers to cached on
+    * unreference without double-counting. */
+   struct agx_bo *bo1 = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "internal");
+   assert(bo1 && bo1->live_counted);
+   const uint32_t h1 = bo1->handle;
+   assert(p_atomic_read(&live_counter.value) == sz);
+   assert(p_atomic_read(&cached_counter.value) == 0);
+
+   agx_bo_unreference(&dev, bo1);
+   assert(p_atomic_read(&live_counter.value) == 0);
+   assert(p_atomic_read(&cached_counter.value) == sz);
+
+   /* AGX_BO_UNCOUNTED reuses the cached BO without counting in live, and leaves
+    * bo->flags clean so subsequent internal allocations reuse it too. */
+   struct agx_bo *app = agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_UNCOUNTED,
+                                      "app");
+   assert(app && app->handle == h1 && !app->live_counted);
+   assert(!(app->flags & AGX_BO_UNCOUNTED));
+   assert(p_atomic_read(&live_counter.value) == 0);
+   assert(p_atomic_read(&cached_counter.value) == 0);
+
+   agx_bo_unreference(&dev, app);
+   assert(p_atomic_read(&live_counter.value) == 0);
+   assert(p_atomic_read(&cached_counter.value) == sz);
+
+   struct agx_bo *bo2 = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "internal2");
+   assert(bo2 && bo2->handle == h1 && bo2->live_counted);
+   assert(p_atomic_read(&live_counter.value) == sz);
+   assert(p_atomic_read(&cached_counter.value) == 0);
+
+   /* Direct agx_bo_free() (as on agx_create_fixed_bo() bind failure) must also
+    * decrement live_bo_size_counter rather than leaking it. */
+   simple_mtx_lock(&dev.bo_map_lock);
+   agx_bo_free(&dev, bo2);
+   simple_mtx_unlock(&dev.bo_map_lock);
+   assert(p_atomic_read(&live_counter.value) == 0);
+   assert(p_atomic_read(&cached_counter.value) == 0);
+
+   /* A second device on the same node shares the counters. Tearing it
+    * down must leave the first device's live allocation accounted for.
+    */
+   struct agx_device other;
+   init_mock_device(&other);
+   other.live_bo_size_counter = &live_counter;
+   other.bo_cache.size_counter = &cached_counter;
+   struct agx_bo *a = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "first");
+   struct agx_bo *b = agx_bo_create(&other, sz, AIL_PAGESIZE, 0, "second");
+   assert(a && b);
+   assert(p_atomic_read(&live_counter.value) == 2 * sz);
+   agx_bo_unreference(&other, b);
+   finish_mock_device(&other);
+   assert(p_atomic_read(&live_counter.value) == sz);
+   assert(p_atomic_read(&cached_counter.value) == 0);
+   agx_bo_unreference(&dev, a);
+   finish_mock_device(&dev);
+   assert(p_atomic_read(&live_counter.value) == 0);
+   assert(p_atomic_read(&cached_counter.value) == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1557,6 +1629,7 @@ main(int argc, char **argv)
    test_va_align_and_fixed_guards();
    test_va_uninitialized_heap_and_flags();
    test_va_free_unbind_leak_and_guards();
+   test_live_bo_size_counter_lifecycle();
 
    printf("agx bo cache: ok\n");
    return 0;
