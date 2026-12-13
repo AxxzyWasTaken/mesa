@@ -1258,6 +1258,104 @@ check_position_fetch(const struct hk_m5_rt_hw_config *hw, bool candidate)
    return true;
 }
 
+static bool
+check_shared_sw_array(bool single_proceed)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  single_proceed
+                                                     ? "m5_rq_shared_sw_array"
+                                                     : "m5_rq_interleaved_sw_array");
+   b.shader->info.workgroup_size[0] = 48;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   const unsigned count = single_proceed ? 48u : 4u;
+   nir_variable *arr = nir_local_variable_create(
+      b.impl, glsl_array_type(glsl_uint64_t_type(), count, 0), "rqs");
+   arr->data.ray_query = true;
+   b.shader->info.ray_queries++;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *idx = nir_umod_imm(&b, gid, count);
+   nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+
+   nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 0x1);
+   nir_loop *init_loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_break_if(&b, nir_uge_imm(&b, i, count));
+      nir_def *q = &nir_build_deref_array(&b, nir_build_deref_var(&b, arr), i)->def;
+      init(&b, q, as);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 0x1);
+   }
+   nir_pop_loop(&b, init_loop);
+
+   nir_def *hit = nir_imm_int(&b, 0);
+   if (single_proceed) {
+      nir_variable *res = nir_local_variable_create(b.impl, glsl_uint_type(), "res");
+      nir_store_var(&b, res, nir_imm_int(&b, 0), 0x1);
+      nir_loop *ploop = nir_push_loop(&b);
+      {
+         nir_def *q = &nir_build_deref_array(&b, nir_build_deref_var(&b, arr), idx)->def;
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+         nir_store_var(&b, res, nir_imm_int(&b, 1), 0x1);
+      }
+      nir_pop_loop(&b, ploop);
+      hit = nir_load_var(&b, res);
+   } else {
+      nir_def *q0 = &nir_build_deref_array(&b, nir_build_deref_var(&b, arr), idx)->def;
+      nir_def *idx2 = nir_umod_imm(&b, nir_iadd_imm(&b, idx, 1), count);
+      nir_def *q1 = &nir_build_deref_array(&b, nir_build_deref_var(&b, arr), idx2)->def;
+      nir_def *p0 = nir_b2i32(&b, nir_rq_proceed(&b, 1, q0));
+      nir_def *p1 = nir_b2i32(&b, nir_rq_proceed(&b, 1, q1));
+      hit = nir_iadd(&b, p0, p1);
+   }
+
+   nir_store_global(&b, hit, nir_imm_int64(&b, 0x200000000ull),
+                    .align_mul = 4, .write_mask = 0x1);
+   nir_validate_shader(b.shader, "shared sw array built");
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, NULL));
+   nir_validate_shader(b.shader, "shared sw array lowered");
+
+   bool saw_stack = false, saw_2d_stack = false;
+   nir_foreach_function_temp_variable(v, b.impl) {
+      if (v->name && strstr(v->name, "_stack")) {
+         saw_stack = true;
+         if (glsl_type_is_array(v->type) &&
+             glsl_type_is_array(glsl_get_array_element(v->type)))
+            saw_2d_stack = true;
+      }
+   }
+   CHECK(saw_stack);
+   if (single_proceed) {
+      CHECK(!saw_2d_stack);
+      b.shader->info.ray_queries = 0;
+      struct agx_shader_key key = {
+         .has_scratch = true,
+         .max_scratch_B = 4096u,
+      };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
+      struct agx_shader_part out = {0};
+      if (!agx_compile_shader_nir(b.shader, &key, &out)) {
+         const char *why = agx_last_compile_refusal();
+         fprintf(stderr, "shared sw array G18G compile refused: %s\n",
+                 why ? why : "(no reason)");
+         return false;
+      }
+      CHECK(out.info.scratch_size <= 4096u);
+      free(out.binary);
+   } else {
+      CHECK(saw_2d_stack);
+   }
+
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -1313,6 +1411,8 @@ main(void)
              check_position_fetch(NULL, true) &&
              check_position_fetch(&hw, false) &&
              check_position_fetch(&hw, true) &&
+             check_shared_sw_array(true) &&
+             check_shared_sw_array(false) &&
              check_callback("tri", hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
              check_callback("nop", hk_m5_rt_build_nop_program(&rt));

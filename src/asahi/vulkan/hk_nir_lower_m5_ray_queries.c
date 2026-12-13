@@ -219,6 +219,7 @@ struct m5_rq_vars {
    rq_variable *leaf_records;
    rq_variable *leaf_aabbs;
    rq_variable *stack;
+   rq_variable *sw_started;
 
    /* Static per-query usage flags derived before lowering. */
    struct m5_rq_site site;
@@ -257,10 +258,12 @@ init_hit_vars(void *ctx, nir_shader *shader, unsigned n, const char *base,
 
 static struct m5_rq_vars *
 create_rq_vars(void *ctx, nir_shader *shader, nir_variable *query, bool use_hw,
-               const struct m5_rq_site *site, bool needs_sw, bool eager_launch)
+               const struct m5_rq_site *site, bool needs_sw, bool eager_launch,
+               bool shared_sw)
 {
    struct m5_rq_vars *vars = rzalloc(ctx, struct m5_rq_vars);
    unsigned n = glsl_type_is_array(query->type) ? glsl_get_length(query->type) : 1;
+   unsigned sw_n = shared_sw ? 1u : n;
    const char *name = query->name ? query->name : "rq";
    const struct glsl_type *vec3 = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
    const struct glsl_type *u32 = glsl_uint_type();
@@ -282,26 +285,30 @@ create_rq_vars(void *ctx, nir_shader *shader, nir_variable *query, bool use_hw,
    init_hit_vars(ctx, shader, n, ralloc_asprintf(ctx, "%s_closest", name),
                  &vars->closest);
    if (needs_candidates || needs_sw) {
-      init_hit_vars(ctx, shader, n, ralloc_asprintf(ctx, "%s_candidate", name),
+      init_hit_vars(ctx, shader, sw_n, ralloc_asprintf(ctx, "%s_candidate", name),
                     &vars->candidate);
    }
 
    if (needs_sw) {
-      vars->base = rq_variable_create(ctx, shader, n, u64, name, "_base");
-      vars->trav_origin = rq_variable_create(ctx, shader, n, vec3, name, "_trav_origin");
+      if (shared_sw) {
+         vars->sw_started =
+            rq_variable_create(ctx, shader, n, glsl_bool_type(), name, "_sw_started");
+      }
+      vars->base = rq_variable_create(ctx, shader, sw_n, u64, name, "_base");
+      vars->trav_origin = rq_variable_create(ctx, shader, sw_n, vec3, name, "_trav_origin");
       vars->trav_direction =
-         rq_variable_create(ctx, shader, n, vec3, name, "_trav_direction");
-      vars->instance = rq_variable_create(ctx, shader, n, u64, name, "_instance");
+         rq_variable_create(ctx, shader, sw_n, vec3, name, "_trav_direction");
+      vars->instance = rq_variable_create(ctx, shader, sw_n, u64, name, "_instance");
       vars->instance_flags =
-         rq_variable_create(ctx, shader, n, u32, name, "_instance_flags");
-      vars->pending = rq_variable_create(ctx, shader, n, u32, name, "_pending");
-      vars->sp = rq_variable_create(ctx, shader, n, u32, name, "_sp");
-      vars->blas_sp = rq_variable_create(ctx, shader, n, u32, name, "_blas_sp");
-      vars->leaf_mask = rq_variable_create(ctx, shader, n, u32, name, "_leaf_mask");
-      vars->leaf_records = rq_variable_create(ctx, shader, n, u64, name, "_leaf_records");
+         rq_variable_create(ctx, shader, sw_n, u32, name, "_instance_flags");
+      vars->pending = rq_variable_create(ctx, shader, sw_n, u32, name, "_pending");
+      vars->sp = rq_variable_create(ctx, shader, sw_n, u32, name, "_sp");
+      vars->blas_sp = rq_variable_create(ctx, shader, sw_n, u32, name, "_blas_sp");
+      vars->leaf_mask = rq_variable_create(ctx, shader, sw_n, u32, name, "_leaf_mask");
+      vars->leaf_records = rq_variable_create(ctx, shader, sw_n, u64, name, "_leaf_records");
       vars->leaf_aabbs =
-         rq_variable_create(ctx, shader, n, glsl_bool_type(), name, "_leaf_aabbs");
-      vars->stack = rq_variable_create(ctx, shader, n,
+         rq_variable_create(ctx, shader, sw_n, glsl_bool_type(), name, "_leaf_aabbs");
+      vars->stack = rq_variable_create(ctx, shader, sw_n,
                                        glsl_array_type(u64, M5_STACK_ENTRIES, 0),
                                        name, "_stack");
    }
@@ -1774,6 +1781,24 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
             }
          }
       } else {
+         if (vars->sw_started) {
+            nir_push_if(b, nir_inot(b, rq_load(b, index, vars->sw_started)));
+            {
+               rq_store(b, index, vars->sw_started, nir_imm_true(b));
+               rq_store(b, index, vars->base, rq_load(b, index, vars->root));
+               rq_store(b, index, vars->trav_origin,
+                        rq_load(b, index, vars->origin));
+               rq_store(b, index, vars->trav_direction,
+                        rq_load(b, index, vars->direction));
+               rq_store(b, index, vars->instance, nir_imm_int64(b, 0));
+               rq_store(b, index, vars->instance_flags, nir_imm_int(b, 0));
+               rq_store(b, index, vars->pending, nir_imm_int(b, M5_ROOT_SLOT));
+               rq_store(b, index, vars->sp, nir_imm_int(b, 0));
+               rq_store(b, index, vars->blas_sp, nir_imm_int(b, M5_NONE));
+               rq_store(b, index, vars->leaf_mask, nir_imm_int(b, 0));
+            }
+            nir_pop_if(b, NULL);
+         }
          m5_sw_proceed(b, &p);
       }
    }
@@ -1801,22 +1826,26 @@ lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    rq_store(b, index, vars->closest.t, instr->src[7].ssa);
    rq_store(b, index, vars->closest.instance, nir_imm_int64(b, 0));
    undef_hit_payload(b, index, &vars->closest, false);
-   if (vars->candidate.kind) {
+   if (vars->candidate.kind && !vars->sw_started) {
       rq_store(b, index, vars->candidate.kind, nir_imm_int(b, M5_HIT_NONE));
       rq_store(b, index, vars->candidate.instance, nir_imm_int64(b, 0));
       undef_hit_payload(b, index, &vars->candidate, true);
    }
 
    if (vars->needs_sw) {
-      rq_store(b, index, vars->base, as);
-      rq_store(b, index, vars->trav_origin, instr->src[4].ssa);
-      rq_store(b, index, vars->trav_direction, instr->src[6].ssa);
-      rq_store(b, index, vars->instance, nir_imm_int64(b, 0));
-      rq_store(b, index, vars->instance_flags, nir_imm_int(b, 0));
-      rq_store(b, index, vars->pending, nir_imm_int(b, M5_ROOT_SLOT));
-      rq_store(b, index, vars->sp, nir_imm_int(b, 0));
-      rq_store(b, index, vars->blas_sp, nir_imm_int(b, M5_NONE));
-      rq_store(b, index, vars->leaf_mask, nir_imm_int(b, 0));
+      if (vars->sw_started) {
+         rq_store(b, index, vars->sw_started, nir_imm_false(b));
+      } else {
+         rq_store(b, index, vars->base, as);
+         rq_store(b, index, vars->trav_origin, instr->src[4].ssa);
+         rq_store(b, index, vars->trav_direction, instr->src[6].ssa);
+         rq_store(b, index, vars->instance, nir_imm_int64(b, 0));
+         rq_store(b, index, vars->instance_flags, nir_imm_int(b, 0));
+         rq_store(b, index, vars->pending, nir_imm_int(b, M5_ROOT_SLOT));
+         rq_store(b, index, vars->sp, nir_imm_int(b, 0));
+         rq_store(b, index, vars->blas_sp, nir_imm_int(b, M5_NONE));
+         rq_store(b, index, vars->leaf_mask, nir_imm_int(b, 0));
+      }
    }
 
    /* An empty structure has a zero readiness word: it reports no hit. */
@@ -2763,6 +2792,79 @@ m5_rq_site_for_instr(struct hash_table *site_ht, nir_intrinsic_instr *intr,
    return s;
 }
 
+static bool
+m5_block_inside_cf_node(const nir_block *block, const nir_cf_node *node)
+{
+   for (const nir_cf_node *p = &block->cf_node; p; p = p->parent) {
+      if (p == node)
+         return true;
+   }
+   return false;
+}
+
+static bool
+m5_single_proceed_index(nir_shader *shader, nir_variable *var)
+{
+   nir_intrinsic_instr *proceed = NULL;
+   nir_def *proceed_index = NULL;
+   unsigned func_count = 0;
+
+   nir_foreach_function_impl(impl, shader) {
+      if (++func_count > 1)
+         return false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_proceed)
+               continue;
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (nir_deref_instr_get_variable(deref) != var)
+               continue;
+            if (proceed || deref->deref_type != nir_deref_type_array ||
+                nir_deref_instr_parent(deref)->deref_type != nir_deref_type_var)
+               return false;
+            proceed = intr;
+            proceed_index = deref->arr.index.ssa;
+         }
+      }
+   }
+   if (!proceed)
+      return true;
+
+   const nir_block *idx_block = nir_def_instr(proceed_index)->block;
+   for (const nir_cf_node *p = proceed->instr.block->cf_node.parent; p;
+        p = p->parent) {
+      if (p->type == nir_cf_node_loop &&
+          m5_block_inside_cf_node(idx_block, p))
+         return false;
+   }
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_confirm_intersection &&
+                intr->intrinsic != nir_intrinsic_rq_generate_intersection &&
+                !(intr->intrinsic == nir_intrinsic_rq_load &&
+                  !nir_intrinsic_committed(intr)))
+               continue;
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (nir_deref_instr_get_variable(deref) != var)
+               continue;
+            if (deref->deref_type != nir_deref_type_array ||
+                nir_deref_instr_parent(deref)->deref_type != nir_deref_type_var ||
+                deref->arr.index.ssa != proceed_index)
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
 static void
 add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
           bool use_hw, bool hw_overlap, unsigned *next_qid)
@@ -2778,10 +2880,15 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
    bool needs_sw = !use_hw || hw_overlap;
    bool eager_launch =
       use_hw && !needs_sw && u.num_inits > 0 && u.all_inits_eager;
+   const unsigned n =
+      glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
+   const bool shared_sw =
+      needs_sw && !use_hw && n > 1 && m5_single_proceed_index(shader, var);
    if (needs_sw)
       site.committed_c0_t = true;
    struct m5_rq_vars *vars =
-      create_rq_vars(ht, shader, var, use_hw, &site, needs_sw, eager_launch);
+      create_rq_vars(ht, shader, var, use_hw, &site, needs_sw, eager_launch,
+                     shared_sw);
    vars->qid = ++(*next_qid);
    _mesa_hash_table_insert(ht, var, vars);
 }
