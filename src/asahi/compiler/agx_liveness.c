@@ -44,6 +44,248 @@ liveness_ins_update_dense(BITSET_WORD *live, agx_instr *I)
    }
 }
 
+/* Operand lists per SSA value, built by counting sort. */
+struct value_lists {
+   uint32_t *off; /* [alloc + 1] */
+   uint32_t *blk;
+};
+
+static bool
+value_lists_build(struct value_lists *l, const struct util_dynarray *pairs,
+                  unsigned alloc)
+{
+   const unsigned n = util_dynarray_num_elements(pairs, uint32_t) / 2;
+   const uint32_t *p = pairs->data;
+   l->off = calloc(alloc + 1, sizeof(uint32_t));
+   l->blk = malloc(MAX2(n, 1) * sizeof(uint32_t));
+   uint32_t *fill = malloc((alloc + 1) * sizeof(uint32_t));
+   if (!l->off || !l->blk || !fill) {
+      free(fill);
+      return false;
+   }
+   for (unsigned i = 0; i < n; ++i)
+      l->off[p[2 * i] + 1]++;
+   for (unsigned v = 0; v < alloc; ++v)
+      l->off[v + 1] += l->off[v];
+   memcpy(fill, l->off, (alloc + 1) * sizeof(uint32_t));
+   for (unsigned i = 0; i < n; ++i)
+      l->blk[fill[p[2 * i]]++] = p[2 * i + 1];
+   free(fill);
+   return true;
+}
+
+/* Sets bit v of a sparse set that only ever receives increasing bits: the
+ * last node takes it unless v starts a new one. */
+static inline void
+set_increasing(struct u_sparse_bitset *s, struct u_sparse_bitset_node **last,
+               unsigned v)
+{
+   const unsigned offset = v & U_SPARSE_BITSET_OFFSET_MASK;
+   if (unlikely(!*last || (*last)->offset != offset))
+      *last = _u_sparse_bitset_get_or_add_node(s, offset);
+   BITSET_SET((*last)->vals, v & U_SPARSE_BITSET_BIT_INDEX_MASK);
+}
+
+/* Large CFGs (blocks x SSA words past the dense slab cap): solve the same
+ * equations as the dense path, live_in = gen + (live_out - kill) and
+ * live_out(P) += live_in(B) - phi defs(B) + phi sources(B, P), one value at
+ * a time by walking backwards from its uses until its kills (path
+ * exploration). Taking the values in increasing order makes membership a
+ * per-block stamp and lets each live set grow at its last node, so the cost
+ * follows the size of the live sets instead of blocks x SSA values per
+ * worklist visit (the sparse loop below rebuilds a dense copy of the whole
+ * SSA space each time it visits a block, and larp's big compute shaders run
+ * ~15k blocks of a few instructions each).
+ */
+static bool
+agx_compute_liveness_paths(agx_context *ctx)
+{
+   const unsigned nb = ctx->num_blocks, alloc = ctx->alloc;
+   enum { NONE, GEN, KILL } *state = calloc(alloc, sizeof(*state));
+   agx_block **by_index = calloc(nb, sizeof(agx_block *));
+   struct u_sparse_bitset_node **last_in = calloc(nb, sizeof(void *));
+   struct u_sparse_bitset_node **last_out = calloc(nb, sizeof(void *));
+   /* Per block, v + 1 when the value being solved is in its live-in or
+    * live-out set, killed by it, or one of its phis. */
+   struct {
+      uint32_t in, out, kill, phi;
+   } *stamp_of = calloc(nb, sizeof(*stamp_of));
+   /* Predecessor indices, flat: those of block b at pred_blk[pred_off[b]]. */
+   uint32_t *pred_off = calloc(nb + 1, sizeof(uint32_t));
+   uint32_t *pred_blk = NULL;
+   /* (value, block) pairs: gen, kill, phi def, and phi source edges (the
+    * predecessor whose live_out gets the value). */
+   struct util_dynarray pairs[4] = {UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT,
+                                    UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT};
+   struct value_lists lists[4] = {{0}};
+   struct util_dynarray touched = UTIL_DYNARRAY_INIT;
+   struct util_dynarray stack = UTIL_DYNARRAY_INIT;
+   bool ok = state && by_index && last_in && last_out && stamp_of && pred_off;
+   if (!ok)
+      goto out;
+
+   agx_foreach_block(ctx, block) {
+      pred_off[block->index + 1] =
+         util_dynarray_num_elements(&block->predecessors, agx_block *);
+   }
+   for (unsigned b = 0; b < nb; ++b)
+      pred_off[b + 1] += pred_off[b];
+   pred_blk = malloc(MAX2(pred_off[nb], 1) * sizeof(uint32_t));
+   if (!pred_blk) {
+      ok = false;
+      goto out;
+   }
+   agx_foreach_block(ctx, block) {
+      uint32_t *p = pred_blk + pred_off[block->index];
+      agx_foreach_predecessor(block, pred)
+         *(p++) = (*pred)->index;
+   }
+
+#define PAIR(list, v, b)                                                       \
+   do {                                                                        \
+      util_dynarray_append_typed(&pairs[list], uint32_t, (v));               \
+      util_dynarray_append_typed(&pairs[list], uint32_t, (b));               \
+   } while (0)
+
+   /* Per block: gen and kill from the same backwards walk as the dense path's
+    * gen/kill, phi defs, and phi sources per incoming edge. */
+   agx_foreach_block(ctx, block) {
+      const unsigned b = block->index;
+      by_index[b] = block;
+      u_sparse_bitset_free(&block->live_in);
+      u_sparse_bitset_free(&block->live_out);
+      u_sparse_bitset_init(&block->live_in, alloc, block);
+      u_sparse_bitset_init(&block->live_out, alloc, block);
+
+      agx_foreach_instr_in_block_rev(block, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            if (state[v] == NONE)
+               util_dynarray_append_typed(&touched, uint32_t, v);
+            state[v] = KILL;
+         }
+         agx_foreach_ssa_src(I, s) {
+            const unsigned v = I->src[s].value;
+            if (state[v] == NONE)
+               util_dynarray_append_typed(&touched, uint32_t, v);
+            state[v] = GEN;
+         }
+      }
+      util_dynarray_foreach(&touched, uint32_t, v) {
+         PAIR(state[*v] == GEN ? 0 : 1, *v, b);
+         state[*v] = NONE;
+      }
+      util_dynarray_clear(&touched);
+
+      agx_foreach_phi_in_block(block, phi) {
+         assert(phi->dest[0].type == AGX_INDEX_NORMAL);
+         PAIR(2, phi->dest[0].value, b);
+      }
+
+      unsigned pred_idx = 0;
+      agx_foreach_predecessor(block, pred) {
+         agx_foreach_phi_in_block(block, phi) {
+            agx_index operand = phi->src[pred_idx];
+            if (operand.type == AGX_INDEX_NORMAL) {
+               PAIR(3, operand.value, (*pred)->index);
+               phi->src[pred_idx].kill = false;
+            }
+         }
+         pred_idx++;
+      }
+   }
+#undef PAIR
+
+   for (unsigned l = 0; l < 4; ++l)
+      ok &= value_lists_build(&lists[l], &pairs[l], alloc);
+   if (!ok)
+      goto out;
+
+   /* Stack entries: block index * 2 + (1 for a live_out request, 0 for a
+    * live_in request). */
+   for (unsigned v = 0; v < alloc; ++v) {
+      const uint32_t stamp = v + 1;
+      for (uint32_t e = lists[1].off[v]; e < lists[1].off[v + 1]; ++e)
+         stamp_of[lists[1].blk[e]].kill = stamp;
+      for (uint32_t e = lists[2].off[v]; e < lists[2].off[v + 1]; ++e)
+         stamp_of[lists[2].blk[e]].phi = stamp;
+      for (uint32_t e = lists[0].off[v]; e < lists[0].off[v + 1]; ++e)
+         util_dynarray_append_typed(&stack, uint32_t, lists[0].blk[e] * 2);
+      for (uint32_t e = lists[3].off[v]; e < lists[3].off[v + 1]; ++e)
+         util_dynarray_append_typed(&stack, uint32_t, lists[3].blk[e] * 2 + 1);
+
+      while (util_dynarray_num_elements(&stack, uint32_t)) {
+         const uint32_t ent = util_dynarray_pop(&stack, uint32_t);
+         const unsigned b = ent >> 1;
+
+         if (ent & 1) {
+            if (stamp_of[b].out == stamp)
+               continue;
+            stamp_of[b].out = stamp;
+            set_increasing(&by_index[b]->live_out, &last_out[b], v);
+            if (stamp_of[b].kill == stamp)
+               continue;
+         }
+
+         if (stamp_of[b].in == stamp)
+            continue;
+         stamp_of[b].in = stamp;
+         set_increasing(&by_index[b]->live_in, &last_in[b], v);
+         if (stamp_of[b].phi == stamp)
+            continue;
+         for (uint32_t e = pred_off[b]; e < pred_off[b + 1]; ++e)
+            util_dynarray_append_typed(&stack, uint32_t, pred_blk[e] * 2 + 1);
+      }
+   }
+
+   /* Mark the last uses: the dense path's backwards walk from live_out, with
+    * the values this block touched tracked locally. */
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block_rev(block, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            if (state[v] == NONE)
+               util_dynarray_append_typed(&touched, uint32_t, v);
+            state[v] = KILL;
+         }
+         agx_foreach_ssa_src(I, s) {
+            const unsigned v = I->src[s].value;
+            const bool live = state[v] == NONE
+                                 ? u_sparse_bitset_test(&block->live_out, v)
+                                 : state[v] == GEN;
+            I->src[s].kill = !live;
+            if (state[v] == NONE)
+               util_dynarray_append_typed(&touched, uint32_t, v);
+            state[v] = GEN;
+         }
+      }
+      util_dynarray_foreach(&touched, uint32_t, v)
+         state[*v] = NONE;
+      util_dynarray_clear(&touched);
+   }
+
+out:
+   for (unsigned l = 0; l < 4; ++l) {
+      free(lists[l].off);
+      free(lists[l].blk);
+      util_dynarray_fini(&pairs[l]);
+   }
+   util_dynarray_fini(&stack);
+   util_dynarray_fini(&touched);
+   free(pred_blk);
+   free(pred_off);
+   free(stamp_of);
+   free(last_out);
+   free(last_in);
+   free(by_index);
+   free(state);
+   return ok;
+}
+
 /* Globally, liveness analysis uses a fixed-point algorithm based on a
  * worklist. We initialize a work list with the exit block. We iterate the work
  * list to compute live_in from live_out for each block on the work list,
@@ -91,8 +333,7 @@ agx_compute_liveness(agx_context *ctx)
     * backwards pass per block to mark src.kill and populate sparse live sets.
     */
    const unsigned words = BITSET_WORDS(ctx->alloc);
-   if (ctx->num_blocks > 0 && ctx->alloc > 0 &&
-       (uint64_t)ctx->num_blocks * words <= 1048576) {
+   if (ctx->num_blocks > 0 && ctx->alloc > 0) {
       bool valid_indices = true;
       bool stack_seen[64];
       bool *seen = ctx->num_blocks <= ARRAY_SIZE(stack_seen)
@@ -111,6 +352,13 @@ agx_compute_liveness(agx_context *ctx)
          if (seen != stack_seen)
             free(seen);
       } else {
+         valid_indices = false;
+      }
+
+      if (valid_indices &&
+          (uint64_t)ctx->num_blocks * words > 1048576) {
+         if (agx_compute_liveness_paths(ctx))
+            return;
          valid_indices = false;
       }
 
