@@ -25984,12 +25984,21 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    hk_cmd_mark_gfx_used(cmd);
    /* The counter copies write application buffers ahead of the render. */
    hk_m5_pass_merge_end_ordered(cmd, "transform feedback");
-   gfx->xfb_enabled = begin;
 
-   /* If we haven't reserved XFB offsets yet for the command buffer, do so. */
-   if (!gfx->xfb_offsets) {
-      gfx->xfb_offsets = hk_pool_alloc(cmd, 4 * sizeof(uint32_t), 4).gpu;
+   /* Allocate a fresh offset block on each begin so independent render passes
+    * in the same command buffer (whose pre-graphics streams may overlap on
+    * distinct geometry-heap slots) do not share and clobber each other's
+    * transform-feedback byte offsets. */
+   if (begin) {
+      struct agx_ptr offsets = hk_pool_alloc(cmd, 4 * sizeof(uint32_t), 4);
+      if (!offsets.gpu)
+         return;
+      gfx->xfb_offsets = offsets.gpu;
+   } else if (!gfx->xfb_offsets) {
+      gfx->xfb_enabled = false;
+      return;
    }
+   gfx->xfb_enabled = begin;
 
    struct libagx_xfb_counter_copy params = {};
    unsigned copies = 0;
