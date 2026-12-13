@@ -4642,15 +4642,22 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    global_next_use_distances(ctx, memctx, blocks);
    validate_next_use_info(ctx, blocks);
 
-   /* Reserve a memory variable for every regular variable */
    unsigned n = ctx->alloc;
-   ctx->alloc *= 2;
 
    BITSET_WORD *W = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *S = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    unsigned *W_list = ralloc_array(memctx, unsigned, n);
    unsigned *W_pos = ralloc_array(memctx, unsigned, n);
    unsigned *S_list = ralloc_array(memctx, unsigned, n);
+   if (!W || !S || !W_list || !W_pos || !S_list) {
+      ralloc_free(memctx);
+      ctx->ra_failed = true;
+      return;
+   }
+
+   /* Reserve a memory variable for every regular variable */
+   ctx->alloc *= 2;
+
    dist_t *local_nu = ralloc_array(memctx, dist_t, n);
    memset(local_nu, 0xff, n * sizeof(dist_t));
    unsigned *freq = rzalloc_array(memctx, unsigned, n);

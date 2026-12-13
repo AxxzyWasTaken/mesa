@@ -82,43 +82,76 @@ struct node_pool {
    uint32_t *next, *end;
 };
 
-static void
+static bool
 node_pool_take(struct node_pool *pool, unsigned b, struct u_sparse_bitset *s,
                agx_block *block, unsigned capacity)
 {
    if (!_u_sparse_bitset_is_small(s) && s->mem_ctx == block) {
-      rb_tree_foreach(struct u_sparse_bitset_node, node, &s->tree, node)
-         util_dynarray_append_typed(&pool->nodes,
-                                    struct u_sparse_bitset_node *, node);
+      /* Don't publish a partial range. Until the whole tree is detached,
+       * its nodes still belong to the live set and the fallback frees them. */
+      rb_tree_foreach(struct u_sparse_bitset_node, node, &s->tree, node) {
+         struct u_sparse_bitset_node **slot =
+            util_dynarray_grow(&pool->nodes, struct u_sparse_bitset_node *, 1);
+         if (unlikely(!slot))
+            return false;
+         *slot = node;
+      }
    } else {
       u_sparse_bitset_free(s);
    }
    u_sparse_bitset_init(s, capacity, block);
    pool->end[b] =
       util_dynarray_num_elements(&pool->nodes, struct u_sparse_bitset_node *);
+   return true;
 }
 
 /* Sets bit v of block b's sparse set s, which only ever receives increasing
  * bits: the last node takes it unless v starts a new one, which is then the
  * largest and cannot exist yet. */
-static inline void
+static inline bool
 set_increasing(struct u_sparse_bitset *s, struct u_sparse_bitset_node **last,
                unsigned v, struct node_pool *pool, unsigned b)
 {
    const unsigned offset = v & U_SPARSE_BITSET_OFFSET_MASK;
    if (unlikely(!*last || (*last)->offset != offset)) {
+      struct u_sparse_bitset_node *node;
       if (pool->next[b] < pool->end[b]) {
-         struct u_sparse_bitset_node *node = *util_dynarray_element(
-            &pool->nodes, struct u_sparse_bitset_node *, pool->next[b]++);
+         node = *util_dynarray_element(&pool->nodes,
+                                       struct u_sparse_bitset_node *,
+                                       pool->next[b]++);
          memset(node->vals, 0, sizeof(node->vals));
-         node->offset = offset;
-         rb_tree_insert(&s->tree, &node->node, _u_sparse_bitset_node_compare);
-         *last = node;
       } else {
-         *last = _u_sparse_bitset_get_or_add_node(s, offset);
+         node = rzalloc(s->mem_ctx, struct u_sparse_bitset_node);
+         if (unlikely(!node))
+            return false;
       }
+      node->offset = offset;
+      rb_tree_insert(&s->tree, &node->node, _u_sparse_bitset_node_compare);
+      *last = node;
    }
    BITSET_SET((*last)->vals, v & U_SPARSE_BITSET_BIT_INDEX_MASK);
+   return true;
+}
+
+static inline bool
+push_u32(struct util_dynarray *array, uint32_t value)
+{
+   uint32_t *slot = util_dynarray_grow(array, uint32_t, 1);
+   if (unlikely(!slot))
+      return false;
+   *slot = value;
+   return true;
+}
+
+static inline bool
+push_pair(struct util_dynarray *array, uint32_t value, uint32_t block)
+{
+   uint32_t *pair = util_dynarray_grow(array, uint32_t, 2);
+   if (unlikely(!pair))
+      return false;
+   pair[0] = value;
+   pair[1] = block;
+   return true;
 }
 
 /* Large CFGs (blocks x SSA words past the dense slab cap): solve the same
@@ -160,9 +193,9 @@ agx_compute_liveness_paths(agx_context *ctx)
       .next = calloc(nb, sizeof(uint32_t)),
       .end = calloc(nb, sizeof(uint32_t)),
    };
-   bool ok = state && by_index && last_in && last_out && stamp_of &&
-             pred_off && pool.next && pool.end;
-   if (!ok)
+   bool ok = false;
+   if (!state || !by_index || !last_in || !last_out || !stamp_of ||
+       !pred_off || !pool.next || !pool.end)
       goto out;
 
    agx_foreach_block(ctx, block) {
@@ -172,21 +205,13 @@ agx_compute_liveness_paths(agx_context *ctx)
    for (unsigned b = 0; b < nb; ++b)
       pred_off[b + 1] += pred_off[b];
    pred_blk = malloc(MAX2(pred_off[nb], 1) * sizeof(uint32_t));
-   if (!pred_blk) {
-      ok = false;
+   if (!pred_blk)
       goto out;
-   }
    agx_foreach_block(ctx, block) {
       uint32_t *p = pred_blk + pred_off[block->index];
       agx_foreach_predecessor(block, pred)
          *(p++) = (*pred)->index;
    }
-
-#define PAIR(list, v, b)                                                       \
-   do {                                                                        \
-      util_dynarray_append_typed(&pairs[list], uint32_t, (v));               \
-      util_dynarray_append_typed(&pairs[list], uint32_t, (b));               \
-   } while (0)
 
    /* Per block: gen and kill from the same backwards walk as the dense path's
     * gen/kill, phi defs, and phi sources per incoming edge. */
@@ -195,34 +220,37 @@ agx_compute_liveness_paths(agx_context *ctx)
       by_index[b] = block;
       pool.next[b] = util_dynarray_num_elements(&pool.nodes,
                                                 struct u_sparse_bitset_node *);
-      node_pool_take(&pool, b, &block->live_in, block, alloc);
-      node_pool_take(&pool, b, &block->live_out, block, alloc);
+      if (!node_pool_take(&pool, b, &block->live_in, block, alloc) ||
+          !node_pool_take(&pool, b, &block->live_out, block, alloc))
+         goto out;
 
       agx_foreach_instr_in_block_rev(block, I) {
          if (I->op == AGX_OPCODE_PHI)
             continue;
          agx_foreach_ssa_dest(I, d) {
             const unsigned v = I->dest[d].value;
-            if (state[v] == NONE)
-               util_dynarray_append_typed(&touched, uint32_t, v);
+            if (state[v] == NONE && !push_u32(&touched, v))
+               goto out;
             state[v] = KILL;
          }
          agx_foreach_ssa_src(I, s) {
             const unsigned v = I->src[s].value;
-            if (state[v] == NONE)
-               util_dynarray_append_typed(&touched, uint32_t, v);
+            if (state[v] == NONE && !push_u32(&touched, v))
+               goto out;
             state[v] = GEN;
          }
       }
       util_dynarray_foreach(&touched, uint32_t, v) {
-         PAIR(state[*v] == GEN ? 0 : 1, *v, b);
+         if (!push_pair(&pairs[state[*v] == GEN ? 0 : 1], *v, b))
+            goto out;
          state[*v] = NONE;
       }
       util_dynarray_clear(&touched);
 
       agx_foreach_phi_in_block(block, phi) {
          assert(phi->dest[0].type == AGX_INDEX_NORMAL);
-         PAIR(2, phi->dest[0].value, b);
+         if (!push_pair(&pairs[2], phi->dest[0].value, b))
+            goto out;
       }
 
       unsigned pred_idx = 0;
@@ -230,19 +258,19 @@ agx_compute_liveness_paths(agx_context *ctx)
          agx_foreach_phi_in_block(block, phi) {
             agx_index operand = phi->src[pred_idx];
             if (operand.type == AGX_INDEX_NORMAL) {
-               PAIR(3, operand.value, (*pred)->index);
+               if (!push_pair(&pairs[3], operand.value, (*pred)->index))
+                  goto out;
                phi->src[pred_idx].kill = false;
             }
          }
          pred_idx++;
       }
    }
-#undef PAIR
 
-   for (unsigned l = 0; l < 4; ++l)
-      ok &= value_lists_build(&lists[l], &pairs[l], alloc);
-   if (!ok)
-      goto out;
+   for (unsigned l = 0; l < 4; ++l) {
+      if (!value_lists_build(&lists[l], &pairs[l], alloc))
+         goto out;
+   }
 
    /* Stack entries: block index * 2 + (1 for a live_out request, 0 for a
     * live_in request). */
@@ -252,10 +280,14 @@ agx_compute_liveness_paths(agx_context *ctx)
          stamp_of[lists[1].blk[e]].kill = stamp;
       for (uint32_t e = lists[2].off[v]; e < lists[2].off[v + 1]; ++e)
          stamp_of[lists[2].blk[e]].phi = stamp;
-      for (uint32_t e = lists[0].off[v]; e < lists[0].off[v + 1]; ++e)
-         util_dynarray_append_typed(&stack, uint32_t, lists[0].blk[e] * 2);
-      for (uint32_t e = lists[3].off[v]; e < lists[3].off[v + 1]; ++e)
-         util_dynarray_append_typed(&stack, uint32_t, lists[3].blk[e] * 2 + 1);
+      for (uint32_t e = lists[0].off[v]; e < lists[0].off[v + 1]; ++e) {
+         if (!push_u32(&stack, lists[0].blk[e] * 2))
+            goto out;
+      }
+      for (uint32_t e = lists[3].off[v]; e < lists[3].off[v + 1]; ++e) {
+         if (!push_u32(&stack, lists[3].blk[e] * 2 + 1))
+            goto out;
+      }
 
       while (util_dynarray_num_elements(&stack, uint32_t)) {
          const uint32_t ent = util_dynarray_pop(&stack, uint32_t);
@@ -265,7 +297,9 @@ agx_compute_liveness_paths(agx_context *ctx)
             if (stamp_of[b].out == stamp)
                continue;
             stamp_of[b].out = stamp;
-            set_increasing(&by_index[b]->live_out, &last_out[b], v, &pool, b);
+            if (!set_increasing(&by_index[b]->live_out, &last_out[b], v,
+                                &pool, b))
+               goto out;
             if (stamp_of[b].kill == stamp)
                continue;
          }
@@ -273,11 +307,14 @@ agx_compute_liveness_paths(agx_context *ctx)
          if (stamp_of[b].in == stamp)
             continue;
          stamp_of[b].in = stamp;
-         set_increasing(&by_index[b]->live_in, &last_in[b], v, &pool, b);
+         if (!set_increasing(&by_index[b]->live_in, &last_in[b], v, &pool, b))
+            goto out;
          if (stamp_of[b].phi == stamp)
             continue;
-         for (uint32_t e = pred_off[b]; e < pred_off[b + 1]; ++e)
-            util_dynarray_append_typed(&stack, uint32_t, pred_blk[e] * 2 + 1);
+         for (uint32_t e = pred_off[b]; e < pred_off[b + 1]; ++e) {
+            if (!push_u32(&stack, pred_blk[e] * 2 + 1))
+               goto out;
+         }
       }
    }
 
@@ -289,8 +326,8 @@ agx_compute_liveness_paths(agx_context *ctx)
             continue;
          agx_foreach_ssa_dest(I, d) {
             const unsigned v = I->dest[d].value;
-            if (state[v] == NONE)
-               util_dynarray_append_typed(&touched, uint32_t, v);
+            if (state[v] == NONE && !push_u32(&touched, v))
+               goto out;
             state[v] = KILL;
          }
          agx_foreach_ssa_src(I, s) {
@@ -299,8 +336,8 @@ agx_compute_liveness_paths(agx_context *ctx)
                                  ? u_sparse_bitset_test(&block->live_out, v)
                                  : state[v] == GEN;
             I->src[s].kill = !live;
-            if (state[v] == NONE)
-               util_dynarray_append_typed(&touched, uint32_t, v);
+            if (state[v] == NONE && !push_u32(&touched, v))
+               goto out;
             state[v] = GEN;
          }
       }
@@ -308,6 +345,8 @@ agx_compute_liveness_paths(agx_context *ctx)
          state[*v] = NONE;
       util_dynarray_clear(&touched);
    }
+
+   ok = true;
 
 out:
    /* Nodes the new sets did not need. Taking stops at a block on failure,
