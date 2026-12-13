@@ -1153,10 +1153,10 @@ struct hk_rendering_state {
    struct agx_tilebuffer_layout tilebuffer;
    struct hk_render_registers cr;
 
-   /* G17P precise depth store: the ZLS words for the
-    * stream that ends the pass, when it is also the first stream (only) or
-    * a later one (last). Depth honours storeOp there; stencil keeps the
-    * forced store. zls_first_cs is the stream BeginRendering created. */
+   /* AGX3 precise depth/stencil store: the ZLS words for the stream that ends
+    * the pass, when it is also the first stream (only) or a later one (last).
+    * Both depth and stencil honour storeOp/resolveMode there. zls_first_cs is
+    * the stream BeginRendering created. */
    bool zls_precise;
    struct agx_zls_control_packed zls_control_only, zls_control_last;
    const void *zls_first_cs;
@@ -1164,9 +1164,13 @@ struct hk_rendering_state {
    /* Track depth and stencil independently: an untouched aspect can be
     * removed from every stream even when the other aspect is cleared or
     * used. NONE/NONE aspects must retain their memory contents; eliding
-    * untouched LOAD/STORE aspects also avoids redundant traffic.
+    * untouched LOAD/STORE and CLEAR/DONT_CARE aspects also avoids redundant
+    * traffic and drops unused stencil buffers so depth-only ZLS can engage.
+    * Store-only elision (touched but unwritten) stays restricted to non-CLEAR
+    * aspects in g17p_zls_elide_store_mask so split passes preserve clears.
     */
    VkImageAspectFlags g17p_zls_elide_mask;
+   VkImageAspectFlags g17p_zls_elide_store_mask;
    VkImageAspectFlags g17p_zls_touched;
 
    /* Of the touched aspects, those a draw or clear may have changed. A pass
@@ -2880,6 +2884,20 @@ hk_sync_later(struct hk_cs *a, struct hk_cs *b)
    return b->sync.pre_seq > a->sync.pre_seq ? b : a;
 }
 
+/* Whether cs is a finalized CDM stream containing exclusively GPU query-reset
+ * launches (libagx_reset_query_struct). Such streams touch only driver-internal
+ * query pool and occlusion-query storage, never user-bound or host-aliased
+ * device memory. */
+static inline bool
+hk_cs_is_pure_query_reset(const struct hk_cs *cs)
+{
+   return cs->type == HK_CS_CDM && cs->query_access &&
+          !cs->query_reset_pending && !cs->pre_gfx_writes_preamble &&
+          cs->stats.calls == 0 && cs->stats.cmds > 0 &&
+          cs->stats.query_reset_dispatches == cs->stats.cmds &&
+          cs->stats.query_reset_queries > 0;
+}
+
 /* Whether the vertex program of a draw is published as an AGX3 VDM State
  * Update (hk_agx3_publish_vertex_state()): the record
  * agx_vdm_state_update_supported() admits. */
@@ -3365,6 +3383,7 @@ struct hk_g17p_compute_launch_cache {
    uint32_t root_range_mask;
    uint32_t push_range_mask;
    uint32_t set_range_mask;
+   uint32_t buffer_range_mask;
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
    const void *loader;
@@ -3377,6 +3396,7 @@ struct hk_g17p_compute_launch_cache {
    struct agx3_compute_program launch;
    struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
    uint8_t set_ids[HK_G17P_COMPUTE_MAX_RANGES];
+   uint16_t buf_desc_offsets[HK_G17P_COMPUTE_MAX_RANGES];
    uint32_t set_offsets[HK_G17P_COMPUTE_MAX_RANGES];
 };
 
@@ -5891,6 +5911,16 @@ hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
 
 void hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
                                           struct hk_descriptor_state *desc);
+
+static inline bool
+hk_agx3_push_dirty_flushable(const struct hk_descriptor_state *desc)
+{
+   u_foreach_bit(set_idx, desc->push_dirty) {
+      if (unlikely(desc->push[set_idx] == NULL))
+         return false;
+   }
+   return true;
+}
 void hk_flush_oq_merges(struct hk_cmd_buffer *cmd);
 void hk_release_oq_segments(struct hk_cmd_buffer *cmd);
 
@@ -5970,6 +6000,9 @@ hk_g17p_dma_set_base_from_index(const struct hk_cmd_buffer *cmd, int8_t set_idx)
 }
 
 struct agx3_ioto_uniform_range;
+bool hk_g17p_dma_buffer_in(const struct hk_descriptor_state *desc, int set,
+                           unsigned descriptor_B,
+                           struct hk_buffer_address *buffer);
 bool hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
                         const struct hk_shader *s, uint64_t root_ptr,
                         struct agx3_ioto_uniform_range *ranges,
