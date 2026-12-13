@@ -160,6 +160,34 @@ agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error)
    return true;
 }
 
+bool
+agx_aurora_v2_has_progress_timeline(const struct agx_device *dev)
+{
+   return dev->aurora_v2 &&
+          (dev->aurora_v2->info.feat_compat &
+           DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE);
+}
+
+bool
+agx_aurora_v2_queue_completed_timeline(struct agx_device *dev,
+                                       uint32_t queue_id, uint64_t *done_out)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st || !(st->info.feat_compat & DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE))
+      return false;
+
+   simple_mtx_lock(&st->queues_lock);
+   struct agx_aurora_v2_queue *q = agx_aurora_v2_find_queue_locked(st, queue_id);
+   bool ok = false;
+   if (q && q->progress) {
+      *done_out =
+         __atomic_load_n(&q->progress->completed_timeline, __ATOMIC_ACQUIRE);
+      ok = true;
+   }
+   simple_mtx_unlock(&st->queues_lock);
+   return ok;
+}
+
 static ssize_t
 agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
 {
@@ -192,7 +220,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    p->vm_start = info.vm_start;
    p->vm_end = info.vm_end;
    p->vm_kernel_min_size = info.vm_kernel_min_size;
-   p->max_commands_per_submission = 64;
+   p->max_commands_per_submission =
+      (info.max_submit_ring_bytes >= 262144u) ? 256 : 64;
    p->max_attachments = 16;
    p->command_timestamp_frequency_hz = info.timestamp_freq_hz;
    p->usc_generation = (info.gpu_generation >= 15) ? 3 : 2;
@@ -626,12 +655,15 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       if (sz >= offsetof(struct drm_asahi_queue_create, compute_timeout_ms) +
                    sizeof(in->compute_timeout_ms))
          timeout_ms = in->compute_timeout_ms;
+      uint32_t ring_bytes = st->info.default_submit_ring_bytes;
+      if (st->info.max_submit_ring_bytes >= 262144u)
+         ring_bytes = MAX2(ring_bytes, 262144u);
       struct drm_aurora_queue_create v2 = {
          .vm_id = in->vm_id,
          .priority = MIN2(in->priority, DRM_AURORA_PRIORITY_REALTIME),
          .compute_timeout_ms = timeout_ms,
          .usc_exec_base = in->usc_exec_base,
-         .ring_bytes = st->info.default_submit_ring_bytes,
+         .ring_bytes = ring_bytes,
       };
       if (sz >= offsetof(struct drm_asahi_queue_create, render_scs_layout) +
                    sizeof(in->render_scs_layout)) {
@@ -964,6 +996,23 @@ agx_aurora_v2_prior_render(uint64_t feat_compat, uint32_t renders,
    return (uint64_t)renders + 1;
 }
 
+/* A render stage's ta_prior_compute / frag_prior_compute (struct
+ * drm_aurora_pkt_render) for Borealis's compute barrier: position `barrier` of
+ * this submission (0 for earlier submissions' computes, DRM_ASAHI_BARRIER_NONE
+ * for none) and exact earlier ordinal `prior`, after `computes` compute
+ * packets of this submission. Mirrors agx_aurora_v2_prior_render(). */
+static uint64_t
+agx_aurora_v2_prior_compute(uint64_t feat_compat, uint32_t computes,
+                            uint16_t barrier, uint64_t prior)
+{
+   if (barrier == DRM_ASAHI_BARRIER_NONE && !prior)
+      return 0;
+   if (!(feat_compat & DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR))
+      return 1;
+   if (barrier != DRM_ASAHI_BARRIER_NONE && barrier != 0)
+      return barrier <= computes ? (uint64_t)computes - barrier + 1 : 1;
+   return (uint64_t)computes + 1;
+}
 static int
 agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                      struct agx_submit_virt *virt)
@@ -1048,9 +1097,12 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       st->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
    const uint8_t *fatt = NULL;
    uint32_t fatt_count = 0;
-   /* The render packets of the submission so far, which a compute command's
-    * barrier counts back over (agx_aurora_v2_prior_render). */
+   /* The render and compute packets of the submission so far, which barriers
+    * count back over (agx_aurora_v2_prior_render, agx_aurora_v2_prior_compute). */
    uint32_t renders = 0;
+   uint32_t computes = 0;
+   bool has_cmds = false;
+   bool kick_no_query_access = true;
 
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
@@ -1217,13 +1269,13 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
          bool has_frag_render =
             (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE) || (prior_vdm != 0);
-         bool has_frag_compute =
-            (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE) || (prior_cdm != 0);
+         const uint64_t frag_compute = agx_aurora_v2_prior_compute(
+            st->info.feat_compat, computes, hdr.cdm_barrier, prior_cdm);
          bool has_ta_render =
             has_frag_render &&
             (st->info.hal_generation >= 300 ||
              !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
-         bool has_ta_compute = has_frag_compute;
+         uint64_t ta_compute = frag_compute;
 
          if (r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
             if (hdr.size >= sizeof(struct drm_asahi_cmd_render_staged)) {
@@ -1232,9 +1284,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                has_ta_render =
                   (rs.stage_prefixes.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
                   (rs.stage_prefixes.ta_prior_vdm != 0);
-               has_ta_compute =
-                  (rs.stage_prefixes.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
-                  (rs.stage_prefixes.ta_prior_cdm != 0);
+               ta_compute = agx_aurora_v2_prior_compute(
+                  st->info.feat_compat, computes,
+                  rs.stage_prefixes.ta_cdm_barrier,
+                  rs.stage_prefixes.ta_prior_cdm);
             } else if (hdr.size >=
                        sizeof(struct drm_asahi_cmd_render_with_stage_prefixes)) {
                struct drm_asahi_cmd_render_with_stage_prefixes rs;
@@ -1242,24 +1295,24 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                has_ta_render =
                   (rs.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
                   (rs.ta_prior_vdm != 0);
-               has_ta_compute =
-                  (rs.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
-                  (rs.ta_prior_cdm != 0);
+               ta_compute = agx_aurora_v2_prior_compute(
+                  st->info.feat_compat, computes, rs.ta_cdm_barrier,
+                  rs.ta_prior_cdm);
             }
          } else if ((r.flags & DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS) &&
                     hdr.size >=
                        sizeof(struct drm_asahi_cmd_render_with_stage_prior)) {
             struct drm_asahi_cmd_render_with_stage_prior rs;
             memcpy(&rs, ptr, sizeof(rs));
-            has_ta_compute =
-               (rs.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
-               (rs.ta_prior_cdm != 0);
+            ta_compute = agx_aurora_v2_prior_compute(
+               st->info.feat_compat, computes, rs.ta_cdm_barrier,
+               rs.ta_prior_cdm);
          }
 
          pkt.body.frag_prior_render = has_frag_render;
          pkt.body.ta_prior_render = has_ta_render;
-         pkt.body.frag_prior_compute = has_frag_compute;
-         pkt.body.ta_prior_compute = has_ta_compute;
+         pkt.body.frag_prior_compute = frag_compute;
+         pkt.body.ta_prior_compute = ta_compute;
 
          struct {
             struct drm_aurora_sub_hdr hdr;
@@ -1396,6 +1449,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
          renders++;
+         has_cmds = true;
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
          struct drm_asahi_cmd_compute c;
          memset(&c, 0, sizeof(c));
@@ -1425,6 +1479,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          if ((c.flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS) &&
              (st->info.feat_compat & DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS))
             cflags |= DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
+         if (!(c.flags & DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS))
+            kick_no_query_access = false;
          pkt.body.compute_flags = cflags;
 
          uint64_t prior_vdm = 0, prior_cdm = 0;
@@ -1518,6 +1574,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
+         computes++;
+         has_cmds = true;
       }
 
       ptr += hdr.size;
@@ -1528,12 +1586,17 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       /* One KICK takes the whole submission with its in- and out-syncs
        * (struct drm_aurora_kick); EAGAIN and EINTR are retried and go on
        * where they stopped. */
+      uint64_t kick_flags = 0;
+      if (has_cmds && kick_no_query_access &&
+          (st->info.feat_compat & DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS))
+         kick_flags |= DRM_AURORA_KICK_NO_QUERY_ACCESS;
       struct drm_aurora_kick kick = {
          .queue_id = q->queue_id,
          .prod_bytes = q->prod_bytes,
          .in_sync_count = submit->in_sync_count,
          .out_sync_count = submit->out_sync_count,
          .syncs_ptr = (uintptr_t)v2_syncs,
+         .flags = kick_flags,
       };
       ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &kick);
       if (ret) {

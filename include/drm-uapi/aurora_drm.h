@@ -129,6 +129,21 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL: independent compute packets on
  * one queue can run on different firmware channels. A compute dependency
  * on earlier dispatches must be explicit, including for end timestamps.
+ *
+ * DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS: DRM_IOCTL_AURORA_KICK accepts
+ * DRM_AURORA_KICK_NO_QUERY_ACCESS in flags when no command of the submission
+ * reads or writes query buffers, allowing cross-queue firmware waits even
+ * when the producer queue has pending host-written timestamps.
+ *
+ * DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR: struct drm_aurora_pkt_render's
+ * ta_prior_compute and frag_prior_compute accept a 32-bit count back over
+ * earlier compute commands of this queue (1 for the immediately preceding
+ * compute, 2 for the penultimate compute, 0 for none). A count past the
+ * start of the queue waits for none. Without this bit, only 0 and 1 are taken.
+ *
+ * DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: drm_aurora_queue_progress.completed_timeline
+ * holds the highest completed cumulative timeline point on this queue, stored
+ * with release semantics after retirement timestamps and VM status updates.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -145,6 +160,10 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL		= 1ULL << 12,
 	DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR		= 1ULL << 13,
 	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
+	/* Bits 15..16 reserved for EXACT_RENDER_PRIOR / COMPUTE_ATTACHMENTS. */
+	DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS		= 1ULL << 17,
+	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
+	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
 };
 
 enum drm_aurora_sched_tier {
@@ -361,6 +380,13 @@ enum drm_aurora_queue_priority {
 struct drm_aurora_queue_progress {
 	__u32 ring_cons;		/* Kernel consumer byte offset in submit ring */
 	__u32 pad;
+	/*
+	 * With DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: highest completed
+	 * cumulative timeline point on this queue (0 before any completes),
+	 * stored with release semantics after retirement timestamps and VM
+	 * status updates.
+	 */
+	__u64 completed_timeline;
 };
 
 struct drm_aurora_queue_create {
@@ -414,13 +440,19 @@ struct drm_aurora_queue_destroy {
  *   resyncs its producer offset to progress->ring_cons and reports the
  *   submission as failed.
  */
+enum drm_aurora_kick_flags {
+	/* No command of this KICK reads or writes query buffers
+	 * (DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS). */
+	DRM_AURORA_KICK_NO_QUERY_ACCESS		= 1ULL << 0,
+};
+
 struct drm_aurora_kick {
 	__u32 queue_id;
 	__u32 prod_bytes;		/* Target monotonic ring producer offset */
 	__u32 in_sync_count;
 	__u32 out_sync_count;
 	__u64 syncs_ptr;		/* Pointer to drm_aurora_sync[in + out] (may be 0) */
-	__u64 flags;			/* MBZ */
+	__u64 flags;			/* enum drm_aurora_kick_flags */
 };
 
 /* =========================================================================
@@ -498,7 +530,10 @@ enum drm_aurora_render_flags {
 struct drm_aurora_pkt_render {
 	/*
 	 * 1: wait for the queue's previous render (or compute) before TA (or 3D)
-	 * starts; 0: do not. Any other value is refused with EINVAL.
+	 * starts; 0: do not. With DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR,
+	 * ta_prior_compute and frag_prior_compute accept a 32-bit count back
+	 * over earlier compute commands (a count past the start waits for
+	 * none). Other values are refused with EINVAL.
 	 */
 	__u64 ta_prior_render;
 	__u64 ta_prior_compute;

@@ -43,6 +43,7 @@ struct mock_kick_ctx {
    uint32_t last_in_sync_count;
    uint32_t last_out_sync_count;
    uint64_t last_syncs_ptr;
+   uint64_t last_kick_flags;
 
    /* Index of each committed compute packet (from its stream base). */
    unsigned executed_ids[128];
@@ -106,6 +107,7 @@ mock_ioctl(int fd, unsigned long req, void *arg, void *user)
    m->last_in_sync_count = k->in_sync_count;
    m->last_out_sync_count = k->out_sync_count;
    m->last_syncs_ptr = k->syncs_ptr;
+   m->last_kick_flags = k->flags;
    unsigned limit = (idx < m->script_len) ? m->commit_pkts[idx] : UINT32_MAX;
    int err = (idx < m->script_len) ? m->fail_errno[idx] : 0;
    if (!err)
@@ -1924,6 +1926,208 @@ test_render_prior(void)
    }
 }
 
+static void
+test_kick_no_query_access_flag(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   /* Without the compat bit, kick flags stay 0 even for NO_QUERY_ACCESS work. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_cmd_compute c_nqa = {
+      .flags = DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS,
+      .cdm_ctrl_stream_base = 0x10000,
+      .cdm_ctrl_stream_end = 0x10080,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c_nqa, sizeof(c_nqa));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == 0);
+   teardown_device_and_queue(&dev);
+
+   /* With the compat bit: pure NO_QUERY_ACCESS compute and render kicks set the
+    * flag; any query-accessing compute or empty kick leaves it 0. */
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS |
+                                     DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS;
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c_nqa, sizeof(c_nqa));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == DRM_AURORA_KICK_NO_QUERY_ACCESS);
+
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_cmd_render r = {
+      .width_px = 64,
+      .height_px = 64,
+      .layers = 1,
+      .samples = 1,
+      .sample_size_B = 4,
+      .utile_width_px = 16,
+      .utile_height_px = 16,
+      .vdm_ctrl_stream_base = 0x20000,
+      .isp_scissor_base = 0x21000,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == DRM_AURORA_KICK_NO_QUERY_ACCESS);
+
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c_nqa, sizeof(c_nqa));
+   stream_compute(&cs, 1); /* lacks DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS */
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == 0);
+
+   memset(&cs, 0, sizeof(cs));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.last_kick_flags == 0);
+
+   teardown_device_and_queue(&dev);
+}
+
+static void
+test_exact_compute_prior(void)
+{
+   for (unsigned with = 0; with < 2; with++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.feat_compat =
+         with ? DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR : 0;
+
+      static struct cmd_stream cs;
+      memset(&cs, 0, sizeof(cs));
+      /* 3 compute commands: indices 1, 2, 3. */
+      stream_compute(&cs, 0);
+      stream_compute(&cs, 1);
+      stream_compute(&cs, 2);
+
+      /* Render 0: staged with ta_cdm_barrier = 1 (distance 3), frag cdm_barrier = 3 (distance 1). */
+      struct drm_asahi_cmd_render_staged rs = {
+         .render = {
+            .legacy = {
+               .legacy = {
+                  .width_px = 64,
+                  .height_px = 64,
+                  .layers = 1,
+                  .samples = 1,
+                  .sample_size_B = 4,
+                  .utile_width_px = 16,
+                  .utile_height_px = 16,
+                  .vdm_ctrl_stream_base = 0x20000,
+                  .isp_scissor_base = 0x21000,
+                  .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+               },
+            },
+         },
+         .stage_prefixes = {
+            .ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            .ta_cdm_barrier = 1,
+         },
+      };
+      size_t off0 = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &rs, sizeof(rs));
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, cs.buf + off0, sizeof(hdr));
+      hdr.cdm_barrier = 3;
+      memcpy(cs.buf + off0, &hdr, sizeof(hdr));
+
+      /* Render 1: staged with ta_cdm_barrier = NONE & ta_prior_cdm = 7 (earlier submit -> dist 4),
+       * frag cdm_barrier = 2 (distance 2). */
+      rs.stage_prefixes.ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+      rs.stage_prefixes.ta_prior_cdm = 7;
+      size_t off1 = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &rs, sizeof(rs));
+      memcpy(&hdr, cs.buf + off1, sizeof(hdr));
+      hdr.cdm_barrier = 2;
+      memcpy(cs.buf + off1, &hdr, sizeof(hdr));
+
+      /* Render 2: staged with TA = NONE (0), frag = 0 (earlier submit -> dist 4). */
+      rs.stage_prefixes.ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+      rs.stage_prefixes.ta_prior_cdm = 0;
+      size_t off2 = cs.size;
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &rs, sizeof(rs));
+      memcpy(&hdr, cs.buf + off2, sizeof(hdr));
+      hdr.cdm_barrier = 0;
+      memcpy(cs.buf + off2, &hdr, sizeof(hdr));
+
+      assert(submit_stream(&dev, &cs) == 0);
+      assert(m.executed_count == 6);
+
+      /* Walk the ring and verify the 3 render packets' exact compute distances. */
+      uint32_t pos = 0;
+      unsigned r_idx = 0;
+      const uint64_t want_ta[2][3] = {{1, 1, 0}, {3, 4, 0}};
+      const uint64_t want_frag[2][3] = {{1, 1, 1}, {1, 2, 4}};
+      while (pos < dev.aurora_v2->queues[0].prod_bytes) {
+         struct drm_aurora_pkt_hdr ph;
+         memcpy(&ph, ring_buf + pos, sizeof(ph));
+         if (ph.type == DRM_AURORA_PKT_RENDER) {
+            struct drm_aurora_pkt_render rp;
+            memcpy(&rp, ring_buf + pos + sizeof(ph), sizeof(rp));
+            assert(r_idx < 3);
+            assert(rp.ta_prior_compute == want_ta[with][r_idx]);
+            assert(rp.frag_prior_compute == want_frag[with][r_idx]);
+            r_idx++;
+         }
+         pos += ph.size_bytes;
+      }
+      assert(r_idx == 3);
+      teardown_device_and_queue(&dev);
+   }
+}
+
+static void
+test_progress_timeline_and_large_ring(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+
+   /* Without the feature bit, completed_timeline query returns false. */
+   uint64_t done = 99;
+   progress.completed_timeline = 42;
+   assert(!agx_aurora_v2_has_progress_timeline(&dev));
+   assert(!agx_aurora_v2_queue_completed_timeline(&dev, 7, &done));
+
+   /* With the feature bit, reads completed_timeline from the RO progress page. */
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE;
+   assert(agx_aurora_v2_has_progress_timeline(&dev));
+   assert(agx_aurora_v2_queue_completed_timeline(&dev, 7, &done));
+   assert(done == 42);
+   /* Unknown queue id returns false. */
+   assert(!agx_aurora_v2_queue_completed_timeline(&dev, 999, &done));
+
+   /* get_params raises max_commands_per_submission to 256 when ring >= 256 KiB. */
+   m.info.size = sizeof(m.info);
+   m.info.gpu_generation = 17;
+   m.info.gpu_variant = 'C';
+   m.info.hal_generation = 300;
+   m.info.default_submit_ring_bytes = 65536;
+   m.info.max_submit_ring_bytes = 4u * 1024 * 1024;
+   struct drm_asahi_params_global params;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.max_commands_per_submission == 256);
+
+   /* QUEUE_CREATE requests 256 KiB ring when max_submit_ring_bytes allows it. */
+   struct drm_aurora_queue_create out = {0};
+   dev.aurora_v2->ioctl_fn = capture_create;
+   dev.aurora_v2->ioctl_user = &out;
+   struct drm_asahi_queue_create in = {.vm_id = 7};
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &in) == -1);
+   assert(errno == ENOSPC && out.ring_bytes == 262144u);
+
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -1958,6 +2162,9 @@ main(void)
    test_render_attachments();
    test_ray_queries();
    test_render_prior();
+   test_kick_no_query_access_flag();
+   test_exact_compute_prior();
+   test_progress_timeline_and_large_ring();
    printf("ok\n");
    return 0;
 }
