@@ -495,6 +495,9 @@ struct agx_fs_epilog_key {
     * on the ISP background shader surviving covered tiles or partial renders. */
    uint16_t clear_fill_rt;
 
+   /* Emit the blend destination term first (nir_lower_blend_rt::dst_term_first). */
+   bool blend_dst_first;
+
    /* Render targets whose tile value must be stored back unchanged (colour
     * write disabled while raster coverage still makes the tile nonempty).
     * Independent of blending, so it also holds for pure-integer formats. */
