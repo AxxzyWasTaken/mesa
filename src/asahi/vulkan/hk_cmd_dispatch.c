@@ -2937,8 +2937,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * application dispatches. Explicit API barriers and ray-tracing pipelines
     * still force a full CDM barrier. */
    const bool app_dispatch =
-      (!cmd->in_meta || cmd->state.as_build_recording) && !internal &&
-      !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+      (!cmd->in_meta || cmd->state.as_build_recording ||
+       cmd->state.meta_overlap) && !internal &&
+      (cmd->state.meta_overlap ||
+       !cmd->state.cs.descriptors.root.cs.trace_rays_addr) &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    if (app_dispatch && cs->app_dispatch_end &&
@@ -3565,20 +3567,27 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * unlike M5's single-record hardware indirect launch in
     * hk_dispatch_m5_native()), ray-tracing kernels, and kernels with a large
     * per-thread scratch frame keep their barrier. */
+   const bool overlap_meta =
+      cmd->state.meta_overlap && linked &&
+      MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+           linked->b.agx3_spectpr_scratch_size) <=
+         HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool app_dispatch =
       s && s->info.stage == MESA_SHADER_COMPUTE &&
       !s->b.info.uses_ray_traversal &&
-      !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
-      ((!cmd->in_meta && linked &&
-        MAX3(s->b.info.scratch_size, linked->b.scratch_size,
-             linked->b.agx3_spectpr_scratch_size) <=
-           HK_M5_OVERLAP_MAX_SCRATCH_B &&
-        agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) ||
-       /* An acceleration-structure build orders every launch that depends on
-        * another with a pipeline barrier, which strengthens the earlier
-        * launch's tail; launches with none between them (one step of several
-        * builds, the fills after the leaves) run side by side. */
-       cmd->state.as_build_recording);
+      (overlap_meta ||
+       (!cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+        ((!cmd->in_meta && linked &&
+          MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+               linked->b.agx3_spectpr_scratch_size) <=
+             HK_M5_OVERLAP_MAX_SCRATCH_B &&
+          agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) ||
+         /* An acceleration-structure build orders every launch that depends on
+          * another with a pipeline barrier, which strengthens the earlier
+          * launch's tail; launches with none between them (one step of several
+          * builds, the fills after the leaves) run side by side. */
+         cmd->state.as_build_recording)));
    if (app_dispatch && cs->app_dispatch_end &&
        cs->current == cs->app_dispatch_end &&
        cs->current == cs->weak_barrier_end) {

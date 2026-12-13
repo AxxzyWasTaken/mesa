@@ -3694,6 +3694,10 @@ struct hk_cmd_buffer {
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
 
+      /* Scoped around independent transfer meta dispatches (e.g. tiled uploads)
+       * whose consecutive launches may overlap on AGX3 CDM. */
+      bool meta_overlap;
+
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or
        * hk_resolve_pending_oq_available(). */

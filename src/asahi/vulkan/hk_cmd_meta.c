@@ -10,6 +10,7 @@
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
 #include "agx_pack.h"
@@ -6055,16 +6056,40 @@ hk_g17p_build_tiled_upload(const struct hk_g17p_tiled_upload_key *key)
    return b->shader;
 }
 
-/* Whether this upload takes hk_g17p_tiled_upload(), and its shape. */
 static bool
-hk_g17p_tiled_upload_shape(const struct hk_device *dev, bool dest_tiled,
-                           const struct hk_g17p_tile_address_config *tile,
-                           const struct hk_g17p_uncompressed_copy_plan *plan,
-                           struct hk_g17p_tiled_upload_key *key,
-                           uint32_t groups[3])
+hk_g17p_compressed_tiled_upload_disabled(void)
 {
-   if (!agx_chip_agx3_path(dev->dev.chip) || !dest_tiled || !plan->width_el ||
-       !plan->height_el)
+   static int disabled = -1;
+   int v = p_atomic_read_relaxed(&disabled);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_NO_COMPRESSED_TILED_UPLOAD", false) ? 1 : 0;
+      p_atomic_set(&disabled, v);
+   }
+   return v != 0;
+}
+
+/* Whether this upload takes hk_g17p_tiled_upload(), and its shape.
+ * Operates in raw element/block coordinates so both uncompressed formats and
+ * block-compressed (8B/16B) formats share the same Morton-order upload kernel. */
+static bool
+hk_g17p_tiled_upload_shape_raw(const struct hk_device *dev, bool dest_tiled,
+                               const struct hk_g17p_tile_address_config *tile,
+                               uint32_t block_size_B, uint32_t base_x_el,
+                               uint32_t base_y_el, uint32_t width_el,
+                               uint32_t height_el, uint64_t buffer_row_stride_B,
+                               uint64_t src_align, uint64_t dst_align,
+                               struct hk_g17p_tiled_upload_key *key,
+                               uint32_t groups[3])
+{
+   if (!agx_chip_agx3_path(dev->dev.chip) || !dest_tiled || !width_el ||
+       !height_el)
+      return false;
+
+   if (!util_is_power_of_two_nonzero(block_size_B) || block_size_B > 16)
+      return false;
+
+   /* The shader emits naturally aligned global loads and stores of block_size_B. */
+   if ((src_align | dst_align | buffer_row_stride_B) & (block_size_B - 1))
       return false;
 
    /* Morton order is dense only for square tiles or tiles twice as wide. */
@@ -6075,10 +6100,10 @@ hk_g17p_tiled_upload_shape(const struct hk_device *dev, bool dest_tiled,
 
    const uint32_t per_thread =
       MIN2(HK_G17P_TILED_UPLOAD_ELEMENTS_PER_THREAD, 1u << (area_log2 - 6));
-   const uint32_t tx0 = plan->base_x_el >> twl;
-   const uint32_t ty0 = plan->base_y_el >> thl;
-   const uint64_t x1 = (uint64_t)plan->base_x_el + plan->width_el - 1;
-   const uint64_t y1 = (uint64_t)plan->base_y_el + plan->height_el - 1;
+   const uint32_t tx0 = base_x_el >> twl;
+   const uint32_t ty0 = base_y_el >> thl;
+   const uint64_t x1 = (uint64_t)base_x_el + width_el - 1;
+   const uint64_t y1 = (uint64_t)base_y_el + height_el - 1;
    const struct vk_physical_device *pdev = dev->vk.physical;
    groups[0] = 1u << (area_log2 - 6 - util_logbase2(per_thread));
    groups[1] = (x1 >> twl) - tx0 + 1;
@@ -6089,22 +6114,35 @@ hk_g17p_tiled_upload_shape(const struct hk_device *dev, bool dest_tiled,
    }
 
    /* The shader addresses source and destination with 32-bit offsets. */
-   const uint64_t src_span = (uint64_t)(plan->height_el - 1) *
-                                plan->buffer_row_stride_B +
-                             (uint64_t)plan->width_el * plan->block_size_B;
+   const uint64_t src_span = (uint64_t)(height_el - 1) * buffer_row_stride_B +
+                             (uint64_t)width_el * block_size_B;
    const uint64_t dst_end =
       (((uint64_t)(y1 >> thl) * tile->tiles_per_row + (x1 >> twl) + 1)
-       << area_log2) * plan->block_size_B;
+       << area_log2) * block_size_B;
    if (src_span > UINT32_MAX || dst_end > UINT32_MAX ||
-       plan->buffer_row_stride_B > UINT32_MAX)
+       buffer_row_stride_B > UINT32_MAX)
       return false;
 
    *key = (struct hk_g17p_tiled_upload_key){
       .object = HK_META_OBJECT_KEY_G17P_TILED_UPLOAD,
-      .block_B = plan->block_size_B,
+      .block_B = block_size_B,
       .elements_per_thread = per_thread,
    };
    return true;
+}
+
+static bool
+hk_g17p_tiled_upload_shape(const struct hk_device *dev, bool dest_tiled,
+                           const struct hk_g17p_tile_address_config *tile,
+                           const struct hk_g17p_uncompressed_copy_plan *plan,
+                           uint64_t src_align, uint64_t dst_align,
+                           struct hk_g17p_tiled_upload_key *key,
+                           uint32_t groups[3])
+{
+   return hk_g17p_tiled_upload_shape_raw(
+      dev, dest_tiled, tile, plan->block_size_B, plan->base_x_el,
+      plan->base_y_el, plan->width_el, plan->height_el,
+      plan->buffer_row_stride_B, src_align, dst_align, key, groups);
 }
 
 static void
@@ -6156,7 +6194,10 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    disp->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
    disp->CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(*push), push);
+   const bool was_meta_overlap = cmd->state.meta_overlap;
+   cmd->state.meta_overlap = true;
    disp->CmdDispatch(cb, groups[0], groups[1], groups[2]);
+   cmd->state.meta_overlap = was_meta_overlap;
 }
 
 static bool
@@ -6273,10 +6314,17 @@ hk_g17p_copy_uncompressed_buffer_to_image(
          .dest_tiled = dest_tiled,
          .src_tiled = false,
       };
+      const uint64_t dst_slice0 =
+         base_dst + ail_get_layer_level_B(layout, plan.first_slice, level);
+      const uint64_t src_align =
+         base_src | (plan.slice_count > 1 ? plan.buffer_slice_stride_B : 0);
+      const uint64_t dst_align =
+         dst_slice0 | (plan.slice_count > 1 ? layout->layer_stride_B : 0);
       struct hk_g17p_tiled_upload_key tiled_key;
       uint32_t tiled_groups[3];
       const bool tiled = hk_g17p_tiled_upload_shape(
-         dev, dest_tiled, &tile_config, &plan, &tiled_key, tiled_groups);
+         dev, dest_tiled, &tile_config, &plan, src_align, dst_align,
+         &tiled_key, tiled_groups);
 
       const uint32_t max_groups_z =
          dev->vk.physical->properties.maxComputeWorkGroupCount[2];
@@ -6908,12 +6956,43 @@ hk_g17p_copy_compressed_buffer_to_image(
          .src_tiled = false,
       };
 
+      const uint64_t dst_slice0 =
+         base_dst + ail_get_layer_level_B(layout, plan.first_slice, level);
+      struct hk_g17p_tiled_upload_key tiled_key;
+      uint32_t tiled_groups[3];
+      if (plan.slice_count == 1 &&
+          (plan.block_size_B == 8 || plan.block_size_B == 16) &&
+          !hk_g17p_compressed_tiled_upload_disabled() &&
+          hk_g17p_tiled_upload_shape_raw(
+             dev, true, &tile_config, plan.block_size_B, plan.base_x_el,
+             plan.base_y_el, plan.blocks_x, plan.blocks_y,
+             plan.buffer_row_stride_B, base_src, dst_slice0, &tiled_key,
+             tiled_groups)) {
+         const struct hk_g17p_tiled_upload_push push = {
+            .src = base_src,
+            .dst = dst_slice0,
+            .src_pitch_B = plan.buffer_row_stride_B,
+            .x0 = plan.base_x_el,
+            .y0 = plan.base_y_el,
+            .width = plan.blocks_x,
+            .height = plan.blocks_y,
+            .tiles_per_row = tile_config.tiles_per_row,
+            .tile_x0 = plan.base_x_el >> tile_config.tile_width_log2,
+            .tile_y0 = plan.base_y_el >> tile_config.tile_height_log2,
+            .tile_w_log2 = tile_config.tile_width_log2,
+            .tile_h_log2 = tile_config.tile_height_log2,
+         };
+         hk_g17p_tiled_upload(cmd, &tiled_key, tiled_groups, &push);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return true;
+         continue;
+      }
+
       const uint32_t max_groups_z =
          dev->vk.physical->properties.maxComputeWorkGroupCount[2];
       if (plan.slice_count > 1 && plan.slice_count <= max_groups_z) {
          struct libagx_copy_image_args args = args_template;
-         args.dest = base_dst +
-                     ail_get_layer_level_B(layout, plan.first_slice, level);
+         args.dest = dst_slice0;
          args.src = base_src;
          args.slice_count = plan.slice_count;
          args.dest_slice_stride_B = layout->layer_stride_B;
