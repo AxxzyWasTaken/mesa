@@ -7,6 +7,7 @@
  */
 #include "agx_state.h"
 #include <errno.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "asahi/compiler/agx_compile.h"
@@ -4633,19 +4634,397 @@ lower_g17g_gather_offset(nir_builder *b, nir_instr *instr, void *data)
    nir_tex_instr_remove_src(tex, offset_idx);
    return true;
 }
-/* Symbolically evaluate an inputless single-block vertex shader for
- * gl_VertexID in {0, 1, 2} to detect whether a 3-vertex direct draw covers
- * the full NDC square [-1, 1]^2. Returns 1 for CCW in NDC, 2 for CW in NDC,
- * or 0 otherwise. */
-uint8_t
-agx_nir_analyze_fullscreen_tri(nir_shader *nir, bool *out_z_in_01,
-                               bool *out_z_in_m11)
+enum agx_fsq_op {
+   AGX_FSQ_OP_CONST = 0,
+   AGX_FSQ_OP_ATTR,
+   AGX_FSQ_OP_UBO,
+   AGX_FSQ_OP_FADD,
+   AGX_FSQ_OP_FSUB,
+   AGX_FSQ_OP_FMUL,
+   AGX_FSQ_OP_FFMA,
+   AGX_FSQ_OP_FNEG,
+   AGX_FSQ_OP_FABS,
+   AGX_FSQ_OP_FMIN,
+   AGX_FSQ_OP_FMAX,
+   AGX_FSQ_OP_FSAT,
+   AGX_FSQ_OP_FDIV,
+   AGX_FSQ_OP_FRCP,
+};
+
+#define AGX_FSQ_MAX_OPS 96
+
+struct agx_fsq_instr {
+   uint8_t op;
+   uint8_t src[3];
+   uint16_t slot;
+   uint32_t imm;
+};
+
+struct agx_fsq_pos_prog {
+   uint8_t num_ops;
+   uint8_t pos_reg[4];
+   uint32_t attr_mask;
+   uint32_t ubo_mask;
+   struct agx_fsq_instr ops[AGX_FSQ_MAX_OPS];
+};
+
+/* Reject extreme/ill-conditioned clip-space w and NDC coordinates where
+ * fp32 rasterizer precision degrades or perspective division can overflow. */
+#define AGX_FSQ_MAX_NDC 1e6
+#define AGX_FSQ_MIN_W   1e-12
+#define AGX_FSQ_MAX_W   1e30
+
+static bool
+agx_clip_to_ndc(const float clip[4], double ndc[3], bool *z_in_01,
+                bool *z_in_m11)
+{
+   for (unsigned c = 0; c < 4; ++c) {
+      if (!isfinite(clip[c]))
+         return false;
+   }
+
+   const double w = (double)clip[3];
+   if (!(w >= AGX_FSQ_MIN_W && w <= AGX_FSQ_MAX_W))
+      return false;
+
+   ndc[0] = (double)clip[0] / w;
+   ndc[1] = (double)clip[1] / w;
+   ndc[2] = (double)clip[2] / w;
+   if (!isfinite(ndc[0]) || !isfinite(ndc[1]) || !isfinite(ndc[2]) ||
+       !(fabs(ndc[0]) <= AGX_FSQ_MAX_NDC) ||
+       !(fabs(ndc[1]) <= AGX_FSQ_MAX_NDC))
+      return false;
+
+   /* Evaluate clip-space depth bounds directly without division rounding. */
+   *z_in_01 &= ((double)clip[2] >= 0.0 && (double)clip[2] <= w);
+   *z_in_m11 &= ((double)clip[2] >= -w && (double)clip[2] <= w);
+   return true;
+}
+
+/* Knuth TwoSum: exact a + b = s + e in IEEE 754 round-to-nearest-even. */
+static inline void
+agx_two_sum(double a, double b, double *s, double *e)
+{
+   const double x = a + b;
+   const double bv = x - a;
+   *e = (a - (x - bv)) + (b - bv);
+   *s = x;
+}
+
+/* Exact sign (-1, 0, +1) of the sum of six exact doubles via Shewchuk's
+ * non-overlapping Grow-Expansion. Callers pass exact float*float products
+ * (<= 48-bit significands, exponent range [-298, 256]), so double overflow
+ * and underflow are impossible. */
+static int
+agx_exact_sum6_sign(const double t[6])
+{
+   double h[6];
+   unsigned len = 0;
+   for (unsigned k = 0; k < 6; ++k) {
+      double q = t[k];
+      if (q == 0.0)
+         continue;
+      unsigned out = 0;
+      for (unsigned i = 0; i < len; ++i) {
+         double s, e;
+         agx_two_sum(q, h[i], &s, &e);
+         q = s;
+         if (e != 0.0)
+            h[out++] = e;
+      }
+      if (q != 0.0)
+         h[out++] = q;
+      len = out;
+   }
+   if (len == 0)
+      return 0;
+   return h[len - 1] > 0.0 ? 1 : -1;
+}
+
+/* Exact sign (-1, 0, +1) of the NDC edge determinant
+ * (p1.x - p0.x) * (cy - p0.y) - (p1.y - p0.y) * (cx - p0.x)
+ * via the homogeneous determinant H = w0 * w1 * det (valid for w0, w1 > 0):
+ *   H = (x0*y1 - y0*x1) + cx*(y0*w1 - w0*y1) + cy*(w0*x1 - x0*w1)
+ * Every product of two finite binary32 floats uses at most 48 significand bits
+ * and is therefore exact in IEEE 754 double; cx, cy in {-1, +1} only flip
+ * the sign bit. */
+static int
+agx_exact_corner_edge_sign(const float clip0[4], const float clip1[4],
+                           double cx, double cy)
+{
+   const double x0 = (double)clip0[0];
+   const double y0 = (double)clip0[1];
+   const double w0 = (double)clip0[3];
+   const double x1 = (double)clip1[0];
+   const double y1 = (double)clip1[1];
+   const double w1 = (double)clip1[3];
+
+   const double terms[6] = {
+      x0 * y1,
+      -(y0 * x1),
+      cx * (y0 * w1),
+      -cx * (w0 * y1),
+      cy * (w0 * x1),
+      -cy * (x0 * w1),
+   };
+   return agx_exact_sum6_sign(terms);
+}
+
+/* Compute (p1 - p0) x (p2 - p0) in fp64 along with a strict lower bound on
+ * |cross| required to guarantee both non-degeneracy and an exact sign.
+ * Including clip-to-NDC division rounding (u = 2^-53 = DBL_EPSILON / 2),
+ * |fl(cross) - exact| <= 48.06 * u * scale^2 < 64 * DBL_EPSILON * scale^2. */
+static double
+agx_ndc_cross(const double p0[3], const double p1[3], const double p2[3],
+              double *out_min_mag)
+{
+   const double cross =
+      (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+   const double s0 = fmax(fabs(p0[0]), fabs(p0[1]));
+   const double s1 = fmax(fabs(p1[0]), fabs(p1[1]));
+   const double s2 = fmax(fabs(p2[0]), fabs(p2[1]));
+   const double scale = fmax(1.0, fmax(s0, fmax(s1, s2)));
+   *out_min_mag = fmax(1e-4, 64.0 * DBL_EPSILON * scale * scale);
+   return cross;
+}
+
+static bool
+agx_edge_contains_corner(const double p0[3], const double p1[3],
+                         const float clip0[4], const float clip1[4],
+                         double cx, double cy, bool ccw)
+{
+   const double edge =
+      (p1[0] - p0[0]) * (cy - p0[1]) - (p1[1] - p0[1]) * (cx - p0[0]);
+   const double scale =
+      fmax(1.0, fmax(fmax(fabs(p0[0]), fabs(p0[1])),
+                     fmax(fabs(p1[0]), fabs(p1[1]))));
+   const double err = 64.0 * DBL_EPSILON * scale * scale;
+   if (ccw) {
+      if (edge > err)
+         return true;
+      if (edge < -err)
+         return false;
+      return agx_exact_corner_edge_sign(clip0, clip1, cx, cy) >= 0;
+   } else {
+      if (edge < -err)
+         return true;
+      if (edge > err)
+         return false;
+      return agx_exact_corner_edge_sign(clip0, clip1, cx, cy) <= 0;
+   }
+}
+
+/* Check whether a single clip-space triangle covers the entire NDC square
+ * [-1, 1]^2. Returns 1 for CCW in NDC, 2 for CW in NDC, or 0 otherwise. */
+static uint8_t
+agx_tri_covers_ndc_square(const float pos[3][4], bool *out_z_in_01,
+                          bool *out_z_in_m11)
+{
+   double ndc[3][3];
+   bool z_in_01 = true;
+   bool z_in_m11 = true;
+   for (unsigned i = 0; i < 3; ++i) {
+      if (!agx_clip_to_ndc(pos[i], ndc[i], &z_in_01, &z_in_m11))
+         return 0;
+   }
+
+   double min_area2 = 0.0;
+   const double area2 = agx_ndc_cross(ndc[0], ndc[1], ndc[2], &min_area2);
+   if (!(fabs(area2) > min_area2))
+      return 0;
+
+   const bool ccw = area2 > 0.0;
+   static const double corners[4][2] = {
+      {-1.0, -1.0},
+      {1.0, -1.0},
+      {1.0, 1.0},
+      {-1.0, 1.0},
+   };
+
+   for (unsigned c = 0; c < 4; ++c) {
+      for (unsigned e = 0; e < 3; ++e) {
+         const unsigned a = e;
+         const unsigned b = (e + 1) % 3;
+         if (!agx_edge_contains_corner(ndc[a], ndc[b], pos[a], pos[b],
+                                       corners[c][0], corners[c][1], ccw))
+            return 0;
+      }
+   }
+
+   *out_z_in_01 = z_in_01;
+   *out_z_in_m11 = z_in_m11;
+   return ccw ? 1 : 2;
+}
+
+static bool
+agx_clip_pos_equal(const float a[4], const float b[4])
+{
+   return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+/* Check whether two clip-space triangles share an exact diagonal edge and
+ * together form a strictly convex quadrilateral covering [-1, 1]^2 without
+ * cracks. Returns a winding bitmask (bit 0 = CCW, bit 1 = CW) or 0. */
+static uint8_t
+agx_quad_pair_covers_ndc_square(const float a[3][4], const float b[3][4],
+                                bool *out_z_in_01, bool *out_z_in_m11)
+{
+   double na[3][3], nb[3][3];
+   bool z_in_01 = true;
+   bool z_in_m11 = true;
+   for (unsigned i = 0; i < 3; ++i) {
+      if (!agx_clip_to_ndc(a[i], na[i], &z_in_01, &z_in_m11) ||
+          !agx_clip_to_ndc(b[i], nb[i], &z_in_01, &z_in_m11))
+         return 0;
+   }
+
+   double min_area2_a = 0.0, min_area2_b = 0.0;
+   const double area2_a = agx_ndc_cross(na[0], na[1], na[2], &min_area2_a);
+   const double area2_b = agx_ndc_cross(nb[0], nb[1], nb[2], &min_area2_b);
+   if (!(fabs(area2_a) > min_area2_a) || !(fabs(area2_b) > min_area2_b))
+      return 0;
+
+   /* Find two distinct shared vertices forming the interior diagonal. Exact
+    * clip-space equality guarantees bit-identical edge equations and zero
+    * rasterization cracks along the shared seam. */
+   unsigned shared_a[2] = {0, 0};
+   unsigned shared_b[2] = {0, 0};
+   unsigned shared_cnt = 0;
+   bool used_b[3] = {false, false, false};
+
+   for (unsigned ia = 0; ia < 3 && shared_cnt < 2; ++ia) {
+      for (unsigned ib = 0; ib < 3; ++ib) {
+         if (used_b[ib])
+            continue;
+         if (agx_clip_pos_equal(a[ia], b[ib])) {
+            shared_a[shared_cnt] = ia;
+            shared_b[shared_cnt] = ib;
+            used_b[ib] = true;
+            shared_cnt++;
+            break;
+         }
+      }
+   }
+
+   if (shared_cnt != 2)
+      return 0;
+
+   const unsigned uniq_a = 3 - shared_a[0] - shared_a[1];
+   const unsigned uniq_b = 3 - shared_b[0] - shared_b[1];
+   const double *d0 = na[shared_a[0]];
+   const double *d1 = na[shared_a[1]];
+   const double *u0 = na[uniq_a];
+   const double *u1 = nb[uniq_b];
+
+   /* The two opposite vertices must lie strictly on opposite sides of D0->D1. */
+   double min_s0 = 0.0, min_s1 = 0.0;
+   const double s0 = agx_ndc_cross(d0, d1, u0, &min_s0);
+   const double s1 = agx_ndc_cross(d0, d1, u1, &min_s1);
+   if (!(fabs(s0) > min_s0) || !(fabs(s1) > min_s1) ||
+       (s0 > 0.0) == (s1 > 0.0))
+      return 0;
+
+   /* Perimeter order (D0, U0, D1, U1) must be strictly convex. */
+   const double *q[4] = {d0, u0, d1, u1};
+   const float *q_clip[4] = {
+      a[shared_a[0]],
+      a[uniq_a],
+      a[shared_a[1]],
+      b[uniq_b],
+   };
+   bool first_pos = false;
+   for (unsigned i = 0; i < 4; ++i) {
+      const double *p0 = q[i];
+      const double *p1 = q[(i + 1) & 3];
+      const double *p2 = q[(i + 2) & 3];
+      double min_cross = 0.0;
+      const double cross = agx_ndc_cross(p0, p1, p2, &min_cross);
+      if (!(fabs(cross) > min_cross))
+         return 0;
+      if (i == 0)
+         first_pos = cross > 0.0;
+      else if ((cross > 0.0) != first_pos)
+         return 0;
+   }
+
+   const bool q_ccw = first_pos;
+   static const double corners[4][2] = {
+      {-1.0, -1.0},
+      {1.0, -1.0},
+      {1.0, 1.0},
+      {-1.0, 1.0},
+   };
+
+   for (unsigned c = 0; c < 4; ++c) {
+      for (unsigned e = 0; e < 4; ++e) {
+         const unsigned next = (e + 1) & 3;
+         if (!agx_edge_contains_corner(q[e], q[next], q_clip[e], q_clip[next],
+                                       corners[c][0], corners[c][1], q_ccw))
+            return 0;
+      }
+   }
+
+   *out_z_in_01 = z_in_01;
+   *out_z_in_m11 = z_in_m11;
+   return (uint8_t)((area2_a > 0.0 ? 1u : 2u) | (area2_b > 0.0 ? 1u : 2u));
+}
+
+static uint8_t
+agx_check_fullscreen_geometry(enum mesa_prim mode, unsigned count,
+                              const float pos[6][4], bool *out_z_in_01,
+                              bool *out_z_in_m11)
 {
    *out_z_in_01 = false;
    *out_z_in_m11 = false;
 
+   if (count == 3 &&
+       (mode == MESA_PRIM_TRIANGLES || mode == MESA_PRIM_TRIANGLE_STRIP ||
+        mode == MESA_PRIM_TRIANGLE_FAN)) {
+      return agx_tri_covers_ndc_square(pos, out_z_in_01, out_z_in_m11);
+   }
+
+   if (count == 4 && mode == MESA_PRIM_TRIANGLE_STRIP) {
+      float t0[3][4], t1[3][4];
+      memcpy(t0[0], pos[0], sizeof(t0[0]));
+      memcpy(t0[1], pos[1], sizeof(t0[1]));
+      memcpy(t0[2], pos[2], sizeof(t0[2]));
+      /* GL triangle strips flip odd-triangle winding: (v2, v1, v3). */
+      memcpy(t1[0], pos[2], sizeof(t1[0]));
+      memcpy(t1[1], pos[1], sizeof(t1[1]));
+      memcpy(t1[2], pos[3], sizeof(t1[2]));
+      return agx_quad_pair_covers_ndc_square(t0, t1, out_z_in_01, out_z_in_m11);
+   }
+
+   if (count == 4 &&
+       (mode == MESA_PRIM_TRIANGLE_FAN || mode == MESA_PRIM_QUADS)) {
+      float t0[3][4], t1[3][4];
+      memcpy(t0[0], pos[0], sizeof(t0[0]));
+      memcpy(t0[1], pos[1], sizeof(t0[1]));
+      memcpy(t0[2], pos[2], sizeof(t0[2]));
+      memcpy(t1[0], pos[0], sizeof(t1[0]));
+      memcpy(t1[1], pos[2], sizeof(t1[1]));
+      memcpy(t1[2], pos[3], sizeof(t1[2]));
+      return agx_quad_pair_covers_ndc_square(t0, t1, out_z_in_01, out_z_in_m11);
+   }
+
+   if (count == 6 && mode == MESA_PRIM_TRIANGLES) {
+      return agx_quad_pair_covers_ndc_square(pos, pos + 3, out_z_in_01,
+                                             out_z_in_m11);
+   }
+
+   return 0;
+}
+
+/* Symbolically evaluate an inputless single-block vertex shader for
+ * gl_VertexID in 0..max_verts-1. Returns the number of leading vertices
+ * whose full vec4 gl_Position evaluated cleanly. */
+static unsigned
+agx_nir_eval_inputless_vs_positions(nir_shader *nir, float pos[6][4],
+                                    unsigned max_verts)
+{
    if (nir->info.stage != MESA_SHADER_VERTEX || nir->info.inputs_read != 0 ||
-       !(nir->info.outputs_written & VARYING_BIT_POS))
+       !(nir->info.outputs_written & VARYING_BIT_POS) || max_verts == 0 ||
+       max_verts > 6)
       return 0;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -4668,10 +5047,8 @@ agx_nir_analyze_fullscreen_tri(nir_shader *nir, bool *out_z_in_01,
    if (!vals)
       return 0;
 
-   float pos[3][4] = {{0}};
-   bool ok = true;
-
-   for (unsigned vid = 0; vid < 3 && ok; ++vid) {
+   unsigned valid_count = 0;
+   for (unsigned vid = 0; vid < max_verts; ++vid) {
       memset(vals, 0, impl->ssa_alloc * sizeof(*vals));
       uint8_t pos_mask = 0;
 
@@ -4797,59 +5174,257 @@ agx_nir_analyze_fullscreen_tri(nir_shader *nir, bool *out_z_in_01,
       }
 
       if (pos_mask != 0xf)
-         ok = false;
+         break;
+      valid_count++;
    }
 
    free(vals);
-   if (!ok)
+   return valid_count;
+}
+
+uint8_t
+agx_nir_analyze_fullscreen_quad(nir_shader *nir, enum mesa_prim mode,
+                                unsigned count, bool *out_z_in_01,
+                                bool *out_z_in_m11)
+{
+   *out_z_in_01 = false;
+   *out_z_in_m11 = false;
+   if (count != 3 && count != 4 && count != 6)
       return 0;
 
-   float nx[3], ny[3], nz[3];
-   bool z_in_01 = true;
-   bool z_in_m11 = true;
-   for (unsigned i = 0; i < 3; ++i) {
-      for (unsigned c = 0; c < 4; ++c) {
-         if (!isfinite(pos[i][c]))
-            return 0;
+   float pos[6][4] = {{0}};
+   if (agx_nir_eval_inputless_vs_positions(nir, pos, count) < count)
+      return 0;
+
+   return agx_check_fullscreen_geometry(mode, count, pos, out_z_in_01,
+                                        out_z_in_m11);
+}
+
+/* Symbolically evaluate an inputless single-block vertex shader for
+ * gl_VertexID in {0, 1, 2} to detect whether a 3-vertex direct draw covers
+ * the full NDC square [-1, 1]^2. Returns 1 for CCW in NDC, 2 for CW in NDC,
+ * or 0 otherwise. */
+uint8_t
+agx_nir_analyze_fullscreen_tri(nir_shader *nir, bool *out_z_in_01,
+                               bool *out_z_in_m11)
+{
+   return agx_nir_analyze_fullscreen_quad(nir, MESA_PRIM_TRIANGLES, 3,
+                                          out_z_in_01, out_z_in_m11);
+}
+
+struct agx_fsq_extract_ctx {
+   struct agx_fsq_pos_prog prog;
+   int16_t (*reg_map)[4];
+   unsigned ssa_alloc;
+};
+
+static int
+agx_fsq_emit_op(struct agx_fsq_extract_ctx *ectx, const struct agx_fsq_instr *ins)
+{
+   if (ectx->prog.num_ops >= AGX_FSQ_MAX_OPS)
+      return -1;
+   const uint8_t idx = ectx->prog.num_ops++;
+   ectx->prog.ops[idx] = *ins;
+   return idx;
+}
+
+static int
+agx_fsq_extract_comp(struct agx_fsq_extract_ctx *ectx, nir_def *def,
+                     unsigned comp, unsigned depth)
+{
+   if (!def || def->index >= ectx->ssa_alloc || comp >= def->num_components ||
+       comp >= 4 || def->bit_size != 32 || depth > AGX_FSQ_MAX_OPS)
+      return -1;
+
+   int16_t cached = ectx->reg_map[def->index][comp];
+   if (cached >= 0)
+      return cached;
+
+   nir_instr *instr = nir_def_instr(def);
+   int reg = -1;
+
+   if (instr->type == nir_instr_type_load_const) {
+      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      struct agx_fsq_instr ins = {
+         .op = AGX_FSQ_OP_CONST,
+         .imm = lc->value[comp].u32,
+      };
+      reg = agx_fsq_emit_op(ectx, &ins);
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_input) {
+         if (!nir_src_is_const(intr->src[0]) ||
+             nir_intrinsic_io_semantics(intr).high_16bits)
+            return -1;
+         const unsigned slot =
+            nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0]);
+         const unsigned attr_comp = nir_intrinsic_component(intr) + comp;
+         if (slot >= MIN2(AGX_MAX_ATTRIBS, 32u) || attr_comp >= 4)
+            return -1;
+         struct agx_fsq_instr ins = {
+            .op = AGX_FSQ_OP_ATTR,
+            .slot = (uint16_t)slot,
+            .imm = attr_comp,
+         };
+         reg = agx_fsq_emit_op(ectx, &ins);
+         if (reg >= 0)
+            ectx->prog.attr_mask |= BITFIELD_BIT(slot);
+      } else if (intr->intrinsic == nir_intrinsic_load_ubo) {
+         if (!nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]))
+            return -1;
+         const unsigned ubo_slot = nir_src_as_uint(intr->src[0]);
+         const uint64_t byte_off =
+            (uint64_t)nir_src_as_uint(intr->src[1]) + (uint64_t)comp * 4u;
+         if (ubo_slot >= MIN2(PIPE_MAX_CONSTANT_BUFFERS, 32u) ||
+             byte_off > UINT32_MAX - 4u)
+            return -1;
+         struct agx_fsq_instr ins = {
+            .op = AGX_FSQ_OP_UBO,
+            .slot = (uint16_t)ubo_slot,
+            .imm = (uint32_t)byte_off,
+         };
+         reg = agx_fsq_emit_op(ectx, &ins);
+         if (reg >= 0)
+            ectx->prog.ubo_mask |= BITFIELD_BIT(ubo_slot);
+      } else {
+         return -1;
       }
-      if (!(pos[i][3] > 0.0f))
-         return 0;
-      nx[i] = pos[i][0] / pos[i][3];
-      ny[i] = pos[i][1] / pos[i][3];
-      nz[i] = pos[i][2] / pos[i][3];
-      if (!isfinite(nx[i]) || !isfinite(ny[i]) || !isfinite(nz[i]))
-         return 0;
-      z_in_01 &= (nz[i] >= 0.0f && nz[i] <= 1.0f);
-      z_in_m11 &= (nz[i] >= -1.0f && nz[i] <= 1.0f);
+   } else if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      switch (alu->op) {
+      case nir_op_mov:
+         reg = agx_fsq_extract_comp(ectx, alu->src[0].src.ssa,
+                                    alu->src[0].swizzle[comp], depth + 1);
+         break;
+      case nir_op_vec2:
+      case nir_op_vec3:
+      case nir_op_vec4:
+         if (comp >= nir_op_infos[alu->op].num_inputs)
+            return -1;
+         reg = agx_fsq_extract_comp(ectx, alu->src[comp].src.ssa,
+                                    alu->src[comp].swizzle[0], depth + 1);
+         break;
+      default: {
+         enum agx_fsq_op op;
+         switch (alu->op) {
+         case nir_op_fadd: op = AGX_FSQ_OP_FADD; break;
+         case nir_op_fsub: op = AGX_FSQ_OP_FSUB; break;
+         case nir_op_fmul: op = AGX_FSQ_OP_FMUL; break;
+         case nir_op_ffma: op = AGX_FSQ_OP_FFMA; break;
+         case nir_op_fneg: op = AGX_FSQ_OP_FNEG; break;
+         case nir_op_fabs: op = AGX_FSQ_OP_FABS; break;
+         case nir_op_fmin: op = AGX_FSQ_OP_FMIN; break;
+         case nir_op_fmax: op = AGX_FSQ_OP_FMAX; break;
+         case nir_op_fsat: op = AGX_FSQ_OP_FSAT; break;
+         case nir_op_fdiv: op = AGX_FSQ_OP_FDIV; break;
+         case nir_op_frcp: op = AGX_FSQ_OP_FRCP; break;
+         default:
+            return -1;
+         }
+
+         const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+         struct agx_fsq_instr ins = {.op = (uint8_t)op};
+         for (unsigned i = 0; i < nsrc; ++i) {
+            int s = agx_fsq_extract_comp(ectx, alu->src[i].src.ssa,
+                                         alu->src[i].swizzle[comp], depth + 1);
+            if (s < 0)
+               return -1;
+            ins.src[i] = (uint8_t)s;
+         }
+         reg = agx_fsq_emit_op(ectx, &ins);
+         break;
+      }
+      }
+   } else {
+      return -1;
    }
 
-   const float area2 =
-      (nx[1] - nx[0]) * (ny[2] - ny[0]) - (ny[1] - ny[0]) * (nx[2] - nx[0]);
-   if (!(fabsf(area2) > 1e-4f))
-      return 0;
+   if (reg >= 0)
+      ectx->reg_map[def->index][comp] = (int16_t)reg;
+   return reg;
+}
 
-   const bool ccw = area2 > 0.0f;
-   static const float corners[4][2] = {
-      {-1.0f, -1.0f},
-      {1.0f, -1.0f},
-      {1.0f, 1.0f},
-      {-1.0f, 1.0f},
-   };
+/* Extract a compact straight-line evaluator for gl_Position from a VBO-backed
+ * single-block vertex shader (e.g. direct NDC quad VBO or MVP * vec4(pos, 1)
+ * used by fullscreen post-processing passes). Returns NULL if gl_Position
+ * depends on unsupported ops or exceeds AGX_FSQ_MAX_OPS. */
+static struct agx_fsq_pos_prog *
+agx_nir_extract_fsq_pos_prog(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_VERTEX || nir->info.inputs_read == 0 ||
+       !(nir->info.outputs_written & VARYING_BIT_POS))
+      return NULL;
 
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl || impl->ssa_alloc == 0 || impl->ssa_alloc > 512 ||
+       exec_list_length(&impl->body) != 1)
+      return NULL;
+
+   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(&impl->body),
+                                      node);
+   if (node->type != nir_cf_node_block)
+      return NULL;
+
+   nir_block *block = nir_cf_node_as_block(node);
+   nir_def *pos_def[4] = {NULL};
+   uint8_t pos_comp[4] = {0};
+   uint8_t pos_mask = 0;
+
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_store_output ||
+          nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
+         continue;
+      if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) != 0)
+         return NULL;
+      nir_def *src = intr->src[0].ssa;
+      if (src->bit_size != 32)
+         return NULL;
+      const unsigned base_comp = nir_intrinsic_component(intr);
+      const unsigned wmask = nir_intrinsic_write_mask(intr);
+      for (unsigned i = 0; i < src->num_components; ++i) {
+         if (!(wmask & BITFIELD_BIT(i)))
+            continue;
+         const unsigned dst = base_comp + i;
+         if (dst >= 4)
+            continue;
+         pos_def[dst] = src;
+         pos_comp[dst] = i;
+         pos_mask |= BITFIELD_BIT(dst);
+      }
+   }
+
+   if (pos_mask != 0xf)
+      return NULL;
+
+   struct agx_fsq_extract_ctx ectx = {0};
+   ectx.ssa_alloc = impl->ssa_alloc;
+   ectx.reg_map = malloc(impl->ssa_alloc * sizeof(*ectx.reg_map));
+   if (!ectx.reg_map)
+      return NULL;
+   memset(ectx.reg_map, -1, impl->ssa_alloc * sizeof(*ectx.reg_map));
+
+   bool ok = true;
    for (unsigned c = 0; c < 4; ++c) {
-      for (unsigned e = 0; e < 3; ++e) {
-         const unsigned a = e;
-         const unsigned b = (e + 1) % 3;
-         const float edge = (nx[b] - nx[a]) * (corners[c][1] - ny[a]) -
-                            (ny[b] - ny[a]) * (corners[c][0] - nx[a]);
-         if (ccw ? !(edge >= 0.0f) : !(edge <= 0.0f))
-            return 0;
+      int r = agx_fsq_extract_comp(&ectx, pos_def[c], pos_comp[c], 0);
+      if (r < 0) {
+         ok = false;
+         break;
       }
+      ectx.prog.pos_reg[c] = (uint8_t)r;
    }
 
-   *out_z_in_01 = z_in_01;
-   *out_z_in_m11 = z_in_m11;
-   return ccw ? 1 : 2;
+   free(ectx.reg_map);
+   if (!ok || ectx.prog.attr_mask == 0)
+      return NULL;
+
+   struct agx_fsq_pos_prog *prog = malloc(sizeof(*prog));
+   if (!prog)
+      return NULL;
+   *prog = ectx.prog;
+   return prog;
 }
 
 /* Determine the per-RT 4-bit RGBA channel masks a fragment shader writes
@@ -5166,9 +5741,32 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    NIR_PASS(_, nir, nir_opt_copy_prop);
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {
-      so->info.fullscreen_tri_winding = agx_nir_analyze_fullscreen_tri(
-         nir, &so->info.fullscreen_tri_z_in_01,
-         &so->info.fullscreen_tri_z_in_m11);
+      if (nir->info.inputs_read == 0) {
+         float pos[6][4] = {{0}};
+         const unsigned valid =
+            agx_nir_eval_inputless_vs_positions(nir, pos, 6);
+         if (valid >= 3) {
+            so->info.fullscreen_tri_winding = agx_check_fullscreen_geometry(
+               MESA_PRIM_TRIANGLES, 3, pos, &so->info.fullscreen_tri_z_in_01,
+               &so->info.fullscreen_tri_z_in_m11);
+         }
+         if (valid >= 4) {
+            so->info.fullscreen_strip4_winding = agx_check_fullscreen_geometry(
+               MESA_PRIM_TRIANGLE_STRIP, 4, pos,
+               &so->info.fullscreen_strip4_z_in_01,
+               &so->info.fullscreen_strip4_z_in_m11);
+            so->info.fullscreen_fan4_winding = agx_check_fullscreen_geometry(
+               MESA_PRIM_TRIANGLE_FAN, 4, pos, &so->info.fullscreen_fan4_z_in_01,
+               &so->info.fullscreen_fan4_z_in_m11);
+         }
+         if (valid >= 6) {
+            so->info.fullscreen_quad6_winding = agx_check_fullscreen_geometry(
+               MESA_PRIM_TRIANGLES, 6, pos, &so->info.fullscreen_quad6_z_in_01,
+               &so->info.fullscreen_quad6_z_in_m11);
+         }
+      } else {
+         so->info.fsq_pos = agx_nir_extract_fsq_pos_prog(nir);
+      }
    }
 
    NIR_PASS(
@@ -6992,6 +7590,7 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
 
    blob_finish(&so->serialized_nir);
    blob_finish(&so->early_serialized_nir);
+   free(so->info.fsq_pos);
 
    for (unsigned i = 0; i < MESA_PRIM_COUNT; ++i) {
       for (unsigned j = 0; j < 3; ++j) {
@@ -19460,6 +20059,257 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
    }
 }
 
+static bool
+agx_bo_has_unretired_writer(struct agx_context *ctx, const struct agx_bo *bo)
+{
+   if (agx_writer_get(ctx, bo->handle) != NULL)
+      return true;
+
+   if (agx_bo_writer_syncobj(p_atomic_read(&bo->writer)) != 0)
+      return true;
+
+   unsigned i;
+   BITSET_FOREACH_SET(i, ctx->batches.active, AGX_MAX_BATCHES) {
+      util_dynarray_foreach(&ctx->batches.slots[i].bo_list.written,
+                            struct agx_bo *, entry) {
+         if (*entry == bo)
+            return true;
+      }
+   }
+   BITSET_FOREACH_SET(i, ctx->batches.queued, AGX_MAX_BATCHES) {
+      util_dynarray_foreach(&ctx->batches.slots[i].bo_list.written,
+                            struct agx_bo *, entry) {
+         if (*entry == bo)
+            return true;
+      }
+   }
+   BITSET_FOREACH_SET(i, ctx->batches.submitted, AGX_MAX_BATCHES) {
+      util_dynarray_foreach(&ctx->batches.slots[i].bo_list.written,
+                            struct agx_bo *, entry) {
+         if (*entry == bo)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+agx_buffer_cpu_readable(struct agx_context *ctx, struct pipe_resource *res,
+                        const uint8_t **out_ptr, size_t *out_size)
+{
+   if (!res || res->target != PIPE_BUFFER)
+      return false;
+
+   struct agx_resource *rsrc = agx_resource(res);
+   struct agx_bo *bo = rsrc->bo;
+   if (!bo || (bo->flags & AGX_BO_SHARED) || rsrc->base.is_shared || !bo->_map)
+      return false;
+
+   if (agx_bo_has_unretired_writer(ctx, bo))
+      return false;
+
+   size_t mapped_B = bo->_map_size ? MIN2(bo->size, bo->_map_size) : bo->size;
+   *out_ptr = (const uint8_t *)agx_bo_map(bo);
+   if (!*out_ptr)
+      return false;
+   *out_size = MIN2((size_t)res->width0, mapped_B);
+   return true;
+}
+
+static uint8_t
+agx_eval_vbo_fullscreen_coverage(struct agx_context *ctx,
+                                 const struct agx_fsq_pos_prog *prog,
+                                 const struct pipe_draw_info *info,
+                                 const struct pipe_draw_start_count_bias *draws,
+                                 bool *out_z_in_01, bool *out_z_in_m11)
+{
+   if (!prog || !ctx->attributes)
+      return 0;
+
+   const unsigned count = draws->count;
+   assert(count == 3 || count == 4 || count == 6);
+
+   uint32_t vtx_idx[6];
+   if (info->index_size) {
+      if (info->primitive_restart)
+         return 0;
+      const uint8_t *ib_ptr = NULL;
+      size_t ib_size = 0;
+      if (info->has_user_indices) {
+         ib_ptr = (const uint8_t *)info->index.user;
+         if (!ib_ptr || (uint64_t)draws->start + count > UINT32_MAX)
+            return 0;
+         ib_size = ((uint64_t)draws->start + count) * info->index_size;
+      } else if (!agx_buffer_cpu_readable(ctx, info->index.resource, &ib_ptr,
+                                          &ib_size)) {
+         return 0;
+      }
+      const uint64_t ib_end =
+         ((uint64_t)draws->start + count) * info->index_size;
+      if (ib_end > ib_size)
+         return 0;
+
+      for (unsigned k = 0; k < count; ++k) {
+         const uint8_t *p =
+            ib_ptr + ((uint64_t)draws->start + k) * info->index_size;
+         uint32_t raw = 0;
+         if (info->index_size == 1) {
+            raw = p[0];
+         } else if (info->index_size == 2) {
+            uint16_t v;
+            memcpy(&v, p, sizeof(v));
+            raw = v;
+         } else if (info->index_size == 4) {
+            memcpy(&raw, p, sizeof(raw));
+         } else {
+            return 0;
+         }
+         const int64_t biased = (int64_t)raw + draws->index_bias;
+         if (biased < 0 || biased > UINT32_MAX)
+            return 0;
+         vtx_idx[k] = (uint32_t)biased;
+      }
+   } else {
+      for (unsigned k = 0; k < count; ++k) {
+         const uint64_t idx = (uint64_t)draws->start + k;
+         if (idx > UINT32_MAX)
+            return 0;
+         vtx_idx[k] = (uint32_t)idx;
+      }
+   }
+
+   const uint8_t *ubo_ptr[32] = {NULL};
+   size_t ubo_size[32] = {0};
+   u_foreach_bit(slot, prog->ubo_mask) {
+      if (!(ctx->stage[MESA_SHADER_VERTEX].cb_mask & BITFIELD_BIT(slot)))
+         return 0;
+      const struct pipe_constant_buffer *cb =
+         &ctx->stage[MESA_SHADER_VERTEX].cb[slot];
+      if (cb->user_buffer) {
+         ubo_ptr[slot] = (const uint8_t *)cb->user_buffer;
+         ubo_size[slot] = cb->buffer_size;
+      } else if (cb->buffer) {
+         const uint8_t *ptr = NULL;
+         size_t total = 0;
+         if (!agx_buffer_cpu_readable(ctx, cb->buffer, &ptr, &total) ||
+             cb->buffer_offset > total)
+            return 0;
+         ubo_ptr[slot] = ptr + cb->buffer_offset;
+         ubo_size[slot] = MIN2((size_t)cb->buffer_size, total - cb->buffer_offset);
+      } else {
+         return 0;
+      }
+   }
+
+   float attr_vals[6][32][4];
+   u_foreach_bit(slot, prog->attr_mask) {
+      if (slot >= ctx->attributes->num_attribs)
+         return 0;
+      const struct agx_velem_key *ve = &ctx->attributes->key[slot];
+      if (ve->divisor != 0 || ve->instanced)
+         return 0;
+
+      const enum pipe_format fmt = ve->format;
+      if (util_format_is_pure_integer(fmt) || util_format_is_srgb(fmt) ||
+          util_format_is_compressed(fmt) ||
+          util_format_get_blockwidth(fmt) != 1 ||
+          util_format_get_blockheight(fmt) != 1)
+         return 0;
+      const unsigned elem_B = util_format_get_blocksize(fmt);
+      const struct util_format_unpack_description *udesc =
+         util_format_unpack_description(fmt);
+      if (!elem_B || !udesc || !udesc->unpack_rgba)
+         return 0;
+
+      const unsigned vbo = ctx->attributes->buffers[slot];
+      if (vbo >= PIPE_MAX_ATTRIBS || !(ctx->vb_mask & BITFIELD_BIT(vbo)))
+         return 0;
+      const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[vbo];
+      if (vb->is_user_buffer || !vb->buffer.resource)
+         return 0;
+
+      const uint8_t *ptr = NULL;
+      size_t total = 0;
+      if (!agx_buffer_cpu_readable(ctx, vb->buffer.resource, &ptr, &total))
+         return 0;
+
+      for (unsigned k = 0; k < count; ++k) {
+         const uint64_t off = (uint64_t)vb->buffer_offset +
+                              ctx->attributes->src_offsets[slot] +
+                              (uint64_t)vtx_idx[k] * ve->stride;
+         if (off > total || elem_B > total - off)
+            return 0;
+         util_format_unpack_rgba(fmt, attr_vals[k][slot], ptr + off, 1);
+      }
+   }
+
+   float pos[6][4];
+   float regs[AGX_FSQ_MAX_OPS];
+   for (unsigned k = 0; k < count; ++k) {
+      for (unsigned i = 0; i < prog->num_ops; ++i) {
+         const struct agx_fsq_instr *ins = &prog->ops[i];
+         float val = 0.0f;
+         switch (ins->op) {
+         case AGX_FSQ_OP_CONST:
+            memcpy(&val, &ins->imm, sizeof(val));
+            break;
+         case AGX_FSQ_OP_ATTR:
+            val = attr_vals[k][ins->slot][ins->imm];
+            break;
+         case AGX_FSQ_OP_UBO:
+            if ((uint64_t)ins->imm + 4u > ubo_size[ins->slot])
+               return 0;
+            memcpy(&val, ubo_ptr[ins->slot] + ins->imm, sizeof(val));
+            break;
+         case AGX_FSQ_OP_FADD:
+            val = regs[ins->src[0]] + regs[ins->src[1]];
+            break;
+         case AGX_FSQ_OP_FSUB:
+            val = regs[ins->src[0]] - regs[ins->src[1]];
+            break;
+         case AGX_FSQ_OP_FMUL:
+            val = regs[ins->src[0]] * regs[ins->src[1]];
+            break;
+         case AGX_FSQ_OP_FFMA:
+            val = fmaf(regs[ins->src[0]], regs[ins->src[1]], regs[ins->src[2]]);
+            break;
+         case AGX_FSQ_OP_FNEG:
+            val = -regs[ins->src[0]];
+            break;
+         case AGX_FSQ_OP_FABS:
+            val = fabsf(regs[ins->src[0]]);
+            break;
+         case AGX_FSQ_OP_FMIN:
+            val = fminf(regs[ins->src[0]], regs[ins->src[1]]);
+            break;
+         case AGX_FSQ_OP_FMAX:
+            val = fmaxf(regs[ins->src[0]], regs[ins->src[1]]);
+            break;
+         case AGX_FSQ_OP_FSAT:
+            val = CLAMP(regs[ins->src[0]], 0.0f, 1.0f);
+            break;
+         case AGX_FSQ_OP_FDIV:
+            val = regs[ins->src[0]] / regs[ins->src[1]];
+            break;
+         case AGX_FSQ_OP_FRCP:
+            val = 1.0f / regs[ins->src[0]];
+            break;
+         default:
+            return 0;
+         }
+         if (!isfinite(val))
+            return 0;
+         regs[i] = val;
+      }
+      for (unsigned c = 0; c < 4; ++c)
+         pos[k][c] = regs[prog->pos_reg[c]];
+   }
+
+   return agx_check_fullscreen_geometry(info->mode, count, pos, out_z_in_01,
+                                        out_z_in_m11);
+}
+
 static void
 agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
                            const struct pipe_draw_info *info,
@@ -19469,8 +20319,20 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
    if ((batch->load & ~batch->clear & PIPE_CLEAR_COLOR) == 0)
       return;
 
-   if (indirect || info->index_size || info->mode != MESA_PRIM_TRIANGLES ||
-       draws->start != 0 || draws->count != 3 || info->instance_count < 1)
+   if (indirect || info->instance_count < 1)
+      return;
+
+   const bool tri3 = draws->count == 3 &&
+                     (info->mode == MESA_PRIM_TRIANGLES ||
+                      info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+                      info->mode == MESA_PRIM_TRIANGLE_FAN);
+   const bool strip4 =
+      draws->count == 4 && info->mode == MESA_PRIM_TRIANGLE_STRIP;
+   const bool fan4 = draws->count == 4 &&
+                     (info->mode == MESA_PRIM_TRIANGLE_FAN ||
+                      info->mode == MESA_PRIM_QUADS);
+   const bool quad6 = draws->count == 6 && info->mode == MESA_PRIM_TRIANGLES;
+   if (!tri3 && !strip4 && !fan4 && !quad6)
       return;
 
    if (ctx->gs || ctx->in_tess || ctx->cond_query || ctx->zs_merge ||
@@ -19493,17 +20355,10 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
       ctx->stage[MESA_SHADER_VERTEX].shader;
    const struct agx_uncompiled_shader *fs =
       ctx->stage[MESA_SHADER_FRAGMENT].shader;
-   if (!vs || !fs || vs->info.fullscreen_tri_winding == 0 ||
+   if (!vs || !fs ||
        vs->info.writes_clip_distance || vs->info.cull_distance_size != 0 ||
        vs->info.writes_layer || vs->info.writes_viewport)
       return;
-
-   if (rs->depth_clip_near || rs->depth_clip_far) {
-      const bool z_ok = rs->clip_halfz ? vs->info.fullscreen_tri_z_in_01
-                                       : vs->info.fullscreen_tri_z_in_m11;
-      if (!z_ok)
-         return;
-   }
 
    const struct pipe_viewport_state *vp = &ctx->viewport[0];
    if (!isfinite(vp->scale[0]) || !isfinite(vp->scale[1]) ||
@@ -19526,17 +20381,6 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
          return;
    }
 
-   if (rs->cull_face != PIPE_FACE_NONE) {
-      const bool ndc_ccw = (vs->info.fullscreen_tri_winding == 1);
-      const bool flip_xy = (vp->scale[0] * vp->scale[1]) < 0.0f;
-      /* Window coordinates are Y-down, so cross_win < 0 is CCW. */
-      const bool tri_ccw = (ndc_ccw == flip_xy);
-      const bool is_front = (tri_ccw == agx_front_face_ccw(ctx));
-      if ((is_front && (rs->cull_face & PIPE_FACE_FRONT)) ||
-          (!is_front && (rs->cull_face & PIPE_FACE_BACK)))
-         return;
-   }
-
    const unsigned nr_samples = util_framebuffer_get_num_samples(&batch->key);
    if ((ctx->sample_mask & BITFIELD_MASK(nr_samples)) !=
        BITFIELD_MASK(nr_samples))
@@ -19544,7 +20388,8 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
 
    if ((ctx->zs->base.depth_enabled &&
         ctx->zs->base.depth_func != PIPE_FUNC_ALWAYS) ||
-       ctx->zs->base.stencil[0].enabled || ctx->zs->base.alpha_enabled)
+       ctx->zs->base.stencil[0].enabled || ctx->zs->base.stencil[1].enabled ||
+       ctx->zs->base.alpha_enabled)
       return;
 
    if (fs->info.fs_uses_discard || fs->info.uses_fbfetch ||
@@ -19564,6 +20409,63 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
       if ((fs->info.fs_unconditional_color_masks[rt] & fmt_mask) == fmt_mask &&
           (ctx->blend->opaque_overwrite_mask[rt] & fmt_mask) == fmt_mask)
          elide |= (PIPE_CLEAR_COLOR0 << rt);
+   }
+
+   if ((elide & batch->load & ~batch->clear) == 0)
+      return;
+
+   uint8_t winding_mask = 0;
+   bool z_in_01 = false;
+   bool z_in_m11 = false;
+
+   if (!info->index_size && draws->start == 0) {
+      if (tri3 && vs->info.fullscreen_tri_winding) {
+         winding_mask = vs->info.fullscreen_tri_winding;
+         z_in_01 = vs->info.fullscreen_tri_z_in_01;
+         z_in_m11 = vs->info.fullscreen_tri_z_in_m11;
+      } else if (strip4 && vs->info.fullscreen_strip4_winding) {
+         winding_mask = vs->info.fullscreen_strip4_winding;
+         z_in_01 = vs->info.fullscreen_strip4_z_in_01;
+         z_in_m11 = vs->info.fullscreen_strip4_z_in_m11;
+      } else if (fan4 && vs->info.fullscreen_fan4_winding) {
+         winding_mask = vs->info.fullscreen_fan4_winding;
+         z_in_01 = vs->info.fullscreen_fan4_z_in_01;
+         z_in_m11 = vs->info.fullscreen_fan4_z_in_m11;
+      } else if (quad6 && vs->info.fullscreen_quad6_winding) {
+         winding_mask = vs->info.fullscreen_quad6_winding;
+         z_in_01 = vs->info.fullscreen_quad6_z_in_01;
+         z_in_m11 = vs->info.fullscreen_quad6_z_in_m11;
+      }
+   }
+
+   if (!winding_mask && vs->info.fsq_pos) {
+      winding_mask = agx_eval_vbo_fullscreen_coverage(
+         ctx, vs->info.fsq_pos, info, draws, &z_in_01, &z_in_m11);
+   }
+
+   if (!winding_mask)
+      return;
+
+   if (rs->depth_clip_near || rs->depth_clip_far) {
+      const bool z_ok = rs->clip_halfz ? z_in_01 : z_in_m11;
+      if (!z_ok)
+         return;
+   }
+
+   if (rs->cull_face != PIPE_FACE_NONE) {
+      const bool flip_xy = (vp->scale[0] * vp->scale[1]) < 0.0f;
+      const bool front_ccw = agx_front_face_ccw(ctx);
+      for (unsigned bit = 0; bit < 2; ++bit) {
+         if (!(winding_mask & BITFIELD_BIT(bit)))
+            continue;
+         const bool ndc_ccw = (bit == 0);
+         /* Window coordinates are Y-down, so cross_win < 0 is CCW. */
+         const bool tri_ccw = (ndc_ccw == flip_xy);
+         const bool is_front = (tri_ccw == front_ccw);
+         if ((is_front && (rs->cull_face & PIPE_FACE_FRONT)) ||
+             (!is_front && (rs->cull_face & PIPE_FACE_BACK)))
+            return;
+      }
    }
 
    batch->load &= ~elide;
