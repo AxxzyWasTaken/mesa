@@ -185,7 +185,7 @@ def compile_probes(names, out, texts):
         folder = out/'probe'/name
         folder.mkdir(parents=True)
         air, lib = folder/'probe.air', folder/'probe.metallib'
-        run(['xcrun', 'metal', '-std=metal3.0', '-mmacosx-version-min=27.0',
+        run(['xcrun', 'metal', '-std=metal3.1', '-mmacosx-version-min=27.0',
              '-c', str(source), '-o', str(air)], folder, folder/'metal.log')
         run(['xcrun', 'metallib', str(air), '-o', str(lib)], folder, folder/'metallib.log')
         probe = dict(name=name, source_sha256=digest(source.read_bytes()),
