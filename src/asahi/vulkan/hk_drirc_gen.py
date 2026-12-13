@@ -28,6 +28,9 @@ def declare_options():
           "Report sparseResidencyNonResidentStrict on G13, G14 and G17P, "
           "where a write to an unbound page can still be read back",
           c_name="sparse_strict_residency"),
+        B("hk_device_local_only_memory_type", False,
+          "Expose an additional device-local memory type without host access",
+          c_name="device_local_only_memory_type"),
         B("hk_host_memory_read_only", False,
           "Import host memory the kernel can only pin for reading (a "
           "read-only file mapping) and bind it read-only for the GPU, "
