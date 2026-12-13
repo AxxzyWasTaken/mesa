@@ -5,7 +5,6 @@
  * SPDX-License-Identifier: MIT
  */
 #include <assert.h>
-#include <fenv.h>
 #include "c11/threads.h"
 #include "agx_abi.h"
 #include "agx_bg_eot.h"
@@ -11124,7 +11123,7 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       memcpy(parts, partitions, sizeof(parts));
 
    /* Host-uniform metadata follows a cached shader part. */
-   const char magic[8] = "hkmonoB";
+   const char magic[8] = "hkmonoC";
    const uint8_t preopt_flag =
       (shader->g17p_mono_preoptimized ? 1 : 0) |
       (hk_early_zs_allow_mem() ? 2 : 0);
@@ -11280,6 +11279,9 @@ hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
                   struct hk_g16_host_prog *prog)
 {
    memset(prog, 0, sizeof(*prog));
+   if (!hk_g16_host_float_controls_supported(
+          nir->info.float_controls_execution_mode))
+      return false;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    const unsigned reserved = 2 * HK_G16_HOST_MAX_OUT;
 
@@ -11385,84 +11387,6 @@ hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
    }
    nir_progress(true, impl, nir_metadata_none);
    return true;
-}
-
-/* The GPU flushes fp32 denormals in arithmetic: hk exposes
- * shaderDenormFlushToZeroFloat32 and no fp32 denormal preservation, so every
- * fadd, fmul and fsat sees denormal operands as zero and returns zero for a
- * denormal result. The host must do the same, or a tiny intermediate that the
- * GPU flushes can be scaled back into range by a later multiply. Results are
- * flushed after rounding to fp32; the zero keeps the sign. */
-static inline float
-hk_g16_host_ftz(float f)
-{
-   return fpclassify(f) == FP_SUBNORMAL ? copysignf(0.0f, f) : f;
-}
-
-static unsigned
-hk_g16_host_num_srcs(uint8_t opcode)
-{
-   return opcode == HK_G16_HOST_FMUL || opcode == HK_G16_HOST_FADD ? 2 : 1;
-}
-
-/* Bit-exact host counterpart of the taken GPU operations: each result is
- * rounded to fp32 on its own (volatile: no contraction across operations),
- * to nearest even like the GPU, whatever rounding mode the calling thread
- * has set.
- * fneg, fabs and mov only change or copy bits and flush nothing; whatever
- * consumes their result on the GPU flushes it there. */
-static void
-hk_g16_host_eval(const struct hk_g16_host_prog *p, const uint8_t *root,
-                 uint32_t *out)
-{
-   volatile float t[HK_G16_HOST_MAX_OPS];
-   const int caller_round = fegetround();
-   if (caller_round != FE_TONEAREST)
-      fesetround(FE_TONEAREST);
-   for (unsigned i = 0; i < p->n_ops; ++i) {
-      float s[2] = {0.0f, 0.0f};
-      /* Unused sources are zero-filled TEMP 0: never read them. */
-      const unsigned n_src = hk_g16_host_num_srcs(p->ops[i].opcode);
-      for (unsigned j = 0; j < n_src; ++j) {
-         const struct hk_g16_host_src *src = &p->ops[i].src[j];
-         uint32_t u = 0;
-         if (src->kind == HK_G16_HOST_TEMP) {
-            s[j] = t[src->value];
-            continue;
-         }
-         if (src->kind == HK_G16_HOST_IMM)
-            u = src->value;
-         else
-            memcpy(&u, root + src->value, sizeof(u));
-         memcpy(&s[j], &u, sizeof(u));
-      }
-      float r;
-      switch (p->ops[i].opcode) {
-      case HK_G16_HOST_FSAT: {
-         /* nir fsat: util_min_num(util_max_num(x, 0.0), 1.0), so NaN and
-          * -0.0 both give +0.0. */
-         const float x = hk_g16_host_ftz(s[0]);
-         r = isnan(x) ? 0.0f : x <= 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
-         break;
-      }
-      case HK_G16_HOST_FMUL:
-         r = hk_g16_host_ftz(hk_g16_host_ftz(s[0]) * hk_g16_host_ftz(s[1]));
-         break;
-      case HK_G16_HOST_FADD:
-         r = hk_g16_host_ftz(hk_g16_host_ftz(s[0]) + hk_g16_host_ftz(s[1]));
-         break;
-      case HK_G16_HOST_FNEG: r = -s[0]; break;
-      case HK_G16_HOST_FABS: r = fabsf(s[0]); break;
-      default: r = s[0]; break;
-      }
-      t[i] = r;
-   }
-   if (caller_round != FE_TONEAREST)
-      fesetround(caller_round);
-   for (unsigned k = 0; k < p->n_out; ++k) {
-      const float f = t[p->out[k]];
-      memcpy(&out[k], &f, sizeof(f));
-   }
 }
 
 /* A host program read back from the disk cache is only used if it is one
@@ -20880,7 +20804,8 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       fast->unsupported_linked_vs = linked_vs;
       return;
    }
-   if (!fs || !linked_fs || gfx->g17p_hoisted_preamble_va ||
+   if (!fs || !linked_fs || linked_fs->g16_host.n_out ||
+       gfx->g17p_hoisted_preamble_va ||
        gfx->g17p_hoist_preamble_requested ||
        !gfx->fast_link_vs.valid || !gfx->fast_link_fs.valid ||
        !gfx->fast_link_vs.key.prolog.hw ||
@@ -21861,7 +21786,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
 
-   if (unlikely(!fast->valid || fast->indexed != indexed))
+   if (unlikely(!fast->valid || fast->indexed != indexed ||
+                (fast->linked_fs && fast->linked_fs->g16_host.n_out)))
       return false;
 
    struct hk_cs *cs = cmd->current_cs.gfx;

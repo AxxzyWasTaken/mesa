@@ -4,6 +4,9 @@
  */
 
 #include "hk_g16_host_use.h"
+#include <fenv.h>
+#include <math.h>
+#include <string.h>
 
 /* Depth to which hk_g16_host_float_use() follows readers that may still fold
  * into a copy of a host result. Deeper chains are refused.
@@ -204,4 +207,88 @@ bool
 hk_g16_host_float_use(const nir_src *use)
 {
    return hk_g16_host_float_use_depth(use, 0);
+}
+
+bool
+hk_g16_host_float_controls_supported(uint32_t float_controls_execution_mode)
+{
+   /* hk_g16_host_eval() rounds FP32 to nearest-even and flushes FP32
+    * subnormals to signed zero. Leave arithmetic on the GPU whenever the
+    * shader requests FP32 round-toward-zero or FP32 denormal preservation. */
+   return !nir_is_rounding_mode_rtz(float_controls_execution_mode, 32) &&
+          !nir_is_denorm_preserve(float_controls_execution_mode, 32);
+}
+
+/* Flush fp32 denormals to signed zero to match default GPU arithmetic.
+ * Results are flushed after rounding to fp32; the zero keeps the sign. */
+static inline float
+hk_g16_host_ftz(float f)
+{
+   return fpclassify(f) == FP_SUBNORMAL ? copysignf(0.0f, f) : f;
+}
+
+unsigned
+hk_g16_host_num_srcs(uint8_t opcode)
+{
+   return opcode == HK_G16_HOST_FMUL || opcode == HK_G16_HOST_FADD ? 2 : 1;
+}
+
+/* Bit-exact host counterpart of the taken GPU operations: each result is
+ * rounded to fp32 on its own (volatile: no contraction across operations),
+ * to nearest even with FTZ like the GPU, without leaking FP exception flags
+ * or changing the calling thread's rounding mode or trap state.
+ * fneg, fabs and mov only change or copy bits and flush nothing; whatever
+ * consumes their result on the GPU flushes it there. */
+void
+hk_g16_host_eval(const struct hk_g16_host_prog *p, const uint8_t *root,
+                 uint32_t *out)
+{
+   volatile float t[HK_G16_HOST_MAX_OPS];
+   fenv_t caller_env;
+   feholdexcept(&caller_env);
+   if (fegetround() != FE_TONEAREST)
+      fesetround(FE_TONEAREST);
+   for (unsigned i = 0; i < p->n_ops; ++i) {
+      float s[2] = {0.0f, 0.0f};
+      /* Unused sources are zero-filled TEMP 0: never read them. */
+      const unsigned n_src = hk_g16_host_num_srcs(p->ops[i].opcode);
+      for (unsigned j = 0; j < n_src; ++j) {
+         const struct hk_g16_host_src *src = &p->ops[i].src[j];
+         uint32_t u = 0;
+         if (src->kind == HK_G16_HOST_TEMP) {
+            s[j] = t[src->value];
+            continue;
+         }
+         if (src->kind == HK_G16_HOST_IMM)
+            u = src->value;
+         else
+            memcpy(&u, root + src->value, sizeof(u));
+         memcpy(&s[j], &u, sizeof(u));
+      }
+      float r;
+      switch (p->ops[i].opcode) {
+      case HK_G16_HOST_FSAT: {
+         /* nir fsat: util_min_num(util_max_num(x, 0.0), 1.0), so NaN and
+          * -0.0 both give +0.0. */
+         const float x = hk_g16_host_ftz(s[0]);
+         r = isnan(x) ? 0.0f : x <= 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+         break;
+      }
+      case HK_G16_HOST_FMUL:
+         r = hk_g16_host_ftz(hk_g16_host_ftz(s[0]) * hk_g16_host_ftz(s[1]));
+         break;
+      case HK_G16_HOST_FADD:
+         r = hk_g16_host_ftz(hk_g16_host_ftz(s[0]) + hk_g16_host_ftz(s[1]));
+         break;
+      case HK_G16_HOST_FNEG: r = -s[0]; break;
+      case HK_G16_HOST_FABS: r = fabsf(s[0]); break;
+      default: r = s[0]; break;
+      }
+      t[i] = r;
+   }
+   fesetenv(&caller_env);
+   for (unsigned k = 0; k < p->n_out; ++k) {
+      const float f = t[p->out[k]];
+      memcpy(&out[k], &f, sizeof(f));
+   }
 }

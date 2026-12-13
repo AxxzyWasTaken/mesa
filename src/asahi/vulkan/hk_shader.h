@@ -875,47 +875,7 @@ hk_main_mesh_variant(struct hk_api_shader *obj)
     AGX_USC_REGISTERS_LENGTH + AGX_USC_SHADER_LENGTH + AGX_USC_SHARED_LENGTH + \
     AGX_USC_SAMPLER_LENGTH + (AGX_USC_UNIFORM_LENGTH * 9))
 
-/* Native AGX3 chips without a constant program (G15G/S/C, G16G; see
- * agx_chip_native_preamble()): uniform-only fp32 arithmetic of an
- * inline-blend fragment program, evaluated on the host for each draw and
- * delivered in uniform halves [0, 2 * n_out) from the root's g16_host_unif.
- * With no constant program to take it, every pixel would otherwise
- * recompute these values. Only exact IEEE fp32
- * operations are taken: fused multiply-add stays on the GPU
- * (agx_chip_exact_fma32()). */
-#define HK_G16_HOST_MAX_OPS 24
-#define HK_G16_HOST_MAX_OUT 6
-
-enum hk_g16_host_src_kind {
-   HK_G16_HOST_TEMP,
-   HK_G16_HOST_IMM,
-   HK_G16_HOST_ROOT,
-};
-
-enum hk_g16_host_opcode {
-   HK_G16_HOST_FSAT,
-   HK_G16_HOST_FMUL,
-   HK_G16_HOST_FADD,
-   HK_G16_HOST_FNEG,
-   HK_G16_HOST_FABS,
-   HK_G16_HOST_MOV,
-};
-
-struct hk_g16_host_src {
-   uint8_t kind;   /* enum hk_g16_host_src_kind */
-   uint32_t value; /* temp index, immediate bits or root byte offset */
-};
-
-struct hk_g16_host_op {
-   uint8_t opcode; /* enum hk_g16_host_opcode */
-   struct hk_g16_host_src src[2];
-};
-
-struct hk_g16_host_prog {
-   uint8_t n_ops, n_out;
-   uint8_t out[HK_G16_HOST_MAX_OUT];
-   struct hk_g16_host_op ops[HK_G16_HOST_MAX_OPS];
-};
+#include "hk_g16_host_use.h"
 
 struct hk_linked_shader {
    struct agx_linked_shader b;

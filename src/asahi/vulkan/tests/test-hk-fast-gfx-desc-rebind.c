@@ -740,9 +740,22 @@ test_declines_and_guardrails(void)
    CHECK(!fast->valid);
    gfx->g17p_hoist_preamble_requested = false;
 
+   /* Host-evaluated fragment uniforms decline arming direct_draw_fast so push
+    * constant updates always re-run the host evaluator before root upload. */
+   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   CHECK(!fast->valid);
+   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
+
    /* Re-arm cleanly. */
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
    CHECK(fast->valid && fast->desc_rebind_ready);
+
+   /* Even if already armed, a host-evaluated FS declines fast direct-draw
+    * replay cleanly. */
+   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
 
    /* Pending push descriptors decline desc rebind. */
    VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
