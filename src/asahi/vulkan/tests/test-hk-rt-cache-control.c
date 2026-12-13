@@ -1218,6 +1218,104 @@ test_g18g_rt_global_stack(const VkPipelineShaderStageCreateInfo *stages,
    puts("PASS: G18G RT callee attribute reservation and global stack lowering");
 }
 
+static void
+test_g18g_rt_stack_replay_materialize(void)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const uint64_t saved_shader_base = dev.dev.shader_base;
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.dev.shader_base = UINT64_C(0x100000000);
+
+   struct hk_rt_stack_replay replay = {
+      .stack_bytes = 256u * 35296u,
+      .orig_root_va = UINT64_C(0x180001000),
+      .range_count = 1,
+      .root_range_mask = 1u,
+      .shader_va = UINT64_C(0x100010000),
+      .shader_binary_size = 512,
+      .scratch_size = 0,
+      .nr_gprs = 64,
+      .compiler_d_valid = true,
+      .compiler_d = 64,
+      .threadgroup_memory_size_B = 0,
+      .usc_clusters = 1,
+      .uses_resource_info_query = false,
+      .direct = {
+         .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+         .size = {32, 1, 1},
+         .local_size = {32, 1, 1},
+         .dimensions = 1,
+      },
+      .word0_and = UINT32_C(0xfff1ffff),
+      .word0_or = 0,
+   };
+   replay.root.root_desc_addr = replay.orig_root_va;
+   replay.root.sets[0] = UINT64_C(0x220000000);
+   replay.root.cs.trace_rays_addr = UINT64_C(0x230000000);
+   replay.root.cs.group_count_addr = UINT64_C(0x240000000);
+   replay.root.cs.rt_stack_addr = 0;
+   replay.root.push[0] = 0x5a;
+   replay.ranges[0] = (struct agx3_ioto_uniform_range){
+      .start_halfs = 0,
+      .size_halfs = 32,
+      .address = replay.orig_root_va,
+   };
+
+   struct hk_root_descriptor_table root_a = {0}, root_b = {0};
+   uint8_t ioto_a[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE] = {0};
+   uint8_t ioto_b[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE] = {0};
+   uint8_t stream_a[64] = {0}, stream_b[64] = {0};
+   size_t ioto_len_a = 0, ioto_len_b = 0;
+   size_t stream_len_a = 0, stream_len_b = 0;
+
+   const uint64_t stack_va_a = UINT64_C(0x400000000);
+   const uint64_t stack_va_b = UINT64_C(0x500000000);
+   const uint64_t root_va_a = UINT64_C(0x200010000);
+   const uint64_t root_va_b = UINT64_C(0x300020000);
+   const uint64_t ioto_va_a = UINT64_C(0x100020000);
+   const uint64_t ioto_va_b = UINT64_C(0x100024000);
+
+   CHECK(hk_g18_materialize_rt_stack_launch(
+      &dev, &replay, stack_va_a, (uint8_t *)&root_a, root_va_a,
+      ioto_a, ioto_va_a, sizeof(ioto_a), &ioto_len_a,
+      stream_a, sizeof(stream_a), &stream_len_a));
+   CHECK(hk_g18_materialize_rt_stack_launch(
+      &dev, &replay, stack_va_b, (uint8_t *)&root_b, root_va_b,
+      ioto_b, ioto_va_b, sizeof(ioto_b), &ioto_len_b,
+      stream_b, sizeof(stream_b), &stream_len_b));
+
+   CHECK(ioto_len_a > 0 && ioto_len_b > 0);
+   CHECK(stream_len_a ==
+         AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE);
+   CHECK(stream_len_b == stream_len_a);
+   CHECK(root_a.root_desc_addr == root_va_a);
+   CHECK(root_b.root_desc_addr == root_va_b);
+   CHECK(root_a.cs.rt_stack_addr == stack_va_a);
+   CHECK(root_b.cs.rt_stack_addr == stack_va_b);
+   CHECK(root_a.sets[0] == replay.root.sets[0]);
+   CHECK(root_b.sets[0] == replay.root.sets[0]);
+   CHECK(root_a.cs.trace_rays_addr == replay.root.cs.trace_rays_addr);
+   CHECK(root_b.cs.trace_rays_addr == replay.root.cs.trace_rays_addr);
+   CHECK(root_a.push[0] == 0x5a && root_b.push[0] == 0x5a);
+   CHECK(memcmp(ioto_a, ioto_b, MIN2(ioto_len_a, ioto_len_b)) != 0 ||
+         ioto_len_a != ioto_len_b);
+   CHECK(memcmp(stream_a, stream_b, stream_len_a) != 0);
+
+   /* Fail closed on zero stack address or out-of-window Ioto address. */
+   CHECK(!hk_g18_materialize_rt_stack_launch(
+      &dev, &replay, 0, (uint8_t *)&root_a, root_va_a,
+      ioto_a, ioto_va_a, sizeof(ioto_a), &ioto_len_a,
+      stream_a, sizeof(stream_a), &stream_len_a));
+   CHECK(!hk_g18_materialize_rt_stack_launch(
+      &dev, &replay, stack_va_a, (uint8_t *)&root_a, root_va_a,
+      ioto_a, UINT64_C(0x900000000), sizeof(ioto_a), &ioto_len_a,
+      stream_a, sizeof(stream_a), &stream_len_a));
+
+   dev.dev.chip = saved_chip;
+   dev.dev.shader_base = saved_shader_base;
+   puts("PASS: G18G RT simultaneous-use stack launch materialization");
+}
+
 int
 main(void)
 {
@@ -1757,6 +1855,7 @@ main(void)
       test_g17p_per_raygen_specialization();
       test_g18g_rt_global_stack(stages, ARRAY_SIZE(stages), groups,
                                 ARRAY_SIZE(groups));
+      test_g18g_rt_stack_replay_materialize();
 
       for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
          vk_common_DestroyShaderModule(device, mods[i], NULL);

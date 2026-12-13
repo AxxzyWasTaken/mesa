@@ -447,6 +447,8 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    hk_ioto_arena_finish(cmd);
    hk_cmd_buffer_release_bos(cmd, &dev->dev);
    util_dynarray_clear(&cmd->meta_push_saves);
+   cmd->rt_stack_replay_size = 0;
+   cmd->has_rt_stack_replay = false;
 }
 
 static void
@@ -747,6 +749,8 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
              sizeof(cmd->rt) - sizeof(cmd->rt.descriptors));
       cmd->used_rt = false;
    }
+   cmd->rt_stack_replay_size = 0;
+   cmd->has_rt_stack_replay = false;
    if (cmd->used_group_count_cache) {
       for (unsigned i = 0; i < ARRAY_SIZE(cmd->group_count_cache); ++i)
          cmd->group_count_cache[i].valid = 0;

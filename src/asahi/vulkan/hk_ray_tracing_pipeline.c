@@ -3809,10 +3809,6 @@ hk_rt_library_handles_find(struct hk_device *dev, const uint8_t *key,
 void
 hk_rt_device_finish(struct hk_device *dev)
 {
-   if (dev->rt_global_stack.bo) {
-      agx_bo_unreference(&dev->dev, dev->rt_global_stack.bo);
-      dev->rt_global_stack.bo = NULL;
-   }
    if (!dev->rt_library_handles.table)
       return;
    hash_table_foreach (dev->rt_library_handles.table, he)

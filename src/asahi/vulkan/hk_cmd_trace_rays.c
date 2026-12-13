@@ -83,35 +83,71 @@ hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
    return pipeline;
 }
 
-static uint64_t
-hk_rt_global_stack_addr(struct hk_cmd_buffer *cmd,
-                        const struct hk_ray_tracing_pipeline *pipeline)
+static size_t
+hk_rt_global_stack_bytes(const struct hk_ray_tracing_pipeline *pipeline)
 {
    if (!pipeline->global_stack_stride)
       return 0;
 
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const size_t needed =
-      (size_t)HK_G18G_RT_GLOBAL_STACK_SLOTS * pipeline->global_stack_stride;
-   simple_mtx_lock(&dev->rt_global_stack.lock);
-   if (!dev->rt_global_stack.bo || dev->rt_global_stack.bo->size < needed) {
-      struct agx_bo *bo = agx_bo_create(
-         &dev->dev, ALIGN_POT(needed, AIL_PAGESIZE), AIL_PAGESIZE,
-         AGX_BO_WRITEBACK, "RT global stack");
-      if (!bo) {
-         simple_mtx_unlock(&dev->rt_global_stack.lock);
+   return ALIGN_POT(
+      (size_t)HK_G18G_RT_GLOBAL_STACK_SLOTS * pipeline->global_stack_stride,
+      AIL_PAGESIZE);
+}
+
+static bool
+hk_rt_prepare_global_stack(struct hk_cmd_buffer *cmd,
+                           const struct hk_ray_tracing_pipeline *pipeline,
+                           uint64_t *rt_stack_addr_out,
+                           uint32_t *replay_bytes_out)
+{
+   *rt_stack_addr_out = 0;
+   *replay_bytes_out = 0;
+
+   const size_t needed = hk_rt_global_stack_bytes(pipeline);
+   if (!needed)
+      return true;
+
+   /* Simultaneous-use recordings may execute concurrently with themselves on
+    * separate queues or across overlapping submissions.  Isolate each launch
+    * into its own sealed control stream and materialize a fresh submission-
+    * owned stack BO at vkQueueSubmit() time. */
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) {
+      if (needed > UINT32_MAX) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return 0;
+         return false;
       }
-      if (dev->rt_global_stack.bo)
-         agx_bo_unreference(&dev->dev, dev->rt_global_stack.bo);
-      dev->rt_global_stack.bo = bo;
+      hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.cs);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return false;
+      *replay_bytes_out = (uint32_t)needed;
+      return true;
    }
-   struct agx_bo *bo = dev->rt_global_stack.bo;
-   hk_cmd_buffer_retain_bo(cmd, bo);
-   const uint64_t addr = bo->va->addr;
-   simple_mtx_unlock(&dev->rt_global_stack.lock);
-   return addr;
+
+   /* Non-simultaneous recordings cannot execute concurrently with themselves,
+    * and launches within one G18G CDM stream are serialized by each launch's
+    * inline strong barrier.  Allocate per control stream so neither separate
+    * queues nor separate CDM streams within one command buffer share a stack. */
+   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+   if (!cs)
+      return false;
+
+   if (!cs->rt_global_stack_bo || cs->rt_global_stack_bo->size < needed) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      struct agx_bo *bo = agx_bo_create(
+         &dev->dev, needed, AIL_PAGESIZE, 0, "RT global stack");
+      if (!bo) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return false;
+      }
+      hk_cmd_buffer_retain_bo(cmd, bo);
+      agx_bo_unreference(&dev->dev, bo);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return false;
+      cs->rt_global_stack_bo = bo;
+   }
+
+   *rt_stack_addr_out = cs->rt_global_stack_bo->va->addr;
+   return true;
 }
 
 /* The one kernel a trace dispatches without a GPU-side selection: the
@@ -292,8 +328,10 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
       return;
    }
 
-   const uint64_t rt_stack_addr = hk_rt_global_stack_addr(cmd, pipeline);
-   if (pipeline->global_stack_stride && !rt_stack_addr)
+   uint64_t rt_stack_addr = 0;
+   uint32_t replay_bytes = 0;
+   if (!hk_rt_prepare_global_stack(cmd, pipeline, &rt_stack_addr,
+                                   &replay_bytes))
       return;
 
    uint32_t groups[3];
@@ -320,9 +358,11 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
 
    /* hk_cmd_dispatch_rays() takes the same grid every API dispatch takes:
     * threadgroups, which the compute path multiplies by the workgroup size. */
+   cmd->rt_stack_replay_size = replay_bytes;
    hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr,
                         rt_stack_addr, group_count_addr,
                         agx_3d(groups[0], groups[1], groups[2]));
+   cmd->rt_stack_replay_size = 0;
 }
 
 /*
@@ -343,10 +383,6 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
       return;
    }
 
-   const uint64_t rt_stack_addr = hk_rt_global_stack_addr(cmd, pipeline);
-   if (pipeline->global_stack_stride && !rt_stack_addr)
-      return;
-
    const uint64_t group_count_addr =
       hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8).gpu;
    if (!group_count_addr)
@@ -357,6 +393,17 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
                                     dims_addr, HK_RT_WORKGROUP_SIZE_X_LOG2);
 
    if (pipeline->global_stack_stride) {
+      /* When simultaneous use isolates the megakernel launch into its own
+       * stream, order it after the indirect setup launch that writes
+       * record_dims_addr. */
+      if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+         hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      uint64_t rt_stack_addr = 0;
+      uint32_t replay_bytes = 0;
+      if (!hk_rt_prepare_global_stack(cmd, pipeline, &rt_stack_addr,
+                                      &replay_bytes))
+         return;
+
       const VkDispatchIndirectCommand fixed_groups = {
          .x = HK_G18G_RT_GLOBAL_STACK_GROUPS,
          .y = 1,
@@ -366,9 +413,11 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
          hk_pool_upload(cmd, &fixed_groups, sizeof(fixed_groups), 8);
       if (!fixed_group_count_addr)
          return;
+      cmd->rt_stack_replay_size = replay_bytes;
       hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr,
                            rt_stack_addr, fixed_group_count_addr,
                            agx_3d(HK_G18G_RT_GLOBAL_STACK_GROUPS, 1, 1));
+      cmd->rt_stack_replay_size = 0;
       return;
    }
 
