@@ -445,6 +445,70 @@ hk_cf_list_has_ray_query(struct exec_list *cf_list)
    return false;
 }
 
+/* A ray query addressed through a non-constant array index. Unrolling the
+ * loop that produces the index lets query arrays split into fixed contexts,
+ * so such loops are left to the unroller. */
+static bool
+hk_cf_list_has_indexed_ray_query(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                !nir_intrinsic_is_ray_query(
+                   nir_instr_as_intrinsic(instr)->intrinsic))
+               continue;
+            nir_deref_instr *deref =
+               nir_src_as_deref(nir_instr_as_intrinsic(instr)->src[0]);
+            for (; deref && deref->deref_type != nir_deref_type_var;
+                 deref = nir_deref_instr_parent(deref)) {
+               if (deref->deref_type == nir_deref_type_array &&
+                   !nir_src_is_const(deref->arr.index))
+                  return true;
+            }
+         }
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (hk_cf_list_has_indexed_ray_query(&nif->then_list) ||
+             hk_cf_list_has_indexed_ray_query(&nif->else_list))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop:
+         if (hk_cf_list_has_indexed_ray_query(&nir_cf_node_as_loop(node)->body))
+            return true;
+         break;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+/* Keep loops that run whole ray queries rolled. Unrolled, each iteration
+ * copies the complete traversal (a 64-iteration TES loop compiles to >300 KB).
+ * Loops that index a ray-query array with a non-constant index remain eligible
+ * for unrolling so the array splits into fixed contexts. */
+static void
+hk_keep_ray_query_loops(struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         hk_keep_ray_query_loops(&nif->then_list);
+         hk_keep_ray_query_loops(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (hk_cf_list_has_ray_query(&loop->body) &&
+             !hk_cf_list_has_indexed_ray_query(&loop->body))
+            loop->control = nir_loop_control_dont_unroll;
+         hk_keep_ray_query_loops(&loop->body);
+      }
+   }
+}
+
 static bool
 hk_nir_has_ray_query(nir_shader *nir)
 {
@@ -574,6 +638,8 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       if (agx_nir_has_loop(nir)) {
+         nir_foreach_function_impl(impl, nir)
+            hk_keep_ray_query_loops(&impl->body);
          NIR_PASS(progress, nir, nir_opt_loop);
          agx_nir_limit_heavy_branch_unroll(nir);
          NIR_PASS(progress, nir, nir_opt_loop_unroll);
@@ -3458,6 +3524,9 @@ static nir_def *
 bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
              unsigned load_size);
 
+static bool
+bounded_descriptor_always_valid(nir_def *base, nir_def *bound);
+
 /*
  * Targets without DRM_ASAHI_FEATURE_SOFT_FAULTS: merge adjacent scalar buffer
  * loads (8-, 16-, and 32-bit, up to 16 B) that nir_lower_explicit_io scalarized
@@ -4009,6 +4078,13 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                low->intrinsic == nir_intrinsic_load_global_constant_bounded;
             if (r[i].w.bound && constant)
                access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+            if (r[i].w.bound &&
+                (access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+                   (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) &&
+                !(access & (ACCESS_COHERENT | ACCESS_VOLATILE)) &&
+                bounded_descriptor_always_valid(r[i].w.base, r[i].w.bound)) {
+               access |= ACCESS_CAN_SPECULATE;
+            }
 
             unsigned load_bits = bit_size, load_comps = count;
             g16_choose_load_shape(bit_size, align, &count, &load_bits,
@@ -18190,8 +18266,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   const struct hk_border_source *twin_of,
                   const struct agx_m5_mesh_varyings *mesh_fs,
                   bool no_default_layer, bool mesh_default_layer,
-                  int vs_covers, bool m5_no_grid_record,
-                  bool twin_has_vertex_robustness,
+                  bool independent_layer_fs, int vs_covers,
+                  bool m5_no_grid_record, bool twin_has_vertex_robustness,
                   struct hk_byte_stencil_candidate *bs_cand,
                   struct hk_2d_stencil_candidate *s2d_cand,
                   struct hk_compute_opt_candidate *co_cand,
@@ -18431,6 +18507,18 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          ralloc_free(nir);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
+   }
+   /* A standalone fragment shader paired later with a vertex shader may read
+    * gl_Layer when the vertex interface leaves no slot for it. Apply the UVS
+    * fallback after capturing mesh_nir above: Gen1 mesh twins receive gl_Layer
+    * per-primitive rather than through draw.uvs_index. */
+   if (independent_layer_fs && !mesh_fs) {
+      gl_varying_slot layer = VARYING_SLOT_LAYER;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               lower_default_input_fs, nir_metadata_control_flow, &layer);
+      if (lr_nir)
+         NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass,
+                  lower_default_input_fs, nir_metadata_control_flow, &layer);
    }
    /* M5 mesh shaders export per-primitive words on private vertices. */
    if (agx_chip_g17_m5(dev->dev.chip) &&
@@ -19668,10 +19756,11 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
    VkResult result = hk_compile_shader_impl(dev, info, state, features,
                                             allocator, NULL, NULL, false, false,
-                                            -1, false, false, bs_ptr, s2d_ptr,
-                                            co_ptr, NULL, NULL, false, false,
-                                            false, false, false, HK_TWIN_BORDER,
-                                            false, NULL, false, shader_out);
+                                            false, -1, false, false, bs_ptr,
+                                            s2d_ptr, co_ptr, NULL, NULL, false,
+                                            false, false, false, false,
+                                            HK_TWIN_BORDER, false, NULL, false,
+                                            shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
    if (s2d_cand.tiled_nir)
@@ -19754,8 +19843,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    const bool twin_sparse_bda_lowered =
       twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
-                                            src, mesh_fs, false, false, -1,
-                                            m5_no_grid_record,
+                                            src, mesh_fs, false, false, false,
+                                            -1, m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
                                             twin_deferred_min_lod,
@@ -21268,14 +21357,6 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             (shaders[i]->info.inputs_read & VARYING_BIT_LAYER) ||
             BITSET_TEST(shaders[i]->info.system_values_read,
                         SYSTEM_VALUE_LAYER_ID);
-         if (independent_layer && shader_count == 1 && fs_reads_layer) {
-            gl_varying_slot layer = VARYING_SLOT_LAYER;
-            NIR_PASS(_, shaders[i], nir_shader_intrinsics_pass,
-                     lower_default_input_fs, nir_metadata_control_flow, &layer);
-            if (lr_nirs[i])
-               NIR_PASS(_, lr_nirs[i], nir_shader_intrinsics_pass,
-                        lower_default_input_fs, nir_metadata_control_flow, &layer);
-         }
       }
    }
 
@@ -21304,12 +21385,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       const bool no_grid_record =
          m5_no_grid_record && (infos[i].stage == MESA_SHADER_TASK ||
                                infos[i].stage == MESA_SHADER_MESH);
+      const bool independent_layer_fs =
+         independent_layer && shader_count == 1 && fs_reads_layer &&
+         infos[i].stage == MESA_SHADER_FRAGMENT;
       VkResult result =
          hk_compile_shader_impl(dev, &infos[i], state, features, pAllocator,
                                 NULL, NULL, no_default_layer,
                                 mesh_default_layer &&
                                    infos[i].stage == MESA_SHADER_MESH,
-                                vs_covers[i], no_grid_record, false,
+                                independent_layer_fs, vs_covers[i],
+                                no_grid_record, false,
                                 bs_cands[i].tiled_nir ? &bs_cands[i] : NULL,
                                 s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
                                 co_cands[i].opt_nir ? &co_cands[i] : NULL,

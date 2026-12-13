@@ -2261,6 +2261,17 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs->m5_shader_writes_memory || gfx->xfb_enabled ||
        gfx->render.m5_attachments_reach_memory)
       hk_sync_note_memory_write(cmd, cs);
+   /* A draw that can write memory other than its attachments, in a hardware
+    * stage or in the compute work of a software one, may write a depth layer
+    * that holds one value (struct hk_zclear_state). AGX_CAP_ZCLEAR_DEPTH_LOAD
+    * relies on this hook running on every slow draw; enabling the capability
+    * on a chip that does not enter hk_m5_note_render_resources_slow() (such
+    * as G18G or native AGX3) requires wiring the same invalidation there. */
+   if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled || mesh ||
+                gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+                gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+                gfx->shaders[MESA_SHADER_GEOMETRY]))
+      hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SHADER);
    const bool v2 = dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2;
    const uint32_t vertex = linked_vs
       ? MAX2(linked_vs->b.scratch_size, linked_vs->b.agx3_spectpr_scratch_size)
@@ -2387,8 +2398,12 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_g18_note_render_resources(cmd, cs);
       return;
    }
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (!agx_chip_g17_m5(dev->dev.chip)) {
+      /* AGX_CAP_ZCLEAR_DEPTH_LOAD depends on hk_m5_note_render_resources_slow()
+       * invalidating tracked depth layers on storage/xfb/mesh/tess/geom draws. */
+      assert(!cmd->zclear.enabled);
       return;
+   }
    hk_m5_note_render_resources_slow(cmd, cs);
 }
 
@@ -3909,6 +3924,21 @@ hk_g17p_zls_attachment_elidable(const VkRenderingAttachmentInfo *att)
    return !att || !att->imageView ||
           (att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
            att->resolveMode == VK_RESOLVE_MODE_NONE);
+}
+
+/* A CLEAR + DONT_CARE attachment with no resolve leaves memory contents
+ * undefined at the end of the pass, so if no draw or clear ever touches that
+ * aspect, eliding the whole plane is exact (and drops dead stencil buffers on
+ * D32S8 depth-only passes). If any draw tests it, keep the plane and do not
+ * elide intermediate split-stream stores, because later streams reload the
+ * cleared tile from memory. */
+static bool
+hk_g17p_zls_attachment_clear_discard(const VkRenderingAttachmentInfo *att)
+{
+   return att && att->imageView &&
+          att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          att->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+          att->resolveMode == VK_RESOLVE_MODE_NONE;
 }
 
 /* A NONE/NONE attachment that no draw touches must retain its memory
@@ -5664,6 +5694,16 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
       hk_pack_zls_control_final(&render->zls_control_last, z_layout, s_layout,
                                 attach_z, attach_s, incomplete_render_area,
                                 true);
+      if (z_layout && !hk_g17p_zls_attachment_elidable(attach_z)) {
+         render->g17p_zls_elide_store_mask &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+         if (!hk_g17p_zls_attachment_clear_discard(attach_z))
+            render->g17p_zls_elide_mask &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (s_layout && !hk_g17p_zls_attachment_elidable(attach_s)) {
+         render->g17p_zls_elide_store_mask &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+         if (!hk_g17p_zls_attachment_clear_discard(attach_s))
+            render->g17p_zls_elide_mask &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
       render->pending_zs_store_mask = 0;
    }
 
@@ -7097,11 +7137,24 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
    render->g17p_zls_elide_mask = 0;
+   render->g17p_zls_elide_store_mask = 0;
    if (ds_precise && !(render->flags & VK_RENDERING_RESUMING_BIT)) {
-      if (z_layout && hk_g17p_zls_attachment_elidable(attach_z))
-         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (s_layout && hk_g17p_zls_attachment_elidable(attach_s))
-         render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (z_layout) {
+         if (hk_g17p_zls_attachment_elidable(attach_z)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         } else if (hk_g17p_zls_attachment_clear_discard(attach_z)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         }
+      }
+      if (s_layout) {
+         if (hk_g17p_zls_attachment_elidable(attach_s)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            render->g17p_zls_elide_store_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         } else if (hk_g17p_zls_attachment_clear_discard(attach_s)) {
+            render->g17p_zls_elide_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         }
+      }
    }
    if (render->zls_precise) {
       hk_pack_zls_control_final(&render->zls_control_only, z_layout,
@@ -7181,6 +7234,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    cs->cr.bg.main = render->cr.bg.main;
    cs->cr.zls_control = render->cr.zls_control;
    cs->g17p_pass_begins = true;
+   if (unlikely(cmd->zclear.pending.use)) {
+      cs->zclear = cmd->zclear.pending;
+      cmd->zclear.has_passes = true;
+   }
    cs->bg_live_mask = render->bg_live_mask;
    cs->bg_clear_fill_rt = render->bg_clear_fill_rt;
    render->zls_first_cs = cs;
@@ -7553,7 +7610,11 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    hk_take_pending_z_store(cmd, pRenderingInfo);
 
    if (likely(!cmd->state.deferred_clear_count)) {
+      /* Before the pass records anything: what the pass may take from a depth
+       * layer that holds one value, and what its attachments write. */
+      hk_zclear_begin_rendering(cmd, pRenderingInfo);
       hk_begin_rendering(commandBuffer, pRenderingInfo);
+      cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
       return;
    }
 
@@ -7564,7 +7625,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    const VkRenderingInfo *taken = hk_take_deferred_clears(
       cmd, pRenderingInfo, &info, color, &depth, &stencil);
    hk_flush_deferred_clears_before_render(cmd);
+   hk_zclear_begin_rendering(cmd, taken);
    hk_begin_rendering(commandBuffer, taken);
+   cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
 }
 
 static inline bool
@@ -7619,6 +7682,11 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   /* Nothing more is drawn in this pass: the load-op clears of a pass that
+    * ends empty may fill depth layers (struct hk_zclear_state). */
+   if (cmd->zclear.pass_depth)
+      cmd->zclear.pass_depth--;
 
    /* The last control stream of the render pass is special since it gets its
     * stores dropped. Swap it in.
@@ -7704,8 +7772,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    /* Apply after the final control word, including already closed streams. */
    const VkImageAspectFlags zls_elided_store =
       suspending_pass ? 0
-                      : render->g17p_zls_elide_mask & render->g17p_zls_touched &
-                           ~render->g17p_zls_written;
+                      : render->g17p_zls_elide_store_mask &
+                           render->g17p_zls_touched & ~render->g17p_zls_written;
    hk_g17p_zls_elide(cmd, zls_elided);
    hk_g17p_zls_elide_store(cmd, zls_elided_store);
 
@@ -19930,6 +19998,9 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct agx_draw *draw = &batch->draw;
+   /* The rewrite reads the application's index and indirect buffers and
+    * writes the driver's heap and the render stream. */
+   hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_batch(cmd, agx_1d(32 * batch->count),
                                   AGX_BARRIER_ALL | AGX_PREGFX, batch->jobs.gpu,
                                   hk_heap(cmd),
@@ -19940,6 +20011,7 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
                                   hk_libagx_record_chip(dev),
                                   cmd->state.gfx.topology, draw->index_size,
                                   batch->count);
+   hk_zclear_internal_end(cmd);
    const size_t used_B =
       (size_t)batch->count * sizeof(struct libagx_robust_index_draw);
    batch->jobs.cpu = (uint8_t *)batch->jobs.cpu + used_B;
@@ -19983,12 +20055,16 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   /* Writes the draws' control stream words and the driver's heap, and
+    * nothing else (struct hk_zclear_state). */
+   hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_jobs(
       cmd, agx_1d(32 * count), AGX_BARRIER_ALL | AGX_PREGFX, jobs,
       cs->robust_index_pending.heap, dev->dev.printf_buffer_address,
       cs->robust_index_pending.restart, cs->robust_index_pending.restart_index,
       hk_libagx_record_chip(dev), cs->robust_index_pending.topology,
       cs->robust_index_pending.index_size);
+   hk_zclear_internal_end(cmd);
 }
 
 /* Adds one draw's repair to the pre-graphics stream's pending launch. Returns
@@ -20032,7 +20108,11 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
       /* Everything a launch does to the stream when it asks for it, except
        * launching the repairs already pending there. */
       cmd->state.robust_index_recording = true;
+      /* For a repair, which writes driver memory only
+       * (hk_flush_robust_index_pending()). */
+      hk_zclear_internal_begin(cmd);
       pre = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      hk_zclear_internal_end(cmd);
       cmd->state.robust_index_recording = false;
       if (!pre)
          return true;
@@ -20242,12 +20322,15 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    } else {
       if (!hk_cmd_ensure_geometry_heap(cmd))
          return;
+      /* As hk_flush_robust_index_batch(): driver memory only. */
+      hk_zclear_internal_begin(cmd);
       libagx_draw_robust_index(
          cmd, agx_1d(32), AGX_BARRIER_ALL | AGX_PREGFX, target, hk_heap(cmd),
          dev->dev.printf_buffer_address, draw.b.ptr, draw.index_buffer,
          draw.index_buffer_range_B, draw.restart, restart_index,
          hk_libagx_record_chip(dev), topology, draw_state_offset,
          tail_emitted, empty_draw_jump, draw.index_size);
+      hk_zclear_internal_end(cmd);
       cs->stats.robust_index_dispatches++;
    }
    /* An empty robust-index draw overwrites the slot with a Stream Link. */
@@ -21404,10 +21487,34 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   const uint8_t dirty_mask = desc->root_change.dirty_mask;
    const bool dyn_moved =
       dyn->generation != fast->dyn_generation ||
       vk_dynamic_graphics_state_any_dirty(dyn);
+
+   /* Flush pending push descriptors inline when descriptor rebind is armed so
+    * push-descriptor root CBV updates stay on the fast direct-draw path. */
+   if (unlikely(desc->push_dirty != 0)) {
+      if (!fast->desc_rebind_ready || dyn_moved ||
+          (desc->root_change.dirty_mask & HK_ROOT_DIRTY_BLEND_CONST) ||
+          cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
+          gfx->root != fast->root || cmd->sync.epoch != fast->sync_epoch ||
+          hk_sync_xfer_pending(&cmd->sync) ||
+          ((gfx->dirty & ~HK_DIRTY_VB) | gfx->shaders_dirty |
+           gfx->linked_dirty) != 0 ||
+          cmd->in_meta || cmd->state.conditional.active ||
+          gfx->occlusion.pending_pool != NULL ||
+          gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
+          gfx->xfb_enabled || desc->root.draw.pipeline_stats_flags != 0 ||
+          gfx->prims_generated_query[0] != 0 || cs->m5_ordered ||
+          dev->frame_anatomy || vk_command_buffer_has_error(&cmd->vk) ||
+          !hk_agx3_push_dirty_flushable(desc))
+         return false;
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      if (unlikely(vk_command_buffer_has_error(&cmd->vk)))
+         return false;
+   }
+
+   const uint8_t dirty_mask = desc->root_change.dirty_mask;
    const bool vb_dirty =
       (gfx->dirty & HK_DIRTY_VB) != 0 ||
       gfx->vertex_buffer_generation != fast->vertex_buffer_generation;
@@ -21431,15 +21538,11 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       need_desc_rebind && fast->desc_rebind_ready && !dyn_moved &&
       !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST);
 
-   /* Pushed descriptor sets are uploaded, and non_dynbuf_generation advanced,
-    * only when hk_draw_impl() flushes them. A pending push must take that
-    * path, or the draw reads the previously uploaded set. */
    if (unlikely(cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
                 (dyn_moved && (!fast->is_native_agx3 ||
                                !vk_dynamic_graphics_state_any_dirty(dyn) ||
                                !hk_dyn_g17p_fast_dirty(dyn))) ||
                 (need_desc_rebind && !desc_rebind_allowed) ||
-                desc->push_dirty != 0 ||
                 gfx->root != fast->root ||
                 cmd->sync.epoch != fast->sync_epoch ||
                 hk_sync_xfer_pending(&cmd->sync) ||
@@ -25931,12 +26034,21 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    hk_cmd_mark_gfx_used(cmd);
    /* The counter copies write application buffers ahead of the render. */
    hk_m5_pass_merge_end_ordered(cmd, "transform feedback");
-   gfx->xfb_enabled = begin;
 
-   /* If we haven't reserved XFB offsets yet for the command buffer, do so. */
-   if (!gfx->xfb_offsets) {
-      gfx->xfb_offsets = hk_pool_alloc(cmd, 4 * sizeof(uint32_t), 4).gpu;
+   /* Allocate a fresh offset block on each begin so independent render passes
+    * in the same command buffer (whose pre-graphics streams may overlap on
+    * distinct geometry-heap slots) do not share and clobber each other's
+    * transform-feedback byte offsets. */
+   if (begin) {
+      struct agx_ptr offsets = hk_pool_alloc(cmd, 4 * sizeof(uint32_t), 4);
+      if (!offsets.gpu)
+         return;
+      gfx->xfb_offsets = offsets.gpu;
+   } else if (!gfx->xfb_offsets) {
+      gfx->xfb_enabled = false;
+      return;
    }
+   gfx->xfb_enabled = begin;
 
    struct libagx_xfb_counter_copy params = {};
    unsigned copies = 0;

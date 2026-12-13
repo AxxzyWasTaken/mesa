@@ -630,7 +630,9 @@ test_barriered_g17p_cs_cache_desc_rebind(void)
 static void
 test_declines_rollback_and_zero_range(void)
 {
-   /* 4a. AGX3_UNIFORM_DMA_BUFFER marks has_non_fast_dma -> declines rebind. */
+   /* 4a. Full-coverage AGX3_UNIFORM_DMA_BUFFER uses g17p_cs_cache inline
+    *     range patching (buffer_range_mask) while declining fast-inline
+    *     desc_rebind; partial/OOB coverage falls back cleanly. */
    {
       struct test_fixture f;
       fixture_init(&f);
@@ -659,17 +661,53 @@ test_declines_rollback_and_zero_range(void)
          .base_addr = UINT64_C(0x88000000), .size = 256};
 
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(cmd->g17p_cs_cache.has_non_fast_dma);
+      CHECK(!cmd->g17p_cs_cache.has_non_fast_dma);
+      CHECK(cmd->g17p_cs_cache.buffer_range_mask != 0);
       CHECK(!cmd->g17p_cs_fast.desc_rebind_ready);
+      const void *buf_loader = cmd->g17p_cs_cache.loader;
 
       desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x89000000);
       desc->generation++;
       desc->non_push_generation++;
       CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
+
+      /* Dispatch through hk_g17p_build_compute_program: reuses cached loader
+       * and patches buffer range inline on subsequent rebinds. */
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(cmd->g17p_cs_cache.valid && !cmd->g17p_cs_cache.has_non_fast_dma);
+      CHECK(cmd->g17p_cs_cache.buffer_range_mask != 0);
+      CHECK(cmd->g17p_cs_cache.loader == buf_loader);
+      CHECK(cmd->g17p_cs_cache.ranges[1].address == UINT64_C(0x89000000));
+
+      desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x8a000000);
+      desc->generation++;
+      desc->non_push_generation++;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.loader == buf_loader);
+      CHECK(cmd->g17p_cs_cache.ranges[1].address == UINT64_C(0x8a000000));
+      const struct agx3_ioto_uniform_range expect_buf[2] = {
+         {.start_halfs = 0,
+          .size_halfs = cmd->g17p_cs_cache.ranges[0].size_halfs,
+          .address = desc->uploaded_root.gpu},
+         {.start_halfs = 16, .size_halfs = 8, .address = UINT64_C(0x8a000000)},
+      };
+      assert_ioto_matches_fresh(&f, expect_buf, 2,
+                                cmd->g17p_cs_cache.launch.program_va,
+                                cmd->g17p_cs_cache.program_bytes,
+                                cmd->g17p_cs_cache.program_length, false);
+
+      /* Partial coverage (< 16 B) falls back cleanly to slow split path. */
+      desc->root.dynamic_buffers[0].size = 8;
+      desc->generation++;
+      desc->non_push_generation++;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.has_non_fast_dma);
+      CHECK(cmd->g17p_cs_cache.buffer_range_mask == 0);
       fixture_fini(&f);
    }
 
-   /* 4b. push_dirty != 0 declines cleanly; Ioto exhaustion rolls back atomically. */
+   /* 4b. Unallocated push_dirty declines cleanly; allocated push_dirty flushes
+    *     inline on fast path; Ioto exhaustion rolls back atomically. */
    {
       struct test_fixture f;
       fixture_init(&f);
@@ -710,6 +748,20 @@ test_declines_rollback_and_zero_range(void)
       /* With arena restored, succeeds with 16 B sets slice upload. */
       CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 2, 1, 1));
       CHECK(cmd->uploader.main.offset - align(saved_main, 8) == 16);
+
+      /* Real allocated push descriptor flushes inline on the fast path. */
+      struct hk_push_descriptor_set push_set = {0};
+      push_set.size = 32;
+      push_set.data_dirty = true;
+      memset(push_set.data, 0x5a, 32);
+      desc->push[0] = &push_set;
+      desc->push_active = BITFIELD_BIT(0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 2, 1, 1));
+      CHECK(desc->push_dirty == 0);
+      CHECK(desc->root.sets[0] != 0 && desc->root.sets[0] != UINT64_C(0x84000000));
+      CHECK(cmd->g17p_cs_fast.non_push_generation == desc->non_push_generation);
+      desc->push[0] = NULL;
       fixture_fini(&f);
    }
 

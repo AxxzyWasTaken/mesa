@@ -814,6 +814,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    cmd->state.cs.cdm_stream_has_images = true;
    cmd->g17p_cs_cache.valid = false;
    cmd->g17p_cs_fast.valid = false;
+   hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
    /* Secondary command buffers are materialized by replaying their common
     * command queues into the primary.  Their last bound state is therefore
@@ -837,6 +838,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       hk_copy_pending_drain(cmd);
       cmd->state.conditional = primary_conditional;
    }
+   hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
    hk_cmd_invalidate_graphics_state(cmd);
    hk_cmd_invalidate_compute_state(cmd);
@@ -1325,6 +1327,15 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       list_addtail(&cmd->dirty_link, &hk_cmd_buffer_pool(cmd)->dirty_cmds);
    cmd->usage_flags = pBeginInfo->flags;
    p_atomic_set(&cmd->pack_gen, 0);
+   /* A secondary command buffer is replayed into its primary, which then
+    * tracks what it records. One that may be pending twice at once has no
+    * single submission to decide its passes for. */
+   cmd->zclear = (struct hk_zclear_state){
+      .enabled = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                 !(pBeginInfo->flags &
+                   VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+                 hk_zclear_device_enabled(hk_cmd_buffer_device(cmd)),
+   };
 
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       if (pBeginInfo->pInheritanceInfo) {
@@ -2945,14 +2956,29 @@ hk_bind_embedded_samplers(struct hk_cmd_buffer *cmd,
       vk_to_hk_descriptor_set_layout(pipeline_layout->set_layouts[info->set]);
    assert(set_layout->embedded_samplers != NULL);
 
-   /* Uploaded per bind, so the descriptors outlive the layout for as long as
-    * the command buffer needs them. */
    const uint32_t size = MAX2(set_layout->non_variable_descriptor_buffer_size,
                               HK_MIN_UBO_ALIGNMENT);
-   const uint64_t addr = hk_pool_upload(cmd, set_layout->embedded_samplers,
-                                        size, HK_MIN_UBO_ALIGNMENT);
+   uint64_t addr;
+   if (likely(set_layout->embedded_samplers_bo != NULL)) {
+      /* Retain the device-lifetime BO on the command buffer so the descriptors
+       * remain valid even if the layout is destroyed before submission. */
+      hk_cmd_buffer_retain_bo(cmd, set_layout->embedded_samplers_bo);
+      addr = set_layout->embedded_samplers_bo->va->addr;
+   } else {
+      addr = hk_pool_upload(cmd, set_layout->embedded_samplers,
+                            size, HK_MIN_UBO_ALIGNMENT);
+   }
 
-   hk_bind_buffer_set(desc, pipeline_layout, info->set, addr, size);
+   const uint32_t s = info->set;
+   const uint32_t bit = BITFIELD_BIT(s);
+   if ((desc->buffer_active & bit) && !(desc->push_active & bit) &&
+       desc->sets[s] == NULL && desc->root.sets[s] == addr &&
+       desc->set_sizes[s] == size &&
+       desc->root.set_dynamic_buffer_start[s] ==
+          pipeline_layout->dynamic_descriptor_offset[s])
+      return;
+
+   hk_bind_buffer_set(desc, pipeline_layout, s, addr, size);
    hk_root_mark_sets_dirty(desc);
    desc->generation++;
    desc->non_push_generation++;
@@ -3200,12 +3226,13 @@ hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
           desc->set_sizes[set_idx] != size) {
          desc->root.sets[set_idx] = push_set_addr;
          desc->set_sizes[set_idx] = size;
+         desc->fast_sets_dirty |= (uint16_t)BITFIELD_BIT(set_idx);
          root_changed = true;
       }
    }
 
    if (root_changed) {
-      hk_root_mark_dirty(desc);
+      hk_root_mark_sets_dirty(desc);
       desc->generation++;
       desc->non_push_generation++;
       desc->non_dynbuf_generation++;
@@ -3859,7 +3886,7 @@ hk_g17p_dma_set_base(const struct hk_cmd_buffer *cmd,
  * `set` holds it. The shader was compiled for a static layout of that set
  * (agx_shader_key::g17p_dma_static_set_mask), so its contents cannot change
  * before the launch runs. An unbound set reads as a null buffer. */
-static bool
+bool
 hk_g17p_dma_buffer_in(const struct hk_descriptor_state *desc, int set,
                       unsigned descriptor_B, struct hk_buffer_address *buffer)
 {
@@ -3877,6 +3904,8 @@ hk_g17p_dma_buffer_in(const struct hk_descriptor_state *desc, int set,
       /* Descriptor buffers are never static (hk_static_set_mask()). */
       return false;
    } else if (desc->push_active & BITFIELD_BIT(set)) {
+      if (!desc->push[set])
+         return false;
       table = desc->push[set]->data;
       table_B = sizeof(desc->push[set]->data);
    } else if (desc->sets[set]) {
@@ -9329,6 +9358,8 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
    if (!hk_deferred_clear_eligible(cmd, image, aspects, range_count, ranges))
       return false;
 
+   /* The clear is recorded here, whenever it is emitted. */
+   hk_zclear_write_image(cmd, image);
    cmd->state.pending_msaa_resolve.cs = NULL;
 
    /* The deferred clear overwrites the whole image, whether it becomes a

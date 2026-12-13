@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -305,6 +306,30 @@ class RunnerTest(unittest.TestCase):
         )
         self.assertEqual(exit_code, 0)
 
+    def test_parallel_case_needs_every_member_to_pass(self):
+        for operation, expected, code in (
+            ("pass", "SKIP", 77),
+            ("skip", "SKIP", 77),
+            ("fail", "FAIL", 1),
+        ):
+            with self.subTest(operation=operation):
+                cases, _ = self.load(
+                    [
+                        self.leaf("left", "skip"),
+                        self.leaf("right", operation),
+                        {
+                            "name": "pressure",
+                            "tier": "strict",
+                            "members": ["left", "right"],
+                        },
+                    ]
+                )
+                results, exit_code = runner.execute_suite(
+                    cases, self.bindir, requested=["pressure"]
+                )
+                self.assertEqual(results[0]["status"], expected)
+                self.assertEqual(exit_code, code)
+
     def test_strict_parallel_case_rejects_compat_member(self):
         with self.assertRaisesRegex(runner.HarnessError, "cannot contain compat"):
             self.load(
@@ -325,6 +350,43 @@ class RunnerTest(unittest.TestCase):
         path.write_text(json.dumps({"passs": "typo"}), encoding="utf-8")
         with self.assertRaisesRegex(runner.HarnessError, "unknown cases: passs"):
             runner.load_xfails(path, cases)
+
+    def test_closed_result_pipe(self):
+        _, path = self.load([self.leaf("fail", "fail")])
+        command = [
+            sys.executable, runner.__file__, "--bindir", str(self.bindir),
+            "--cases", str(path),
+        ]
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as output:
+            for args, code in [
+                ([], 2),
+                (["--list"], 0),
+                (["unknown"], 2),
+                (["--list", "--cases", str(self.root / "missing.json")], 2),
+            ]:
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        command + args, stdout=output, stderr=subprocess.PIPE,
+                        text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, code)
+                    self.assertNotIn("Traceback", result.stderr)
+                    if code:
+                        self.assertIn("cannot write JSON results", result.stderr)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_full_results_file(self):
+        _, path = self.load([self.leaf("pass", "pass")])
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            code = runner.main(
+                ["--bindir", str(self.bindir), "--cases", str(path),
+                 "--jsonl", "/dev/full"]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("cannot write JSON results", errors.getvalue())
 
     def test_main_emits_json_lines(self):
         cases, path = self.load([self.leaf("pass", "pass")])

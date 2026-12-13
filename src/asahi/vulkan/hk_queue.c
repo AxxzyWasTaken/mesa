@@ -477,6 +477,21 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control),
                  "Queued and recorded ZLS control sizes must match");
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
+   /* The layer this pass loads holds one value everywhere (struct
+    * hk_zclear_state): start the tiles from it instead of reading it back.
+    * Only the load bit and the background depth change. */
+   if (unlikely(hk_zclear_stream_starts(cs))) {
+      struct agx_zls_control_packed word = cs->cr.zls_control;
+      agx_unpack(NULL, &word, ZLS_CONTROL, control);
+      if (control.z_load && !control.s_load && !control.s_store) {
+         control.z_load = false;
+         agx_pack(&word, ZLS_CONTROL, cfg) {
+            cfg = control;
+         }
+         memcpy(&c->zls_ctrl, &word, sizeof(word));
+         c->isp_bgobjdepth = cs->zclear.value;
+      }
+   }
 
    const bool g18g = dev->dev.chip == AGX_CHIP_G18G;
 
@@ -1660,6 +1675,7 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
    while (agx_chip_g17_m5(device->dev.chip) ||
           device->dev.chip == AGX_CHIP_G16G ||
           device->dev.chip == AGX_CHIP_G15S ||
+          device->dev.chip == AGX_CHIP_G15C ||
           device->dev.chip == AGX_CHIP_G15G ||
           device->dev.chip == AGX_CHIP_G18G) {
       VkResult result = vk_device_check_status(&device->vk);
@@ -10406,6 +10422,11 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
                      struct vk_queue_submit *submit, bool allow_gpu_waits,
                      bool *untouched)
 {
+   /* Before anything copies or packs the recorded streams: which passes
+    * start their depth tiles from a value their layer holds. */
+   hk_zclear_resolve(dev, submit->command_buffers,
+                     submit->command_buffer_count);
+
    /* Render packing first: it also writes back the tails of command
     * buffers an earlier submission packed (hk_render_pack_runs()). */
    struct vk_queue_submit rendered;

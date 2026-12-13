@@ -798,6 +798,65 @@ test_declines_and_guardrails(void)
    CHECK(f.cs.current == vdm_before);
    CHECK(cmd->state.upload_stats.root_uploads == root_uploads_before);
    cmd->uploader.main.offset = saved_main_off;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+
+   /* Allocated push descriptor flushes inline on fast draw without marking
+    * other_non_sets_dirty, keeping desc_rebind active (including VS
+    * AGX3_UNIFORM_DMA_BUFFER reads from pushed set 0). */
+   struct hk_push_descriptor_set push_set = {0};
+   push_set.size = 32;
+   push_set.data_dirty = true;
+   const struct hk_buffer_address push_cbv = {
+      .base_addr = UINT64_C(0x8c000000),
+      .size = 256,
+   };
+   memcpy(push_set.data, &push_cbv, sizeof(push_cbv));
+   desc->push[0] = &push_set;
+   desc->push_active = BITFIELD_BIT(0);
+   desc->push_dirty = BITFIELD_BIT(0);
+   const uint64_t prev_set0 = desc->root.sets[0];
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(desc->push_dirty == 0);
+   CHECK(desc->root.sets[0] != 0 && desc->root.sets[0] != prev_set0);
+   CHECK(!desc->root_change.other_non_sets_dirty);
+   CHECK(desc->fast_sets_dirty == 0);
+   desc->push[0] = NULL;
+
+   /* Embedded immutable samplers use the layout's device-lifetime BO (zero
+    * uploader traffic) and early-out when re-bound unchanged. */
+   uint8_t emb_bytes[64] = {0};
+   struct agx_va emb_va = {.addr = UINT64_C(0x9e000000), .size_B = 4096};
+   struct agx_bo emb_bo = {.dev = &f.dev.dev, .va = &emb_va, .size = 4096, .refcnt = 1};
+   f.dsl1.non_variable_descriptor_buffer_size = 64;
+   f.dsl1.embedded_samplers = emb_bytes;
+   f.dsl1.embedded_samplers_bo = &emb_bo;
+   const VkBindDescriptorBufferEmbeddedSamplersInfoEXT emb_info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS_INFO_EXT,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .layout = vk_pipeline_layout_to_handle(&f.pl),
+      .set = 1,
+   };
+   const uint32_t main_before_emb = cmd->uploader.main.offset;
+   const uint64_t gen_before_emb = desc->generation;
+   hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
+                                                  &emb_info);
+   CHECK(desc->root.sets[1] == emb_va.addr);
+   CHECK(desc->set_sizes[1] == 64);
+   CHECK(cmd->uploader.main.offset == main_before_emb);
+   CHECK(desc->generation == gen_before_emb + 1);
+   CHECK(emb_bo.refcnt == 2);
+
+   const uint64_t gen_after_first_emb = desc->generation;
+   const uint64_t np_after_first_emb = desc->non_push_generation;
+   const uint64_t nd_after_first_emb = desc->non_dynbuf_generation;
+   hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
+                                                  &emb_info);
+   CHECK(desc->generation == gen_after_first_emb);
+   CHECK(desc->non_push_generation == np_after_first_emb);
+   CHECK(desc->non_dynbuf_generation == nd_after_first_emb);
+   CHECK(cmd->uploader.main.offset == main_before_emb);
+   f.dsl1.embedded_samplers = NULL;
+   f.dsl1.embedded_samplers_bo = NULL;
 
    fixture_fini(&f);
    printf("PASS test_declines_and_guardrails\n");
