@@ -80,13 +80,14 @@ struct vk_image;
 
 /* Layout transitions of images that may or may not be attachments of the
  * first instance a head remembers until that instance begins. */
-#define HK_RENDER_PACK_TRANSITIONS 4
+#define HK_RENDER_PACK_TRANSITIONS 32
 
 /* One attachment slot of a render pass instance, as it began (head) or as it
  * ended (tail). */
 struct hk_render_pack_att {
    const struct hk_image_view *iview;
    const struct vk_image *image;
+   const struct vk_image *resolve_image;
    uint32_t load_op, store_op, layout, resolve_mode, flags;
    uint8_t samples;
    /* VkAttachmentFeedbackLoopInfoEXT::feedbackLoopEnable (head only). */
@@ -123,7 +124,7 @@ struct hk_render_pack_edges {
    bool head_undef_alias_overflow;
    uint8_t head_dep;
    uint8_t transition_count;
-   uint8_t head_undef_alias_mask;
+   uint32_t head_undef_alias_mask;
    uint32_t head_epoch;
 
    /* The first render pass instance began the first stream with nothing but
@@ -190,7 +191,7 @@ struct hk_render_pack_edges {
 static inline void
 hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
                                  unsigned cap, bool *overflow,
-                                 uint8_t *undef_alias_mask,
+                                 uint32_t *undef_alias_mask,
                                  bool *undef_alias_overflow, bool undef_alias,
                                  const struct vk_image *image)
 {
@@ -209,8 +210,8 @@ hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
    for (unsigned i = 0; i < *count; ++i) {
       if (list[i] == image) {
          if (undef_alias) {
-            if (i < 8)
-               *undef_alias_mask |= (uint8_t)BITFIELD_BIT(i);
+            if (i < 32)
+               *undef_alias_mask |= BITFIELD_BIT(i);
             else
                *undef_alias_overflow = true;
          }
@@ -220,8 +221,8 @@ hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
    if (*count < effective_cap) {
       const unsigned slot = *count;
       if (undef_alias) {
-         if (slot < 8)
-            *undef_alias_mask |= (uint8_t)BITFIELD_BIT(slot);
+         if (slot < 32)
+            *undef_alias_mask |= BITFIELD_BIT(slot);
          else
             *undef_alias_overflow = true;
       }
@@ -510,3 +511,17 @@ void hk_render_pack_add_cdm_tail(
 
 /* The packet's stream is its command buffer's latest of every kind it is. */
 void hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs);
+
+/* Exact per-plane GPU VA overlap check between two images (covering every
+ * plane's full layout.size_B including compression metadata). Fails closed
+ * (returns true) on NULL, identity, sparse, AX03 shadow, external/imported/
+ * exported backing, zero planes, unbound planes, or address overflow. */
+struct hk_image;
+bool hk_images_va_overlap_exact(const struct hk_image *a,
+                                const struct hk_image *b);
+
+/* Whether `image` may alias any attachment (or resolve attachment) of `pass`
+ * via overlapping GPU VA ranges. Fails closed when VA-aware alias checking is
+ * disabled or when any attachment/target image has unknown/external/sparse VA. */
+bool hk_render_pack_pass_aliases_image(const struct hk_render_pack_pass *pass,
+                                       const struct vk_image *image);
