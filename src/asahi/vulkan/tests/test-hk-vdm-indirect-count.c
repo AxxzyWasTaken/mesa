@@ -266,6 +266,7 @@ test_template_word_patch_equivalence(void)
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
       AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
    };
    static const uint64_t addrs[] = {
       UINT64_C(0x100000004),
@@ -277,10 +278,11 @@ test_template_word_patch_equivalence(void)
    const uint64_t ib = UINT64_C(0x5a0012340080);
 
    for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      const enum agx_chip record_chip = agx_vdm_index_list_record_chip(chips[ci]);
       for (unsigned indexed = 0; indexed < 2; ++indexed) {
          struct agx_vdm_index_list_indirect_words tmpl;
          CHECK(agx_vdm_index_list_indirect_pack_words(
-            chips[ci], (uint8_t)AGX_PRIMITIVE_TRIANGLES, indexed != 0,
+            record_chip, (uint8_t)AGX_PRIMITIVE_TRIANGLES, indexed != 0,
             indexed != 0, (uint8_t)AGX_INDEX_SIZE_U32, indexed ? ib : 0,
             addrs[0], indexed ? 0xffffffffu : 0u, indexed ? 0x12345u : 0u,
             &tmpl));
@@ -295,7 +297,7 @@ test_template_word_patch_equivalence(void)
 
             struct agx_vdm_index_list_indirect_words ref;
             CHECK(agx_vdm_index_list_indirect_pack_words(
-               chips[ci], (uint8_t)AGX_PRIMITIVE_TRIANGLES, indexed != 0,
+               record_chip, (uint8_t)AGX_PRIMITIVE_TRIANGLES, indexed != 0,
                indexed != 0, (uint8_t)AGX_INDEX_SIZE_U32, indexed ? ib : 0,
                addrs[ai], indexed ? 0xffffffffu : 0u, indexed ? 0x12345u : 0u,
                &ref));

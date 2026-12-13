@@ -375,13 +375,10 @@ TEST(SampledComputeRegisterCap, ModerateSpillsKeepSampledCap)
    ralloc_free(nir);
 }
 
-/* Loop-weighted spill traffic outpacing outside texture ops rejects the cap,
- * whereas textures inside the same loop justify the same spills. Also verify:
- *  - multi-backedge loops count as a single nesting level,
- *  - nested loops compound nesting weight,
- *  - NIR scratch accesses below spill_base_B are ignored, and
- *  - multi-component (e.g. 64-bit / mask=0x3) spills count per scalar access
- *    against the 48-scalar ceiling. */
+/* M5 rejects dense and tight caps on any RA spill/fill in a loop even with
+ * ample in-loop texture ops, while out-of-loop spills remain bounded by the
+ * per-sample ratio and 48-scalar ceiling and NIR scratch accesses below
+ * spill_base_B (even in loops) are ignored. */
 TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
 {
    for (bool tex_in_loop : {false, true}) {
@@ -412,7 +409,8 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       agx_block_add_successor(loop_hdr, loop_latch);
       agx_block_add_successor(loop_latch, loop_hdr);
 
-      /* NIR scratch accesses below spill_base_B (64 B) must not count. */
+      /* NIR scratch accesses below spill_base_B (64 B) must not count even
+       * inside a loop. */
       b->cursor = agx_after_block(loop_latch);
       for (unsigned i = 0; i < 64; ++i) {
          agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(0),
@@ -431,71 +429,21 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
                              AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
       }
 
-      /* Emit 2 scalar spills + 2 scalar fills in loop_hdr (single nesting
-       * level despite two backedges -> weight 8 -> 32 weighted spill ops).
-       * When textures are outside: 32 <= 4*8=32 (just fits!). Adding one more
-       * 64-bit spill (mask=0x3 -> 2 scalar stores -> +16 weighted = 48 > 32)
-       * must trip the ratio when textures are outside, while still passing when
-       * textures are inside (48 <= 32*8=256). */
-      b->cursor = agx_after_block(loop_hdr);
-      for (unsigned i = 0; i < 2; ++i) {
+      /* Out-of-loop spills are allowed up to 8 ops per weighted sample
+       * (4 * 8 = 32 when textures are outside; 32 * 8 = 256 when inside). */
+      b->cursor = agx_after_block(entry);
+      for (unsigned i = 0; i < 16; ++i) {
          agx_stack_store(b, agx_register(0, AGX_SIZE_32),
-                         agx_immediate(64 + i * 4), AGX_FORMAT_I32, 0x1);
+                         agx_immediate(64 + (i % 4) * 4), AGX_FORMAT_I32, 0x1);
          agx_stack_load_to(b, agx_register(0, AGX_SIZE_32),
-                           agx_immediate(64 + i * 4), AGX_FORMAT_I32, 0x1);
+                           agx_immediate(64 + (i % 4) * 4), AGX_FORMAT_I32,
+                           0x1);
       }
-      /* Exactly at 32 == 4*8: passes regardless of tex_in_loop (verifies
-       * multi-backedge did not double-count loop_hdr to weight 64). */
       EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
 
       agx_stack_store(b, agx_register(0, AGX_SIZE_64), agx_immediate(72),
-                      AGX_FORMAT_I32, 0x3);
+                      AGX_FORMAT_I32, 0x3); /* 34 > 32 when tex outside */
       EXPECT_EQ(agx_sampled_cap_spills_excessive(ctx), !tex_in_loop);
-      ralloc_free(mem);
-   }
-
-   /* Nested loop (depth 2 -> weight 64) vs outer texture (depth 1 -> weight 8)
-    * and 64-bit spill scalar boundary (48 ok, 50 rejected). */
-   {
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = agx_test_builder(mem);
-      agx_context *ctx = b->shader;
-      ctx->spill_base_B = 32;
-      ctx->scratch_size_B = 128; /* 96 B RA spill frame (<= 192 B) */
-
-      agx_block *outer = agx_start_block(ctx);
-      outer->index = 0;
-      outer->loop_header = true;
-
-      agx_block *inner = rzalloc(ctx, agx_block);
-      inner->index = 1;
-      inner->loop_header = true;
-      list_inithead(&inner->instructions);
-      list_addtail(&inner->link, &ctx->blocks);
-
-      agx_block_add_successor(outer, inner);
-      agx_block_add_successor(inner, inner);
-      agx_block_add_successor(inner, outer);
-
-      /* 2 outer textures (weight 8 -> 16) allows up to 128 weighted spill ops.
-       * Two scalar stores in inner loop (weight 64 -> 128) fit; adding a third
-       * (192 > 128) rejects. */
-      b->cursor = agx_after_block(outer);
-      for (unsigned i = 0; i < 2; ++i) {
-         agx_texture_load_to(b, agx_register(0, AGX_SIZE_32),
-                             agx_register(4, AGX_SIZE_32), agx_immediate(0),
-                             agx_immediate(0), agx_immediate(0),
-                             agx_immediate(0), agx_null(), AGX_DIM_2D,
-                             AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
-      }
-      b->cursor = agx_after_block(inner);
-      agx_stack_store(b, agx_register(0, AGX_SIZE_64), agx_immediate(32),
-                      AGX_FORMAT_I32, 0x3); /* 2 scalars * 64 = 128 */
-      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
-
-      agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(40),
-                      AGX_FORMAT_I32, 0x1); /* +64 = 192 > 128 */
-      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
       ralloc_free(mem);
    }
 
@@ -531,17 +479,20 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       ralloc_free(mem);
    }
 
-   /* In-loop spills/fills count 4x against the 48-scalar ceiling at any
-    * positive loop depth so hot-loop spills cannot hide behind ample in-loop
-    * texture ops: 12 in-loop scalar stores or fills (48) pass, 13 (52 > 48)
-    * reject even with 32 in-loop textures. */
-   for (unsigned mode = 0; mode < 3; ++mode) {
-      /* mode 0: depth-1 stores, mode 1: depth-1 fills, mode 2: depth-2 stores */
+   /* Even a single in-loop RA spill or fill at depth 1 or depth 2 must reject
+    * the optional cap regardless of how many texture loads execute in the loop. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      /* 0: depth-1 store, 1: depth-1 fill, 2: depth-2 store, 3: depth-2 fill */
+      SCOPED_TRACE(mode);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_context *ctx = b->shader;
       ctx->spill_base_B = 16;
-      ctx->scratch_size_B = 80; /* 64 B RA spill frame (<= 192 B) */
+      ctx->scratch_size_B = 32; /* 16 B RA spill frame */
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      ctx->key = &key;
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_TIGHT;
 
       agx_block *outer = agx_start_block(ctx);
       util_dynarray_init(&outer->predecessors, outer);
@@ -549,7 +500,7 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       outer->loop_header = true;
 
       agx_block *target = outer;
-      if (mode == 2) {
+      if (mode >= 2) {
          agx_block *inner = agx_test_block(ctx);
          inner->loop_header = true;
          agx_block_add_successor(outer, inner);
@@ -568,25 +519,26 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
                              agx_immediate(0), agx_null(), AGX_DIM_2D,
                              AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
       }
-      for (unsigned i = 0; i < 12; ++i) {
-         if (mode == 1) {
-            agx_stack_load_to(b, agx_register(0, AGX_SIZE_32),
-                              agx_immediate(16), AGX_FORMAT_I32, 0x1);
-         } else {
-            agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
-                            AGX_FORMAT_I32, 0x1);
-         }
-      }
+      /* NIR scratch below spill_base_B inside the loop still passes. */
+      agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(0),
+                      AGX_FORMAT_I32, 0x1);
+      agx_stack_load_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(0),
+                        AGX_FORMAT_I32, 0x1);
       EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
 
-      if (mode == 1) {
+      if (mode & 1) {
          agx_stack_load_to(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
-                           AGX_FORMAT_I32, 0x1); /* 13 * 4 = 52 > 48 */
+                           AGX_FORMAT_I32, 0x1);
       } else {
          agx_stack_store(b, agx_register(0, AGX_SIZE_32), agx_immediate(16),
-                         AGX_FORMAT_I32, 0x1); /* 13 * 4 = 52 > 48 */
+                         AGX_FORMAT_I32, 0x1);
       }
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
+      key.dev.emit_agx3d = true;
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+      key.dev.emit_agx3d = false;
+      ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
       ralloc_free(mem);
    }
 }

@@ -76,6 +76,8 @@ struct agx_unlinked_uvs_layout {
 };
 static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
 
+unsigned agx_nir_user_words(struct nir_shader *s);
+
 /* Supply the API's default Layer for drivers transporting it as a varying. */
 bool agx_nir_lower_default_layer(struct nir_shader *s);
 

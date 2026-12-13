@@ -162,6 +162,188 @@ check_ioto_find_ldimm_u32(void)
    return failures;
 }
 
+static unsigned
+check_ioto_range_patch(void)
+{
+   unsigned failures = 0;
+   static const uint8_t ldimm6_tmpl[6] = {0x11, 0x04, 0, 0, 0, 0};
+   static const uint8_t end2[2] = {0x08, 0x04};
+   const uint64_t base0 = UINT64_C(0x100010000);
+   const uint64_t base1 = UINT64_C(0x100028000);
+
+   /* 1. Zero ranges are eligible and produce an empty patch plan. */
+   struct agx3d_ioto_range_patch plan = {0};
+   if (!agx3d_ioto_ranges_patch_eligible(NULL, NULL, 0) ||
+       !agx3d_ioto_build_range_patch(end2, sizeof(end2), NULL, NULL, 0, &plan) ||
+       plan.range_count != 0 ||
+       !agx3d_ioto_ranges_match_patch(&plan, NULL, 0)) {
+      fprintf(stderr, "ioto_range_patch: zero-range handling failed\n");
+      failures++;
+   }
+
+   /* 2. Distinct ranges patch independently; delta-shared range (base0 + 0x300)
+    *    reuses base0's ldimm and enforces the exact delta on lookup. */
+   uint8_t prog[14];
+   const uint32_t lo0 = (uint32_t)base0;
+   const uint32_t lo1 = (uint32_t)base1;
+   memcpy(prog + 0, ldimm6_tmpl, 6);
+   memcpy(prog + 2, &lo0, 4);
+   memcpy(prog + 6, ldimm6_tmpl, 6);
+   memcpy(prog + 8, &lo1, 4);
+   memcpy(prog + 12, end2, 2);
+
+   const uint64_t addrs[3] = {base0, base0 + 0x300u, base1};
+   const uint16_t sizes[3] = {16, 8, 8};
+   if (!agx3d_ioto_build_range_patch(prog, sizeof(prog), addrs, sizes, 3, &plan) ||
+       !plan.has_lo[0] || plan.lo_off[0] != 2 ||
+       plan.has_lo[1] || plan.base_range[1] != 0 || plan.base_delta[1] != 0x300u ||
+       !plan.has_lo[2] || plan.lo_off[2] != 8) {
+      fprintf(stderr, "ioto_range_patch: distinct + delta-shared build failed\n");
+      failures++;
+   } else {
+      const uint64_t next_ok[3] = {
+         UINT64_C(0x100040000), UINT64_C(0x100040300), UINT64_C(0x100090000)
+      };
+      const uint64_t next_bad_delta[3] = {
+         UINT64_C(0x100040000), UINT64_C(0x100040340), UINT64_C(0x100090000)
+      };
+      if (!agx3d_ioto_ranges_match_patch(&plan, next_ok, 3) ||
+          agx3d_ioto_ranges_match_patch(&plan, next_bad_delta, 3)) {
+         fprintf(stderr, "ioto_range_patch: delta match check failed\n");
+         failures++;
+      }
+      uint8_t patched[sizeof(prog)];
+      memcpy(patched, prog, sizeof(prog));
+      agx3d_ioto_apply_range_patch(patched, &plan, next_ok);
+      uint64_t f0[AGX3_MAX_FIELDS], f1[AGX3_MAX_FIELDS];
+      if (agx3_decode(&agx3d_table, patched + 0, 6, AGX3_MN_ldimm, f0) < 0 ||
+          f0[14] != (uint32_t)next_ok[0] ||
+          agx3_decode(&agx3d_table, patched + 6, 6, AGX3_MN_ldimm, f1) < 0 ||
+          f1[14] != (uint32_t)next_ok[2]) {
+         fprintf(stderr, "ioto_range_patch: apply patch decode failed\n");
+         failures++;
+      }
+   }
+
+   /* 3. Identical-address alias (delta == 0) shares range 0's ldimm and
+    *    rejects later calls where the two addresses diverge. */
+   const uint64_t same[2] = {base0, base0};
+   const uint16_t same_sz[2] = {8, 8};
+   if (!agx3d_ioto_build_range_patch(prog, sizeof(prog), same, same_sz, 2, &plan) ||
+       !plan.has_lo[0] || plan.has_lo[1] || plan.base_range[1] != 0 ||
+       plan.base_delta[1] != 0) {
+      fprintf(stderr, "ioto_range_patch: identical-address alias build failed\n");
+      failures++;
+   } else {
+      const uint64_t diverged[2] = {base0 + 0x1000, base0 + 0x2000};
+      if (agx3d_ioto_ranges_match_patch(&plan, diverged, 2)) {
+         fprintf(stderr, "ioto_range_patch: diverged alias was not rejected\n");
+         failures++;
+      }
+   }
+
+   /* 4. Ambiguous delta (two earlier materialized bases within INT16_MAX) is
+    *    refused, and a stray ldimm matching a delta-shared range is refused. */
+   const uint64_t close1 = base0 + 0x100u;
+   const uint32_t close1_lo = (uint32_t)close1;
+   uint8_t ambig_prog[14];
+   memcpy(ambig_prog + 0, ldimm6_tmpl, 6);
+   memcpy(ambig_prog + 2, &close1_lo, 4);
+   memcpy(ambig_prog + 6, ldimm6_tmpl, 6);
+   memcpy(ambig_prog + 8, &lo0, 4);
+   memcpy(ambig_prog + 12, end2, 2);
+   const uint64_t ambig_addrs[3] = {close1, base0, base0 + 0x200u};
+   if (agx3d_ioto_build_range_patch(ambig_prog, sizeof(ambig_prog), ambig_addrs,
+                                    sizes, 3, &plan)) {
+      fprintf(stderr, "ioto_range_patch: ambiguous base delta was not rejected\n");
+      failures++;
+   }
+   const uint64_t stray_addrs[2] = {base0, close1};
+   const uint16_t stray_sz[2] = {8, 8};
+   if (agx3d_ioto_build_range_patch(ambig_prog, sizeof(ambig_prog), stray_addrs,
+                                    stray_sz, 2, &plan)) {
+      fprintf(stderr, "ioto_range_patch: stray ldimm on delta range not rejected\n");
+      failures++;
+   }
+
+   /* 5. Secondary chunk ldimm (multi-round rollover) is refused. */
+   const uint32_t chunk1_lo = lo0 + 16u;
+   uint8_t multi_prog[14];
+   memcpy(multi_prog + 0, ldimm6_tmpl, 6);
+   memcpy(multi_prog + 2, &lo0, 4);
+   memcpy(multi_prog + 6, ldimm6_tmpl, 6);
+   memcpy(multi_prog + 8, &chunk1_lo, 4);
+   memcpy(multi_prog + 12, end2, 2);
+   const uint64_t multi_addrs[1] = {base0};
+   const uint16_t multi_sizes[1] = {16};
+   if (agx3d_ioto_build_range_patch(multi_prog, sizeof(multi_prog), multi_addrs,
+                                    multi_sizes, 1, &plan)) {
+      fprintf(stderr, "ioto_range_patch: multi-round secondary ldimm not rejected\n");
+      failures++;
+   }
+
+   /* 6. 32-bit low-address wrap, low<=0xffff, and zero/odd sizes are ineligible. */
+   const uint64_t wrap_addr[1] = {UINT64_C(0x1fffffff8)};
+   const uint16_t wrap_sz[1] = {8};
+   const uint64_t low_addr[1] = {UINT64_C(0x100001000)};
+   const uint16_t zero_sz[1] = {0};
+   const uint16_t odd_sz[1] = {3};
+   if (agx3d_ioto_ranges_patch_eligible(wrap_addr, wrap_sz, 1) ||
+       agx3d_ioto_ranges_patch_eligible(low_addr, wrap_sz, 1) ||
+       agx3d_ioto_ranges_patch_eligible(addrs, zero_sz, 1) ||
+       agx3d_ioto_ranges_patch_eligible(addrs, odd_sz, 1)) {
+      fprintf(stderr, "ioto_range_patch: eligibility checks failed\n");
+      failures++;
+   }
+
+   /* 7. Multi-chunk range whose later 16-byte chunk crosses an earlier
+    *    materialized base must be refused for both delta-shared and
+    *    self-owned ranges. */
+   {
+      uint8_t cross_prog[20];
+      const uint32_t c_lo0 = 0x00100000u;
+      const uint32_t c_lo1 = 0x00200008u;
+      const uint32_t c_lo2 = 0x001fff00u;
+      memcpy(cross_prog + 0, ldimm6_tmpl, 6);
+      memcpy(cross_prog + 2, &c_lo0, 4);
+      memcpy(cross_prog + 6, ldimm6_tmpl, 6);
+      memcpy(cross_prog + 8, &c_lo1, 4);
+      memcpy(cross_prog + 12, ldimm6_tmpl, 6);
+      memcpy(cross_prog + 14, &c_lo2, 4);
+      memcpy(cross_prog + 18, end2, 2);
+      const uint64_t cd_addrs[4] = {
+         UINT64_C(0x4000100000), UINT64_C(0x4000200008),
+         UINT64_C(0x40001fff00), UINT64_C(0x4000200000),
+      };
+      const uint16_t cd_sizes[4] = {8, 4, 4, 16};
+      if (agx3d_ioto_build_range_patch(cross_prog, sizeof(cross_prog), cd_addrs,
+                                       cd_sizes, 4, &plan)) {
+         fprintf(stderr, "ioto_range_patch: cross-base delta range not rejected\n");
+         failures++;
+      }
+
+      uint8_t self_prog[14];
+      const uint32_t s_lo0 = 0x00200010u;
+      const uint32_t s_lo1 = 0x00200000u;
+      memcpy(self_prog + 0, ldimm6_tmpl, 6);
+      memcpy(self_prog + 2, &s_lo0, 4);
+      memcpy(self_prog + 6, ldimm6_tmpl, 6);
+      memcpy(self_prog + 8, &s_lo1, 4);
+      memcpy(self_prog + 12, end2, 2);
+      const uint64_t cs_addrs[2] = {
+         UINT64_C(0x4000200010), UINT64_C(0x4000200000),
+      };
+      const uint16_t cs_sizes[2] = {4, 16};
+      if (agx3d_ioto_build_range_patch(self_prog, sizeof(self_prog), cs_addrs,
+                                       cs_sizes, 2, &plan)) {
+         fprintf(stderr, "ioto_range_patch: cross-base self range not rejected\n");
+         failures++;
+      }
+   }
+
+   return failures;
+}
+
 int
 main(void)
 {
@@ -276,6 +458,7 @@ main(void)
    }
 
    failures += check_ioto_find_ldimm_u32();
+   failures += check_ioto_range_patch();
 
    printf("agx3_transcode: %u Apple vectors, %u branches in %u programs, "
           "%u failures\n",

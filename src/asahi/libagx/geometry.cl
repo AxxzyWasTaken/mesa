@@ -523,7 +523,7 @@ KERNEL(64)
 libagx_line_stipple_setup(
    global uint64_t *out_table_ptr, uint64_t fixed_table,
    global struct poly_heap *heap, constant struct poly_vertex_params *vp,
-   constant struct poly_geometry_params *gp, uint64_t orig_index_buffer,
+   global struct poly_geometry_params *gp, uint64_t orig_index_buffer,
    constant uint *orig_draw, uint32_t orig_index_buffer_range_el,
    uint32_t orig_index_size_B, uint32_t orig_restart_index, uint32_t flags,
    uint32_t orig_mode, uint32_t stipple_period, float vp_scale_x,
@@ -531,29 +531,50 @@ libagx_line_stipple_setup(
 {
    uint tid = cl_local_id.x;
    uint verts_per_inst = vp->verts_per_instance;
-   uint prims_per_inst = gp->grid[0];
-   uint inst_count = gp->grid[1];
-   uint total_prims = prims_per_inst * inst_count;
 
    local uint64_t s_table_va;
+   local uint s_prims_per_inst;
+   local uint s_inst_count;
    local uint s_chunk[64];
    local uint s_sub[2];
    if (tid == 0) {
-      uint64_t ptr = fixed_table;
-      if (!ptr && total_prims > 0) {
+      uint prims_per_inst = gp->grid[0];
+      uint inst_count = gp->grid[1];
+      uint64_t total_prims64 = (uint64_t)prims_per_inst * inst_count;
+      bool table_fits = total_prims64 <= (uint64_t)UINT32_MAX / 8u;
+      uint64_t ptr = table_fits ? fixed_table : 0;
+      if (!ptr && total_prims64 > 0 && table_fits) {
          uint offs = 0;
-         if (poly_heap_try_alloc_offs(heap, (uint64_t)total_prims * 8u, &offs))
+         if (poly_heap_try_alloc_offs(heap, total_prims64 * 8u, &offs))
             ptr = (uint64_t)(uintptr_t)((global uchar *)heap->base + offs);
       }
-      if (ptr)
+      if (ptr) {
          *out_table_ptr = ptr;
+      } else if (total_prims64 > 0) {
+         /* Drop the draw when the stipple table cannot be represented or
+          * allocated so downstream GS/VDM work skips cleanly instead of
+          * reading past AGX_ZERO_PAGE_ADDRESS. Preserve gp->grid[2..5]
+          * (1 and workgroup size) for indirect-local dispatches. */
+         gp->grid[0] = 0;
+         gp->grid[1] = 0;
+         gp->draw.index_count = 0;
+         gp->draw.instance_count = 0;
+         gp->input_primitives = 0;
+      }
       s_table_va = ptr;
+      s_prims_per_inst = prims_per_inst;
+      s_inst_count = inst_count;
    }
    barrier(CLK_LOCAL_MEM_FENCE);
 
    uint64_t table_va = s_table_va;
-   if (!table_va || total_prims == 0)
+   uint prims_per_inst = s_prims_per_inst;
+   uint inst_count = s_inst_count;
+   uint64_t total_prims64 = (uint64_t)prims_per_inst * inst_count;
+   if (!table_va || total_prims64 == 0)
       return;
+
+   uint total_prims = (uint)total_prims64;
 
    global uint2 *records = (global uint2 *)(uintptr_t)table_va;
    global float4 *out_buf = (global float4 *)(uintptr_t)vp->output_buffer;

@@ -318,6 +318,38 @@ test_parallel_chunk_scan_equivalence(void)
    }
 }
 
+static void
+test_stipple_table_size_bounds(void)
+{
+   uint32_t size_B = 0xdeadbeefu;
+
+   /* Zero primitives fit and require 0 bytes. */
+   assert(hk_line_stipple_table_size_B(0u, 0u, &size_B) && size_B == 0u);
+   assert(hk_line_stipple_table_size_B(0u, 0x20000008u, &size_B) &&
+          size_B == 0u);
+   assert(hk_line_stipple_table_size_B(0x20000008u, 0u, &size_B) &&
+          size_B == 0u);
+
+   /* Small and maximum representable counts (2^29 - 1 lines). */
+   assert(hk_line_stipple_table_size_B(1u, 1u, &size_B) && size_B == 8u);
+   assert(hk_line_stipple_table_size_B(1u, (1u << 29) - 1u, &size_B) &&
+          size_B == (((1u << 29) - 1u) * 8u));
+   assert(hk_line_stipple_table_size_B((1u << 29) - 1u, 1u, &size_B) &&
+          size_B == (((1u << 29) - 1u) * 8u));
+
+   /* 2^29 lines would wrap uint32_t byte size to 0; 0x20000008 would wrap to 64. */
+   size_B = 0xdeadbeefu;
+   assert(!hk_line_stipple_table_size_B(1u, 1u << 29, &size_B));
+   assert(size_B == 0xdeadbeefu);
+   assert(!hk_line_stipple_table_size_B(1u << 29, 1u, &size_B));
+   assert(!hk_line_stipple_table_size_B(1u, 0x20000008u, &size_B));
+   assert(!hk_line_stipple_table_size_B(1u << 15, 1u << 14, &size_B));
+
+   /* 32-bit multiply wrap (2^32 and UINT32_MAX * UINT32_MAX). */
+   assert(!hk_line_stipple_table_size_B(1u << 16, 1u << 16, &size_B));
+   assert(!hk_line_stipple_table_size_B(UINT32_MAX, UINT32_MAX, &size_B));
+}
+
 int
 main(void)
 {
@@ -328,6 +360,7 @@ main(void)
    test_precompiled_setup_kernel();
    test_fs_prolog_compile();
    test_mesh_line_stipple_lowering();
-   puts("line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering passed");
+   test_stipple_table_size_bounds();
+   puts("line stipple: reciprocal, long-strip wrap, parallel scan, root visibility, precomp, FS prolog, mesh lowering, table bounds passed");
    return 0;
 }

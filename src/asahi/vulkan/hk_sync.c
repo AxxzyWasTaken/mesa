@@ -29,6 +29,17 @@
 #include "util/u_debug.h"
 #include "util/log.h"
 
+/* Whether non-NULL stream a precedes b in recording/list order, matching
+ * hk_sync_later(). */
+static inline bool
+hk_sync_before(const struct hk_cs *a, const struct hk_cs *b)
+{
+   assert(a && b);
+   if (a->sync.seq != b->sync.seq)
+      return a->sync.seq < b->sync.seq;
+   return a->sync.pre_seq < b->sync.pre_seq;
+}
+
 static inline void
 dep_max(struct hk_sync_dep *a, const struct hk_sync_dep *b)
 {
@@ -794,12 +805,13 @@ hk_sync_order_xfer(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_sync_after_stream(cmd, cs, HK_SYNC_GFX);
    if (st->in_pass) {
       const struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {{0}, {.cut = cs}};
-      if (cmd->current_cs.gfx) {
+      if (cmd->current_cs.gfx && hk_sync_before(cs, cmd->current_cs.gfx)) {
          hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
          hk_sync_stream_wait(cmd->current_cs.gfx, dep);
          usc_inval_update_coverage(cmd->current_cs.gfx);
       }
-      if (cmd->current_cs.pre_gfx)
+      if (cmd->current_cs.pre_gfx &&
+          hk_sync_before(cs, cmd->current_cs.pre_gfx))
          hk_sync_stream_wait(cmd->current_cs.pre_gfx, dep);
       st->usc_inval_vdm = NULL;
    }
@@ -1525,17 +1537,29 @@ stream_wait_frag(struct hk_cs *cs, const struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
 }
 
 /* The latest stream on subqueue sq positioned before cs in the list. Stream
- * positions follow sync.seq (see hk_sync_stream_created). */
+ * positions follow (sync.seq, sync.pre_seq) (see hk_sync_stream_created). */
 static struct hk_cs *
 latest_before(struct hk_cmd_buffer *cmd, unsigned sq, const struct hk_cs *cs)
 {
    struct hk_cs *best = NULL;
    list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
-      if (hk_sync_sq(it) == sq && it->sync.seq < cs->sync.seq &&
-          (!best || it->sync.seq > best->sync.seq))
-         best = it;
+      if (hk_sync_sq(it) == sq && hk_sync_before(it, cs))
+         best = hk_sync_later(best, it);
    }
    return best;
+}
+
+static void
+clamp_dep_before(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                 struct hk_sync_dep dep[HK_SYNC_NUM_SQ], bool exclude_self)
+{
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (!dep[sq].cut)
+         continue;
+      if (exclude_self ? !hk_sync_before(dep[sq].cut, cs)
+                       : hk_sync_before(cs, dep[sq].cut))
+         dep[sq].cut = latest_before(cmd, sq, cs);
+   }
 }
 
 static void
@@ -1548,10 +1572,7 @@ hk_sync_stream_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * positioned after it -- a pass's pre-graphics stream precedes its render,
     * and hk_sync_heap_used reorders already-created streams -- and waiting
     * on those would be a dependency on later commands of the submission. */
-   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      if (dep[sq].cut && dep[sq].cut->sync.seq >= cs->sync.seq)
-         dep[sq].cut = latest_before(cmd, sq, cs);
-   }
+   clamp_dep_before(cmd, cs, dep, true);
 
    hk_sync_stream_wait(cs, dep);
 }
@@ -1578,6 +1599,7 @@ hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->sync.dep_ta_cdm_img_prior = 0;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
+   clamp_dep_before(cmd, cs, dep, false);
    hk_sync_stream_wait(cs, dep);
    usc_inval_update_coverage(cs);
 }
@@ -1603,6 +1625,7 @@ hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
+   clamp_dep_before(cmd, cs, dep, false);
 
    /* Whole render / fragment half always keeps full HK_SYNC_GFX_IMG. */
    stream_wait_frag(cs, dep);
@@ -1844,24 +1867,27 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       stream_wait_frag(cs, dep);
       hk_sync_stream_wait(cs, ta);
    } else {
-      /* A render that continues an earlier instance across an ordered
-       * dependency (hk_cs::m5_ordered) holds that instance's work, which the
-       * dependency's source scope names. Its pre-graphics stream sits before
-       * it and cannot wait on it. That instance wrote no memory but its
-       * attachments and the continuation's own writes end the render first
-       * (hk_m5_ordered_refusal()), so what the pre-graphics work reads is
-       * already final; it waits on everything positioned before it. */
-      if (pre_gfx && gfx->m5_ordered) {
-         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-            if (dep[sq].cut && dep[sq].cut->sync.seq >= cs->sync.seq)
-               dep[sq].cut = latest_before(cmd, sq, cs);
-         }
-      }
+      /* A pre-graphics stream is inserted immediately before its render
+       * (seq = gfx->sync.seq - 1) and gfx waits on it. A kept in-pass barrier
+       * (or an ordered continuation, hk_cs::m5_ordered) can leave gfx itself
+       * (or an in-pass post_gfx stream) in pass_req / internal; waiting on
+       * any stream at or after pre_gfx would create a forward wait / VDM<->CDM
+       * cycle. Clamp to the latest stream strictly before pre_gfx. */
+      if (pre_gfx)
+         clamp_dep_before(cmd, cs, dep, true);
       hk_sync_stream_wait(cs, dep);
    }
 
-   if (st->internal_active)
-      hk_sync_stream_wait(cs, st->internal);
+   if (st->internal_active) {
+      if (pre_gfx) {
+         struct hk_sync_dep idep[HK_SYNC_NUM_SQ];
+         memcpy(idep, st->internal, sizeof(idep));
+         clamp_dep_before(cmd, cs, idep, true);
+         hk_sync_stream_wait(cs, idep);
+      } else {
+         hk_sync_stream_wait(cs, st->internal);
+      }
+   }
 
    if (!compute) {
       /* Counter initialization/resumption can open the pre-graphics stream
@@ -2353,6 +2379,7 @@ hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
       if (full[HK_SYNC_CDM].cut == cs &&
           !cdm_waits_for_prefix(cmd, cs, HK_SYNC_STREAM_KINDS))
          full[HK_SYNC_CDM].cut = previous_on_sq(cmd, cs);
+      clamp_dep_before(cmd, cs, full, false);
       hk_sync_stream_wait(cs, full);
    }
    return cs;
@@ -5754,7 +5781,7 @@ resolve_submit_general(struct hk_queue *queue,
              * the firmware times it out). Clamp to the latest earlier
              * stream on that subqueue and say so. */
             struct hk_sync_dep d = cs->sync.dep[sq];
-            if (d.cut && d.cut != cs && d.cut->sync.seq > cs->sync.seq) {
+            if (d.cut && hk_sync_before(cs, d.cut)) {
                mesa_logw_once("hk_sync: forward wait clamped (stream seq %u "
                               "waited on seq %u)", cs->sync.seq,
                               d.cut->sync.seq);
@@ -5762,7 +5789,7 @@ resolve_submit_general(struct hk_queue *queue,
             }
             /* The vertex half's requirement is part of the whole one. */
             struct hk_sync_dep t = cs->sync.dep_ta[sq];
-            if (t.cut && t.cut != cs && t.cut->sync.seq > cs->sync.seq)
+            if (t.cut && hk_sync_before(cs, t.cut))
                t.cut = latest_before(cmd, sq, cs);
 
             /* The whole render waits on the carried requirements of all its

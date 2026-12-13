@@ -5086,7 +5086,7 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 {
    const struct hk_physical_device *pdev =
       (const struct hk_physical_device *)dev->vk.physical;
-   if ((!agx_chip_native_or_m5(dev->dev.chip) && dev->dev.chip != AGX_CHIP_G18G) ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        buffer->va ||
        size < min_size || ((address | offset | size) & 15) ||
        !address || size > UINT64_MAX - address ||
@@ -5324,7 +5324,7 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
       VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
       struct hk_meta_save save;
@@ -8648,7 +8648,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                              const VkCopyImageInfo2 *info)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_m5(dev->dev.chip) || info->regionCount == 0 ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || info->regionCount == 0 ||
        src->vk.image_type != dst->vk.image_type ||
        src->vk.samples != dst->vk.samples ||
        src->vk.mip_levels != dst->vk.mip_levels ||
@@ -9662,7 +9662,7 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       /* VK_WHOLE_SIZE fills only complete 32-bit words. */
       VkDeviceSize size =
          vk_buffer_range(&buffer->vk, dstOffset, dstRange) & ~(VkDeviceSize)3;
@@ -9940,6 +9940,12 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
 
+   /* Folded into the pass before it or not, the resolve is recorded here. */
+   {
+      VK_FROM_HANDLE(hk_image, dst, pResolveImageInfo->dstImage);
+      hk_zclear_write_image(cmd, dst);
+   }
+
    if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
       return;
 
@@ -10081,7 +10087,7 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info)
    VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
    VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
 
-   if (!agx_chip_native_or_m5(dev->dev.chip) || cmd->in_meta ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
        cmd->state.deferred_clear_count || info->regionCount != 1 ||
        info->pRegions[0].size > HK_COPY_QUEUE_MAX_SIZE ||
        !hk_copy_buffer_has_one_address(src_buffer) ||
