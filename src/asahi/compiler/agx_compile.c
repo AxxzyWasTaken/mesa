@@ -8044,14 +8044,71 @@ agx_lower_agx3_half_iadd_constants(agx_context *ctx)
    return progress;
 }
 
+/* Encodings whose backend keeps 16-bit imad operands, each widened by its own
+ * sign: AGX2 natively, AGX3B through agx3b_native_half_imad(). AGX3C still
+ * widens them in agx_lower_agx3_widening_int(). */
+static bool
+agx_native_half_imad(const struct agx_device_key *dev)
+{
+   return dev->encoding == AGX_ISA_ENCODING_AGX2 ||
+          dev->encoding == AGX_ISA_ENCODING_AGX3B;
+}
+
+/* AGX3B multiplies register halves into a 32-bit product, each half widened
+ * by its own sign (plain = sext, abs = zext), with no addend or a 32-bit
+ * register addend: agx3_imad_encode(), witnessed byte-exactly against Apple's
+ * int(short a) * int(short b) + int c (test-agx3-iadd-core.c). */
+static bool
+agx3b_native_half_imad(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_IMAD || I->dest[0].size != AGX_SIZE_32 ||
+       I->shift || I->saturate)
+      return false;
+
+   bool half = false;
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index x = I->src[s];
+      if (x.type != AGX_INDEX_NORMAL || x.neg || agx_channels(x) != 1)
+         return false;
+      if (x.size == AGX_SIZE_16)
+         half = true;
+      else if (x.size != AGX_SIZE_32 || x.abs)
+         return false;
+   }
+
+   const agx_index c = I->src[2];
+   const bool no_addend = c.type == AGX_INDEX_IMMEDIATE && c.value == 0;
+   return half && !c.abs && !c.neg &&
+          (no_addend || (c.type == AGX_INDEX_NORMAL && c.size == AGX_SIZE_32));
+}
+
+/* AGX3B adds an 8-bit immediate to a half register widened by its sign
+ * (plain = sext, abs = zext) in one iadd, as Apple's short/ushort + constant
+ * kernels do (agx3_iadd_core.h). */
+static bool
+agx3b_native_half_iadd_imm(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_IADD || I->shift || I->saturate)
+      return false;
+
+   const bool imm_first = I->src[0].type == AGX_INDEX_IMMEDIATE;
+   const agx_index k = I->src[imm_first ? 0 : 1];
+   const agx_index x = I->src[imm_first ? 1 : 0];
+   return k.type == AGX_INDEX_IMMEDIATE && k.value <= 0xff && !k.abs &&
+          !k.neg && x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_16 &&
+          !x.neg && agx_channels(x) == 1;
+}
+
 /* Lower 32-bit integer adds or multiply-adds of half sources -- 16-bit
  * integer arithmetic the optimizer widened, as hk's int16 shaders and
  * dynamically indexed uniform arrays produce -- that have no native
- * mixed-width AGX3 encoding (all IMADs, immediate/uniform or saturated
- * IADDs, double-negated IADDs, shifted IADDs outside AGX3C's shift 1..4
- * non-negated form, and negated mixed-width IADDs on AGX3D). Extend each half
- * register explicitly: AGX IR plain half sources are signed and abs selects
- * zero extension; negation and the add's shift stay on the widened operation.
+ * mixed-width AGX3 encoding (IMADs other than agx3b_native_half_imad(),
+ * immediate IADDs other than agx3b_native_half_iadd_imm(), uniform or
+ * saturated IADDs, double-negated IADDs, shifted IADDs outside AGX3C's shift
+ * 1..4 non-negated form, and negated mixed-width IADDs on AGX3D). Extend each
+ * half register explicitly: AGX IR plain half sources are signed and abs
+ * selects zero extension; negation and the add's shift stay on the widened
+ * operation.
  *
  * On AGX3B, 32x32->64 IMAD (dest_64) also requires a 32-bit register in slot A
  * and either a 32-bit register or an 8-bit non-abs immediate in slot B (and
@@ -8094,6 +8151,9 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             !(I->src[0].neg && I->src[1].neg)) ||
            agx3c_nonneg) &&
           I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL)
+         continue;
+      if (agx_native_half_imad(&ctx->key->dev) &&
+          (agx3b_native_half_imad(I) || agx3b_native_half_iadd_imm(I)))
          continue;
 
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -24127,6 +24187,8 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
    }
    NIR_PASS(_, nir, agx_nir_lower_float8);
+   NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
+            agx_native_half_imad(&key->dev));
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_dce);
 #ifndef NDEBUG
@@ -24981,6 +25043,8 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
          NIR_PASS(_, nir, agx_nir_lower_shared_element_index);
 
       NIR_PASS(_, nir, agx_nir_lower_float8);
+      NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
+               agx_native_half_imad(&key->dev));
    }
 
    if (is_agx3) {
