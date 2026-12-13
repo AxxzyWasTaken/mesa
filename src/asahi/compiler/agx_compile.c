@@ -19625,6 +19625,9 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
    AGX_PASS(ctx, agx3_merge_m5_word_loads);
 
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)))
+      AGX_PASS(ctx, agx_opt_agx3_fsel_immediates);
+
    /* RA correctness depends on DCE */
    AGX_PASS(ctx, agx_dce, true);
 
