@@ -231,7 +231,8 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    if (nir_src_is_const(intr->src[1])) {
       unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
-      layout->components[loc] = MAX2(layout->components[loc], component + 1);
+      unsigned end = component + util_last_bit(nir_intrinsic_write_mask(intr));
+      layout->components[loc] = MAX2(layout->components[loc], end);
    } else {
       for (unsigned i = 0; i < sem.num_slots; ++i) {
          layout->components[sem.location + i] = 4;
@@ -239,6 +240,21 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    return false;
+}
+
+/* Count the same slot extents as UVS lowering, before scalarization. */
+unsigned
+agx_nir_user_words(nir_shader *s)
+{
+   struct agx_unlinked_uvs_layout layout = {0};
+   nir_shader_intrinsics_pass(s, gather_components, nir_metadata_all, &layout);
+
+   unsigned words = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(layout.components); ++i) {
+      if (group_for_varying(i) == UVS_VARYINGS)
+         words += layout.components[i];
+   }
+   return words;
 }
 
 bool

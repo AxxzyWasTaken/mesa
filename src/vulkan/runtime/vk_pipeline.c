@@ -45,8 +45,10 @@
 #include "util/hash_table.h"
 
 #include "shader_enums.h"
+#include "compiler/spirv/spirv.h"
 
 #include "util/mesa-blake3.h"
+#include "util/u_atomic.h"
 
 struct vk_pipeline_binary {
    struct vk_object_base base;
@@ -680,6 +682,7 @@ struct vk_pipeline_precomp_shader {
    blake3_hash cache_key;
 
    mesa_shader_stage stage;
+   bool fs_may_discard;
 
    VkShaderCreateFlagsMESA internal_flags;
 
@@ -752,6 +755,10 @@ vk_pipeline_precomp_shader_create(struct vk_device *device,
 
    shader->stage = nir->info.stage;
    shader->internal_flags = internal_flags;
+   shader->fs_may_discard =
+      nir->info.stage == MESA_SHADER_FRAGMENT &&
+      (nir->info.fs.uses_discard ||
+       (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0);
    shader->rs = *rs;
 
    vk_pipeline_gather_nir_tess_info(nir, &shader->tess);
@@ -780,6 +787,7 @@ vk_pipeline_precomp_shader_serialize(struct vk_pipeline_cache_object *obj,
 
    blob_write_uint32(blob, shader->stage);
    blob_write_uint64(blob, shader->internal_flags);
+   blob_write_uint8(blob, shader->fs_may_discard);
    blob_write_bytes(blob, &shader->rs, sizeof(shader->rs));
    blob_write_bytes(blob, &shader->tess, sizeof(shader->tess));
    blob_write_uint32(blob, shader->embedded_sampler_count);
@@ -799,6 +807,7 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
 {
    const mesa_shader_stage stage = blob_read_uint32(blob);
    const VkShaderCreateFlagsMESA internal_flags = blob_read_uint64(blob);
+   const bool fs_may_discard = blob_read_uint8(blob) != 0;
 
    struct vk_pipeline_robustness_state rs;
    blob_copy_bytes(blob, &rs, sizeof(rs));
@@ -836,6 +845,7 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
 
    shader->stage = stage;
    shader->internal_flags = internal_flags;
+   shader->fs_may_discard = fs_may_discard;
    shader->rs = rs;
    shader->tess = tess;
 
@@ -913,12 +923,14 @@ struct vk_pipeline_stage {
    blake3_hash precomp_key;
 
    struct vk_pipeline_precomp_shader *precomp;
-   const VkPipelineShaderStageCreateInfo *create_info;
 
    /* Hash used to lookup the shader */
    blake3_hash shader_key;
 
    struct vk_shader *shader;
+
+   /* Borrowed create info during pipeline creation; cleared on clone. */
+   const VkPipelineShaderStageCreateInfo *create_info;
 };
 
 static void
@@ -1496,6 +1508,82 @@ struct vk_graphics_pipeline_compile_info {
    VkShaderStageFlags part_stages[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
 };
 
+static bool
+vk_spirv_fs_may_discard(const uint32_t *code, size_t size)
+{
+   if (code == NULL || size < 20 || (size & 3) != 0 ||
+       code[0] != SpvMagicNumber)
+      return true;
+
+   const size_t nwords = size / 4;
+   size_t i = 5;
+   while (i < nwords) {
+      const uint32_t word = code[i];
+      const uint32_t word_count = word >> SpvWordCountShift;
+      const uint32_t op = word & SpvOpCodeMask;
+      if (word_count == 0 || i + word_count > nwords)
+         return true;
+
+      if (op == SpvOpKill ||
+          op == SpvOpDemoteToHelperInvocation ||
+          op == SpvOpTerminateInvocation)
+         return true;
+
+      if (op == SpvOpDecorate && word_count >= 4 &&
+          code[i + 2] == SpvDecorationBuiltIn &&
+          code[i + 3] == SpvBuiltInSampleMask)
+         return true;
+
+      if (op == SpvOpMemberDecorate && word_count >= 5 &&
+          code[i + 3] == SpvDecorationBuiltIn &&
+          code[i + 4] == SpvBuiltInSampleMask)
+         return true;
+
+      i += word_count;
+   }
+
+   return false;
+}
+
+static bool
+vk_pipeline_stage_fs_may_discard(const struct vk_pipeline_stage *stage)
+{
+   if (stage->stage != MESA_SHADER_FRAGMENT)
+      return true;
+
+   if (stage->precomp != NULL)
+      return stage->precomp->fs_may_discard;
+
+   if (stage->create_info == NULL)
+      return true;
+
+   nir_shader *builtin_nir = get_builtin_nir(stage->create_info);
+   if (builtin_nir != NULL) {
+      return builtin_nir->info.fs.uses_discard ||
+             (builtin_nir->info.outputs_written &
+              BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
+   }
+
+   VK_FROM_HANDLE(vk_shader_module, module, stage->create_info->module);
+   if (module != NULL) {
+      uint32_t cached = p_atomic_read_relaxed(&module->spirv_fs_discard);
+      if (cached == 0) {
+         cached = vk_spirv_fs_may_discard((const uint32_t *)module->data,
+                                          module->size) ? 2u : 1u;
+         p_atomic_set(&module->spirv_fs_discard, cached);
+      }
+      return cached != 1u;
+   }
+
+   const VkShaderModuleCreateInfo *minfo =
+      vk_find_struct_const(stage->create_info->pNext,
+                           SHADER_MODULE_CREATE_INFO);
+   if (minfo != NULL)
+      return vk_spirv_fs_may_discard(minfo->pCode, minfo->codeSize);
+
+   return true;
+}
+
 /* Compute all the state necessary for compilation, this includes precomp
  * shader hashes, final shader hashes and all the state necessary.
  */
@@ -1768,10 +1856,29 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
          _mesa_blake3_update(&blake3_ctx, &shader_flags, sizeof(shader_flags));
       }
 
+      uint32_t hash_hints = 0;
+      if (ops->hash_state_with_hints != NULL &&
+          (info->part_stages[p] & VK_SHADER_STAGE_FRAGMENT_BIT)) {
+         const struct vk_pipeline_stage *fs_stage =
+            &info->stages[info->stage_to_index[MESA_SHADER_FRAGMENT]];
+         /* A no-discard hint must still hold when the driver builds its
+          * fragment key from NIR, including writes to SampleMask.
+          */
+         if (!vk_pipeline_stage_fs_may_discard(fs_stage))
+            hash_hints |= VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT;
+      }
+
       blake3_hash state_blake3;
-      ops->hash_state(device->physical, info->state,
-                      &device->enabled_features, info->part_stages[p],
-                      state_blake3);
+      if (ops->hash_state_with_hints != NULL) {
+         ops->hash_state_with_hints(device->physical, info->state,
+                                    &device->enabled_features,
+                                    info->part_stages[p], hash_hints,
+                                    state_blake3);
+      } else {
+         ops->hash_state(device->physical, info->state,
+                         &device->enabled_features, info->part_stages[p],
+                         state_blake3);
+      }
 
       _mesa_blake3_update(&blake3_ctx, state_blake3, sizeof(state_blake3));
       _mesa_blake3_update(&blake3_ctx, layout_blake3, sizeof(layout_blake3));

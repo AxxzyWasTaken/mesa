@@ -589,6 +589,63 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
    return progress;
 }
 
+/* Fold the field displacement into every immediate check of a remaining
+ * byte count. With no wrap in X + k and n > 0,
+ *
+ *    n <= usub_sat(size, X + k) iff n + k <= usub_sat(size, X).
+ *
+ * This exposes a common subtraction even when sibling fields were
+ * lowered in different blocks. The offset of the load itself is unchanged.
+ */
+static bool
+fold_field_offset(nir_builder *b, nir_alu_instr *sub, void *data)
+{
+   if (sub->op != nir_op_usub_sat || sub->def.bit_size != 32 ||
+       sub->def.num_components != 1 || nir_def_is_unused(&sub->def))
+      return false;
+
+   nir_scalar offset = nir_scalar_resolved(sub->src[1].src.ssa,
+                                           sub->src[1].swizzle[0]);
+   nir_scalar base;
+   uint32_t k;
+   bool sat;
+   if (!peel_const_add_step(b->shader, NULL, offset, false, &base, &k, &sat) ||
+       !k || k >= SHARE_BOUNDS_MAX_IMM ||
+       !add_const_no_wrap(b->shader, NULL, base, k))
+      return false;
+
+   nir_foreach_use(use, &sub->def) {
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *check = nir_instr_as_alu(instr);
+      if (check->op != nir_op_bounds_agx || use != &check->src[2].src ||
+          check->def.num_components != 1 || !nir_src_is_const(check->src[1].src))
+         return false;
+
+      uint32_t n = nir_alu_src_as_uint(check->src[1]);
+      if (!n || n > SHARE_BOUNDS_MAX_IMM - k)
+         return false;
+   }
+
+   nir_src_rewrite(&sub->src[1].src, base.def);
+   sub->src[1].swizzle[0] = base.comp;
+   nir_foreach_use(use, &sub->def) {
+      nir_alu_instr *check = nir_instr_as_alu(nir_src_use_instr(use));
+      uint32_t n = nir_alu_src_as_uint(check->src[1]);
+      b->cursor = nir_before_instr(&check->instr);
+      nir_src_rewrite(&check->src[1].src, nir_imm_int(b, n + k));
+      check->src[1].swizzle[0] = 0;
+   }
+   return true;
+}
+
+bool
+agx_nir_fold_field_offsets(nir_shader *s)
+{
+   return nir_shader_alu_pass(s, fold_field_offset, nir_metadata_control_flow, NULL);
+}
+
 bool
 agx_nir_share_bounds(nir_shader *s, bool size_below_u32_max)
 {

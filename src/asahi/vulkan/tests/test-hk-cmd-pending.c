@@ -280,9 +280,10 @@ test_vm_status_mirror_fast_reap(void)
       simple_mtx_destroy(&dev.dev.bo_map_lock);
    }
 
-   /* Case 3: non-zero vm_status_mirror, lost device, or multi-chunk submit
-    * must all fall back to per-syncobj polling (never fast-reap on fd == -1). */
-   for (unsigned mode = 0; mode < 3; ++mode) {
+   /* Case 3: non-zero vm_status_mirror, lost device, multi-chunk submit, or
+    * async-submit queue must all fall back to per-syncobj polling (never
+    * fast-reap on fd == -1). */
+   for (unsigned mode = 0; mode < 4; ++mode) {
       struct hk_device dev;
       struct hk_queue queue;
       init_test_device(&dev, AGX_CHIP_G17S);
@@ -293,6 +294,8 @@ test_vm_status_mirror_fast_reap(void)
       dev.vm_status_mirror.word = &vm_word;
       if (mode == 1)
          p_atomic_set(&dev.vk._lost.lost, 1);
+      if (mode == 3)
+         queue.drm.async_submit = true;
 
       const unsigned chunks = (mode == 2) ? 2 : 1;
       for (unsigned i = 0; i < chunks; ++i)

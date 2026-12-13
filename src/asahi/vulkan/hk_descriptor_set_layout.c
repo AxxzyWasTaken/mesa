@@ -312,6 +312,11 @@ hk_descriptor_set_layout_destroy(struct vk_device *vk_dev,
    struct hk_descriptor_set_layout *layout =
       vk_to_hk_descriptor_set_layout(vk_layout);
 
+   if (layout->embedded_samplers_bo) {
+      struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+      agx_bo_unreference(&dev->dev, layout->embedded_samplers_bo);
+      layout->embedded_samplers_bo = NULL;
+   }
    vk_free(&vk_dev->alloc, layout->embedded_samplers);
    vk_descriptor_set_layout_destroy(vk_dev, vk_layout);
 }
@@ -356,6 +361,23 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
             (uint8_t *)layout->embedded_samplers + binding->offset +
                (size_t)i * binding->stride);
       }
+   }
+
+   if (dev->dev.ops.bo_alloc != NULL) {
+      const size_t bo_size = align64(size, AIL_PAGESIZE);
+      struct agx_bo *bo = agx_bo_create(
+         &dev->dev, bo_size, HK_MIN_UBO_ALIGNMENT,
+         AGX_BO_READONLY | AGX_BO_WRITEBACK, "Embedded immutable samplers");
+      if (!bo)
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      void *map = agx_bo_map(bo);
+      if (!map) {
+         agx_bo_unreference(&dev->dev, bo);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      memcpy(map, layout->embedded_samplers, size);
+      agx_bo_assert_range(bo, 0, size);
+      layout->embedded_samplers_bo = bo;
    }
    return VK_SUCCESS;
 }

@@ -101,7 +101,7 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
       return 0;
 
    enum pipe_format padded = hk_padded_image_format(p_format);
-   if (agx_chip_native_or_m5(pdev->dev.chip) &&
+   if (agx_chip_agx3_path(pdev->dev.chip) &&
        padded != p_format) {
       /* Linear and external modifier layouts must retain the API's packed
        * texel stride. This path is restricted to driver-owned optimal images. */
@@ -1763,7 +1763,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       const enum pipe_format layout_format =
-         agx_chip_native_or_m5(dev->dev.chip) &&
+         agx_chip_agx3_path(dev->dev.chip) &&
                pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL
             ? hk_padded_image_format(p_format)
             : p_format;
@@ -2506,6 +2506,29 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
             if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
                return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                 "image plane %u exceeds bound memory", plane);
+         }
+      }
+
+      /* A plane with a GPU address of its own can be written through that
+       * alternate address (regardless of image usage), and a storage image
+       * lets any compute shader write its BO byte range
+       * (struct hk_memory_shader_reach). Only tracked on devices where zclear
+       * load elision is enabled. */
+      if (hk_zclear_device_enabled(dev)) {
+         const bool storage_usage =
+            ((image->vk.usage | image->vk.stencil_usage) &
+             VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+            const struct hk_image_plane *p = &image->planes[plane];
+            if (p->mem != mem)
+               continue;
+            if (p->va) {
+               hk_device_memory_note_binding(mem, 0, 0, true);
+            } else if (storage_usage) {
+               hk_device_memory_note_binding(
+                  mem, p->bo_offset_B, p->bo_offset_B + p->layout.size_B,
+                  false);
+            }
          }
       }
 

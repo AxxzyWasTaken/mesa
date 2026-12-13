@@ -82,15 +82,15 @@ nvk_physical_device_instance(const struct nvk_physical_device *pdev)
    return (struct nvk_instance *)pdev->vk.instance;
 }
 
-/* Whether H.264 video decode is enabled: the hardware has NVDEC, the codec
- * is built in, and the user opted in via NVK_EXPERIMENTAL=video.
+/* Whether video decode is enabled: the hardware has NVDEC, at least one
+ * supported codec is built in, and the user opted in via NVK_EXPERIMENTAL=video.
  */
 static inline bool
 nvk_video_enabled(const struct nvk_instance *instance,
                   const struct nv_device_info *info)
 {
    return (instance->experimental_flags & NVK_EXPERIMENTAL_VIDEO) &&
-          info->has_video && VIDEO_CODEC_H264DEC;
+          info->has_video && (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC);
 }
 
 VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,

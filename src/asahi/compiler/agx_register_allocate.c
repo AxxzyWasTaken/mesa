@@ -5607,9 +5607,9 @@ cleanup:
  *    regress +8.7% to +47.9% even on G17C.
  *
  * Reject the optional cap (falling back to the next looser cap, then the
- * whole register file) when the RA spill footprint or loop-weighted scalar
- * spill/fill count exceeds a bounded budget, or when loop-weighted spill/fill
- * traffic outpaces loop-weighted texture ops.
+ * whole register file) for M5 loop spills on dense or tight caps, when the
+ * RA spill footprint or scalar spill/fill count exceeds a bounded budget, or
+ * when spill/fill traffic outpaces loop-weighted texture ops.
  */
 #define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
 #define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
@@ -5776,6 +5776,18 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
                continue;
 
             const unsigned comps = util_bitcount(I->mask);
+            /* An optional tight occupancy cap never pays for hot-loop TPS
+             * spills or reloads: reject any RA spill/fill inside a loop on
+             * DENSE/TIGHT caps so the shader retries at LOOSE (160 halves /
+             * 640 threads), while LOOSE keeps its weighted spill ceiling
+             * instead of dropping all the way to OFF. */
+            if (depth > 0 &&
+                ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                !ctx->key->dev.emit_agx3d) {
+               free(loop_depth);
+               return true;
+            }
             const unsigned scalar_weight =
                depth ? AGX_SAMPLED_CAP_IN_LOOP_WEIGHT : 1u;
             if (is_store)

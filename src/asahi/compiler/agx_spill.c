@@ -4283,6 +4283,196 @@ agx_spill_min_registers(const agx_context *ctx)
    return max_k + MAX2(agx_reserved_registers(ctx), 8);
 }
 
+/* Fragment material shaders carry sets of x*c +/- x and (x+a)*c + b
+ * through a light loop. When x is independently live afterwards and a/b
+ * are uniforms or rematerializable literals, carry just c and rebuild
+ * the products on demand. A full uniform file can leave literal biases
+ * in MOV_IMM instructions instead of promoting them to uniforms.
+ * Copy the original instructions including all modifiers and rounding.
+ */
+static void
+repeat_shared_ffmas(agx_context *ctx)
+{
+   unsigned n = ctx->alloc;
+   struct product {
+      agx_instr *expr;
+      agx_instr *add;
+      unsigned def_block;
+      unsigned fanout;
+      bool literal;
+      agx_block *use_block;
+      agx_block *join;
+      agx_index copy;
+   } *products = calloc(n, sizeof(*products));
+   if (!products)
+      return;
+
+   unsigned last_loop = 0, loop_end = 0;
+   bool progress = false;
+   agx_foreach_block(ctx, block) {
+      if (block->loop_header) {
+         if (block->index > loop_end)
+            last_loop = block->index;
+         agx_foreach_predecessor(block, pred)
+            loop_end = MAX2(loop_end, (*pred)->index);
+      }
+
+      agx_foreach_instr_in_block_safe(block, I) {
+         /* Record definitions before rewriting uses. A product whose
+          * operands get rewritten below is excluded as a future root.
+          */
+         if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].type == AGX_INDEX_NORMAL)
+            products[I->dest[0].value].literal = true;
+
+         if ((I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD) &&
+             can_repeat_alu(ctx, I) && I->dest[0].size == AGX_SIZE_32 &&
+             agx_channels(I->dest[0]) == 1 &&
+             I->src[0].type == AGX_INDEX_NORMAL) {
+            struct product *p = &products[I->dest[0].value];
+            if (I->op == AGX_OPCODE_FADD) {
+               if (I->src[1].type == AGX_INDEX_UNIFORM ||
+                   (I->src[1].type == AGX_INDEX_NORMAL &&
+                    products[I->src[1].value].literal))
+                  p->add = I;
+            } else if (I->src[1].type == AGX_INDEX_NORMAL) {
+               if (I->src[2].type == AGX_INDEX_NORMAL &&
+                   I->src[0].value == I->src[2].value) {
+                  products[I->src[1].value].fanout++;
+                  p->expr = I;
+               } else if ((I->src[2].type == AGX_INDEX_UNIFORM ||
+                           (I->src[2].type == AGX_INDEX_NORMAL &&
+                            products[I->src[2].value].literal)) &&
+                          products[I->src[0].value].add) {
+                  p->expr = I;
+               }
+               p->def_block = block->index;
+            }
+         }
+
+         if (!last_loop || block->index <= loop_end ||
+             (I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_FMUL))
+            continue;
+
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            if (v >= n)
+               continue;
+
+            struct product *p = &products[v];
+            agx_instr *J = p->expr;
+            if (!J || p->def_block >= last_loop ||
+                J->src[0].value >= n || J->src[1].value >= n ||
+                products[J->src[1].value].fanout < 3)
+               continue;
+
+            bool biased = J->src[2].type == AGX_INDEX_UNIFORM ||
+                          J->src[2].value != J->src[0].value;
+            agx_instr *add = biased ? products[J->src[0].value].add : NULL;
+            unsigned x = (add ? add : J)->src[0].value;
+            if (!u_sparse_bitset_test(&block->live_in, x))
+               continue;
+
+            if (p->use_block != block && p->join != block) {
+               agx_cursor cursor = agx_before_instr(I);
+               p->join = NULL;
+               /* For one arm of a simple diamond and a later use at the
+                * join, share a single copy computed above the branch.
+                */
+               if (agx_num_predecessors(block) == 1 &&
+                   agx_num_successors(block) == 1) {
+                  agx_block *head = *util_dynarray_element(
+                     &block->predecessors, agx_block *, 0);
+                  agx_block *join = block->successors[0];
+                  agx_block *other = head->successors[head->successors[0] == block];
+                  if (other && other != block && head->index > loop_end &&
+                      head->index < block->index && head->index < other->index &&
+                      block->index < join->index && other->index < join->index &&
+                      agx_num_predecessors(other) == 1 &&
+                      agx_num_successors(other) == 1 &&
+                      other->successors[0] == join &&
+                      agx_num_predecessors(join) == 2 &&
+                      u_sparse_bitset_test(&join->live_in, v)) {
+                     p->join = join;
+                     cursor = agx_after_block_logical(head);
+                  }
+               }
+               agx_builder b = agx_init_builder(ctx, cursor);
+               p->copy = agx_temp(ctx, J->dest[0].size);
+               if (add) {
+                  agx_index t = agx_temp(ctx, AGX_SIZE_32);
+                  repeat_to(&b, add, t, 0);
+                  repeat_to(&b, J, p->copy, 0)->src[0].value = t.value;
+               } else {
+                  repeat_to(&b, J, p->copy, 0);
+               }
+               p->use_block = block;
+            }
+            I->src[s].value = p->copy.value;
+            progress = true;
+         }
+      }
+   }
+
+   free(products);
+   if (progress)
+      agx_compute_liveness(ctx);
+}
+
+/* Loads of float3 coefficients at fixed offsets from a computed base can be
+ * live at once before their first arithmetic use. Each vector reserves
+ * eight halves until SPLIT, but its three scalar results need only six.
+ * Transfer the lanes immediately without changing the order of the loads.
+ * A four-word load with an unused channel also releases at least two
+ * halves. Such loads can use a computed index instead of a computed base.
+ * With a uniform base and constant offset the spiller can rematerialize
+ * the entire load without any source registers. Leave those vectors intact.
+ */
+static void
+split_padded_load(agx_block *block, agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_SPLIT || (I->nr_dests != 3 && I->nr_dests != 4) ||
+       I->src[0].type != AGX_INDEX_NORMAL || !I->src[0].kill ||
+       I->src[0].size != AGX_SIZE_32 || I->src[0].memory)
+      return;
+
+   /* A local search suffices for load groups. Require a single use so
+    * the kill flags and the live sets at block boundaries stay valid.
+    */
+   if (I->nr_dests == 4) {
+      bool sparse = false;
+      agx_foreach_dest(I, d)
+         sparse |= agx_is_null(I->dest[d]);
+      if (!sparse)
+         return;
+   }
+
+   unsigned budget = 96;
+   list_for_each_entry_from_rev(agx_instr, P, I->link.prev,
+                                &block->instructions, link) {
+      if (!budget--)
+         return;
+
+      if (P->op == AGX_OPCODE_DEVICE_LOAD &&
+          P->dest[0].type == AGX_INDEX_NORMAL &&
+          P->dest[0].value == I->src[0].value) {
+         const bool computed_base = P->src[0].type == AGX_INDEX_NORMAL &&
+                                    P->src[1].type == AGX_INDEX_IMMEDIATE;
+         const bool indexed_quad = I->nr_dests == 4 &&
+                                   P->src[1].type == AGX_INDEX_NORMAL;
+         if ((computed_base || indexed_quad) && P->link.next != &I->link) {
+            list_del(&I->link);
+            list_add(&I->link, &P->link);
+         }
+         return;
+      }
+
+      agx_foreach_ssa_src(P, s) {
+         if (P->src[s].value == I->src[0].value)
+            return;
+      }
+   }
+}
+
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
@@ -4302,6 +4492,20 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    k = k > reserved ? k - reserved : 0;
 
    ctx->uniforms_written = agx_has_uniform_store(ctx);
+   if (!remat_only && ctx->stage == MESA_SHADER_FRAGMENT && ctx->key &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->is_preamble && ctx->any_cf)
+      repeat_shared_ffmas(ctx);
+
+   if (!remat_only && ctx->stage == MESA_SHADER_FRAGMENT && ctx->key &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->is_preamble) {
+      agx_foreach_block(ctx, block) {
+         agx_foreach_instr_in_block_safe(block, I)
+            split_padded_load(block, I);
+      }
+   }
+
    void *memctx = ralloc_context(NULL);
 
    uint8_t *channels = rzalloc_array(memctx, uint8_t, ctx->alloc);

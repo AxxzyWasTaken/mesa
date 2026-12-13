@@ -383,6 +383,53 @@ check_chip(enum agx_chip chip)
    fixture_fini(&f);
 }
 
+static nir_shader *
+build_simple_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g mono round-trip fs");
+   b.shader->info.internal = false;
+
+   nir_def *color = nir_imm_vec4(&b, 1.0f, 0.25f, 0.5f, 1.0f);
+   nir_store_output(&b, color, nir_imm_int(&b, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                     .num_slots = 1},
+                    .write_mask = 0xf);
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static void
+check_g18g_frag_mono_round_trip(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G18G);
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = build_simple_fs(),
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *shader = NULL;
+   VkResult res = hk_compile_shader(f.dev, &info, NULL,
+                                    &f.dev->vk.enabled_features,
+                                    &f.dev->vk.alloc, &shader);
+   CHECK(res == VK_SUCCESS && shader != NULL);
+   CHECK(shader->variants[0].g17p_mono_nir != NULL);
+   CHECK(shader->variants[0].g17p_mono_preoptimized);
+
+   struct hk_api_shader *copy = round_trip(&f, shader);
+   CHECK(copy->variants[0].g17p_mono_nir != NULL);
+   CHECK(copy->variants[0].g17p_mono_preoptimized);
+   CHECK(copy->variants[0].g17p_mono_nir_size ==
+         shader->variants[0].g17p_mono_nir_size);
+
+   destroy(&f, copy);
+   destroy(&f, shader);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -391,6 +438,7 @@ main(void)
    check_chip(AGX_CHIP_G16G);
    check_chip(AGX_CHIP_G17P);
    check_chip(AGX_CHIP_G17S);
+   check_g18g_frag_mono_round_trip();
    glsl_type_singleton_decref();
    printf("hk_line_stipple_twins: OK\n");
    return 0;
