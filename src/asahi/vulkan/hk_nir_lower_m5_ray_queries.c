@@ -1958,24 +1958,30 @@ struct m5_rq_usage {
 };
 
 static bool
-m5_flags_guarantee_skip_aabbs(nir_def *def, unsigned depth)
+m5_flags_guarantee_skip_aabbs(nir_scalar s, unsigned depth)
 {
-   if (!def || depth > 8)
+   if (depth > 8 || !s.def || s.def->bit_size != 32 ||
+       s.comp >= s.def->num_components)
       return false;
-   if (nir_def_instr(def)->type == nir_instr_type_load_const) {
-      nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
-      return (lc->value[0].u32 & SpvRayFlagsSkipAABBsKHRMask) != 0;
-   }
-   if (nir_def_instr(def)->type != nir_instr_type_alu)
+   s = nir_scalar_chase_movs(s);
+   if (!s.def || s.def->bit_size != 32 || s.comp >= s.def->num_components)
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
-   if (alu->op == nir_op_ior) {
-      return m5_flags_guarantee_skip_aabbs(alu->src[0].src.ssa, depth + 1) ||
-             m5_flags_guarantee_skip_aabbs(alu->src[1].src.ssa, depth + 1);
+   if (nir_scalar_is_const(s))
+      return (nir_scalar_as_uint(s) & SpvRayFlagsSkipAABBsKHRMask) != 0;
+   if (!nir_scalar_is_alu(s))
+      return false;
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_ior) {
+      return m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 0),
+                                           depth + 1) ||
+             m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 1),
+                                           depth + 1);
    }
-   if (alu->op == nir_op_bcsel) {
-      return m5_flags_guarantee_skip_aabbs(alu->src[1].src.ssa, depth + 1) &&
-             m5_flags_guarantee_skip_aabbs(alu->src[2].src.ssa, depth + 1);
+   if (op == nir_op_bcsel) {
+      return m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 1),
+                                           depth + 1) &&
+             m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 2),
+                                           depth + 1);
    }
    return false;
 }
@@ -2694,7 +2700,7 @@ analyze_query_usage(nir_shader *shader, nir_variable *var)
                if (!init_immediately_followed_by_proceed(intr, var))
                   u.all_inits_eager = false;
                if (deref->deref_type != nir_deref_type_var ||
-                   !m5_flags_guarantee_skip_aabbs(intr->src[2].ssa, 0))
+                   !m5_flags_guarantee_skip_aabbs(nir_get_scalar(intr->src[2].ssa, 0), 0))
                   u.all_inits_skip_aabbs = false;
                break;
             case nir_intrinsic_rq_confirm_intersection:
