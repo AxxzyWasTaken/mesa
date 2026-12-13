@@ -19471,9 +19471,15 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (likely(!skip_sched)) {
       AGX_PASS(ctx, agx_pressure_schedule);
    }
+   const bool m5_pf_subpeak_chained =
+      ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+      ctx->stage == MESA_SHADER_COMPUTE &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !ctx->key->dev.emit_agx3d && !ctx->is_preamble;
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        (ctx->is_preamble ||
-        ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST))
+        ctx->sample_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST ||
+        m5_pf_subpeak_chained))
       AGX_PASS(ctx, agx_ilp_schedule);
 
    if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
@@ -24260,8 +24266,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       /* Compute shaders (both traversal and non-traversal) can use
        * cross-block remat and coalesced-split accounting to reach the next
        * tier or cut spills under the original budget. Limit the pressure-first
-       * trial (which skips agx_ilp_schedule) to AGX3B / ray-traversal compute
-       * shaders: pure-memory compute kernels such as GEMVs rely on
+       * trial (which skips loop ILP scheduling and on AGX3C only runs
+       * sub-peak non-loop chained texture batching) to AGX3B / ray-traversal
+       * compute shaders: pure-memory compute kernels such as GEMVs rely on
        * agx_ilp_schedule to hoist device_load batches across chunks, and
        * straight-line dense-texture AGX3C compute shaders rely on
        * agx_ilp_schedule to overlap multi-tap texture fetches rather than

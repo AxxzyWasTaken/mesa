@@ -957,3 +957,56 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesImadConstantPair)
       EXPECT_EQ(im->src[2].type, AGX_INDEX_NORMAL);
    }
 }
+
+/* On M5 (AGX3C), agx_opt_promote_m5_float_constants promotes materialized
+ * loop-body FCMPSEL float comparands (such as 1.0f lowered out of an inline
+ * immediate) directly into native uniform operands while leaving non-loop
+ * FCMPSEL instructions untouched. */
+TEST_F(AGX3UniformComparands, M5LatePromotesLoopFcmpselFloatConstant)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+   key.dev.chip = AGX_CHIP_G17S;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index t = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index f = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index c_out = agx_mov_imm(b, 32, 0x3f800000u);
+   agx_instr *sel_out = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                       c_out, x, t, f, AGX_FCOND_LT);
+
+   b->cursor = agx_after_block(loop);
+   agx_index c_in = agx_mov_imm(b, 32, 0x3f800000u);
+   agx_instr *sel_in = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                      c_in, x, t, sel_out->dest[0],
+                                      AGX_FCOND_LT);
+   agx_unit_test(b, sel_in->dest[0]);
+
+   agx_opt_promote_m5_float_constants(b->shader);
+
+   EXPECT_EQ(sel_in->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(sel_in->src[0].value & 1u, 0u);
+   EXPECT_EQ(sel_out->src[0].type, AGX_INDEX_NORMAL);
+
+   /* Verify the promoted loop FCMPSEL packs natively on AGX3C. */
+   agx_builder *pb = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+   key.dev.chip = AGX_CHIP_G17S;
+   pb->shader->max_reg = 31;
+   agx_fcmpsel_to(pb, agx_register(6, AGX_SIZE_32), sel_in->src[0],
+                  agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32),
+                  agx_register(4, AGX_SIZE_32), AGX_FCOND_LT);
+   agx_stop(pb);
+   util_dynarray bin;
+   util_dynarray_init(&bin, mem);
+   EXPECT_TRUE(agx3_pack_binary(pb->shader, &bin));
+   EXPECT_GT(bin.size, 0u);
+   util_dynarray_fini(&bin);
+}
