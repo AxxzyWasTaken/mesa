@@ -73,6 +73,7 @@
 #include "pipe/p_defines.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_image.h"
 #include "hk_native_descriptor.h"
@@ -12925,7 +12926,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             };
             m5_hw_ptr = &m5_hw;
          }
-         NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries, m5_hw_ptr);
+         const bool g18g_gfx_short_stack =
+            dev->dev.chip == AGX_CHIP_G18G &&
+            nir->info.stage != MESA_SHADER_COMPUTE;
+         NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries_ex, m5_hw_ptr,
+                  g18g_gfx_short_stack);
       } else {
          NIR_PASS(_, nir, hk_nir_lower_ray_queries);
       }
@@ -21792,7 +21797,8 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
     * one of its allocations failed. That device has the cache keys of one
     * that traverses in hardware: miss here, so the pipeline is compiled for
     * the software traversal. */
-   if (b_info.uses_ray_traversal && agx_chip_g17_m5(dev->dev.chip) &&
+   if (b_info.uses_ray_traversal &&
+       hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5 &&
        !dev->m5_rt.enabled)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 

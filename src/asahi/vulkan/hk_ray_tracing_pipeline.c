@@ -41,10 +41,12 @@
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_rt_inlining.h"
 #include "asahi/compiler/agx_nir_gen1_ray_query.h"
+#include "asahi/lib/agx_bo.h"
 
 #include "hk_buffer.h"
 #include "hk_bvh.h"
 #include "hk_cmd_buffer.h"
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_nir_ray_tracing.h"
@@ -320,6 +322,7 @@ struct hk_rt_shader_state {
    nir_variable *shader_record_ptr;
    nir_variable *stack_ptr;
    nir_variable *shader_call_data_offset;
+   nir_variable *launch_id_var;
 
    nir_variable *accept;
    nir_variable *terminate;
@@ -352,6 +355,8 @@ struct hk_rt_compiler {
    bool native_agx;
    bool m5_rt;
    bool callable_dispatch;
+   bool has_hit_object_frame;
+   bool global_stack;
 
    struct hk_rt_shader_state state;
    nir_variable *native_query;
@@ -1670,6 +1675,10 @@ hk_trace_ray(nir_builder *b, struct hk_rt_compiler *compiler,
 
    nir_store_var(b, state->shader_call_data_offset,
                  nir_iadd_imm(b, payload, -(int32_t)stack_size), 0x1);
+   /* Traversal writes hit attributes at the callee frame base even when no
+    * closest-hit shader has scratch of its own. */
+   compiler->sizes.closest_hit =
+      MAX2(compiler->sizes.closest_hit, HK_RAY_HIT_ATTRIBS_SIZE);
 
    hk_rt_emit_traversal(b, compiler, accel_struct, flags, cull_mask,
                         sbt_offset, sbt_stride, miss_index, origin, tmin, dir,
@@ -1924,6 +1933,13 @@ hk_hobj_push_frame(nir_builder *b, struct hk_rt_compiler *compiler,
    nir_store_var(b, state->stack_ptr, nir_iadd_imm(b, stack_ptr, stack_size), 0x1);
    nir_store_var(b, state->shader_call_data_offset,
                  nir_iadd_imm(b, payload, -(int32_t)stack_size), 0x1);
+   /* hitObjectTraceRayEXT and hitObjectExecuteShaderEXT read/write
+    * HK_HOBJ_ATTRIBUTE_WORDS at the pushed callee frame base even when no
+    * closest-hit shader runs or has scratch of its own. Reserve that window
+    * so nir_lower_vars_to_scratch() places megakernel locals above it. */
+   compiler->sizes.closest_hit =
+      MAX2(compiler->sizes.closest_hit, HK_HOBJ_ATTRIBUTE_WORDS * 4u);
+   compiler->has_hit_object_frame = true;
 }
 
 static void
@@ -3048,6 +3064,10 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
 
    /* Ray tracing system values */
    case nir_intrinsic_load_ray_launch_id: {
+      if (compiler->global_stack) {
+         def = nir_load_var(b, state->launch_id_var);
+         break;
+      }
       nir_def *launch_size_y = nir_channel(
          b, hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32), 1);
       nir_def *wg = nir_load_workgroup_id(b);
@@ -3657,7 +3677,7 @@ hk_compile_ray_tracing_stages(
                nir_address_format_64bit_global);
 
       hk_park_ray_query_vars(nir, false);
-      hk_retype_hit_objects(nir, dev->m5_rt.enabled);
+      hk_retype_hit_objects(nir, dev->m5_native_as);
 
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                hk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
@@ -3902,6 +3922,107 @@ hk_init_ray_tracing_groups(
  * group's record retires without tracing; the GPU-side selection in
  * hk_cmd_trace_rays.c dispatches the others with zero threadgroups.
  */
+static uint32_t
+hk_rt_estimate_stack_size(const struct hk_rt_compiler *compiler,
+                          const struct hk_ray_tracing_pipeline *pipeline,
+                          uint32_t recursion_depth)
+{
+   if (compiler->continuation)
+      return compiler->cont_stack_size;
+
+   struct hk_rt_stack_sizes sizes = {
+      .closest_hit = HK_RAY_HIT_ATTRIBS_SIZE,
+   };
+   for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
+      const nir_shader *stage = pipeline->stages[i]->nir;
+      switch (stage->info.stage) {
+      case MESA_SHADER_RAYGEN:
+         sizes.raygen = MAX2(sizes.raygen, stage->scratch_size);
+         break;
+      case MESA_SHADER_ANY_HIT:
+         sizes.any_hit = MAX2(sizes.any_hit, stage->scratch_size);
+         break;
+      case MESA_SHADER_CLOSEST_HIT:
+         sizes.closest_hit = MAX2(sizes.closest_hit, stage->scratch_size);
+         break;
+      case MESA_SHADER_MISS:
+         sizes.miss = MAX2(sizes.miss, stage->scratch_size);
+         break;
+      case MESA_SHADER_INTERSECTION:
+         sizes.intersection = MAX2(sizes.intersection, stage->scratch_size);
+         break;
+      case MESA_SHADER_CALLABLE:
+         sizes.callable = MAX2(sizes.callable,
+                               stage->scratch_size +
+                                  (compiler->callable_dispatch
+                                      ? HK_RT_CALLABLE_RETURN_SIZE
+                                      : 0));
+         break;
+      default:
+         break;
+      }
+   }
+   return hk_rt_pipeline_stack_size(&sizes, MAX2(recursion_depth, 1u),
+                                    compiler->callable_dispatch);
+}
+
+static void
+hk_rt_lower_scratch_to_global(nir_shader *nir, uint32_t stride)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *root = nir_load_root_agx(&b);
+   nir_def *base_addr = nir_load_global_constant(
+      &b, 1, 64,
+      nir_iadd_imm(&b, root, hk_root_descriptor_offset(cs.rt_stack_addr)),
+      .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
+   nir_def *tid = nir_iadd(
+      &b,
+      nir_imul_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0),
+                   HK_RT_WORKGROUP_SIZE_X),
+      nir_load_local_invocation_index(&b));
+   nir_def *slot_base = nir_iadd(
+      &b, base_addr, nir_imul_imm(&b, nir_u2u64(&b, tid), (uint64_t)stride));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_scratch &&
+             intr->intrinsic != nir_intrinsic_store_scratch)
+            continue;
+
+         b.cursor = nir_before_instr(instr);
+         uint32_t align_mul = MIN2(nir_intrinsic_align_mul(intr), 16u);
+         if (!align_mul)
+            align_mul = 1u;
+         uint32_t align_off = nir_intrinsic_align_offset(intr) % align_mul;
+
+         if (intr->intrinsic == nir_intrinsic_load_scratch) {
+            nir_def *addr =
+               nir_iadd(&b, slot_base, nir_u2u64(&b, intr->src[0].ssa));
+            nir_def *val = nir_load_global(
+               &b, intr->def.num_components, intr->def.bit_size, addr,
+               .align_mul = align_mul, .align_offset = align_off);
+            nir_def_replace(&intr->def, val);
+         } else {
+            nir_def *addr =
+               nir_iadd(&b, slot_base, nir_u2u64(&b, intr->src[1].ssa));
+            nir_store_global(
+               &b, intr->src[0].ssa, addr,
+               .write_mask = nir_intrinsic_write_mask(intr),
+               .align_mul = align_mul, .align_offset = align_off);
+            nir_instr_remove(instr);
+         }
+      }
+   }
+
+   nir->scratch_size = 0;
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 static VkResult
 hk_compile_rt_kernel(
    struct hk_device *dev, struct hk_ray_tracing_pipeline *pipeline,
@@ -3947,9 +4068,9 @@ hk_compile_rt_kernel(
       .flags = vk_rt_pipeline_create_flags(create_info),
       .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch,
       .invocation_reorder = dev->vk.enabled_features.rayTracingInvocationReorder,
-      .native_agx = dev->m5_rt.enabled ||
+      .native_agx = dev->m5_native_as ||
                     (dev->gen1_native_rq && dev->gen1_rq_instances),
-      .m5_rt = dev->m5_rt.enabled,
+      .m5_rt = dev->m5_native_as,
       .callable_dispatch = hk_callable_dispatch_needed(pipeline),
       .max_depth = create_info->maxPipelineRayRecursionDepth,
    };
@@ -3970,8 +4091,15 @@ hk_compile_rt_kernel(
    compiler.binding_vars = _mesa_pointer_set_create(b->shader);
 
    /* Deeper pipelines run as continuations unless a ray query or hit object
-    * lives across a call; those keep the inlined megakernel. */
-   if (compiler.max_depth > HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH &&
+    * lives across a call; those keep the inlined megakernel.  Software M5
+    * traversal expands every trace site into a full BVH traversal loop, so
+    * drop its inline threshold to 1 to avoid exponential code-size blowup on
+    * recursive pipelines. */
+   const unsigned inline_max_depth =
+      (dev->m5_native_as && !dev->m5_rt.enabled)
+         ? 1
+         : HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH;
+   if (compiler.max_depth > inline_max_depth &&
        hk_rt_cont_split(&compiler, b->shader, raygen_group)) {
       if (compiler.cont_stack_size > HK_RT_CONT_MAX_STACK_SIZE) {
          ralloc_free(b->shader);
@@ -3983,23 +4111,73 @@ hk_compile_rt_kernel(
       compiler.callable_dispatch = false;
    }
 
-   /* A launch is dispatched in whole workgroups, so the trailing workgroup of
-    * a width that is not a multiple of the workgroup size runs invocations the
-    * application never asked for.  Retire them before anything else. */
-   nir_def *launch_id = nir_load_ray_launch_id(b);
-   nir_def *launch_size = nir_load_ray_launch_size(b);
-   nir_def *oob = nir_ige(b, nir_channel(b, launch_id, 0),
-                          nir_channel(b, launch_size, 0));
-   oob = nir_ior(b, oob,
-                 nir_ige(b, nir_channel(b, launch_id, 1),
-                         nir_channel(b, launch_size, 1)));
-   oob = nir_ior(b, oob,
-                 nir_ige(b, nir_channel(b, launch_id, 2),
-                         nir_channel(b, launch_size, 2)));
+   if (dev->dev.chip == AGX_CHIP_G18G &&
+       hk_rt_estimate_stack_size(&compiler, pipeline,
+                                 create_info->maxPipelineRayRecursionDepth) >
+          HK_G18G_RT_TPS_STACK_LIMIT) {
+      compiler.global_stack = true;
+      compiler.state.launch_id_var = nir_variable_create(
+         b->shader, nir_var_shader_temp,
+         glsl_vector_type(GLSL_TYPE_UINT, 3), "rt.launch_id");
+   }
 
-   nir_push_if(b, oob);
-   nir_jump(b, nir_jump_return);
-   nir_pop_if(b, NULL);
+   nir_variable *gs_x = NULL, *gs_y = NULL, *gs_z = NULL;
+   nir_def *gs_w = NULL, *gs_h = NULL, *gs_stride = NULL;
+   if (compiler.global_stack) {
+      nir_def *launch_size = nir_load_ray_launch_size(b);
+      gs_w = nir_channel(b, launch_size, 0);
+      gs_h = nir_channel(b, launch_size, 1);
+      nir_def *gs_d = nir_channel(b, launch_size, 2);
+      nir_def *empty = nir_ior(
+         b, nir_ieq_imm(b, gs_w, 0),
+         nir_ior(b, nir_ieq_imm(b, gs_h, 0), nir_ieq_imm(b, gs_d, 0)));
+      nir_push_if(b, empty);
+      nir_jump(b, nir_jump_return);
+      nir_pop_if(b, NULL);
+
+      nir_def *tid = nir_iadd(
+         b,
+         nir_imul_imm(b, nir_channel(b, nir_load_workgroup_id(b), 0),
+                      HK_RT_WORKGROUP_SIZE_X),
+         nir_load_local_invocation_index(b));
+      gs_stride = nir_imul_imm(
+         b, nir_channel(b, nir_load_num_workgroups(b), 0),
+         HK_RT_WORKGROUP_SIZE_X);
+      nir_def *init_qy = nir_udiv(b, tid, gs_w);
+      gs_x = nir_local_variable_create(b->impl, glsl_uint_type(), "rt.gs_x");
+      gs_y = nir_local_variable_create(b->impl, glsl_uint_type(), "rt.gs_y");
+      gs_z = nir_local_variable_create(b->impl, glsl_uint_type(), "rt.gs_z");
+      nir_store_var(b, gs_x, nir_umod(b, tid, gs_w), 0x1);
+      nir_store_var(b, gs_y, nir_umod(b, init_qy, gs_h), 0x1);
+      nir_store_var(b, gs_z, nir_udiv(b, init_qy, gs_h), 0x1);
+
+      nir_push_loop(b);
+      nir_def *cx = nir_load_var(b, gs_x);
+      nir_def *cy = nir_load_var(b, gs_y);
+      nir_def *cz = nir_load_var(b, gs_z);
+      nir_break_if(b, nir_uge(b, cz, gs_d));
+      nir_store_var(b, compiler.state.launch_id_var,
+                    nir_vec3(b, cx, cy, cz), 0x7);
+   } else {
+      /* A launch is dispatched in whole workgroups, so the trailing workgroup
+       * of a width that is not a multiple of the workgroup size runs
+       * invocations the application never asked for.  Retire them before
+       * anything else. */
+      nir_def *launch_id = nir_load_ray_launch_id(b);
+      nir_def *launch_size = nir_load_ray_launch_size(b);
+      nir_def *oob = nir_ige(b, nir_channel(b, launch_id, 0),
+                             nir_channel(b, launch_size, 0));
+      oob = nir_ior(b, oob,
+                    nir_ige(b, nir_channel(b, launch_id, 1),
+                            nir_channel(b, launch_size, 1)));
+      oob = nir_ior(b, oob,
+                    nir_ige(b, nir_channel(b, launch_id, 2),
+                            nir_channel(b, launch_size, 2)));
+
+      nir_push_if(b, oob);
+      nir_jump(b, nir_jump_return);
+      nir_pop_if(b, NULL);
+   }
 
    nir_store_var(b, compiler.state.stack_ptr,
                  nir_load_ray_tracing_stack_base_lvp(b), 0x1);
@@ -4036,6 +4214,17 @@ hk_compile_rt_kernel(
       }
    }
 
+   if (compiler.global_stack) {
+      nir_def *nx = nir_iadd(b, nir_load_var(b, gs_x), gs_stride);
+      nir_def *x_carry = nir_udiv(b, nx, gs_w);
+      nir_store_var(b, gs_x, nir_umod(b, nx, gs_w), 0x1);
+      nir_def *ny = nir_iadd(b, nir_load_var(b, gs_y), x_carry);
+      nir_def *y_carry = nir_udiv(b, ny, gs_h);
+      nir_store_var(b, gs_y, nir_umod(b, ny, gs_h), 0x1);
+      nir_store_var(b, gs_z, nir_iadd(b, nir_load_var(b, gs_z), y_carry), 0x1);
+      nir_pop_loop(b, NULL);
+   }
+
    nir_shader_instructions_pass(b->shader, hk_lower_ray_tracing_instr,
                                 nir_metadata_none, &compiler);
 
@@ -4056,7 +4245,8 @@ hk_compile_rt_kernel(
     * a substitute for the advertised depth bound. Legacy generations are
     * unchanged.
     */
-   if ((hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) &&
+   if ((hk_gen1_rt_chip(&dev->dev) ||
+        hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) &&
        !hk_rt_inlining_fits(b->shader, 1u << 20)) {
       ralloc_free(b->shader);
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -4086,9 +4276,12 @@ hk_compile_rt_kernel(
     * Continuation frames move at run time, so keep them 16-byte aligned.
     * Each kernel reserves exactly what its own raygen needs; the pipeline
     * reports the maximum over its kernels. */
+   const uint32_t stack_depth = compiler.has_hit_object_frame
+      ? MAX2(create_info->maxPipelineRayRecursionDepth, 1u)
+      : create_info->maxPipelineRayRecursionDepth;
    const uint32_t stack_size = compiler.continuation ? compiler.cont_stack_size :
       hk_rt_pipeline_stack_size(
-         &compiler.sizes, create_info->maxPipelineRayRecursionDepth,
+         &compiler.sizes, stack_depth,
          compiler.callable_dispatch);
    uint32_t stack_base = 0, total_scratch = 0;
    if (!hk_rt_total_scratch_size(b->shader->scratch_size, stack_size,
@@ -4111,6 +4304,13 @@ hk_compile_rt_kernel(
             nir_intrinsic_load_ray_tracing_stack_base_lvp,
             b->shader->scratch_size);
    b->shader->scratch_size = total_scratch;
+
+   if (compiler.global_stack && total_scratch > 0) {
+      const uint32_t stride = ALIGN_POT(total_scratch, 16u);
+      hk_rt_lower_scratch_to_global(b->shader, stride);
+      pipeline->global_stack_stride =
+         MAX2(pipeline->global_stack_stride, stride);
+   }
 
    pipeline->stack_sizes.raygen =
       MAX2(pipeline->stack_sizes.raygen, compiler.sizes.raygen);
@@ -4289,7 +4489,8 @@ enum hk_rt_binary_executable {
 static bool
 hk_rt_binaries_native(const struct hk_device *dev)
 {
-   return hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip);
+   return hk_gen1_rt_chip(&dev->dev) ||
+          hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5;
 }
 
 static VkResult
@@ -4475,6 +4676,8 @@ hk_rt_binary_serialize(struct hk_device *dev,
             return false;
       }
    }
+   if (pipeline->global_stack_stride)
+      blob_write_uint32(blob, pipeline->global_stack_stride);
    return !blob->out_of_memory;
 }
 
@@ -4802,6 +5005,8 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
          }
       }
    }
+   if (!blob.overrun && blob.current < blob.end)
+      pipeline->global_stack_stride = blob_read_uint32(&blob);
    result =
       blob.overrun || blob.current != blob.end ? VK_ERROR_UNKNOWN : VK_SUCCESS;
 done:
@@ -4943,7 +5148,8 @@ hk_create_ray_tracing_pipeline(
    /* Keep the existing defensive ceiling before key construction or NIR
     * cloning. G17P and M5 advertise 31 levels; legacy generations three. */
    const uint32_t max_depth =
-      (hk_gen1_rt_chip(&dev->dev) || agx_chip_g17_m5(dev->dev.chip)) ?
+      (hk_gen1_rt_chip(&dev->dev) ||
+       hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) ?
          HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH;
    if (create_info->maxPipelineRayRecursionDepth > max_depth)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,

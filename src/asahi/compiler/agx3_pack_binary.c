@@ -3156,7 +3156,8 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
     * and late depth feedback are supplied by the lowered, linked program. */
    const bool admitted_stage =
       stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_VERTEX ||
-      stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_FRAGMENT;
+      stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_GEOMETRY ||
+      stage == MESA_SHADER_FRAGMENT;
    const bool array = I->dim == AGX_DIM_2D_ARRAY;
    const bool three_d = I->dim == AGX_DIM_3D;
    const unsigned coords = (array || three_d) ? 3 : 2;

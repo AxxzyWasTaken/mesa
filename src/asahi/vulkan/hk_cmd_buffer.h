@@ -86,6 +86,7 @@ struct hk_ray_tracing_pipeline;
 struct hk_api_shader;
 struct hk_shader;
 struct hk_linked_shader;
+struct hk_rt_stack_replay;
 struct agx_usc_builder;
 struct vk_shader;
 
@@ -328,6 +329,10 @@ struct hk_root_descriptor_table {
           * ordinary compute dispatch; the ray-tracing megakernel is the only
           * shader that loads it. */
          uint64_t trace_rays_addr;
+
+         /* Device address of the per-thread global RT stack BO when a G18G
+          * ray-tracing pipeline's call stack exceeds the compute TPS budget. */
+         uint64_t rt_stack_addr;
       } cs;
    };
 
@@ -2378,6 +2383,12 @@ struct hk_cs {
     * EndCommandBuffer or pack across it at submit time. */
    bool cdm_barrier_split;
    struct drm_asahi_g18_compute_resources g18_compute_resources;
+   /* Non-owning pointer to this stream's G18G oversized RT global stack BO
+    * (owned by cmd's retained BO set, cleared when the stream is recycled). */
+   struct agx_bo *rt_global_stack_bo;
+   /* Simultaneous-use G18G oversized RT launch replay metadata, materialized
+    * with a fresh submission-owned stack BO on every vkQueueSubmit(). */
+   struct hk_rt_stack_replay *rt_stack_replay;
 
    /* Whether the sampler heap is required. Although we always must maintain the
     * heap for correctness, it's often not necessary since we can push lots of
@@ -3386,6 +3397,32 @@ struct hk_uploader {
 
 #define HK_G17P_COMPUTE_MAX_RANGES (4u + 2u * AGX3_UNIFORM_DMA_MAX_SPANS)
 
+/* Materialization record for a G18G oversized-RT-stack launch recorded into a
+ * VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT command buffer.  Each
+ * vkQueueSubmit() materializes a fresh submission-owned stack BO, root table
+ * copy, transcoded Ioto program, and 48-byte CDM stream so concurrent
+ * submissions of the same command buffer never share a stack. */
+struct hk_rt_stack_replay {
+   uint32_t stack_bytes;
+   uint64_t orig_root_va;
+   struct hk_root_descriptor_table root;
+   struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
+   uint8_t range_count;
+   uint32_t root_range_mask;
+   uint64_t shader_va;
+   uint32_t shader_binary_size;
+   uint32_t scratch_size;
+   uint16_t nr_gprs;
+   bool compiler_d_valid;
+   uint32_t compiler_d;
+   uint32_t threadgroup_memory_size_B;
+   uint8_t usc_clusters;
+   bool uses_resource_info_query;
+   struct agx3_compute_direct_grid direct;
+   uint32_t word0_and;
+   uint32_t word0_or;
+};
+
 /* Per-command-buffer steady-state compute launch cache: when consecutive
  * native AGX3 dispatches reuse the same shader, reuse the published Ioto
  * program directly (exact root hit) or patch the cached loader inline on
@@ -3906,6 +3943,12 @@ struct hk_cmd_buffer {
     * instead of into the control stream. */
    uint8_t *m5_rt_capture;
    bool m5_rt_captured;
+
+   /* While non-zero, hk_dispatch_g17g_native() records a sealed single-launch
+    * stream with hk_rt_stack_replay metadata for submit-time materialization. */
+   uint32_t rt_stack_replay_size;
+   /* At least one hk_cs in control_streams carries rt_stack_replay. */
+   bool has_rt_stack_replay;
 
    /* XXX: move me?
     *
@@ -5373,6 +5416,9 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
    util_dynarray_fini(&cs->pending_indirect);
+   free(cs->rt_stack_replay);
+   cs->rt_stack_replay = NULL;
+   cs->rt_global_stack_bo = NULL;
 
    free(cs);
 }
@@ -5416,6 +5462,9 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->pending_indirect);
    hk_cs_recycle_dynarray(&cs->scissor);
    hk_cs_recycle_dynarray(&cs->depth_bias);
+   free(cs->rt_stack_replay);
+   cs->rt_stack_replay = NULL;
+   cs->rt_global_stack_bo = NULL;
    list_add(&cs->node, &pool->free_cs);
    pool->num_free_cs++;
 }
@@ -6135,6 +6184,12 @@ void hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 void hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              struct hk_shader *s, struct agx_grid grid,
                              struct agx_workgroup local_size);
+bool hk_g18_materialize_rt_stack_launch(
+   struct hk_device *dev, const struct hk_rt_stack_replay *replay,
+   uint64_t stack_va, uint8_t *root_cpu, uint64_t root_va,
+   uint8_t *ioto_cpu, uint64_t ioto_va, size_t ioto_cap,
+   size_t *ioto_len_out, uint8_t *stream_cpu, size_t stream_cap,
+   size_t *stream_len_out);
 
 bool hk_gen1_upload_fragment_query_state(struct hk_cmd_buffer *cmd, bool vertex_stage,
    struct agx3_ioto_uniform_range *range);
@@ -6188,7 +6243,8 @@ void hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
 
 void hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd,
                           struct hk_api_shader *shader, uint64_t record_addr,
-                          uint64_t group_count_addr, struct agx_grid grid);
+                          uint64_t rt_stack_addr, uint64_t group_count_addr,
+                          struct agx_grid grid);
 
 void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
                                uint32_t invocations_x, uint32_t invocations_y,

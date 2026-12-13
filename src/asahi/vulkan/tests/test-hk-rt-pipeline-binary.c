@@ -10,6 +10,7 @@
 #include "spirv/spirv.h"
 #include "util/blob.h"
 #include "util/set.h"
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
@@ -319,7 +320,8 @@ __wrap_vk_common_CreatePipelineBinariesKHR(
    VkDevice d, const VkPipelineBinaryCreateInfoKHR *ci,
    const VkAllocationCallbacks *a, VkPipelineBinaryHandlesInfoKHR *out)
 {
-   if (dev.dev.chip != AGX_CHIP_G17P && !agx_chip_g17_m5(dev.dev.chip)) {
+   if (dev.dev.chip != AGX_CHIP_G17P &&
+       hk_agx3_as_format_for_chip(dev.dev.chip) != HK_AGX3_AS_FORMAT_M5) {
       classic_delegations++;
       return VK_NOT_READY;
    }
@@ -334,7 +336,8 @@ VkResult
 __wrap_vk_common_GetPipelineKeyKHR(
    VkDevice d, const VkPipelineCreateInfoKHR *ci, VkPipelineBinaryKeyKHR *key)
 {
-   if (dev.dev.chip != AGX_CHIP_G17P && !agx_chip_g17_m5(dev.dev.chip)) {
+   if (dev.dev.chip != AGX_CHIP_G17P &&
+       hk_agx3_as_format_for_chip(dev.dev.chip) != HK_AGX3_AS_FORMAT_M5) {
       classic_delegations++;
       return VK_NOT_READY;
    }
@@ -800,7 +803,8 @@ main(int argc, char **argv)
    pdev.vk.properties.maxSubgroupSize = 32;
    device = hk_device_to_handle(&dev);
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip) {
-      if (chip == AGX_CHIP_G17P || agx_chip_g17_m5(chip))
+      if (chip == AGX_CHIP_G17P ||
+          hk_agx3_as_format_for_chip(chip) == HK_AGX3_AS_FORMAT_M5)
          continue;
       dev.dev.chip = chip;
       VkRayTracingPipelineCreateInfoKHR rt = {
