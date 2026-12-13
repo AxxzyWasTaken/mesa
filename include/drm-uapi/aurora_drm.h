@@ -130,6 +130,14 @@ enum drm_aurora_cap_flags {
  * one queue can run on different firmware channels. A compute dependency
  * on earlier dispatches must be explicit, including for end timestamps.
  *
+ * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
+ * earlier render on this queue, as a compute packet does. On HAL200, tiling
+ * still waits for the previous fragment on its own pair. On HAL300, tiling
+ * honors its own render count on the same render pair while fragment
+ * dependencies and overlapping attachment writes remain ordered on the
+ * fragment stage. On the other pair, overlapping attachment writes remain
+ * ordered.
+ *
  * DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS: DRM_IOCTL_AURORA_KICK accepts
  * DRM_AURORA_KICK_NO_QUERY_ACCESS in flags when no command of the submission
  * reads or writes query buffers, allowing cross-queue firmware waits even
@@ -160,7 +168,8 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_MULTI_CHANNEL		= 1ULL << 12,
 	DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR		= 1ULL << 13,
 	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
-	/* Bits 15..16 reserved for EXACT_RENDER_PRIOR / COMPUTE_ATTACHMENTS. */
+	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 15,
+	/* Bit 16 reserved for COMPUTE_ATTACHMENTS. */
 	DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS		= 1ULL << 17,
 	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
 	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
@@ -530,7 +539,10 @@ enum drm_aurora_render_flags {
 struct drm_aurora_pkt_render {
 	/*
 	 * 1: wait for the queue's previous render (or compute) before TA (or 3D)
-	 * starts; 0: do not. With DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR,
+	 * starts; 0: do not. With DRM_AURORA_FEAT_EXACT_RENDER_PRIOR,
+	 * ta_prior_render and frag_prior_render also accept a 32-bit count
+	 * back from this packet (2 names the penultimate render). A count
+	 * past the start of the queue keeps the full wait. With DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR,
 	 * ta_prior_compute and frag_prior_compute accept a 32-bit count back
 	 * over earlier compute commands (a count past the start waits for
 	 * none). Other values are refused with EINVAL.
