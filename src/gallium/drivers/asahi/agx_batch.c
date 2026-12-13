@@ -473,6 +473,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->seqnum = ++ctx->batches.seqnum;
    batch->submit_seq = 0;
    batch->waited_flush_seqid = 0;
+   batch->waited_flush_gen = 0;
    batch->g17p_fragment_program = 0;
    batch->vs_root_valid = false;
    batch->uploaded_attribs = 0;
@@ -763,6 +764,7 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    util_dynarray_clear(&batch->bo_list.written);
    batch->submit_seq = 0;
    batch->waited_flush_seqid = 0;
+   batch->waited_flush_gen = 0;
    util_dynarray_fini(&batch->cdm_dispatch);
    util_dynarray_fini(&batch->scissor);
    util_dynarray_fini(&batch->depth_bias);
@@ -819,9 +821,15 @@ agx_retire_batch(struct agx_context *ctx, struct agx_batch *batch,
    agx_check_batch_fence(ctx, batch);
 
    if (completed) {
-      if (!ctx->any_faults && batch->waited_flush_seqid)
-         ctx->flush_retired_seqid =
-            MAX2(ctx->flush_retired_seqid, batch->waited_flush_seqid);
+      if (!ctx->any_faults && batch->waited_flush_seqid) {
+         if (batch->waited_flush_gen > ctx->flush_retired_gen) {
+            ctx->flush_retired_gen = batch->waited_flush_gen;
+            ctx->flush_retired_seqid = batch->waited_flush_seqid;
+         } else if (batch->waited_flush_gen == ctx->flush_retired_gen) {
+            ctx->flush_retired_seqid =
+               MAX2(ctx->flush_retired_seqid, batch->waited_flush_seqid);
+         }
+      }
       if (batch->exported_fence)
          p_atomic_set(&batch->exported_fence->signaled, true);
       if (ctx->last_submit_batch == batch)
@@ -2422,6 +2430,42 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
    return true;
 }
 
+static uint64_t
+agx_context_flush_wait_seqid(struct agx_context *ctx,
+                             struct agx_batch *debug_batch,
+                             uint64_t *wait_gen_out)
+{
+   struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   simple_mtx_lock(&screen->flush_seqid_lock);
+   uint64_t wait_seqid = p_atomic_read(&screen->flush_wait_seqid);
+   uint64_t wait_gen = p_atomic_read(&screen->flush_pub_gen);
+   simple_mtx_unlock(&screen->flush_seqid_lock);
+
+   /* Elide syncing against our own queue only when no foreign flush
+    * published after ours. */
+   if (wait_seqid && wait_seqid == ctx->flush_my_seqid &&
+       wait_gen == ctx->flush_my_gen) {
+      if (debug_batch) {
+         batch_debug(debug_batch,
+                     "Wait sync point %" PRIu64 " is ours, waiting on %" PRIu64
+                     " instead",
+                     wait_seqid, ctx->flush_other_seqid);
+      }
+      wait_seqid = ctx->flush_other_seqid;
+      wait_gen = ctx->flush_other_gen;
+   }
+
+   /* Only elide a retired wait_seqid when the screen publication generation
+    * still matches the generation observed when that wait retired. */
+   if (wait_seqid && wait_gen == ctx->flush_retired_gen &&
+       wait_seqid <= ctx->flush_retired_seqid)
+      wait_seqid = 0;
+
+   *wait_gen_out = wait_seqid ? wait_gen : 0;
+   return wait_seqid;
+}
+
 void
 agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                  struct drm_asahi_cmd_compute *compute,
@@ -2472,21 +2516,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       return;
    }
 
-   uint64_t wait_seqid = p_atomic_read(&screen->flush_wait_seqid);
+   uint64_t wait_gen = 0;
+   uint64_t wait_seqid =
+      agx_context_flush_wait_seqid(ctx, batch, &wait_gen);
 
    struct agx_submit_virt virt = {.ring_idx = ctx->virt_ring_idx};
-
-   /* Elide syncing against our own queue */
-   if (wait_seqid && wait_seqid == ctx->flush_my_seqid) {
-      batch_debug(batch,
-                  "Wait sync point %" PRIu64 " is ours, waiting on %" PRIu64
-                  " instead",
-                  wait_seqid, ctx->flush_other_seqid);
-      wait_seqid = ctx->flush_other_seqid;
-   }
-
-   if (wait_seqid <= ctx->flush_retired_seqid)
-      wait_seqid = 0;
 
    uint64_t seqid = p_atomic_inc_return(&screen->flush_cur_seqid);
    assert(seqid > wait_seqid);
@@ -3404,6 +3438,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    batch->barrier_untracked = untracked_current;
    batch->submit_seq = seqid;
    batch->waited_flush_seqid = wait_seqid;
+   batch->waited_flush_gen = wait_gen;
    agx_batch_mark_submitted(batch);
 
    agx_publish_batch_query_state(ctx, batch, false);
@@ -3540,14 +3575,10 @@ agx_submit_pending(struct agx_context *ctx)
       return;
    }
 
-   uint64_t wait_seqid = p_atomic_read(&screen->flush_wait_seqid);
+   uint64_t wait_gen = 0;
+   uint64_t wait_seqid =
+      agx_context_flush_wait_seqid(ctx, NULL, &wait_gen);
    struct agx_submit_virt virt = {.ring_idx = ctx->virt_ring_idx};
-
-   if (wait_seqid && wait_seqid == ctx->flush_my_seqid)
-      wait_seqid = ctx->flush_other_seqid;
-
-   if (wait_seqid <= ctx->flush_retired_seqid)
-      wait_seqid = 0;
 
    uint64_t seqid = p_atomic_inc_return(&screen->flush_cur_seqid);
    assert(seqid > wait_seqid);
@@ -3902,6 +3933,7 @@ agx_submit_pending(struct agx_context *ctx)
       batch->barrier_untracked = entries[k].untracked;
       batch->submit_seq = seqid;
       batch->waited_flush_seqid = wait_seqid;
+      batch->waited_flush_gen = wait_gen;
       agx_batch_mark_submitted(batch);
       agx_publish_batch_query_state(ctx, batch, false);
       if (ctx->batch == batch)

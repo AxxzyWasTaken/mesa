@@ -174,6 +174,7 @@ run_batch(struct pipe_context *pctx, bool compute, bool render, bool split,
    CHECK(pipe(acquire) == 0);
    ctx->in_sync_fd = acquire[0];
    p_atomic_set(&screen->flush_wait_seqid, p_atomic_inc_return(&screen->flush_cur_seqid));
+   p_atomic_inc(&screen->flush_pub_gen);
    calls = computes = renders = first_output = 0;
    expected_inputs = bo_count + 2;
    fail_submit = fail;
@@ -210,6 +211,9 @@ run_batch(struct pipe_context *pctx, bool compute, bool render, bool split,
 
 struct coalesced_record {
    unsigned in_sync_count;
+   unsigned in_binary_sync_count;
+   unsigned in_timeline_sync_count;
+   uint64_t in_timeline_value;
    unsigned out_sync_count;
    unsigned renders;
    unsigned computes;
@@ -222,10 +226,21 @@ struct coalesced_record {
    uint16_t compute_cdm_barriers[16];
 };
 
-static struct coalesced_record coalesced_log[8];
+static struct coalesced_record coalesced_log[16];
 static unsigned coalesced_calls;
 static bool coalesced_fail;
 static int exported_acquire_fd = -1;
+struct late_pub_hook_state {
+   bool armed;
+   bool ran;
+   struct agx_context *ctx_a;
+   struct pipe_screen *screen;
+   struct pipe_context *pctx_b;
+   struct pipe_context *pctx_c;
+   uint64_t seq_b;
+   uint64_t gen_b;
+};
+static struct late_pub_hook_state late_pub_hook;
 
 /* The no-op drm-shim stubs DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD; provide a dummy
  * file descriptor so agx_fence_create() and fence_server_sync() can run. */
@@ -245,10 +260,70 @@ static int
 inspect_coalesced_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                          struct agx_submit_virt *virt)
 {
+   /* Deterministic hook for the 3-context late-publication race: pause
+    * Context A after it reserved seqid A, run B (flush) and C (wait +
+    * retire), then let A finish submitting and flush late. */
+   if (late_pub_hook.armed && late_pub_hook.ctx_a &&
+       submit->queue_id == late_pub_hook.ctx_a->queue_id) {
+      late_pub_hook.armed = false;
+      struct agx_screen *ascreen = agx_screen(late_pub_hook.screen);
+      struct agx_context *ctx_b = agx_context(late_pub_hook.pctx_b);
+      struct agx_context *ctx_c = agx_context(late_pub_hook.pctx_c);
+      struct drm_asahi_cmd_render r = {0};
+
+      /* B submits seqid B > seqid A and flushes normally. */
+      struct agx_batch *b_b = agx_get_batch(ctx_b);
+      agx_batch_queue_or_submit(ctx_b, b_b, NULL, &r);
+      late_pub_hook.pctx_b->flush(late_pub_hook.pctx_b, NULL, 0);
+      late_pub_hook.seq_b = ctx_b->flush_last_seqid;
+      late_pub_hook.gen_b = p_atomic_read(&ascreen->flush_pub_gen);
+      CHECK(late_pub_hook.seq_b > 0);
+      CHECK(p_atomic_read(&ascreen->flush_wait_seqid) == late_pub_hook.seq_b);
+      CHECK(late_pub_hook.gen_b == 1);
+
+      /* C submits waiting on B (deferred flush), completes, and retires. */
+      const unsigned c0_idx = coalesced_calls;
+      struct agx_batch *b_c0 = agx_get_batch(ctx_c);
+      agx_batch_queue_or_submit(ctx_c, b_c0, NULL, &r);
+      late_pub_hook.pctx_c->flush(late_pub_hook.pctx_c, NULL,
+                                  PIPE_FLUSH_DEFERRED);
+      CHECK(coalesced_calls == c0_idx + 1);
+      CHECK(coalesced_log[c0_idx].in_sync_count == 1);
+      CHECK(coalesced_log[c0_idx].in_timeline_sync_count == 1);
+      CHECK(coalesced_log[c0_idx].in_timeline_value == late_pub_hook.seq_b);
+
+      agx_sync_all(ctx_c, "retire c0 before late a");
+      CHECK(ctx_c->flush_retired_seqid == late_pub_hook.seq_b);
+      CHECK(ctx_c->flush_retired_gen == late_pub_hook.gen_b);
+
+      /* Before A publishes late, C elides the already-retired wait on B. */
+      const unsigned c1_idx = coalesced_calls;
+      struct agx_batch *b_c1 = agx_get_batch(ctx_c);
+      agx_batch_queue_or_submit(ctx_c, b_c1, NULL, &r);
+      late_pub_hook.pctx_c->flush(late_pub_hook.pctx_c, NULL,
+                                  PIPE_FLUSH_DEFERRED);
+      CHECK(coalesced_calls == c1_idx + 1);
+      CHECK(coalesced_log[c1_idx].in_sync_count == 0);
+      agx_sync_all(ctx_c, "retire c1 before late a");
+
+      /* Keep A's read in flight while A finishes submitting and flushes. */
+      hold_submitted = true;
+      late_pub_hook.ran = true;
+   }
+
    CHECK(coalesced_calls < ARRAY_SIZE(coalesced_log));
    struct coalesced_record *rec = &coalesced_log[coalesced_calls++];
    memset(rec, 0, sizeof(*rec));
    rec->in_sync_count = submit->in_sync_count;
+   const struct drm_asahi_sync *syncs = (void *)(uintptr_t)submit->syncs;
+   for (unsigned i = 0; i < submit->in_sync_count; ++i) {
+      if (syncs[i].sync_type == DRM_ASAHI_SYNC_SYNCOBJ) {
+         rec->in_binary_sync_count++;
+      } else if (syncs[i].sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ) {
+         rec->in_timeline_sync_count++;
+         rec->in_timeline_value = syncs[i].timeline_value;
+      }
+   }
    rec->out_sync_count = submit->out_sync_count;
 
    const uint8_t *data = (void *)(uintptr_t)submit->cmdbuf;
@@ -433,14 +508,19 @@ run_coalesced_tests(struct pipe_screen *screen)
       pctx->fence_server_sync(pctx, f, 0);
       exported_acquire_fd = -1;
       /* fence_server_sync must have drained b1 before recording in_sync_fd,
-       * while a subsequent batch b2 receives the explicit acquire fence. */
+       * while a subsequent batch b2 receives the explicit acquire fence.
+       * Retiring b0 may drop a stale cross-context timeline wait on b1, so
+       * verify the binary acquire sync count directly as well. */
       CHECK(coalesced_calls == 2 && coalesced_log[1].renders == 1);
-      CHECK(coalesced_log[1].in_sync_count == coalesced_log[0].in_sync_count);
+      CHECK(coalesced_log[0].in_binary_sync_count == 0);
+      CHECK(coalesced_log[1].in_binary_sync_count == 0);
+      CHECK(coalesced_log[1].in_sync_count <= coalesced_log[0].in_sync_count);
 
       struct agx_batch *b2 = agx_get_batch(ctx);
       agx_batch_queue_or_submit(ctx, b2, NULL, &r);
       pctx->flush(pctx, NULL, 0);
       CHECK(coalesced_calls == 3 && coalesced_log[2].renders == 1);
+      CHECK(coalesced_log[2].in_binary_sync_count == 1);
       CHECK(coalesced_log[2].in_sync_count ==
             coalesced_log[1].in_sync_count + 1);
       CHECK(write(acquire[1], "x", 1) == 1);
@@ -587,10 +667,15 @@ run_coalesced_tests(struct pipe_screen *screen)
       struct agx_screen *ascreen = agx_screen(screen);
       const uint64_t other_seq = p_atomic_inc_return(&ascreen->flush_cur_seqid);
       const uint64_t my_seq = p_atomic_inc_return(&ascreen->flush_cur_seqid);
+      const uint64_t other_gen = p_atomic_inc_return(&ascreen->flush_pub_gen);
+      const uint64_t my_gen = p_atomic_inc_return(&ascreen->flush_pub_gen);
       p_atomic_set(&ascreen->flush_wait_seqid, my_seq);
       ctx->flush_my_seqid = my_seq;
+      ctx->flush_my_gen = my_gen;
       ctx->flush_other_seqid = other_seq;
+      ctx->flush_other_gen = other_gen;
       ctx->flush_retired_seqid = 0;
+      ctx->flush_retired_gen = 0;
 
       coalesced_calls = 0;
       struct agx_batch *b_w0 = agx_get_batch(ctx);
@@ -600,31 +685,40 @@ run_coalesced_tests(struct pipe_screen *screen)
       pctx->flush(pctx, NULL, 0);
       CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
       CHECK(coalesced_log[0].in_sync_count == 1);
+      CHECK(coalesced_log[0].in_timeline_sync_count == 1);
+      CHECK(coalesced_log[0].in_timeline_value == other_seq);
       CHECK(!(coalesced_log[0].render_flags[0] &
               DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
       CHECK(!(coalesced_log[0].render_flags[1] &
               DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
 
       agx_sync_all(ctx, "retire waited flush seqid");
-      CHECK(ctx->flush_retired_seqid >= other_seq);
+      CHECK(ctx->flush_retired_seqid == other_seq);
+      CHECK(ctx->flush_retired_gen == other_gen);
 
-      p_atomic_set(&ascreen->flush_wait_seqid, ctx->flush_my_seqid);
-      ctx->flush_other_seqid = other_seq;
-      coalesced_calls = 0;
-      struct agx_batch *b_w2 = agx_get_batch(ctx);
-      agx_batch_queue_or_submit(ctx, b_w2, NULL, &r);
-      struct agx_batch *b_w3 = agx_get_batch(ctx);
-      agx_batch_queue_or_submit(ctx, b_w3, NULL, &r);
-      pctx->flush(pctx, NULL, 0);
-      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
-      CHECK(coalesced_log[0].in_sync_count == 0);
-      CHECK(coalesced_log[0].render_flags[1] &
-            DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+      /* Across this context's own normal flushes with no new foreign
+       * publication, the retired wait remains elided on every frame. */
+      for (unsigned frame = 0; frame < 2; ++frame) {
+         coalesced_calls = 0;
+         struct agx_batch *b_w2 = agx_get_batch(ctx);
+         agx_batch_queue_or_submit(ctx, b_w2, NULL, &r);
+         struct agx_batch *b_w3 = agx_get_batch(ctx);
+         agx_batch_queue_or_submit(ctx, b_w3, NULL, &r);
+         pctx->flush(pctx, NULL, 0);
+         CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
+         CHECK(coalesced_log[0].in_sync_count == 0);
+         CHECK(coalesced_log[0].render_flags[1] &
+               DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+      }
 
       p_atomic_set(&ascreen->flush_wait_seqid, 0);
+      p_atomic_set(&ascreen->flush_pub_gen, 0);
       ctx->flush_my_seqid = 0;
+      ctx->flush_my_gen = 0;
       ctx->flush_other_seqid = 0;
+      ctx->flush_other_gen = 0;
       ctx->flush_retired_seqid = 0;
+      ctx->flush_retired_gen = 0;
 
       /* A kernel that accepts the flag but may drop the wait
        * (no ORDERED_FRAGMENT_BARRIERS) never gets it. */
@@ -773,6 +867,153 @@ run_coalesced_tests(struct pipe_screen *screen)
       for (unsigned i = 0; i < 2; i++)
          CHECK(bos[i].refcnt == 1);
       pctx->destroy(pctx);
+   }
+
+   /* 7. 3-context out-of-order late publication race (A=1 late, B=2, C=3):
+    * A reserves seqid 1 and pauses before submitting a read of private BO X;
+    * B submits 2 and flushes; C submits 3 waiting on 2 (deferred flush) and
+    * retires it; A then finishes submitting 1 and flushes normally while its
+    * read is still running (screen flush_wait_seqid stays 2, but flush_pub_gen
+    * advances). C writing X must keep the timeline wait on 2. Also verify
+    * single-context multi-frame draws keep zero inter-context waits. */
+   {
+      const uint64_t saved_features = dev->params.features;
+      dev->params.features |= DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+                              DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS;
+      struct agx_screen *ascreen = agx_screen(screen);
+      p_atomic_set(&ascreen->flush_wait_seqid, 0);
+      p_atomic_set(&ascreen->flush_pub_gen, 0);
+
+      struct pipe_context *pctx_a = screen->context_create(screen, NULL, 0);
+      struct pipe_context *pctx_b = screen->context_create(screen, NULL, 0);
+      struct pipe_context *pctx_c = screen->context_create(screen, NULL, 0);
+      CHECK(pctx_a && pctx_b && pctx_c);
+      struct agx_context *ctx_a = agx_context(pctx_a);
+      struct agx_context *ctx_b = agx_context(pctx_b);
+      struct agx_context *ctx_c = agx_context(pctx_c);
+      struct pipe_framebuffer_state fb = {.width = 16, .height = 16};
+      pctx_a->set_framebuffer_state(pctx_a, &fb);
+      pctx_b->set_framebuffer_state(pctx_b, &fb);
+      pctx_c->set_framebuffer_state(pctx_c, &fb);
+
+      struct pipe_resource templ = {
+         .target = PIPE_BUFFER,
+         .format = PIPE_FORMAT_R8_UNORM,
+         .width0 = 256,
+         .height0 = 1,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_SHADER_BUFFER,
+      };
+      struct pipe_resource *buf_x = screen->resource_create(screen, &templ);
+      CHECK(buf_x);
+      struct agx_resource *rsrc_x = agx_resource(buf_x);
+      struct drm_asahi_cmd_render r = {0};
+
+      coalesced_calls = 0;
+      coalesced_fail = false;
+      hold_submitted = false;
+      late_pub_hook = (struct late_pub_hook_state){
+         .armed = true,
+         .ran = false,
+         .ctx_a = ctx_a,
+         .screen = screen,
+         .pctx_b = pctx_b,
+         .pctx_c = pctx_c,
+      };
+
+      /* A starts submitting a read of private BO X, pauses after reserving
+       * seqid A while B flushes seqid B and C retires B, then A submits
+       * and flushes late while its read is still in flight. */
+      struct agx_batch *b_a = agx_get_batch(ctx_a);
+      b_a->initialized = true;
+      agx_batch_reads(b_a, rsrc_x);
+      agx_batch_queue_or_submit(ctx_a, b_a, NULL, &r);
+      pctx_a->flush(pctx_a, NULL, 0);
+
+      CHECK(late_pub_hook.ran);
+      CHECK(ctx_a->flush_last_seqid > 0 &&
+            ctx_a->flush_last_seqid < late_pub_hook.seq_b);
+      CHECK(p_atomic_read(&ascreen->flush_wait_seqid) == late_pub_hook.seq_b);
+      CHECK(p_atomic_read(&ascreen->flush_pub_gen) == late_pub_hook.gen_b + 1);
+
+      /* C now writes private BO X: both coalesced and direct submit paths
+       * must keep the timeline wait on seq_b despite flush_retired_seqid ==
+       * seq_b, because flush_pub_gen advanced when A published late. */
+      coalesced_calls = 0;
+      struct agx_batch *b_c_write = agx_get_batch(ctx_c);
+      b_c_write->initialized = true;
+      agx_batch_writes(b_c_write, rsrc_x, 0);
+      agx_batch_queue_or_submit(ctx_c, b_c_write, NULL, &r);
+      pctx_c->flush(pctx_c, NULL, PIPE_FLUSH_DEFERRED);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      CHECK(coalesced_log[0].in_sync_count == 1);
+      CHECK(coalesced_log[0].in_timeline_sync_count == 1);
+      CHECK(coalesced_log[0].in_timeline_value == late_pub_hook.seq_b);
+      CHECK(!(coalesced_log[0].render_flags[0] &
+              DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
+
+      struct agx_batch *b_c_direct = agx_get_batch(ctx_c);
+      b_c_direct->initialized = true;
+      agx_batch_writes(b_c_direct, rsrc_x, 0);
+      agx_batch_submit(ctx_c, b_c_direct, NULL, &r);
+      CHECK(coalesced_calls == 2 && coalesced_log[1].renders == 1);
+      CHECK(coalesced_log[1].in_sync_count == 1);
+      CHECK(coalesced_log[1].in_timeline_sync_count == 1);
+      CHECK(coalesced_log[1].in_timeline_value == late_pub_hook.seq_b);
+
+      /* Once A's read and C's post-late-publish wait retire, C records the
+       * new generation and elides the wait again. */
+      hold_submitted = false;
+      agx_sync_all(ctx_a, "retire late a");
+      agx_sync_all(ctx_b, "retire b");
+      agx_sync_all(ctx_c, "retire post-late c");
+      CHECK(ctx_c->flush_retired_seqid == late_pub_hook.seq_b);
+      CHECK(ctx_c->flush_retired_gen == late_pub_hook.gen_b + 1);
+
+      coalesced_calls = 0;
+      struct agx_batch *b_c_ok0 = agx_get_batch(ctx_c);
+      agx_batch_queue_or_submit(ctx_c, b_c_ok0, NULL, &r);
+      struct agx_batch *b_c_ok1 = agx_get_batch(ctx_c);
+      agx_batch_queue_or_submit(ctx_c, b_c_ok1, NULL, &r);
+      pctx_c->flush(pctx_c, NULL, PIPE_FLUSH_DEFERRED);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
+      CHECK(coalesced_log[0].in_sync_count == 0);
+      CHECK(coalesced_log[0].render_flags[1] &
+            DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+
+      agx_sync_all(ctx_c, "retire c final");
+      pipe_resource_reference(&buf_x, NULL);
+      pctx_a->destroy(pctx_a);
+      pctx_b->destroy(pctx_b);
+      pctx_c->destroy(pctx_c);
+
+      /* Single-context multi-frame draws with normal SwapBuffers flushes
+       * keep zero inter-context waits and full TA/3D overlap every frame. */
+      p_atomic_set(&ascreen->flush_wait_seqid, 0);
+      p_atomic_set(&ascreen->flush_pub_gen, 0);
+      struct pipe_context *pctx_s = screen->context_create(screen, NULL, 0);
+      CHECK(pctx_s);
+      struct agx_context *ctx_s = agx_context(pctx_s);
+      pctx_s->set_framebuffer_state(pctx_s, &fb);
+      for (unsigned frame = 0; frame < 3; ++frame) {
+         coalesced_calls = 0;
+         struct agx_batch *bs0 = agx_get_batch(ctx_s);
+         agx_batch_queue_or_submit(ctx_s, bs0, NULL, &r);
+         struct agx_batch *bs1 = agx_get_batch(ctx_s);
+         agx_batch_queue_or_submit(ctx_s, bs1, NULL, &r);
+         pctx_s->flush(pctx_s, NULL, 0);
+         CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 2);
+         CHECK(coalesced_log[0].in_sync_count == 0);
+         CHECK(coalesced_log[0].render_flags[1] &
+               DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+      }
+      agx_sync_all(ctx_s, "retire single-ctx frames");
+      pctx_s->destroy(pctx_s);
+
+      p_atomic_set(&ascreen->flush_wait_seqid, 0);
+      p_atomic_set(&ascreen->flush_pub_gen, 0);
+      dev->params.features = saved_features;
    }
 }
 
