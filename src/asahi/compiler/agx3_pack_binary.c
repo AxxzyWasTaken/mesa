@@ -8899,8 +8899,9 @@ agx3_retire_select_waits(struct util_dynarray *emission,
 }
 
 /* Find the exact scalar operand carrying a live scoreboard slot, including
- * the previous destination value for a write-after-write dependency. Search
- * backward from each half of the operand to its latest physical-register
+ * the previous destination value for a write-after-write dependency or a
+ * late-reading async op for a write-after-read dependency on the destination.
+ * Search backward from each half of the operand to its latest physical-register
  * writer (the halves of a 32-bit operand may be written separately, as
  * constant-program input imports are); a synchronous overwrite terminates the
  * search for that half. */
@@ -8908,7 +8909,8 @@ static bool
 agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
                               const struct agx3_slot_result *res,
                               unsigned consumer, const agx_instr *I,
-                              uint8_t slot, agx_index *out)
+                              uint8_t slot, uint16_t pending_waits,
+                              agx_index *out)
 {
    for (unsigned s = 0; s < I->nr_srcs + I->nr_dests; ++s) {
       const agx_index operand = s < I->nr_srcs ? I->src[s]
@@ -8954,6 +8956,90 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
       }
    }
 
+   /* Write-after-read fallback on overwritten destinations: an async op with
+    * latches_srcs or late_src_mask (such as texture publication or an AGX3C
+    * register-descriptor texture fetch/sample) reads a destination half after
+    * issue without writing it. Because I overwrites its destination,
+    * agx3_slot_assign() includes every live writer and late reader of that
+    * destination in pending_waits. Only emit an identity on a half where
+    * `slot` is the sole still-pending late reader and no pending async writer
+    * targets that half. */
+   const uint16_t slot_bit = (uint16_t)(1u << (slot - 1));
+   for (unsigned d = 0; d < I->nr_dests; ++d) {
+      const agx_index operand = I->dest[d];
+      if (!agx3_src_is_register(operand) || operand.memory ||
+          agx_channels(operand) != 1 ||
+          (operand.size != AGX_SIZE_16 && operand.size != AGX_SIZE_32))
+         continue;
+
+      const unsigned halves = agx_index_size_16(operand);
+      assert(halves <= 2);
+      bool half_war[2] = {false, false};
+      int match_idx = -1;
+      for (unsigned k = 0; k < halves; ++k) {
+         const unsigned h = operand.value + k;
+         uint16_t live_slots = pending_waits;
+         uint16_t reader_mask = 0;
+         bool pending_writer = false;
+         bool crossed_cf = false;
+
+         for (unsigned j = consumer; j-- > 0;) {
+            if (sl[j].cf != AGX3_SLOT_CF_NONE)
+               break;
+            if (sl[j].cf_push || sl[j].cf_pop || sl[j].cf_arm ||
+                sl[j].cf_else || sl[j].cf_break)
+               crossed_cf = true;
+
+            const uint8_t j_slot = res[j].slot;
+            const uint16_t j_bit =
+               j_slot ? (uint16_t)(1u << (j_slot - 1)) : 0;
+
+            if (j_bit && (live_slots & j_bit) &&
+                (sl[j].latches_srcs || sl[j].late_src_mask)) {
+               for (unsigned r = 0; r < sl[j].nr_srcs; ++r) {
+                  if ((sl[j].latches_srcs ||
+                       (r < 32 &&
+                        (sl[j].late_src_mask & (UINT32_C(1) << r)))) &&
+                      sl[j].src[r] == h) {
+                     reader_mask |= j_bit;
+                     break;
+                  }
+               }
+            }
+
+            bool writes = false;
+            for (unsigned wd = 0; wd < sl[j].nr_dsts; ++wd)
+               writes |= sl[j].dst[wd] == h;
+            if (writes) {
+               if (j_bit && (live_slots & j_bit))
+                  pending_writer = true;
+               if (!crossed_cf)
+                  break;
+            }
+
+            if (!crossed_cf)
+               live_slots &= (uint16_t)~res[j].wait_mask;
+         }
+
+         if (!pending_writer && reader_mask == slot_bit) {
+            half_war[k] = true;
+            if (match_idx < 0)
+               match_idx = (int)k;
+         }
+      }
+
+      if (match_idx >= 0) {
+         bool all_same_slot = true;
+         for (unsigned k = 0; k < halves; ++k)
+            all_same_slot &= half_war[k];
+
+         *out = all_same_slot
+                   ? operand
+                   : agx_register(operand.value + match_idx, AGX_SIZE_16);
+         return true;
+      }
+   }
+
    return false;
 }
 
@@ -8964,8 +9050,8 @@ agx3_find_select_wait_operand(const struct agx3_slot_instr *sl,
  * int-short), Apple reuses a slot for loads consumed together and otherwise
  * orders the loads so each consumer names at most one newly pending slot.
  * A multi-slot ISEL wait was also unreliable on hardware. Retire every slot
- * but the highest through an identity on the exact operand that slot writes,
- * leaving the instruction the single wait Apple's forms carry.
+ * but the highest through an identity on the exact operand that slot writes
+ * or late-reads, leaving the instruction the single wait Apple's forms carry.
  */
 static bool
 agx3_retire_extra_waits(struct util_dynarray *emission,
@@ -8979,7 +9065,7 @@ agx3_retire_extra_waits(struct util_dynarray *emission,
       const uint16_t bit = *wait & (uint16_t)-(int16_t)*wait;
       agx_index operand;
       if (!agx3_find_select_wait_operand(sl, res, consumer, I,
-                                         (uint8_t)ffs(bit), &operand) ||
+                                         (uint8_t)ffs(bit), *wait, &operand) ||
           !agx3_retire_select_operand_wait(emission, enc, operand, bit))
          return false;
       *wait &= (uint16_t)~bit;
@@ -22450,7 +22536,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   const uint8_t producer_slot = (uint8_t)ffs(bit);
                   agx_index operand;
                   if (!agx3_find_select_wait_operand(
-                         sl, res, instr_index, I, producer_slot, &operand) ||
+                         sl, res, instr_index, I, producer_slot, remaining,
+                         &operand) ||
                       !agx3_retire_select_operand_wait(
                          emission, enc, operand, bit))
                      AGX3_REFUSE(I);
