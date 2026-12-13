@@ -8350,8 +8350,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
  */
 void
 hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
-                     uint64_t record_addr, uint64_t group_count_addr,
-                     struct agx_grid grid)
+                     uint64_t record_addr, uint64_t rt_stack_addr,
+                     uint64_t group_count_addr, struct agx_grid grid)
 {
    struct hk_descriptor_state *rt = &cmd->rt.descriptors;
 
@@ -8371,6 +8371,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    desc->root.cs.group_count_addr = group_count_addr;
    desc->root.cs.grid_helper_sparse_map_addr = 0;
    desc->root.cs.trace_rays_addr = record_addr;
+   desc->root.cs.rt_stack_addr = rt_stack_addr;
    hk_root_mark_dirty(desc);
 
    /* Conditional rendering predicates draws, dispatches and attachment
@@ -8388,6 +8389,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
     * flush above allocated stays owned by the ray-tracing state. */
    *rt = cmd->state.cs.descriptors;
    rt->root.cs.trace_rays_addr = 0;
+   rt->root.cs.rt_stack_addr = 0;
 
    const bool cdm_barrier_pending = cmd->state.cs.cdm_barrier_pending;
    const bool cdm_barrier_full_needed = cmd->state.cs.cdm_barrier_full_needed;

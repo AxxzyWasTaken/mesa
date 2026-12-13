@@ -1146,6 +1146,78 @@ test_g17p_per_raygen_specialization(void)
         "cache hit, single-raygen, legacy G13G control)");
 }
 
+static void
+inspect_g18g_global_stack(nir_shader *nir)
+{
+   unsigned scratch_ops = 0, global_ops = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scratch ||
+                intr->intrinsic == nir_intrinsic_store_scratch)
+               scratch_ops++;
+            else if (intr->intrinsic == nir_intrinsic_load_global ||
+                     intr->intrinsic == nir_intrinsic_store_global)
+               global_ops++;
+         }
+      }
+   }
+   CHECK(nir->scratch_size == 0);
+   CHECK(scratch_ops == 0);
+   CHECK(global_ops > 0);
+}
+
+static void
+test_g18g_rt_global_stack(const VkPipelineShaderStageCreateInfo *stages,
+                          unsigned stage_count,
+                          const VkRayTracingShaderGroupCreateInfoKHR *groups,
+                          unsigned group_count)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const bool saved_m5_as = dev.m5_native_as;
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.m5_native_as = true;
+
+   /* Small-stack G18G RT pipeline stays on compute TPS scratch and still
+    * reserves at least HK_RAY_HIT_ATTRIBS_SIZE at the closest-hit level. */
+   VkRayTracingShaderGroupCreateInfoKHR small_groups[3] = {
+      groups[0], groups[1], groups[2],
+   };
+   small_groups[1].anyHitShader = VK_SHADER_UNUSED_KHR;
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   ci.stageCount = 3;
+   ci.pStages = stages;
+   ci.groupCount = 3;
+   ci.pGroups = small_groups;
+   ci.maxPipelineRayRecursionDepth = 1;
+   VkPipeline p = VK_NULL_HANDLE;
+   CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+   CHECK(rt(p)->stack_sizes.closest_hit >= HK_RAY_HIT_ATTRIBS_SIZE);
+   CHECK(rt(p)->global_stack_stride == 0);
+   destroy(p);
+
+   /* Deep continuation/callable stack above HK_G18G_RT_TPS_STACK_LIMIT moves
+    * off compute TPS scratch into the per-thread global RT stack buffer. */
+   ci.stageCount = stage_count;
+   ci.pStages = stages;
+   ci.groupCount = group_count;
+   ci.pGroups = groups;
+   ci.maxPipelineRayRecursionDepth = 31;
+   inspect_nir = inspect_g18g_global_stack;
+   CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+   inspect_nir = NULL;
+   CHECK(rt(p)->global_stack_stride > HK_G18G_RT_TPS_STACK_LIMIT);
+   CHECK((rt(p)->global_stack_stride & 15u) == 0);
+   destroy(p);
+
+   dev.dev.chip = saved_chip;
+   dev.m5_native_as = saved_m5_as;
+   puts("PASS: G18G RT callee attribute reservation and global stack lowering");
+}
+
 int
 main(void)
 {
@@ -1683,6 +1755,8 @@ main(void)
            "heights 1, 2, 4 and 5");
       test_shared_stage_call_sites();
       test_g17p_per_raygen_specialization();
+      test_g18g_rt_global_stack(stages, ARRAY_SIZE(stages), groups,
+                                ARRAY_SIZE(groups));
 
       for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
          vk_common_DestroyShaderModule(device, mods[i], NULL);

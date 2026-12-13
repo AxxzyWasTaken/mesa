@@ -335,6 +335,14 @@ struct hk_device {
       struct hash_table *table;
    } rt_library_handles;
 
+   /* Lazily-allocated global RT call stack for G18G pipelines whose stack
+    * exceeds the compute TPS pool budget. Protected by lock; freed in
+    * hk_rt_device_finish(). */
+   struct {
+      simple_mtx_t lock;
+      struct agx_bo *bo;
+   } rt_global_stack;
+
    /* Device-lifetime templates for precompiled G17P meta compute programs.
     * The libagx programs and their executable BOs have the same lifetime. */
    struct {

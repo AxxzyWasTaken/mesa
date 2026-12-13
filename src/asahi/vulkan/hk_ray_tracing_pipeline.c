@@ -41,6 +41,7 @@
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_rt_inlining.h"
 #include "asahi/compiler/agx_nir_gen1_ray_query.h"
+#include "asahi/lib/agx_bo.h"
 
 #include "hk_buffer.h"
 #include "hk_bvh.h"
@@ -321,6 +322,7 @@ struct hk_rt_shader_state {
    nir_variable *shader_record_ptr;
    nir_variable *stack_ptr;
    nir_variable *shader_call_data_offset;
+   nir_variable *launch_id_var;
 
    nir_variable *accept;
    nir_variable *terminate;
@@ -354,6 +356,7 @@ struct hk_rt_compiler {
    bool m5_rt;
    bool callable_dispatch;
    bool has_hit_object_frame;
+   bool global_stack;
 
    struct hk_rt_shader_state state;
    nir_variable *native_query;
@@ -3061,6 +3064,10 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
 
    /* Ray tracing system values */
    case nir_intrinsic_load_ray_launch_id: {
+      if (compiler->global_stack) {
+         def = nir_load_var(b, state->launch_id_var);
+         break;
+      }
       nir_def *launch_size_y = nir_channel(
          b, hk_load_trace_ray_command_field(b, HK_RT_CMD_WIDTH, 3, 32), 1);
       nir_def *wg = nir_load_workgroup_id(b);
@@ -3802,6 +3809,10 @@ hk_rt_library_handles_find(struct hk_device *dev, const uint8_t *key,
 void
 hk_rt_device_finish(struct hk_device *dev)
 {
+   if (dev->rt_global_stack.bo) {
+      agx_bo_unreference(&dev->dev, dev->rt_global_stack.bo);
+      dev->rt_global_stack.bo = NULL;
+   }
    if (!dev->rt_library_handles.table)
       return;
    hash_table_foreach (dev->rt_library_handles.table, he)
@@ -3915,6 +3926,107 @@ hk_init_ray_tracing_groups(
  * group's record retires without tracing; the GPU-side selection in
  * hk_cmd_trace_rays.c dispatches the others with zero threadgroups.
  */
+static uint32_t
+hk_rt_estimate_stack_size(const struct hk_rt_compiler *compiler,
+                          const struct hk_ray_tracing_pipeline *pipeline,
+                          uint32_t recursion_depth)
+{
+   if (compiler->continuation)
+      return compiler->cont_stack_size;
+
+   struct hk_rt_stack_sizes sizes = {
+      .closest_hit = HK_RAY_HIT_ATTRIBS_SIZE,
+   };
+   for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
+      const nir_shader *stage = pipeline->stages[i]->nir;
+      switch (stage->info.stage) {
+      case MESA_SHADER_RAYGEN:
+         sizes.raygen = MAX2(sizes.raygen, stage->scratch_size);
+         break;
+      case MESA_SHADER_ANY_HIT:
+         sizes.any_hit = MAX2(sizes.any_hit, stage->scratch_size);
+         break;
+      case MESA_SHADER_CLOSEST_HIT:
+         sizes.closest_hit = MAX2(sizes.closest_hit, stage->scratch_size);
+         break;
+      case MESA_SHADER_MISS:
+         sizes.miss = MAX2(sizes.miss, stage->scratch_size);
+         break;
+      case MESA_SHADER_INTERSECTION:
+         sizes.intersection = MAX2(sizes.intersection, stage->scratch_size);
+         break;
+      case MESA_SHADER_CALLABLE:
+         sizes.callable = MAX2(sizes.callable,
+                               stage->scratch_size +
+                                  (compiler->callable_dispatch
+                                      ? HK_RT_CALLABLE_RETURN_SIZE
+                                      : 0));
+         break;
+      default:
+         break;
+      }
+   }
+   return hk_rt_pipeline_stack_size(&sizes, MAX2(recursion_depth, 1u),
+                                    compiler->callable_dispatch);
+}
+
+static void
+hk_rt_lower_scratch_to_global(nir_shader *nir, uint32_t stride)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *root = nir_load_root_agx(&b);
+   nir_def *base_addr = nir_load_global_constant(
+      &b, 1, 64,
+      nir_iadd_imm(&b, root, hk_root_descriptor_offset(cs.rt_stack_addr)),
+      .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
+   nir_def *tid = nir_iadd(
+      &b,
+      nir_imul_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0),
+                   HK_RT_WORKGROUP_SIZE_X),
+      nir_load_local_invocation_index(&b));
+   nir_def *slot_base = nir_iadd(
+      &b, base_addr, nir_imul_imm(&b, nir_u2u64(&b, tid), (uint64_t)stride));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_scratch &&
+             intr->intrinsic != nir_intrinsic_store_scratch)
+            continue;
+
+         b.cursor = nir_before_instr(instr);
+         uint32_t align_mul = MIN2(nir_intrinsic_align_mul(intr), 16u);
+         if (!align_mul)
+            align_mul = 1u;
+         uint32_t align_off = nir_intrinsic_align_offset(intr) % align_mul;
+
+         if (intr->intrinsic == nir_intrinsic_load_scratch) {
+            nir_def *addr =
+               nir_iadd(&b, slot_base, nir_u2u64(&b, intr->src[0].ssa));
+            nir_def *val = nir_load_global(
+               &b, intr->def.num_components, intr->def.bit_size, addr,
+               .align_mul = align_mul, .align_offset = align_off);
+            nir_def_replace(&intr->def, val);
+         } else {
+            nir_def *addr =
+               nir_iadd(&b, slot_base, nir_u2u64(&b, intr->src[1].ssa));
+            nir_store_global(
+               &b, intr->src[0].ssa, addr,
+               .write_mask = nir_intrinsic_write_mask(intr),
+               .align_mul = align_mul, .align_offset = align_off);
+            nir_instr_remove(instr);
+         }
+      }
+   }
+
+   nir->scratch_size = 0;
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 static VkResult
 hk_compile_rt_kernel(
    struct hk_device *dev, struct hk_ray_tracing_pipeline *pipeline,
@@ -4003,23 +4115,73 @@ hk_compile_rt_kernel(
       compiler.callable_dispatch = false;
    }
 
-   /* A launch is dispatched in whole workgroups, so the trailing workgroup of
-    * a width that is not a multiple of the workgroup size runs invocations the
-    * application never asked for.  Retire them before anything else. */
-   nir_def *launch_id = nir_load_ray_launch_id(b);
-   nir_def *launch_size = nir_load_ray_launch_size(b);
-   nir_def *oob = nir_ige(b, nir_channel(b, launch_id, 0),
-                          nir_channel(b, launch_size, 0));
-   oob = nir_ior(b, oob,
-                 nir_ige(b, nir_channel(b, launch_id, 1),
-                         nir_channel(b, launch_size, 1)));
-   oob = nir_ior(b, oob,
-                 nir_ige(b, nir_channel(b, launch_id, 2),
-                         nir_channel(b, launch_size, 2)));
+   if (dev->dev.chip == AGX_CHIP_G18G &&
+       hk_rt_estimate_stack_size(&compiler, pipeline,
+                                 create_info->maxPipelineRayRecursionDepth) >
+          HK_G18G_RT_TPS_STACK_LIMIT) {
+      compiler.global_stack = true;
+      compiler.state.launch_id_var = nir_variable_create(
+         b->shader, nir_var_shader_temp,
+         glsl_vector_type(GLSL_TYPE_UINT, 3), "rt.launch_id");
+   }
 
-   nir_push_if(b, oob);
-   nir_jump(b, nir_jump_return);
-   nir_pop_if(b, NULL);
+   nir_variable *gs_x = NULL, *gs_y = NULL, *gs_z = NULL;
+   nir_def *gs_w = NULL, *gs_h = NULL, *gs_stride = NULL;
+   if (compiler.global_stack) {
+      nir_def *launch_size = nir_load_ray_launch_size(b);
+      gs_w = nir_channel(b, launch_size, 0);
+      gs_h = nir_channel(b, launch_size, 1);
+      nir_def *gs_d = nir_channel(b, launch_size, 2);
+      nir_def *empty = nir_ior(
+         b, nir_ieq_imm(b, gs_w, 0),
+         nir_ior(b, nir_ieq_imm(b, gs_h, 0), nir_ieq_imm(b, gs_d, 0)));
+      nir_push_if(b, empty);
+      nir_jump(b, nir_jump_return);
+      nir_pop_if(b, NULL);
+
+      nir_def *tid = nir_iadd(
+         b,
+         nir_imul_imm(b, nir_channel(b, nir_load_workgroup_id(b), 0),
+                      HK_RT_WORKGROUP_SIZE_X),
+         nir_load_local_invocation_index(b));
+      gs_stride = nir_imul_imm(
+         b, nir_channel(b, nir_load_num_workgroups(b), 0),
+         HK_RT_WORKGROUP_SIZE_X);
+      nir_def *init_qy = nir_udiv(b, tid, gs_w);
+      gs_x = nir_local_variable_create(b->impl, glsl_uint_type(), "rt.gs_x");
+      gs_y = nir_local_variable_create(b->impl, glsl_uint_type(), "rt.gs_y");
+      gs_z = nir_local_variable_create(b->impl, glsl_uint_type(), "rt.gs_z");
+      nir_store_var(b, gs_x, nir_umod(b, tid, gs_w), 0x1);
+      nir_store_var(b, gs_y, nir_umod(b, init_qy, gs_h), 0x1);
+      nir_store_var(b, gs_z, nir_udiv(b, init_qy, gs_h), 0x1);
+
+      nir_push_loop(b);
+      nir_def *cx = nir_load_var(b, gs_x);
+      nir_def *cy = nir_load_var(b, gs_y);
+      nir_def *cz = nir_load_var(b, gs_z);
+      nir_break_if(b, nir_uge(b, cz, gs_d));
+      nir_store_var(b, compiler.state.launch_id_var,
+                    nir_vec3(b, cx, cy, cz), 0x7);
+   } else {
+      /* A launch is dispatched in whole workgroups, so the trailing workgroup
+       * of a width that is not a multiple of the workgroup size runs
+       * invocations the application never asked for.  Retire them before
+       * anything else. */
+      nir_def *launch_id = nir_load_ray_launch_id(b);
+      nir_def *launch_size = nir_load_ray_launch_size(b);
+      nir_def *oob = nir_ige(b, nir_channel(b, launch_id, 0),
+                             nir_channel(b, launch_size, 0));
+      oob = nir_ior(b, oob,
+                    nir_ige(b, nir_channel(b, launch_id, 1),
+                            nir_channel(b, launch_size, 1)));
+      oob = nir_ior(b, oob,
+                    nir_ige(b, nir_channel(b, launch_id, 2),
+                            nir_channel(b, launch_size, 2)));
+
+      nir_push_if(b, oob);
+      nir_jump(b, nir_jump_return);
+      nir_pop_if(b, NULL);
+   }
 
    nir_store_var(b, compiler.state.stack_ptr,
                  nir_load_ray_tracing_stack_base_lvp(b), 0x1);
@@ -4054,6 +4216,17 @@ hk_compile_rt_kernel(
          hk_call_ray_tracing_stage(b, &compiler, stage, false);
          nir_pop_if(b, NULL);
       }
+   }
+
+   if (compiler.global_stack) {
+      nir_def *nx = nir_iadd(b, nir_load_var(b, gs_x), gs_stride);
+      nir_def *x_carry = nir_udiv(b, nx, gs_w);
+      nir_store_var(b, gs_x, nir_umod(b, nx, gs_w), 0x1);
+      nir_def *ny = nir_iadd(b, nir_load_var(b, gs_y), x_carry);
+      nir_def *y_carry = nir_udiv(b, ny, gs_h);
+      nir_store_var(b, gs_y, nir_umod(b, ny, gs_h), 0x1);
+      nir_store_var(b, gs_z, nir_iadd(b, nir_load_var(b, gs_z), y_carry), 0x1);
+      nir_pop_loop(b, NULL);
    }
 
    nir_shader_instructions_pass(b->shader, hk_lower_ray_tracing_instr,
@@ -4135,6 +4308,13 @@ hk_compile_rt_kernel(
             nir_intrinsic_load_ray_tracing_stack_base_lvp,
             b->shader->scratch_size);
    b->shader->scratch_size = total_scratch;
+
+   if (compiler.global_stack && total_scratch > 0) {
+      const uint32_t stride = ALIGN_POT(total_scratch, 16u);
+      hk_rt_lower_scratch_to_global(b->shader, stride);
+      pipeline->global_stack_stride =
+         MAX2(pipeline->global_stack_stride, stride);
+   }
 
    pipeline->stack_sizes.raygen =
       MAX2(pipeline->stack_sizes.raygen, compiler.sizes.raygen);
@@ -4500,6 +4680,8 @@ hk_rt_binary_serialize(struct hk_device *dev,
             return false;
       }
    }
+   if (pipeline->global_stack_stride)
+      blob_write_uint32(blob, pipeline->global_stack_stride);
    return !blob->out_of_memory;
 }
 
@@ -4827,6 +5009,8 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
          }
       }
    }
+   if (!blob.overrun && blob.current < blob.end)
+      pipeline->global_stack_stride = blob_read_uint32(&blob);
    result =
       blob.overrun || blob.current != blob.end ? VK_ERROR_UNKNOWN : VK_SUCCESS;
 done:

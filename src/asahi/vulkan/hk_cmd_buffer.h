@@ -328,6 +328,10 @@ struct hk_root_descriptor_table {
           * ordinary compute dispatch; the ray-tracing megakernel is the only
           * shader that loads it. */
          uint64_t trace_rays_addr;
+
+         /* Device address of the per-thread global RT stack BO when a G18G
+          * ray-tracing pipeline's call stack exceeds the compute TPS budget. */
+         uint64_t rt_stack_addr;
       } cs;
    };
 
@@ -6163,7 +6167,8 @@ void hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
 
 void hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd,
                           struct hk_api_shader *shader, uint64_t record_addr,
-                          uint64_t group_count_addr, struct agx_grid grid);
+                          uint64_t rt_stack_addr, uint64_t group_count_addr,
+                          struct agx_grid grid);
 
 void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
                                uint32_t invocations_x, uint32_t invocations_y,

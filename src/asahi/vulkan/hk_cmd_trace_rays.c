@@ -83,6 +83,37 @@ hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
    return pipeline;
 }
 
+static uint64_t
+hk_rt_global_stack_addr(struct hk_cmd_buffer *cmd,
+                        const struct hk_ray_tracing_pipeline *pipeline)
+{
+   if (!pipeline->global_stack_stride)
+      return 0;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const size_t needed =
+      (size_t)HK_G18G_RT_GLOBAL_STACK_SLOTS * pipeline->global_stack_stride;
+   simple_mtx_lock(&dev->rt_global_stack.lock);
+   if (!dev->rt_global_stack.bo || dev->rt_global_stack.bo->size < needed) {
+      struct agx_bo *bo = agx_bo_create(
+         &dev->dev, ALIGN_POT(needed, AIL_PAGESIZE), AIL_PAGESIZE,
+         AGX_BO_WRITEBACK, "RT global stack");
+      if (!bo) {
+         simple_mtx_unlock(&dev->rt_global_stack.lock);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return 0;
+      }
+      if (dev->rt_global_stack.bo)
+         agx_bo_unreference(&dev->dev, dev->rt_global_stack.bo);
+      dev->rt_global_stack.bo = bo;
+   }
+   struct agx_bo *bo = dev->rt_global_stack.bo;
+   hk_cmd_buffer_retain_bo(cmd, bo);
+   const uint64_t addr = bo->va->addr;
+   simple_mtx_unlock(&dev->rt_global_stack.lock);
+   return addr;
+}
+
 /* The one kernel a trace dispatches without a GPU-side selection: the
  * megakernel, or the only per-raygen kernel of a G17P/M5 pipeline. */
 static struct hk_api_shader *
@@ -127,7 +158,7 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    for (uint32_t k = 0; k < count && ok; ++k) {
       cmd->m5_rt_capture = (uint8_t *)templates.cpu + T * k;
       cmd->m5_rt_captured = false;
-      hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr,
+      hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr, 0,
                            groups.gpu, agx_3d(1, 1, 1));
       ok = cmd->m5_rt_captured;
    }
@@ -219,7 +250,7 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
       const uint64_t group_count_addr =
          groups_addr + k * sizeof(VkDispatchIndirectCommand);
 
-      hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr,
+      hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr, 0,
                            group_count_addr,
                            agx_grid_indirect(group_count_addr));
    }
@@ -261,8 +292,21 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
       return;
    }
 
+   const uint64_t rt_stack_addr = hk_rt_global_stack_addr(cmd, pipeline);
+   if (pipeline->global_stack_stride && !rt_stack_addr)
+      return;
+
    uint32_t groups[3];
-   hk_rt_launch_group_count(width, height, depth, groups);
+   if (pipeline->global_stack_stride) {
+      const uint64_t total_rays = (uint64_t)width * height * depth;
+      const uint64_t needed_groups =
+         DIV_ROUND_UP(total_rays, HK_RT_WORKGROUP_SIZE_X);
+      groups[0] = (uint32_t)MIN2(needed_groups, HK_G18G_RT_GLOBAL_STACK_GROUPS);
+      groups[1] = 1;
+      groups[2] = 1;
+   } else {
+      hk_rt_launch_group_count(width, height, depth, groups);
+   }
 
    const VkDispatchIndirectCommand group_count = {
       .x = groups[0],
@@ -277,7 +321,7 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
    /* hk_cmd_dispatch_rays() takes the same grid every API dispatch takes:
     * threadgroups, which the compute path multiplies by the workgroup size. */
    hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr,
-                        group_count_addr,
+                        rt_stack_addr, group_count_addr,
                         agx_3d(groups[0], groups[1], groups[2]));
 }
 
@@ -299,6 +343,10 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
       return;
    }
 
+   const uint64_t rt_stack_addr = hk_rt_global_stack_addr(cmd, pipeline);
+   if (pipeline->global_stack_stride && !rt_stack_addr)
+      return;
+
    const uint64_t group_count_addr =
       hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8).gpu;
    if (!group_count_addr)
@@ -308,7 +356,23 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
                                     record_dims_addr, group_count_addr,
                                     dims_addr, HK_RT_WORKGROUP_SIZE_X_LOG2);
 
-   hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr,
+   if (pipeline->global_stack_stride) {
+      const VkDispatchIndirectCommand fixed_groups = {
+         .x = HK_G18G_RT_GLOBAL_STACK_GROUPS,
+         .y = 1,
+         .z = 1,
+      };
+      const uint64_t fixed_group_count_addr =
+         hk_pool_upload(cmd, &fixed_groups, sizeof(fixed_groups), 8);
+      if (!fixed_group_count_addr)
+         return;
+      hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr,
+                           rt_stack_addr, fixed_group_count_addr,
+                           agx_3d(HK_G18G_RT_GLOBAL_STACK_GROUPS, 1, 1));
+      return;
+   }
+
+   hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr, 0,
                         group_count_addr, agx_grid_indirect(group_count_addr));
 }
 
