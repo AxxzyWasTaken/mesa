@@ -267,6 +267,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
       queue->drm.timeline_value = next_point;
       queue->drm.empty_wait_folded_point = queue->drm.empty_wait_point;
+      p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
    }
 
    if (submit->signal_count > 0 && !pure_gpu_internal)
@@ -1021,10 +1022,16 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
           sync_cap);
 
    struct drm_asahi_sync *chunk_signal = (void *)(uintptr_t)out_syncs;
-   if (chunk_timelines)
+   if (chunk_timelines) {
+      const bool aurora_progress_anchor =
+         agx_aurora_v2_has_progress_timeline(&dev->dev) && !queue->sib.used;
       assert(submit->out_sync_count == 1 &&
-             chunk_signal->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ &&
+             (chunk_signal->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ ||
+              (aurora_progress_anchor &&
+               chunk_signal->sync_type ==
+                  DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE)) &&
              chunk_signal->handle == queue->drm.syncobj);
+   }
 
    while (commands_remaining) {
       bool first = commands_remaining == command_count;
@@ -2225,14 +2232,23 @@ static bool
 hk_queue_query_done(struct hk_device *dev, struct hk_queue *queue,
                     struct hk_queue_done_cache *cache, uint64_t *done_out)
 {
+   const uint64_t signalled = p_atomic_read(&queue->drm.signalled_value);
    if (cache && cache->valid) {
-      *done_out = MAX2(cache->point, p_atomic_read(&queue->drm.signalled_value));
+      *done_out = MAX2(cache->point, signalled);
       return true;
    }
 
    uint64_t done = 0;
-   if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) != 0)
+   const uint32_t qid = p_atomic_read(&queue->drm.id);
+   const bool use_progress =
+      qid != UINT32_MAX && !queue->sib.used &&
+      p_atomic_read(&queue->drm.non_kick_timeline_point) <= signalled;
+   if (use_progress &&
+       agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &done)) {
+      done = MAX2(done, signalled);
+   } else if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) != 0) {
       return false;
+   }
 
    hk_queue_note_signalled(queue, done);
    if (cache) {
@@ -2987,9 +3003,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                       submit->signals[i].signal_value);
    }
 
-   /* Signal progress on the queue itself */
+   /* Signal progress on the queue itself. On Aurora with progress-page
+    * timeline support, tag the queue's own timeline anchor as cumulative so
+    * every KICK (including signal_count == 0) advances completed_timeline. */
+   const bool aurora_progress_anchor =
+      agx_aurora_v2_has_progress_timeline(&dev->dev) && !queue->sib.used;
    syncs[wait_count + kernel_signal_count] = (struct drm_asahi_sync){
-      .sync_type = kernel_cumulative
+      .sync_type = (kernel_cumulative || aurora_progress_anchor)
          ? DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE
          : DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
       .handle = queue->drm.syncobj,
@@ -4272,11 +4292,8 @@ hk_pack_obs_retire(struct hk_device *dev, struct hk_queue *queue)
    }
    if (need_query && queue->drm.syncobj) {
       uint64_t pt = 0;
-      if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &pt, 1) == 0 &&
-          pt > signalled) {
-         hk_queue_note_signalled(queue, pt);
+      if (hk_queue_query_done(dev, queue, NULL, &pt) && pt > signalled)
          signalled = p_atomic_read(&queue->drm.signalled_value);
-      }
    }
 
    const uint64_t sig_point = p_atomic_read(&queue->drm.signalled_ns_point);

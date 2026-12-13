@@ -160,6 +160,34 @@ agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error)
    return true;
 }
 
+bool
+agx_aurora_v2_has_progress_timeline(const struct agx_device *dev)
+{
+   return dev->aurora_v2 &&
+          (dev->aurora_v2->info.feat_compat &
+           DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE);
+}
+
+bool
+agx_aurora_v2_queue_completed_timeline(struct agx_device *dev,
+                                       uint32_t queue_id, uint64_t *done_out)
+{
+   struct agx_aurora_v2_state *st = dev->aurora_v2;
+   if (!st || !(st->info.feat_compat & DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE))
+      return false;
+
+   simple_mtx_lock(&st->queues_lock);
+   struct agx_aurora_v2_queue *q = agx_aurora_v2_find_queue_locked(st, queue_id);
+   bool ok = false;
+   if (q && q->progress) {
+      *done_out =
+         __atomic_load_n(&q->progress->completed_timeline, __ATOMIC_ACQUIRE);
+      ok = true;
+   }
+   simple_mtx_unlock(&st->queues_lock);
+   return ok;
+}
+
 static ssize_t
 agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
 {
@@ -192,7 +220,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    p->vm_start = info.vm_start;
    p->vm_end = info.vm_end;
    p->vm_kernel_min_size = info.vm_kernel_min_size;
-   p->max_commands_per_submission = 64;
+   p->max_commands_per_submission =
+      (info.max_submit_ring_bytes >= 262144u) ? 256 : 64;
    p->max_attachments = 16;
    p->command_timestamp_frequency_hz = info.timestamp_freq_hz;
    p->usc_generation = (info.gpu_generation >= 15) ? 3 : 2;
@@ -626,12 +655,15 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       if (sz >= offsetof(struct drm_asahi_queue_create, compute_timeout_ms) +
                    sizeof(in->compute_timeout_ms))
          timeout_ms = in->compute_timeout_ms;
+      uint32_t ring_bytes = st->info.default_submit_ring_bytes;
+      if (st->info.max_submit_ring_bytes >= 262144u)
+         ring_bytes = MAX2(ring_bytes, 262144u);
       struct drm_aurora_queue_create v2 = {
          .vm_id = in->vm_id,
          .priority = MIN2(in->priority, DRM_AURORA_PRIORITY_REALTIME),
          .compute_timeout_ms = timeout_ms,
          .usc_exec_base = in->usc_exec_base,
-         .ring_bytes = st->info.default_submit_ring_bytes,
+         .ring_bytes = ring_bytes,
       };
       if (sz >= offsetof(struct drm_asahi_queue_create, render_scs_layout) +
                    sizeof(in->render_scs_layout)) {

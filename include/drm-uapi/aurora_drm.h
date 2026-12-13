@@ -140,6 +140,10 @@ enum drm_aurora_cap_flags {
  * earlier compute commands of this queue (1 for the immediately preceding
  * compute, 2 for the penultimate compute, 0 for none). A count past the
  * start of the queue waits for none. Without this bit, only 0 and 1 are taken.
+ *
+ * DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: drm_aurora_queue_progress.completed_timeline
+ * holds the highest completed cumulative timeline point on this queue, stored
+ * with release semantics after retirement timestamps and VM status updates.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -159,6 +163,7 @@ enum drm_aurora_feat_compat_flags {
 	/* Bits 15..16 reserved for EXACT_RENDER_PRIOR / COMPUTE_ATTACHMENTS. */
 	DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS		= 1ULL << 17,
 	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
+	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
 };
 
 enum drm_aurora_sched_tier {
@@ -375,6 +380,13 @@ enum drm_aurora_queue_priority {
 struct drm_aurora_queue_progress {
 	__u32 ring_cons;		/* Kernel consumer byte offset in submit ring */
 	__u32 pad;
+	/*
+	 * With DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: highest completed
+	 * cumulative timeline point on this queue (0 before any completes),
+	 * stored with release semantics after retirement timestamps and VM
+	 * status updates.
+	 */
+	__u64 completed_timeline;
 };
 
 struct drm_aurora_queue_create {

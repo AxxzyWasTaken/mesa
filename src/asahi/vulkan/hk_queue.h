@@ -98,6 +98,12 @@ struct hk_queue {
        * empty submission that also signalled outputs. */
       uint64_t empty_wait_folded_point;
 
+      /* Highest queue->drm.syncobj timeline point installed outside a primary
+       * queue KICK (e.g. queue_submit_empty transfer or sibling kernel queue);
+       * while signalled_value < non_kick_timeline_point, timeline queries fall
+       * back to drmSyncobjQuery instead of the queue progress page. */
+      uint64_t non_kick_timeline_point;
+
       /* Latest empty_wait_syncobj point transferred from an unsignalled wait
        * not proven pure device-internal GPU-submitted; 0 once complete. */
       uint64_t empty_wait_external_point;

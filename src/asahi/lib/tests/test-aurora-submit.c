@@ -2082,6 +2082,52 @@ test_exact_compute_prior(void)
    }
 }
 
+static void
+test_progress_timeline_and_large_ring(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+
+   /* Without the feature bit, completed_timeline query returns false. */
+   uint64_t done = 99;
+   progress.completed_timeline = 42;
+   assert(!agx_aurora_v2_has_progress_timeline(&dev));
+   assert(!agx_aurora_v2_queue_completed_timeline(&dev, 7, &done));
+
+   /* With the feature bit, reads completed_timeline from the RO progress page. */
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE;
+   assert(agx_aurora_v2_has_progress_timeline(&dev));
+   assert(agx_aurora_v2_queue_completed_timeline(&dev, 7, &done));
+   assert(done == 42);
+   /* Unknown queue id returns false. */
+   assert(!agx_aurora_v2_queue_completed_timeline(&dev, 999, &done));
+
+   /* get_params raises max_commands_per_submission to 256 when ring >= 256 KiB. */
+   m.info.size = sizeof(m.info);
+   m.info.gpu_generation = 17;
+   m.info.gpu_variant = 'C';
+   m.info.hal_generation = 300;
+   m.info.default_submit_ring_bytes = 65536;
+   m.info.max_submit_ring_bytes = 4u * 1024 * 1024;
+   struct drm_asahi_params_global params;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.max_commands_per_submission == 256);
+
+   /* QUEUE_CREATE requests 256 KiB ring when max_submit_ring_bytes allows it. */
+   struct drm_aurora_queue_create out = {0};
+   dev.aurora_v2->ioctl_fn = capture_create;
+   dev.aurora_v2->ioctl_user = &out;
+   struct drm_asahi_queue_create in = {.vm_id = 7};
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &in) == -1);
+   assert(errno == ENOSPC && out.ring_bytes == 262144u);
+
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -2118,6 +2164,7 @@ main(void)
    test_render_prior();
    test_kick_no_query_access_flag();
    test_exact_compute_prior();
+   test_progress_timeline_and_large_ring();
    printf("ok\n");
    return 0;
 }
