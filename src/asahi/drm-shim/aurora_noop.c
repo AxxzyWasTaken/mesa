@@ -72,6 +72,7 @@ struct aurora_shim_queue {
    bool used, graph;
    struct shim_fd *owner;
    uint32_t id, vm_id, ring_bytes, cons;
+   uint64_t completed_timeline;
    struct shim_bo *ring, *progress;
 };
 
@@ -800,13 +801,18 @@ aurora_ioctl_kick(int fd, unsigned long request, void *arg)
    if (aurora_wrong(request, DRM_IOCTL_AURORA_KICK, "KICK"))
       return -1;
    struct drm_aurora_kick *k = arg;
+   uint64_t valid_flags = (aurora.feat & DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
+                             ? DRM_AURORA_KICK_NO_QUERY_ACCESS
+                             : 0;
    uint64_t total = (uint64_t)k->in_sync_count + k->out_sync_count;
-   if (k->flags || total > AURORA_MAX_KICK_SYNCS || (total && !k->syncs_ptr))
+   if ((k->flags & ~valid_flags) || total > AURORA_MAX_KICK_SYNCS ||
+       (total && !k->syncs_ptr))
       return aurora_refuse(EINVAL, "KICK flags %#" PRIx64 " syncs %" PRIu64,
                            k->flags, total);
 
    const struct drm_aurora_sync *syncs = (const void *)(uintptr_t)k->syncs_ptr;
    bool cumulative = false;
+   uint64_t cumulative_point = 0;
    for (uint32_t i = 0; i < total; i++) {
       const struct drm_aurora_sync *s = &syncs[i];
       bool in = i < k->in_sync_count;
@@ -821,6 +827,7 @@ aurora_ioctl_kick(int fd, unsigned long request, void *arg)
       case DRM_AURORA_SYNC_TIMELINE_CUMULATIVE:
          ok = !in && s->timeline_value && !cumulative;
          cumulative = true;
+         cumulative_point = s->timeline_value;
          break;
       default:
          ok = false;
@@ -894,7 +901,14 @@ aurora_ioctl_kick(int fd, unsigned long request, void *arg)
       aurora.packets++;
    }
    free(pkt);
-   struct drm_aurora_queue_progress progress = {.ring_cons = q->cons};
+   if (!ret && cumulative &&
+       (aurora.feat & DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE) &&
+       cumulative_point > q->completed_timeline)
+      q->completed_timeline = cumulative_point;
+   struct drm_aurora_queue_progress progress = {
+      .ring_cons = q->cons,
+      .completed_timeline = q->completed_timeline,
+   };
    pwrite(shim_device.mem_fd, &progress, sizeof(progress), q->progress->mem_addr);
    aurora.kicks++;
    simple_mtx_unlock(&aurora.lock);

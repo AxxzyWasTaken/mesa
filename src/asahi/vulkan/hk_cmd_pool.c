@@ -1085,9 +1085,16 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
       reached = MAX2(reached, *cached_done);
    } else if (reached < query_point) {
       uint64_t queried = 0;
-      if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &queried, 1) == 0) {
+      const uint32_t qid = p_atomic_read(&queue->drm.id);
+      const bool use_progress =
+         qid != UINT32_MAX && !queue->sib.used &&
+         p_atomic_read(&queue->drm.non_kick_timeline_point) <= reached;
+      if ((use_progress &&
+           agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &queried)) ||
+          drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &queried, 1) == 0) {
+         queried = MAX2(queried, reached);
          hk_queue_note_signalled(queue, queried);
-         reached = MAX2(reached, queried);
+         reached = queried;
          if (cached_queue == queue && cached_valid && cached_done) {
             *cached_done = reached;
             *cached_valid = true;
