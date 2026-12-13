@@ -3051,10 +3051,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * app_dispatch_end and keeps the preceding ordering record in place), so
     * independent launches within one build phase run side by side as well.
     * Unlike G17P (which emits a grid-helper launch ahead of indirect dispatches
-    * and keeps the barrier on indirect launches inside a build), M5 indirect
-    * launches are single hardware records whose argument buffers are written
-    * before the preceding phase barrier, consistent with M5 indirect
-    * application dispatches. Explicit API barriers and ray-tracing pipelines
+    * and batches a build's indirect launches like an application's, through
+    * pending_indirect), M5 indirect launches are single hardware records whose
+    * argument buffers are written before the preceding phase barrier,
+    * consistent with M5 indirect application dispatches. Explicit API barriers and ray-tracing pipelines
     * still force a full CDM barrier. */
    const bool overlap_meta =
       cmd->state.meta_overlap && !internal &&
@@ -3555,13 +3555,15 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    /* Indirect-local launches consume grid.ptr directly without a helper and
-    * need no helper batching. */
+    * need no helper batching. An acceleration-structure build orders every
+    * launch that depends on another with a pipeline barrier, which flushes
+    * the batch, so its indirect-global launches batch like an application's
+    * (one step of several builds: node encoding, refit levels). */
    const bool batch_indirect =
       indirect && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
       hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
-      !cmd->in_meta && !internal_graphics &&
-      !cmd->state.as_build_recording && !cmd->m5_rt_capture &&
-      !HK_PERF(dev, FULLCDMBARRIER);
+      (!cmd->in_meta || cmd->state.as_build_recording) && !internal_graphics &&
+      !cmd->m5_rt_capture && !HK_PERF(dev, FULLCDMBARRIER);
    if (unlikely(cs->pending_indirect.size) &&
        (!batch_indirect ||
         util_dynarray_num_elements(&cs->pending_indirect,
@@ -6852,7 +6854,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       grid = agx_grid_indirect(patched);
    }
 
-   const bool indirect_batch_acquire = agx_is_indirect(grid) && !cmd->in_meta;
+   /* Keep a batch of indirect launches open (hk_dispatch_g17p_native()). */
+   const bool indirect_batch_acquire =
+      agx_is_indirect(grid) && (!cmd->in_meta || cmd->state.as_build_recording);
    if (indirect_batch_acquire)
       cmd->state.pending_indirect_recording = true;
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
