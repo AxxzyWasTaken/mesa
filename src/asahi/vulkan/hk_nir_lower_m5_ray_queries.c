@@ -1953,8 +1953,38 @@ struct m5_rq_usage {
    bool proceed_observable;
    bool all_proceeds_ignore_aabb;
    bool all_inits_eager;
+   bool all_inits_skip_aabbs;
    unsigned num_inits;
 };
+
+static bool
+m5_flags_guarantee_skip_aabbs(nir_scalar s, unsigned depth)
+{
+   if (depth > 8 || !s.def || s.def->bit_size != 32 ||
+       s.comp >= s.def->num_components)
+      return false;
+   s = nir_scalar_chase_movs(s);
+   if (!s.def || s.def->bit_size != 32 || s.comp >= s.def->num_components)
+      return false;
+   if (nir_scalar_is_const(s))
+      return (nir_scalar_as_uint(s) & SpvRayFlagsSkipAABBsKHRMask) != 0;
+   if (!nir_scalar_is_alu(s))
+      return false;
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_ior) {
+      return m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 0),
+                                           depth + 1) ||
+             m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 1),
+                                           depth + 1);
+   }
+   if (op == nir_op_bcsel) {
+      return m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 1),
+                                           depth + 1) &&
+             m5_flags_guarantee_skip_aabbs(nir_scalar_chase_alu_src(s, 2),
+                                           depth + 1);
+   }
+   return false;
+}
 
 static struct m5_rq_usage
 analyze_query_usage(nir_shader *shader, nir_variable *var);
@@ -1965,8 +1995,10 @@ m5_site_from_usage(const struct m5_rq_usage *u)
    struct m5_rq_site s = {0};
    s.needs_candidates =
       u->uses_confirm || u->uses_generate || u->uses_cand_load || u->proceed_observable;
+   const bool skip_aabbs = u->num_inits > 0 && u->all_inits_skip_aabbs;
    s.needs_aabb = s.needs_candidates &&
-      (u->uses_generate || u->uses_cand_aabb_opaque || !u->all_proceeds_ignore_aabb);
+      (u->uses_generate || u->uses_cand_aabb_opaque ||
+       (!u->all_proceeds_ignore_aabb && !skip_aabbs));
    s.committed_c0_full = u->uses_comm_c0_full;
    /* Stage-B may suspend a ray with no candidate at all, and the resume writes
     * closest.t back as the ray maximum: without the committed t it would admit
@@ -2649,6 +2681,7 @@ analyze_query_usage(nir_shader *shader, nir_variable *var)
    struct m5_rq_usage u = {
       .all_proceeds_ignore_aabb = true,
       .all_inits_eager = true,
+      .all_inits_skip_aabbs = true,
    };
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
@@ -2666,6 +2699,9 @@ analyze_query_usage(nir_shader *shader, nir_variable *var)
                u.num_inits++;
                if (!init_immediately_followed_by_proceed(intr, var))
                   u.all_inits_eager = false;
+               if (deref->deref_type != nir_deref_type_var ||
+                   !m5_flags_guarantee_skip_aabbs(nir_get_scalar(intr->src[2].ssa, 0), 0))
+                  u.all_inits_skip_aabbs = false;
                break;
             case nir_intrinsic_rq_confirm_intersection:
                u.uses_confirm = true;
