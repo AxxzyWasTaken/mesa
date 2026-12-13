@@ -98,6 +98,9 @@ struct fake_bo {
 };
 
 static uint64_t next_fake_va = 0x8000100000ULL;
+static unsigned bo_create_count;
+static size_t bo_create_bytes;
+static unsigned bo_live_count;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
                                     unsigned align, enum agx_bo_flags flags,
@@ -108,6 +111,9 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
 {
    (void)align;
    (void)label;
+   bo_create_count++;
+   bo_create_bytes += size;
+   bo_live_count++;
    struct fake_bo *fb = calloc(1, sizeof(*fb));
    assert(fb);
    fb->storage = calloc(1, size);
@@ -133,6 +139,8 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (!bo)
       return;
    if (--bo->refcnt == 0) {
+      assert(bo_live_count > 0);
+      bo_live_count--;
       struct fake_bo *fb = (struct fake_bo *)bo;
       free(fb->storage);
       free(fb);
@@ -724,6 +732,128 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
    printf("PASS test_g18g_cached_cmd_memory_and_uploaders\n");
 }
 
+/* 8. AGX2 (G13/G14) write-combined slab-span sub-allocation (#2647):
+ *    Small recordings share 16 KiB spans from WC slabs (MAIN without
+ *    AGX_BO_WRITEBACK, USC with AGX_BO_LOW_VA only) with zero cache flushes,
+ *    while >16 KiB allocations still take full 128 KiB BOs and HK_CMD_BO_ROOT
+ *    retains AGX_BO_WRITEBACK when slabs are uncached. */
+static void
+test_agx2_wc_cmd_spans_for_chip(enum agx_chip chip)
+{
+   struct fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = chip;
+   f.dev.dev.chip = chip;
+   assert(!hk_g17p_cached_cmd_memory(&f.dev.dev));
+
+   const unsigned live_before = bo_live_count;
+   bo_create_count = 0;
+   bo_create_bytes = 0;
+
+   struct hk_cmd_buffer cmds[16];
+   memset(cmds, 0, sizeof(cmds));
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      cmds[i].vk.base.device = &f.dev.vk;
+      cmds[i].vk.pool = &f.pool.vk;
+      list_inithead(&cmds[i].uploader.main.bos);
+      list_inithead(&cmds[i].uploader.usc.bos);
+      list_inithead(&cmds[i].uploader.root.bos);
+      list_inithead(&cmds[i].vdm_allocations);
+      list_inithead(&cmds[i].control_streams);
+
+      struct agx_ptr pm = hk_pool_alloc(&cmds[i], 512, 16);
+      struct agx_ptr pu = hk_pool_usc_alloc(&cmds[i], 512, 16);
+      assert(pm.cpu && pm.gpu);
+      assert(pu.cpu && pu.gpu);
+
+      struct hk_cmd_bo *mbo = cmds[i].uploader.main.current_bo;
+      struct hk_cmd_bo *ubo = cmds[i].uploader.usc.current_bo;
+      assert(mbo && mbo->span != NULL && mbo->size == HK_CMD_SPAN_SIZE);
+      assert(ubo && ubo->span != NULL && ubo->size == HK_CMD_SPAN_SIZE);
+      assert((mbo->bo->flags & (AGX_BO_WRITEBACK | AGX_BO_LOW_VA)) == 0);
+      assert((ubo->bo->flags & AGX_BO_WRITEBACK) == 0);
+      assert((ubo->bo->flags & AGX_BO_LOW_VA) != 0);
+      assert(!cmds[i].uploader.main.cpu_cached);
+      assert(!cmds[i].uploader.usc.cpu_cached);
+
+      reset_flushes();
+      assert(!hk_cmd_buffer_publish_cached_uploads(&cmds[i]));
+      assert(flush_count == 0 && fence_count == 0);
+   }
+
+   /* 16 MAIN + 16 USC spans pack into 2 slabs per class (128 KiB + 256 KiB):
+    * 4 BOs / 768 KiB total instead of 32 whole 128 KiB BOs (4 MiB). */
+   assert(bo_create_count == 4);
+   assert(bo_create_bytes == 2 * (HK_CMD_BO_SIZE + 2 * HK_CMD_BO_SIZE));
+
+   /* First 8 spans share slab #1 with distinct 16 KiB-aligned GPU addresses. */
+   struct agx_bo *first_main_slab = cmds[0].uploader.main.current_bo->bo;
+   struct agx_bo *first_usc_slab = cmds[0].uploader.usc.current_bo->bo;
+   for (unsigned i = 1; i < 8; ++i) {
+      assert(cmds[i].uploader.main.current_bo->bo == first_main_slab);
+      assert(cmds[i].uploader.usc.current_bo->bo == first_usc_slab);
+      assert((cmds[i].uploader.main.current_bo->addr & (HK_CMD_SPAN_SIZE - 1)) == 0);
+      assert(cmds[i].uploader.main.current_bo->addr !=
+             cmds[i - 1].uploader.main.current_bo->addr);
+   }
+
+   /* Overflowing a 16 KiB span rolls over to a full 128 KiB WC BO. */
+   struct agx_ptr overflow = hk_pool_alloc(&cmds[0], 20000, 16);
+   assert(overflow.cpu && overflow.gpu);
+   struct hk_cmd_bo *ov_bo = cmds[0].uploader.main.current_bo;
+   assert(ov_bo && ov_bo->span == NULL && ov_bo->size == HK_CMD_BO_SIZE);
+   assert((ov_bo->bo->flags & AGX_BO_WRITEBACK) == 0);
+
+   /* Return all recordings to pool and verify zero-alloc span reuse. */
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[i].uploader.main.bos);
+      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[i].uploader.usc.bos);
+   }
+   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f.pool.num_free_spans[HK_CMD_BO_USC][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f.pool.num_free_bos[HK_CMD_BO_MAIN] == 1);
+
+   /* First allocation > 16 KiB on an empty uploader takes a full 128 KiB BO. */
+   struct agx_ptr big = hk_pool_alloc(&f.cmd, 20000, 16);
+   assert(big.cpu && f.cmd.uploader.main.current_bo->span == NULL);
+   assert(f.cmd.uploader.main.current_bo->size == HK_CMD_BO_SIZE);
+
+   /* Recycled spans satisfy new small recordings with zero new BOs. */
+   const unsigned creates_before_reuse = bo_create_count;
+   memset(&cmds[0].uploader, 0, sizeof(cmds[0].uploader));
+   list_inithead(&cmds[0].uploader.main.bos);
+   list_inithead(&cmds[0].uploader.usc.bos);
+   list_inithead(&cmds[0].uploader.root.bos);
+   assert(hk_pool_alloc(&cmds[0], 256, 16).cpu);
+   assert(hk_pool_usc_alloc(&cmds[0], 256, 16).cpu);
+   assert(bo_create_count == creates_before_reuse);
+   assert(cmds[0].uploader.main.current_bo->span != NULL);
+   assert(cmds[0].uploader.usc.current_bo->span != NULL);
+   hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[0].uploader.main.bos);
+   hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[0].uploader.usc.bos);
+
+   /* HK_CMD_BO_ROOT always requires AGX_BO_WRITEBACK and must not sub-allocate
+    * from an uncached HK_CMD_SLAB_MAIN slab. */
+   bool root_cached = false;
+   struct agx_ptr pr = hk_pool_alloc_from_cached(
+      &f.cmd, &f.cmd.uploader.root, 256, 16, HK_CMD_BO_ROOT, &root_cached);
+   assert(pr.cpu && pr.gpu && root_cached);
+   struct hk_cmd_bo *rbo = f.cmd.uploader.root.current_bo;
+   assert(rbo && rbo->span == NULL && rbo->size == HK_CMD_BO_SIZE);
+   assert((rbo->bo->flags & AGX_BO_WRITEBACK) != 0);
+
+   fixture_fini(&f);
+   assert(bo_live_count == live_before);
+}
+
+static void
+test_agx2_wc_cmd_spans(void)
+{
+   test_agx2_wc_cmd_spans_for_chip(AGX_CHIP_G13G);
+   test_agx2_wc_cmd_spans_for_chip(AGX_CHIP_G14G);
+   printf("PASS test_agx2_wc_cmd_spans\n");
+}
+
 int
 main(void)
 {
@@ -734,5 +864,6 @@ main(void)
    test_root_bo_small_hole_deferred_bounds();
    test_stack_vdm_jump_marks_patch_bo_linked();
    test_g18g_cached_cmd_memory_and_uploaders();
+   test_agx2_wc_cmd_spans();
    return 0;
 }

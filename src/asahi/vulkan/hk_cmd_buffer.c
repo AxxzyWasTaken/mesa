@@ -860,7 +860,7 @@ hk_cmd_buffer_alloc_bo(struct hk_cmd_buffer *cmd,
                             : HK_CMD_SPAN_SIZE;
    VkResult result =
       !uploader->map && size <= span && list_is_empty(&pool->free_bos[type]) &&
-            hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)
+            hk_cmd_bo_can_suballoc_span(&hk_cmd_buffer_device(cmd)->dev, type)
          ? hk_cmd_pool_alloc_bo_span(pool, type, span, bo_out)
          : hk_cmd_pool_alloc_bo(pool, type, bo_out);
    if (result != VK_SUCCESS)
