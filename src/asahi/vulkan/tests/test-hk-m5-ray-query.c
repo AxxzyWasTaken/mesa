@@ -1356,6 +1356,71 @@ check_shared_sw_array(bool single_proceed)
    return true;
 }
 
+static bool
+check_g18g_gfx_short_stack(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "m5_rq_g18g_short_stack");
+   nir_variable *rq = nir_local_variable_create(b.impl,
+                                                glsl_uint_type(), "rq");
+   rq->data.ray_query = 1;
+   nir_def *q = &nir_build_deref_var(&b, rq)->def;
+   nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+   init(&b, q, as);
+
+   nir_variable *res = nir_local_variable_create(b.impl, glsl_float_type(), "res");
+   nir_store_var(&b, res, nir_imm_float(&b, 0.0f), 0x1);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+      nir_def *t = nir_rq_load(&b, 1, 32, q, .committed = false,
+                               .ray_query_value = nir_ray_query_value_intersection_t);
+      nir_store_var(&b, res, t, 0x1);
+      nir_rq_confirm_intersection(&b, q);
+   }
+   nir_pop_loop(&b, loop);
+   nir_def *ct = nir_rq_load(&b, 1, 32, q, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_t);
+   nir_store_global(&b, nir_fadd(&b, nir_load_var(&b, res), ct),
+                    nir_imm_int64(&b, 0x200000000ull),
+                    .align_mul = 4, .write_mask = 0x1);
+   nir_validate_shader(b.shader, "g18g short stack built");
+
+   CHECK(hk_nir_lower_m5_ray_queries_ex(b.shader, NULL, true));
+   nir_validate_shader(b.shader, "g18g short stack lowered");
+
+   bool saw_short_stack = false;
+   nir_foreach_function_temp_variable(v, b.impl) {
+      if (v->name && strstr(v->name, "_stack") &&
+          glsl_type_is_array(v->type) && glsl_get_length(v->type) == 8) {
+         saw_short_stack = true;
+      }
+   }
+   CHECK(saw_short_stack);
+
+   b.shader->info.ray_queries = 0;
+   struct agx_shader_key key = {
+      .no_stop = true,
+      .has_scratch = false,
+      .max_scratch_B = 0,
+   };
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
+   struct agx_shader_part out = {0};
+   if (!agx_compile_shader_nir(b.shader, &key, &out)) {
+      const char *why = agx_last_compile_refusal();
+      fprintf(stderr, "g18g gfx short stack compile refused: %s\n",
+              why ? why : "(no reason)");
+      ralloc_free(b.shader);
+      return false;
+   }
+   CHECK(out.info.scratch_size == 0);
+   free(out.binary);
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -1413,6 +1478,7 @@ main(void)
              check_position_fetch(&hw, true) &&
              check_shared_sw_array(true) &&
              check_shared_sw_array(false) &&
+             check_g18g_gfx_short_stack() &&
              check_callback("tri", hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
              check_callback("nop", hk_m5_rt_build_nop_program(&rt));

@@ -12902,7 +12902,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             };
             m5_hw_ptr = &m5_hw;
          }
-         NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries, m5_hw_ptr);
+         const bool g18g_gfx_short_stack =
+            dev->dev.chip == AGX_CHIP_G18G &&
+            nir->info.stage != MESA_SHADER_COMPUTE;
+         NIR_PASS(_, nir, hk_nir_lower_m5_ray_queries_ex, m5_hw_ptr,
+                  g18g_gfx_short_stack);
       } else {
          NIR_PASS(_, nir, hk_nir_lower_ray_queries);
       }
