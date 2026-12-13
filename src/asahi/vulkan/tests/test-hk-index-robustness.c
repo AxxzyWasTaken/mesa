@@ -383,6 +383,59 @@ main(void)
       }
    }
 
+   /* G17P (and all AGX3 path chips) inline robust-index scratch eligibility:
+    * a 30 B U16 binding (15 indices, odd halfword count -> needs software
+    * rewrite) reserves bounded inline scratch without leasing the geometry
+    * heap, while AGX2, simultaneous-use CBs, heap-using CBs, point lists, and
+    * oversized bindings stay ineligible. */
+   {
+      struct agx_draw small_u16 = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), 30, AGX_INDEX_SIZE_U16,
+         false);
+      static const enum agx_chip agx3_chips[] = {
+         AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+         AGX_CHIP_G18G,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(agx3_chips); ++i) {
+         init_cmd(&dev, &cmd, agx3_chips[i], true);
+         assert(hk_needs_index_robustness(&cmd, &small_u16, NULL));
+         uint32_t alloc_B = 0;
+         assert(hk_robust_index_inline_eligible(
+            &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+         assert(alloc_B == 96);
+         assert(!cmd.uses_heap);
+
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &small_u16, AGX_PRIMITIVE_POINTS, &alloc_B));
+
+         cmd.uses_heap = true;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+         cmd.uses_heap = false;
+
+         cmd.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+         cmd.usage_flags = 0;
+
+         struct agx_draw oversized_u16 = small_u16;
+         oversized_u16.index_buffer_range_B = 4098;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &oversized_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+
+         cmd.robust_index_inline_used_B = (64u * 1024u) - 80u;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+      }
+
+      /* AGX2 keeps the per-draw heap path. */
+      init_cmd(&dev, &cmd, AGX_CHIP_G13G, true);
+      uint32_t alloc_B = 0;
+      assert(!hk_robust_index_inline_eligible(
+         &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+   }
+
    puts("hk_index_robustness: ok");
    return 0;
 }
