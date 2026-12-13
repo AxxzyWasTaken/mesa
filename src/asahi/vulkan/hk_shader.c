@@ -7407,8 +7407,7 @@ g16_version_aligned_robust_loops(
          continue;
       }
 
-      if (soft_fault &&
-          (instr_count > 1200 || total_cloned_instrs + instr_count > 1500)) {
+      if (soft_fault && instr_count > 1200) {
          _mesa_set_destroy(loop_blocks, NULL);
          continue;
       }
@@ -7490,7 +7489,10 @@ g16_version_aligned_robust_loops(
             all_bounded = false;
       }
 
+      const unsigned soft_fault_clone_cap = saved_checks >= 16 ? 2400 : 1500;
       if (too_many_reqs || saved_checks < min_saved_checks ||
+          (soft_fault &&
+           total_cloned_instrs + instr_count > soft_fault_clone_cap) ||
           (soft_fault && !all_bounded && instr_count > 450)) {
          _mesa_set_destroy(loop_blocks, NULL);
          continue;
