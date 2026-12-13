@@ -1094,6 +1094,20 @@ agx3_g17p_fragment_blend_constant_base(enum agx_chip chip,
 }
 
 bool
+agx3_g17p_fragment_spill_base(enum agx_chip chip, unsigned occupied_halfs,
+                              uint16_t *base)
+{
+   uint16_t start;
+   if (!base ||
+       !agx3_g17p_fragment_blend_constant_base(chip, occupied_halfs, &start) ||
+       ALIGN_POT(start, 4) > 512 - 12)
+      return false;
+
+   *base = ALIGN_POT(start, 4);
+   return true;
+}
+
+bool
 agx3_g17p_rt0_bg_resource_spec(enum agx_chip chip,
                                enum agx3_g17p_rt0_bg_op op,
                                uint64_t *resource_spec)

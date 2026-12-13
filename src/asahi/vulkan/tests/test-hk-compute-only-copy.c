@@ -39,6 +39,12 @@ static struct libagx_copy_image_args last_copy_image_args;
 static unsigned copy_image_dispatches;
 static enum agx_barrier last_copy_uint4_barrier;
 static unsigned copy_uint4_dispatches;
+static uint32_t last_dispatch_groups[3];
+static bool last_dispatch_meta_overlap;
+static uint32_t last_push_size;
+static uint8_t last_push_bytes[64];
+static uint32_t last_meta_key_size;
+static uint8_t last_meta_key_bytes[32];
 
 struct recorded_fill_dispatch {
    struct agx_grid grid;
@@ -226,8 +232,9 @@ __wrap_vk_meta_get_pipeline_layout(
    (void)meta;
    (void)desc_info;
    (void)push_range;
-   (void)key_data;
-   (void)key_size;
+   last_meta_key_size = key_size;
+   if (key_data && key_size <= sizeof(last_meta_key_bytes))
+      memcpy(last_meta_key_bytes, key_data, key_size);
    *layout_out = (VkPipelineLayout)(uintptr_t)1;
    return VK_SUCCESS;
 }
@@ -292,17 +299,19 @@ stub_cmd_push_constants(VkCommandBuffer cmd, VkPipelineLayout layout,
    (void)layout;
    (void)stages;
    (void)offset;
-   (void)size;
-   (void)values;
+   last_push_size = size;
+   if (values && size <= sizeof(last_push_bytes))
+      memcpy(last_push_bytes, values, size);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
 stub_cmd_dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z)
 {
-   (void)cmd;
-   (void)x;
-   (void)y;
-   (void)z;
+   VK_FROM_HANDLE(hk_cmd_buffer, hcmd, cmd);
+   last_dispatch_groups[0] = x;
+   last_dispatch_groups[1] = y;
+   last_dispatch_groups[2] = z;
+   last_dispatch_meta_overlap = hcmd->state.meta_overlap;
    agx2_compute_dispatches++;
 }
 
@@ -326,6 +335,12 @@ reset_counters(void)
    copy_uint4_dispatches = 0;
    fill_dispatch_count = 0;
    fast_clear_dispatch_count = 0;
+   memset(last_dispatch_groups, 0, sizeof(last_dispatch_groups));
+   last_dispatch_meta_overlap = false;
+   last_push_size = 0;
+   memset(last_push_bytes, 0, sizeof(last_push_bytes));
+   last_meta_key_size = 0;
+   memset(last_meta_key_bytes, 0, sizeof(last_meta_key_bytes));
 }
 
 static void
@@ -1589,6 +1604,333 @@ test_copy_image_3d_dispatch(enum agx_chip chip)
    free(pdev);
 }
 
+struct test_tiled_upload_key {
+   uint32_t object;
+   uint32_t block_B;
+   uint32_t elements_per_thread;
+};
+
+struct test_tiled_upload_push {
+   uint64_t src, dst;
+   uint32_t src_pitch_B;
+   uint32_t x0, y0, width, height;
+   uint32_t tiles_per_row;
+   uint32_t tile_x0, tile_y0;
+   uint32_t tile_w_log2, tile_h_log2;
+};
+
+static uint32_t
+test_compact_even16(uint32_t v)
+{
+   v &= 0x5555u;
+   v = (v | (v >> 1)) & 0x3333u;
+   v = (v | (v >> 2)) & 0x0f0fu;
+   return (v | (v >> 4)) & 0x00ffu;
+}
+
+static uint32_t
+test_space_bits(uint32_t x)
+{
+   x &= 0x3fffu;
+   x = (x | (x << 8)) & 0x00ff00ffu;
+   x = (x | (x << 4)) & 0x0f0f0f0fu;
+   x = (x | (x << 2)) & 0x33333333u;
+   x = (x | (x << 1)) & 0x55555555u;
+   return x;
+}
+
+static void
+verify_tiled_upload_bit_exact(const struct test_tiled_upload_key *key,
+                              const uint32_t groups[3],
+                              const struct test_tiled_upload_push *push,
+                              const struct ail_layout *layout, uint32_t level,
+                              uint64_t expected_src, uint64_t expected_dst)
+{
+   assert(push->src == expected_src);
+   assert(push->dst == expected_dst);
+
+   const uint32_t twl = push->tile_w_log2;
+   const uint32_t thl = push->tile_h_log2;
+   const uint32_t tw = 1u << twl;
+   const uint32_t th = 1u << thl;
+   const uint32_t area_log2 = twl + thl;
+   const size_t level_B =
+      (size_t)(layout->level_offsets_B[level + 1] - layout->level_offsets_B[level]);
+   const size_t src_B =
+      (size_t)(push->height - 1) * push->src_pitch_B +
+      (size_t)push->width * key->block_B;
+
+   uint8_t *src = malloc(src_B);
+   uint8_t *dst_tiled = malloc(level_B);
+   uint8_t *dst_ref = malloc(level_B);
+   assert(src && dst_tiled && dst_ref);
+
+   for (size_t i = 0; i < src_B; ++i)
+      src[i] = (uint8_t)((i * 131u + 17u) ^ (i >> 7));
+   memset(dst_tiled, 0xa5, level_B);
+   memset(dst_ref, 0xa5, level_B);
+
+   /* Simulate hk_g17p_build_tiled_upload() exactly. */
+   for (uint32_t wgz = 0; wgz < groups[2]; ++wgz) {
+      for (uint32_t wgy = 0; wgy < groups[1]; ++wgy) {
+         const uint32_t tile_x = push->tile_x0 + wgy;
+         const uint32_t tile_y = push->tile_y0 + wgz;
+         const uint32_t tile_el =
+            (tile_y * push->tiles_per_row + tile_x) << area_log2;
+         const uint32_t origin_x = tile_x << twl;
+         const uint32_t origin_y = tile_y << thl;
+
+         for (uint32_t wgx = 0; wgx < groups[0]; ++wgx) {
+            for (uint32_t lid = 0; lid < 64; ++lid) {
+               const uint32_t lane_x = test_compact_even16(lid);
+               const uint32_t lane_y = test_compact_even16(lid >> 1);
+               for (uint32_t j = 0; j < key->elements_per_thread; ++j) {
+                  const uint32_t run = wgx * key->elements_per_thread + j;
+                  const uint32_t m = (run << 6) | lid;
+                  const uint32_t x =
+                     origin_x | (test_compact_even16(run) << 3) | lane_x;
+                  const uint32_t y =
+                     origin_y | (test_compact_even16(run >> 1) << 3) | lane_y;
+                  const uint32_t rx = x - push->x0;
+                  const uint32_t ry = y - push->y0;
+                  if (rx < push->width && ry < push->height) {
+                     const uint32_t src_off =
+                        ry * push->src_pitch_B + rx * key->block_B;
+                     const uint32_t dst_off = (tile_el + m) * key->block_B;
+                     assert((size_t)src_off + key->block_B <= src_B);
+                     assert((size_t)dst_off + key->block_B <= level_B);
+                     memcpy(dst_tiled + dst_off, src + src_off, key->block_B);
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   /* Reference: AIL Morton copy (libagx_copy_image_offset_pow2). */
+   for (uint32_t ry = 0; ry < push->height; ++ry) {
+      for (uint32_t rx = 0; rx < push->width; ++rx) {
+         const uint32_t x = push->x0 + rx;
+         const uint32_t y = push->y0 + ry;
+         const uint32_t tile_idx =
+            (y >> thl) * push->tiles_per_row + (x >> twl);
+         const uint32_t morton =
+            test_space_bits(x & (tw - 1)) | (test_space_bits(y & (th - 1)) << 1);
+         const uint32_t dst_off =
+            ((tile_idx << area_log2) + morton) * key->block_B;
+         const uint32_t src_off = ry * push->src_pitch_B + rx * key->block_B;
+         assert((size_t)dst_off + key->block_B <= level_B);
+         memcpy(dst_ref + dst_off, src + src_off, key->block_B);
+      }
+   }
+
+   assert(memcmp(dst_tiled, dst_ref, level_B) == 0);
+   free(dst_ref);
+   free(dst_tiled);
+   free(src);
+}
+
+static void
+test_compressed_tiled_upload(enum agx_chip chip)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = chip;
+   pdev->vk.properties.maxImageDimension3D = 2048;
+   pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+   pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+   pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+   dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+   dev->vk.dispatch_table.CmdPushDescriptorSetKHR = stub_cmd_push_descriptor_set;
+   dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+   dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+   dev->dev = pdev->dev;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   assert(hk_device_init_meta(dev) == VK_SUCCESS);
+   VkDevice device = hk_device_to_handle(dev);
+
+   struct hk_buffer buf = {0};
+   vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   buf.vk.size = 4 * 1024 * 1024;
+   buf.vk.device_address = 0x10000000ull;
+
+   const struct {
+      VkFormat format;
+      uint32_t block_B;
+   } formats[] = {
+      { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8 },
+      { VK_FORMAT_BC7_UNORM_BLOCK, 16 },
+   };
+
+   const struct {
+      uint32_t img_w, img_h, mip_levels;
+      uint32_t level;
+      uint32_t off_x, off_y, ext_w, ext_h;
+      uint32_t buf_off, row_len;
+      bool expect_tiled;
+   } cases[] = {
+      /* Aligned & unaligned extents, full images, mip chains, and offsets. */
+      {  64,  64, 1, 0,  0,  0,  64,  64,   0,   0, true  },
+      { 128,  64, 1, 0,  0,  0, 128,  64,   0,   0, true  },
+      {  96,  96, 1, 0,  0,  0,  96,  96,   0,   0, true  },
+      { 256, 256, 9, 0,  0,  0, 256, 256,   0,   0, true  },
+      { 256, 256, 9, 1,  0,  0, 128, 128,   0,   0, true  },
+      { 256, 256, 9, 2,  0,  0,  64,  64,   0,   0, true  },
+      { 256, 256, 9, 3,  0,  0,  32,  32,   0,   0, true  },
+      /* Small tail mips (< 8x8 blocks -> area_log2 < 6) fall back cleanly. */
+      { 256, 256, 9, 4,  0,  0,  16,  16,   0,   0, false },
+      { 256, 256, 9, 5,  0,  0,   8,   8,   0,   0, false },
+      { 256, 256, 9, 6,  0,  0,   4,   4,   0,   0, false },
+      /* Non-zero block-aligned offsets, custom row length, non-zero buf offset. */
+      { 256, 256, 1, 0, 16, 12,  80,  68,  64,  96, true  },
+      {  96,  96, 1, 0,  8,  4,  40,  44,  32,  48, true  },
+   };
+
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+      for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+         VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = formats[f].format,
+            .extent = { cases[c].img_w, cases[c].img_h, 1 },
+            .mipLevels = cases[c].mip_levels,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+         };
+         VkImage img_h = VK_NULL_HANDLE;
+         assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+         struct hk_image *img = hk_image_from_handle(img_h);
+         img->planes[0].addr = 0x20000000ull;
+
+         VkBufferImageCopy2 reg = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .bufferOffset = cases[c].buf_off,
+            .bufferRowLength = cases[c].row_len,
+            .imageSubresource = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .mipLevel = cases[c].level,
+               .baseArrayLayer = 0,
+               .layerCount = 1,
+            },
+            .imageOffset = { (int32_t)cases[c].off_x, (int32_t)cases[c].off_y, 0 },
+            .imageExtent = { cases[c].ext_w, cases[c].ext_h, 1 },
+         };
+         VkCopyBufferToImageInfo2 b2i = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+            .srcBuffer = hk_buffer_to_handle(&buf),
+            .dstImage = img_h,
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1,
+            .pRegions = &reg,
+         };
+
+         reset_counters();
+         init_cmd(cmd, pool, dev);
+         hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+         assert(cmd->vk.record_result == VK_SUCCESS);
+         assert(!cmd->state.meta_overlap);
+
+         if (cases[c].expect_tiled) {
+            assert(agx2_compute_dispatches == 1);
+            assert(copy_image_dispatches == 0);
+            assert(last_dispatch_meta_overlap);
+            assert(last_meta_key_size == sizeof(struct test_tiled_upload_key));
+            assert(last_push_size == sizeof(struct test_tiled_upload_push));
+            struct test_tiled_upload_key key;
+            struct test_tiled_upload_push push;
+            memcpy(&key, last_meta_key_bytes, sizeof(key));
+            memcpy(&push, last_push_bytes, sizeof(push));
+            assert(key.block_B == formats[f].block_B);
+            const uint64_t expected_src =
+               buf.vk.device_address + cases[c].buf_off;
+            const uint64_t expected_dst =
+               img->planes[0].addr +
+               ail_get_layer_level_B(&img->planes[0].layout, 0, cases[c].level);
+            verify_tiled_upload_bit_exact(&key, last_dispatch_groups, &push,
+                                          &img->planes[0].layout,
+                                          cases[c].level, expected_src,
+                                          expected_dst);
+         } else {
+            assert(agx2_compute_dispatches == 0);
+            assert(copy_image_dispatches == 1);
+            assert(last_copy_image_blocksize_B == formats[f].block_B);
+         }
+
+         hk_DestroyImage(device, img_h, NULL);
+      }
+
+      /* Misaligned source base address falls back cleanly to raw copy. */
+      VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = formats[f].format,
+         .extent = { 64, 64, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      VkImage img_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      struct hk_image *img = hk_image_from_handle(img_h);
+      img->planes[0].addr = 0x20000000ull;
+      buf.vk.device_address = 0x10000004ull;
+      VkBufferImageCopy2 reg = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { 64, 64, 1 },
+      };
+      VkCopyBufferToImageInfo2 b2i = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+         .srcBuffer = hk_buffer_to_handle(&buf),
+         .dstImage = img_h,
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &reg,
+      };
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(agx2_compute_dispatches == 0);
+      assert(copy_image_dispatches == 1);
+      assert(last_copy_image_idx == LIBAGX_COPY_IMAGE_0);
+      buf.vk.device_address = 0x10000000ull;
+      hk_DestroyImage(device, img_h, NULL);
+   }
+
+   vk_object_base_finish(&buf.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&pool->vk.base);
+   hk_device_finish_meta(dev);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
@@ -1612,6 +1954,8 @@ main(void)
    test_zero_init_compressed_transition(AGX_CHIP_G17P);
    test_zero_init_compressed_transition(AGX_CHIP_G17S);
    test_copy_image_3d_dispatch(AGX_CHIP_G17P);
+   test_compressed_tiled_upload(AGX_CHIP_G17P);
+   test_compressed_tiled_upload(AGX_CHIP_G17S);
 
    return 0;
 }

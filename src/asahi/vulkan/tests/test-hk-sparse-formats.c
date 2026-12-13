@@ -55,13 +55,29 @@ check_queries(struct hk_physical_device *pdev)
                handle, &info, &props);
             assert(result ==
                    (supported ? VK_SUCCESS : VK_ERROR_FORMAT_NOT_SUPPORTED));
-            if (supported)
+            if (supported) {
+               VkSampleCountFlags expected_samples = VK_SAMPLE_COUNT_1_BIT;
+               if (type == VK_IMAGE_TYPE_2D && f < 5) {
+                  if (pdev->vk.supported_features.sparseResidency2Samples)
+                     expected_samples |= VK_SAMPLE_COUNT_2_BIT;
+                  if (pdev->vk.supported_features.sparseResidency4Samples)
+                     expected_samples |= VK_SAMPLE_COUNT_4_BIT;
+               }
                assert(props.imageFormatProperties.sampleCounts ==
-                      VK_SAMPLE_COUNT_1_BIT);
-            else
+                      expected_samples);
+            } else {
                assert(props.imageFormatProperties.maxExtent.width == 0);
+            }
 
             for (unsigned sample = 1; sample <= 16; sample *= 2) {
+               const bool sample_supported =
+                  supported &&
+                  (sample == 1 ||
+                   (type == VK_IMAGE_TYPE_2D && f < 5 &&
+                    ((sample == 2 &&
+                      pdev->vk.supported_features.sparseResidency2Samples) ||
+                     (sample == 4 &&
+                      pdev->vk.supported_features.sparseResidency4Samples))));
                VkPhysicalDeviceSparseImageFormatInfo2 sparse = {
                   .sType =
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2,
@@ -74,24 +90,28 @@ check_queries(struct hk_physical_device *pdev)
                uint32_t count = 0;
                hk_GetPhysicalDeviceSparseImageFormatProperties2(handle, &sparse,
                                                                 &count, NULL);
-               assert(count == (supported && sample == 1));
+               assert(count == sample_supported);
                VkSparseImageFormatProperties2 page = {
                   .sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_FORMAT_PROPERTIES_2,
                };
                count = 1;
                hk_GetPhysicalDeviceSparseImageFormatProperties2(handle, &sparse,
                                                                 &count, &page);
-               assert(count == (supported && sample == 1));
+               assert(count == sample_supported);
                if (count) {
                   assert(page.properties.imageGranularity.depth == 1);
+                  const unsigned bpp = vk_format_get_blocksize(formats[f]);
+                  const bool expected_nonstandard =
+                     type == VK_IMAGE_TYPE_3D ||
+                     (sample == 2 && (bpp == 1 || bpp == 4 || bpp == 16));
                   assert(
                      !!(page.properties.flags &
                         VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT) ==
-                     (type == VK_IMAGE_TYPE_3D));
+                     expected_nonstandard);
                   const VkExtent3D g = page.properties.imageGranularity;
                   assert((g.width / vk_format_get_blockwidth(formats[f])) *
                             (g.height / vk_format_get_blockheight(formats[f])) *
-                            vk_format_get_blocksize(formats[f]) ==
+                            bpp * sample ==
                          65536);
                }
             }
@@ -182,6 +202,38 @@ check_queries(struct hk_physical_device *pdev)
    info.flags = 0;
    assert(hk_GetPhysicalDeviceImageFormatProperties2(handle, &info, &props) ==
           VK_SUCCESS);
+
+   /* Withdrawing sparseResidency2Samples / 4Samples removes those sample counts
+    * from both sparse image format queries. */
+   const bool saved_ms2 = pdev->vk.supported_features.sparseResidency2Samples;
+   const bool saved_ms4 = pdev->vk.supported_features.sparseResidency4Samples;
+   pdev->vk.supported_features.sparseResidency2Samples = false;
+   pdev->vk.supported_features.sparseResidency4Samples = false;
+   info.type = VK_IMAGE_TYPE_2D;
+   info.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   info.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+   assert(hk_GetPhysicalDeviceImageFormatProperties2(handle, &info, &props) ==
+          VK_SUCCESS);
+   assert(props.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+   sparse.type = VK_IMAGE_TYPE_2D;
+   sparse.format = info.format;
+   for (unsigned s = 2; s <= 4; s *= 2) {
+      sparse.samples = s;
+      count = 7;
+      hk_GetPhysicalDeviceSparseImageFormatProperties2(handle, &sparse, &count,
+                                                       NULL);
+      assert(count == 0);
+   }
+   pdev->vk.supported_features.sparseResidency2Samples = saved_ms2;
+   pdev->vk.supported_features.sparseResidency4Samples = saved_ms4;
+
+   /* Storage usage must respect storageImageSampleCounts even when sparse MSAA
+    * residency is advertised. */
+   info.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+   assert(hk_GetPhysicalDeviceImageFormatProperties2(handle, &info, &props) ==
+          VK_SUCCESS);
+   assert(props.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
 }
 
 static void
@@ -281,6 +333,74 @@ check_tiles_and_tails(enum agx_chip chip)
          assert(req.memoryRequirements.imageMipTailSize % 65536 == 0);
       }
    }
+
+   /* Multisampled 2D sparse tile addressing and mip-tail requirements. */
+   const unsigned ms_samples[] = {2, 4};
+   for (unsigned f = 0; f < 5; ++f) {
+      for (unsigned si = 0; si < ARRAY_SIZE(ms_samples); ++si) {
+         const unsigned samples = ms_samples[si];
+         const unsigned bpp = util_format_get_blocksize(formats[f]);
+         const struct ail_tile tile = ail_get_max_tile_size(bpp * samples);
+         struct hk_image image = {0};
+         image.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         image.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+         image.vk.image_type = VK_IMAGE_TYPE_2D;
+         image.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+         image.plane_count = 1;
+         struct ail_layout *layout = &image.planes[0].layout;
+         *layout = (struct ail_layout){
+            .tiling = AIL_TILING_GPU,
+            .format = formats[f],
+            .width_px = 4 * tile.width_el,
+            .height_px = 4 * tile.height_el,
+            .depth_px = 3,
+            .levels = 1,
+            .sample_count_sa = samples,
+            .sparse_residency = true,
+            .writeable_image = true,
+            .renderable = true,
+         };
+         ail_make_miptree(layout);
+         assert(layout->tilesize_el[0].width_el == tile.width_el);
+         assert(layout->tilesize_el[0].height_el == tile.height_el);
+         assert(layout->mip_tail_first_lod == 1);
+         const unsigned w = DIV_ROUND_UP(layout->stride_el[0], tile.width_el);
+         for (unsigned z = 0; z < 3; ++z) {
+            uint64_t actual = hk_sparse_image_tile_offset_B(
+               chip, layout, 0, tile.width_el, tile.height_el, z);
+            uint64_t expected =
+               z * layout->layer_stride_B + (w + 1) * AIL_PAGESIZE;
+            assert(actual == expected);
+         }
+         VkImageSparseMemoryRequirementsInfo2 info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
+            .image = hk_image_to_handle(&image),
+         };
+         VkSparseImageMemoryRequirements2 req = {
+            .sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2,
+         };
+         uint32_t count = 1;
+         hk_GetImageSparseMemoryRequirements2(hk_device_to_handle(dev), &info,
+                                              &count, &req);
+         assert(count == 1);
+         const VkSparseImageMemoryRequirements *r = &req.memoryRequirements;
+         const bool expected_nonstandard =
+            samples == 2 && (bpp == 1 || bpp == 4 || bpp == 16);
+         assert(r->formatProperties.flags ==
+                (VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT |
+                 (expected_nonstandard
+                     ? VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT
+                     : 0)));
+         assert(r->formatProperties.imageGranularity.width ==
+                tile.width_el * 2);
+         assert(r->formatProperties.imageGranularity.height ==
+                tile.height_el * 2);
+         assert(r->formatProperties.imageGranularity.depth == 1);
+         assert(r->imageMipTailFirstLod == 1);
+         assert(r->imageMipTailSize == 0);
+      }
+   }
    free(dev);
 }
 
@@ -296,6 +416,10 @@ main(void)
       pdev->dev.chip = chips[i];
       pdev->vk.supported_features.sparseBinding = true;
       pdev->vk.supported_features.sparseResidencyImage2D = true;
+      pdev->vk.supported_features.sparseResidency2Samples =
+         agx_chip_has_sparse_residency_msaa(chips[i]);
+      pdev->vk.supported_features.sparseResidency4Samples =
+         agx_chip_has_sparse_residency_msaa(chips[i]);
       pdev->vk.supported_features.sparseResidencyImage3D =
          agx_chip_has_cap(chips[i], AGX_CAP_SPARSE_RESIDENCY_3D);
       assert(pdev->vk.supported_features.sparseResidencyImage3D);
@@ -305,6 +429,7 @@ main(void)
       assert(pdev->vk.properties.image2DViewOf3DSparse);
       pdev->vk.properties.maxImageDimension3D = 2048;
       pdev->vk.properties.framebufferColorSampleCounts = 1 | 2 | 4;
+      pdev->vk.properties.storageImageSampleCounts = 1;
       check_queries(pdev);
       check_tiles_and_tails(chips[i]);
       free(pdev);

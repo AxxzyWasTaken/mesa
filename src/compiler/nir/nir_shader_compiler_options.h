@@ -801,6 +801,14 @@ typedef struct nir_shader_compiler_options {
    unsigned max_unroll_iterations_aggressive;
    unsigned max_unroll_iterations_fp64;
 
+   /* Optional target policies for control flow optimized before driver
+    * lowering. keep_loop is called with valid loop analysis and no explicit
+    * loop control. A nonzero select cost marks an ALU instruction expensive
+    * and replaces its unit cost when speculating both arms of an if.
+    */
+   bool (*keep_loop)(const nir_shader *, const nir_loop *);
+   unsigned (*expensive_select_cost)(const nir_alu_instr *);
+
    /** Register pressure a loop can be under before nir_opt_gcm stops moving
     * instructions out of it for free.
     *

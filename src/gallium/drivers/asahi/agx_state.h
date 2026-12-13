@@ -432,11 +432,25 @@ struct agx_uncompiled_shader {
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
 
-      /* Static fullscreen-triangle coverage analysis for vertex shaders:
-       * 0 = none, 1 = CCW in NDC, 2 = CW in NDC. */
+      /* Static fullscreen-triangle and fullscreen-quad coverage analysis for
+       * inputless vertex shaders:
+       * bitmask: 0 = none, 1 = CCW in NDC, 2 = CW in NDC, 3 = mixed. */
       uint8_t fullscreen_tri_winding;
       bool fullscreen_tri_z_in_01;
       bool fullscreen_tri_z_in_m11;
+      uint8_t fullscreen_strip4_winding;
+      bool fullscreen_strip4_z_in_01;
+      bool fullscreen_strip4_z_in_m11;
+      uint8_t fullscreen_fan4_winding;
+      bool fullscreen_fan4_z_in_01;
+      bool fullscreen_fan4_z_in_m11;
+      uint8_t fullscreen_quad6_winding;
+      bool fullscreen_quad6_z_in_01;
+      bool fullscreen_quad6_z_in_m11;
+
+      /* Compact position evaluator for VBO-backed single-block vertex shaders
+       * used to prove fullscreen quad coverage at draw time. */
+      struct agx_fsq_pos_prog *fsq_pos;
 
       /* Fragment shader static opaque overwrite analysis: entry i holds the
        * 4-bit RGBA channel mask unconditionally written to colour attachment i
@@ -473,6 +487,17 @@ struct agx_uncompiled_shader {
        * carries (see AGX_G17P_IMAGE_ATOMIC_SW_OFFSET).
        */
       uint8_t image_records;
+
+      /* Uniforms of a fragment shader worth compiling in (from
+       * nir_find_inlinable_uniforms), as dword offsets into constant buffer 0.
+       */
+      uint8_t nr_inlinable_uniforms;
+      uint16_t inlinable_uniform_dw_offsets[MAX_INLINABLE_UNIFORMS];
+
+      /* Fragment variants compiled with inlined uniforms, capped so that
+       * uniforms that change every frame do not compile every frame.
+       */
+      uint8_t inlined_variants;
 
    } info;
 
@@ -641,6 +666,8 @@ struct agx_batch {
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint64_t submit_seq;
+   uint64_t waited_flush_seqid;
+   uint64_t waited_flush_gen;
    uint32_t syncobj;
    /* A GL fence that took the private output of this exact submission. */
    struct pipe_fence_handle *exported_fence;
@@ -663,6 +690,7 @@ struct agx_batch {
    bool g17p_have_latched_vs;
    const struct agx_compiled_shader *g17p_latched_vs_shader;
    uint32_t g17p_latched_vs_word0;
+   uint32_t g17p_latched_vs_pipeline_template;
    uint32_t g17p_latched_vs_outputs[2];
 
    /* Batch-local upload of the stage texture and sampler table addresses. */
@@ -988,17 +1016,22 @@ struct agx_vertex_elements {
 
 struct asahi_fs_shader_key {
    enum pipe_format rt_formats[PIPE_MAX_COLOR_BUFS];
+
+   /* Values of the uniforms nir_find_inlinable_uniforms picked, valid if
+    * inline_uniforms is set.
+    */
+   uint32_t inlined_uniforms[MAX_INLINABLE_UNIFORMS];
    uint8_t nr_samples;
    bool custom_borders;
    /* G17G: keep colour output g17g_mrt_output - 1 alone, at location 0
     * (agx_g17g_split_mrt). Zero keeps every output. */
    uint8_t g17g_mrt_output;
-   bool padding;
+   bool inline_uniforms;
    /* Samplers among agx_uncompiled_shader::info.lod_bias_samplers whose
     * LOD bias is zero, compiled with that bias as a constant. */
    uint32_t zero_lod_bias;
 };
-static_assert(sizeof(struct asahi_fs_shader_key) == 40, "no holes");
+static_assert(sizeof(struct asahi_fs_shader_key) == 56, "no holes");
 
 struct asahi_cs_shader_key {
    bool custom_borders;
@@ -1405,7 +1438,11 @@ struct agx_context {
    uint32_t in_sync_obj;
    uint64_t flush_last_seqid;
    uint64_t flush_my_seqid;
+   uint64_t flush_my_gen;
    uint64_t flush_other_seqid;
+   uint64_t flush_other_gen;
+   uint64_t flush_retired_seqid;
+   uint64_t flush_retired_gen;
 
    struct agx_scratch scratch_vs;
    struct agx_scratch scratch_fs;
@@ -1675,6 +1712,7 @@ struct agx_sampler_view {
 
 struct agx_screen {
    struct pipe_screen pscreen;
+   nir_shader_compiler_options fs_options;
    struct agx_device dev;
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;
@@ -1694,7 +1732,8 @@ struct agx_screen {
    uint32_t flush_syncobj;
    uint64_t flush_cur_seqid;
    uint64_t flush_wait_seqid;
-   /* Lock to protect flush_wait_seqid updates (reads are just atomic) */
+   uint64_t flush_pub_gen;
+   /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
    /* Lock to protect syncobj usage vs. destruction in context destroy */
@@ -1771,11 +1810,6 @@ struct agx_resource {
     * times multiplied by the resource size.
     */
    size_t shadowed_bytes;
-
-   /* Set once any render batch in this context writes this resource (as a
-    * render target or via fragment shader image/SSBO stores). Used to avoid
-    * overlapping a later batch's vertex stage ahead of a render it reads. */
-   bool render_written;
 
    /* Monotonic generation bumped whenever backing storage or layout changes
     * (e.g., shadowing, decompression/reallocation, or separate stencil update).
@@ -2339,6 +2373,9 @@ void agx_batch_note_vtx_read(struct agx_batch *batch,
 uint8_t agx_nir_analyze_fullscreen_tri(nir_shader *nir,
                                        bool *out_z_in_01,
                                        bool *out_z_in_m11);
+uint8_t agx_nir_analyze_fullscreen_quad(nir_shader *nir, enum mesa_prim mode,
+                                        unsigned count, bool *out_z_in_01,
+                                        bool *out_z_in_m11);
 uint8_t agx_nir_analyze_fs_color_outputs(nir_shader *nir,
                                          bool *out_uses_discard);
 void agx_nir_analyze_fs_color_output_masks(

@@ -1974,6 +1974,14 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
           compile_info->stages[compile_info->partition[p]].shader != NULL)
          continue;
 
+      /* The claim's key is the first stage's: it hashes every linked stage */
+      const blake3_hash *claim_key =
+         &compile_info->stages[compile_info->partition[p]].shader_key;
+      bool claimed = false;
+      /* A retry skips stages retained from earlier lookups. */
+      bool all_cache_hits = true;
+
+   lookup:
       if (cache != NULL) {
          /* From the Vulkan 1.3.278 spec:
           *
@@ -1996,12 +2004,12 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
           *
           * The cache_hit value returned by vk_pipeline_cache_lookup_object()
           * is only set to true when the shader is found in the provided
-          * pipeline cache.  It is left false if we fail to find it in the
-          * memory cache but find it in the disk cache even though that's
-          * still a cache hit from the perspective of the compile pipeline.
+          * pipeline cache.  It is left false if we fail to find it there
+          * but find it in vk_device::mem_cache or the disk cache even though
+          * that's still a cache hit from the perspective of the compile
+          * pipeline.
           */
          bool all_shaders_found = true;
-         bool all_cache_hits = true;
          for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
             struct vk_pipeline_stage *stage = &compile_info->stages[i];
 
@@ -2027,15 +2035,13 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
             if (cache_obj != NULL) {
                assert(stage->shader == NULL);
                stage->shader = vk_shader_from_cache_obj(cache_obj);
+               all_cache_hits &= cache_hit;
             } else {
                all_shaders_found = false;
             }
-
-            if (cache_obj == NULL && !cache_hit)
-               all_cache_hits = false;
          }
 
-         if (all_cache_hits && cache != device->mem_cache) {
+         if (all_shaders_found && all_cache_hits && cache != device->mem_cache) {
             /* The pipeline cache only really helps if we hit for everything
              * in the partition.  Otherwise, we have to go re-compile it all
              * anyway.
@@ -2062,6 +2068,17 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
       if (pipeline_flags &
           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
          return VK_PIPELINE_COMPILE_REQUIRED;
+
+      /* Threads that need the same shaders compile them once: the others
+       * wait for it and find them in vk_device::mem_cache.
+       */
+      if (cache != NULL && device->mem_cache != NULL) {
+         claimed = vk_pipeline_cache_begin_compile(device->mem_cache,
+                                                   claim_key,
+                                                   sizeof(*claim_key));
+         if (!claimed)
+            goto lookup;
+      }
 
       const VkShaderCreateFlagsMESA internal_flags =
          vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
@@ -2191,6 +2208,10 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
             if (stage_owns_samplers[j])
                vk_sampler_state_array_finish(&stage_samplers[j]);
          }
+         if (claimed) {
+            vk_pipeline_cache_end_compile(device->mem_cache, claim_key,
+                                          sizeof(*claim_key));
+         }
          return result;
       }
 
@@ -2219,8 +2240,13 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
          if (stage_owns_samplers[i])
             vk_sampler_state_array_finish(&stage_samplers[i]);
       }
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         if (claimed) {
+            vk_pipeline_cache_end_compile(device->mem_cache, claim_key,
+                                          sizeof(*claim_key));
+         }
          return result;
+      }
 
       const int64_t part_end = os_time_get_nano();
       for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
@@ -2250,6 +2276,11 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
          }
 
          stage_feedbacks[stage->stage].duration += part_end - part_start;
+      }
+
+      if (claimed) {
+         vk_pipeline_cache_end_compile(device->mem_cache, claim_key,
+                                       sizeof(*claim_key));
       }
    }
 

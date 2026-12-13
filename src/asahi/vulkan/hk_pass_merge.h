@@ -242,6 +242,23 @@ hk_pass_merge_layout_excludes_descriptors(VkImageLayout layout)
    }
 }
 
+/* A later LOAD cannot prove that the producer dropped its store. Only
+ * accept the attachment-only aspect of a split depth/stencil layout.
+ */
+static inline bool
+hk_pass_merge_depth_excludes_descriptors(VkImageLayout layout)
+{
+   return hk_pass_merge_layout_excludes_descriptors(layout) ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+}
+
+static inline bool
+hk_pass_merge_stencil_excludes_descriptors(VkImageLayout layout)
+{
+   return hk_pass_merge_layout_excludes_descriptors(layout) ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+}
+
 #define HK_PASS_MERGE_MAX_COLOR 8u
 
 struct hk_pass_merge_att_desc {
@@ -465,10 +482,10 @@ hk_pass_merge_resident_excludes_descriptors(
    if (!hk_pass_merge_layout_proof_supported(chip))
       return false;
    if (prev->depth.iview &&
-       !hk_pass_merge_layout_excludes_descriptors(prev->depth.layout))
+       !hk_pass_merge_depth_excludes_descriptors(prev->depth.layout))
       return false;
    if (prev->stencil.iview &&
-       !hk_pass_merge_layout_excludes_descriptors(prev->stencil.layout))
+       !hk_pass_merge_stencil_excludes_descriptors(prev->stencil.layout))
       return false;
    for (uint32_t i = 0; i < prev->color_count; ++i) {
       if (prev->color[i].iview &&

@@ -32,11 +32,11 @@ concurrency:
 
 jobs:
   build-test:
-    # Keep fork PRs on GitHub-hosted Arm runners, with the same native tests.
+    # Reserve Namespace for builds that produce the aurora-wip runtime.
     runs-on: >-
       ${{ github.repository == 'aurora-silicon/mesa' &&
-          (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository) &&
+          github.ref == 'refs/heads/aurora-wip' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 120

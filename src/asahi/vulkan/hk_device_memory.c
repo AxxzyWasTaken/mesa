@@ -212,7 +212,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    }
 
    uint32_t type_bits = 0;
-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
+   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -515,7 +515,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
    uint64_t used = p_atomic_read(heap->used);
-   if (used > heap->allocation_limit || aligned_size > heap->allocation_limit - used)
+   uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
+   if (used > limit || aligned_size > limit - used)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
@@ -606,6 +607,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
+
+      /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
+       * from dev->live_bo_size_counter so that counter isolates driver-internal
+       * BOs without double-counting or self-import subtraction races. */
+      flags |= AGX_BO_UNCOUNTED;
 
       /* Capture/replay memory is never cached (agx_bo_create_at()). */
       const bool capture_replay =
@@ -718,7 +724,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       hk_set_memory_priority(dev, mem, priority_info->priority);
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
-   if (heap_used > heap->allocation_limit) {
+   if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");
@@ -830,6 +836,9 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    hk_host_import_untrack(dev, mem);
    if (mem->alias_fd)
       hk_device_alias_put(dev, 1);
+   if (mem->sparse_direct_bind_counted ||
+       p_atomic_read(&dev->sparse_alias.bo_entries_live))
+      hk_sparse_alias_memory_free(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 

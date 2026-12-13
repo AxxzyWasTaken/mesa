@@ -366,9 +366,9 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
 }
 
 static VkFormatFeatureFlags2
-vk_image_usage_to_format_features(VkImageUsageFlagBits usage_flag)
+vk_image_usage_to_format_features(VkImageUsageFlagBits2KHR usage_flag)
 {
-   assert(util_bitcount(usage_flag) == 1);
+   assert(util_bitcount64(usage_flag) == 1);
    switch (usage_flag) {
    case VK_IMAGE_USAGE_TRANSFER_SRC_BIT:
       return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
@@ -917,6 +917,10 @@ hk_GetPhysicalDeviceImageFormatProperties2(
 {
    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
 
+   const VkImageUsageFlags2KHR all_usage =
+      vk_image_format_info_2_usage(pImageFormatInfo) |
+      vk_image_format_info_2_stencil_usage(pImageFormatInfo);
+
    const VkPhysicalDeviceExternalImageFormatInfo *external_info =
       vk_find_struct_const(pImageFormatInfo->pNext,
                            PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
@@ -997,7 +1001,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    if (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
                                   VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
-       (pImageFormatInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+       (all_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (features == 0)
@@ -1162,12 +1166,28 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       sampleCounts &= attachmentSampleCounts;
    }
 
-   /* Residency sample counts must agree with the feature bits. In
-    * particular, exposing ordinary 2x/4x attachments does not enable sparse
-    * multisampling. The sparse format query delegates to this query too.
+   /* Residency sample counts must agree with the feature bits. The sparse
+    * format query delegates to this query too.
     */
-   if (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)
-      sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+   if (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
+      const struct vk_features *supported = &pdev->vk.supported_features;
+      VkSampleCountFlags sparse_samples = VK_SAMPLE_COUNT_1_BIT;
+      if (pImageFormatInfo->type == VK_IMAGE_TYPE_2D) {
+         if (supported->sparseResidency2Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_2_BIT;
+         if (supported->sparseResidency4Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_4_BIT;
+         if (supported->sparseResidency8Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_8_BIT;
+         if (supported->sparseResidency16Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_16_BIT;
+      }
+      if ((pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          !(pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) &&
+          pdev->vk.properties.storageImageSampleCounts)
+         sparse_samples &= pdev->vk.properties.storageImageSampleCounts;
+      sampleCounts &= sparse_samples;
+   }
 
    /* From the Vulkan 1.2.199 spec:
     *
@@ -1180,8 +1200,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
     * different usage than the image so we can't always filter on usage.
     * There is one exception to this below for storage.
     */
-   const VkImageUsageFlags image_usage = pImageFormatInfo->usage;
-   VkImageUsageFlags view_usage = image_usage;
+   VkImageUsageFlags2KHR view_usage = all_usage;
    if (pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
       view_usage = 0;
 
@@ -1192,9 +1211,9 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       }
    }
 
-   u_foreach_bit(b, view_usage) {
+   u_foreach_bit64(b, view_usage) {
       VkFormatFeatureFlags2 usage_features =
-         vk_image_usage_to_format_features(1 << b);
+         vk_image_usage_to_format_features(1ull << b);
       if (usage_features && !(features & usage_features))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -1395,10 +1414,19 @@ hk_fill_sparse_image_fmt_props(enum pipe_format format, unsigned samples,
       1,
    };
 
+   /* For 2x MSAA, 8/32/128-bit formats produce a 2:1 (wider-than-tall) tile
+    * while Vulkan's standard 2x MSAA block shapes are 1:2 (taller-than-wide);
+    * 16/64-bit 2x MSAA and all 4x MSAA formats match the standard table.
+    */
+   const bool nonstandard =
+      sliced_3d || (samples == 2 && ail_size.width_el != ail_size.height_el);
+
    return (VkSparseImageFormatProperties){
       .aspectMask = aspects,
       .flags = VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT |
-               (sliced_3d ? VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT : 0),
+               (nonstandard
+                   ? VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT
+                   : 0),
       .imageGranularity = granularity,
    };
 }
@@ -2432,8 +2460,17 @@ static bool
 hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                     struct hk_device_memory *mem, uint64_t memory_offset_B)
 {
-   if (plane->ax03.enabled)
-      return hk_ax03_plane_bind(plane, mem, memory_offset_B);
+   if (plane->ax03.enabled) {
+      if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
+         return false;
+      if (!p_atomic_read(&mem->has_image_binding)) {
+         p_atomic_set(&mem->has_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
+      if (p_atomic_read(&dev->sparse_alias.active_objects))
+         hk_sparse_alias_note_direct_bind(dev, mem);
+      return true;
+   }
 
    if (plane->va) {
 #if 0
@@ -2473,6 +2510,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
           (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
           unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
          hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+      if (p_atomic_read(&dev->sparse_alias.active_objects)) {
+         hk_sparse_alias_note_direct_bind(dev, mem);
+      }
    }
 
    return true;

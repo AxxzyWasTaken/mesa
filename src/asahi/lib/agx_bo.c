@@ -705,6 +705,12 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (p_atomic_read(&bo->refcnt) == 0) {
       assert(!p_atomic_read_relaxed(&bo->writer));
 
+      if (bo->live_counted) {
+         bo->live_counted = false;
+         if (dev->live_bo_size_counter)
+            p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+      }
+
       if (dev->debug &
           (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
          agxdecode_track_free(dev->agxdecode, bo);
@@ -751,10 +757,16 @@ agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
 
 /* Hands out a freshly allocated or reused BO. */
 static struct agx_bo *
-agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label)
+agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
+               bool count_live)
 {
    bo->label = label;
    p_atomic_set(&bo->refcnt, 1);
+
+   if (count_live && dev->live_bo_size_counter) {
+      bo->live_counted = true;
+      p_atomic_add(&dev->live_bo_size_counter->value, bo->size);
+   }
 
    if (dev->debug &
        (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) {
@@ -773,11 +785,12 @@ agx_bo_create_at(struct agx_device *dev, size_t size, enum agx_bo_flags flags,
                  struct agx_va *va, const char *label)
 {
    assert(size > 0 && va != NULL);
-   flags |= AGX_BO_NO_CACHE;
+   const bool count_live = !(flags & AGX_BO_UNCOUNTED);
+   flags = (flags & ~AGX_BO_UNCOUNTED) | AGX_BO_NO_CACHE;
 
    struct agx_bo *bo = dev->ops.bo_alloc(dev, ALIGN_POT(size, AIL_PAGESIZE),
                                          AIL_PAGESIZE, flags, va);
-   return bo ? agx_bo_publish(dev, bo, label) : NULL;
+   return bo ? agx_bo_publish(dev, bo, label, count_live) : NULL;
 }
 
 struct agx_bo *
@@ -788,6 +801,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    struct agx_bo *bo;
    bool reused = false;
    assert(size > 0);
+   const bool count_live = !(flags & AGX_BO_UNCOUNTED);
+   flags &= ~AGX_BO_UNCOUNTED;
 
    /* BOs are allocated in pages */
    size = ALIGN_POT(size, AIL_PAGESIZE);
@@ -889,7 +904,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
                 "label=%s",
                 bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size, flags,
                 reused, label ? label : "-");
-   return agx_bo_publish(dev, bo, label);
+   return agx_bo_publish(dev, bo, label, count_live);
 }
 
 struct agx_bo *

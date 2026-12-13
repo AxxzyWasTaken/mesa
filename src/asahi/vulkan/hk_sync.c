@@ -724,6 +724,7 @@ hk_sync_note_xfer_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_sync_state *st = &cmd->sync;
    const struct hk_sync_xfer_dst *dst = &st->xfer_dst;
    assert(cs->type == HK_CS_CDM);
+   cs->has_unflushed_xfer_write = true;
    cs->sync.xfer_img_bloom |= dst->img_bloom_known ? dst->img_bloom : UINT64_MAX;
 
    if (dst->valid && !dst->device_address) {
@@ -2285,6 +2286,15 @@ cdm_waited_by_render(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    }
 
    if (next_waits_on_cs)
+      return false;
+
+   /* Batched buffer-to-image uploads with per-texture TRANSFER -> non-TRANSFER
+    * visibility barriers stay in one CDM stream so their deferred visibility
+    * flush coalesces instead of splitting and flushing on every texture. Any
+    * already-recorded render waiting on cs was caught by the VDM loop above,
+    * and any non-upload compute work still splits normally. */
+   if (cs->pending_xfer_visibility_flush &&
+       cmd->state.xfer_upload_recording && !cmd->sync.in_pass)
       return false;
 
    const uint8_t gfx_kinds = HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG;

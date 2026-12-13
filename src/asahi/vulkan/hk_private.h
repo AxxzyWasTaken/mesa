@@ -88,6 +88,13 @@ enum hk_cmd_slab_class {
    HK_CMD_SLAB_COUNT,
 };
 
+enum hk_cmd_bo_type {
+   HK_CMD_BO_MAIN,
+   HK_CMD_BO_USC,
+   HK_CMD_BO_ROOT,
+   HK_CMD_BO_TYPE_COUNT,
+};
+
 struct hk_addr_range {
    uint64_t addr;
    uint64_t range;

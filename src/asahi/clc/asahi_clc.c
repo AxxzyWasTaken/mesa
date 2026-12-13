@@ -376,10 +376,10 @@ target_supports_program(const char *target, const nir_function *func)
     * AGX3 target. libagx_decompress is NOT qualified: it fails to compile
     * even for strict g17p (spilling decoder), so it stays AGX2-only. */
    return !target_is_agx3(target) ||
-          /* M5 native acceleration-structure copy, compaction,
+          /* M5/G18G native acceleration-structure copy, compaction,
            * serialization and property kernels (copy.cl, C87 GPU-side AS
-           * operations). Native AS images exist only on G17S. */
-          (!strcmp(target, "g17g") &&
+           * operations). */
+          ((!strcmp(target, "g17g") || !strcmp(target, "g18g")) &&
            !strncmp(func->name, "libagx_agx3_as_", strlen("libagx_agx3_as_"))) ||
           !strcmp(func->name, "libagx_fill_uint4") ||
           !strcmp(func->name, "libagx_gen1_as_property") ||
@@ -452,6 +452,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_unroll_restart_patches") ||
           !strcmp(func->name, "libagx_line_stipple_setup") ||
           !strcmp(func->name, "libagx_gs_setup_indirect") ||
+          !strcmp(func->name, "libagx_gs_setup_indirect_batch") ||
           !strcmp(func->name, "libagx_prefix_sum_geom") ||
           /* Query batches use the same native pointer loads/global stores as
            * the existing copy-query helpers; qualify their batch launch too. */

@@ -303,29 +303,36 @@ instr_cost(nir_instr *instr, const void *data)
  * to hold those. The rewrite cost scales the same way, so this reorders the
  * candidates without dropping any while slots are free.
  *
- * data is the set of ifs that stay branches (surviving_branches), NULL for no
- * weighting. An if that the later nir_opt_peephole_select turns into selects
- * runs for every invocation that reaches it, so it does not count. A loop
- * leaves the weight as is. */
+ * data is a preamble_weight_ctx carrying the set of ifs that stay branches
+ * (surviving_branches), or NULL for no weighting. An if that the later
+ * nir_opt_peephole_select turns into selects runs for every invocation that
+ * reaches it, so it does not count. Loops multiply the weight by 8 per level
+ * (capped at 64) so uniform loads executed or used inside loops outbid
+ * top-level single-use loads when the uniform file fills up. */
+struct preamble_weight_ctx {
+   const struct set *branches;
+};
+
 static bool
 is_branch(const struct set *branches, nir_cf_node *node)
 {
-   return node && _mesa_set_search(branches, node);
+   return branches && node && _mesa_set_search(branches, node);
 }
 
 static float
-execution_weight(nir_block *block, const struct set *branches)
+execution_weight(nir_block *block, const void *data)
 {
    float weight = 1.0f;
-   if (!branches)
+   const struct preamble_weight_ctx *wctx = data;
+   if (!wctx)
       return weight;
    for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
-      if (is_branch(branches, node))
+      if (is_branch(wctx->branches, node))
          weight /= 8.0f;
       else if (node->type == nir_cf_node_loop)
          weight *= 8.0f;
    }
-   return MIN2(weight, 1.0f);
+   return MIN2(weight, 64.0f);
 }
 
 static void
@@ -403,9 +410,38 @@ surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
 }
 
 static float
+def_use_execution_weight(const nir_def *def, const void *data)
+{
+   float weight = execution_weight(nir_def_block(def), data);
+   if (!data)
+      return weight;
+   nir_foreach_use_including_if(use, def) {
+      nir_block *ub;
+      if (nir_src_is_if(use)) {
+         ub = nir_cf_node_as_block(
+            nir_cf_node_prev(&nir_src_use_if(use)->cf_node));
+      } else {
+         nir_instr *parent = nir_src_use_instr(use);
+         if (parent->type == nir_instr_type_phi) {
+            nir_phi_src *ps = exec_node_data(nir_phi_src, use, src);
+            ub = ps->pred;
+         } else {
+            ub = parent->block;
+         }
+      }
+      float w = execution_weight(ub, data);
+      if (w > weight)
+         weight = w;
+   }
+   return weight;
+}
+
+static float
 instr_cost_g17p(nir_instr *instr, const void *data)
 {
-   float weight = execution_weight(instr->block, data);
+   nir_def *def = nir_instr_def(instr);
+   float weight = def ? def_use_execution_weight(def, data)
+                      : execution_weight(instr->block, data);
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       if (alu->op == nir_op_fabs && alu->def.bit_size <= 32)
@@ -532,10 +568,11 @@ static float
 rewrite_cost_g17p(nir_def *def, const void *data)
 {
    /* A phi is worth what its arms are, one if deeper than it sits. */
+   const struct preamble_weight_ctx *wctx = data;
    nir_block *block = nir_def_block(def);
-   float weight = execution_weight(block, data);
-   if (data && nir_def_instr(def)->type == nir_instr_type_phi &&
-       is_branch(data, nir_cf_node_prev(&block->cf_node)))
+   float weight = def_use_execution_weight(def, data);
+   if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
+       is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)))
       weight /= 8.0f;
 
    return rewrite_cost_impl(def, true, false) * weight;
@@ -558,10 +595,11 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
 {
    if (def->bit_size < 32 && def->num_components > 1)
       return 1e30f;
+   const struct preamble_weight_ctx *wctx = data;
    nir_block *block = nir_def_block(def);
    float weight = execution_weight(block, data);
-   if (data && nir_def_instr(def)->type == nir_instr_type_phi &&
-       is_branch(data, nir_cf_node_prev(&block->cf_node)))
+   if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
+       is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)))
       weight /= 8.0f;
 
    return rewrite_cost_impl(def, true, true) * weight;
@@ -1444,18 +1482,29 @@ agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
     * encoding's. */
    const bool agx3b = g17p && !agx3c;
    struct set *branches = NULL;
+   struct preamble_weight_ctx weight_ctx = {0};
    if (agx3b) {
       nir_divergence_analysis(nir);
       options.avoid_instr_cb = agx3b_avoid_instr;
+      /* On AGX3B fragment shaders, agx_opt_promote_constants stops at
+       * AGX3_FRAGMENT_UNIFORM_END (252), so halves 480..512 cannot hold
+       * promoted constants at all. On other AGX3B stages, leaving 8 halves
+       * instead of 32 gives overflowing compute shaders 24 more uniform halves
+       * for memory loads while keeping promoted constants for non-overflowing
+       * shaders untouched. */
+      options.preamble_storage_size[nir_preamble_class_general] =
+         nir->info.stage == MESA_SHADER_FRAGMENT ? 512 : 504;
       branches = surviving_branches(nir, &options, sizes, flatten);
-      options.cb_data = branches;
+      weight_ctx.branches = branches;
+      options.cb_data = &weight_ctx;
    } else if (agx3c) {
       nir_divergence_analysis(nir);
       options.avoid_instr_cb =
          agx3c_non_g18g ? agx3c_avoid_zero_hi_pack : agx3d_avoid_zero_hi_pack;
       if (agx3c_non_g18g) {
          branches = surviving_branches(nir, &options, sizes, flatten);
-         options.cb_data = branches;
+         weight_ctx.branches = branches;
+         options.cb_data = &weight_ctx;
       }
    }
    bool speculative = false;

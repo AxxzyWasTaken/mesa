@@ -18,6 +18,7 @@
 #include "agx_bo.h"
 #include "agx_chip_caps.h"
 #include "agx_device.h"
+#include "asahi/lib/agx_device_aurora.h"
 #include "agx_pack.h"
 #include "asahi/genxml/agx3_cmdstream.h"
 #include "agx_vdm_hal200_bind_tail_core.h"
@@ -775,19 +776,31 @@ asahi_append_compute_attachments(struct hk_device *dev,
    if (!agx_chip_native_or_g18g(dev->dev.chip))
       return;
 
+   /* The kernel takes only mapped spans, and an unbound page of a sparse
+    * residency buffer may be unmapped. The spans name the buffers a dispatch
+    * writes for faster fills; nothing is ordered by them, so leave those
+    * buffers out. */
    const struct hk_drm_attachment_set *set = &cs->compute_attachments;
-   const uint32_t count = MIN2(set->count, dev->dev.params.max_attachments);
+   const bool unmapped = hk_sparse_buffer_unmapped(&dev->dev);
+   struct drm_asahi_attachment list[ARRAY_SIZE(set->list)];
+   uint32_t count = 0;
+   for (uint32_t i = 0;
+        i < set->count && count < dev->dev.params.max_attachments; ++i) {
+      if (!unmapped || !hk_sparse_residency_overlaps(dev, set->list[i].pointer,
+                                                     set->list[i].size))
+         list[count++] = set->list[i];
+   }
    const struct drm_asahi_cmd_header header = {
       .cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS,
-      .size = count * sizeof(set->list[0]),
+      .size = count * sizeof(list[0]),
       .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
       .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
    };
    /* Clear the preceding command's list even for an attachmentless dispatch. */
    util_dynarray_append(payload, header);
    if (count)
-      util_dynarray_append_array(payload, struct drm_asahi_attachment,
-                                 set->list, count);
+      util_dynarray_append_array(payload, struct drm_asahi_attachment, list,
+                                 count);
 }
 
 static void
@@ -795,8 +808,7 @@ asahi_append_fragment_attachments(struct hk_device *dev,
                                   struct util_dynarray *payload,
                                   const struct hk_cs *cs)
 {
-   /* See asahi_append_compute_attachments(). */
-   if (!agx_chip_native_or_g18g(dev->dev.chip))
+   if (!agx_uses_fragment_attachments(&dev->dev))
       return;
 
    const struct hk_drm_attachment_set *set = &cs->fragment_attachments;
@@ -812,11 +824,22 @@ asahi_append_fragment_attachments(struct hk_device *dev,
     * commands in the same submit, so an attachmentless render must clear the
     * set retained by the preceding render. */
    util_dynarray_append(payload, header);
-   if (count)
+   /* Aurora orders overlapping tile stores by these spans. Dropping the
+    * tail can lose a depth or stencil dependency on a preceding render.
+    */
+   const bool cover = unlikely(count < set->count) && count &&
+                      dev->dev.aurora_v2 &&
+                      (dev->dev.aurora_v2->info.feat_compat &
+                       DRM_AURORA_FEAT_RENDER_ATTACHMENTS);
+   if (cover) {
+      void *dst = util_dynarray_grow(payload, struct drm_asahi_attachment, count);
+      hk_drm_attachment_cover(set, count, dst);
+   } else if (count) {
       util_dynarray_append_array(payload, struct drm_asahi_attachment,
                                  set->list, count);
+   }
 
-   if (!set->complete || count != set->count) {
+   if (!set->complete || (count != set->count && !cover)) {
       perf_debug_dev(&dev->dev,
                      "Fragment attachment hint incomplete: retained %u, emitted %u (kernel limit %u)",
                      set->count, count, dev->dev.params.max_attachments);
@@ -1363,6 +1386,13 @@ hk_flush_bind(struct hk_bind_builder *b)
 
    util_dynarray_append(&b->binds, op);
 
+   /* Single-VA binding-only sparse buffers on soft-fault chips route both RW
+    * and RO accesses through the primary VA (hk_buffer_address_sparse_ro()),
+    * so the read-only shadow mapping is never addressed. Skip it to make that
+    * true by construction and halve the VM_BIND op count. */
+   if (b->buffer && hk_buffer_single_va_sparse(b->dev, b->buffer))
+      return VK_SUCCESS;
+
    /* Shadow a read-only mapping to the upper half */
    op.flags &= ~DRM_ASAHI_BIND_WRITE;
    op.addr = agx_rw_addr_to_ro(&b->dev->dev, op.addr);
@@ -1570,6 +1600,11 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 {
    VK_FROM_HANDLE(hk_buffer, buffer, bind->buffer);
 
+   bool deferred_alias_drop = false;
+   if (buffer->sparse_alias_tracked) {
+      hk_sparse_alias_bind_buffer(device, buffer, bind, &deferred_alias_drop);
+   }
+
    struct hk_bind_builder b =
       hk_bind_builder(device, &buffer->vk.base, buffer->va, buffer, NULL);
 
@@ -1585,7 +1620,17 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
                   bind->pBinds[i].size, bind->pBinds[i].memoryOffset);
    }
 
-   return hk_bind_builder_finish(&b);
+   VkResult result = hk_bind_builder_finish(&b);
+
+   if (buffer->sparse_alias_tracked) {
+      if (result == VK_SUCCESS) {
+         if (deferred_alias_drop)
+            hk_sparse_alias_commit_drop(device);
+      } else {
+         hk_sparse_alias_mark_overflow(device, deferred_alias_drop);
+      }
+   }
+   return result;
 }
 
 static VkResult
@@ -1727,7 +1772,7 @@ hk_sparse_image_bind_memory(struct hk_device *device,
       /* Hardware tiles are exactly one page (16K) */
       struct ail_tile tilesize_el = layout->tilesize_el[level];
       unsigned size_B = tilesize_el.width_el * tilesize_el.height_el *
-                        ail_get_blocksize_B(layout);
+                        ail_get_blocksize_B(layout) * layout->sample_count_sa;
 
       assert(size_B == AIL_PAGESIZE && "fundamental to AGX");
 
@@ -4033,14 +4078,152 @@ hk_queue_emit_deferred_heap_reset(
    return VK_SUCCESS;
 }
 
+struct hk_submit_rt_stacks {
+   struct agx_bo *bos[4]; /* stack, root, ioto, stream */
+   uint64_t *stream_addrs;
+   uint32_t *stream_lens;
+   unsigned count;
+};
+
+static void
+hk_submit_rt_stacks_fini(struct hk_device *dev, struct hk_submit_rt_stacks *rt)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(rt->bos); ++i) {
+      if (rt->bos[i])
+         agx_bo_unreference(&dev->dev, rt->bos[i]);
+   }
+   free(rt->stream_addrs);
+   free(rt->stream_lens);
+   memset(rt, 0, sizeof(*rt));
+}
+
 static VkResult
-queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
-                        struct vk_queue_submit *submit,
-                        const struct vk_queue_submit *original,
-                        struct agx_bo *const *extra_bos,
-                        unsigned extra_bo_count,
-                        struct hk_queue_done_cache *done_cache,
-                        bool allow_gpu_waits, bool *untouched)
+hk_submit_materialize_rt_stacks(struct hk_device *dev,
+                                const struct vk_queue_submit *submit,
+                                struct hk_submit_rt_stacks *out)
+{
+   memset(out, 0, sizeof(*out));
+   unsigned count = 0;
+   size_t stack_total = 0;
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         (const struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (!cmd->has_rt_stack_replay)
+         continue;
+      list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+         if (!cs->rt_stack_replay)
+            continue;
+         const size_t slice =
+            ALIGN_POT((size_t)cs->rt_stack_replay->stack_bytes, AIL_PAGESIZE);
+         if (!slice || slice > SIZE_MAX - stack_total)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         stack_total += slice;
+         count++;
+      }
+   }
+   if (!count)
+      return VK_SUCCESS;
+
+   const size_t root_stride =
+      ALIGN_POT(sizeof(struct hk_root_descriptor_table), 64u);
+   const size_t ioto_stride =
+      ALIGN_POT(AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE,
+                AGX_IOTO_PROGRAM_ALIGNMENT);
+   const size_t stream_stride = 64u;
+   if (count > SIZE_MAX / root_stride || count > SIZE_MAX / ioto_stride ||
+       count > SIZE_MAX / stream_stride)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   const size_t root_total =
+      ALIGN_POT((size_t)count * root_stride, AIL_PAGESIZE);
+   const size_t ioto_total =
+      ALIGN_POT((size_t)count * ioto_stride, AIL_PAGESIZE);
+   const size_t stream_total =
+      ALIGN_POT((size_t)count * stream_stride, AIL_PAGESIZE);
+   const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
+   const uint32_t cpu_flags = cached ? AGX_BO_WRITEBACK : 0;
+
+   out->stream_addrs = calloc(count, sizeof(*out->stream_addrs));
+   out->stream_lens = calloc(count, sizeof(*out->stream_lens));
+   if (!out->stream_addrs || !out->stream_lens) {
+      hk_submit_rt_stacks_fini(dev, out);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   out->bos[0] = agx_bo_create(&dev->dev, stack_total, AIL_PAGESIZE, 0,
+                               "RT global stack submit");
+   out->bos[1] = agx_bo_create(&dev->dev, root_total, AIL_PAGESIZE, cpu_flags,
+                               "RT global stack root");
+   out->bos[2] = agx_bo_create(&dev->dev, ioto_total, AIL_PAGESIZE,
+                               AGX_BO_EXEC | AGX_BO_LOW_VA | cpu_flags,
+                               "RT global stack Ioto");
+   out->bos[3] = agx_bo_create(&dev->dev, stream_total, AIL_PAGESIZE, cpu_flags,
+                               "RT global stack stream");
+   uint8_t *root_map = out->bos[1] ? agx_bo_map(out->bos[1]) : NULL;
+   uint8_t *ioto_map = out->bos[2] ? agx_bo_map(out->bos[2]) : NULL;
+   uint8_t *stream_map = out->bos[3] ? agx_bo_map(out->bos[3]) : NULL;
+   if (!out->bos[0] || !out->bos[0]->va || !root_map || !out->bos[1]->va ||
+       !ioto_map || !out->bos[2]->va || !stream_map || !out->bos[3]->va ||
+       !agx_va_in_usc_window(&dev->dev, out->bos[2]->va->addr) ||
+       !agx_va_in_usc_window(&dev->dev,
+                             out->bos[2]->va->addr + ioto_total - 1)) {
+      hk_submit_rt_stacks_fini(dev, out);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   size_t stack_off = 0;
+   unsigned idx = 0;
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         (const struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (!cmd->has_rt_stack_replay)
+         continue;
+      list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+         if (!cs->rt_stack_replay)
+            continue;
+         const size_t slice =
+            ALIGN_POT((size_t)cs->rt_stack_replay->stack_bytes, AIL_PAGESIZE);
+         const uint64_t stack_va = out->bos[0]->va->addr + stack_off;
+         const size_t root_off = (size_t)idx * root_stride;
+         const size_t ioto_off = (size_t)idx * ioto_stride;
+         const size_t stream_off = (size_t)idx * stream_stride;
+         size_t ioto_len = 0, stream_len = 0;
+         if (!hk_g18_materialize_rt_stack_launch(
+                dev, cs->rt_stack_replay, stack_va,
+                root_map + root_off, out->bos[1]->va->addr + root_off,
+                ioto_map + ioto_off, out->bos[2]->va->addr + ioto_off,
+                ioto_stride, &ioto_len,
+                stream_map + stream_off, stream_stride, &stream_len)) {
+            hk_submit_rt_stacks_fini(dev, out);
+            return VK_ERROR_DEVICE_LOST;
+         }
+         out->stream_addrs[idx] = out->bos[3]->va->addr + stream_off;
+         out->stream_lens[idx] = (uint32_t)stream_len;
+         stack_off += slice;
+         idx++;
+      }
+   }
+
+   if (cached) {
+      util_flush_range_no_fence(root_map, (size_t)count * root_stride);
+      util_flush_range_no_fence(ioto_map, (size_t)count * ioto_stride);
+      util_flush_range_no_fence(stream_map, (size_t)count * stream_stride);
+      util_post_flush_fence();
+   }
+
+   out->count = count;
+   return VK_SUCCESS;
+}
+
+static VkResult
+queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
+                              struct vk_queue_submit *submit,
+                              const struct vk_queue_submit *original,
+                              struct agx_bo *const *extra_bos,
+                              unsigned extra_bo_count, bool has_packed_bos,
+                              const struct hk_submit_rt_stacks *rt_stacks,
+                              struct hk_queue_done_cache *done_cache,
+                              bool allow_gpu_waits, bool *untouched)
 {
    struct hk_queue_done_cache local_cache = {0};
    if (!done_cache)
@@ -4087,6 +4270,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const bool check_render_rq =
       dev->gen1_native_graphics_rq || dev->gen1_native_fragment_rq;
    const bool native_attachments = agx_chip_native_or_g18g(dev->dev.chip);
+   const bool fragment_attachments = agx_uses_fragment_attachments(&dev->dev);
    const bool has_compute_res =
       agx_chip_g17_m5(dev->dev.chip) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
@@ -4116,7 +4300,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
                                  (has_g18_render_res
                                      ? sizeof(struct drm_asahi_cmd_render_g18)
                                      : sizeof(struct drm_asahi_cmd_render_staged));
-            if (native_attachments) {
+            if (fragment_attachments) {
                est_payload_bytes +=
                   sizeof(struct drm_asahi_cmd_header) +
                   MIN2(cs->fragment_attachments.count,
@@ -5078,6 +5262,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    bool packed_atomics = false;
    unsigned stream_idx = 0;
+   unsigned rt_replay_idx = 0;
    struct hk_queue_deferred_reset deferred[HK_HEAP_SLOTS] = {0};
    uint8_t defer_order[HK_HEAP_SLOTS] = {0};
    unsigned defer_count = 0;
@@ -5114,7 +5299,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
          const unsigned cur_stream_idx = stream_idx++;
-         if (extra_bo_count && cs->uses_global_atomics)
+         if (has_packed_bos && cs->uses_global_atomics)
             packed_atomics = true;
          const struct hk_sync_resolved *sync =
             resolved ? resolved++ : &cs->sync.resolved;
@@ -5295,6 +5480,15 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
             }
             struct drm_asahi_cmd_compute_with_prior cmd = {0};
             hk_queue_fill_cdm_command(dev, queue, cs, &cmd.legacy);
+            if (unlikely(cs->rt_stack_replay)) {
+               assert(rt_stacks && rt_replay_idx < rt_stacks->count);
+               cmd.legacy.cdm_ctrl_stream_base =
+                  rt_stacks->stream_addrs[rt_replay_idx];
+               cmd.legacy.cdm_ctrl_stream_end =
+                  rt_stacks->stream_addrs[rt_replay_idx] +
+                  rt_stacks->stream_lens[rt_replay_idx];
+               rt_replay_idx++;
+            }
             if (ts_carrier && cs == uts_cs) {
                cmd.legacy.ts.start.handle = 0;
                cmd.legacy.ts.start.offset = 0;
@@ -5946,6 +6140,69 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
 
    free(strip_mask_heap);
    free(syncs_heap);
+   return result;
+}
+
+static VkResult
+queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
+                        struct vk_queue_submit *submit,
+                        const struct vk_queue_submit *original,
+                        struct agx_bo *const *extra_bos,
+                        unsigned extra_bo_count,
+                        struct hk_queue_done_cache *done_cache,
+                        bool allow_gpu_waits, bool *untouched)
+{
+   bool any_rt_replay = false;
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         (const struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (unlikely(cmd->has_rt_stack_replay)) {
+         any_rt_replay = true;
+         break;
+      }
+   }
+
+   if (likely(!any_rt_replay)) {
+      return queue_submit_recordings_inner(
+         dev, queue, submit, original, extra_bos, extra_bo_count,
+         extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched);
+   }
+
+   struct hk_submit_rt_stacks rt_stacks;
+   VkResult rt_res = hk_submit_materialize_rt_stacks(dev, submit, &rt_stacks);
+   if (rt_res != VK_SUCCESS) {
+      *untouched = true;
+      return vk_error(queue, rt_res);
+   }
+
+   if (!rt_stacks.count) {
+      return queue_submit_recordings_inner(
+         dev, queue, submit, original, extra_bos, extra_bo_count,
+         extra_bo_count != 0, NULL, done_cache, allow_gpu_waits, untouched);
+   }
+
+   const unsigned merged_count = extra_bo_count + ARRAY_SIZE(rt_stacks.bos);
+   struct agx_bo *merged_stack[32];
+   struct agx_bo **merged_heap = NULL;
+   struct agx_bo **merged = merged_stack;
+   if (merged_count > ARRAY_SIZE(merged_stack)) {
+      merged_heap = malloc((size_t)merged_count * sizeof(*merged_heap));
+      if (!merged_heap) {
+         hk_submit_rt_stacks_fini(dev, &rt_stacks);
+         *untouched = true;
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      merged = merged_heap;
+   }
+   if (extra_bo_count)
+      memcpy(merged, extra_bos, (size_t)extra_bo_count * sizeof(*merged));
+   memcpy(merged + extra_bo_count, rt_stacks.bos, sizeof(rt_stacks.bos));
+
+   VkResult result = queue_submit_recordings_inner(
+      dev, queue, submit, original, merged, merged_count, extra_bo_count != 0,
+      &rt_stacks, done_cache, allow_gpu_waits, untouched);
+   hk_submit_rt_stacks_fini(dev, &rt_stacks);
+   free(merged_heap);
    return result;
 }
 
@@ -11771,8 +12028,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          list_addtail(&p->cs.node, &p->cmd.control_streams);
          for (unsigned j = 0; j < n_post; ++j) {
             p->post_cs[j].sync.seq = ++seq;
-            p->post_cs[j].sync.dep[HK_SYNC_VDM].cut = &p->cs;
-            p->post_cs[j].sync.dep_ta[HK_SYNC_VDM].cut = &p->cs;
+            hk_render_pack_bind_post_cuts(&p->post_cs[j], &p->cs, p->pre_cs,
+                                          n_pre);
             list_addtail(&p->post_cs[j].node, &p->cmd.control_streams);
             if (!p->post_cs[j].sync.heap_reset_only) {
                u_foreach_bit(k, p->post_cs[j].sync.kind)

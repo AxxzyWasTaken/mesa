@@ -1119,6 +1119,8 @@ test_stencil_only_zls_precise(void)
             render->zls_precise = false;
             render->g17p_zls_elide_mask =
                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            render->g17p_zls_elide_store_mask =
+               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
             render->g17p_zls_touched = ds_cases[i].touched;
             render->g17p_zls_written = ds_cases[i].written;
             render->zls_first_cs = &f.cs;

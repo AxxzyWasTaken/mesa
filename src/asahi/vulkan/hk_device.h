@@ -27,6 +27,7 @@
 #include "hk_descriptor_table.h"
 #include "hk_gpu_waits.h"
 #include "hk_host_alias.h"
+#include "hk_sparse_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
 #include "hk_m5_rt.h"
@@ -220,6 +221,9 @@ struct hk_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Exact per-page sparse-buffer VA-alias tracker for single-VA binding-only
+    * sparse buffers on soft-fault VA-tagged chips. */
+   struct hk_sparse_alias sparse_alias;
    /* Monotonic generation counter bumped on vkEndCommandBuffer and when a
     * command buffer's alias/sparse patch sites are rewritten; validates
     * per-queue cached packed compute submissions by (pointer, pack_gen). */
@@ -308,7 +312,6 @@ struct hk_device {
    struct agx_bo *gen1_rq_state;
    struct agx_va *gen1_rq_code_alias;
    struct agx_bo *gen1_vertex_directory;
-   struct hash_table *gen1_vertex_tables;
    uint64_t *gen1_rq_maps;
    unsigned gen1_rq_bound_maps;
    uint8_t *gen1_rq_user_image;
@@ -429,6 +432,21 @@ struct hk_device {
       uint32_t next_size[HK_CMD_SLAB_COUNT];
    } vdm;
 
+   /* Active VkCommandPool count (atomic), used to bound per-pool idle caches
+    * when an application keeps many command pools alive at once. */
+   uint32_t num_cmd_pools;
+
+   /* Bounded device-wide cache of warm standalone hk_cmd_bo objects (mapped,
+    * zero-faulted, and retaining any VDM alias). Pools above their scaled
+    * local cache cap hand idle BOs here so multi-pool workloads reuse warm
+    * command memory without hoarding it per pool. */
+   struct {
+      bool ready;
+      simple_mtx_t lock;
+      struct list_head free_bos[HK_CMD_BO_TYPE_COUNT];
+      uint32_t num_free_bos[HK_CMD_BO_TYPE_COUNT];
+   } cmd_bos;
+
    bool cmd_pending_ready;
    /* Number of queues currently linked into cmd_pending_queues. */
    int cmd_pending_active;
@@ -504,10 +522,6 @@ struct hk_device {
     * without native indirect compute; on those that have it, device creation
     * fails if it does not compile. */
    struct hk_api_shader *g17p_grid_helper;
-
-   /* The same contract for an indirect-local grid, which an earlier kernel
-    * already wrote as a launch geometry: this helper copies it. */
-   struct hk_api_shader *g17p_geometry_copy_helper;
 
    /* The same contract again, for an indirect-global grid whose arguments
     * live in a sparse residency buffer: identical except that it consults the
@@ -601,6 +615,9 @@ enum hk_perftest {
    HK_PERF_WEAKBARRIER = BITFIELD_BIT(5),
    /* Force the full CDM barrier word on every chip (perftest only). */
    HK_PERF_FULLCDMBARRIER = BITFIELD_BIT(11),
+   /* Precompile additional fragment links during offline pipeline replay. */
+   HK_PERF_PRELINKFS = BITFIELD_BIT(12),
+   HK_PERF_PRELINKR8 = BITFIELD_BIT(13),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

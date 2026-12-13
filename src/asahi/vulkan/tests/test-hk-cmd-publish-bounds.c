@@ -580,6 +580,61 @@ test_root_bo_small_hole_deferred_bounds(void)
    printf("PASS test_root_bo_small_hole_deferred_bounds\n");
 }
 
+/* 6. Stack-buffer VDM_STREAM_LINK packing (hk_draw_indirect_count_vdm_truncate)
+ *    + hk_cmd_buffer_mark_stream_linked_gpu(patch_addr) marks the patch site's
+ *    stream_only BO as stream_linked so cache publication flushes its full
+ *    used_size rather than taking the unlinked shortcut. */
+static void
+test_stack_vdm_jump_marks_patch_bo_linked(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   const uint32_t root_sz = hk_cs_root_size(AGX_CHIP_G17P, false);
+   struct agx_ptr s1_ptr = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+   assert(s1_ptr.cpu);
+   struct hk_cmd_bo *bo_patch = f.cmd.uploader.streams.current_bo;
+   assert(bo_patch && bo_patch->stream_only && !bo_patch->stream_linked);
+
+   struct hk_cs *cs = hk_cs_create_at(&f.cmd, false, s1_ptr);
+   assert(cs);
+   list_addtail(&cs->node, &f.cmd.control_streams);
+   cs->current = (uint8_t *)cs->start + 512;
+
+   /* Allocate a second non-stream_only target in uploader.main so
+    * hk_cmd_buffer_emit_cs_jump() on a stack buffer cannot mark bo_patch
+    * through either current or raw_target. */
+   struct agx_ptr target = hk_pool_alloc(&f.cmd, 256, 64);
+   assert(target.cpu);
+
+   uint32_t skip_words[2] = {0, 0};
+   void *end = hk_cmd_buffer_emit_cs_jump(&f.cmd, skip_words, target.gpu, true);
+   assert((uint8_t *)end == (uint8_t *)skip_words + sizeof(skip_words));
+   assert(!bo_patch->stream_linked);
+
+   /* Leave the CS unlinked in both cases. Otherwise publication marks its
+    * start BO independently and masks a missing patch-site mark.
+    */
+   assert(!cs->stream_linked);
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(find_flush(cs->start, 512 + HK_CS_SPACE_PADDING));
+   assert(!find_flush(bo_patch->map, root_sz));
+
+   hk_cmd_buffer_mark_stream_linked_gpu(&f.cmd, s1_ptr.gpu + 128);
+   assert(bo_patch->stream_linked);
+
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(find_flush(bo_patch->map, root_sz));
+   assert(!find_flush(cs->start, 512 + HK_CS_SPACE_PADDING));
+
+   fixture_fini(&f);
+   printf("PASS test_stack_vdm_jump_marks_patch_bo_linked\n");
+}
+
 static void
 test_g18g_cached_cmd_memory_and_uploaders(void)
 {
@@ -677,6 +732,7 @@ main(void)
    test_per_bo_stream_linked_isolation();
    test_root_bo_inline_vs_deferred_bounds();
    test_root_bo_small_hole_deferred_bounds();
+   test_stack_vdm_jump_marks_patch_bo_linked();
    test_g18g_cached_cmd_memory_and_uploaders();
    return 0;
 }
