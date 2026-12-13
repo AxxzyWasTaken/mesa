@@ -138,6 +138,10 @@ enum drm_aurora_cap_flags {
  * fragment stage. On the other pair, overlapping attachment writes remain
  * ordered.
  *
+ * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
+ * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
+ * forwarded into the hardware MCache write table.
+ *
  * DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS: DRM_IOCTL_AURORA_KICK accepts
  * DRM_AURORA_KICK_NO_QUERY_ACCESS in flags when no command of the submission
  * reads or writes query buffers, allowing cross-queue firmware waits even
@@ -169,7 +173,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR		= 1ULL << 13,
 	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
 	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 15,
-	/* Bit 16 reserved for COMPUTE_ATTACHMENTS. */
+	DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS		= 1ULL << 16,
 	DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS		= 1ULL << 17,
 	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
 	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,

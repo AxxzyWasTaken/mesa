@@ -7,7 +7,7 @@
  * refusals change nothing, other failures resync to ring_cons), and for the
  * translation of DRM_ASAHI_SET_COMPUTE_RESOURCES and
  * DRM_ASAHI_SET_RENDER_RESOURCES into DRM_AURORA_SUB_RESOURCES, of
- * DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS into DRM_AURORA_SUB_ATTACHMENTS, and of the
+ * fragment and compute lists into DRM_AURORA_SUB_ATTACHMENTS, and of the
  * render and compute flags, of a compute command's render barrier, and the
  * refusal of helper programs.
  */
@@ -570,9 +570,22 @@ struct ring_compute {
    bool has_resources;
    struct drm_aurora_sub_hdr sub;
    struct drm_aurora_compute_program progs[512];
+   uint32_t att_count;
+   struct drm_aurora_attachment att[DRM_AURORA_MAX_ATTACHMENTS];
    uint32_t rq_count;
    struct drm_aurora_ray_query rq[2];
 };
+
+static void
+ring_read_attachments(const uint8_t *ring, uint32_t p,
+                      const struct drm_aurora_sub_hdr *sub, uint32_t *count,
+                      struct drm_aurora_attachment *att)
+{
+   assert(!*count && sub->count >= 1 && sub->count <= DRM_AURORA_MAX_ATTACHMENTS);
+   assert(sub->size_bytes == sizeof(*sub) + sub->count * sizeof(att[0]));
+   *count = sub->count;
+   memcpy(att, ring + p + sizeof(*sub), sub->count * sizeof(att[0]));
+}
 
 /* A DRM_AURORA_SUB_RAY_QUERY sub-block at `p`, `count` entries, into `rq`. */
 static void
@@ -607,6 +620,8 @@ ring_read_compute(const uint8_t *ring, uint32_t off, struct ring_compute *out)
          assert(sub.size_bytes == sizeof(sub) + sub.count * sizeof(out->progs[0]));
          memcpy(out->progs, ring + p + sizeof(sub),
                 sub.count * sizeof(out->progs[0]));
+      } else if (sub.type == DRM_AURORA_SUB_ATTACHMENTS) {
+         ring_read_attachments(ring, p, &sub, &out->att_count, out->att);
       } else if (sub.type == DRM_AURORA_SUB_RAY_QUERY) {
          ring_read_rq(ring, p, &sub, &out->rq_count, out->rq);
       }
@@ -1163,12 +1178,7 @@ ring_read_render(const uint8_t *ring, uint32_t off, struct ring_render *out)
          memcpy(out->progs_v2, ring + p + sizeof(sub),
                 sub.count * sizeof(out->progs_v2[0]));
       } else if (sub.type == DRM_AURORA_SUB_ATTACHMENTS) {
-         assert(!out->att_count && sub.count >= 1 &&
-                sub.count <= DRM_AURORA_MAX_ATTACHMENTS);
-         assert(sub.size_bytes == sizeof(sub) + sub.count * sizeof(out->att[0]));
-         out->att_count = sub.count;
-         memcpy(out->att, ring + p + sizeof(sub),
-                sub.count * sizeof(out->att[0]));
+         ring_read_attachments(ring, p, &sub, &out->att_count, out->att);
       } else if (sub.type == DRM_AURORA_SUB_RAY_QUERY) {
          ring_read_rq(ring, p, &sub, &out->rq_count, out->rq);
       }
@@ -1554,6 +1564,84 @@ test_render_attachments(void)
    stream_render(&cs, 0);
    assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
    assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+   teardown_device_and_queue(&dev);
+}
+
+/* Compute MCache ranges persist across dispatches independently of the
+ * fragment list, even on kernels that accept only one of the two lists. */
+static void
+test_compute_attachments(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   struct cmd_stream cs;
+   struct drm_asahi_attachment att[DRM_AURORA_MAX_ATTACHMENTS + 1];
+   for (unsigned i = 0; i < ARRAY_SIZE(att); i++) {
+      att[i] = (struct drm_asahi_attachment){
+         .pointer = 0x100000ull * (i + 1),
+         .size = 0x1000ull * (i + 1),
+      };
+   }
+
+   const uint64_t features[] = {
+      0,
+      DRM_AURORA_FEAT_RENDER_ATTACHMENTS,
+      DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS,
+      DRM_AURORA_FEAT_RENDER_ATTACHMENTS | DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(features); i++) {
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      dev.aurora_v2->info.feat_compat = features[i];
+      const bool compute = features[i] & DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS;
+      const bool render = features[i] & DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+      cs.size = 0;
+      stream_push(&cs, DRM_ASAHI_SET_COMPUTE_ATTACHMENTS, att,
+                  DRM_AURORA_MAX_ATTACHMENTS * sizeof(att[0]));
+      stream_compute(&cs, 0);
+      stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+                  &att[DRM_AURORA_MAX_ATTACHMENTS], sizeof(att[0]));
+      stream_render(&cs, 1);
+      stream_compute(&cs, 2);
+      stream_render(&cs, 3);
+      stream_push(&cs, DRM_ASAHI_SET_COMPUTE_ATTACHMENTS, NULL, 0);
+      stream_compute(&cs, 4);
+      stream_render(&cs, 5);
+      assert(submit_stream(&dev, &cs) == 0);
+
+      struct ring_compute rc;
+      struct ring_render rr;
+      uint32_t off = 0;
+      for (unsigned j = 0; j < 3; j++) {
+         off = ring_read_compute(ring_buf, off, &rc);
+         const unsigned want = (compute && j < 2) ? DRM_AURORA_MAX_ATTACHMENTS : 0;
+         assert(rc.att_count == want);
+         for (unsigned a = 0; a < want; a++) {
+            assert(rc.att[a].pointer == att[a].pointer);
+            assert(rc.att[a].size == att[a].size);
+            assert(rc.att[a].pad == 0 && rc.att[a].flags == 0);
+         }
+
+         off = ring_read_render(ring_buf, off, &rr);
+         assert(rr.att_count == render);
+         if (rr.att_count)
+            assert(rr.att[0].pointer == att[DRM_AURORA_MAX_ATTACHMENTS].pointer);
+      }
+      assert(off == progress.ring_cons);
+      teardown_device_and_queue(&dev);
+   }
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS;
+   const unsigned invalid_sizes[] = {sizeof(att[0]) - 1, sizeof(att)};
+   for (unsigned i = 0; i < ARRAY_SIZE(invalid_sizes); i++) {
+      cs.size = 0;
+      stream_push(&cs, DRM_ASAHI_SET_COMPUTE_ATTACHMENTS, att, invalid_sizes[i]);
+      stream_compute(&cs, 0);
+      assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+      assert(dev.aurora_v2->queues[0].prod_bytes == 0 && m.kick_calls == 0);
+   }
    teardown_device_and_queue(&dev);
 }
 
@@ -2386,6 +2474,7 @@ main(void)
    test_vm_status_map_failure();
    test_render_resources_v2();
    test_render_attachments();
+   test_compute_attachments();
    test_ray_queries();
    test_render_prior();
    test_other_pair_render_prior();
