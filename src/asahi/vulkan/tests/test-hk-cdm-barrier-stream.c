@@ -1433,7 +1433,7 @@ test_g15s_flush_pending_indirect(void)
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G13G));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G14X));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15G));
-   assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15C));
+   assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15C));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G17G));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G18G));
 

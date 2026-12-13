@@ -18190,8 +18190,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   const struct hk_border_source *twin_of,
                   const struct agx_m5_mesh_varyings *mesh_fs,
                   bool no_default_layer, bool mesh_default_layer,
-                  int vs_covers, bool m5_no_grid_record,
-                  bool twin_has_vertex_robustness,
+                  bool independent_layer_fs, int vs_covers,
+                  bool m5_no_grid_record, bool twin_has_vertex_robustness,
                   struct hk_byte_stencil_candidate *bs_cand,
                   struct hk_2d_stencil_candidate *s2d_cand,
                   struct hk_compute_opt_candidate *co_cand,
@@ -18431,6 +18431,18 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          ralloc_free(nir);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
+   }
+   /* A standalone fragment shader paired later with a vertex shader may read
+    * gl_Layer when the vertex interface leaves no slot for it. Apply the UVS
+    * fallback after capturing mesh_nir above: Gen1 mesh twins receive gl_Layer
+    * per-primitive rather than through draw.uvs_index. */
+   if (independent_layer_fs && !mesh_fs) {
+      gl_varying_slot layer = VARYING_SLOT_LAYER;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               lower_default_input_fs, nir_metadata_control_flow, &layer);
+      if (lr_nir)
+         NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass,
+                  lower_default_input_fs, nir_metadata_control_flow, &layer);
    }
    /* M5 mesh shaders export per-primitive words on private vertices. */
    if (agx_chip_g17_m5(dev->dev.chip) &&
@@ -19668,10 +19680,11 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
    VkResult result = hk_compile_shader_impl(dev, info, state, features,
                                             allocator, NULL, NULL, false, false,
-                                            -1, false, false, bs_ptr, s2d_ptr,
-                                            co_ptr, NULL, NULL, false, false,
-                                            false, false, false, HK_TWIN_BORDER,
-                                            false, NULL, false, shader_out);
+                                            false, -1, false, false, bs_ptr,
+                                            s2d_ptr, co_ptr, NULL, NULL, false,
+                                            false, false, false, false,
+                                            HK_TWIN_BORDER, false, NULL, false,
+                                            shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
    if (s2d_cand.tiled_nir)
@@ -19754,8 +19767,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    const bool twin_sparse_bda_lowered =
       twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
-                                            src, mesh_fs, false, false, -1,
-                                            m5_no_grid_record,
+                                            src, mesh_fs, false, false, false,
+                                            -1, m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
                                             twin_deferred_min_lod,
@@ -21268,14 +21281,6 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             (shaders[i]->info.inputs_read & VARYING_BIT_LAYER) ||
             BITSET_TEST(shaders[i]->info.system_values_read,
                         SYSTEM_VALUE_LAYER_ID);
-         if (independent_layer && shader_count == 1 && fs_reads_layer) {
-            gl_varying_slot layer = VARYING_SLOT_LAYER;
-            NIR_PASS(_, shaders[i], nir_shader_intrinsics_pass,
-                     lower_default_input_fs, nir_metadata_control_flow, &layer);
-            if (lr_nirs[i])
-               NIR_PASS(_, lr_nirs[i], nir_shader_intrinsics_pass,
-                        lower_default_input_fs, nir_metadata_control_flow, &layer);
-         }
       }
    }
 
@@ -21304,12 +21309,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       const bool no_grid_record =
          m5_no_grid_record && (infos[i].stage == MESA_SHADER_TASK ||
                                infos[i].stage == MESA_SHADER_MESH);
+      const bool independent_layer_fs =
+         independent_layer && shader_count == 1 && fs_reads_layer &&
+         infos[i].stage == MESA_SHADER_FRAGMENT;
       VkResult result =
          hk_compile_shader_impl(dev, &infos[i], state, features, pAllocator,
                                 NULL, NULL, no_default_layer,
                                 mesh_default_layer &&
                                    infos[i].stage == MESA_SHADER_MESH,
-                                vs_covers[i], no_grid_record, false,
+                                independent_layer_fs, vs_covers[i],
+                                no_grid_record, false,
                                 bs_cands[i].tiled_nir ? &bs_cands[i] : NULL,
                                 s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
                                 co_cands[i].opt_nir ? &co_cands[i] : NULL,
