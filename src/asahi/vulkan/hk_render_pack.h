@@ -330,8 +330,8 @@ bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
 const char *hk_render_pack_pre_cs_refusal(
    const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
    unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
-   uint8_t run_vdm_kinds, const uint8_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
-   const uint8_t run_post_tail_req[HK_SYNC_NUM_KINDS]);
+   uint16_t run_vdm_kinds, const uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
+   const uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS]);
 
 /* `b` (stream `bs`) joins `run` after `a`, its boundary accepted. */
 void hk_render_pack_run_join(struct hk_render_pack_run_state *run,
@@ -493,7 +493,7 @@ void hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 bool hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                         const struct hk_cmd_buffer *source,
                         const struct hk_cs *item, bool first, bool last,
-                        uint8_t *preceding_kinds);
+                        uint16_t *preceding_kinds);
 
 /* The exact CDM cut for a hoisted pre stream, including carried tail cuts.
  * A cut on a post stream prevents hoisting. */

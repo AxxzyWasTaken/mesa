@@ -620,7 +620,7 @@ hk_queue_query_available_write(struct hk_cmd_buffer *cmd,
     * it as HK_SYNC_STAMP so application pipeline barriers do not stall later
     * graphics or compute work behind it, while query commands, timestamps,
     * and events still order after it (hk_sync.h). */
-   const uint8_t saved_kind = cmd->sync.kind_override;
+   const uint16_t saved_kind = cmd->sync.kind_override;
    if (after_gfx)
       cmd->sync.kind_override = HK_SYNC_STAMP;
    hk_queue_write(cmd, hk_query_available_addr(pool, query), value, after_gfx);
