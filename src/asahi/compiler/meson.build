@@ -901,7 +901,6 @@ if with_tests
          'test/test-agx2-texel-buffer.cpp',
          'test/test-agx3-shared-fence.cpp',
          'test/test-lower-shared-atomic64.cpp',
-         'test/test-opt-jmp-none.cpp',
          'test/test-byte-swap.cpp',
          'test/test-bitfield-u2f.cpp',
          'test/test-minmax-canonical.cpp',

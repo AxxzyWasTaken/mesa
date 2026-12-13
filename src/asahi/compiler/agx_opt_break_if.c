@@ -59,15 +59,13 @@ match_block(agx_context *ctx, agx_block *block)
    /* Rewrite */
    agx_builder b = agx_init_builder(ctx, agx_before_block(after));
 
-   agx_instr *brk;
    if (if_->op == AGX_OPCODE_IF_FCMP) {
-      brk = agx_break_if_fcmp(&b, if_->src[0], if_->src[1], new_nest,
-                              if_->invert_cond, if_->fcond, break_->target);
+      agx_break_if_fcmp(&b, if_->src[0], if_->src[1], new_nest,
+                        if_->invert_cond, if_->fcond, break_->target);
    } else {
-      brk = agx_break_if_icmp(&b, if_->src[0], if_->src[1], new_nest,
-                              if_->invert_cond, if_->icond, break_->target);
+      agx_break_if_icmp(&b, if_->src[0], if_->src[1], new_nest,
+                        if_->invert_cond, if_->icond, break_->target);
    }
-   brk->uniform_cond = if_->uniform_cond;
 
    agx_remove_instruction(if_);
    agx_remove_instruction(break_);
