@@ -12515,10 +12515,34 @@ agx_nir_has_loop(const nir_shader *nir)
 #define AGX_HEAVY_BRANCH_UNROLL_MIN_TRIPS 8
 #define AGX_HEAVY_BRANCH_UNROLL_MAX_OPS   512
 
+/* Count scalar work still hidden at this point. The Gallium path exposes
+ * three range-reduction operations before fsin_agx. Its quadrant folds,
+ * sinc and multiply are still implicit. Native radians lowering exposes
+ * the whole sequence, so fsinc_agx3 only needs the expensive classification.
+ * Include the SFU issue cost when deciding whether to speculate the arm.
+ */
+static unsigned
+agx_trig_cost(const nir_alu_instr *alu)
+{
+   switch (alu->op) {
+   case nir_op_fsin:
+   case nir_op_fcos:
+      return 12 * alu->def.num_components;
+   case nir_op_fsin_agx:
+      return 9 * alu->def.num_components;
+   case nir_op_fsinc_agx3:
+      return alu->def.num_components;
+   default:
+      return 0;
+   }
+}
+
 struct agx_loop_body_stats {
    unsigned branch_ifs;
    unsigned scalar_cost;
    bool has_mem_or_sync;
+   bool has_ray_query;
+   bool graphics;
 };
 
 static void
@@ -12531,9 +12555,12 @@ agx_scan_loop_body(const struct exec_list *list, const nir_if *terminator_if,
          const nir_block *block = nir_cf_node_as_block(cf);
          nir_foreach_instr(instr, block) {
             switch (instr->type) {
-            case nir_instr_type_alu:
-               st->scalar_cost += nir_instr_as_alu(instr)->def.num_components;
+            case nir_instr_type_alu: {
+               const nir_alu_instr *alu = nir_instr_as_alu(instr);
+               unsigned trig = st->graphics ? agx_trig_cost(alu) : 0;
+               st->scalar_cost += trig ? trig : alu->def.num_components;
                break;
+            }
             case nir_instr_type_phi:
                st->scalar_cost += nir_instr_as_phi(instr)->def.num_components;
                break;
@@ -12543,6 +12570,16 @@ agx_scan_loop_body(const struct exec_list *list, const nir_if *terminator_if,
                break;
             case nir_instr_type_intrinsic: {
                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (st->graphics) {
+                  /* Ray queries may be indexed before gather_info, or
+                   * already lowered to traversal intrinsics afterwards.
+                   */
+                  st->has_ray_query |=
+                     nir_intrinsic_is_ray_query(intr->intrinsic) ||
+                     intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx ||
+                     intr->intrinsic == nir_intrinsic_intersect_ray_agx ||
+                     intr->intrinsic == nir_intrinsic_enter_query_agx;
+               }
                switch (intr->intrinsic) {
                case nir_intrinsic_load_ubo:
                case nir_intrinsic_load_ssbo:
@@ -12610,6 +12647,64 @@ agx_scan_loop_body(const struct exec_list *list, const nir_if *terminator_if,
          break;
       }
    }
+}
+
+/* A straight-line counted loop also flattens all control flow. Unlike the
+ * branch heuristic, bound its footprint even for texture and buffer reads.
+ * Leave short filters alone. At 32 iterations the budget allows 32 scalar
+ * operations per tap, or eight vec4 operations before texture overhead.
+ */
+#define AGX_GRAPHICS_UNROLL_MAX_OPS 1024
+
+static bool
+agx_keep_graphics_loop(const nir_shader *nir, const nir_loop *loop)
+{
+   const nir_loop_info *info = loop->info;
+   if (nir->info.ray_queries || info->force_unroll ||
+       !info->exact_trip_count_known || info->max_trip_count <= 8)
+      return false;
+
+   struct agx_loop_body_stats st = {.graphics = true};
+   agx_scan_loop_body(&loop->body, NULL, &st);
+   return !st.has_ray_query &&
+          (uint64_t)info->max_trip_count * st.scalar_cost >
+             AGX_GRAPHICS_UNROLL_MAX_OPS;
+}
+
+static bool
+agx_graphics_stage(mesa_shader_stage stage)
+{
+   return stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT;
+}
+
+static void
+agx_set_graphics_costs(nir_shader_compiler_options *options)
+{
+   options->keep_loop = agx_keep_graphics_loop;
+   options->expensive_select_cost = agx_trig_cost;
+}
+
+static nir_shader_compiler_options agx3_graphics_options;
+
+static void
+agx_init_graphics_options(void)
+{
+   agx3_graphics_options = agx_nir_options;
+   agx_set_graphics_costs(&agx3_graphics_options);
+}
+
+/* Link-time optimization may unroll vector NIR and flatten raw fsin/fcos
+ * before either frontend reaches agx_preprocess_nir_internal().
+ */
+const nir_shader_compiler_options *
+agx_get_nir_options(enum agx_isa_encoding encoding, mesa_shader_stage stage)
+{
+   if (!agx_graphics_stage(stage) || !agx_encoding_is_agx3(encoding))
+      return &agx_nir_options;
+
+   static once_flag once = ONCE_FLAG_INIT;
+   call_once(&once, agx_init_graphics_options);
+   return &agx3_graphics_options;
 }
 
 static bool
@@ -21509,6 +21604,9 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
 
    const nir_shader_compiler_options *original_options = nir->options;
    nir_shader_compiler_options preprocess_options = *original_options;
+   if ((preserve_branches || g17p || m5 || g18g) &&
+       agx_graphics_stage(nir->info.stage))
+      agx_set_graphics_costs(&preprocess_options);
    preprocess_options.float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
    nir->options = &preprocess_options;
 
@@ -21611,14 +21709,15 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
        * will run through the loop later, once we have the shader key, but if we
        * run now, that run will ideally be almost a no-op.
        */
-      /* Match agx_optimize_nir()'s AGX3B/AGX3C scope (excluding G18G) for
-       * branch preservation and conditional load sinking, while keeping
-       * OPT_FOLD_D3D on the existing native/M5 predicate. */
+      /* Keep conditional load sinking on its existing targets. All AGX3
+       * graphics paths need the expensive limit after sin/cos lowering. */
       const bool preserve_agx3_branches = preserve_branches || m5;
       if (preserve_agx3_branches)
          NIR_PASS(_, nir, agx_nir_opt_sink_conditional_loads);
       agx_optimize_loop_nir(nir, g17p || native_fragment_depth,
-                            preserve_agx3_branches, g17p || m5);
+                            preserve_agx3_branches ||
+                               (g18g && agx_graphics_stage(nir->info.stage)),
+                            g17p || m5);
    } else {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_undef);
@@ -25099,6 +25198,9 @@ agx_configure_nir_options(const nir_shader *nir,
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
 
    *agx3_options = *nir->options;
+   if (agx_encoding_is_agx3(key->dev.encoding) &&
+       agx_graphics_stage(nir->info.stage))
+      agx_set_graphics_costs(agx3_options);
    agx3_options->float_mul_add32 &= ~nir_float_muladd_support_keep_weak_ffma;
 
    if (is_agx3) {

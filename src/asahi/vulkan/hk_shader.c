@@ -272,7 +272,8 @@ const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
 {
-   return &agx_nir_options;
+   struct hk_physical_device *pdev = (struct hk_physical_device *)vk_pdev;
+   return agx_get_nir_options(agx_chip_isa_encoding(pdev->dev.chip), stage);
 }
 
 struct spirv_to_nir_options

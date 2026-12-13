@@ -996,6 +996,9 @@ agx_round_registers(unsigned halfregs)
    return agx_occupancy_for_register_count(halfregs).max_registers;
 }
 
+const nir_shader_compiler_options *
+agx_get_nir_options(enum agx_isa_encoding encoding, mesa_shader_stage stage);
+
 static const nir_shader_compiler_options agx_nir_options = {
    .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
    /* Frontends such as Rusticl run nir_opt_algebraic before the driver's
