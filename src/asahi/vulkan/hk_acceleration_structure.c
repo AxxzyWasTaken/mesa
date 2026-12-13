@@ -1629,36 +1629,39 @@ static void hk_agx3_dispatch_batched_groups(VkCommandBuffer, struct vk_device *,
                                             VkPipeline, VkPipelineLayout, uint64_t,
                                             uint64_t, uint32_t, uint32_t, uint32_t);
 
-/* The address of the structure's vertex directory entry, or 0 if it has none
- * or the device has no vertex tables (which spares copies the entry checks). */
-uint64_t
-hk_vertex_table_entry(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as)
+static uint64_t
+hk_vertex_table_directory(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!hk_vertex_tables_enabled(dev))
-      return 0;
    const uint32_t id = hk_gen1_as_id(dev, as);
-   void *directory_entry = NULL;
-   if (id) {
-      simple_mtx_lock(&dev->gen1_as_lock);
-      directory_entry = hk_gen1_sparse_entry(dev, &dev->gen1_vertex_directory_pages, id);
-      simple_mtx_unlock(&dev->gen1_as_lock);
-   }
-   if (!directory_entry)
+   if (!id) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return 0;
+   }
+
+   simple_mtx_lock(&dev->gen1_as_lock);
+   void *entry = hk_gen1_sparse_entry(dev, &dev->gen1_vertex_directory_pages, id);
+   simple_mtx_unlock(&dev->gen1_as_lock);
+   if (!entry) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return 0;
+   }
+
    hk_cmd_buffer_retain_bo(cmd, dev->gen1_vertex_directory);
    return AGX_GEN1_VERTEX_DIRECTORY_VA + (uint64_t)id * 16;
 }
 
-/* As hk_vertex_table_entry(), for a structure that gets a table: 0 with the
- * command buffer's error set if it has no entry. */
-static uint64_t
-hk_vertex_table_directory(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as)
+bool
+hk_vertex_table_entry(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as,
+                      uint64_t *address)
 {
-   const uint64_t directory = hk_vertex_table_entry(cmd, as);
-   if (!directory)
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-   return directory;
+   if (!hk_vertex_tables_enabled(hk_cmd_buffer_device(cmd))) {
+      *address = 0;
+      return true;
+   }
+
+   *address = hk_vertex_table_directory(cmd, as);
+   return *address != 0;
 }
 
 static void
@@ -4253,12 +4256,15 @@ hk_CmdCopyAccelerationStructureKHR(
    uint64_t src_metadata = hk_gen1_as_metadata_addr(cmd, src);
    if (!dst_metadata || !src_metadata)
       return;
+   uint64_t dst_entry, src_entry;
+   if (!hk_vertex_table_entry(cmd, dst, &dst_entry) ||
+       !hk_vertex_table_entry(cmd, src, &src_entry))
+      return;
    libagx_gen1_as_copy(cmd, agx_1d(DIV_ROUND_UP(src->size, 16)),
                       AGX_BARRIER_ALL, hk_as_native_va(dst),
                       hk_as_native_va(src), dst_metadata, src_metadata, dst_id,
                       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
-                      hk_vertex_table_entry(cmd, dst), hk_vertex_table_entry(cmd, src),
-                      dst->size, src->size);
+                      dst_entry, src_entry, dst->size, src->size);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size,
                      hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src),
                      hk_as_native_va(src), false, src_metadata);
