@@ -727,9 +727,9 @@ TEST(Tilebuffer, IndependentNativeStorageAndSampleLimits)
 }
 
 /* hk_tilebuffer_layout() builds a layout with the 48 KiB budget when the
- * kernel reports DRM_ASAHI_FEATURE_TILE_BUFFER_48K, and keeps it only when it
- * is 4x, 32x16 and spills nothing; otherwise it builds with 32 KiB. These are
- * the layouts it chooses between.
+ * kernel reports DRM_ASAHI_FEATURE_TILE_BUFFER_48K, and keeps it whenever it
+ * spills nothing and grows the tile size over 32 KiB. These are the layouts it
+ * chooses between.
  */
 TEST(Tilebuffer, NativeTileBuffer48KLayouts)
 {
@@ -740,20 +740,75 @@ TEST(Tilebuffer, NativeTileBuffer48KLayouts)
          2048, 0);
    };
 
-   /* A deferred G-buffer pass and its lighting target: 24-byte samples. */
+   /* 1x deferred G-buffer passes (40 B/px and 48 B/px): 32 KiB forces 32x16,
+    * while 48 KiB keeps 32x32 with every target resident. */
+   enum pipe_format gbuf_1x_40[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_UNORM,     PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   {
+      const auto narrow =
+         build(gbuf_1x_40, 6, 1, AGX_NATIVE_TILE_BUFFER_BYTES);
+      const auto wide =
+         build(gbuf_1x_40, 6, 1, AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+      EXPECT_FALSE(agx_tilebuffer_spills(&narrow));
+      EXPECT_FALSE(agx_tilebuffer_spills(&wide));
+      EXPECT_EQ(narrow.sample_size_B, 40u);
+      EXPECT_EQ(narrow.tile_size, 32u * 16u);
+      EXPECT_EQ(wide.sample_size_B, 40u);
+      EXPECT_EQ(wide.tile_size, 32u * 32u);
+      EXPECT_EQ(wide.sample_size_B * wide.nr_samples * wide.tile_size, 40960u);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&wide));
+   }
+
+   enum pipe_format gbuf_1x_48[AGX_MAX_RENDER_TARGETS] = {
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   {
+      const auto narrow =
+         build(gbuf_1x_48, 6, 1, AGX_NATIVE_TILE_BUFFER_BYTES);
+      const auto wide =
+         build(gbuf_1x_48, 6, 1, AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+      EXPECT_FALSE(agx_tilebuffer_spills(&narrow));
+      EXPECT_FALSE(agx_tilebuffer_spills(&wide));
+      EXPECT_EQ(narrow.sample_size_B, 48u);
+      EXPECT_EQ(narrow.tile_size, 32u * 16u);
+      EXPECT_EQ(wide.sample_size_B, 48u);
+      EXPECT_EQ(wide.tile_size, 32u * 32u);
+      EXPECT_EQ(wide.sample_size_B * wide.nr_samples * wide.tile_size,
+                AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&wide));
+   }
+
+   /* A deferred G-buffer pass and its lighting target: 24-byte samples.
+    * 2x grows 32x16 -> 32x32, and 4x grows 16x16 -> 32x16. */
    enum pipe_format gbuffer[AGX_MAX_RENDER_TARGETS] = {
       PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
       PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R32_FLOAT,
       PIPE_FORMAT_R8G8B8A8_UNORM,
    };
    for (unsigned count : {4u, 5u}) {
+      const auto narrow_2x =
+         build(gbuffer, count, 2, AGX_NATIVE_TILE_BUFFER_BYTES);
+      const auto wide_2x =
+         build(gbuffer, count, 2, AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+      EXPECT_FALSE(agx_tilebuffer_spills(&narrow_2x));
+      EXPECT_FALSE(agx_tilebuffer_spills(&wide_2x));
+      EXPECT_EQ(narrow_2x.tile_size, 32u * 16u);
+      EXPECT_EQ(wide_2x.tile_size, 32u * 32u);
+      EXPECT_EQ(wide_2x.sample_size_B * wide_2x.nr_samples * wide_2x.tile_size,
+                AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&wide_2x));
+
       const auto narrow =
          build(gbuffer, count, 4, AGX_NATIVE_TILE_BUFFER_BYTES);
       EXPECT_FALSE(agx_tilebuffer_spills(&narrow));
       EXPECT_EQ(narrow.sample_size_B, 24u);
       EXPECT_EQ(narrow.tile_size, 16u * 16u);
 
-      /* The shape the 48 KiB budget is taken for. */
       const auto wide =
          build(gbuffer, count, 4, AGX_NATIVE_TILE_BUFFER_48K_BYTES);
       EXPECT_FALSE(agx_tilebuffer_spills(&wide));
@@ -762,6 +817,7 @@ TEST(Tilebuffer, NativeTileBuffer48KLayouts)
       EXPECT_EQ(wide.tile_size, 32u * 16u);
       EXPECT_EQ(wide.sample_size_B * wide.nr_samples * wide.tile_size,
                 AGX_NATIVE_TILE_BUFFER_48K_BYTES);
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&wide));
    }
 
    /* Eight 2x RGBA32 targets spill under either budget, so they keep the

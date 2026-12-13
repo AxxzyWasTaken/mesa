@@ -74,6 +74,9 @@
 #include "vk_semaphore.h"
 #include "vk_sync.h"
 
+DEBUG_GET_ONCE_BOOL_OPTION(aurora_zls_depth_only,
+                           "AURORA_ENABLE_ZLS_DEPTH_ONLY", true)
+
 /* Signal scope includes all earlier commands on this Vulkan queue. A DRM
  * timeline point retains its predecessor fence chain; an individual submit's
  * aggregate fence covers only that submit. Transferring the queue point orders
@@ -331,6 +334,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
       queue->drm.timeline_value = next_point;
       queue->drm.empty_wait_folded_point = queue->drm.empty_wait_point;
+      p_atomic_set(&queue->drm.non_kick_timeline_point, next_point);
    }
 
    if (submit->signal_count > 0 && !pure_gpu_internal)
@@ -630,8 +634,13 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     * (tib=0B). Setting bit 0 on colour-attached passes suppresses colour
     * output, and trace t4 only covered depth-only passes without stencil, so
     * restrict it to colour-free, stencil-free single-sample depth passes
-    * without shader memory writes. */
-   if (agx_chip_g17_m5(dev->dev.chip) && c->samples == 1 &&
+    * without shader memory writes on chips with AGX_CAP_ZLS_DEPTH_ONLY
+    * (G17P and M5; G15/G16 kernel validators reject bit 0 with -EINVAL).
+    * Remains overridable via AURORA_ENABLE_ZLS_DEPTH_ONLY=0 on G17P. */
+   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZLS_DEPTH_ONLY) &&
+       (agx_chip_g17_m5(dev->dev.chip) ||
+        debug_get_option_aurora_zls_depth_only()) &&
+       c->samples == 1 &&
        cs->cr.depth.buffer != 0 && !cs->cr.stencil.buffer &&
        !cs->m5_shader_writes_memory &&
        !hk_render_has_color_attachments(cs)) {
@@ -1112,10 +1121,16 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
           sync_cap);
 
    struct drm_asahi_sync *chunk_signal = (void *)(uintptr_t)out_syncs;
-   if (chunk_timelines)
+   if (chunk_timelines) {
+      const bool aurora_progress_anchor =
+         agx_aurora_v2_has_progress_timeline(&dev->dev) && !queue->sib.used;
       assert(submit->out_sync_count == 1 &&
-             chunk_signal->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ &&
+             (chunk_signal->sync_type == DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ ||
+              (aurora_progress_anchor &&
+               chunk_signal->sync_type ==
+                  DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE)) &&
              chunk_signal->handle == queue->drm.syncobj);
+   }
 
    while (commands_remaining) {
       bool first = commands_remaining == command_count;
@@ -2384,14 +2399,23 @@ static bool
 hk_queue_query_done(struct hk_device *dev, struct hk_queue *queue,
                     struct hk_queue_done_cache *cache, uint64_t *done_out)
 {
+   const uint64_t signalled = p_atomic_read(&queue->drm.signalled_value);
    if (cache && cache->valid) {
-      *done_out = MAX2(cache->point, p_atomic_read(&queue->drm.signalled_value));
+      *done_out = MAX2(cache->point, signalled);
       return true;
    }
 
    uint64_t done = 0;
-   if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) != 0)
+   const uint32_t qid = p_atomic_read(&queue->drm.id);
+   const bool use_progress =
+      qid != UINT32_MAX && !queue->sib.used &&
+      p_atomic_read(&queue->drm.non_kick_timeline_point) <= signalled;
+   if (use_progress &&
+       agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &done)) {
+      done = MAX2(done, signalled);
+   } else if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) != 0) {
       return false;
+   }
 
    hk_queue_note_signalled(queue, done);
    if (cache) {
@@ -4716,10 +4740,18 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
     * sync_resolved storage because another queue can submit the same command
     * buffer concurrently. */
    const unsigned resolved_count = command_count - prepend_cdm - host_flush;
+   /* Both passes remap the original CDM ordinals. Run at most one. */
+   const bool can_absorb_bare_cdm =
+      !stripped_qcopy &&
+      queue->sync.exact_prior && !queue->sync.serialize && !dev->dev.is_virtio &&
+      !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) &&
+      recorded_sq_count[HK_SYNC_CDM] >= 2 &&
+      command_count <= max_commands_per_submit(dev) &&
+      resolved_count <= 128;
    const bool need_resolved =
       resolved_count &&
       (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
-       stripped_qcopy > 0 ||
+       stripped_qcopy > 0 || can_absorb_bare_cdm ||
        (((const struct hk_cmd_buffer *)submit->command_buffers[0])->usage_flags &
         VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT));
    if (need_resolved && !stripped_qcopy &&
@@ -4963,9 +4995,13 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                       submit->signals[i].signal_value);
    }
 
-   /* Signal progress on the queue itself */
+   /* Signal progress on the queue itself. On Aurora with progress-page
+    * timeline support, tag the queue's own timeline anchor as cumulative so
+    * every KICK (including signal_count == 0) advances completed_timeline. */
+   const bool aurora_progress_anchor =
+      agx_aurora_v2_has_progress_timeline(&dev->dev) && !queue->sib.used;
    syncs[wait_count + kernel_signal_count] = (struct drm_asahi_sync){
-      .sync_type = kernel_cumulative
+      .sync_type = (kernel_cumulative || aurora_progress_anchor)
          ? DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE
          : DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
       .handle = queue->drm.syncobj,
@@ -5092,6 +5128,10 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    const bool chain_first =
       wait_count > 0 &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
+   bool absorbed_mask[128];
+   struct agx_timestamp_req absorbed_ts[128];
+   unsigned absorbed_cdm = 0;
+   unsigned emitted_command_count = post_strip_command_count;
    bool tail_raised = false;
    if (may_refuse)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
@@ -5112,6 +5152,17 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          queue, cmds, submit->command_buffer_count, prepend_cdm, chain_first,
          completed, need_resolved ? queue->sync_resolved.data : NULL,
          &tail_raised);
+   }
+   if (sync_ok && resolve && can_absorb_bare_cdm) {
+      absorbed_cdm = hk_sync_absorb_bare_stamp_carriers(
+         &queue->sync, cmds, submit->command_buffer_count, prepend_cdm, uts_cs,
+         ts_carrier, prior_base, &sq_count[HK_SYNC_CDM],
+         queue->sync_resolved.data, resolved_count, absorbed_mask, absorbed_ts);
+      if (absorbed_cdm) {
+         emitted_command_count -= absorbed_cdm;
+         if (unlikely(anatomy))
+            hk_frame_anatomy_set_command_count(anatomy, emitted_command_count);
+      }
    }
    if (may_refuse)
       hk_sync_queue_undo_end(&queue->sync);
@@ -5162,13 +5213,13 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    const bool sib_remap = queue->sib.count > 1 && queue->sib.used;
    bool sib_earlier = false;
    if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_qcopy &&
-       !unlikely(anatomy) && !extra_bo_count && !wait_floor[HK_SYNC_VDM] &&
-       !wait_floor[HK_SYNC_CDM] &&
+       !absorbed_cdm && !unlikely(anatomy) && !extra_bo_count &&
+       !wait_floor[HK_SYNC_VDM] && !wait_floor[HK_SYNC_CDM] &&
        !hk_sibling_packed_atomic_busy(dev, queue, done_cache) &&
        !(host_flush &&
          hk_host_flush_names_earlier(flush_barrier, flush_prior, prior_base)) &&
        hk_sibling_eligible(dev, queue, submit, resolved, prior_base,
-                           command_count, kernel_cumulative) &&
+                           emitted_command_count, kernel_cumulative) &&
        hk_sibling_deep(dev, queue, first_chunk_point - 1, done_cache)) {
       sib_target = queue->sib.next;
       queue->sib.next = (queue->sib.next + 1) % queue->sib.count;
@@ -5288,7 +5339,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             packed_atomics = true;
          const struct hk_sync_resolved *sync =
             resolved ? resolved++ : &cs->sync.resolved;
-         if (stripped_qcopy && strip_mask[cur_stream_idx])
+         if ((stripped_qcopy && strip_mask[cur_stream_idx]) ||
+             (absorbed_cdm && absorbed_mask[cur_stream_idx]))
             continue;
 
          const bool deferrable = hk_sync_cs_is_deferrable_heap_reset(queue, cs);
@@ -5477,6 +5529,14 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             if (ts_carrier && cs == uts_cs) {
                cmd.legacy.ts.start.handle = 0;
                cmd.legacy.ts.start.offset = 0;
+            }
+            if (absorbed_cdm && absorbed_ts[cur_stream_idx].handle) {
+               assert(!cmd.legacy.ts.end.handle);
+               cmd.legacy.ts.end.handle = absorbed_ts[cur_stream_idx].handle;
+               cmd.legacy.ts.end.offset = absorbed_ts[cur_stream_idx].offset_B;
+               hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
+                                        absorbed_ts[cur_stream_idx].handle,
+                                        absorbed_ts[cur_stream_idx].offset_B);
             }
             cmd.legacy.flags |= hk_as_build_flags(dev->dev.chip,
                                                   dev->dev.params.features,
@@ -6406,11 +6466,8 @@ hk_pack_obs_retire(struct hk_device *dev, struct hk_queue *queue)
    }
    if (need_query && queue->drm.syncobj) {
       uint64_t pt = 0;
-      if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &pt, 1) == 0 &&
-          pt > signalled) {
-         hk_queue_note_signalled(queue, pt);
+      if (hk_queue_query_done(dev, queue, NULL, &pt) && pt > signalled)
          signalled = p_atomic_read(&queue->drm.signalled_value);
-      }
    }
 
    const uint64_t sig_point = p_atomic_read(&queue->drm.signalled_ns_point);

@@ -15847,6 +15847,27 @@ pre_preamble:
          }
       }
 
+      /* AGX3: when a shader overflows the preamble and retains many constant-end
+       * uniform bounds_agx checks in main, split main behind one coarse
+       * `desc.z >= max_end` guard so the fast path drops per-word bounds_agx
+       * and desc.z live ranges while the slow path preserves exact
+       * robustBufferAccess2 partial-OOB zeroing. Run after uniform DMA and
+       * word-bounds lowering, before agx_nir_share_bounds so the fast path
+       * emits no usub_sat remainders. */
+      if (byte_indices || m5) {
+         bool coarse = false;
+         const bool can_use_preamble =
+            !dma_info || dma_info->agx3_uniform_dma_count == 0;
+         NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds, preamble_size,
+                  can_use_preamble);
+         if (coarse) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
+
       /* AGX3: let the main program's surviving robust reads of one structure
        * share their end computation (agx_nir_share_bounds.c). Run after
        * uniform DMA lowering so DMA still sees the original constant ends it
@@ -15877,6 +15898,15 @@ pre_preamble:
       /* if something other than the txf sampler is written... */
       if (ss_count && state_promotion && sizes[2] > 1)
          *ss_count = sizes[2];
+   } else if (byte_indices || m5) {
+      bool coarse = false;
+      NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+      if (coarse) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
    }
 
    /* Forming preambles may dramatically reduce the instruction count
@@ -25818,10 +25848,13 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
                   const bool has_bias_min =
                      tex->op == nir_texop_txb &&
                      nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0;
-                  regs = MIN2(regs,
-                              (tex->is_array || has_bias_min)
-                                 ? AGX3B_CUBE_ARRAY_MAX_REGS
-                                 : AGX3B_CUBE_MAX_REGS);
+                  /* agx3_reserve_cube_scratch() gives every AGX3B cube /
+                   * cube-array sample except bias+min_lod its own CEM scratch,
+                   * so RA's agx3_cube_register_budget() keeps at least
+                   * AGX3B_CUBE_MAX_REGS (184 halves) for those and only drops
+                   * to AGX3B_CUBE_ARRAY_MAX_REGS (112 halves) for bias+min_lod. */
+                  regs = MIN2(regs, has_bias_min ? AGX3B_CUBE_ARRAY_MAX_REGS
+                                                 : AGX3B_CUBE_MAX_REGS);
                }
             }
          }

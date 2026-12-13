@@ -354,9 +354,22 @@ hk_CreateSampler(VkDevice device,
     * Native INT_OPAQUE_BLACK/WHITE returns exact integer borders on all
     * UINT/SINT formats, so int_border_custom is only needed when scaled image
     * formats are sampleable. */
+   const bool is_native_agx3 = agx_chip_native_agx3(dev->dev.chip);
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
-                           agx_chip_native_agx3(dev->dev.chip);
+                           is_native_agx3;
    bool int_border_custom = pdev->scaled_sampling;
+   bool deferred_rgba4_border = false;
+   if (is_native_agx3 && agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
+       uses_border(info) &&
+       info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
+       !capture && !replay && !sampler->vk.ycbcr_conversion) {
+      p_atomic_xchg(&pdev->has_rgba4_border_sampler, 1);
+      if (!p_atomic_read(&pdev->has_rgba4_image) &&
+          !p_atomic_read(&pdev->border_emulation)) {
+         deferred_rgba4_border = true;
+         workaround_rgba4 = false;
+      }
+   }
    bool custom_border =
       uses_border(info) &&
       is_border_color_custom(info->borderColor, workaround_rgba4,
@@ -458,11 +471,16 @@ hk_CreateSampler(VkDevice device,
 
          sampler->plane_count++;
       }
-   } else if (custom_border) {
+   } else if (custom_border || deferred_rgba4_border) {
       /* If the sampler uses custom border colours, we need both clamp-to-1
        * and clamp-to-0 variants. We treat these as planes.
+       * For a deferred G17P FLOAT_OPAQUE_BLACK sampler, planes[0] keeps
+       * native OPAQUE_BLACK, planes[1] holds TRANSPARENT_BLACK, and
+       * rgba4_clamp_1_hw holds OPAQUE_WHITE in case an RGBA4 view is created
+       * later.
        */
-      if (!pack_sampler(pdev, info, false, workaround_rgba4, int_border_custom,
+      const bool border_rgba4 = workaround_rgba4 || deferred_rgba4_border;
+      if (!pack_sampler(pdev, info, false, border_rgba4, int_border_custom,
                         reduction_mode, &samp)) {
          hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
          return hk_sampler_pack_error(dev, info, reduction_mode,
@@ -478,6 +496,22 @@ hk_CreateSampler(VkDevice device,
       }
 
       sampler->plane_count++;
+
+      if (deferred_rgba4_border) {
+         if (!pack_sampler(pdev, info, true, true, int_border_custom,
+                           reduction_mode, &samp)) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
+                              pAllocator);
+            return hk_sampler_pack_error(dev, info, reduction_mode,
+                                         "deferred rgba4 clamp-to-1");
+         }
+         result = hk_sampler_heap_add(dev, &samp, &sampler->rgba4_clamp_1_hw);
+         if (result != VK_SUCCESS) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
+                              pAllocator);
+            return result;
+         }
+      }
 
       /* We also need to record the border.
        *
@@ -503,6 +537,7 @@ hk_CreateSampler(VkDevice device,
 
       sampler->custom_border = bc;
       sampler->has_border = true;
+      sampler->deferred_rgba4_border = deferred_rgba4_border;
       sampler->border_is_int = vk_border_color_is_int(info->borderColor);
    }
 
@@ -517,8 +552,10 @@ hk_CreateSampler(VkDevice device,
                sampler->vk.ycbcr_conversion->state.chroma_filter;
          }
 
+         const bool plane_rgba4 =
+            workaround_rgba4 || (deferred_rgba4_border && plane == 1);
          if (!pack_sampler(pdev, &unbiased_info, plane == 0,
-                           workaround_rgba4, int_border_custom,
+                           plane_rgba4, int_border_custom,
                            reduction_mode, &samp)) {
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
             return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
@@ -529,6 +566,23 @@ hk_CreateSampler(VkDevice device,
                                  &sampler->planes[plane].unbiased);
          if (result != VK_SUCCESS) {
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+            return result;
+         }
+      }
+
+      if (deferred_rgba4_border) {
+         if (!pack_sampler(pdev, &unbiased_info, true, true, int_border_custom,
+                           reduction_mode, &samp)) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
+                              pAllocator);
+            return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
+                                         "deferred rgba4 unbiased clamp-to-1");
+         }
+         result = hk_sampler_heap_add(dev, &samp,
+                                      &sampler->rgba4_clamp_1_unbiased);
+         if (result != VK_SUCCESS) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
+                              pAllocator);
             return result;
          }
       }
@@ -554,6 +608,10 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
       if (sampler->planes[plane].unbiased)
          hk_sampler_heap_remove(dev, sampler->planes[plane].unbiased);
    }
+   if (sampler->rgba4_clamp_1_hw)
+      hk_sampler_heap_remove(dev, sampler->rgba4_clamp_1_hw);
+   if (sampler->rgba4_clamp_1_unbiased)
+      hk_sampler_heap_remove(dev, sampler->rgba4_clamp_1_unbiased);
 
    vk_sampler_destroy(&dev->vk, pAllocator, &sampler->vk);
 }
