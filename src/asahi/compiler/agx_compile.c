@@ -20393,6 +20393,41 @@ agx_normflt_imm_u32(agx_index idx, const bool *is_mov_imm,
    return false;
 }
 
+/*
+ * Whether a shader's loops accumulate mostly on the F16 pipe. On G17P a matmad
+ * with a 16-bit accumulator issues on the F16 pipe and one with a 32-bit
+ * accumulator on the F32 pipe: hmuls interleaved with f16-accumulator matmads
+ * add their whole cost, with f32-accumulator ones a fifth of it. All-16-bit
+ * FMAs run on the F16 pipe, FMAs with a 32-bit operand on the F32 pipe.
+ */
+static bool
+agx_loops_accumulate_on_f16_pipe(agx_context *ctx, const bool *in_loop,
+                                 unsigned nr_blocks)
+{
+   unsigned f16 = 0, f32 = 0;
+   agx_foreach_block(ctx, block) {
+      if (block->index >= nr_blocks || !in_loop[block->index])
+         continue;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->nr_dests != 1)
+            continue;
+         bool half = I->dest[0].size == AGX_SIZE_16;
+         if (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA) {
+            agx_foreach_src(I, s)
+               half &= I->src[s].size == AGX_SIZE_16;
+         } else if (I->op != AGX_OPCODE_MATMAD8_AGX3 &&
+                    I->op != AGX_OPCODE_MATMAD16_AGX3) {
+            continue;
+         }
+         if (half)
+            f16++;
+         else
+            f32++;
+      }
+   }
+   return f16 > f32;
+}
+
 void
 agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
 {
@@ -20542,10 +20577,31 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
     *   - is an all-register f32 FFMA/FMUL (reads f16 GPRs natively),
     *   - is f2f16(fmul(x, f2f32(d_f16))) (bit-exact as hmul(x_h, d_f16)), or
     *   - is fadd(x, small_int) whose own consumers satisfy the above (bit-exact
-    *     as hadd(x_h, small_int_h) for |c| <= 1024). */
+    *     as hadd(x_h, small_int_h) for |c| <= 1024).
+    * On AGX3B the chain moves work from the F32 to the F16 pipe, which only
+    * pays when the shader's loops do not already accumulate on the F16 pipe
+    * (agx_loops_accumulate_on_f16_pipe). */
+   unsigned nr_blocks = 0;
+   bool *in_loop = NULL;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      agx_foreach_block(ctx, blk)
+         nr_blocks = MAX2(nr_blocks, blk->index + 1);
+      in_loop = rzalloc_array(memctx, bool, MAX2(nr_blocks, 1u));
+      agx_foreach_block(ctx, blk) {
+         agx_foreach_successor(blk, succ) {
+            if (succ->loop_header && succ->index <= blk->index) {
+               for (unsigned i = succ->index; i <= blk->index; ++i)
+                  in_loop[i] = true;
+            }
+         }
+         if (blk->loop_header)
+            in_loop[blk->index] = true;
+      }
+   }
    const bool allow_f16_chain =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       !agx_loops_accumulate_on_f16_pipe(ctx, in_loop, nr_blocks));
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          const bool f32_ok =
@@ -20609,24 +20665,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
     * Hoist the 255.0h scale immediate to the entry block when any loop block
     * emits f16 normflt pairs so it is materialized once per invocation instead
     * of on every loop iteration. */
-   unsigned nr_blocks = 0;
-   bool *in_loop = NULL;
    agx_index loop_scale_f16 = agx_null();
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-      agx_foreach_block(ctx, blk)
-         nr_blocks = MAX2(nr_blocks, blk->index + 1);
-      in_loop = rzalloc_array(memctx, bool, MAX2(nr_blocks, 1u));
-      agx_foreach_block(ctx, blk) {
-         agx_foreach_successor(blk, succ) {
-            if (succ->loop_header && succ->index <= blk->index) {
-               for (unsigned i = succ->index; i <= blk->index; ++i)
-                  in_loop[i] = true;
-            }
-         }
-         if (blk->loop_header)
-            in_loop[blk->index] = true;
-      }
-   }
 
    agx_foreach_block(ctx, block) {
       unsigned ncands = 0;

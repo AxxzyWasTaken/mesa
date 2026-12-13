@@ -738,7 +738,8 @@ TEST(M5ByteToFloat, MaterializeHaddMinifloatOnM5)
  *   f2f16(fmul(fadd(u2f32(byte), -8.0f), f2f32(d_f16))) -> hmul(hadd(u2f16(byte), #-8.0), d_f16)
  *   ffma(fadd(u2f32(byte), -32.0f), w_f32, acc_f32)     -> ffma(hadd(u2f16(byte), mov_imm(-32.0h)), w_f32, acc_f32)
  * On AGX3C, both stay in binary16 with zero FADD/FMUL/f2f16 overhead; on AGX3B
- * or for non-integer biases they remain in f32. */
+ * too, unless the shader's loops accumulate on the F16 pipe (a matmad with a
+ * 16-bit accumulator). Non-integer biases remain in f32. */
 TEST(M5ByteToFloat, NarrowDequantF16Chain)
 {
    const struct {
@@ -748,16 +749,20 @@ TEST(M5ByteToFloat, NarrowDequantF16Chain)
       bool narrow_mul_to_f16;
       bool expect_narrow;
       bool expect_inline_minifloat;
+      unsigned loop_matmad_acc_bits; /* 0: no loop */
    } cases[] = {
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -8.0f, true, true, true},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -32.0f, false, true, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -8.5f, true, false, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, -8.0f, true, true, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -8.0f, true, true, true, 0},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -32.0f, false, true, false, 0},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -8.5f, true, false, false, 0},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, -8.0f, true, true, true, 0},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, -8.0f, true, true, true, 32},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, -8.0f, true, false, false, 16},
    };
 
    for (auto c : cases) {
       SCOPED_TRACE(c.chip);
       SCOPED_TRACE(c.bias);
+      SCOPED_TRACE(c.loop_matmad_acc_bits);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
@@ -770,6 +775,16 @@ TEST(M5ByteToFloat, NarrowDequantF16Chain)
       agx_index d16 = agx_preload(b, agx_register(1, AGX_SIZE_16));
       agx_index w32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
       agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+      if (c.loop_matmad_acc_bits) {
+         agx_start_block(b->shader)->loop_header = true;
+         const enum agx_size acc_size =
+            c.loop_matmad_acc_bits == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+         agx_index m = agx_temp(b->shader, acc_size);
+         agx_matmad8_agx3_to(b, m, d16, d16,
+                             agx_preload(b, agx_register(6, acc_size)), 0);
+         agx_unit_test(b, m);
+      }
 
       agx_index mask = agx_mov_imm(b, 16, 0xff);
       agx_index zero = agx_mov_imm(b, 16, 0);
