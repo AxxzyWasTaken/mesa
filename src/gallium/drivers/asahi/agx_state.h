@@ -641,6 +641,8 @@ struct agx_batch {
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint64_t submit_seq;
+   uint64_t waited_flush_seqid;
+   uint64_t waited_flush_gen;
    uint32_t syncobj;
    /* A GL fence that took the private output of this exact submission. */
    struct pipe_fence_handle *exported_fence;
@@ -1406,7 +1408,11 @@ struct agx_context {
    uint32_t in_sync_obj;
    uint64_t flush_last_seqid;
    uint64_t flush_my_seqid;
+   uint64_t flush_my_gen;
    uint64_t flush_other_seqid;
+   uint64_t flush_other_gen;
+   uint64_t flush_retired_seqid;
+   uint64_t flush_retired_gen;
 
    struct agx_scratch scratch_vs;
    struct agx_scratch scratch_fs;
@@ -1695,7 +1701,8 @@ struct agx_screen {
    uint32_t flush_syncobj;
    uint64_t flush_cur_seqid;
    uint64_t flush_wait_seqid;
-   /* Lock to protect flush_wait_seqid updates (reads are just atomic) */
+   uint64_t flush_pub_gen;
+   /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
    /* Lock to protect syncobj usage vs. destruction in context destroy */
@@ -1772,11 +1779,6 @@ struct agx_resource {
     * times multiplied by the resource size.
     */
    size_t shadowed_bytes;
-
-   /* Set once any render batch in this context writes this resource (as a
-    * render target or via fragment shader image/SSBO stores). Used to avoid
-    * overlapping a later batch's vertex stage ahead of a render it reads. */
-   bool render_written;
 
    /* Monotonic generation bumped whenever backing storage or layout changes
     * (e.g., shadowing, decompression/reallocation, or separate stencil update).
