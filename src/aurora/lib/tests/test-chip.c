@@ -426,6 +426,9 @@ test_chip_sets(void)
       CHECK(agx_chip_direct_compute_uniform_dma(c) ==
             (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_g17p_or_m5(c) == (c == AGX_CHIP_G17P || m5));
+      CHECK(agx_chip_sparse_unmapped_alias_measured(c) ==
+            (c == AGX_CHIP_G17P || m5 || c == AGX_CHIP_G16G ||
+             c == AGX_CHIP_G15S));
       CHECK(m5 == (c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
                    c == AGX_CHIP_G17C || c == AGX_CHIP_G17D));
    }

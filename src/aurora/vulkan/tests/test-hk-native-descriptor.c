@@ -778,10 +778,12 @@ check_sparse_translation(void)
                                   &gen9));
    assert((gen9.state_control & 3) == AGX_IMAGE_MODE_SPARSE);
 
-   /* Both native HALs emit this exact sparse-table maintenance command. */
+   /* Every chip with a strict sparse row under soft faults emits this exact
+    * sparse-table maintenance command. */
    const uint8_t expected[] = {0x02, 0x41, 0x02, 0x60};
    const enum agx_chip chips[] = {
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
+      AGX_CHIP_G16G, AGX_CHIP_G15S,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       uint8_t stream[AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE];
@@ -790,6 +792,17 @@ check_sparse_translation(void)
       assert(agx3_cdm_sstt_flush_invalidate_validate(chips[i], stream,
                                                    sizeof(stream)));
       assert(!agx3_cdm_sstt_flush_invalidate_validate(chips[i], stream, 3));
+   }
+
+   /* Chips without that row do not get it. */
+   const enum agx_chip unmeasured[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(unmeasured); ++i) {
+      uint8_t stream[AGX3_CDM_SSTT_FLUSH_INVALIDATE_SIZE];
+      assert(!agx3_cdm_sstt_flush_invalidate_pack(unmeasured[i], stream));
+      assert(!agx3_cdm_sstt_flush_invalidate_validate(unmeasured[i], expected,
+                                                    sizeof(expected)));
    }
 }
 

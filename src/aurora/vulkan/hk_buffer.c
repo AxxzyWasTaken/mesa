@@ -141,7 +141,7 @@ hk_sparse_map_page_at(struct hk_device *dev, uint64_t address)
 {
    /* G17P and M5 lower storage buffers through this word (hk_ssbo_addr_has_map).
     * Elsewhere it is the address format's byte offset and must stay zero. */
-   if (!agx_chip_g17p_or_m5(dev->dev.chip) ||
+   if (!agx_sparse_map_scheme(&dev->dev) ||
        !hk_sparse_map_may_contain(dev, address))
       return 0;
 
@@ -518,7 +518,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
        * safe unbound accesses.
        */
       const bool binding_only =
-         agx_chip_g17p_or_m5(dev->dev.chip) &&
+         agx_sparse_map_scheme(&dev->dev) &&
          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
          !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
       if (!binding_only) {
@@ -705,7 +705,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       u_rwlock_wrunlock(&dev->sparse_buffers.lock);
    }
 
-   if (hk_chip_lazy_sparse_bda(dev->dev.chip) &&
+   if (hk_device_lazy_sparse_bda(&dev->dev) &&
        (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       if (!p_atomic_read(&pdev->sparse_bda_residency) &&

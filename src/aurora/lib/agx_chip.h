@@ -1181,6 +1181,18 @@ agx_chip_g17p_or_m5(enum agx_chip chip)
    return chip == AGX_CHIP_G17P || agx_chip_g17_m5(chip);
 }
 
+/* Chips where the strict sparse residency scheme (unbound pages of the
+ * writable alias left unmapped, the sparse-map SSBO word and the SSTT flush)
+ * has passed dEQP-VK.sparse_resources under soft faults: G17P and M5, G16G
+ * (J773g) and G15S (J516s). The others stay on the fill-page path until a
+ * row exists for them, even where the kernel reports soft faults. */
+static inline bool
+agx_chip_sparse_unmapped_alias_measured(enum agx_chip chip)
+{
+   return agx_chip_g17p_or_m5(chip) || chip == AGX_CHIP_G16G ||
+          chip == AGX_CHIP_G15S;
+}
+
 /*
  * Whether Borealis exposes Vulkan 1.2 shaderSharedInt64Atomics. The compiler
  * runs agx_nir_lower_shared_atomic64() on every chip; it is hardware-qualified
