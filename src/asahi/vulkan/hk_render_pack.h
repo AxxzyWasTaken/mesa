@@ -509,6 +509,12 @@ void hk_render_pack_add_cdm_tail(
    struct hk_cs *packed_pre, struct hk_cs *packed_post,
    struct hk_cs *last[HK_SYNC_NUM_KINDS]);
 
+/* Bind a packed post-graphics CDM stream's in-buffer cuts onto the merged
+ * render stream and, when hoisted pre-graphics CDM streams exist, the final
+ * hoisted pre-graphics stream. */
+void hk_render_pack_bind_post_cuts(struct hk_cs *post, struct hk_cs *render,
+                                   struct hk_cs *pre_cs, unsigned n_pre);
+
 /* The packet's stream is its command buffer's latest of every kind it is. */
 void hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs);
 

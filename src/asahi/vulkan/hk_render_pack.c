@@ -167,7 +167,14 @@ zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b)
 
    agx_unpack(NULL, &a->cr.zls_control, ZLS_CONTROL, za);
    agx_unpack(NULL, &b->cr.zls_control, ZLS_CONTROL, zb);
-   if ((za.z_load && !zb.z_load) || (za.s_load && !zb.s_load))
+   if (za.z_load && !zb.z_load) {
+      if (!(b->render_pack_zls_elided_load & VK_IMAGE_ASPECT_DEPTH_BIT))
+         return false;
+      zb.z_load = true;
+      zb.z_load_tiling = za.z_load_tiling;
+      zb.z_load_compress = za.z_load_compress;
+   }
+   if (za.s_load && !zb.s_load)
       return false;
 
    if (!za.z_load && zb.z_load) {
@@ -961,8 +968,10 @@ hk_render_pack_member_refusal_streams(const struct hk_cmd_buffer *cmd,
            post->sync.dep[HK_SYNC_VDM].cut != cs) ||
           (post->sync.dep_ta[HK_SYNC_VDM].cut &&
            post->sync.dep_ta[HK_SYNC_VDM].cut != cs) ||
-          post->sync.dep[HK_SYNC_CDM].cut ||
-          post->sync.dep_ta[HK_SYNC_CDM].cut)
+          (post->sync.dep[HK_SYNC_CDM].cut &&
+           post->sync.dep[HK_SYNC_CDM].cut != pre) ||
+          (post->sync.dep_ta[HK_SYNC_CDM].cut &&
+           post->sync.dep_ta[HK_SYNC_CDM].cut != pre))
          return "post in-buffer dependency";
    }
 
@@ -1970,6 +1979,18 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    if (count_out)
       *count_out = count;
    return true;
+}
+
+void
+hk_render_pack_bind_post_cuts(struct hk_cs *post, struct hk_cs *render,
+                              struct hk_cs *pre_cs, unsigned n_pre)
+{
+   post->sync.dep[HK_SYNC_VDM].cut = render;
+   post->sync.dep_ta[HK_SYNC_VDM].cut = render;
+   if (n_pre) {
+      post->sync.dep[HK_SYNC_CDM].cut = &pre_cs[n_pre - 1];
+      post->sync.dep_ta[HK_SYNC_CDM].cut = &pre_cs[n_pre - 1];
+   }
 }
 
 void

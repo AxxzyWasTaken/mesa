@@ -82,16 +82,51 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
    return out;
 }
 
+enum hk_vs_cover_shape {
+   HK_VS_COVER_TRI3 = 0,        /* 3-vertex triangle (list / strip / fan) */
+   HK_VS_COVER_QUAD4_STRIP = 1, /* 4-vertex quad (triangle strip) */
+   HK_VS_COVER_QUAD4_FAN = 2,   /* 4-vertex quad (triangle fan) */
+   HK_VS_COVER_QUAD6_LIST = 3,  /* 6-vertex quad (triangle list) */
+};
+
+enum hk_vs_cover_mask {
+   HK_VS_COVER_TRI3_BIT = BITFIELD_BIT(HK_VS_COVER_TRI3),
+   HK_VS_COVER_QUAD4_STRIP_BIT = BITFIELD_BIT(HK_VS_COVER_QUAD4_STRIP),
+   HK_VS_COVER_QUAD4_FAN_BIT = BITFIELD_BIT(HK_VS_COVER_QUAD4_FAN),
+   HK_VS_COVER_QUAD6_LIST_BIT = BITFIELD_BIT(HK_VS_COVER_QUAD6_LIST),
+   HK_VS_COVER_SHAPES_MASK = 0x0f,
+   /* gl_Position is algebraically independent of firstVertex / firstInstance
+    * for non-indexed draws. */
+   HK_VS_COVER_INDEP_FIRST_VERTEX_BIT = BITFIELD_BIT(4),
+   HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT = BITFIELD_BIT(5),
+   /* Clip-space z falls in [-w, 0) for at least one vertex, requiring either
+    * VK_EXT_depth_clip_control (negativeOneToOne) or depthClampEnable. */
+   HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT = BITFIELD_BIT(6),
+   /* gl_Position is jointly algebraically independent of both firstVertex and
+    * firstInstance simultaneously (no cross-term). */
+   HK_VS_COVER_INDEP_BOTH_BIT = BITFIELD_BIT(7),
+};
+
+enum hk_vs_cover_winding {
+   HK_VS_COVER_WINDING_MIXED = 0,
+   HK_VS_COVER_WINDING_CW = 1,  /* clip-space signed area > 0 */
+   HK_VS_COVER_WINDING_CCW = 2, /* clip-space signed area < 0 */
+};
+
+struct hk_vs_cover_info {
+   uint8_t mask;    /* enum hk_vs_cover_mask */
+   uint8_t winding; /* 2 bits per hk_vs_cover_shape: enum hk_vs_cover_winding */
+};
+
 struct hk_shader_info {
    union {
       struct {
          uint32_t attribs_read;
          BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
          bool use_prolog;
-         /* G17P: the shader places the three vertices of a draw that starts
-          * at vertex 0 and instance 0 by the vertex index alone, on a
-          * triangle covering the whole clip-space square in front of the
-          * viewer (hk_vs_covers_clip_square()). */
+         /* G17P/M5: the shader places the vertices of a direct draw on a
+          * triangle or convex quad covering the whole clip-space square in
+          * front of the viewer (hk_vs_analyze_coverage()). */
          bool covers_clip_square;
          /* Per-pipeline vertex input robustness (enum agx_robustness_level).
           * Valid only when has_vertex_robustness is true; shader objects leave
@@ -106,7 +141,12 @@ struct hk_shader_info {
           * contiguous firstInstance can then coalesce into one instanced draw
           * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
          bool instance_index_only;
-         uint8_t _pad[3];
+         /* Detailed clip-space coverage shapes, independence flags and
+          * per-shape clip-space winding (struct hk_vs_cover_info). Packed into
+          * the trailing padding bytes to preserve hk_shader_info layout. */
+         uint8_t covers_clip_mask;
+         uint8_t covers_clip_winding;
+         uint8_t _pad;
       } vs;
 
       struct {

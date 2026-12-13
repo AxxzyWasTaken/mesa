@@ -3966,20 +3966,35 @@ hk_g17p_note_depth_use(struct hk_cmd_buffer *cmd)
       &cmd->vk.dynamic_graphics_state;
    const bool has_z = hk_render_has_active_depth(render);
    const bool has_s = hk_render_has_active_stencil(render);
-   if (has_z && (dyn->ds.depth.test_enable || dyn->ds.depth.write_enable ||
-                 dyn->ds.depth.bounds_test.enable))
+   /* Depth is read or written only when depthTestEnable or depthBoundsTestEnable
+    * is set (Vulkan 1.4, "Depth Test": depth writes are disabled whenever
+    * depthTestEnable is VK_FALSE). A depth test with COMPARE_OP_ALWAYS and
+    * depthWriteEnable == VK_FALSE always passes without reading or writing
+    * the depth buffer. Likewise, a stencil test with COMPARE_OP_ALWAYS on both
+    * faces and no modifying stencil ops neither rejects nor modifies stencil. */
+   const bool depth_writes =
+      has_z && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable;
+   const bool depth_reads =
+      has_z && (dyn->ds.depth.bounds_test.enable ||
+                (dyn->ds.depth.test_enable &&
+                 dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS));
+   if (depth_reads || depth_writes)
       render->g17p_zls_touched |= VK_IMAGE_ASPECT_DEPTH_BIT;
-   if (has_s && dyn->ds.stencil.test_enable)
+
+   const bool stencil_writes =
+      has_s && dyn->ds.stencil.test_enable &&
+      (hk_stencil_face_writes(&dyn->ds.stencil.front) ||
+       hk_stencil_face_writes(&dyn->ds.stencil.back));
+   const bool stencil_reads =
+      has_s && dyn->ds.stencil.test_enable &&
+      (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
+       dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS);
+   if (stencil_reads || stencil_writes)
       render->g17p_zls_touched |= VK_IMAGE_ASPECT_STENCIL_BIT;
 
-   /* Depth is written only with the depth test enabled (Vulkan 1.4, "Depth
-    * Test"), stencil only with the stencil test enabled, a nonzero write
-    * mask and an operation other than KEEP for a face ("Stencil Test"). */
-   if (has_z && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable)
+   if (depth_writes)
       render->g17p_zls_written |= VK_IMAGE_ASPECT_DEPTH_BIT;
-   if (has_s && dyn->ds.stencil.test_enable &&
-       (hk_stencil_face_writes(&dyn->ds.stencil.front) ||
-        hk_stencil_face_writes(&dyn->ds.stencil.back)))
+   if (stencil_writes)
       render->g17p_zls_written |= VK_IMAGE_ASPECT_STENCIL_BIT;
 }
 
@@ -4067,8 +4082,9 @@ hk_g17p_zls_elide_store(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
  * instead of loading it: the end-of-tile program then carries no operation for
  * it, as for storeOp DONT_CARE, and the background program a load-op clear, as
  * for loadOp CLEAR. The partial-render background program still reloads it,
- * from the memory no store touched. The rebuild is exact only for attachments
- * without clear or flags, so other passes keep their programs. On M5 that also
+ * from the memory no store touched. The rebuild preserves clear values on
+ * full-area passes and refuses partial-area clears or attachment flags, so
+ * other passes keep their programs. On M5 that also
  * excludes resolves; a G17P pass without a direct resolve resolves after the
  * pass, from the memory this store would have left unchanged. A continuation
  * of the pass restores the full programs (hk_m5_pass_merge_begin()).
@@ -4114,8 +4130,9 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    uint8_t elide = 0, covered = 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
       const struct hk_attachment *att = &render->color_att[i];
-      if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR || att->flags ||
-          (hal300 && att->resolve_mode != VK_RESOLVE_MODE_NONE))
+      if ((att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+           incomplete_render_area) ||
+          att->flags || (hal300 && att->resolve_mode != VK_RESOLVE_MODE_NONE))
          return;
 
       atts[i] = (VkRenderingAttachmentInfo){
@@ -4128,6 +4145,10 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          .loadOp = att->load_op,
          .storeOp = att->store_op,
       };
+      if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         memcpy(&atts[i].clearValue, att->clear_colour,
+                sizeof(att->clear_colour));
+      }
       bg_atts[i] = atts[i];
       /* Dropping a store would also drop a direct resolve in the same
        * end-of-tile program. */
@@ -4196,17 +4217,18 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
               "covered attachments 0x%x", elide, covered);
 }
 
-/* G17P: a pass whose first draw is a direct, non-indexed, single-instance draw
- * of vertices 0..2, by a vertex shader that places them on a triangle covering
- * the clip-space square (hk_vs_covers_clip_square()), under a viewport and
- * scissor that cover the render area, writes every sample of each colour
- * attachment its fragment shader writes opaquely before anything can read it:
- * no test can reject a fragment, the fragment shader cannot kill one, and the
- * attachment's whole write mask is enabled without blending or logic ops.
- * D3D translation layers load every render target they were not told to clear
- * or discard, so their full-screen post-processing passes otherwise read each
- * target only to overwrite it. hk_g17p_elide_untouched_color() turns the
- * load of those attachments into a clear. */
+/* G17P/M5: a pass whose first draw is a direct, non-indexed draw of a
+ * fullscreen triangle (3 vertices) or convex quad (4-vertex strip/fan or
+ * 6-vertex list) proven to cover the clip-space square
+ * (hk_vs_analyze_coverage()), under a viewport and scissor that cover the
+ * render area without culling, writes every sample of each colour attachment
+ * its fragment shader writes opaquely before anything can read it: no test can
+ * reject a fragment, the fragment shader cannot kill one, and the attachment's
+ * whole write mask is enabled without blending or logic ops. D3D translation
+ * layers load every render target they were not told to clear or discard, so
+ * their full-screen post-processing passes otherwise read each target only to
+ * overwrite it. hk_g17p_elide_untouched_color() turns the load of those
+ * attachments into a clear. */
 static void
 hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct agx_draw draw)
@@ -4218,14 +4240,14 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    render->first_draw_seen = true;
    render->color_covered = 0;
+   render->depth_covered = false;
    if ((!agx_chip_native_or_m5(dev->dev.chip) &&
         dev->dev.chip != AGX_CHIP_G18G) ||
        cmd->in_meta ||
        cs != render->zls_first_cs || cs->stats.cmds || cs->m5_continued_pass ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                        cmd->conditional_meta) ||
-       agx_is_indirect(draw.b) || draw.indexed || draw.b.count[0] != 3 ||
-       draw.b.count[1] != 1 || draw.start || draw.start_instance ||
+       agx_is_indirect(draw.b) || draw.indexed || draw.b.count[1] == 0 ||
        render->view_mask || render->layer_count > 1 ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] || gfx->shaders[MESA_SHADER_MESH])
@@ -4233,17 +4255,48 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    const struct hk_shader *vs = hk_bound_hw_vs(gfx);
    const struct hk_shader *fs = hk_bound_fs(cmd);
-   if (!vs || !vs->info.vs.covers_clip_square || !fs ||
-       fs->info.fs.may_kill || fs->b.info.reads_tib)
+   if (!vs || !fs || fs->info.fs.may_kill || fs->b.info.reads_tib)
+      return;
+
+   const uint8_t cover_mask = vs->info.vs.covers_clip_mask;
+   if (!(cover_mask & HK_VS_COVER_SHAPES_MASK))
+      return;
+   if (draw.start && draw.start_instance) {
+      if (!(cover_mask & HK_VS_COVER_INDEP_BOTH_BIT))
+         return;
+   } else if (draw.start && !(cover_mask & HK_VS_COVER_INDEP_FIRST_VERTEX_BIT)) {
+      return;
+   } else if (draw.start_instance &&
+              !(cover_mask & HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT)) {
+      return;
+   }
+   if ((cover_mask & HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT) &&
+       !dyn->vp.depth_clip_negative_one_to_one &&
+       vk_rasterization_state_depth_clip_enable(&dyn->rs))
+      return;
+
+   const VkPrimitiveTopology topology = dyn->ia.primitive_topology;
+   const uint32_t vcount = draw.b.count[0];
+   enum hk_vs_cover_shape shape;
+   if (vcount == 3 && (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+                       topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                       topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN)) {
+      shape = HK_VS_COVER_TRI3;
+   } else if (vcount == 4 && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
+      shape = HK_VS_COVER_QUAD4_STRIP;
+   } else if (vcount == 4 && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+      shape = HK_VS_COVER_QUAD4_FAN;
+   } else if (vcount == 6 && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+      shape = HK_VS_COVER_QUAD6_LIST;
+   } else {
+      return;
+   }
+   if (!(cover_mask & BITFIELD_BIT(shape)))
       return;
 
    const unsigned samples = MAX2(dyn->ms.rasterization_samples, 1);
-   const VkPrimitiveTopology topology = dyn->ia.primitive_topology;
-   if ((topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
-        topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
-        topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ||
-       dyn->rs.rasterizer_discard_enable ||
-       dyn->rs.cull_mode != VK_CULL_MODE_NONE ||
+   if (dyn->rs.rasterizer_discard_enable ||
+       dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
        dyn->ms.alpha_to_coverage_enable || dyn->cb.logic_op_enable ||
        (dyn->ms.sample_mask & BITFIELD_MASK(samples)) != BITFIELD_MASK(samples))
@@ -4253,7 +4306,9 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         ((dyn->ds.depth.test_enable &&
           dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS) ||
          dyn->ds.depth.bounds_test.enable)) ||
-       (render->stencil_att.iview && dyn->ds.stencil.test_enable))
+       (render->stencil_att.iview && dyn->ds.stencil.test_enable &&
+        (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
+         dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS)))
       return;
 
    const VkRect2D area = render->area;
@@ -4262,7 +4317,9 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (dyn->vp.viewport_count != 1 || dyn->vp.scissor_count != 1)
       return;
    const VkViewport *vp = &dyn->vp.viewports[0];
-   if (MIN2(vp->x, vp->x + vp->width) > ax0 ||
+   if (!isfinite(vp->x) || !isfinite(vp->y) ||
+       !isfinite(vp->width) || !isfinite(vp->height) ||
+       MIN2(vp->x, vp->x + vp->width) > ax0 ||
        MAX2(vp->x, vp->x + vp->width) < ax1 ||
        MIN2(vp->y, vp->y + vp->height) > ay0 ||
        MAX2(vp->y, vp->y + vp->height) < ay1)
@@ -4272,6 +4329,23 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        (int64_t)sc->offset.x + sc->extent.width < ax1 ||
        (int64_t)sc->offset.y + sc->extent.height < ay1)
       return;
+
+   if (dyn->rs.cull_mode != VK_CULL_MODE_NONE) {
+      const enum hk_vs_cover_winding winding =
+         (vs->info.vs.covers_clip_winding >> (2 * shape)) & 0x3;
+      if (winding == HK_VS_COVER_WINDING_MIXED || vp->width == 0.0f ||
+          vp->height == 0.0f)
+         return;
+      /* Vulkan framebuffer area has the sign of clip-space cross multiplied
+       * by (vp->width * vp->height); positive framebuffer cross is CW. */
+      const bool is_cw =
+         (winding == HK_VS_COVER_WINDING_CW) ^ ((vp->width * vp->height) < 0.0f);
+      const bool is_front =
+         is_cw == (dyn->rs.front_face == VK_FRONT_FACE_CLOCKWISE);
+      if (is_front ? (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
+                   : (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT))
+         return;
+   }
 
    uint8_t covered = 0;
    for (uint32_t i = 0; i < render->color_att_count; ++i) {
@@ -4289,6 +4363,15 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          covered |= BITFIELD_BIT(i);
    }
    render->color_covered = covered;
+   if (render->cr.whole_attachments &&
+       !(render->flags & VK_RENDERING_RESUMING_BIT) &&
+       hk_render_has_active_depth(render) && !render->depth_att.flags &&
+       render->depth_att.load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+       render->depth_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
+       dyn->ds.depth.test_enable &&
+       dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS &&
+       dyn->ds.depth.write_enable && !dyn->ds.depth.bounds_test.enable)
+      render->depth_covered = true;
 }
 
 static void
@@ -7767,6 +7850,22 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
          cs->cr.zls_control = cs == render->zls_first_cs
                                  ? render->zls_control_only
                                  : render->zls_control_last;
+      }
+      /* Fullscreen opaque overwrite of depth on the first draw elides the
+       * initial DRAM depth load on the first stream (partial renders and split
+       * continuations keep their reload control words intact). Older G18
+       * kernels reuse the final load bit for partial renders. */
+      if (render->zls_precise && render->depth_covered && !suspending_pass &&
+          cs == render->zls_first_cs &&
+          !(zls_elided & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+         agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zc);
+         if (zc.z_load) {
+            zc.z_load = false;
+            agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+               cfg = zc;
+            }
+            cs->render_pack_zls_elided_load |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         }
       }
    }
 

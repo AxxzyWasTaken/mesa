@@ -10139,8 +10139,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          list_addtail(&p->cs.node, &p->cmd.control_streams);
          for (unsigned j = 0; j < n_post; ++j) {
             p->post_cs[j].sync.seq = ++seq;
-            p->post_cs[j].sync.dep[HK_SYNC_VDM].cut = &p->cs;
-            p->post_cs[j].sync.dep_ta[HK_SYNC_VDM].cut = &p->cs;
+            hk_render_pack_bind_post_cuts(&p->post_cs[j], &p->cs, p->pre_cs,
+                                          n_pre);
             list_addtail(&p->post_cs[j].node, &p->cmd.control_streams);
             if (!p->post_cs[j].sync.heap_reset_only) {
                u_foreach_bit(k, p->post_cs[j].sync.kind)

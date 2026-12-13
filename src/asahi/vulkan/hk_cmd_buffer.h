@@ -1210,11 +1210,12 @@ struct hk_rendering_state {
    uint8_t color_written;
    bool color_read;
 
-   /* G17P: the pass's first draw was seen, and the colour attachments it
+   /* G17P: the pass's first draw was seen, and the colour/depth attachments it
     * overwrote at every sample before anything could read them. See
     * hk_g17p_note_first_draw(). */
    bool first_draw_seen;
    uint8_t color_covered;
+   bool depth_covered;
 
    /* An in-pass BY_REGION barrier with INPUT_ATTACHMENT_READ_BIT was kept in
     * this physical stream assuming tile-memory reads. Any subsequent draw that
@@ -2498,6 +2499,10 @@ struct hk_cs {
    /* Depth/stencil aspects whose store hk_g17p_zls_elide_store() dropped from
     * cr.zls_control, so render packing can union z_store/s_store across members. */
    uint8_t render_pack_zls_elided_store;
+   /* Depth/stencil aspects whose initial DRAM load was dropped by a proven
+    * fullscreen first-draw overwrite (depth_covered), so render packing can
+    * keep an earlier member's load when packing a later covered member. */
+   uint8_t render_pack_zls_elided_load;
 
    /* CDM stream: set if a meta or non-pre/post-graphics internal helper
     * dispatch ran in this stream. */
