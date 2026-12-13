@@ -216,7 +216,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
       .KHR_format_feature_flags2 = true,
-      .KHR_fragment_shader_barycentric = false,
+      .KHR_fragment_shader_barycentric =
+         agx_chip_has_cap(dev->chip, AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC) &&
+         debug_get_bool_option("AURORA_ENABLE_BARYCENTRIC", true),
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
       .KHR_image_format_list = true,
@@ -256,6 +258,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_atomic_int64 = false,
       .KHR_shader_clock = false,
+      .KHR_shader_constant_data = true,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
       .KHR_shader_float_controls = true,
@@ -687,7 +690,8 @@ hk_get_device_features(
       .dynamicRenderingLocalRead = true,
 
       /* VK_KHR_fragment_shader_barycentric */
-      .fragmentShaderBarycentric = false,
+      .fragmentShaderBarycentric =
+         supported_extensions->KHR_fragment_shader_barycentric,
 
       /* VK_KHR_global_priority */
       .globalPriorityQuery = true,
@@ -1094,6 +1098,9 @@ hk_get_device_features(
 
       /* VK_EXT_blend_operation_advanced */
       .advancedBlendCoherentOperations = true,
+
+      /* VK_KHR_shader_constant_data */
+      .shaderConstantData = true,
 
 #ifdef HK_USE_WSI_PLATFORM
       /* VK_EXT_present_timing */

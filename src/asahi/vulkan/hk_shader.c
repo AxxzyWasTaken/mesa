@@ -619,6 +619,16 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       NIR_PASS(_, nir, agx_nir_lower_cmat_calls, cmat_tiled16);
    }
 
+   /* Where agx_nir_lower_cmat takes every matrix (as hk_lower_nir_ex picks
+    * it), a matrix's length is a constant: give it before the loops below are
+    * unrolled, so loops over a matrix's elements are too.
+    */
+   const bool lowers_cmat =
+      agx_chip_isa_encoding(cmat_chip) != AGX_ISA_ENCODING_AGX2 &&
+      agx_chip_cooperative_matrix_supported(cmat_chip);
+   if (lowers_cmat)
+      NIR_PASS(_, nir, agx_nir_fold_cmat_length);
+
    /* Must lower before io to temps */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_lower_terminate_to_demote);
@@ -13016,6 +13026,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                nir_lower_indirect_array_deref_of_vec_load |
                nir_lower_direct_array_deref_of_vec_store |
                nir_lower_indirect_array_deref_of_vec_store);
+   else if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
+               nir_var_shader_in, NULL,
+               nir_lower_direct_array_deref_of_vec_load |
+               nir_lower_indirect_array_deref_of_vec_load);
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             glsl_type_size,
             nir_lower_io_lower_64bit_to_32 |
@@ -20296,6 +20311,7 @@ hk_widen_integer_io(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       store = true;
       break;
    case nir_intrinsic_load_input:
+   case nir_intrinsic_load_input_vertex:
    case nir_intrinsic_load_per_vertex_input:
       if (b->shader->info.stage == MESA_SHADER_VERTEX)
          return false;
@@ -24503,6 +24519,7 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
             b->slot == VARYING_SLOT_CULL_PRIMITIVE + 1 ||
             b->slot == AGX_LINE_STIPPLE_SLOT;
          if (!(b->slot == VARYING_SLOT_POS || user ||
+               b->barycentric ||
                b->slot == VARYING_SLOT_PNTC ||
                b->slot == VARYING_SLOT_PRIMITIVE_ID)) {
             gv_ok = false;
