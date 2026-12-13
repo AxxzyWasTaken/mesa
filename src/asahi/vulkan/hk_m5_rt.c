@@ -330,9 +330,6 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_variable *op_v_v = nir_local_variable_create(b.impl, glsl_float_type(), "op_v");
    nir_variable *op_prim_v = nir_local_variable_create(b.impl, glsl_uint_type(), "op_prim");
    nir_variable *op_ff_v = nir_local_variable_create(b.impl, glsl_uint_type(), "op_ff");
-   nir_variable *geom_v = nir_local_variable_create(b.impl, glsl_uint_type(), "geom");
-   nir_variable *inst_w_v =
-      nir_local_variable_create(b.impl, glsl_vector_type(GLSL_TYPE_UINT, 2), "inst_w");
    nir_variable *na_cnt_v = nir_local_variable_create(b.impl, glsl_uint_type(), "na_cnt");
 
    nir_store_var(&b, has_op_v, nir_imm_false(&b), 1);
