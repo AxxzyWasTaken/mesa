@@ -15501,6 +15501,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
+
+      if (has_loops) {
+         bool iv_sr = false;
+         NIR_PASS(iv_sr, nir, agx_nir_opt_affine_iv_sr);
+         if (iv_sr) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
    }
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
