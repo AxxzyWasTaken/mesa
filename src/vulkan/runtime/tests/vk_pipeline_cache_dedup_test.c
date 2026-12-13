@@ -18,6 +18,7 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "util/blob.h"
 #include "util/os_time.h"
+#include "util/set.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -30,6 +31,7 @@
 struct test_shader {
    struct vk_shader vk;
    uint8_t payload[PAYLOAD_SIZE];
+   struct vk_pipeline_cache *insert_on_size;
 };
 
 static int compiles, live_shaders;
@@ -55,6 +57,17 @@ test_shader_serialize(struct vk_device *device, const struct vk_shader *shader,
                       struct blob *blob)
 {
    const struct test_shader *s = container_of(shader, struct test_shader, vk);
+   if (s->insert_on_size) {
+      /* Simulate an application cache insertion between the shared lookup
+       * and insertion, while the LRU measures the shared object. */
+      const struct vk_pipeline_cache_object *obj = &shader->pipeline.cache_obj;
+      struct vk_pipeline_cache_object *other =
+         vk_pipeline_cache_create_and_insert_object(
+            s->insert_on_size, obj->key_data, obj->key_size,
+            s->payload, sizeof(s->payload), obj->ops);
+      assert(other && other != obj);
+      vk_pipeline_cache_object_unref(device, other);
+   }
    blob_write_bytes(blob, s->payload, sizeof(s->payload));
    return !blob->out_of_memory;
 }
@@ -100,6 +113,16 @@ create_shader(struct vk_device *device, mesa_shader_stage stage,
 }
 
 static VkResult
+deserialize(struct vk_device *device, struct blob_reader *blob, uint32_t version,
+            const VkAllocationCallbacks *alloc, struct vk_shader **out)
+{
+   const uint8_t *data = blob_read_bytes(blob, PAYLOAD_SIZE);
+   assert(data);
+   *out = create_shader(device, data[0], alloc);
+   return VK_SUCCESS;
+}
+
+static VkResult
 compile(struct vk_device *device, uint32_t shader_count,
         struct vk_shader_compile_info *infos,
         const struct vk_graphics_pipeline_state *state,
@@ -136,6 +159,7 @@ static const struct vk_device_shader_ops test_device_shader_ops = {
    .get_spirv_options = get_spirv_options,
    .hash_state = hash_state,
    .compile = compile,
+   .deserialize = deserialize,
 };
 
 static void
@@ -381,6 +405,173 @@ test_feedback(void)
    vk_common_DestroyPipelineCache(dev_h, other_cache, NULL);
 }
 
+/* The waiter gets a shared VS on the first pass. The compiler publishes
+ * the FS in the same application cache before the waiter retries. */
+static void
+test_retry_feedback(void)
+{
+   reset_counters();
+   struct vk_pipeline_cache *shared = dev.mem_cache;
+   dev.mem_cache = NULL;
+   VkPipelineCache seed = create_cache();
+   struct create_result r;
+   create_pipeline(seed, "retry", 0, &r);
+   assert(r.result == VK_SUCCESS);
+   dev.mem_cache = shared;
+
+   struct thread_arg writer = { .cache = create_cache(), .fs_name = "retry" };
+   struct thread_arg waiter = writer;
+   gate_name = "retry";
+   release_gate = 0;
+   thrd_t thread;
+   assert(thrd_create(&thread, create_thread, &writer) == thrd_success);
+   while (!p_atomic_read(&in_gated_compile))
+      os_time_sleep(1000);
+
+   set_foreach(vk_pipeline_cache_from_handle(seed)->object_cache, entry) {
+      struct vk_pipeline_cache_object *obj = (void *)entry->key;
+      struct vk_shader *shader =
+         container_of(obj, struct vk_shader, pipeline.cache_obj);
+      if (shader->stage == MESA_SHADER_VERTEX) {
+         struct vk_pipeline_cache_object *inserted =
+            vk_pipeline_cache_add_object(shared, vk_pipeline_cache_object_ref(obj));
+         assert(inserted == obj);
+         vk_pipeline_cache_object_unref(&dev, obj);
+      }
+   }
+
+   thrd_t waiting;
+   assert(thrd_create(&waiting, create_thread, &waiter) == thrd_success);
+   struct vk_pipeline_cache *app = vk_pipeline_cache_from_handle(waiter.cache);
+   for (;;) {
+      simple_mtx_lock(&app->lock);
+      bool has_vs = app->object_cache->entries != 0;
+      simple_mtx_unlock(&app->lock);
+      if (has_vs)
+         break;
+      os_time_sleep(1000);
+   }
+   p_atomic_set(&release_gate, 1);
+   thrd_join(thread, NULL);
+   thrd_join(waiting, NULL);
+   assert(writer.r.result == VK_SUCCESS && waiter.r.result == VK_SUCCESS);
+   assert(compiles == 2 && !cache_hit(&waiter.r));
+
+   vk_common_DestroyPipeline(dev_h, writer.r.pipeline, NULL);
+   vk_common_DestroyPipeline(dev_h, waiter.r.pipeline, NULL);
+   vk_common_DestroyPipeline(dev_h, r.pipeline, NULL);
+   vk_common_DestroyPipelineCache(dev_h, writer.cache, NULL);
+   vk_common_DestroyPipelineCache(dev_h, seed, NULL);
+}
+
+static VkPipeline
+create_compute(VkPipelineCache cache)
+{
+   VkPipelineShaderStageNirCreateInfoMESA nir = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = make_nir(MESA_SHADER_COMPUTE, "compute"),
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+   };
+   VkPipeline pipeline;
+   assert(vk_common_CreateComputePipelines(dev_h, cache, 1, &info, NULL,
+                                           &pipeline) == VK_SUCCESS);
+   ralloc_free(nir.nir);
+   return pipeline;
+}
+
+static struct vk_pipeline_cache_object *
+only_object(VkPipelineCache cache)
+{
+   struct set *set = vk_pipeline_cache_from_handle(cache)->object_cache;
+   assert(set->entries == 1);
+   return (void *)_mesa_set_next_entry(set, NULL)->key;
+}
+
+static int
+release_object(void *data)
+{
+   vk_pipeline_cache_object_unref(&dev, data);
+   return 0;
+}
+
+/* A typed object loaded from initial data is already published when its
+ * first application hit installs a weak owner. */
+static void
+test_loaded_compute(void)
+{
+   reset_counters();
+   VkPipelineCache cache = create_cache();
+   VkPipeline pipeline = create_compute(cache);
+   const struct vk_pipeline_cache_object_ops *ops[] = {
+      only_object(cache)->ops, NULL,
+   };
+   pdev.pipeline_cache_import_ops = ops;
+   size_t size = 0;
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &size, NULL) == VK_SUCCESS);
+   void *data = malloc(size);
+   assert(vk_common_GetPipelineCacheData(dev_h, cache, &size, data) == VK_SUCCESS);
+   vk_common_DestroyPipeline(dev_h, pipeline, NULL);
+   vk_common_DestroyPipelineCache(dev_h, cache, NULL);
+   vk_pipeline_cache_trim(dev.mem_cache);
+
+   const VkPipelineCacheCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = size,
+      .pInitialData = data,
+   };
+   assert(vk_common_CreatePipelineCache(dev_h, &info, NULL, &cache) == VK_SUCCESS);
+   free(data);
+   pdev.pipeline_cache_import_ops = NULL;
+   struct vk_pipeline_cache_object *obj = only_object(cache);
+   assert(obj->ops == ops[0] && !obj->weak_owner);
+
+   /* Race a pre-existing reference against sharing and teardown. */
+   thrd_t thread;
+   assert(thrd_create(&thread, release_object,
+                      vk_pipeline_cache_object_ref(obj)) == thrd_success);
+   pipeline = create_compute(cache);
+   assert(compiles == 1 && obj->weak_owner == dev.mem_cache);
+   vk_common_DestroyPipelineCache(dev_h, cache, NULL);
+   vk_pipeline_cache_trim(dev.mem_cache);
+   assert(dev.mem_cache->object_cache->entries == 1);
+   vk_common_DestroyPipeline(dev_h, pipeline, NULL);
+   thrd_join(thread, NULL);
+   assert(dev.mem_cache->object_cache->entries == 0 && live_shaders == 0);
+}
+
+static void
+test_lru_collision(void)
+{
+   reset_counters();
+   VkPipelineCache source = create_cache(), other = create_cache();
+   VkPipeline first = create_compute(source);
+   vk_pipeline_cache_trim(dev.mem_cache);
+   struct vk_pipeline_cache_object *obj = only_object(source);
+   struct test_shader *s =
+      container_of(obj, struct test_shader, vk.pipeline.cache_obj);
+   obj->data_size = 0;
+   s->insert_on_size = vk_pipeline_cache_from_handle(other);
+   VkPipeline second = create_compute(other);
+   s->insert_on_size = NULL;
+   assert(compiles == 1 && only_object(other) != obj);
+   assert(obj->lru_link.next && !only_object(other)->lru_link.next);
+
+   vk_common_DestroyPipeline(dev_h, first, NULL);
+   vk_common_DestroyPipeline(dev_h, second, NULL);
+   vk_common_DestroyPipelineCache(dev_h, source, NULL);
+   vk_common_DestroyPipelineCache(dev_h, other, NULL);
+   vk_pipeline_cache_trim(dev.mem_cache);
+   assert(dev.mem_cache->object_cache->entries == 0 && live_shaders == 0);
+}
+
 /* FAIL_ON_PIPELINE_COMPILE_REQUIRED neither compiles nor waits for another
  * thread's compile of the same shaders, and hits once that is done.
  */
@@ -492,6 +683,7 @@ test_bounded_lru(void)
 int
 main(void)
 {
+   vk_object_base_instance_init(NULL, &pdev.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
    pdev.dispatch_table.GetPhysicalDeviceProperties =
       get_physical_device_properties;
 
@@ -510,11 +702,16 @@ main(void)
 
    test_single_flight();
    test_feedback();
+   test_retry_feedback();
+   test_loaded_compute();
+   test_lru_collision();
    test_fail_on_compile_required();
    test_compile_failure();
    test_bounded_lru();
 
    vk_pipeline_cache_destroy(dev.mem_cache, NULL);
+   vk_object_base_finish(&dev.base);
+   vk_object_base_finish(&pdev.base);
    printf("vk_pipeline_cache_dedup: ok\n");
    return 0;
 }

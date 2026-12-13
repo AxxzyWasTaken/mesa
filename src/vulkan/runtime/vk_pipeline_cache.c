@@ -179,7 +179,7 @@ static inline struct vk_pipeline_cache_object *
 vk_pipeline_cache_object_weak_ref(struct vk_pipeline_cache *cache,
                                   struct vk_pipeline_cache_object *object)
 {
-   assert(!object->weak_owner);
+   assert(!p_atomic_read(&object->weak_owner));
    p_atomic_set(&object->weak_owner, cache);
    return object;
 }
@@ -188,6 +188,14 @@ void
 vk_pipeline_cache_object_unref(struct vk_device *device, struct vk_pipeline_cache_object *object)
 {
    assert(object && p_atomic_read(&object->ref_cnt) >= 1);
+
+   /* Sharing an already published object can install a weak owner while
+    * we hold a reference. Only sample the owner for the last reference,
+    * after acquiring the release of the sharing thread's reference. A
+    * weak lookup can still take a reference before we lock the owner.
+    */
+   if (p_atomic_dec_not_one(&object->ref_cnt))
+      return;
 
    struct vk_pipeline_cache *weak_owner = p_atomic_read(&object->weak_owner);
    if (!weak_owner) {
@@ -487,9 +495,9 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
       vk_pipeline_cache_unlock(shared);
 
       if (object != NULL) {
-         object = vk_pipeline_cache_insert_object(cache, object);
+         /* A concurrent application cache insertion may win this key. */
          vk_pipeline_cache_lru_touch(shared, object);
-         return object;
+         return vk_pipeline_cache_insert_object(cache, object);
       }
    }
 

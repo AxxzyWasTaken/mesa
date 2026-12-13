@@ -1978,6 +1978,8 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
       const blake3_hash *claim_key =
          &compile_info->stages[compile_info->partition[p]].shader_key;
       bool claimed = false;
+      /* A retry skips stages retained from earlier lookups. */
+      bool all_cache_hits = true;
 
    lookup:
       if (cache != NULL) {
@@ -2008,7 +2010,6 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
           * pipeline.
           */
          bool all_shaders_found = true;
-         bool all_cache_hits = true;
          for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
             struct vk_pipeline_stage *stage = &compile_info->stages[i];
 
@@ -2034,15 +2035,13 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
             if (cache_obj != NULL) {
                assert(stage->shader == NULL);
                stage->shader = vk_shader_from_cache_obj(cache_obj);
+               all_cache_hits &= cache_hit;
             } else {
                all_shaders_found = false;
             }
-
-            if (!cache_hit)
-               all_cache_hits = false;
          }
 
-         if (all_cache_hits && cache != device->mem_cache) {
+         if (all_shaders_found && all_cache_hits && cache != device->mem_cache) {
             /* The pipeline cache only really helps if we hit for everything
              * in the partition.  Otherwise, we have to go re-compile it all
              * anyway.
