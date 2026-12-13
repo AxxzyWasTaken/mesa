@@ -19,6 +19,7 @@
 #include "util/mesa-blake3.h"
 #include "util/u_process.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "git_sha1.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
@@ -2856,6 +2857,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    if (agx_compute_only(&pdev->dev))
       pdev->wsi_device.queue_supports_blit = 0;
 
+   simple_mtx_init(&pdev->budget_sample.lock, mtx_plain);
    simple_mtx_init(&pdev->debug_compile_lock, mtx_plain);
    simple_mtx_init(&pdev->float64_lock, mtx_plain);
    *pdev_out = &pdev->vk;
@@ -2889,6 +2891,7 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
    if (pdev->master_fd >= 0)
       close(pdev->master_fd);
 
+   simple_mtx_destroy(&pdev->budget_sample.lock);
    simple_mtx_destroy(&pdev->debug_compile_lock);
    if (pdev->float64_shader)
       ralloc_free(pdev->float64_shader);
@@ -2898,6 +2901,35 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
    agx_close_device(&pdev->dev);
    vk_physical_device_finish(&pdev->vk);
    vk_free(&pdev->vk.instance->alloc, pdev);
+}
+
+/* Only coalesce OS estimates for VK_EXT_memory_budget. Keep allocation
+ * checks live and never reuse estimates near the memory reserve. Date a
+ * sample from before the read, so a slow read cannot extend its lifetime.
+ */
+static bool
+hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
+                    uint64_t *available)
+{
+   /* Bound staleness to half a millisecond, well below a frame even at
+    * 120 Hz. Allow a full extra reserve of headroom on the reuse path.
+    */
+   const int64_t lifetime_ns = 500 * 1000;
+   simple_mtx_lock(&pdev->budget_sample.lock);
+   const int64_t now = os_time_get_nano();
+   const int64_t then = pdev->budget_sample.when_ns;
+   bool ok = true;
+   if (then > 0 && now >= then && now - then < lifetime_ns &&
+       pdev->budget_sample.available / 2 > reserve) {
+      *available = pdev->budget_sample.available;
+   } else {
+      ok = os_get_available_system_memory(available);
+      pdev->budget_sample.when_ns = ok ? now : 0;
+      if (ok)
+         pdev->budget_sample.available = *available;
+   }
+   simple_mtx_unlock(&pdev->budget_sample.lock);
+   return ok;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2966,8 +2998,8 @@ hk_GetPhysicalDeviceMemoryProperties2(
                 * cached BOs once they make up any shortfall below it. */
                uint64_t available;
                budget = 0;
-               if (os_get_available_system_memory(&available)) {
-                  uint64_t reserve = hk_memory_reserve();
+               const uint64_t reserve = hk_memory_reserve();
+               if (hk_budget_available(pdev, reserve, &available)) {
                   uint64_t shortfall = reserve - MIN2(reserve, available);
                   budget = vk_physical_device_heap_budget(
                      available - MIN2(available, reserve), percent,
