@@ -123,7 +123,9 @@ processes. It shares no Vulkan object between them; it adds mixed render,
 transfer and fragment load from other processes while each case checks its
 own results. A strict parallel case may contain only strict cases. Its
 members are cases that pass on their own, so a failure there points at the
-added load.
+added load. The group passes only when all members pass. If any member
+skips, the group reports `SKIP` unless a member failed or had a harness
+error. The record keeps the individual results.
 
 ## Case file
 

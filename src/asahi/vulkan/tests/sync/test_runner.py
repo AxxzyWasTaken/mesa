@@ -305,6 +305,30 @@ class RunnerTest(unittest.TestCase):
         )
         self.assertEqual(exit_code, 0)
 
+    def test_parallel_case_needs_every_member_to_pass(self):
+        for operation, expected, code in (
+            ("pass", "SKIP", 77),
+            ("skip", "SKIP", 77),
+            ("fail", "FAIL", 1),
+        ):
+            with self.subTest(operation=operation):
+                cases, _ = self.load(
+                    [
+                        self.leaf("left", "skip"),
+                        self.leaf("right", operation),
+                        {
+                            "name": "pressure",
+                            "tier": "strict",
+                            "members": ["left", "right"],
+                        },
+                    ]
+                )
+                results, exit_code = runner.execute_suite(
+                    cases, self.bindir, requested=["pressure"]
+                )
+                self.assertEqual(results[0]["status"], expected)
+                self.assertEqual(exit_code, code)
+
     def test_strict_parallel_case_rejects_compat_member(self):
         with self.assertRaisesRegex(runner.HarnessError, "cannot contain compat"):
             self.load(
