@@ -479,13 +479,15 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                uint32_t fp_t = b.fp_math_ctrl;
                b.fp_math_ctrl |= nir_fp_exact;
                nir_def *det = nir_fadd(&b, u, nir_fadd(&b, vv, w));
-               nir_def *pz_sum = nir_fadd(
+               nir_def *az = nir_fmul(&b, sz, nir_channel(&b, sa, 2));
+               nir_def *bz = nir_fmul(&b, sz, nir_channel(&b, sb, 2));
+               nir_def *cz = nir_fmul(&b, sz, nir_channel(&b, sc, 2));
+               nir_def *t_num = nir_fadd(
                   &b,
-                  nir_fadd(&b, nir_fmul(&b, u, nir_channel(&b, sa, 2)),
-                           nir_fmul(&b, vv, nir_channel(&b, sb, 2))),
-                  nir_fmul(&b, w, nir_channel(&b, sc, 2)));
+                  nir_fadd(&b, nir_fmul(&b, u, az), nir_fmul(&b, vv, bz)),
+                  nir_fmul(&b, w, cz));
                nir_def *inv_det = nir_frcp(&b, det);
-               nir_def *t = nir_fmul(&b, nir_fmul(&b, sz, pz_sum), inv_det);
+               nir_def *t = nir_fmul(&b, t_num, inv_det);
                b.fp_math_ctrl = fp_t;
 
                nir_def *cur_cv = nir_ior(&b, old_cv, nir_load_var(&b, has_op_v));
