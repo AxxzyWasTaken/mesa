@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #undef NDEBUG
 #include <assert.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "asahi/lib/agx_bo.h"
 #include "hk_device.h"
@@ -24,7 +27,8 @@ __wrap_agx_bo_import(struct agx_device *dev, int fd)
 }
 
 static void
-test_memory_types(const char *app, const char *engine, bool rdr2)
+test_memory_types(const char *app, const char *engine, bool expect_dev_local,
+                  uint32_t expect_vendor)
 {
    struct hk_instance instance = {0};
    struct hk_physical_device pdev = {0};
@@ -39,17 +43,17 @@ test_memory_types(const char *app, const char *engine, bool rdr2)
       .engineName = engine,
    };
    hk_parse_dri_options(&instance.drirc, &params);
-   assert(instance.drirc.debug.force_vk_vendor == (rdr2 ? 0x106b : 0));
+   assert(instance.drirc.debug.force_vk_vendor == expect_vendor);
 
    hk_init_memory_types(&pdev, 0);
-   assert(pdev.mem_type_count == (rdr2 ? 3 : 2));
+   assert(pdev.mem_type_count == (expect_dev_local ? 3 : 2));
    const VkMemoryPropertyFlags uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
    assert(pdev.mem_types[0].propertyFlags ==
           (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
    assert(pdev.mem_types[1].propertyFlags == uma);
-   if (rdr2)
+   if (expect_dev_local)
       assert(pdev.mem_types[2].propertyFlags ==
              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
    for (unsigned i = 0; i < pdev.mem_type_count; i++)
@@ -73,9 +77,24 @@ test_memory_types(const char *app, const char *engine, bool rdr2)
 int
 main(void)
 {
-   test_memory_types("Other game", "vkd3d-proton", false);
-   test_memory_types("Test Red Dead Redemption 2", "SGA", false);
-   test_memory_types("Red Dead Redemption 2 Demo", "SGA", false);
-   test_memory_types("Red Dead Redemption 2", "SGA", true);
+   /* Verify the executable="RDR2.exe" split in a fresh process before
+    * xmlconfig caches execname for the parent test binary. */
+   pid_t pid = fork();
+   assert(pid >= 0);
+   if (pid == 0) {
+      assert(setenv("MESA_DRICONF_EXECUTABLE_OVERRIDE", "RDR2.exe", 1) == 0);
+      test_memory_types(NULL, NULL, false, 0x106b);
+      test_memory_types("RDR2.exe", "vkd3d", false, 0x106b);
+      test_memory_types("Red Dead Redemption 2", "SGA", true, 0x106b);
+      _exit(0);
+   }
+   int status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+   test_memory_types("Other game", "vkd3d-proton", false, 0);
+   test_memory_types("Test Red Dead Redemption 2", "SGA", false, 0);
+   test_memory_types("Red Dead Redemption 2 Demo", "SGA", false, 0);
+   test_memory_types("Red Dead Redemption 2", "SGA", true, 0);
    return 0;
 }

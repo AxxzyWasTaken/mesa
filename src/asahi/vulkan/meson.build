@@ -1172,6 +1172,7 @@ if with_tests
   hk_memory_types_env.unset('HOME')
   hk_memory_types_env.unset('hk_device_local_only_memory_type')
   hk_memory_types_env.unset('force_vk_vendor')
+  hk_memory_types_env.unset('MESA_DRICONF_EXECUTABLE_OVERRIDE')
   test('hk_memory_types', executable('hk_memory_types_test',
     files('tests/test-hk-memory-types.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
