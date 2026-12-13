@@ -95,6 +95,9 @@ struct agx_linked_shader {
     * epilog / monolithic fragment shader. */
    uint8_t color_rts_written;
 
+   /* Every linked fragment part permits shared-edge MSAA shading. */
+   bool msaa_tri_merge_safe;
+
    /* Coefficient register bindings */
    struct agx_varyings_fs cf;
 
@@ -381,6 +384,17 @@ struct agx_fs_epilog_link_info {
    uint32_t colour_comps;
 };
 static_assert(sizeof(struct agx_fs_epilog_link_info) == 8, "packed");
+
+/* Keep the API sample-rate and Z/S contracts even when unrolling or
+ * splitting the shader removed them from the compiled main. */
+static inline bool
+agx_hal200_msaa_tri_merge_disable(unsigned samples,
+                                 const struct agx_linked_shader *linked,
+                                 const struct agx_fs_epilog_link_info *link)
+{
+   return samples > 1 && (!linked->msaa_tri_merge_safe || link->sample_shading ||
+                          link->write_z || link->write_s);
+}
 
 enum agx_epilog_clear_fill {
    AGX_EPILOG_CLEAR_FILL_NONE = 0,

@@ -23840,6 +23840,85 @@ agx_validate_scs_nir(nir_shader *nir, const struct agx_shader_key *key,
    return true;
 }
 
+/* The tile store uses the current coverage, narrowed to 16 bits. Consuming
+ * that mask as data or control flow would make the result primitive-specific.
+ */
+static bool
+agx_coverage_only_masks_stores(nir_def *def)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(use);
+         if (alu->op != nir_op_u2u16 || def->bit_size <= 16 ||
+             !agx_coverage_only_masks_stores(&alu->def))
+            return false;
+         continue;
+      }
+
+      if (use->type != nir_instr_type_intrinsic)
+         return false;
+
+      nir_intrinsic_instr *store = nir_instr_as_intrinsic(use);
+      if (store->intrinsic != nir_intrinsic_store_local_pixel_agx ||
+          src != &store->src[1])
+         return false;
+   }
+   return true;
+}
+
+/* A merged MSAA pixel runs once for the union of two primitives' samples.
+ * Prove invariance on lowered NIR, where FragCoord.xy is a pixel coordinate
+ * and z/w, flat inputs, facing, helper state and sample inputs are distinct
+ * operations. Allow draw constants, pixel coordinates, explicit-LOD
+ * texture reads from invariant inputs, and colour I/O.
+ * Unknown intrinsics (including quad/subgroup ops and side effects) fail
+ * closed. The linker checks every part, including the source of imports.
+ */
+static bool
+agx_msaa_tri_merge_safe(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))
+               return false;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_pixel_coord:
+            case nir_intrinsic_load_preamble:
+            case nir_intrinsic_store_preamble:
+            case nir_intrinsic_load_constant_agx:
+               break;
+            case nir_intrinsic_export_agx:
+            case nir_intrinsic_load_exported_agx:
+               if (nir_intrinsic_base(intr) < AGX_ABI_FOUT_COLOUR(0))
+                  return false;
+               break;
+            case nir_intrinsic_load_sample_mask:
+               if (!agx_coverage_only_masks_stores(&intr->def))
+                  return false;
+               break;
+            case nir_intrinsic_store_local_pixel_agx:
+               if (nir_intrinsic_explicit_coord(intr))
+                  return false;
+               break;
+            default:
+               return false;
+            }
+         }
+      }
+   }
+   return true;
+}
+
 /* Whether a fragment shader takes a derivative: ddx/ddy or a texture
  * operation with an implicit one. */
 static bool
@@ -25953,6 +26032,12 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 
       info->needs_full_quads =
          nir->info.fs.needs_full_quad_helper_invocations;
+
+      info->msaa_tri_merge_safe =
+         agx_chip_native_agx3(key->dev.chip) && !info->disable_tri_merging &&
+         !info->needs_full_quads && !nir->info.fs.uses_sample_shading &&
+         !info->writes_sample_mask && !nir->info.fs.uses_fbfetch_output &&
+         agx_msaa_tri_merge_safe(nir);
 
       /* Writing the sample mask requires tag writes */
       info->tag_write_disable &= !info->writes_sample_mask;

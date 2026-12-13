@@ -287,7 +287,7 @@ struct agx_shader_info {
     * This is deliberately narrower than disable_tri_merging, which also covers
     * memory writes and wide subgroup intrinsics. Apple's own G17P shader
     * metadata leaves the native merge-disable bit clear for those, and neither
-    * needs quad coherence, so G17P consumes only this term.
+    * needs quad coherence, so single-sample HAL200 consumes only this term.
     */
    bool needs_quad_derivatives;
 
@@ -314,6 +314,10 @@ struct agx_shader_info {
 
    /* Number of texture/sampler state registers pushed by the preamble. */
    uint8_t texture_state_count, sampler_state_count;
+
+   /* The part computes the same colour for either primitive at a pixel,
+    * with no observable effect beyond storing it to covered samples. */
+   bool msaa_tri_merge_safe;
 
    /* Number of 16-bit registers used by the main shader and preamble
     * respectively.

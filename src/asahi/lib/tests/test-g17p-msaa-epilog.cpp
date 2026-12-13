@@ -6,6 +6,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "agx_tilebuffer.h"
 #include "agx_linker.h"
+#include "agx_ppp_hal200_graphics_core.h"
 #include "util/u_debug.h"
 extern "C" {
 #include "asahi/compiler/agx_nir.h"
@@ -22,6 +23,180 @@ class G17PMSAAEpilog : public ::testing::Test {
    G17PMSAAEpilog() { glsl_type_singleton_init_or_ref(); }
    ~G17PMSAAEpilog() { glsl_type_singleton_decref(); }
 };
+
+TEST_F(G17PMSAAEpilog, SharedEdgeTriangleMerging)
+{
+   enum Input {
+      Constant, Pixel, ExplicitLod, Derivative, ImplicitLod, Quad, Primitive,
+      Smooth, Facing, Helper, Coverage, LiveMask, MemoryWrite
+   };
+   for (Input input : {Constant, Pixel, ExplicitLod, Derivative, ImplicitLod,
+                       Quad, Primitive, Smooth, Facing, Helper, Coverage,
+                       LiveMask, MemoryWrite}) {
+      SCOPED_TRACE(input);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "shared edge");
+      nir_def *xy = nir_u2f32(&b, nir_load_pixel_coord(&b));
+      nir_def *x = nir_channel(&b, xy, 0);
+      switch (input) {
+      case Constant:
+         x = nir_imm_float(&b, 0.5);
+         break;
+      case Pixel:
+         x = nir_fmul(&b, x, x);
+         break;
+      case Derivative:
+         x = nir_ddx(&b, nir_fmul(&b, x, x));
+         break;
+      case ExplicitLod:
+      case ImplicitLod: {
+         bool lod = input == ExplicitLod;
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, lod ? 2 : 1);
+         tex->op = lod ? nir_texop_txl : nir_texop_tex;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, xy);
+         if (lod)
+            tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                              nir_imm_float(&b, 0));
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         x = nir_channel(&b, &tex->def, 0);
+         break;
+      }
+      case Quad:
+         x = nir_quad_swap_horizontal(&b, x);
+         break;
+      case Primitive: {
+         nir_def *cf = nir_load_coefficients_agx(
+            &b, nir_imm_int(&b, 0), .interp_mode = INTERP_MODE_FLAT,
+            .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_ID,
+                             .num_slots = 1});
+         x = nir_u2f32(&b, nir_channel(&b, cf, 2));
+         break;
+      }
+      case Smooth: {
+         nir_def *bary = nir_load_barycentric_pixel(
+            &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+         x = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0),
+            .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+         break;
+      }
+      case Facing:
+         x = nir_b2f32(&b, nir_load_front_face(&b, 1));
+         break;
+      case Helper:
+         x = nir_b2f32(&b, nir_load_helper_invocation(&b, 1));
+         break;
+      case Coverage:
+         x = nir_u2f32(&b, nir_load_sample_mask_in(&b));
+         break;
+      case LiveMask:
+         x = nir_u2f32(&b, nir_u2u16(&b, nir_load_sample_mask(&b)));
+         break;
+      case MemoryWrite:
+         b.shader->info.fs.early_fragment_tests = true;
+         nir_store_global(&b, x, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+         break;
+      }
+
+      nir_store_output(&b, nir_vec4(&b, x, x, x, x), nir_imm_int(&b, 0),
+                       .write_mask = 15, .src_type = nir_type_float32,
+                       .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                        .num_slots = 1});
+      b.shader->info.io_lowered = true;
+      nir_shader_gather_info(b.shader, b.impl);
+      agx_preprocess_nir_g17p(b.shader);
+      agx_nir_lower_discard_zs_emit(b.shader);
+      agx_fs_epilog_link_info link = {};
+      agx_nir_lower_fs_output_to_epilog_g17p(b.shader, &link);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.no_stop = true;
+      key.fs.nr_samples = 4;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+
+      agx_linked_shader linked = {};
+      linked.msaa_tri_merge_safe = part.info.msaa_tri_merge_safe;
+      agx_ppp_hal200_fragment_control_fields fields = {};
+      fields.shader_tri_merge_disable = part.info.needs_quad_derivatives;
+      fields.coverage_tri_merge_disable =
+         agx_hal200_msaa_tri_merge_disable(4, &linked, &link);
+      EXPECT_FALSE(agx_hal200_msaa_tri_merge_disable(1, &linked, &link));
+      uint32_t primary, secondary;
+      ASSERT_TRUE(agx_ppp_hal200_fragment_controls_pack(
+         AGX_CHIP_G17P, &fields, 0, 0, &primary, &secondary));
+      bool invariant = input == Constant || input == Pixel || input == ExplicitLod;
+      EXPECT_EQ(part.info.msaa_tri_merge_safe, invariant);
+      EXPECT_EQ(bool(secondary & BITFIELD_BIT(26)), !invariant);
+      EXPECT_EQ(part.info.needs_quad_derivatives,
+                input == Derivative || input == ImplicitLod);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(G17PMSAAEpilog, SharedEdgeColourEpilog)
+{
+   agx_fs_epilog_key fs = {};
+   fs.nr_samples = 4;
+   fs.max_sample_size_B = AGX_G17P_MAX_BYTES_PER_SAMPLE;
+   fs.max_bytes_per_tile = 32768;
+   fs.max_samples_per_tile = 2048;
+   fs.link.loc_written = 1;
+   fs.link.size_32 = 1;
+   fs.link.colour_comps = 15;
+   fs.rt_formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+   fs.blend.rt[0].colormask = 15;
+   fs.blend.rt[0].mode = agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+   agx_fs_epilog_apply_device_policy(AGX_CHIP_G17P, &fs);
+
+   for (bool gallium : {false, true}) {
+      SCOPED_TRACE(gallium);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "shared edge epilog");
+      if (gallium) {
+         agx_nir_fs_epilog(&b, &fs);
+         agx_nir_lower_g17p_tile_samples(b.shader, 4);
+      } else {
+         agx_nir_fs_epilog_g17p(&b, &fs);
+      }
+      agx_preprocess_nir(b.shader);
+      agx_nir_lower_g17p_tile_samples(b.shader, 4);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.no_preamble = true;
+      key.secondary = true;
+      key.fs.nr_samples = 4;
+      BITSET_SET(key.g17p_tile_partitions, 0);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      agx_linked_shader linked = {};
+      linked.msaa_tri_merge_safe = part.info.msaa_tri_merge_safe;
+      EXPECT_FALSE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
+      fs.link.write_z = true;
+      EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
+      fs.link.write_z = false;
+      fs.link.write_s = true;
+      EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
+      fs.link.write_s = false;
+      fs.link.sample_shading = true;
+      EXPECT_TRUE(agx_hal200_msaa_tri_merge_disable(4, &linked, &fs.link));
+      fs.link.sample_shading = false;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
 
 TEST_F(G17PMSAAEpilog, M5SampleAlphaCoveragePrecedesAllColourStores)
 {

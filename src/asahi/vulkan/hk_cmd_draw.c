@@ -13307,19 +13307,15 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
     * pass: Metal on the M4 Pro clears it for single-sample type 3 in every
     * state tried, and a 1x/4x pair differs in this bit alone.
     *
-    * Every multisampled pass needs it. A merged pixel on the shared edge
-    * of two primitives is shaded once, as one of them, and that result
-    * goes to all of its covered samples, also the ones the other
-    * primitive covers. Vulkan shades each primitive's samples with that
-    * primitive. Measured on G17P with 4x and the
-    * standard sample positions, the shared edge through the pixel centres
-    * and gl_PrimitiveID as output: strips, fans and indexed lists that
-    * share vertices give all four samples to one triangle, with
-    * per-sample shading too; a non-indexed list (never merged) and every
-    * topology with this bit split them 2/2. */
+    * At 4x a merged shared-edge pixel gets one gl_PrimitiveID for all
+    * four samples instead of a 2/2 split. Only merge if every linked
+    * part gives the same result for either primitive. */
    state->coverage_tri_merge_disable =
       fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
-      render->tilebuffer.nr_samples > 1;
+      (fc.pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH &&
+       render->tilebuffer.nr_samples > 1) ||
+      agx_hal200_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
+                                       &linked_fs->b, &fs->info.fs.epilog_key);
 
    /* This describes the program actually launched by the Index List.
     * Ordinary draws use the API vertex shader, while GS/XFB draws use the
