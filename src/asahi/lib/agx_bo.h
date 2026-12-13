@@ -50,6 +50,10 @@ enum agx_bo_flags {
     * is the application's pointer, which is never unmapped or moved, and the
     * BO is never cached. Implies AGX_BO_NO_CACHE. */
    AGX_BO_HOST_PTR = 1 << 8,
+
+   /* Private USC shader heap. Keep recycled code chunks separate from
+    * transient command allocations that also carry EXEC. */
+   AGX_BO_SHADER_HEAP = 1 << 9,
 };
 
 enum agx_va_flags {
