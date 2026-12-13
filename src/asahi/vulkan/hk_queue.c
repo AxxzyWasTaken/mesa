@@ -2875,12 +2875,19 @@ hk_host_qcopy_select_streams_ex(struct hk_cmd_buffer *const *cmds,
       if (!cmd)
          continue;
       if (cmd->state.uses_events || cmd->uses_heap) {
+         memset(strip_mask, 0, stream_count * sizeof(*strip_mask));
          if (unlikely(streams != streams_stack))
             free(streams);
          return 0;
       }
       list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
          assert(idx < stream_count);
+         if (cs->type == HK_CS_CDM && cs->sync.heap_reset_only) {
+            memset(strip_mask, 0, stream_count * sizeof(*strip_mask));
+            if (unlikely(streams != streams_stack))
+               free(streams);
+            return 0;
+         }
          streams[idx] = cs;
          if (hk_cs_is_pure_host_qcopy(cs, current_alias_gen)) {
             strip_mask[idx] = true;

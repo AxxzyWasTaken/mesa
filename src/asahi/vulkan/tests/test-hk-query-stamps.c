@@ -3322,6 +3322,116 @@ check_host_qcopy_reset_before_copy(void)
    query_test_env_fini(&env);
 }
 
+static void
+check_host_qcopy_heap_reset_and_monotonic(void)
+{
+   struct hk_device dev = {
+      .dev.chip = AGX_CHIP_G17P,
+      .dev.params.features = UINT64_C(0x3597a6809dc07),
+      .host_qcopy_enabled = true,
+   };
+
+   const struct hk_host_qcopy_op base_op = {
+      .pool_handle = 42,
+      .pool_offset = 0,
+      .pool_stride = 8,
+      .query_count = 1,
+      .flags = VK_QUERY_RESULT_64_BIT,
+      .dst_va = 0x90000,
+      .dst_size = 64,
+   };
+
+   /* 1. heap_reset_only CDM stream rejects host-qcopy selection (same-CB and
+    * cross-CB) and bails out of hk_sync_strip_host_qcopies() with zero
+    * partial mutation. */
+   {
+      struct hk_cmd_buffer *cb1 = alloc_test_cmdbuf(&dev);
+      struct hk_cmd_buffer *cb2 = alloc_test_cmdbuf(&dev);
+      struct hk_cs cs_hq, cs_hr;
+
+      init_host_qcopy_test_cs(&cs_hq, cb1, &base_op, 5, false);
+      cs_hq.sync.seq = ++cb1->sync.next_seq;
+
+      init_cdm_cs(&cs_hr);
+      cs_hr.cmd = cb2;
+      cs_hr.sync.heap_reset_only = true;
+      cs_hr.sync.heap_slot = 1;
+      cs_hr.sync.kind = 0;
+      cs_hr.sync.seq = ++cb2->sync.next_seq;
+      list_addtail(&cs_hr.node, &cb2->control_streams);
+
+      struct hk_cmd_buffer *cmds[] = {cb1, cb2};
+      bool mask[2] = {true, true};
+      unsigned op_cnt = 99;
+      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, mask, NULL, 2,
+                                             &op_cnt) == 0);
+      assert(!mask[0] && !mask[1] && op_cnt == 0);
+
+      struct hk_queue q = {0};
+      q.sync.exact_prior = true;
+      q.sync.submitted[HK_SYNC_CDM] = 10;
+      const uint64_t prior_base[HK_SYNC_NUM_SQ] = {0, 10};
+      struct hk_sync_resolved resolved[2] = {0};
+      assert(hk_sync_resolve_submit_ex(&q, cmds, 2, false, false, 0, resolved,
+                                       NULL));
+      struct hk_sync_queue q_snap = q.sync;
+      struct hk_sync_resolved res_snap[2];
+      memcpy(res_snap, resolved, sizeof(res_snap));
+      uint32_t cdm_cnt = 2;
+      bool force_mask[2] = {true, false};
+      struct hk_sync_cdm_remap map[4] = {0};
+      assert(hk_sync_strip_host_qcopies(&q.sync, cmds, 2, false, prior_base,
+                                        &cdm_cnt, resolved, 2, force_mask,
+                                        map) == 0);
+      assert(cdm_cnt == 2);
+      assert(memcmp(&q.sync, &q_snap, sizeof(q_snap)) == 0);
+      assert(memcmp(resolved, res_snap, sizeof(res_snap)) == 0);
+
+      util_dynarray_fini(&cs_hq.query_access_ranges);
+      util_dynarray_fini(&cs_hq.host_qcopies);
+      util_dynarray_fini(&cs_hq.qcopy_dst_writes);
+      free(cb1);
+      free(cb2);
+   }
+
+   /* 2. Stripping a leading host-qcopy CDM preserves pre-existing unretired
+    * last_absolute[XFER][CDM] and tail[COMPUTE][CDM] ordinals monotonically. */
+   {
+      struct hk_queue q = {0};
+      q.sync.exact_prior = true;
+      q.sync.submitted[HK_SYNC_CDM] = 1;
+      q.sync.last_absolute[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = 1;
+      q.sync.tail[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] = 1;
+
+      struct hk_cmd_buffer *cb = alloc_test_cmdbuf(&dev);
+      struct hk_cs cs_hq;
+      init_host_qcopy_test_cs(&cs_hq, cb, &base_op, 1, false);
+      cs_hq.sync.kind = HK_SYNC_XFER;
+      cs_hq.sync.seq = ++cb->sync.next_seq;
+      cb->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = &cs_hq;
+      hk_sync_barrier(cb, HK_SYNC_XFER, HK_SYNC_COMPUTE);
+
+      assert(hk_sync_prepare_host_qcopies(&q, 1, 1));
+      uint32_t cdm_cnt = 1;
+      bool strip_mask[1] = {true};
+      bool tail_raised = false;
+      assert(hk_sync_resolve_host_qcopies(&q, &cb, 1, false, false, 0, &cdm_cnt,
+                                          1, strip_mask, 1, &tail_raised));
+      assert(cdm_cnt == 0);
+      assert(q.sync.submitted[HK_SYNC_CDM] == 1);
+      assert(q.sync.last_absolute[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] ==
+             1);
+      assert(q.sync.tail[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] == 1);
+
+      util_dynarray_fini(&q.qcopy_remap);
+      util_dynarray_fini(&q.sync_resolved);
+      util_dynarray_fini(&cs_hq.query_access_ranges);
+      util_dynarray_fini(&cs_hq.host_qcopies);
+      util_dynarray_fini(&cs_hq.qcopy_dst_writes);
+      free(cb);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3911,6 +4021,7 @@ main(int argc, char **argv)
    check_host_qcopy_hung_gpu_shutdown();
    check_host_qcopy_range_bo_and_cross_queue();
    check_host_qcopy_reset_before_copy();
+   check_host_qcopy_heap_reset_and_monotonic();
    puts("hk_query_stamps: ok");
    return 0;
 }

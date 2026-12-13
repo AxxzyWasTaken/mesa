@@ -6326,6 +6326,18 @@ hk_sync_strip_host_qcopies(
    const bool *strip_mask, struct hk_sync_cdm_remap *map)
 {
    assert(q->exact_prior && !q->serialize && resolved && strip_mask && map);
+
+   /* Deferrable heap_reset_only CDM streams are resolved out of list order by
+    * resolve_submit_general(), so list-order CDM ordinal remapping cannot run
+    * on them. Bail out before mutating any state. */
+   for (unsigned i = 0; i < cmdbuf_count; ++i) {
+      struct hk_cmd_buffer *cmdbuf = cmdbufs[i];
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         if (cs->type == HK_CS_CDM && cs->sync.heap_reset_only)
+            return 0;
+      }
+   }
+
    uint32_t old_cdm = first_cdm_is_flush ? 1 : 0;
    uint32_t new_cdm = old_cdm;
    map[0] = (struct hk_sync_cdm_remap){0};
@@ -6475,6 +6487,16 @@ hk_sync_resolve_host_qcopies(
    const uint64_t before[HK_SYNC_NUM_SQ] = {
       stamp_tail(q, HK_SYNC_VDM), stamp_tail(q, HK_SYNC_CDM),
    };
+   uint64_t pre_cdm_last_abs[HK_SYNC_NUM_KINDS];
+   uint64_t pre_cdm_tail[HK_SYNC_NUM_KINDS];
+   uint64_t pre_cdm_heap_slot[HK_HEAP_SLOTS];
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      pre_cdm_last_abs[k] = q->last_absolute[k][HK_SYNC_CDM];
+      pre_cdm_tail[k] = q->tail[k][HK_SYNC_CDM];
+   }
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+      pre_cdm_heap_slot[hs] = q->last_heap_slot[hs][HK_SYNC_CDM];
+
    if (!hk_sync_resolve_submit_ex(queue, cmdbufs, count, first_cdm_is_flush,
                                   chain_first, completed,
                                   queue->sync_resolved.data, NULL))
@@ -6484,6 +6506,25 @@ hk_sync_resolve_host_qcopies(
       q, cmdbufs, count, first_cdm_is_flush, base, sq_cdm_count,
       queue->sync_resolved.data, stream_count, strip_mask,
       queue->qcopy_remap.data);
+
+   /* Stripping a leading host-qcopy CDM (mapped prefix 0) must never drop
+    * unretired pre-submit CDM ordinals that existed before this submission. */
+   if (removed > 0) {
+      const uint64_t ret_cdm = q->retired_ord[HK_SYNC_CDM];
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (pre_cdm_last_abs[k] > ret_cdm &&
+             pre_cdm_last_abs[k] > q->last_absolute[k][HK_SYNC_CDM])
+            q->last_absolute[k][HK_SYNC_CDM] = pre_cdm_last_abs[k];
+         if (pre_cdm_tail[k] > ret_cdm &&
+             pre_cdm_tail[k] > q->tail[k][HK_SYNC_CDM])
+            q->tail[k][HK_SYNC_CDM] = pre_cdm_tail[k];
+      }
+      for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs) {
+         if (pre_cdm_heap_slot[hs] > ret_cdm &&
+             pre_cdm_heap_slot[hs] > q->last_heap_slot[hs][HK_SYNC_CDM])
+            q->last_heap_slot[hs][HK_SYNC_CDM] = pre_cdm_heap_slot[hs];
+      }
+   }
 
    /* Only real GPU ordinals can order a later leading timestamp. A removed
     * CDM cut may also have raised the VDM tail during remapping. */
