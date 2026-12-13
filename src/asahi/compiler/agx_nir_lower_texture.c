@@ -2525,6 +2525,20 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
    return true;
 }
 
+/* AGX3B samples a cube comparison with a bias and a minimum LOD, but has no
+ * such form for a cube array comparison (agx3_emit_texture_sample()), so
+ * sample those at the clamped level. */
+static bool
+lower_agx3b_cube_array_shadow_min_lod(nir_builder *b, nir_tex_instr *tex,
+                                      void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || !tex->is_array ||
+       !tex->is_shadow)
+      return false;
+
+   return lower_agx3d_implicit_min_lod(b, tex, data);
+}
+
 static nir_def *
 agx3d_get_texture_levels(nir_builder *b, nir_tex_instr *tex)
 {
@@ -2828,6 +2842,24 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_images,
             nir_metadata_control_flow, (void *)&options);
+   /* AGX3 samples in the explicit-level stages have no gradient form with a
+    * minimum LOD (the packers refuse it), so a clamped gradient sample there,
+    * from the API or from image view minLod, samples the clamped level its
+    * gradients select. */
+   if ((gen9 || options.gen10) &&
+       agx3_vertex_explicit_lod_stage(s->info.stage,
+                                      gen9 ? AGX_ISA_ENCODING_AGX3B
+                                           : AGX_ISA_ENCODING_AGX3C)) {
+      NIR_PASS(progress, s, nir_lower_tex,
+               &(nir_lower_tex_options){
+                  .lower_txd_clamp = true,
+               });
+   }
+   if (gen9) {
+      NIR_PASS(progress, s, nir_shader_tex_pass,
+               lower_agx3b_cube_array_shadow_min_lod,
+               nir_metadata_control_flow, NULL);
+   }
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_lod_clamp,
             nir_metadata_control_flow, NULL);
    if (hw_txf_bounds) {
