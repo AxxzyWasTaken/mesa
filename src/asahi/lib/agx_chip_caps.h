@@ -157,7 +157,8 @@ enum agx_chip_cap {
      __VA_ARGS__)                                                              \
    X(G17S,                                                                     \
      AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
-        AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE,              \
+        AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE |             \
+        AGX_CAP_ZCLEAR_DEPTH_LOAD,                                             \
      __VA_ARGS__)                                                              \
    X(G17C,                                                                     \
      AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
