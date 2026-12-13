@@ -504,7 +504,7 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
+   if (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS)
       return 0;
 
    /* Load standard dimensions */
@@ -547,7 +547,7 @@ libagx_texture_samples_gen9(constant struct agx_texture_gen9_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
    /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
+   if (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS)
       return 0;
 
    /* We may assume the input is multisampled, so just check the samples */
@@ -567,7 +567,7 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
+   if (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS)
       return 0;
 
    /* Load standard dimensions */
@@ -610,7 +610,7 @@ libagx_texture_samples_gen10(constant struct agx_texture_gen10_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
 
    /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
+   if (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS)
       return 0;
 
    /* Single-sampled views use an ordinary 2D dimension; the sample field
@@ -626,7 +626,7 @@ libagx_texture_levels_gen10(constant struct agx_texture_gen10_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
+   if (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS)
       return 0;
    else
       return (d.last_level - d.first_level) + 1;
@@ -648,7 +648,7 @@ libagx_texture_levels_gen9(constant struct agx_texture_gen9_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
+   if (d.address == 0 || d.address == AGX_ZERO_PAGE_ADDRESS)
       return 0;
    else
       return (d.last_level - d.first_level) + 1;

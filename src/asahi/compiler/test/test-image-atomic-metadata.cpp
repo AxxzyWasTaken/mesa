@@ -253,3 +253,77 @@ TEST(ImageAtomicMetadata, GuardsMismatchedPbeBlocksize)
                 0u);
    }
 }
+
+TEST(ImageAtomicMetadata, ZeroDescriptorTextureQueriesReturnZero)
+{
+   for (unsigned generation : {9u, 10u}) {
+      SCOPED_TRACE(generation);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "zero desc txs");
+      nir_def *size = nir_bindless_image_size(
+         &b, 2, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false);
+      nir_store_global(&b, size, nir_imm_int64(&b, 0x200000), .align_mul = 4);
+
+      agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false, 0,
+                                                 false);
+
+      const uint64_t base = 0x100000;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_from_texture_handle_agx) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_rewrite_uses(&intr->def, nir_imm_int64(&b, base));
+            }
+         }
+      }
+      while (nir_opt_constant_folding(b.shader)) {}
+
+      /* Replace every descriptor read with zero (all-zero AGX3 null texel
+       * buffer / uninitialized mutable slot). */
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_rewrite_uses(
+                  &intr->def,
+                  nir_imm_zero(&b, intr->def.num_components,
+                               intr->def.bit_size));
+            }
+         }
+      }
+
+      bool progress;
+      do {
+         progress = false;
+         progress |= nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_algebraic(b.shader);
+         progress |= nir_opt_dead_cf(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+
+      bool found_store = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_global) {
+               found_store = true;
+               ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+               EXPECT_EQ(nir_src_comp_as_uint(intr->src[0], 0), 0u);
+               EXPECT_EQ(nir_src_comp_as_uint(intr->src[0], 1), 0u);
+            }
+         }
+      }
+      EXPECT_TRUE(found_store);
+      nir_validate_shader(b.shader, "zero descriptor txs");
+      ralloc_free(b.shader);
+   }
+}
