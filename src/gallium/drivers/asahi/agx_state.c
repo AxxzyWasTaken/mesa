@@ -18947,7 +18947,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
    size_t draw_body_len = 0;
    const size_t draw_body_addr_off = info->index_size ? 16u : 4u;
    bool draw_body_tpl_valid = false;
-   uint8_t ioto_tpl[1024];
+   uint8_t ioto_tpl[512];
    uint16_t ioto_tpl_len = 0;
    struct agx_mdi_dyn_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS];
    unsigned dyn_reloc_count = 0;
@@ -19391,54 +19391,55 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                                          &vs_word0, &vs_pipeline_template)) {
                   clean = NULL;
                   can_skip = 0;
-               }
-               const uint32_t provoking =
-                  ctx->rast->base.flatshade_first ? 0 : 2;
-               vs_outputs_tpl[0] =
-                  vs->uvs.vdm.opaque[0] +
-                  (clean->generate_primitive_id ? UINT32_C(0x100) : 0);
-               vs_outputs_tpl[1] =
-                  (ctx->rast->base.rasterizer_discard ? 0x30 + provoking
-                                                      : provoking) |
-                  (clean->generate_primitive_id ? UINT32_C(0x40) : 0);
-               const struct agx_vdm_state_update_info vs_info = {
-                  .raw_vertex_shader_word0 = vs_word0,
-                  .pipeline = AGX_IOTO_PROGRAM_ALIGNMENT,
-                  .raw_pipeline_template = vs_pipeline_template,
-                  .raw_vertex_outputs = {vs_outputs_tpl[0], vs_outputs_tpl[1]},
-                  .raw_vertex_unknown = 0,
-               };
-               vs_state_tpl_valid =
-                  agx_vdm_state_update_pack(dev->chip, &vs_info, &vs_state_tpl);
-               vs_desc = (struct agx3_g17p_graphics_program_desc){
-                  .shader_va = linked->bo->va->addr + linked->entry_offset,
-                  .uniform_ranges = ranges,
-                  .uniform_range_count = range_count,
-                  .shader_binary_size = linked->size,
-                  .scratch_size = MAX2(linked->scratch_size,
-                                       linked->agx3_spectpr_scratch_size),
-                  .nr_gprs = linked->nr_gprs,
-                  .compiler_d_valid = linked->g17p_compiler_d_valid,
-                  .compiler_d = linked->g17p_compiler_d,
-                  .fragment = false,
-                  .writes_sample_mask = false,
-                  .colour_classes = linked->g17p_colour_classes,
-                  .imageblock = {
-                     .sample_size_B = clean->tilebuffer_layout.sample_size_B,
-                     .nr_samples = clean->tilebuffer_layout.nr_samples,
-                     .tile_size_px = clean->tilebuffer_layout.tile_size,
-                  },
-               };
-               if (vs_cprog && clean) {
-                  vs_desc.constant_program = (struct agx_ioto_constant_program){
-                     .code_size = vpi->preamble_size,
-                     .code_va = vs->bo->va->addr + vpi->preamble_offset,
-                     .force_external = true,
-                     .absolute_branch = true,
-                     .request_prelude = vpi->agx3_preamble_uniform_inputs,
+               } else {
+                  const uint32_t provoking =
+                     ctx->rast->base.flatshade_first ? 0 : 2;
+                  vs_outputs_tpl[0] =
+                     vs->uvs.vdm.opaque[0] +
+                     (clean->generate_primitive_id ? UINT32_C(0x100) : 0);
+                  vs_outputs_tpl[1] =
+                     (ctx->rast->base.rasterizer_discard ? 0x30 + provoking
+                                                         : provoking) |
+                     (clean->generate_primitive_id ? UINT32_C(0x40) : 0);
+                  const struct agx_vdm_state_update_info vs_info = {
+                     .raw_vertex_shader_word0 = vs_word0,
+                     .pipeline = AGX_IOTO_PROGRAM_ALIGNMENT,
+                     .raw_pipeline_template = vs_pipeline_template,
+                     .raw_vertex_outputs = {vs_outputs_tpl[0], vs_outputs_tpl[1]},
+                     .raw_vertex_unknown = 0,
                   };
-                  if (vpi->agx3_preamble_tps_inputs)
-                     vs_desc.cprog_inputs = &vpi->agx3_preamble_inputs;
+                  vs_state_tpl_valid =
+                     agx_vdm_state_update_pack(dev->chip, &vs_info, &vs_state_tpl);
+                  vs_desc = (struct agx3_g17p_graphics_program_desc){
+                     .shader_va = linked->bo->va->addr + linked->entry_offset,
+                     .uniform_ranges = ranges,
+                     .uniform_range_count = range_count,
+                     .shader_binary_size = linked->size,
+                     .scratch_size = MAX2(linked->scratch_size,
+                                          linked->agx3_spectpr_scratch_size),
+                     .nr_gprs = linked->nr_gprs,
+                     .compiler_d_valid = linked->g17p_compiler_d_valid,
+                     .compiler_d = linked->g17p_compiler_d,
+                     .fragment = false,
+                     .writes_sample_mask = false,
+                     .colour_classes = linked->g17p_colour_classes,
+                     .imageblock = {
+                        .sample_size_B = clean->tilebuffer_layout.sample_size_B,
+                        .nr_samples = clean->tilebuffer_layout.nr_samples,
+                        .tile_size_px = clean->tilebuffer_layout.tile_size,
+                     },
+                  };
+                  if (vs_cprog) {
+                     vs_desc.constant_program = (struct agx_ioto_constant_program){
+                        .code_size = vpi->preamble_size,
+                        .code_va = vs->bo->va->addr + vpi->preamble_offset,
+                        .force_external = true,
+                        .absolute_branch = true,
+                        .request_prelude = vpi->agx3_preamble_uniform_inputs,
+                     };
+                     if (vpi->agx3_preamble_tps_inputs)
+                        vs_desc.cprog_inputs = &vpi->agx3_preamble_inputs;
+                  }
                }
             }
          }

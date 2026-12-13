@@ -237,6 +237,7 @@ build_ubo_vs(void)
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "g15_vs_preamble");
    b.shader->info.internal = false;
+   b.shader->info.next_stage = MESA_SHADER_FRAGMENT;
    b.shader->info.num_ubos = 1;
 
    nir_def *u0 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
@@ -246,7 +247,7 @@ build_ubo_vs(void)
                               nir_imm_int(&b, 16), .align_mul = 16,
                               .range_base = 0, .range = 64);
    nir_def *uniform_pos = nir_fadd(&b, nir_fmul(&b, u0, u1), u0);
-   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id_zero_base(&b));
+   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
    nir_def *pos = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, uniform_pos, 0), vid),
                            nir_channel(&b, uniform_pos, 1),
                            nir_channel(&b, uniform_pos, 2),
