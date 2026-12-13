@@ -93,6 +93,8 @@ bool agx_nir_opt_uniform_affine_bcsel(struct nir_shader *shader);
 bool agx_nir_opt_affine_iv_sr(struct nir_shader *shader);
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
 bool agx_nir_opt_guard_alu(struct nir_shader *shader);
+/* Invoked by agx_nir_opt_guard_alu(); exported for unit tests. */
+bool agx_nir_opt_dedup_sqrt_rsq(struct nir_shader *shader);
 bool agx_nir_opt_flatten_short_circuit_uniform_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_loop_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
