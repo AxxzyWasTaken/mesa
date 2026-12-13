@@ -2884,6 +2884,20 @@ hk_sync_later(struct hk_cs *a, struct hk_cs *b)
    return b->sync.pre_seq > a->sync.pre_seq ? b : a;
 }
 
+/* Whether cs is a finalized CDM stream containing exclusively GPU query-reset
+ * launches (libagx_reset_query_struct). Such streams touch only driver-internal
+ * query pool and occlusion-query storage, never user-bound or host-aliased
+ * device memory. */
+static inline bool
+hk_cs_is_pure_query_reset(const struct hk_cs *cs)
+{
+   return cs->type == HK_CS_CDM && cs->query_access &&
+          !cs->query_reset_pending && !cs->pre_gfx_writes_preamble &&
+          cs->stats.calls == 0 && cs->stats.cmds > 0 &&
+          cs->stats.query_reset_dispatches == cs->stats.cmds &&
+          cs->stats.query_reset_queries > 0;
+}
+
 /* Whether the vertex program of a draw is published as an AGX3 VDM State
  * Update (hk_agx3_publish_vertex_state()): the record
  * agx_vdm_state_update_supported() admits. */
@@ -4020,6 +4034,8 @@ void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      bool writes_images);
 void hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool uses_images);
+bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
+                                       uint64_t sparse_map_addr);
 
 /* Writes the command buffer's patch sites, once. Callers ensure no reset
  * runs concurrently; two writers write the same words. */
@@ -4956,7 +4972,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
           hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
           hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S)
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S ||
+          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15C)
          hk_sync_note_xfer_write(cmd, *ptr);
    }
    return *ptr;

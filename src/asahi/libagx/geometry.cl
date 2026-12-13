@@ -5,6 +5,7 @@
  */
 
 #include "compiler/libcl/libcl_vk.h"
+#include "libagx_dgc.h"
 #include "poly/cl/restart.h"
 #include "poly/geometry.h"
 #include "poly/prim.h"
@@ -260,6 +261,25 @@ libagx_gs_setup_indirect(
    poly_gs_setup_indirect(index_buffer, draw, vp, p, heap,
                           vs_outputs, index_size_B, index_buffer_range_el, prim,
                           is_prefix_summing, max_indices, shape);
+}
+
+KERNEL(64)
+libagx_gs_setup_indirect_batch(
+   constant struct libagx_gs_setup_indirect_job *jobs, uint32_t count)
+{
+   uint idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   struct libagx_gs_setup_indirect_job j = jobs[idx];
+   poly_gs_setup_indirect(j.index_buffer, (constant uint *)(uintptr_t)j.draw,
+                          (global struct poly_vertex_params *)(uintptr_t)j.vp,
+                          (global struct poly_geometry_params *)(uintptr_t)j.p,
+                          (global struct poly_heap *)(uintptr_t)j.heap,
+                          j.vs_outputs, j.index_size_B,
+                          j.index_buffer_range_el, j.prim,
+                          j.is_prefix_summing, j.max_indices,
+                          (enum poly_gs_shape)j.shape);
 }
 
 KERNEL(1024)

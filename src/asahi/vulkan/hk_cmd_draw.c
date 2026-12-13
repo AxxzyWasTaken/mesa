@@ -5009,22 +5009,6 @@ hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
    }
 }
 
-/* Whether an image has external, imported, exported, or sparse backing whose
- * physical pages could be reached through another GPU virtual address. */
-static bool
-hk_image_has_external_va(const struct hk_image *image)
-{
-   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
-      return true;
-   for (unsigned p = 0; p < image->plane_count; ++p) {
-      const struct hk_device_memory *mem = image->planes[p].mem;
-      if (!mem || mem->alias_import || mem->alias_fd ||
-          mem->vk.export_handle_types != 0)
-         return true;
-   }
-   return false;
-}
-
 /* Whether an optimal image's backing memory may also be accessed through a
  * buffer, linear mapping, sparse binding, or external/imported handle. */
 static bool
@@ -5048,23 +5032,14 @@ hk_image_mem_may_alias_buffer(const struct hk_image *image)
 }
 
 /* Whether two images can share physical storage (same image, external/sparse
- * memory, unbound, or overlapping GPU VA ranges). */
+ * memory, unbound, or overlapping per-plane GPU VA ranges). */
 static bool
 hk_images_va_overlap(const struct hk_image *a, const struct hk_image *b)
 {
-   if (a == b)
-      return true;
-   if (hk_image_has_external_va(a) || hk_image_has_external_va(b))
-      return true;
-   uint64_t alo, ahi, blo, bhi;
-   hk_image_va_range(a, &alo, &ahi);
-   hk_image_va_range(b, &blo, &bhi);
-   if (alo >= ahi || blo >= bhi)
-      return true;
-   return alo < bhi && blo < ahi;
+   return hk_images_va_overlap_exact(a, b);
 }
 
-/* Whether `image` may alias any attachment of `render`. */
+/* Whether `image` may alias any attachment (or resolve attachment) of `render`. */
 static bool
 hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
                                const struct vk_image *image)
@@ -5081,15 +5056,33 @@ hk_m5_image_aliases_attachment(const struct hk_rendering_state *render,
              container_of(render->color_att[i].iview->vk.image, struct hk_image, vk),
              img))
          return true;
+      if (render->color_att[i].resolve_iview &&
+          hk_images_va_overlap(
+             container_of(render->color_att[i].resolve_iview->vk.image,
+                          struct hk_image, vk),
+             img))
+         return true;
    }
    if (render->depth_att.iview &&
        hk_images_va_overlap(
           container_of(render->depth_att.iview->vk.image, struct hk_image, vk),
           img))
       return true;
+   if (render->depth_att.resolve_iview &&
+       hk_images_va_overlap(
+          container_of(render->depth_att.resolve_iview->vk.image,
+                       struct hk_image, vk),
+          img))
+      return true;
    if (render->stencil_att.iview &&
        hk_images_va_overlap(
           container_of(render->stencil_att.iview->vk.image, struct hk_image, vk),
+          img))
+      return true;
+   if (render->stencil_att.resolve_iview &&
+       hk_images_va_overlap(
+          container_of(render->stencil_att.resolve_iview->vk.image,
+                       struct hk_image, vk),
           img))
       return true;
    return false;
@@ -5943,6 +5936,11 @@ hk_render_pack_att_from_info(struct hk_render_pack_att *out,
    VK_FROM_HANDLE(hk_image_view, iview, info->imageView);
    out->iview = iview;
    out->image = iview->vk.image;
+   if (info->resolveMode != VK_RESOLVE_MODE_NONE &&
+       info->resolveImageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(hk_image_view, resolve_iview, info->resolveImageView);
+      out->resolve_image = resolve_iview->vk.image;
+   }
    out->load_op = info->loadOp;
    out->store_op = info->storeOp;
    out->layout = info->imageLayout;
@@ -5965,6 +5963,8 @@ hk_render_pack_att_from_render(struct hk_render_pack_att *out,
 
    out->iview = att->iview;
    out->image = att->iview->vk.image;
+   if (att->resolve_mode != VK_RESOLVE_MODE_NONE && att->resolve_iview)
+      out->resolve_image = att->resolve_iview->vk.image;
    out->load_op = att->load_op;
    out->store_op = att->store_op;
    out->layout = att->layout;
@@ -5979,7 +5979,7 @@ hk_render_pack_names(const struct hk_render_pack_pass *pass,
                      const struct vk_image *image)
 {
    for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
-      if (pass->att[s].image == image)
+      if (pass->att[s].image == image || pass->att[s].resolve_image == image)
          return true;
    }
    return false;
@@ -5989,15 +5989,7 @@ static bool
 hk_render_pack_aliases_va(const struct hk_render_pack_pass *pass,
                           const struct vk_image *image)
 {
-   const struct hk_image *img = container_of(image, struct hk_image, vk);
-   for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
-      if (!pass->att[s].image)
-         continue;
-      if (hk_images_va_overlap(
-             container_of(pass->att[s].image, struct hk_image, vk), img))
-         return true;
-   }
-   return false;
+   return hk_render_pack_pass_aliases_image(pass, image);
 }
 
 static bool
@@ -26052,12 +26044,21 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    hk_cmd_mark_gfx_used(cmd);
    /* The counter copies write application buffers ahead of the render. */
    hk_m5_pass_merge_end_ordered(cmd, "transform feedback");
-   gfx->xfb_enabled = begin;
 
-   /* If we haven't reserved XFB offsets yet for the command buffer, do so. */
-   if (!gfx->xfb_offsets) {
-      gfx->xfb_offsets = hk_pool_alloc(cmd, 4 * sizeof(uint32_t), 4).gpu;
+   /* Allocate a fresh offset block on each begin so independent render passes
+    * in the same command buffer (whose pre-graphics streams may overlap on
+    * distinct geometry-heap slots) do not share and clobber each other's
+    * transform-feedback byte offsets. */
+   if (begin) {
+      struct agx_ptr offsets = hk_pool_alloc(cmd, 4 * sizeof(uint32_t), 4);
+      if (!offsets.gpu)
+         return;
+      gfx->xfb_offsets = offsets.gpu;
+   } else if (!gfx->xfb_offsets) {
+      gfx->xfb_enabled = false;
+      return;
    }
+   gfx->xfb_enabled = begin;
 
    struct libagx_xfb_counter_copy params = {};
    unsigned copies = 0;

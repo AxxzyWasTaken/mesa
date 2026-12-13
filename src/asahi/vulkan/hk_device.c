@@ -70,6 +70,7 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
    } while (0)
 
    PREWARM(LIBAGX_GS_SETUP_INDIRECT, libagx_gs_setup_indirect_args);
+   PREWARM(LIBAGX_GS_SETUP_INDIRECT_BATCH, libagx_gs_setup_indirect_batch_args);
    PREWARM(LIBAGX_PREFIX_SUM_GEOM, libagx_prefix_sum_geom_args);
    PREWARM(LIBAGX_PREFIX_SUM_TESS_0, libagx_prefix_sum_tess_args);
    PREWARM(LIBAGX_PREFIX_SUM_TESS_1, libagx_prefix_sum_tess_args);
@@ -854,16 +855,12 @@ hk_g17p_grid_helper_resident(nir_builder *b, nir_def *root, nir_def *grid_addr)
 static VkResult
 hk_build_g17p_grid_helper(struct hk_device *dev,
                           const VkAllocationCallbacks *pAllocator,
-                          bool copy_geometry, bool sparse,
-                          struct hk_api_shader **helper)
+                          bool sparse, struct hk_api_shader **helper)
 {
-   assert(!(copy_geometry && sparse));
-
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
-      copy_geometry ? "G17P indirect geometry copy"
-      : sparse      ? "G17P indirect grid helper (sparse)"
-                    : "G17P indirect grid helper");
+      sparse ? "G17P indirect grid helper (sparse)"
+             : "G17P indirect grid helper");
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -878,38 +875,26 @@ hk_build_g17p_grid_helper(struct hk_device *dev,
       nir_iadd_imm(&b, root,
                    hk_root_descriptor_offset(cs.grid_helper_geometry_addr)),
       .align_mul = 8);
-   nir_def *global, *local;
+   nir_def *local = nir_load_global(
+      &b, 3, 32,
+      nir_iadd_imm(&b, root,
+                   hk_root_descriptor_offset(cs.grid_helper_local_size)),
+      .align_mul = 4);
 
-   if (copy_geometry) {
-      /* An indirect-local grid is already a launch geometry, written by an
-       * earlier kernel in the layout the main record consumes. */
-      global = nir_load_global(&b, 3, 32, grid_addr, .align_mul = 4);
-      local = nir_load_global(
-         &b, 3, 32,
-         nir_iadd_imm(&b, grid_addr, AGX3_G17P_INDIRECT_GEOMETRY_LOCAL_OFFSET),
-         .align_mul = 4);
-   } else {
-      local = nir_load_global(
-         &b, 3, 32,
-         nir_iadd_imm(&b, root,
-                      hk_root_descriptor_offset(cs.grid_helper_local_size)),
-         .align_mul = 4);
+   /* VkDispatchIndirectCommand is exactly three u32 threadgroup counts. */
+   nir_def *groups = nir_load_global(&b, 3, 32, grid_addr, .align_mul = 4);
 
-      /* VkDispatchIndirectCommand is exactly three u32 threadgroup counts. */
-      nir_def *groups = nir_load_global(&b, 3, 32, grid_addr, .align_mul = 4);
-
-      /* sparseResidencyNonResidentStrict is advertised, so arguments in an
-       * unbound page must read as zero.  The primary mapping sends those
-       * reads to the scratch page instead, so substitute the zero grid here
-       * rather than relying on the read-only shadow. */
-      if (sparse) {
-         nir_def *resident =
-            hk_g17p_grid_helper_resident(&b, root, grid_addr);
-         groups = nir_bcsel(&b, resident, groups, nir_imm_zero(&b, 3, 32));
-      }
-
-      global = nir_imul(&b, groups, local);
+   /* sparseResidencyNonResidentStrict is advertised, so arguments in an
+    * unbound page must read as zero.  The primary mapping sends those
+    * reads to the scratch page instead, so substitute the zero grid here
+    * rather than relying on the read-only shadow. */
+   if (sparse) {
+      nir_def *resident =
+         hk_g17p_grid_helper_resident(&b, root, grid_addr);
+      groups = nir_bcsel(&b, resident, groups, nir_imm_zero(&b, 3, 32));
    }
+
+   nir_def *global = nir_imul(&b, groups, local);
 
    nir_store_global(&b, global, geometry_addr, .align_mul = 4);
    nir_store_global(&b, local,
@@ -931,7 +916,6 @@ hk_destroy_g17p_grid_helpers(struct hk_device *dev,
 {
    struct hk_api_shader **helpers[] = {
       &dev->g17p_grid_helper,
-      &dev->g17p_geometry_copy_helper,
       &dev->g17p_grid_helper_sparse,
    };
 
@@ -955,17 +939,14 @@ hk_init_g17p_grid_helper(struct hk_device *dev,
    if (!agx_chip_native_indirect_compute(dev->dev.chip))
       return VK_SUCCESS;
 
-   VkResult result = hk_build_g17p_grid_helper(dev, pAllocator, false, false,
+   VkResult result = hk_build_g17p_grid_helper(dev, pAllocator, false,
                                                &dev->g17p_grid_helper);
-   if (result == VK_SUCCESS)
-      result = hk_build_g17p_grid_helper(dev, pAllocator, true, false,
-                                         &dev->g17p_geometry_copy_helper);
 
    /* Only a sparse residency buffer can carry a residency bitmap, so only a
     * device that enabled the feature can ever select this helper; skip
     * compiling it otherwise. */
    if (result == VK_SUCCESS && dev->vk.enabled_features.sparseResidencyBuffer)
-      result = hk_build_g17p_grid_helper(dev, pAllocator, false, true,
+      result = hk_build_g17p_grid_helper(dev, pAllocator, true,
                                          &dev->g17p_grid_helper_sparse);
 
    if (result == VK_SUCCESS)

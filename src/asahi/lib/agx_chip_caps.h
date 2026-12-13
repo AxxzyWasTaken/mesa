@@ -95,7 +95,8 @@ enum agx_chip_cap {
 
    /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
     * interpolation and explicit per-vertex flat bindings) is enabled on this
-    * chip. Qualified on G17P; other chips stay off until hardware-verified. */
+    * chip. Qualified on G16G and G17P; other chips stay off until
+    * hardware-verified. */
    AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC = 1u << 13,
 
    /* Single-sample depth-only render passes (no colour or stencil attachments,
@@ -146,14 +147,20 @@ enum agx_chip_cap {
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
         AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
      __VA_ARGS__)                                                              \
-   X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
+   X(G15C,                                                                     \
+     AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
+        AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
+        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
+        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
+     __VA_ARGS__)                                                              \
    X(G15D, 0, __VA_ARGS__)                                                     \
    X(G16P, 0, __VA_ARGS__)                                                     \
    X(G16G,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
-        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
+        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK |            \
+        AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC,                                   \
      __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \
@@ -165,7 +172,8 @@ enum agx_chip_cap {
      __VA_ARGS__)                                                              \
    X(G17S,                                                                     \
      AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \
-        AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE,              \
+        AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE |             \
+        AGX_CAP_ZCLEAR_DEPTH_LOAD,                                             \
      __VA_ARGS__)                                                              \
    X(G17C,                                                                     \
      AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |                            \

@@ -6995,6 +6995,60 @@ agx3c_apply_f16_sign_mods(agx_builder *b, agx_index src)
    return src;
 }
 
+/* AGX3 HMUL encodes register/minifloat (unsaturated, plain operands only) and
+ * register/register (optional .abs on AGX3B and M5 including saturating,
+ * unsaturated-only .abs on G18G; never .neg). Fold modifiers into minifloat
+ * immediates, materialize immediates that cannot stay inline, and lower any
+ * .neg (or saturating G18G .abs) to exact binary16 sign-bit ops while keeping
+ * supported .abs modifiers native. */
+static bool
+agx3_legalize_hmul(agx_context *ctx, agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_HMUL || I->nr_dests != 1 || I->nr_srcs != 2 ||
+       I->dest[0].size != AGX_SIZE_16)
+      return false;
+
+   const bool g18g = ctx->key->dev.emit_agx3d;
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   bool progress = false;
+
+   /* Lower register modifiers that no HMUL form encodes (.neg on any AGX3,
+    * and saturating .abs on G18G) first, so an unsaturated register/minifloat
+    * HMUL whose only modifier was .neg keeps its inline minifloat. */
+   for (unsigned s = 0; s < 2; ++s) {
+      if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
+          I->src[s].size != AGX_SIZE_16)
+         continue;
+      if (I->src[s].neg || (g18g && I->saturate && I->src[s].abs)) {
+         I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
+         progress = true;
+      }
+   }
+
+   for (unsigned s = 0; s < 2; ++s) {
+      if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+         continue;
+      if (I->src[s].abs) {
+         I->src[s].value &= 0x7f;
+         I->src[s].abs = false;
+         progress = true;
+      }
+      if (I->src[s].neg) {
+         I->src[s].value ^= 0x80;
+         I->src[s].neg = false;
+         progress = true;
+      }
+      const agx_index other = I->src[s ^ 1];
+      if (I->saturate || other.type == AGX_INDEX_IMMEDIATE ||
+          other.abs || other.neg) {
+         I->src[s] = agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_16);
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
 static agx_index
 agx3c_widen_f16_to_f32(agx_builder *b, agx_index src)
 {
@@ -7384,37 +7438,8 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
       /* HMUL encodes register/minifloat (unsat, plain) and register/register
        * (optional abs on M5 including saturating, unsat-only abs on G18G;
        * no neg). */
-      if (I->op == AGX_OPCODE_HMUL && I->nr_srcs == 2 &&
-          I->dest[0].size == AGX_SIZE_16) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
-               if (I->src[s].abs) {
-                  I->src[s].value &= 0x7f;
-                  I->src[s].abs = false;
-                  progress = true;
-               }
-               if (I->src[s].neg) {
-                  I->src[s].value ^= 0x80;
-                  I->src[s].neg = false;
-                  progress = true;
-               }
-               if (I->saturate || I->src[s ^ 1].type == AGX_INDEX_IMMEDIATE) {
-                  I->src[s] =
-                     agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_16);
-                  progress = true;
-               }
-            }
-         }
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                I->src[s].size != AGX_SIZE_16)
-               continue;
-            if (I->src[s].neg || (g18g && I->saturate && I->src[s].abs)) {
-               I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
-               progress = true;
-            }
-         }
+      if (I->op == AGX_OPCODE_HMUL) {
+         progress |= agx3_legalize_hmul(ctx, I);
          continue;
       }
 
@@ -8019,14 +8044,71 @@ agx_lower_agx3_half_iadd_constants(agx_context *ctx)
    return progress;
 }
 
+/* Encodings whose backend keeps 16-bit imad operands, each widened by its own
+ * sign: AGX2 natively, AGX3B through agx3b_native_half_imad(). AGX3C still
+ * widens them in agx_lower_agx3_widening_int(). */
+static bool
+agx_native_half_imad(const struct agx_device_key *dev)
+{
+   return dev->encoding == AGX_ISA_ENCODING_AGX2 ||
+          dev->encoding == AGX_ISA_ENCODING_AGX3B;
+}
+
+/* AGX3B multiplies register halves into a 32-bit product, each half widened
+ * by its own sign (plain = sext, abs = zext), with no addend or a 32-bit
+ * register addend: agx3_imad_encode(), witnessed byte-exactly against Apple's
+ * int(short a) * int(short b) + int c (test-agx3-iadd-core.c). */
+static bool
+agx3b_native_half_imad(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_IMAD || I->dest[0].size != AGX_SIZE_32 ||
+       I->shift || I->saturate)
+      return false;
+
+   bool half = false;
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index x = I->src[s];
+      if (x.type != AGX_INDEX_NORMAL || x.neg || agx_channels(x) != 1)
+         return false;
+      if (x.size == AGX_SIZE_16)
+         half = true;
+      else if (x.size != AGX_SIZE_32 || x.abs)
+         return false;
+   }
+
+   const agx_index c = I->src[2];
+   const bool no_addend = c.type == AGX_INDEX_IMMEDIATE && c.value == 0;
+   return half && !c.abs && !c.neg &&
+          (no_addend || (c.type == AGX_INDEX_NORMAL && c.size == AGX_SIZE_32));
+}
+
+/* AGX3B adds an 8-bit immediate to a half register widened by its sign
+ * (plain = sext, abs = zext) in one iadd, as Apple's short/ushort + constant
+ * kernels do (agx3_iadd_core.h). */
+static bool
+agx3b_native_half_iadd_imm(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_IADD || I->shift || I->saturate)
+      return false;
+
+   const bool imm_first = I->src[0].type == AGX_INDEX_IMMEDIATE;
+   const agx_index k = I->src[imm_first ? 0 : 1];
+   const agx_index x = I->src[imm_first ? 1 : 0];
+   return k.type == AGX_INDEX_IMMEDIATE && k.value <= 0xff && !k.abs &&
+          !k.neg && x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_16 &&
+          !x.neg && agx_channels(x) == 1;
+}
+
 /* Lower 32-bit integer adds or multiply-adds of half sources -- 16-bit
  * integer arithmetic the optimizer widened, as hk's int16 shaders and
  * dynamically indexed uniform arrays produce -- that have no native
- * mixed-width AGX3 encoding (all IMADs, immediate/uniform or saturated
- * IADDs, double-negated IADDs, shifted IADDs outside AGX3C's shift 1..4
- * non-negated form, and negated mixed-width IADDs on AGX3D). Extend each half
- * register explicitly: AGX IR plain half sources are signed and abs selects
- * zero extension; negation and the add's shift stay on the widened operation.
+ * mixed-width AGX3 encoding (IMADs other than agx3b_native_half_imad(),
+ * immediate IADDs other than agx3b_native_half_iadd_imm(), uniform or
+ * saturated IADDs, double-negated IADDs, shifted IADDs outside AGX3C's shift
+ * 1..4 non-negated form, and negated mixed-width IADDs on AGX3D). Extend each
+ * half register explicitly: AGX IR plain half sources are signed and abs
+ * selects zero extension; negation and the add's shift stay on the widened
+ * operation.
  *
  * On AGX3B, 32x32->64 IMAD (dest_64) also requires a 32-bit register in slot A
  * and either a 32-bit register or an 8-bit non-abs immediate in slot B (and
@@ -8069,6 +8151,9 @@ agx_lower_agx3_widening_int(agx_context *ctx)
             !(I->src[0].neg && I->src[1].neg)) ||
            agx3c_nonneg) &&
           I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL)
+         continue;
+      if (agx_native_half_imad(&ctx->key->dev) &&
+          (agx3b_native_half_imad(I) || agx3b_native_half_iadd_imm(I)))
          continue;
 
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -8717,32 +8802,14 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->src[0].type != AGX_INDEX_IMMEDIATE &&
          I->src[1].type != AGX_INDEX_IMMEDIATE;
 
-      /* A modified half multiplier beside a literal has no native form.
-       * Keep half multiplication and its rounding, but use two registers
-       * with the exact sign-bit operations shared by the half add/select. */
-      const bool half_mul =
-         agx_isa_is_agx3(ctx->key->dev.encoding) &&
-         I->op == AGX_OPCODE_HMUL && I->nr_srcs == 2 && !I->saturate &&
-         I->dest[0].size == AGX_SIZE_16 &&
-         ((I->src[0].type == AGX_INDEX_IMMEDIATE &&
-           I->src[1].size == AGX_SIZE_16 &&
-           (I->src[1].abs || I->src[1].neg)) ||
-          (I->src[1].type == AGX_INDEX_IMMEDIATE &&
-           I->src[0].size == AGX_SIZE_16 &&
-           (I->src[0].abs || I->src[0].neg)));
-      if (half_mul) {
-         const unsigned imm = I->src[0].type == AGX_INDEX_IMMEDIATE ? 0 : 1;
-         float value = agx_minifloat_decode(I->src[imm].value);
-         if (I->src[imm].abs)
-            value = fabsf(value);
-         if (I->src[imm].neg)
-            value = -value;
-         I->src[imm] = agx_mov_imm(&b, 16, _mesa_float_to_half(value));
+      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_HMUL) {
+         agx3_legalize_hmul(ctx, I);
+         continue;
       }
 
-      if (half_fsel || half_round || half_add || half_mul) {
-         const unsigned source_count = half_fsel ? 4
-                                       : half_add || half_mul ? 2 : 1;
+      if (half_fsel || half_round || half_add) {
+         const unsigned source_count = half_fsel ? 4 : half_add ? 2 : 1;
          for (unsigned s = 0; s < source_count; ++s) {
             if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].size != AGX_SIZE_16 ||
@@ -9526,16 +9593,78 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       }
 
       /* Only saturation through -0.0h and 1.0h - x have grounded immediate
-       * half-add forms. Materialize every other minifloat operand so general
-       * mediump offsets use the exact register-register add encoding. */
+       * half-add forms on AGX3B (plus general unsaturated minifloats on M5).
+       * Fold immediate modifiers, lower disallowed register sign modifiers
+       * (any .abs, any saturating .neg on AGX3B, and saturating .neg beside
+       * -0.0h on AGX3C), and materialize every remaining immediate operand. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_HADD && I->nr_srcs == 2) {
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type != AGX_INDEX_IMMEDIATE)
+               continue;
+            if (I->src[s].abs) {
+               I->src[s].value &= 0x7f;
+               I->src[s].abs = false;
+            }
+            if (I->src[s].neg) {
+               I->src[s].value ^= 0x80;
+               I->src[s].neg = false;
+            }
+         }
+
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type == AGX_INDEX_IMMEDIATE ||
+                I->src[s].size != AGX_SIZE_16)
+               continue;
+
+            /* Neither saturating -0.0h nor any AGX3B saturating HADD/HFMA form
+             * encodes a negated register source. Lowering .neg via exact
+             * binary16 XOR before immediate materialization keeps clamp(-x, 0,
+             * 1) in native hadd.sat r, #-0.0 and keeps saturating AGX3B
+             * subtractions in native saturating HADD instead of unencodable
+             * saturating HFMA. */
+            const bool lower_neg =
+               I->saturate &&
+               (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                (I->src[s ^ 1].type == AGX_INDEX_IMMEDIATE &&
+                 I->src[s ^ 1].value == UINT8_C(0x80)));
+
+            if (lower_neg && (I->src[s].abs || I->src[s].neg)) {
+               I->src[s] = agx3c_apply_f16_sign_mods(&b, I->src[s]);
+            } else if (I->src[s].abs) {
+               const bool negate = I->src[s].neg;
+               agx_index source = I->src[s];
+               source.neg = false;
+               agx_index absolute = agx3c_apply_f16_sign_mods(&b, source);
+               absolute.neg = negate;
+               I->src[s] = absolute;
+            }
+         }
+
+         /* Canonicalize commuted -0.0h saturate and AGX3B 1.0h - x so the
+          * immediate sits in src[1], where the native encoders require it. */
+         if (I->src[0].type == AGX_INDEX_IMMEDIATE &&
+             I->src[1].type != AGX_INDEX_IMMEDIATE &&
+             ((I->saturate && I->src[0].value == UINT8_C(0x80) &&
+               !I->src[1].abs && !I->src[1].neg) ||
+              (!I->saturate &&
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+               I->src[0].value == UINT8_C(0x30) && I->src[1].neg &&
+               !I->src[1].abs))) {
+            const agx_index tmp = I->src[0];
+            I->src[0] = I->src[1];
+            I->src[1] = tmp;
+         }
+
          const bool saturate_negzero =
-            I->saturate && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+            I->saturate && I->src[0].type != AGX_INDEX_IMMEDIATE &&
+            I->src[0].size == AGX_SIZE_16 && !I->src[0].abs && !I->src[0].neg &&
+            I->src[1].type == AGX_INDEX_IMMEDIATE &&
             I->src[1].value == UINT8_C(0x80);
          const bool one_minus =
             !I->saturate && I->src[0].type != AGX_INDEX_IMMEDIATE &&
-            I->src[0].neg && I->src[1].type == AGX_INDEX_IMMEDIATE &&
+            I->src[0].size == AGX_SIZE_16 && I->src[0].neg && !I->src[0].abs &&
+            I->src[1].type == AGX_INDEX_IMMEDIATE &&
             I->src[1].value == UINT8_C(0x30);
          const bool m5_minifloat =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
@@ -9563,35 +9692,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                if (I->src[s].type != AGX_INDEX_IMMEDIATE)
                   continue;
 
-               float value = agx_minifloat_decode(I->src[s].value);
-               if (I->src[s].abs)
-                  value = fabsf(value);
-               if (I->src[s].neg)
-                  value = -value;
                I->src[s] =
-                  agx_mov_imm(&b, 16, _mesa_float_to_half(value));
+                  agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_16);
             }
-         }
-      }
-
-      /* Half add has no register absolute field. Materialize abs by clearing
-       * the sign bit, retaining a following negate for the FMA subtraction
-       * lowering below. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
-          I->op == AGX_OPCODE_HADD && I->nr_srcs == 2) {
-         for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE || !I->src[s].abs)
-               continue;
-
-            const bool negate = I->src[s].neg;
-            agx_index source = I->src[s];
-            source.abs = false;
-            source.neg = false;
-            agx_index mask = agx_mov_imm(&b, 16, UINT16_C(0x7fff));
-            agx_index absolute = agx_temp(ctx, AGX_SIZE_16);
-            agx_bitop_to(&b, absolute, source, mask, 0x8 /* AND */);
-            absolute.neg = negate;
-            I->src[s] = absolute;
          }
       }
 
@@ -9599,9 +9702,11 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * field. Preserve signed sums through the witnessed FMA form:
        * a - b = fma(a, 1.0h, -b), while -a - b uses both grounded FMA sign
        * bits. Do this after materializing constants so terrain's 0.5h - x
-       * shape reaches the same register FMA path. */
+       * shape reaches the same register FMA path. AGX3B has no saturating
+       * HFMA encoding, so saturating AGX3B HADD negates are lowered above. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_HADD && I->nr_srcs == 2 &&
+          (!I->saturate || ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           (I->src[0].neg || I->src[1].neg) && !I->src[0].abs &&
           !I->src[1].abs && I->src[0].type != AGX_INDEX_IMMEDIATE &&
           I->src[1].type != AGX_INDEX_IMMEDIATE) {
@@ -20348,6 +20453,41 @@ agx_normflt_imm_u32(agx_index idx, const bool *is_mov_imm,
    return false;
 }
 
+/*
+ * Whether a shader's loops accumulate mostly on the F16 pipe. On G17P a matmad
+ * with a 16-bit accumulator issues on the F16 pipe and one with a 32-bit
+ * accumulator on the F32 pipe: hmuls interleaved with f16-accumulator matmads
+ * add their whole cost, with f32-accumulator ones a fifth of it. All-16-bit
+ * FMAs run on the F16 pipe, FMAs with a 32-bit operand on the F32 pipe.
+ */
+static bool
+agx_loops_accumulate_on_f16_pipe(agx_context *ctx, const bool *in_loop,
+                                 unsigned nr_blocks)
+{
+   unsigned f16 = 0, f32 = 0;
+   agx_foreach_block(ctx, block) {
+      if (block->index >= nr_blocks || !in_loop[block->index])
+         continue;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->nr_dests != 1)
+            continue;
+         bool half = I->dest[0].size == AGX_SIZE_16;
+         if (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA) {
+            agx_foreach_src(I, s)
+               half &= I->src[s].size == AGX_SIZE_16;
+         } else if (I->op != AGX_OPCODE_MATMAD8_AGX3 &&
+                    I->op != AGX_OPCODE_MATMAD16_AGX3) {
+            continue;
+         }
+         if (half)
+            f16++;
+         else
+            f32++;
+      }
+   }
+   return f16 > f32;
+}
+
 void
 agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
 {
@@ -20497,10 +20637,31 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
     *   - is an all-register f32 FFMA/FMUL (reads f16 GPRs natively),
     *   - is f2f16(fmul(x, f2f32(d_f16))) (bit-exact as hmul(x_h, d_f16)), or
     *   - is fadd(x, small_int) whose own consumers satisfy the above (bit-exact
-    *     as hadd(x_h, small_int_h) for |c| <= 1024). */
+    *     as hadd(x_h, small_int_h) for |c| <= 1024).
+    * On AGX3B the chain moves work from the F32 to the F16 pipe, which only
+    * pays when the shader's loops do not already accumulate on the F16 pipe
+    * (agx_loops_accumulate_on_f16_pipe). */
+   unsigned nr_blocks = 0;
+   bool *in_loop = NULL;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      agx_foreach_block(ctx, blk)
+         nr_blocks = MAX2(nr_blocks, blk->index + 1);
+      in_loop = rzalloc_array(memctx, bool, MAX2(nr_blocks, 1u));
+      agx_foreach_block(ctx, blk) {
+         agx_foreach_successor(blk, succ) {
+            if (succ->loop_header && succ->index <= blk->index) {
+               for (unsigned i = succ->index; i <= blk->index; ++i)
+                  in_loop[i] = true;
+            }
+         }
+         if (blk->loop_header)
+            in_loop[blk->index] = true;
+      }
+   }
    const bool allow_f16_chain =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       !agx_loops_accumulate_on_f16_pipe(ctx, in_loop, nr_blocks));
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          const bool f32_ok =
@@ -20564,24 +20725,7 @@ agx_opt_agx3_normflt_byte_pairs(agx_context *ctx)
     * Hoist the 255.0h scale immediate to the entry block when any loop block
     * emits f16 normflt pairs so it is materialized once per invocation instead
     * of on every loop iteration. */
-   unsigned nr_blocks = 0;
-   bool *in_loop = NULL;
    agx_index loop_scale_f16 = agx_null();
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-      agx_foreach_block(ctx, blk)
-         nr_blocks = MAX2(nr_blocks, blk->index + 1);
-      in_loop = rzalloc_array(memctx, bool, MAX2(nr_blocks, 1u));
-      agx_foreach_block(ctx, blk) {
-         agx_foreach_successor(blk, succ) {
-            if (succ->loop_header && succ->index <= blk->index) {
-               for (unsigned i = succ->index; i <= blk->index; ++i)
-                  in_loop[i] = true;
-            }
-         }
-         if (blk->loop_header)
-            in_loop[blk->index] = true;
-      }
-   }
 
    agx_foreach_block(ctx, block) {
       unsigned ncands = 0;
@@ -24043,6 +24187,8 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
    }
    NIR_PASS(_, nir, agx_nir_lower_float8);
+   NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
+            agx_native_half_imad(&key->dev));
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_dce);
 #ifndef NDEBUG
@@ -24897,6 +25043,8 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
          NIR_PASS(_, nir, agx_nir_lower_shared_element_index);
 
       NIR_PASS(_, nir, agx_nir_lower_float8);
+      NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
+               agx_native_half_imad(&key->dev));
    }
 
    if (is_agx3) {

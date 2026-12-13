@@ -147,7 +147,7 @@ test_sparse_binding(void)
       const bool expected =
          c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G ||
          c == AGX_CHIP_G14X || c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-         c == AGX_CHIP_G16G ||
+         c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
          c == AGX_CHIP_G17P || c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
          c == AGX_CHIP_G17C || c == AGX_CHIP_G17D || c == AGX_CHIP_G18G;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_SPARSE_BINDING) == expected, c);
@@ -192,9 +192,9 @@ test_pbe_queued_buffer_copy(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PBE_QUEUED_BUFFER_COPY) ==
-                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17C || c == AGX_CHIP_G17G ||
-                     c == AGX_CHIP_G17S || c == AGX_CHIP_G18G),
+                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P || c == AGX_CHIP_G17C ||
+                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S || c == AGX_CHIP_G18G),
                  c);
    }
 }
@@ -208,11 +208,13 @@ test_gen9_interchange(void)
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_INTERCHANGE) ==
                     (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                     c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P),
                  c);
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_2D_COMPRESSION) ==
                     (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                     c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P),
                  c);
    }
 }
@@ -226,8 +228,8 @@ test_varying_output_128(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool expected =
-         c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-         c == AGX_CHIP_G17P ||
+         c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+         c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
          c == AGX_CHIP_G17G || c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
          c == AGX_CHIP_G17D || c == AGX_CHIP_G18G;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VARYING_OUTPUT_128) == expected, c);
@@ -247,7 +249,8 @@ test_cdm_batched_indirect(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_BATCHED_INDIRECT) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
                  c);
    }
 }
@@ -260,9 +263,10 @@ test_cdm_pure_ssbo_weak(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_PURE_SSBO_WEAK) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
+                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
+                     c == AGX_CHIP_G17C),
                  c);
    }
 }
@@ -310,20 +314,20 @@ test_zclear_depth_load(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_ZCLEAR_DEPTH_LOAD) ==
-                    (c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G17S || c == AGX_CHIP_G17C),
                  c);
    }
 }
 
-/* AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC is enabled on G17P; other chips stay off
- * until hardware-verified. */
+/* AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC is enabled on G16G and G17P; other chips
+ * stay off until hardware-verified. */
 static void
 test_fragment_shader_barycentric(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC) ==
-                    (c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
                  c);
    }
 }

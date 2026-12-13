@@ -625,7 +625,8 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
   # without checking contents (the pixel oracles need the GPU). The t6041
   # profile has independent queues, so Borealis exposes the two queues the
   # cases need.
-  foreach sync_case : ['layer-disjoint-queues', 'feedback-loop-outside-area',
+  foreach sync_case : ['layer-disjoint-queues', 'layer-shared-secondary',
+                       'feedback-loop-outside-area',
                        'same-image-ordered-halves', 'same-image-disjoint-tiles']
     test(
       'borealis-sync-' + sync_case,

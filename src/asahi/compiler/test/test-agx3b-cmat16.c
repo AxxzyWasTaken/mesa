@@ -548,6 +548,65 @@ run_cmat2_workgroup_muladd(void)
    return ok;
 }
 
+/* dxil-spirv walks a matrix's elements in a loop to cooperativeMatrixLength:
+ * once the length is folded the loop has a known trip count (8 elements of a
+ * 16x16 matrix per lane) and unrolls before the matrices are lowered. */
+static bool
+run_length_loop(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b cmat16 length loop");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   const struct glsl_type *t = cmat16(GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR);
+   nir_deref_instr *m =
+      nir_build_deref_var(&b, nir_local_variable_create(b.impl, t, "m"));
+   nir_cmat_construct(&b, &m->def, nir_imm_float(&b, 1.0f));
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_def *addr = nir_load_global_invocation_id(&b, 64);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_def *len = nir_cmat_length(&b, .cmat_desc = *glsl_get_cmat_description(t));
+      nir_break_if(&b, nir_uge(&b, i, len));
+      nir_def *e = nir_cmat_extract(&b, 32, &m->def, i);
+      nir_store_global(&b, e, nir_iadd(&b, nir_channel(&b, addr, 0),
+                                       nir_u2u64(&b, nir_imul_imm(&b, i, 4))));
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   bool ok = agx_nir_fold_cmat_length(b.shader);
+   nir_validate_shader(b.shader, "after agx_nir_fold_cmat_length");
+   /* As hk_preprocess_nir_internal() unrolls */
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_loop_unroll);
+   } while (progress);
+   unsigned loops = 0, extracts = 0;
+   nir_foreach_block(block, b.impl) {
+      if (nir_block_get_following_loop(block))
+         loops++;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_cmat_extract)
+            extracts++;
+      }
+   }
+   ok = ok && loops == 0 && extracts == 8;
+   if (!ok)
+      nir_print_shader(b.shader, stderr);
+   printf("%s length loop (%u loops, %u extracts)\n", ok ? "PASS" : "FAIL", loops,
+          extracts);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -567,6 +626,7 @@ main(void)
    pass &= run_cmat2_reduce_2x2(32, 16, "cmat2 32x32->16x16 reduce_2x2");
    pass &= run_cmat2_per_elem_and_row_reduce();
    pass &= run_cmat2_workgroup_muladd();
+   pass &= run_length_loop();
    glsl_type_singleton_decref();
    return pass ? 0 : 1;
 }

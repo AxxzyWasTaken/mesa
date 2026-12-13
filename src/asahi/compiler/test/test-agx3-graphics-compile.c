@@ -3118,6 +3118,192 @@ test_g17p_robust_texel_fetch_value(void)
    return true;
 }
 
+/* A vertex textureGrad with an fp16 view minLod (the min-LOD emulation's
+ * source) has no AGX3 sample form; it must leave lowering as an explicit
+ * level, as valid NIR. */
+static bool
+test_g17p_vertex_gradient_min_lod(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "G17P vertex gradient minLod");
+   nir_def *handle =
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 5);
+   tex->op = nir_texop_txd;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_imm_vec2(&b, 0.25, 0.5));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddx,
+                                     nir_imm_vec2(&b, 0.125, 0.0));
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_ddy,
+                                     nir_imm_vec2(&b, 0.0, 0.125));
+   tex->src[4] = nir_tex_src_for_ssa(nir_tex_src_min_lod,
+                                     nir_imm_float16(&b, 1.0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                  .write_mask = 15, .align_mul = 16);
+   b.shader->info.num_ssbos = 1;
+   agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, true, 0, false);
+   nir_validate_shader(b.shader, "after G17P vertex gradient minLod lowering");
+
+   bool ok = true;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                nir_instr_as_tex(instr)->op == nir_texop_txd)
+               ok = false;
+            /* Release builds don't validate: check the minLod clamp's width. */
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_fmax &&
+                   (nir_src_bit_size(alu->src[0].src) != alu->def.bit_size ||
+                    nir_src_bit_size(alu->src[1].src) != alu->def.bit_size))
+                  ok = false;
+            }
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* A fragment cube array comparison with an fp16 minimum LOD has no G17P
+ * sample form with a bias and minimum; it must leave lowering at an explicit
+ * level. */
+static bool
+test_g17p_cube_array_shadow_min_lod(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P cube array shadow minLod");
+   nir_def *handle =
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+   nir_def *coord = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+   tex->is_array = true;
+   tex->is_shadow = true;
+   tex->is_new_style_shadow = true;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 4;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_comparator,
+                                     nir_imm_float(&b, 0.5));
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_min_lod,
+                                     nir_imm_float16(&b, 1.0));
+   nir_def_init(&tex->instr, &tex->def, 1, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                  .write_mask = 1, .align_mul = 4);
+   b.shader->info.num_ssbos = 1;
+   agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, true, 0, false);
+   nir_validate_shader(b.shader, "after G17P cube array shadow minLod");
+
+   bool ok = true;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            if (t->sampler_dim == GLSL_SAMPLER_DIM_CUBE && t->is_shadow &&
+                (t->op != nir_texop_txl ||
+                 nir_tex_instr_src_index(t, nir_tex_src_lod_bias_min_agx) >= 0 ||
+                 nir_tex_instr_src_index(t, nir_tex_src_min_lod) >= 0))
+               ok = false;
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
+static bool
+test_g17p_robust_txf_branchless_extent(void)
+{
+   /* Gen9 2D txf with explicit lod == 0 must hit AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT
+    * without branches; Gen9 2D_ARRAY with dynamic layer must stay branchless;
+    * Gen10 2D_ARRAY with constant-zero layer in a nir_vec3 must drop the layer
+    * bounds check and use AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT without branches. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         mode == 0 ? "Gen9 robust 2D txf"
+                   : (mode == 1 ? "Gen9 robust 2D array txf"
+                                : "Gen10 robust 2D array zero-layer txf"));
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *in = nir_load_ssbo(&b, 3, 32, nir_imm_int(&b, 0),
+                                  nir_imm_int(&b, 0), .align_mul = 16);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = mode != 0;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = mode != 0 ? 3 : 2;
+      nir_def *coord =
+         mode == 0 ? nir_trim_vector(&b, in, 2)
+                   : (mode == 1 ? in
+                                : nir_vec3(&b, nir_channel(&b, in, 0),
+                                           nir_channel(&b, in, 1),
+                                           nir_imm_int(&b, 0)));
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                     .write_mask = 15, .align_mul = 16);
+      b.shader->info.num_ssbos = 1;
+
+      const unsigned gen = mode == 2 ? 10 : 9;
+      agx_nir_lower_texture_with_buffer_metadata(
+         b.shader, gen | AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT, true, 0, false);
+      nir_opt_constant_folding(b.shader);
+      nir_opt_dead_cf(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "test_g17p_robust_txf_branchless_extent");
+
+      unsigned if_count = 0;
+      bool saw_extent_load = false;
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if)
+            if_count++;
+      }
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                nir_scalar_is_alu(nir_scalar_resolved(intr->src[0].ssa, 0))) {
+               nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
+               if (nir_scalar_alu_op(addr) == nir_op_iadd) {
+                  for (unsigned k = 0; k < 2; k++) {
+                     nir_scalar s = nir_scalar_chase_alu_src(addr, k);
+                     if (nir_scalar_is_const(s) &&
+                         nir_scalar_as_uint(s) == AGX_GEN10_IMAGE_EXTENT_OFFSET)
+                        saw_extent_load = true;
+                  }
+               }
+            }
+         }
+      }
+
+      ralloc_free(b.shader);
+      if (if_count != 0 || (mode != 1 && !saw_extent_load))
+         return false;
+   }
+   return true;
+}
+
 struct buffer_metadata_fixture {
    uint32_t elements, tail, coord;
    uint32_t sparse_word;
@@ -11281,6 +11467,11 @@ main(int argc, char **argv)
       all_ok = false;
    }
 
+   if (!test_g17p_robust_txf_branchless_extent()) {
+      fputs("robust txf branchless extent lowering mismatch\n", stderr);
+      all_ok = false;
+   }
+
    if (!test_indexed_compute_storage()) {
       fputs("indexed compute storage lowering mismatch\n", stderr);
       all_ok = false;
@@ -11315,6 +11506,16 @@ main(int argc, char **argv)
 
    if (!test_g17p_robust_texel_fetch_value()) {
       fputs("robust texel fetch value mismatch\n", stderr);
+      all_ok = false;
+   }
+
+   if (!test_g17p_vertex_gradient_min_lod()) {
+      fputs("vertex gradient minLod lowering mismatch\n", stderr);
+      all_ok = false;
+   }
+
+   if (!test_g17p_cube_array_shadow_min_lod()) {
+      fputs("cube array shadow minLod lowering mismatch\n", stderr);
       all_ok = false;
    }
 
@@ -11412,13 +11613,13 @@ main(int argc, char **argv)
    RUN(test_agx3_native_interpolate_at_offset_pixel_coord);
    RUN(test_agx3d_texture_early_lowering);
    RUN(test_g17p_buffer_image_bounds);
-   RUN(test_g17p_barycentric_coords);
-   RUN(test_g17p_per_vertex_inputs);
    RUN(test_agx3c_vbo_packed_zero_select);
    RUN(test_g18g_texture_gather_offsets);
    RUN(test_g18g_multisample_a2c_sample_mask);
    RUN(test_g18g_storage_images_entry_limit);
    RUN(test_g18g_raw_vbo_packed_loads);
+   RUN(test_g17p_barycentric_coords);
+   RUN(test_g17p_per_vertex_inputs);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {
