@@ -2906,7 +2906,7 @@ hk_cmd_is_pure_ts_qreset(const struct hk_cmd_buffer *cmd)
        cmd->state.uses_events || cmd->uses_heap ||
        cmd->sync.pending_start_ts.handle || cmd->sync.lead_ts.handle ||
        cmd->sync.has_unordered_start_ts || cmd->sync.stamp_copy_count ||
-       cmd->sync.host_flush_kinds ||
+       cmd->sync.host_flush_kinds || cmd->sync.att_barrier_vdm ||
        cmd->state.deferred_clear_count || cmd->sync_pass_records.size != 0 ||
        cmd->oq_ends.size != 0 || cmd->render_pack.empty_resume ||
        cmd->render_pack.empty_suspend ||
