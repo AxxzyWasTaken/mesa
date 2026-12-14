@@ -703,6 +703,12 @@ struct agx_shader_key {
    uint16_t g17p_dma_root;
    /* Guaranteed resident prefix at g17p_dma_root for speculative VS loads. */
    uint16_t preamble_root_size_B;
+   /* Optional cap on general preamble uniform halves (0 uses the stage
+    * default). Gallium AGX3 fragment constant programs reserve the final 12
+    * uniform halves for a spilling epilog heap pointer and blend constants,
+    * so capping the preamble keeps overflowing shaders qualified instead of
+    * discarding the preamble and falling back to an unpromoted main body. */
+   uint16_t max_preamble_uniforms;
    uint8_t g17p_dma_set_mask;
    uint8_t g17p_dma_static_set_mask;
    uint8_t g17p_dma_buffer_count;
@@ -866,6 +872,9 @@ bool agx_nir_lower_sample_mask(nir_shader *s);
 #define AGX_SAMPLE_MASK_FULL_OR_KILL (1u << 2)
 /* Proof about the unmasked source; not permission to emit a full update. */
 #define AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL (1u << 3)
+/* Marks the fragment's own testing coverage update so AGX3B still brackets it
+ * with class-1 wait/release even when LIVE folds to 0 (unconditional discard). */
+#define AGX_SAMPLE_MASK_FORCE_TESTS (1u << 4)
 /* sample_mask_agx3 IMM bit: stage the word at staging 2 with scoreboard slot
  * 2 and no class transaction (native1121 psdiscard's update word). */
 #define AGX_SAMPLE_MASK_AGX3_SECOND_STAGING (1u << 2)

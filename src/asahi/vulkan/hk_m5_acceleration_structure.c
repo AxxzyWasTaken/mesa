@@ -548,21 +548,22 @@ struct hk_m5_build_item {
    uint64_t retained_offset;
    uint64_t retained_bytes;
    bool pairs;
+   struct hk_m5_plan_schedule schedule;
 };
 
 static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
               "agx3_m5_legacy_plan.comp tests build_flags bit 0 for allow_update");
 
 /* Plans and encodes a batch of non-update M5 structures phase by phase so
- * independent builds share each CDM barrier. Small builds (node_bound <=
- * HK_AGX3_PLAN_FUSED_MAX_NODES) finish planning in a single workgroup during
+ * independent builds share each CDM barrier. Small unpaired builds
+ * (node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES) finish in one group during
  * phase 0. Because instance encoding derives table offsets from the plan state
  * and leaf_bound, node encoding, envelopes, and retained plan saves write
  * disjoint regions and execute together without a trailing barrier between
  * them. */
 static VkResult
 hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
-                                const struct hk_m5_build_item *items,
+                                struct hk_m5_build_item *items,
                                 uint32_t count)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, command_buffer);
@@ -604,14 +605,17 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    };
 
    uint32_t needed_mask = 1u << STAGE_ENVELOPE;
-   bool any_unfused = false;
+   unsigned rounds = 0;
    for (uint32_t i = 0; i < count; ++i) {
-      const bool fused = items[i].plan.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
+      const bool fused = !items[i].pairs &&
+                         items[i].plan.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
       const unsigned plan_stage = items[i].pairs ? STAGE_PLAN_PAIRS :
                                   (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
       const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
       assert(!items[i].pairs || (!fused && !items[i].save));
-      any_unfused |= plan_stage != STAGE_PLAN_FUSED;
+      items[i].schedule = hk_m5_schedule_plan(items[i].plan.leaf_bound, fused,
+                                              items[i].save != NULL);
+      rounds = MAX2(rounds, items[i].schedule.count);
       needed_mask |= (1u << plan_stage) | (1u << node_stage);
    }
 
@@ -625,17 +629,20 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          return result;
    }
 
-   /* Phase 0 runs fused small plans alongside phase 0 of larger multi-phase
-    * plans, and also saves retained IR for updatable builds (which only reads
-    * the completed common IR and writes dst retained storage). */
+   /* Fused plans, initialization and retained IR saves run together. */
    unsigned bound_stage = STAGE_COUNT;
-   const unsigned plan_phases = any_unfused ? 5 : 1;
-   for (unsigned phase = 0; phase < plan_phases; ++phase) {
+   for (unsigned p = 0; p < rounds; p++) {
+      bool indirect = p + 1 == rounds;
       for (uint32_t i = 0; i < count; ++i) {
-         const struct hk_agx3_plan_args *args = &items[i].plan;
-         const bool fused = args->node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES;
-         if (phase > 0 && fused)
+         const struct hk_m5_plan_schedule *schedule = &items[i].schedule;
+         if (p >= schedule->count)
             continue;
+
+         const unsigned phase = schedule->phase[p];
+         const struct hk_agx3_plan_args *args = &items[i].plan;
+         const bool fused = schedule->count == 1;
+         indirect |= p + 1 < schedule->count &&
+                     schedule->phase[p + 1] == HK_M5_PLAN_EXPAND;
          const unsigned stage = items[i].pairs ? STAGE_PLAN_PAIRS :
                                 (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
          if (bound_stage != stage) {
@@ -649,13 +656,24 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          vk_common_CmdPushConstants(command_buffer, layout[stage],
                                     VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                     sizeof(push), &push);
-         hk_cmd_dispatch_unaligned(
-            command_buffer,
-            fused ? HK_AGX3_PLAN_FUSED_GROUP_SIZE
-                  : (phase == 4 ? 1 : args->node_bound),
-            1, 1);
+         if (phase == HK_M5_PLAN_EXPAND) {
+            hk_cmd_dispatch_indirect_addr(
+               command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
+         } else {
+            unsigned threads = args->node_bound;
+            if (fused)
+               threads = HK_AGX3_PLAN_FUSED_GROUP_SIZE;
+            else if (phase == HK_M5_PLAN_LINK)
+               threads = args->node_bound > args->leaf_bound
+                            ? args->node_bound - args->leaf_bound : 1;
+            else if (phase == HK_M5_PLAN_DRAIN || phase == HK_M5_PLAN_PREFIX)
+               threads = 64;
+            else if (phase == HK_M5_PLAN_FINISH || phase == HK_M5_PLAN_ADVANCE)
+               threads = 1;
+            hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
+         }
       }
-      if (phase == 0) {
+      if (p == 0) {
          for (uint32_t i = 0; i < count; ++i) {
             if (items[i].save) {
                hk_m5_refit(command_buffer, items[i].save, HK_M5_REFIT_SAVE_IR);
@@ -663,8 +681,8 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
             }
          }
       }
-      vk_bvh_build_barrier_compute_to_compute(command_buffer,
-                                              phase + 1 == plan_phases);
+      /* Both expansion and final encoding consume indirect arguments. */
+      vk_bvh_build_barrier_compute_to_compute(command_buffer, indirect);
    }
 
    /* Save retained plans for updatable builds; reads finished plan scratch and
@@ -727,7 +745,7 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                         VkDeviceAddress node_status,
                         VkDeviceAddress envelope_status)
 {
-   const struct hk_m5_build_item item = {
+   struct hk_m5_build_item item = {
       .plan = *args,
       .node_status = node_status,
       .envelope_status = envelope_status,
@@ -1012,21 +1030,19 @@ hk_m5_direct_refit_mode(const struct vk_acceleration_structure_build_state *stat
 uint32_t
 hk_m5_partition_updates(
    const struct vk_acceleration_structure_build_state *states,
-   uint32_t *order, uint32_t count, uint32_t *bottom,
+   uint32_t *order, uint32_t count,
    struct hk_m5_direct_refit_batch direct[HK_M5_DIRECT_REFIT_MODE_COUNT])
 {
-   uint32_t fallback_count = 0, fallback_bottom = 0;
+   uint32_t fallback_count = 0;
    for (uint32_t u = 0; u < count; ++u) {
       const uint32_t idx = order[u];
       if (hk_m5_direct_triangle_update(&states[idx])) {
          const enum hk_m5_direct_refit_mode mode = hk_m5_direct_refit_mode(&states[idx]);
          direct[mode].order[direct[mode].count++] = idx;
       } else {
-         fallback_bottom += u < *bottom;
          order[fallback_count++] = idx;
       }
    }
-   *bottom = fallback_bottom;
    return fallback_count;
 }
 
@@ -1215,25 +1231,6 @@ static_assert(sizeof(struct hk_m5_direct_refit_task) == 96, "M5 direct refit tas
 static_assert(sizeof(struct hk_m5_direct_refit_range) == 8, "M5 direct refit range ABI");
 static_assert(sizeof(struct hk_m5_direct_refit_args) == 24, "M5 direct refit push ABI");
 static_assert(sizeof(struct hk_m5_direct_refit_grid_args) == 40, "M5 direct refit grid ABI");
-
-/* The updates of a build call, bottom-level structures first. Returns
- * their number and, in *bottom, how many are bottom-level. */
-static uint32_t
-hk_m5_updates(const struct vk_acceleration_structure_build_state *states,
-              uint32_t build_count, uint32_t *order, uint32_t *bottom)
-{
-   uint32_t n = 0;
-   for (unsigned top = 0; top < 2; ++top) {
-      for (uint32_t i = 0; i < build_count; ++i)
-         if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE &&
-             (vk_get_as_geometry_type(states[i].build_info) ==
-              VK_GEOMETRY_TYPE_INSTANCES_KHR) == top)
-            order[n++] = i;
-      if (!top)
-         *bottom = n;
-   }
-   return n;
-}
 
 static VkResult
 hk_m5_refit_batched_pipeline(struct hk_device *dev, VkPipeline *pipeline,
@@ -1608,19 +1605,23 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   uint32_t *order = malloc(build_count * sizeof(*order)), bottom;
+   uint32_t *order = malloc(build_count * sizeof(*order));
    if (!order) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
-   uint32_t count = hk_m5_updates(states, build_count, order, &bottom);
+   uint32_t count = 0;
+   for (uint32_t i = 0; i < build_count; ++i) {
+      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+         order[count++] = i;
+   }
    if (!count) {
       free(order);
       return;
    }
 
    /* Each format class can refit its independent triangle BLASes with
-    * one dispatch. The fallback order stays bottom-level first. */
+    * one dispatch. */
    uint32_t *direct_order = malloc(count * sizeof(*direct_order) *
                                   HK_M5_DIRECT_REFIT_MODE_COUNT);
    if (!direct_order) {
@@ -1632,7 +1633,7 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
    for (unsigned mode = 0; mode < ARRAY_SIZE(direct); ++mode)
       direct[mode].order = direct_order + (size_t)count * mode;
 
-   count = hk_m5_partition_updates(states, order, count, &bottom, direct);
+   count = hk_m5_partition_updates(states, order, count, direct);
    struct hk_m5_direct_refit_prepared prepared[HK_M5_DIRECT_REFIT_MODE_COUNT] = {0};
    unsigned active_modes = 0;
    for (unsigned mode = 0; mode < ARRAY_SIZE(direct); ++mode) {
@@ -1689,8 +1690,7 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
    }
    hk_m5_barrier(commandBuffer);
 
-   /* Refit the IR and restore each plan; the envelope jobs go to one array,
-    * bottom-level structures first, so one dispatch finishes each kind. */
+   /* Refit the IR and restore each plan and its envelope job. */
    struct agx_ptr envelopes = hk_pool_alloc(cmd,
       count * (sizeof(struct hk_agx3_envelope_job) + 4), 8);
    struct agx_ptr bases = hk_pool_alloc(cmd, (count + 1) * 4, 4);
@@ -1709,8 +1709,10 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
       envelopes.gpu + count * sizeof(struct hk_agx3_envelope_job);
    hk_m5_barrier(commandBuffer);
 
-   /* Place every update's jobs, and finish the top-level structures, whose
-    * envelopes place the tables their instance records name. */
+   /* Both prefix and envelope consume the restored plans. BLAS envelopes
+    * read refitted IR bounds, never encoded nodes, and write only the header
+    * and trailer. Publish them alongside TLAS table offsets before encoding.
+    * A TLAS cannot reference a BLAS being updated in the same build call. */
    const struct hk_m5_refit_batch_args prefix = {
       .tasks = refit, .bases = bases.gpu, .dispatch = dispatch.gpu,
       .count = count, .phase = HK_M5_REFIT_PREFIX,
@@ -1730,10 +1732,7 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(prefix),
                               &prefix);
    hk_cmd_dispatch_unaligned(commandBuffer, 64, 1, 1);
-   hk_m5_envelopes(commandBuffer,
-      envelopes.gpu + bottom * sizeof(struct hk_agx3_envelope_job),
-      envelope_status + bottom * 4,
-      refit + (uint64_t)bottom * sizeof(struct hk_m5_refit_args), count - bottom);
+   hk_m5_envelopes(commandBuffer, envelopes.gpu, envelope_status, refit, count);
    hk_m5_barrier(commandBuffer);
 
    /* Every update's node jobs, in one dispatch. An update into another
@@ -1773,10 +1772,6 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(nodes),
                               &nodes);
    hk_cmd_dispatch_indirect_addr(commandBuffer, dispatch.gpu);
-   hk_m5_barrier(commandBuffer);
-
-   /* Then finish the bottom-level structures. */
-   hk_m5_envelopes(commandBuffer, envelopes.gpu, envelope_status, refit, bottom);
 }
 
 /* The upstream runtime hands encoding every state of a batch at once, after
@@ -1828,12 +1823,14 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          const VkGeometryTypeKHR geometry_type =
             vk_get_as_geometry_type(state->build_info);
          const bool updatable = flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-         /* Small builds keep the existing single-workgroup planner. The
-          * paired-triangle planner uses the multi-phase scratch layout. */
-         const bool pairs = layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES &&
+         /* Pair static fast builds only when they already require the
+          * multi-dispatch planner. Refit must keep one record per triangle:
+          * shared coordinates at build time can diverge on update. */
+         const bool pairs = state->leaf_node_count >= 16u &&
             geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-            !(flags & (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
-                       VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR));
+            !updatable &&
+            (!(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) ||
+             layout.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
          const uint64_t scratch = state->build_info->scratchData.deviceAddress;
          const uint64_t encode = scratch + state->scratch.header_offset +
                                  sizeof(struct vk_ir_header);

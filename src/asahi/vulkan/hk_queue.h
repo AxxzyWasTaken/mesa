@@ -300,6 +300,15 @@ struct hk_queue {
       unsigned slices_cap;
    } rpack;
 
+   /* Reusable scratch for submit-time deferred leading timestamp detachment
+    * (hk_lead_ts_detach_submit()). */
+   struct {
+      struct util_dynarray commands;
+      struct util_dynarray cs_buf;
+      struct hk_cmd_buffer *wrappers;
+      unsigned wrappers_cap;
+   } lead_ts_detach;
+
    /* Scratch buffers for submit-time materialization of host-aliased
     * timestamps that conflict with a later GPU-kept command in the same
     * submission. Reused across submits and freed in hk_queue_finish(). */
@@ -648,10 +657,15 @@ enum drm_asahi_priority hk_queue_resolve_drm_priority(
 void hk_queue_share(struct hk_device *dev, struct hk_queue *queue);
 
 void hk_queue_rpack_free_packets(struct hk_queue *queue);
+void hk_queue_lead_ts_detach_free(struct hk_queue *queue);
 
 bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                          const struct vk_queue_submit *submit,
                          struct vk_queue_submit *effective);
+
+bool hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
+                              const struct vk_queue_submit *submit,
+                              struct vk_queue_submit *effective);
 
 VkResult hk_queue_materialize_ts_aliases(
    struct hk_device *dev, struct hk_queue *queue,

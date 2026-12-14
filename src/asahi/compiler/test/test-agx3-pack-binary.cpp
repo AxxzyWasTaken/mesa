@@ -12814,6 +12814,86 @@ TEST_F(AGX3PackBinary, G17PDiscardDoesNotReleaseUnacquiredPixelClass)
    }
 }
 
+TEST_F(AGX3PackBinary, G17PForceEarlyReleasesClass1AfterMovmsk)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   agx_wait_pix(b, 1);
+   agx_sample_mask_agx3(b, agx_register(0, AGX_SIZE_16),
+                        agx_register(4, AGX_SIZE_32), 3);
+   agx_stop(b);
+
+   std::vector<uint8_t> want;
+   const uint8_t entry[] = {0x87, 0x02, 0x54, 0x00, 0x06, 0x00};
+   const uint8_t acquire[] = {0x87, 0x02, 0x54, 0x01, 0x00, 0x00};
+   const uint8_t mask[] = {0x57, 0x14, 0x54, 0x00, 0x00, 0x01};
+   const uint8_t release[] = {0x07, 0x02, 0x54, 0x01, 0x00, 0x00};
+   uint8_t copy[AGX3_STAGE_MAX_LENGTH], length = 0;
+   ASSERT_TRUE(agx3_stage_copy_source(enc, 0, 4, false, 1, 0, copy, &length));
+   append(want, entry, sizeof(entry));
+   append(want, acquire, sizeof(acquire));
+   append(want, copy, length);
+   append(want, mask, sizeof(mask));
+   append(want, release, sizeof(release));
+   want.insert(want.end(), {0x0e, 0, 0, 0});
+   EXPECT_EQ(pack(b), want);
+}
+
+TEST_F(AGX3PackBinary, G17PUnconditionalDiscardBracketsFinalMovmskWithClass1)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_uncond_discard");
+   b.shader->info.fs.uses_discard = true;
+
+   nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_push_if(&b, nir_ine_imm(&b, u, 0));
+   nir_demote_if(&b, nir_ilt_imm(&b, u, 5));
+   nir_pop_if(&b, NULL);
+   nir_demote(&b);
+
+   agx_nir_lower_discard_zs_emit(b.shader);
+   agx_nir_lower_sample_mask_deferred_g17p(b.shader, NULL);
+   /* Fold static_tests = true (no epilog discard). */
+   nir_shader_intrinsics_pass(
+      b.shader,
+      [](nir_builder *nb, nir_intrinsic_instr *in, void *) -> bool {
+         if (in->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
+            return false;
+         nb->cursor = nir_before_instr(&in->instr);
+         nir_def_replace(&in->def,
+                         nir_imm_intN_t(nb, UINT16_MAX, in->def.bit_size));
+         return true;
+      },
+      nir_metadata_control_flow, NULL);
+   agx_preprocess_nir_g17p(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G16G;
+   key.no_preamble = true;
+   key.no_stop = true;
+   key.reserved_preamble = 8;
+   key.fs.nr_samples = 1;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+      << agx_last_compile_refusal();
+
+   const uint8_t acquire[] = {0x87, 0x02, 0x54, 0x01, 0x00, 0x00};
+   const uint8_t release[] = {0x07, 0x02, 0x54, 0x01, 0x00, 0x00};
+   unsigned acquires = 0, releases = 0;
+   const uint8_t *code = (const uint8_t *)part.binary + part.info.main_offset;
+   for (unsigned i = 0; i + sizeof(acquire) <= part.info.main_size; i += 2) {
+      acquires += !memcmp(code + i, acquire, sizeof(acquire));
+      releases += !memcmp(code + i, release, sizeof(release));
+   }
+   EXPECT_EQ(acquires, 1u);
+   EXPECT_EQ(releases, 1u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
 TEST_F(AGX3PackBinary, FragmentSideEffectLateDepthMatchesNativeProtocol)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3B;

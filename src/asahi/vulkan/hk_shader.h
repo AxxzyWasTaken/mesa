@@ -220,6 +220,16 @@ struct hk_shader_info {
    /* External API memory writes (stores, atomics, transform feedback). */
    bool writes_external_memory;
 
+   /* The shader may read external memory covered by SHADER_READ /
+    * SHADER_STORAGE_READ / SHADER_SAMPLED_READ (SSBOs, BDA/global memory,
+    * images, texel buffers, ray queries, or any external write/atomic).
+    * False only when positively proven before hk_lower_nir_ex() that the
+    * shader reads only VBO/IBO/UBO/push-constant/sysval data (which require
+    * VERTEX_ATTRIBUTE_READ / INDEX_READ / UNIFORM_READ / INDIRECT_COMMAND_READ
+    * / MEMORY_READ). Used on G17P and M5 to gate HK_SYNC_GFX_VTX_MEM on
+    * dep_ta (hk_sync.h). */
+   bool reads_external_memory;
+
    /* The shader samples, loads, stores or queries texel contents of an image
     * (any texture instruction or image access, bindless included). On G17P
     * a render whose pre-rasterization shaders read no image does not order
@@ -832,6 +842,7 @@ bool hk_fs_sample_variant_ready(const struct hk_api_shader *obj, unsigned idx);
 
 void hk_shader_binary_cache_finish(struct hk_device *dev);
 bool hk_shader_ensure_link_ht_locked(struct hk_shader *shader);
+bool hk_shader_reads_external_memory(nir_shader *nir);
 
 static inline unsigned
 hk_api_num_variants(const struct hk_api_shader *obj)

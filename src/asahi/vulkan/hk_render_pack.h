@@ -508,7 +508,15 @@ void hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
 /* Adds member `item` (the stream of `source`): its draws, flags and
  * resources, its synchronization (as hk_pack_fold_member() folds a compute
- * member's) and its tile footprints. */
+ * member's) and its tile footprints. When `drop_lead_ts` is true and `item`
+ * carries a deferred graphics-scoped leading timestamp (`item->sync.lead_ts_defer`),
+ * omit `item->timestamp.vtx_end` from the merged render and fold `item`'s
+ * pre-fold vertex-half dependencies into `cs->sync.dep_ta`. */
+bool hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                           const struct hk_cmd_buffer *source,
+                           const struct hk_cs *item, bool first, bool last,
+                           uint16_t *preceding_kinds, bool drop_lead_ts);
+
 bool hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                         const struct hk_cmd_buffer *source,
                         const struct hk_cs *item, bool first, bool last,

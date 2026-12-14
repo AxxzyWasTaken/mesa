@@ -194,6 +194,10 @@ struct hk_device {
     * skip all host-qcopy worker locks. */
    bool host_qcopy_enabled;
    bool host_qcopy_stats;
+   /* Submit-time detachment of deferred graphics-scoped leading timestamps
+    * onto barrier-only CDM carriers (or preceding untimestamped streams) so
+    * TA(B) can overlap 3D(A). Controlled by HK_LEAD_TS_DETACH (default on). */
+   bool lead_ts_detach_enabled;
    bool ts_alias_pack_enabled;
    int32_t host_qcopy_inflight;
    /* Monotonic count of queues that have ever submitted VkEvent work and may

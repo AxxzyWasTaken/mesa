@@ -1518,7 +1518,8 @@ hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
    const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
-      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0);
+      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+      (cs->sync.vtx_mem ? HK_SYNC_GFX_VTX_MEM : 0);
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
@@ -1655,6 +1656,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint8_t zls_elided_all = first->render_pack_zls_elided_aspects;
    uint8_t zls_elided_any = first->render_pack_zls_elided_aspects;
    bool vtx_images = false;
+   bool vtx_mem = false;
    bool elided_diff = false;
    bool vtx_img_unsafe = false;
    uint64_t att_bloom = 0;
@@ -1673,6 +1675,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       kinds |= item->sync.kind;
       heap_slots |= hk_sync_heap_slots(&item->sync);
       vtx_images |= item->sync.vtx_images;
+      vtx_mem |= item->sync.vtx_mem;
       if (item->render_pack_elided != first->render_pack_elided)
          elided_diff = true;
       zls_elided_all &= item->render_pack_zls_elided_aspects;
@@ -1757,6 +1760,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * there, as the resolver applies it to that command buffer's own render
     * (hk_render_pack_add()). */
    cs->sync.vtx_images = vtx_images;
+   cs->sync.vtx_mem = vtx_mem;
    cs->sync.vtx_img_unsafe = vtx_img_unsafe;
    cs->sync.att_bloom = att_bloom;
    cs->sync.vtx_img_bloom = vtx_img_bloom;
@@ -1842,9 +1846,10 @@ add_anatomy(struct hk_cs *cs, const struct hk_cs *item)
 }
 
 bool
-hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                   const struct hk_cmd_buffer *source, const struct hk_cs *item,
-                   bool first, bool last, uint16_t *preceding_kinds)
+hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                      const struct hk_cmd_buffer *source,
+                      const struct hk_cs *item, bool first, bool last,
+                      uint16_t *preceding_kinds, bool drop_lead_ts)
 {
    if (!packet || !cs || !source || !item || !preceding_kinds)
       return false;
@@ -1943,12 +1948,14 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       cs->fragment_attachments = merged_attachments;
    }
 
+   const bool strip_lead_ts = drop_lead_ts && item->sync.lead_ts_defer;
+
    /* A member's vertex-end or fragment-end timestamp becomes the merged
     * render's: its vertex half ends after the member's vertex work, its
     * fragment half after the member's fragment work, and the packet waits
     * for everything the member waited for. A run holds at most one of each
     * (hk_render_pack_stamp_slots()). */
-   if (item->timestamp.vtx_end.handle)
+   if (item->timestamp.vtx_end.handle && !strip_lead_ts)
       cs->timestamp.vtx_end = item->timestamp.vtx_end;
    if (item->timestamp.end.handle)
       cs->timestamp.end = item->timestamp.end;
@@ -1976,15 +1983,21 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
    const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
-      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0);
+      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+      (cs->sync.vtx_mem ? HK_SYNC_GFX_VTX_MEM : 0);
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
                               item->sync.dep[sq].rpack_vdm_img_bloom);
-      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], item->sync.dep_ta[sq].prior,
-                              item->sync.dep_ta[sq].rpack_vdm_img_bloom);
+      const uint16_t ta_prior =
+         strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_prior[sq]
+                       : item->sync.dep_ta[sq].prior;
+      const uint64_t ta_bloom =
+         strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_bloom[sq]
+                       : item->sync.dep_ta[sq].rpack_vdm_img_bloom;
+      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], ta_prior, ta_bloom);
       /* For a multi-stream tail edge (first member with prefix streams emitted
        * before this packet), in-buffer cuts into the prefix become prior waits
        * against the prefix slice. */
@@ -2051,6 +2064,15 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          (rec_count - out_i) * sizeof(struct hk_sync_pass_record);
    }
    return true;
+}
+
+bool
+hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                   const struct hk_cmd_buffer *source, const struct hk_cs *item,
+                   bool first, bool last, uint16_t *preceding_kinds)
+{
+   return hk_render_pack_add_ex(packet, cs, source, item, first, last,
+                                preceding_kinds, false);
 }
 
 static struct hk_cs *

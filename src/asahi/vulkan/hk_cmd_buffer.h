@@ -2156,6 +2156,12 @@ struct hk_compute_state {
     * (0x1ff, with USC/PBE/texture maintenance) rather than the pure compute
     * SSBO word (0x170). */
    bool cdm_barrier_full_needed;
+   /* True when every pending AGX2 barrier since the last launch is pure WAR /
+    * execution-only (zero write availability, zero read visibility), so even
+    * image-using compute launches need only the 0x170 execution drain without
+    * overwriting any already-emitted 0x1ff flush or clearing
+    * cdm_stream_has_images. */
+   bool cdm_barrier_war_only;
    /* True if any launch in the open CDM stream used images, textures, or
     * samplers (including bindless), so Vulkan 1.0 SHADER_READ/WRITE barriers
     * keep the default word. */
@@ -6012,6 +6018,17 @@ void *hk_cmd_buffer_emit_vdm_terminate(struct hk_cmd_buffer *cmd,
  * patch site (hk_cdm_note_alias_site()). */
 void hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
+/* Whether pure-WAR / execution-only intra-stream CDM barrier narrowing is
+ * enabled (HK_CDM_WAR_EXEC_ONLY, default true). */
+bool hk_cdm_war_exec_only_enabled(void);
+void hk_cdm_war_exec_only_set_for_test(int value);
+
+/* Whether a VkDependencyInfo requires a CDM cache writeback or invalidate
+ * (any write access in src, any read/host-write access in dst, QFOT, or
+ * metadata init). Pure WAR and execution-only barriers return false. */
+bool hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
+                                     const VkDependencyInfo *info);
+
 /* Record a non-native pipeline barrier against the open compute stream.
  * Returns true when the caller must end the open compute stream (non-AGX2
  * command streams such as G18G/HAL300, fullcdmbarrier, or an open graphics
@@ -6851,11 +6868,15 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    uint32_t usc = uploaded;
 
-   if (s->info.reads_images || s->b.info.texture_state_count != 0 ||
-       s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-       s->b.info.uses_txf || s->info.stage != MESA_SHADER_COMPUTE ||
-       cmd->in_meta) {
+   if (s->info.stage != MESA_SHADER_COMPUTE || cmd->in_meta) {
       cmd->state.cs.cdm_barrier_full_needed = true;
+      cmd->state.cs.cdm_barrier_war_only = false;
+      cmd->state.cs.cdm_stream_has_images = true;
+   } else if (s->info.reads_images || s->b.info.texture_state_count != 0 ||
+              s->b.info.sampler_state_count != 0 ||
+              s->b.info.uses_sampler_heap || s->b.info.uses_txf) {
+      if (!cmd->state.cs.cdm_barrier_war_only)
+         cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_stream_has_images = true;
    }
 

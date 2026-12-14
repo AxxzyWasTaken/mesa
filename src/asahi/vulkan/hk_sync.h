@@ -130,9 +130,24 @@ enum hk_sync_kind {
     * instead of HK_SYNC_GFX_MEM so a pure COPY -> VERTEX barrier does not
     * wait on unrelated memory-writing graphics renders. */
    HK_SYNC_XFER_MEM = 1 << 8,
+
+   /* Destination scopes only, never a stream's kind: pre-rasterization
+    * shaders that read or write external memory (SSBOs, BDA/global memory,
+    * texel buffers, images, ray queries, or external writes/XFB). On native
+    * AGX3 and M5, a memory or buffer barrier whose destination stages are
+    * pre-raster shader stages and whose destination accesses cover only
+    * shader memory/image accesses (SHADER_READ / SHADER_STORAGE_READ /
+    * SHADER_SAMPLED_READ / SHADER_WRITE / SHADER_STORAGE_WRITE, plus
+    * non-pre-raster accesses) names this class (alongside HK_SYNC_GFX_FRAG
+    * and HK_SYNC_GFX_IMG) instead of unconditional HK_SYNC_GFX: a render's
+    * fragment half always waits on it, while its vertex half waits only once
+    * it draws with a pre-rasterization stage that may read/write external
+    * memory (hk_sync_vertex_mem()). VBO/IBO/UBO/indirect/execution-only
+    * barriers keep unconditional HK_SYNC_GFX. */
+   HK_SYNC_GFX_VTX_MEM = 1 << 9,
 };
 
-#define HK_SYNC_NUM_KINDS 9
+#define HK_SYNC_NUM_KINDS 10
 
 static inline uint16_t
 hk_sync_with_xfer_mem(uint16_t kind, bool is_vdm)
@@ -164,16 +179,16 @@ hk_sync_stamp_scope(uint16_t src_kinds)
 }
 
 /* The destination classes a stream of the given kinds belongs to: graphics
- * work is in every graphics class (HK_SYNC_GFX_FRAG, HK_SYNC_GFX_IMG), and a
- * timestamp stream in every class. A stream waits for the requirements
- * carried in for each of them. */
+ * work is in every graphics class (HK_SYNC_GFX_FRAG, HK_SYNC_GFX_IMG,
+ * HK_SYNC_GFX_VTX_MEM), and a timestamp stream in every class. A stream waits
+ * for the requirements carried in for each of them. */
 static inline uint16_t
 hk_sync_full_kinds(uint16_t kinds)
 {
    if (kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET))
       kinds |= HK_SYNC_ALL;
    return kinds & HK_SYNC_GFX
-             ? kinds | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG
+             ? kinds | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG | HK_SYNC_GFX_VTX_MEM
              : kinds;
 }
 
@@ -442,9 +457,14 @@ struct hk_sync_stream {
     * so VDM waits only on renders whose att_bloom intersects it. */
    bool vtx_images;
    bool vtx_img_unsafe;
+   /* For a render: it draws with a pre-rasterization stage that may read or
+    * write external memory (SSBO/BDA/texel-buffer/image/XFB/SW stage), so its
+    * vertex half joins HK_SYNC_GFX_VTX_MEM as of vtx_mem_epoch. */
+   bool vtx_mem;
    uint16_t dep_ta_img_prior;
    uint16_t dep_ta_cdm_img_prior;
    uint32_t vtx_images_epoch;
+   uint32_t vtx_mem_epoch;
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
    uint64_t xfer_img_bloom;
@@ -484,7 +504,23 @@ struct hk_sync_stream {
    uint16_t ta_carry_covered;
    /* A render packet can use several disjoint slots in one VDM stream. */
    uint8_t packed_heap_slots;
+   /* Deferred graphics-scoped leading timestamp metadata: recorded when
+    * hk_sync_resolve_lead_ts() kept lead_ts on vtx_end (e.g. to preserve
+    * cross-CB render-pack eligibility on a LOAD pass or when pre_gfx streams
+    * precede the render). Submit-time detachment uses this immutable snapshot
+    * to emit a preceding barrier-only CDM carrier and restore dep_ta without
+    * mutating the recorded command buffer. Cleared by any later dep_ta edit. */
+   bool lead_ts_defer;
+   uint16_t lead_ts_prior[HK_SYNC_NUM_SQ];
+   uint16_t lead_ts_saved_dep_ta_prior[HK_SYNC_NUM_SQ];
+   uint64_t lead_ts_saved_dep_ta_bloom[HK_SYNC_NUM_SQ];
 };
+
+/* Heavy geometry render threshold for detaching a graphics-scoped leading
+ * timestamp onto a preceding compute carrier so TA can overlap earlier FRAG.
+ * Keeps 0-draw clears and small/fullscreen passes on vtx_end without adding a
+ * VDM->CDM->VDM hop. */
+#define HK_SYNC_LEAD_TS_DETACH_DRAWS 32u
 
 static inline uint16_t
 hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
@@ -993,6 +1029,8 @@ void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
                      uint16_t dst_kinds);
 bool hk_gfx_mem_alias_split_enabled(void);
 void hk_gfx_mem_alias_split_set_for_test(int value);
+bool hk_ta_gfx_mem_gate_enabled(void);
+void hk_ta_gfx_mem_gate_set_for_test(int value);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
                               struct hk_device_memory *mem,
                               VkBufferUsageFlags2 usage);
@@ -1022,6 +1060,9 @@ struct hk_cs *hk_query_command_cs(struct hk_cmd_buffer *cmd);
 void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
+/* The render stream draws with a pre-rasterization stage that may read or
+ * write external memory: its vertex half joins HK_SYNC_GFX_VTX_MEM. */
+void hk_sync_vertex_mem(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);
@@ -1294,12 +1335,60 @@ unsigned hk_sync_strip_host_qcopies(
    struct hk_sync_resolved *resolved, unsigned stream_count,
    const bool *strip_mask, struct hk_sync_cdm_remap *map);
 
+/* Snapshot of pre-resolve queue CDM ordinals so absorbing a leading CDM
+ * carrier (mapped prefix 0) onto a preceding VDM stream never drops unretired
+ * pre-submit CDM ordinals. */
+struct hk_sync_cdm_pre_state {
+   uint64_t last_abs[HK_SYNC_NUM_KINDS];
+   uint64_t tail[HK_SYNC_NUM_KINDS];
+   uint64_t heap_slot[HK_HEAP_SLOTS];
+};
+
+static inline void
+hk_sync_capture_cdm_pre_state(const struct hk_sync_queue *q,
+                              struct hk_sync_cdm_pre_state *out)
+{
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      out->last_abs[k] = q->last_absolute[k][HK_SYNC_CDM];
+      out->tail[k] = q->tail[k][HK_SYNC_CDM];
+   }
+   for (unsigned hs = 0; hs < HK_HEAP_SLOTS; ++hs)
+      out->heap_slot[hs] = q->last_heap_slot[hs][HK_SYNC_CDM];
+}
+
+/* Find the leading VDM stream in `cmd` eligible for submit-time leading
+ * timestamp detachment (at least `min_draws` draws), or NULL. */
+const struct hk_cs *hk_sync_find_deferred_lead_ts(
+   const struct hk_cmd_buffer *cmd, unsigned min_draws);
+
+/* Build an ephemeral submission-owned wrapper command buffer copying `source`
+ * without mutating it, detaching `target_cs`'s deferred leading timestamp onto
+ * a barrier-only CDM carrier inserted immediately before `target_cs` (after
+ * any pre-graphics CDM streams of `target_cs`) and restoring `target_cs`'s
+ * pre-fold vertex-half (TA) dependencies. `cs_storage` must hold at least
+ * `list_length(&source->control_streams) + 1` entries. */
+bool hk_sync_build_lead_ts_detached_cb(
+   struct hk_cmd_buffer *wrapper, struct hk_cs *cs_storage,
+   const struct hk_cmd_buffer *source, const struct hk_cs *target_cs,
+   uint64_t carrier_addr, void *carrier_cpu, size_t carrier_len,
+   unsigned *count_out);
+
 /* Absorb bare CDM timestamp carriers into the immediately preceding CDM
- * command in the same submission when that command has a free end-timestamp
- * slot and already covers the carrier's VDM dependency. Must run immediately
- * after hk_sync_resolve_submit_ex() (while queue->sync.undo is active) and
- * before hk_sync_host_flush_prefix(). Updates resolved[], queue->sync CDM
- * ordinals, and *sq_cdm_count. Returns the number of absorbed CDM commands. */
+ * command (and, when `allow_vdm_absorb` is true, into an immediately preceding
+ * untimestamped VDM command whose completion already covers the carrier's VDM
+ * and CDM dependencies). Must run immediately after hk_sync_resolve_submit_ex()
+ * (while queue->sync.undo is active) and before hk_sync_host_flush_prefix().
+ * Updates resolved[], queue->sync ordinals, and *sq_cdm_count. Returns the
+ * number of absorbed CDM commands. */
+unsigned hk_sync_absorb_bare_stamp_carriers_ex(
+   struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
+   unsigned cmdbuf_count, bool first_cdm_is_flush, const struct hk_cs *uts_cs,
+   bool ts_carrier, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   uint32_t *sq_cdm_count, struct hk_sync_resolved *resolved,
+   unsigned stream_count, bool *absorbed_mask,
+   struct agx_timestamp_req *absorbed_ts, bool allow_vdm_absorb,
+   const struct hk_sync_cdm_pre_state *pre_cdm);
+
 unsigned hk_sync_absorb_bare_stamp_carriers(
    struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
    unsigned cmdbuf_count, bool first_cdm_is_flush, const struct hk_cs *uts_cs,
