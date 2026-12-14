@@ -2911,3 +2911,300 @@ TEST_F(SpillRepeatPair, G18GRepeatsSharedFfmasAndSplitsPaddedLoads)
    EXPECT_EQ(loads, 3u);
    EXPECT_EQ(splits, 3u);
 }
+
+TEST_F(SpillRepeatPair, InLoopSourceFreeUniformLoadRematsAheadOfTpsSpill)
+{
+   /* Inside a spilling loop with no cold post-loop value to evict, a strictly
+    * source-free read-only uniform DEVICE_LOAD (0 SSA sources, non-coherent,
+    * reorderable) must be evicted ahead of in-loop non-repeatable values so it
+    * rematerializes via 1 constant-cached load with zero spill stores/fills. */
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *entry = b->cursor.block;
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(entry);
+   agx_index rload = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, rload, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+
+   agx_index keep[6];
+   for (unsigned i = 0; i < 6; ++i)
+      keep[i] = leaf(2 + i);
+
+   b->cursor = agx_after_block(hdr);
+   /* Pressure spike inside the loop: rload(2) + keep[0..5](12) + spike(4) =
+    * 18h > 16h. rload is used BEFORE keep[5] inside the loop, so without
+    * in-loop uniform-load promotion, keep[5] would spill to per-thread TPS. */
+   agx_index spike0 = leaf(20);
+   agx_index spike1 = leaf(21);
+   agx_unit_test(b, spike0);
+   agx_unit_test(b, spike1);
+   agx_unit_test(b, rload);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, keep[i]);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_stop(b);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+
+   unsigned loop_loads = 0;
+   agx_foreach_instr_in_block(hdr, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loop_loads++;
+   }
+   EXPECT_GE(loop_loads, 1u);
+}
+
+TEST_F(SpillRepeatPair, InLoopCoherentOrOrderedLoadNotRematted)
+{
+   /* Soundness check: coherent or non-reorderable loads inside a spilling loop
+    * must never be rematerialized; they must spill/fill through TPS memory. */
+   for (bool coherent : {true, false}) {
+      void *lmem = ralloc_context(NULL);
+      agx_builder *lb = agx_test_builder(lmem);
+      agx_shader_key lkey = {};
+      lkey.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      lkey.dev.chip = AGX_CHIP_G17P;
+      lkey.has_scratch = true;
+      lb->shader->key = &lkey;
+      lb->shader->stage = MESA_SHADER_COMPUTE;
+      lb->shader->any_cf = true;
+
+      agx_block *entry = lb->cursor.block;
+      agx_block *hdr = agx_test_block(lb->shader);
+      agx_block *exit_blk = agx_test_block(lb->shader);
+      hdr->loop_header = true;
+      agx_block_add_successor(entry, hdr);
+      agx_block_add_successor(hdr, hdr);
+      agx_block_add_successor(hdr, exit_blk);
+
+      lb->cursor = agx_after_block(entry);
+      agx_index rload = agx_temp(lb->shader, AGX_SIZE_32);
+      agx_instr *ld = agx_device_load_to(
+         lb, rload, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+         AGX_FORMAT_I32, 0x1, 0, coherent);
+      /* coherent=true with memory_can_reorder=true, or coherent=false with
+       * memory_can_reorder=false: both must be rejected. */
+      ld->memory_can_reorder = coherent;
+
+      agx_index keep[6];
+      for (unsigned i = 0; i < 6; ++i)
+         keep[i] = agx_dfdx(lb, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+
+      lb->cursor = agx_after_block(hdr);
+      agx_index spike0 = agx_dfdx(lb, agx_uniform(40, AGX_SIZE_32));
+      agx_index spike1 = agx_dfdx(lb, agx_uniform(42, AGX_SIZE_32));
+      agx_unit_test(lb, spike0);
+      agx_unit_test(lb, spike1);
+      for (unsigned i = 0; i < 6; ++i)
+         agx_unit_test(lb, keep[i]);
+      agx_unit_test(lb, rload);
+
+      lb->cursor = agx_after_block(exit_blk);
+      agx_stop(lb);
+
+      agx_compute_liveness(lb->shader);
+      agx_spill(lb->shader, 24, false);
+      ASSERT_FALSE(lb->shader->ra_failed);
+
+      unsigned loop_loads = 0, loop_fills = 0;
+      agx_foreach_instr_in_block(hdr, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loop_loads++;
+         if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+            loop_fills++;
+      }
+      EXPECT_EQ(loop_loads, 0u);
+      EXPECT_GE(loop_fills, 1u);
+      ralloc_free(lmem);
+   }
+}
+
+TEST_F(SpillRepeatPair, RepeatsSixOpUniformAluRematTreeOnAgx3)
+{
+   /* A 6-op pure uniform-rooted ALU tree (e.g. fract(a*b) + ffma + scale/bias)
+    * exceeds the old AGX_REMAT_TREE_MAX_ALU = 4 limit and must rematerialize
+    * ahead of spilling non-repeatable values on AGX3B. */
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index u0 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index u1 = agx_mov(b, agx_uniform(2, AGX_SIZE_32));
+   agx_index prod = agx_fmul(b, u0, u1);
+   agx_index flr = agx_floor(b, prod);
+   agx_index neg_flr = agx_mov(b, agx_neg(flr));
+   agx_index frac = agx_fadd(b, prod, neg_flr);
+   agx_index fma = agx_ffma(b, frac, agx_uniform(4, AGX_SIZE_32),
+                            agx_uniform(6, AGX_SIZE_32));
+   agx_index tree_val = agx_fadd(b, fma, agx_uniform(8, AGX_SIZE_32));
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(10 + i);
+
+   agx_unit_test(b, tree_val);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, tree_val);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, Agx3cKeepsExistingFourOpCapAndNoInLoopUniformLoadRemat)
+{
+   /* AGX3C must not trigger the AGX3B-only in-loop uniform-load remat tier or
+    * the 6-op uniform ALU remat tree cap. */
+   {
+      void *lmem = ralloc_context(NULL);
+      agx_builder *lb = agx_test_builder(lmem);
+      agx_shader_key lkey = {};
+      lkey.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      lkey.dev.chip = AGX_CHIP_G17C;
+      lkey.has_scratch = true;
+      lb->shader->key = &lkey;
+      lb->shader->stage = MESA_SHADER_COMPUTE;
+      lb->shader->any_cf = true;
+
+      agx_block *entry = lb->cursor.block;
+      agx_block *hdr = agx_test_block(lb->shader);
+      agx_block *exit_blk = agx_test_block(lb->shader);
+      hdr->loop_header = true;
+      agx_block_add_successor(entry, hdr);
+      agx_block_add_successor(hdr, hdr);
+      agx_block_add_successor(hdr, exit_blk);
+
+      lb->cursor = agx_after_block(entry);
+      agx_index rload = agx_temp(lb->shader, AGX_SIZE_32);
+      agx_instr *ld = agx_device_load_to(
+         lb, rload, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+         AGX_FORMAT_I32, 0x1, 0, false);
+      ld->memory_can_reorder = true;
+
+      agx_index keep[6];
+      for (unsigned i = 0; i < 6; ++i)
+         keep[i] = agx_dfdx(lb, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+
+      lb->cursor = agx_after_block(hdr);
+      agx_index spike0 = agx_dfdx(lb, agx_uniform(40, AGX_SIZE_32));
+      agx_index spike1 = agx_dfdx(lb, agx_uniform(42, AGX_SIZE_32));
+      agx_unit_test(lb, spike0);
+      agx_unit_test(lb, spike1);
+      agx_unit_test(lb, rload);
+      for (unsigned i = 0; i < 6; ++i)
+         agx_unit_test(lb, keep[i]);
+
+      lb->cursor = agx_after_block(exit_blk);
+      agx_stop(lb);
+
+      agx_compute_liveness(lb->shader);
+      agx_spill(lb->shader, 24, false);
+      ASSERT_FALSE(lb->shader->ra_failed);
+
+      unsigned loop_loads = 0, loop_fills = 0;
+      agx_foreach_instr_in_block(hdr, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loop_loads++;
+         if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+            loop_fills++;
+      }
+      EXPECT_EQ(loop_loads, 0u);
+      EXPECT_GE(loop_fills, 1u);
+      ralloc_free(lmem);
+   }
+
+   /* 6-op pure uniform-rooted ALU tree must stay capped at 4 on AGX3C (tested
+    * inside a loop where only is_remat_alu_tree applies, while AGX3B remats it
+    * with zero fills). */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      const bool agx3b = (pass == 0);
+      void *tmem = ralloc_context(NULL);
+      agx_builder *tb = agx_test_builder(tmem);
+      agx_shader_key tkey = {};
+      tkey.dev.encoding = agx3b ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
+      tkey.dev.chip = agx3b ? AGX_CHIP_G17P : AGX_CHIP_G17C;
+      tkey.has_scratch = true;
+      tb->shader->key = &tkey;
+      tb->shader->stage = MESA_SHADER_COMPUTE;
+      tb->shader->any_cf = true;
+
+      agx_block *entry = tb->cursor.block;
+      agx_block *hdr = agx_test_block(tb->shader);
+      agx_block *exit_blk = agx_test_block(tb->shader);
+      hdr->loop_header = true;
+      agx_block_add_successor(entry, hdr);
+      agx_block_add_successor(hdr, hdr);
+      agx_block_add_successor(hdr, exit_blk);
+
+      tb->cursor = agx_after_block(entry);
+      agx_index u0 = agx_mov(tb, agx_uniform(0, AGX_SIZE_32));
+      agx_index u1 = agx_mov(tb, agx_uniform(2, AGX_SIZE_32));
+      agx_index prod = agx_fmul(tb, u0, u1);
+      agx_index flr = agx_floor(tb, prod);
+      agx_index neg_flr = agx_mov(tb, agx_neg(flr));
+      agx_index frac = agx_fadd(tb, prod, neg_flr);
+      agx_index fma = agx_ffma(tb, frac, agx_uniform(4, AGX_SIZE_32),
+                               agx_uniform(6, AGX_SIZE_32));
+      agx_index tree_val = agx_fadd(tb, fma, agx_uniform(8, AGX_SIZE_32));
+
+      agx_index keep[7];
+      for (unsigned i = 0; i < 7; ++i)
+         keep[i] = agx_dfdx(tb, agx_uniform(10 + 2 * i, AGX_SIZE_32));
+
+      tb->cursor = agx_after_block(hdr);
+      agx_index spike[7];
+      for (unsigned i = 0; i < 7; ++i)
+         spike[i] = agx_dfdx(tb, agx_uniform(40 + 2 * i, AGX_SIZE_32));
+      for (unsigned i = 0; i < 7; ++i)
+         agx_unit_test(tb, spike[i]);
+      agx_unit_test(tb, tree_val);
+      for (unsigned i = 0; i < 7; ++i)
+         agx_unit_test(tb, keep[i]);
+
+      tb->cursor = agx_after_block(exit_blk);
+      agx_stop(tb);
+
+      agx_compute_liveness(tb->shader);
+      agx_spill(tb->shader, 36, false);
+      ASSERT_FALSE(tb->shader->ra_failed);
+
+      unsigned stores = 0, fills = 0;
+      agx_foreach_instr_global(tb->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+            stores++;
+         if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+            fills++;
+      }
+      if (agx3b) {
+         EXPECT_EQ(stores, 0u);
+         EXPECT_EQ(fills, 0u);
+      } else {
+         EXPECT_GE(stores, 1u);
+         EXPECT_GE(fills, 1u);
+      }
+      ralloc_free(tmem);
+   }
+}

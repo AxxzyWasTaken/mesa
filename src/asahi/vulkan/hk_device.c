@@ -260,7 +260,7 @@ internal_key_equal(const void *a_, const void *b_)
           a->stop == b->stop && memcmp(a->key, b->key, a->key_size) == 0;
 }
 
-static VkResult
+VkResult
 hk_init_internal_shaders(struct hk_internal_shaders *s)
 {
    s->ht = _mesa_hash_table_create(NULL, internal_key_hash, internal_key_equal);
@@ -271,7 +271,7 @@ hk_init_internal_shaders(struct hk_internal_shaders *s)
    return VK_SUCCESS;
 }
 
-static void
+void
 hk_destroy_internal_shaders(struct hk_device *dev,
                             struct hk_internal_shaders *s, bool part)
 {
