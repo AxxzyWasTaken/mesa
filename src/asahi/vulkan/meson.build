@@ -1162,6 +1162,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_reads_external_memory', executable('hk_reads_external_memory_test',
+    files('tests/test-hk-reads-external-memory.c'), hk_bvh_spv,
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_fake_minmax', executable('hk_fake_minmax_test',
     files('tests/test-hk-fake-minmax.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,

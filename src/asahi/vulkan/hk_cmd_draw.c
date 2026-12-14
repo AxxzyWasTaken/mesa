@@ -20908,16 +20908,26 @@ static inline void
 hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (!hk_sync_image_class(cmd) ||
-       (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch))
+   if (!hk_sync_image_class(cmd))
       return;
 
    const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   if (!hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
-       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-       gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
-       gfx->shaders[MESA_SHADER_MESH]) {
+   const bool pre_raster_complex =
+      !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
+      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+      gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
+      gfx->shaders[MESA_SHADER_MESH];
+
+   if (hk_ta_gfx_mem_gate_enabled() &&
+       (pre_raster_complex || hw_vs->info.reads_external_memory) &&
+       (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
+      hk_sync_vertex_mem(cmd, cs);
+
+   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch)
+      return;
+
+   if (pre_raster_complex) {
       hk_sync_vertex_images(cmd, cs);
       return;
    }

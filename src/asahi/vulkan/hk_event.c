@@ -573,6 +573,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
           !HK_PERF(dev, FULLCDMBARRIER)) {
          cmd->state.cs.cdm_barrier_pending = true;
          cmd->state.cs.cdm_barrier_full_needed = true;
+         cmd->state.cs.cdm_barrier_war_only = false;
       }
       hk_sync_pipeline_barrier_info(cmd, &pDependencyInfos[i],
                                     hk_sync_image_class(cmd));
