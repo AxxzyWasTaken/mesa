@@ -2152,6 +2152,12 @@ struct hk_compute_state {
     * (0x1ff, with USC/PBE/texture maintenance) rather than the pure compute
     * SSBO word (0x170). */
    bool cdm_barrier_full_needed;
+   /* True when every pending AGX2 barrier since the last launch is pure WAR /
+    * execution-only (zero write availability, zero read visibility), so even
+    * image-using compute launches need only the 0x170 execution drain without
+    * overwriting any already-emitted 0x1ff flush or clearing
+    * cdm_stream_has_images. */
+   bool cdm_barrier_war_only;
    /* True if any launch in the open CDM stream used images, textures, or
     * samplers (including bindless), so Vulkan 1.0 SHADER_READ/WRITE barriers
     * keep the default word. */
@@ -6085,6 +6091,17 @@ void *hk_cmd_buffer_emit_vdm_terminate(struct hk_cmd_buffer *cmd,
  * patch site (hk_cdm_note_alias_site()). */
 void hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
+/* Whether pure-WAR / execution-only intra-stream CDM barrier narrowing is
+ * enabled (HK_CDM_WAR_EXEC_ONLY, default true). */
+bool hk_cdm_war_exec_only_enabled(void);
+void hk_cdm_war_exec_only_set_for_test(int value);
+
+/* Whether a VkDependencyInfo requires a CDM cache writeback or invalidate
+ * (any write access in src, any read/host-write access in dst, QFOT, or
+ * metadata init). Pure WAR and execution-only barriers return false. */
+bool hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
+                                     const VkDependencyInfo *info);
+
 /* Record a non-native pipeline barrier against the open compute stream.
  * Returns true when the caller must end the open compute stream (non-AGX2
  * command streams such as G18G/HAL300, fullcdmbarrier, or an open graphics
@@ -6729,6 +6746,22 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (!hk_sync_image_class(cmd))
       return;
 
+   const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   const bool non_vs_pre_raster =
+      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+      gfx->shaders[MESA_SHADER_GEOMETRY] ||
+      gfx->shaders[MESA_SHADER_TASK] ||
+      gfx->shaders[MESA_SHADER_MESH];
+   const bool pre_raster_complex =
+      !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
+      non_vs_pre_raster;
+
+   if (hk_ta_gfx_mem_gate_enabled() &&
+       (pre_raster_complex || hw_vs->info.reads_external_memory) &&
+       (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
+      hk_sync_vertex_mem(cmd, cs);
+
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool pre_before = pre && hk_sync_before(pre, cs);
    const bool upgrade_pre_exec =
@@ -6739,7 +6772,6 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
 
    const bool tight = hk_ta_img_sync_tight_enabled();
-   const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    if (!hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled) {
       if (tight)
          hk_sync_vertex_exec(cmd, cs);
@@ -6748,12 +6780,6 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    }
 
-   const bool non_vs_pre_raster =
-      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-      gfx->shaders[MESA_SHADER_GEOMETRY] ||
-      gfx->shaders[MESA_SHADER_TASK] ||
-      gfx->shaders[MESA_SHADER_MESH];
    if (non_vs_pre_raster) {
       bool writes_mem = false;
       if (!hk_pre_raster_non_vs_image_sync(gfx, tight, &writes_mem))
@@ -7079,14 +7105,20 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    uint32_t usc = uploaded;
 
+   const bool non_compute_or_meta =
+      s->info.stage != MESA_SHADER_COMPUTE || cmd->in_meta;
    const bool uses_images =
-      s->info.reads_images || s->info.reads_texel_buffers ||
+      non_compute_or_meta || s->info.reads_images ||
+      s->info.reads_texel_buffers ||
       s->b.info.texture_state_count != 0 ||
       s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-      s->b.info.uses_txf || s->info.stage != MESA_SHADER_COMPUTE ||
-      cmd->in_meta;
-   if (uses_images)
+      s->b.info.uses_txf;
+   if (non_compute_or_meta) {
       cmd->state.cs.cdm_barrier_full_needed = true;
+      cmd->state.cs.cdm_barrier_war_only = false;
+   } else if (uses_images && !cmd->state.cs.cdm_barrier_war_only) {
+      cmd->state.cs.cdm_barrier_full_needed = true;
+   }
 
    hk_reserve_scratch(cmd, cs, s);
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);

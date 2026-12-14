@@ -52,15 +52,17 @@ extern "C" {
  * stipple mode and vertex shaders may carry a software vertex source.
  * AGX3 and classic move to 61 / 47 for independent Layer defaults.
  * AGX3, classic and AGX2 move to 62 / 48 / 43 when shaders carry per-class
- * image-view minLod candidate and emulated masks, and to 63 / 49 / 44 when
- * hk_shader_info tracks reads_texel_buffers separately from reads_images. */
-#define HK_AGX3_SHADER_BINARY_VERSION 63u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 49u
+ * image-view minLod candidate and emulated masks.
+ * AGX3, classic and AGX2 move to 63 / 49 / 44 when hk_shader_info carries
+ * reads_external_memory, and to 64 / 50 / 45 when hk_shader_info tracks
+ * reads_texel_buffers separately from reads_images. */
+#define HK_AGX3_SHADER_BINARY_VERSION 64u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 50u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
- * root prefix, the line stipple mode of twin sources, per-class minLod masks,
- * and reads_texel_buffers. */
-#define HK_AGX2_SHADER_BINARY_VERSION 44u
+ * root prefix, the line stipple mode of twin sources, per-class minLod
+ * masks, reads_external_memory, and reads_texel_buffers. */
+#define HK_AGX2_SHADER_BINARY_VERSION 45u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

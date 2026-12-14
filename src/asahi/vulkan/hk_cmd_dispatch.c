@@ -660,6 +660,7 @@ hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
    if (!cmd->used_cs) {
       cmd->state.cs.cdm_barrier_pending = false;
       cmd->state.cs.cdm_barrier_full_needed = false;
+      cmd->state.cs.cdm_barrier_war_only = false;
       cmd->state.cs.cdm_stream_has_images = false;
       return;
    }
@@ -1005,6 +1006,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (cmd->state.cs.cdm_barrier_pending) {
          cmd->state.cs.cdm_barrier_pending = false;
          cmd->state.cs.cdm_barrier_full_needed = false;
+         cmd->state.cs.cdm_barrier_war_only = false;
          barrier_pending = true;
       }
    }
@@ -1064,18 +1066,27 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
 
+   const bool host_barrier = hk_sync_dependency_has_host_access(dep);
    if (track) {
+      const bool war_exec_only =
+         hk_cdm_war_exec_only_enabled() && !host_barrier &&
+         !hk_dependency_needs_cache_flush(cmd, dep);
       if (!cmd->state.cs.cdm_barrier_pending) {
          cmd->state.cs.cdm_barrier_pending = true;
          cmd->state.cs.cdm_barrier_full_needed = false;
+         cmd->state.cs.cdm_barrier_war_only = war_exec_only;
+      } else {
+         cmd->state.cs.cdm_barrier_war_only &= war_exec_only;
       }
       if (gfx_open || !cmd->current_cs.cs ||
           cmd->current_cs.cs->stats.cmds == 0 ||
-          cmd->state.cs.cdm_stream_has_images ||
           (cmd->current_cs.cs->strong_flush_end &&
            cmd->current_cs.cs->current == cmd->current_cs.cs->strong_flush_end) ||
-          !hk_dependency_is_pure_compute_ssbo(dep)) {
+          (!war_exec_only &&
+           (cmd->state.cs.cdm_stream_has_images ||
+            !hk_dependency_is_pure_compute_ssbo(dep)))) {
          cmd->state.cs.cdm_barrier_full_needed = true;
+         cmd->state.cs.cdm_barrier_war_only = false;
       }
    }
 
@@ -1088,7 +1099,6 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
     * submit boundary; hk_sync_check_cs() still splits the stream if a later
     * dependency orders it after later work. */
    struct hk_cs *cs = cmd->current_cs.cs;
-   const bool host_barrier = hk_sync_dependency_has_host_access(dep);
    const bool full_cdm_barrier = HK_PERF(dev, FULLCDMBARRIER);
    if (cs_gen == AGX_CS_GENERATION_HAL300) {
       if (cs && cs->stats.cmds > 0 && (host_barrier || full_cdm_barrier)) {
@@ -1106,7 +1116,8 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
 }
 
 static void
-hk_cdm_narrow_trailing_barrier(struct hk_device *dev, struct hk_cs *cs)
+hk_cdm_narrow_trailing_barrier(struct hk_device *dev, struct hk_cs *cs,
+                               bool preserve_strong_flush)
 {
    assert(cs->type == HK_CS_CDM);
    assert(agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -1119,7 +1130,11 @@ hk_cdm_narrow_trailing_barrier(struct hk_device *dev, struct hk_cs *cs)
       HK_PERF(dev, FULLCDMBARRIER));
 
    if (cs->strong_flush_end && cs->current == cs->strong_flush_end) {
-      if (mask != dev->cdm_barrier_default_mask &&
+      /* Never downgrade an already-emitted full flush when narrowing a pure
+       * WAR barrier or when the stream already used images: the existing
+       * strong flush already orders execution and keeps prior flush semantics. */
+      if (!preserve_strong_flush &&
+          mask != dev->cdm_barrier_default_mask &&
           mask != AGX_CDM_BARRIER_FULL_WORD) {
          uint32_t *word = (uint32_t *)cs->current - 1;
          *word = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
@@ -1176,10 +1191,14 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
        cs->cmd->state.cs.cdm_barrier_pending) {
       const bool pure_ssbo =
          !cs->cmd->state.cs.cdm_barrier_full_needed && cs->stats.cmds > 0;
+      const bool preserve_strong =
+         cs->cmd->state.cs.cdm_barrier_war_only ||
+         cs->cmd->state.cs.cdm_stream_has_images;
       cs->cmd->state.cs.cdm_barrier_pending = false;
       cs->cmd->state.cs.cdm_barrier_full_needed = false;
+      cs->cmd->state.cs.cdm_barrier_war_only = false;
       if (pure_ssbo) {
-         hk_cdm_narrow_trailing_barrier(dev, cs);
+         hk_cdm_narrow_trailing_barrier(dev, cs, preserve_strong);
       } else {
          hk_ensure_cs_has_space(cs->cmd, cs, AGX_CDM_BARRIER_LENGTH);
          hk_cdm_cache_flush(dev, cs);
@@ -1216,12 +1235,17 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
+   const bool non_compute = info->stage != MESA_SHADER_COMPUTE;
    const bool uses_images =
-      info->stage != MESA_SHADER_COMPUTE || info->texture_state_count != 0 ||
+      non_compute || info->texture_state_count != 0 ||
       info->sampler_state_count != 0 || info->uses_sampler_heap ||
       info->uses_txf;
-   if (uses_images)
+   if (non_compute) {
       cs->cmd->state.cs.cdm_barrier_full_needed = true;
+      cs->cmd->state.cs.cdm_barrier_war_only = false;
+   } else if (uses_images && !cs->cmd->state.cs.cdm_barrier_war_only) {
+      cs->cmd->state.cs.cdm_barrier_full_needed = true;
+   }
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size,
                                info->stage == MESA_SHADER_COMPUTE);
    if (uses_images && cs == cs->cmd->current_cs.cs &&
@@ -8676,6 +8700,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    cmd->state.conditional.active = false;
 
    cmd->state.cs.cdm_barrier_full_needed = true;
+   cmd->state.cs.cdm_barrier_war_only = false;
    cmd->state.cs.cdm_stream_has_images = true;
    dispatch(cmd, grid);
 
@@ -8689,10 +8714,12 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
 
    const bool cdm_barrier_pending = cmd->state.cs.cdm_barrier_pending;
    const bool cdm_barrier_full_needed = cmd->state.cs.cdm_barrier_full_needed;
+   const bool cdm_barrier_war_only = cmd->state.cs.cdm_barrier_war_only;
    const bool cdm_stream_has_images = cmd->state.cs.cdm_stream_has_images;
    cmd->state.cs = saved;
    cmd->state.cs.cdm_barrier_pending = cdm_barrier_pending;
    cmd->state.cs.cdm_barrier_full_needed = cdm_barrier_full_needed;
+   cmd->state.cs.cdm_barrier_war_only = cdm_barrier_war_only;
    cmd->state.cs.cdm_stream_has_images = cdm_stream_has_images;
    cmd->g17p_cs_fast.valid = false;
    hk_root_mark_dirty(&cmd->state.cs.descriptors);

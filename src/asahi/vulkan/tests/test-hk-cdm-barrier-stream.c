@@ -2358,6 +2358,260 @@ test_cdm_stream_has_images_reset_after_full_flush(void)
    }
 }
 
+static void
+test_cdm_war_exec_only_narrowing(void)
+{
+   hk_cdm_war_exec_only_set_for_test(1);
+
+   struct hk_image plain_img = {0};
+   plain_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   plain_img.vk.usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+
+   const VkImageMemoryBarrier2 war_img = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&plain_img),
+   };
+   const VkDependencyInfo war_img_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &war_img,
+   };
+
+   const VkMemoryBarrier2 war_zero_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+   };
+   const VkDependencyInfo war_zero_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &war_zero_mb,
+   };
+
+   const VkMemoryBarrier2 raw_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo raw_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &raw_mb,
+   };
+
+   const VkMemoryBarrier2 waw_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+   };
+   const VkDependencyInfo waw_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &waw_mb,
+   };
+
+   const VkMemoryBarrier2 vis_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo vis_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &vis_mb,
+   };
+
+   /* 1. AGX3 (G17P & M5 G17G): pure-WAR with cdm_stream_has_images == true
+    *    keeps weak ordering record, preserves cdm_stream_has_images and
+    *    existing strong_flush_end, while subsequent RAW/WAW flushes and
+    *    HK_CDM_WAR_EXEC_ONLY=0 restores full flags=5 flush. */
+   const struct {
+      enum agx_chip chip;
+      unsigned gen;
+   } agx3_chips[] = {
+      {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G17G, 17},
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(agx3_chips); ++ci) {
+      struct fixture f;
+      fixture_init(&f, agx3_chips[ci].chip, agx3_chips[ci].gen, 0);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      f.dev.dev.params.num_clusters_total = 2;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      /* Positive: pure WAR preserves cdm_stream_has_images and skips flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      hk_CmdPipelineBarrier2(cb, &war_img_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.app_dispatch_end == NULL);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+
+      /* Subsequent RAW barrier MUST still see cdm_stream_has_images and flush. */
+      hk_CmdPipelineBarrier2(cb, &raw_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+      /* Pure 0 -> SHADER_WRITE WAR also skips flush and preserves images. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      hk_CmdPipelineBarrier2(cb, &war_zero_dep);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+
+      /* Subsequent WAW barrier MUST flush. */
+      hk_CmdPipelineBarrier2(cb, &waw_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 1);
+
+      /* Already-emitted strong_flush_end is preserved across pure WAR. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 1);
+      hk_CmdPipelineBarrier2(cb, &war_img_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 1);
+
+      /* Escape hatch HK_CDM_WAR_EXEC_ONLY=0 forces flags=5 flush on WAR. */
+      hk_cdm_war_exec_only_set_for_test(0);
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      hk_CmdPipelineBarrier2(cb, &war_img_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 1);
+      hk_cdm_war_exec_only_set_for_test(1);
+
+      /* FULLCDMBARRIER also forces flags=5 flush on WAR. */
+      f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
+      agx3_reset_cs_with_weak_barrier(&f);
+      hk_CmdPipelineBarrier2(cb, &war_img_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.stats.flushes == 1);
+      f.dev.perftest &= ~HK_PERF_FULLCDMBARRIER;
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+
+   /* 2. AGX2 (G14X): pure-WAR narrows to 0x170 even with image launches,
+    *    preserves cdm_stream_has_images and existing strong_flush_end, while
+    *    RAW/WAW/visibility/merged barriers and HK_CDM_WAR_EXEC_ONLY=0 keep 0x1ff. */
+   {
+      struct fixture f;
+      struct agx_shader_info img = make_compute_shader_info(true);
+
+      /* Positive: image launch -> pure WAR image barrier -> image launch emits
+       * 0x170, preserves cdm_stream_has_images, and RAW afterwards emits 0x1ff. */
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      emit_launch(&f, &img);
+      void *after_l1 = f.cs.current;
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_img_dep));
+      assert(f.cmd.state.cs.cdm_barrier_pending);
+      assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+      assert(f.cmd.state.cs.cdm_barrier_war_only);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+
+      emit_launch(&f, &img);
+      assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+
+      void *after_l2 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &raw_dep));
+      assert(f.cmd.state.cs.cdm_barrier_full_needed);
+      assert(!f.cmd.state.cs.cdm_barrier_war_only);
+      emit_launch(&f, &img);
+      assert(*(uint32_t *)after_l2 == barrier_record(0x1ffu));
+
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(*((uint32_t *)f.cs.current - 1) == barrier_record(0x1ffu));
+      fixture_fini(&f);
+
+      /* Positive: 0 -> SHADER_WRITE WAR narrows to 0x170 on image stream. */
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      emit_launch(&f, &img);
+      after_l1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_zero_dep));
+      emit_launch(&f, &img);
+      assert(*(uint32_t *)after_l1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+      fixture_fini(&f);
+
+      /* Negative: WAW, visibility-only, and WAR+RAW merged keep 0x1ff. */
+      const VkDependencyInfo *agx2_full[] = {&raw_dep, &waw_dep, &vis_dep};
+      for (unsigned i = 0; i < ARRAY_SIZE(agx2_full); ++i) {
+         fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+         emit_launch(&f, &img);
+         after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, agx2_full[i]));
+         assert(f.cmd.state.cs.cdm_barrier_full_needed);
+         emit_launch(&f, &img);
+         assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
+         fixture_fini(&f);
+      }
+
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      emit_launch(&f, &img);
+      after_l1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_img_dep));
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &raw_dep));
+      assert(f.cmd.state.cs.cdm_barrier_full_needed);
+      assert(!f.cmd.state.cs.cdm_barrier_war_only);
+      emit_launch(&f, &img);
+      assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
+      fixture_fini(&f);
+
+      /* Preservation: already-emitted strong_flush_end (0x1ff) is NEVER
+       * downgraded to 0x170 by a following pure-WAR barrier. */
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      uint32_t *pre_b = emit_precomp_launch(&f);
+      assert(*pre_b == barrier_record(0x1ffu));
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_img_dep));
+      emit_launch(&f, &img);
+      assert(*pre_b == barrier_record(0x1ffu));
+      fixture_fini(&f);
+
+      /* Escape hatch HK_CDM_WAR_EXEC_ONLY=0 restores 0x1ff on AGX2 WAR. */
+      hk_cdm_war_exec_only_set_for_test(0);
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      emit_launch(&f, &img);
+      after_l1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &war_img_dep));
+      assert(f.cmd.state.cs.cdm_barrier_full_needed);
+      emit_launch(&f, &img);
+      assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
+      fixture_fini(&f);
+      hk_cdm_war_exec_only_set_for_test(-1);
+   }
+}
+
+
 int
 main(void)
 {
@@ -2381,6 +2635,7 @@ main(void)
    test_agx3_defer_xfer_visibility_flush();
    test_g17p_indirect_ssbo_weak_barrier();
    test_cdm_stream_has_images_reset_after_full_flush();
+   test_cdm_war_exec_only_narrowing();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }
