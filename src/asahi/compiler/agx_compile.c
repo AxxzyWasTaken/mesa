@@ -15950,6 +15950,17 @@ pre_preamble:
       if (sizes[2] == 0)
          sizes[2]++;
 
+      bool umm_prog = false;
+      NIR_PASS(umm_prog, nir, agx_nir_opt_uniform_matmul);
+      if (umm_prog) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble_capped, sizes,
                byte_indices || m5, m5, g18_scans,
                dma_key ? dma_key->max_preamble_uniforms : 0,
