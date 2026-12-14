@@ -2712,6 +2712,15 @@ if with_tests
       '-Wl,--wrap=util_flush_range_no_fence',
       '-Wl,--wrap=util_post_flush_fence']),
     timeout : 30, suite : ['asahi'])
+  test('hk_g16g_ts_carrier', executable('hk_g16g_ts_carrier_test',
+    files('tests/test-hk-g16g-ts-carrier.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_compiler],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
+    timeout : 30, suite : ['asahi'])
   test('hk_g17p_bind_tail_link', executable('hk_g17p_bind_tail_link_test',
     files('tests/test-hk-g17p-bind-tail-link.c'),
     hk_entrypoints[0],

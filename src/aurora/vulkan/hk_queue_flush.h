@@ -20,6 +20,54 @@
 #include "util/u_dynarray.h"
 #include "hk_cs_root_size.h"
 
+/* Layout inside the AIL_PAGESIZE (16 KiB) AGX_BO_EXEC | AGX_BO_LOW_VA BO for
+ * a launch-backed queue timestamp carrier (G16G):
+ *   [0x0000 .. 0x0030)  48B CDM stream (40B 1-thread launch + 4B strong
+ *                       barrier + 4B terminate)
+ *   [0x0030 .. 0x0830)  HK_CS_SPACE_PADDING (2048B) zeroed read-ahead padding
+ *   [0x0900 .. 0x3900)  64B-aligned Ioto compute state-loader program
+ *   [0x3900 .. 0x3c00)  Uniform args for LIBAGX_WRITE_U32 (+ optional printf)
+ *   [0x3c00 .. 0x3c10)  16B scratch target on its own cache line
+ */
+#define HK_TS_CARRIER_LAUNCH_IOTO_OFF    0x0900u
+#define HK_TS_CARRIER_LAUNCH_ARGS_OFF    0x3900u
+#define HK_TS_CARRIER_LAUNCH_SCRATCH_OFF 0x3c00u
+
+/* Whether queue->ts_carrier_bo uses a 1-thread dummy compute launch instead of
+ * a shader-less [barrier, terminate] stream.
+ *
+ * Chips with AGX_RECORD_CDM_BARRIER_ONLY_COMMAND (G17P and M5) complete a
+ * barrier-only CDM stream and keep that exact 8-byte path unchanged. G16G
+ * (HAL200 native AGX3 without AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) hangs
+ * compute pipe 0 on a shader-less stream, so its queue timestamp carrier holds
+ * a self-contained 1-thread LIBAGX_WRITE_U32 launch to an internal scratch
+ * slot inside the BO, followed by the strong barrier and terminate. */
+static inline bool
+hk_ts_carrier_uses_launch(enum agx_chip chip)
+{
+   return !agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+          agx_chip_native_hal200(chip);
+}
+
+/* Whether queue->ts_carrier_bo can be constructed and executed on this chip. */
+static inline bool
+hk_ts_carrier_supported(enum agx_chip chip)
+{
+   return agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) ||
+          hk_ts_carrier_uses_launch(chip);
+}
+
+/* Byte length of the CDM control stream written at offset 0 of
+ * queue->ts_carrier_bo (excluding HK_CS_SPACE_PADDING). */
+static inline size_t
+hk_ts_carrier_stream_len(enum agx_chip chip)
+{
+   return hk_ts_carrier_uses_launch(chip)
+             ? (AGX3_CDM_LAUNCH_SIZE + AGX3_CDM_BARRIER_SIZE +
+                AGX3_CDM_STREAM_TERMINATE_SIZE)
+             : (AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE);
+}
+
 /* Writes a stream of one record and the terminator at the start of its
  * storage, a BO the queue keeps. The hardware reads past the end of a stream,
  * which is why every stream keeps HK_CS_SPACE_PADDING bytes after it

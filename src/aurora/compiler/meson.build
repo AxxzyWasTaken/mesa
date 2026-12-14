@@ -39,6 +39,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_top2_min.c',
   'agx_nir_opt_factor_loop_mac.c',
   'agx_nir_opt_uniform_affine_bcsel.c',
+  'agx_nir_opt_affine_iv_sr.c',
   'agx_nir_opt_uniform_matmul.c',
   'agx_nir_opt_loop_accumulators.c',
   'agx_nir_opt_guard_alu.c',
@@ -940,6 +941,7 @@ if with_tests
          'test/test-g17p-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
          'test/test-uniform-affine-bcsel.cpp',
+         'test/test-affine-iv-sr.cpp',
          'test/test-nir-loop-accumulators.cpp',
          'test/test-guard-alu.cpp',
          'test/test-ra-early-kill.cpp',
@@ -1399,19 +1401,6 @@ if with_tests
   )
 
   test(
-    'agx_nir_subsume_dom_ubo_bounds',
-    executable(
-      'agx_nir_subsume_dom_ubo_bounds_test',
-      files('test/test-opt-subsume-uniform-bounds.c'),
-      c_args : [c_msvc_compat_args, no_override_init_args],
-      gnu_symbol_visibility : 'hidden',
-      dependencies : [idep_nir, idep_mesautil],
-      link_with : [libasahi_compiler],
-    ),
-    suite : ['asahi'],
-  )
-
-  test(
     'agx_nir_opt_tail_merge_if',
     executable(
       'agx_nir_opt_tail_merge_if_test',
@@ -1419,6 +1408,19 @@ if with_tests
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_vtn, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_subsume_dom_ubo_bounds',
+    executable(
+      'agx_nir_subsume_dom_ubo_bounds_test',
+      files('test/test-opt-subsume-uniform-bounds.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],

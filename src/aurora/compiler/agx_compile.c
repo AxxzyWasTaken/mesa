@@ -15989,6 +15989,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
+
+      if (has_loops) {
+         bool iv_sr = false;
+         NIR_PASS(iv_sr, nir, agx_nir_opt_affine_iv_sr);
+         if (iv_sr) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
    }
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
@@ -28010,10 +28023,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 }
 
 static bool
-agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
-                    struct agx_shader_part *out, bool post_opt_progress,
-                    bool uses_scs, bool opt_select_shifted_half,
-                    bool *cprog_rejected)
+agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
+                         struct agx_shader_part *out, bool post_opt_progress,
+                         bool uses_scs, bool opt_select_shifted_half,
+                         bool *cprog_rejected, bool aggressive_frag_sink)
 {
    struct util_dynarray binary = UTIL_DYNARRAY_INIT;
    struct agx_shader_info *info = &out->info;
@@ -28021,6 +28034,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
    const bool form_preamble = !key->secondary && !key->no_preamble;
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
    const bool is_agx3 = is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+
    /* Late NIR cleanup can remove main-program uses of values exported by
     * preamble extraction. Preserve their SSA uses inside the CProg, while
     * dropping writes to general uniform slots nobody reads anymore.
@@ -28188,8 +28202,8 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
              (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
               nir->info.stage == MESA_SHADER_FRAGMENT)) {
             bool sunk = false;
-            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_for_encoding,
-                     key->dev.encoding);
+            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_ex,
+                     key->dev.encoding, aggressive_frag_sink);
             if (sunk) {
                post_opt_progress = true;
                NIR_PASS(_, nir, nir_opt_dce);
@@ -28943,6 +28957,70 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
    out->binary = binary.data;
    info->binary_size = binary.size;
    return true;
+}
+
+static bool
+agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
+                    struct agx_shader_part *out, bool post_opt_progress,
+                    bool uses_scs, bool opt_select_shifted_half,
+                    bool *cprog_rejected)
+{
+   /* Run normal baseline compile first so non-spilling fragment shaders and
+    * all other stages are completely untouched. If an AGX3C (!emit_agx3d)
+    * fragment shader with a loop still spills, retry with aggressive recursive
+    * dom-tree loop sinking (txf/txl + fragment sysvals + Pass C) and accept
+    * only when occupancy strictly improves or spills/scratch strictly drop
+    * without losing occupancy. */
+   const bool can_retry_frag_sink =
+      nir->info.stage == MESA_SHADER_FRAGMENT &&
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !key->dev.emit_agx3d && agx_nir_has_loop(nir);
+   nir_shader *retry_nir = NULL;
+   struct agx_shader_part saved_out;
+   struct agx_shader_key saved_key;
+   if (can_retry_frag_sink) {
+      retry_nir = nir_shader_clone(NULL, nir);
+      retry_nir->options = nir->options;
+      saved_out = *out;
+      saved_key = *key;
+   }
+
+   bool ok = agx_compile_backend_once(nir, key, out, post_opt_progress,
+                                      uses_scs, opt_select_shifted_half,
+                                      cprog_rejected, false);
+   if (retry_nir && ok && (!cprog_rejected || !*cprog_rejected) &&
+       (agx_spill_ops(&out->info.stats) > 0 || out->info.scratch_size > 0)) {
+      struct agx_shader_part retry_out = saved_out;
+      struct agx_shader_key retry_key = saved_key;
+      const bool retry_ok = agx_compile_backend_once(
+         retry_nir, &retry_key, &retry_out, post_opt_progress, uses_scs,
+         opt_select_shifted_half, NULL, true);
+      if (retry_ok) {
+         const unsigned base_occ =
+            agx_occupancy_for_register_count(out->info.nr_gprs).max_threads;
+         const unsigned retry_occ =
+            agx_occupancy_for_register_count(retry_out.info.nr_gprs).max_threads;
+         const unsigned base_spills = agx_spill_ops(&out->info.stats);
+         const unsigned retry_spills = agx_spill_ops(&retry_out.info.stats);
+         const unsigned base_scratch = out->info.scratch_size;
+         const unsigned retry_scratch = retry_out.info.scratch_size;
+         if (retry_occ > base_occ ||
+             (retry_occ >= base_occ &&
+              (retry_spills < base_spills ||
+               (retry_spills == base_spills &&
+                retry_scratch < base_scratch)))) {
+            free(out->binary);
+            *out = retry_out;
+            *key = retry_key;
+            nir_shader_replace(nir, retry_nir);
+            return true;
+         }
+      }
+      if (retry_out.binary && retry_out.binary != out->binary)
+         free(retry_out.binary);
+   }
+   ralloc_free(retry_nir);
+   return ok;
 }
 
 /* When a narrower (or un-unrolled) AGX3B compile uses the same nr_gprs as the

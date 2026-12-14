@@ -2380,12 +2380,14 @@ cutset_prune_redundant_leaves(const struct licm_estimate *est,
 }
 
 /* Extract the backward closure of the first `max_sfus` SFU instructions in
- * `comp_set` (plus their direct scalar finish ops whose inputs stay inside the
- * slice, like vector-normalize muls/bcsels), then prune redundant leaves. */
+ * `comp_set` (plus, unless `bare`, their direct scalar finish ops whose inputs
+ * stay inside the slice, like vector-normalize muls/bcsels), then prune
+ * redundant leaves. */
 static bool
 cutset_build_sfu_prefix(const struct licm_estimate *est, nir_instr *const *carr,
                         const int *cand_idx, const bool *comp_set,
-                        unsigned nr_cands, unsigned max_sfus, bool *out_set)
+                        unsigned nr_cands, unsigned max_sfus, bool bare,
+                        bool *out_set)
 {
    memset(out_set, 0, nr_cands * sizeof(bool));
    unsigned sfu_seen = 0;
@@ -2421,7 +2423,7 @@ cutset_build_sfu_prefix(const struct licm_estimate *est, nir_instr *const *carr,
    /* Include direct consumers after `last_sfu` (e.g. normalize multiplies /
     * guarded bcsels) up to the next SFU, if all their in-component operands are
     * already in `out_set`. */
-   for (unsigned j = last_sfu + 1; j < nr_cands; ++j) {
+   for (unsigned j = last_sfu + 1; !bare && j < nr_cands; ++j) {
       if (!comp_set[j] || carr[j]->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(carr[j]);
@@ -2476,6 +2478,13 @@ cutset_is_eligible(const struct cutset_metrics *m)
          return false;
       return m->escaping_scalars <= 6 && m->net_halves <= 12;
    }
+
+   /* A direct-body / exit-dominating SFU cut-set that adds no live-through
+    * halves (e.g. the lone rsqrt of a normalize whose inputs and outputs stay
+    * live in the loop anyway) removes a transcendental from every iteration
+    * at no register cost, however few other ops it carries. */
+   if (m->sfu_ops >= 1 && m->const_loads == 0 && m->net_halves <= 0)
+      return true;
 
    /* Direct-body / exit-dominating cut-sets:
     * - Pure 0-SFU, 0-load ALU must stay pressure-neutral (net_halves <= 0)
@@ -2820,7 +2829,7 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
             for (unsigned k = 2; k >= 1; --k) {
                bool *sub = rzalloc_array(mem_ctx, bool, nr_cands);
                if (cutset_build_sfu_prefix(&est, carr, cand_idx, comp_set,
-                                           nr_cands, k, sub)) {
+                                           nr_cands, k, false, sub)) {
                   struct cutset_metrics sm;
                   cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond,
                                   sub, nr_cands, &sm, mem_ctx);
@@ -2841,7 +2850,7 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
          for (unsigned k = 2; k >= 1; --k) {
             bool *sub = rzalloc_array(mem_ctx, bool, nr_cands);
             if (cutset_build_sfu_prefix(&est, carr, cand_idx, comp_set,
-                                        nr_cands, k, sub)) {
+                                        nr_cands, k, false, sub)) {
                struct cutset_metrics sm;
                cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond,
                                sub, nr_cands, &sm, mem_ctx);
@@ -2859,6 +2868,37 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
                   }
                }
             }
+         }
+      }
+
+      /* If neither the component nor its SFU prefixes are pressure-neutral,
+       * fall back to the bare backward closure of its first SFU(s), without
+       * their finish ops. That closure often replaces one live-through input
+       * with one live-through result (net_halves <= 0) when the finish ops'
+       * other operands are live in the loop anyway, e.g. the rsqrt of an
+       * outer-loop normalize whose dot product was already hoisted. */
+      if (!prop.in_set ||
+          (prop.metrics.net_halves > 0 &&
+           (!prop.has_fallback || prop.fallback_metrics.net_halves > 0))) {
+         for (unsigned k = 1; k <= 2; ++k) {
+            bool *sub = rzalloc_array(mem_ctx, bool, nr_cands);
+            if (!cutset_build_sfu_prefix(&est, carr, cand_idx, comp_set,
+                                         nr_cands, k, true, sub))
+               break;
+            struct cutset_metrics sm;
+            cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond, sub,
+                            nr_cands, &sm, mem_ctx);
+            if (sm.net_halves > 0 || !cutset_is_eligible(&sm))
+               continue;
+            if (!prop.in_set) {
+               prop.in_set = sub;
+               prop.metrics = sm;
+            } else {
+               prop.fallback_set = sub;
+               prop.fallback_metrics = sm;
+               prop.has_fallback = true;
+            }
+            break;
          }
       }
 
