@@ -2769,7 +2769,10 @@ hk_sync_host_flush(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 
    struct hk_cs *cs = cmd->current_cs.cs;
    if (cs && cs->stats.cmds && !cmd->sync.pin_cs &&
-       !cmd->sync.brl_transition_active) {
+       !cmd->sync.brl_transition_active &&
+       cs->sync.kind != HK_SYNC_QRESET &&
+       cs->ts_qresets.size == 0 &&
+       cs->host_qcopies.size == 0) {
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
       hk_sync_src_dep(cmd, kinds, cs, dep);
 
@@ -2787,6 +2790,7 @@ hk_sync_host_flush(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 
       if (after) {
          hk_sync_stream_wait(cs, dep);
+         cs->has_host_flush = true;
          return cs;
       }
    }

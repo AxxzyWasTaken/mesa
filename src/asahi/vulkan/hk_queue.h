@@ -157,6 +157,17 @@ struct hk_queue {
        * proven pure device-internal GPU-submitted; 0 once complete. */
       uint64_t external_wait_point;
 
+      /* Dedicated timeline syncobj holding copies of materialized external
+       * wait fences from non-empty submissions (created only when
+       * dev->host_qreset_enabled), so host-side timestamp reset checks observe
+       * external wait completion without waiting for the entire GPU submission
+       * to retire. ext_wait_covered_point records the queue timeline_value
+       * whose external waits are covered by ext_wait_pending_point. */
+      uint32_t ext_wait_syncobj;
+      uint64_t ext_wait_value;
+      uint64_t ext_wait_pending_point;
+      uint64_t ext_wait_covered_point;
+
       /* Latest timeline point of a submission carrying commands on each
        * subqueue (VDM / CDM), cleared to 0 once observed complete. Used so a
        * leading TOP_OF_PIPE timestamp on one subqueue takes the ordered
@@ -496,6 +507,18 @@ hk_queue_host_qcopy_supported(const struct agx_device *dev,
           !(dev->debug & AGX_DBG_SYNC) && agx_chip_native_agx3(dev->chip);
 }
 
+/* Whether a device may elide pure VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool
+ * command buffers and control streams on the host (controlled by
+ * HK_HOST_QRESET, default enabled on NO_QUERY_ACCESS devices). */
+static inline bool
+hk_queue_host_qreset_supported(const struct agx_device *dev,
+                               bool host_qreset_enabled)
+{
+   return host_qreset_enabled && !dev->is_virtio &&
+          !(dev->debug & AGX_DBG_TRACE) &&
+          (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
+}
+
 struct hk_host_qcopy_op;
 struct hk_host_ts_alias_op;
 struct hk_ts_query_reset;
@@ -599,6 +622,24 @@ VkResult hk_queue_try_host_reset_submit(struct hk_device *dev,
                                         struct vk_queue_submit *submit,
                                         unsigned *elided_prefix,
                                         bool *untouched);
+
+unsigned hk_host_qreset_select_streams(struct hk_cmd_buffer *const *cmds,
+                                       unsigned count, bool *strip_mask,
+                                       unsigned stream_count,
+                                       unsigned *reset_count_out,
+                                       unsigned *same_submit_fb_out);
+
+bool hk_queue_has_pending_external_wait(struct hk_device *dev,
+                                        struct hk_queue *queue);
+bool hk_queue_has_pending_external_wait_for_qreset(struct hk_device *dev,
+                                                   struct hk_queue *queue);
+bool hk_queue_track_external_waits(struct hk_device *dev,
+                                   struct hk_queue *queue,
+                                   const struct vk_queue_submit *submit,
+                                   uint64_t *ext_wait_new_point_out);
+void hk_queue_note_external_wait_submit(struct hk_queue *queue,
+                                        bool ext_wait_tracked,
+                                        uint64_t ext_wait_new_point);
 
 uint32_t hk_queue_independent_budget(struct hk_device *dev);
 

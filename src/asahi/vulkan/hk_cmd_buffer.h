@@ -396,6 +396,11 @@ struct hk_root_descriptor_table {
    /* Device-private overflow spinlock table for 64-bit shared atomics when
     * user shared memory leaves < 4 B below the 32 KiB threadgroup limit. */
    uint64_t shared_atomic64_locks;
+
+   /* Host-evaluated fragment uniforms (hk_linked_shader::g16_host),
+    * published to uniform halves [0, 2 * n_out). Must stay the last field
+    * (asserted below), so no earlier offset depends on it. */
+   uint32_t g16_host_unif[HK_G16_HOST_MAX_OUT];
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --
@@ -409,6 +414,19 @@ static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
 /* helper macro for computing root descriptor byte offsets */
 #define hk_root_descriptor_offset(member)                                      \
    offsetof(struct hk_root_descriptor_table, member)
+
+/* g16_host_unif follows every other field, so the push constants, dynamic
+ * buffers, printf address and the rest of the shared tail keep the offsets
+ * they have without it, on every chip; only the size of the table grows. */
+static_assert(hk_root_descriptor_offset(g16_host_unif) ==
+                 hk_root_descriptor_offset(shared_atomic64_locks) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->shared_atomic64_locks),
+              "g16_host_unif must directly follow the last shared root field");
+static_assert(sizeof(struct hk_root_descriptor_table) <
+                 hk_root_descriptor_offset(g16_host_unif) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->g16_host_unif) +
+                    8,
+              "g16_host_unif must be the last root field");
 
 /* Counts only these CPU upload paths, enabled by ASAHI_MESA_DEBUG=perf. */
 struct hk_upload_stats {
@@ -2705,6 +2723,14 @@ struct hk_cs {
     * not be recorded in qcopy_dst_writes. */
    bool qcopy_dst_write_untracked;
 
+   /* Set if appending to ts_qresets hit OOM, disqualifying stream-level host
+    * timestamp reset elision for this control stream. */
+   bool ts_qreset_overflow;
+
+   /* Set if hk_sync_host_flush() absorbed a GPU->HOST visibility flush into
+    * this control stream, disqualifying host-side stream stripping/elision. */
+   bool has_host_flush;
+
    /* Query words in kernel-bound timestamp buffers this stream reads or
     * writes (struct hk_query_access_range, stored in query_access_ranges at
     * the tail): copies, resets, availability stores, acceleration-structure
@@ -2954,6 +2980,10 @@ struct hk_cs {
     * for eligible TIMESTAMP copies into private host-coherent TRANSFER_DST
     * buffers. */
    struct util_dynarray host_qcopies;
+   /* Host-CPU timestamp query reset descriptors (struct hk_ts_query_reset)
+    * recorded for VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool calls in this
+    * CDM stream (unlimited count; zero allocation on non-reset streams). */
+   struct util_dynarray ts_qresets;
    /* Overflow host-published end-timestamp aliases (struct agx_timestamp_req)
     * beyond timestamp.end_aliases_inline[]. */
    struct util_dynarray timestamp_end_aliases;
@@ -3149,7 +3179,7 @@ static inline bool
 hk_cs_has_only_host_qcopies(const struct hk_cs *cs)
 {
    if (!cs || cs->type != HK_CS_CDM || !cs->query_access ||
-       cs->query_reset_pending || cs->stats.calls != 0 ||
+       cs->query_reset_pending || cs->has_host_flush || cs->stats.calls != 0 ||
        cs->stats.cmds == 0 ||
        cs->stats.query_copy_dispatches != cs->stats.cmds ||
        cs->timestamp.start.handle || cs->timestamp.end.handle ||
@@ -3701,6 +3731,20 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          memcpy(dst, b->host_qcopies.data, b->host_qcopies.size);
       else
          util_dynarray_clear(&a->host_qcopies);
+   }
+   a->ts_qreset_overflow |= b->ts_qreset_overflow;
+   a->has_host_flush |= b->has_host_flush;
+   if (b->ts_qresets.size) {
+      if (!a->ts_qresets.data)
+         a->ts_qresets = UTIL_DYNARRAY_INIT;
+      void *dst = util_dynarray_grow_bytes(&a->ts_qresets, 1,
+                                           b->ts_qresets.size);
+      if (dst)
+         memcpy(dst, b->ts_qresets.data, b->ts_qresets.size);
+      else {
+         util_dynarray_clear(&a->ts_qresets);
+         a->ts_qreset_overflow = true;
+      }
    }
    a->qcopy_dst_write_untracked |= b->qcopy_dst_write_untracked;
    if (b->qcopy_dst_writes.size && !a->qcopy_dst_write_untracked) {
@@ -4333,7 +4377,7 @@ struct hk_cmd_buffer {
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
     * resets and no in-flight GPU work overlaps them. */
-#define HK_CMD_TS_QRESET_INLINE 8u
+#define HK_CMD_TS_QRESET_INLINE 16u
    struct hk_ts_query_reset ts_qreset_inline[HK_CMD_TS_QRESET_INLINE];
    uint8_t ts_qreset_inline_count;
    bool ts_qreset_overflow;
@@ -5219,6 +5263,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->oq_stamps = UTIL_DYNARRAY_INIT;
       cs->query_access_ranges = UTIL_DYNARRAY_INIT;
       cs->host_qcopies = UTIL_DYNARRAY_INIT;
+      cs->ts_qresets = UTIL_DYNARRAY_INIT;
       cs->timestamp_end_aliases = UTIL_DYNARRAY_INIT;
       cs->qcopy_dst_writes = UTIL_DYNARRAY_INIT;
       cs->pending_indirect = UTIL_DYNARRAY_INIT;
@@ -5707,6 +5752,13 @@ hk_gfx_root_descriptor_size(const struct hk_cmd_buffer *cmd)
 {
    const size_t full = sizeof(struct hk_root_descriptor_table);
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   /* A G16G fragment program with host-evaluated uniforms reads them from
+    * g16_host_unif, the last root field, through a uniform range that the
+    * NIR root-size scan does not see. */
+   const struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
+   if (linked_fs && linked_fs->g16_host.n_out)
+      return full;
    if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
@@ -5853,6 +5905,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
    util_dynarray_fini(&cs->host_qcopies);
+   util_dynarray_fini(&cs->ts_qresets);
    util_dynarray_fini(&cs->timestamp_end_aliases);
    util_dynarray_fini(&cs->qcopy_dst_writes);
    util_dynarray_fini(&cs->pending_indirect);
@@ -5900,6 +5953,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
    hk_cs_recycle_dynarray(&cs->host_qcopies);
+   hk_cs_recycle_dynarray(&cs->ts_qresets);
    hk_cs_recycle_dynarray(&cs->timestamp_end_aliases);
    hk_cs_recycle_dynarray(&cs->qcopy_dst_writes);
    hk_cs_recycle_dynarray(&cs->pending_indirect);

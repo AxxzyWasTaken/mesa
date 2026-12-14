@@ -43,6 +43,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_native_vertex_template.h"
 #include "hk_frame_anatomy.h"
+#include "hk_g16_host_use.h"
 #include "asahi/lib/agx_vdm_mesh_core.h"
 #include "asahi/lib/agx_chip_caps.h"
 #include "hk_descriptor_set.h"
@@ -10374,16 +10375,36 @@ hk_part_disk_get(struct hk_device *dev, const cache_key disk_key, void *mem_ctx)
    return part;
 }
 
+/* A monolithic fragment program with host evaluation is stored with its
+ * hk_g16_host_prog after the binary (hk_mono_part_from_blob()). The copy is
+ * rebuilt field by field so no padding byte reaches the cache. */
 static void
 hk_part_disk_put(struct hk_device *dev, const cache_key disk_key,
-                 const struct agx_shader_part *part)
+                 const struct agx_shader_part *part,
+                 const struct hk_g16_host_prog *host)
 {
-   const size_t size = sizeof(part->info) + part->info.binary_size;
+   const size_t part_size = sizeof(part->info) + part->info.binary_size;
+   const size_t size = part_size + (host ? sizeof(*host) : 0);
    uint8_t *data = malloc(size);
    if (!data)
       return;
    memcpy(data, &part->info, sizeof(part->info));
    memcpy(data + sizeof(part->info), part->binary, part->info.binary_size);
+   if (host) {
+      struct hk_g16_host_prog h;
+      memset(&h, 0, sizeof(h));
+      h.n_ops = host->n_ops;
+      h.n_out = host->n_out;
+      memcpy(h.out, host->out, sizeof(h.out));
+      for (unsigned i = 0; i < host->n_ops; ++i) {
+         h.ops[i].opcode = host->ops[i].opcode;
+         for (unsigned j = 0; j < ARRAY_SIZE(h.ops[i].src); ++j) {
+            h.ops[i].src[j].kind = host->ops[i].src[j].kind;
+            h.ops[i].src[j].value = host->ops[i].src[j].value;
+         }
+      }
+      memcpy(data + part_size, &h, sizeof(h));
+   }
    disk_cache_put(dev->vk.physical->disk_cache, disk_key, data, size, NULL);
    free(data);
 }
@@ -10573,7 +10594,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
    }
 
    if (disk)
-      hk_part_disk_put(dev, disk_key, part);
+      hk_part_disk_put(dev, disk_key, part, NULL);
    return part;
 }
 
@@ -11280,8 +11301,8 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
    if (partitions)
       memcpy(parts, partitions, sizeof(parts));
 
-   /* Bumped when the admission changes: refusals are cached as well. */
-   const char magic[8] = "hkmonoA";
+   /* Host-uniform metadata follows a cached shader part. */
+   const char magic[8] = "hkmonoC";
    const uint8_t preopt_flag =
       (shader->g17p_mono_preoptimized ? 1 : 0) |
       (hk_early_zs_allow_mem() ? 2 : 0);
@@ -11317,10 +11338,293 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
    return true;
 }
 
+static bool
+hk_g16_host_eval_allowed(const struct hk_device *dev,
+                         const struct agx_fs_epilog_key *ekey)
+{
+   /* Only worth it where no constant program takes uniform-only work. Run on
+    * G16G hardware only. */
+   const enum agx_chip chip = dev->dev.chip;
+   if (!agx_chip_native_agx3(chip) || agx_chip_native_preamble(chip) ||
+       ekey->native_spills)
+      return false;
+   /* hk_g16_host_eval flushes fp32 denormals like the GPU, so host and GPU
+    * differ at most in NaN payloads. hk_g16_host_lower() lets only float ALU
+    * sources read a host result, and no UNORM store can observe a payload. */
+   for (unsigned rt = 0; rt < ARRAY_SIZE(ekey->rt_formats); ++rt) {
+      const enum pipe_format f = ekey->rt_formats[rt];
+      if (f != PIPE_FORMAT_NONE &&
+          (!util_format_is_unorm(f) || util_format_is_srgb(f)))
+         return false;
+   }
+   return true;
+}
+
+/* Root byte offset of the 32-bit push constant the main's root uniform DMA
+ * places at uniform half `half`. */
+static bool
+hk_g16_host_root_offset(const struct hk_shader *shader, unsigned half,
+                        uint32_t *offset_B)
+{
+   for (unsigned i = 0; i < shader->b.info.agx3_uniform_dma_count; ++i) {
+      const struct agx3_uniform_dma_span *s = &shader->b.info.agx3_uniform_dma[i];
+      if (s->source != AGX3_UNIFORM_DMA_POINTER ||
+          s->pointer != shader->info.agx3_root_uniform || half < s->dest ||
+          half + 2 > s->dest + s->halfs)
+         continue;
+      const uint32_t o = s->offset_B + (half - s->dest) * 2;
+      if ((o & 3) || o < hk_root_descriptor_offset(push) ||
+          o + 4 > hk_root_descriptor_offset(push) + HK_MAX_PUSH_SIZE)
+         return false;
+      *offset_B = o;
+      return true;
+   }
+   return false;
+}
+
+static bool
+hk_g16_host_classify(const struct hk_shader *shader, struct hash_table *temps,
+                     nir_scalar s, struct hk_g16_host_src *out)
+{
+   if (s.def->bit_size != 32)
+      return false;
+   struct hash_entry *he = _mesa_hash_table_search(temps, s.def);
+   if (he) {
+      if (s.comp != 0)
+         return false;
+      *out = (struct hk_g16_host_src){HK_G16_HOST_TEMP,
+                                      (uint32_t)(uintptr_t)he->data - 1};
+      return true;
+   }
+   if (nir_scalar_is_const(s)) {
+      *out = (struct hk_g16_host_src){HK_G16_HOST_IMM,
+                                      (uint32_t)nir_scalar_as_uint(s)};
+      return true;
+   }
+   nir_instr *parent = nir_def_instr(s.def);
+   if (parent->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
+   uint32_t offset_B;
+   if (intr->intrinsic == nir_intrinsic_load_preamble) {
+      if (!hk_g16_host_root_offset(shader,
+                                   nir_intrinsic_base(intr) + 2 * s.comp,
+                                   &offset_B))
+         return false;
+   } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+      /* Push constants before the backend moves them to the root uniform
+       * DMA: a load through the root pointer at a constant offset. */
+      nir_scalar a = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 0));
+      uint64_t off = 0;
+      if (nir_scalar_is_alu(a) && nir_scalar_alu_op(a) == nir_op_iadd) {
+         nir_scalar x = nir_scalar_chase_alu_src(a, 0);
+         nir_scalar y = nir_scalar_chase_alu_src(a, 1);
+         if (nir_scalar_is_const(x)) {
+            nir_scalar t = x;
+            x = y;
+            y = t;
+         }
+         if (!nir_scalar_is_const(y))
+            return false;
+         off = nir_scalar_as_uint(y);
+         a = x;
+      }
+      nir_instr *base = nir_def_instr(a.def);
+      if (a.def->bit_size != 64 || base->type != nir_instr_type_intrinsic ||
+          nir_instr_as_intrinsic(base)->intrinsic !=
+             nir_intrinsic_load_preamble ||
+          nir_intrinsic_base(nir_instr_as_intrinsic(base)) !=
+             shader->info.agx3_root_uniform)
+         return false;
+      off += 4 * s.comp;
+      if ((off & 3) || off < hk_root_descriptor_offset(push) ||
+          off + 4 > hk_root_descriptor_offset(push) + HK_MAX_PUSH_SIZE)
+         return false;
+      offset_B = off;
+   } else {
+      return false;
+   }
+   *out = (struct hk_g16_host_src){HK_G16_HOST_ROOT, offset_B};
+   return true;
+}
+
+/* Take the uniform-only exact fp32 arithmetic of `nir` into `prog` and have
+ * the program load its results from uniform halves [0, 2 * prog->n_out).
+ * Returns false, leaving the program's instructions as they were, when there
+ * is nothing to take, the halves are not free, or a result is read other than
+ * as a float ALU source (hk_g16_host_float_use()). */
+static bool
+hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
+                  struct hk_g16_host_prog *prog)
+{
+   memset(prog, 0, sizeof(*prog));
+   if (!hk_g16_host_float_controls_supported(
+          nir->info.float_controls_execution_mode))
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   const unsigned reserved = 2 * HK_G16_HOST_MAX_OUT;
+
+   if (shader->info.agx3_indexed_sampler_valid ||
+       shader->info.agx3_combined_sampler_valid ||
+       shader->info.agx3_gen1_fragment_rq ||
+       shader->b.info.push_count < reserved)
+      return false;
+   for (unsigned i = 0; i < shader->b.info.agx3_uniform_dma_count; ++i) {
+      if (shader->b.info.agx3_uniform_dma[i].dest < reserved)
+         return false;
+   }
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_preamble &&
+             nir_intrinsic_base(nir_instr_as_intrinsic(instr)) < reserved)
+            return false;
+      }
+   }
+
+   nir_divergence_analysis(nir);
+   struct hash_table *temps = _mesa_pointer_hash_table_create(NULL);
+   if (!temps)
+      return false;
+   nir_def *defs[HK_G16_HOST_MAX_OPS];
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         int opcode;
+         switch (alu->op) {
+         case nir_op_fsat: opcode = HK_G16_HOST_FSAT; break;
+         case nir_op_fmul: opcode = HK_G16_HOST_FMUL; break;
+         case nir_op_fadd: opcode = HK_G16_HOST_FADD; break;
+         case nir_op_fneg: opcode = HK_G16_HOST_FNEG; break;
+         case nir_op_fabs: opcode = HK_G16_HOST_FABS; break;
+         case nir_op_mov: opcode = HK_G16_HOST_MOV; break;
+         default: continue;
+         }
+         if (alu->def.bit_size != 32 || alu->def.num_components != 1 ||
+             alu->def.divergent || prog->n_ops >= HK_G16_HOST_MAX_OPS)
+            continue;
+         struct hk_g16_host_op op = {.opcode = opcode};
+         bool ok = true;
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs && ok; ++i)
+            ok = hk_g16_host_classify(
+               shader, temps,
+               nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[0]),
+               &op.src[i]);
+         if (!ok)
+            continue;
+         defs[prog->n_ops] = &alu->def;
+         prog->ops[prog->n_ops] = op;
+         _mesa_hash_table_insert(temps, &alu->def,
+                                 (void *)(uintptr_t)(prog->n_ops + 1));
+         prog->n_ops++;
+      }
+   }
+
+   /* Results some program instruction still reads. Each such read must be a
+    * float ALU source: any other reader would observe the exact bits,
+    * including a NaN payload the host need not reproduce, so refuse the whole
+    * program rather than take part of it. */
+   for (unsigned i = 0; i < prog->n_ops; ++i) {
+      bool frontier = false;
+      nir_foreach_use_including_if(use, defs[i]) {
+         if (!nir_src_is_if(use)) {
+            nir_instr *user = nir_src_use_instr(use);
+            if (user->type == nir_instr_type_alu &&
+                _mesa_hash_table_search(temps, &nir_instr_as_alu(user)->def))
+               continue;
+         }
+         frontier = true;
+         if (!hk_g16_host_float_use(use)) {
+            _mesa_hash_table_destroy(temps, NULL);
+            memset(prog, 0, sizeof(*prog));
+            return false;
+         }
+      }
+      if (!frontier)
+         continue;
+      if (prog->n_out >= HK_G16_HOST_MAX_OUT) {
+         _mesa_hash_table_destroy(temps, NULL);
+         memset(prog, 0, sizeof(*prog));
+         return false;
+      }
+      prog->out[prog->n_out++] = i;
+   }
+   _mesa_hash_table_destroy(temps, NULL);
+   if (!prog->n_out) {
+      memset(prog, 0, sizeof(*prog));
+      return false;
+   }
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   for (unsigned k = 0; k < prog->n_out; ++k) {
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 2 * k);
+      nir_def_rewrite_uses(defs[prog->out[k]], u);
+   }
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
+/* A host program read back from the disk cache is only used if it is one
+ * hk_g16_host_lower() could have built: every index in range, temporaries
+ * read only before they are written, root reads inside the push constants. */
+static bool
+hk_g16_host_prog_valid(const struct hk_g16_host_prog *p)
+{
+   if (p->n_ops > HK_G16_HOST_MAX_OPS || p->n_out > HK_G16_HOST_MAX_OUT ||
+       (!p->n_out && p->n_ops))
+      return false;
+   for (unsigned k = 0; k < p->n_out; ++k) {
+      if (p->out[k] >= p->n_ops)
+         return false;
+   }
+   const uint32_t push = hk_root_descriptor_offset(push);
+   for (unsigned i = 0; i < p->n_ops; ++i) {
+      if (p->ops[i].opcode > HK_G16_HOST_MOV)
+         return false;
+      for (unsigned j = 0; j < hk_g16_host_num_srcs(p->ops[i].opcode); ++j) {
+         const struct hk_g16_host_src *s = &p->ops[i].src[j];
+         if (s->kind == HK_G16_HOST_TEMP ? s->value >= i
+             : s->kind == HK_G16_HOST_ROOT
+                ? (s->value & 3) || s->value < push ||
+                     s->value + 4 > push + HK_MAX_PUSH_SIZE
+                : s->kind != HK_G16_HOST_IMM)
+            return false;
+      }
+   }
+   return true;
+}
+
+/* Inverse of hk_part_disk_put(): with `host`, the blob must end in a valid
+ * hk_g16_host_prog; anything else is a miss. */
+static struct agx_shader_part *
+hk_mono_part_from_blob(const uint8_t *data, size_t size,
+                       struct hk_g16_host_prog *host)
+{
+   if (host) {
+      if (size < sizeof(*host))
+         return NULL;
+      size -= sizeof(*host);
+      memcpy(host, data + size, sizeof(*host));
+      if (!hk_g16_host_prog_valid(host)) {
+         memset(host, 0, sizeof(*host));
+         return NULL;
+      }
+   }
+   struct agx_shader_part *part = hk_part_from_blob(data, size, NULL);
+   if (!part && host)
+      memset(host, 0, sizeof(*host));
+   return part;
+}
+
 static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
-                           const BITSET_WORD *partitions, bool uniform_blend)
+                           const BITSET_WORD *partitions, bool uniform_blend,
+                           struct hk_g16_host_prog *host)
 {
    /* A refusal of these inputs is final: remember it with the programs. */
 #define HK_MONO_REFUSE(why)                                                    \
@@ -11354,6 +11658,12 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
        !samples)
       HK_MONO_REFUSE("epilog shape");
 
+   /* Whether host evaluation is allowed depends only on what the disk key
+    * hashes (chip and epilog key), so an entry is either always or never
+    * followed by its host program (hk_part_disk_put()). */
+   memset(host, 0, sizeof(*host));
+   const bool host_eval = !inline_samples &&
+                          hk_g16_host_eval_allowed(dev, ekey);
    disk = hk_g17p_mono_disk_key(dev, shader, ekey, partitions, disk_key);
    if (disk) {
       size_t size = 0;
@@ -11362,7 +11672,9 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       if (data) {
          const bool refused = size == sizeof(refused_marker) &&
                               !memcmp(data, refused_marker, size);
-         part = refused ? NULL : hk_part_from_blob(data, size, NULL);
+         part = refused ? NULL
+                        : hk_mono_part_from_blob(data, size,
+                                                 host_eval ? host : NULL);
          free(data);
          if (refused)
             HK_MONO_FAIL("refused before");
@@ -11639,6 +11951,9 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       nir->info.fs.uses_sample_shading = false;
    }
 
+   if (host_eval && hk_g16_host_lower(nir, shader, host))
+      NIR_PASS(_, nir, nir_opt_dce);
+
    struct agx_shader_key key = shader->g17p_mono_key;
    key.fs.nr_samples = samples;
    key.fs.generated_blend = !shader->b.info.reads_tib;
@@ -11741,7 +12056,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    part->info.color_rts_written = epilog_res.color_rts_written;
 
    if (disk)
-      hk_part_disk_put(dev, disk_key, part);
+      hk_part_disk_put(dev, disk_key, part, host_eval ? host : NULL);
    ralloc_free(mem);
    return part;
 
@@ -12091,7 +12406,7 @@ hk_g17p_local_read_inline_epilog_part(
       HK_LR_REFUSE(part_refusal);
 
    if (disk)
-      hk_part_disk_put(dev, disk_key, part);
+      hk_part_disk_put(dev, disk_key, part, NULL);
    ralloc_free(mem);
    return part;
 
@@ -12225,8 +12540,9 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
         (agx_chip_agx3_path(dev->dev.chip) &&
          (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))) &&
        !prolog && key->nr_samples_shaded == 0 && shader->g17p_mono_nir) {
+      struct hk_g16_host_prog host;
       struct agx_shader_part *mono = hk_g17p_inline_epilog_part(
-         dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend);
+         dev, shader, &key->epilog, g17p_tile_partitions, uniform_blend, &host);
       if (mono) {
          /* An M5 uniform-colour blend variant links with its own launch
           * source. Any other program with its own constant program brings
@@ -12267,6 +12583,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
             mono_linked->g17p_emrt_heap_base = key->epilog.emrt_heap_base;
             mono_linked->g17p_prolog_uses_root =
                key->prolog.statistics || key->prolog.line_stipple;
+            mono_linked->g16_host = host;
             mono_linked->fs_color_written =
                hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
             mono_linked->partial_mrt_opaque_eligible =
@@ -17928,6 +18245,18 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
+   /* G16G host-evaluated fragment uniforms follow the push constants and the
+    * linked program; both reach here before the root upload. */
+   if (linked_fs && linked_fs->g16_host.n_out) {
+      uint32_t v[HK_G16_HOST_MAX_OUT];
+      const size_t size = linked_fs->g16_host.n_out * sizeof(v[0]);
+      hk_g16_host_eval(&linked_fs->g16_host, (const uint8_t *)&desc->root, v);
+      if (memcmp(desc->root.g16_host_unif, v, size)) {
+         memcpy(desc->root.g16_host_unif, v, size);
+         hk_root_mark_dirty(desc);
+      }
+   }
+
    /* Root must be uploaded after the above, which touch the root. */
    if ((agx_chip_agx3_path(dev->dev.chip) ||
         agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -18299,6 +18628,11 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_linked_shader *linked_vs = gfx->linked[MESA_SHADER_VERTEX];
    struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
    if (!linked_vs || !linked_fs || linked_vs->sw_indexing)
+      return false;
+
+   /* Host-evaluated G16G fragment uniforms follow the push constants and are
+    * evaluated by hk_flush_dynamic_state_slow() before the root upload. */
+   if (linked_fs->g16_host.n_out)
       return false;
 
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
@@ -20722,7 +21056,8 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       fast->unsupported_linked_vs = linked_vs;
       return;
    }
-   if (!fs || !linked_fs || gfx->g17p_hoisted_preamble_va ||
+   if (!fs || !linked_fs || linked_fs->g16_host.n_out ||
+       gfx->g17p_hoisted_preamble_va ||
        gfx->g17p_hoist_preamble_requested ||
        !gfx->fast_link_vs.valid || !gfx->fast_link_fs.valid ||
        !gfx->fast_link_vs.key.prolog.hw ||
@@ -21704,7 +22039,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
 
-   if (unlikely(!fast->valid || fast->indexed != indexed))
+   if (unlikely(!fast->valid || fast->indexed != indexed ||
+                (fast->linked_fs && fast->linked_fs->g16_host.n_out)))
       return false;
 
    struct hk_cs *cs = cmd->current_cs.gfx;
