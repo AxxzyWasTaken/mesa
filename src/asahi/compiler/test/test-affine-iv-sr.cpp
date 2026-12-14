@@ -171,6 +171,116 @@ TEST(AffineIvSr, FullReplacementPositiveConstScaleWithBoundsAndExitUse)
    ralloc_free(b.shader);
 }
 
+static void
+check_sibling_guard(bool divergent)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sibling_scale");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   b.shader->info.workgroup_size[0] = 32;
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *lane = nir_u2f32(&b, nir_channel(&b, lid, 0));
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_def *stop = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *scale = divergent
+      ? nir_bcsel(&b, nir_feq_imm(&b, lane, 0.0f), nir_imm_float(&b, 41.0f), one)
+      : nir_imm_float(&b, 2.0f);
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, nir_loop_predecessor_block(loop), i ? lane : one);
+      nir_def *iv = &phi->def;
+      nir_def *next = nir_fadd(&b, iv, one);
+      nir_def *a = nir_fmul(&b, iv, scale);
+      nir_def *tap = nir_fmul(&b, nir_fadd(&b, iv, one), scale);
+      nir_def *val = i ? nir_read_first_invocation(&b, a) : a;
+      nir_store_global(&b, nir_vec2(&b, val, tap), ptr, .align_mul = 8);
+      nir_push_if(&b, nir_ine_imm(&b, stop, 0));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &phi->instr);
+      nir_pop_loop(&b, loop);
+      /* The original exit and its add are uniform. With stop = 1,
+       * recovering 1 via 41 * rcp(41) gives the float just below 1.
+       * Subtracting that value gives 0 on lane 0 and 2^-24 elsewhere.
+       */
+      scale = !i && divergent ? nir_fadd_imm(&b, iv, -0x1.fffffep-1f) : iv;
+   }
+   nir_store_global(&b, nir_fadd(&b, scale, one), ptr, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before sibling loop reduction");
+   ASSERT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+   nir_validate_shader(b.shader, "sibling loop scale");
+   EXPECT_EQ(count_loop_alu(find_first_loop(b.shader), nir_op_fmul), 0u);
+   nir_if *guard = find_first_if(b.shader);
+   EXPECT_EQ(guard != nullptr, !divergent);
+   if (guard) {
+      nir_divergence_analysis(b.shader);
+      EXPECT_FALSE(guard->condition.ssa->divergent);
+   }
+   ralloc_free(b.shader);
+}
+
+/* Splitting the second loop on a per-lane guard would change the active
+ * mask for readFirstInvocation. A genuinely uniform scale still versions.
+ */
+TEST(AffineIvSr, RecheckRecoveredSiblingScale)
+{
+   check_sibling_guard(true);
+   check_sibling_guard(false);
+}
+
+TEST(AffineIvSr, BoundsConjunctionUsesSelectedChannel)
+{
+   for (bool select : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "bounds_channel");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *mask = nir_ieq_imm(&b, lid, 0);
+      nir_def *init = nir_u2f32(&b, nir_channel(&b, lid, 0));
+      nir_def *step = nir_imm_float(&b, 0.125f);
+      nir_def *scale = nir_imm_float(&b, 2.0f);
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, pre, init);
+      nir_def *iv = &phi->def;
+      nir_def *next = nir_fadd(&b, iv, step);
+      nir_store_global(&b, nir_fmul(&b, iv, scale), ptr, .align_mul = 4);
+      nir_def *diff = nir_fadd_imm(&b, next, -0.5f);
+      nir_def *cmp = nir_flt_imm(&b, nir_fabs(&b, diff), 0.5f);
+      nir_def *other = nir_channel(&b, mask, 1);
+      nir_def *cond = select ? nir_bcsel(&b, other, cmp, nir_imm_false(&b))
+                             : nir_iand(&b, cmp, other);
+      nir_alu_src_rewrite_scalar(&nir_instr_as_alu(nir_def_instr(cond))->src[!select],
+                                 nir_get_scalar(mask, 1));
+      nir_if *exit = nir_push_if(&b, cond);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, exit);
+      nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before bounds rewrite");
+      ASSERT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+      ASSERT_EQ(exit->condition.ssa->num_components, 1u);
+      nir_validate_shader(b.shader, "after bounds rewrite");
+      nir_scalar outer = nir_get_scalar(exit->condition.ssa, 0);
+      ASSERT_EQ(nir_scalar_alu_op(outer), nir_op_iand);
+      nir_scalar inner = nir_scalar_chase_alu_src(outer, 1);
+      ASSERT_EQ(nir_scalar_alu_op(inner), nir_op_iand);
+      nir_scalar used = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+      EXPECT_EQ(used.def, mask);
+      EXPECT_EQ(used.comp, 1u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(AffineIvSr, UnsafeScaleProductCannotJustifyAnInverse)
 {
    for (float factor : {1e-18f, 1e18f}) {

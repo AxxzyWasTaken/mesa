@@ -686,6 +686,7 @@ try_countdown_loop_counter(nir_builder *b, nir_phi_instr *phi, nir_loop *loop,
    nir_instr_remove(&cmp_alu->instr);
    nir_instr_remove(&phi->instr);
    nir_instr_remove(&inc_alu->instr);
+   nir_progress(true, header->impl, nir_metadata_control_flow);
    return true;
 }
 
@@ -1310,6 +1311,12 @@ analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
    c->is_z_bias = c->common_sig.negated && c->common_sig.n_scales == 0 &&
                   c->common_sig.post_add.def != NULL;
 
+   /* A previous loop may have replaced an exit used by this scale.
+    * Even a formerly uniform consumer can now depend on a per-lane
+    * reconstruction. Refresh only when another candidate needs it.
+    */
+   nir_metadata_require(header->impl, nir_metadata_divergence);
+
    /* Validate scale factors: never transform zero, negative, or non-finite
     * constant scales. */
    c->scale_proven_pos = !c->is_z_bias && c->common_sig.n_scales > 0;
@@ -1658,26 +1665,19 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
                 nir_src_use_instr(su)->type == nir_instr_type_alu &&
                 nir_src_use_instr(su)->block == c->bounds[i].flt->instr.block) {
                nir_alu_instr *ualu = nir_instr_as_alu(nir_src_use_instr(su));
-               nir_def *other = NULL;
-               if (ualu->op == nir_op_iand && ualu->def.num_components == 1 &&
-                   ualu->def.bit_size == 1) {
-                  if (ualu->src[0].src.ssa == &c->bounds[i].flt->def)
-                     other = ualu->src[1].src.ssa;
-                  else if (ualu->src[1].src.ssa == &c->bounds[i].flt->def)
-                     other = ualu->src[0].src.ssa;
-               } else if (ualu->op == nir_op_bcsel &&
-                          ualu->def.num_components == 1 &&
-                          ualu->def.bit_size == 1 &&
-                          nir_src_is_const(ualu->src[2].src) &&
-                          !nir_src_comp_as_bool(ualu->src[2].src,
-                                                ualu->src[2].swizzle[0])) {
-                  if (ualu->src[0].src.ssa == &c->bounds[i].flt->def)
-                     other = ualu->src[1].src.ssa;
-                  else if (ualu->src[1].src.ssa == &c->bounds[i].flt->def)
-                     other = ualu->src[0].src.ssa;
-               }
-               if (other && other != &c->bounds[i].flt->def) {
+               if (ualu->def.num_components == 1 && ualu->def.bit_size == 1 &&
+                   (ualu->op == nir_op_iand ||
+                    (ualu->op == nir_op_bcsel &&
+                     nir_src_is_const(ualu->src[2].src) &&
+                     !nir_src_comp_as_bool(ualu->src[2].src,
+                                           ualu->src[2].swizzle[0])))) {
+                  /* The comparison has a single use and cannot be the
+                   * constant false arm. Keep the other source's swizzle.
+                   */
+                  unsigned idx = su == &ualu->src[0].src ? 1 : 0;
+                  nir_alu_src *src = &ualu->src[idx];
                   b->cursor = nir_before_instr(&ualu->instr);
+                  nir_def *other = nir_channel(b, src->src.ssa, src->swizzle[0]);
                   nir_def *chained =
                      nir_iand(b, lt_hi, nir_iand(b, gt_lo, other));
                   nir_def_rewrite_uses(&ualu->def, chained);
@@ -1843,6 +1843,7 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
 
    b->fp_math_ctrl = saved_fp;
    _mesa_hash_table_destroy(clone_map, NULL);
+   nir_progress(true, header->impl, nir_metadata_control_flow);
 }
 
 static bool
