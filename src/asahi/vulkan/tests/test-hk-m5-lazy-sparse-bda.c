@@ -1177,17 +1177,19 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
            instrs(lazy_a), instrs(both_fresh) - instrs(lazy_a));
 
    /* 5. Late-updated sampled descriptors (UPDATE_AFTER_BIND,
-    * UPDATE_UNUSED_WHILE_PENDING, and non-push descriptor buffers) must keep
-    * both custom-border and minLod emulation compiled in even when device
-    * flags are 0, so already-recorded command buffers stay valid after a late
-    * descriptor update; unrelated UPDATE_AFTER_BIND storage buffers do not
-    * disable lazy deferral. */
+    * UPDATE_UNUSED_WHILE_PENDING, and non-push descriptor buffers) keep the
+    * fast non-emulating twin with CB patch-site tracking on supported chips
+    * (AGX2, native AGX3, M5), fall back to eager compilation on G18G or when
+    * HK_LATE_DESC_LAZY_TWINS=0 (disable_late_desc_lazy_twins), and serialize/
+    * deserialize cleanly. Unrelated UPDATE_AFTER_BIND storage buffers do not
+    * mark late_desc_lazy_twin or disable lazy deferral. */
    p_atomic_set(&pdev->border_emulation, 0);
    p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+   const bool chip_late_patchable = chip != AGX_CHIP_G18G;
    const struct {
       VkDescriptorSetLayoutCreateFlags set_flags;
       VkDescriptorBindingFlags binding_flags;
-      bool expect_eager;
+      bool is_late;
    } late_cases[] = {
       {VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, true},
@@ -1209,7 +1211,47 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
 
       struct hk_api_shader *s = compile_compute_with_layouts(
          dev, build_sampled_2d_compute_shader(), 1, late_layouts);
-      if (late_cases[i].expect_eager) {
+      if (late_cases[i].is_late && chip_late_patchable) {
+         CHECK(s->late_desc_lazy_twin && s->lazy_twin_ref != NULL);
+         CHECK(s->border_source && s->min_lod_source);
+         CHECK(!s->border_emulating && !s->min_lod_emulating);
+         CHECK(instrs(s) == instrs(lazy_a));
+
+         /* Serialize/deserialize preserves late_desc_lazy_twin and refuses the
+          * binary when disable_late_desc_lazy_twins is set. */
+         struct blob late_blob;
+         blob_init(&late_blob);
+         CHECK(s->vk.ops->serialize(&dev->vk, &s->vk, &late_blob));
+         struct blob_reader reader;
+         blob_reader_init(&reader, late_blob.data, late_blob.size);
+         struct vk_shader *deser = NULL;
+         CHECK(hk_device_shader_ops.deserialize(
+                  &dev->vk, &reader, hk_shader_binary_version(chip),
+                  &dev->vk.alloc, &deser) == VK_SUCCESS &&
+               deser != NULL);
+         struct hk_api_shader *d = container_of(deser, struct hk_api_shader, vk);
+         CHECK(d->late_desc_lazy_twin && d->lazy_twin_ref != NULL);
+         CHECK(d->border_source && d->min_lod_source);
+         hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+         dev->disable_late_desc_lazy_twins = true;
+         deser = NULL;
+         blob_reader_init(&reader, late_blob.data, late_blob.size);
+         CHECK(hk_device_shader_ops.deserialize(
+                  &dev->vk, &reader, hk_shader_binary_version(chip),
+                  &dev->vk.alloc, &deser) != VK_SUCCESS);
+         blob_finish(&late_blob);
+
+         /* Escape hatch forces eager compilation on late layouts. */
+         struct hk_api_shader *eager_s = compile_compute_with_layouts(
+            dev, build_sampled_2d_compute_shader(), 1, late_layouts);
+         CHECK(!eager_s->late_desc_lazy_twin);
+         CHECK(!eager_s->border_source && !eager_s->min_lod_source);
+         CHECK(instrs(eager_s) == instrs(both_fresh));
+         hk_api_shader_destroy(&dev->vk, &eager_s->vk, &dev->vk.alloc);
+         dev->disable_late_desc_lazy_twins = false;
+      } else if (late_cases[i].is_late) {
+         CHECK(!s->late_desc_lazy_twin);
          CHECK(!s->border_source && !s->min_lod_source);
          CHECK(!s->border_emulating && !s->min_lod_emulating);
          CHECK(instrs(s) == instrs(both_fresh));
@@ -1227,6 +1269,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
          hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
          blob_finish(&eager_blob);
       } else {
+         CHECK(!s->late_desc_lazy_twin);
          CHECK(s->border_source && s->min_lod_source);
          CHECK(instrs(s) == instrs(lazy_a));
       }
@@ -1605,10 +1648,11 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
    CHECK(instrs(twin) == instrs(eager));
 
    p_atomic_set(&pdev->border_emulation, 0);
+   const bool chip_late_patchable = chip != AGX_CHIP_G18G;
    const struct {
       VkDescriptorSetLayoutCreateFlags set_flags;
       VkDescriptorBindingFlags binding_flags;
-      bool expect_eager;
+      bool is_late;
    } late_cases[] = {
       {VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, true},
@@ -1630,10 +1674,26 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
 
       struct hk_api_shader *s = compile_compute_with_layouts(
          dev, build_sampled_2d_compute_shader(), 1, late_layouts);
-      if (late_cases[i].expect_eager) {
+      if (late_cases[i].is_late && chip_late_patchable) {
+         CHECK(s->late_desc_lazy_twin && s->lazy_twin_ref != NULL);
+         CHECK(s->border_source && !s->border_emulating);
+         CHECK(instrs(s) == instrs(lazy));
+
+         /* Escape hatch forces eager border emulation on late layouts. */
+         dev->disable_late_desc_lazy_twins = true;
+         struct hk_api_shader *eager_s = compile_compute_with_layouts(
+            dev, build_sampled_2d_compute_shader(), 1, late_layouts);
+         CHECK(!eager_s->late_desc_lazy_twin);
+         CHECK(!eager_s->border_source && !eager_s->border_emulating);
+         CHECK(instrs(eager_s) == instrs(eager));
+         hk_api_shader_destroy(&dev->vk, &eager_s->vk, &dev->vk.alloc);
+         dev->disable_late_desc_lazy_twins = false;
+      } else if (late_cases[i].is_late) {
+         CHECK(!s->late_desc_lazy_twin);
          CHECK(!s->border_source && !s->border_emulating);
          CHECK(instrs(s) == instrs(eager));
       } else {
+         CHECK(!s->late_desc_lazy_twin);
          CHECK(s->border_source && !s->border_emulating);
          CHECK(instrs(s) == instrs(lazy));
       }

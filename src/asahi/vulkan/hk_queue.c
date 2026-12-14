@@ -15111,6 +15111,52 @@ hk_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit)
    return NULL;
 }
 
+static bool
+hk_single_queue_has_pending_host_wait(struct hk_device *dev,
+                                      struct hk_queue *queue)
+{
+   const uint64_t pt = p_atomic_read(&queue->drm.pending_host_wait_point);
+   if (likely(!pt))
+      return false;
+   if (pt <= p_atomic_read(&queue->drm.signalled_value)) {
+      uint64_t expected = pt;
+      if (__atomic_compare_exchange_n(&queue->drm.pending_host_wait_point,
+                                      &expected, 0, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED))
+         return false;
+      return expected != 0;
+   }
+   uint64_t done = 0;
+   if (queue->drm.syncobj &&
+       drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &done, 1) == 0) {
+      hk_queue_note_signalled(queue, done);
+      if (done >= pt) {
+         uint64_t expected = pt;
+         if (__atomic_compare_exchange_n(&queue->drm.pending_host_wait_point,
+                                         &expected, 0, false, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_RELAXED))
+            return false;
+         return expected != 0;
+      }
+   }
+   return true;
+}
+
+bool
+hk_queue_has_pending_host_wait(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (queue && hk_single_queue_has_pending_host_wait(dev, queue))
+      return true;
+   if (dev->vk.queues.next) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         struct hk_queue *other = container_of(vk_q, struct hk_queue, vk);
+         if (other != queue && hk_single_queue_has_pending_host_wait(dev, other))
+            return true;
+      }
+   }
+   return false;
+}
+
 static VkResult
 hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -15149,6 +15195,36 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       hk_submit_patch_sparse_sites(dev, submit->command_buffers,
                                    submit->command_buffer_count);
 
+   /* Command buffers recorded before a custom-border sampler or minLod > base
+    * image view existed on a late-descriptor layout carry the fast twin at
+    * their patch sites; switch those sites to the emulating twin before the
+    * streams are packed or submitted. If this submit carries a host-set
+    * VkEvent wait or an earlier host-set VkEvent wait is still pending on this
+    * queue, force full emulation so a sampler/view created before vkSetEvent()
+    * cannot execute against an unpatched CB queued behind it. */
+   bool submit_has_host_wait = false;
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         (const struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (unlikely(cmd->state.alias_host_wait)) {
+         submit_has_host_wait = true;
+         break;
+      }
+   }
+   const bool force_full_lazy_twins =
+      submit_has_host_wait || hk_queue_has_pending_host_wait(dev, queue);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   if (unlikely(force_full_lazy_twins ||
+                p_atomic_read(&pdev->border_emulation) ||
+                p_atomic_read(&pdev->min_lod_emulation_mask))) {
+      VkResult twin_res = hk_submit_patch_lazy_twin_sites(
+         dev, submit->command_buffers, submit->command_buffer_count,
+         force_full_lazy_twins);
+      if (twin_res != VK_SUCCESS)
+         return vk_queue_set_lost(&queue->vk,
+                                  "Failed to patch late-descriptor lazy twins");
+   }
+
    /* Look at the command buffers before they are submitted: once the work is
     * with the kernel it can complete, and the application may then free or
     * reset them while this callback is still running on a submit thread. */
@@ -15162,9 +15238,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    VkResult result = queue_submit(dev, queue, submit, &untouched);
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
-   else if (result == VK_SUCCESS && has_compute &&
-            queue->drm.timeline_value > prev_timeline)
-      hk_compute_kick_note(dev, queue);
+   else if (result == VK_SUCCESS) {
+      if (unlikely(submit_has_host_wait && queue->drm.timeline_value > 0) &&
+          queue->drm.timeline_value >
+             p_atomic_read(&queue->drm.pending_host_wait_point))
+         p_atomic_set(&queue->drm.pending_host_wait_point,
+                      queue->drm.timeline_value);
+      if (has_compute && queue->drm.timeline_value > prev_timeline)
+         hk_compute_kick_note(dev, queue);
+   }
 
    if (dev->dev.debug & AGX_DBG_SYNC) {
       /* Wait for completion */

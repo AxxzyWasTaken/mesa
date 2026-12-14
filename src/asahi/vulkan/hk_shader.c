@@ -11960,9 +11960,31 @@ hk_layouts_have_late_sampled_descriptors(
    return false;
 }
 
+bool
+hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
+                                mesa_shader_stage stage,
+                                uint32_t next_stage_mask)
+{
+   if (dev->disable_late_desc_lazy_twins)
+      return false;
+   if (!agx_chip_native_or_m5(dev->dev.chip) &&
+       agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2)
+      return false;
+   switch (stage) {
+   case MESA_SHADER_COMPUTE:
+   case MESA_SHADER_FRAGMENT:
+      return true;
+   case MESA_SHADER_VERTEX:
+      return (next_stage_mask & (BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
+                                 BITFIELD_BIT(MESA_SHADER_GEOMETRY))) == 0;
+   default:
+      return false;
+   }
+}
+
 static bool
 hk_lazy_min_lod_enabled(struct hk_device *dev, const nir_shader *nir,
-                        enum hk_feature_key features,
+                        enum hk_feature_key features, uint32_t next_stage_mask,
                         uint32_t set_layout_count,
                         struct vk_descriptor_set_layout *const *set_layouts)
 {
@@ -11973,7 +11995,8 @@ hk_lazy_min_lod_enabled(struct hk_device *dev, const nir_shader *nir,
        !(features & HK_FEAT_IMAGE_VIEW_MIN_LOD) ||
        nir->info.internal)
       return false;
-   if (hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts))
+   if (hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts) &&
+       !hk_late_desc_lazy_twins_enabled(dev, nir->info.stage, next_stage_mask))
       return false;
    return true;
 }
@@ -17119,6 +17142,15 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
    const uint32_t owned_mask =
       obj->sample_source ? obj->sample_source->owned_mask : 0;
 
+   if (obj->lazy_twin_ref) {
+      struct hk_lazy_twin_ref *ref = obj->lazy_twin_ref;
+      simple_mtx_lock(&ref->lock);
+      ref->shader = NULL;
+      simple_mtx_unlock(&ref->lock);
+      hk_lazy_twin_ref_unref(ref);
+      obj->lazy_twin_ref = NULL;
+   }
+
    hk_foreach_variant(obj, shader) {
       const unsigned i = shader - obj->variants;
       hk_shader_destroy(dev, shader,
@@ -19148,8 +19180,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        !deferred_min_lod_in && !deferred_sparse_bda_in) {
       const uint32_t cand_mask =
          !twin_of &&
-         hk_lazy_min_lod_enabled(dev, nir, features, info->set_layout_count,
-                                 info->set_layouts)
+         hk_lazy_min_lod_enabled(dev, nir, features, info->next_stage_mask,
+                                 info->set_layout_count, info->set_layouts)
             ? hk_nir_min_lod_candidate_mask(nir)
             : 0u;
       if (cand_mask) {
@@ -19349,11 +19381,16 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    size_t border_nir_size = 0;
    bool need_border_source = false;
    bool border_emulating = false;
+   const bool late_sampled =
+      !twin_of &&
+      hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
+                                               info->set_layouts);
+   const bool late_patchable =
+      late_sampled &&
+      hk_late_desc_lazy_twins_enabled(dev, info->stage, info->next_stage_mask);
    const bool allow_lazy_border =
       hk_lazy_border_min_lod_supported(dev->dev.chip) &&
-      (twin_of ||
-       !hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
-                                                 info->set_layouts));
+      (twin_of || !late_sampled || late_patchable);
    if (allow_lazy_border) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       struct util_dynarray ifs;
@@ -19571,19 +19608,34 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                        ? dev->vk.enabled_features.depthClipControl
                        : hk_clip_m1_1(dev, features);
 
+   const uint8_t twin_static_set_mask = late_patchable ? 0 : static_set_mask;
    if (need_border_source) {
       obj->border_source = hk_compile_source_create(
          border_nir, border_nir_size, &key_tmp, has_key, info, features,
-         static_set_mask, stipple_mode);
+         twin_static_set_mask, stipple_mode);
       if (!obj->border_source)
          free(border_nir);
    }
    if (min_lod_nir) {
       obj->min_lod_source = hk_compile_source_create(
          min_lod_nir, min_lod_nir_size, &key_tmp, has_key, info, features,
-         static_set_mask, stipple_mode);
+         twin_static_set_mask, stipple_mode);
       if (!obj->min_lod_source)
          free(min_lod_nir);
+   }
+   if (late_patchable && (obj->border_source || obj->min_lod_source)) {
+      obj->late_desc_lazy_twin = true;
+      obj->lazy_twin_ref = hk_lazy_twin_ref_create(obj);
+      if (!obj->lazy_twin_ref) {
+         free(sparse_bda_nir);
+         free(mesh_nir);
+         free(fbl_nir);
+         free(sw_vs_nir);
+         ralloc_free(lr_nir);
+         ralloc_free(nir);
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
    if (sparse_bda_nir) {
       obj->sparse_bda_source = hk_compile_source_create(
@@ -20711,6 +20763,16 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          shader->sparse_bda_deferred_min_lod = true;
       }
    }
+   if (result == VK_SUCCESS && obj->late_desc_lazy_twin &&
+       (shader->border_source || shader->min_lod_source)) {
+      shader->late_desc_lazy_twin = true;
+      shader->lazy_twin_ref = hk_lazy_twin_ref_create(shader);
+      if (!shader->lazy_twin_ref) {
+         hk_api_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+         shader = NULL;
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
    *built = result == VK_SUCCESS ? shader : NULL;
    return result;
 }
@@ -20781,6 +20843,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
           ? (1u << 7) : 0u);
    const uint8_t flags2 =
       (obj->mesh_source != NULL ? (1u << 0) : 0u) |
+      (obj->late_desc_lazy_twin ? (1u << 1) : 0u) |
       (dev->vk.enabled_features.meshShader ? (1u << 2) : 0u) |
       (dev->vk.enabled_features.depthClipControl ? (1u << 3) : 0u) |
       (dev->vk.enabled_features.sparseResidencyBuffer ? (1u << 4) : 0u) |
@@ -20941,13 +21004,12 @@ hk_border_twin(struct hk_device *dev, struct hk_api_shader *obj)
    return hk_source_twin(dev, obj, obj->border_source, HK_TWIN_BORDER);
 }
 
-struct hk_api_shader *
-hk_min_lod_twin(struct hk_device *dev, struct hk_api_shader *obj)
+static struct hk_api_shader *
+hk_min_lod_twin_for_mask(struct hk_device *dev, struct hk_api_shader *obj,
+                         uint32_t active)
 {
    struct hk_border_source *src = obj->min_lod_source;
-   struct hk_physical_device *pdev = hk_device_physical(dev);
-   const uint32_t active =
-      hk_physical_device_min_lod_mask(pdev) & obj->min_lod_candidate_mask;
+   active &= obj->min_lod_candidate_mask;
    if (!src || (active & ~obj->min_lod_emulated_mask) == 0)
       return obj;
 
@@ -20957,7 +21019,8 @@ hk_min_lod_twin(struct hk_device *dev, struct hk_api_shader *obj)
 
    simple_mtx_lock(&src->lock);
    const uint32_t target =
-      hk_physical_device_min_lod_mask(pdev) & obj->min_lod_candidate_mask;
+      (active | (hk_physical_device_min_lod_mask(hk_device_physical(dev)) &
+                 obj->min_lod_candidate_mask));
    twin = src->twin;
    if ((target & ~obj->min_lod_emulated_mask) == 0) {
       twin = obj;
@@ -20989,6 +21052,50 @@ hk_min_lod_twin(struct hk_device *dev, struct hk_api_shader *obj)
    }
    simple_mtx_unlock(&src->lock);
    return twin;
+}
+
+struct hk_api_shader *
+hk_min_lod_twin(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   return hk_min_lod_twin_for_mask(
+      dev, obj, hk_physical_device_min_lod_mask(pdev) & obj->min_lod_candidate_mask);
+}
+
+struct hk_api_shader *
+hk_resolve_emulation_twin(struct hk_device *dev, struct hk_api_shader *obj,
+                          bool force_full)
+{
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_api_shader *cur = obj;
+
+   if (cur && cur->sparse_bda_source &&
+       p_atomic_read(&pdev->sparse_bda_residency)) {
+      cur = hk_sparse_bda_twin(dev, cur);
+      if (!cur)
+         return NULL;
+   }
+
+   if (cur && cur->min_lod_source) {
+      const uint32_t target =
+         force_full ? cur->min_lod_candidate_mask
+                    : (hk_physical_device_min_lod_mask(pdev) &
+                       cur->min_lod_candidate_mask);
+      if ((target & ~cur->min_lod_emulated_mask) != 0) {
+         cur = hk_min_lod_twin_for_mask(dev, cur, target);
+         if (!cur)
+            return NULL;
+      }
+   }
+
+   if (cur && cur->border_source &&
+       (force_full || p_atomic_read(&pdev->border_emulation))) {
+      cur = hk_border_twin(dev, cur);
+      if (!cur)
+         return NULL;
+   }
+
+   return cur;
 }
 
 struct hk_api_shader *
@@ -21966,8 +22073,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             hk_maybe_build_compute_opt(dev, nir, info, &co_cands[i]);
       }
       const uint32_t cand_mask =
-         hk_lazy_min_lod_enabled(dev, nir, hk_features, info->set_layout_count,
-                                 info->set_layouts)
+         hk_lazy_min_lod_enabled(dev, nir, hk_features, info->next_stage_mask,
+                                 info->set_layout_count, info->set_layouts)
             ? hk_nir_min_lod_candidate_mask(nir)
             : 0u;
       if (cand_mask) {
@@ -23262,6 +23369,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool has_sparse_bda_source = (variant_flags4 & 8) != 0;
    const bool sparse_bda_guarded = (variant_flags4 & 16) != 0;
    const bool has_sw_vs_source = (variant_flags4 & 32) != 0;
+   const bool late_desc_lazy_twin = (variant_flags4 & 64) != 0;
    uint32_t min_lod_candidate_mask = 0;
    uint32_t min_lod_emulated_mask = 0;
    if (has_min_lod_source || min_lod_emulating) {
@@ -23272,6 +23380,10 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
        (has_sw_vs_source &&
         stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_TESS_EVAL) ||
+       (late_desc_lazy_twin &&
+        ((!has_border_source && !has_min_lod_source) ||
+         dev->disable_late_desc_lazy_twins ||
+         !hk_late_desc_lazy_twins_enabled(dev, stage, 0))) ||
        (clip_z ? !dev->vk.physical->supported_features.depthClipControl
                : dev->vk.enabled_features.depthClipControl) ||
        ((has_sparse_bda_source || sparse_bda_guarded) &&
@@ -23378,6 +23490,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    obj->min_lod_candidate_mask = min_lod_candidate_mask;
    obj->min_lod_emulated_mask = min_lod_emulated_mask;
    obj->min_lod_emulating = min_lod_emulated_mask != 0;
+   obj->late_desc_lazy_twin = late_desc_lazy_twin;
    obj->sparse_bda_guarded = sparse_bda_guarded;
    obj->clip_m1_1 = clip_z;
 
@@ -23852,6 +23965,14 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       return VK_SUCCESS;
    }
 
+   if (obj->late_desc_lazy_twin && (obj->border_source || obj->min_lod_source)) {
+      obj->lazy_twin_ref = hk_lazy_twin_ref_create(obj);
+      if (!obj->lazy_twin_ref) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
    VkResult result = hk_shader_prepare_device_for_stage(dev, stage);
    if (result != VK_SUCCESS) {
       hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -24004,6 +24125,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->min_lod_candidate_mask = src_obj->min_lod_candidate_mask;
    obj->min_lod_emulated_mask = src_obj->min_lod_emulated_mask;
    obj->min_lod_emulating = src_obj->min_lod_emulating;
+   obj->late_desc_lazy_twin = src_obj->late_desc_lazy_twin;
    obj->sparse_bda_guarded = src_obj->sparse_bda_guarded;
    obj->clip_m1_1 = src_obj->clip_m1_1;
    obj->binary_cache_entry = entry;
@@ -24109,6 +24231,22 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    if (src_obj->sw_vs_source) {
       obj->sw_vs_source = hk_border_source_clone(src_obj->sw_vs_source);
       if (!obj->sw_vs_source) {
+         hk_border_source_destroy(dev, obj->sparse_bda_source);
+         hk_border_source_destroy(dev, obj->min_lod_source);
+         hk_border_source_destroy(dev, obj->fbl_source);
+         hk_border_source_destroy(dev, obj->mesh_source);
+         hk_border_source_destroy(dev, obj->border_source);
+         hk_fs_sample_source_destroy(obj->sample_source);
+         vk_shader_free(&dev->vk, pAllocator, &obj->vk);
+         hk_shader_binary_cache_entry_unref(dev, entry);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   if (obj->late_desc_lazy_twin && (obj->border_source || obj->min_lod_source)) {
+      obj->lazy_twin_ref = hk_lazy_twin_ref_create(obj);
+      if (!obj->lazy_twin_ref) {
+         hk_border_source_destroy(dev, obj->sw_vs_source);
          hk_border_source_destroy(dev, obj->sparse_bda_source);
          hk_border_source_destroy(dev, obj->min_lod_source);
          hk_border_source_destroy(dev, obj->fbl_source);
@@ -24471,7 +24609,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
                              (static_tests_variant ? 4 : 0) |
                              (obj->sparse_bda_source ? 8 : 0) |
                              (obj->sparse_bda_guarded ? 16 : 0) |
-                             (obj->sw_vs_source ? 32 : 0));
+                             (obj->sw_vs_source ? 32 : 0) |
+                             (obj->late_desc_lazy_twin ? 64 : 0));
    if (obj->min_lod_source || obj->min_lod_emulating) {
       blob_write_uint32(blob, obj->min_lod_candidate_mask);
       blob_write_uint32(blob, obj->min_lod_emulated_mask);

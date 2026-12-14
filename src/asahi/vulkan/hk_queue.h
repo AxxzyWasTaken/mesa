@@ -218,6 +218,14 @@ struct hk_queue {
        * to 0 once observed complete. While live, host-CPU query copy stays on
        * the GPU so a conflicting submit cannot block a host vkSetEvent(). */
       uint64_t last_event_point;
+
+      /* Latest timeline point of a submission containing a host-signaled
+       * VkEvent wait (alias_host_wait), cleared to 0 once observed complete.
+       * While live, subsequent CBs submitted on this queue eagerly patch their
+       * late-descriptor lazy-twin sites to full emulation because the host may
+       * create a custom-border sampler or minLod > base image view before
+       * calling vkSetEvent(). */
+      uint64_t pending_host_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */
@@ -659,6 +667,8 @@ unsigned hk_host_qreset_select_streams(struct hk_cmd_buffer *const *cmds,
 
 bool hk_queue_has_pending_external_wait(struct hk_device *dev,
                                         struct hk_queue *queue);
+bool hk_queue_has_pending_host_wait(struct hk_device *dev,
+                                    struct hk_queue *queue);
 bool hk_queue_has_pending_external_wait_for_qreset(struct hk_device *dev,
                                                    struct hk_queue *queue);
 bool hk_queue_track_external_waits(struct hk_device *dev,

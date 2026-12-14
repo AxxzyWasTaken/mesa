@@ -1229,6 +1229,7 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
    hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
    cs->stats.cmds++;
 
+   cs->last_agx2_cdm_launch = cs->current;
    cs->current =
       agx_cdm_launch(cs->current, dev->dev.chip, grid, wg, launch, usc);
 
@@ -1601,7 +1602,7 @@ hk_g17p_compute_uniform_ranges(
    return true;
 }
 
-static void
+void
 hk_m5_compute_resources(struct hk_cs *cs, uint32_t scratch_B,
                         uint32_t secondary_B, uint32_t shared_B, uint32_t threads);
 
@@ -2565,7 +2566,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 }
 
 
-static void
+void
 hk_m5_compute_resources(struct hk_cs *cs, uint32_t scratch_B,
                         uint32_t secondary_B, uint32_t shared_B, uint32_t threads)
 {
@@ -3199,6 +3200,33 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       : agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink);
    if (!appended)
       goto refused;
+   if (unlikely(!internal && !cmd->in_meta && cmd->state.cs.shader &&
+                cmd->state.cs.shader->late_desc_lazy_twin &&
+                (cmd->state.cs.shader->border_source ||
+                 cmd->state.cs.shader->min_lod_source) &&
+                s == hk_only_variant(cmd->state.cs.shader))) {
+      struct hk_api_shader *api = cmd->state.cs.shader;
+      struct hk_lazy_twin_site site = {
+         .kind = agx_is_indirect(grid) ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
+                                       : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+         .ref = api->lazy_twin_ref,
+         .cs = cs,
+         .record = sink.data,
+         .needs_border = api->border_source != NULL,
+         .min_lod_unemulated_mask =
+            api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
+         .root_gpu = root,
+         .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
+         .root_size = cmd->state.cs.descriptors.uploaded_root_size,
+         .comp = {
+            .texture_pointers = texture_pointers,
+            .global_size = {grid.count[0], grid.count[1], grid.count[2]},
+            .local_size = {local_size.x, local_size.y, local_size.z},
+            .coalesced_local = cmd->state.cs.lazy_coalesced_local,
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   }
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
@@ -3674,11 +3702,17 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * launch that depends on another with a pipeline barrier, which flushes
     * the batch, so its indirect-global launches batch like an application's
     * (one step of several builds: node encoding, refit levels). */
+   const bool late_lazy =
+      !internal_graphics && !cmd->in_meta && cmd->state.cs.shader &&
+      cmd->state.cs.shader->late_desc_lazy_twin &&
+      (cmd->state.cs.shader->border_source ||
+       cmd->state.cs.shader->min_lod_source) &&
+      s == hk_only_variant(cmd->state.cs.shader);
    const bool batch_indirect =
       indirect && grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL &&
       hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
       (!cmd->in_meta || cmd->state.as_build_recording) && !internal_graphics &&
-      !cmd->m5_rt_capture && !HK_PERF(dev, FULLCDMBARRIER);
+      !cmd->m5_rt_capture && !HK_PERF(dev, FULLCDMBARRIER) && !late_lazy;
    if (unlikely(cs->pending_indirect.size) &&
        (!batch_indirect ||
         util_dynarray_num_elements(&cs->pending_indirect,
@@ -3767,6 +3801,29 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          return;
       }
 
+      if (unlikely(late_lazy)) {
+         struct hk_api_shader *api = cmd->state.cs.shader;
+         assert(sink.length >= AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+         struct hk_lazy_twin_site site = {
+            .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
+            .ref = api->lazy_twin_ref,
+            .cs = cs,
+            .record =
+               sink.data + sink.length - AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE,
+            .needs_border = api->border_source != NULL,
+            .min_lod_unemulated_mask =
+               api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
+            .root_gpu = root_ptr,
+            .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
+            .root_size = cmd->state.cs.descriptors.uploaded_root_size,
+            .comp = {
+               .texture_pointers = texture_pointers,
+               .local_size = {local_size.x, local_size.y, local_size.z},
+               .g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev),
+            },
+         };
+         hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+      }
       cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
       /* The indirect pair ends in the deferred launch's own weak ordering
        * barrier (agx3_g17p_native_indirect_compute_dispatch_append passes
@@ -3861,6 +3918,30 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              agx_dev_g15_spill_launch(&dev->dev), &sink)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
+   }
+
+   if (unlikely(late_lazy)) {
+      struct hk_api_shader *api = cmd->state.cs.shader;
+      struct hk_lazy_twin_site site = {
+         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+         .ref = api->lazy_twin_ref,
+         .cs = cs,
+         .record = sink.data,
+         .needs_border = api->border_source != NULL,
+         .min_lod_unemulated_mask =
+            api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
+         .root_gpu = root_ptr,
+         .root_cpu = cmd->state.cs.descriptors.uploaded_root.cpu,
+         .root_size = cmd->state.cs.descriptors.uploaded_root_size,
+         .comp = {
+            .texture_pointers = texture_pointers,
+            .global_size = {grid.count[0], grid.count[1], grid.count[2]},
+            .local_size = {local_size.x, local_size.y, local_size.z},
+            .coalesced_local = cmd->state.cs.lazy_coalesced_local,
+            .g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev),
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
    }
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
@@ -7146,6 +7227,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       hk_cs_invalidate_compute_pair(cs);
 
    struct hk_api_shader *api = cmd->state.cs.shader;
+   const bool late_lazy =
+      !cmd->in_meta && api && api->late_desc_lazy_twin &&
+      (api->border_source || api->min_lod_source) && s == hk_only_variant(api);
    const uint32_t orig_groups[3] = {grid.count[0], grid.count[1], grid.count[2]};
 
    struct agx_workgroup local_size =
@@ -7178,7 +7262,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    bool has_im2col_push = false;
    uint32_t im2col_push_off = 0;
    struct hk_im2col_push im2col_push = {0};
-   if (api && api->identity_copy4 && !api->compute_pair && !in_threads && !invocation_stat) {
+   if (!late_lazy && api && api->identity_copy4 && !api->compute_pair && !in_threads && !invocation_stat) {
       selected = hk_select_identity_copy4(cmd, api, s, &grid, &copy4_cert, &loop_bound,
                                           &has_im2col_push, &im2col_push_off, &im2col_push);
       /* Record-time no-op self-copy elision: runs after
@@ -7192,13 +7276,13 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       local_size = agx_workgroup(selected->b.info.workgroup_size[0],
                                  selected->b.info.workgroup_size[1],
                                  selected->b.info.workgroup_size[2]);
-   } else if (api && api->tensor_op_primary && !api->identity_copy4 &&
+   } else if (!late_lazy && api && api->tensor_op_primary && !api->identity_copy4 &&
               !api->compute_pair && !in_threads && !invocation_stat) {
       selected = hk_select_tensor_op(cmd, api, s, &grid);
       local_size = agx_workgroup(selected->b.info.workgroup_size[0],
                                  selected->b.info.workgroup_size[1],
                                  selected->b.info.workgroup_size[2]);
-   } else if (api && api->depthwise_vec4 && api->compute_pair &&
+   } else if (!late_lazy && api && api->depthwise_vec4 && api->compute_pair &&
               api->compute_pair->role == HK_COMPUTE_PAIR_DEPTHWISE &&
               !in_threads && !invocation_stat) {
       selected = hk_select_depthwise_vec4(cmd, api, s, &grid, pack_loop_params, &loop_bound);
@@ -7207,7 +7291,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       local_size = agx_workgroup(selected->b.info.workgroup_size[0],
                                  selected->b.info.workgroup_size[1],
                                  selected->b.info.workgroup_size[2]);
-   } else if (api && (api->gemm_cmat16 || api->gemm_cmat32 || api->gemm_cmat64) &&
+   } else if (!late_lazy && api && (api->gemm_cmat16 || api->gemm_cmat32 || api->gemm_cmat64) &&
               api->compute_pair &&
               api->compute_pair->role == HK_COMPUTE_PAIR_GEMM &&
               !in_threads && !invocation_stat) {
@@ -7228,6 +7312,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * launch of a shader whose builtins do not depend on the hardware
     * workgroup uses its smaller hardware workgroup
     * (agx_nir_lower_workgroup_split). */
+   bool coalesced_local = false;
    if (!agx_is_indirect(grid) && !in_threads && selected->b.info.launch_size[0]) {
       local_size = agx_workgroup(selected->b.info.launch_size[0],
                                  selected->b.info.launch_size[1],
@@ -7282,8 +7367,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
              selected->b.info.workgroup_size, grid.count,
              2ull * agx_get_num_cores(&dev->dev), reshaped)) {
          local_size = agx_workgroup(reshaped[0], reshaped[1], reshaped[2]);
+         coalesced_local = true;
       }
    }
+   cmd->state.cs.lazy_coalesced_local = coalesced_local;
 
    if (cs->g18_dispatch_sealed) {
       cs = hk_cmd_buffer_get_cs(cmd, true);
@@ -7307,12 +7394,36 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       memcpy(desc->root.push + im2col_push_off, &im2col_push, sizeof(im2col_push));
       hk_root_mark_dirty(desc);
    }
+   cs->last_agx2_cdm_launch = NULL;
    hk_dispatch_with_local_size(cmd, cs, selected, grid, local_size);
+   cmd->state.cs.lazy_coalesced_local = false;
+   if (unlikely(late_lazy && selected == s && cs->last_agx2_cdm_launch &&
+                agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip))) {
+      struct hk_lazy_twin_site site = {
+         .kind = HK_LAZY_TWIN_SITE_AGX2_CDM,
+         .ref = api->lazy_twin_ref,
+         .cs = cs,
+         .record = cs->last_agx2_cdm_launch,
+         .needs_border = api->border_source != NULL,
+         .min_lod_unemulated_mask =
+            api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
+         .root_gpu = desc->uploaded_root.gpu,
+         .root_cpu = desc->uploaded_root.cpu,
+         .root_size = desc->uploaded_root_size,
+         .comp = {
+            .global_size = {grid.count[0], grid.count[1], grid.count[2]},
+            .local_size = {local_size.x, local_size.y, local_size.z},
+            .cdm_mode = (uint8_t)grid.mode,
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   }
    if (has_im2col_push) {
       memcpy(desc->root.push + im2col_push_off, saved_im2col_push, sizeof(saved_im2col_push));
       hk_root_mark_dirty(desc);
    }
    const bool pair_chip =
+      !late_lazy &&
       hk_compute_pair_fusion_chip(hk_cmd_buffer_device(cmd)->dev.chip);
    if (pair_chip && !in_threads && !invocation_stat && api && api->compute_pair &&
        (selected == s || selected_alt_kind != HK_COMPUTE_PAIR_ALT_NONE))
@@ -7427,6 +7538,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          fast->non_push_generation = desc->non_push_generation;
          fast->root_generation = desc->generation;
          fast->last_root_ptr = cache->root_ptr;
+         fast->last_root_cpu = desc->uploaded_root.cpu;
+         fast->last_root_size = desc->uploaded_root_size;
+         fast->last_push_cpu = NULL;
          fast->program_va = cache->launch.program_va;
          fast->word0_base = cache->launch.launch_template.word0;
          fast->word1_base = cache->launch.launch_template.word1;
@@ -7556,7 +7670,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          const bool want_push =
             root_ptr_unused && push_mask != 0 && !non_push_overlaps_push;
          const bool want_sets_slice =
-            root_ptr_unused && other_root_mask == 0 && non_push_desc_safe &&
+            !late_lazy && root_ptr_unused && other_root_mask == 0 &&
+            non_push_desc_safe &&
             (cache->root_range_mask & BITFIELD_BIT(0)) != 0 &&
             s->info.set_count > 0 && cache->ranges[0].address == cache->root_ptr;
          const uint32_t root_non_push_mask =
@@ -7564,12 +7679,14 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          const bool want_root_non_push =
             want_push && non_push_desc_safe && !want_sets_slice &&
             root_non_push_mask != 0;
-         const bool want_set_dma = non_push_desc_safe && set_mask != 0;
+         const bool want_set_dma =
+            !late_lazy && non_push_desc_safe && set_mask != 0;
 
          if (cache->range_count == 0 && non_push_desc_safe) {
             fast->desc_rebind_ready = true;
          } else if (root_ptr_unused && other_root_mask == 0 && !want_push &&
-                    !want_sets_slice && !want_set_dma) {
+                    !want_sets_slice && !want_set_dma &&
+                    (!late_lazy || set_mask == 0)) {
             fast->desc_rebind_ready = non_push_desc_safe;
          } else if (want_push || want_sets_slice ||
                     (root_ptr_unused && other_root_mask == 0 && want_set_dma)) {
@@ -7685,8 +7802,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                            fast->sets_slice_bypass = true;
                         }
                      }
-                     fast->set_reloc_count = set_rel_count;
-                     fast->desc_rebind_ready = true;
+                     if (!late_lazy || set_mask == 0) {
+                        fast->set_reloc_count = set_rel_count;
+                        fast->desc_rebind_ready = true;
+                     }
                   }
                }
             }
@@ -7981,6 +8100,9 @@ hk_agx3_fast_direct_dispatch_repatch_root(
          hk_agx3_apply_push_relocs(ioto_cpu, fast->ioto_relocs,
                                    fast->ioto_reloc_count, root_ptr);
          fast->last_root_ptr = root_ptr;
+         fast->last_root_cpu = desc->uploaded_root.cpu;
+         fast->last_root_size = desc->uploaded_root_size;
+         fast->last_push_cpu = NULL;
          if (need_set_dma) {
             hk_agx3_apply_set_relocs(ioto_cpu, fast->set_relocs,
                                      fast->set_reloc_count, desc);
@@ -8088,6 +8210,9 @@ hk_agx3_fast_direct_dispatch_repatch_root(
          cache->launch = ref.launch;
          memcpy(cache->ranges, ranges, cache->range_count * sizeof(ranges[0]));
          fast->last_root_ptr = root_ptr;
+         fast->last_root_cpu = desc->uploaded_root.cpu;
+         fast->last_root_size = desc->uploaded_root_size;
+         fast->last_push_cpu = NULL;
          fast->program_va = prog_va;
       }
       fast->root_generation = desc->generation;
@@ -8282,11 +8407,19 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
          hk_agx3_apply_push_relocs(fast->ioto_bytes, fast->root0_relocs,
                                    fast->root0_reloc_count, root_va);
          fast->last_root_ptr = root_va;
+         if (need_full_root) {
+            fast->last_root_cpu = desc->uploaded_root.cpu;
+            fast->last_root_size = desc->uploaded_root_size;
+         }
       }
       if (fast->push_bypass_ready) {
          hk_agx3_apply_push_relocs(ioto_cpu, fast->ioto_relocs,
                                    fast->ioto_reloc_count, push_va);
          fast->last_push_va = push_va;
+         if (push_from_full_root)
+            fast->last_push_cpu = NULL;
+         else if (push_bytes > 0)
+            fast->last_push_cpu = upload_cpu + sets_bytes;
       }
       if (need_set_dma) {
          hk_agx3_apply_set_relocs(ioto_cpu, fast->set_relocs,
@@ -8484,6 +8617,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                                    fast->ioto_reloc_count, push_va);
 
          fast->last_push_va = push_va;
+         fast->last_push_cpu = push_cpu;
          fast->program_va = ioto_va;
          fast->root_generation = desc->generation;
          cmd->g17p_cs_cache.valid = false;
@@ -8519,6 +8653,39 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
 
    uint8_t *out = (uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE;
    memcpy(out, rec, sizeof(rec));
+   if (unlikely(fast->api_shader->late_desc_lazy_twin &&
+                (fast->api_shader->border_source ||
+                 fast->api_shader->min_lod_source))) {
+      const struct hk_api_shader *api = fast->api_shader;
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      struct hk_lazy_twin_site site = {
+         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+         .ref = api->lazy_twin_ref,
+         .cs = cs,
+         .record = out,
+         .needs_border = api->border_source != NULL,
+         .min_lod_unemulated_mask =
+            api->min_lod_source ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask) : 0,
+         .root_gpu = fast->last_root_ptr,
+         .root_cpu = fast->last_root_cpu,
+         .root_size = fast->last_root_size,
+         .comp = {
+            .texture_pointers = fast->s->info.agx3_indexed_sampler_valid
+                                   ? dev->rodata.indexed_heap_pointers
+                                   : 0,
+            .global_size = {global_size[0], global_size[1], global_size[2]},
+            .local_size = {local_size[0], local_size[1], local_size[2]},
+            .push_cpu = fast->last_push_cpu,
+            .push_min_B = fast->last_push_cpu ? fast->push_min_B : 0,
+            .push_size_B = fast->last_push_cpu ? fast->push_size_B : 0,
+            .coalesced_local = local_size[0] != fast->launch_local[0] ||
+                               local_size[1] != fast->launch_local[1] ||
+                               local_size[2] != fast->launch_local[2],
+            .g15_hal200_launch = true,
+         },
+      };
+      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   }
    cs->current = (uint32_t *)(out + sizeof(rec));
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = cs->current;
@@ -8591,6 +8758,9 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
     * no tiled variants, so the tiled path keeps the bound shader; dispatch()
     * switches to a twin on the ordinary path. */
    if (!cmd->in_meta && cmd->state.cs.shader &&
+       !(cmd->state.cs.shader->late_desc_lazy_twin &&
+         (cmd->state.cs.shader->border_source ||
+          cmd->state.cs.shader->min_lod_source)) &&
        (cmd->state.cs.shader->byte_stencil ||
         cmd->state.cs.shader->stencil_2d ||
         cmd->state.cs.shader->compute_opt) &&
@@ -8875,4 +9045,340 @@ hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
                                      dev, buffer, offset, &sparse_map_addr)
                                 : pInfo->addressRange.address;
    hk_dispatch_indirect(cmd, addr, sparse_map_addr);
+}
+
+bool
+hk_patch_compute_lazy_twin_site(struct hk_device *dev,
+                                struct hk_lazy_twin_patch_alloc *alloc,
+                                const struct hk_lazy_twin_site *site,
+                                struct hk_api_shader *twin,
+                                struct hk_lazy_twin_staged_patch *out)
+{
+   struct hk_shader *s = hk_only_variant(twin);
+   struct hk_linked_shader *linked = s ? s->only_linked : NULL;
+   if (!s || !linked || !linked->b.bo || !linked->b.bo->va)
+      return false;
+
+   const struct hk_root_descriptor_table *root_cpu = NULL;
+   const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
+      alloc, site, s, MESA_SHADER_COMPUTE, &root_cpu);
+   if (!root_ptr)
+      return false;
+
+   out->dst = site->record;
+   out->cs = site->cs;
+   out->offset = 0;
+   out->extra_size = 0;
+   out->hw_stage = MESA_SHADER_COMPUTE;
+
+   if (site->kind == HK_LAZY_TWIN_SITE_AGX2_CDM) {
+      size_t usc_size = hk_agx2_vs_usc_max_size(s);
+      struct agx_ptr t = hk_lazy_twin_patch_alloc_bytes(alloc, usc_size, 64);
+      if (!t.cpu)
+         return false;
+
+      struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+      agx_usc_uniform(&b, 0, 4 * (1 + s->info.set_count), root_ptr);
+      agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+      const uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
+      hk_lazy_twin_patch_retain_bo(alloc, linked->b.bo);
+
+      struct agx_cdm_launch_word_0_packed launch;
+      agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
+         cfg.texture_state_register_count = s->b.info.texture_state_count;
+         cfg.sampler_state_register_count = agx_translate_sampler_state_count(
+            s->b.info.sampler_state_count, false);
+         cfg.uniform_register_count = s->b.info.push_count;
+         cfg.preshader_register_count = s->b.info.nr_preamble_gprs;
+      }
+
+      if (site->comp.cdm_mode == AGX_CDM_MODE_DIRECT) {
+         struct agx_grid grid = {
+            .mode = AGX_CDM_MODE_DIRECT,
+            .count = {site->comp.global_size[0], site->comp.global_size[1],
+                      site->comp.global_size[2]},
+         };
+         struct agx_workgroup wg =
+            s->b.info.launch_size[0]
+               ? agx_workgroup(s->b.info.launch_size[0],
+                               s->b.info.launch_size[1],
+                               s->b.info.launch_size[2])
+               : agx_workgroup(site->comp.local_size[0], site->comp.local_size[1],
+                               site->comp.local_size[2]);
+         uint32_t words[10] = {0};
+         uint32_t *end =
+            agx_cdm_launch(words, dev->dev.chip, grid, wg, launch, usc);
+         const size_t nbytes = (size_t)((uint8_t *)end - (uint8_t *)words);
+         assert(nbytes <= sizeof(out->bytes));
+         memcpy(out->bytes, words, nbytes);
+         out->size = (uint8_t)nbytes;
+      } else {
+         struct agx_cdm_launch_word_0_packed mode;
+         agx_pack(&mode, CDM_LAUNCH_WORD_0, cfg) {
+            cfg.mode = (enum agx_cdm_mode)site->comp.cdm_mode;
+         }
+         agx_merge(launch, mode, CDM_LAUNCH_WORD_0);
+         uint32_t words[2];
+         uint32_t *p = words;
+         agx_push_packed(p, launch, CDM_LAUNCH_WORD_0);
+         agx_push(p, CDM_LAUNCH_WORD_1, cfg) {
+            cfg.pipeline = usc;
+         }
+         memcpy(out->bytes, words, sizeof(words));
+         out->size = sizeof(words);
+      }
+
+      out->uses_sampler_heap = s->b.info.uses_sampler_heap;
+      out->has_scratch =
+         s->b.info.scratch_size > 0 || linked->b.scratch_size > 0;
+      out->has_preamble_scratch = s->b.info.preamble_scratch_size > 0;
+      out->max_scratch_size = MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+                                   s->b.info.preamble_scratch_size);
+      return true;
+   }
+
+   /* Native AGX3 (G15/G16/G17P) or M5 (G17G/S/C/D) direct or indirect CDM. */
+   const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+   const bool indirect = site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT;
+   const uint64_t texture_pointers =
+      site->comp.texture_pointers
+         ? site->comp.texture_pointers
+         : (s->info.agx3_indexed_sampler_valid
+               ? dev->rodata.indexed_heap_pointers
+               : 0);
+   if (s->info.agx3_indexed_sampler_valid && !texture_pointers)
+      return false;
+
+   struct agx3_ioto_uniform_range ranges[HK_G17P_COMPUTE_MAX_RANGES];
+   size_t count = 0;
+   const unsigned root_uniform =
+      s->info.agx3_root_uniform
+         ? s->info.agx3_root_uniform
+         : !m5 ? 0
+               : (s->info.agx3_storage_image_valid ||
+                  s->info.agx3_sampled_storage_valid ||
+                  s->info.agx3_indexed_storage_valid)
+                    ? AGX_G17P_STORAGE_ROOT_HALFS
+                    : texture_pointers ? AGX_G17P_TXF_ROOT_HALFS : 0;
+   const struct agx_rodata *rodata = &s->b.info.rodata;
+   const unsigned dma_count =
+      (m5 || agx_chip_direct_compute_uniform_dma(dev->dev.chip))
+         ? s->b.info.agx3_uniform_dma_count
+         : 0;
+   if (texture_pointers || s->info.agx3_uses_root || s->info.set_count != 0 ||
+       rodata->size_16 != 0 || dma_count != 0) {
+      if (!hk_agx3_g17p_root_range(root_uniform, s->info.set_count, root_ptr,
+                                   hk_shader_root_size(s), &ranges[0]))
+         return false;
+      count = 1;
+      if (texture_pointers) {
+         const unsigned texture_uniform =
+            m5 && (root_uniform == 48 || root_uniform == 164 ||
+                   root_uniform == 176)
+               ? root_uniform - 8
+               : root_uniform >= 168 ? 168 : 0;
+         ranges[count++] = (struct agx3_ioto_uniform_range){
+            .start_halfs = texture_uniform,
+            .size_halfs = root_uniform - texture_uniform,
+            .address = texture_pointers,
+         };
+      }
+      if (rodata->size_16 != 0) {
+         if (!s->bo || !s->bo->va ||
+             !hk_agx3_g17p_rodata_range(
+                rodata->base_uniform, rodata->size_16, hk_shader_code_va(s),
+                rodata->offset, s->b.info.binary_size, &ranges[count]))
+            return false;
+         count++;
+      }
+      if (dma_count &&
+          !hk_lazy_twin_dma_ranges(root_cpu, s, root_ptr, ranges,
+                                   HK_G17P_COMPUTE_MAX_RANGES, &count))
+         return false;
+   }
+
+   uint32_t local_size[3] = {
+      site->comp.local_size[0],
+      site->comp.local_size[1],
+      site->comp.local_size[2],
+   };
+   if (!indirect) {
+      if (s->b.info.launch_size[0]) {
+         local_size[0] = s->b.info.launch_size[0];
+         local_size[1] = s->b.info.launch_size[1];
+         local_size[2] = s->b.info.launch_size[2];
+      } else if (site->comp.coalesced_local) {
+         local_size[0] = s->b.info.workgroup_size[0];
+         local_size[1] = s->b.info.workgroup_size[1];
+         local_size[2] = s->b.info.workgroup_size[2];
+      }
+   }
+
+   struct agx3_compute_program launch;
+   if (m5) {
+      if (s->b.info.uses_ray_traversal && dev->m5_rt.enabled) {
+         if (!dev->m5_rt.as_table_uniform || count >= ARRAY_SIZE(ranges))
+            return false;
+         ranges[count++] = (struct agx3_ioto_uniform_range){
+            .start_halfs = HK_M5_RT_UNIFORM_BASE,
+            .size_halfs = HK_M5_RT_UNIFORM_HALFS,
+            .address = dev->m5_rt.as_table_uniform->va->addr,
+         };
+         hk_lazy_twin_patch_retain_bo(alloc, dev->m5_rt.as_table_uniform);
+      }
+
+      const uint64_t shader_va = linked->b.bo->va->addr + linked->b.entry_offset;
+      struct agx3_g17p_graphics_program_desc desc = {
+         .program_va = dev->dev.shader_base + 0x10000,
+         .shader_va = shader_va,
+         .uniform_ranges = ranges,
+         .uniform_range_count = count,
+         .shader_binary_size = linked->b.size,
+         .nr_gprs = MAX2(linked->b.nr_gprs, s->b.info.nr_preamble_gprs),
+         .scratch_size = MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+                              linked->b.agx3_spectpr_scratch_size),
+         .compiler_d_valid = s->b.info.agx3_staging_known,
+         .compiler_d = MAX2((uint32_t)s->b.info.agx3_staging_halfs * 2,
+                            (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2),
+         .threadgroup_memory_size_B = hk_shared_bytes(s),
+      };
+      if (s->b.info.has_preamble) {
+         if (!s->bo || !s->bo->va ||
+             !hk_agx3_g17p_constant_program_from_binary(
+                s->code_ptr, s->code_size, s->b.info.preamble_offset,
+                s->b.info.preamble_size, hk_shader_code_va(s),
+                s->b.info.binary_size, &desc.constant_program))
+            return false;
+         desc.constant_program.force_external = true;
+         desc.constant_program.absolute_branch = true;
+         desc.constant_program.request_prelude =
+            s->b.info.agx3_preamble_uniform_inputs;
+         if (s->b.info.agx3_preamble_tps_inputs)
+            desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
+      }
+      struct agx3_g17p_graphics_program program;
+      if (!hk_m5_compute_program_generate(dev, &desc, &program))
+         return false;
+
+      struct agx_ptr ioto = hk_lazy_twin_patch_alloc_bytes(
+         alloc, program.length, AGX_IOTO_PROGRAM_ALIGNMENT);
+      if (!ioto.cpu)
+         return false;
+      memcpy(ioto.cpu, program.bytes, program.length);
+
+      struct agx3_g17p_native_compute_program_desc launch_desc = {
+         .program_va = ioto.gpu,
+         .shader_va = shader_va,
+      };
+      if (!agx3_cdm_direct_template_sources_compute(
+             s->b.info.uses_resource_info_query, s->b.info.uses_ray_traversal,
+             s->b.info.ray_traversal_depth_nonzero, &launch_desc.launch_sources))
+         return false;
+      if (s->b.info.has_preamble) {
+         const unsigned cprog_frame = ALIGN_POT(
+            MAX2((unsigned)s->b.info.agx3_preamble_inputs.storage_bytes,
+                 s->b.info.preamble_scratch_size),
+            16);
+         launch_desc.launch_sources.ti_spill_bytes =
+            MAX2(launch_desc.launch_sources.ti_spill_bytes, cprog_frame);
+      }
+      if (!hk_m5_compute_launch_bind(dev, &launch_desc, &launch))
+         return false;
+
+      out->has_m5_compute_res = true;
+      out->m5_scratch_B = desc.scratch_size;
+      out->m5_shared_B = desc.threadgroup_memory_size_B;
+      out->m5_threads = local_size[0] * local_size[1] * local_size[2];
+   } else {
+      struct agx3_g17p_compute_program_desc desc;
+      if (!hk_g17p_linked_program_desc(
+             dev, s, linked,
+             indirect ? AGX3_G17P_INDIRECT_MAIN_LDSHDR_F1
+                      : AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+             ranges, count, &desc))
+         return false;
+      desc.program_va = dev->dev.shader_base + 0x10000;
+
+      struct agx3_g17p_compute_program *program = malloc(sizeof(*program));
+      if (!program)
+         return false;
+      const bool gen_ok =
+         agx3_g17p_compute_program_generate(dev->dev.chip, &desc, program);
+      if (!gen_ok) {
+         free(program);
+         return false;
+      }
+      struct agx_ptr ioto = hk_lazy_twin_patch_alloc_bytes(
+         alloc, program->length, AGX_IOTO_PROGRAM_ALIGNMENT);
+      if (!ioto.cpu) {
+         free(program);
+         return false;
+      }
+      memcpy(ioto.cpu, program->bytes, program->length);
+      free(program);
+
+      const struct agx3_g17p_native_compute_program_desc bind_desc = {
+         .chip = dev->dev.chip,
+         .program_va = ioto.gpu,
+         .shader_va = desc.shader_va,
+         .launch_sources = desc.launch_sources,
+      };
+      if (!agx3_g17p_native_compute_program_bind(&bind_desc, &launch))
+         return false;
+
+      if (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev)) {
+         out->has_m5_compute_res = true;
+         out->m5_scratch_B = hk_linked_spill_bytes(linked);
+         out->m5_shared_B = hk_shared_bytes(s);
+         out->m5_threads = local_size[0] * local_size[1] * local_size[2];
+      }
+   }
+
+   hk_lazy_twin_patch_retain_bo(alloc, linked->b.bo);
+   if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
+      hk_lazy_twin_patch_retain_bo(alloc, s->bo);
+
+   if (!indirect) {
+      const struct agx3_compute_direct_grid direct = {
+         .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+         .size = {site->comp.global_size[0], site->comp.global_size[1],
+                  site->comp.global_size[2]},
+         .local_size = {local_size[0], local_size[1], local_size[2]},
+         .dimensions =
+            site->comp.global_size[2] != 1 || local_size[2] != 1 ? 3
+            : site->comp.global_size[1] != 1 || local_size[1] != 1 ? 2
+                                                                 : 1,
+      };
+      uint8_t staged[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE];
+      struct agx3_compute_dispatch_sink sink = {
+         .data = staged,
+         .capacity = sizeof(staged),
+      };
+      const bool packed =
+         m5 ? agx3_m5_native_compute_dispatch_append(&launch, &direct, 0, &sink)
+            : hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
+                 &launch, &direct, 0, site->comp.g15_hal200_launch, &sink);
+      if (!packed || sink.length < AGX3_CDM_DIRECT_LAUNCH_SIZE)
+         return false;
+      memcpy(out->bytes, staged, AGX3_CDM_DIRECT_LAUNCH_SIZE);
+      out->size = AGX3_CDM_DIRECT_LAUNCH_SIZE;
+   } else {
+      uint32_t old_w0;
+      memcpy(&old_w0, site->record, sizeof(old_w0));
+      old_w0 = util_le32_to_cpu(old_w0);
+      const uint64_t pva = launch.program_va;
+      uint32_t words[4] = {
+         util_cpu_to_le32(launch.launch_template.word0 |
+                          (old_w0 & ~UINT32_C(0x07ffffff))),
+         util_cpu_to_le32((uint32_t)(((pva >> 38) & 0x3ffu) << 22) |
+                          launch.launch_template.word1),
+         util_cpu_to_le32((uint32_t)(pva >> 6)),
+         util_cpu_to_le32(UINT32_C(0x40000000) |
+                          (uint32_t)((pva >> 40) & 0xffu)),
+      };
+      memcpy(out->bytes, words, sizeof(words));
+      out->size = sizeof(words);
+   }
+
+   return true;
 }
