@@ -3377,6 +3377,15 @@ m5_match_rotated_outer_if(nir_intrinsic_instr *proceed,
    if (!m5_match_tail_proceed(pre, outer_if->condition.ssa, &p0, &not0, &qvar0))
       return false;
 
+   /* Even empty arms can export whether proceed entered the loop. Culling
+    * a candidate can change the selected edge of a live merge phi.
+    */
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&outer_if->cf_node));
+   nir_foreach_phi(phi, merge) {
+      if (!nir_def_is_unused(&phi->def))
+         return false;
+   }
+
    bool invert0 = not0 != NULL;
    struct exec_list *loop_branch = invert0 ? &outer_if->else_list : &outer_if->then_list;
    struct exec_list *empty_branch = invert0 ? &outer_if->then_list : &outer_if->else_list;

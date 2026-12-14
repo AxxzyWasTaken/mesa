@@ -1442,7 +1442,8 @@ check_g18g_gfx_short_stack(void)
 /* Verify recognition of dxil-spirv rotated do-while ray-query proceed loops:
  *   mode 0: empty rotated loop -> CullNoOpaque | SkipAABBs, 0 cand loads
  *   mode 1: triangle-only rotated loop -> SkipAABBs (no CullNoOpaque)
- *   mode 2: rotated loop with non-empty else branch -> neither flag added */
+ *   mode 2: rotated loop with non-empty else branch -> neither flag added
+ *   modes 3/4: empty/triangle loop with observable entry -> neither flag added */
 static bool
 check_unrotate_proceed_loops(const struct hk_m5_rt_hw_config *hw, unsigned mode)
 {
@@ -1459,12 +1460,14 @@ check_unrotate_proceed_loops(const struct hk_m5_rt_hw_config *hw, unsigned mode)
    nir_def *as = nir_imm_int64(&b, 0x100000000ull);
    init(&b, rq, as);
 
+   nir_def *yes = nir_imm_int(&b, 1);
+   nir_def *no = nir_imm_int(&b, 0);
    nir_def *p0 = nir_rq_proceed(&b, 1, rq);
    nir_push_if(&b, p0);
    {
       nir_loop *loop = nir_push_loop(&b);
       {
-         if (mode == 1 || mode == 2) {
+         if (mode == 1 || mode == 2 || mode == 4) {
             nir_def *ct = nir_rq_load(&b, 1, 32, rq, .committed = false,
                                       .ray_query_value = nir_ray_query_value_intersection_type);
             nir_push_if(&b, nir_ieq_imm(&b, ct, 0));
@@ -1488,6 +1491,12 @@ check_unrotate_proceed_loops(const struct hk_m5_rt_hw_config *hw, unsigned mode)
                        .align_mul = 4);
    }
    nir_pop_if(&b, NULL);
+
+   if (mode >= 3) {
+      nir_def *entered = nir_if_phi(&b, yes, no);
+      nir_store_global(&b, entered, nir_imm_int64(&b, 0x300000000ull),
+                       .align_mul = 4);
+   }
 
    nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
                              .ray_query_value = nir_ray_query_value_intersection_type);
@@ -3786,6 +3795,8 @@ main(void)
              check_unrotate_proceed_loops(&hw, 0) &&
              check_unrotate_proceed_loops(&hw, 1) &&
              check_unrotate_proceed_loops(&hw, 2) &&
+             check_unrotate_proceed_loops(&hw, 3) &&
+             check_unrotate_proceed_loops(&hw, 4) &&
              check_visibility_only_detection(&hw) &&
              check_trace_ray_drain_only(&hw) &&
              check_trace_ray_mixed_order(&hw, true, false) &&
