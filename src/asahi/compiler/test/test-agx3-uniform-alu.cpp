@@ -958,6 +958,250 @@ TEST(AGX3FetchBanks, SplitSample3DAnd2DArrayReplaceCollects)
    }
 }
 
+static std::vector<uint8_t>
+split_test_pack_fetch_op(enum agx_opcode op, enum agx_dim dim, int split_x,
+                         unsigned y, unsigned z, bool register_lod = false,
+                         bool discard = false,
+                         enum agx_isa_encoding encoding = AGX_ISA_ENCODING_AGX3C,
+                         bool bindless_reg_tex = false)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = encoding;
+   key.dev.chip = encoding == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                     : AGX_CHIP_G16G;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->max_reg = 127;
+   agx_index coords = agx_register(20, AGX_SIZE_32);
+   coords.channels_m1 = dim == AGX_DIM_2D ? 1 : 2;
+   coords.discard = discard;
+   agx_index dest = agx_register(0, AGX_SIZE_32);
+   dest.channels_m1 = 3;
+   agx_index lod =
+      register_lod ? agx_register(100, AGX_SIZE_32) : agx_immediate(0);
+   lod.discard = discard;
+   agx_index tex =
+      bindless_reg_tex ? agx_register(80, AGX_SIZE_64) : agx_immediate(0);
+   agx_instr *I = agx_alloc_instr(b, op, 1, 6);
+   I->dest[0] = dest;
+   I->src[0] = coords;
+   I->src[1] = lod;
+   I->src[2] = agx_immediate(0);
+   I->src[3] = tex;
+   I->src[4] = agx_immediate(0);
+   I->src[5] = agx_null();
+   I->dim = dim;
+   I->lod_mode =
+      dim == AGX_DIM_2D_MS ? AGX_LOD_MODE_AUTO_LOD : AGX_LOD_MODE_LOD_MIN;
+   I->mask = 0xf;
+   agx_builder_insert(&b->cursor, I);
+   if (split_x >= 0) {
+      split_test_registers(b, I, split_x, y, z);
+      agx_foreach_instr_global(b->shader, split) {
+         if (split->agx3_split_coords) {
+            split->src[0].discard = split->src[6].discard = discard;
+            if (dim != AGX_DIM_2D)
+               split->src[7].discard = discard;
+         }
+      }
+   }
+   agx_stop(b);
+   util_dynarray binary;
+   util_dynarray_init(&binary, mem);
+   std::vector<uint8_t> out;
+   if (agx3_pack_binary(b->shader, &binary)) {
+      const uint8_t *data = static_cast<const uint8_t *>(binary.data);
+      out.assign(data, data + binary.size);
+   }
+   util_dynarray_fini(&binary);
+   ralloc_free(mem);
+   return out;
+}
+
+TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchStageLikeVector)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      for (bool reg_lod : {false, true}) {
+         const std::vector<uint8_t> vec = split_test_pack_fetch_op(
+            AGX_OPCODE_TEXTURE_LOAD, AGX_DIM_3D, -1, 0, 0, reg_lod, true, enc);
+         ASSERT_FALSE(vec.empty());
+         EXPECT_EQ(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD, AGX_DIM_3D,
+                                            20, 22, 24, reg_lod, true, enc),
+                   vec);
+         const std::vector<uint8_t> scat = split_test_pack_fetch_op(
+            AGX_OPCODE_TEXTURE_LOAD, AGX_DIM_3D, 40, 20, 60, reg_lod, true, enc);
+         ASSERT_FALSE(scat.empty());
+         EXPECT_EQ(scat.size(), vec.size());
+         EXPECT_NE(scat, vec);
+         EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                              AGX_DIM_3D, 20, 22, 128, reg_lod,
+                                              false, enc)
+                        .empty());
+         if (reg_lod) {
+            EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                 AGX_DIM_3D, 100, 22, 24, true,
+                                                 true, enc)
+                           .empty());
+         }
+      }
+
+      for (enum agx_dim dim :
+           {AGX_DIM_2D, AGX_DIM_2D_MS, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+         SCOPED_TRACE(dim);
+         for (bool bindless : {false, true}) {
+            const std::vector<uint8_t> vec = split_test_pack_fetch_op(
+               AGX_OPCODE_IMAGE_LOAD, dim, -1, 0, 0, false, true, enc, bindless);
+            ASSERT_FALSE(vec.empty());
+            EXPECT_EQ(split_test_pack_fetch_op(AGX_OPCODE_IMAGE_LOAD, dim, 20,
+                                               22, 24, false, true, enc,
+                                               bindless),
+                      vec);
+            const std::vector<uint8_t> scat = split_test_pack_fetch_op(
+               AGX_OPCODE_IMAGE_LOAD, dim, 40, 20, 60, false, true, enc,
+               bindless);
+            ASSERT_FALSE(scat.empty());
+            EXPECT_EQ(scat.size(), vec.size());
+            EXPECT_NE(scat, vec);
+            if (bindless) {
+               EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_IMAGE_LOAD, dim,
+                                                    80, 22, 24, false, true,
+                                                    enc, true)
+                              .empty());
+               EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_IMAGE_LOAD, dim,
+                                                    20, 82, 24, false, true,
+                                                    enc, true)
+                              .empty());
+            }
+         }
+      }
+
+      /* 2D-array register-LOD combined_array_lod with x == layer == half 42:
+       * layer is staged first without discard, then x owns the final discard. */
+      {
+         const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+         const unsigned max_slot = m5 ? 8 : 6;
+         const std::vector<uint8_t> bin = split_test_pack_fetch_op(
+            AGX_OPCODE_TEXTURE_LOAD, AGX_DIM_2D_ARRAY, 42, 18, 42, true, true,
+            enc);
+         ASSERT_FALSE(bin.empty());
+         bool found = false;
+         for (unsigned slot = 1; slot <= max_slot && !found; ++slot) {
+            uint8_t lay[AGX3_TEX_MAX_LENGTH], x[AGX3_TEX_MAX_LENGTH],
+               y[AGX3_TEX_MAX_LENGTH];
+            uint8_t ll = 0, xl = 0, yl = 0;
+            const bool ok =
+               agx3_tex_stage_array_integer_lod_at(enc, 0, 42, 100, slot, 0,
+                                                   m5 ? true : false, false,
+                                                   false, true, lay, &ll) &&
+               (m5 ? agx3_tex_stage_copy_scalar_m5(0, 42, slot, 0, false, true,
+                                                   x, &xl)
+                   : agx3_tex_stage_copy_hints(enc, 0, 42, slot, 0, false, true,
+                                               x, &xl)) &&
+               (m5 ? agx3_tex_stage_copy_scalar_m5(2, 18, slot, 0, false, true,
+                                                   y, &yl)
+                   : agx3_tex_stage_copy_hints(enc, 2, 18, slot, 0, false, true,
+                                               y, &yl));
+            if (!ok)
+               continue;
+            for (size_t i = 0; i + ll + xl + yl <= bin.size(); ++i) {
+               found |= std::memcmp(bin.data() + i, lay, ll) == 0 &&
+                        std::memcmp(bin.data() + i + ll, x, xl) == 0 &&
+                        std::memcmp(bin.data() + i + ll + xl, y, yl) == 0;
+            }
+         }
+         EXPECT_TRUE(found);
+      }
+   }
+}
+
+TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = enc;
+      key.dev.chip = enc == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                   : AGX_CHIP_G16G;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7),
+                z = agx_mov_imm(b, 32, 2);
+      agx_index c2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col2 = agx_collect_to(b, c2, 2);
+      col2->src[0] = x;
+      col2->src[1] = y;
+      agx_index c3 = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *col3 = agx_collect_to(b, c3, 3);
+      col3->src[0] = x;
+      col3->src[1] = y;
+      col3->src[2] = z;
+
+      agx_instr *img2d = agx_alloc_instr(b, AGX_OPCODE_IMAGE_LOAD, 1, 6);
+      img2d->dest[0] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      img2d->src[0] = c2;
+      img2d->src[1] = agx_immediate(0);
+      img2d->src[2] = agx_immediate(0);
+      img2d->src[3] = agx_immediate(0);
+      img2d->src[4] = agx_immediate(0);
+      img2d->src[5] = agx_null();
+      img2d->dim = AGX_DIM_2D;
+      img2d->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      img2d->mask = 0xf;
+      agx_builder_insert(&b->cursor, img2d);
+
+      agx_instr *tex3d = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_LOAD, 1, 6);
+      tex3d->dest[0] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      tex3d->src[0] = c3;
+      tex3d->src[1] = agx_immediate(0);
+      tex3d->src[2] = agx_immediate(0);
+      tex3d->src[3] = agx_immediate(0);
+      tex3d->src[4] = agx_immediate(0);
+      tex3d->src[5] = agx_null();
+      tex3d->dim = AGX_DIM_3D;
+      tex3d->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      tex3d->mask = 0xf;
+      agx_builder_insert(&b->cursor, tex3d);
+
+      agx_instr *img3d = agx_alloc_instr(b, AGX_OPCODE_IMAGE_LOAD, 1, 6);
+      img3d->dest[0] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      img3d->src[0] = c3;
+      img3d->src[1] = agx_immediate(0);
+      img3d->src[2] = agx_immediate(0);
+      img3d->src[3] = agx_immediate(0);
+      img3d->src[4] = agx_immediate(0);
+      img3d->src[5] = agx_null();
+      img3d->dim = AGX_DIM_3D;
+      img3d->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      img3d->mask = 0xf;
+      agx_builder_insert(&b->cursor, img3d);
+
+      EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
+      unsigned split = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op != AGX_OPCODE_IMAGE_LOAD && I->op != AGX_OPCODE_TEXTURE_LOAD)
+            continue;
+         ASSERT_TRUE(I->agx3_split_coords);
+         ASSERT_EQ(I->nr_srcs, 8);
+         EXPECT_EQ(I->src[0].value, x.value);
+         EXPECT_EQ(I->src[6].value, y.value);
+         if (I->dim == AGX_DIM_2D)
+            EXPECT_TRUE(agx_is_null(I->src[7]));
+         else
+            EXPECT_EQ(I->src[7].value, z.value);
+         ++split;
+      }
+      EXPECT_EQ(split, 3u);
+      ralloc_free(mem);
+   }
+}
+
 /* The M5 3D publication stages its coordinates with the wide scalar COPY, so
  * it reads them where they live instead of from fresh copies. */
 TEST(AGX3FetchBanks, ScalarPublicationReadsCoordinatesInPlace)

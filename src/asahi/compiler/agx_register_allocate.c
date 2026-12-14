@@ -4598,7 +4598,8 @@ agx_ra(agx_context *ctx)
           * agx3_split_texture_coordinates()). */
          if ((!I->agx3_cube_scalar_coords && !I->agx3_split_coords) ||
              I->nr_srcs != 8 ||
-             (I->agx3_split_coords && I->op != AGX_OPCODE_TEXTURE_LOAD))
+             (I->agx3_split_coords && I->op != AGX_OPCODE_TEXTURE_LOAD &&
+              I->op != AGX_OPCODE_IMAGE_LOAD))
             continue;
          if (!ctx->collect_split_hints.data)
             util_dynarray_init(&ctx->collect_split_hints, ctx);
