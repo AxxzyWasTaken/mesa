@@ -1222,3 +1222,214 @@ TEST_F(LowerSpill, Agx3bScheduleStaticFillsRefusesHazardsAndSideEffects)
 
    ralloc_free(lmem);
 }
+
+TEST_F(LowerSpill, SinkFillCrossBlockToTargetEntry)
+{
+   /* Cross-block sinking moves a cold-branch fill out of the hot predecessor
+    * to the entry of the cold target block (before unrelated leading work, NOT
+    * sunk onto first_use). */
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   agx_block *hdr = agx_start_block(ctx);
+   agx_block *then_blk = agx_test_block(ctx);
+   agx_block *else_blk = agx_test_block(ctx);
+   agx_block *after = agx_test_block(ctx);
+
+   agx_block_add_successor(hdr, then_blk);
+   agx_block_add_successor(hdr, else_blk);
+   agx_block_add_successor(then_blk, after);
+   agx_block_add_successor(else_blk, after);
+
+   b->cursor = agx_after_block(hdr);
+   agx_index cond = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index val = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index other = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index mem = agx_temp(ctx, AGX_SIZE_32);
+   mem.memory = true;
+   agx_mov_to(b, mem, val);
+
+   agx_index filled = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *fill = agx_mov_to(b, filled, mem);
+   agx_if_icmp(b, cond, agx_zero(), 1, AGX_ICOND_UEQ, true, else_blk);
+
+   b->cursor = agx_after_block(then_blk);
+   agx_index lead_val = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *lead_work = agx_fadd_to(b, lead_val, other, agx_immediate_f(2.0f));
+   agx_index sum = agx_fadd(b, filled, lead_val);
+   agx_unit_test(b, sum);
+
+   b->cursor = agx_after_block(else_blk);
+   agx_else_icmp(b, agx_zero(), agx_zero(), 1, AGX_ICOND_UEQ, false, else_blk);
+   agx_pop_exec(b, 1);
+
+   b->cursor = agx_after_block(after);
+   agx_stop(b);
+
+   agx_spill_sink_fills(ctx);
+   agx_validate(ctx, "SinkFillCrossBlockToTargetEntry");
+
+   bool in_hdr = false, in_then = false;
+   agx_foreach_instr_in_block(hdr, I)
+      in_hdr |= (I == fill);
+   agx_foreach_instr_in_block(then_blk, I)
+      in_then |= (I == fill);
+   EXPECT_FALSE(in_hdr);
+   EXPECT_TRUE(in_then);
+   /* Placed at entry of then_blk, ahead of lead_work so reload latency hides. */
+   EXPECT_EQ(agx_first_instr(then_blk), fill);
+   EXPECT_EQ(fill->link.next, &lead_work->link);
+}
+
+TEST_F(LowerSpill, SinkFillCrossBlockAfterElseHeader)
+{
+   /* Sinking into an else block inserts immediately after ELSE_ICMP header
+    * and ahead of unrelated leading body instructions. */
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   agx_block *hdr = agx_start_block(ctx);
+   agx_block *then_blk = agx_test_block(ctx);
+   agx_block *else_blk = agx_test_block(ctx);
+   agx_block *after = agx_test_block(ctx);
+
+   agx_block_add_successor(hdr, then_blk);
+   agx_block_add_successor(hdr, else_blk);
+   agx_block_add_successor(then_blk, after);
+   agx_block_add_successor(else_blk, after);
+
+   b->cursor = agx_after_block(hdr);
+   agx_index cond = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index val = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index other = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index mem = agx_temp(ctx, AGX_SIZE_32);
+   mem.memory = true;
+   agx_mov_to(b, mem, val);
+
+   agx_index filled = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *fill = agx_mov_to(b, filled, mem);
+   agx_if_icmp(b, cond, agx_zero(), 1, AGX_ICOND_UEQ, true, else_blk);
+
+   b->cursor = agx_after_block(then_blk);
+   agx_unit_test(b, other);
+
+   b->cursor = agx_after_block(else_blk);
+   agx_instr *else_hdr =
+      agx_else_icmp(b, agx_zero(), agx_zero(), 1, AGX_ICOND_UEQ, false, else_blk);
+   agx_index lead_val = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *lead_work = agx_fadd_to(b, lead_val, other, agx_immediate_f(2.0f));
+   agx_index sum = agx_fadd(b, filled, lead_val);
+   agx_unit_test(b, sum);
+   agx_pop_exec(b, 1);
+
+   b->cursor = agx_after_block(after);
+   agx_stop(b);
+
+   agx_spill_sink_fills(ctx);
+   agx_validate(ctx, "SinkFillCrossBlockAfterElseHeader");
+
+   bool in_hdr = false, in_else = false;
+   agx_foreach_instr_in_block(hdr, I)
+      in_hdr |= (I == fill);
+   agx_foreach_instr_in_block(else_blk, I)
+      in_else |= (I == fill);
+   EXPECT_FALSE(in_hdr);
+   EXPECT_TRUE(in_else);
+   EXPECT_EQ(else_hdr->link.next, &fill->link);
+   EXPECT_EQ(fill->link.next, &lead_work->link);
+}
+
+TEST_F(LowerSpill, DoNotSinkFillIntraBlock)
+{
+   /* Intra-block fills must NOT be sunk onto first_use so post-RA latency
+    * hiding across intervening work is preserved. */
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   agx_block *blk = agx_start_block(ctx);
+
+   b->cursor = agx_after_block(blk);
+   agx_index v0 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index v1 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index mem = agx_temp(ctx, AGX_SIZE_32);
+   mem.memory = true;
+   agx_mov_to(b, mem, v1);
+
+   agx_index filled = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *fill = agx_mov_to(b, filled, mem);
+   agx_index work0 = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *w0 = agx_fadd_to(b, work0, v0, agx_immediate_f(1.0f));
+   agx_index work1 = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *w1 = agx_rsqrt_to(b, work1, work0);
+   agx_index sum = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *first_use = agx_fadd_to(b, sum, filled, work1);
+   agx_unit_test(b, sum);
+   agx_stop(b);
+
+   agx_spill_sink_fills(ctx);
+   agx_validate(ctx, "DoNotSinkFillIntraBlock");
+
+   EXPECT_EQ(fill->link.next, &w0->link);
+   EXPECT_EQ(w0->link.next, &w1->link);
+   EXPECT_EQ(w1->link.next, &first_use->link);
+}
+
+TEST_F(LowerSpill, DoNotSinkFillIntoLoop)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   agx_block *pre = agx_start_block(ctx);
+   agx_block *loop_hdr = agx_test_block(ctx);
+   agx_block *exit_blk = agx_test_block(ctx);
+   loop_hdr->loop_header = true;
+
+   agx_block_add_successor(pre, loop_hdr);
+   agx_block_add_successor(loop_hdr, loop_hdr);
+   agx_block_add_successor(loop_hdr, exit_blk);
+
+   b->cursor = agx_after_block(pre);
+   agx_index cond = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index val = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index mem = agx_temp(ctx, AGX_SIZE_32);
+   mem.memory = true;
+   agx_mov_to(b, mem, val);
+
+   agx_index filled = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *fill = agx_mov_to(b, filled, mem);
+
+   b->cursor = agx_after_block(loop_hdr);
+   agx_index sum = agx_fadd(b, filled, agx_immediate_f(1.0f));
+   agx_unit_test(b, sum);
+   agx_while_icmp(b, cond, agx_zero(), 1, AGX_ICOND_UEQ, true, loop_hdr);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_stop(b);
+
+   agx_spill_sink_fills(ctx);
+   agx_validate(ctx, "DoNotSinkFillIntoLoop");
+
+   bool in_pre = false, in_loop = false;
+   agx_foreach_instr_in_block(pre, I)
+      in_pre |= (I == fill);
+   agx_foreach_instr_in_block(loop_hdr, I)
+      in_loop |= (I == fill);
+   EXPECT_TRUE(in_pre);
+   EXPECT_FALSE(in_loop);
+}
