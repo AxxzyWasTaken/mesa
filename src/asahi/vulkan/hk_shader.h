@@ -830,6 +830,7 @@ bool hk_fs_sample_variant_ready(const struct hk_api_shader *obj, unsigned idx);
 
 void hk_shader_binary_cache_finish(struct hk_device *dev);
 bool hk_shader_ensure_link_ht_locked(struct hk_shader *shader);
+bool hk_shader_reads_external_memory(nir_shader *nir);
 
 static inline unsigned
 hk_api_num_variants(const struct hk_api_shader *obj)

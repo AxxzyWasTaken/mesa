@@ -2151,8 +2151,13 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          classes &= ~HK_SYNC_GFX_IMG;
       req_for_kinds_ta(cmd, cs->sync.kind, dep);
       u_foreach_bit(k, classes) {
-         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         const bool merge_pass =
+            st->in_pass && BITFIELD_BIT(k) != HK_SYNC_GFX_FRAG;
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             dep_max(&dep[sq], &st->req[k][sq]);
+            if (merge_pass)
+               dep_max(&dep[sq], &st->pass_req[k][sq]);
+         }
       }
    } else if (heap_reset_only) {
       /* A pure ring-heap-slot reset depends only on the render using its slot

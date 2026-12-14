@@ -6199,6 +6199,108 @@ test_ta_gfx_mem_gate(void)
         pv->sync.vtx_mem && hk_sync_submit_has_unretired_priors(pq) &&
         !hk_sync_submit_needs_prior_prune(pq, &p_vtx, 1, zero_floor, false));
 
+      /* 7. In-pass split barrier + color-attachment pre_gfx (software GS/Tess):
+       *    Inside a color-attachment render pass (in_pass == true,
+       *    depth_only_pre_gfx == false), an in-pass split SHADER_WRITE ->
+       *    pre-raster SHADER_READ memory/buffer barrier records r1 only in
+       *    st->pass_req[FRAG|IMG|VTX_MEM][VDM]. A following pre_gfx stream
+       *    (CDM) must merge st->pass_req[k][sq] for non-fragment classes so
+       *    Draw 2's software GS/Tess SSBO read waits on r1's VDM write, while
+       *    an in-pass fragment-only barrier (pass_req[HK_SYNC_GFX_FRAG])
+       *    still does NOT leak into pre_gfx. */
+      {
+         const VkMemoryBarrier2 mb_gs_ssbo = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+         };
+         const VkDependencyInfo dep_gs_ssbo = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb_gs_ssbo,
+         };
+         struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+         hk_sync_begin_rendering(cmd, false);
+         cmd->state.gfx.render.color_att_count = 1;
+
+         struct hk_cs *r1 = test_alloc(sizeof(*r1));
+         r1->type = HK_CS_VDM;
+         list_addtail(&r1->node, &cmd->control_streams);
+         hk_sync_stream_created(cmd, r1, &cmd->current_cs.gfx, false);
+         cmd->current_cs.gfx = r1;
+         hk_sync_note_memory_write(cmd, r1);
+
+         /* In-pass split barrier ends r1 while keeping in_pass == true. */
+         cmd->current_cs.gfx = NULL;
+         hk_sync_pass_pipeline_barrier(cmd, &dep_gs_ssbo, true);
+         T("in-pass GS SHADER_STORAGE_READ barrier populates pass_req[VTX_MEM] not pass_req[GFX]",
+           cmd->sync.pass_req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM].cut == NULL &&
+           cmd->sync.pass_req[util_logbase2(HK_SYNC_GFX_VTX_MEM)][HK_SYNC_VDM].cut == r1 &&
+           cmd->sync.req[util_logbase2(HK_SYNC_GFX_VTX_MEM)][HK_SYNC_VDM].cut == NULL);
+
+         /* Draw 2 opens r2 and a color-attachment pre_gfx CDM stream for GS. */
+         struct hk_cs *r2 = test_alloc(sizeof(*r2));
+         r2->type = HK_CS_VDM;
+         list_addtail(&r2->node, &cmd->control_streams);
+         hk_sync_stream_created(cmd, r2, &cmd->current_cs.gfx, false);
+         cmd->current_cs.gfx = r2;
+
+         static uint8_t dummy_gs;
+         cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] =
+            (struct hk_api_shader *)&dummy_gs;
+         struct hk_cs *pre = test_alloc(sizeof(*pre));
+         pre->type = HK_CS_CDM;
+         list_addtail(&pre->node, &r2->node);
+         hk_sync_stream_created(cmd, pre, &cmd->current_cs.pre_gfx, true);
+         cmd->current_cs.pre_gfx = pre;
+         hk_sync_end_rendering(cmd, false);
+         cmd->current_cs.gfx = NULL;
+         cmd->current_cs.pre_gfx = NULL;
+
+         T("in-pass split barrier + color-att pre_gfx waits on r1 VDM",
+           !pre->sync.depth_only_pre_gfx &&
+           pre->sync.dep[HK_SYNC_VDM].cut == r1 &&
+           pre->sync.dep_ta[HK_SYNC_VDM].cut == r1 &&
+           r2->sync.dep[HK_SYNC_CDM].cut == pre &&
+           r2->sync.dep_ta[HK_SYNC_CDM].cut == pre);
+
+         struct hk_queue *q = new_queue(true);
+         T("in-pass split barrier + color-att pre_gfx submit resolves",
+           submit(q, cmd));
+         T("in-pass split barrier + color-att pre_gfx resolved barrier waits on r1",
+           pre->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+
+         /* Negative: an in-pass fragment-only barrier (pass_req[GFX_FRAG])
+          * must NOT leak into pre_gfx. */
+         struct hk_cmd_buffer *cmd_frag = timestamp_cmd(AGX_CHIP_G17P, true);
+         hk_sync_begin_rendering(cmd_frag, false);
+         cmd_frag->state.gfx.render.color_att_count = 1;
+         struct hk_cs *fr1 = test_alloc(sizeof(*fr1));
+         fr1->type = HK_CS_VDM;
+         list_addtail(&fr1->node, &cmd_frag->control_streams);
+         hk_sync_stream_created(cmd_frag, fr1, &cmd_frag->current_cs.gfx, false);
+         cmd_frag->current_cs.gfx = fr1;
+         cmd_frag->current_cs.gfx = NULL;
+         hk_sync_pass_pipeline_barrier(cmd_frag, &frag_dep, true);
+         struct hk_cs *fr2 = test_alloc(sizeof(*fr2));
+         fr2->type = HK_CS_VDM;
+         list_addtail(&fr2->node, &cmd_frag->control_streams);
+         hk_sync_stream_created(cmd_frag, fr2, &cmd_frag->current_cs.gfx, false);
+         cmd_frag->current_cs.gfx = fr2;
+         struct hk_cs *fpre = test_alloc(sizeof(*fpre));
+         fpre->type = HK_CS_CDM;
+         list_addtail(&fpre->node, &fr2->node);
+         hk_sync_stream_created(cmd_frag, fpre, &cmd_frag->current_cs.pre_gfx,
+                                true);
+         hk_sync_end_rendering(cmd_frag, false);
+         T("in-pass fragment-only pass_req[GFX_FRAG] does not leak into pre_gfx",
+           !fpre->sync.depth_only_pre_gfx &&
+           fpre->sync.dep[HK_SYNC_VDM].cut == NULL);
+      }
+
       hk_ta_gfx_mem_gate_set_for_test(-1);
    }
 }
