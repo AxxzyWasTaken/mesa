@@ -3565,9 +3565,9 @@ static void
 hk_rt_clamp_temp_array_derefs(nir_shader *nir)
 {
    struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
-   bool progress = false;
 
    nir_foreach_function_impl(impl, nir) {
+      bool progress = false;
       nir_builder b = nir_builder_create(impl);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -4411,13 +4411,31 @@ hk_compile_rt_kernel(
             }
          }
       }
+      const bool log_scratch_stats =
+         debug_get_bool_option("HK_M5_RT_SCRATCH_STATS", false);
+      const uint32_t pre_scratch = b->shader->scratch_size;
       if (!indirect) {
          NIR_PASS(_, b->shader, nir_lower_scratch_to_var);
          hk_rt_optimize_nir(b->shader);
+         if (log_scratch_stats && pre_scratch > 0) {
+            fprintf(stderr,
+                    "[rt-scratch-pipe] %s path=all_const cont=%u global=%u "
+                    "depth=%u extent=%u->%u\n",
+                    b->shader->info.name ? b->shader->info.name : "rt",
+                    compiler.continuation, compiler.global_stack,
+                    compiler.max_depth, pre_scratch, b->shader->scratch_size);
+         }
       } else if (!compiler.continuation &&
                  debug_get_bool_option("HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)) {
          if (hk_nir_promote_disjoint_scratch(b->shader))
             hk_rt_optimize_nir(b->shader);
+      } else if (log_scratch_stats) {
+         fprintf(stderr,
+                 "[rt-scratch-pipe] %s path=skipped cont=%u global=%u "
+                 "depth=%u extent=%u\n",
+                 b->shader->info.name ? b->shader->info.name : "rt",
+                 compiler.continuation, compiler.global_stack,
+                 compiler.max_depth, pre_scratch);
       }
    }
 

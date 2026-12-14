@@ -26,15 +26,18 @@
 
 #include "hk_nir_ray_tracing.h"
 
+#include <stdio.h>
 #include "nir_builder.h"
 #include "util/bitset.h"
 #include "util/hash_table.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 
 #define MAX_PROMOTE_SCRATCH_BYTES (1u << 20)
 #define MAX_BCSEL_CONDS           2u
 #define MAX_RANGE_DEPTH           16u
+#define MAX_STRIDED_INDICES       8u
 
 static bool
 collect_offset_bcsels(nir_scalar s, nir_def *conds[MAX_BCSEL_CONDS],
@@ -196,7 +199,8 @@ struct bcsel_scratch_fold {
 };
 
 static bool
-fold_const_bcsel_scratch(nir_shader *shader, nir_function_impl *impl)
+fold_const_bcsel_scratch(nir_shader *shader, nir_function_impl *impl,
+                         unsigned *out_folded_count)
 {
    struct util_dynarray folds;
    util_dynarray_init(&folds, NULL);
@@ -244,7 +248,11 @@ fold_const_bcsel_scratch(nir_shader *shader, nir_function_impl *impl)
       }
    }
 
-   bool progress = util_dynarray_num_elements(&folds, struct bcsel_scratch_fold) > 0;
+   const unsigned num_folded =
+      util_dynarray_num_elements(&folds, struct bcsel_scratch_fold);
+   if (out_folded_count)
+      *out_folded_count = num_folded;
+   bool progress = num_folded > 0;
    if (progress) {
       nir_builder b = nir_builder_create(impl);
       util_dynarray_foreach(&folds, struct bcsel_scratch_fold, f) {
@@ -453,6 +461,350 @@ scratch_offset_bounds(nir_shader *shader, struct hash_table *range_ht,
    }
 }
 
+/* Proven sound unsigned 32-bit bounds [out_lo, out_hi] for a strided index.
+ * Returns false (refusing strided narrowing) on any uncertain source, phi
+ * cycle, depth limit, or possible 32-bit overflow/underflow. */
+static bool
+scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
+                       nir_phi_instr **visited_phis, unsigned num_visited,
+                       unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!s.def || s.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(s)) {
+      *out_lo = *out_hi = nir_scalar_as_uint(s);
+      return true;
+   }
+   if (depth >= MAX_RANGE_DEPTH)
+      return false;
+
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      for (unsigned i = 0; i < num_visited; ++i) {
+         if (visited_phis[i] == phi)
+            return false;
+      }
+      if (num_visited >= MAX_RANGE_DEPTH)
+         return false;
+      visited_phis[num_visited] = phi;
+      uint32_t lo = UINT32_MAX, hi = 0;
+      bool any = false;
+      nir_foreach_phi_src(psrc, phi) {
+         uint32_t slo, shi;
+         if (!scratch_certain_bounds(nir_get_scalar(psrc->src.ssa, s.comp),
+                                     &slo, &shi, visited_phis, num_visited + 1,
+                                     depth + 1))
+            return false;
+         lo = MIN2(lo, slo);
+         hi = MAX2(hi, shi);
+         any = true;
+      }
+      if (!any)
+         return false;
+      *out_lo = lo;
+      *out_hi = hi;
+      return true;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_b2i32:
+      *out_lo = 0;
+      *out_hi = 1;
+      return true;
+   case nir_op_u2u32: {
+      nir_scalar src0 = nir_scalar_chase_alu_src(s, 0);
+      if (src0.def && src0.def->bit_size == 1) {
+         *out_lo = 0;
+         *out_hi = 1;
+         return true;
+      }
+      return false;
+   }
+   case nir_op_iadd: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1))
+         return false;
+      if ((uint64_t)ahi + (uint64_t)bhi > UINT32_MAX)
+         return false;
+      *out_lo = alo + blo;
+      *out_hi = ahi + bhi;
+      return true;
+   }
+   case nir_op_isub: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1))
+         return false;
+      if (alo < bhi)
+         return false;
+      *out_lo = alo - bhi;
+      *out_hi = ahi - blo;
+      return true;
+   }
+   case nir_op_imul: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1))
+         return false;
+      if ((uint64_t)ahi * (uint64_t)bhi > UINT32_MAX)
+         return false;
+      *out_lo = alo * blo;
+      *out_hi = ahi * bhi;
+      return true;
+   }
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return false;
+      uint32_t k = nir_scalar_as_uint(sh) & 31u;
+      uint32_t alo, ahi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1))
+         return false;
+      if (((uint64_t)ahi << k) > UINT32_MAX)
+         return false;
+      *out_lo = alo << k;
+      *out_hi = ahi << k;
+      return true;
+   }
+   case nir_op_ushr: {
+      uint32_t alo, ahi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1))
+         return false;
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(sh)) {
+         uint32_t k = nir_scalar_as_uint(sh) & 31u;
+         *out_lo = alo >> k;
+         *out_hi = ahi >> k;
+      } else {
+         *out_lo = 0;
+         *out_hi = ahi;
+      }
+      return true;
+   }
+   case nir_op_iand: {
+      uint32_t alo = 0, ahi = UINT32_MAX, blo = 0, bhi = UINT32_MAX;
+      bool a_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo,
+                                         &ahi, visited_phis, num_visited,
+                                         depth + 1);
+      bool b_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo,
+                                         &bhi, visited_phis, num_visited,
+                                         depth + 1);
+      if (!a_ok && !b_ok)
+         return false;
+      *out_lo = 0;
+      *out_hi = MIN2(a_ok ? ahi : UINT32_MAX, b_ok ? bhi : UINT32_MAX);
+      return true;
+   }
+   case nir_op_umin: {
+      uint32_t alo = 0, ahi = UINT32_MAX, blo = 0, bhi = UINT32_MAX;
+      bool a_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo,
+                                         &ahi, visited_phis, num_visited,
+                                         depth + 1);
+      bool b_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo,
+                                         &bhi, visited_phis, num_visited,
+                                         depth + 1);
+      if (!a_ok && !b_ok)
+         return false;
+      *out_lo = (a_ok && b_ok) ? MIN2(alo, blo) : 0;
+      *out_hi = MIN2(a_ok ? ahi : UINT32_MAX, b_ok ? bhi : UINT32_MAX);
+      return true;
+   }
+   case nir_op_umax: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1))
+         return false;
+      *out_lo = MAX2(alo, blo);
+      *out_hi = MAX2(ahi, bhi);
+      return true;
+   }
+   case nir_op_umod: {
+      nir_scalar m = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(m) || nir_scalar_as_uint(m) == 0)
+         return false;
+      *out_lo = 0;
+      *out_hi = nir_scalar_as_uint(m) - 1u;
+      return true;
+   }
+   case nir_op_ior: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1))
+         return false;
+      if ((uint64_t)ahi + (uint64_t)bhi > UINT32_MAX)
+         return false;
+      *out_lo = MAX2(alo, blo);
+      *out_hi = ahi + bhi;
+      return true;
+   }
+   case nir_op_bcsel: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 2), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1))
+         return false;
+      *out_lo = MIN2(alo, blo);
+      *out_hi = MAX2(ahi, bhi);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+/* Match a proven 32-bit-wrap-free strided affine offset:
+ *   base + stride * bounded_index
+ * with at most MAX_STRIDED_INDICES possible index values [idx_lo, idx_hi]
+ * and checked 64-bit arithmetic at every step. */
+static bool
+match_strided_offset(nir_scalar s, uint64_t *out_base, uint64_t *out_stride,
+                     uint32_t *out_idx_lo, uint32_t *out_idx_hi, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!s.def || s.def->bit_size != 32 || depth >= MAX_RANGE_DEPTH ||
+       !nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_imul: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar idx_s;
+      uint64_t stride;
+      if (nir_scalar_is_const(a)) {
+         stride = nir_scalar_as_uint(a);
+         idx_s = b;
+      } else if (nir_scalar_is_const(b)) {
+         stride = nir_scalar_as_uint(b);
+         idx_s = a;
+      } else {
+         return false;
+      }
+      if (stride == 0)
+         return false;
+      nir_phi_instr *visited[MAX_RANGE_DEPTH];
+      uint32_t lo = 0, hi = 0;
+      if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0) ||
+          lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
+         return false;
+      if ((uint64_t)hi * stride > UINT32_MAX)
+         return false;
+      *out_base = 0;
+      *out_stride = stride;
+      *out_idx_lo = lo;
+      *out_idx_hi = hi;
+      return true;
+   }
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return false;
+      uint32_t shift = nir_scalar_as_uint(sh) & 31u;
+      if (shift == 0)
+         return false;
+      uint64_t stride = UINT64_C(1) << shift;
+      nir_phi_instr *visited[MAX_RANGE_DEPTH];
+      uint32_t lo = 0, hi = 0;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &lo, &hi,
+                                  visited, 0, 0) ||
+          lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
+         return false;
+      if (((uint64_t)hi << shift) > UINT32_MAX)
+         return false;
+      *out_base = 0;
+      *out_stride = stride;
+      *out_idx_lo = lo;
+      *out_idx_hi = hi;
+      return true;
+   }
+   case nir_op_iadd: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar dyn_s;
+      uint64_t k;
+      if (nir_scalar_is_const(a)) {
+         k = nir_scalar_as_uint(a);
+         dyn_s = b;
+      } else if (nir_scalar_is_const(b)) {
+         k = nir_scalar_as_uint(b);
+         dyn_s = a;
+      } else {
+         return false;
+      }
+      uint64_t sub_base = 0, sub_stride = 0;
+      uint32_t lo = 0, hi = 0;
+      if (!match_strided_offset(dyn_s, &sub_base, &sub_stride, &lo, &hi,
+                                depth + 1))
+         return false;
+      uint64_t max_sub = sub_base + sub_stride * (uint64_t)hi;
+      if (max_sub + k > UINT32_MAX)
+         return false;
+      *out_base = sub_base + k;
+      *out_stride = sub_stride;
+      *out_idx_lo = lo;
+      *out_idx_hi = hi;
+      return true;
+   }
+   case nir_op_ior: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar dyn_s;
+      uint64_t k;
+      if (nir_scalar_is_const(a)) {
+         k = nir_scalar_as_uint(a);
+         dyn_s = b;
+      } else if (nir_scalar_is_const(b)) {
+         k = nir_scalar_as_uint(b);
+         dyn_s = a;
+      } else {
+         return false;
+      }
+      uint64_t sub_base = 0, sub_stride = 0;
+      uint32_t lo = 0, hi = 0;
+      if (!match_strided_offset(dyn_s, &sub_base, &sub_stride, &lo, &hi,
+                                depth + 1))
+         return false;
+      uint64_t max_sub = sub_base + sub_stride * (uint64_t)hi;
+      if (max_sub + k > UINT32_MAX)
+         return false;
+      /* Proven exact only when bit-OR equals addition for every possible
+       * index value in [lo, hi]. */
+      const uint32_t count = hi - lo + 1u;
+      for (uint32_t i = 0; i < count; ++i) {
+         uint64_t val = sub_base + sub_stride * ((uint64_t)lo + i);
+         if ((val & k) != 0)
+            return false;
+      }
+      *out_base = sub_base + k;
+      *out_stride = sub_stride;
+      *out_idx_lo = lo;
+      *out_idx_hi = hi;
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
 static void
 taint_byte_range(BITSET_WORD *tainted, uint32_t num_words,
                  uint64_t byte_lo, uint64_t byte_hi)
@@ -463,6 +815,34 @@ taint_byte_range(BITSET_WORD *tainted, uint32_t num_words,
    uint32_t w_hi = (uint32_t)MIN2((uint64_t)num_words, (byte_hi + 3) / 4);
    for (uint32_t w = w_lo; w < w_hi; ++w)
       BITSET_SET(tainted, w);
+}
+
+static bool
+try_taint_strided_access(nir_shader *shader, BITSET_WORD *tainted,
+                         uint32_t num_words, nir_scalar off_s,
+                         uint64_t access_bytes)
+{
+   uint64_t base = 0, stride = 0;
+   uint32_t idx_lo = 0, idx_hi = 0;
+   if (!match_strided_offset(off_s, &base, &stride, &idx_lo, &idx_hi, 0))
+      return false;
+
+   if (stride <= access_bytes)
+      return false;
+
+   /* Checked 64-bit bounds across the full enumerated superset: require every
+    * span [off_k, off_k + access_bytes) to stay in-frame without 32-bit wrap. */
+   const uint64_t max_off = base + stride * (uint64_t)idx_hi;
+   const uint64_t max_end = max_off + access_bytes;
+   if (max_end > UINT32_MAX || max_end > shader->scratch_size)
+      return false;
+
+   const uint32_t count = idx_hi - idx_lo + 1u;
+   for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t off_k = base + stride * ((uint64_t)idx_lo + i);
+      taint_byte_range(tainted, num_words, off_k, off_k + access_bytes);
+   }
+   return true;
 }
 
 static bool
@@ -490,27 +870,83 @@ shader_has_scratch(nir_shader *shader, bool *out_indirect)
    return any;
 }
 
+static void
+count_scratch_ldst(nir_shader *shader, unsigned *const_ld, unsigned *const_st,
+                   unsigned *dyn_ld, unsigned *dyn_st)
+{
+   *const_ld = *const_st = *dyn_ld = *dyn_st = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scratch) {
+               if (nir_src_is_const(intr->src[0]))
+                  (*const_ld)++;
+               else
+                  (*dyn_ld)++;
+            } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+               if (nir_src_is_const(intr->src[1]))
+                  (*const_st)++;
+               else
+                  (*dyn_st)++;
+            }
+         }
+      }
+   }
+}
+
 bool
 hk_nir_promote_disjoint_scratch(nir_shader *shader)
 {
+   const bool log_stats =
+      debug_get_bool_option("HK_M5_RT_SCRATCH_STATS", false);
+   const uint32_t scratch_in_B = shader->scratch_size;
+   const char *sname = shader->info.name ? shader->info.name : "rt";
+
    if (exec_list_length(&shader->functions) != 1 ||
        shader->scratch_size == 0 ||
-       shader->scratch_size > MAX_PROMOTE_SCRATCH_BYTES)
+       shader->scratch_size > MAX_PROMOTE_SCRATCH_BYTES) {
+      if (log_stats) {
+         const char *reason =
+            exec_list_length(&shader->functions) != 1 ? "multi_func" :
+            shader->scratch_size == 0 ? "zero_scratch" : "exceeds_max_scratch";
+         fprintf(stderr,
+                 "[rt-scratch] %s extent=%u->%u fail=%s\n",
+                 sname, scratch_in_B, shader->scratch_size, reason);
+      }
       return false;
+   }
 
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    if (!impl)
       return false;
 
-   bool folded = fold_const_bcsel_scratch(shader, impl);
+   unsigned folded_bcsel = 0;
+   bool folded = fold_const_bcsel_scratch(shader, impl, &folded_bcsel);
 
    bool indirect = false;
    if (!shader_has_scratch(shader, &indirect)) {
       shader->scratch_size = 0;
+      if (log_stats) {
+         fprintf(stderr,
+                 "[rt-scratch] %s extent=%u->0 folded=%u fail=empty_after_fold\n",
+                 sname, scratch_in_B, folded_bcsel);
+      }
       return folded;
    }
    if (!indirect) {
       NIR_PASS(_, shader, nir_lower_scratch_to_var);
+      if (log_stats) {
+         unsigned cld, cst, dld, dst;
+         count_scratch_ldst(shader, &cld, &cst, &dld, &dst);
+         fprintf(stderr,
+                 "[rt-scratch] %s extent=%u->%u folded=%u full_lower=1 "
+                 "res_c=%u/%u res_d=%u/%u fail=none\n",
+                 sname, scratch_in_B, shader->scratch_size, folded_bcsel,
+                 cld, cst, dld, dst);
+      }
       return true;
    }
 
@@ -520,6 +956,10 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
    BITSET_WORD *tainted = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
    BITSET_WORD *static_used = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
    struct hash_table *range_ht = _mesa_pointer_hash_table_create(mem_ctx);
+
+   unsigned pre_c_ld = 0, pre_c_st = 0, pre_d_ld = 0, pre_d_st = 0;
+   unsigned strided_tainted = 0, interval_tainted = 0;
+   const char *first_fail = "none";
 
    bool fail_closed = false;
    nir_foreach_block(block, impl) {
@@ -540,6 +980,7 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
          const unsigned num_comps =
             is_store ? intr->src[0].ssa->num_components : intr->def.num_components;
          if (bit_size < 8 || (bit_size % 8) != 0 || num_comps == 0) {
+            first_fail = "unsupported_width";
             fail_closed = true;
             break;
          }
@@ -547,18 +988,33 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
          const uint64_t access_bytes = elem_bytes * num_comps;
 
          if (!nir_src_is_const(*off_src)) {
-            nir_phi_instr *visited[MAX_RANGE_DEPTH];
-            uint32_t off_lo = 0, off_hi = UINT32_MAX;
-            scratch_offset_bounds(shader, range_ht,
-                                  nir_get_scalar(off_src->ssa, 0),
-                                  &off_lo, &off_hi, visited, 0, 0);
-            uint64_t byte_hi = (uint64_t)off_hi + access_bytes;
-            if (byte_hi > UINT32_MAX) {
-               fail_closed = true;
-               break;
+            if (is_store)
+               pre_d_st++;
+            else
+               pre_d_ld++;
+            nir_scalar off_s = nir_get_scalar(off_src->ssa, 0);
+            if (try_taint_strided_access(shader, tainted, num_words, off_s,
+                                         access_bytes)) {
+               strided_tainted++;
+            } else {
+               nir_phi_instr *visited[MAX_RANGE_DEPTH];
+               uint32_t off_lo = 0, off_hi = UINT32_MAX;
+               scratch_offset_bounds(shader, range_ht, off_s,
+                                     &off_lo, &off_hi, visited, 0, 0);
+               uint64_t byte_hi = (uint64_t)off_hi + access_bytes;
+               if (byte_hi > UINT32_MAX) {
+                  first_fail = "dynamic_offset_wrap_or_unbounded";
+                  fail_closed = true;
+                  break;
+               }
+               taint_byte_range(tainted, num_words, off_lo, byte_hi);
+               interval_tainted++;
             }
-            taint_byte_range(tainted, num_words, off_lo, byte_hi);
          } else {
+            if (is_store)
+               pre_c_st++;
+            else
+               pre_c_ld++;
             const uint64_t const_off = nir_src_as_uint(*off_src);
             const bool clean_aligned =
                (const_off % 4 == 0) &&
@@ -588,21 +1044,46 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
    }
 
    if (fail_closed) {
+      if (log_stats) {
+         fprintf(stderr,
+                 "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
+                 "strided=%u interval=%u words=%u tainted=all promoted=0 fail=%s\n",
+                 sname, scratch_in_B, shader->scratch_size, folded_bcsel,
+                 pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
+                 interval_tainted, num_words, first_fail);
+      }
       ralloc_free(mem_ctx);
       return folded;
    }
 
+   unsigned static_words = 0, tainted_words = 0, promoted_words = 0;
    bool any_promotable = false;
    nir_variable **slot_vars = rzalloc_array(mem_ctx, nir_variable *, num_words);
    for (uint32_t w = 0; w < num_words; ++w) {
-      if (BITSET_TEST(static_used, w) && !BITSET_TEST(tainted, w)) {
-         slot_vars[w] = nir_local_variable_create(impl, glsl_uint_type(),
-                                                  "rt.scratch_slot");
-         any_promotable = true;
+      if (BITSET_TEST(tainted, w))
+         tainted_words++;
+      if (BITSET_TEST(static_used, w)) {
+         static_words++;
+         if (!BITSET_TEST(tainted, w)) {
+            slot_vars[w] = nir_local_variable_create(impl, glsl_uint_type(),
+                                                     "rt.scratch_slot");
+            promoted_words++;
+            any_promotable = true;
+         }
       }
    }
 
    if (!any_promotable) {
+      if (log_stats) {
+         fprintf(stderr,
+                 "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
+                 "strided=%u interval=%u words=%u static=%u tainted=%u promoted=0 "
+                 "res_c=%u/%u res_d=%u/%u fail=no_promotable_words\n",
+                 sname, scratch_in_B, shader->scratch_size, folded_bcsel,
+                 pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
+                 interval_tainted, num_words, static_words, tainted_words,
+                 pre_c_ld, pre_c_st, pre_d_ld, pre_d_st);
+      }
       ralloc_free(mem_ctx);
       return folded;
    }
@@ -735,6 +1216,20 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
 
    if (!shader_has_scratch(shader, NULL))
       shader->scratch_size = 0;
+
+   if (log_stats) {
+      unsigned post_c_ld, post_c_st, post_d_ld, post_d_st;
+      count_scratch_ldst(shader, &post_c_ld, &post_c_st, &post_d_ld, &post_d_st);
+      fprintf(stderr,
+              "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
+              "strided=%u interval=%u words=%u static=%u tainted=%u promoted=%u "
+              "res_c=%u/%u res_d=%u/%u fail=%s\n",
+              sname, scratch_in_B, shader->scratch_size, folded_bcsel,
+              pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
+              interval_tainted, num_words, static_words, tainted_words,
+              promoted_words, post_c_ld, post_c_st, post_d_ld, post_d_st,
+              first_fail);
+   }
 
    return true;
 }

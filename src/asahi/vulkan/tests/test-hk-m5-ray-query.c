@@ -2294,6 +2294,346 @@ check_partial_scratch_bcsel_fold(void)
    return true;
 }
 
+/* (e) Proven strided dynamic access `base + stride * bounded_index + const`
+ * (including NIR's `ior(ishl(idx, shift), field)` form) taints ONLY the
+ * exact accessed word spans, promoting untouched struct fields in the gaps! */
+static bool
+check_partial_scratch_strided_gaps(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_strided_gaps");
+   b.shader->scratch_size = 64;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+
+   /* Dynamic field 0 at {0, 16, 32, 48} via imul + iadd. */
+   nir_def *dyn_f0 = nir_iadd_imm(&b, nir_imul_imm(&b, idx, 16), 0);
+   nir_store_scratch(&b, raw, dyn_f0, .align_mul = 4, .write_mask = 0x1);
+   nir_def *r_f0 = nir_load_scratch(&b, 1, 32, dyn_f0, .align_mul = 4);
+
+   /* Dynamic field 2 at {8, 24, 40, 56} via ior(ishl(idx & 3, 4), 8). */
+   nir_def *dyn_f2 = nir_ior(&b, nir_ishl_imm(&b, nir_iand_imm(&b, raw, 3), 4),
+                             nir_imm_int(&b, 8));
+   nir_store_scratch(&b, nir_iadd_imm(&b, raw, 1), dyn_f2, .align_mul = 4,
+                     .write_mask = 0x1);
+
+   /* Static accesses to gap fields 1 and 3 ({4, 12, 20, 28, 36, 44, 52, 60}):
+    * all strictly disjoint from {0, 8, 16, 24, 32, 40, 48, 56} -> MUST promote! */
+   nir_def *acc = r_f0;
+   const uint32_t gap_offs[] = {4, 12, 20, 28, 36, 44, 52, 60};
+   for (unsigned i = 0; i < ARRAY_SIZE(gap_offs); ++i) {
+      nir_store_scratch(&b, nir_iadd_imm(&b, raw, 100 + i),
+                        nir_imm_int(&b, gap_offs[i]), .align_mul = 4,
+                        .write_mask = 0x1);
+   }
+   /* Static access to tainted offset 16 MUST stay in scratch. */
+   nir_store_scratch(&b, nir_imm_int(&b, 77), nir_imm_int(&b, 16),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_def *r_16 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 16),
+                                    .align_mul = 4);
+   acc = nir_iadd(&b, acc, r_16);
+   for (unsigned i = 0; i < ARRAY_SIZE(gap_offs); ++i) {
+      acc = nir_iadd(&b, acc,
+                     nir_load_scratch(&b, 1, 32, nir_imm_int(&b, gap_offs[i]),
+                                      .align_mul = 4));
+   }
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after strided gap scratch promo");
+
+   /* Only the 2 static ops at tainted offset 16 and the 3 dynamic ops remain. */
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 2);
+   CHECK(d == 3);
+   CHECK(b.shader->scratch_size == 64);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scratch &&
+             nir_src_is_const(intr->src[0])) {
+            CHECK(nir_src_as_uint(intr->src[0]) == 16);
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch &&
+                    nir_src_is_const(intr->src[1])) {
+            CHECK(nir_src_as_uint(intr->src[1]) == 16);
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (f) Cross-word aliasing and partial 16-bit writes in strided dynamic ops:
+ * overlapping boundary words MUST stay tainted; untouched gap words promote. */
+static bool
+check_partial_scratch_strided_cross_word_and_16bit(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_strided_xword");
+   b.shader->scratch_size = 64;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *idx = nir_iand_imm(&b, raw, 3);
+
+   /* 32-bit dynamic store at 2 + 16 * idx -> spans [2,6), [18,22), [34,38),
+    * [50,54): taints BOTH word 0 ([0,4)) AND word 1 ([4,8)) of each 16B slot! */
+   nir_def *xword_off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 4), 2);
+   nir_store_scratch(&b, raw, xword_off, .align_mul = 2, .write_mask = 0x1);
+
+   /* 16-bit dynamic store at 10 + 16 * idx -> spans [10,12), [26,28), ...:
+    * taints word 2 ([8,12)) of each 16B slot; word 3 ([12,16)) stays clean! */
+   nir_def *sub16_off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 4), 10);
+   nir_store_scratch(&b, nir_u2u16(&b, raw), sub16_off, .align_mul = 2,
+                     .write_mask = 0x1);
+
+   /* Static word 1 (offset 4) and word 2 (offset 8) MUST stay in scratch;
+    * static word 3 (offset 12) and word 7 (offset 28) MUST promote! */
+   nir_store_scratch(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 4),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_store_scratch(&b, nir_imm_int(&b, 2), nir_imm_int(&b, 8),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_store_scratch(&b, nir_imm_int(&b, 3), nir_imm_int(&b, 12),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_store_scratch(&b, nir_imm_int(&b, 4), nir_imm_int(&b, 28),
+                     .align_mul = 4, .write_mask = 0x1);
+
+   nir_def *l4 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+   nir_def *l8 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 8), .align_mul = 4);
+   nir_def *l12 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 12), .align_mul = 4);
+   nir_def *l28 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 28), .align_mul = 4);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, l4, l8), nir_iadd(&b, l12, l28));
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after strided cross-word promo");
+
+   /* Offsets 4 and 8 stay (4 static ops), offsets 12 and 28 vanish! */
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 4);
+   CHECK(d == 2);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scratch &&
+             nir_src_is_const(intr->src[0])) {
+            uint32_t off = nir_src_as_uint(intr->src[0]);
+            CHECK(off == 4 || off == 8);
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch &&
+                    nir_src_is_const(intr->src[1])) {
+            uint32_t off = nir_src_as_uint(intr->src[1]);
+            CHECK(off == 4 || off == 8);
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (g) Masked 64-bit vectors interleaved with strided dynamic accesses:
+ * untainted 32-bit halves in the gaps promote while tainted halves stay. */
+static bool
+check_partial_scratch_strided_masked_64bit(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_strided_m64");
+   b.shader->scratch_size = 64;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *v64 = nir_load_global_constant(&b, 2, 64, nir_iadd_imm(&b, in_va, 8),
+                                           .align_mul = 8);
+   nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+
+   /* Dynamic 32-bit access at {0, 16, 32, 48}: taints words 0, 4, 8, 12. */
+   nir_def *dyn_off = nir_ishl_imm(&b, idx, 4);
+   nir_store_scratch(&b, raw, dyn_off, .align_mul = 4, .write_mask = 0x1);
+
+   /* Masked 64-bit vec2 store at offset 0 with write_mask=0x2 writes ONLY
+    * component 1 at [8, 16) (words 2, 3 -> clean gap!). */
+   nir_store_scratch(&b, v64, nir_imm_int(&b, 0), .align_mul = 8,
+                     .write_mask = 0x2);
+   /* Full 64-bit vec2 store at offset 16 writes word 4 (tainted) and words
+    * 5, 6, 7 (clean gap!). */
+   nir_store_scratch(&b, v64, nir_imm_int(&b, 16), .align_mul = 8,
+                     .write_mask = 0x3);
+
+   nir_def *l8 = nir_load_scratch(&b, 1, 64, nir_imm_int(&b, 8), .align_mul = 8);
+   nir_def *l16 = nir_load_scratch(&b, 2, 64, nir_imm_int(&b, 16), .align_mul = 8);
+   nir_def *sum = nir_iadd(&b, l8,
+                           nir_iadd(&b, nir_channel(&b, l16, 0),
+                                    nir_channel(&b, l16, 1)));
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0x200000000ull), .align_mul = 8);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after strided masked 64-bit promo");
+
+   /* Only word 4 (offset 16, 1 store + 1 load) remains as constant scratch;
+    * words 2, 3, 5, 6, 7 all promote! */
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 2);
+   CHECK(d == 1);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scratch &&
+             nir_src_is_const(intr->src[0])) {
+            CHECK(nir_src_as_uint(intr->src[0]) == 16);
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch &&
+                    nir_src_is_const(intr->src[1])) {
+            CHECK(nir_src_as_uint(intr->src[1]) == 16);
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (h) Strided safety refusals: 32-bit wrap, phi cycles, unknown offsets,
+ * out-of-frame spans, and > 8 index cardinalities all fall back safely. */
+static bool
+check_partial_scratch_strided_wrap_cycle_and_unknown(void)
+{
+   /* 1. 32-bit wrap: 0xfffffff0 + 16 * umin(raw, 3) wraps to {0xfffffff0, 0, 16, 32}. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_wrap");
+      b.shader->scratch_size = 64;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *wrap_off =
+         nir_iadd_imm(&b, nir_imul_imm(&b, idx, 16), 0xfffffff0u);
+      nir_store_scratch(&b, raw, wrap_off, .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 5), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Cyclic loop phi with no clamp: i = phi(0, i + 1), off = i * 16. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_phi_cycle");
+      b.shader->scratch_size = 64;
+      nir_def *trip = nir_load_global_constant(&b, 1, 32,
+                                               nir_imm_int64(&b, 0x100000000ull),
+                                               .align_mul = 4);
+      nir_store_scratch(&b, nir_imm_int(&b, 9), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_push_if(&b, nir_uge(&b, i, trip));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_scratch(&b, i, nir_imul_imm(&b, i, 16), .align_mul = 4,
+                           .write_mask = 0x1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Unknown dynamic offset: raw directly -> fail closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_unknown");
+      b.shader->scratch_size = 64;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_store_scratch(&b, raw, raw, .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Out-of-frame strided range (max_end = 52 > scratch_size = 48):
+    * refuses strided narrowing and falls back to full interval [0, 52),
+    * tainting every word in [0, 48). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_oob");
+      b.shader->scratch_size = 48;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_store_scratch(&b, raw, nir_imul_imm(&b, idx, 16), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 7), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. > 8 index values (umin(raw, 8) -> 9 choices): refuses strided narrowing,
+    * falls back to contiguous interval [0, 132) (keeping gap word 4 tainted),
+    * while still promoting disjoint word at offset 144 above the interval! */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_over_limit");
+      b.shader->scratch_size = 160;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 8));
+      nir_store_scratch(&b, raw, nir_imul_imm(&b, idx, 16), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 2), nir_imm_int(&b, 144),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *r4 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_def *r144 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 144),
+                                       .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, r4, r144),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after strided >8 fallback");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      /* Word at 4 stayed (2 ops), word at 144 promoted (0 ops). */
+      CHECK(c == 2);
+      CHECK(d == 1);
+      ralloc_free(b.shader);
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
@@ -2359,6 +2699,10 @@ main(void)
              check_partial_scratch_unbounded_fail_closed() &&
              check_partial_scratch_partial_width_and_unaligned() &&
              check_partial_scratch_bcsel_fold() &&
+             check_partial_scratch_strided_gaps() &&
+             check_partial_scratch_strided_cross_word_and_16bit() &&
+             check_partial_scratch_strided_masked_64bit() &&
+             check_partial_scratch_strided_wrap_cycle_and_unknown() &&
              check_position_fetch(NULL, false) &&
              check_position_fetch(NULL, true) &&
              check_position_fetch(&hw, false) &&
