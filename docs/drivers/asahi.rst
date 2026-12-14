@@ -1,14 +1,16 @@
-Asahi
-=====
+Aurora
+======
 
-The Asahi driver aims to provide an OpenGL implementation for the Apple M1.
+Aurora provides OpenGL and Vulkan drivers for Apple GPUs. Build them with
+``-Dgallium-drivers=aurora -Dvulkan-drivers=aurora``. Both use the shared AGX
+implementation in ``src/aurora``. The Gallium frontend and winsys live in
+``src/gallium/drivers/aurora`` and ``src/gallium/winsys/aurora``.
 
 Borealis
 --------
 
-Borealis is Aurora Silicon's Vulkan driver for Apple GPUs. It is derived from
-Honeykrisp, the Vulkan driver written by Asahi Linux, and keeps its code and
-credits. It reports ``Borealis`` as its driver name on every GPU it supports,
+Borealis is Aurora Silicon's Vulkan driver for Apple GPUs. It builds on
+the original Asahi Linux Vulkan driver and retains its credits. It reports ``Borealis`` as its driver name on every GPU it supports,
 from M1 to M5 and the A18 Pro, with the driver ID
 ``VK_DRIVER_ID_AURORA_BOREALIS`` (35) that Khronos registered for Aurora
 Silicon. Borealis has not made a conformance submission under that ID yet, so
@@ -19,9 +21,10 @@ the Borealis ID yet, so Borealis reports ``VK_DRIVER_ID_MESA_HONEYKRISP`` to
 them. The ``hk_report_honeykrisp_driver_id`` driconf option does this, and can
 be set for other applications that need it.
 
-The sources stay in ``src/asahi/vulkan`` with the ``hk_`` prefix, and the
-library is still ``libvulkan_asahi.so``, so packaging and upstream syncs keep
-working as before.
+The sources live in ``src/aurora/vulkan``. The installed library is ``libvulkan_aurora.so``, its ICD manifest is
+``aurora_icd.<arch>.json``, and the drirc defaults are
+``00-borealis-defaults.conf`` (Vulkan) and ``00-aurora-defaults.conf``
+(Gallium).
 
 .. toctree::
    :maxdepth: 1
@@ -46,7 +49,7 @@ The library is only built if ``-Dtools=asahi`` is passed. It builds a single
 
 For example, to trace an app ``./app``, run:
 
-   DYLD_INSERT_LIBRARIES=~/mesa/build/src/asahi/lib/libwrap.dylib ./app
+   DYLD_INSERT_LIBRARIES=~/mesa/build/src/aurora/lib/libwrap.dylib ./app
 
 Hardware varyings
 -----------------
@@ -235,7 +238,7 @@ Image layouts
 -------------
 
 AGX supports several image layouts, described here. To work with image layouts
-in the drivers, use the ail library, located in ``src/asahi/layout``.
+in the drivers, use the ail library, located in ``src/aurora/layout``.
 
 Strided linear
 ``````````````
@@ -451,16 +454,16 @@ Then run an OpenGL workload with environment variable:
 
 .. code-block:: sh
 
-   LD_PRELOAD=~/mesa/build/src/asahi/drm-shim/libasahi_noop_drm_shim.so
+   LD_PRELOAD=~/mesa/build/src/aurora/drm-shim/libasahi_noop_drm_shim.so
 
 For example to compile a shader with shaderdb and print some statistics along
 with the IR:
 
 .. code-block:: sh
 
-   ~/shader-db$ AGX_MESA_DEBUG=shaders,shaderdb ASAHI_MESA_DEBUG=precompile LD_PRELOAD=~/mesa/build/src/asahi/drm-shim/libasahi_noop_drm_shim.so ./run shaders/glmark/1-12.shader_test
+   ~/shader-db$ AGX_MESA_DEBUG=shaders,shaderdb ASAHI_MESA_DEBUG=precompile LD_PRELOAD=~/mesa/build/src/aurora/drm-shim/libasahi_noop_drm_shim.so ./run shaders/glmark/1-12.shader_test
 
-The drm-shim implementation for Asahi is located in ``src/asahi/drm-shim``. The
+The drm-shim implementation for Asahi is located in ``src/aurora/drm-shim``. The
 drm-shim implementation there should be updated as new UABI is added.
 
 Hardware glossary
