@@ -829,6 +829,12 @@ threaded_context_flush(struct pipe_context *_pipe,
                        struct tc_unflushed_batch_token *token,
                        bool prefer_async);
 
+bool
+threaded_context_has_idle_pending_batch(struct pipe_context *_pipe);
+
+void
+threaded_context_flush_if_idle(struct pipe_context *_pipe);
+
 struct tc_draw_single *
 tc_add_draw_single_call(struct pipe_context *_pipe,
                         struct pipe_resource *index_bo);

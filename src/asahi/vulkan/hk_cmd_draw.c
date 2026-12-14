@@ -2357,6 +2357,40 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    util_dynarray_append_array(&cs->render_resources, uint8_t, values, bytes);
 }
 
+void
+hk_m5_note_render_stage_resource(const struct hk_device *dev,
+                                 struct hk_cs *cs, bool fragment,
+                                 uint32_t primary_B, uint32_t secondary_B)
+{
+   const bool v2 =
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2) != 0;
+   struct drm_asahi_render_program_v2 prog = {
+      .legacy = {
+         .stage = fragment ? 1u : 0u,
+         .primary_bytes = primary_B,
+         .secondary_bytes = fragment ? 0u : secondary_B,
+         .threadgroup_bytes =
+            fragment ? cs->tile_resources.threadgroup_bytes : 0u,
+         .imageblock_bytes =
+            fragment ? cs->tile_resources.imageblock_bytes : 0u,
+         .multisample_bytes =
+            fragment ? cs->tile_resources.multisample_bytes : 0u,
+      },
+   };
+   const void *value = v2 ? (const void *)&prog : (const void *)&prog.legacy;
+   const size_t entry_bytes = v2 ? sizeof(prog) : sizeof(prog.legacy);
+
+   for (size_t off = 0; off + entry_bytes <= cs->render_resources.size;
+        off += entry_bytes) {
+      if (!memcmp((const uint8_t *)cs->render_resources.data + off, value,
+                  entry_bytes))
+         return;
+   }
+   util_dynarray_append_array(&cs->render_resources, uint8_t, value,
+                              entry_bytes);
+   cs->m5_render_resources_last_size = 0;
+}
+
 static void
 hk_g18_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -14456,8 +14490,89 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
    }
 }
 
+static inline struct hk_api_shader *
+hk_cmd_late_lazy_fs_api(struct hk_cmd_buffer *cmd)
+{
+   if (cmd->in_meta)
+      return NULL;
+   struct hk_api_shader *api = hk_bound_fs_obj(&cmd->state.gfx);
+   if (api && api->late_desc_lazy_twin &&
+       (api->border_source || api->min_lod_source))
+      return api;
+   return NULL;
+}
+
+static inline struct hk_api_shader *
+hk_cmd_late_lazy_vs_api(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (cmd->in_meta || gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_MESH])
+      return NULL;
+   struct hk_api_shader *api = gfx->shaders[MESA_SHADER_VERTEX];
+   if (api && api->late_desc_lazy_twin &&
+       (api->border_source || api->min_lod_source))
+      return api;
+   return NULL;
+}
+
+void
+hk_cmd_note_fs_lazy_twin_site(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+   enum hk_lazy_twin_site_kind kind, void *record,
+   const struct agx_ppp_hal200_fragment_fields *hal200_fields)
+{
+   struct hk_api_shader *api = hk_cmd_late_lazy_fs_api(cmd);
+   if (!api || !record || !cs)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const bool use_lazy_fs_root =
+      agx_chip_native_or_m5(dev->dev.chip) && gfx->lazy_fs_root_gpu != 0;
+   const bool use_fs_root =
+      !use_lazy_fs_root && agx_chip_native_or_m5(dev->dev.chip) &&
+      gfx->fs_root != 0;
+   struct hk_lazy_twin_site site = {
+      .kind = kind,
+      .ref = api->lazy_twin_ref,
+      .cs = cs,
+      .record = record,
+      .needs_border = api->border_source != NULL,
+      .min_lod_unemulated_mask =
+         api->min_lod_source
+            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+            : 0,
+      .root_gpu = use_lazy_fs_root ? gfx->lazy_fs_root_gpu
+                                   : (use_fs_root ? gfx->fs_root : gfx->root),
+      .root_cpu = use_lazy_fs_root
+                     ? gfx->lazy_fs_root_cpu
+                     : (use_fs_root ? gfx->fs_root_cpu : gfx->root_cpu),
+      .root_size = use_lazy_fs_root
+                      ? gfx->lazy_fs_root_size
+                      : (use_fs_root ? gfx->fs_root_size : gfx->root_size),
+      .fs = {
+         .link_key = gfx->fast_link_fs.key,
+         .samples = MAX2(cmd->vk.dynamic_graphics_state.ms.rasterization_samples,
+                         1),
+         .pass_type = gfx->effective_fragment_pass_type,
+         .uses_blend_constant = hk_cmd_uses_blend_constant(cmd),
+         .tilebuffer = gfx->render.tilebuffer,
+         .spilled_rt_descs_gpu =
+            agx_tilebuffer_spills(&gfx->render.tilebuffer) &&
+                  gfx->g17p_spilled_rt_descs.valid
+               ? gfx->g17p_spilled_rt_descs.pointer
+               : 0,
+         .blend_cpu = gfx->lazy_fs_blend_cpu,
+      },
+   };
+   if (hal200_fields)
+      site.fs.hal200_fields = *hal200_fields;
+   hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+}
+
 static bool
-hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
+hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                struct hk_g17p_prepared_bind_tail *prepared)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -14567,6 +14682,13 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
       memcpy(memo_state.cpu, gfx->g17p_bind_tail_memo.state_cpu,
              memo_state_size);
       memcpy(memo_state.cpu, memo_fs_record.bytes, memo_fs_record.length);
+      if (unlikely(hk_cmd_late_lazy_fs_api(cmd) != NULL)) {
+         hk_cmd_note_fs_lazy_twin_site(cmd, cs, HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
+                                       memo_state.cpu, &memo_fs_fields);
+         prepared->lazy_twin_cs = cs;
+      } else {
+         prepared->lazy_twin_cs = NULL;
+      }
       if (primary_face_differs)
          memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_PRIMARY_FACE_OFFSET,
                 memo_primary_record.bytes, memo_primary_record.length);
@@ -14703,6 +14825,14 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
                                   viewport_length, packed.varying_counts_32,
                                   packed.varying_counts_16, &uploaded))
       return hk_g17p_bind_tail_refused(__LINE__);
+
+   if (unlikely(hk_cmd_late_lazy_fs_api(cmd) != NULL)) {
+      hk_cmd_note_fs_lazy_twin_site(cmd, cs, HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
+                                    state.cpu, &fs_fields);
+      prepared->lazy_twin_cs = cs;
+   } else {
+      prepared->lazy_twin_cs = NULL;
+   }
 
    prepared->tail = uploaded.tail;
    gfx->g17p_bind_tail_memo.state_cpu = state.cpu;
@@ -14988,8 +15118,10 @@ hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                           &fs_record))
       return false;
 
+   const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
    uint64_t record_gpu = 0;
-   if (!hk_ppp_record_cache_lookup(cmd, fs_record.bytes, fs_record.length,
+   if (fs_late_lazy ||
+       !hk_ppp_record_cache_lookup(cmd, fs_record.bytes, fs_record.length,
                                    &record_gpu)) {
       /* Match the 64-byte alignment of the bind tail's state block. */
       struct agx_ptr state = hk_pool_vdm_alloc(cmd, fs_record.length, 64);
@@ -14999,8 +15131,13 @@ hk_g17p_emit_fs_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       memcpy(state.cpu, fs_record.bytes, fs_record.length);
       record_gpu = state.gpu;
-      hk_ppp_record_cache_insert(cmd, fs_record.bytes, fs_record.length,
-                                 record_gpu);
+      if (unlikely(fs_late_lazy)) {
+         hk_cmd_note_fs_lazy_twin_site(cmd, cs, HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
+                                       state.cpu, &fs_fields);
+      } else {
+         hk_ppp_record_cache_insert(cmd, fs_record.bytes, fs_record.length,
+                                    record_gpu);
+      }
    }
 
    struct agx_vdm_ppp_state_core ppp;
@@ -15592,6 +15729,7 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if (prepared->fs_record_in_tail_valid &&
+       (!prepared->lazy_twin_cs || prepared->lazy_twin_cs == cs) &&
        ((known_match && prepared->valid) ||
         hk_g17p_prepared_bind_tail_matches(cmd, prepared))) {
       if (!hk_g17p_publish_native_bind_tail(cmd, cs, out, prepared))
@@ -15600,7 +15738,7 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return true;
    }
 
-   if (!hk_g17p_build_native_bind_tail(cmd, prepared) ||
+   if (!hk_g17p_build_native_bind_tail(cmd, cs, prepared) ||
        !hk_g17p_publish_native_bind_tail(cmd, cs, out, prepared))
       return false;
 
@@ -15699,14 +15837,21 @@ hk_m5_emit_ppp_fragment_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const uint8_t length = cs->m5_ppp_emitted_state.lengths[idx];
    const uint8_t *record_bytes =
       cs->m5_ppp_emitted_state.bytes + cs->m5_ppp_emitted_state.offsets[idx];
+   const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
    uint64_t record_gpu = 0;
-   if (!hk_ppp_record_cache_lookup(cmd, record_bytes, length, &record_gpu)) {
+   if (fs_late_lazy ||
+       !hk_ppp_record_cache_lookup(cmd, record_bytes, length, &record_gpu)) {
       struct agx_ptr upload = hk_pool_vdm_alloc(cmd, length, 64);
       if (!upload.cpu)
          return false;
       memcpy(upload.cpu, record_bytes, length);
       record_gpu = upload.gpu;
-      hk_ppp_record_cache_insert(cmd, record_bytes, length, record_gpu);
+      if (unlikely(fs_late_lazy)) {
+         hk_cmd_note_fs_lazy_twin_site(cmd, cs, HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
+                                       upload.cpu, NULL);
+      } else {
+         hk_ppp_record_cache_insert(cmd, record_bytes, length, record_gpu);
+      }
    }
 
    uint8_t *start = *out;
@@ -15750,11 +15895,15 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if (changed) {
+      const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
       uint64_t record_gpu[AGX_PPP_HAL300_GRAPHICS_RECORDS] = {0};
       unsigned missed = 0;
       uint32_t total_miss = 0;
       u_foreach_bit(i, changed) {
-         if (!hk_ppp_record_cache_lookup(cmd, state.bytes + state.offsets[i],
+         const bool skip_cache =
+            fs_late_lazy && i == AGX_PPP_HAL300_PROGRAM_RECORD;
+         if (skip_cache ||
+             !hk_ppp_record_cache_lookup(cmd, state.bytes + state.offsets[i],
                                          state.lengths[i], &record_gpu[i])) {
             missed |= BITFIELD_BIT(i);
             total_miss += state.lengths[i];
@@ -15771,7 +15920,13 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             const uint8_t len = state.lengths[i];
             memcpy((uint8_t *)upload.cpu + off, src, len);
             record_gpu[i] = upload.gpu + off;
-            hk_ppp_record_cache_insert(cmd, src, len, record_gpu[i]);
+            if (unlikely(fs_late_lazy && i == AGX_PPP_HAL300_PROGRAM_RECORD)) {
+               hk_cmd_note_fs_lazy_twin_site(
+                  cmd, cs, HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
+                  (uint8_t *)upload.cpu + off, NULL);
+            } else {
+               hk_ppp_record_cache_insert(cmd, src, len, record_gpu[i]);
+            }
             off += len;
          }
       }
@@ -16368,11 +16523,15 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       }
 
       if (changed) {
+         const bool fs_late_lazy = hk_cmd_late_lazy_fs_api(cmd) != NULL;
          uint64_t record_gpu[AGX_PPP_HAL300_GRAPHICS_RECORDS] = {0};
          unsigned missed = 0;
          uint32_t total_miss = 0;
          u_foreach_bit(i, changed) {
-            if (!hk_ppp_record_cache_lookup(cmd, state.bytes + state.offsets[i],
+            const bool skip_cache =
+               fs_late_lazy && i == AGX_PPP_HAL300_PROGRAM_RECORD;
+            if (skip_cache ||
+                !hk_ppp_record_cache_lookup(cmd, state.bytes + state.offsets[i],
                                             state.lengths[i], &record_gpu[i])) {
                missed |= BITFIELD_BIT(i);
                total_miss += state.lengths[i];
@@ -16389,7 +16548,14 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
                const uint8_t len = state.lengths[i];
                memcpy((uint8_t *)upload.cpu + off, src, len);
                record_gpu[i] = upload.gpu + off;
-               hk_ppp_record_cache_insert(cmd, src, len, record_gpu[i]);
+               if (unlikely(fs_late_lazy &&
+                            i == AGX_PPP_HAL300_PROGRAM_RECORD)) {
+                  hk_cmd_note_fs_lazy_twin_site(
+                     cmd, cs, HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
+                     (uint8_t *)upload.cpu + off, NULL);
+               } else {
+                  hk_ppp_record_cache_insert(cmd, src, len, record_gpu[i]);
+               }
                off += len;
             }
          }
@@ -16661,10 +16827,16 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          return;
       }
 
+      void *fs_word0 = ppp.head;
       agx_ppp_push_packed(&ppp, &linked_fs->fs_counts, FRAGMENT_SHADER_WORD_0);
 
       agx_ppp_push(&ppp, FRAGMENT_SHADER_WORD_1, cfg) {
          cfg.pipeline = fragment_pipeline;
+      }
+
+      if (unlikely(hk_cmd_late_lazy_fs_api(cmd) != NULL)) {
+         hk_cmd_note_fs_lazy_twin_site(cmd, cs, HK_LAZY_TWIN_SITE_LEGACY_PPP_FS,
+                                       fs_word0, NULL);
       }
 
       agx_ppp_push(&ppp, FRAGMENT_SHADER_WORD_2, cfg) {
@@ -17853,6 +18025,7 @@ hk_maybe_hoist_vertex_preamble(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!agx_chip_native_or_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G18G ||
        cmd->in_meta || !cs || !gfx->root || !hw_vs || hw_vs != sw_vs ||
+       hk_cmd_late_lazy_vs_api(cmd) != NULL ||
        !linked_vs || !hw_vs->b.info.agx3_preamble_hoistable ||
        !hw_vs->preamble_nir ||
        hw_vs->agx3_vdm_state_update_no_cprog.source_layout !=
@@ -17900,6 +18073,66 @@ enum hk_g17p_bind_tail_match {
     * and CULL word, so incremental emission elides the tail to 0 bytes. */
    HK_G17P_BIND_TAIL_ELIDED,
 };
+
+static void
+hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                              enum hk_lazy_twin_site_kind kind, void *record,
+                              const struct hk_g17p_vdm_update_key *key)
+{
+   struct hk_api_shader *api = hk_cmd_late_lazy_vs_api(cmd);
+   if (!api || !record || !cs)
+      return;
+
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
+   const bool use_only_linked = hw_vs != sw_vs || !gfx->fast_link_vs.valid;
+   uint64_t flat = 0, linear = 0;
+   if (use_only_linked && hw_vs && hw_vs->info.uvs.relocatable)
+      hk_uvs_fs_masks(cmd, hw_vs, &flat, &linear);
+
+   struct hk_lazy_twin_site site = {
+      .kind = kind,
+      .ref = api->lazy_twin_ref,
+      .cs = cs,
+      .record = record,
+      .needs_border = api->border_source != NULL,
+      .min_lod_unemulated_mask =
+         api->min_lod_source
+            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+            : 0,
+      .root_gpu = gfx->root,
+      .root_cpu = gfx->root_cpu,
+      .root_size = gfx->root_size,
+      .vs = {
+         .link_key = gfx->fast_link_vs.key,
+         .use_only_linked = use_only_linked,
+         .uvs_flat = (uint32_t)flat,
+         .uvs_linear = (uint32_t)linear,
+         .draw_params = gfx->draw_params,
+         .draw_id_ptr = gfx->draw_id_ptr,
+      },
+   };
+   if (gfx->lazy_vs_bypass.active) {
+      site.vs.vb_base_cpu = gfx->lazy_vs_bypass.vb_base_cpu;
+      site.vs.vb_base_B = gfx->lazy_vs_bypass.vb_base_B;
+      site.vs.vb_clamp_cpu = gfx->lazy_vs_bypass.vb_clamp_cpu;
+      site.vs.vb_clamp_B = gfx->lazy_vs_bypass.vb_clamp_B;
+      site.vs.push_cpu = gfx->lazy_vs_bypass.push_cpu;
+      site.vs.push_min_B = gfx->lazy_vs_bypass.push_min_B;
+      site.vs.push_size_B = gfx->lazy_vs_bypass.push_size_B;
+   }
+   if (key) {
+      site.vs.draw_path = key->draw_path;
+      site.vs.rasterization_enabled = key->rasterization_enabled;
+      site.vs.provoking = key->provoking;
+      site.vs.primitive_id = key->primitive_id;
+      site.vs.ordinary = key->ordinary;
+      site.vs.selector_valid = key->selector_valid;
+      site.vs.selector = key->selector;
+   }
+   hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+}
 
 static bool
 hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
@@ -17953,6 +18186,7 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    };
    struct agx_vdm_state_update encoded;
    bool vdm_emitted = false;
+   uint8_t *vdm_record = NULL;
    struct agx_vdm_state_vertex_pipeline_pair pair;
    const struct hk_g17p_vdm_update_key *memo = &gfx->g17p_vdm_update_memo.key;
    if (pipeline_va_valid && gfx->g17p_vdm_update_memo.valid &&
@@ -17973,6 +18207,7 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       memcpy(vdm_bytes, gfx->g17p_vdm_update_memo.encoded.bytes, vdm_len);
       memcpy(vdm_bytes + 8, pair.bytes, sizeof(pair.bytes));
       if (hk_cs_should_emit_agx3_vdm_vs(cs, vdm_bytes, vdm_len)) {
+         vdm_record = out;
          memcpy(out, vdm_bytes, vdm_len);
          out += vdm_len;
          vdm_emitted = true;
@@ -18052,6 +18287,7 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     */
 
    if (hk_cs_should_emit_agx3_vdm_vs(cs, encoded.bytes, encoded.length)) {
+      vdm_record = out;
       memcpy(out, encoded.bytes, encoded.length);
       out += encoded.length;
       vdm_emitted = true;
@@ -18062,6 +18298,11 @@ hk_agx3_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    gfx->g17p_vdm_update_memo.valid = true;
 
 tail:
+   if (unlikely(vdm_emitted && vdm_record &&
+                hk_cmd_late_lazy_vs_api(cmd) != NULL)) {
+      hk_cmd_note_vs_lazy_twin_site(cmd, cs, HK_LAZY_TWIN_SITE_AGX3_VDM_VS,
+                                    vdm_record, &key);
+   }
    if (unlikely(dev->frame_anatomy) && vdm_emitted) {
       cs->anatomy_vdm++;
       if (pipeline_program != cs->anatomy_last_program)
@@ -18285,8 +18526,14 @@ hk_agx2_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cfg.pipeline = program;
 
    if (hk_cs_should_emit_agx2_vdm_vs(cs, state, sizeof(*state))) {
-      memcpy(*out, state, sizeof(*state));
+      uint8_t *dst = *out;
+      memcpy(dst, state, sizeof(*state));
       *out += sizeof(*state);
+      if (unlikely(hk_cmd_late_lazy_vs_api(cmd) != NULL)) {
+         hk_cmd_note_vs_lazy_twin_site(
+            cmd, cs, HK_LAZY_TWIN_SITE_AGX2_VDM_VS,
+            dst + offsetof(struct hk_agx2_vertex_state, counts), NULL);
+      }
    }
    return true;
 }
@@ -20337,6 +20584,15 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const bool line_stipple = hk_line_stipple_active(cmd);
    struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
                                 gfx->shaders[MESA_SHADER_VERTEX];
+   if (line_stipple && last && last->late_desc_lazy_twin &&
+       (last->border_source || last->min_lod_source)) {
+      struct hk_api_shader *promoted =
+         hk_resolve_emulation_twin(hk_cmd_buffer_device(cmd), last, true);
+      if (promoted) {
+         hk_cmd_bind_graphics_shader(cmd, last->vk.stage, promoted);
+         last = promoted;
+      }
+   }
    if (line_stipple && !last->variants[HK_VS_VARIANT_SW].compiled) {
       if (!last->sw_vs_source ||
           !hk_sw_vs_twin(hk_cmd_buffer_device(cmd), last)) {
@@ -21828,6 +22084,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
    }
    if (!fs || !linked_fs || linked_fs->g16_host.n_out ||
+       hk_cmd_late_lazy_vs_api(cmd) != NULL ||
        gfx->g17p_hoisted_preamble_va ||
        gfx->g17p_hoist_preamble_requested ||
        !gfx->fast_link_vs.valid || !gfx->fast_link_fs.valid ||
@@ -25285,7 +25542,7 @@ hk_agx3_vdm_chunk_compact_base(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * Returns the first draw_id >= start not emitted (draw_count on full
  * completion; < draw_count if an edge case or error requires the general
  * emitter). */
-static __attribute__((hot)) uint32_t
+__attribute__((hot)) uint32_t
 hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
                             const struct agx_draw *template_draw,
                             uint64_t buffer, uint32_t stride, uint32_t start,
@@ -25327,7 +25584,8 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
     * G18G re-encodes vertex loaders into AGX3D rather than populating the
     * AGX3C multi-draw ioto patch template; keep republishing multi-draws on
     * hk_g17p_emit_indirect_record(), which still avoids hk_draw_impl(). */
-   if ((batch && !republishes) || (republishes && chip == AGX_CHIP_G18G))
+   if ((batch && !republishes) || (republishes && chip == AGX_CHIP_G18G) ||
+       hk_cmd_late_lazy_vs_api(cmd) != NULL)
       return start;
 
    struct hk_shader *hw_vs = NULL;
@@ -25870,7 +26128,7 @@ hk_agx3_indirect_coalesce_precheck(struct hk_cmd_buffer *cmd,
    *can_merge_runs_out = true;
 }
 
-static bool
+bool
 hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
                           uint64_t count_addr, uint32_t max_draw_count,
                           uint32_t stride, bool indexed, bool require_coalesce)
@@ -25918,7 +26176,8 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
           VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT))) ||
        hk_prims_generated_active(cmd) ||
-       hk_render_needs_attachmentless_samples_update(gfx, dyn))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn) ||
+       hk_cmd_late_lazy_vs_api(cmd) != NULL)
       return false;
 
    bool can_compact_empty = false;
@@ -26995,7 +27254,8 @@ hk_agx2_emit_indirect_multi(struct hk_cmd_buffer *cmd, uint64_t base,
 
    if (first >= draw_count || !cs || dev->frame_anatomy ||
        hk_attachmentless_render(cs) || dyn->rs.rasterizer_discard_enable ||
-       gfx->shaders[MESA_SHADER_MESH] || gfx->shaders[MESA_SHADER_TASK])
+       gfx->shaders[MESA_SHADER_MESH] || gfx->shaders[MESA_SHADER_TASK] ||
+       hk_cmd_late_lazy_vs_api(cmd) != NULL)
       return first;
 
    const uint64_t last_addr = base + (uint64_t)stride * (draw_count - 1u);
@@ -27333,7 +27593,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
 
    if (agx_chip_command_stream_generation(dev->dev.chip) ==
           AGX_CS_GENERATION_AGX2 &&
-       !dev->frame_anatomy && !hk_attachmentless_render(cs)) {
+       !dev->frame_anatomy && !hk_attachmentless_render(cs) &&
+       hk_cmd_late_lazy_vs_api(cmd) == NULL) {
       struct agx_draw draw =
          indexed ? agx_draw_indexed_indirect(in + stride, ib.addr, ib.range,
                                              gfx->index.size,
@@ -28028,4 +28289,252 @@ hk_CmdBeginConditionalRendering2EXT(
 
    if (!conditional->address)
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+}
+
+bool
+hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
+                                 struct hk_lazy_twin_patch_alloc *alloc,
+                                 const struct hk_lazy_twin_site *site,
+                                 struct hk_api_shader *twin,
+                                 struct hk_lazy_twin_staged_patch *out)
+{
+   out->dst = site->record;
+   out->cs = site->cs;
+   out->offset = 0;
+   out->extra_size = 0;
+
+   if (site->kind == HK_LAZY_TWIN_SITE_AGX3_VDM_VS ||
+       site->kind == HK_LAZY_TWIN_SITE_AGX2_VDM_VS) {
+      struct hk_shader *twin_vs = &twin->variants[HK_VS_VARIANT_HW];
+      if (!twin_vs->compiled)
+         return false;
+
+      struct hk_fast_link_key_vs vs_key = site->vs.link_key;
+      struct hk_linked_shader *linked_vs =
+         site->vs.use_only_linked
+            ? (twin_vs->info.uvs.relocatable
+                  ? hk_only_linked_for_fs(dev, twin_vs, site->vs.uvs_flat,
+                                          site->vs.uvs_linear)
+                  : twin_vs->only_linked)
+            : hk_get_fast_linked_slow(dev, twin_vs, &vs_key, 0,
+                                      false, NULL);
+      if (!linked_vs || !linked_vs->b.bo || !linked_vs->b.bo->va)
+         return false;
+
+      const struct hk_root_descriptor_table *root_cpu = NULL;
+      const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
+         alloc, site, twin_vs, MESA_SHADER_VERTEX, &root_cpu);
+      if (!root_ptr)
+         return false;
+
+      out->hw_stage = MESA_SHADER_VERTEX;
+      if (!agx_chip_agx3_path(dev->dev.chip)) {
+         out->uses_sampler_heap = twin_vs->b.info.uses_sampler_heap;
+         out->has_scratch =
+            twin_vs->b.info.scratch_size > 0 || linked_vs->b.scratch_size > 0;
+         out->has_preamble_scratch = twin_vs->b.info.preamble_scratch_size > 0;
+         out->max_scratch_size = MAX3(twin_vs->b.info.scratch_size,
+                                      linked_vs->b.scratch_size,
+                                      twin_vs->b.info.preamble_scratch_size);
+      } else if (agx_chip_g17_m5(dev->dev.chip)) {
+         const uint32_t vertex = MAX3(linked_vs->b.scratch_size,
+                                      linked_vs->b.agx3_spectpr_scratch_size,
+                                      twin_vs->b.info.scratch_size);
+         const uint32_t secondary =
+            hk_m5_vertex_secondary_storage(&linked_vs->b);
+         out->m5_vertex_tps = vertex != 0 ||
+                              twin_vs->b.info.scratch_size != 0 ||
+                              twin_vs->b.info.preamble_scratch_size != 0;
+         if (vertex != 0 || secondary != 0) {
+            out->has_m5_render_res = true;
+            out->m5_render_primary_B = vertex;
+            out->m5_render_secondary_B = secondary;
+         }
+      }
+
+      if (site->kind == HK_LAZY_TWIN_SITE_AGX2_VDM_VS) {
+         const size_t usc_size = hk_agx2_vs_usc_max_size(twin_vs);
+         struct agx_ptr t = hk_lazy_twin_patch_alloc_bytes(alloc, usc_size, 64);
+         if (!t.cpu)
+            return false;
+         hk_agx2_pack_vs_usc_into(t.cpu, usc_size, twin_vs, linked_vs, root_ptr,
+                                  site->vs.draw_params, site->vs.draw_id_ptr,
+                                  NULL, NULL, NULL);
+         const uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
+         hk_lazy_twin_patch_retain_bo(alloc, linked_vs->b.bo);
+
+         struct agx_vdm_state_vertex_shader_word_1_packed w1;
+         agx_pack(&w1, VDM_STATE_VERTEX_SHADER_WORD_1, cfg) {
+            cfg.pipeline = usc;
+         }
+         memcpy(out->bytes, &twin_vs->counts, 4);
+         memcpy(out->bytes + 4, &w1, 4);
+         out->size = 8;
+         return true;
+      }
+
+      const uint64_t pipeline_program =
+         hk_lazy_twin_upload_agx3_graphics_program(
+            dev, alloc, twin_vs, linked_vs, root_ptr, root_cpu, site);
+      if (!pipeline_program || (pipeline_program & UINT64_C(0x3f)) != 0 ||
+          pipeline_program >= (UINT64_C(1) << 48))
+         return false;
+
+      const struct agx_vdm_state_update_program_info *program =
+         hk_hw_vs_vdm_state_update(twin_vs, false);
+      struct agx_vdm_state_update_draw_info info = {
+         .source_layout = hk_agx3_vdm_live_source_layout(
+            program, site->vs.selector_valid, site->vs.ordinary),
+         .draw_path = site->vs.draw_path,
+         .rasterization_enabled = site->vs.rasterization_enabled,
+         .raw_provoking_selector = site->vs.provoking,
+         .template_info = program->template_info,
+      };
+      info.template_info.pipeline = pipeline_program;
+      info.template_info.raw_vs_output_flag_6 = site->vs.primitive_id;
+      info.template_info.raw_vs_output_count_1_extra = site->vs.primitive_id;
+      info.template_info.raw_active_context_selector = site->vs.selector;
+
+      struct agx_vdm_state_update encoded;
+      if (!hk_agx3_encode_vdm_state_update_draw(dev->dev.chip, &info, &encoded))
+         return false;
+      assert(encoded.length <= sizeof(out->bytes));
+      memcpy(out->bytes, encoded.bytes, encoded.length);
+      out->size = encoded.length;
+      return true;
+   }
+
+   /* Fragment shader sites (HAL200, HAL300, or legacy PPP). */
+   if (site->fs.samples > 1 &&
+       hk_fs_build_sample_variant(dev, twin, site->fs.samples) != VK_SUCCESS)
+      return false;
+
+   struct hk_shader *twin_fs = hk_fs_variant(twin, site->fs.samples);
+   if (!twin_fs || !twin_fs->compiled)
+      return false;
+
+   struct hk_fast_link_key_fs fs_key = site->fs.link_key;
+   struct hk_linked_shader *linked_fs = hk_get_fast_linked_slow(
+      dev, twin_fs, &fs_key, 0, false, NULL);
+   if (!linked_fs || !linked_fs->b.bo || !linked_fs->b.bo->va)
+      return false;
+
+   struct hk_shader *eff_fs =
+      linked_fs->g17p_layout ? linked_fs->g17p_layout : twin_fs;
+   eff_fs = hk_linked_shader_source(eff_fs, linked_fs);
+
+   const struct hk_root_descriptor_table *root_cpu = NULL;
+   const uint64_t root_ptr = hk_lazy_twin_patch_build_root(
+      alloc, site, eff_fs, MESA_SHADER_FRAGMENT, &root_cpu);
+   if (!root_ptr)
+      return false;
+
+   out->hw_stage = MESA_SHADER_FRAGMENT;
+   if (!agx_chip_agx3_path(dev->dev.chip)) {
+      out->uses_sampler_heap = eff_fs->b.info.uses_sampler_heap;
+      out->has_scratch =
+         eff_fs->b.info.scratch_size > 0 || linked_fs->b.scratch_size > 0;
+      out->has_preamble_scratch = eff_fs->b.info.preamble_scratch_size > 0;
+      out->max_scratch_size = MAX3(eff_fs->b.info.scratch_size,
+                                   linked_fs->b.scratch_size,
+                                   eff_fs->b.info.preamble_scratch_size);
+   } else if (agx_chip_g17_m5(dev->dev.chip)) {
+      const uint32_t fragment = MAX3(linked_fs->b.scratch_size,
+                                     linked_fs->b.agx3_spectpr_scratch_size,
+                                     eff_fs->b.info.scratch_size);
+      if (fragment != 0) {
+         out->has_m5_render_res = true;
+         out->m5_render_primary_B = fragment;
+      }
+   }
+
+   if (site->kind == HK_LAZY_TWIN_SITE_HAL200_PPP_FS) {
+      const uint64_t fs_prog = hk_lazy_twin_upload_agx3_graphics_program(
+         dev, alloc, twin_fs, linked_fs, root_ptr, root_cpu, site);
+      if (!fs_prog || (fs_prog & UINT64_C(0x3f)) != 0 ||
+          fs_prog >= (UINT64_C(1) << 48))
+         return false;
+
+      struct agx_ppp_hal200_fragment_fields fields = site->fs.hal200_fields;
+      fields.stage_program = fs_prog;
+      if (!agx_ppp_hal200_fragment_ti_resources(
+             dev->dev.chip,
+             eff_fs->b.info.has_preamble ? eff_fs->b.info.preamble_scratch_size
+                                         : 0,
+             eff_fs->b.info.has_preamble
+                ? eff_fs->b.info.agx3_preamble_staging_halfs * 2u
+                : 0,
+             &fields))
+         return false;
+
+      struct agx_ppp_hal200_graphics_core rec;
+      if (!agx_ppp_hal200_fragment_core_pack(dev->dev.chip, &fields, &rec))
+         return false;
+      assert(rec.length <= sizeof(out->bytes));
+      memcpy(out->bytes, rec.bytes, rec.length);
+      out->size = rec.length;
+      return true;
+   }
+
+   if (site->kind == HK_LAZY_TWIN_SITE_HAL300_PPP_FS) {
+      const uint64_t fs_prog = hk_lazy_twin_upload_agx3_graphics_program(
+         dev, alloc, twin_fs, linked_fs, root_ptr, root_cpu, site);
+      if (!fs_prog || (fs_prog & UINT64_C(0x3f)) != 0 ||
+          fs_prog >= (UINT64_C(1) << 48))
+         return false;
+
+      const uint32_t spill_B =
+         eff_fs->b.info.has_preamble ? eff_fs->b.info.preamble_scratch_size : 0;
+      const uint32_t staging_B =
+         eff_fs->b.info.has_preamble
+            ? eff_fs->b.info.agx3_preamble_staging_halfs * 2u
+            : 0;
+      const uint64_t ti_spill_quads = ((uint64_t)spill_B + 3) >> 2;
+      const uint64_t ti_staging_quads =
+         ((((uint64_t)staging_B + 3) >> 2) + 1) & ~UINT64_C(1);
+      if (ti_spill_quads > 0x3ffff || ti_staging_quads > 0xffe)
+         return false;
+
+      struct agx_vdm_state_vertex_pipeline_pair pair;
+      if (!agx_vdm_state_vertex_pipeline_pair_pack(
+             dev->dev.chip, fs_prog, (uint32_t)(ti_spill_quads << 3), &pair))
+         return false;
+
+      static_assert(AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET == 16 &&
+                       sizeof(pair.bytes) == 8,
+                    "HAL300 program record staging+pair span");
+      const uint32_t staging_le = util_cpu_to_le32((uint32_t)ti_staging_quads);
+      memcpy(out->bytes, &staging_le, sizeof(staging_le));
+      memcpy(out->bytes + 4, pair.bytes, sizeof(pair.bytes));
+      out->offset = 12;
+      out->size = 12;
+      return true;
+   }
+
+   /* HK_LAZY_TWIN_SITE_LEGACY_PPP_FS */
+   uint32_t fragment_pipeline;
+   if (agx_chip_command_stream_generation(dev->dev.chip) ==
+       AGX_CS_GENERATION_AGX2) {
+      const uint64_t uploaded = hk_lazy_twin_upload_agx2_fs_usc(
+         dev, alloc, eff_fs, linked_fs, root_ptr, site);
+      if (!uploaded || uploaded > UINT32_MAX)
+         return false;
+      fragment_pipeline = (uint32_t)uploaded;
+   } else {
+      const uint64_t uploaded = hk_lazy_twin_upload_agx3_graphics_program(
+         dev, alloc, twin_fs, linked_fs, root_ptr, root_cpu, site);
+      if (!uploaded || uploaded < dev->dev.shader_base ||
+          uploaded - dev->dev.shader_base > UINT32_MAX)
+         return false;
+      fragment_pipeline = agx_usc_addr(&dev->dev, uploaded);
+   }
+
+   struct agx_fragment_shader_word_1_packed w1;
+   agx_pack(&w1, FRAGMENT_SHADER_WORD_1, cfg) {
+      cfg.pipeline = fragment_pipeline;
+   }
+   memcpy(out->bytes, &linked_fs->fs_counts, 4);
+   memcpy(out->bytes + 4, &w1, 4);
+   out->size = 8;
+   return true;
 }

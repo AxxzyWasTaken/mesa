@@ -1397,6 +1397,14 @@ hk_cmd_pending_retain_lost(struct hk_device *dev, struct hk_cmd_buffer *cmd)
          list_addtail(&bo->lru_link, &dev->cmd_lost_large_bos);
       }
    }
+   util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, entry) {
+      struct agx_bo *bo = *entry;
+
+      if (!list_is_linked(&bo->lru_link)) {
+         agx_bo_reference(bo);
+         list_addtail(&bo->lru_link, &dev->cmd_lost_large_bos);
+      }
+   }
    simple_mtx_unlock(&dev->cmd_pending_lock);
 }
 
