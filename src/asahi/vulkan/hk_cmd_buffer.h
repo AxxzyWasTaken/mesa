@@ -1732,6 +1732,12 @@ struct hk_graphics_state {
    uint32_t shaders_dirty;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
 
+   /* True when the currently bound API geometry stage is a folded 1:1
+    * passthrough GS (its logic now lives in shaders[MESA_SHADER_VERTEX], and
+    * shaders[MESA_SHADER_GEOMETRY] stays NULL unless an internal passthrough
+    * GS is needed for line stipple or vertex scratch). */
+   bool folded_gs;
+
    /* Stages bound to a shader compiled without custom-border emulation that
     * has an emulating twin to switch to once the device needs it. */
    uint32_t border_free_stages;
@@ -7033,6 +7039,7 @@ struct hk_meta_save {
    struct vk_sample_locations_state _dynamic_sl;
    struct vk_dynamic_graphics_state dynamic;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
+   bool folded_gs;
    struct hk_addr_range vb0;
    struct hk_descriptor_set *desc0;
    uint32_t desc0_update_seq;

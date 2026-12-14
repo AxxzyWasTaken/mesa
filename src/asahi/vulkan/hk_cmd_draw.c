@@ -9981,6 +9981,16 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 
    hk_cmd_mark_gfx_used(cmd);
 
+   bool new_folded_gs = cmd->state.gfx.folded_gs;
+   if (stage == MESA_SHADER_GEOMETRY) {
+      if (shader && shader->folded_passthrough_gs) {
+         new_folded_gs = true;
+         shader = NULL;
+      } else {
+         new_folded_gs = false;
+      }
+   }
+
    /* Null fragment shaders are annoying to handle, because we may still need an
     * actual fragment shader to attach a prolog to. Rather than adding special
     * cases, we just bind an empty fragment shader instead of NULL to make
@@ -10025,7 +10035,9 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    }
 
    assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
-   if (cmd->state.gfx.shaders[stage] == shader)
+   if (cmd->state.gfx.shaders[stage] == shader &&
+       (stage != MESA_SHADER_GEOMETRY ||
+        cmd->state.gfx.folded_gs == new_folded_gs))
       return;
 
    if (shader && shader->border_source)
@@ -10050,6 +10062,8 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    cmd->vk.last_graphics_pipeline = NULL;
 
    cmd->state.gfx.shaders[stage] = shader;
+   if (stage == MESA_SHADER_GEOMETRY)
+      cmd->state.gfx.folded_gs = new_folded_gs;
 
    if (stage == MESA_SHADER_MESH && shader &&
        hk_main_mesh_variant(shader)->info.mesh.spill_B)
@@ -10230,7 +10244,7 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
       struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
       struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
-      const bool api_gs = gs && !gs->is_passthrough;
+      const bool api_gs = (gs && !gs->is_passthrough) || gfx->folded_gs;
       if (desc->root.draw.api_gs != api_gs) {
          desc->root.draw.api_gs = api_gs;
          hk_root_mark_dirty(desc);
@@ -19564,7 +19578,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if (!needs_gs) {
       if (gs != NULL) {
          assert(gs->is_passthrough);
+         const bool folded_gs = gfx->folded_gs;
          hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, NULL);
+         gfx->folded_gs = folded_gs;
       }
       return;
    }
@@ -19620,7 +19636,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       return;
    }
    gs->is_passthrough = true;
+   const bool folded_gs = gfx->folded_gs;
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
+   gfx->folded_gs = folded_gs;
 }
 
 struct hk_robust_index_batch;
@@ -22633,7 +22651,10 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
    uint64_t stat_vs_inv = AGX_SCRATCH_PAGE_ADDRESS;
    uint64_t stat_c_inv = AGX_SCRATCH_PAGE_ADDRESS;
    uint64_t stat_c_prims = AGX_SCRATCH_PAGE_ADDRESS;
+   uint64_t stat_gs_inv = AGX_SCRATCH_PAGE_ADDRESS;
+   uint64_t stat_gs_prims = AGX_SCRATCH_PAGE_ADDRESS;
    bool ia_stats = false;
+   bool gs_folded_stats = false;
    if (unlikely(cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags)) {
       stat_ia_verts = hk_pipeline_stat_addr(
          cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT);
@@ -22649,6 +22670,14 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                  hk_stat_enabled(stat_ia_prims) ||
                  hk_stat_enabled(stat_vs_inv) ||
                  hk_stat_enabled(stat_c_inv) || hk_stat_enabled(stat_c_prims);
+      if (cmd->state.gfx.folded_gs) {
+         stat_gs_inv = hk_pipeline_stat_addr(
+            cmd, VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT);
+         stat_gs_prims = hk_pipeline_stat_addr(
+            cmd, VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT);
+         gs_folded_stats = hk_stat_enabled(stat_gs_inv) ||
+                           hk_stat_enabled(stat_gs_prims);
+      }
    }
    /* Validate the native index domain before robustness or geometry lowering
     * can introduce a pre-render compute dispatch.  Robust draws keep their
@@ -22791,6 +22820,12 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       if (ia_stats) {
          hk_ia_update(cmd, draw, stat_ia_verts, stat_ia_prims, stat_vs_inv,
                       stat_c_prims, stat_c_inv);
+      }
+
+      if (gs_folded_stats && !geom && !tess) {
+         hk_ia_update(cmd, draw, AGX_SCRATCH_PAGE_ADDRESS,
+                      AGX_SCRATCH_PAGE_ADDRESS, AGX_SCRATCH_PAGE_ADDRESS,
+                      stat_gs_prims, stat_gs_inv);
       }
 
       if (prims_generated && !geom && !tess) {
@@ -24002,6 +24037,10 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
          VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
+       (gfx->folded_gs &&
+        (desc->root.draw.pipeline_stats_flags &
+         (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT))) ||
        hk_prims_generated_active(cmd) ||
        !libagx_vdm_dbias_locked(
           cmd->current_cs.gfx,
@@ -24943,6 +24982,10 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
+       (gfx->folded_gs &&
+        (gfx->descriptors.root.draw.pipeline_stats_flags &
+         (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT))) ||
        hk_prims_generated_active(cmd) ||
        hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
@@ -26129,6 +26172,10 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
+       (gfx->folded_gs &&
+        (gfx->descriptors.root.draw.pipeline_stats_flags &
+         (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT))) ||
        hk_prims_generated_active(cmd) || gfx->xfb_enabled ||
        gfx->render.view_mask ||
        hk_render_needs_attachmentless_samples_update(gfx, dyn))
