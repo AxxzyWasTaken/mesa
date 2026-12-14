@@ -573,6 +573,7 @@ test_g17p_scoped_twins_and_cube_preservation(void)
    dev->vk.robustness_state = vk_robustness_disabled;
    dev->vk.enabled_features.minLod = true;
    dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
 
    struct hk_descriptor_set_layout *layout = create_two_binding_layout(pdev);
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
@@ -745,6 +746,7 @@ test_g17p_scoped_twins_and_cube_preservation(void)
    hk_api_shader_destroy(&dev->vk, &full_fresh->vk, &dev->vk.alloc);
    hk_api_shader_destroy(&dev->vk, &cube_with_2d->vk, &dev->vk.alloc);
    hk_api_shader_destroy(&dev->vk, &cube_zero->vk, &dev->vk.alloc);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    free(layout);
    free_fake_bos();
    free(dev);

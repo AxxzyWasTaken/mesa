@@ -495,8 +495,9 @@ can_remat_load(const agx_context *ctx, const agx_instr *L)
 {
    if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        L->op != AGX_OPCODE_DEVICE_LOAD || !L->memory_can_reorder ||
-       L->memory_is_packed || ctx->is_preamble || L->nr_dests != 1 ||
-       L->dest[0].type != AGX_INDEX_NORMAL || L->dest[0].memory ||
+       L->coherent || L->memory_is_packed || ctx->is_preamble ||
+       L->nr_dests != 1 || L->dest[0].type != AGX_INDEX_NORMAL ||
+       L->dest[0].memory ||
        L->mask != BITFIELD_MASK(agx_channels(L->dest[0])))
       return false;
 
@@ -670,11 +671,18 @@ remat_load_offset(const agx_instr *L, unsigned comp, int16_t *offset)
    return true;
 }
 
-#define AGX_REMAT_TREE_MAX_ALU       4
+#define AGX_REMAT_TREE_MAX_ALU       6
+#define AGX_REMAT_TREE_MAX_SR_ALU    4
 #define AGX_REPEAT_DAG_MAX           14
 #define AGX_REPEAT_DAG_MAX_LOADS     3
 #define AGX_REPEAT_DAG_UBO_MAX_LOADS 4
 
+static bool
+is_agx3b(const struct spill_ctx *ctx)
+{
+   return ctx->shader->key &&
+          ctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+}
 struct repeat_plan {
    /* Repeatable DAG in topological order (root last). Each node in tree[] is
     * defined by ctx->repeat[tree[t]]; tree_remat_mask[t] marks SSA source
@@ -796,7 +804,13 @@ collect_repeat_dag_rec(const struct spill_ctx *ctx, unsigned node,
    const bool is_load = I->op == AGX_OPCODE_DEVICE_LOAD;
    if (is_load) {
       int16_t off;
-      if (*n_loads >= max_loads || !I->memory_can_reorder ||
+      /* Allow up to max_loads reorderable device_loads outside loops (e.g. a
+       * 64-bit descriptor load pair collected into a dependent device_load).
+       * Inside loops, allow at most one reorderable non-coherent device_load
+       * in the DAG (whether directly at the root or feeding pure repeatable
+       * ALU/collect/split ops) so nested or multi-load chains stay spilled. */
+      const unsigned eff_max_loads = in_loop ? MIN2(max_loads, 1u) : max_loads;
+      if (*n_loads >= eff_max_loads || !I->memory_can_reorder || I->coherent ||
           I->memory_is_packed || ctx->shader->uniforms_written ||
           !remat_load_offset(I, ctx->repeat_comp[node], &off))
          return false;
@@ -914,7 +928,8 @@ plan_repeat_dag(const struct spill_ctx *ctx, unsigned node,
 static bool
 collect_remat_alu_tree_rec(const struct spill_ctx *ctx, unsigned node,
                            unsigned tree[AGX_REMAT_TREE_MAX_ALU],
-                           uint8_t *len, unsigned *leaf_peak, unsigned depth)
+                           uint8_t *len, unsigned *leaf_peak, bool *has_sr,
+                           unsigned depth)
 {
    for (unsigned i = 0; i < *len; ++i) {
       if (tree[i] == node)
@@ -923,9 +938,15 @@ collect_remat_alu_tree_rec(const struct spill_ctx *ctx, unsigned node,
 
    /* All `depth` ancestors on the recursion stack and `node` itself are
     * distinct from each other and from the `*len` already-completed nodes in
-    * `tree`, so recursing further cannot stay within AGX_REMAT_TREE_MAX_ALU.
+    * `tree`, so recursing further cannot stay within the ALU limit. On AGX3B,
+    * pure uniform/immediate-rooted trees get up to AGX_REMAT_TREE_MAX_ALU (6)
+    * ops (covering e.g. fract(a*b) + ffma), while SR-rooted trees and other
+    * encodings stay at 4.
     */
-   if (*len + depth >= AGX_REMAT_TREE_MAX_ALU)
+   const unsigned cur_limit =
+      (!is_agx3b(ctx) || *has_sr) ? AGX_REMAT_TREE_MAX_SR_ALU
+                                  : AGX_REMAT_TREE_MAX_ALU;
+   if (*len + depth >= cur_limit)
       return false;
 
    const agx_instr *I = ctx->repeat[node];
@@ -950,14 +971,22 @@ collect_remat_alu_tree_rec(const struct spill_ctx *ctx, unsigned node,
          continue;
 
       if (ctx->remat[v]) {
+         if (ctx->remat[v]->op == AGX_OPCODE_GET_SR) {
+            *has_sr = true;
+            if (*len + depth >= AGX_REMAT_TREE_MAX_SR_ALU)
+               return false;
+         }
          remat_leaves += node_size(ctx, v);
       } else if (!collect_remat_alu_tree_rec(ctx, v, tree, len, leaf_peak,
-                                             depth + 1)) {
+                                             has_sr, depth + 1)) {
          return false;
       }
    }
 
-   if (*len >= AGX_REMAT_TREE_MAX_ALU)
+   const unsigned max_alu =
+      (!is_agx3b(ctx) || *has_sr) ? AGX_REMAT_TREE_MAX_SR_ALU
+                                  : AGX_REMAT_TREE_MAX_ALU;
+   if (*len >= max_alu)
       return false;
 
    tree[(*len)++] = node;
@@ -971,7 +1000,9 @@ plan_remat_alu_tree(const struct spill_ctx *ctx, unsigned node, unsigned room,
 {
    uint8_t len = 0;
    unsigned leaf_peak = 0;
-   if (!collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, 0) ||
+   bool has_sr = false;
+   if (!collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, &has_sr,
+                                   0) ||
        len == 0)
       return false;
 
@@ -1009,7 +1040,9 @@ is_remat_alu_tree(const struct spill_ctx *ctx, unsigned node)
    unsigned tree[AGX_REMAT_TREE_MAX_ALU];
    uint8_t len = 0;
    unsigned leaf_peak = 0;
-   return collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, 0) &&
+   bool has_sr = false;
+   return collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, &has_sr,
+                                     0) &&
           len > 0;
 }
 
@@ -1645,11 +1678,43 @@ is_source_free_repeat_dag(const struct spill_ctx *ctx, unsigned node,
 }
 
 /*
- * On AGX3, a read-only device_load outside loops whose address operands are
- * strictly uniform/immediate (zero SSA sources) can always be reloaded by
- * repeating the load without any temporary register room or register-source
- * dependency. Prefer evicting such loads (with dist > 0) ahead of values that
- * must spill to scratch, while still evicting source-free remats first.
+ * Strictly source-free, invariant, read-only 1-load uniform DEVICE_LOAD:
+ * 0 SSA sources, address purely uniform/immediate, non-coherent, reorderable,
+ * immutable uniforms, and encodable offset. Reloading it emits a single
+ * constant-cached DEVICE_LOAD with zero temp registers and zero spill store.
+ */
+static bool
+is_strict_source_free_uniform_load(const struct spill_ctx *ctx, unsigned v)
+{
+   const agx_instr *L = ctx->repeat[v];
+   if (!L || L->op != AGX_OPCODE_DEVICE_LOAD)
+      return false;
+
+   int16_t off;
+   if (!L->memory_can_reorder || L->coherent || L->memory_is_packed ||
+       ctx->shader->uniforms_written ||
+       !remat_load_offset(L, ctx->repeat_comp[v], &off))
+      return false;
+
+   agx_foreach_src(L, s) {
+      if (L->src[s].type != AGX_INDEX_UNIFORM &&
+          L->src[s].type != AGX_INDEX_IMMEDIATE)
+         return false;
+   }
+
+   return true;
+}
+
+/*
+ * On AGX3, a read-only device_load whose address operands are strictly
+ * uniform/immediate (zero SSA sources) can always be reloaded by repeating the
+ * load without any temporary register room or register-source dependency.
+ * Outside loops (or for post-loop uses inside a loop), return 1 so it evicts
+ * ahead of ordinary spillable values. Inside a spilling loop (!remat_only),
+ * return 3 on AGX3B so it evicts ahead of in-loop non-repeatable values
+ * (avoiding per-thread TPS STACK_STORE + STACK_LOAD) while still keeping
+ * post-loop cold values higher priority for eviction so loop-invariant loads
+ * stay resident when cold post-loop values can be evicted instead.
  *
  * Likewise, a bounded source-free repeat DAG rooted in reorderable constant
  * loads and remats (e.g., a 64-bit buffer descriptor collect, dependent UBO
@@ -1672,6 +1737,12 @@ is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
        L->op != AGX_OPCODE_DEVICE_LOAD && L->op != AGX_OPCODE_COLLECT &&
        is_remat_alu_tree(ctx, v))
       return 1;
+
+   if (is_agx3b(ctx) && is_strict_source_free_uniform_load(ctx, v)) {
+      if (!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY)
+         return 1;
+      return 3;
+   }
 
    if (sb->in_loop && dist < AGX_SPILL_LOOP_EXIT_PENALTY) {
       /* Inside a spilling loop, evicting a pure source-free remat ALU tree
@@ -1715,13 +1786,13 @@ candidate_eviction_tier(struct spill_ctx *ctx, unsigned node, dist_t dist,
                         bool use_entry_nu)
 {
    if (ctx->remat[node] != NULL && dist > 0)
-      return 3;
+      return 5;
 
+   const struct spill_block *sb = spill_block(ctx, ctx->block);
    const uint8_t repeat_load = is_source_free_repeat_load(ctx, node, dist);
    if (ctx->allow_remat_only_repeat) {
       if (dist > 0 && is_remat_alu_tree(ctx, node) &&
-          (!spill_block(ctx, ctx->block)->in_loop ||
-           dist >= AGX_SPILL_LOOP_EXIT_PENALTY))
+          (!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY))
          return 2;
       if (is_safe_remat_only_repeat_alu(ctx, node) &&
           is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
@@ -1731,8 +1802,24 @@ candidate_eviction_tier(struct spill_ctx *ctx, unsigned node, dist_t dist,
       return 0;
    }
 
+   if (is_agx3b(ctx) && sb->in_loop) {
+      if (dist >= AGX_SPILL_LOOP_EXIT_PENALTY) {
+         if (repeat_load == 1)
+            return 4;
+         if (repeat_load == 2 ||
+             is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
+            return 3;
+         return 2;
+      }
+
+      if (repeat_load == 2 || repeat_load == 3 ||
+          is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
+         return 1;
+      return 0;
+   }
+
    if (repeat_load == 1)
-      return 2;
+      return 4;
    if (repeat_load == 2 ||
        is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
       return 1;
@@ -1802,8 +1889,10 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
        * is only slightly closer. Cap below DIST_INFINITY so live values never
        * appear dead to the eviction loop below.
        */
-      if (!ctx->remat_only && tier == 0 && BITSET_TEST(ctx->S, i) &&
-          raw_dist > 0 && raw_dist < DIST_INFINITY) {
+      const struct spill_block *sb = spill_block(ctx, ctx->block);
+      if (!ctx->remat_only &&
+          (tier == 0 || (is_agx3b(ctx) && sb->in_loop && tier == 2)) &&
+          BITSET_TEST(ctx->S, i) && raw_dist > 0 && raw_dist < DIST_INFINITY) {
          dist = MIN2(dist_sum(raw_dist, AGX_SPILL_CLEAN_EVICT_BIAS),
                      DIST_INFINITY - 1);
       }
@@ -2778,7 +2867,7 @@ min_algorithm(struct spill_ctx *ctx)
                                                      : 0;
                      uint8_t prio = 0;
                      if (is_rem) {
-                        prio = 3;
+                        prio = 4;
                      } else if ((!ctx->remat_only || ctx->allow_remat_only_repeat) &&
                                 (!ctx->remat_pinned || !BITSET_TEST(ctx->remat_pinned, w)) &&
                                 (!keep_in_registers(ctx, w) ||
@@ -2787,14 +2876,19 @@ min_algorithm(struct spill_ctx *ctx)
                                     is_cheap_repeat_candidate(ctx, w, wd, false)) ||
                                    is_source_free_repeat_load(ctx, w, wd) >= 1)))) {
                         if (BITSET_TEST(ctx->S, w) &&
-                            (!ctx->remat_only ? wd >= 16 : wd > 0))
-                           prio = 2;
-                        else if (!BITSET_TEST(ctx->S, w) &&
-                                 (is_source_free_repeat_load(ctx, w, wd) >= 1 ||
-                                  (ctx->allow_remat_only_repeat && wd > 0 &&
-                                   (!keep_in_registers(ctx, w) ||
-                                    is_safe_remat_only_repeat_alu(ctx, w)))))
-                           prio = 1;
+                            (!ctx->remat_only ? wd >= 16 : wd > 0)) {
+                           prio = 3;
+                        } else if (!BITSET_TEST(ctx->S, w)) {
+                           const uint8_t rl =
+                              is_source_free_repeat_load(ctx, w, wd);
+                           if (rl == 1 || rl == 2)
+                              prio = 2;
+                           else if (rl == 3 ||
+                                    (ctx->allow_remat_only_repeat && wd > 0 &&
+                                     (!keep_in_registers(ctx, w) ||
+                                      is_safe_remat_only_repeat_alu(ctx, w))))
+                              prio = 1;
+                        }
                      }
                      if (!prio)
                         continue;
@@ -2873,9 +2967,10 @@ min_algorithm(struct spill_ctx *ctx)
                             keep_in_registers(ctx, ew) &&
                             is_safe_remat_only_repeat_alu(ctx, ew))
                            pin_remat_only_alu_srcs(ctx, ew);
-                        if (selected_prio[e] == 3) {
+                        if (selected_prio[e] == 4) {
                            insert_S(ctx, ew);
-                        } else if (selected_prio[e] == 1 &&
+                        } else if ((selected_prio[e] == 1 ||
+                                    selected_prio[e] == 2) &&
                                    !BITSET_TEST(ctx->S, ew)) {
                            agx_builder sb = agx_init_builder(
                               ctx->shader,
@@ -3419,7 +3514,7 @@ compute_w_entry(struct spill_ctx *ctx)
       candidates[j++] = (struct candidate){
          .node = I->dest[0].value,
          .dist = dist,
-         .tier = spare_merge_phi ? 4 : 0,
+         .tier = spare_merge_phi ? 6 : 0,
       };
    }
 
