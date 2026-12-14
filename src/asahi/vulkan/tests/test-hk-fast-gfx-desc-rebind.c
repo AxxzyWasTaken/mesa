@@ -1325,7 +1325,104 @@ test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
                 packed_comb.bind_group + AGX_HAL200_PRIMARY_FACE_OFFSET,
                 pf_len) == 0);
 
-   /* 7. Early-reject FS + DS_STENCIL_WRITE_MASK must decline fast path cleanly
+   /* 7. Regression test (Bug 1): republishes_base_param == true with
+    *    MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE toggle (false -> true and
+    *    true -> false) must emit PRIMARY_FACE.DEPTH_BIAS and update
+    *    cs->g17p_bind_tail.depth_bias_enable. */
+   {
+      struct hk_linked_shader *linked_vs = gfx->linked[MESA_SHADER_VERTEX];
+      const bool orig_uses_base_param = linked_vs->b.uses_base_param;
+      const bool orig_ctx_valid = f.cs.agx3_active_context_selector_valid;
+      fs->b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+      gfx->g17p_bind_tail.root = gfx->root;
+      gfx->g17p_bind_tail.descriptor_generation = desc->generation;
+      gfx->g17p_bind_tail.non_dynbuf_descriptor_generation =
+         desc->non_dynbuf_generation;
+      gfx->g17p_bind_tail.vertex_buffer_generation =
+         gfx->vertex_buffer_generation;
+      linked_vs->b.uses_base_param = true;
+      f.cs.agx3_active_context_selector_valid = true;
+
+      for (int step = 0; step < 2; step++) {
+         const bool enable = (step != 0);
+         hk_agx3_direct_draw_fast_drop(gfx);
+         dyn->rs.depth_bias.enable = enable;
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+         dyn->generation++;
+         uint8_t *vdm_db = f.cs.current;
+         hk_CmdDraw(cb, 3, 1, 0, 0);
+         CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+         CHECK(f.cs.g17p_bind_tail.depth_bias_enable == enable);
+         CHECK(gfx->g17p_bind_tail.depth_bias_enable == enable);
+
+         ds_ref.depth_bias_enable = enable;
+         struct agx_hal200_draw_state_packed packed_db = {0};
+         CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_ref,
+                                                    &packed_db));
+         CHECK(agx_hal200_draw_state_pack_bind_group(AGX_CHIP_G17P, &ds_ref,
+                                                     &packed_db));
+         bool found_pf = false;
+         for (uint8_t *p = vdm_db;
+              p + AGX_VDM_PPP_STATE_CORE_LENGTH <= (uint8_t *)f.cs.current;
+              p += 4) {
+            uint64_t ptr = 0;
+            uint32_t words = 0;
+            if (!agx_vdm_ppp_state_core_unpack(AGX_CHIP_G17P, p,
+                                               AGX_VDM_PPP_STATE_CORE_LENGTH,
+                                               &ptr, &words) ||
+                (size_t)words * 4u != AGX_PPP_HAL200_PRIMARY_FACE_LENGTH)
+               continue;
+            size_t rec_len = 0;
+            const uint8_t *rec = decode_ppp_record(&f, p, &rec_len);
+            if (rec_len == AGX_PPP_HAL200_PRIMARY_FACE_LENGTH &&
+                memcmp(rec,
+                       packed_db.bind_group + AGX_HAL200_PRIMARY_FACE_OFFSET,
+                       rec_len) == 0) {
+               found_pf = true;
+               break;
+            }
+         }
+         CHECK(found_pf);
+      }
+      linked_vs->b.uses_base_param = orig_uses_base_param;
+      f.cs.agx3_active_context_selector_valid = orig_ctx_valid;
+   }
+
+   /* 8. Regression test (Bug 2): rollback atomicity of
+    *    gfx->g17p_bind_tail_memo.raster_fragment_control when a fallible step
+    *    after hk_g17p_emit_viewport_ppp_update() fails. */
+   {
+      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, arm_draw, false, false, false,
+                                   false);
+      CHECK(fast->valid && fast->desc_rebind_ready);
+      const uint32_t saved_rc =
+         gfx->g17p_bind_tail_memo.raster_fragment_control;
+      const bool saved_needs_bt = fast->needs_bind_tail_on_vdm_update;
+      const uint32_t saved_ds_off = fast->draw_state_offset;
+      fast->needs_bind_tail_on_vdm_update = true;
+      fast->draw_state_offset = 0;
+
+      VkDescriptorSet s1a = hk_descriptor_set_to_handle(&f.set1_a);
+      hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a,
+                               0, NULL);
+      dyn->rs.depth_bias.enable = false;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      dyn->generation++;
+
+      uint8_t *vdm_rb = f.cs.current;
+      CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 9, 4));
+      CHECK(f.cs.current == vdm_rb);
+      CHECK(f.cs.g17p_bind_tail.depth_bias_enable);
+      CHECK(gfx->g17p_bind_tail_memo.raster_fragment_control == saved_rc);
+
+      fast->needs_bind_tail_on_vdm_update = saved_needs_bt;
+      fast->draw_state_offset = saved_ds_off;
+      dyn->rs.depth_bias.enable = true;
+      vk_dynamic_graphics_state_clear_dirty(dyn);
+   }
+
+   /* 9. Early-reject FS + DS_STENCIL_WRITE_MASK must decline fast path cleanly
     *    without clearing dirty bits. */
    fs->b.info.writes_sample_mask = true;
    fs->b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;

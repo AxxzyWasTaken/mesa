@@ -14711,7 +14711,8 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint8_t **out, bool check_vp_root,
                                  bool emit_vp_payload,
                                  bool allow_depth_bias_toggle,
-                                 bool *depth_bias_enable_out)
+                                 bool *depth_bias_enable_out,
+                                 uint32_t *raster_control_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -14853,7 +14854,8 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->g17p_bind_tail.scissor_size = cs->scissor.size;
       cs->g17p_bind_tail.depth_bias_size = cs->depth_bias.size;
    }
-   gfx->g17p_bind_tail_memo.raster_fragment_control = packed.raster_control;
+   if (raster_control_out)
+      *raster_control_out = packed.raster_control;
    if (unlikely(dev->frame_anatomy))
       cs->anatomy_ppp += (emit_vp_payload ? 1u : 0u) + (same_tail ? 0u : 1u);
    return true;
@@ -14861,13 +14863,15 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 static inline void
 hk_g17p_commit_viewport_update(struct hk_cmd_buffer *cmd,
-                               const struct hk_cs *cs)
+                               const struct hk_cs *cs, uint32_t raster_control)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
    const unsigned vp_count = MAX2(dyn->vp.viewport_count, 1);
+
+   gfx->g17p_bind_tail_memo.raster_fragment_control = raster_control;
 
    if (likely(vp_count == 1)) {
       gfx->g17p_bind_tail_dyn.viewports[0] = dyn->vp.viewports[0];
@@ -14944,7 +14948,9 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref &&
                  prepared->stencil_masks == cs->g17p_bind_tail.stencil_masks &&
                  prepared->depth_bias_enable ==
-                    cs->g17p_bind_tail.depth_bias_enable)) {
+                    cs->g17p_bind_tail.depth_bias_enable &&
+                 cs->g17p_bind_tail.depth_bias_enable ==
+                    hk_g17p_depth_bias_enabled(cmd))) {
          if (unlikely(prepared->dynamic_generation !=
                       cmd->vk.dynamic_graphics_state.generation))
             prepared->dynamic_generation =
@@ -18982,6 +18988,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
 
       if (likely(blend_handled)) {
+         uint32_t new_raster_control =
+            gfx->g17p_bind_tail_memo.raster_fragment_control;
          if (unlikely(fs_blend_emit || cull_changed || primary_face_changed ||
                       check_vp_rect)) {
             assert(cs->current + 0x1000 < cs->end && "already ensured space");
@@ -19009,7 +19017,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             if (ok && check_vp_rect) {
                ok = hk_g17p_emit_viewport_ppp_update(
                   cmd, cs, &out, check_vp_root, emit_vp_payload,
-                  dbias_enable_dirty, &new_depth_bias_enable);
+                  dbias_enable_dirty, &new_depth_bias_enable,
+                  &new_raster_control);
                if (ok && new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable)
                   primary_face_changed = true;
             }
@@ -19041,7 +19050,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (unlikely(any_dyn_dirty || cull_changed || primary_face_changed ||
                       check_vp_rect || blend_needs_fs)) {
             if (unlikely(check_vp_rect))
-               hk_g17p_commit_viewport_update(cmd, cs);
+               hk_g17p_commit_viewport_update(cmd, cs, new_raster_control);
             gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
             gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
             gfx->g17p_bind_tail_dyn.stencil_front = dyn->ds.stencil.front;
@@ -19081,12 +19090,14 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (unlikely(check_vp_rect)) {
       assert(cs->current + 0x1000 < cs->end && "already ensured space");
       uint8_t *vp_out = cs->current;
+      uint32_t new_raster_control =
+         gfx->g17p_bind_tail_memo.raster_fragment_control;
       if (unlikely(!hk_g17p_emit_viewport_ppp_update(
              cmd, cs, &vp_out, check_vp_root, emit_vp_payload,
-             dbias_enable_dirty, &new_depth_bias_enable)))
+             dbias_enable_dirty, &new_depth_bias_enable, &new_raster_control)))
          return false;
       cs->current = vp_out;
-      hk_g17p_commit_viewport_update(cmd, cs);
+      hk_g17p_commit_viewport_update(cmd, cs, new_raster_control);
       primary_face_changed =
          new_stencil_ref != cs->g17p_bind_tail.stencil_ref ||
          new_stencil_masks != cs->g17p_bind_tail.stencil_masks ||
@@ -22534,6 +22545,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       bool depth_bias_enable;
       bool active;
    } ppp_rb = {0};
+   uint32_t new_raster_control =
+      gfx->g17p_bind_tail_memo.raster_fragment_control;
    if (unlikely(fs_blend_emit || cull_changed || primary_face_changed ||
                 check_vp_rect)) {
       ppp_rb.fs = cs->g17p_bind_tail.fs_program;
@@ -22560,7 +22573,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       if (ok && check_vp_rect) {
          ok = hk_g17p_emit_viewport_ppp_update(
             cmd, cs, &out, check_vp_root, emit_vp_payload, dbias_enable_dirty,
-            &new_depth_bias_enable);
+            &new_depth_bias_enable, &new_raster_control);
          if (ok && new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable)
             primary_face_changed = true;
       }
@@ -22617,7 +22630,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    if (unlikely(dyn_moved || need_blend_fs || cull_changed ||
                 primary_face_changed || check_vp_rect)) {
       if (unlikely(check_vp_rect))
-         hk_g17p_commit_viewport_update(cmd, cs);
+         hk_g17p_commit_viewport_update(cmd, cs, new_raster_control);
       if (unlikely(need_blend_fs || cull_changed || primary_face_changed)) {
          gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
          gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
