@@ -55,6 +55,10 @@ enum agx_bo_flags {
     * from dev->live_bo_size_counter. Stripped before BO-cache lookup and
     * allocation so cache reuse between counted and uncounted BOs stays intact. */
    AGX_BO_UNCOUNTED = 1 << 9,
+
+   /* Private USC shader heap. Keep recycled code chunks separate from
+    * transient command allocations that also carry EXEC. */
+   AGX_BO_SHADER_HEAP = 1 << 10,
 };
 
 enum agx_va_flags {
