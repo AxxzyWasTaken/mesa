@@ -9052,9 +9052,13 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       params.outputs = vs->b.info.outputs;
 
       if (!indirect) {
-         uint32_t verts = draw.b.count[0], instances = draw.b.count[1];
-         unsigned vb_size =
-            poly_tcs_in_size(verts * instances, vs->b.info.outputs);
+         uint32_t vb_size = 0;
+         if (!hk_direct_vs_output_size_B(draw.b.count[0], draw.b.count[1],
+                                         vs->b.info.outputs, &vb_size)) {
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return 0;
+         }
 
          /* Allocate if there are any outputs, or use the null sink to trap
           * reads if there aren't. Those reads are undefined but should not
@@ -9062,8 +9066,13 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
           *
           *    dEQP-VK.pipeline.monolithic.no_position.explicit_declarations.basic.single_view.v0_g1
           */
-         params.output_buffer = vb_size ? hk_pool_alloc(cmd, vb_size, 4).gpu
-                                        : AGX_SCRATCH_PAGE_ADDRESS;
+         if (vb_size) {
+            params.output_buffer = hk_pool_alloc(cmd, vb_size, 4).gpu;
+            if (!params.output_buffer)
+               return 0;
+         } else {
+            params.output_buffer = AGX_SCRATCH_PAGE_ADDRESS;
+         }
       }
    }
 
@@ -9173,13 +9182,26 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
     */
    params.count_buffer_stride = count->info.gs.count_words * 4;
 
+   struct poly_gs_info *gsi = &count->info.gs;
+   uint32_t count_size_B = 0;
+   uint32_t index_size_B = 0;
+   if (!indirect &&
+       !hk_direct_gs_draw_sizes(
+          gsi->shape, gsi->max_indices,
+          u_decomposed_prims_for_vertices(mode, draw.b.count[0]),
+          draw.b.count[1], count->info.gs.prefix_sum,
+          params.count_buffer_stride, &count_size_B, &index_size_B)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return 0;
+   }
+
    if (!count->info.gs.prefix_sum && params.count_buffer_stride) {
       struct agx_ptr T = hk_pool_alloc(cmd, 16, 4);
+      if (!T.cpu)
+         return 0;
       memset(T.cpu, 0, 16);
       params.count_buffer = T.gpu;
    }
-
-   struct poly_gs_info *gsi = &count->info.gs;
 
    if (indirect) {
       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
@@ -9196,18 +9218,20 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       poly_geometry_params_set_draw(&params, mode, gsi->shape, gsi->max_indices,
                                     draw.b.count[0], draw.b.count[1]);
 
-      unsigned size = params.input_primitives * params.count_buffer_stride;
-      if (count->info.gs.prefix_sum && size) {
-         params.count_buffer = hk_pool_alloc(cmd, size, 4).gpu;
+      if (count->info.gs.prefix_sum && count_size_B) {
+         params.count_buffer = hk_pool_alloc(cmd, count_size_B, 4).gpu;
+         if (!params.count_buffer)
+            return 0;
       }
 
       cmd->geom_index_count = params.draw.index_count;
       cmd->geom_instance_count = params.draw.instance_count;
 
       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-         params.output_index_buffer =
-            hk_pool_alloc(cmd, cmd->geom_index_count * 4, 4).gpu;
-
+         struct agx_ptr idx = hk_pool_alloc(cmd, index_size_B, 4);
+         if (!idx.cpu)
+            return 0;
+         params.output_index_buffer = idx.gpu;
          cmd->geom_index_buffer = params.output_index_buffer;
       }
    }
@@ -17833,6 +17857,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
         gfx->shaders[MESA_SHADER_GEOMETRY] || linked_vs->sw_indexing)) {
       const uint64_t old_outputs = desc->root.draw.vertex_outputs;
       const uint64_t vertex_params = hk_upload_vertex_params(cmd, draw);
+      if (!vertex_params)
+         return;
       if (desc->root.draw.vertex_params != vertex_params ||
           desc->root.draw.vertex_outputs != old_outputs) {
          desc->root.draw.vertex_params = vertex_params;
@@ -17851,6 +17877,8 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (gfx->shaders[MESA_SHADER_GEOMETRY]) {
       const uint64_t geometry_params = hk_upload_geometry_params(cmd, draw);
+      if (!geometry_params)
+         return;
       if (gfx->descriptors.root.draw.geometry_params != geometry_params) {
          gfx->descriptors.root.draw.geometry_params = geometry_params;
          hk_root_mark_dirty(&gfx->descriptors);
