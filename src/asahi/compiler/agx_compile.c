@@ -15996,7 +15996,8 @@ pre_preamble:
          const bool can_use_preamble =
             !dma_info || dma_info->agx3_uniform_dma_count == 0;
          NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, preamble_size,
-                  can_use_preamble, &coarse_instrs);
+                  can_use_preamble, dma_key ? dma_key->max_preamble_uniforms : 0,
+                  &coarse_instrs);
          if (coarse) {
             if (coarse_main_instrs_out)
                *coarse_main_instrs_out = coarse_instrs;
@@ -16040,7 +16041,7 @@ pre_preamble:
    } else if (allow_coarse_ubo && (byte_indices || m5)) {
       bool coarse = false;
       unsigned coarse_instrs = 0;
-      NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, NULL, false,
+      NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, NULL, false, 0,
                &coarse_instrs);
       if (coarse) {
          if (coarse_main_instrs_out)
