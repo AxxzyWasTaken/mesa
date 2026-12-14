@@ -16459,20 +16459,81 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             } else if (I->op == AGX_OPCODE_FADD) {
                if (I->nr_srcs != 2 || I->saturate)
                   AGX3_REFUSE(I);
+               const unsigned imm_idx =
+                  I->src[0].type == AGX_INDEX_IMMEDIATE ? 0
+                  : I->src[1].type == AGX_INDEX_IMMEDIATE ? 1
+                  : 2;
+               const bool imm1 = imm_idx < 2;
+               const unsigned order[2] = {
+                  imm_idx == 0 ? 1u : 0u,
+                  imm_idx == 0 ? 0u : 1u,
+               };
                uint16_t src[2];
-               enum agx3_alu_hint hints[2];
+               bool neg[2] = {false, false};
+               enum agx3_alu_hint hints[2] = {
+                  AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE,
+               };
                for (unsigned s = 0; s < 2; ++s) {
-                  if (!agx3_vary_reg32(I->src[s]) ||
-                      agx_channels(I->src[s]) != 1 || I->src[s].abs ||
-                      I->src[s].neg || I->src[s].kill ||
-                      (I->src[s].cache && I->src[s].discard))
-                     AGX3_REFUSE(I);
-                  src[s] = I->src[s].value;
-                  hints[s] = agx3_post_ra_hint(I->src[s]);
+                  const agx_index v = I->src[order[s]];
+                  if (s == 1 && imm1) {
+                     if (v.type != AGX_INDEX_IMMEDIATE ||
+                         v.size != AGX_SIZE_16 || agx_channels(v) != 1 ||
+                         v.memory || v.abs || v.neg || v.kill || v.cache ||
+                         v.discard || v.value > UINT8_MAX)
+                        AGX3_REFUSE(I);
+                     src[s] = v.value;
+                  } else {
+                     agx_index base = v;
+                     base.neg = false;
+                     if (!agx3_vary_reg32(base) || agx_channels(v) != 1 ||
+                         v.abs || v.kill || (v.cache && v.discard))
+                        AGX3_REFUSE(I);
+                     src[s] = v.value;
+                     neg[s] = v.neg;
+                     hints[s] = agx3_post_ra_hint(v);
+                  }
                }
-               if (!agx3_alu_fadd_stage(enc, staging_dest,
-                                        native_coord_slot, src, hints, wait,
-                                        bytes, &len))
+               if (!agx3_alu_fadd_stage_ex(enc, staging_dest,
+                                           native_coord_slot, src, neg, imm1,
+                                           hints, wait, bytes, &len))
+                  AGX3_REFUSE(I);
+            } else if (I->op == AGX_OPCODE_FMUL) {
+               if (I->nr_srcs != 2 || I->saturate)
+                  AGX3_REFUSE(I);
+               const unsigned first =
+                  I->src[1].type == AGX_INDEX_UNIFORM ||
+                        I->src[1].type == AGX_INDEX_IMMEDIATE
+                     ? 1
+                     : 0;
+               const unsigned order[2] = {first, first ^ 1};
+               const enum agx3_stage_fma_source source0 =
+                  I->src[first].type == AGX_INDEX_UNIFORM
+                     ? AGX3_STAGE_FMA_UNIFORM
+                  : I->src[first].type == AGX_INDEX_IMMEDIATE
+                     ? AGX3_STAGE_FMA_IMMEDIATE
+                     : AGX3_STAGE_FMA_REGISTER;
+               uint16_t src[2];
+               bool live[2], discard[2];
+               for (unsigned i = 0; i < 2; ++i) {
+                  const agx_index value = I->src[order[i]];
+                  const bool immediate =
+                     i == 0 && source0 == AGX3_STAGE_FMA_IMMEDIATE;
+                  const bool special =
+                     i == 0 && source0 != AGX3_STAGE_FMA_REGISTER;
+                  if (value.size != (immediate ? AGX_SIZE_16 : AGX_SIZE_32) ||
+                      agx_channels(value) != 1 || value.memory || value.abs ||
+                      value.neg || value.kill || value.value >= 256 ||
+                      (!immediate && (value.value & 1)) ||
+                      (value.cache && value.discard) ||
+                      (special ? value.cache || value.discard
+                               : value.type != AGX_INDEX_REGISTER))
+                     AGX3_REFUSE(I);
+                  src[i] = value.value;
+                  live[i] = value.cache;
+                  discard[i] = value.discard;
+               }
+               if (!agx3_stage_mul(enc, staging_dest, native_coord_slot, src,
+                                   source0, live, discard, wait, bytes, &len))
                   AGX3_REFUSE(I);
             } else if (I->op == AGX_OPCODE_FFMA) {
                if (I->nr_srcs != 3 || I->saturate)
