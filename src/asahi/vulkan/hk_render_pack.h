@@ -461,15 +461,21 @@ const char *hk_render_pack_member_refusal_for(const struct hk_cmd_buffer *cmd,
 bool hk_render_pack_is_empty_fixup(const struct hk_cmd_buffer *cmd,
                                    bool *is_resume, bool *is_suspend);
 
+/* Whether `cmd` is a streamless primary command buffer (zero control streams,
+ * only classified barriers or empty, zero events/heap/queries/host flushes/
+ * deferred clears/fixup passes) that may be bridged between compatible render
+ * passes. */
+bool hk_render_pack_is_empty_bridge(const struct hk_cmd_buffer *cmd);
+
 /* Whether `cmd` is a pure timestamp-only primary command buffer (only bare
  * CDM timestamp carriers and classified barriers, zero draws/dispatches/
  * queries/events/heap) that may be absorbed between compatible render passes. */
 bool hk_render_pack_is_timestamp_only_cb(const struct hk_cmd_buffer *cmd,
                                          unsigned *stamp_count_out);
 
-/* Whether an intervening timestamp-only command buffer `tcmd` is compatible
- * with continuing into `next_pass`, updating `state` with any barrier
- * dependencies recorded inside `tcmd`. */
+/* Whether an intervening timestamp-only or empty-bridge command buffer `tcmd`
+ * is compatible with continuing into `next_pass`, updating `state` with any
+ * barrier dependencies recorded inside `tcmd`. */
 bool hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
                                      const struct hk_render_pack_pass *next_pass,
                                      struct hk_render_pack_run_state *state);
@@ -479,6 +485,13 @@ bool hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
 void hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                               const struct hk_cmd_buffer *source,
                               uint16_t *preceding_kinds);
+
+/* Fold an absorbed intervening streamless bridge command buffer's barrier
+ * requirements into `packet`/`cs` without marking the packet as a stamp. */
+void hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet,
+                                     struct hk_cs *cs,
+                                     const struct hk_cmd_buffer *source,
+                                     uint16_t *preceding_kinds);
 
 /* Whether an empty suspend/resume fixup pass matches `other`'s attachments
  * and geometry. */

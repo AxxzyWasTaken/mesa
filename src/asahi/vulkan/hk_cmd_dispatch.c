@@ -775,8 +775,11 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
    switch (agx_chip_command_stream_generation(dev->dev.chip)) {
    case AGX_CS_GENERATION_AGX2:
       cs->cdm_flush_pending = false;
-      if (cs->current == cs->strong_flush_end)
+      if (cs->current == cs->strong_flush_end) {
+         if (cs == cs->cmd->current_cs.cs)
+            cs->cmd->state.cs.cdm_stream_has_images = false;
          return;
+      }
 
       {
          /* The only Borealis AGX2 barrier-word path: pure compute-to-compute
@@ -797,8 +800,11 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          *word = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
          cs->current = word + 1;
          if (!pure_ssbo || mask == dev->cdm_barrier_default_mask ||
-             mask == AGX_CDM_BARRIER_FULL_WORD)
+             mask == AGX_CDM_BARRIER_FULL_WORD) {
             cs->strong_flush_end = cs->current;
+            if (cs == cs->cmd->current_cs.cs)
+               cs->cmd->state.cs.cdm_stream_has_images = false;
+         }
 
          /* A sparse resource created between recording and submission
           * still upgrades this record at submit. */
@@ -819,7 +825,12 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       const bool upgrade_strong = cs->current == cs->strong_flush_end;
       if (upgrade_strong &&
           (!memory_scope || cs->current == cs->memory_flush_end)) {
+         cs->pending_ssbo_barrier_end = NULL;
+         cs->pending_ssbo_image_flush = false;
+         cs->has_unflushed_xfer_write = false;
          cs->pending_xfer_visibility_flush = false;
+         if (cs == cs->cmd->current_cs.cs)
+            cs->cmd->state.cs.cdm_stream_has_images = false;
          return;
       }
 
@@ -1069,6 +1080,8 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
       }
       if (gfx_open || !cmd->current_cs.cs ||
           cmd->current_cs.cs->stats.cmds == 0 ||
+          (cmd->current_cs.cs->strong_flush_end &&
+           cmd->current_cs.cs->current == cmd->current_cs.cs->strong_flush_end) ||
           (!war_exec_only &&
            (cmd->state.cs.cdm_stream_has_images ||
             !hk_dependency_is_pure_compute_ssbo(dep)))) {
@@ -1222,19 +1235,22 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
-   if (info->stage != MESA_SHADER_COMPUTE) {
+   const bool non_compute = info->stage != MESA_SHADER_COMPUTE;
+   const bool uses_images =
+      non_compute || info->texture_state_count != 0 ||
+      info->sampler_state_count != 0 || info->uses_sampler_heap ||
+      info->uses_txf;
+   if (non_compute) {
       cs->cmd->state.cs.cdm_barrier_full_needed = true;
       cs->cmd->state.cs.cdm_barrier_war_only = false;
-      cs->cmd->state.cs.cdm_stream_has_images = true;
-   } else if (info->texture_state_count != 0 ||
-              info->sampler_state_count != 0 || info->uses_sampler_heap ||
-              info->uses_txf) {
-      if (!cs->cmd->state.cs.cdm_barrier_war_only)
-         cs->cmd->state.cs.cdm_barrier_full_needed = true;
-      cs->cmd->state.cs.cdm_stream_has_images = true;
+   } else if (uses_images && !cs->cmd->state.cs.cdm_barrier_war_only) {
+      cs->cmd->state.cs.cdm_barrier_full_needed = true;
    }
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size,
                                info->stage == MESA_SHADER_COMPUTE);
+   if (uses_images && cs == cs->cmd->current_cs.cs &&
+       cs->current != cs->strong_flush_end)
+      cs->cmd->state.cs.cdm_stream_has_images = true;
 }
 
 static bool
@@ -2281,7 +2297,8 @@ hk_agx3_shader_uses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                    const struct hk_linked_shader *linked)
 {
    return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_images || s->info.writes_images ||
+          s->info.reads_images || s->info.reads_texel_buffers ||
+          s->info.writes_images ||
           s->b.info.texture_state_count != 0 ||
           s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
           s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
@@ -2508,8 +2525,7 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    }
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    if (barrier_flags == 0x5) {
-      cs->strong_flush_end = cs->current;
-      cs->weak_barrier_end = NULL;
+      hk_cdm_note_g17p_inline_strong_tail(cmd, cs);
    } else {
       cs->weak_barrier_end = cs->current;
    }
@@ -2704,6 +2720,12 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       cs->strong_flush_end = cs->current;
       cs->memory_flush_end = cs->current;
       cs->weak_barrier_end = NULL;
+      cs->pending_ssbo_barrier_end = NULL;
+      cs->pending_ssbo_image_flush = false;
+      cs->has_unflushed_xfer_write = false;
+      cs->pending_xfer_visibility_flush = false;
+      if (cs == cmd->current_cs.cs)
+         cmd->state.cs.cdm_stream_has_images = false;
    } else {
       cs->weak_barrier_end = cs->current;
    }
@@ -3815,8 +3837,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
    if (barrier_flags == 0x5) {
-      cs->strong_flush_end = cs->current;
-      cs->weak_barrier_end = NULL;
+      hk_cdm_note_g17p_inline_strong_tail(cmd, cs);
    } else {
       cs->weak_barrier_end = cs->current;
    }
@@ -5189,6 +5210,7 @@ hk_fused_compute_agx2_eligible(const struct hk_device *dev, struct hk_shader *s,
     * widen the stream's barrier for image and sampler state. */
    if (s->b.info.scratch_size || s->b.info.preamble_scratch_size ||
        linked->b.scratch_size || s->data_size || s->info.reads_images ||
+       s->info.reads_texel_buffers ||
        s->b.info.texture_state_count || s->b.info.sampler_state_count ||
        s->b.info.uses_sampler_heap || s->b.info.uses_txf || linked->b.uses_txf)
       return false;
