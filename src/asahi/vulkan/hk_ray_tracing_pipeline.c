@@ -3561,6 +3561,11 @@ hk_park_ray_query_vars(nir_shader *nir, bool park)
    nir_progress(true, impl, nir_metadata_all);
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_partial_scratch_promo,
+                           "HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)
+DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_scratch_stats,
+                           "HK_M5_RT_SCRATCH_STATS", false)
+
 static void
 hk_rt_clamp_temp_array_derefs(nir_shader *nir)
 {
@@ -3577,12 +3582,13 @@ hk_rt_clamp_temp_array_derefs(nir_shader *nir)
             if (deref->deref_type != nir_deref_type_array)
                continue;
             if (!(deref->modes & (nir_var_function_temp |
-                                  nir_var_shader_call_data_in)))
+                                  nir_var_shader_call_data_in |
+                                  nir_var_ray_hit_attrib)))
                continue;
             if (nir_src_is_const(deref->arr.index))
                continue;
             nir_variable *var = hk_deref_base_var(deref);
-            if (!var || var->data.ray_query || var->data.hit_object)
+            if (var && (var->data.ray_query || var->data.hit_object))
                continue;
             nir_deref_instr *parent = nir_deref_instr_parent(deref);
             if (!parent ||
@@ -3717,7 +3723,7 @@ hk_compile_ray_tracing_stages(
 
       if ((agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
            hk_gen1_rt_chip(&dev->dev)) &&
-          debug_get_bool_option("HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)) {
+          debug_get_option_hk_m5_rt_partial_scratch_promo()) {
          hk_rt_clamp_temp_array_derefs(nir);
       }
 
@@ -4411,8 +4417,7 @@ hk_compile_rt_kernel(
             }
          }
       }
-      const bool log_scratch_stats =
-         debug_get_bool_option("HK_M5_RT_SCRATCH_STATS", false);
+      const bool log_scratch_stats = debug_get_option_hk_m5_rt_scratch_stats();
       const uint32_t pre_scratch = b->shader->scratch_size;
       if (!indirect) {
          NIR_PASS(_, b->shader, nir_lower_scratch_to_var);
@@ -4426,7 +4431,7 @@ hk_compile_rt_kernel(
                     compiler.max_depth, pre_scratch, b->shader->scratch_size);
          }
       } else if (!compiler.continuation &&
-                 debug_get_bool_option("HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)) {
+                 debug_get_option_hk_m5_rt_partial_scratch_promo()) {
          if (hk_nir_promote_disjoint_scratch(b->shader))
             hk_rt_optimize_nir(b->shader);
       } else if (log_scratch_stats) {

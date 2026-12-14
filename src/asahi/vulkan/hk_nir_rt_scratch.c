@@ -26,6 +26,8 @@
 
 #include "hk_nir_ray_tracing.h"
 
+#include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include "nir_builder.h"
 #include "util/bitset.h"
@@ -37,7 +39,46 @@
 #define MAX_PROMOTE_SCRATCH_BYTES (1u << 20)
 #define MAX_BCSEL_CONDS           2u
 #define MAX_RANGE_DEPTH           16u
+#define MAX_RANGE_VISITS          256u
 #define MAX_STRIDED_INDICES       8u
+
+DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_scratch_stats,
+                           "HK_M5_RT_SCRATCH_STATS", false)
+
+static inline bool
+is_supported_int_bits(unsigned bit_size)
+{
+   return bit_size == 8 || bit_size == 16 || bit_size == 32;
+}
+
+static inline uint32_t
+uintN_max_u32(unsigned bit_size)
+{
+   return bit_size == 32 ? UINT32_MAX : ((1u << bit_size) - 1u);
+}
+
+static inline bool
+scalar_same(nir_scalar a, nir_scalar b)
+{
+   return a.def == b.def && a.comp == b.comp;
+}
+
+static bool
+record_bcsel_cond(nir_scalar c, nir_def *conds[MAX_BCSEL_CONDS],
+                  unsigned *ncond)
+{
+   if (!c.def || c.def->bit_size != 1 || c.comp != 0 ||
+       c.def->num_components != 1)
+      return false;
+   for (unsigned i = 0; i < *ncond; ++i) {
+      if (conds[i] == c.def)
+         return true;
+   }
+   if (*ncond >= MAX_BCSEL_CONDS)
+      return false;
+   conds[(*ncond)++] = c.def;
+   return true;
+}
 
 static bool
 collect_offset_bcsels(nir_scalar s, nir_def *conds[MAX_BCSEL_CONDS],
@@ -55,35 +96,42 @@ collect_offset_bcsels(nir_scalar s, nir_def *conds[MAX_BCSEL_CONDS],
 
    switch (nir_scalar_alu_op(s)) {
    case nir_op_bcsel: {
-      nir_scalar c = nir_scalar_chase_alu_src(s, 0);
-      if (!c.def || c.def->bit_size != 1 || c.comp != 0 ||
-          c.def->num_components != 1)
+      if (!record_bcsel_cond(nir_scalar_chase_alu_src(s, 0), conds, ncond))
          return false;
-      bool found = false;
-      for (unsigned i = 0; i < *ncond; ++i) {
-         if (conds[i] == c.def) {
-            found = true;
-            break;
-         }
-      }
-      if (!found) {
-         if (*ncond >= MAX_BCSEL_CONDS)
-            return false;
-         conds[(*ncond)++] = c.def;
-      }
       return collect_offset_bcsels(nir_scalar_chase_alu_src(s, 1), conds, ncond,
                                    depth + 1) &&
              collect_offset_bcsels(nir_scalar_chase_alu_src(s, 2), conds, ncond,
                                    depth + 1);
    }
+   case nir_op_b2i32:
+      return record_bcsel_cond(nir_scalar_chase_alu_src(s, 0), conds, ncond);
+   case nir_op_u2u32: {
+      nir_scalar src0 = nir_scalar_chase_alu_src(s, 0);
+      if (src0.def && src0.def->bit_size == 1)
+         return record_bcsel_cond(src0, conds, ncond);
+      return false;
+   }
    case nir_op_iadd:
    case nir_op_isub:
    case nir_op_imul:
+   case nir_op_amul:
    case nir_op_ishl:
+   case nir_op_ushr:
    case nir_op_ior:
+   case nir_op_iand:
+   case nir_op_umin:
+   case nir_op_umax:
       return collect_offset_bcsels(nir_scalar_chase_alu_src(s, 0), conds, ncond,
                                    depth + 1) &&
              collect_offset_bcsels(nir_scalar_chase_alu_src(s, 1), conds, ncond,
+                                   depth + 1);
+   case nir_op_imad:
+   case nir_op_iadd3:
+      return collect_offset_bcsels(nir_scalar_chase_alu_src(s, 0), conds, ncond,
+                                   depth + 1) &&
+             collect_offset_bcsels(nir_scalar_chase_alu_src(s, 1), conds, ncond,
+                                   depth + 1) &&
+             collect_offset_bcsels(nir_scalar_chase_alu_src(s, 2), conds, ncond,
                                    depth + 1);
    default:
       return false;
@@ -115,11 +163,29 @@ eval_offset_bcsels(nir_scalar s, nir_def *const conds[MAX_BCSEL_CONDS],
       }
       return false;
    }
+   case nir_op_b2i32:
+   case nir_op_u2u32: {
+      nir_scalar c = nir_scalar_chase_alu_src(s, 0);
+      if (!c.def || c.def->bit_size != 1)
+         return false;
+      for (unsigned i = 0; i < ncond; ++i) {
+         if (conds[i] == c.def) {
+            *out = ((mask >> i) & 1u) != 0 ? 1u : 0u;
+            return true;
+         }
+      }
+      return false;
+   }
    case nir_op_iadd:
    case nir_op_isub:
    case nir_op_imul:
+   case nir_op_amul:
    case nir_op_ishl:
-   case nir_op_ior: {
+   case nir_op_ushr:
+   case nir_op_ior:
+   case nir_op_iand:
+   case nir_op_umin:
+   case nir_op_umax: {
       uint32_t a = 0, b = 0;
       if (!eval_offset_bcsels(nir_scalar_chase_alu_src(s, 0), conds, ncond,
                               mask, &a) ||
@@ -134,17 +200,43 @@ eval_offset_bcsels(nir_scalar s, nir_def *const conds[MAX_BCSEL_CONDS],
          *out = a - b;
          return true;
       case nir_op_imul:
+      case nir_op_amul:
          *out = a * b;
          return true;
       case nir_op_ishl:
          *out = a << (b & 31u);
          return true;
+      case nir_op_ushr:
+         *out = a >> (b & 31u);
+         return true;
       case nir_op_ior:
          *out = a | b;
+         return true;
+      case nir_op_iand:
+         *out = a & b;
+         return true;
+      case nir_op_umin:
+         *out = MIN2(a, b);
+         return true;
+      case nir_op_umax:
+         *out = MAX2(a, b);
          return true;
       default:
          return false;
       }
+   }
+   case nir_op_imad:
+   case nir_op_iadd3: {
+      uint32_t a = 0, b = 0, c = 0;
+      if (!eval_offset_bcsels(nir_scalar_chase_alu_src(s, 0), conds, ncond,
+                              mask, &a) ||
+          !eval_offset_bcsels(nir_scalar_chase_alu_src(s, 1), conds, ncond,
+                              mask, &b) ||
+          !eval_offset_bcsels(nir_scalar_chase_alu_src(s, 2), conds, ncond,
+                              mask, &c))
+         return false;
+      *out = nir_scalar_alu_op(s) == nir_op_imad ? (a * b + c) : (a + b + c);
+      return true;
    }
    default:
       return false;
@@ -270,111 +362,569 @@ fold_const_bcsel_scratch(nir_shader *shader, nir_function_impl *impl,
    return progress;
 }
 
-/* Sound conservative unsigned 32-bit interval [out_lo, out_hi] for `s`.
- * Any possible 32-bit wrap-around falls back to [0, UINT32_MAX]. */
+/* Condition-derived bound hint valid inside one arm of a bcsel. */
+struct bound_hint {
+   nir_scalar s;
+   uint32_t min_val;
+   uint32_t max_val;
+   bool active;
+   bool require_nonneg;
+};
+
+static void
+extract_bcsel_hints(nir_scalar cond_s, struct bound_hint *true_hint,
+                    struct bound_hint *false_hint)
+{
+   true_hint->active = false;
+   false_hint->active = false;
+
+   cond_s = nir_scalar_chase_movs(cond_s);
+   bool negated = false;
+   for (unsigned i = 0; i < 4 && cond_s.def && nir_scalar_is_alu(cond_s) &&
+                        nir_scalar_alu_op(cond_s) == nir_op_inot;
+        ++i) {
+      negated = !negated;
+      cond_s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond_s, 0));
+   }
+   if (!cond_s.def || !nir_scalar_is_alu(cond_s))
+      return;
+
+   nir_op op = nir_scalar_alu_op(cond_s);
+   if (op != nir_op_ult && op != nir_op_uge && op != nir_op_ieq &&
+       op != nir_op_ine && op != nir_op_ilt && op != nir_op_ige)
+      return;
+
+   nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond_s, 0));
+   nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond_s, 1));
+   if (!a.def || !b.def || a.def->bit_size != b.def->bit_size ||
+       !is_supported_int_bits(a.def->bit_size))
+      return;
+
+   const uint32_t sign_bit = 1u << (a.def->bit_size - 1u);
+   struct bound_hint *when_true = negated ? false_hint : true_hint;
+   struct bound_hint *when_false = negated ? true_hint : false_hint;
+
+   switch (op) {
+   case nir_op_ult:
+      if (nir_scalar_is_const(b)) {
+         uint32_t k = nir_scalar_as_uint(b);
+         if (k > 0)
+            *when_true = (struct bound_hint){
+               .s = a, .min_val = 0, .max_val = k - 1u, .active = true
+            };
+      } else if (nir_scalar_is_const(a)) {
+         uint32_t k = nir_scalar_as_uint(a);
+         *when_false = (struct bound_hint){
+            .s = b, .min_val = 0, .max_val = k, .active = true
+         };
+      }
+      break;
+   case nir_op_uge:
+      if (nir_scalar_is_const(b)) {
+         uint32_t k = nir_scalar_as_uint(b);
+         if (k > 0)
+            *when_false = (struct bound_hint){
+               .s = a, .min_val = 0, .max_val = k - 1u, .active = true
+            };
+      } else if (nir_scalar_is_const(a)) {
+         uint32_t k = nir_scalar_as_uint(a);
+         *when_true = (struct bound_hint){
+            .s = b, .min_val = 0, .max_val = k, .active = true
+         };
+      }
+      break;
+   case nir_op_ieq:
+      if (nir_scalar_is_const(b)) {
+         uint32_t k = nir_scalar_as_uint(b);
+         *when_true = (struct bound_hint){
+            .s = a, .min_val = k, .max_val = k, .active = true
+         };
+      } else if (nir_scalar_is_const(a)) {
+         uint32_t k = nir_scalar_as_uint(a);
+         *when_true = (struct bound_hint){
+            .s = b, .min_val = k, .max_val = k, .active = true
+         };
+      }
+      break;
+   case nir_op_ine:
+      if (nir_scalar_is_const(b)) {
+         uint32_t k = nir_scalar_as_uint(b);
+         *when_false = (struct bound_hint){
+            .s = a, .min_val = k, .max_val = k, .active = true
+         };
+      } else if (nir_scalar_is_const(a)) {
+         uint32_t k = nir_scalar_as_uint(a);
+         *when_false = (struct bound_hint){
+            .s = b, .min_val = k, .max_val = k, .active = true
+         };
+      }
+      break;
+   case nir_op_ilt:
+      if (nir_scalar_is_const(b)) {
+         uint32_t k = nir_scalar_as_uint(b);
+         if (k > 0 && k < sign_bit)
+            *when_true = (struct bound_hint){
+               .s = a, .min_val = 0, .max_val = k - 1u,
+               .active = true, .require_nonneg = true
+            };
+      } else if (nir_scalar_is_const(a)) {
+         uint32_t k = nir_scalar_as_uint(a);
+         if (k < sign_bit)
+            *when_false = (struct bound_hint){
+               .s = b, .min_val = 0, .max_val = k,
+               .active = true, .require_nonneg = true
+            };
+      }
+      break;
+   case nir_op_ige:
+      if (nir_scalar_is_const(b)) {
+         uint32_t k = nir_scalar_as_uint(b);
+         if (k > 0 && k < sign_bit)
+            *when_false = (struct bound_hint){
+               .s = a, .min_val = 0, .max_val = k - 1u,
+               .active = true, .require_nonneg = true
+            };
+      } else if (nir_scalar_is_const(a)) {
+         uint32_t k = nir_scalar_as_uint(a);
+         if (k < sign_bit)
+            *when_true = (struct bound_hint){
+               .s = b, .min_val = 0, .max_val = k,
+               .active = true, .require_nonneg = true
+            };
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static bool
+scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
+                       nir_phi_instr **visited_phis, unsigned num_visited,
+                       unsigned depth, unsigned *budget,
+                       const struct bound_hint *hint);
+
+static bool
+scratch_u64_upper_bound(nir_scalar s, uint32_t *out_hi,
+                        nir_phi_instr **visited_phis, unsigned num_visited,
+                        unsigned depth, unsigned *budget)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!s.def || s.def->bit_size != 64)
+      return false;
+   if (nir_scalar_is_const(s)) {
+      uint64_t v = nir_scalar_as_uint(s);
+      if (v <= UINT32_MAX) {
+         *out_hi = (uint32_t)v;
+         return true;
+      }
+      return false;
+   }
+   if (*budget == 0 || depth >= MAX_RANGE_DEPTH)
+      return false;
+   (*budget)--;
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_b2i64:
+      *out_hi = 1;
+      return true;
+   case nir_op_u2u64: {
+      nir_scalar src0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!src0.def)
+         return false;
+      if (src0.def->bit_size == 1) {
+         *out_hi = 1;
+         return true;
+      }
+      if (!is_supported_int_bits(src0.def->bit_size))
+         return false;
+      uint32_t lo = 0, hi = 0;
+      if (scratch_certain_bounds(src0, &lo, &hi, visited_phis, num_visited,
+                                 depth + 1, budget, NULL)) {
+         *out_hi = hi;
+         return true;
+      }
+      if (src0.def->bit_size < 32) {
+         *out_hi = uintN_max_u32(src0.def->bit_size);
+         return true;
+      }
+      return false;
+   }
+   case nir_op_umin:
+   case nir_op_iand: {
+      uint32_t ahi = UINT32_MAX, bhi = UINT32_MAX;
+      bool a_ok = scratch_u64_upper_bound(nir_scalar_chase_alu_src(s, 0), &ahi,
+                                          visited_phis, num_visited, depth + 1,
+                                          budget);
+      bool b_ok = scratch_u64_upper_bound(nir_scalar_chase_alu_src(s, 1), &bhi,
+                                          visited_phis, num_visited, depth + 1,
+                                          budget);
+      if (!a_ok && !b_ok)
+         return false;
+      *out_hi = MIN2(a_ok ? ahi : UINT32_MAX, b_ok ? bhi : UINT32_MAX);
+      return true;
+   }
+   case nir_op_bcsel: {
+      uint32_t ahi = 0, bhi = 0;
+      if (!scratch_u64_upper_bound(nir_scalar_chase_alu_src(s, 1), &ahi,
+                                   visited_phis, num_visited, depth + 1,
+                                   budget) ||
+          !scratch_u64_upper_bound(nir_scalar_chase_alu_src(s, 2), &bhi,
+                                   visited_phis, num_visited, depth + 1,
+                                   budget))
+         return false;
+      *out_hi = MAX2(ahi, bhi);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
 static void
 scratch_offset_bounds(nir_shader *shader, struct hash_table *range_ht,
                       nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
                       nir_phi_instr **visited_phis, unsigned num_visited,
-                      unsigned depth)
-{
-   *out_lo = 0;
-   *out_hi = UINT32_MAX;
+                      unsigned depth, unsigned *budget,
+                      const struct bound_hint *hint);
 
-   s = nir_scalar_chase_movs(s);
-   if (!s.def || s.def->bit_size != 32)
-      return;
+static void
+scratch_offset_bounds_raw(nir_shader *shader, struct hash_table *range_ht,
+                          nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
+                          nir_phi_instr **visited_phis, unsigned num_visited,
+                          unsigned depth, unsigned *budget,
+                          const struct bound_hint *hint)
+{
+   const unsigned bits = s.def->bit_size;
+   const uint32_t max_val = uintN_max_u32(bits);
+   const uint32_t sign_bit = 1u << (bits - 1u);
+   const uint32_t shift_mask = bits - 1u;
+
+   *out_lo = 0;
+   *out_hi = max_val;
+
    if (nir_scalar_is_const(s)) {
       *out_lo = *out_hi = nir_scalar_as_uint(s);
       return;
    }
-   if (depth >= MAX_RANGE_DEPTH) {
-      *out_hi = nir_unsigned_upper_bound(shader, range_ht, s);
+   if (*budget == 0 || depth >= MAX_RANGE_DEPTH) {
+      *out_hi = MIN2(max_val, nir_unsigned_upper_bound(shader, range_ht, s));
       return;
    }
+   (*budget)--;
 
    nir_instr *instr = nir_def_instr(s.def);
    if (instr->type == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_instr_as_phi(instr);
       for (unsigned i = 0; i < num_visited; ++i) {
          if (visited_phis[i] == phi) {
-            *out_hi = nir_unsigned_upper_bound(shader, range_ht, s);
+            *out_hi = MIN2(max_val,
+                           nir_unsigned_upper_bound(shader, range_ht, s));
             return;
          }
       }
       if (num_visited >= MAX_RANGE_DEPTH) {
-         *out_hi = nir_unsigned_upper_bound(shader, range_ht, s);
+         *out_hi = MIN2(max_val, nir_unsigned_upper_bound(shader, range_ht, s));
          return;
       }
       visited_phis[num_visited] = phi;
-      uint32_t lo = UINT32_MAX, hi = 0;
+      uint32_t lo = max_val, hi = 0;
       bool any = false;
       nir_foreach_phi_src(psrc, phi) {
          uint32_t slo, shi;
          scratch_offset_bounds(shader, range_ht,
                                nir_get_scalar(psrc->src.ssa, s.comp), &slo,
-                               &shi, visited_phis, num_visited + 1, depth + 1);
+                               &shi, visited_phis, num_visited + 1, depth + 1,
+                               budget, NULL);
          lo = MIN2(lo, slo);
          hi = MAX2(hi, shi);
          any = true;
       }
       if (any) {
-         *out_lo = lo;
-         *out_hi = hi;
+         uint32_t uub = MIN2(max_val,
+                             nir_unsigned_upper_bound(shader, range_ht, s));
+         *out_hi = MIN2(hi, uub);
+         *out_lo = MIN2(lo, *out_hi);
       }
       return;
    }
 
    if (!nir_scalar_is_alu(s)) {
-      *out_hi = nir_unsigned_upper_bound(shader, range_ht, s);
+      *out_hi = MIN2(max_val, nir_unsigned_upper_bound(shader, range_ht, s));
       return;
    }
 
    switch (nir_scalar_alu_op(s)) {
+   case nir_op_b2i8:
+   case nir_op_b2i16:
+   case nir_op_b2i32:
+      *out_lo = 0;
+      *out_hi = 1;
+      return;
+   case nir_op_extract_u8:
+      *out_lo = 0;
+      *out_hi = MIN2(max_val, 0xffu);
+      return;
+   case nir_op_extract_u16:
+      *out_lo = 0;
+      *out_hi = MIN2(max_val, 0xffffu);
+      return;
+   case nir_op_u2u8:
+   case nir_op_u2u16:
+   case nir_op_u2u32: {
+      nir_scalar src0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!src0.def)
+         return;
+      if (src0.def->bit_size == 1) {
+         *out_lo = 0;
+         *out_hi = 1;
+         return;
+      }
+      if (is_supported_int_bits(src0.def->bit_size)) {
+         uint32_t slo, shi;
+         scratch_offset_bounds(shader, range_ht, src0, &slo, &shi, visited_phis,
+                               num_visited, depth + 1, budget, hint);
+         if (src0.def->bit_size <= bits || shi <= max_val) {
+            *out_lo = slo;
+            *out_hi = shi;
+         }
+         return;
+      }
+      if (src0.def->bit_size == 64) {
+         uint32_t u64_hi = 0;
+         if (scratch_u64_upper_bound(src0, &u64_hi, visited_phis, num_visited,
+                                     depth + 1, budget) &&
+             u64_hi <= max_val) {
+            *out_lo = 0;
+            *out_hi = u64_hi;
+         }
+         return;
+      }
+      return;
+   }
+   case nir_op_i2i8:
+   case nir_op_i2i16:
+   case nir_op_i2i32: {
+      nir_scalar src0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!src0.def)
+         return;
+      if (is_supported_int_bits(src0.def->bit_size)) {
+         uint32_t slo, shi;
+         scratch_offset_bounds(shader, range_ht, src0, &slo, &shi, visited_phis,
+                               num_visited, depth + 1, budget, hint);
+         if (src0.def->bit_size < bits) {
+            uint32_t src_sign = 1u << (src0.def->bit_size - 1u);
+            if (shi < src_sign) {
+               *out_lo = slo;
+               *out_hi = shi;
+            }
+         } else if (src0.def->bit_size == bits || shi <= max_val) {
+            *out_lo = slo;
+            *out_hi = shi;
+         }
+         return;
+      }
+      if (src0.def->bit_size == 64) {
+         uint32_t u64_hi = 0;
+         if (scratch_u64_upper_bound(src0, &u64_hi, visited_phis, num_visited,
+                                     depth + 1, budget) &&
+             u64_hi <= max_val) {
+            *out_lo = 0;
+            *out_hi = u64_hi;
+         }
+         return;
+      }
+      return;
+   }
    case nir_op_iadd: {
       uint32_t alo, ahi, blo, bhi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
-                            &blo, &bhi, visited_phis, num_visited, depth + 1);
-      if ((uint64_t)ahi + (uint64_t)bhi <= UINT32_MAX) {
-         *out_lo = alo + blo;
-         *out_hi = ahi + bhi;
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      uint64_t wa = (uint64_t)ahi - alo;
+      uint64_t wb = (uint64_t)bhi - blo;
+      uint32_t r_lo = (alo + blo) & max_val;
+      if ((uint64_t)r_lo + wa + wb <= max_val) {
+         *out_lo = r_lo;
+         *out_hi = (uint32_t)((uint64_t)r_lo + wa + wb);
+      }
+      return;
+   }
+   case nir_op_iadd3: {
+      uint32_t alo, ahi, blo, bhi, clo, chi;
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 2),
+                            &clo, &chi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      uint64_t wa = (uint64_t)ahi - alo;
+      uint64_t wb = (uint64_t)bhi - blo;
+      uint64_t wc = (uint64_t)chi - clo;
+      uint32_t r_lo = (alo + blo + clo) & max_val;
+      if ((uint64_t)r_lo + wa + wb + wc <= max_val) {
+         *out_lo = r_lo;
+         *out_hi = (uint32_t)((uint64_t)r_lo + wa + wb + wc);
+      }
+      return;
+   }
+   case nir_op_uadd_sat: {
+      uint32_t alo, ahi, blo, bhi;
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      *out_lo = (uint32_t)MIN2((uint64_t)alo + blo, (uint64_t)max_val);
+      *out_hi = (uint32_t)MIN2((uint64_t)ahi + bhi, (uint64_t)max_val);
+      return;
+   }
+   case nir_op_iadd_sat: {
+      uint32_t alo, ahi, blo, bhi;
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      if (ahi < sign_bit && bhi < sign_bit) {
+         uint32_t smax = sign_bit - 1u;
+         *out_lo = (uint32_t)MIN2((uint64_t)alo + blo, (uint64_t)smax);
+         *out_hi = (uint32_t)MIN2((uint64_t)ahi + bhi, (uint64_t)smax);
       }
       return;
    }
    case nir_op_isub: {
       uint32_t alo, ahi, blo, bhi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
-                            &blo, &bhi, visited_phis, num_visited, depth + 1);
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       if (alo >= bhi) {
          *out_lo = alo - bhi;
          *out_hi = ahi - blo;
+      } else {
+         uint64_t wa = (uint64_t)ahi - alo;
+         uint64_t wb = (uint64_t)bhi - blo;
+         uint32_t r_lo = (alo - bhi) & max_val;
+         if ((uint64_t)r_lo + wa + wb <= max_val) {
+            *out_lo = r_lo;
+            *out_hi = (uint32_t)((uint64_t)r_lo + wa + wb);
+         }
       }
       return;
    }
-   case nir_op_imul: {
+   case nir_op_usub_sat: {
       uint32_t alo, ahi, blo, bhi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
-                            &blo, &bhi, visited_phis, num_visited, depth + 1);
-      if ((uint64_t)ahi * (uint64_t)bhi <= UINT32_MAX) {
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      *out_lo = alo > bhi ? alo - bhi : 0;
+      *out_hi = ahi > blo ? ahi - blo : 0;
+      return;
+   }
+   case nir_op_imul:
+   case nir_op_amul: {
+      uint32_t alo, ahi, blo, bhi;
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      if ((uint64_t)ahi * (uint64_t)bhi <= max_val) {
          *out_lo = alo * blo;
          *out_hi = ahi * bhi;
+      }
+      return;
+   }
+   case nir_op_imad: {
+      uint32_t alo, ahi, blo, bhi, clo, chi;
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 2),
+                            &clo, &chi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      uint64_t prod_hi = (uint64_t)ahi * (uint64_t)bhi;
+      if (prod_hi <= max_val) {
+         uint32_t plo = alo * blo;
+         uint32_t phi = (uint32_t)prod_hi;
+         uint64_t wp = (uint64_t)phi - plo;
+         uint64_t wc = (uint64_t)chi - clo;
+         uint32_t r_lo = (plo + clo) & max_val;
+         if ((uint64_t)r_lo + wp + wc <= max_val) {
+            *out_lo = r_lo;
+            *out_hi = (uint32_t)((uint64_t)r_lo + wp + wc);
+         }
+      }
+      return;
+   }
+   case nir_op_umul24:
+   case nir_op_umad24: {
+      if (bits != 32)
+         return;
+      uint32_t alo, ahi, blo, bhi;
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      uint32_t a24_lo = ahi <= 0xffffffu ? alo : 0;
+      uint32_t a24_hi = MIN2(ahi, 0xffffffu);
+      uint32_t b24_lo = bhi <= 0xffffffu ? blo : 0;
+      uint32_t b24_hi = MIN2(bhi, 0xffffffu);
+      uint64_t prod_hi = (uint64_t)a24_hi * (uint64_t)b24_hi;
+      if (prod_hi > UINT32_MAX)
+         return;
+      uint32_t plo = a24_lo * b24_lo;
+      uint32_t phi = (uint32_t)prod_hi;
+      if (nir_scalar_alu_op(s) == nir_op_umul24) {
+         *out_lo = plo;
+         *out_hi = phi;
+      } else {
+         uint32_t clo, chi;
+         scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 2),
+                               &clo, &chi, visited_phis, num_visited, depth + 1,
+                               budget, hint);
+         uint64_t wp = (uint64_t)phi - plo;
+         uint64_t wc = (uint64_t)chi - clo;
+         uint32_t r_lo = plo + clo;
+         if ((uint64_t)r_lo + wp + wc <= UINT32_MAX) {
+            *out_lo = r_lo;
+            *out_hi = (uint32_t)((uint64_t)r_lo + wp + wc);
+         }
       }
       return;
    }
    case nir_op_ishl: {
       nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
       if (nir_scalar_is_const(sh)) {
-         uint32_t k = nir_scalar_as_uint(sh) & 31u;
+         uint32_t k = nir_scalar_as_uint(sh) & shift_mask;
          uint32_t alo, ahi;
          scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                               &alo, &ahi, visited_phis, num_visited, depth + 1);
-         if (((uint64_t)ahi << k) <= UINT32_MAX) {
+                               &alo, &ahi, visited_phis, num_visited, depth + 1,
+                               budget, hint);
+         if (((uint64_t)ahi << k) <= max_val) {
             *out_lo = alo << k;
             *out_hi = ahi << k;
          }
@@ -384,10 +934,11 @@ scratch_offset_bounds(nir_shader *shader, struct hash_table *range_ht,
    case nir_op_ushr: {
       uint32_t alo, ahi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
       if (nir_scalar_is_const(sh)) {
-         uint32_t k = nir_scalar_as_uint(sh) & 31u;
+         uint32_t k = nir_scalar_as_uint(sh) & shift_mask;
          *out_lo = alo >> k;
          *out_hi = ahi >> k;
       } else {
@@ -396,12 +947,45 @@ scratch_offset_bounds(nir_shader *shader, struct hash_table *range_ht,
       }
       return;
    }
+   case nir_op_ishr: {
+      uint32_t alo, ahi;
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      if (ahi < sign_bit) {
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(sh)) {
+            uint32_t k = nir_scalar_as_uint(sh) & shift_mask;
+            *out_lo = alo >> k;
+            *out_hi = ahi >> k;
+         } else {
+            *out_lo = 0;
+            *out_hi = ahi;
+         }
+      }
+      return;
+   }
+   case nir_op_ubfe: {
+      if (bits == 32) {
+         nir_scalar w_s = nir_scalar_chase_alu_src(s, 2);
+         if (nir_scalar_is_const(w_s)) {
+            uint32_t w = nir_scalar_as_uint(w_s) & 31u;
+            *out_lo = 0;
+            *out_hi = w == 0 ? 0 : ((1u << w) - 1u);
+            return;
+         }
+      }
+      *out_hi = MIN2(max_val, nir_unsigned_upper_bound(shader, range_ht, s));
+      return;
+   }
    case nir_op_iand: {
       uint32_t alo, ahi, blo, bhi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
-                            &blo, &bhi, visited_phis, num_visited, depth + 1);
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       *out_lo = 0;
       *out_hi = MIN2(ahi, bhi);
       return;
@@ -409,20 +993,24 @@ scratch_offset_bounds(nir_shader *shader, struct hash_table *range_ht,
    case nir_op_ior: {
       uint32_t alo, ahi, blo, bhi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
-                            &blo, &bhi, visited_phis, num_visited, depth + 1);
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       *out_lo = MAX2(alo, blo);
       uint64_t sum = (uint64_t)ahi + (uint64_t)bhi;
-      *out_hi = sum <= UINT32_MAX ? (uint32_t)sum : UINT32_MAX;
+      *out_hi = sum <= max_val ? (uint32_t)sum : max_val;
       return;
    }
    case nir_op_umin: {
       uint32_t alo, ahi, blo, bhi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
-                            &blo, &bhi, visited_phis, num_visited, depth + 1);
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       *out_lo = MIN2(alo, blo);
       *out_hi = MIN2(ahi, bhi);
       return;
@@ -430,11 +1018,88 @@ scratch_offset_bounds(nir_shader *shader, struct hash_table *range_ht,
    case nir_op_umax: {
       uint32_t alo, ahi, blo, bhi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
-                            &blo, &bhi, visited_phis, num_visited, depth + 1);
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
       *out_lo = MAX2(alo, blo);
       *out_hi = MAX2(ahi, bhi);
+      return;
+   }
+   case nir_op_imin: {
+      uint32_t alo, ahi, blo, bhi;
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, hint);
+      if (ahi < sign_bit && bhi < sign_bit) {
+         *out_lo = MIN2(alo, blo);
+         *out_hi = MIN2(ahi, bhi);
+      }
+      return;
+   }
+   case nir_op_imax: {
+      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      uint32_t alo, ahi, blo, bhi;
+      scratch_offset_bounds(shader, range_ht, s0, &alo, &ahi, visited_phis,
+                            num_visited, depth + 1, budget, hint);
+      scratch_offset_bounds(shader, range_ht, s1, &blo, &bhi, visited_phis,
+                            num_visited, depth + 1, budget, hint);
+      if (ahi < sign_bit && bhi < sign_bit) {
+         *out_lo = MAX2(alo, blo);
+         *out_hi = MAX2(ahi, bhi);
+         return;
+      }
+      /* Handle clamp idiom imax(imin(x, hi_cap), lo_cap) where lo_cap >= 0 and
+       * at least one operand of imin is proven non-negative. */
+      if (bhi < sign_bit) {
+         uint32_t cap_hi = sign_bit - 1u;
+         if (s0.def && nir_scalar_is_alu(s0) &&
+             nir_scalar_alu_op(s0) == nir_op_imin) {
+            uint32_t xlo, xhi, ylo, yhi;
+            scratch_offset_bounds(shader, range_ht,
+                                  nir_scalar_chase_alu_src(s0, 0), &xlo, &xhi,
+                                  visited_phis, num_visited, depth + 2, budget,
+                                  hint);
+            scratch_offset_bounds(shader, range_ht,
+                                  nir_scalar_chase_alu_src(s0, 1), &ylo, &yhi,
+                                  visited_phis, num_visited, depth + 2, budget,
+                                  hint);
+            if (xhi < sign_bit)
+               cap_hi = MIN2(cap_hi, xhi);
+            if (yhi < sign_bit)
+               cap_hi = MIN2(cap_hi, yhi);
+         }
+         *out_lo = blo;
+         *out_hi = MAX2(cap_hi, bhi);
+         return;
+      }
+      if (ahi < sign_bit) {
+         uint32_t cap_hi = sign_bit - 1u;
+         if (s1.def && nir_scalar_is_alu(s1) &&
+             nir_scalar_alu_op(s1) == nir_op_imin) {
+            uint32_t xlo, xhi, ylo, yhi;
+            scratch_offset_bounds(shader, range_ht,
+                                  nir_scalar_chase_alu_src(s1, 0), &xlo, &xhi,
+                                  visited_phis, num_visited, depth + 2, budget,
+                                  hint);
+            scratch_offset_bounds(shader, range_ht,
+                                  nir_scalar_chase_alu_src(s1, 1), &ylo, &yhi,
+                                  visited_phis, num_visited, depth + 2, budget,
+                                  hint);
+            if (xhi < sign_bit)
+               cap_hi = MIN2(cap_hi, xhi);
+            if (yhi < sign_bit)
+               cap_hi = MIN2(cap_hi, yhi);
+         }
+         *out_lo = alo;
+         *out_hi = MAX2(cap_hi, ahi);
+         return;
+      }
       return;
    }
    case nir_op_umod: {
@@ -445,39 +1110,113 @@ scratch_offset_bounds(nir_shader *shader, struct hash_table *range_ht,
       }
       return;
    }
+   case nir_op_udiv: {
+      nir_scalar d = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(d) && nir_scalar_as_uint(d) > 0) {
+         uint32_t dv = nir_scalar_as_uint(d);
+         uint32_t alo, ahi;
+         scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 0),
+                               &alo, &ahi, visited_phis, num_visited, depth + 1,
+                               budget, hint);
+         *out_lo = alo / dv;
+         *out_hi = ahi / dv;
+      }
+      return;
+   }
    case nir_op_bcsel: {
+      struct bound_hint t_hint, f_hint;
+      extract_bcsel_hints(nir_scalar_chase_alu_src(s, 0), &t_hint, &f_hint);
       uint32_t alo, ahi, blo, bhi;
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 1),
-                            &alo, &ahi, visited_phis, num_visited, depth + 1);
+                            &alo, &ahi, visited_phis, num_visited, depth + 1,
+                            budget, t_hint.active ? &t_hint : hint);
       scratch_offset_bounds(shader, range_ht, nir_scalar_chase_alu_src(s, 2),
-                            &blo, &bhi, visited_phis, num_visited, depth + 1);
+                            &blo, &bhi, visited_phis, num_visited, depth + 1,
+                            budget, f_hint.active ? &f_hint : hint);
       *out_lo = MIN2(alo, blo);
       *out_hi = MAX2(ahi, bhi);
       return;
    }
    default:
-      *out_hi = nir_unsigned_upper_bound(shader, range_ht, s);
+      *out_hi = MIN2(max_val, nir_unsigned_upper_bound(shader, range_ht, s));
       return;
    }
 }
 
-/* Proven sound unsigned 32-bit bounds [out_lo, out_hi] for a strided index.
- * Returns false (refusing strided narrowing) on any uncertain source, phi
- * cycle, depth limit, or possible 32-bit overflow/underflow. */
-static bool
-scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
-                       nir_phi_instr **visited_phis, unsigned num_visited,
-                       unsigned depth)
+/* Sound conservative unsigned interval [out_lo, out_hi] for `s` (8/16/32-bit).
+ * Any possible wrap-around falls back to [0, uintN_max]. */
+static void
+scratch_offset_bounds(nir_shader *shader, struct hash_table *range_ht,
+                      nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
+                      nir_phi_instr **visited_phis, unsigned num_visited,
+                      unsigned depth, unsigned *budget,
+                      const struct bound_hint *hint)
 {
    s = nir_scalar_chase_movs(s);
-   if (!s.def || s.def->bit_size != 32)
-      return false;
+   if (!s.def || !is_supported_int_bits(s.def->bit_size)) {
+      *out_lo = 0;
+      *out_hi = UINT32_MAX;
+      return;
+   }
+
+   const uint32_t max_val = uintN_max_u32(s.def->bit_size);
+   const uint32_t sign_bit = 1u << (s.def->bit_size - 1u);
+
+   if (hint && hint->active && !hint->require_nonneg &&
+       scalar_same(s, hint->s)) {
+      uint32_t lo = 0, hi = max_val;
+      if (*budget > 0)
+         scratch_offset_bounds_raw(shader, range_ht, s, &lo, &hi, visited_phis,
+                                   num_visited, depth, budget, NULL);
+      uint32_t nlo = MAX2(lo, hint->min_val);
+      uint32_t nhi = MIN2(hi, hint->max_val);
+      if (nlo <= nhi) {
+         *out_lo = nlo;
+         *out_hi = nhi;
+      } else {
+         *out_lo = hint->min_val;
+         *out_hi = hint->max_val;
+      }
+      return;
+   }
+
+   uint32_t lo = 0, hi = max_val;
+   scratch_offset_bounds_raw(shader, range_ht, s, &lo, &hi, visited_phis,
+                             num_visited, depth, budget, hint);
+   if (hint && hint->active && hint->require_nonneg &&
+       scalar_same(s, hint->s) && hi < sign_bit) {
+      uint32_t nlo = MAX2(lo, hint->min_val);
+      uint32_t nhi = MIN2(hi, hint->max_val);
+      if (nlo <= nhi) {
+         lo = nlo;
+         hi = nhi;
+      }
+   }
+   *out_lo = lo;
+   *out_hi = hi;
+}
+
+/* Proven sound unsigned bounds [out_lo, out_hi] for a strided index.
+ * Returns false (refusing strided narrowing) on any uncertain source, phi
+ * cycle, depth/visit limit, or possible overflow/underflow. */
+static bool
+scratch_certain_bounds_raw(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
+                           nir_phi_instr **visited_phis, unsigned num_visited,
+                           unsigned depth, unsigned *budget,
+                           const struct bound_hint *hint)
+{
+   const unsigned bits = s.def->bit_size;
+   const uint32_t max_val = uintN_max_u32(bits);
+   const uint32_t sign_bit = 1u << (bits - 1u);
+   const uint32_t shift_mask = bits - 1u;
+
    if (nir_scalar_is_const(s)) {
       *out_lo = *out_hi = nir_scalar_as_uint(s);
       return true;
    }
-   if (depth >= MAX_RANGE_DEPTH)
+   if (*budget == 0 || depth >= MAX_RANGE_DEPTH)
       return false;
+   (*budget)--;
 
    nir_instr *instr = nir_def_instr(s.def);
    if (instr->type == nir_instr_type_phi) {
@@ -489,13 +1228,13 @@ scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
       if (num_visited >= MAX_RANGE_DEPTH)
          return false;
       visited_phis[num_visited] = phi;
-      uint32_t lo = UINT32_MAX, hi = 0;
+      uint32_t lo = max_val, hi = 0;
       bool any = false;
       nir_foreach_phi_src(psrc, phi) {
          uint32_t slo, shi;
          if (!scratch_certain_bounds(nir_get_scalar(psrc->src.ssa, s.comp),
                                      &slo, &shi, visited_phis, num_visited + 1,
-                                     depth + 1))
+                                     depth + 1, budget, NULL))
             return false;
          lo = MIN2(lo, slo);
          hi = MAX2(hi, shi);
@@ -512,38 +1251,170 @@ scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
       return false;
 
    switch (nir_scalar_alu_op(s)) {
+   case nir_op_b2i8:
+   case nir_op_b2i16:
    case nir_op_b2i32:
       *out_lo = 0;
       *out_hi = 1;
       return true;
+   case nir_op_extract_u8:
+      *out_lo = 0;
+      *out_hi = MIN2(max_val, 0xffu);
+      return true;
+   case nir_op_extract_u16:
+      *out_lo = 0;
+      *out_hi = MIN2(max_val, 0xffffu);
+      return true;
+   case nir_op_u2u8:
+   case nir_op_u2u16:
    case nir_op_u2u32: {
-      nir_scalar src0 = nir_scalar_chase_alu_src(s, 0);
-      if (src0.def && src0.def->bit_size == 1) {
+      nir_scalar src0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!src0.def)
+         return false;
+      if (src0.def->bit_size == 1) {
          *out_lo = 0;
          *out_hi = 1;
          return true;
+      }
+      if (is_supported_int_bits(src0.def->bit_size)) {
+         uint32_t slo, shi;
+         if (scratch_certain_bounds(src0, &slo, &shi, visited_phis, num_visited,
+                                    depth + 1, budget, hint)) {
+            if (src0.def->bit_size <= bits || shi <= max_val) {
+               *out_lo = slo;
+               *out_hi = shi;
+               return true;
+            }
+         }
+         if (src0.def->bit_size < bits) {
+            *out_lo = 0;
+            *out_hi = uintN_max_u32(src0.def->bit_size);
+            return true;
+         }
+         return false;
+      }
+      if (src0.def->bit_size == 64) {
+         uint32_t u64_hi = 0;
+         if (scratch_u64_upper_bound(src0, &u64_hi, visited_phis, num_visited,
+                                     depth + 1, budget) &&
+             u64_hi <= max_val) {
+            *out_lo = 0;
+            *out_hi = u64_hi;
+            return true;
+         }
+         return false;
+      }
+      return false;
+   }
+   case nir_op_i2i8:
+   case nir_op_i2i16:
+   case nir_op_i2i32: {
+      nir_scalar src0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!src0.def)
+         return false;
+      if (is_supported_int_bits(src0.def->bit_size)) {
+         uint32_t slo, shi;
+         if (!scratch_certain_bounds(src0, &slo, &shi, visited_phis,
+                                     num_visited, depth + 1, budget, hint))
+            return false;
+         if (src0.def->bit_size < bits) {
+            uint32_t src_sign = 1u << (src0.def->bit_size - 1u);
+            if (shi >= src_sign)
+               return false;
+            *out_lo = slo;
+            *out_hi = shi;
+            return true;
+         }
+         if (src0.def->bit_size == bits || shi <= max_val) {
+            *out_lo = slo;
+            *out_hi = shi;
+            return true;
+         }
+         return false;
+      }
+      if (src0.def->bit_size == 64) {
+         uint32_t u64_hi = 0;
+         if (scratch_u64_upper_bound(src0, &u64_hi, visited_phis, num_visited,
+                                     depth + 1, budget) &&
+             u64_hi <= max_val) {
+            *out_lo = 0;
+            *out_hi = u64_hi;
+            return true;
+         }
+         return false;
       }
       return false;
    }
    case nir_op_iadd: {
       uint32_t alo, ahi, blo, bhi;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
-                                  visited_phis, num_visited, depth + 1) ||
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
           !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
-                                  visited_phis, num_visited, depth + 1))
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
          return false;
-      if ((uint64_t)ahi + (uint64_t)bhi > UINT32_MAX)
+      if ((uint64_t)ahi + (uint64_t)bhi > max_val)
          return false;
       *out_lo = alo + blo;
       *out_hi = ahi + bhi;
       return true;
    }
+   case nir_op_iadd3: {
+      uint32_t alo, ahi, blo, bhi, clo, chi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 2), &clo, &chi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
+         return false;
+      if ((uint64_t)ahi + (uint64_t)bhi + (uint64_t)chi > max_val)
+         return false;
+      *out_lo = alo + blo + clo;
+      *out_hi = ahi + bhi + chi;
+      return true;
+   }
+   case nir_op_uadd_sat: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
+         return false;
+      *out_lo = (uint32_t)MIN2((uint64_t)alo + blo, (uint64_t)max_val);
+      *out_hi = (uint32_t)MIN2((uint64_t)ahi + bhi, (uint64_t)max_val);
+      return true;
+   }
+   case nir_op_iadd_sat: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
+         return false;
+      if (ahi >= sign_bit || bhi >= sign_bit)
+         return false;
+      uint32_t smax = sign_bit - 1u;
+      *out_lo = (uint32_t)MIN2((uint64_t)alo + blo, (uint64_t)smax);
+      *out_hi = (uint32_t)MIN2((uint64_t)ahi + bhi, (uint64_t)smax);
+      return true;
+   }
    case nir_op_isub: {
       uint32_t alo, ahi, blo, bhi;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
-                                  visited_phis, num_visited, depth + 1) ||
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
           !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
-                                  visited_phis, num_visited, depth + 1))
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
          return false;
       if (alo < bhi)
          return false;
@@ -551,29 +1422,99 @@ scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
       *out_hi = ahi - blo;
       return true;
    }
-   case nir_op_imul: {
+   case nir_op_usub_sat: {
+      uint32_t alo = 0, ahi = 0, blo = 0, bhi = max_val;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
+         return false;
+      bool b_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo,
+                                         &bhi, visited_phis, num_visited,
+                                         depth + 1, budget, hint);
+      *out_lo = (b_ok && alo > bhi) ? alo - bhi : 0;
+      *out_hi = b_ok ? (ahi > blo ? ahi - blo : 0) : ahi;
+      return true;
+   }
+   case nir_op_imul:
+   case nir_op_amul: {
       uint32_t alo, ahi, blo, bhi;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
-                                  visited_phis, num_visited, depth + 1) ||
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
           !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
-                                  visited_phis, num_visited, depth + 1))
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
          return false;
-      if ((uint64_t)ahi * (uint64_t)bhi > UINT32_MAX)
+      if ((uint64_t)ahi * (uint64_t)bhi > max_val)
          return false;
       *out_lo = alo * blo;
       *out_hi = ahi * bhi;
+      return true;
+   }
+   case nir_op_imad: {
+      uint32_t alo, ahi, blo, bhi, clo, chi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 2), &clo, &chi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
+         return false;
+      uint64_t prod_hi = (uint64_t)ahi * (uint64_t)bhi;
+      if (prod_hi > max_val || prod_hi + (uint64_t)chi > max_val)
+         return false;
+      *out_lo = alo * blo + clo;
+      *out_hi = (uint32_t)(prod_hi + chi);
+      return true;
+   }
+   case nir_op_umul24:
+   case nir_op_umad24: {
+      if (bits != 32)
+         return false;
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
+         return false;
+      uint32_t a24_lo = ahi <= 0xffffffu ? alo : 0;
+      uint32_t a24_hi = MIN2(ahi, 0xffffffu);
+      uint32_t b24_lo = bhi <= 0xffffffu ? blo : 0;
+      uint32_t b24_hi = MIN2(bhi, 0xffffffu);
+      uint64_t prod_hi = (uint64_t)a24_hi * (uint64_t)b24_hi;
+      if (prod_hi > UINT32_MAX)
+         return false;
+      if (nir_scalar_alu_op(s) == nir_op_umul24) {
+         *out_lo = a24_lo * b24_lo;
+         *out_hi = (uint32_t)prod_hi;
+         return true;
+      }
+      uint32_t clo, chi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 2), &clo, &chi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          prod_hi + (uint64_t)chi > UINT32_MAX)
+         return false;
+      *out_lo = a24_lo * b24_lo + clo;
+      *out_hi = (uint32_t)(prod_hi + chi);
       return true;
    }
    case nir_op_ishl: {
       nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
       if (!nir_scalar_is_const(sh))
          return false;
-      uint32_t k = nir_scalar_as_uint(sh) & 31u;
+      uint32_t k = nir_scalar_as_uint(sh) & shift_mask;
       uint32_t alo, ahi;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
-                                  visited_phis, num_visited, depth + 1))
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
          return false;
-      if (((uint64_t)ahi << k) > UINT32_MAX)
+      if (((uint64_t)ahi << k) > max_val)
          return false;
       *out_lo = alo << k;
       *out_hi = ahi << k;
@@ -582,11 +1523,12 @@ scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
    case nir_op_ushr: {
       uint32_t alo, ahi;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
-                                  visited_phis, num_visited, depth + 1))
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
          return false;
       nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
       if (nir_scalar_is_const(sh)) {
-         uint32_t k = nir_scalar_as_uint(sh) & 31u;
+         uint32_t k = nir_scalar_as_uint(sh) & shift_mask;
          *out_lo = alo >> k;
          *out_hi = ahi >> k;
       } else {
@@ -595,44 +1537,147 @@ scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
       }
       return true;
    }
+   case nir_op_ishr: {
+      uint32_t alo, ahi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          ahi >= sign_bit)
+         return false;
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(sh)) {
+         uint32_t k = nir_scalar_as_uint(sh) & shift_mask;
+         *out_lo = alo >> k;
+         *out_hi = ahi >> k;
+      } else {
+         *out_lo = 0;
+         *out_hi = ahi;
+      }
+      return true;
+   }
+   case nir_op_ubfe: {
+      if (bits != 32)
+         return false;
+      nir_scalar w_s = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(w_s))
+         return false;
+      uint32_t w = nir_scalar_as_uint(w_s) & 31u;
+      *out_lo = 0;
+      *out_hi = w == 0 ? 0 : ((1u << w) - 1u);
+      return true;
+   }
    case nir_op_iand: {
-      uint32_t alo = 0, ahi = UINT32_MAX, blo = 0, bhi = UINT32_MAX;
+      uint32_t alo = 0, ahi = max_val, blo = 0, bhi = max_val;
       bool a_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo,
                                          &ahi, visited_phis, num_visited,
-                                         depth + 1);
+                                         depth + 1, budget, hint);
       bool b_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo,
                                          &bhi, visited_phis, num_visited,
-                                         depth + 1);
+                                         depth + 1, budget, hint);
       if (!a_ok && !b_ok)
          return false;
       *out_lo = 0;
-      *out_hi = MIN2(a_ok ? ahi : UINT32_MAX, b_ok ? bhi : UINT32_MAX);
+      *out_hi = MIN2(a_ok ? ahi : max_val, b_ok ? bhi : max_val);
       return true;
    }
    case nir_op_umin: {
-      uint32_t alo = 0, ahi = UINT32_MAX, blo = 0, bhi = UINT32_MAX;
+      uint32_t alo = 0, ahi = max_val, blo = 0, bhi = max_val;
       bool a_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo,
                                          &ahi, visited_phis, num_visited,
-                                         depth + 1);
+                                         depth + 1, budget, hint);
       bool b_ok = scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo,
                                          &bhi, visited_phis, num_visited,
-                                         depth + 1);
+                                         depth + 1, budget, hint);
       if (!a_ok && !b_ok)
          return false;
       *out_lo = (a_ok && b_ok) ? MIN2(alo, blo) : 0;
-      *out_hi = MIN2(a_ok ? ahi : UINT32_MAX, b_ok ? bhi : UINT32_MAX);
+      *out_hi = MIN2(a_ok ? ahi : max_val, b_ok ? bhi : max_val);
       return true;
    }
    case nir_op_umax: {
       uint32_t alo, ahi, blo, bhi;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
-                                  visited_phis, num_visited, depth + 1) ||
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
           !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
-                                  visited_phis, num_visited, depth + 1))
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
          return false;
       *out_lo = MAX2(alo, blo);
       *out_hi = MAX2(ahi, bhi);
       return true;
+   }
+   case nir_op_imin: {
+      uint32_t alo, ahi, blo, bhi;
+      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
+          !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
+         return false;
+      if (ahi >= sign_bit || bhi >= sign_bit)
+         return false;
+      *out_lo = MIN2(alo, blo);
+      *out_hi = MIN2(ahi, bhi);
+      return true;
+   }
+   case nir_op_imax: {
+      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      uint32_t alo = 0, ahi = max_val, blo = 0, bhi = max_val;
+      bool a_ok = scratch_certain_bounds(s0, &alo, &ahi, visited_phis,
+                                         num_visited, depth + 1, budget, hint);
+      bool b_ok = scratch_certain_bounds(s1, &blo, &bhi, visited_phis,
+                                         num_visited, depth + 1, budget, hint);
+      bool a_nonneg = a_ok && ahi < sign_bit;
+      bool b_nonneg = b_ok && bhi < sign_bit;
+      if (a_nonneg && b_nonneg) {
+         *out_lo = MAX2(alo, blo);
+         *out_hi = MAX2(ahi, bhi);
+         return true;
+      }
+      if (b_nonneg) {
+         uint32_t cap_hi = sign_bit - 1u;
+         if (s0.def && nir_scalar_is_alu(s0) &&
+             nir_scalar_alu_op(s0) == nir_op_imin) {
+            uint32_t xlo, xhi, ylo, yhi;
+            if (scratch_certain_bounds(nir_scalar_chase_alu_src(s0, 0), &xlo,
+                                       &xhi, visited_phis, num_visited,
+                                       depth + 2, budget, hint) &&
+                xhi < sign_bit)
+               cap_hi = MIN2(cap_hi, xhi);
+            if (scratch_certain_bounds(nir_scalar_chase_alu_src(s0, 1), &ylo,
+                                       &yhi, visited_phis, num_visited,
+                                       depth + 2, budget, hint) &&
+                yhi < sign_bit)
+               cap_hi = MIN2(cap_hi, yhi);
+         }
+         *out_lo = blo;
+         *out_hi = MAX2(cap_hi, bhi);
+         return true;
+      }
+      if (a_nonneg) {
+         uint32_t cap_hi = sign_bit - 1u;
+         if (s1.def && nir_scalar_is_alu(s1) &&
+             nir_scalar_alu_op(s1) == nir_op_imin) {
+            uint32_t xlo, xhi, ylo, yhi;
+            if (scratch_certain_bounds(nir_scalar_chase_alu_src(s1, 0), &xlo,
+                                       &xhi, visited_phis, num_visited,
+                                       depth + 2, budget, hint) &&
+                xhi < sign_bit)
+               cap_hi = MIN2(cap_hi, xhi);
+            if (scratch_certain_bounds(nir_scalar_chase_alu_src(s1, 1), &ylo,
+                                       &yhi, visited_phis, num_visited,
+                                       depth + 2, budget, hint) &&
+                yhi < sign_bit)
+               cap_hi = MIN2(cap_hi, yhi);
+         }
+         *out_lo = alo;
+         *out_hi = MAX2(cap_hi, ahi);
+         return true;
+      }
+      return false;
    }
    case nir_op_umod: {
       nir_scalar m = nir_scalar_chase_alu_src(s, 1);
@@ -642,25 +1687,48 @@ scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
       *out_hi = nir_scalar_as_uint(m) - 1u;
       return true;
    }
+   case nir_op_udiv: {
+      nir_scalar d = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(d) || nir_scalar_as_uint(d) == 0)
+         return false;
+      uint32_t dv = nir_scalar_as_uint(d);
+      uint32_t alo = 0, ahi = max_val;
+      if (scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
+                                 visited_phis, num_visited, depth + 1, budget,
+                                 hint)) {
+         *out_lo = alo / dv;
+         *out_hi = ahi / dv;
+      } else {
+         *out_lo = 0;
+         *out_hi = max_val / dv;
+      }
+      return true;
+   }
    case nir_op_ior: {
       uint32_t alo, ahi, blo, bhi;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &alo, &ahi,
-                                  visited_phis, num_visited, depth + 1) ||
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint) ||
           !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &blo, &bhi,
-                                  visited_phis, num_visited, depth + 1))
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  hint))
          return false;
-      if ((uint64_t)ahi + (uint64_t)bhi > UINT32_MAX)
+      if ((uint64_t)ahi + (uint64_t)bhi > max_val)
          return false;
       *out_lo = MAX2(alo, blo);
       *out_hi = ahi + bhi;
       return true;
    }
    case nir_op_bcsel: {
+      struct bound_hint t_hint, f_hint;
+      extract_bcsel_hints(nir_scalar_chase_alu_src(s, 0), &t_hint, &f_hint);
       uint32_t alo, ahi, blo, bhi;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 1), &alo, &ahi,
-                                  visited_phis, num_visited, depth + 1) ||
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  t_hint.active ? &t_hint : hint) ||
           !scratch_certain_bounds(nir_scalar_chase_alu_src(s, 2), &blo, &bhi,
-                                  visited_phis, num_visited, depth + 1))
+                                  visited_phis, num_visited, depth + 1, budget,
+                                  f_hint.active ? &f_hint : hint))
          return false;
       *out_lo = MIN2(alo, blo);
       *out_hi = MAX2(ahi, bhi);
@@ -669,6 +1737,54 @@ scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
    default:
       return false;
    }
+}
+
+static bool
+scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
+                       nir_phi_instr **visited_phis, unsigned num_visited,
+                       unsigned depth, unsigned *budget,
+                       const struct bound_hint *hint)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!s.def || !is_supported_int_bits(s.def->bit_size))
+      return false;
+
+   const uint32_t sign_bit = 1u << (s.def->bit_size - 1u);
+   if (hint && hint->active && !hint->require_nonneg &&
+       scalar_same(s, hint->s)) {
+      uint32_t lo = hint->min_val, hi = hint->max_val;
+      uint32_t raw_lo = 0, raw_hi = 0;
+      if (*budget > 0 &&
+          scratch_certain_bounds_raw(s, &raw_lo, &raw_hi, visited_phis,
+                                     num_visited, depth, budget, NULL)) {
+         uint32_t nlo = MAX2(lo, raw_lo);
+         uint32_t nhi = MIN2(hi, raw_hi);
+         if (nlo <= nhi) {
+            lo = nlo;
+            hi = nhi;
+         }
+      }
+      *out_lo = lo;
+      *out_hi = hi;
+      return true;
+   }
+
+   uint32_t lo = 0, hi = 0;
+   if (!scratch_certain_bounds_raw(s, &lo, &hi, visited_phis, num_visited,
+                                   depth, budget, hint))
+      return false;
+   if (hint && hint->active && hint->require_nonneg &&
+       scalar_same(s, hint->s) && hi < sign_bit) {
+      uint32_t nlo = MAX2(lo, hint->min_val);
+      uint32_t nhi = MIN2(hi, hint->max_val);
+      if (nlo <= nhi) {
+         lo = nlo;
+         hi = nhi;
+      }
+   }
+   *out_lo = lo;
+   *out_hi = hi;
+   return true;
 }
 
 /* Match a proven 32-bit-wrap-free strided affine offset:
@@ -685,7 +1801,8 @@ match_strided_offset(nir_scalar s, uint64_t *out_base, uint64_t *out_stride,
       return false;
 
    switch (nir_scalar_alu_op(s)) {
-   case nir_op_imul: {
+   case nir_op_imul:
+   case nir_op_amul: {
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
       nir_scalar idx_s;
@@ -702,13 +1819,50 @@ match_strided_offset(nir_scalar s, uint64_t *out_base, uint64_t *out_stride,
       if (stride == 0)
          return false;
       nir_phi_instr *visited[MAX_RANGE_DEPTH];
+      unsigned budget = MAX_RANGE_VISITS;
       uint32_t lo = 0, hi = 0;
-      if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0) ||
+      if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0, &budget,
+                                  NULL) ||
           lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
          return false;
       if ((uint64_t)hi * stride > UINT32_MAX)
          return false;
       *out_base = 0;
+      *out_stride = stride;
+      *out_idx_lo = lo;
+      *out_idx_hi = hi;
+      return true;
+   }
+   case nir_op_imad: {
+      nir_scalar c = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(c))
+         return false;
+      uint64_t base = nir_scalar_as_uint(c);
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar idx_s;
+      uint64_t stride;
+      if (nir_scalar_is_const(a)) {
+         stride = nir_scalar_as_uint(a);
+         idx_s = b;
+      } else if (nir_scalar_is_const(b)) {
+         stride = nir_scalar_as_uint(b);
+         idx_s = a;
+      } else {
+         return false;
+      }
+      if (stride == 0)
+         return false;
+      nir_phi_instr *visited[MAX_RANGE_DEPTH];
+      unsigned budget = MAX_RANGE_VISITS;
+      uint32_t lo = 0, hi = 0;
+      if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0, &budget,
+                                  NULL) ||
+          lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
+         return false;
+      if (base + (uint64_t)hi * stride > UINT32_MAX)
+         return false;
+      *out_base = base;
       *out_stride = stride;
       *out_idx_lo = lo;
       *out_idx_hi = hi;
@@ -723,9 +1877,10 @@ match_strided_offset(nir_scalar s, uint64_t *out_base, uint64_t *out_stride,
          return false;
       uint64_t stride = UINT64_C(1) << shift;
       nir_phi_instr *visited[MAX_RANGE_DEPTH];
+      unsigned budget = MAX_RANGE_VISITS;
       uint32_t lo = 0, hi = 0;
       if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &lo, &hi,
-                                  visited, 0, 0) ||
+                                  visited, 0, 0, &budget, NULL) ||
           lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
          return false;
       if (((uint64_t)hi << shift) > UINT32_MAX)
@@ -755,10 +1910,28 @@ match_strided_offset(nir_scalar s, uint64_t *out_base, uint64_t *out_stride,
       if (!match_strided_offset(dyn_s, &sub_base, &sub_stride, &lo, &hi,
                                 depth + 1))
          return false;
-      uint64_t max_sub = sub_base + sub_stride * (uint64_t)hi;
-      if (max_sub + k > UINT32_MAX)
+      uint64_t r_base = (uint32_t)(sub_base + k);
+      if (r_base + sub_stride * (uint64_t)hi > UINT32_MAX)
          return false;
-      *out_base = sub_base + k;
+      *out_base = r_base;
+      *out_stride = sub_stride;
+      *out_idx_lo = lo;
+      *out_idx_hi = hi;
+      return true;
+   }
+   case nir_op_isub: {
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(b))
+         return false;
+      uint64_t k = nir_scalar_as_uint(b);
+      uint64_t sub_base = 0, sub_stride = 0;
+      uint32_t lo = 0, hi = 0;
+      if (!match_strided_offset(nir_scalar_chase_alu_src(s, 0), &sub_base,
+                                &sub_stride, &lo, &hi, depth + 1))
+         return false;
+      if (sub_base < k)
+         return false;
+      *out_base = sub_base - k;
       *out_stride = sub_stride;
       *out_idx_lo = lo;
       *out_idx_hi = hi;
@@ -803,6 +1976,123 @@ match_strided_offset(nir_scalar s, uint64_t *out_base, uint64_t *out_stride,
    default:
       return false;
    }
+}
+
+struct expr_fmt_buf {
+   char *buf;
+   size_t cap;
+   size_t len;
+};
+
+static void
+expr_fmt_appendf(struct expr_fmt_buf *f, const char *fmt, ...)
+{
+   if (f->len + 1 >= f->cap)
+      return;
+   va_list ap;
+   va_start(ap, fmt);
+   int n = vsnprintf(f->buf + f->len, f->cap - f->len, fmt, ap);
+   va_end(ap);
+   if (n > 0) {
+      size_t added = (size_t)n;
+      f->len = MIN2(f->len + added, f->cap - 1);
+   }
+}
+
+static void
+format_nir_offset_expr_rec(struct expr_fmt_buf *f, nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!s.def) {
+      expr_fmt_appendf(f, "null");
+      return;
+   }
+   if (nir_scalar_is_const(s)) {
+      uint64_t v = nir_scalar_as_uint(s);
+      if (v > 65535u)
+         expr_fmt_appendf(f, "imm:0x%" PRIx64, v);
+      else
+         expr_fmt_appendf(f, "imm:%" PRIu64, v);
+      return;
+   }
+
+   nir_instr *instr = nir_def_instr(s.def);
+   switch (instr->type) {
+   case nir_instr_type_alu: {
+      nir_op op = nir_scalar_alu_op(s);
+      expr_fmt_appendf(f, "%s", nir_op_infos[op].name);
+      if (s.def->bit_size != 32)
+         expr_fmt_appendf(f, "@%u", s.def->bit_size);
+      if (depth == 0) {
+         expr_fmt_appendf(f, "(...)");
+         return;
+      }
+      expr_fmt_appendf(f, "(");
+      unsigned nsrcs = nir_op_infos[op].num_inputs;
+      for (unsigned i = 0; i < nsrcs; ++i) {
+         if (i > 0)
+            expr_fmt_appendf(f, ",");
+         if (nir_op_infos[op].input_sizes[i] != 0)
+            expr_fmt_appendf(f, "...");
+         else
+            format_nir_offset_expr_rec(f, nir_scalar_chase_alu_src(s, i),
+                                       depth - 1);
+      }
+      expr_fmt_appendf(f, ")");
+      return;
+   }
+   case nir_instr_type_phi: {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      expr_fmt_appendf(f, "phi");
+      if (s.def->bit_size != 32)
+         expr_fmt_appendf(f, "@%u", s.def->bit_size);
+      if (depth == 0) {
+         expr_fmt_appendf(f, "(...)");
+         return;
+      }
+      expr_fmt_appendf(f, "(");
+      unsigned idx = 0;
+      nir_foreach_phi_src(psrc, phi) {
+         if (idx > 0)
+            expr_fmt_appendf(f, ",");
+         if (idx >= 4) {
+            expr_fmt_appendf(f, "...");
+            break;
+         }
+         format_nir_offset_expr_rec(f, nir_get_scalar(psrc->src.ssa, s.comp),
+                                    depth - 1);
+         idx++;
+      }
+      expr_fmt_appendf(f, ")");
+      return;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      expr_fmt_appendf(f, "intr:%s", nir_intrinsic_infos[intr->intrinsic].name);
+      if (s.def->bit_size != 32)
+         expr_fmt_appendf(f, "@%u", s.def->bit_size);
+      return;
+   }
+   case nir_instr_type_undef:
+      expr_fmt_appendf(f, "undef");
+      return;
+   case nir_instr_type_tex:
+      expr_fmt_appendf(f, "tex");
+      return;
+   default:
+      expr_fmt_appendf(f, "instr:%d", instr->type);
+      return;
+   }
+}
+
+static void
+format_nir_offset_expr(nir_scalar s, char *buf, size_t cap, unsigned depth)
+{
+   if (cap == 0)
+      return;
+   buf[0] = '\0';
+   struct expr_fmt_buf f = { .buf = buf, .cap = cap, .len = 0 };
+   format_nir_offset_expr_rec(&f, s, depth);
 }
 
 static void
@@ -900,8 +2190,7 @@ count_scratch_ldst(nir_shader *shader, unsigned *const_ld, unsigned *const_st,
 bool
 hk_nir_promote_disjoint_scratch(nir_shader *shader)
 {
-   const bool log_stats =
-      debug_get_bool_option("HK_M5_RT_SCRATCH_STATS", false);
+   const bool log_stats = debug_get_option_hk_m5_rt_scratch_stats();
    const uint32_t scratch_in_B = shader->scratch_size;
    const char *sname = shader->info.name ? shader->info.name : "rt";
 
@@ -960,6 +2249,7 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
    unsigned pre_c_ld = 0, pre_c_st = 0, pre_d_ld = 0, pre_d_st = 0;
    unsigned strided_tainted = 0, interval_tainted = 0;
    const char *first_fail = "none";
+   nir_scalar fail_off_s = { .def = NULL, .comp = 0 };
 
    bool fail_closed = false;
    nir_foreach_block(block, impl) {
@@ -998,12 +2288,15 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
                strided_tainted++;
             } else {
                nir_phi_instr *visited[MAX_RANGE_DEPTH];
+               unsigned budget = MAX_RANGE_VISITS;
                uint32_t off_lo = 0, off_hi = UINT32_MAX;
                scratch_offset_bounds(shader, range_ht, off_s,
-                                     &off_lo, &off_hi, visited, 0, 0);
+                                     &off_lo, &off_hi, visited, 0, 0, &budget,
+                                     NULL);
                uint64_t byte_hi = (uint64_t)off_hi + access_bytes;
                if (byte_hi > UINT32_MAX) {
                   first_fail = "dynamic_offset_wrap_or_unbounded";
+                  fail_off_s = off_s;
                   fail_closed = true;
                   break;
                }
@@ -1045,12 +2338,16 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
 
    if (fail_closed) {
       if (log_stats) {
+         char fail_expr[256] = "";
+         if (fail_off_s.def)
+            format_nir_offset_expr(fail_off_s, fail_expr, sizeof(fail_expr), 3);
          fprintf(stderr,
                  "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
-                 "strided=%u interval=%u words=%u tainted=all promoted=0 fail=%s\n",
+                 "strided=%u interval=%u words=%u tainted=all promoted=0 fail=%s%s%s\n",
                  sname, scratch_in_B, shader->scratch_size, folded_bcsel,
                  pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
-                 interval_tainted, num_words, first_fail);
+                 interval_tainted, num_words, first_fail,
+                 fail_expr[0] ? " expr=" : "", fail_expr);
       }
       ralloc_free(mem_ctx);
       return folded;
