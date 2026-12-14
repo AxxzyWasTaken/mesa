@@ -240,10 +240,14 @@ scalar_is_loop_inv_f32(nir_scalar s, nir_loop *loop, nir_block *pre,
 }
 
 static bool
-scalar_is_uniform_f32(nir_scalar s)
+scalar_is_uniform_f32(nir_scalar s, nir_block *pre)
 {
    s = nir_scalar_chase_movs(s);
-   return s.def && s.def->bit_size == 32 && !s.def->divergent;
+   /* A uniform loop counter may reach the guard with different values
+    * when lanes left an earlier loop on different iterations.
+    */
+   return s.def && s.def->bit_size == 32 &&
+          !nir_def_is_divergent_at_use_block(s.def, pre);
 }
 
 static bool
@@ -1331,7 +1335,7 @@ analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
              (!positive_scale_range(c->common_sig.scales[i], 8, &factor) ||
               !scale_product(product, factor, &product)))
             c->scale_proven_pos = false;
-         if (!scalar_is_uniform_f32(c->common_sig.scales[i]))
+         if (!scalar_is_uniform_f32(c->common_sig.scales[i], pre))
             all_scales_uniform = false;
       }
    }
@@ -1345,10 +1349,10 @@ analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
    bool adds_guardable =
       (!c->common_sig.pre_add.def ||
        scalar_is_finite_const_f32(c->common_sig.pre_add) ||
-       scalar_is_uniform_f32(c->common_sig.pre_add)) &&
+       scalar_is_uniform_f32(c->common_sig.pre_add, pre)) &&
       (!c->common_sig.post_add.def ||
        scalar_is_finite_const_f32(c->common_sig.post_add) ||
-       scalar_is_uniform_f32(c->common_sig.post_add));
+       scalar_is_uniform_f32(c->common_sig.post_add, pre));
    c->scale_uniform_guardable =
       !c->is_z_bias && !c->scale_proven_pos && all_scales_uniform &&
       adds_guardable && !c->has_unhandled_in_loop_use &&

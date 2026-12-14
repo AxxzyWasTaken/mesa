@@ -171,9 +171,13 @@ TEST(AffineIvSr, FullReplacementPositiveConstScaleWithBoundsAndExitUse)
    ralloc_free(b.shader);
 }
 
+enum class SiblingScale { Uniform, Recovered, VaryingExit };
+
 static void
-check_sibling_guard(bool divergent)
+check_sibling_guard(SiblingScale kind)
 {
+   const bool divergent = kind == SiblingScale::Recovered;
+   const bool varying_exit = kind == SiblingScale::VaryingExit;
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "sibling_scale");
    nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
@@ -181,6 +185,7 @@ check_sibling_guard(bool divergent)
    nir_def *lid = nir_load_local_invocation_id(&b);
    nir_def *lane = nir_u2f32(&b, nir_channel(&b, lid, 0));
    nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_def *init = varying_exit ? nir_imm_float(&b, 0.0f) : one;
    nir_def *stop = nir_load_preamble(&b, 1, 32, .base = 4);
    nir_def *scale = divergent
       ? nir_bcsel(&b, nir_feq_imm(&b, lane, 0.0f), nir_imm_float(&b, 41.0f), one)
@@ -190,14 +195,18 @@ check_sibling_guard(bool divergent)
       nir_loop *loop = nir_push_loop(&b);
       nir_phi_instr *phi = nir_phi_instr_create(b.shader);
       nir_def_init(&phi->instr, &phi->def, 1, 32);
-      nir_phi_instr_add_src(phi, nir_loop_predecessor_block(loop), i ? lane : one);
+      nir_phi_instr_add_src(phi, nir_loop_predecessor_block(loop), i ? lane : init);
       nir_def *iv = &phi->def;
       nir_def *next = nir_fadd(&b, iv, one);
       nir_def *a = nir_fmul(&b, iv, scale);
       nir_def *tap = nir_fmul(&b, nir_fadd(&b, iv, one), scale);
       nir_def *val = i ? nir_read_first_invocation(&b, a) : a;
       nir_store_global(&b, nir_vec2(&b, val, tap), ptr, .align_mul = 8);
-      nir_push_if(&b, nir_ine_imm(&b, stop, 0));
+      /* An IV can be uniform at each iteration and still leave the
+       * loop with different values when lanes exit at different times.
+       */
+      nir_push_if(&b, !i && varying_exit ? nir_fge(&b, iv, lane)
+                                         : nir_ine_imm(&b, stop, 0));
       nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, NULL);
       nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
@@ -212,11 +221,14 @@ check_sibling_guard(bool divergent)
    nir_store_global(&b, nir_fadd(&b, scale, one), ptr, .align_mul = 4);
 
    nir_validate_shader(b.shader, "before sibling loop reduction");
-   ASSERT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+   bool progress = agx_nir_opt_affine_iv_sr(b.shader);
    nir_validate_shader(b.shader, "sibling loop scale");
-   EXPECT_EQ(count_loop_alu(find_first_loop(b.shader), nir_op_fmul), 0u);
+   if (!varying_exit) {
+      EXPECT_TRUE(progress);
+      EXPECT_EQ(count_loop_alu(find_first_loop(b.shader), nir_op_fmul), 0u);
+   }
    nir_if *guard = find_first_if(b.shader);
-   EXPECT_EQ(guard != nullptr, !divergent);
+   EXPECT_EQ(guard != nullptr, kind == SiblingScale::Uniform);
    if (guard) {
       nir_divergence_analysis(b.shader);
       EXPECT_FALSE(guard->condition.ssa->divergent);
@@ -229,8 +241,9 @@ check_sibling_guard(bool divergent)
  */
 TEST(AffineIvSr, RecheckRecoveredSiblingScale)
 {
-   check_sibling_guard(true);
-   check_sibling_guard(false);
+   check_sibling_guard(SiblingScale::Recovered);
+   check_sibling_guard(SiblingScale::Uniform);
+   check_sibling_guard(SiblingScale::VaryingExit);
 }
 
 TEST(AffineIvSr, BoundsConjunctionUsesSelectedChannel)
