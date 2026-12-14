@@ -1235,7 +1235,6 @@ struct hk_rendering_state {
    uint8_t active_color_mask;
    bool active_depth;
    bool active_stencil;
-   struct hk_attachment color_att[HK_MAX_RTS];
    struct hk_attachment depth_att;
    struct hk_attachment stencil_att;
 
@@ -1313,6 +1312,12 @@ struct hk_rendering_state {
     * whose clear value can be materialized directly in the fragment epilog. */
    uint8_t bg_live_mask;
    uint16_t bg_clear_fill_rt;
+
+   /* Keep color_att last so hk_CmdBeginRendering() can zero only the prefix
+    * before color_att and initialize color_att[0..color_att_count-1] via
+    * hk_attachment_init(). Readers must never access color_att[i] for
+    * i >= color_att_count. */
+   struct hk_attachment color_att[HK_MAX_RTS];
 };
 
 static inline bool

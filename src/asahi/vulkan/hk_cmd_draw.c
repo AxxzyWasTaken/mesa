@@ -579,15 +579,17 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
          if (framebuffer_key->op[rt] != order[i])
             continue;
 
-         struct hk_image_view *view = render->color_att[rt].iview;
          if (count == ARRAY_SIZE(views) || rt >= info->colorAttachmentCount ||
-             !view ||
-             view->vk.image->samples != MAX2(key.tib.nr_samples, 1) ||
+             rt >= render->color_att_count ||
+             !render->color_att[rt].iview ||
+             render->color_att[rt].iview->vk.image->samples !=
+                MAX2(key.tib.nr_samples, 1) ||
              info->pColorAttachments[rt].imageView == VK_NULL_HANDLE) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FORMAT_NOT_SUPPORTED);
             return (struct hk_bg_eot){0};
          }
+         struct hk_image_view *view = render->color_att[rt].iview;
 
          key.tib.logical_format[count] = framebuffer_key->tib.logical_format[rt];
          key.tib._offset_B[count] = framebuffer_key->tib._offset_B[rt];
@@ -2828,7 +2830,8 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    bool resolving = false;
    struct agx_bg_eot_key tile_key = *key;
    struct agx_bg_eot_shader *shader = NULL;
-   if (!hk_m5_mrt_tile_layout(render, &tile_key.tib))
+   if (!hk_m5_mrt_tile_layout(render, &tile_key.tib) ||
+       count != render->color_att_count || !hk_m5_mrt_layout_supported(render))
       goto unsupported;
    for (unsigned rt = 0; rt < count; ++rt) {
       if (!render->tilebuffer.spilled[rt]) continue;
@@ -2854,8 +2857,6 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
        * Keep all attachments together on the shared shader resolve path. */
       resolving &= !shader_resolve && !agx_tilebuffer_spills(&render->tilebuffer);
    }
-   if (count != render->color_att_count || !hk_m5_mrt_layout_supported(render))
-      goto unsupported;
    for (unsigned rt = 0; rt < count; ++rt) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[rt];
       if (!render->color_att[rt].iview) {
@@ -3392,6 +3393,9 @@ hk_build_agx2_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    unsigned nr_tex = 0;
 
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
+      if (key->op[rt] == AGX_BG_EOT_NONE)
+         continue;
+      assert(rt < render->color_att_count);
       const VkRenderingAttachmentInfo *att_info = &info->pColorAttachments[rt];
       struct hk_image_view *iview = render->color_att[rt].iview;
 
@@ -7045,7 +7049,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        hk_m5_pass_merge_begin(cmd, pRenderingInfo))
       return;
 
-   memset(render, 0, sizeof(*render));
+   /* color_att[] sits at the tail of struct hk_rendering_state and active
+    * entries [0..color_att_count-1] are immediately overwritten by
+    * hk_attachment_init() below. */
+   static_assert(offsetof(struct hk_rendering_state, color_att) +
+                    sizeof(render->color_att) == sizeof(*render),
+                 "color_att must remain the tail field of hk_rendering_state");
+   memset(render, 0, offsetof(struct hk_rendering_state, color_att));
 
    hk_sync_begin_rendering(
       cmd, pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT);
@@ -8463,7 +8473,13 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       };
    }
 
-   memset(render, 0, sizeof(*render));
+   /* color_att[] sits at the tail of struct hk_rendering_state and active
+    * entries [0..color_att_count-1] are immediately overwritten by
+    * hk_attachment_init() below. */
+   static_assert(offsetof(struct hk_rendering_state, color_att) +
+                    sizeof(render->color_att) == sizeof(*render),
+                 "color_att must remain the tail field of hk_rendering_state");
+   memset(render, 0, offsetof(struct hk_rendering_state, color_att));
 
    hk_sync_end_rendering(cmd, suspending_pass);
 
