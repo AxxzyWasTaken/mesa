@@ -154,20 +154,18 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 #define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
 
-/* Shipped per-USC SCS clique count for compute ray queries: 40 cliques
- * (1280 thread slots, ~2.9 MiB per USC with the 128 B driver payload). A
- * single USC executes at most 1024 resident threads (32 cliques), so the 8
- * extra cliques give headroom for overlapping dispatches and Stage-B callback
- * waves while allowing every fixed-size compute workgroup (up to 1024 threads)
- * on hardware. Empirically tuned across 32..80 cliques on J714s (M5 Pro, 48 MiB
- * SLC); this value applies to all M5 parts.
+/* Shipped per-USC SCS clique count for compute ray queries: 64 cliques
+ * (2048 thread slots, ~4.3 MiB per USC with the 128 B driver payload). A
+ * single USC executes at most 1024 resident threads (32 cliques), so 64
+ * cliques provide two full resident workgroups of headroom per USC for
+ * overlapping vkCmdTraceRays dispatches and Stage-B callback waves.
  * On M5 compute shaders, the hardware intersector requires each workgroup's
  * clique count (ceil(wg_threads / 32)) to fit inside the declared SCS clique
  * budget, so hk_nir_lower_m5_ray_queries() falls back to software traversal
  * for compute workgroups exceeding cliques * 32 threads or with variable
  * workgroup size. Checked against the occupancy ceiling in
  * hk_m5_rt_layout_test. */
-#define HK_M5_RT_SHIPPED_CLIQUES 40u
+#define HK_M5_RT_SHIPPED_CLIQUES 64u
 
 struct hk_m5_rt_layout {
    uint32_t cliques;  /* resident 32-thread cliques */
