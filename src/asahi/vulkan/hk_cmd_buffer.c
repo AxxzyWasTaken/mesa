@@ -738,6 +738,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->g17p_bg_eot_cache_next = 0;
       cmd->g17p_bg_eot_cache_used = false;
    }
+   cmd->empty_bg_eot_cache.valid = false;
    if (cmd->g17p_cs_cache_used) {
       cmd->g17p_cs_cache.valid = false;
       cmd->g17p_cs_fast.valid = false;

@@ -1329,6 +1329,67 @@ hk_render_has_active_stencil(const struct hk_rendering_state *render)
           render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
 }
 
+struct hk_render_pass_template_sig {
+   struct agx_tilebuffer_layout tilebuffer;
+   VkFormat color_formats[HK_MAX_RTS];
+   VkFormat depth_format;
+   VkFormat stencil_format;
+   VkImageLayout depth_layout;
+   VkImageLayout stencil_layout;
+   uint32_t color_att_count;
+   uint32_t view_mask;
+   uint8_t active_color_mask;
+   bool active_depth;
+   bool active_stencil;
+   bool no_attachments;
+   bool valid;
+};
+
+static inline void
+hk_render_pass_template_build(const struct hk_rendering_state *render,
+                              struct hk_render_pass_template_sig *sig)
+{
+   memset(sig, 0, sizeof(*sig));
+   sig->tilebuffer = render->tilebuffer;
+   sig->color_att_count = render->color_att_count;
+   sig->active_color_mask = render->active_color_mask;
+   sig->view_mask = render->view_mask;
+   sig->active_depth = render->active_depth;
+   sig->active_stencil = render->active_stencil;
+   sig->no_attachments = render->no_attachments;
+   if (render->active_depth) {
+      sig->depth_format = render->depth_att.vk_format;
+      sig->depth_layout = render->depth_att.layout;
+   }
+   if (render->active_stencil) {
+      sig->stencil_format = render->stencil_att.vk_format;
+      sig->stencil_layout = render->stencil_att.layout;
+   }
+   u_foreach_bit(i, render->active_color_mask)
+      sig->color_formats[i] = render->color_att[i].vk_format;
+   sig->valid = true;
+}
+
+static inline bool
+hk_render_pass_template_matches(const struct hk_render_pass_template_sig *a,
+                                const struct hk_render_pass_template_sig *b)
+{
+   return a->valid && b->valid &&
+          a->color_att_count == b->color_att_count &&
+          a->active_color_mask == b->active_color_mask &&
+          a->view_mask == b->view_mask &&
+          a->active_depth == b->active_depth &&
+          a->active_stencil == b->active_stencil &&
+          a->no_attachments == b->no_attachments &&
+          a->depth_format == b->depth_format &&
+          a->stencil_format == b->stencil_format &&
+          a->depth_layout == b->depth_layout &&
+          a->stencil_layout == b->stencil_layout &&
+          memcmp(a->color_formats, b->color_formats,
+                 sizeof(a->color_formats)) == 0 &&
+          memcmp(&a->tilebuffer, &b->tilebuffer, sizeof(a->tilebuffer)) == 0;
+}
+
 struct hk_index_buffer_state {
    struct hk_addr_range buffer;
    enum agx_index_size size;
@@ -1711,6 +1772,10 @@ struct hk_graphics_state {
     * equal for this root pair. */
    uint64_t fs_root_checked_root;
    bool fs_root_checked_push_match;
+
+   /* Last render-pass template signature for consecutive-pass dirty-state
+    * elision (cleared automatically by hk_cmd_invalidate_graphics_state()). */
+   struct hk_render_pass_template_sig prev_rp_sig;
 
    /* CPU-cached copies of the fragment-visible published bytes live in the
     * skipped cache region below; these pointer keys guard them and stay in the
@@ -4147,6 +4212,18 @@ struct hk_cmd_buffer {
       g17p_bg_eot_cache[HK_G17P_BG_EOT_CACHE_ENTRIES];
    uint8_t g17p_bg_eot_cache_next;
    bool g17p_bg_eot_cache_used;
+
+   /* Fast 1-entry cache for zero-color-attachment (depth-only / attachmentless)
+    * BG/EOT programs, keyed strictly by (tilebuffer, layered). Avoids cache-key
+    * hashing, scan, and redundant partial-variant builds across consecutive
+    * shadow cascades and Z-prepasses. */
+   struct {
+      struct agx_tilebuffer_layout tib;
+      struct hk_bg_eot bg;
+      struct hk_bg_eot eot;
+      bool layered;
+      bool valid;
+   } empty_bg_eot_cache;
 
    /* Set when any of the four contiguous native graphics caches inside
     * state.gfx (g17p_ioto..g17p_spilled_rt_descs) is populated, so AGX2 and

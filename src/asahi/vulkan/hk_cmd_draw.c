@@ -5869,12 +5869,20 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    hk_sync_first_render_stream(cmd, cs);
 
    /* The per-instance state hk_begin_rendering() resets. */
-   const VkRenderingAttachmentLocationInfoKHR ral_info = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
-      .colorAttachmentCount = info->colorAttachmentCount,
-   };
-   vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
-   hk_cmd_buffer_dirty_render_pass(cmd);
+   if (info->colorAttachmentCount > 0) {
+      const VkRenderingAttachmentLocationInfoKHR ral_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
+         .colorAttachmentCount = info->colorAttachmentCount,
+      };
+      vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
+   }
+   struct hk_render_pass_template_sig cur_rp_sig;
+   hk_render_pass_template_build(render, &cur_rp_sig);
+   if (!hk_render_pass_template_matches(&cmd->state.gfx.prev_rp_sig,
+                                        &cur_rp_sig)) {
+      hk_cmd_buffer_dirty_render_pass(cmd);
+   }
+   cmd->state.gfx.prev_rp_sig = cur_rp_sig;
    cmd->state.gfx.fast_link_fs.valid = false;
    cmd->state.gfx.g17p_bind_tail.valid = false;
    cmd->state.gfx.g17p_bind_tail_memo.valid = false;
@@ -5991,12 +5999,20 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    hk_sync_merge_rendering(cmd, cs);
    hk_sync_first_render_stream(cmd, cs);
 
-   const VkRenderingAttachmentLocationInfoKHR ral_info = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
-      .colorAttachmentCount = info->colorAttachmentCount,
-   };
-   vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
-   hk_cmd_buffer_dirty_render_pass(cmd);
+   if (info->colorAttachmentCount > 0) {
+      const VkRenderingAttachmentLocationInfoKHR ral_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
+         .colorAttachmentCount = info->colorAttachmentCount,
+      };
+      vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
+   }
+   struct hk_render_pass_template_sig cur_rp_sig;
+   hk_render_pass_template_build(render, &cur_rp_sig);
+   if (!hk_render_pass_template_matches(&cmd->state.gfx.prev_rp_sig,
+                                        &cur_rp_sig)) {
+      hk_cmd_buffer_dirty_render_pass(cmd);
+   }
+   cmd->state.gfx.prev_rp_sig = cur_rp_sig;
 
    if (cmd->state.gfx.descriptors.root.draw.view_index != 0) {
       cmd->state.gfx.descriptors.root.draw.view_index = 0;
@@ -6772,13 +6788,33 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                                    ? util_last_bit(render->view_mask)
                                    : render->layer_count;
 
+   /* Keep LOAD dependencies even for whole tiles: an earlier attachment
+    * clear may have run on compute, and a draw need not touch every sample. */
+   const bool preserve_layers =
+      render->view_mask && render->view_mask != BITFIELD64_MASK(layer_count);
+   const uint32_t footprint_layers = MAX2(layer_count, 1);
+
    render->color_att_count = pRenderingInfo->colorAttachmentCount;
    render->active_color_mask = 0;
    for (uint32_t i = 0; i < render->color_att_count; i++) {
-      hk_attachment_init(&render->color_att[i],
-                         &pRenderingInfo->pColorAttachments[i]);
-      if (render->color_att[i].iview)
-         render->active_color_mask |= BITFIELD_BIT(i);
+      struct hk_attachment *att = &render->color_att[i];
+      hk_attachment_init(att, &pRenderingInfo->pColorAttachments[i]);
+      if (!att->iview)
+         continue;
+      render->active_color_mask |= BITFIELD_BIT(i);
+      if (unlikely(dev->frame_anatomy)) {
+         /* Frame anatomy profiler: compression state of each colour target. */
+         const struct hk_image *image =
+            container_of(att->iview->vk.image, struct hk_image, vk);
+         if (image->planes[att->iview->planes[0].image_plane].layout.compressed)
+            render->cr.color_compressed_mask |= BITFIELD_BIT(i);
+      }
+      hk_merge_render_iview(render, att->iview, false);
+      hk_note_render_footprint(cmd, att->iview, render->area, footprint_layers,
+                               preserve_layers,
+                               att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+      hk_note_render_footprint(cmd, att->resolve_iview, render->area,
+                               footprint_layers, preserve_layers, false);
    }
 
    hk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment);
@@ -6790,49 +6826,18 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
     * included, which cannot fit in a tiler allocation. Nothing is stored per
     * layer, so one hardware layer serves all of them (unless a fragment shader
     * on !layer_as_varying hardware reads gl_Layer, handled at draw flush). */
-   bool no_attachments = !render->view_mask && !render->depth_att.iview &&
-                         !render->stencil_att.iview;
-   for (uint32_t i = 0; i < render->color_att_count; i++)
-      no_attachments &= !render->color_att[i].iview;
+   const bool no_attachments = !render->active_color_mask &&
+                               !render->view_mask &&
+                               !render->active_depth &&
+                               !render->active_stencil;
    render->no_attachments = no_attachments;
    if (cmd->state.gfx.descriptors.root.draw.no_attachments != no_attachments) {
       cmd->state.gfx.descriptors.root.draw.no_attachments = no_attachments;
       hk_root_mark_dirty(&cmd->state.gfx.descriptors);
    }
 
-   if (unlikely(dev->frame_anatomy)) {
-      /* Frame anatomy profiler: compression state of each colour target. */
-      for (uint32_t i = 0; i < render->color_att_count; i++) {
-         const struct hk_image_view *view = render->color_att[i].iview;
-         if (!view)
-            continue;
-         const struct hk_image *image =
-            container_of(view->vk.image, struct hk_image, vk);
-         if (image->planes[view->planes[0].image_plane].layout.compressed)
-            render->cr.color_compressed_mask |= BITFIELD_BIT(i);
-      }
-   }
-
-   for (uint32_t i = 0; i < render->color_att_count; i++) {
-      hk_merge_render_iview(render, render->color_att[i].iview, false);
-   }
-
    hk_merge_render_iview(
       render, render->depth_att.iview ?: render->stencil_att.iview, true);
-
-   /* Keep LOAD dependencies even for whole tiles: an earlier attachment
-    * clear may have run on compute, and a draw need not touch every sample. */
-   const bool preserve_layers =
-      render->view_mask && render->view_mask != BITFIELD64_MASK(layer_count);
-   const uint32_t footprint_layers = MAX2(layer_count, 1);
-   for (uint32_t i = 0; i < render->color_att_count; i++) {
-      const struct hk_attachment *att = &render->color_att[i];
-      hk_note_render_footprint(cmd, att->iview, render->area, footprint_layers,
-                               preserve_layers,
-                               att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
-      hk_note_render_footprint(cmd, att->resolve_iview, render->area,
-                               footprint_layers, preserve_layers, false);
-   }
 
    const struct hk_attachment *depth = &render->depth_att;
    const struct hk_attachment *stencil = &render->stencil_att;
@@ -6938,13 +6943,27 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       return;
    }
 
-   const VkRenderingAttachmentLocationInfoKHR ral_info = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
-      .colorAttachmentCount = pRenderingInfo->colorAttachmentCount,
-   };
-   vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
+   if (pRenderingInfo->colorAttachmentCount > 0) {
+      const VkRenderingAttachmentLocationInfoKHR ral_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
+         .colorAttachmentCount = pRenderingInfo->colorAttachmentCount,
+      };
+      vk_cmd_set_rendering_attachment_locations(&cmd->vk, &ral_info);
+   }
 
-   hk_cmd_buffer_dirty_render_pass(cmd);
+   /* Non-resuming passes open a fresh graphics control stream below via
+    * hk_cmd_buffer_get_cs(cmd, false), which calls hk_cmd_buffer_dirty_all().
+    * Only resuming passes (which return before creating a stream) can carry
+    * stale dynamic state, and even those only need dirtying when the render
+    * pass template actually changed. */
+   struct hk_render_pass_template_sig cur_rp_sig;
+   hk_render_pass_template_build(render, &cur_rp_sig);
+   if ((render->flags & VK_RENDERING_RESUMING_BIT) &&
+       !hk_render_pass_template_matches(&cmd->state.gfx.prev_rp_sig,
+                                        &cur_rp_sig)) {
+      hk_cmd_buffer_dirty_render_pass(cmd);
+   }
+   cmd->state.gfx.prev_rp_sig = cur_rp_sig;
 
    /* Determine whether the render area is complete, enabling us to use a
     * fast-clear.
@@ -6960,25 +6979,34 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        render->view_mask != BITFIELD64_MASK(render->cr.layers));
 
    render->cr.whole_attachments = !incomplete_render_area;
-   for (unsigned i = 0; i < render->color_att_count + 2; ++i) {
-      const struct hk_attachment *att =
-         i < render->color_att_count ? &render->color_att[i]
-         : i == render->color_att_count ? &render->depth_att
-                                        : &render->stencil_att;
-      const struct hk_image_view *views[] = {att->iview, att->resolve_iview};
-      for (unsigned v = 0; v < ARRAY_SIZE(views); ++v) {
-         if (!views[v])
-            continue;
-         const unsigned level = views[v]->vk.base_mip_level;
-         if (u_minify(views[v]->vk.image->extent.width, level) !=
-                render->cr.width ||
-             u_minify(views[v]->vk.image->extent.height, level) !=
-                render->cr.height)
-            render->cr.whole_attachments = false;
+   if (render->cr.whole_attachments) {
+      const unsigned start_i =
+         render->active_color_mask ? 0 : render->color_att_count;
+      for (unsigned i = start_i; i < render->color_att_count + 2; ++i) {
+         const struct hk_attachment *att =
+            i < render->color_att_count ? &render->color_att[i]
+            : i == render->color_att_count ? &render->depth_att
+                                           : &render->stencil_att;
+         const struct hk_image_view *views[] = {att->iview, att->resolve_iview};
+         for (unsigned v = 0; v < ARRAY_SIZE(views); ++v) {
+            if (!views[v])
+               continue;
+            const unsigned level = views[v]->vk.base_mip_level;
+            if (u_minify(views[v]->vk.image->extent.width, level) !=
+                   render->cr.width ||
+                u_minify(views[v]->vk.image->extent.height, level) !=
+                   render->cr.height) {
+               render->cr.whole_attachments = false;
+               break;
+            }
+         }
+         if (!render->cr.whole_attachments)
+            break;
       }
    }
 
-   render->agx2_resolve_mask = hk_agx2_color_resolve_mask(dev, render);
+   render->agx2_resolve_mask =
+      render->active_color_mask ? hk_agx2_color_resolve_mask(dev, render) : 0;
 
    perf_debug(cmd, "Rendering %ux%ux%u@%u %s%s", render->cr.width,
               render->cr.height, render->cr.layers,
@@ -6986,44 +7014,86 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
               render->view_mask ? " multiview" : "",
               incomplete_render_area ? " incomplete" : "");
 
-   struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
-      hk_g17p_bg_eot_cache_get(cmd, pRenderingInfo,
-                               incomplete_render_area);
-
-   if (likely(bg_eot_cache && bg_eot_cache->valid_variants == 0xfu &&
-              !dev->frame_anatomy)) {
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
-
-      render->cr.bg.main = bg_eot_cache->program[0];
-      render->cr.bg.partial = bg_eot_cache->program[1];
-      render->cr.eot.main = bg_eot_cache->program[2];
-      render->cr.eot.partial = bg_eot_cache->program[3];
-      render->g17p_direct_color_resolve |=
-         bg_eot_cache->direct_color_resolve_variants != 0;
+   if (render->active_color_mask == 0 && likely(!dev->frame_anatomy)) {
+      /* Depth-only / attachmentless passes have no color targets, so their
+       * BG and EOT STOP programs depend only on (tilebuffer, layered) and
+       * main == partial. Cache the pair directly on the command buffer to
+       * skip key hashing, cache scans, and redundant partial-variant builds. */
+      const bool layered = render->cr.layers > 1;
+      if (likely(cmd->empty_bg_eot_cache.valid &&
+                 cmd->empty_bg_eot_cache.layered == layered &&
+                 memcmp(&cmd->empty_bg_eot_cache.tib, &render->tilebuffer,
+                        sizeof(render->tilebuffer)) == 0)) {
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         render->cr.bg.main = cmd->empty_bg_eot_cache.bg;
+         render->cr.bg.partial = cmd->empty_bg_eot_cache.bg;
+         render->cr.eot.main = cmd->empty_bg_eot_cache.eot;
+         render->cr.eot.partial = cmd->empty_bg_eot_cache.eot;
+      } else {
+         struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
+            hk_g17p_bg_eot_cache_get(cmd, pRenderingInfo, false);
+         struct hk_bg_eot bg =
+            hk_build_bg_eot(cmd, pRenderingInfo, false, false, false,
+                            bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         struct hk_bg_eot eot =
+            hk_build_bg_eot(cmd, pRenderingInfo, true, false, false,
+                            bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+         cmd->empty_bg_eot_cache.tib = render->tilebuffer;
+         cmd->empty_bg_eot_cache.bg = bg;
+         cmd->empty_bg_eot_cache.eot = eot;
+         cmd->empty_bg_eot_cache.layered = layered;
+         cmd->empty_bg_eot_cache.valid = true;
+         render->cr.bg.main = bg;
+         render->cr.bg.partial = bg;
+         render->cr.eot.main = eot;
+         render->cr.eot.partial = eot;
+      }
    } else {
-      render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
-                                           incomplete_render_area, bg_eot_cache);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
+      struct hk_g17p_bg_eot_cache_entry *bg_eot_cache =
+         hk_g17p_bg_eot_cache_get(cmd, pRenderingInfo,
+                                  incomplete_render_area);
 
-      render->cr.bg.partial =
-         hk_build_bg_eot(cmd, pRenderingInfo, false, true,
-                         incomplete_render_area, bg_eot_cache);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
+      if (likely(bg_eot_cache && bg_eot_cache->valid_variants == 0xfu &&
+                 !dev->frame_anatomy)) {
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
 
-      render->cr.eot.main =
-         hk_build_bg_eot(cmd, pRenderingInfo, true, false,
-                         incomplete_render_area, bg_eot_cache);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
+         render->cr.bg.main = bg_eot_cache->program[0];
+         render->cr.bg.partial = bg_eot_cache->program[1];
+         render->cr.eot.main = bg_eot_cache->program[2];
+         render->cr.eot.partial = bg_eot_cache->program[3];
+         render->g17p_direct_color_resolve |=
+            bg_eot_cache->direct_color_resolve_variants != 0;
+      } else {
+         render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
+                                              incomplete_render_area,
+                                              bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
 
-      render->cr.eot.partial =
-         hk_build_bg_eot(cmd, pRenderingInfo, true, true,
-                         incomplete_render_area, bg_eot_cache);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
+         render->cr.bg.partial =
+            hk_build_bg_eot(cmd, pRenderingInfo, false, true,
+                            incomplete_render_area, bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+
+         render->cr.eot.main =
+            hk_build_bg_eot(cmd, pRenderingInfo, true, false,
+                            incomplete_render_area, bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+
+         render->cr.eot.partial =
+            hk_build_bg_eot(cmd, pRenderingInfo, true, true,
+                            incomplete_render_area, bg_eot_cache);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
    }
 
    render->cr.isp_bgobjvals = 0x300;
@@ -7207,12 +7277,16 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       const struct hk_image_view *views[2 * HK_MAX_RTS + 4] = {
          render->depth_att.iview, render->stencil_att.iview,
          render->depth_att.resolve_iview, render->stencil_att.resolve_iview};
-      for (uint32_t i = 0; i < render->color_att_count; ++i) {
-         views[4 + 2 * i] = render->color_att[i].iview;
-         views[5 + 2 * i] = render->color_att[i].resolve_iview;
+      unsigned view_count = 4;
+      if (render->active_color_mask) {
+         u_foreach_bit(i, render->active_color_mask) {
+            views[view_count++] = render->color_att[i].iview;
+            if (render->color_att[i].resolve_iview)
+               views[view_count++] = render->color_att[i].resolve_iview;
+         }
       }
       bool has_alias_bit = false;
-      for (unsigned i = 0; i < 4 + 2 * render->color_att_count; ++i) {
+      for (unsigned i = 0; i < view_count; ++i) {
          const struct vk_image *image = views[i] ? views[i]->vk.image : NULL;
          if (!image)
             continue;
@@ -7235,7 +7309,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
          }
-         for (unsigned i = 0; i < 4 + 2 * render->color_att_count; ++i) {
+         for (unsigned i = 0; i < view_count; ++i) {
             const struct vk_image *image = views[i] ? views[i]->vk.image : NULL;
             if (!image)
                continue;
@@ -7309,28 +7383,31 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
    render->bg_live_mask = 0;
    render->bg_clear_fill_rt = 0;
-   const bool allow_clear_fill =
-      agx_chip_isa(dev->dev.chip) == AGX_ISA_AGX3 && !incomplete_render_area &&
-      !(render->flags & VK_RENDERING_RESUMING_BIT) &&
-      !agx_tilebuffer_spills(&render->tilebuffer);
-   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
-      const VkRenderingAttachmentInfo *att_info =
-         &pRenderingInfo->pColorAttachments[i];
-      if (att_info->imageView == VK_NULL_HANDLE)
-         continue;
-      if (att_info->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
-         render->bg_live_mask |= BITFIELD_BIT(i);
-      if (allow_clear_fill && att_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         const enum pipe_format logical =
-            hk_format_to_pipe_format(render->color_att[i].vk_format);
-         const enum pipe_format padded = hk_padded_image_format(logical);
-         if (padded == logical &&
-             hk_scaled_texture_format(padded) == PIPE_FORMAT_NONE) {
-            uint32_t clear_u32[4];
-            memcpy(clear_u32, &att_info->clearValue.color, sizeof(clear_u32));
-            const enum agx_epilog_clear_fill cf =
-               hk_partial_mrt_classify_clear_value(logical, clear_u32);
-            render->bg_clear_fill_rt |= (uint16_t)((uint32_t)cf << (i * 2));
+   if (render->active_color_mask) {
+      const bool allow_clear_fill =
+         agx_chip_isa(dev->dev.chip) == AGX_ISA_AGX3 &&
+         !incomplete_render_area &&
+         !(render->flags & VK_RENDERING_RESUMING_BIT) &&
+         !agx_tilebuffer_spills(&render->tilebuffer);
+      u_foreach_bit(i, render->active_color_mask) {
+         const VkRenderingAttachmentInfo *att_info =
+            &pRenderingInfo->pColorAttachments[i];
+         if (att_info->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+            render->bg_live_mask |= BITFIELD_BIT(i);
+         if (allow_clear_fill &&
+             att_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            const enum pipe_format logical =
+               hk_format_to_pipe_format(render->color_att[i].vk_format);
+            const enum pipe_format padded = hk_padded_image_format(logical);
+            if (padded == logical &&
+                hk_scaled_texture_format(padded) == PIPE_FORMAT_NONE) {
+               uint32_t clear_u32[4];
+               memcpy(clear_u32, &att_info->clearValue.color,
+                      sizeof(clear_u32));
+               const enum agx_epilog_clear_fill cf =
+                  hk_partial_mrt_classify_clear_value(logical, clear_u32);
+               render->bg_clear_fill_rt |= (uint16_t)((uint32_t)cf << (i * 2));
+            }
          }
       }
    }
