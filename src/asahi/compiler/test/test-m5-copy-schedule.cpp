@@ -4461,3 +4461,388 @@ TEST(M5CopySchedule, G18GTrialCoalescesSplitAndRematsCrossBlockAlu)
       ralloc_free(mem);
    }
 }
+
+namespace {
+
+/* Measure peak in-flight device_loads and peak in-flight RA destination halves
+ * past SPLIT/COLLECT plumbing (until each load's first real consumer). */
+static unsigned
+max_device_loads_in_flight_real(agx_context *ctx, agx_block *block,
+                                unsigned *max_halves_out)
+{
+   std::vector<int> load_of(MAX2(ctx->alloc, 1u), -1);
+   std::vector<agx_instr *> collect_of(MAX2(ctx->alloc, 1u), nullptr);
+   std::vector<unsigned> load_halves;
+   std::vector<bool> consumed;
+
+   unsigned in_flight = 0, max_in_flight = 0;
+   unsigned cur_halves = 0, max_halves = 0;
+
+   auto mark_used = [&](auto &&self, unsigned v) -> void {
+      if (v >= load_of.size())
+         return;
+      const int l = load_of[v];
+      if (l >= 0) {
+         if (!consumed[l]) {
+            consumed[l] = true;
+            in_flight--;
+            cur_halves -= load_halves[l];
+         }
+         return;
+      }
+      if (collect_of[v]) {
+         agx_foreach_ssa_src(collect_of[v], s)
+            self(self, collect_of[v]->src[s].value);
+      }
+   };
+
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         const int lid = (int)load_halves.size();
+         const unsigned ra_h =
+            util_next_power_of_two(agx_index_size_16(I->dest[0]));
+         load_halves.push_back(ra_h);
+         consumed.push_back(false);
+         load_of[I->dest[0].value] = lid;
+         in_flight++;
+         cur_halves += ra_h;
+         max_in_flight = MAX2(max_in_flight, in_flight);
+         max_halves = MAX2(max_halves, cur_halves);
+      } else if (I->op == AGX_OPCODE_SPLIT &&
+                 I->src[0].type == AGX_INDEX_NORMAL) {
+         const unsigned sv = I->src[0].value;
+         if (load_of[sv] >= 0) {
+            agx_foreach_ssa_dest(I, d)
+               load_of[I->dest[d].value] = load_of[sv];
+         } else if (collect_of[sv]) {
+            agx_foreach_ssa_dest(I, d)
+               collect_of[I->dest[d].value] = collect_of[sv];
+         }
+      } else if (I->op == AGX_OPCODE_COLLECT) {
+         bool from_load = false;
+         agx_foreach_ssa_src(I, s) {
+            const unsigned sv = I->src[s].value;
+            if (load_of[sv] >= 0 || collect_of[sv]) {
+               from_load = true;
+               break;
+            }
+         }
+         if (from_load) {
+            agx_foreach_ssa_dest(I, d)
+               collect_of[I->dest[d].value] = I;
+         }
+      } else {
+         agx_foreach_ssa_src(I, s)
+            mark_used(mark_used, I->src[s].value);
+      }
+   }
+
+   if (max_halves_out)
+      *max_halves_out = max_halves;
+   return max_in_flight;
+}
+
+} /* namespace */
+
+/* Live-width load scheduling budgets outstanding destination halves through
+ * SPLIT/COLLECT chains for mixed scalar/vector widths, postpones the final
+ * independent vector load until its predecessor's first real consumer, and
+ * marks scheduled pure-load blocks no_hoist_loads so later agx_hoist_loads()
+ * preserves the live-width schedule. */
+TEST(M5CopySchedule, LiveWidthMixedWidthsAndFinalVecPostponement)
+{
+   for (unsigned budget : {16u, 32u}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = budget;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index bases[6];
+      for (unsigned i = 0; i < 6; ++i)
+         bases[i] = agx_preload(b, agx_register(2 + i * 4, AGX_SIZE_64));
+      agx_index idx = agx_preload(b, agx_register(28, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+
+      /* Mix 16-bit scalar (1h), 32-bit scalar (2h), xyz vec3 (6h live / 8h RA),
+       * and xyzw vec4 (8h) across distinct bases with SPLIT/COLLECT chains. */
+      agx_index s16 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_device_load_to(b, s16, bases[0], idx, AGX_FORMAT_I16, 0x1, 0, false);
+      agx_index s32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, s32, bases[1], idx, AGX_FORMAT_I32, 0x1, 0, false);
+
+      agx_instr *vec_loads[4] = {};
+      agx_instr *vec_consumers[4] = {};
+      for (unsigned i = 0; i < 4; ++i) {
+         const unsigned comps = (i % 2 == 0) ? 3u : 4u;
+         const unsigned mask = (comps == 3u) ? 0x7u : 0xfu;
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, comps);
+         agx_index dyn_idx = agx_iadd(b, idx, agx_immediate(i * 4), 0);
+         vec_loads[i] = agx_device_load_to(b, v, bases[2 + i], dyn_idx,
+                                           AGX_FORMAT_I32, mask, 2, false);
+         agx_instr *sp = agx_split(b, comps, v);
+         for (unsigned c = 0; c < comps; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index col = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col_i = agx_collect_to(b, col, 2);
+         col_i->src[0] = sp->dest[0];
+         col_i->src[1] = sp->dest[1];
+         agx_instr *sp2 = agx_split(b, 2, col);
+         for (unsigned c = 0; c < 2; ++c)
+            sp2->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *use0 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                       acc, sp2->dest[0]);
+         vec_consumers[i] = use0;
+         acc = agx_fadd(b, use0->dest[0], sp2->dest[1]);
+         acc = agx_fadd(b, acc, sp->dest[2]);
+         if (comps == 4u)
+            acc = agx_fadd(b, acc, sp->dest[3]);
+      }
+      acc = agx_fadd(b, acc, s32);
+      agx_index s16_ext = agx_iadd(b, s16, agx_immediate(1), 0);
+      agx_unit_test(b, acc);
+      agx_unit_test(b, s16_ext);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_TRUE(b->shader->out->has_pure_load_block);
+      EXPECT_TRUE(s.body->no_hoist_loads);
+
+      unsigned max_h = 0;
+      const unsigned max_inflight =
+         max_device_loads_in_flight_real(b->shader, s.body, &max_h);
+      EXPECT_GE(max_inflight, 2u);
+      EXPECT_LE(max_h, budget);
+
+      /* Final vector load (vec_loads[3]) must not issue before predecessor
+       * vector load (vec_loads[2]) has reached a real consumer. */
+      unsigned pos_prev_use = ~0u, pos_last_load = ~0u, idx_pos = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I == vec_consumers[2])
+            pos_prev_use = idx_pos;
+         if (I == vec_loads[3])
+            pos_last_load = idx_pos;
+         idx_pos++;
+      }
+      ASSERT_NE(pos_prev_use, ~0u);
+      ASSERT_NE(pos_last_load, ~0u);
+      EXPECT_GT(pos_last_load, pos_prev_use);
+
+      /* agx_hoist_loads() must leave no_hoist_loads blocks intact. */
+      b->shader->m5_hoist_window = 64;
+      agx_hoist_loads(b->shader);
+      unsigned max_h_after = 0;
+      max_device_loads_in_flight_real(b->shader, s.body, &max_h_after);
+      EXPECT_LE(max_h_after, budget);
+      ralloc_free(s.mem);
+   }
+}
+
+/* Blocks with stores (aliasing), barriers, or coherent loads are rejected from
+ * live-width load mode so DAG, alias, fence, and wait-slot order stay intact. */
+TEST(M5CopySchedule, LiveWidthRejectsAliasesBarriersAndCoherentLoads)
+{
+   /* Case 1: intervening device_store (alias hazard). */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 16;
+      b->cursor = agx_after_block(s.body);
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index v0 = agx_device_load(b, base, agx_immediate(0), AGX_FORMAT_I32,
+                                     0x1, 2, false);
+      agx_instr *st = agx_device_store(b, v0, base, agx_immediate(0),
+                                       AGX_FORMAT_I32, 0x1, 2, false);
+      agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld1 = agx_device_load_to(b, v1, base, agx_immediate(0),
+                                          AGX_FORMAT_I32, 0x1, 2, false);
+      agx_unit_test(b, agx_iadd(b, v0, v1, 0));
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(b->shader->out->has_pure_load_block);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+
+      unsigned pos_st = ~0u, pos_ld1 = ~0u, p = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I == st)
+            pos_st = p;
+         if (I == ld1)
+            pos_ld1 = p;
+         p++;
+      }
+      EXPECT_LT(pos_st, pos_ld1);
+      ralloc_free(s.mem);
+   }
+
+   /* Case 2: coherent device_load. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 16;
+      b->cursor = agx_after_block(s.body);
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index v0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *l0 = agx_device_load_to(b, v0, base, agx_immediate(0),
+                                         AGX_FORMAT_I32, 0x1, 2, false);
+      l0->coherent = true;
+      agx_index v1 = agx_device_load(b, base, agx_immediate(16), AGX_FORMAT_I32,
+                                     0x1, 2, false);
+      agx_unit_test(b, agx_iadd(b, v0, v1, 0));
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(b->shader->out->has_pure_load_block);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+      ralloc_free(s.mem);
+   }
+
+   /* Case 3: barrier between loads. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 16;
+      b->cursor = agx_after_block(s.body);
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index v0 = agx_device_load(b, base, agx_immediate(0), AGX_FORMAT_I32,
+                                     0x1, 2, false);
+      agx_instr *bar = agx_threadgroup_barrier(b);
+      agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *l1 = agx_device_load_to(b, v1, base, agx_immediate(16),
+                                         AGX_FORMAT_I32, 0x1, 2, false);
+      agx_unit_test(b, agx_iadd(b, v0, v1, 0));
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(b->shader->out->has_pure_load_block);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+
+      unsigned pos_bar = ~0u, pos_l1 = ~0u, p = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I == bar)
+            pos_bar = p;
+         if (I == l1)
+            pos_l1 = p;
+         p++;
+      }
+      EXPECT_LT(pos_bar, pos_l1);
+      ralloc_free(s.mem);
+   }
+}
+
+/* Nearby-stream scheduling hint boundary: byte distance < 64 B (e.g. 60 B)
+ * shares a stream and caps narrow loads at 2 in flight, whereas >= 64 B
+ * (e.g. 64 B) is scheduled as a distinct stream and overlaps in flight. */
+TEST(M5CopySchedule, LiveWidthOffset60Vs64ByteStreamBoundary)
+{
+   /* Dynamic index with memory_byte_offset: {0, 4, 8, 60} (< 64 B) vs
+    * {0, 64, 128, 192} (>= 64 B). */
+   for (bool cross_64b : {false, true}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 32;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index idx = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      const unsigned offsets_near[4] = {0u, 4u, 8u, 60u};
+      const unsigned offsets_far[4] = {0u, 64u, 128u, 192u};
+      const unsigned *offs = cross_64b ? offsets_far : offsets_near;
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *ld = agx_device_load_to(b, v, base, idx, AGX_FORMAT_I32,
+                                            0x1, 0, false);
+         ld->memory_byte_offset = offs[i];
+         acc = agx_fadd(b, acc, v);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_TRUE(s.body->no_hoist_loads);
+      if (!cross_64b) {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 2u);
+         EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 0u);
+      } else {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 4u);
+         EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 1u);
+      }
+      ralloc_free(s.mem);
+   }
+
+   /* Scaled immediate index: AGX_FORMAT_I32 (4 B/elem, shift=0) with
+    * imm={0, 1, 2, 15} (60 B < 64 B) vs imm={0, 16, 32, 48} (64 B steps). */
+   for (bool cross_64b : {false, true}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 32;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      const unsigned imms_near[4] = {0u, 1u, 2u, 15u};
+      const unsigned imms_far[4] = {0u, 16u, 32u, 48u};
+      const unsigned *imms = cross_64b ? imms_far : imms_near;
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, agx_immediate(imms[i]), AGX_FORMAT_I32,
+                            0x1, 0, false);
+         acc = agx_fadd(b, acc, v);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_TRUE(s.body->no_hoist_loads);
+      if (!cross_64b) {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 2u);
+         EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 0u);
+      } else {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 4u);
+         EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 1u);
+      }
+      ralloc_free(s.mem);
+   }
+}
+
+/* Unrelated base streams overlap in flight under live-width budgeting, while
+ * budget=0 leaves the default scheduler untouched. */
+TEST(M5CopySchedule, LiveWidthUnrelatedStreamsOverlapAndOptInDefault)
+{
+   for (unsigned budget : {0u, 16u, 32u}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = budget;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base0 = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index base1 = agx_preload(b, agx_register(6, AGX_SIZE_64));
+      agx_index idx = agx_preload(b, agx_register(10, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index v0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *l0 = agx_device_load_to(b, v0, base0, idx, AGX_FORMAT_I32,
+                                            0x1, 0, false);
+         l0->memory_byte_offset = i * 4;
+         agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *l1 = agx_device_load_to(b, v1, base1, idx, AGX_FORMAT_I32,
+                                            0x1, 0, false);
+         l1->memory_byte_offset = i * 4;
+         acc = agx_fadd(b, acc, agx_fadd(b, v0, v1));
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_TRUE(b->shader->out->has_pure_load_block);
+      EXPECT_EQ(s.body->no_hoist_loads, budget > 0u);
+      EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 1u);
+      if (budget > 0u) {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 4u);
+      }
+      ralloc_free(s.mem);
+   }
+}
