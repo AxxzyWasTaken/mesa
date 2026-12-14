@@ -757,6 +757,91 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
    return false;
 }
 
+static bool
+agx3b_tied_minmax_candidate(const agx_context *ctx, const agx_instr *I,
+                            const BITSET_WORD *is_immediate, unsigned *u_out)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
+       I->op != AGX_OPCODE_FCMPSEL || I->nr_dests != 1 || I->nr_srcs != 4 ||
+       I->saturate || I->invert_cond ||
+       (I->fcond != AGX_FCOND_LTN && I->fcond != AGX_FCOND_GTN) ||
+       (I->dest[0].size != AGX_SIZE_32 && I->dest[0].size != AGX_SIZE_16) ||
+       agx_channels(I->dest[0]) != 1 || !agx_fcmpsel_is_tied_minmax(I))
+      return false;
+
+   for (unsigned i = 0; i < 4; ++i) {
+      if (I->src[i].type != AGX_INDEX_NORMAL ||
+          I->src[i].size != I->dest[0].size ||
+          agx_channels(I->src[i]) != 1 || I->src[i].memory ||
+          I->src[i].abs || I->src[i].neg)
+         return false;
+   }
+
+   const bool imm0 = BITSET_TEST(is_immediate, I->src[0].value);
+   const bool imm1 = BITSET_TEST(is_immediate, I->src[1].value);
+   if (imm0 == imm1)
+      return false;
+
+   *u_out = imm1 ? 1u : 0u;
+   return true;
+}
+
+static bool
+agx3b_tied_minmax_uniform_ok(enum agx_size size, unsigned uniform,
+                             unsigned max_uniforms, bool block_in_loop)
+{
+   const unsigned limit = MIN2(max_uniforms, 512u);
+   if (uniform + agx_size_align_16(size) > limit)
+      return false;
+   if (size == AGX_SIZE_32 && (uniform & 1u))
+      return false;
+   if (size == AGX_SIZE_16 && block_in_loop && uniform >= 256)
+      return false;
+   return true;
+}
+
+static bool
+agx3b_tied_minmax_record_uses(const agx_context *ctx, const agx_instr *I,
+                              const BITSET_WORD *is_immediate,
+                              const uint64_t *values, unsigned probe_uniform,
+                              unsigned max_uniforms, bool block_in_loop,
+                              uint32_t weight, void *memctx,
+                              struct hash_table_u64 *constants)
+{
+   unsigned u;
+   if (!agx3b_tied_minmax_candidate(ctx, I, is_immediate, &u))
+      return false;
+
+   if (agx3b_tied_minmax_uniform_ok(I->src[u].size, probe_uniform,
+                                    max_uniforms, block_in_loop))
+      record_use(memctx, constants, values[I->src[u].value], I->src[u].size,
+                 weight);
+   return true;
+}
+
+static bool
+agx3b_tied_minmax_apply_uniforms(const agx_context *ctx, agx_instr *I,
+                                 const BITSET_WORD *is_immediate,
+                                 const uint64_t *values, unsigned max_uniforms,
+                                 bool block_in_loop,
+                                 struct hash_table_u64 *constants)
+{
+   unsigned u;
+   if (!agx3b_tied_minmax_candidate(ctx, I, is_immediate, &u))
+      return false;
+
+   struct constant_info *info =
+      _mesa_hash_table_u64_search(constants, values[I->src[u].value]);
+   if (info && info->promoted &&
+       agx3b_tied_minmax_uniform_ok(I->src[u].size, info->uniform,
+                                    max_uniforms, block_in_loop)) {
+      agx_replace_src(I, u, agx_uniform(info->uniform, I->src[u].size));
+      agx_replace_src(I, u + 2,
+                      agx_uniform(info->uniform, I->src[u + 2].size));
+   }
+   return true;
+}
+
 static void
 pass(agx_context *ctx, void *memctx, bool late_m5_float)
 {
@@ -826,6 +911,11 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                                        probe_uniform, weight, memctx,
                                        constants))
                continue;
+            if (agx3b_tied_minmax_record_uses(ctx, I, is_immediate, values,
+                                              probe_uniform, max_uniforms,
+                                              block_in_loop, weight, memctx,
+                                              constants))
+               continue;
             agx_foreach_ssa_src(I, s) {
                if (BITSET_TEST(is_immediate, I->src[s].value) &&
                    late_agx3_float_use(ctx, I, s, probe_uniform, I->src[s].size,
@@ -890,6 +980,11 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             if (m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
                                        probe_uniform, weight, memctx,
                                        constants))
+               continue;
+            if (agx3b_tied_minmax_record_uses(ctx, I, is_immediate, values,
+                                              probe_uniform, max_uniforms,
+                                              block_in_loop, weight, memctx,
+                                              constants))
                continue;
             agx_foreach_ssa_src(I, s) {
                if (!BITSET_TEST(is_immediate, I->src[s].value))
@@ -1073,6 +1168,10 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                 m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
                                           constants))
                continue;
+            if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
+                                                 max_uniforms, block_in_loop,
+                                                 constants))
+               continue;
             agx_foreach_ssa_src(I, s) {
                if (!BITSET_TEST(is_immediate, I->src[s].value))
                   continue;
@@ -1203,6 +1302,10 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
          }
          if (m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
                                        constants))
+            continue;
+         if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
+                                              max_uniforms, block_in_loop,
+                                              constants))
             continue;
          agx_foreach_ssa_src(I, s) {
             if (!BITSET_TEST(is_immediate, I->src[s].value))

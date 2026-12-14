@@ -14882,7 +14882,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (split_sample_staging &&
              agx3_sample_stages_on_own_slot(
                 enc, ctx->key->dev.emit_agx3d, ctx->stage, I)) {
-            e->transient_slots = 1u << (sample_staging_slot - 1);
+            if (!agx_texture_resource(I))
+               e->transient_slots = 1u << (sample_staging_slot - 1);
             e->max_slot = sample_staging_slot - 1;
             e->join_class = AGX3_SAMPLE_JOIN_CLASS;
             e->join_limit = AGX3_SAMPLE_RESULTS_PER_SLOT;

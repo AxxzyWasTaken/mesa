@@ -3141,6 +3141,398 @@ TEST(NativeForms, TextureFmaPublicationPressure)
    ralloc_free(mem);
 }
 
+TEST(NativeForms, AGX3BComputeScalarTexturePublicationSharing)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col0 = agx_collect_to(b, c0, 2);
+   col0->src[0] = u;
+   col0->src[1] = v;
+   agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col1 = agx_collect_to(b, c1, 2);
+   col1->src[0] = u;
+   col1->src[1] = v;
+
+   agx_index r0 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_index r1 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *s0 = agx_texture_sample_to(
+      b, r0, c0, agx_immediate(0), agx_zero(), agx_uniform(24, AGX_SIZE_64),
+      agx_uniform(28, AGX_SIZE_64), agx_null(), AGX_DIM_2D,
+      AGX_LOD_MODE_LOD_MIN, 15, false, false, false, AGX_GATHER_NONE, false);
+   agx_instr *s1 = agx_texture_sample_to(
+      b, r1, c1, agx_immediate(0), agx_zero(), agx_uniform(32, AGX_SIZE_64),
+      agx_uniform(28, AGX_SIZE_64), agx_null(), AGX_DIM_2D,
+      AGX_LOD_MODE_LOD_MIN, 15, false, false, false, AGX_GATHER_NONE, false);
+
+   agx_index r0x = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *sp0 = agx_split(b, 4, r0);
+   sp0->dest[0] = r0x;
+   for (unsigned i = 1; i < 4; ++i)
+      sp0->dest[i] = agx_null();
+   agx_index r1x = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *sp1 = agx_split(b, 4, r1);
+   sp1->dest[0] = r1x;
+   for (unsigned i = 1; i < 4; ++i)
+      sp1->dest[i] = agx_null();
+   agx_index sum = agx_fadd(b, r0x, r1x);
+   agx_device_store(b, sum, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+   agx_validate(b->shader, "compute scalar texture publications");
+   agx_dce(b->shader, true);
+
+   unsigned pub_count = 0;
+   uint32_t pub_id = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) {
+         pub_count++;
+         pub_id = I->imm;
+      }
+   }
+   EXPECT_EQ(pub_count, 1u);
+   EXPECT_EQ(s0->src[0].type, AGX_INDEX_RESOURCE);
+   EXPECT_EQ(s1->src[0].type, AGX_INDEX_RESOURCE);
+   EXPECT_EQ(s0->src[0].value, pub_id);
+   EXPECT_EQ(s1->src[0].value, pub_id);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   agx_lower_pseudo(b->shader);
+   agx_opt_register_cache(b->shader);
+   util_dynarray binary;
+   util_dynarray_init(&binary, mem);
+   EXPECT_TRUE(agx3_pack_binary(b->shader, &binary));
+   EXPECT_GT(binary.size, 0u);
+   EXPECT_GE(b->shader->agx3_staging_halfs, 4u);
+   util_dynarray_fini(&binary);
+   ralloc_free(mem);
+
+   /* Non-zero immediate LOD, shadow, sparse, and gather stay excluded on
+    * AGX3B compute. */
+   for (unsigned reject = 0; reject < 4; ++reject) {
+      SCOPED_TRACE(reject);
+      void *rmem = ralloc_context(NULL);
+      agx_builder *rb = agx_test_builder(rmem);
+      rb->shader->key = &key;
+      rb->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index ru = agx_preload(rb, agx_register(0, AGX_SIZE_32));
+      agx_index rv = agx_preload(rb, agx_register(2, AGX_SIZE_32));
+      agx_index ref = agx_preload(rb, agx_register(4, AGX_SIZE_32));
+      agx_index rc = agx_vec_temp(rb->shader, AGX_SIZE_32, 2);
+      agx_instr *rcol = agx_collect_to(rb, rc, 2);
+      rcol->src[0] = ru;
+      rcol->src[1] = rv;
+      agx_index rout = agx_vec_temp(rb->shader, AGX_SIZE_32, reject == 2 ? 8 : 4);
+      agx_texture_sample_to(
+         rb, rout, rc,
+         reject == 0 ? agx_immediate_f(2.0f) : agx_immediate(0), agx_zero(),
+         agx_uniform(24, AGX_SIZE_64), agx_uniform(28, AGX_SIZE_64),
+         reject == 1 ? ref : agx_null(), AGX_DIM_2D,
+         reject == 3 ? AGX_LOD_MODE_AUTO_LOD : AGX_LOD_MODE_LOD_MIN,
+         reject == 1 ? 1 : 15, false, reject == 1, reject == 2,
+         reject == 3 ? AGX_GATHER_R : AGX_GATHER_NONE, false);
+      agx_unit_test(rb, rout);
+      EXPECT_FALSE(agx3_lower_scalar_texture_publications(rb->shader));
+      ralloc_free(rmem);
+   }
+}
+
+TEST(NativeForms, AGX3BComputeFusedFmaAndFaddIntoStaging)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index u = agx_ffma(b, x, agx_uniform(20, AGX_SIZE_32), z);
+   agx_index v = agx_fadd(b, y, z);
+   agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *collect = agx_collect_to(b, coord, 2);
+   collect->src[0] = u;
+   collect->src[1] = v;
+
+   agx_index sampled = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(
+      b, sampled, coord, agx_immediate(0), agx_zero(),
+      agx_uniform(24, AGX_SIZE_64), agx_uniform(28, AGX_SIZE_64), agx_null(),
+      AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15, false, false, false,
+      AGX_GATHER_NONE, false);
+   agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *sp = agx_split(b, 4, sampled);
+   sp->dest[0] = out;
+   for (unsigned i = 1; i < 4; ++i)
+      sp->dest[i] = agx_null();
+   agx_device_store(b, out, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+   agx_validate(b->shader, "compute scalar pub before fma fuse");
+   agx_dce(b->shader, true);
+   ASSERT_TRUE(agx3_fuse_fma_texture_publications(b->shader));
+   agx_validate(b->shader, "compute fma/fadd fuse");
+   agx_dce(b->shader, true);
+
+   unsigned staged_fma = 0, staged_fadd = 0, staged_pubs = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->agx3_tex_coord_stage) {
+         EXPECT_TRUE(agx_is_null(I->dest[0]));
+         staged_fma += I->op == AGX_OPCODE_FFMA;
+         staged_fadd += I->op == AGX_OPCODE_FADD;
+      }
+      if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) {
+         EXPECT_TRUE(I->agx3_tex_coords_staged);
+         staged_pubs++;
+      }
+   }
+   EXPECT_EQ(staged_fma, 1u);
+   EXPECT_EQ(staged_fadd, 1u);
+   EXPECT_EQ(staged_pubs, 1u);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   agx_lower_pseudo(b->shader);
+   agx_opt_register_cache(b->shader);
+   util_dynarray binary;
+   util_dynarray_init(&binary, mem);
+   EXPECT_TRUE(agx3_pack_binary(b->shader, &binary));
+   EXPECT_GT(binary.size, 0u);
+   EXPECT_GE(b->shader->agx3_staging_halfs, 4u);
+   util_dynarray_fini(&binary);
+   ralloc_free(mem);
+
+   /* A compute barrier between producers and publication prevents fusion. */
+   {
+      void *bmem = ralloc_context(NULL);
+      agx_builder *bb = agx_test_builder(bmem);
+      bb->shader->key = &key;
+      bb->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index bx = agx_preload(bb, agx_register(0, AGX_SIZE_32));
+      agx_index by = agx_preload(bb, agx_register(2, AGX_SIZE_32));
+      agx_index bu = agx_ffma(bb, bx, agx_uniform(20, AGX_SIZE_32), by);
+      agx_index bv = agx_fadd(bb, bx, by);
+      agx_scoped_barrier_agx3(bb, AGX3_BARRIER_SCOPE_THREADGROUP);
+      agx_instr *pub =
+         agx_publish_texture_scalar_agx3(bb, bu, bv, agx_null(), 1);
+      EXPECT_FALSE(agx3_fuse_fma_texture_publications(bb->shader));
+      EXPECT_FALSE(pub->agx3_tex_coords_staged);
+      ralloc_free(bmem);
+   }
+}
+
+TEST(NativeForms, AGX3BComputeMixedManySamplesRegisterDescAndSplit3DArray)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index layer = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index dyn_lod = agx_preload(b, agx_register(4, AGX_SIZE_16));
+   agx_index tex_reg = agx_preload(b, agx_register(6, AGX_SIZE_64));
+   agx_index smp_reg = agx_preload(b, agx_register(10, AGX_SIZE_64));
+
+   agx_index acc = agx_null();
+   /* 4 fused-FMA 2D imm-0 explicit-LOD samples with register descriptors. */
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index u =
+         agx_ffma(b, base, agx_uniform(16 + 4 * i, AGX_SIZE_32), base);
+      agx_index v =
+         agx_ffma(b, base, agx_uniform(18 + 4 * i, AGX_SIZE_32), base);
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = u;
+      col->src[1] = v;
+      agx_index res = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, res, coord, agx_immediate(0), agx_zero(),
+                            tex_reg, smp_reg, agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_LOD_MIN, 15, false, false, false,
+                            AGX_GATHER_NONE, false);
+      agx_index ch = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, res);
+      sp->dest[0] = ch;
+      for (unsigned c = 1; c < 4; ++c)
+         sp->dest[c] = agx_null();
+      acc = i ? agx_fadd(b, acc, ch) : ch;
+   }
+
+   /* 2 unpublished 2D dynamic-LOD samples + 2D-array + 3D split samples
+    * (> 5 total samples triggers split_sample_staging on slot 6). */
+   for (unsigned i = 0; i < 2; ++i) {
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = base;
+      col->src[1] = layer;
+      agx_index res = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, res, coord, dyn_lod, agx_zero(), tex_reg,
+                            smp_reg, agx_null(), AGX_DIM_2D,
+                            AGX_LOD_MODE_LOD_MIN, 15, false, false, false,
+                            AGX_GATHER_NONE, false);
+      agx_index ch = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, res);
+      sp->dest[0] = ch;
+      for (unsigned c = 1; c < 4; ++c)
+         sp->dest[c] = agx_null();
+      acc = agx_fadd(b, acc, ch);
+   }
+
+   for (enum agx_dim dim : {AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *col = agx_collect_to(b, coord, 3);
+      col->src[0] = base;
+      col->src[1] = base;
+      col->src[2] = layer;
+      agx_index res = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(
+         b, res, coord, agx_immediate(0), agx_zero(),
+         agx_uniform(40, AGX_SIZE_64), agx_uniform(44, AGX_SIZE_64), agx_null(),
+         dim, AGX_LOD_MODE_LOD_MIN, 15, false, false, false, AGX_GATHER_NONE,
+         false);
+      agx_index ch = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sp = agx_split(b, 4, res);
+      sp->dest[0] = ch;
+      for (unsigned c = 1; c < 4; ++c)
+         sp->dest[c] = agx_null();
+      acc = agx_fadd(b, acc, ch);
+   }
+
+   agx_device_store(b, acc, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+   agx_validate(b->shader, "compute mixed scalar pub");
+   agx_dce(b->shader, true);
+   ASSERT_TRUE(agx3_split_texture_coordinates(b->shader));
+   agx_validate(b->shader, "compute mixed split coords");
+   agx_dce(b->shader, true);
+   ASSERT_TRUE(agx3_fuse_fma_texture_publications(b->shader));
+   agx_validate(b->shader, "compute mixed fma fuse");
+   agx_dce(b->shader, true);
+
+   unsigned fused_pubs = 0, split_3d_array = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
+          I->agx3_tex_coords_staged)
+         fused_pubs++;
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->agx3_split_coords &&
+          (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_3D))
+         split_3d_array++;
+   }
+   EXPECT_EQ(fused_pubs, 4u);
+   EXPECT_EQ(split_3d_array, 2u);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   agx_lower_pseudo(b->shader);
+   agx_opt_register_cache(b->shader);
+   util_dynarray binary;
+   util_dynarray_init(&binary, mem);
+   EXPECT_TRUE(agx3_pack_binary(b->shader, &binary));
+   EXPECT_GT(binary.size, 0u);
+   EXPECT_GE(b->shader->agx3_staging_halfs, 8u);
+   util_dynarray_fini(&binary);
+   ralloc_free(mem);
+}
+
+TEST(NativeForms, ComputeScalarTextureFmaStagingDoesNotHoistAcrossBlockImageStore)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index idx = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index ox = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index oy = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+   agx_index u = agx_ffma(b, base, agx_uniform(16, AGX_SIZE_32), base);
+   agx_index v = agx_ffma(b, base, agx_uniform(18, AGX_SIZE_32), base);
+
+   /* BLOCK_IMAGE_STORE uses staging halves 0..5 without a modeled texture
+    * resource; fusing must not hoist the scalar publication before it. */
+   agx_index origin = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *orig_col = agx_collect_to(b, origin, 2);
+   orig_col->src[0] = ox;
+   orig_col->src[1] = oy;
+   agx_block_image_store(b, agx_uniform(12, AGX_SIZE_64), idx,
+                         agx_immediate(0), origin, AGX_FORMAT_I8, AGX_DIM_2D,
+                         true);
+
+   agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coord, 2);
+   col->src[0] = u;
+   col->src[1] = v;
+   agx_index res = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(
+      b, res, coord, agx_immediate(0), agx_zero(),
+      agx_uniform(24, AGX_SIZE_64), agx_uniform(28, AGX_SIZE_64), agx_null(),
+      AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15, false, false, false,
+      AGX_GATHER_NONE, false);
+   agx_index ch = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *sp = agx_split(b, 4, res);
+   sp->dest[0] = ch;
+   for (unsigned c = 1; c < 4; ++c)
+      sp->dest[c] = agx_null();
+   agx_device_store(b, ch, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+   agx_validate(b->shader, "compute block store scalar pub");
+   agx_dce(b->shader, true);
+   agx3_fuse_fma_texture_publications(b->shader);
+   agx_validate(b->shader, "compute block store fma fuse");
+   agx_dce(b->shader, true);
+
+   bool saw_block_store = false;
+   bool saw_pub = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE)
+         saw_block_store = true;
+      if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) {
+         EXPECT_TRUE(saw_block_store);
+         saw_pub = true;
+      }
+   }
+   EXPECT_TRUE(saw_block_store);
+   EXPECT_TRUE(saw_pub);
+   ralloc_free(mem);
+}
+
 TEST(NativeForms, TextureFmaStagingRespectsCoverageOrdering)
 {
    for (unsigned position = 0; position < 3; ++position) {

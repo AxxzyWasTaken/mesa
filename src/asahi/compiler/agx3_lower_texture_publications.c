@@ -801,9 +801,11 @@ bool
 agx3_lower_scalar_texture_publications(agx_context *ctx)
 {
    const bool m5 = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   const bool compute = ctx->stage == MESA_SHADER_COMPUTE;
    if ((!m5 && ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
        agx_is_g18g(&ctx->key->dev) ||
-       ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble)
+       (ctx->stage != MESA_SHADER_FRAGMENT && (m5 || !compute)) ||
+       ctx->is_preamble)
       return false;
 
    agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
@@ -826,21 +828,32 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
       struct scalar_publication available[AGX3_STAGING_HALFS / 4];
       unsigned count = 0, reserved = 0;
       agx_foreach_instr_in_block_safe(block, I) {
+         const bool lod_ok =
+            compute
+               ? (I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                  I->src[1].type == AGX_INDEX_IMMEDIATE &&
+                  I->src[1].value == 0)
+               : (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+                  ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
+                    I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
+                   I->src[1].type == AGX_INDEX_IMMEDIATE));
          bool eligible =
             I->op == AGX_OPCODE_TEXTURE_SAMPLE && !agx_texture_resource(I) &&
             !I->agx3_tex_coords_staged && I->dim == (m5 ? AGX_DIM_3D : AGX_DIM_2D) && !I->query_lod &&
-            (!I->offset || I->offset_xyz) && I->nr_srcs == 6 &&
+            (!I->offset || I->offset_xyz) && I->nr_dests == 1 && I->nr_srcs == 6 &&
             I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
             !I->src[0].abs && !I->src[0].neg && I->src[0].size == AGX_SIZE_32 &&
             agx_channels(I->src[0]) == (m5 ? 3 : 2) &&
-            (!m5 || (I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
+            (!compute ||
+             (!I->shadow && !I->sparse && I->gather == AGX_GATHER_NONE &&
+              (!I->offset ||
+               (I->src[5].type == AGX_INDEX_IMMEDIATE &&
+                I->src[5].value == I->offset_xyz)))) &&
+            (!m5 || (I->dest[0].size == AGX_SIZE_32 &&
                      !I->shadow && !I->offset && !I->sparse &&
                      I->gather == AGX_GATHER_NONE &&
                      I->lod_mode == AGX_LOD_MODE_AUTO_LOD)) &&
-            (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
-             ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
-               I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
-              I->src[1].type == AGX_INDEX_IMMEDIATE));
+            lod_ok;
          agx_instr *collect = eligible ? defs[I->src[0].value] : NULL;
          eligible &= collect && collect->op == AGX_OPCODE_COLLECT &&
                      collect->nr_srcs == (m5 ? 3 : 2) &&
@@ -987,7 +1000,9 @@ staging_without_resource(const agx_instr *I)
 {
    return (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
            I->op == AGX_OPCODE_TEXTURE_LOAD ||
-           I->op == AGX_OPCODE_IMAGE_LOAD) &&
+           I->op == AGX_OPCODE_IMAGE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_WRITE ||
+           I->op == AGX_OPCODE_BLOCK_IMAGE_STORE) &&
           !agx_texture_resource(I) && !I->agx3_tex_coords_staged;
 }
 
@@ -1040,8 +1055,11 @@ bool
 agx3_fuse_fma_texture_publications(agx_context *ctx)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
-       ctx->key->fs.ignore_tib_dependencies)
+       (ctx->stage != MESA_SHADER_FRAGMENT &&
+        ctx->stage != MESA_SHADER_COMPUTE) ||
+       ctx->is_preamble ||
+       (ctx->stage == MESA_SHADER_FRAGMENT &&
+        ctx->key->fs.ignore_tib_dependencies))
       return false;
    agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
    agx_block **def_block = rzalloc_array(ctx, agx_block *, ctx->alloc);
@@ -1103,6 +1121,8 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
                     (I->op == AGX_OPCODE_BEGIN_CF ||
                      agx_opcodes_info[I->op].schedule_class ==
                         AGX_SCHEDULE_CLASS_INVALID ||
+                     agx_opcodes_info[I->op].schedule_class ==
+                        AGX_SCHEDULE_CLASS_BARRIER ||
                      (agx_opcodes_info[I->op].schedule_class ==
                          AGX_SCHEDULE_CLASS_COVERAGE &&
                       (!I->nr_dests || !agx_opcodes_info[I->op].can_reorder)))) {
