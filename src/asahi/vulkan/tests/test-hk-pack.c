@@ -1665,6 +1665,14 @@ test_span_pool_policy(void)
            HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_ioto_span_cache_max(&g17p_virtio) == HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_vdm_span_cache_max(&g17p_virtio) == HK_CMD_POOL_BO_MAX);
+   T("MAIN/USC span sub-allocation enabled on AGX2; ROOT requires cached slabs",
+     hk_cmd_bo_can_suballoc_span(&g13g, HK_CMD_BO_MAIN) &&
+        hk_cmd_bo_can_suballoc_span(&g13g, HK_CMD_BO_USC) &&
+        !hk_cmd_bo_can_suballoc_span(&g13g, HK_CMD_BO_ROOT) &&
+        hk_cmd_bo_can_suballoc_span(&g17p, HK_CMD_BO_MAIN) &&
+        hk_cmd_bo_can_suballoc_span(&g17p, HK_CMD_BO_USC) &&
+        hk_cmd_bo_can_suballoc_span(&g17p, HK_CMD_BO_ROOT) ==
+           hk_g17p_cached_cmd_memory(&g17p));
 }
 
 void

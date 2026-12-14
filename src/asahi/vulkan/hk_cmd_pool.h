@@ -47,9 +47,10 @@ hk_cmd_span_bucket_for_size(uint32_t size)
 }
 
 /*
- * How many free spans a pool keeps. Spans only exist where command memory is
- * cached (hk_g17p_cached_cmd_memory()), so the chip is not checked here; this
- * does not change the whole-BO recycle cap (max_free in hk_cmd_pool.c).
+ * How many free spans a pool keeps. MAIN and USC spans sub-allocate from
+ * shared slabs on every chip (write-combined slabs on AGX2, write-back slabs
+ * where hk_g17p_cached_cmd_memory() holds); this does not change the whole-BO
+ * recycle cap (max_free in hk_cmd_pool.c).
  * Every native span is 16 KiB (or 64 KiB for stream spans), so keeping up to
  * HK_G17P_CMD_POOL_MAIN_BO_MAX USC spans costs at most 4 MiB of low VA (one
  * HK_CMD_SLAB_MAX_SIZE slab, matching hk_cmd_pool_ioto_span_cache_max()) while
@@ -190,6 +191,17 @@ hk_g17p_cached_cmd_memory(const struct agx_device *dev)
    return (agx_chip_is_agx3_single_die(dev->chip) ||
            dev->chip == AGX_CHIP_G18G) &&
           util_has_cache_ops();
+}
+
+/* MAIN and USC slabs match the whole-BO caching/VA flags on every chip
+ * (write-combined on AGX2, write-back when hk_g17p_cached_cmd_memory() holds).
+ * ROOT always requires AGX_BO_WRITEBACK and shares HK_CMD_SLAB_MAIN, so it can
+ * sub-allocate from a slab only when slabs are write-back. */
+static inline bool
+hk_cmd_bo_can_suballoc_span(const struct agx_device *dev,
+                            enum hk_cmd_bo_type type)
+{
+   return type != HK_CMD_BO_ROOT || hk_g17p_cached_cmd_memory(dev);
 }
 
 struct hk_cmd_pool;
