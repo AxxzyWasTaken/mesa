@@ -13,6 +13,7 @@
 #include "agx_compiler.h"
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "agx_device.h"
+#include "agx_device_aurora.h"
 #include "agx_helpers.h"
 #include "agx_linker.h"
 #include "agx_nir_lower_vbo.h"
@@ -5763,29 +5764,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
          cs->cr.process_empty_tiles = true;
          render->empty_tiles_other = true;
 
-         if (agx_chip_native_or_g18g(dev->dev.chip)) {
-            for (uint32_t i = 0; i < render->color_att_count; ++i) {
-               struct hk_image_view *res_view =
-                  render->color_att[i].resolve_iview;
-               if (!res_view)
-                  continue;
-               struct hk_image *image =
-                  container_of(res_view->vk.image, struct hk_image, vk);
-               const uint8_t image_plane = res_view->planes[0].image_plane;
-               if (image_plane >= image->plane_count) {
-                  cs->fragment_attachments.complete = false;
-               } else {
-                  const struct hk_image_plane *plane =
-                     &image->planes[image_plane];
-                  const uint64_t size = plane->layout.size_B;
-                  if (!plane->addr || !size)
-                     cs->fragment_attachments.complete = false;
-                  else
-                     hk_drm_attachment_set_add(&cs->fragment_attachments,
-                                               plane->addr, size);
-               }
-            }
-         }
+         if (agx_uses_fragment_attachments(&dev->dev))
+            hk_cs_add_direct_resolves(dev, render, cs);
       }
    }
 
@@ -8887,7 +8867,7 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
        dst_extent.depth != 1)
       return false;
 
-   if (agx_chip_native_or_g18g(dev->dev.chip) &&
+   if (agx_uses_fragment_attachments(&dev->dev) &&
        (!dst_image->planes[0].addr || !dst_image->planes[0].layout.size_B))
       return false;
 
@@ -8911,10 +8891,11 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
    if (p.src_load_op != VK_ATTACHMENT_LOAD_OP_CLEAR)
       cs->cr.process_empty_tiles = true;
 
-   if (agx_chip_native_or_g18g(dev->dev.chip)) {
-      hk_drm_attachment_set_add(&cs->fragment_attachments,
-                                dst_image->planes[0].addr,
-                                dst_image->planes[0].layout.size_B);
+   if (agx_uses_fragment_attachments(&dev->dev)) {
+      hk_drm_attachment_set_add_subresource(
+         &cs->fragment_attachments, &dst_image->planes[0].layout,
+         dst_image->planes[0].addr, dst_level, 1, dst_layer, 1,
+         !dst_image->ax03, dev->dev.params.max_attachments, 0);
    }
 
    hk_sync_fold_resolve(cmd, cs, dst_image, dst_level, dst_layer,

@@ -126,6 +126,7 @@ hk_files = files(
   'hk_query_pool.c',
   'hk_query_reset.c',
   'hk_query_pool.h',
+  'hk_attachment_footprint.h',
   'hk_drm_render_core.c',
   'hk_drm_render_core.h',
   'hk_execution_allowance.h',
@@ -2770,4 +2771,13 @@ if with_tests
     link_with : [libasahi_compiler, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 60, suite : ['asahi'])
+
+  test('hk_attachment_footprint', executable('hk_attachment_footprint_test',
+    files('tests/test-hk-attachment-footprint.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_layout],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
 endif
