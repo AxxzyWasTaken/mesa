@@ -2732,6 +2732,13 @@ struct hk_cs {
       struct agx_timestamp_req start;
       struct agx_timestamp_req end;
       struct agx_timestamp_req vtx_end;
+      /* Host-published end-timestamp aliases: additional timestamp queries
+       * sharing this stream's end completion timestamp without emitting extra
+       * empty CDM carriers. Overflow beyond inline storage lives in
+       * timestamp_end_aliases below. */
+#define HK_CS_TS_END_ALIASES_INLINE 8u
+      struct agx_timestamp_req end_aliases_inline[HK_CS_TS_END_ALIASES_INLINE];
+      uint8_t end_alias_inline_count;
    } timestamp;
 
    /* G17P and M5: timestamp.start came from a leading TOP_OF_PIPE write on a
@@ -2885,6 +2892,9 @@ struct hk_cs {
     * for eligible TIMESTAMP copies into private host-coherent TRANSFER_DST
     * buffers. */
    struct util_dynarray host_qcopies;
+   /* Overflow host-published end-timestamp aliases (struct agx_timestamp_req)
+    * beyond timestamp.end_aliases_inline[]. */
+   struct util_dynarray timestamp_end_aliases;
    /* Exact VA ranges [lo, hi) (struct hk_qcopy_dst_write) written to private
     * host-visible coherent buffers (qcopy_dst_mem != NULL) or accessed (read
     * or written) via raw-address transfer wrappers, used for exact WAW/RAW
@@ -2952,6 +2962,104 @@ hk_cs_note_qcopy_dst_write(struct hk_cs *cs, uint64_t addr, uint64_t size)
       return;
    }
    *slot = (struct hk_qcopy_dst_write){.lo = addr, .hi = hi};
+}
+
+/* Descriptor for a single host-published end-timestamp alias fanout executed by
+ * the queue's host worker after the kernel publishes src_offset_B. BOs are
+ * referenced only when enqueued on a queue worker at submit time. */
+struct hk_host_ts_alias_op {
+   struct agx_bo *src_bo;
+   const void *src_map;
+   uint32_t src_handle;
+   uint32_t src_offset_B;
+   struct agx_bo *dst_bo;
+   void *dst_map;
+   uint32_t dst_handle;
+   uint32_t dst_offset_B;
+};
+
+static inline bool
+hk_timestamp_req_host_aliasable(const struct agx_timestamp_req *req)
+{
+   return req && req->handle != 0 && !req->event && req->pool_bo != NULL &&
+          req->pool_map != NULL &&
+          (((uintptr_t)req->pool_map | req->offset_B) &
+           (alignof(uint64_t) - 1u)) == 0;
+}
+
+static inline unsigned
+hk_cs_end_alias_count(const struct hk_cs *cs)
+{
+   if (!cs)
+      return 0;
+   const unsigned overflow =
+      cs->timestamp_end_aliases.data
+         ? util_dynarray_num_elements(&cs->timestamp_end_aliases,
+                                      struct agx_timestamp_req)
+         : 0;
+   return (unsigned)cs->timestamp.end_alias_inline_count + overflow;
+}
+
+static inline const struct agx_timestamp_req *
+hk_cs_end_alias_get(const struct hk_cs *cs, unsigned idx)
+{
+   assert(cs && idx < hk_cs_end_alias_count(cs));
+   if (idx < cs->timestamp.end_alias_inline_count)
+      return &cs->timestamp.end_aliases_inline[idx];
+   const struct agx_timestamp_req *ov = cs->timestamp_end_aliases.data;
+   return &ov[idx - cs->timestamp.end_alias_inline_count];
+}
+
+static inline void
+hk_cs_end_aliases_clear(struct hk_cs *cs)
+{
+   if (!cs)
+      return;
+   cs->timestamp.end_alias_inline_count = 0;
+   if (cs->timestamp_end_aliases.data)
+      util_dynarray_clear(&cs->timestamp_end_aliases);
+}
+
+static inline bool
+hk_cs_end_alias_add(struct hk_cs *cs, struct agx_timestamp_req req)
+{
+   if (!cs || !req.handle || req.event)
+      return false;
+   if (cs->timestamp.end.handle == req.handle &&
+       cs->timestamp.end.offset_B == req.offset_B)
+      return true;
+   const unsigned count = hk_cs_end_alias_count(cs);
+   for (unsigned i = 0; i < count; ++i) {
+      const struct agx_timestamp_req *e = hk_cs_end_alias_get(cs, i);
+      if (e->handle == req.handle && e->offset_B == req.offset_B)
+         return true;
+   }
+   if (cs->timestamp.end_alias_inline_count < HK_CS_TS_END_ALIASES_INLINE) {
+      cs->timestamp.end_aliases_inline[cs->timestamp.end_alias_inline_count++] =
+         req;
+      return true;
+   }
+   if (!cs->timestamp_end_aliases.data)
+      cs->timestamp_end_aliases = UTIL_DYNARRAY_INIT;
+   struct agx_timestamp_req *slot = util_dynarray_grow(
+      &cs->timestamp_end_aliases, struct agx_timestamp_req, 1);
+   if (!slot)
+      return false;
+   *slot = req;
+   return true;
+}
+
+static inline bool
+hk_cs_end_aliases_copy(struct hk_cs *dst, const struct hk_cs *src)
+{
+   if (!dst || !src)
+      return false;
+   const unsigned count = hk_cs_end_alias_count(src);
+   for (unsigned i = 0; i < count; ++i) {
+      if (!hk_cs_end_alias_add(dst, *hk_cs_end_alias_get(src, i)))
+         return false;
+   }
+   return true;
 }
 
 /* Descriptor for a single vkCmdCopyQueryPoolResults call eligible for host-CPU
@@ -3083,7 +3191,7 @@ hk_cs_is_pure_query_reset(const struct hk_cs *cs)
  * the immediately preceding CDM command when that command already covers the
  * carrier's VDM dependency. */
 static inline bool
-hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
+hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(const struct hk_cs *cs)
 {
    return cs->type == HK_CS_CDM &&
           cs->stats.cmds == 0 &&
@@ -3110,6 +3218,13 @@ hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
           cs->compute_attachments.count == 0 &&
           cs->compute_resources.size == 0 &&
           (cs->sync.kind & ~HK_SYNC_GFX_MEM) == HK_SYNC_STAMP;
+}
+
+static inline bool
+hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
+{
+   return hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs) &&
+          hk_cs_end_alias_count(cs) == 0;
 }
 
 /* Whether the vertex program of a draw is published as an AGX3 VDM State
@@ -3310,7 +3425,7 @@ hk_g18_merge_render_resources(struct drm_asahi_g18_render_resources *dst,
    }
 }
 
-static inline void
+static inline bool
 hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
 {
    assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
@@ -3455,7 +3570,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    /* The merged command ends where b ended. It starts where a started; a
     * start stamp b carried was a top-of-pipe write, which any earlier value
     * also satisfies. The caller refuses the merge when both have one. */
+   assert(hk_cs_end_alias_count(a) == 0);
    a->timestamp.end = b->timestamp.end;
+   bool aliases_ok = true;
+   if (hk_cs_end_alias_count(b) > 0 && !hk_cs_end_aliases_copy(a, b))
+      aliases_ok = false;
    if (!a->timestamp.start.handle) {
       a->timestamp.start = b->timestamp.start;
       a->unordered_start_ts = b->unordered_start_ts;
@@ -3571,13 +3690,14 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    }
    a->anatomy_precomp_other += b->anatomy_precomp_other;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
+   return aliases_ok;
 }
 
-static inline void
+static inline bool
 hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
 {
    assert(a->cmd == b->cmd);
-   hk_cs_merge_cdm_until(a, b, b->current);
+   return hk_cs_merge_cdm_until(a, b, b->current);
 }
 
 static inline uint64_t
@@ -5037,6 +5157,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->oq_stamps = UTIL_DYNARRAY_INIT;
       cs->query_access_ranges = UTIL_DYNARRAY_INIT;
       cs->host_qcopies = UTIL_DYNARRAY_INIT;
+      cs->timestamp_end_aliases = UTIL_DYNARRAY_INIT;
       cs->qcopy_dst_writes = UTIL_DYNARRAY_INIT;
       cs->pending_indirect = UTIL_DYNARRAY_INIT;
       cs->scissor = UTIL_DYNARRAY_INIT;
@@ -5670,6 +5791,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
    util_dynarray_fini(&cs->host_qcopies);
+   util_dynarray_fini(&cs->timestamp_end_aliases);
    util_dynarray_fini(&cs->qcopy_dst_writes);
    util_dynarray_fini(&cs->pending_indirect);
    free(cs->rt_stack_replay);
@@ -5716,6 +5838,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
    hk_cs_recycle_dynarray(&cs->host_qcopies);
+   hk_cs_recycle_dynarray(&cs->timestamp_end_aliases);
    hk_cs_recycle_dynarray(&cs->qcopy_dst_writes);
    hk_cs_recycle_dynarray(&cs->pending_indirect);
    hk_cs_recycle_dynarray(&cs->scissor);

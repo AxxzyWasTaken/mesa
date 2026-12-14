@@ -297,6 +297,16 @@ struct hk_queue {
       unsigned wrappers_cap;
    } lead_ts_detach;
 
+   /* Scratch buffers for submit-time materialization of host-aliased
+    * timestamps that conflict with a later GPU-kept command in the same
+    * submission. Reused across submits and freed in hk_queue_finish(). */
+   struct {
+      struct util_dynarray commands;
+      struct util_dynarray cbs;
+      struct util_dynarray cs_buf;
+      struct util_dynarray pass_recs;
+   } ts_mat;
+
    /* Compute kick (hk_compute_kick.c). watched is set at device creation
     * for a queue whose priority class has a kick queue. The rest is
     * protected by the kicker's lock. */
@@ -487,11 +497,14 @@ hk_queue_host_qcopy_supported(const struct agx_device *dev,
 }
 
 struct hk_host_qcopy_op;
+struct hk_host_ts_alias_op;
 struct hk_ts_query_reset;
 
 void hk_host_qcopy_execute_ops(struct hk_device *dev,
                                const struct hk_host_qcopy_op *ops,
                                unsigned op_count, const int32_t *stop_flag);
+void hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
+                              unsigned op_count);
 enum hk_host_qcopy_fb_reason {
    HK_HOST_QCOPY_FB_NONE     = 0,
    HK_HOST_QCOPY_FB_SAME_WAR = 1,
@@ -607,3 +620,12 @@ bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 bool hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
                               const struct vk_queue_submit *submit,
                               struct vk_queue_submit *effective);
+
+VkResult hk_queue_materialize_ts_aliases(
+   struct hk_device *dev, struct hk_queue *queue,
+   const struct vk_queue_submit *src_submit, struct vk_queue_submit *dst_submit,
+   const bool *mat_mask, unsigned old_stream_count, bool **strip_mask_io,
+   bool **strip_mask_heap_io, uint8_t **fb_reasons_io, unsigned stripped_qcopy,
+   uint64_t recorded_sq_count[HK_SYNC_NUM_SQ],
+   uint32_t sq_count[HK_SYNC_NUM_SQ], unsigned *stream_count_io,
+   size_t *est_payload_bytes_io, struct hk_cs **uts_cs_io, size_t cdm_est_bytes);

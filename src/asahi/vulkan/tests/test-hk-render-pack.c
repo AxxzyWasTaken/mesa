@@ -3379,6 +3379,123 @@ test_zls_full_elision_save_restore(void)
    }
 }
 
+static struct hk_cmd_buffer *
+make_ts_only_cb(uint32_t handle, uint32_t offset_B, bool with_alias)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   c->render_pack.head_open = true;
+   c->render_pack.head_dep = HK_M5_MERGE_DEP_LOCAL;
+   struct hk_cs *s = add_stream(c, true);
+   s->sync.kind = HK_SYNC_STAMP;
+   s->timestamp.end = (struct agx_timestamp_req){
+      .addr = UINT64_C(0x7000000) + offset_B,
+      .handle = handle,
+      .offset_B = offset_B,
+   };
+   if (with_alias) {
+      struct agx_timestamp_req al = {
+         .addr = UINT64_C(0x7000000) + offset_B + 8,
+         .handle = handle,
+         .offset_B = offset_B + 8,
+      };
+      T("ts-only cb: add end alias", hk_cs_end_alias_add(s, al));
+   }
+   return c;
+}
+
+static void
+test_timestamp_only_cb_pack(void)
+{
+   unsigned n_stamps = 0;
+
+   /* Pure timestamp-only CB (1 carrier, and 1 carrier + end_alias) accepted. */
+   struct hk_cmd_buffer *ts1 = make_ts_only_cb(5, 0, false);
+   T("ts-only cb: single bare carrier accepted",
+     hk_render_pack_is_timestamp_only_cb(ts1, &n_stamps) && n_stamps == 1);
+
+   struct hk_cmd_buffer *ts2 = make_ts_only_cb(5, 16, true);
+   T("ts-only cb: bare carrier with end_alias accepted",
+     hk_render_pack_is_timestamp_only_cb(ts2, &n_stamps) && n_stamps == 2);
+
+   /* Refusals: real draw, compute dispatch, flush, query copy, query reset,
+    * event, geometry heap, and END-class barrier. */
+   struct hk_cmd_buffer *r = split(3);
+   T("ts-only cb: render CB refused",
+     !hk_render_pack_is_timestamp_only_cb(r, &n_stamps));
+
+   struct hk_cmd_buffer *cdm_work = make_ts_only_cb(5, 32, false);
+   first_cs(cdm_work)->stats.cmds = 1;
+   T("ts-only cb: compute dispatch refused",
+     !hk_render_pack_is_timestamp_only_cb(cdm_work, &n_stamps));
+
+   struct hk_cmd_buffer *cdm_flush = make_ts_only_cb(5, 40, false);
+   first_cs(cdm_flush)->stats.flushes = 1;
+   T("ts-only cb: compute flush refused",
+     !hk_render_pack_is_timestamp_only_cb(cdm_flush, &n_stamps));
+
+   struct hk_cmd_buffer *qcopy = make_ts_only_cb(5, 48, false);
+   first_cs(qcopy)->query_access = true;
+   T("ts-only cb: query copy/access refused",
+     !hk_render_pack_is_timestamp_only_cb(qcopy, &n_stamps));
+
+   struct hk_cmd_buffer *qreset = make_ts_only_cb(5, 56, false);
+   qreset->sync.has_gpu_query_reset = true;
+   T("ts-only cb: gpu query reset refused",
+     !hk_render_pack_is_timestamp_only_cb(qreset, &n_stamps));
+
+   struct hk_cmd_buffer *ev = make_ts_only_cb(5, 64, false);
+   ev->state.uses_events = true;
+   T("ts-only cb: events refused",
+     !hk_render_pack_is_timestamp_only_cb(ev, &n_stamps));
+
+   struct hk_cmd_buffer *heap = make_ts_only_cb(5, 72, false);
+   heap->uses_heap = true;
+   T("ts-only cb: geometry heap refused",
+     !hk_render_pack_is_timestamp_only_cb(heap, &n_stamps));
+
+   struct hk_cmd_buffer *bad_bar = make_ts_only_cb(5, 80, false);
+   bad_bar->render_pack.head_dep = HK_M5_MERGE_DEP_END;
+   T("ts-only cb: END barrier refused",
+     !hk_render_pack_is_timestamp_only_cb(bad_bar, &n_stamps));
+
+   /* ORDERED barrier inside ts-only CB propagates into run state cleanly,
+    * while preserving sync.dep prior and sync.req onto the packed render. */
+   struct hk_cmd_buffer *ord = make_ts_only_cb(5, 88, false);
+   ord->render_pack.head_dep = HK_M5_MERGE_DEP_ORDERED;
+   ord->render_pack.head_att_available = true;
+   ord->render_pack.head_att_not_visible = false;
+   first_cs(ord)->sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   ord->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior =
+      HK_SYNC_GFX;
+
+   struct hk_render_pack_pass pass;
+   gbuffer(&pass);
+   struct hk_render_pack_run_state st = {0};
+   T("ts-only cb: ORDERED barrier compatible and updates run state",
+     hk_render_pack_ts_cb_compatible(ord, &pass, &st) && st.ordered &&
+        st.att_available && st.att_visible);
+
+   struct hk_cmd_buffer *cb0 = split(2);
+   struct hk_cmd_buffer *cb2 = split(3);
+   struct hk_cmd_buffer *members[3] = {cb0, ord, cb2};
+   struct hk_cmd_buffer *pkt = test_alloc(sizeof(*pkt));
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   pkt->vk.base.device = cb0->vk.base.device;
+   hk_render_pack_init(pkt, pcs, members, 3);
+   uint16_t prec = 0;
+   T("ts-only cb: packet folds first render, ts cb deps/reqs, and second render",
+     hk_render_pack_add(pkt, pcs, cb0, first_cs(cb0), true, false, &prec) &&
+        (hk_render_pack_add_ts_cb(pkt, pcs, ord, &prec), true) &&
+        hk_render_pack_add(pkt, pcs, cb2, first_cs(cb2), false, true, &prec) &&
+        (pcs->sync.kind & HK_SYNC_STAMP) != 0 &&
+        (pcs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE) != 0 &&
+        (pkt->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior &
+         HK_SYNC_GFX) != 0);
+   util_dynarray_fini(&pcs->render_resources);
+   util_dynarray_fini(&pcs->timestamp_end_aliases);
+   util_dynarray_fini(&pkt->sync_pass_records);
+}
+
 static void
 test_tier2_alias_opt_att_render_pack(void)
 {
@@ -3557,6 +3674,7 @@ main(int argc, char **argv)
       test_multi_stream_edges(false);
       test_multi_stream_edges(true);
       test_render_pack_drop_lead_ts();
+      test_timestamp_only_cb_pack();
    }
 
    ralloc_free(test_context);

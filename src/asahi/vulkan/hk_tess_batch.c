@@ -89,7 +89,8 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                cmd, cs, (uint8_t *)stage->current - (uint8_t *)stage->start);
          const bool linked = cs->stream_linked;
          cs->stream_linked &= !copy;
-         hk_cs_merge_cdm(cs, stage);
+         if (!hk_cs_merge_cdm(cs, stage))
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          cs->stream_linked |= linked;
 
          /* The next stage reads what this one wrote. No chunk link may come

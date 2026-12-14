@@ -671,7 +671,7 @@ if with_tests and with_tools.contains('drm-shim')
   asahi_submit_test = executable(
     'asahi-submit',
     files('tests/test-agx-submit.c'),
-    link_args : ['-Wl,--wrap=drmSyncobjWait'],
+    link_args : ['-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmIoctl'],
     include_directories : [
       inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
       inc_virtio_gpu, inc_virtio_vdrm,
@@ -750,7 +750,7 @@ if with_tests and with_tools.contains('drm-shim')
     suite : ['asahi'],
   )
 
-  foreach chip : ['g13g', 'g16g', 'g17p', 't6041']
+  foreach chip : ['g13g', 'g15s', 'g16g', 'g17p', 't6041']
     test(
       'asahi-' + chip + '-gallium-submit',
       prog_python,
@@ -759,6 +759,14 @@ if with_tests and with_tools.contains('drm-shim')
       suite : ['asahi'],
     )
   endforeach
+  test(
+    'asahi-g17s-gallium-stage-prefixes',
+    prog_python,
+    args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_submit_test,
+            'stage-prefixes'],
+    env : ['ASAHI_SHIM_CHIP=g17s-kernel'],
+    suite : ['asahi'],
+  )
   foreach profile, sync_env : {
     'g17s-kernel' : ['ASAHI_SHIM_CHIP=g17s-kernel'],
     't6041' : ['ASAHI_SHIM_CHIP=t6041'],
