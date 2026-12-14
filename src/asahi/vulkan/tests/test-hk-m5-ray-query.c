@@ -2639,6 +2639,9 @@ check_partial_scratch_strided_wrap_cycle_and_unknown(void)
 static bool
 check_partial_scratch_amul_interval_and_strided(void)
 {
+   /* Test strided & interval tainting directly with small-array bcsel
+    * expansion disabled so 4-element read-only loads stay dynamic here. */
+   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
    /* 1. Interval tainting on vec3[4] (stride 12, 12-byte load at [64, 112)):
     * disjoint payload words in [0, 64) and [112, 128) MUST promote. */
    {
@@ -2752,6 +2755,7 @@ check_partial_scratch_amul_interval_and_strided(void)
       ralloc_free(b.shader);
    }
 
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
    return true;
 }
 
@@ -2760,6 +2764,7 @@ check_partial_scratch_amul_interval_and_strided(void)
 static bool
 check_partial_scratch_bcsel_clamp_patterns(void)
 {
+   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
    /* 1. bcsel(ult(raw, 4), raw, 3) and bcsel(uge(raw, 4), 3, raw) with amul. */
    for (unsigned mode = 0; mode < 3; ++mode) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -2861,6 +2866,7 @@ check_partial_scratch_bcsel_clamp_patterns(void)
       ralloc_free(b.shader);
    }
 
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
    return true;
 }
 
@@ -2869,6 +2875,7 @@ check_partial_scratch_bcsel_clamp_patterns(void)
 static bool
 check_partial_scratch_conversions_and_signed_clamps(void)
 {
+   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
    /* 1. Positive cases: 16-bit u2u32, 64-bit u2u32/i2i32, b2i32, imin(imax),
     * imax(imin), and stack_ptr + (negative shader_call_data_offset + amul). */
    for (unsigned mode = 0; mode < 7; ++mode) {
@@ -2985,87 +2992,102 @@ check_partial_scratch_conversions_and_signed_clamps(void)
       ralloc_free(b.shader);
    }
 
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
    return true;
 }
 
 /* (l) End-to-end nir_lower_explicit_io on a vec3[4] temp array + disjoint
  * scalar payload words: proves nir_lower_explicit_io emits nir_op_amul under
- * agx_nir_options and hk_nir_promote_disjoint_scratch promotes all payload words. */
+ * agx_nir_options and hk_nir_promote_disjoint_scratch promotes all payload
+ * words (with HK_M5_RT_SMALL_ARRAY_BCSEL=0) and eliminates 100% of scratch
+ * including vec3[4] (with default HK_M5_RT_SMALL_ARRAY_BCSEL=1). */
 static bool
 check_partial_scratch_end_to_end_explicit_io_vec3_array(void)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options,
-                                                  "e2e_explicit_io_vec3_amul");
-   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
-   nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
-   nir_def *v3 = nir_load_global_constant(&b, 3, 32, nir_iadd_imm(&b, in_va, 16),
-                                          .align_mul = 4);
+   for (unsigned enable_bcsel = 0; enable_bcsel < 2; ++enable_bcsel) {
+      if (enable_bcsel)
+         unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+      else
+         setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
 
-   const struct glsl_type *vec3_arr_type =
-      glsl_array_type(glsl_vec_type(3), 4, 0);
-   nir_variable *arr =
-      nir_local_variable_create(b.impl, vec3_arr_type, "local_vec3_arr");
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "e2e_explicit_io_vec3_amul");
+      nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+      nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+      nir_def *v3 = nir_load_global_constant(&b, 3, 32, nir_iadd_imm(&b, in_va, 16),
+                                             .align_mul = 4);
 
-   nir_variable *payload[8];
-   for (unsigned i = 0; i < 8; ++i)
-      payload[i] = nir_local_variable_create(b.impl, glsl_uint_type(), "payload");
+      const struct glsl_type *vec3_arr_type =
+         glsl_array_type(glsl_vec_type(3), 4, 0);
+      nir_variable *arr =
+         nir_local_variable_create(b.impl, vec3_arr_type, "local_vec3_arr");
 
-   for (unsigned i = 0; i < 8; ++i)
-      nir_store_var(&b, payload[i], nir_iadd_imm(&b, raw, 10 + i), 0x1);
+      nir_variable *payload[8];
+      for (unsigned i = 0; i < 8; ++i)
+         payload[i] = nir_local_variable_create(b.impl, glsl_uint_type(), "payload");
 
-   nir_deref_instr *arr_deref = nir_build_deref_var(&b, arr);
-   for (unsigned i = 0; i < 4; ++i) {
-      nir_deref_instr *elem =
-         nir_build_deref_array_imm(&b, arr_deref, i);
-      nir_store_deref(&b, elem, nir_iadd_imm(&b, v3, i), 0x7);
-   }
+      for (unsigned i = 0; i < 8; ++i)
+         nir_store_var(&b, payload[i], nir_iadd_imm(&b, raw, 10 + i), 0x1);
 
-   nir_def *clamped_idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
-   nir_deref_instr *dyn_elem =
-      nir_build_deref_array(&b, arr_deref, clamped_idx);
-   nir_def *dyn_v3 = nir_load_deref(&b, dyn_elem);
-
-   nir_def *acc = nir_channel(&b, dyn_v3, 0);
-   for (unsigned i = 0; i < 8; ++i)
-      acc = nir_iadd(&b, acc, nir_load_var(&b, payload[i]));
-   nir_store_global(&b, acc, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
-
-   NIR_PASS(_, b.shader, nir_lower_vars_to_explicit_types,
-            nir_var_function_temp, glsl_get_natural_size_align_bytes);
-   NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_function_temp,
-            nir_address_format_32bit_offset);
-   NIR_PASS(_, b.shader, nir_opt_constant_folding);
-   NIR_PASS(_, b.shader, nir_opt_algebraic);
-   NIR_PASS(_, b.shader, nir_opt_dce);
-
-   /* Verify nir_lower_explicit_io actually emitted nir_op_amul for vec3[4]. */
-   bool saw_amul = false;
-   nir_foreach_block(block, b.impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_alu &&
-             nir_instr_as_alu(instr)->op == nir_op_amul)
-            saw_amul = true;
+      nir_deref_instr *arr_deref = nir_build_deref_var(&b, arr);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_deref_instr *elem =
+            nir_build_deref_array_imm(&b, arr_deref, i);
+         nir_store_deref(&b, elem, nir_iadd_imm(&b, v3, i), 0x7);
       }
+
+      nir_def *clamped_idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_deref_instr *dyn_elem =
+         nir_build_deref_array(&b, arr_deref, clamped_idx);
+      nir_def *dyn_v3 = nir_load_deref(&b, dyn_elem);
+
+      nir_def *acc = nir_channel(&b, dyn_v3, 0);
+      for (unsigned i = 0; i < 8; ++i)
+         acc = nir_iadd(&b, acc, nir_load_var(&b, payload[i]));
+      nir_store_global(&b, acc, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_explicit_types,
+               nir_var_function_temp, glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_function_temp,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+      NIR_PASS(_, b.shader, nir_opt_algebraic);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      /* Verify nir_lower_explicit_io actually emitted nir_op_amul for vec3[4]. */
+      bool saw_amul = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_amul)
+               saw_amul = true;
+         }
+      }
+      CHECK(saw_amul);
+
+      unsigned pre_c = 0, pre_d = 0;
+      count_scratch_ops(b.shader, &pre_c, &pre_d);
+      CHECK(pre_c == 20); /* 8 payload stores + 8 payload loads + 4 vec3 stores */
+      CHECK(pre_d == 1);  /* 1 dynamic vec3 load */
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after e2e explicit_io vec3 amul promo");
+
+      unsigned post_c = 0, post_d = 0;
+      count_scratch_ops(b.shader, &post_c, &post_d);
+      if (enable_bcsel) {
+         CHECK(post_c == 0);
+         CHECK(post_d == 0);
+         CHECK(b.shader->scratch_size == 0);
+      } else {
+         CHECK(post_c == 4);
+         CHECK(post_d == 1);
+      }
+
+      ralloc_free(b.shader);
    }
-   CHECK(saw_amul);
-
-   unsigned pre_c = 0, pre_d = 0;
-   count_scratch_ops(b.shader, &pre_c, &pre_d);
-   CHECK(pre_c == 20); /* 8 payload stores + 8 payload loads + 4 vec3 stores */
-   CHECK(pre_d == 1);  /* 1 dynamic vec3 load */
-
-   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
-   nir_validate_shader(b.shader, "after e2e explicit_io vec3 amul promo");
-
-   /* All 16 payload scratch ops (8 stores + 8 loads) promoted; only the 4
-    * vec3[4] static stores and 1 dynamic vec3 load remain! */
-   unsigned post_c = 0, post_d = 0;
-   count_scratch_ops(b.shader, &post_c, &post_d);
-   CHECK(post_c == 4);
-   CHECK(post_d == 1);
-
-   ralloc_free(b.shader);
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
    return true;
 }
 
@@ -3201,78 +3223,512 @@ check_partial_scratch_cycle_hint_and_i16_safety(void)
 static bool
 check_partial_scratch_preserves_load_constant(void)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options,
-                                                  "rt_const_plus_scratch");
-   const uint32_t lut[16] = {
-      0x11110000u, 0x11110001u, 0x11110002u, 0x11110003u,
-      0x11110004u, 0x11110005u, 0x11110006u, 0x11110007u,
-      0x11110008u, 0x11110009u, 0x1111000au, 0x1111000bu,
-      0x1111000cu, 0x1111000du, 0x1111000eu, 0x1111000fu,
-   };
-   b.shader->constant_data_size = sizeof(lut);
-   b.shader->constant_data = ralloc_memdup(b.shader, lut, sizeof(lut));
-   b.shader->scratch_size = 64;
+   for (unsigned enable_bcsel = 0; enable_bcsel < 2; ++enable_bcsel) {
+      if (enable_bcsel)
+         unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+      else
+         setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
 
-   nir_def *gid = nir_load_global_invocation_id(&b, 32);
-   nir_def *idx = nir_iand_imm(&b, nir_channel(&b, gid, 0), 15);
-   nir_def *cval = nir_load_constant(&b, 1, 32, nir_imul_imm(&b, idx, 4),
-                                     .base = 0, .range = sizeof(lut),
-                                     .align_mul = 4);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "rt_const_plus_scratch");
+      const uint32_t lut[16] = {
+         0x11110000u, 0x11110001u, 0x11110002u, 0x11110003u,
+         0x11110004u, 0x11110005u, 0x11110006u, 0x11110007u,
+         0x11110008u, 0x11110009u, 0x1111000au, 0x1111000bu,
+         0x1111000cu, 0x1111000du, 0x1111000eu, 0x1111000fu,
+      };
+      b.shader->constant_data_size = sizeof(lut);
+      b.shader->constant_data = ralloc_memdup(b.shader, lut, sizeof(lut));
+      b.shader->scratch_size = 64;
 
-   /* Disjoint static scratch at offset 0 (promotable to SSA). */
-   nir_store_scratch(&b, cval, nir_imm_int(&b, 0), .align_mul = 4,
-                     .write_mask = 0x1);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *idx = nir_iand_imm(&b, nir_channel(&b, gid, 0), 15);
+      nir_def *cval = nir_load_constant(&b, 1, 32, nir_imul_imm(&b, idx, 4),
+                                        .base = 0, .range = sizeof(lut),
+                                        .align_mul = 4);
 
-   /* Dynamic array at [16..48) with one constant-value store and one runtime
-    * store, plus a dynamic load. */
-   nir_store_scratch(&b, nir_imm_int(&b, 0x42u), nir_imm_int(&b, 16),
-                     .align_mul = 4, .write_mask = 0x1);
-   nir_store_scratch(&b, nir_channel(&b, gid, 1), nir_imm_int(&b, 20),
-                     .align_mul = 4, .write_mask = 0x1);
-   nir_def *dyn_idx = nir_iand_imm(&b, nir_channel(&b, gid, 2), 3);
-   nir_def *dyn_off = nir_iadd_imm(&b, nir_imul_imm(&b, dyn_idx, 4), 16);
-   nir_def *dval = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+      /* Disjoint static scratch at offset 0 (promotable to SSA). */
+      nir_store_scratch(&b, cval, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
 
-   nir_def *sval = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0),
-                                    .align_mul = 4);
-   nir_store_global(&b, nir_iadd(&b, sval, dval),
-                    nir_imm_int64(&b, 0x300000000ull), .align_mul = 4);
-   nir_validate_shader(b.shader, "before_const_plus_scratch");
+      /* Dynamic array at [16..32) with one constant-value store and one runtime
+       * store, plus a dynamic load. */
+      nir_store_scratch(&b, nir_imm_int(&b, 0x42u), nir_imm_int(&b, 16),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_channel(&b, gid, 1), nir_imm_int(&b, 20),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *dyn_idx = nir_iand_imm(&b, nir_channel(&b, gid, 2), 3);
+      nir_def *dyn_off = nir_iadd_imm(&b, nir_imul_imm(&b, dyn_idx, 4), 16);
+      nir_def *dval = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
 
-   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
-   nir_validate_shader(b.shader, "after_const_plus_scratch");
+      nir_def *sval = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0),
+                                       .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, sval, dval),
+                       nir_imm_int64(&b, 0x300000000ull), .align_mul = 4);
+      nir_validate_shader(b.shader, "before_const_plus_scratch");
 
-   CHECK(b.shader->constant_data_size == sizeof(lut));
-   CHECK(memcmp(b.shader->constant_data, lut, sizeof(lut)) == 0);
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after_const_plus_scratch");
 
-   unsigned load_const_cnt = 0, const_ld = 0, const_st = 0, dyn_ld = 0;
-   nir_foreach_block(block, b.impl) {
+      CHECK(b.shader->constant_data_size == sizeof(lut));
+      CHECK(memcmp(b.shader->constant_data, lut, sizeof(lut)) == 0);
+
+      unsigned load_const_cnt = 0, const_ld = 0, const_st = 0, dyn_ld = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant) {
+               CHECK(nir_intrinsic_base(intr) == 0);
+               CHECK(nir_intrinsic_range(intr) == sizeof(lut));
+               load_const_cnt++;
+            } else if (intr->intrinsic == nir_intrinsic_load_scratch) {
+               if (nir_src_is_const(intr->src[0]))
+                  const_ld++;
+               else
+                  dyn_ld++;
+            } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+               if (nir_src_is_const(intr->src[1]))
+                  const_st++;
+            }
+         }
+      }
+      CHECK(load_const_cnt == 1);
+      CHECK(const_ld == 0);
+      if (enable_bcsel) {
+         CHECK(const_st == 0);
+         CHECK(dyn_ld == 0);
+         CHECK(b.shader->scratch_size == 0);
+      } else {
+         CHECK(const_st == 2); /* tainted offsets 16 and 20 kept */
+         CHECK(dyn_ld == 1);
+      }
+
+      ralloc_free(b.shader);
+   }
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   return true;
+}
+
+/* Helper: substitute a specific constant index for load_global_constant at
+ * idx_va (and optionally cond_va for branch condition), constant-fold a clone
+ * of `shader`, and return the constant value stored to out_va. */
+static bool
+eval_promoted_store_global_u32(nir_shader *shader, uint64_t idx_va,
+                               uint32_t idx_val, uint64_t cond_va,
+                               uint32_t cond_val, uint64_t out_va,
+                               uint32_t *out_res)
+{
+   nir_shader *clone = nir_shader_clone(NULL, shader);
+   nir_function_impl *impl = nir_shader_get_entrypoint(clone);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+             !nir_src_is_const(intr->src[0]))
+            continue;
+         uint64_t va = nir_src_as_uint(intr->src[0]);
+         if (va == idx_va || (cond_va && va == cond_va)) {
+            b.cursor = nir_before_instr(instr);
+            uint32_t v = va == idx_va ? idx_val : cond_val;
+            nir_def_rewrite_uses(&intr->def,
+                                 nir_imm_intN_t(&b, v, intr->def.bit_size));
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, clone, nir_opt_constant_folding);
+      NIR_PASS(progress, clone, nir_opt_algebraic);
+      NIR_PASS(progress, clone, nir_opt_copy_prop);
+      NIR_PASS(progress, clone, nir_opt_dead_cf);
+      NIR_PASS(progress, clone, nir_opt_remove_phis);
+      NIR_PASS(progress, clone, nir_opt_undef);
+      NIR_PASS(progress, clone, nir_opt_dce);
+   } while (progress);
+
+   bool found = false;
+   nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_load_constant) {
-            CHECK(nir_intrinsic_base(intr) == 0);
-            CHECK(nir_intrinsic_range(intr) == sizeof(lut));
-            load_const_cnt++;
-         } else if (intr->intrinsic == nir_intrinsic_load_scratch) {
-            if (nir_src_is_const(intr->src[0]))
-               const_ld++;
-            else
-               dyn_ld++;
-         } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
-            if (nir_src_is_const(intr->src[1]))
-               const_st++;
+         if (intr->intrinsic == nir_intrinsic_store_global &&
+             nir_src_is_const(intr->src[1]) &&
+             nir_src_as_uint(intr->src[1]) == out_va &&
+             nir_src_is_const(intr->src[0])) {
+            *out_res = nir_src_as_uint(intr->src[0]);
+            found = true;
          }
       }
    }
-   CHECK(load_const_cnt == 1);
-   CHECK(const_ld == 0); /* offset 0 promoted to SSA */
-   CHECK(const_st == 2); /* tainted offsets 16 and 20 kept */
-   CHECK(dyn_ld == 1);
+   ralloc_free(clone);
+   return found;
+}
 
-   ralloc_free(b.shader);
+/* Verify small read-only-dynamic array bcsel expansion on BOTH the
+ * explicit-scratch path (hk_nir_promote_disjoint_scratch) and the per-stage
+ * function_temp path (hk_nir_lower_small_readonly_temp_arrays). */
+static bool
+check_small_readonly_array_bcsel(void)
+{
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   const uint64_t idx_va = 0x100000000ull;
+   const uint64_t cond_va = 0x100000008ull;
+   const uint64_t out_va = 0x200000000ull;
+
+   /* 1. 4-element read-only-dynamic runtime array via load/store_scratch ->
+    * 0 remaining scratch ops, scratch_size == 0, exact values for idx 0..3. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_4_runtime");
+      b.shader->scratch_size = 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_def *vals[4] = {
+         nir_iadd_imm(&b, raw, 100u),
+         nir_iadd_imm(&b, raw, 200u),
+         nir_iadd_imm(&b, raw, 300u),
+         nir_iadd_imm(&b, raw, 400u),
+      };
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, vals[i], nir_imm_int(&b, 16 + i * 4),
+                           .align_mul = 4, .write_mask = 0x1);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 2), 16);
+      nir_def *ld = nir_load_scratch(&b, 1, 32, off, .align_mul = 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "ro_small_4_runtime");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 0 && b.shader->scratch_size == 0);
+      for (uint32_t k = 0; k < 5; ++k) {
+         uint32_t got = 0;
+         CHECK(eval_promoted_store_global_u32(b.shader, idx_va, k, 0, 0,
+                                              out_va, &got));
+         uint32_t clamped = k < 3 ? k : 3;
+         CHECK(got == k + (clamped + 1u) * 100u);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Dynamic store aliasing the 4-element range MUST be refused (stays
+    * dynamic scratch). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_4_dyn_store");
+      b.shader->scratch_size = 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, nir_imm_int(&b, 10 + i),
+                           nir_imm_int(&b, 16 + i * 4), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 2), 16);
+      nir_store_scratch(&b, raw, off, .align_mul = 4, .write_mask = 0x1);
+      nir_def *ld = nir_load_scratch(&b, 1, 32, off, .align_mul = 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 4 && d == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Unbounded index MUST be refused (stays dynamic scratch). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_unbounded");
+      b.shader->scratch_size = 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, nir_imm_int(&b, i + 1),
+                           nir_imm_int(&b, i * 4), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_def *off = nir_imul_imm(&b, raw, 4);
+      nir_def *ld = nir_load_scratch(&b, 1, 32, off, .align_mul = 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 4 && d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. > 4 choices (5 elements: umin(raw, 4)) MUST be refused. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_5_elem");
+      b.shader->scratch_size = 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      for (unsigned i = 0; i < 5; ++i)
+         nir_store_scratch(&b, nir_imm_int(&b, i + 1),
+                           nir_imm_int(&b, i * 4), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 4));
+      nir_def *ld = nir_load_scratch(&b, 1, 32, nir_imul_imm(&b, idx, 4),
+                                     .align_mul = 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 5 && d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. OOB candidate slot (base=8, stride=4, 4 elems -> end=24 > scratch=20),
+    * volatile/coherent load, and misaligned 32-bit load (off=2+idx*4) MUST all
+    * be refused. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_refuse_sound");
+      b.shader->scratch_size = mode == 0 ? 20 : 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      uint32_t base = mode == 0 ? 8 : (mode == 3 ? 2 : 0);
+      enum gl_access_qualifier acc =
+         mode == 1 ? ACCESS_VOLATILE : (mode == 2 ? ACCESS_COHERENT : 0);
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 2), base);
+      nir_def *ld = nir_load_scratch(&b, 1, 32, off, .access = acc,
+                                     .align_mul = mode == 3 ? 2 : 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Vector (vec4[4]), 16-bit (f16/u16[4]), 8-bit stride-1 (u8[4]), and
+    * 64-bit (u64[4]) loads + cross-block if/else constant stores -> 0 scratch
+    * ops, scratch_size == 0, and exact value preserved on every branch/index. */
+   {
+      /* 6a. Cross-block constant stores + vec4[4] dynamic load. */
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_vec4_xblock");
+      b.shader->scratch_size = 64;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_def *cnd = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, cond_va),
+                                              .align_mul = 4);
+      nir_push_if(&b, nir_ine_imm(&b, cnd, 0));
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *v = nir_imm_ivec4(&b, 10 + i, 20 + i, 30 + i, 40 + i);
+         nir_store_scratch(&b, v, nir_imm_int(&b, i * 16), .align_mul = 16,
+                           .write_mask = 0xf);
+      }
+      nir_push_else(&b, NULL);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *v = nir_imm_ivec4(&b, 110 + i, 120 + i, 130 + i, 140 + i);
+         nir_store_scratch(&b, v, nir_imm_int(&b, i * 16), .align_mul = 16,
+                           .write_mask = 0xf);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *v4 = nir_load_scratch(&b, 4, 32, nir_ishl_imm(&b, idx, 4),
+                                     .align_mul = 16);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, nir_channel(&b, v4, 0),
+                                           nir_channel(&b, v4, 1)),
+                              nir_iadd(&b, nir_channel(&b, v4, 2),
+                                       nir_channel(&b, v4, 3)));
+      nir_store_global(&b, sum, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "ro_small_vec4_xblock");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 0 && b.shader->scratch_size == 0);
+      for (uint32_t branch = 0; branch < 2; ++branch) {
+         for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t got = 0;
+            CHECK(eval_promoted_store_global_u32(b.shader, idx_va, k, cond_va,
+                                                 branch, out_va, &got));
+            uint32_t base = branch ? 0u : 400u;
+            CHECK(got == base + 100u + 4u * k);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+   {
+      /* 6b. 16-bit u16[4] (offsets 0, 2, 4, 6) and 8-bit u8[4] (stride 1 at
+       * offsets 8, 9, 10, 11) and 64-bit u64[4] (offsets 16..48). */
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_subword_u64");
+      b.shader->scratch_size = 48;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_store_scratch(&b, nir_imm_intN_t(&b, 0x100u + i, 16),
+                           nir_imm_int(&b, i * 2), .align_mul = 2,
+                           .write_mask = 0x1);
+         nir_store_scratch(&b, nir_imm_intN_t(&b, 0x10u + i, 8),
+                           nir_imm_int(&b, 8 + i), .align_mul = 1,
+                           .write_mask = 0x1);
+         nir_store_scratch(&b, nir_imm_int64(&b, 0x10000ull + i),
+                           nir_imm_int(&b, 16 + i * 8), .align_mul = 8,
+                           .write_mask = 0x1);
+      }
+      nir_def *l16 = nir_load_scratch(&b, 1, 16, nir_ishl_imm(&b, idx, 1),
+                                      .align_mul = 2);
+      nir_def *l8 = nir_load_scratch(&b, 1, 8, nir_iadd_imm(&b, idx, 8),
+                                     .align_mul = 1);
+      nir_def *l64 = nir_load_scratch(&b, 1, 64,
+                                      nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 3), 16),
+                                      .align_mul = 8);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, nir_u2u32(&b, l16),
+                                           nir_u2u32(&b, l8)),
+                              nir_u2u32(&b, l64));
+      nir_store_global(&b, sum, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "ro_small_subword_u64");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 0 && b.shader->scratch_size == 0);
+      for (uint32_t k = 0; k < 4; ++k) {
+         uint32_t got = 0;
+         CHECK(eval_promoted_store_global_u32(b.shader, idx_va, k, 0, 0,
+                                              out_va, &got));
+         CHECK(got == (0x100u + k) + (0x10u + k) + (0x10000u + k));
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 7. Mixed shader: 4-element read-only-dynamic array at [0..16) + disjoint
+    * 8-element dynamic-store array at [32..64) -> [0..16) fully promoted to
+    * SSA while [32..64) stays dynamic scratch. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_mixed_disjoint");
+      b.shader->scratch_size = 64;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, nir_iadd_imm(&b, raw, 50 + i),
+                           nir_imm_int(&b, i * 4), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_def *idx4 = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *v4 = nir_load_scratch(&b, 1, 32, nir_ishl_imm(&b, idx4, 2),
+                                     .align_mul = 4);
+
+      nir_def *idx8 = nir_umin(&b, raw, nir_imm_int(&b, 7));
+      nir_def *off8 = nir_iadd_imm(&b, nir_ishl_imm(&b, idx8, 2), 32);
+      nir_store_scratch(&b, raw, off8, .align_mul = 4, .write_mask = 0x1);
+      nir_def *v8 = nir_load_scratch(&b, 1, 32, off8, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v4, v8), nir_imm_int64(&b, out_va),
+                       .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "ro_small_mixed_disjoint");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Per-stage Path A (hk_nir_lower_small_readonly_temp_arrays): lowers
+    * float[4], f16[4], mat4 with const stores + dynamic load to SSA; refuses
+    * dynamic-store float[4], float[5], and escaping copy_deref temp arrays. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "stage_ro_small_arrays");
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_variable *f4 = nir_local_variable_create(
+         b.impl, glsl_array_type(glsl_uint_type(), 4, 0), "f4");
+      nir_variable *h4 = nir_local_variable_create(
+         b.impl, glsl_array_type(glsl_uint16_t_type(), 4, 0), "h4");
+      nir_variable *m4 = nir_local_variable_create(
+         b.impl, glsl_matrix_type(GLSL_TYPE_FLOAT, 4, 4), "m4");
+      nir_variable *dyn_st = nir_local_variable_create(
+         b.impl, glsl_array_type(glsl_uint_type(), 4, 0), "dyn_st");
+      nir_variable *f5 = nir_local_variable_create(
+         b.impl, glsl_array_type(glsl_uint_type(), 5, 0), "f5");
+
+      nir_deref_instr *f4_d = nir_build_deref_var(&b, f4);
+      nir_deref_instr *h4_d = nir_build_deref_var(&b, h4);
+      nir_deref_instr *m4_d = nir_build_deref_var(&b, m4);
+      nir_deref_instr *ds_d = nir_build_deref_var(&b, dyn_st);
+      nir_deref_instr *f5_d = nir_build_deref_var(&b, f5);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, f4_d, i),
+                         nir_iadd_imm(&b, raw, 10 + i), 0x1);
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, h4_d, i),
+                         nir_imm_intN_t(&b, 20 + i, 16), 0x1);
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, m4_d, i),
+                         nir_imm_ivec4(&b, 30 + i, 0, 0, 0), 0xf);
+      }
+      nir_store_deref(&b, nir_build_deref_array(&b, ds_d, raw), raw, 0x1);
+      for (unsigned i = 0; i < 5; ++i)
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, f5_d, i),
+                         nir_imm_int(&b, 40 + i), 0x1);
+
+      nir_def *r_f4 = nir_load_deref(&b, nir_build_deref_array(&b, f4_d, raw));
+      nir_def *r_h4 = nir_load_deref(&b, nir_build_deref_array(&b, h4_d, raw));
+      nir_def *r_m4 = nir_load_deref(&b, nir_build_deref_array(&b, m4_d, raw));
+      nir_def *r_ds = nir_load_deref(&b, nir_build_deref_array(&b, ds_d, raw));
+      nir_def *r_f5 = nir_load_deref(&b, nir_build_deref_array(&b, f5_d, raw));
+      nir_def *acc = nir_iadd(&b, nir_iadd(&b, r_f4, nir_u2u32(&b, r_h4)),
+                              nir_iadd(&b, nir_channel(&b, r_m4, 0),
+                                       nir_iadd(&b, r_ds, r_f5)));
+      nir_store_global(&b, acc, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      unsigned expanded = 0;
+      CHECK(hk_nir_lower_small_readonly_temp_arrays(b.shader, &expanded));
+      CHECK(expanded == 3); /* f4, h4, m4 lowered; dyn_st and f5 untouched */
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      NIR_PASS(_, b.shader, nir_remove_dead_variables, nir_var_function_temp,
+               NULL);
+      nir_validate_shader(b.shader, "stage_ro_small_arrays");
+
+      unsigned remaining = 0;
+      nir_foreach_function_temp_variable(v, b.impl) {
+         CHECK(v == dyn_st || v == f5);
+         remaining++;
+      }
+      CHECK(remaining == 2);
+      ralloc_free(b.shader);
+   }
+
    return true;
 }
 
@@ -3351,6 +3807,7 @@ main(void)
              check_partial_scratch_end_to_end_explicit_io_vec3_array() &&
              check_partial_scratch_cycle_hint_and_i16_safety() &&
              check_partial_scratch_preserves_load_constant() &&
+             check_small_readonly_array_bcsel() &&
              check_position_fetch(NULL, false) &&
              check_position_fetch(NULL, true) &&
              check_position_fetch(&hw, false) &&

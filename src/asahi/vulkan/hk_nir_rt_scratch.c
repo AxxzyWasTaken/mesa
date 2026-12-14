@@ -30,20 +30,369 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include "nir_builder.h"
+#include "nir_deref.h"
 #include "util/bitset.h"
 #include "util/hash_table.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 
-#define MAX_PROMOTE_SCRATCH_BYTES (1u << 20)
-#define MAX_BCSEL_CONDS           2u
-#define MAX_RANGE_DEPTH           16u
-#define MAX_RANGE_VISITS          256u
-#define MAX_STRIDED_INDICES       8u
+#define MAX_PROMOTE_SCRATCH_BYTES         (1u << 20)
+#define MAX_BCSEL_CONDS                   2u
+#define MAX_RANGE_DEPTH                   16u
+#define MAX_RANGE_VISITS                  256u
+#define MAX_STRIDED_INDICES               8u
+#define MAX_SMALL_ARRAY_BCSEL_ELEMS       4u
+#define MAX_SMALL_ARRAY_BCSEL_BYTES       64u
+#define MAX_SMALL_ARRAY_BCSEL_VAR_LOADS   64u
+#define MAX_SMALL_ARRAY_BCSEL_TOTAL_LOADS 512u
 
 DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_scratch_stats,
                            "HK_M5_RT_SCRATCH_STATS", false)
+
+bool
+hk_m5_rt_small_array_bcsel_enabled(void)
+{
+   return debug_get_bool_option("HK_M5_RT_SMALL_ARRAY_BCSEL", true);
+}
+
+static nir_def *
+emit_uindex_bcsel_select(nir_builder *b, nir_def *idx, uint32_t idx_lo,
+                         unsigned count, nir_def *const vals[MAX_SMALL_ARRAY_BCSEL_ELEMS])
+{
+   assert(count >= 1 && count <= MAX_SMALL_ARRAY_BCSEL_ELEMS);
+   const unsigned bits = idx->bit_size;
+   switch (count) {
+   case 1:
+      return vals[0];
+   case 2:
+      return nir_bcsel(b, nir_ieq(b, idx, nir_imm_intN_t(b, idx_lo, bits)),
+                       vals[0], vals[1]);
+   case 3: {
+      nir_def *hi = nir_bcsel(
+         b, nir_ieq(b, idx, nir_imm_intN_t(b, idx_lo + 1u, bits)),
+         vals[1], vals[2]);
+      return nir_bcsel(b, nir_ieq(b, idx, nir_imm_intN_t(b, idx_lo, bits)),
+                       vals[0], hi);
+   }
+   case 4: {
+      nir_def *lo = nir_bcsel(
+         b, nir_ieq(b, idx, nir_imm_intN_t(b, idx_lo, bits)),
+         vals[0], vals[1]);
+      nir_def *hi = nir_bcsel(
+         b, nir_ieq(b, idx, nir_imm_intN_t(b, idx_lo + 2u, bits)),
+         vals[2], vals[3]);
+      return nir_bcsel(
+         b, nir_ult(b, idx, nir_imm_intN_t(b, idx_lo + 2u, bits)), lo, hi);
+   }
+   default:
+      UNREACHABLE("invalid small array bcsel count");
+   }
+}
+
+struct small_ro_var_state {
+   nir_variable *var;
+   bool disqualified;
+   unsigned dyn_loads;
+   unsigned expanded_loads;
+};
+
+static nir_variable *
+deref_root_var_through_casts(nir_deref_instr *deref, bool *saw_cast)
+{
+   while (deref && deref->deref_type != nir_deref_type_var) {
+      if (deref->deref_type == nir_deref_type_cast) {
+         if (saw_cast)
+            *saw_cast = true;
+      }
+      deref = nir_deref_instr_parent(deref);
+   }
+   return deref ? deref->var : NULL;
+}
+
+static nir_def *
+emit_small_ro_load_deref_rec(nir_builder *b, nir_intrinsic_instr *orig,
+                             nir_deref_instr *parent,
+                             nir_deref_instr **path_step)
+{
+   for (; *path_step; ++path_step) {
+      nir_deref_instr *step = *path_step;
+      if (step->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(step->arr.index)) {
+         const unsigned len = glsl_get_length(parent->type);
+         assert(len >= 1 && len <= MAX_SMALL_ARRAY_BCSEL_ELEMS);
+         nir_def *vals[MAX_SMALL_ARRAY_BCSEL_ELEMS];
+         for (unsigned k = 0; k < len; ++k) {
+            nir_deref_instr *elem = nir_build_deref_array_imm(b, parent, k);
+            vals[k] = emit_small_ro_load_deref_rec(b, orig, elem,
+                                                   path_step + 1);
+         }
+         return emit_uindex_bcsel_select(b, step->arr.index.ssa, 0, len, vals);
+      }
+      parent = nir_build_deref_follower(b, parent, step);
+   }
+
+   nir_intrinsic_instr *load =
+      nir_intrinsic_instr_create(b->shader, nir_intrinsic_load_deref);
+   load->num_components = orig->num_components;
+   load->src[0] = nir_src_for_ssa(&parent->def);
+   nir_intrinsic_set_access(load, nir_intrinsic_access(orig));
+   nir_def_init(&load->instr, &load->def, orig->def.num_components,
+                orig->def.bit_size);
+   nir_builder_instr_insert(b, &load->instr);
+   return &load->def;
+}
+
+bool
+hk_nir_lower_small_readonly_temp_arrays(nir_shader *shader,
+                                        unsigned *out_expanded)
+{
+   if (out_expanded)
+      *out_expanded = 0;
+
+   if (exec_list_length(&shader->functions) != 1)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   if (!impl)
+      return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   struct hash_table *vars_ht = _mesa_pointer_hash_table_create(mem_ctx);
+   struct util_dynarray candidates;
+   util_dynarray_init(&candidates, mem_ctx);
+
+   nir_foreach_function_temp_variable(var, impl) {
+      if (var->data.mode != nir_var_function_temp ||
+          var->data.ray_query || var->data.hit_object ||
+          glsl_type_is_cmat(var->type))
+         continue;
+      unsigned size = 0, align = 0;
+      glsl_get_natural_size_align_bytes(var->type, &size, &align);
+      if (size == 0 || size > MAX_SMALL_ARRAY_BCSEL_BYTES)
+         continue;
+      struct small_ro_var_state *st =
+         rzalloc(mem_ctx, struct small_ro_var_state);
+      st->var = var;
+      _mesa_hash_table_insert(vars_ht, var, st);
+      util_dynarray_append(&candidates, st);
+   }
+
+   if (util_dynarray_num_elements(&candidates, struct small_ro_var_state *) == 0) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            bool saw_cast = false;
+            nir_variable *var = deref_root_var_through_casts(deref, &saw_cast);
+            if (!var)
+               continue;
+            struct hash_entry *he = _mesa_hash_table_search(vars_ht, var);
+            if (!he)
+               continue;
+            struct small_ro_var_state *st = he->data;
+            if (st->disqualified)
+               continue;
+            if (saw_cast ||
+                (deref->deref_type != nir_deref_type_var &&
+                 deref->deref_type != nir_deref_type_array &&
+                 deref->deref_type != nir_deref_type_struct)) {
+               st->disqualified = true;
+               continue;
+            }
+            nir_foreach_use_including_if(src, &deref->def) {
+               if (nir_src_is_if(src)) {
+                  st->disqualified = true;
+                  break;
+               }
+               nir_instr *user = nir_src_use_instr(src);
+               if (user->type == nir_instr_type_deref) {
+                  nir_deref_instr *child = nir_instr_as_deref(user);
+                  if ((child->deref_type != nir_deref_type_array &&
+                       child->deref_type != nir_deref_type_struct) ||
+                      src != &child->parent) {
+                     st->disqualified = true;
+                     break;
+                  }
+               } else if (user->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(user);
+                  if ((intr->intrinsic != nir_intrinsic_load_deref &&
+                       intr->intrinsic != nir_intrinsic_store_deref) ||
+                      src != &intr->src[0] ||
+                      (nir_intrinsic_access(intr) &
+                       (ACCESS_VOLATILE | ACCESS_COHERENT))) {
+                     st->disqualified = true;
+                     break;
+                  }
+               } else {
+                  st->disqualified = true;
+                  break;
+               }
+            }
+            continue;
+         }
+
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_deref &&
+             intr->intrinsic != nir_intrinsic_store_deref)
+            continue;
+
+         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         if (!deref)
+            continue;
+         bool saw_cast = false;
+         nir_variable *var = deref_root_var_through_casts(deref, &saw_cast);
+         if (!var)
+            continue;
+         struct hash_entry *he = _mesa_hash_table_search(vars_ht, var);
+         if (!he)
+            continue;
+         struct small_ro_var_state *st = he->data;
+         if (st->disqualified)
+            continue;
+         if (saw_cast) {
+            st->disqualified = true;
+            continue;
+         }
+
+         if (intr->intrinsic == nir_intrinsic_store_deref) {
+            for (nir_deref_instr *d = deref;
+                 d && d->deref_type != nir_deref_type_var;
+                 d = nir_deref_instr_parent(d)) {
+               if (d->deref_type == nir_deref_type_array &&
+                   !nir_src_is_const(d->arr.index)) {
+                  st->disqualified = true;
+                  break;
+               }
+               if (d->deref_type != nir_deref_type_array &&
+                   d->deref_type != nir_deref_type_struct) {
+                  st->disqualified = true;
+                  break;
+               }
+            }
+         } else {
+            uint64_t choices = 1;
+            for (nir_deref_instr *d = deref;
+                 d && d->deref_type != nir_deref_type_var;
+                 d = nir_deref_instr_parent(d)) {
+               if (d->deref_type == nir_deref_type_array) {
+                  if (!nir_src_is_const(d->arr.index)) {
+                     nir_deref_instr *parent = nir_deref_instr_parent(d);
+                     if (!parent ||
+                         (!glsl_type_is_array_or_matrix(parent->type) &&
+                          !glsl_type_is_vector(parent->type))) {
+                        st->disqualified = true;
+                        break;
+                     }
+                     unsigned len = glsl_get_length(parent->type);
+                     if (len == 0 || len > MAX_SMALL_ARRAY_BCSEL_ELEMS) {
+                        st->disqualified = true;
+                        break;
+                     }
+                     choices *= len;
+                     if (choices > MAX_SMALL_ARRAY_BCSEL_ELEMS) {
+                        st->disqualified = true;
+                        break;
+                     }
+                  }
+               } else if (d->deref_type != nir_deref_type_struct) {
+                  st->disqualified = true;
+                  break;
+               }
+            }
+            if (!st->disqualified && choices > 1) {
+               st->dyn_loads++;
+               st->expanded_loads += (unsigned)choices;
+            }
+         }
+      }
+   }
+
+   unsigned total_expanded_loads = 0;
+   bool any_eligible = false;
+   util_dynarray_foreach(&candidates, struct small_ro_var_state *, stp) {
+      struct small_ro_var_state *st = *stp;
+      if (st->disqualified || st->dyn_loads == 0 ||
+          st->expanded_loads > MAX_SMALL_ARRAY_BCSEL_VAR_LOADS ||
+          total_expanded_loads + st->expanded_loads >
+             MAX_SMALL_ARRAY_BCSEL_TOTAL_LOADS) {
+         st->disqualified = true;
+         continue;
+      }
+      total_expanded_loads += st->expanded_loads;
+      any_eligible = true;
+   }
+
+   if (!any_eligible) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   unsigned expanded_count = 0;
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_deref)
+            continue;
+         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         if (!deref)
+            continue;
+         nir_variable *var = deref_root_var_through_casts(deref, NULL);
+         if (!var)
+            continue;
+         struct hash_entry *he = _mesa_hash_table_search(vars_ht, var);
+         if (!he)
+            continue;
+         struct small_ro_var_state *st = he->data;
+         if (st->disqualified)
+            continue;
+
+         bool has_indirect = false;
+         for (nir_deref_instr *d = deref;
+              d && d->deref_type != nir_deref_type_var;
+              d = nir_deref_instr_parent(d)) {
+            if (d->deref_type == nir_deref_type_array &&
+                !nir_src_is_const(d->arr.index)) {
+               has_indirect = true;
+               break;
+            }
+         }
+         if (!has_indirect)
+            continue;
+
+         nir_deref_path path;
+         nir_deref_path_init(&path, deref, NULL);
+         assert(path.path[0]->deref_type == nir_deref_type_var);
+
+         b.cursor = nir_before_instr(&intr->instr);
+         nir_def *res =
+            emit_small_ro_load_deref_rec(&b, intr, path.path[0], &path.path[1]);
+         nir_def_rewrite_uses(&intr->def, res);
+         nir_instr_remove(&intr->instr);
+         nir_deref_instr_remove_if_unused(deref);
+         nir_deref_path_finish(&path);
+         expanded_count++;
+      }
+   }
+
+   ralloc_free(mem_ctx);
+   if (out_expanded)
+      *out_expanded = expanded_count;
+   if (expanded_count > 0) {
+      nir_progress(true, impl, nir_metadata_control_flow);
+      return true;
+   }
+   return false;
+}
 
 static inline bool
 is_supported_int_bits(unsigned bit_size)
@@ -1793,189 +2142,243 @@ scratch_certain_bounds(nir_scalar s, uint32_t *out_lo, uint32_t *out_hi,
  * and checked 64-bit arithmetic at every step. */
 static bool
 match_strided_offset(nir_scalar s, uint64_t *out_base, uint64_t *out_stride,
-                     uint32_t *out_idx_lo, uint32_t *out_idx_hi, unsigned depth)
+                     uint32_t *out_idx_lo, uint32_t *out_idx_hi,
+                     nir_scalar *out_idx_s, bool allow_unit_stride,
+                     unsigned depth)
 {
    s = nir_scalar_chase_movs(s);
-   if (!s.def || s.def->bit_size != 32 || depth >= MAX_RANGE_DEPTH ||
-       !nir_scalar_is_alu(s))
+   if (!s.def || s.def->bit_size != 32 || depth >= MAX_RANGE_DEPTH)
       return false;
 
-   switch (nir_scalar_alu_op(s)) {
-   case nir_op_imul:
-   case nir_op_amul: {
-      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      nir_scalar idx_s;
-      uint64_t stride;
-      if (nir_scalar_is_const(a)) {
-         stride = nir_scalar_as_uint(a);
-         idx_s = b;
-      } else if (nir_scalar_is_const(b)) {
-         stride = nir_scalar_as_uint(b);
-         idx_s = a;
-      } else {
-         return false;
-      }
-      if (stride == 0)
-         return false;
-      nir_phi_instr *visited[MAX_RANGE_DEPTH];
-      unsigned budget = MAX_RANGE_VISITS;
-      uint32_t lo = 0, hi = 0;
-      if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0, &budget,
-                                  NULL) ||
-          lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
-         return false;
-      if ((uint64_t)hi * stride > UINT32_MAX)
-         return false;
-      *out_base = 0;
-      *out_stride = stride;
-      *out_idx_lo = lo;
-      *out_idx_hi = hi;
-      return true;
-   }
-   case nir_op_imad: {
-      nir_scalar c = nir_scalar_chase_alu_src(s, 2);
-      if (!nir_scalar_is_const(c))
-         return false;
-      uint64_t base = nir_scalar_as_uint(c);
-      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      nir_scalar idx_s;
-      uint64_t stride;
-      if (nir_scalar_is_const(a)) {
-         stride = nir_scalar_as_uint(a);
-         idx_s = b;
-      } else if (nir_scalar_is_const(b)) {
-         stride = nir_scalar_as_uint(b);
-         idx_s = a;
-      } else {
-         return false;
-      }
-      if (stride == 0)
-         return false;
-      nir_phi_instr *visited[MAX_RANGE_DEPTH];
-      unsigned budget = MAX_RANGE_VISITS;
-      uint32_t lo = 0, hi = 0;
-      if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0, &budget,
-                                  NULL) ||
-          lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
-         return false;
-      if (base + (uint64_t)hi * stride > UINT32_MAX)
-         return false;
-      *out_base = base;
-      *out_stride = stride;
-      *out_idx_lo = lo;
-      *out_idx_hi = hi;
-      return true;
-   }
-   case nir_op_ishl: {
-      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
-      if (!nir_scalar_is_const(sh))
-         return false;
-      uint32_t shift = nir_scalar_as_uint(sh) & 31u;
-      if (shift == 0)
-         return false;
-      uint64_t stride = UINT64_C(1) << shift;
-      nir_phi_instr *visited[MAX_RANGE_DEPTH];
-      unsigned budget = MAX_RANGE_VISITS;
-      uint32_t lo = 0, hi = 0;
-      if (!scratch_certain_bounds(nir_scalar_chase_alu_src(s, 0), &lo, &hi,
-                                  visited, 0, 0, &budget, NULL) ||
-          lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
-         return false;
-      if (((uint64_t)hi << shift) > UINT32_MAX)
-         return false;
-      *out_base = 0;
-      *out_stride = stride;
-      *out_idx_lo = lo;
-      *out_idx_hi = hi;
-      return true;
-   }
-   case nir_op_iadd: {
-      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      nir_scalar dyn_s;
-      uint64_t k;
-      if (nir_scalar_is_const(a)) {
-         k = nir_scalar_as_uint(a);
-         dyn_s = b;
-      } else if (nir_scalar_is_const(b)) {
-         k = nir_scalar_as_uint(b);
-         dyn_s = a;
-      } else {
-         return false;
-      }
-      uint64_t sub_base = 0, sub_stride = 0;
-      uint32_t lo = 0, hi = 0;
-      if (!match_strided_offset(dyn_s, &sub_base, &sub_stride, &lo, &hi,
-                                depth + 1))
-         return false;
-      uint64_t r_base = (uint32_t)(sub_base + k);
-      if (r_base + sub_stride * (uint64_t)hi > UINT32_MAX)
-         return false;
-      *out_base = r_base;
-      *out_stride = sub_stride;
-      *out_idx_lo = lo;
-      *out_idx_hi = hi;
-      return true;
-   }
-   case nir_op_isub: {
-      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      if (!nir_scalar_is_const(b))
-         return false;
-      uint64_t k = nir_scalar_as_uint(b);
-      uint64_t sub_base = 0, sub_stride = 0;
-      uint32_t lo = 0, hi = 0;
-      if (!match_strided_offset(nir_scalar_chase_alu_src(s, 0), &sub_base,
-                                &sub_stride, &lo, &hi, depth + 1))
-         return false;
-      if (sub_base < k)
-         return false;
-      *out_base = sub_base - k;
-      *out_stride = sub_stride;
-      *out_idx_lo = lo;
-      *out_idx_hi = hi;
-      return true;
-   }
-   case nir_op_ior: {
-      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      nir_scalar dyn_s;
-      uint64_t k;
-      if (nir_scalar_is_const(a)) {
-         k = nir_scalar_as_uint(a);
-         dyn_s = b;
-      } else if (nir_scalar_is_const(b)) {
-         k = nir_scalar_as_uint(b);
-         dyn_s = a;
-      } else {
-         return false;
-      }
-      uint64_t sub_base = 0, sub_stride = 0;
-      uint32_t lo = 0, hi = 0;
-      if (!match_strided_offset(dyn_s, &sub_base, &sub_stride, &lo, &hi,
-                                depth + 1))
-         return false;
-      uint64_t max_sub = sub_base + sub_stride * (uint64_t)hi;
-      if (max_sub + k > UINT32_MAX)
-         return false;
-      /* Proven exact only when bit-OR equals addition for every possible
-       * index value in [lo, hi]. */
-      const uint32_t count = hi - lo + 1u;
-      for (uint32_t i = 0; i < count; ++i) {
-         uint64_t val = sub_base + sub_stride * ((uint64_t)lo + i);
-         if ((val & k) != 0)
+   if (nir_scalar_is_alu(s)) {
+      switch (nir_scalar_alu_op(s)) {
+      case nir_op_imul:
+      case nir_op_amul: {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         nir_scalar idx_s;
+         uint64_t stride;
+         if (nir_scalar_is_const(a)) {
+            stride = nir_scalar_as_uint(a);
+            idx_s = b;
+         } else if (nir_scalar_is_const(b)) {
+            stride = nir_scalar_as_uint(b);
+            idx_s = a;
+         } else {
             return false;
+         }
+         if (stride == 0)
+            return false;
+         nir_phi_instr *visited[MAX_RANGE_DEPTH];
+         unsigned budget = MAX_RANGE_VISITS;
+         uint32_t lo = 0, hi = 0;
+         if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0, &budget,
+                                     NULL) ||
+             lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
+            return false;
+         if ((uint64_t)hi * stride > UINT32_MAX)
+            return false;
+         *out_base = 0;
+         *out_stride = stride;
+         *out_idx_lo = lo;
+         *out_idx_hi = hi;
+         if (out_idx_s)
+            *out_idx_s = nir_scalar_chase_movs(idx_s);
+         return true;
       }
-      *out_base = sub_base + k;
-      *out_stride = sub_stride;
-      *out_idx_lo = lo;
-      *out_idx_hi = hi;
-      return true;
+      case nir_op_imad: {
+         nir_scalar c = nir_scalar_chase_alu_src(s, 2);
+         if (!nir_scalar_is_const(c))
+            return false;
+         uint64_t base = nir_scalar_as_uint(c);
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         nir_scalar idx_s;
+         uint64_t stride;
+         if (nir_scalar_is_const(a)) {
+            stride = nir_scalar_as_uint(a);
+            idx_s = b;
+         } else if (nir_scalar_is_const(b)) {
+            stride = nir_scalar_as_uint(b);
+            idx_s = a;
+         } else {
+            return false;
+         }
+         if (stride == 0)
+            return false;
+         nir_phi_instr *visited[MAX_RANGE_DEPTH];
+         unsigned budget = MAX_RANGE_VISITS;
+         uint32_t lo = 0, hi = 0;
+         if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0, &budget,
+                                     NULL) ||
+             lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
+            return false;
+         if (base + (uint64_t)hi * stride > UINT32_MAX)
+            return false;
+         *out_base = base;
+         *out_stride = stride;
+         *out_idx_lo = lo;
+         *out_idx_hi = hi;
+         if (out_idx_s)
+            *out_idx_s = nir_scalar_chase_movs(idx_s);
+         return true;
+      }
+      case nir_op_ishl: {
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(sh))
+            return false;
+         uint32_t shift = nir_scalar_as_uint(sh) & 31u;
+         if (shift == 0)
+            return false;
+         uint64_t stride = UINT64_C(1) << shift;
+         nir_scalar idx_s = nir_scalar_chase_alu_src(s, 0);
+         nir_phi_instr *visited[MAX_RANGE_DEPTH];
+         unsigned budget = MAX_RANGE_VISITS;
+         uint32_t lo = 0, hi = 0;
+         if (!scratch_certain_bounds(idx_s, &lo, &hi, visited, 0, 0, &budget,
+                                     NULL) ||
+             lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES)
+            return false;
+         if (((uint64_t)hi << shift) > UINT32_MAX)
+            return false;
+         *out_base = 0;
+         *out_stride = stride;
+         *out_idx_lo = lo;
+         *out_idx_hi = hi;
+         if (out_idx_s)
+            *out_idx_s = nir_scalar_chase_movs(idx_s);
+         return true;
+      }
+      case nir_op_iadd: {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         nir_scalar dyn_s;
+         uint64_t k;
+         if (nir_scalar_is_const(a)) {
+            k = nir_scalar_as_uint(a);
+            dyn_s = b;
+         } else if (nir_scalar_is_const(b)) {
+            k = nir_scalar_as_uint(b);
+            dyn_s = a;
+         } else {
+            return false;
+         }
+         uint64_t sub_base = 0, sub_stride = 0;
+         uint32_t lo = 0, hi = 0;
+         nir_scalar sub_idx = { .def = NULL, .comp = 0 };
+         if (!match_strided_offset(dyn_s, &sub_base, &sub_stride, &lo, &hi,
+                                   &sub_idx, allow_unit_stride, depth + 1)) {
+            if (!allow_unit_stride)
+               return false;
+            nir_phi_instr *visited[MAX_RANGE_DEPTH];
+            unsigned budget = MAX_RANGE_VISITS;
+            if (!scratch_certain_bounds(dyn_s, &lo, &hi, visited, 0, 0,
+                                        &budget, NULL) ||
+                lo > hi || (uint64_t)hi - (uint64_t)lo >= MAX_STRIDED_INDICES ||
+                k + (uint64_t)hi > UINT32_MAX)
+               return false;
+            *out_base = k;
+            *out_stride = 1;
+            *out_idx_lo = lo;
+            *out_idx_hi = hi;
+            if (out_idx_s)
+               *out_idx_s = nir_scalar_chase_movs(dyn_s);
+            return true;
+         }
+         uint64_t r_base = (uint32_t)(sub_base + k);
+         if (r_base + sub_stride * (uint64_t)hi > UINT32_MAX)
+            return false;
+         *out_base = r_base;
+         *out_stride = sub_stride;
+         *out_idx_lo = lo;
+         *out_idx_hi = hi;
+         if (out_idx_s)
+            *out_idx_s = sub_idx;
+         return true;
+      }
+      case nir_op_isub: {
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(b))
+            return false;
+         uint64_t k = nir_scalar_as_uint(b);
+         uint64_t sub_base = 0, sub_stride = 0;
+         uint32_t lo = 0, hi = 0;
+         nir_scalar sub_idx = { .def = NULL, .comp = 0 };
+         if (!match_strided_offset(nir_scalar_chase_alu_src(s, 0), &sub_base,
+                                   &sub_stride, &lo, &hi, &sub_idx,
+                                   allow_unit_stride, depth + 1))
+            return false;
+         if (sub_base < k)
+            return false;
+         *out_base = sub_base - k;
+         *out_stride = sub_stride;
+         *out_idx_lo = lo;
+         *out_idx_hi = hi;
+         if (out_idx_s)
+            *out_idx_s = sub_idx;
+         return true;
+      }
+      case nir_op_ior: {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         nir_scalar dyn_s;
+         uint64_t k;
+         if (nir_scalar_is_const(a)) {
+            k = nir_scalar_as_uint(a);
+            dyn_s = b;
+         } else if (nir_scalar_is_const(b)) {
+            k = nir_scalar_as_uint(b);
+            dyn_s = a;
+         } else {
+            return false;
+         }
+         uint64_t sub_base = 0, sub_stride = 0;
+         uint32_t lo = 0, hi = 0;
+         nir_scalar sub_idx = { .def = NULL, .comp = 0 };
+         if (!match_strided_offset(dyn_s, &sub_base, &sub_stride, &lo, &hi,
+                                   &sub_idx, allow_unit_stride, depth + 1))
+            return false;
+         uint64_t max_sub = sub_base + sub_stride * (uint64_t)hi;
+         if (max_sub + k > UINT32_MAX)
+            return false;
+         /* Proven exact only when bit-OR equals addition for every possible
+          * index value in [lo, hi]. */
+         const uint32_t count = hi - lo + 1u;
+         for (uint32_t i = 0; i < count; ++i) {
+            uint64_t val = sub_base + sub_stride * ((uint64_t)lo + i);
+            if ((val & k) != 0)
+               return false;
+         }
+         *out_base = sub_base + k;
+         *out_stride = sub_stride;
+         *out_idx_lo = lo;
+         *out_idx_hi = hi;
+         if (out_idx_s)
+            *out_idx_s = sub_idx;
+         return true;
+      }
+      default:
+         break;
+      }
    }
-   default:
-      return false;
+
+   if (allow_unit_stride && depth == 0) {
+      nir_phi_instr *visited[MAX_RANGE_DEPTH];
+      unsigned budget = MAX_RANGE_VISITS;
+      uint32_t lo = 0, hi = 0;
+      if (scratch_certain_bounds(s, &lo, &hi, visited, 0, 0, &budget, NULL) &&
+          lo <= hi && (uint64_t)hi - (uint64_t)lo < MAX_SMALL_ARRAY_BCSEL_ELEMS) {
+         *out_base = 0;
+         *out_stride = 1;
+         *out_idx_lo = lo;
+         *out_idx_hi = hi;
+         if (out_idx_s)
+            *out_idx_s = s;
+         return true;
+      }
    }
+
+   return false;
 }
 
 struct expr_fmt_buf {
@@ -2114,7 +2517,8 @@ try_taint_strided_access(nir_shader *shader, BITSET_WORD *tainted,
 {
    uint64_t base = 0, stride = 0;
    uint32_t idx_lo = 0, idx_hi = 0;
-   if (!match_strided_offset(off_s, &base, &stride, &idx_lo, &idx_hi, 0))
+   if (!match_strided_offset(off_s, &base, &stride, &idx_lo, &idx_hi, NULL,
+                             false, 0))
       return false;
 
    if (stride <= access_bytes)
@@ -2207,6 +2611,285 @@ count_scratch_ldst(nir_shader *shader, unsigned *const_ld, unsigned *const_st,
    }
 }
 
+struct small_scratch_load_exp {
+   nir_intrinsic_instr *intr;
+   nir_scalar idx_s;
+   uint32_t idx_lo;
+   unsigned count;
+   unsigned bit_size;
+   uint64_t access_bytes;
+   uint32_t offsets[MAX_SMALL_ARRAY_BCSEL_ELEMS];
+   bool dropped;
+};
+
+static bool
+byte_range_overlaps_bitset(const BITSET_WORD *bits, uint32_t num_words,
+                           uint64_t byte_lo, uint64_t byte_hi)
+{
+   if (byte_lo >= byte_hi)
+      return false;
+   uint32_t w_lo = (uint32_t)MIN2((uint64_t)num_words, byte_lo / 4);
+   uint32_t w_hi = (uint32_t)MIN2((uint64_t)num_words, (byte_hi + 3) / 4);
+   for (uint32_t w = w_lo; w < w_hi; ++w) {
+      if (BITSET_TEST(bits, w))
+         return true;
+   }
+   return false;
+}
+
+static bool
+taint_dynamic_access(nir_shader *shader, struct hash_table *range_ht,
+                     BITSET_WORD *tainted, uint32_t num_words,
+                     nir_scalar off_s, uint64_t access_bytes)
+{
+   if (try_taint_strided_access(shader, tainted, num_words, off_s,
+                                access_bytes))
+      return true;
+   nir_phi_instr *visited[MAX_RANGE_DEPTH];
+   unsigned budget = MAX_RANGE_VISITS;
+   uint32_t off_lo = 0, off_hi = UINT32_MAX;
+   scratch_offset_bounds(shader, range_ht, off_s, &off_lo, &off_hi, visited, 0,
+                         0, &budget, NULL);
+   uint64_t byte_hi = (uint64_t)off_hi + access_bytes;
+   if (byte_hi > UINT32_MAX)
+      return false;
+   taint_byte_range(tainted, num_words, off_lo, byte_hi);
+   return true;
+}
+
+/* Expand read-only-dynamic load_scratch ops whose offset is proven to select
+ * among <= 4 in-frame, naturally aligned constant slots disjoint from every
+ * dynamic store into constant load_scratch ops combined with bcsel. Downstream
+ * promotion (nir_lower_scratch_to_var or partial slot_vars) then eliminates
+ * both the constant stores and expanded loads into SSA registers. */
+static bool
+expand_small_readonly_scratch_loads(nir_shader *shader, nir_function_impl *impl,
+                                    unsigned *out_expanded)
+{
+   if (out_expanded)
+      *out_expanded = 0;
+
+   void *mem_ctx = ralloc_context(NULL);
+   const uint32_t num_words = DIV_ROUND_UP(shader->scratch_size, 4);
+   const unsigned bwords = BITSET_WORDS(num_words);
+   BITSET_WORD *dyn_store_tainted = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
+   BITSET_WORD *unexpanded_tainted = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
+   BITSET_WORD *const_non32_tainted = rzalloc_array(mem_ctx, BITSET_WORD, bwords);
+   struct hash_table *range_ht = _mesa_pointer_hash_table_create(mem_ctx);
+
+   bool any_dyn_store = false;
+   bool fail_closed = false;
+
+   /* Pass 1: conservatively taint every word any dynamic store_scratch can
+    * touch (failing closed on any unbounded/wrapping dynamic store), and track
+    * sub-32-bit or unaligned constant accesses for partial-promotion checks. */
+   nir_foreach_block(block, impl) {
+      if (fail_closed)
+         break;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_scratch &&
+             intr->intrinsic != nir_intrinsic_store_scratch)
+            continue;
+
+         const bool is_store = intr->intrinsic == nir_intrinsic_store_scratch;
+         nir_src *off_src = is_store ? &intr->src[1] : &intr->src[0];
+         const unsigned bit_size =
+            is_store ? intr->src[0].ssa->bit_size : intr->def.bit_size;
+         const unsigned num_comps =
+            is_store ? intr->src[0].ssa->num_components
+                     : intr->def.num_components;
+         if (bit_size < 8 || (bit_size % 8) != 0 || num_comps == 0) {
+            fail_closed = true;
+            break;
+         }
+         const uint64_t access_bytes = (uint64_t)(bit_size / 8) * num_comps;
+
+         if (nir_src_is_const(*off_src)) {
+            const uint64_t const_off = nir_src_as_uint(*off_src);
+            const bool clean32 =
+               (const_off % 4 == 0) &&
+               (bit_size == 32 || bit_size == 64) &&
+               (const_off + access_bytes <= shader->scratch_size);
+            if (!clean32)
+               taint_byte_range(const_non32_tainted, num_words, const_off,
+                                const_off + access_bytes);
+         } else if (is_store) {
+            any_dyn_store = true;
+            nir_scalar off_s = nir_get_scalar(off_src->ssa, 0);
+            if (!taint_dynamic_access(shader, range_ht, dyn_store_tainted,
+                                      num_words, off_s, access_bytes)) {
+               fail_closed = true;
+               break;
+            }
+         }
+      }
+   }
+
+   if (fail_closed) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   memcpy(unexpanded_tainted, dyn_store_tainted, bwords * sizeof(BITSET_WORD));
+
+   /* Pass 2: collect candidate <= 4-choice dynamic load_scratch ops. */
+   struct util_dynarray candidates;
+   util_dynarray_init(&candidates, mem_ctx);
+   unsigned total_emitted = 0;
+   bool any_unexpanded_indirect = any_dyn_store;
+   bool unexpanded_unbounded = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_scratch ||
+             nir_src_is_const(intr->src[0]))
+            continue;
+
+         const unsigned bit_size = intr->def.bit_size;
+         const unsigned num_comps = intr->def.num_components;
+         const uint64_t elem_bytes = bit_size / 8;
+         const uint64_t access_bytes = elem_bytes * num_comps;
+         nir_scalar off_s = nir_get_scalar(intr->src[0].ssa, 0);
+
+         bool ok = !(nir_intrinsic_access(intr) &
+                     (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+                   (bit_size == 8 || bit_size == 16 || bit_size == 32 ||
+                    bit_size == 64) &&
+                   num_comps >= 1 && num_comps <= 4 &&
+                   access_bytes > 0 && access_bytes <= 16;
+
+         uint64_t base = 0, stride = 0;
+         uint32_t idx_lo = 0, idx_hi = 0;
+         nir_scalar idx_s = { .def = NULL, .comp = 0 };
+         if (ok) {
+            ok = match_strided_offset(off_s, &base, &stride, &idx_lo, &idx_hi,
+                                      &idx_s, true, 0) &&
+                 idx_s.def != NULL && idx_s.def->bit_size == 32 &&
+                 idx_lo <= idx_hi;
+         }
+
+         uint64_t count = ok ? ((uint64_t)idx_hi - (uint64_t)idx_lo + 1u) : 0;
+         if (ok && (count == 0 || count > MAX_SMALL_ARRAY_BCSEL_ELEMS ||
+                    total_emitted + count > MAX_SMALL_ARRAY_BCSEL_TOTAL_LOADS))
+            ok = false;
+
+         struct small_scratch_load_exp exp = {
+            .intr = intr,
+            .idx_s = idx_s,
+            .idx_lo = idx_lo,
+            .count = (unsigned)count,
+            .bit_size = bit_size,
+            .access_bytes = access_bytes,
+         };
+
+         if (ok) {
+            const uint64_t req_align = MIN2(elem_bytes, (uint64_t)4);
+            for (unsigned i = 0; i < exp.count; ++i) {
+               const uint64_t off_k = base + stride * ((uint64_t)idx_lo + i);
+               const uint64_t end_k = off_k + access_bytes;
+               if (end_k > UINT32_MAX || end_k > shader->scratch_size ||
+                   (off_k % req_align) != 0 ||
+                   byte_range_overlaps_bitset(dyn_store_tainted, num_words,
+                                              off_k, end_k)) {
+                  ok = false;
+                  break;
+               }
+               exp.offsets[i] = (uint32_t)off_k;
+            }
+         }
+
+         if (ok) {
+            util_dynarray_append(&candidates, exp);
+            total_emitted += exp.count;
+         } else {
+            any_unexpanded_indirect = true;
+            if (!taint_dynamic_access(shader, range_ht, unexpanded_tainted,
+                                      num_words, off_s, access_bytes))
+               unexpanded_unbounded = true;
+         }
+      }
+   }
+
+   /* Pass 3: if any indirect scratch remains after expansion, drop candidates
+    * that partial promotion cannot promote to SSA (sub-32-bit, overlapping an
+    * unexpanded dynamic access, or overlapping a sub-32-bit/unaligned constant
+    * access), iterating to a fixed point so we never bloat unpromoted loads. */
+   if (any_unexpanded_indirect) {
+      if (unexpanded_unbounded) {
+         util_dynarray_foreach(&candidates, struct small_scratch_load_exp, e)
+            e->dropped = true;
+      } else {
+         bool changed;
+         do {
+            changed = false;
+            util_dynarray_foreach(&candidates, struct small_scratch_load_exp, e) {
+               if (e->dropped)
+                  continue;
+               bool promotable = (e->bit_size == 32 || e->bit_size == 64);
+               for (unsigned i = 0; promotable && i < e->count; ++i) {
+                  const uint64_t off_k = e->offsets[i];
+                  const uint64_t end_k = off_k + e->access_bytes;
+                  if ((off_k % 4) != 0 ||
+                      byte_range_overlaps_bitset(unexpanded_tainted, num_words,
+                                                 off_k, end_k) ||
+                      byte_range_overlaps_bitset(const_non32_tainted, num_words,
+                                                 off_k, end_k))
+                     promotable = false;
+               }
+               if (!promotable) {
+                  e->dropped = true;
+                  changed = true;
+                  for (unsigned i = 0; i < e->count; ++i) {
+                     taint_byte_range(unexpanded_tainted, num_words,
+                                      e->offsets[i],
+                                      (uint64_t)e->offsets[i] + e->access_bytes);
+                  }
+               }
+            }
+         } while (changed);
+      }
+   }
+
+   unsigned expanded = 0;
+   nir_builder b = nir_builder_create(impl);
+   util_dynarray_foreach(&candidates, struct small_scratch_load_exp, e) {
+      if (e->dropped)
+         continue;
+      b.cursor = nir_before_instr(&e->intr->instr);
+      nir_def *vals[MAX_SMALL_ARRAY_BCSEL_ELEMS];
+      for (unsigned i = 0; i < e->count; ++i) {
+         const uint32_t off = e->offsets[i];
+         vals[i] = nir_load_scratch(&b, e->intr->def.num_components,
+                                    e->intr->def.bit_size,
+                                    nir_imm_int(&b, off),
+                                    .access = nir_intrinsic_access(e->intr),
+                                    .align_mul = const_offset_align_mul(off),
+                                    .align_offset = 0);
+      }
+      nir_def *idx = nir_channel(&b, e->idx_s.def, e->idx_s.comp);
+      nir_def *res =
+         emit_uindex_bcsel_select(&b, idx, e->idx_lo, e->count, vals);
+      nir_def_rewrite_uses(&e->intr->def, res);
+      nir_instr_remove(&e->intr->instr);
+      expanded++;
+   }
+
+   ralloc_free(mem_ctx);
+   if (out_expanded)
+      *out_expanded = expanded;
+   if (expanded > 0) {
+      nir_progress(true, impl, nir_metadata_control_flow);
+      return true;
+   }
+   return false;
+}
+
 bool
 hk_nir_promote_disjoint_scratch(nir_shader *shader)
 {
@@ -2235,13 +2918,21 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
    unsigned folded_bcsel = 0;
    bool folded = fold_const_bcsel_scratch(shader, impl, &folded_bcsel);
 
+   unsigned bcsel_exp = 0;
+   if (hk_m5_rt_small_array_bcsel_enabled()) {
+      bool has_ind = false;
+      if (shader_has_scratch(shader, &has_ind) && has_ind)
+         folded |= expand_small_readonly_scratch_loads(shader, impl, &bcsel_exp);
+   }
+
    bool indirect = false;
    if (!shader_has_scratch(shader, &indirect)) {
       shader->scratch_size = 0;
       if (log_stats) {
          fprintf(stderr,
-                 "[rt-scratch] %s extent=%u->0 folded=%u fail=empty_after_fold\n",
-                 sname, scratch_in_B, folded_bcsel);
+                 "[rt-scratch] %s extent=%u->0 folded=%u bcsel_exp=%u "
+                 "fail=empty_after_fold\n",
+                 sname, scratch_in_B, folded_bcsel, bcsel_exp);
       }
       return folded;
    }
@@ -2251,10 +2942,12 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
          unsigned cld, cst, dld, dst, cvst;
          count_scratch_ldst(shader, &cld, &cst, &dld, &dst, &cvst);
          fprintf(stderr,
-                 "[rt-scratch] %s extent=%u->%u folded=%u full_lower=1 "
-                 "res_c=%u/%u res_d=%u/%u const_val_st=%u const_B=%u fail=none\n",
+                 "[rt-scratch] %s extent=%u->%u folded=%u bcsel_exp=%u "
+                 "full_lower=1 res_c=%u/%u res_d=%u/%u const_val_st=%u "
+                 "const_B=%u fail=none\n",
                  sname, scratch_in_B, shader->scratch_size, folded_bcsel,
-                 cld, cst, dld, dst, cvst, shader->constant_data_size);
+                 bcsel_exp, cld, cst, dld, dst, cvst,
+                 shader->constant_data_size);
       }
       return true;
    }
@@ -2364,13 +3057,15 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
          if (fail_off_s.def)
             format_nir_offset_expr(fail_off_s, fail_expr, sizeof(fail_expr), 3);
          fprintf(stderr,
-                 "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
+                 "[rt-scratch] %s extent=%u->%u folded=%u bcsel_exp=%u "
+                 "pre_c=%u/%u pre_d=%u/%u "
                  "strided=%u interval=%u words=%u tainted=all promoted=0 "
                  "const_val_st=%u const_B=%u fail=%s%s%s\n",
                  sname, scratch_in_B, shader->scratch_size, folded_bcsel,
-                 pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
-                 interval_tainted, num_words, cvst, shader->constant_data_size,
-                 first_fail, fail_expr[0] ? " expr=" : "", fail_expr);
+                 bcsel_exp, pre_c_ld, pre_c_st, pre_d_ld, pre_d_st,
+                 strided_tainted, interval_tainted, num_words, cvst,
+                 shader->constant_data_size, first_fail,
+                 fail_expr[0] ? " expr=" : "", fail_expr);
       }
       ralloc_free(mem_ctx);
       return folded;
@@ -2398,14 +3093,15 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
          unsigned cld, cst, dld, dst, cvst;
          count_scratch_ldst(shader, &cld, &cst, &dld, &dst, &cvst);
          fprintf(stderr,
-                 "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
+                 "[rt-scratch] %s extent=%u->%u folded=%u bcsel_exp=%u "
+                 "pre_c=%u/%u pre_d=%u/%u "
                  "strided=%u interval=%u words=%u static=%u tainted=%u promoted=0 "
                  "res_c=%u/%u res_d=%u/%u const_val_st=%u const_B=%u "
                  "fail=no_promotable_words\n",
                  sname, scratch_in_B, shader->scratch_size, folded_bcsel,
-                 pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
-                 interval_tainted, num_words, static_words, tainted_words,
-                 pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, cvst,
+                 bcsel_exp, pre_c_ld, pre_c_st, pre_d_ld, pre_d_st,
+                 strided_tainted, interval_tainted, num_words, static_words,
+                 tainted_words, pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, cvst,
                  shader->constant_data_size);
       }
       ralloc_free(mem_ctx);
@@ -2546,14 +3242,15 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
       count_scratch_ldst(shader, &post_c_ld, &post_c_st, &post_d_ld,
                          &post_d_st, &post_cvst);
       fprintf(stderr,
-              "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
+              "[rt-scratch] %s extent=%u->%u folded=%u bcsel_exp=%u "
+              "pre_c=%u/%u pre_d=%u/%u "
               "strided=%u interval=%u words=%u static=%u tainted=%u promoted=%u "
               "res_c=%u/%u res_d=%u/%u const_val_st=%u const_B=%u fail=%s\n",
               sname, scratch_in_B, shader->scratch_size, folded_bcsel,
-              pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
-              interval_tainted, num_words, static_words, tainted_words,
-              promoted_words, post_c_ld, post_c_st, post_d_ld, post_d_st,
-              post_cvst, shader->constant_data_size, first_fail);
+              bcsel_exp, pre_c_ld, pre_c_st, pre_d_ld, pre_d_st,
+              strided_tainted, interval_tainted, num_words, static_words,
+              tainted_words, promoted_words, post_c_ld, post_c_st, post_d_ld,
+              post_d_st, post_cvst, shader->constant_data_size, first_fail);
    }
 
    return true;

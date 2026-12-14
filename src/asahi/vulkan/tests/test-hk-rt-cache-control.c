@@ -1647,6 +1647,197 @@ test_rt_large_constants_megakernel(void)
         "library cache round-trip");
 }
 
+static nir_shader *
+build_rt_runtime_small_array_stage(mesa_shader_stage stage, bool do_trace,
+                                   uint64_t out_addr)
+{
+   const nir_shader_compiler_options *nir_options =
+      hk_get_nir_options(&pdev.vk, stage, &dev.vk.robustness_state);
+   nir_builder b = nir_builder_init_simple_shader(stage, nir_options,
+                                                  "rt_runtime_small_arr");
+   const struct glsl_type *arr_type =
+      glsl_array_type(glsl_uint_type(), 4, 4);
+   nir_variable *arr_var =
+      nir_local_variable_create(b.impl, arr_type, "runtime4");
+   nir_deref_instr *arr = nir_build_deref_var(&b, arr_var);
+
+   nir_def *lid = nir_load_ray_launch_id(&b);
+   nir_def *base_v = nir_channel(&b, lid, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_store_deref(&b, nir_build_deref_array_imm(&b, arr, i),
+                      nir_iadd_imm(&b, base_v, (i + 1u) * 17u), 0x1);
+   }
+   nir_def *idx = nir_iand_imm(&b, nir_channel(&b, lid, 1), 3);
+   nir_def *val = nir_load_deref(&b, nir_build_deref_array(&b, arr, idx));
+
+   if (do_trace) {
+      nir_variable *payload = nir_variable_create(
+         b.shader, nir_var_shader_call_data_out, glsl_uint_type(), "payload");
+      nir_deref_instr *p_deref = nir_build_deref_var(&b, payload);
+      nir_store_deref(&b, p_deref, val, 0x1);
+      nir_trace_ray(&b, nir_imm_int64(&b, 0x100000000ull),
+                    nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                    nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                    nir_imm_int(&b, 0), nir_imm_vec3(&b, 0.f, 0.f, 0.f),
+                    nir_imm_float(&b, 0.001f),
+                    nir_imm_vec3(&b, 0.f, 0.f, 1.f), nir_imm_float(&b, 100.f),
+                    &p_deref->def);
+      val = nir_iadd(&b, val, nir_load_deref(&b, p_deref));
+   } else {
+      nir_variable *in_p = nir_variable_create(
+         b.shader, nir_var_shader_call_data_in, glsl_uint_type(), "in_payload");
+      nir_deref_instr *in_deref = nir_build_deref_var(&b, in_p);
+      nir_store_deref(&b, in_deref,
+                      nir_iadd(&b, val, nir_load_deref(&b, in_deref)), 0x1);
+   }
+
+   nir_store_global(&b, val, nir_imm_int64(&b, out_addr), .write_mask = 0x1,
+                    .align_mul = 4);
+   nir_validate_shader(b.shader, "build_rt_runtime_small_array_stage");
+   return b.shader;
+}
+
+static void
+test_rt_small_readonly_array_bcsel(void)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const bool saved_m5_as = dev.m5_native_as;
+   const struct hk_m5_rt saved_m5_rt = dev.m5_rt;
+   dev.dev.chip = AGX_CHIP_G17C;
+   dev.m5_native_as = true;
+   dev.m5_rt = (struct hk_m5_rt){
+      .enabled = true,
+      .layout = {.cliques = HK_M5_RT_SHIPPED_CLIQUES, .depth = 232, .levels = 1,
+                 .user_B = 0, .driver_B = HK_M5_RT_S10_STRIDE_B},
+   };
+
+   nir_shader *rgen_nir =
+      build_rt_runtime_small_array_stage(MESA_SHADER_RAYGEN, true,
+                                         0x310000000ull);
+   nir_shader *chit_nir =
+      build_rt_runtime_small_array_stage(MESA_SHADER_CLOSEST_HIT, false,
+                                         0x310000010ull);
+
+   VkPipelineShaderStageCreateInfo stages[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+         .pName = "main",
+         .pNext = &(VkPipelineShaderStageNirCreateInfoMESA){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+            .nir = rgen_nir,
+         },
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+         .pName = "main",
+         .pNext = &(VkPipelineShaderStageNirCreateInfoMESA){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+            .nir = chit_nir,
+         },
+      },
+   };
+   VkRayTracingShaderGroupCreateInfoKHR groups[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+         .generalShader = 0,
+         .closestHitShader = VK_SHADER_UNUSED_KHR,
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+         .generalShader = VK_SHADER_UNUSED_KHR,
+         .closestHitShader = 1,
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      },
+   };
+
+   struct vk_pipeline_cache_create_info pc_ci = {.force_enable = true};
+   struct vk_pipeline_cache *pc = vk_pipeline_cache_create(&dev.vk, &pc_ci, NULL);
+   CHECK(pc != NULL);
+   VkPipelineCache pch = vk_pipeline_cache_to_handle(pc);
+
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   ci.stageCount = ARRAY_SIZE(stages);
+   ci.pStages = stages;
+   ci.groupCount = ARRAY_SIZE(groups);
+   ci.pGroups = groups;
+   ci.maxPipelineRayRecursionDepth = 1;
+
+   /* 1. Default HK_M5_RT_SMALL_ARRAY_BCSEL=1 eliminates all scratch from both
+    * stages (0 load_scratch/store_scratch, scratch_size == 0) and populates
+    * the pipeline cache. */
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   VkPipeline p = VK_NULL_HANDLE;
+   capture_last_nir = true;
+   CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+   capture_last_nir = false;
+   CHECK(captured_nir != NULL);
+   CHECK(captured_nir->scratch_size == 0);
+   CHECK(rt(p)->stages[0]->bcsel_exp == 1);
+   CHECK(rt(p)->stages[1]->bcsel_exp == 1);
+   unsigned scratch_ops = 0;
+   nir_foreach_function_impl(impl, captured_nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scratch ||
+                intr->intrinsic == nir_intrinsic_store_scratch)
+               scratch_ops++;
+         }
+      }
+   }
+   CHECK(scratch_ops == 0);
+   ralloc_free(captured_nir);
+   captured_nir = NULL;
+   destroy(p);
+
+   /* 2. Switching to HK_M5_RT_SMALL_ARRAY_BCSEL=0 MUST miss the cache (distinct
+    * cache key) and keep the dynamic scratch arrays. */
+   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+   VkRayTracingPipelineCreateInfoKHR fail_ci = ci;
+   fail_ci.flags = FAIL;
+   CHECK(create(pch, &fail_ci, &p) == VK_PIPELINE_COMPILE_REQUIRED);
+
+   capture_last_nir = true;
+   CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+   capture_last_nir = false;
+   CHECK(captured_nir != NULL);
+   CHECK(captured_nir->scratch_size >= 32);
+   CHECK(rt(p)->stages[0]->bcsel_exp == 0);
+   CHECK(rt(p)->stages[1]->bcsel_exp == 0);
+   ralloc_free(captured_nir);
+   captured_nir = NULL;
+   destroy(p);
+
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+
+   /* 3. Verify cache-key isolation on the cache-supported default chip (G17P):
+    * HK_M5_RT_SMALL_ARRAY_BCSEL=1 hits on FAIL, while =0 must miss. */
+   dev.dev.chip = saved_chip;
+   dev.m5_native_as = saved_m5_as;
+   dev.m5_rt = saved_m5_rt;
+   CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+   destroy(p);
+   CHECK(create(pch, &fail_ci, &p) == VK_SUCCESS);
+   destroy(p);
+   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+   CHECK(create(pch, &fail_ci, &p) == VK_PIPELINE_COMPILE_REQUIRED);
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+
+   vk_pipeline_cache_destroy(pc, NULL);
+   ralloc_free(rgen_nir);
+   ralloc_free(chit_nir);
+   puts("PASS: RT stage small read-only-dynamic array bcsel lowering and cache key");
+}
+
 int
 main(void)
 {
@@ -2188,6 +2379,7 @@ main(void)
                                 ARRAY_SIZE(groups));
       test_g18g_rt_stack_replay_materialize();
       test_rt_large_constants_megakernel();
+      test_rt_small_readonly_array_bcsel();
 
       for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
          vk_common_DestroyShaderModule(device, mods[i], NULL);

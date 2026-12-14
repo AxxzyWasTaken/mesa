@@ -3818,6 +3818,21 @@ hk_compile_ray_tracing_stages(
                   glsl_get_natural_size_align_bytes, 32);
       }
 
+      /* Lower small read-only-dynamic runtime temp arrays (<= 4 elements,
+       * <= 64 B, 0 dynamic stores) to bcsel ladders before explicit-type
+       * lowering claims them as thread-private scratch slots, matching
+       * agx_preprocess_nir()'s small-array lowering for compute/graphics. */
+      unsigned stage_bcsel_exp = 0;
+      if (hk_m5_rt_small_array_bcsel_enabled() &&
+          hk_nir_lower_small_readonly_temp_arrays(nir, &stage_bcsel_exp)) {
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp,
+                  NULL);
+      }
+
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
                nir_var_function_temp | nir_var_shader_call_data_in |
                   nir_var_ray_hit_attrib,
@@ -3862,6 +3877,7 @@ hk_compile_ray_tracing_stages(
          ralloc_free(nir);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
+      pipeline->stages[i]->bcsel_exp = stage_bcsel_exp;
    }
 
    if (!create_info->pLibraryInfo)
@@ -4530,18 +4546,25 @@ hk_compile_rt_kernel(
       }
       const bool log_scratch_stats = debug_get_option_hk_m5_rt_scratch_stats();
       const uint32_t pre_scratch = b->shader->scratch_size;
+      uint32_t stage_bcsel_exp = 0;
+      if (log_scratch_stats) {
+         for (uint32_t si = 0; si < pipeline->stage_count; ++si)
+            if (pipeline->stages[si])
+               stage_bcsel_exp += pipeline->stages[si]->bcsel_exp;
+      }
       if (!indirect) {
          NIR_PASS(_, b->shader, nir_lower_scratch_to_var);
          hk_rt_optimize_nir(b->shader);
          if (log_scratch_stats &&
-             (pre_scratch > 0 || b->shader->constant_data_size > 0)) {
+             (pre_scratch > 0 || b->shader->constant_data_size > 0 ||
+              stage_bcsel_exp > 0)) {
             fprintf(stderr,
                     "[rt-scratch-pipe] %s path=all_const cont=%u global=%u "
-                    "depth=%u extent=%u->%u const_B=%u\n",
+                    "depth=%u extent=%u->%u const_B=%u bcsel_exp=%u\n",
                     b->shader->info.name ? b->shader->info.name : "rt",
                     compiler.continuation, compiler.global_stack,
                     compiler.max_depth, pre_scratch, b->shader->scratch_size,
-                    b->shader->constant_data_size);
+                    b->shader->constant_data_size, stage_bcsel_exp);
          }
       } else if (!compiler.continuation &&
                  debug_get_option_hk_m5_rt_partial_scratch_promo()) {
@@ -4550,11 +4573,11 @@ hk_compile_rt_kernel(
       } else if (log_scratch_stats) {
          fprintf(stderr,
                  "[rt-scratch-pipe] %s path=skipped cont=%u global=%u "
-                 "depth=%u extent=%u const_B=%u\n",
+                 "depth=%u extent=%u const_B=%u bcsel_exp=%u\n",
                  b->shader->info.name ? b->shader->info.name : "rt",
                  compiler.continuation, compiler.global_stack,
                  compiler.max_depth, pre_scratch,
-                 b->shader->constant_data_size);
+                 b->shader->constant_data_size, stage_bcsel_exp);
       }
    }
 
@@ -4941,6 +4964,10 @@ hk_rt_cache_key(struct hk_device *dev, const uint8_t *binary_key,
    const uint8_t rt_large_constants =
       debug_get_option_hk_m5_rt_large_constants() ? 1 : 0;
    _mesa_blake3_update(&hash, &rt_large_constants, sizeof(rt_large_constants));
+   const uint8_t rt_small_array_bcsel =
+      hk_m5_rt_small_array_bcsel_enabled() ? 1 : 0;
+   _mesa_blake3_update(&hash, &rt_small_array_bcsel,
+                       sizeof(rt_small_array_bcsel));
    _mesa_blake3_final(&hash, key);
 }
 
