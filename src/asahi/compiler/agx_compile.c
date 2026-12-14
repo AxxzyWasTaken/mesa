@@ -25347,25 +25347,28 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
 
    /* Gated NIR pressure-reduction trials on AGX3B:
-    * 1) agx_nir_opt_sink_to_lca: zero-extra-instruction pure-ALU and uniform
-    *    constant-load sinking to the dominance LCA of uses (same or shallower
-    *    loop depth) on spilling or high-GPR shaders.
+    * 1) agx_nir_opt_sink_to_lca: zero-extra-instruction pure-ALU, uniform
+    *    constant-load, and side-effect-safe explicit-LOD txf/txl sinking to
+    *    the dominance LCA of uses (same or enclosing loop for ALU/constants;
+    *    exact same innermost loop for textures) across hot (>= 96-half) blocks
+    *    on spilling or non-max-occupancy (> 104 halves) shaders.
     * 2) agx_nir_opt_hoist_fanin_alu: pure fan-in ALU hoisting on spilling or
-    *    high-GPR shaders.
+    *    high-GPR (>= 152 halves) shaders.
+    * 3) agx_nir_opt_sink_past_loops_ex(..., aggressive=true): recursive
+    *    dom-tree loop sinking (txf/txl + sysvals + Pass B/C remat) on
+    *    spilling or non-max-occupancy (> 104 halves) AGX3B compute/fragment
+    *    shaders with loops.
     * When spilling, accept on strict spill/scratch reduction without
     * regressing occupancy or scoreboard bounds. When non-spilling, accept
-    * only when occupancy strictly lifts (or for zero-cost LCA sinking, when
-    * nr_gprs drops at <= instrs/loads/carriers) with zero spills/scratch. */
+    * only when occupancy strictly lifts (or when nr_gprs strictly drops at
+    * <= instrs/native/loads/carriers/cf_drains) with zero spills/scratch. */
    nir_shader *lca_nir = NULL;
    nir_shader *hoist_nir = NULL;
+   nir_shader *sink_loop_nir = NULL;
    if (agx3b_main && impl->function->is_entrypoint) {
-      bool (*const passes[2])(nir_shader *) = {
-         agx_nir_opt_sink_to_lca,
-         agx_nir_opt_hoist_fanin_alu,
-      };
-      nir_shader **owned[2] = {&lca_nir, &hoist_nir};
+      nir_shader **owned[3] = {&lca_nir, &hoist_nir, &sink_loop_nir};
 
-      for (unsigned pi = 0; pi < 2; ++pi) {
+      for (unsigned pi = 0; pi < 3; ++pi) {
          const bool is_spilling =
             agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0;
          const unsigned cur_threads =
@@ -25373,12 +25376,38 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
                : max_threads;
          const bool high_gpr_occ =
-            !is_spilling && out->nr_gprs >= 152 && cur_threads < max_threads;
+            !is_spilling && out->nr_gprs > 104 && cur_threads < max_threads;
          if (!is_spilling && !high_gpr_occ)
             continue;
 
+         if (pi == 0) {
+            if (impl->num_blocks < 3)
+               continue;
+         } else if (pi == 1) {
+            if (!is_spilling && out->nr_gprs < 152)
+               continue;
+         } else {
+            if (!(m5_compute || m5_fragment) || !agx_nir_has_loop(nir))
+               continue;
+         }
+
          nir_shader *cand_nir = nir_shader_clone(NULL, nir);
-         if (!cand_nir || !passes[pi](cand_nir)) {
+         if (!cand_nir)
+            continue;
+         cand_nir->options = nir->options;
+
+         bool changed = false;
+         if (pi == 0) {
+            changed = agx_nir_opt_sink_to_lca(cand_nir);
+         } else if (pi == 1) {
+            changed = agx_nir_opt_hoist_fanin_alu(cand_nir);
+         } else {
+            changed = agx_nir_opt_sink_past_loops_ex(
+               cand_nir, key->dev.encoding, true);
+            if (changed)
+               nir_opt_dce(cand_nir);
+         }
+         if (!changed) {
             ralloc_free(cand_nir);
             continue;
          }
@@ -25442,9 +25471,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool take = false;
          if (ok &&
              (!m5_fragment ||
-              info.stats.texture_operations == out->stats.texture_operations)) {
+              info.stats.texture_operations == out->stats.texture_operations) &&
+             info.stats.texture_operations <= out->stats.texture_operations) {
             if (is_spilling) {
-               take = agx_m5_sampled_sched_better(out, &info);
+               take = agx_m5_sampled_sched_better(out, &info) &&
+                      info.stats.carriers <= out->stats.carriers + 2u;
             } else {
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
@@ -25460,13 +25491,14 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
                const unsigned native_slack = MAX2(8u, out->stats.native / 32);
                if (cand_clean && ssbo_ok &&
-                   info.stats.cf_drains <= out->stats.cf_drains) {
+                   info.stats.cf_drains <= out->stats.cf_drains &&
+                   info.stats.loop_cf_drains <= out->stats.loop_cf_drains) {
                   if (cand_threads > cur_threads &&
                       info.stats.instrs <= out->stats.instrs + air_slack &&
                       info.stats.native <= out->stats.native + native_slack &&
                       info.stats.carriers <= out->stats.carriers + 2u) {
                      take = true;
-                  } else if (pi == 0 && info.nr_gprs < out->nr_gprs &&
+                  } else if (pi != 1 && info.nr_gprs < out->nr_gprs &&
                              info.stats.instrs <= out->stats.instrs &&
                              info.stats.native <= out->stats.native &&
                              info.stats.carriers <= out->stats.carriers) {
@@ -25776,6 +25808,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          break;
    }
 
+   ralloc_free(sink_loop_nir);
    ralloc_free(hoist_nir);
    ralloc_free(lca_nir);
    return true;
