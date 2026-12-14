@@ -2489,7 +2489,8 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
    uint16_t bank_waited = 0;
    const bool reuse = group && group->reuse;
    if (reuse) {
-      if (!m5 || !stage_coordinates || !banks || !plain_bank)
+      if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
+          !stage_coordinates || !banks || !plain_bank)
          return false;
       staging_coord = group->coord;
       /* Other sources and destination hazards still belong to this fetch;
@@ -5415,6 +5416,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
        * AGX IR source. Ordinary dimensions retain their existing last-use
        * mapping. */
       .coord_kill = keep_xy ? false
+                      : reuse_xy ? true
                       : published ? publication_last
                       : cube ? true
                          : native_staged_coords
@@ -15724,8 +15726,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
    /* Traversal also writes fixed staging words outside the bank allocator. */
    const bool use_stage_cache =
-      enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
-      !ctx->is_preamble && !has_ray_traversal &&
+      (enc == AGX_ISA_ENCODING_AGX3B ||
+       (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
+      !ctx->is_preamble && !has_ray_traversal && !resource_count &&
       (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE);
 
    agx_foreach_block(ctx, block) {
@@ -16993,12 +16996,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      break;
                   }
                }
-               if (I->op == AGX_OPCODE_TEXTURE_LOAD && !open_pixel_fetch &&
-                   !separate_write_coords &&
+               if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                    I->op == AGX_OPCODE_IMAGE_LOAD) && !open_pixel_fetch &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
+                  const bool same_op_only =
+                     image_writes_left != 0 &&
+                     !(enc == AGX_ISA_ENCODING_AGX3B &&
+                       g17p_storage_image_protocol);
                   next_cached_fetch = agx3_m5_next_fetch_xy(
                      block, I,
-                     ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open);
+                     ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open,
+                     same_op_only);
                }
                fetch_group.keep = next_cached_fetch != NULL;
                fetch_group.reserved_halves = stage_cache_halves;
@@ -17461,8 +17469,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      if (m5_banked_2d_grad && !next_reuse_grad)
                         next_sample = NULL;
                   } else if (relocatable_coordinates) {
-                     next_sample = agx3_m5_next_sample_xy(block, I,
-                                                          allow_interleaved);
+                     next_sample = agx3_m5_next_sample_xy(
+                        block, I, allow_interleaved,
+                        enc == AGX_ISA_ENCODING_AGX3C);
                   }
                   if (next_sample) {
                      for (unsigned ci = 0; ci < ARRAY_SIZE(stage_cache); ++ci) {
