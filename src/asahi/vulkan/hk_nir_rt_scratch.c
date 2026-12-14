@@ -2160,11 +2160,29 @@ shader_has_scratch(nir_shader *shader, bool *out_indirect)
    return any;
 }
 
+static bool
+store_scratch_val_is_const(const nir_intrinsic_instr *intr)
+{
+   const unsigned wmask = nir_intrinsic_write_mask(intr);
+   if (wmask == 0)
+      return false;
+   u_foreach_bit(c, wmask) {
+      if (c >= intr->src[0].ssa->num_components)
+         break;
+      if (!nir_scalar_is_const(nir_scalar_resolved(intr->src[0].ssa, c)))
+         return false;
+   }
+   return true;
+}
+
 static void
 count_scratch_ldst(nir_shader *shader, unsigned *const_ld, unsigned *const_st,
-                   unsigned *dyn_ld, unsigned *dyn_st)
+                   unsigned *dyn_ld, unsigned *dyn_st,
+                   unsigned *const_val_st)
 {
    *const_ld = *const_st = *dyn_ld = *dyn_st = 0;
+   if (const_val_st)
+      *const_val_st = 0;
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -2181,6 +2199,8 @@ count_scratch_ldst(nir_shader *shader, unsigned *const_ld, unsigned *const_st,
                   (*const_st)++;
                else
                   (*dyn_st)++;
+               if (const_val_st && store_scratch_val_is_const(intr))
+                  (*const_val_st)++;
             }
          }
       }
@@ -2228,13 +2248,13 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
    if (!indirect) {
       NIR_PASS(_, shader, nir_lower_scratch_to_var);
       if (log_stats) {
-         unsigned cld, cst, dld, dst;
-         count_scratch_ldst(shader, &cld, &cst, &dld, &dst);
+         unsigned cld, cst, dld, dst, cvst;
+         count_scratch_ldst(shader, &cld, &cst, &dld, &dst, &cvst);
          fprintf(stderr,
                  "[rt-scratch] %s extent=%u->%u folded=%u full_lower=1 "
-                 "res_c=%u/%u res_d=%u/%u fail=none\n",
+                 "res_c=%u/%u res_d=%u/%u const_val_st=%u const_B=%u fail=none\n",
                  sname, scratch_in_B, shader->scratch_size, folded_bcsel,
-                 cld, cst, dld, dst);
+                 cld, cst, dld, dst, cvst, shader->constant_data_size);
       }
       return true;
    }
@@ -2338,16 +2358,19 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
 
    if (fail_closed) {
       if (log_stats) {
+         unsigned cld, cst, dld, dst, cvst;
+         count_scratch_ldst(shader, &cld, &cst, &dld, &dst, &cvst);
          char fail_expr[256] = "";
          if (fail_off_s.def)
             format_nir_offset_expr(fail_off_s, fail_expr, sizeof(fail_expr), 3);
          fprintf(stderr,
                  "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
-                 "strided=%u interval=%u words=%u tainted=all promoted=0 fail=%s%s%s\n",
+                 "strided=%u interval=%u words=%u tainted=all promoted=0 "
+                 "const_val_st=%u const_B=%u fail=%s%s%s\n",
                  sname, scratch_in_B, shader->scratch_size, folded_bcsel,
                  pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
-                 interval_tainted, num_words, first_fail,
-                 fail_expr[0] ? " expr=" : "", fail_expr);
+                 interval_tainted, num_words, cvst, shader->constant_data_size,
+                 first_fail, fail_expr[0] ? " expr=" : "", fail_expr);
       }
       ralloc_free(mem_ctx);
       return folded;
@@ -2372,14 +2395,18 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
 
    if (!any_promotable) {
       if (log_stats) {
+         unsigned cld, cst, dld, dst, cvst;
+         count_scratch_ldst(shader, &cld, &cst, &dld, &dst, &cvst);
          fprintf(stderr,
                  "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
                  "strided=%u interval=%u words=%u static=%u tainted=%u promoted=0 "
-                 "res_c=%u/%u res_d=%u/%u fail=no_promotable_words\n",
+                 "res_c=%u/%u res_d=%u/%u const_val_st=%u const_B=%u "
+                 "fail=no_promotable_words\n",
                  sname, scratch_in_B, shader->scratch_size, folded_bcsel,
                  pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
                  interval_tainted, num_words, static_words, tainted_words,
-                 pre_c_ld, pre_c_st, pre_d_ld, pre_d_st);
+                 pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, cvst,
+                 shader->constant_data_size);
       }
       ralloc_free(mem_ctx);
       return folded;
@@ -2515,17 +2542,18 @@ hk_nir_promote_disjoint_scratch(nir_shader *shader)
       shader->scratch_size = 0;
 
    if (log_stats) {
-      unsigned post_c_ld, post_c_st, post_d_ld, post_d_st;
-      count_scratch_ldst(shader, &post_c_ld, &post_c_st, &post_d_ld, &post_d_st);
+      unsigned post_c_ld, post_c_st, post_d_ld, post_d_st, post_cvst;
+      count_scratch_ldst(shader, &post_c_ld, &post_c_st, &post_d_ld,
+                         &post_d_st, &post_cvst);
       fprintf(stderr,
               "[rt-scratch] %s extent=%u->%u folded=%u pre_c=%u/%u pre_d=%u/%u "
               "strided=%u interval=%u words=%u static=%u tainted=%u promoted=%u "
-              "res_c=%u/%u res_d=%u/%u fail=%s\n",
+              "res_c=%u/%u res_d=%u/%u const_val_st=%u const_B=%u fail=%s\n",
               sname, scratch_in_B, shader->scratch_size, folded_bcsel,
               pre_c_ld, pre_c_st, pre_d_ld, pre_d_st, strided_tainted,
               interval_tainted, num_words, static_words, tainted_words,
               promoted_words, post_c_ld, post_c_st, post_d_ld, post_d_st,
-              first_fail);
+              post_cvst, shader->constant_data_size, first_fail);
    }
 
    return true;

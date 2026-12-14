@@ -348,6 +348,11 @@ struct hk_rt_callable_context {
 /* A callable return record precedes the callee's scratch frame. */
 #define HK_RT_CALLABLE_RETURN_SIZE 32
 
+struct hk_rt_const_slice {
+   uint32_t offset;
+   uint32_t size;
+};
+
 struct hk_rt_compiler {
    struct hk_ray_tracing_pipeline *pipeline;
    VkPipelineCreateFlags2KHR flags;
@@ -358,6 +363,7 @@ struct hk_rt_compiler {
    bool callable_dispatch;
    bool has_hit_object_frame;
    bool global_stack;
+   bool const_data_oom;
 
    struct hk_rt_shader_state state;
    nir_variable *native_query;
@@ -373,6 +379,10 @@ struct hk_rt_compiler {
    struct hk_rt_callable_context **callable_contexts;
    /* Megakernel variables backed by a descriptor binding (hk_rt_binding_var). */
    struct set *binding_vars;
+   /* Per-stage constant_data base offsets (stored as offset + 1) and merged
+    * slices for content deduplication across stages and split parts. */
+   struct hash_table *stage_const_offsets;
+   struct util_dynarray const_slices;
    uint32_t max_depth;
 
    /* Continuation mode (hk_rt_cont_split): every stage is called at depth 0
@@ -523,6 +533,66 @@ hk_rt_binding_var(struct hk_rt_compiler *compiler, const nir_variable *var)
    return NULL;
 }
 
+/* Append a stage's constant_data blob into the megakernel's constant_data with
+ * 16-byte alignment, deduplicating both per stage pointer (same stage inlined
+ * across depths) and by identical byte slice (continuation/callable parts or
+ * distinct stages sharing a lookup table). */
+static uint32_t
+hk_rt_merge_stage_constants(nir_shader *megakernel,
+                            struct hk_rt_compiler *compiler,
+                            nir_shader *stage)
+{
+   if (!stage->constant_data_size || !stage->constant_data)
+      return 0;
+
+   struct hash_entry *entry =
+      _mesa_hash_table_search(compiler->stage_const_offsets, stage);
+   if (entry)
+      return (uint32_t)((uintptr_t)entry->data - 1u);
+
+   util_dynarray_foreach(&compiler->const_slices, struct hk_rt_const_slice, s) {
+      if (s->size == stage->constant_data_size &&
+          memcmp((const uint8_t *)megakernel->constant_data + s->offset,
+                 stage->constant_data, s->size) == 0) {
+         _mesa_hash_table_insert(compiler->stage_const_offsets, stage,
+                                 (void *)(uintptr_t)(s->offset + 1u));
+         return s->offset;
+      }
+   }
+
+   const uint32_t old_size = megakernel->constant_data_size;
+   const uint32_t max_size = (uint32_t)INT32_MAX - HK_MIN_UBO_ALIGNMENT;
+   if (old_size > max_size - 15u) {
+      compiler->const_data_oom = true;
+      return 0;
+   }
+   const uint32_t offset = ALIGN_POT(old_size, 16u);
+   if (stage->constant_data_size > max_size - offset) {
+      compiler->const_data_oom = true;
+      return 0;
+   }
+   const uint32_t new_size = offset + stage->constant_data_size;
+   void *new_data = rerzalloc_size(megakernel, megakernel->constant_data,
+                                   old_size, new_size);
+   if (!new_data) {
+      compiler->const_data_oom = true;
+      return 0;
+   }
+   memcpy((uint8_t *)new_data + offset, stage->constant_data,
+          stage->constant_data_size);
+   megakernel->constant_data = new_data;
+   megakernel->constant_data_size = new_size;
+
+   struct hk_rt_const_slice slice = {
+      .offset = offset,
+      .size = stage->constant_data_size,
+   };
+   util_dynarray_append(&compiler->const_slices, slice);
+   _mesa_hash_table_insert(compiler->stage_const_offsets, stage,
+                           (void *)(uintptr_t)(offset + 1u));
+   return offset;
+}
+
 static void
 hk_call_ray_tracing_stage(nir_builder *b, struct hk_rt_compiler *compiler,
                           nir_shader *stage, bool trace_call)
@@ -552,9 +622,27 @@ hk_call_ray_tracing_stage(nir_builder *b, struct hk_rt_compiler *compiler,
                                                         stage_entrypoint);
 
       struct hash_table *var_remap = _mesa_pointer_hash_table_create(NULL);
+      bool merged_constants = false;
+      uint32_t const_offset = 0;
 
       nir_foreach_block (block, copy) {
          nir_foreach_instr_safe (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_constant &&
+                   stage->constant_data_size > 0) {
+                  if (!merged_constants) {
+                     const_offset =
+                        hk_rt_merge_stage_constants(b->shader, compiler, stage);
+                     merged_constants = true;
+                  }
+                  if (!compiler->const_data_oom && const_offset > 0) {
+                     nir_intrinsic_set_base(
+                        intr, nir_intrinsic_base(intr) + (int)const_offset);
+                  }
+               }
+               continue;
+            }
             if (instr->type != nir_instr_type_deref)
                continue;
 
@@ -3563,6 +3651,8 @@ hk_park_ray_query_vars(nir_shader *nir, bool park)
 
 DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_partial_scratch_promo,
                            "HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)
+DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_large_constants,
+                           "HK_M5_RT_LARGE_CONSTANTS", true)
 DEBUG_GET_ONCE_BOOL_OPTION(hk_m5_rt_scratch_stats,
                            "HK_M5_RT_SCRATCH_STATS", false)
 
@@ -3693,6 +3783,8 @@ hk_compile_ray_tracing_stages(
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
 
       /* nir_lower_vars_to_ssa promotes most locals to SSA but leaves their
        * declarations behind, and nir_lower_vars_to_explicit_types below
@@ -3715,6 +3807,16 @@ hk_compile_ray_tracing_stages(
          nir->scratch_size = HK_RAY_HIT_ATTRIBS_SIZE;
 
       hk_park_ray_query_vars(nir, true);
+
+      /* Move read-only constant lookup tables (> 32 B) out of per-thread
+       * scratch into nir->constant_data before explicit-type lowering claims
+       * them as scratch slots, matching ordinary compute shaders in
+       * hk_preprocess_nir_internal().  hk_call_ray_tracing_stage() merges each
+       * stage's constant_data into the megakernel and rebases load_constant. */
+      if (debug_get_option_hk_m5_rt_large_constants()) {
+         NIR_PASS(_, nir, nir_opt_large_constants,
+                  glsl_get_natural_size_align_bytes, 32);
+      }
 
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
                nir_var_function_temp | nir_var_shader_call_data_in |
@@ -4162,6 +4264,8 @@ hk_compile_rt_kernel(
    compiler.callable_contexts = rzalloc_array(b->shader,
       struct hk_rt_callable_context *, compiler.max_depth + 1);
    compiler.binding_vars = _mesa_pointer_set_create(b->shader);
+   compiler.stage_const_offsets = _mesa_pointer_hash_table_create(b->shader);
+   util_dynarray_init(&compiler.const_slices, b->shader);
 
    /* Deeper pipelines run as continuations unless a ray query or hit object
     * lives across a call; those keep the inlined megakernel.  Software M5
@@ -4301,6 +4405,11 @@ hk_compile_rt_kernel(
    nir_shader_instructions_pass(b->shader, hk_lower_ray_tracing_instr,
                                 nir_metadata_none, &compiler);
 
+   if (compiler.const_data_oom) {
+      ralloc_free(b->shader);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    NIR_PASS(_, b->shader, nir_lower_continue_constructs);
    NIR_PASS(_, b->shader, nir_lower_variable_initializers,
             nir_var_function_temp);
@@ -4366,6 +4475,8 @@ hk_compile_rt_kernel(
       _mesa_hash_table_destroy(compiler.function_depths, NULL);
       _mesa_hash_table_destroy(compiler.callable_parts, NULL);
       _mesa_hash_table_destroy(compiler.callable_functions, NULL);
+      _mesa_hash_table_destroy(compiler.stage_const_offsets, NULL);
+      util_dynarray_fini(&compiler.const_slices);
       ralloc_free(b->shader);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "RT pipeline scratch (%u) + stack (%u) exceeds 32-bit limit",
@@ -4422,13 +4533,15 @@ hk_compile_rt_kernel(
       if (!indirect) {
          NIR_PASS(_, b->shader, nir_lower_scratch_to_var);
          hk_rt_optimize_nir(b->shader);
-         if (log_scratch_stats && pre_scratch > 0) {
+         if (log_scratch_stats &&
+             (pre_scratch > 0 || b->shader->constant_data_size > 0)) {
             fprintf(stderr,
                     "[rt-scratch-pipe] %s path=all_const cont=%u global=%u "
-                    "depth=%u extent=%u->%u\n",
+                    "depth=%u extent=%u->%u const_B=%u\n",
                     b->shader->info.name ? b->shader->info.name : "rt",
                     compiler.continuation, compiler.global_stack,
-                    compiler.max_depth, pre_scratch, b->shader->scratch_size);
+                    compiler.max_depth, pre_scratch, b->shader->scratch_size,
+                    b->shader->constant_data_size);
          }
       } else if (!compiler.continuation &&
                  debug_get_option_hk_m5_rt_partial_scratch_promo()) {
@@ -4437,10 +4550,11 @@ hk_compile_rt_kernel(
       } else if (log_scratch_stats) {
          fprintf(stderr,
                  "[rt-scratch-pipe] %s path=skipped cont=%u global=%u "
-                 "depth=%u extent=%u\n",
+                 "depth=%u extent=%u const_B=%u\n",
                  b->shader->info.name ? b->shader->info.name : "rt",
                  compiler.continuation, compiler.global_stack,
-                 compiler.max_depth, pre_scratch);
+                 compiler.max_depth, pre_scratch,
+                 b->shader->constant_data_size);
       }
    }
 
@@ -4449,6 +4563,8 @@ hk_compile_rt_kernel(
    _mesa_hash_table_destroy(compiler.function_depths, NULL);
    _mesa_hash_table_destroy(compiler.callable_parts, NULL);
    _mesa_hash_table_destroy(compiler.callable_functions, NULL);
+   _mesa_hash_table_destroy(compiler.stage_const_offsets, NULL);
+   util_dynarray_fini(&compiler.const_slices);
 
    /* hk_lower_nir() gates hk_nir_lower_ray_queries on `info.ray_queries > 0`
     * (`hk_shader.c:1783`), and info.ray_queries is only ever set by
@@ -4822,6 +4938,9 @@ hk_rt_cache_key(struct hk_device *dev, const uint8_t *binary_key,
                                 sizeof(lib->groups[g].handle.index));
       }
    }
+   const uint8_t rt_large_constants =
+      debug_get_option_hk_m5_rt_large_constants() ? 1 : 0;
+   _mesa_blake3_update(&hash, &rt_large_constants, sizeof(rt_large_constants));
    _mesa_blake3_final(&hash, key);
 }
 

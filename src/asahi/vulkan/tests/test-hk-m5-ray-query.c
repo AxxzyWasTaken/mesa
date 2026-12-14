@@ -3195,6 +3195,87 @@ check_partial_scratch_cycle_hint_and_i16_safety(void)
    return true;
 }
 
+/* Verify hk_nir_promote_disjoint_scratch() preserves shader->constant_data and
+ * nir_intrinsic_load_constant untouched while promoting disjoint static scratch
+ * slots alongside both constant-value and runtime-value residual scratch stores. */
+static bool
+check_partial_scratch_preserves_load_constant(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "rt_const_plus_scratch");
+   const uint32_t lut[16] = {
+      0x11110000u, 0x11110001u, 0x11110002u, 0x11110003u,
+      0x11110004u, 0x11110005u, 0x11110006u, 0x11110007u,
+      0x11110008u, 0x11110009u, 0x1111000au, 0x1111000bu,
+      0x1111000cu, 0x1111000du, 0x1111000eu, 0x1111000fu,
+   };
+   b.shader->constant_data_size = sizeof(lut);
+   b.shader->constant_data = ralloc_memdup(b.shader, lut, sizeof(lut));
+   b.shader->scratch_size = 64;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *idx = nir_iand_imm(&b, nir_channel(&b, gid, 0), 15);
+   nir_def *cval = nir_load_constant(&b, 1, 32, nir_imul_imm(&b, idx, 4),
+                                     .base = 0, .range = sizeof(lut),
+                                     .align_mul = 4);
+
+   /* Disjoint static scratch at offset 0 (promotable to SSA). */
+   nir_store_scratch(&b, cval, nir_imm_int(&b, 0), .align_mul = 4,
+                     .write_mask = 0x1);
+
+   /* Dynamic array at [16..48) with one constant-value store and one runtime
+    * store, plus a dynamic load. */
+   nir_store_scratch(&b, nir_imm_int(&b, 0x42u), nir_imm_int(&b, 16),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_store_scratch(&b, nir_channel(&b, gid, 1), nir_imm_int(&b, 20),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_def *dyn_idx = nir_iand_imm(&b, nir_channel(&b, gid, 2), 3);
+   nir_def *dyn_off = nir_iadd_imm(&b, nir_imul_imm(&b, dyn_idx, 4), 16);
+   nir_def *dval = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+
+   nir_def *sval = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0),
+                                    .align_mul = 4);
+   nir_store_global(&b, nir_iadd(&b, sval, dval),
+                    nir_imm_int64(&b, 0x300000000ull), .align_mul = 4);
+   nir_validate_shader(b.shader, "before_const_plus_scratch");
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after_const_plus_scratch");
+
+   CHECK(b.shader->constant_data_size == sizeof(lut));
+   CHECK(memcmp(b.shader->constant_data, lut, sizeof(lut)) == 0);
+
+   unsigned load_const_cnt = 0, const_ld = 0, const_st = 0, dyn_ld = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_constant) {
+            CHECK(nir_intrinsic_base(intr) == 0);
+            CHECK(nir_intrinsic_range(intr) == sizeof(lut));
+            load_const_cnt++;
+         } else if (intr->intrinsic == nir_intrinsic_load_scratch) {
+            if (nir_src_is_const(intr->src[0]))
+               const_ld++;
+            else
+               dyn_ld++;
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+            if (nir_src_is_const(intr->src[1]))
+               const_st++;
+         }
+      }
+   }
+   CHECK(load_const_cnt == 1);
+   CHECK(const_ld == 0); /* offset 0 promoted to SSA */
+   CHECK(const_st == 2); /* tainted offsets 16 and 20 kept */
+   CHECK(dyn_ld == 1);
+
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -3269,6 +3350,7 @@ main(void)
              check_partial_scratch_conversions_and_signed_clamps() &&
              check_partial_scratch_end_to_end_explicit_io_vec3_array() &&
              check_partial_scratch_cycle_hint_and_i16_safety() &&
+             check_partial_scratch_preserves_load_constant() &&
              check_position_fetch(NULL, false) &&
              check_position_fetch(NULL, true) &&
              check_position_fetch(&hw, false) &&

@@ -22,6 +22,8 @@
 #include "hk_shader.h"
 #include "hk_rt_recursion_spv.h"
 #include "nir.h"
+#include "nir_builder.h"
+#include "asahi/compiler/agx_compile.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_instance.h"
@@ -1316,6 +1318,335 @@ test_g18g_rt_stack_replay_materialize(void)
    puts("PASS: G18G RT simultaneous-use stack launch materialization");
 }
 
+static nir_shader *
+build_rt_const_stage(mesa_shader_stage stage, const uint32_t *lut_vals,
+                     unsigned lut_count, bool do_trace, uint64_t out_addr)
+{
+   const nir_shader_compiler_options *nir_options =
+      hk_get_nir_options(&pdev.vk, stage, &dev.vk.robustness_state);
+   nir_builder b = nir_builder_init_simple_shader(stage, nir_options,
+                                                  "rt_const_stage");
+   const struct glsl_type *arr_type =
+      glsl_array_type(glsl_uint_type(), lut_count, 4);
+   nir_variable *lut = nir_local_variable_create(b.impl, arr_type, "lut");
+   nir_deref_instr *arr = nir_build_deref_var(&b, lut);
+   for (unsigned i = 0; i < lut_count; ++i) {
+      nir_store_deref(&b, nir_build_deref_array_imm(&b, arr, i),
+                      nir_imm_int(&b, lut_vals[i]), 0x1);
+   }
+
+   nir_def *idx;
+   if (stage == MESA_SHADER_RAYGEN) {
+      idx = nir_channel(&b, nir_load_ray_launch_id(&b), 0);
+   } else if (stage == MESA_SHADER_CLOSEST_HIT) {
+      idx = nir_load_primitive_id(&b);
+   } else {
+      idx = nir_channel(&b, nir_load_ray_launch_id(&b), 1);
+   }
+   idx = nir_umod(&b, idx, nir_imm_int(&b, lut_count));
+   nir_def *val = nir_load_deref(&b, nir_build_deref_array(&b, arr, idx));
+
+   if (do_trace) {
+      nir_variable *payload = nir_variable_create(
+         b.shader, nir_var_shader_call_data_out, glsl_uint_type(), "payload");
+      nir_deref_instr *p_deref = nir_build_deref_var(&b, payload);
+      nir_store_deref(&b, p_deref, val, 0x1);
+      nir_trace_ray(&b, nir_imm_int64(&b, 0x100000000ull),
+                    nir_imm_int(&b, 0), nir_imm_int(&b, 0xff),
+                    nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                    nir_imm_int(&b, 0), nir_imm_vec3(&b, 0.f, 0.f, 0.f),
+                    nir_imm_float(&b, 0.001f),
+                    nir_imm_vec3(&b, 0.f, 0.f, 1.f), nir_imm_float(&b, 100.f),
+                    &p_deref->def);
+      val = nir_iadd(&b, val, nir_load_deref(&b, p_deref));
+   }
+
+   if (stage != MESA_SHADER_RAYGEN) {
+      nir_variable *in_p = nir_variable_create(
+         b.shader, nir_var_shader_call_data_in, glsl_uint_type(), "in_payload");
+      nir_deref_instr *in_deref = nir_build_deref_var(&b, in_p);
+      nir_store_deref(&b, in_deref,
+                      nir_iadd(&b, val, nir_load_deref(&b, in_deref)), 0x1);
+   }
+
+   nir_store_global(&b, val, nir_imm_int64(&b, out_addr), .write_mask = 0x1,
+                    .align_mul = 4);
+   nir_validate_shader(b.shader, "build_rt_const_stage");
+   return b.shader;
+}
+
+static void
+check_rt_const_megakernel(nir_shader *nir, const uint32_t *lut_a,
+                          unsigned count_a, const uint32_t *lut_b,
+                          unsigned count_b, const uint32_t *lut_c,
+                          unsigned count_c, bool expect_zero_scratch)
+{
+   nir_validate_shader(nir, "rt_large_constants_megakernel");
+
+   const uint32_t size_a = count_a * sizeof(uint32_t);
+   const uint32_t off_b = ALIGN_POT(size_a, 16u);
+   const uint32_t size_b = count_b * sizeof(uint32_t);
+   const uint32_t off_c = ALIGN_POT(off_b + size_b, 16u);
+   const uint32_t size_c = count_c * sizeof(uint32_t);
+   const uint32_t expected_size = off_c + size_c;
+
+   CHECK(nir->constant_data != NULL);
+   CHECK(nir->constant_data_size == expected_size);
+
+   const uint8_t *bytes = (const uint8_t *)nir->constant_data;
+   CHECK(memcmp(bytes, lut_a, size_a) == 0);
+   for (uint32_t i = size_a; i < off_b; ++i)
+      CHECK(bytes[i] == 0);
+   CHECK(memcmp(bytes + off_b, lut_b, size_b) == 0);
+   for (uint32_t i = off_b + size_b; i < off_c; ++i)
+      CHECK(bytes[i] == 0);
+   CHECK(memcmp(bytes + off_c, lut_c, size_c) == 0);
+
+   unsigned loads_a = 0, loads_b = 0, loads_c = 0, scratch_ops = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant) {
+               const uint32_t base = (uint32_t)nir_intrinsic_base(intr);
+               const uint32_t range = (uint32_t)nir_intrinsic_range(intr);
+               CHECK(base + range <= nir->constant_data_size);
+               if (base == 0 && range == size_a)
+                  loads_a++;
+               else if (base == off_b && range == size_b)
+                  loads_b++;
+               else if (base == off_c && range == size_c)
+                  loads_c++;
+               else
+                  CHECK(!"unexpected load_constant base/range");
+            } else if (intr->intrinsic == nir_intrinsic_load_scratch ||
+                       intr->intrinsic == nir_intrinsic_store_scratch) {
+               scratch_ops++;
+            }
+         }
+      }
+   }
+
+   CHECK(loads_a >= 1);
+   CHECK(loads_b >= 2); /* Stage B (deduped across depths/groups) + Stage D */
+   CHECK(loads_c >= 1);
+   if (expect_zero_scratch) {
+      CHECK(nir->scratch_size == 0);
+      CHECK(scratch_ops == 0);
+   }
+}
+
+/* Verify that Borealis RT stages lower >32 B constant arrays via
+ * nir_opt_large_constants, merge and deduplicate stage constant_data across
+ * call depths, hit groups, identical-LUT stages, continuation parts, and
+ * cached RT pipeline libraries, and rebase load_constant offsets accurately. */
+static void
+test_rt_large_constants_megakernel(void)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const bool saved_m5_as = dev.m5_native_as;
+   const struct hk_m5_rt saved_m5_rt = dev.m5_rt;
+
+   dev.dev.chip = AGX_CHIP_G17C;
+   dev.m5_native_as = true;
+   memset(&dev.m5_rt, 0, sizeof(dev.m5_rt));
+   dev.m5_rt.enabled = true;
+   dev.m5_rt.layout = (struct hk_m5_rt_layout){
+      .cliques = HK_M5_RT_SHIPPED_CLIQUES,
+      .depth = 232,
+      .levels = 1,
+      .user_B = 0,
+      .driver_B = HK_M5_RT_S10_STRIDE_B,
+   };
+   dev.m5_rt.scs_layout = hk_m5_rt_pack_layout(&dev.m5_rt.layout);
+   uint32_t total_B = 0;
+   CHECK(hk_m5_rt_layout_ends(dev.m5_rt.scs_layout, &dev.m5_rt.stacks_end,
+                              &dev.m5_rt.driver_end, &total_B));
+   dev.m5_rt.user_start = dev.m5_rt.driver_end + dev.m5_rt.layout.cliques * 256u;
+
+   /* Non-16-byte-multiple LUT sizes (52 B and 44 B) + 64 B to test alignment
+    * padding, zero-fill, rebasing, and content deduplication. */
+   uint32_t lut_a[13], lut_b[11], lut_c[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(lut_a); ++i)
+      lut_a[i] = 0xa0000000u + i * 0x101u;
+   for (unsigned i = 0; i < ARRAY_SIZE(lut_b); ++i)
+      lut_b[i] = 0xb0000000u + i * 0x203u;
+   for (unsigned i = 0; i < ARRAY_SIZE(lut_c); ++i)
+      lut_c[i] = 0xc0000000u + i * 0x305u;
+
+   nir_shader *rgen_nir = build_rt_const_stage(
+      MESA_SHADER_RAYGEN, lut_a, ARRAY_SIZE(lut_a), true, 0x200000000ull);
+   nir_shader *chit_nir = build_rt_const_stage(
+      MESA_SHADER_CLOSEST_HIT, lut_b, ARRAY_SIZE(lut_b), true, 0x200000010ull);
+   nir_shader *miss_c_nir = build_rt_const_stage(
+      MESA_SHADER_MISS, lut_c, ARRAY_SIZE(lut_c), false, 0x200000020ull);
+   /* Distinct miss stage with identical LUT bytes to chit_nir: must reuse
+    * chit_nir's constant_data slice instead of duplicating it. */
+   nir_shader *miss_dup_nir = build_rt_const_stage(
+      MESA_SHADER_MISS, lut_b, ARRAY_SIZE(lut_b), false, 0x200000030ull);
+
+   VkPipelineShaderStageNirCreateInfoMESA nir_infos[4] = {
+      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+       .nir = rgen_nir},
+      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+       .nir = chit_nir},
+      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+       .nir = miss_c_nir},
+      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+       .nir = miss_dup_nir},
+   };
+   const VkShaderStageFlagBits stage_bits[4] = {
+      VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+      VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+      VK_SHADER_STAGE_MISS_BIT_KHR,
+      VK_SHADER_STAGE_MISS_BIT_KHR,
+   };
+   VkPipelineShaderStageCreateInfo stages[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      stages[i] = (VkPipelineShaderStageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_infos[i],
+         .stage = stage_bits[i],
+         .pName = "main",
+      };
+   }
+
+   /* 5 groups: raygen, two hit groups both referencing chit (stage 1),
+    * miss C (stage 2), and miss dup (stage 3). */
+   VkRayTracingShaderGroupCreateInfoKHR groups[5] = {
+      group, group, group, group, group,
+   };
+   groups[0].generalShader = 0;
+   groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+   groups[1].generalShader = VK_SHADER_UNUSED_KHR;
+   groups[1].closestHitShader = 1;
+   groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+   groups[2].generalShader = VK_SHADER_UNUSED_KHR;
+   groups[2].closestHitShader = 1;
+   groups[3].generalShader = 2;
+   groups[4].generalShader = 3;
+
+   /* 1. Inlined megakernel at recursion depth 2: Stage B (chit) is inlined at
+    * both depth 1 and depth 2 and referenced by two hit groups, and Stage D
+    * shares Stage B's LUT bytes. All must deduplicate to one 176 B blob and
+    * eliminate all scratch. */
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   ci.stageCount = ARRAY_SIZE(stages);
+   ci.pStages = stages;
+   ci.groupCount = ARRAY_SIZE(groups);
+   ci.pGroups = groups;
+   ci.maxPipelineRayRecursionDepth = 2;
+
+   VkPipeline p = VK_NULL_HANDLE;
+   capture_last_nir = true;
+   CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+   capture_last_nir = false;
+   CHECK(captured_nir != NULL);
+   check_rt_const_megakernel(captured_nir, lut_a, ARRAY_SIZE(lut_a), lut_b,
+                             ARRAY_SIZE(lut_b), lut_c, ARRAY_SIZE(lut_c), true);
+   ralloc_free(captured_nir);
+   captured_nir = NULL;
+   destroy(p);
+
+   /* 2. Continuation mode (depth 4): nir_lower_shader_calls splits raygen and
+    * closest-hit into entry + resume parts. Each part carries constant_data
+    * from nir_shader_clone, and merging must deduplicate to the exact same
+    * 176 B blob without bloat. */
+   ci.maxPipelineRayRecursionDepth = 4;
+   capture_last_nir = true;
+   CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+   capture_last_nir = false;
+   CHECK(captured_nir != NULL);
+   check_rt_const_megakernel(captured_nir, lut_a, ARRAY_SIZE(lut_a), lut_b,
+                             ARRAY_SIZE(lut_b), lut_c, ARRAY_SIZE(lut_c),
+                             false);
+   ralloc_free(captured_nir);
+   captured_nir = NULL;
+   destroy(p);
+
+   /* 3. RT pipeline library serialized into VkPipelineCache and reloaded from
+    * cache (nir_serialize / nir_deserialize), then linked with raygen: must
+    * preserve stage constant_data and produce the identical 176 B blob. Run on
+    * the cache-supported default chip (G17P) so VkPipelineCache is active. */
+   dev.dev.chip = saved_chip;
+   dev.m5_native_as = saved_m5_as;
+   dev.m5_rt = saved_m5_rt;
+   struct vk_pipeline_cache *pc = vk_pipeline_cache_create(
+      &dev.vk,
+      &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                              .skip_disk_cache = true},
+      NULL);
+   CHECK(pc);
+   VkPipelineCache pch = vk_pipeline_cache_to_handle(pc);
+
+   VkRayTracingShaderGroupCreateInfoKHR lib_groups[4] = {
+      groups[1], groups[2], groups[3], groups[4],
+   };
+   lib_groups[0].closestHitShader = 0;
+   lib_groups[1].closestHitShader = 0;
+   lib_groups[2].generalShader = 1;
+   lib_groups[3].generalShader = 2;
+
+   VkRayTracingPipelineCreateInfoKHR lib_ci = info(LIB);
+   lib_ci.stageCount = 3;
+   lib_ci.pStages = stages + 1;
+   lib_ci.groupCount = ARRAY_SIZE(lib_groups);
+   lib_ci.pGroups = lib_groups;
+   lib_ci.maxPipelineRayRecursionDepth = 2;
+
+   VkPipeline lib = VK_NULL_HANDLE;
+   CHECK(create(pch, &lib_ci, &lib) == VK_SUCCESS);
+   destroy(lib);
+
+   /* Reload the library from cache with FAIL_ON_PIPELINE_COMPILE_REQUIRED. */
+   lib_ci.flags = LIB | FAIL;
+   unsigned t0 = translations;
+   CHECK(create(pch, &lib_ci, &lib) == VK_SUCCESS);
+   CHECK(translations == t0);
+   CHECK(rt(lib)->stage_count == 3);
+   CHECK(rt(lib)->stages[0]->nir->constant_data_size == sizeof(lut_b));
+   CHECK(rt(lib)->stages[1]->nir->constant_data_size == sizeof(lut_c));
+   CHECK(rt(lib)->stages[2]->nir->constant_data_size == sizeof(lut_b));
+
+   VkPipelineLibraryCreateInfoKHR link = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .libraryCount = 1,
+      .pLibraries = &lib,
+   };
+   VkRayTracingPipelineCreateInfoKHR exec_ci = info(0);
+   exec_ci.stageCount = 1;
+   exec_ci.pStages = stages;
+   exec_ci.groupCount = 1;
+   exec_ci.pGroups = groups;
+   exec_ci.pLibraryInfo = &link;
+   exec_ci.maxPipelineRayRecursionDepth = 2;
+
+   capture_last_nir = true;
+   CHECK(create(VK_NULL_HANDLE, &exec_ci, &p) == VK_SUCCESS);
+   capture_last_nir = false;
+   CHECK(captured_nir != NULL);
+   check_rt_const_megakernel(captured_nir, lut_a, ARRAY_SIZE(lut_a), lut_b,
+                             ARRAY_SIZE(lut_b), lut_c, ARRAY_SIZE(lut_c), true);
+   ralloc_free(captured_nir);
+   captured_nir = NULL;
+   destroy(p);
+   destroy(lib);
+   vk_pipeline_cache_destroy(pc, NULL);
+
+   ralloc_free(rgen_nir);
+   ralloc_free(chit_nir);
+   ralloc_free(miss_c_nir);
+   ralloc_free(miss_dup_nir);
+
+   dev.dev.chip = saved_chip;
+   dev.m5_native_as = saved_m5_as;
+   dev.m5_rt = saved_m5_rt;
+   puts("PASS: RT stage nir_opt_large_constants merge, dedup, continuation and "
+        "library cache round-trip");
+}
+
 int
 main(void)
 {
@@ -1856,6 +2187,7 @@ main(void)
       test_g18g_rt_global_stack(stages, ARRAY_SIZE(stages), groups,
                                 ARRAY_SIZE(groups));
       test_g18g_rt_stack_replay_materialize();
+      test_rt_large_constants_megakernel();
 
       for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
          vk_common_DestroyShaderModule(device, mods[i], NULL);
