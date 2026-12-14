@@ -1009,6 +1009,7 @@ if with_tests
          'test/test-agx3b-byte-unpack.cpp',
          'test/test-fold-narrowed-half.cpp',
          'test/test-fold-pixel-coord.cpp',
+         'test/test-frag-shading-rate.cpp',
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
