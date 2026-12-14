@@ -2751,9 +2751,34 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
 
    agx_index value;
    unsigned mask;
-   if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-       fmt == AGX_FORMAT_RGB10A2) {
+   /* Filtered mip stores use the same native conversions as tile stores.
+    * A four-lane SNORM8 index counts bytes, so account for the wider
+    * element when replacing the formatted store with a single W32 store.
+    */
+   if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
+       nir_src_bit_size(instr->src[0]) == 32 &&
+       nir_src_num_components(instr->src[0]) == 4 &&
+       (fmt == AGX_FORMAT_RG11B10F ||
+        (fmt == AGX_FORMAT_S8NORM && !index_bytes && shift >= 2))) {
+      agx_index channels[4], packed[2];
+      for (unsigned i = 0; i < 4; i++)
+         channels[i] = agx_extract_nir_src(b, instr->src[0], i);
+
+      ASSERTED unsigned count =
+         agx_pack_normalized_agx3(b, channels, 4, fmt, 0, packed);
+      if (fmt == AGX_FORMAT_S8NORM) {
+         assert(count == 2);
+         value = agx_temp(b->shader, AGX_SIZE_32);
+         agx_emit_collect_to(b, value, 2, packed);
+         shift -= 2;
+      } else {
+         assert(count == 1);
+         value = packed[0];
+      }
+      fmt = AGX_FORMAT_I32;
+      mask = 1;
+   } else if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
+              fmt == AGX_FORMAT_RGB10A2) {
       assert(nir_src_num_components(instr->src[0]) == 4 &&
              nir_src_bit_size(instr->src[0]) == 32);
       value = agx_pack_rgb10a2_agx3(b,
@@ -2765,8 +2790,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
       mask = 1;
    } else if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-              fmt == AGX_FORMAT_I8 &&
-              nir_src_bit_size(instr->src[0]) == 8 &&
+              fmt == AGX_FORMAT_I8 && nir_src_bit_size(instr->src[0]) == 8 &&
               nir_src_num_components(instr->src[0]) > 1) {
       /* Preserve one W8 vector transaction while packing its register payload
        * two bytes per 16-bit lane. agx_pack_integer_8_agx3 masks low lanes to

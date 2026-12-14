@@ -1118,11 +1118,11 @@ struct asahi_blitter {
    bool active;
    struct hash_table *blit_cs;
 
-   /* Compressed mip-level compute shaders, by enum agx_g17p_mip_key */
-   void *g17p_mip_cs[32];
+   /* UNORM8 keys followed by two metadata variants per filtered format. */
+   void *g17p_mip_cs[32 + 2 * 5];
 
-   /* HAL200/AGX3B compressed block-mip compute shader and unnormalized linear
-    * sampler for exact 2x2 compressed mip levels. */
+   /* The AGX3B block shader and filtered mip shaders share an
+    * unnormalized linear sampler. */
    void *g17p_block_mip_cs;
    void *g17p_block_mip_sampler;
 
@@ -2319,6 +2319,12 @@ bool agx_g17p_direct_resolve_blit_shape(const struct pipe_blit_info *info,
 bool agx_g17p_staged_resolve_blit_shape(const struct pipe_blit_info *info);
 
 bool agx_g17p_stencil_plane_blit_shape(const struct pipe_blit_info *info);
+
+bool agx_sampled_mip_supported(const struct agx_device *dev,
+                               const struct agx_resource *rsrc,
+                               enum pipe_format format, unsigned base_level,
+                               unsigned last_level, unsigned first_layer,
+                               unsigned last_layer);
 
 bool agx_generate_mipmap_agx3_supported(const struct agx_device *dev,
                                         const struct agx_resource *rsrc,
