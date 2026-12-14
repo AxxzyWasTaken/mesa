@@ -9,6 +9,7 @@
 #include "util/hash_table.h"
 #include "util/u_math.h"
 #include "util/u_dynarray.h"
+#include "asahi/lib/agx_abi.h"
 #include "agx_nir.h"
 #include "nir.h"
 
@@ -669,4 +670,886 @@ agx_nir_share_bounds(nir_shader *s, bool size_below_u32_max)
          nir_no_progress(other);
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+#define DOM_UBO_MAX_FACTS 32u
+#define DOM_UBO_PREAMBLE_SLOTS 512u
+
+struct dom_ubo_fact {
+   nir_def *desc;
+   uint32_t max_lt_bound; /* proven: max_lt_bound < desc.z */
+};
+
+struct dom_ubo_ctx {
+   nir_function_impl *main_impl;
+   nir_def *pre_def[DOM_UBO_PREAMBLE_SLOTS];
+   uint8_t pre_comp[DOM_UBO_PREAMBLE_SLOTS];
+   bool pre_ambiguous[DOM_UBO_PREAMBLE_SLOTS];
+   struct dom_ubo_fact facts[DOM_UBO_MAX_FACTS];
+   unsigned num_facts;
+   bool soft_fault;
+   bool progress;
+};
+
+static bool
+dom_ubo_in_main(const struct dom_ubo_ctx *ctx, const nir_def *def)
+{
+   nir_instr *instr = def ? nir_def_instr((nir_def *)def) : NULL;
+   return instr && instr->block &&
+          nir_cf_node_get_function(&instr->block->cf_node) == ctx->main_impl;
+}
+
+static bool
+dom_ubo_is_uniform_def(const struct dom_ubo_ctx *ctx, const nir_def *def)
+{
+   if (!def)
+      return false;
+   if (!dom_ubo_in_main(ctx, def))
+      return true;
+   return !def->divergent;
+}
+
+static nir_scalar
+dom_ubo_chase_scalar(nir_scalar s, const struct dom_ubo_ctx *ctx)
+{
+   s = nir_scalar_chase_movs(s);
+   if (dom_ubo_in_main(ctx, s.def) &&
+       nir_def_instr(s.def)->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(s.def));
+      if (intr->intrinsic == nir_intrinsic_load_preamble &&
+          nir_intrinsic_preamble_class(intr) == nir_preamble_class_general) {
+         unsigned base = nir_intrinsic_base(intr);
+         unsigned stride = MAX2(s.def->bit_size, 16u) / 16u;
+         unsigned slot = base + s.comp * stride;
+         if (slot < DOM_UBO_PREAMBLE_SLOTS && !ctx->pre_ambiguous[slot] &&
+             ctx->pre_def[slot] &&
+             ctx->pre_def[slot]->bit_size == s.def->bit_size) {
+            s = nir_scalar_chase_movs(
+               nir_get_scalar(ctx->pre_def[slot], ctx->pre_comp[slot]));
+         }
+      }
+   }
+   return s;
+}
+
+static bool
+dom_ubo_expr_equal(nir_scalar a, nir_scalar b, const struct dom_ubo_ctx *ctx,
+                   unsigned depth)
+{
+   if (depth > 8)
+      return false;
+
+   a = dom_ubo_chase_scalar(a, ctx);
+   b = dom_ubo_chase_scalar(b, ctx);
+
+   if (a.def == b.def && a.comp == b.comp)
+      return true;
+
+   if (a.def->bit_size != b.def->bit_size)
+      return false;
+
+   if (nir_scalar_is_const(a) && nir_scalar_is_const(b))
+      return nir_scalar_as_uint(a) == nir_scalar_as_uint(b);
+
+   if (nir_def_instr(a.def)->type != nir_def_instr(b.def)->type)
+      return false;
+
+   switch (nir_def_instr(a.def)->type) {
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *ia = nir_instr_as_intrinsic(nir_def_instr(a.def));
+      nir_intrinsic_instr *ib = nir_instr_as_intrinsic(nir_def_instr(b.def));
+      if (ia->intrinsic != ib->intrinsic || a.comp != b.comp ||
+          ia->def.num_components != ib->def.num_components)
+         return false;
+
+      switch (ia->intrinsic) {
+      case nir_intrinsic_load_preamble:
+         return nir_intrinsic_base(ia) == nir_intrinsic_base(ib) &&
+                nir_intrinsic_preamble_class(ia) ==
+                   nir_intrinsic_preamble_class(ib);
+      case nir_intrinsic_load_descriptor_set_agx:
+         return nir_intrinsic_desc_set(ia) == nir_intrinsic_desc_set(ib);
+      case nir_intrinsic_load_constant_agx:
+         return nir_intrinsic_base(ia) == nir_intrinsic_base(ib) &&
+                nir_intrinsic_format(ia) == nir_intrinsic_format(ib) &&
+                nir_intrinsic_sign_extend(ia) ==
+                   nir_intrinsic_sign_extend(ib) &&
+                ia->src[0].ssa->num_components == 1 &&
+                ib->src[0].ssa->num_components == 1 &&
+                ia->src[1].ssa->num_components == 1 &&
+                ib->src[1].ssa->num_components == 1 &&
+                dom_ubo_expr_equal(nir_get_scalar(ia->src[0].ssa, 0),
+                                   nir_get_scalar(ib->src[0].ssa, 0), ctx,
+                                   depth + 1) &&
+                dom_ubo_expr_equal(nir_get_scalar(ia->src[1].ssa, 0),
+                                   nir_get_scalar(ib->src[1].ssa, 0), ctx,
+                                   depth + 1);
+      default:
+         return false;
+      }
+   }
+   case nir_instr_type_alu: {
+      nir_alu_instr *aa = nir_instr_as_alu(nir_def_instr(a.def));
+      nir_alu_instr *ab = nir_instr_as_alu(nir_def_instr(b.def));
+      if (aa->op != ab->op)
+         return false;
+
+      bool commutative = false;
+      switch (aa->op) {
+      case nir_op_iadd:
+      case nir_op_imul:
+      case nir_op_umin:
+      case nir_op_umax:
+      case nir_op_imin:
+      case nir_op_imax:
+      case nir_op_iand:
+      case nir_op_ior:
+      case nir_op_ixor:
+         commutative = true;
+         break;
+      case nir_op_isub:
+      case nir_op_ishl:
+      case nir_op_ushr:
+      case nir_op_ishr:
+      case nir_op_imadshl_agx:
+      case nir_op_u2u32:
+      case nir_op_u2u64:
+      case nir_op_i2i32:
+      case nir_op_pack_64_2x32_split:
+      case nir_op_unpack_64_2x32_split_x:
+      case nir_op_unpack_64_2x32_split_y:
+      case nir_op_bcsel:
+         break;
+      default:
+         return false;
+      }
+
+      unsigned n = nir_op_infos[aa->op].num_inputs;
+      bool direct = true;
+      for (unsigned i = 0; i < n; i++) {
+         nir_scalar sa = nir_scalar_chase_alu_src(a, i);
+         nir_scalar sb = nir_scalar_chase_alu_src(b, i);
+         if (!dom_ubo_expr_equal(sa, sb, ctx, depth + 1)) {
+            direct = false;
+            break;
+         }
+      }
+      if (direct)
+         return true;
+      if (commutative && n == 2) {
+         return dom_ubo_expr_equal(nir_scalar_chase_alu_src(a, 0),
+                                   nir_scalar_chase_alu_src(b, 1), ctx,
+                                   depth + 1) &&
+                dom_ubo_expr_equal(nir_scalar_chase_alu_src(a, 1),
+                                   nir_scalar_chase_alu_src(b, 0), ctx,
+                                   depth + 1);
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+dom_ubo_desc_bound_from_scalar(nir_scalar s, const struct dom_ubo_ctx *ctx)
+{
+   s = dom_ubo_chase_scalar(s, ctx);
+   if (s.comp == 2 && s.def->num_components == 4 && s.def->bit_size == 32 &&
+       dom_ubo_is_uniform_def(ctx, s.def))
+      return s.def;
+   return NULL;
+}
+
+static bool
+dom_ubo_bound_from_cmp(nir_scalar cond, bool want_true,
+                       const struct dom_ubo_ctx *ctx, unsigned depth,
+                       nir_def **desc_out, uint32_t *record_out)
+{
+   if (depth > 4)
+      return false;
+   cond = dom_ubo_chase_scalar(cond, ctx);
+   if (!nir_scalar_is_alu(cond))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(cond);
+   if (op == nir_op_inot) {
+      return dom_ubo_bound_from_cmp(nir_scalar_chase_alu_src(cond, 0),
+                                    !want_true, ctx, depth + 1, desc_out,
+                                    record_out);
+   }
+
+   switch (op) {
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_ine:
+   case nir_op_ieq:
+      break;
+   default:
+      return false;
+   }
+
+   nir_scalar s0 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(cond, 0), ctx);
+   nir_scalar s1 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(cond, 1), ctx);
+
+   switch (op) {
+   case nir_op_ult:
+      if (want_true) {
+         if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) <= UINT32_MAX) {
+            nir_def *desc = dom_ubo_desc_bound_from_scalar(s1, ctx);
+            if (desc) {
+               *desc_out = desc;
+               *record_out = (uint32_t)nir_scalar_as_uint(s0);
+               return true;
+            }
+         }
+      } else {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) >= 1 &&
+             nir_scalar_as_uint(s1) <= UINT32_MAX) {
+            nir_def *desc = dom_ubo_desc_bound_from_scalar(s0, ctx);
+            if (desc) {
+               *desc_out = desc;
+               *record_out = (uint32_t)(nir_scalar_as_uint(s1) - 1);
+               return true;
+            }
+         }
+      }
+      return false;
+   case nir_op_uge:
+      if (want_true) {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) >= 1 &&
+             nir_scalar_as_uint(s1) <= UINT32_MAX) {
+            nir_def *desc = dom_ubo_desc_bound_from_scalar(s0, ctx);
+            if (desc) {
+               *desc_out = desc;
+               *record_out = (uint32_t)(nir_scalar_as_uint(s1) - 1);
+               return true;
+            }
+         }
+      } else {
+         if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) <= UINT32_MAX) {
+            nir_def *desc = dom_ubo_desc_bound_from_scalar(s1, ctx);
+            if (desc) {
+               *desc_out = desc;
+               *record_out = (uint32_t)nir_scalar_as_uint(s0);
+               return true;
+            }
+         }
+      }
+      return false;
+   case nir_op_ine:
+      if (want_true) {
+         nir_def *desc = NULL;
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0)
+            desc = dom_ubo_desc_bound_from_scalar(s0, ctx);
+         else if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0)
+            desc = dom_ubo_desc_bound_from_scalar(s1, ctx);
+         if (desc) {
+            *desc_out = desc;
+            *record_out = 0;
+            return true;
+         }
+      }
+      return false;
+   case nir_op_ieq:
+      if (!want_true) {
+         nir_def *desc = NULL;
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0)
+            desc = dom_ubo_desc_bound_from_scalar(s0, ctx);
+         else if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0)
+            desc = dom_ubo_desc_bound_from_scalar(s1, ctx);
+         if (desc) {
+            *desc_out = desc;
+            *record_out = 0;
+            return true;
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+/* Match a bounded aligned UBO load whose OOB path redirects its 64-bit base
+ * pointer to AGX_ZERO_PAGE_ADDRESS (guaranteed all-bits-zero). */
+static bool
+dom_ubo_zero_page_load_fact(nir_intrinsic_instr *load,
+                            const struct dom_ubo_ctx *ctx, nir_def **desc_out,
+                            uint32_t *record_out)
+{
+   if (load->intrinsic != nir_intrinsic_load_constant_agx ||
+       load->def.bit_size != 32 ||
+       nir_intrinsic_format(load) != PIPE_FORMAT_R32_UINT ||
+       !nir_src_is_const(load->src[1]))
+      return false;
+
+   unsigned base = nir_intrinsic_base(load);
+   if (base & (AGX_NIR_MEMORY_PACKED_COUNT_MASK | AGX_NIR_MEMORY_UNPACK_W8_WORD))
+      return false;
+
+   int32_t byte_off = (int16_t)(base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+   uint64_t idx = nir_src_as_uint(load->src[1]);
+   uint64_t scaled = (base & AGX_NIR_MEMORY_INDEX_BYTES)
+                        ? idx
+                        : (idx * 4ull << (base & 3u));
+   int64_t start = (int64_t)scaled + byte_off;
+   if (start < 0 ||
+       (uint64_t)start + (uint64_t)load->def.num_components * 4ull >
+          AGX_ZERO_PAGE_SIZE)
+      return false;
+
+   nir_scalar ptr = dom_ubo_chase_scalar(nir_get_scalar(load->src[0].ssa, 0), ctx);
+   if (!nir_scalar_is_alu(ptr) ||
+       nir_scalar_alu_op(ptr) != nir_op_pack_64_2x32_split)
+      return false;
+
+   nir_scalar lo = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(ptr, 0), ctx);
+   nir_scalar hi = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(ptr, 1), ctx);
+   if (!nir_scalar_is_alu(lo) || nir_scalar_alu_op(lo) != nir_op_bcsel ||
+       !nir_scalar_is_alu(hi) || nir_scalar_alu_op(hi) != nir_op_bcsel)
+      return false;
+
+   nir_scalar lc = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(lo, 0), ctx);
+   nir_scalar hc = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(hi, 0), ctx);
+   if (lc.def != hc.def || lc.comp != hc.comp)
+      return false;
+
+   const uint32_t zero_lo = (uint32_t)AGX_ZERO_PAGE_ADDRESS;
+   const uint32_t zero_hi = (uint32_t)(AGX_ZERO_PAGE_ADDRESS >> 32);
+
+   nir_scalar l1 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(lo, 1), ctx);
+   nir_scalar l2 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(lo, 2), ctx);
+   nir_scalar h1 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(hi, 1), ctx);
+   nir_scalar h2 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(hi, 2), ctx);
+
+   nir_scalar desc_x, desc_y;
+   bool want_true;
+   if (nir_scalar_is_const(l2) && nir_scalar_as_uint(l2) == zero_lo &&
+       nir_scalar_is_const(h2) && nir_scalar_as_uint(h2) == zero_hi) {
+      desc_x = l1;
+      desc_y = h1;
+      want_true = true;
+   } else if (nir_scalar_is_const(l1) && nir_scalar_as_uint(l1) == zero_lo &&
+              nir_scalar_is_const(h1) && nir_scalar_as_uint(h1) == zero_hi) {
+      desc_x = l2;
+      desc_y = h2;
+      want_true = false;
+   } else {
+      return false;
+   }
+
+   if (desc_x.comp != 0 || desc_y.comp != 1 || desc_x.def != desc_y.def ||
+       desc_x.def->num_components != 4 || desc_x.def->bit_size != 32 ||
+       !dom_ubo_is_uniform_def(ctx, desc_x.def))
+      return false;
+
+   nir_def *cmp_desc = NULL;
+   uint32_t rec = 0;
+   if (!dom_ubo_bound_from_cmp(lc, want_true, ctx, 0, &cmp_desc, &rec))
+      return false;
+   if (cmp_desc != desc_x.def)
+      return false;
+
+   *desc_out = desc_x.def;
+   *record_out = rec;
+   return true;
+}
+
+static void
+dom_ubo_push_fact(struct dom_ubo_ctx *ctx, nir_def *desc, uint32_t max_lt_bound)
+{
+   if (!desc || !dom_ubo_is_uniform_def(ctx, desc) ||
+       ctx->num_facts >= DOM_UBO_MAX_FACTS)
+      return;
+   for (unsigned i = 0; i < ctx->num_facts; i++) {
+      if (ctx->facts[i].desc == desc &&
+          ctx->facts[i].max_lt_bound >= max_lt_bound)
+         return;
+   }
+   ctx->facts[ctx->num_facts++] = (struct dom_ubo_fact){
+      .desc = desc,
+      .max_lt_bound = max_lt_bound,
+   };
+}
+
+static bool
+dom_ubo_record_proven(const struct dom_ubo_ctx *ctx, nir_def *desc,
+                      uint32_t record)
+{
+   for (unsigned i = 0; i < ctx->num_facts; i++) {
+      if (record > ctx->facts[i].max_lt_bound)
+         continue;
+      if (ctx->facts[i].desc == desc ||
+          dom_ubo_expr_equal(nir_get_scalar(ctx->facts[i].desc, 2),
+                             nir_get_scalar(desc, 2), ctx, 0))
+         return true;
+   }
+   return false;
+}
+
+static void
+dom_ubo_collect_cond_facts(nir_scalar cond, bool want_true,
+                           struct dom_ubo_ctx *ctx, unsigned depth);
+
+static void
+dom_ubo_add_nonzero_facts(nir_scalar x, struct dom_ubo_ctx *ctx, unsigned depth)
+{
+   if (depth > 8 || ctx->num_facts >= DOM_UBO_MAX_FACTS)
+      return;
+   x = dom_ubo_chase_scalar(x, ctx);
+
+   if (nir_def_instr(x.def)->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(x.def));
+      nir_def *desc = NULL;
+      uint32_t rec = 0;
+      if (dom_ubo_zero_page_load_fact(intr, ctx, &desc, &rec))
+         dom_ubo_push_fact(ctx, desc, rec);
+      return;
+   }
+
+   if (!nir_scalar_is_alu(x))
+      return;
+
+   switch (nir_scalar_alu_op(x)) {
+   case nir_op_iand:
+   case nir_op_imul:
+   case nir_op_amul:
+      dom_ubo_add_nonzero_facts(nir_scalar_chase_alu_src(x, 0), ctx, depth + 1);
+      dom_ubo_add_nonzero_facts(nir_scalar_chase_alu_src(x, 1), ctx, depth + 1);
+      break;
+   case nir_op_ishl:
+   case nir_op_ushr:
+   case nir_op_ishr:
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract:
+   case nir_op_ineg:
+   case nir_op_u2u32:
+   case nir_op_u2u16:
+   case nir_op_u2u8:
+   case nir_op_i2i32:
+   case nir_op_i2i16:
+   case nir_op_i2i8:
+   case nir_op_u2f32:
+   case nir_op_i2f32:
+      dom_ubo_add_nonzero_facts(nir_scalar_chase_alu_src(x, 0), ctx, depth + 1);
+      break;
+   case nir_op_b2i32:
+   case nir_op_b2i16:
+   case nir_op_b2i8:
+   case nir_op_b2f32:
+      dom_ubo_collect_cond_facts(nir_scalar_chase_alu_src(x, 0), true, ctx,
+                                 depth + 1);
+      break;
+   case nir_op_bcsel: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(x, 0);
+      nir_scalar s1 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(x, 1), ctx);
+      nir_scalar s2 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(x, 2), ctx);
+      if (nir_scalar_is_const(s1) && nir_scalar_is_const(s2)) {
+         uint64_t v1 = nir_scalar_as_uint(s1);
+         uint64_t v2 = nir_scalar_as_uint(s2);
+         if (v1 != 0 && v2 == 0)
+            dom_ubo_collect_cond_facts(s0, true, ctx, depth + 1);
+         else if (v1 == 0 && v2 != 0)
+            dom_ubo_collect_cond_facts(s0, false, ctx, depth + 1);
+      }
+      break;
+   }
+   default:
+      break;
+   }
+}
+
+static void
+dom_ubo_collect_cond_facts(nir_scalar cond, bool want_true,
+                           struct dom_ubo_ctx *ctx, unsigned depth)
+{
+   if (depth > 8 || ctx->num_facts >= DOM_UBO_MAX_FACTS)
+      return;
+   cond = dom_ubo_chase_scalar(cond, ctx);
+   if (!nir_scalar_is_alu(cond))
+      return;
+
+   nir_op op = nir_scalar_alu_op(cond);
+   if (op == nir_op_inot) {
+      dom_ubo_collect_cond_facts(nir_scalar_chase_alu_src(cond, 0), !want_true,
+                                 ctx, depth + 1);
+      return;
+   }
+
+   if (op == nir_op_iand) {
+      if (want_true) {
+         dom_ubo_collect_cond_facts(nir_scalar_chase_alu_src(cond, 0), true,
+                                    ctx, depth + 1);
+         dom_ubo_collect_cond_facts(nir_scalar_chase_alu_src(cond, 1), true,
+                                    ctx, depth + 1);
+      }
+      return;
+   }
+
+   if (op == nir_op_ior) {
+      if (!want_true) {
+         dom_ubo_collect_cond_facts(nir_scalar_chase_alu_src(cond, 0), false,
+                                    ctx, depth + 1);
+         dom_ubo_collect_cond_facts(nir_scalar_chase_alu_src(cond, 1), false,
+                                    ctx, depth + 1);
+      }
+      return;
+   }
+
+   if (op == nir_op_bcsel) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
+      nir_scalar s1 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(cond, 1), ctx);
+      nir_scalar s2 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(cond, 2), ctx);
+      if (want_true) {
+         if (nir_scalar_is_const(s2) && !nir_scalar_as_uint(s2)) {
+            dom_ubo_collect_cond_facts(s0, true, ctx, depth + 1);
+            dom_ubo_collect_cond_facts(s1, true, ctx, depth + 1);
+         } else if (nir_scalar_is_const(s1) && !nir_scalar_as_uint(s1)) {
+            dom_ubo_collect_cond_facts(s0, false, ctx, depth + 1);
+            dom_ubo_collect_cond_facts(s2, true, ctx, depth + 1);
+         }
+      } else {
+         if (nir_scalar_is_const(s2) && nir_scalar_as_uint(s2)) {
+            dom_ubo_collect_cond_facts(s0, true, ctx, depth + 1);
+            dom_ubo_collect_cond_facts(s1, false, ctx, depth + 1);
+         } else if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1)) {
+            dom_ubo_collect_cond_facts(s0, false, ctx, depth + 1);
+            dom_ubo_collect_cond_facts(s2, false, ctx, depth + 1);
+         }
+      }
+      return;
+   }
+
+   nir_def *cmp_desc = NULL;
+   uint32_t cmp_rec = 0;
+   if (dom_ubo_bound_from_cmp(cond, want_true, ctx, 0, &cmp_desc, &cmp_rec))
+      dom_ubo_push_fact(ctx, cmp_desc, cmp_rec);
+
+   switch (op) {
+   case nir_op_ine:
+   case nir_op_ieq:
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_flt:
+   case nir_op_fneu:
+   case nir_op_feq:
+      break;
+   default:
+      return;
+   }
+
+   nir_scalar s0 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(cond, 0), ctx);
+   nir_scalar s1 = dom_ubo_chase_scalar(nir_scalar_chase_alu_src(cond, 1), ctx);
+
+   switch (op) {
+   case nir_op_ine:
+      if (want_true) {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+         else if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      }
+      break;
+   case nir_op_ieq:
+      if (!want_true) {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+         else if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      } else {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) != 0)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+         else if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) != 0)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      }
+      break;
+   case nir_op_ult:
+      if (want_true) {
+         if (nir_scalar_is_const(s0))
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      } else {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) >= 1)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+      }
+      break;
+   case nir_op_uge:
+      if (want_true) {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) >= 1)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+      } else {
+         if (nir_scalar_is_const(s0))
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      }
+      break;
+   case nir_op_ilt:
+      if (want_true) {
+         if (nir_scalar_is_const(s0) && nir_scalar_as_int(s0) >= 0)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+         if (nir_scalar_is_const(s1) && nir_scalar_as_int(s1) <= 0)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+      } else {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_int(s1) >= 1)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+         if (nir_scalar_is_const(s0) && nir_scalar_as_int(s0) <= -1)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      }
+      break;
+   case nir_op_ige:
+      if (want_true) {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_int(s1) >= 1)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+         if (nir_scalar_is_const(s0) && nir_scalar_as_int(s0) <= -1)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      } else {
+         if (nir_scalar_is_const(s0) && nir_scalar_as_int(s0) >= 0)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+         if (nir_scalar_is_const(s1) && nir_scalar_as_int(s1) <= 0)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+      }
+      break;
+   case nir_op_flt:
+      if (want_true) {
+         if (nir_scalar_is_const(s0) && nir_scalar_as_float(s0) >= 0.0)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+         if (nir_scalar_is_const(s1) && nir_scalar_as_float(s1) <= 0.0)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+      }
+      break;
+   case nir_op_fneu:
+      if (want_true) {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_float(s1) == 0.0)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+         else if (nir_scalar_is_const(s0) && nir_scalar_as_float(s0) == 0.0)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      }
+      break;
+   case nir_op_feq:
+      if (!want_true) {
+         if (nir_scalar_is_const(s1) && nir_scalar_as_float(s1) == 0.0)
+            dom_ubo_add_nonzero_facts(s0, ctx, depth + 1);
+         else if (nir_scalar_is_const(s0) && nir_scalar_as_float(s0) == 0.0)
+            dom_ubo_add_nonzero_facts(s1, ctx, depth + 1);
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static void
+dom_ubo_clear_speculate_on_users(nir_def *cmp_def)
+{
+   nir_def *stack[128];
+   nir_def *visited[128];
+   unsigned sp = 0;
+   unsigned n_visited = 0;
+
+   stack[sp++] = cmp_def;
+   visited[n_visited++] = cmp_def;
+
+   while (sp > 0) {
+      nir_def *cur = stack[--sp];
+      nir_foreach_use(u, cur) {
+         nir_instr *instr = nir_src_use_instr(u);
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+               nir_intrinsic_set_access(
+                  intr, nir_intrinsic_access(intr) & ~ACCESS_CAN_SPECULATE);
+            }
+            continue;
+         }
+
+         nir_def *next = NULL;
+         if (instr->type == nir_instr_type_alu)
+            next = &nir_instr_as_alu(instr)->def;
+         else if (instr->type == nir_instr_type_phi)
+            next = &nir_instr_as_phi(instr)->def;
+         else
+            continue;
+
+         bool seen = false;
+         for (unsigned i = 0; i < n_visited; i++) {
+            if (visited[i] == next) {
+               seen = true;
+               break;
+            }
+         }
+         if (!seen && n_visited < ARRAY_SIZE(visited)) {
+            visited[n_visited++] = next;
+            stack[sp++] = next;
+         }
+      }
+   }
+}
+
+static void
+dom_ubo_walk_cf_list(struct exec_list *cf_list, struct dom_ubo_ctx *ctx)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *blk = nir_cf_node_as_block(node);
+         if (ctx->num_facts == 0)
+            break;
+         nir_foreach_instr_safe(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.bit_size != 1 || alu->def.num_components != 1)
+               continue;
+
+            nir_def *desc = NULL;
+            uint32_t rec = 0;
+            bool fold_val = false;
+            if (dom_ubo_bound_from_cmp(nir_get_scalar(&alu->def, 0), true, ctx,
+                                       0, &desc, &rec) &&
+                dom_ubo_record_proven(ctx, desc, rec)) {
+               fold_val = true;
+            } else if (dom_ubo_bound_from_cmp(nir_get_scalar(&alu->def, 0),
+                                              false, ctx, 0, &desc, &rec) &&
+                       dom_ubo_record_proven(ctx, desc, rec)) {
+               fold_val = false;
+            } else {
+               continue;
+            }
+
+            if (!ctx->soft_fault)
+               dom_ubo_clear_speculate_on_users(&alu->def);
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def_replace(&alu->def, nir_imm_bool(&b, fold_val));
+            ctx->progress = true;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
+         unsigned saved = ctx->num_facts;
+
+         dom_ubo_collect_cond_facts(cond, true, ctx, 0);
+         dom_ubo_walk_cf_list(&nif->then_list, ctx);
+         ctx->num_facts = saved;
+
+         dom_ubo_collect_cond_facts(cond, false, ctx, 0);
+         dom_ubo_walk_cf_list(&nif->else_list, ctx);
+         ctx->num_facts = saved;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         dom_ubo_walk_cf_list(&loop->body, ctx);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+/*
+ * Post-preamble dominator-tree CBV bounds subsumption for compute and fragment
+ * shaders. Because this runs strictly after agx_nir_opt_preamble_ex() and
+ * late nir_opt_peephole_select(), preamble hoisting and branch selection are
+ * untouched (zero preamble evictions, zero ACCESS_CAN_SPECULATE loss prior to
+ * preamble formation, zero accidental if-flattening).
+ *
+ * Whenever a dominating branch proves `R < desc.z` for a uniform UBO
+ * descriptor (directly or via a nonzero-value guard on an aligned zero-page-
+ * guarded load in main or @preamble), fold dominated constant-record bounds
+ * checks `C < desc.z` (with `C <= R`) in main to true so redundant
+ * `ult + 2*bcsel + pack_64` sequences collapse to the shared base pointer.
+ */
+bool
+agx_nir_subsume_dom_ubo_bounds(nir_shader *s, bool soft_fault)
+{
+   if (s->info.stage != MESA_SHADER_COMPUTE &&
+       s->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (!impl)
+      return false;
+
+   if (!(impl->valid_metadata & nir_metadata_divergence)) {
+      nir_divergence_options opts =
+         s->options ? s->options->divergence_analysis_options : 0;
+      nir_divergence_analysis_impl(impl, opts);
+   }
+
+   struct dom_ubo_ctx ctx = {
+      .main_impl = impl,
+      .soft_fault = soft_fault,
+   };
+
+   if (impl->preamble && impl->preamble->impl) {
+      nir_foreach_block(block, impl->preamble->impl) {
+         bool top_level = block->cf_node.parent->type == nir_cf_node_function;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_preamble ||
+                nir_intrinsic_preamble_class(intr) !=
+                   nir_preamble_class_general)
+               continue;
+
+            unsigned base = nir_intrinsic_base(intr);
+            nir_def *val = intr->src[0].ssa;
+            unsigned halves =
+               MAX2(val->bit_size, 16u) * val->num_components / 16u;
+            unsigned end = MIN2(base + halves, DOM_UBO_PREAMBLE_SLOTS);
+
+            if (!top_level) {
+               for (unsigned i = base; i < end; i++) {
+                  ctx.pre_ambiguous[i] = true;
+                  ctx.pre_def[i] = NULL;
+               }
+               continue;
+            }
+
+            bool overlap = false;
+            for (unsigned i = base; i < end; i++) {
+               if (ctx.pre_ambiguous[i] || ctx.pre_def[i])
+                  overlap = true;
+            }
+            if (overlap) {
+               for (unsigned i = base; i < end; i++) {
+                  ctx.pre_ambiguous[i] = true;
+                  ctx.pre_def[i] = NULL;
+               }
+               continue;
+            }
+
+            if (val->bit_size == 32) {
+               for (unsigned c = 0; c < val->num_components; c++) {
+                  unsigned slot = base + c * 2;
+                  if (slot < DOM_UBO_PREAMBLE_SLOTS) {
+                     ctx.pre_def[slot] = val;
+                     ctx.pre_comp[slot] = c;
+                  }
+               }
+            } else if ((val->bit_size == 1 || val->bit_size == 16 ||
+                        val->bit_size == 64) &&
+                       val->num_components == 1) {
+               if (base < DOM_UBO_PREAMBLE_SLOTS) {
+                  ctx.pre_def[base] = val;
+                  ctx.pre_comp[base] = 0;
+               }
+            }
+         }
+      }
+   }
+
+   dom_ubo_walk_cf_list(&impl->body, &ctx);
+
+   nir_foreach_function_impl(other, s) {
+      if (other != impl)
+         nir_no_progress(other);
+   }
+   return nir_progress(ctx.progress, impl,
+                       ctx.progress ? nir_metadata_control_flow
+                                    : nir_metadata_all);
 }

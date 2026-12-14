@@ -16097,6 +16097,17 @@ pre_preamble:
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_dce);
       }
+      if (byte_indices || m5) {
+         bool dom_ubo = false;
+         NIR_PASS(dom_ubo, nir, agx_nir_subsume_dom_ubo_bounds, soft_fault);
+         if (dom_ubo) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+            NIR_PASS(_, nir, nir_opt_cse);
+         }
+      }
    }
    if (byte_indices)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_scalarize_int64);
