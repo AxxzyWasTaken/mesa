@@ -22458,7 +22458,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1) {
             /* Apple's uniform->GPR copy form has no wait field, but the
              * witnessed dual-uniform iseli32 form carries the full scoreboard
-             * wait mask on AGX3B (u < 256) and AGX3C (u < 512). Selecting the
+             * wait mask on AGX3B and AGX3C (u < 512). Selecting the
              * same uniform on both arms of (dest == 0) copies all 32 bits
              * verbatim while retiring `wait` in a single instruction (the wait
              * retires any in-flight WAW/WAR slots on `dest` first). */

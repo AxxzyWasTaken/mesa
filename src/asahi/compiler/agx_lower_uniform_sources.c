@@ -1165,7 +1165,7 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
       const agx_index x = I->src[j];
       uniform_ok[j] = x.type == AGX_INDEX_UNIFORM &&
                       x.size == AGX_SIZE_32 && !(x.value & 1) &&
-                      x.value + 2 <= 256 && !x.abs && !x.neg && !x.memory;
+                      x.value + 2 <= 512 && !x.abs && !x.neg && !x.memory;
       reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
                  !x.abs && !x.neg && !x.memory && agx_channels(x) == 1;
       will_be_reg32[j] =

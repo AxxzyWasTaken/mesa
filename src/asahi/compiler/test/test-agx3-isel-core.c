@@ -329,7 +329,11 @@ main(void)
       u.sel_false = 4;
       u.cmp0 = 9; /* misaligned uniform word */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
-      u.cmp0 = 256; /* high uniform file */
+      u.cmp0 = 256; /* upper uniform bank (256..510) */
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.cmp0 = 510;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.cmp0 = 512; /* past 9-bit uniform file */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
       u.cmp0 = 8;
       u.dest_16 = true; /* 16-bit result (even & odd half) with uniform comparand */

@@ -3633,8 +3633,9 @@ TEST(AGX3UniformALU, M5PromotesCompactedHalfAndModifiedFloatConstants)
 
 TEST(AGX3UniformALU, AGX3SelectAndBranchUniformCopyElimination)
 {
-   /* 1. AGX3B ICMPSEL keeps a low uniform comparand even when a select arm or
-    *    opposite comparand is a high uniform that will be copied to a GPR. */
+   /* 1. AGX3B ICMPSEL keeps a valid uniform comparand even when a select arm or
+    *    opposite comparand is an unkept uniform that will be copied to a GPR,
+    *    and keeps aligned upper-bank (256..510) uniform select arms directly. */
    {
       void *mem = ralloc_context(NULL);
       agx_shader_key key = {};
@@ -3647,18 +3648,23 @@ TEST(AGX3UniformALU, AGX3SelectAndBranchUniformCopyElimination)
       agx_index r = agx_temp(b->shader, AGX_SIZE_32);
       agx_index u_lo = agx_uniform(16, AGX_SIZE_32);
       agx_index u_hi = agx_uniform(300, AGX_SIZE_32);
+      agx_index u_odd = agx_uniform(301, AGX_SIZE_32);
 
       agx_instr *s1 = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
-                                     r, u_lo, u_hi, r, AGX_ICOND_ULT);
+                                     r, u_lo, u_odd, r, AGX_ICOND_ULT);
       agx_instr *s2 = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                      u_hi, u_lo, r, agx_immediate(0),
                                      AGX_ICOND_UEQ);
+      agx_instr *s3 = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                     r, u_lo, u_hi, r, AGX_ICOND_ULT);
       agx_lower_uniform_sources(b->shader);
 
       EXPECT_EQ(s1->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(s1->src[2].type, AGX_INDEX_NORMAL);
       EXPECT_EQ(s2->src[0].type, AGX_INDEX_NORMAL);
       EXPECT_EQ(s2->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(s3->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(s3->src[2].type, AGX_INDEX_UNIFORM);
       ralloc_free(mem);
    }
 

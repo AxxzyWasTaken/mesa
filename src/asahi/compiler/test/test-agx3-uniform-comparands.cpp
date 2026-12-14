@@ -374,6 +374,17 @@ TEST_F(AGX3UniformComparands, HalfCompareOutsideTheWideFormCopies)
                                    AGX_ICOND_UEQ, false);
       agx_unit_test(b, cmp->dest[0]);
       agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(uniform_copies(b->shader), 0u);
+      EXPECT_EQ(only(b->shader, AGX_OPCODE_ICMPSEL), nullptr);
+   }
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+      agx_index r = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *cmp = agx_icmp_to(b, agx_temp(b->shader, AGX_SIZE_16), r,
+                                   agx_uniform(301, AGX_SIZE_32),
+                                   AGX_ICOND_UEQ, false);
+      agx_unit_test(b, cmp->dest[0]);
+      agx_lower_uniform_sources(b->shader);
       EXPECT_EQ(uniform_copies(b->shader), 1u);
       EXPECT_EQ(only(b->shader, AGX_OPCODE_ICMPSEL), nullptr);
    }
@@ -793,12 +804,12 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesIcmpAndIcmpselConstants)
       EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
    }
 
-   /* 4. High uniform base (>= 256): refuses promotion rather than emitting
-    *    an unencodable high uniform that lowering would copy back. */
+   /* 4. Past 9-bit uniform file (>= 512): refuses promotion rather than
+    *    emitting an unencodable uniform that lowering would copy back. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17P;
-      b->shader->out->push_count = 256;
+      b->shader->out->push_count = 512;
       agx_index r = agx_temp(b->shader, AGX_SIZE_32);
       agx_index cmp_c = agx_mov_imm(b, 32, 4096u);
       agx_instr *cmp =
@@ -813,12 +824,12 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesIcmpAndIcmpselConstants)
       EXPECT_EQ(b->shader->out->rodata.size_16, 0u);
    }
 
-   /* 5. Probe below 256, real slot pushed >= 256 by hotter constants: rewrite
-    *    pass must refuse the high slot with zero uniform copies. */
+   /* 5. Probe below 512, real slot pushed >= 512 by hotter constants: rewrite
+    *    pass must refuse the out-of-range slot with zero uniform copies. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17P;
-      b->shader->out->push_count = 250;
+      b->shader->out->push_count = 506;
       agx_index r = agx_temp(b->shader, AGX_SIZE_32);
       for (unsigned k = 0; k < 4; ++k) {
          agx_index hot = agx_mov_imm(b, 32, 0x10000u + k);
@@ -1003,8 +1014,8 @@ TEST_F(AGX3UniformComparands, FragmentChecksAssignedSlotForEachUse)
       x = agx_fadd(b, x, hot);
 
    /* The probe at 254 succeeds. The shared constant lands at 256, legal for
-    * both fcmpsel comparison and select arms (9-bit f53/f70/f87), but not an
-    * integer test or tied min/max.
+    * fcmpsel comparison/select arms (9-bit f53/f70/f87) and icmpsel select
+    * arms (9-bit f66/f83), but not an integer branch or tied min/max.
     */
    agx_instr *sel = agx_fcmpsel_to(b, agx_temp(ctx, AGX_SIZE_32),
                                    x, c, c, c, AGX_FCOND_LT);
@@ -1020,7 +1031,8 @@ TEST_F(AGX3UniformComparands, FragmentChecksAssignedSlotForEachUse)
    EXPECT_EQ(sel->src[2].value, 256u);
    EXPECT_EQ(sel->src[3].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(sel->src[3].value, 256u);
-   EXPECT_EQ(isel->src[2].type, AGX_INDEX_NORMAL);
+   EXPECT_EQ(isel->src[2].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(isel->src[2].value, 256u);
    EXPECT_EQ(branch->src[1].type, AGX_INDEX_NORMAL);
    EXPECT_TRUE(agx_fcmpsel_is_tied_minmax(min));
    agx_lower_uniform_sources(ctx);
@@ -1229,6 +1241,263 @@ TEST_F(AGX3UniformComparands, LatePromotesMaterializedBitopAndIaddConstants)
       util_dynarray bin;
       util_dynarray_init(&bin, mem);
       EXPECT_TRUE(agx3_pack_binary(pb->shader, &bin));
+      EXPECT_GT(bin.size, 0u);
+      util_dynarray_fini(&bin);
+   }
+}
+
+TEST_F(AGX3UniformComparands, AGX3BIselUpperBankUniformEncodeDecode)
+{
+   uint8_t bytes[AGX3_ISEL_MAX_LENGTH], len = 0;
+   uint64_t f[AGX3_MAX_FIELDS];
+   std::string name;
+
+   auto check_waits = [&](uint16_t wait_mask) {
+      for (unsigned s = 0; s < 6; ++s) {
+         const uint64_t got = f[98 + s] == UINT64_MAX ? 0u : f[98 + s];
+         EXPECT_EQ(got, (uint64_t)((wait_mask >> s) & 1u))
+            << "wait_mask=" << wait_mask << " slot=" << s;
+      }
+   };
+
+   for (uint16_t wait : {uint16_t(0), uint16_t(0x01), uint16_t(0x10),
+                         uint16_t(0x20), uint16_t(0x3f)}) {
+      for (uint16_t u : {uint16_t(256), uint16_t(382), uint16_t(510)}) {
+         /* Slot 0: cmp0 upper-bank uniform (32-bit dest + 16-bit even/odd dest). */
+         for (uint16_t dest : {uint16_t(20), uint16_t(21)}) {
+            agx3_isel_desc d = {};
+            d.dest = dest;
+            d.dest_16 = dest == 21;
+            d.cmp0 = u;
+            d.cmp0_uniform = true;
+            d.cmp1 = 10;
+            d.cond = AGX3_ISEL_ICOND_ULT;
+            d.true_kind = AGX3_ISEL_REGISTER;
+            d.sel_true = dest == 21 ? 7 : 12;
+            d.false_kind = AGX3_ISEL_IMMEDIATE;
+            d.sel_false = 1;
+            d.explicit_hints = true;
+            d.wait_mask = wait;
+            ASSERT_TRUE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+               << "cmp0 u=" << u << " dest=" << dest << " wait=" << wait;
+            EXPECT_EQ(walk(bytes, len, &name), len);
+            EXPECT_EQ(name, "isel");
+            ASSERT_TRUE(decode(bytes, len, AGX3_MN_isel, f));
+            EXPECT_EQ(f[42], 3u);
+            EXPECT_EQ(f[36], u);
+            check_waits(wait);
+         }
+
+         /* Slot 1: cmp1 upper-bank uniform (32-bit dest + 16-bit odd dest). */
+         for (uint16_t dest : {uint16_t(20), uint16_t(21)}) {
+            agx3_isel_desc d = {};
+            d.dest = dest;
+            d.dest_16 = dest == 21;
+            d.cmp0 = 10;
+            d.cmp1 = u;
+            d.cmp1_uniform = true;
+            d.cond = AGX3_ISEL_ICOND_EQ;
+            d.true_kind = AGX3_ISEL_IMMEDIATE;
+            d.sel_true = 1;
+            d.false_kind = AGX3_ISEL_IMMEDIATE;
+            d.sel_false = 0;
+            d.explicit_hints = true;
+            d.wait_mask = wait;
+            ASSERT_TRUE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+               << "cmp1 u=" << u << " dest=" << dest << " wait=" << wait;
+            EXPECT_EQ(walk(bytes, len, &name), len);
+            EXPECT_EQ(name, "isel");
+            ASSERT_TRUE(decode(bytes, len, AGX3_MN_isel, f));
+            EXPECT_EQ(f[57], 3u);
+            EXPECT_EQ(f[51], u);
+            check_waits(wait);
+         }
+
+         /* Slot 2: sel_true upper-bank uniform. */
+         {
+            agx3_isel_desc d = {};
+            d.dest = 20;
+            d.cmp0 = 10;
+            d.cmp1 = 0;
+            d.cmp1_immediate = true;
+            d.cond = AGX3_ISEL_ICOND_EQ;
+            d.true_kind = AGX3_ISEL_UNIFORM;
+            d.sel_true = u;
+            d.false_kind = AGX3_ISEL_REGISTER;
+            d.sel_false = 14;
+            d.explicit_hints = true;
+            d.wait_mask = wait;
+            ASSERT_TRUE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+               << "sel_true u=" << u << " wait=" << wait;
+            EXPECT_EQ(walk(bytes, len, &name), len);
+            EXPECT_EQ(name, "isel");
+            ASSERT_TRUE(decode(bytes, len, AGX3_MN_isel, f));
+            EXPECT_EQ(f[72], 3u);
+            EXPECT_EQ(f[66], u);
+            check_waits(wait);
+         }
+
+         /* Slot 3: sel_false upper-bank uniform + dual upper-bank selects. */
+         {
+            agx3_isel_desc d = {};
+            d.dest = 20;
+            d.cmp0 = 10;
+            d.cmp1 = 12;
+            d.cond = AGX3_ISEL_ICOND_SGT;
+            d.true_kind = AGX3_ISEL_UNIFORM;
+            d.sel_true = u;
+            d.false_kind = AGX3_ISEL_UNIFORM;
+            d.sel_false = 510 - (u - 256);
+            d.explicit_hints = true;
+            d.wait_mask = wait;
+            ASSERT_TRUE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+               << "sel_both u=" << u << " wait=" << wait;
+            EXPECT_EQ(walk(bytes, len, &name), len);
+            EXPECT_EQ(name, "isel");
+            ASSERT_TRUE(decode(bytes, len, AGX3_MN_isel, f));
+            EXPECT_EQ(f[72], 3u);
+            EXPECT_EQ(f[66], u);
+            EXPECT_EQ(f[89], 3u);
+            EXPECT_EQ(f[83], (uint64_t)(510 - (u - 256)));
+            check_waits(wait);
+         }
+      }
+   }
+
+   /* Reject odd halves and >= 512 in every slot on AGX3B. */
+   for (uint16_t bad : {uint16_t(257), uint16_t(511), uint16_t(512), uint16_t(514)}) {
+      agx3_isel_desc d = {};
+      d.dest = 20;
+      d.cond = AGX3_ISEL_ICOND_ULT;
+      d.explicit_hints = true;
+
+      d.cmp0 = bad; d.cmp0_uniform = true; d.cmp1 = 10;
+      d.true_kind = AGX3_ISEL_REGISTER; d.sel_true = 12;
+      d.false_kind = AGX3_ISEL_REGISTER; d.sel_false = 14;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+         << "bad cmp0=" << bad;
+
+      d.cmp0 = 10; d.cmp0_uniform = false; d.cmp1 = bad; d.cmp1_uniform = true;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+         << "bad cmp1=" << bad;
+
+      d.cmp1 = 12; d.cmp1_uniform = false;
+      d.true_kind = AGX3_ISEL_UNIFORM; d.sel_true = bad;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+         << "bad sel_true=" << bad;
+
+      d.true_kind = AGX3_ISEL_REGISTER; d.sel_true = 12;
+      d.false_kind = AGX3_ISEL_UNIFORM; d.sel_false = bad;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &len))
+         << "bad sel_false=" << bad;
+   }
+
+   /* AGX3C remains untouched (cmp0_uniform and 16-bit dest uniform refused). */
+   {
+      agx3_isel_desc d = {};
+      d.dest = 20;
+      d.cmp0 = 300;
+      d.cmp0_uniform = true;
+      d.cmp1 = 10;
+      d.cond = AGX3_ISEL_ICOND_ULT;
+      d.true_kind = AGX3_ISEL_REGISTER;
+      d.sel_true = 12;
+      d.false_kind = AGX3_ISEL_REGISTER;
+      d.sel_false = 14;
+      d.explicit_hints = true;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len));
+
+      d.cmp0 = 10;
+      d.cmp0_uniform = false;
+      d.cmp1 = 300;
+      d.cmp1_uniform = true;
+      d.dest_16 = true;
+      EXPECT_FALSE(agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &len));
+   }
+}
+
+TEST_F(AGX3UniformComparands, AGX3BIselUpperBankUniformLoweringAndPromotion)
+{
+   /* 1. Uniform lowering keeps aligned upper-bank uniforms (256..510) in all 4
+    *    AGX3B isel slots and still copies odd halves (257, 511). */
+   for (unsigned slot = 0; slot < 4; ++slot) {
+      for (uint16_t u : {uint16_t(256), uint16_t(510), uint16_t(257), uint16_t(511)}) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+         key.dev.chip = AGX_CHIP_G17P;
+         agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index src[4] = {r0, r1, r0, r1};
+         src[slot] = agx_uniform(u, AGX_SIZE_32);
+         agx_instr *I = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                       src[0], src[1], src[2], src[3],
+                                       AGX_ICOND_ULT);
+         agx_unit_test(b, I->dest[0]);
+         agx_lower_uniform_sources(b->shader);
+         const bool ok = !(u & 1u) && u < 512;
+         EXPECT_EQ(I->src[slot].type == AGX_INDEX_UNIFORM, ok)
+            << "slot=" << slot << " u=" << u;
+         EXPECT_EQ(uniform_copies(b->shader), ok ? 0u : 1u)
+            << "slot=" << slot << " u=" << u;
+      }
+   }
+
+   /* 2. Constant promotion records & promotes into upper-bank uniforms when
+    *    push_count starts at 256, and stops at 512. */
+   for (unsigned base : {256u, 504u, 512u}) {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_context *ctx = b->shader;
+      ctx->out->push_count = base;
+      agx_index x = agx_temp(ctx, AGX_SIZE_32);
+      agx_index y = agx_temp(ctx, AGX_SIZE_32);
+      agx_index c0 = agx_mov_imm(b, 32, UINT32_C(0x11223344));
+      agx_index c1 = agx_mov_imm(b, 32, UINT32_C(0x55667788));
+      agx_index c2 = agx_mov_imm(b, 32, UINT32_C(0x99aabbcc));
+      agx_instr *cmp = agx_icmp_to(b, agx_temp(ctx, AGX_SIZE_16), x, c0,
+                                   AGX_ICOND_ULT, false);
+      agx_instr *sel = agx_icmpsel_to(b, agx_temp(ctx, AGX_SIZE_32), x, y,
+                                      c1, c2, AGX_ICOND_UEQ);
+      agx_unit_test(b, cmp->dest[0]);
+      agx_unit_test(b, sel->dest[0]);
+      agx_opt_promote_constants(ctx);
+      const bool promoted = base < 512;
+      EXPECT_EQ(cmp->src[1].type == AGX_INDEX_UNIFORM, promoted) << base;
+      EXPECT_EQ(sel->src[2].type == AGX_INDEX_UNIFORM, promoted) << base;
+      EXPECT_EQ(sel->src[3].type == AGX_INDEX_UNIFORM, promoted) << base;
+      if (promoted) {
+         EXPECT_GE(cmp->src[1].value, 256u);
+         EXPECT_LT(cmp->src[1].value, 512u);
+         EXPECT_GE(sel->src[2].value, 256u);
+         EXPECT_LT(sel->src[2].value, 512u);
+         EXPECT_GE(sel->src[3].value, 256u);
+         EXPECT_LT(sel->src[3].value, 512u);
+      }
+      agx_lower_uniform_sources(ctx);
+      EXPECT_EQ(uniform_copies(ctx), 0u) << base;
+   }
+
+   /* 3. End-to-end packing on AGX3B with upper-bank uniforms in all 4 slots. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->max_reg = 31;
+      agx_icmpsel_to(b, agx_register(2, AGX_SIZE_32),
+                     agx_uniform(300, AGX_SIZE_32),
+                     agx_register(0, AGX_SIZE_32),
+                     agx_register(4, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32), AGX_ICOND_ULT);
+      agx_icmpsel_to(b, agx_register(8, AGX_SIZE_32),
+                     agx_register(2, AGX_SIZE_32),
+                     agx_uniform(510, AGX_SIZE_32),
+                     agx_immediate(1), agx_immediate(0), AGX_ICOND_UEQ);
+      agx_icmpsel_to(b, agx_register(10, AGX_SIZE_32),
+                     agx_register(8, AGX_SIZE_32), agx_immediate(0),
+                     agx_uniform(256, AGX_SIZE_32),
+                     agx_uniform(510, AGX_SIZE_32), AGX_ICOND_UEQ);
+      agx_stop(b);
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin));
       EXPECT_GT(bin.size, 0u);
       util_dynarray_fini(&bin);
    }

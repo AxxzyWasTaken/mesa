@@ -250,11 +250,11 @@ operand_ok(enum agx3_isel_operand kind, uint16_t value, bool narrow)
 /* Fresh G17P eq0/eq0_live/lt2/gt255 native witnesses. This form uses kind-2
  * selected registers even with two register selections; it cannot reuse the
  * older register-comparand form's kind-3 fields. */
-/* Uniform operands: aligned 32-bit words in the low uniform file. */
+/* Uniform operands: aligned 32-bit words in the 9-bit uniform file (0..511). */
 static bool
 uniform32_ok(uint16_t half)
 {
-   return (half & 1) == 0 && half + 2 <= 256;
+   return (half & 1) == 0 && half + 2 <= 512;
 }
 
 static bool
