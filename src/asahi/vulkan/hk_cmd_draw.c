@@ -5074,7 +5074,9 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    if (msaa && (render->layer_count != 1 || cs->tib.nr_samples != samples))
       return "multisampled layers";
 
-   if (hk_render_marks_g17p_storage_dirty(render))
+   if ((render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                         VK_RENDERING_RESUMING_BIT)) &&
+       hk_render_marks_g17p_storage_dirty(render))
       return "g17p storage decomp";
 
    unsigned attachments = 0;
@@ -5509,8 +5511,25 @@ hk_m5_pass_merge_end_ordered(struct hk_cmd_buffer *cmd, const char *reason)
       return;
 
    perf_debug(cmd, "Ending an ordered render continuation: %s", reason);
+   const bool storage_merged = cmd->state.m5_g17p_storage_merged;
    cmd->state.m5_ordered_split = false;
-   hk_cmd_buffer_end_graphics(cmd);
+   if (hk_cmd_buffer_end_graphics(cmd) && storage_merged)
+      hk_sync_after_stream(cmd, cs, HK_SYNC_ALL);
+}
+
+bool
+hk_m5_g17p_storage_split_before_draw(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (likely(!cmd->state.m5_g17p_storage_merged || !cs ||
+              !cmd->state.gfx.shaders_use_storage_images))
+      return false;
+
+   perf_debug(cmd,
+              "Splitting merged render continuation before g17p storage shader");
+   if (hk_cmd_buffer_end_graphics(cmd))
+      hk_sync_after_stream(cmd, cs, HK_SYNC_ALL);
+   return true;
 }
 
 void
@@ -5541,13 +5560,15 @@ hk_m5_pass_merge_note_push(struct hk_cmd_buffer *cmd,
 /* Whether the next draw recorded into an ordered continuation could break
  * its memory equivalence (hk_m5_ordered_refusal()): it ends the stream
  * first, and the draw continues in a new stream ordered after it. */
-static const char *
+const char *
 hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
 
    if (cmd->state.m5_ordered_split)
       return "descriptor update";
+   if (cmd->state.m5_g17p_storage_merged && gfx->shaders_use_storage_images)
+      return "g17p storage shader";
    if (gfx->xfb_enabled)
       return "transform feedback";
 
@@ -5581,7 +5602,7 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
  * empty VDM stream) are consumed by reopening `m->cs` instead of keeping two
  * separate clear/load passes. Returns false, with the candidacy ended and any
  * deferred clears left intact, when the instance begins normally instead. */
-static bool
+bool
 hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                           const VkRenderingInfo *info,
                           bool allow_owned_deferred_clear)
@@ -5650,6 +5671,37 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
       hk_frame_anatomy_note(dev, "pass-merge end: %s%s%s", slot ? slot : "",
                             slot ? " " : "", why);
       return false;
+   }
+
+   /* Guard (a): if the previous pass stored a compressed g17p_storage_decomp
+    * colour attachment (already marked dirty at Pass 1 end), refuse merging
+    * when Pass 2 drops store_op from STORE to DONT_CARE; otherwise merged EOT
+    * would skip writing valid compressed metadata while the image stays dirty.
+    * Inactive resident slots and STORE_OP_NONE preserve Pass 1's compressed
+    * STORE EOT below. */
+   const bool prev_g17p_storage_dirty =
+      hk_render_marks_g17p_storage_dirty(prev);
+   if (prev_g17p_storage_dirty) {
+      for (uint32_t i = 0; i < prev->color_att_count; ++i) {
+         const struct hk_attachment *patt = &prev->color_att[i];
+         if (!patt->iview || !patt->iview->vk.image ||
+             patt->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+             prev->tilebuffer.spilled[i] || patt->g17p_uncompressed_eot)
+            continue;
+         const struct hk_image *img =
+            container_of(patt->iview->vk.image, struct hk_image, vk);
+         if (!img->g17p_storage_decomp)
+            continue;
+         if (!(subset.active_color_mask & BITFIELD_BIT(i)))
+            continue;
+         const VkRenderingAttachmentInfo *natt = &info->pColorAttachments[i];
+         if (natt->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+             natt->storeOp != VK_ATTACHMENT_STORE_OP_NONE) {
+            hk_frame_anatomy_note(
+               dev, "pass-merge end: g17p storage store drop");
+            return false;
+         }
+      }
    }
 
    const bool color_eot_changed = subset.color_eot_changed;
@@ -5755,6 +5807,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cs->m5_ordered_needs_att_split =
       ordered && (att_available || !hk_pass_merge_unified_ext_enabled());
    cmd->state.m5_ordered_split = false;
+   cmd->state.m5_g17p_storage_merged = prev_g17p_storage_dirty;
    cmd->current_cs.gfx = cs;
    if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
@@ -6207,6 +6260,11 @@ hk_render_pack_att_from_info(struct hk_render_pack_att *out,
    out->aliasable = hk_m5_attachment_image_aliasable(iview);
    out->whole_attachment = hk_render_pack_att_whole_level(
       iview, area, view_mask, layer_count, covered_aspects);
+   if (iview->vk.image) {
+      const struct hk_image *hk_img =
+         container_of(iview->vk.image, struct hk_image, vk);
+      out->g17p_storage_decomp = hk_img->g17p_storage_decomp;
+   }
    const VkAttachmentFeedbackLoopInfoEXT *loop = vk_find_struct_const(
       info->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
    out->feedback_loop = loop && loop->feedbackLoopEnable;
@@ -6236,6 +6294,12 @@ hk_render_pack_att_from_render(struct hk_render_pack_att *out,
    out->aliasable = hk_m5_attachment_image_aliasable(att->iview);
    out->whole_attachment = hk_render_pack_att_whole_level(
       att->iview, area, view_mask, layer_count, covered_aspects);
+   if (att->iview->vk.image) {
+      const struct hk_image *hk_img =
+         container_of(att->iview->vk.image, struct hk_image, vk);
+      out->g17p_storage_decomp = hk_img->g17p_storage_decomp;
+   }
+   out->g17p_uncompressed_eot = att->g17p_uncompressed_eot;
 }
 
 static bool
@@ -6820,11 +6884,13 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_render_pack_edges *e = &cmd->render_pack;
    e->tail_why = refusal;
    e->tail_open = !refusal;
+   e->tail_has_g17p_storage_dirty = false;
    if (refusal)
       return;
 
    hk_render_pack_pass_from_render(&e->tail_pass, render);
    e->tail_msaa = hk_render_pack_samples(&e->tail_pass) > 1;
+   e->tail_has_g17p_storage_dirty = hk_render_marks_g17p_storage_dirty(render);
    /* An ordered dependency recorded before an earlier continuation of the
     * stream counts for a later one too (hk_m5_pass_merge_begin()). */
    e->tail_dep = cs->m5_ordered ? HK_M5_MERGE_DEP_ORDERED
@@ -6913,7 +6979,11 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
    /* Locate head and tail VDM streams independently so multi-stream command
     * buffers can pack their opening pass with a predecessor and/or their
     * closing pass with a successor at queue submission. */
-   const struct hk_cs *head_cs = hk_render_pack_find_head_vdm(cmd, NULL, NULL);
+   const struct hk_cs *head_pre = NULL;
+   const struct hk_cs *head_cs =
+      hk_render_pack_find_head_vdm(cmd, &head_pre, NULL);
+   if (head_pre)
+      e->head_has_pregfx = true;
    if (e->head && (!head_cs || !e->head_ended || e->head_stream != head_cs ||
                    e->head_seq != head_cs->sync.seq)) {
       e->head = false;
@@ -7200,6 +7270,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                   hk_g17p_storage_should_write_uncompressed(
                      cmd, img, v->vk.base_mip_level, 1,
                      v->vk.base_array_layer, layers);
+               if (cmd->render_pack.head && !cmd->render_pack.head_ended &&
+                   i < cmd->render_pack.head_pass.color_count)
+                  cmd->render_pack.head_pass.att[i].g17p_uncompressed_eot =
+                     att->g17p_uncompressed_eot;
             }
          }
          if (att->resolve_iview && att->resolve_iview->vk.image) {
@@ -8399,6 +8473,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cmd->render_pack.head_ended = true;
       cmd->render_pack.head_stream = cs;
       cmd->render_pack.head_seq = cs ? cs->sync.seq : 0;
+      cmd->render_pack.head_has_pregfx = cmd->current_cs.pre_gfx != NULL;
    }
    void *const resume_current = cs ? cs->current : NULL;
    void *const end_before = cs ? cs->end : NULL;
@@ -20755,6 +20830,18 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
    }
 
+   /* Guard (b): a non-ordered merged pass whose earlier instance stored a
+    * compressed g17p_storage_decomp RT must split before any storage-image
+    * draw so Pass 1's compressed EOT completes before Pass 2's pre_gfx
+    * decompression (or dormant intra-CB splice) runs. */
+   if (unlikely(cmd->state.m5_g17p_storage_merged && cmd->current_cs.gfx &&
+                gfx->shaders_use_storage_images) &&
+       !cmd->in_meta) {
+      if (batch)
+         hk_flush_robust_index_batch(cmd, batch);
+      hk_m5_g17p_storage_split_before_draw(cmd);
+   }
+
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
@@ -23002,7 +23089,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                 (fast->linked_fs && fast->linked_fs->g16_host.n_out) ||
                 (dev->g17p_storage_decomp.enabled &&
                  gfx->shaders_use_storage_images &&
-                 (cmd->g17p_storage.dormant_untracked ||
+                 (cmd->state.m5_g17p_storage_merged ||
+                  cmd->g17p_storage.dormant_untracked ||
                   hk_g17p_storage_cmd_has_pending_dirty(cmd)))))
       return false;
 

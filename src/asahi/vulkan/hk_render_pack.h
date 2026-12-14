@@ -113,6 +113,12 @@ struct hk_render_pack_att {
     * no multiview viewMask (required to treat LOAD_OP_CLEAR/DONT_CARE as a
     * complete overwrite of the attachment view). */
    bool whole_attachment;
+   /* True when this colour attachment uses Gen9 lazy-decompressed storage-RT
+    * compression (img->g17p_storage_decomp). */
+   bool g17p_storage_decomp;
+   /* True when this colour attachment writes uncompressed EOT tiles
+    * (att->g17p_uncompressed_eot). */
+   bool g17p_uncompressed_eot;
 };
 
 struct hk_render_pack_pass {
@@ -159,6 +165,8 @@ struct hk_render_pack_edges {
    /* The stream that instance left when it ended, and its recording number
     * (streams are recycled, so an address alone could be a later one). */
    bool head_ended;
+   /* The head render pass has a pre-graphics or leading compute CDM stream. */
+   bool head_has_pregfx;
    const struct hk_cs *head_stream;
    uint32_t head_seq;
 
@@ -169,6 +177,7 @@ struct hk_render_pack_edges {
     * tail_next_seq and sync epoch tail_epoch. */
    bool tail_open;
    bool tail_msaa;
+   bool tail_has_g17p_storage_dirty;
    bool tail_non_local_src;
    bool tail_att_available;
    bool tail_att_not_visible;
@@ -391,6 +400,9 @@ struct hk_render_pack_run_state {
    /* True after hk_render_pack_run_note_tail() applied the preceding CB's tail
     * barriers ahead of intervening timestamp-only CBs. */
    bool tail_applied;
+   /* An earlier member stored a compressed g17p_storage_decomp colour
+    * attachment (forbids packing with a later storage shader or pre_gfx). */
+   bool has_g17p_storage_dirty;
 };
 
 /* The run of one member, `cmd` (stream `cs`). */

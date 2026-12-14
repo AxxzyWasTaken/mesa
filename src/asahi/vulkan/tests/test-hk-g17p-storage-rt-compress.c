@@ -29,6 +29,7 @@
 #include "hk_native_descriptor.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
+#include "hk_render_pack.h"
 #include "libagx.h"
 #include "libagx_shaders.h"
 #include "vk_alloc.h"
@@ -974,46 +975,57 @@ test_pass_merge_and_render_pack_refusal(void)
    cmd.state.gfx.render.color_att[0].iview = &iview;
    cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
 
-   /* Even while dormant (no STORAGE_BIT view created yet), pass_merge &
-    * render_pack & suspend-resume MUST refuse for compressed
-    * g17p_storage_decomp attachments so a merged Pass 2 cannot prepend full
-    * decompress before Pass 1 initializes UNDEFINED metadata. */
-   const char *why_dorm_merge =
-      hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false);
-   assert(why_dorm_merge && strcmp(why_dorm_merge, "g17p storage decomp") == 0);
+   /* Non-suspending, non-resuming compressed g17p_storage_decomp renders
+    * (both dormant and active) are eligible for intra-CB pass_merge and
+    * cross-CB render_pack; soundness is enforced by STORE-preservation,
+    * draw-time storage-shader splitting, and render_pack boundary guards. */
+   assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
+   assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true) == NULL);
+
+   /* Dormant suspending/resuming passes still refuse suspend-resume. */
+   cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   cmd.state.gfx.render.flags = VK_RENDERING_SUSPENDING_BIT;
    const char *why_dorm_rpack =
       hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true);
    assert(why_dorm_rpack && strcmp(why_dorm_rpack, "g17p storage decomp") == 0);
-
-   /* Dormant suspending pass with DONT_CARE also refuses suspend-resume. */
-   cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-   cmd.state.gfx.render.flags = VK_RENDERING_SUSPENDING_BIT;
+   cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   cmd.state.gfx.render.flags = VK_RENDERING_RESUMING_BIT;
    why_dorm_rpack = hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true);
    assert(why_dorm_rpack && strcmp(why_dorm_rpack, "g17p storage decomp") == 0);
-   cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
    cmd.state.gfx.render.flags = 0;
 
-   /* Once an app STORAGE_BIT view is created, both intra-CB pass_merge and
-    * cross-CB render_pack continue to refuse while rendering compressed. */
+   /* Once an app STORAGE_BIT view is created, non-suspending/non-resuming
+    * intra-CB pass_merge and cross-CB render_pack remain eligible. */
    hk_g17p_storage_note_storage_view(m.dev, img);
-   const char *why_merge = hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false);
-   assert(why_merge && strcmp(why_merge, "g17p storage decomp") == 0);
-   const char *why_rpack = hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true);
-   assert(why_rpack && strcmp(why_rpack, "g17p storage decomp") == 0);
+   assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
+   assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true) == NULL);
 
-   /* Demoted attachment using uncompressed EOT -> pass_merge & render_pack ALLOWED! */
+   /* Demoted attachment using uncompressed EOT -> pass_merge, render_pack,
+    * and suspend-resume are all allowed. */
    cmd.state.gfx.render.color_att[0].g17p_uncompressed_eot = true;
    assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
    assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true) == NULL);
+   cmd.state.gfx.render.flags = VK_RENDERING_SUSPENDING_BIT;
+   assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true) == NULL);
+   cmd.state.gfx.render.flags = 0;
    cmd.state.gfx.render.color_att[0].g17p_uncompressed_eot = false;
 
-   /* Suspending pass with DONT_CARE still marks dirty -> refused for render_pack. */
+   /* Suspending/resuming active pass still marks dirty -> refused for
+    * render_pack and intra-CB pass_merge. */
    cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
    cmd.state.gfx.render.flags = VK_RENDERING_SUSPENDING_BIT;
+   const char *why_rpack = hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true);
+   assert(why_rpack && strcmp(why_rpack, "g17p storage decomp") == 0);
+   const char *why_merge = hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false);
+   assert(why_merge && strcmp(why_merge, "rendering flags") == 0);
+
+   cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   cmd.state.gfx.render.flags = VK_RENDERING_RESUMING_BIT;
    why_rpack = hk_m5_pass_merge_refusal_ex(&cmd, &cs, true, true);
    assert(why_rpack && strcmp(why_rpack, "g17p storage decomp") == 0);
 
    /* Non-suspending DONT_CARE does not mark dirty -> pass_merge allowed. */
+   cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
    cmd.state.gfx.render.flags = 0;
    assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
 
@@ -1023,6 +1035,324 @@ test_pass_merge_and_render_pack_refusal(void)
    assert(hk_m5_pass_merge_refusal_ex(&cmd, &cs, false, false) == NULL);
    img->g17p_storage_decomp = true;
 
+   hk_DestroyImage(device, img_h, NULL);
+   mock_device_finish(&m);
+}
+
+static void
+setup_g17p_merge_candidate(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           struct hk_image_view *iview, bool uncompressed_eot,
+                           bool ordered)
+{
+   cmd->current_cs.gfx = NULL;
+   cmd->sync.in_pass = false;
+   cmd->state.m5_g17p_storage_merged = false;
+   cmd->state.m5_ordered_split = false;
+   cs->m5_continued_pass = false;
+   cs->m5_ordered = false;
+   cs->m5_non_local_src = false;
+   cs->m5_att_available = false;
+   cs->m5_ordered_needs_att_split = false;
+   cs->stats.cmds = 1;
+   cs->cr.width = 256;
+   cs->cr.height = 256;
+   cs->tib.nr_samples = 1;
+   cmd->pass_merge = (struct hk_pass_merge_candidate){
+      .valid = true,
+      .cs = cs,
+      .resume_current = cs->current,
+      .after_current = cs->current,
+      .end = cs->end,
+      .next_seq = cmd->sync.next_seq,
+      .sync_epoch = cmd->sync.epoch,
+      .ordered = ordered,
+      .render = {
+         .area = {.offset = {0, 0}, .extent = {256, 256}},
+         .layer_count = 1,
+         .color_att_count = 1,
+         .tilebuffer = {.nr_samples = 1},
+         .cr = {.width = 256, .height = 256, .whole_attachments = true},
+         .zls_precise = true,
+         .color_att[0] = {
+            .iview = iview,
+            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .g17p_uncompressed_eot = uncompressed_eot,
+         },
+      },
+   };
+}
+
+static void
+test_pass_merge_and_render_pack_g17p_storage_guards(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   assert(img->g17p_storage_decomp);
+
+   struct hk_image_view iview = {0};
+   vk_object_base_init(&m.dev->vk, &iview.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   iview.vk.image = &img->vk;
+   iview.vk.base_mip_level = 0;
+   iview.vk.level_count = 1;
+   iview.vk.base_array_layer = 0;
+   iview.vk.layer_count = 1;
+
+   uint8_t cs_buf[256] = {0};
+   struct hk_cs cs = {0};
+   cs.type = HK_CS_VDM;
+   cs.current = cs_buf;
+   cs.end = cs_buf + sizeof(cs_buf);
+   cs.uploaded_scissor = 1;
+   cs.uploaded_zbias = 1;
+   cs.sync.seq = 2;
+   cs.sync.kind = HK_SYNC_GFX;
+
+   struct hk_cmd_buffer cmd = {0};
+   vk_object_base_init(&m.dev->vk, &cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd.used_gfx = true;
+   cmd.sync.next_seq = 3;
+   list_inithead(&cmd.control_streams);
+   list_addtail(&cs.node, &cmd.control_streams);
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+
+   VkRenderingAttachmentInfo next_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&iview),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo next_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.offset = {0, 0}, .extent = {256, 256}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &next_att,
+   };
+
+   /* (i) Dormant compressed RT: intra-CB pass_merge ALLOWED when Pass 2 keeps
+    * STORE (or STORE_OP_NONE), and sets m5_g17p_storage_merged. */
+   setup_g17p_merge_candidate(&cmd, &cs, &iview, false, false);
+   assert(hk_m5_pass_merge_begin_ex(&cmd, &next_rp, false));
+   assert(cmd.current_cs.gfx == &cs);
+   assert(cs.m5_continued_pass);
+   assert(cmd.state.m5_g17p_storage_merged);
+
+   /* Non-storage draw does NOT split the merged stream. */
+   cmd.state.gfx.shaders_use_storage_images = false;
+   assert(!hk_m5_g17p_storage_split_before_draw(&cmd));
+   assert(cmd.current_cs.gfx == &cs);
+   assert(cmd.state.m5_g17p_storage_merged);
+
+   /* (ii-a) Draw 0 with a storage shader splits cleanly BEFORE pre_gfx and
+    * orders subsequent streams strictly after Pass 1's VDM stream. */
+   cmd.state.gfx.shaders_use_storage_images = true;
+   assert(hk_m5_g17p_storage_split_before_draw(&cmd));
+   assert(cmd.current_cs.gfx == NULL);
+   assert(!cmd.state.m5_g17p_storage_merged);
+   assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM].cut == &cs);
+   assert(cmd.sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].cut == &cs);
+   assert(cmd.g17p_storage.dormant_dirty.size != 0);
+
+   /* Verify hk_sync_pre_gfx_wait_all() waits on the split stream `cs`. */
+   struct hk_cs pre_gfx = {0};
+   pre_gfx.type = HK_CS_CDM;
+   pre_gfx.sync.seq = 4;
+   pre_gfx.sync.kind = HK_SYNC_GFX;
+   list_addtail(&pre_gfx.node, &cmd.control_streams);
+   hk_sync_pre_gfx_wait_all(&cmd, &pre_gfx);
+   assert(pre_gfx.sync.dep[HK_SYNC_VDM].cut == &cs);
+   list_del(&pre_gfx.node);
+
+   /* (i-b) Active compressed RT (STORAGE_BIT view created): intra-CB merge
+    * ALLOWED for STORE and STORE_OP_NONE; Draw 1 after a non-storage draw
+    * still splits cleanly before storage shader pre_gfx. */
+   hk_g17p_storage_note_storage_view(m.dev, img);
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   memset(cmd.sync.req, 0, sizeof(cmd.sync.req));
+   cs.current = cs_buf;
+   setup_g17p_merge_candidate(&cmd, &cs, &iview, false, false);
+   next_att.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+   assert(hk_m5_pass_merge_begin_ex(&cmd, &next_rp, false));
+   assert(cmd.current_cs.gfx == &cs);
+   assert(cmd.state.m5_g17p_storage_merged);
+   assert(cmd.state.gfx.render.color_att[0].store_op ==
+          VK_ATTACHMENT_STORE_OP_STORE);
+   /* Simulate a non-storage draw (Draw 0) in Pass 2 before switching to a
+    * storage shader on Draw 1. */
+   cmd.state.gfx.shaders_use_storage_images = false;
+   assert(!hk_m5_g17p_storage_split_before_draw(&cmd));
+   cs.stats.cmds++;
+   cmd.state.gfx.shaders_use_storage_images = true;
+   assert(hk_m5_g17p_storage_split_before_draw(&cmd));
+   assert(cmd.current_cs.gfx == NULL);
+   assert(!cmd.state.m5_g17p_storage_merged);
+   assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM].cut == &cs);
+   assert(cmd.g17p_storage.dirty.size != 0);
+
+   /* (ii-b) Ordered continuation: hk_m5_ordered_draw_hazard() flags read-only
+    * storage shaders (writes_external_memory == false) and
+    * hk_m5_pass_merge_end_ordered() splits and orders after `cs`. */
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   memset(cmd.sync.req, 0, sizeof(cmd.sync.req));
+   cs.current = cs_buf;
+   next_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   setup_g17p_merge_candidate(&cmd, &cs, &iview, false, true);
+   assert(hk_m5_pass_merge_begin_ex(&cmd, &next_rp, false));
+   assert(cs.m5_ordered);
+   assert(cmd.state.m5_g17p_storage_merged);
+   cmd.state.gfx.shaders_use_storage_images = false;
+   assert(hk_m5_ordered_draw_hazard(&cmd) == NULL);
+   cmd.state.gfx.shaders_use_storage_images = true;
+   const char *ord_why = hk_m5_ordered_draw_hazard(&cmd);
+   assert(ord_why && strcmp(ord_why, "g17p storage shader") == 0);
+   hk_m5_pass_merge_end_ordered(&cmd, ord_why);
+   assert(cmd.current_cs.gfx == NULL);
+   assert(!cmd.state.m5_g17p_storage_merged);
+   assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM].cut == &cs);
+   assert(cmd.g17p_storage.dirty.size != 0);
+
+   /* (iii) Guard (a): STORE -> DONT_CARE refuses intra-CB pass_merge on
+    * compressed g17p_storage_decomp RT, leaving pass_merge closed. */
+   cs.current = cs_buf;
+   setup_g17p_merge_candidate(&cmd, &cs, &iview, false, false);
+   next_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   assert(!hk_m5_pass_merge_begin_ex(&cmd, &next_rp, false));
+   assert(cmd.current_cs.gfx == NULL);
+   assert(!cmd.state.m5_g17p_storage_merged);
+
+   /* (iv) Cross-CB render_pack guards: allowed when CB2 has no storage shader
+    * and no pre_gfx; refused on uses_storage_shader, head_has_pregfx,
+    * STORE -> DONT_CARE, uncompressed-EOT mismatch, and SUSPENDING/RESUMING. */
+   struct hk_cmd_buffer cb1 = {0}, cb2 = {0}, cb3 = {0};
+   struct hk_cs cs1 = {0}, cs2 = {0}, cs3 = {0};
+   uint8_t link_buf1[64] = {0}, link_buf2[64] = {0};
+   cs1.type = cs2.type = cs3.type = HK_CS_VDM;
+   cs1.stats.cmds = cs2.stats.cmds = cs3.stats.cmds = 1;
+   cs1.cr.width = cs2.cr.width = cs3.cr.width = 256;
+   cs1.cr.height = cs2.cr.height = cs3.cr.height = 256;
+   cs1.cr.whole_attachments = cs2.cr.whole_attachments =
+      cs3.cr.whole_attachments = true;
+   cs1.tib.nr_samples = cs2.tib.nr_samples = cs3.tib.nr_samples = 1;
+
+   struct hk_render_pack_pass base_pass = {
+      .area = {.offset = {0, 0}, .extent = {256, 256}},
+      .layer_count = 1,
+      .color_count = 1,
+      .layout_proof = true,
+      .att[0] = {
+         .iview = &iview,
+         .image = &img->vk,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .samples = 1,
+         .whole_attachment = true,
+         .g17p_storage_decomp = true,
+         .g17p_uncompressed_eot = false,
+      },
+   };
+
+   cb1.vk.base.device = cb2.vk.base.device = cb3.vk.base.device = &m.dev->vk;
+   cb1.render_pack.tail = true;
+   cb1.render_pack.tail_has_g17p_storage_dirty = true;
+   cb1.render_pack.terminate = link_buf1;
+   cb1.render_pack.tail_pass = base_pass;
+
+   cb2.render_pack.head = true;
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+   cb2.render_pack.head_pass = base_pass;
+   cb2.render_pack.tail_pass = base_pass;
+
+   cb3.render_pack.head = true;
+   cb3.render_pack.head_pass = base_pass;
+
+   struct hk_render_pack_run_state run;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_dirty);
+
+   /* Clean CB2 (no storage shader, no pre_gfx, keeps compressed STORE): ALLOWED. */
+   assert(hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1) == NULL);
+
+   /* CB2 uses a storage shader: REFUSED. */
+   cb2.g17p_storage.uses_storage_shader = true;
+   const char *rp_why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(rp_why && strcmp(rp_why, "g17p storage shader") == 0);
+   cb2.g17p_storage.uses_storage_shader = false;
+
+   /* CB2 has pre_gfx / leading compute: REFUSED at boundary AND pre_cs check. */
+   cb2.render_pack.head_has_pregfx = true;
+   rp_why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(rp_why && strcmp(rp_why, "g17p storage pre-graphics") == 0);
+   cb2.render_pack.head_has_pregfx = false;
+   struct hk_cs bs_pre = { .type = HK_CS_CDM };
+   uint16_t dummy_req[HK_SYNC_NUM_KINDS] = {0};
+   rp_why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                          HK_SYNC_GFX, dummy_req, NULL);
+   assert(rp_why && strcmp(rp_why, "g17p storage pre-graphics") == 0);
+
+   /* CB2 drops STORE -> DONT_CARE on compressed g17p_storage_decomp RT: REFUSED. */
+   cb2.render_pack.head_pass.att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   rp_why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(rp_why && strcmp(rp_why, "g17p storage store drop") == 0);
+   cb2.render_pack.head_pass.att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+   /* CB2 switches to uncompressed EOT while CB1 wrote compressed: REFUSED. */
+   cb2.render_pack.head_pass.att[0].g17p_uncompressed_eot = true;
+   rp_why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(rp_why && strcmp(rp_why, "g17p storage uncompressed eot") == 0);
+
+   /* Demoted CB1 + demoted CB2 allows STORE -> DONT_CARE. */
+   cb1.render_pack.tail_has_g17p_storage_dirty = false;
+   cb1.render_pack.tail_pass.att[0].g17p_uncompressed_eot = true;
+   cb2.render_pack.head_pass.att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   struct hk_render_pack_run_state demoted_run;
+   hk_render_pack_run_start(&demoted_run, &cb1, &cs1);
+   assert(!demoted_run.has_g17p_storage_dirty);
+   assert(hk_render_pack_boundary(&demoted_run, &cb1, &cb2, &cs2, &cs1) == NULL);
+
+   /* Demoted CB1 + compressed CB2: REFUSED (EOT compression mismatch). */
+   cb2.render_pack.head_pass.att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   cb2.render_pack.head_pass.att[0].g17p_uncompressed_eot = false;
+   rp_why = hk_render_pack_boundary(&demoted_run, &cb1, &cb2, &cs2, &cs1);
+   assert(rp_why && strcmp(rp_why, "g17p storage eot mismatch") == 0);
+
+   /* Restore compressed CB1 + CB2, join into 3-CB chain, verify CB3 guards. */
+   cb1.render_pack.tail_has_g17p_storage_dirty = true;
+   cb1.render_pack.tail_pass.att[0].g17p_uncompressed_eot = false;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1) == NULL);
+   hk_render_pack_run_join(&run, &cb1, &cb2, &cs2);
+   assert(run.has_g17p_storage_dirty);
+   assert(hk_render_pack_boundary(&run, &cb2, &cb3, &cs3, &cs1) == NULL);
+   cb3.g17p_storage.uses_storage_shader = true;
+   rp_why = hk_render_pack_boundary(&run, &cb2, &cb3, &cs3, &cs1);
+   assert(rp_why && strcmp(rp_why, "g17p storage shader") == 0);
+   cb3.g17p_storage.uses_storage_shader = false;
+
+   /* (v) SUSPENDING/RESUMING stays refused in hk_render_pack_continues(). */
+   struct hk_render_pack_pass susp_a = base_pass, res_b = base_pass;
+   susp_a.flags = VK_RENDERING_SUSPENDING_BIT;
+   res_b.flags = VK_RENDERING_RESUMING_BIT;
+   rp_why = hk_render_pack_continues(&susp_a, &res_b, false, false, false);
+   assert(rp_why && strcmp(rp_why, "g17p storage suspend/resume") == 0);
+   struct hk_render_pack_pass norm_a = base_pass, susp_b = base_pass;
+   susp_b.flags = VK_RENDERING_SUSPENDING_BIT;
+   rp_why = hk_render_pack_continues(&norm_a, &susp_b, false, false, false);
+   assert(rp_why && strcmp(rp_why, "g17p storage suspend/resume") == 0);
+
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
    hk_DestroyImage(device, img_h, NULL);
    mock_device_finish(&m);
 }
@@ -3912,6 +4242,7 @@ main(void)
    test_decompress_kernel_skips_empty_exec_rendezvous_barriers();
    test_cross_queue_isolation_post_prep_and_failed_submit_restore();
    test_pass_merge_and_render_pack_refusal();
+   test_pass_merge_and_render_pack_g17p_storage_guards();
    test_non_alias_va_eviction_and_buffer_alias();
    test_failed_decompress_preserves_dirty_and_sets_error();
    test_strict_g17p_isolation_and_deferred_clear_guard();
