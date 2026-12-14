@@ -19312,6 +19312,7 @@ agx_multidraw_emit_body(struct agx_context *ctx, struct agx_batch *batch,
    assert((batch->vdm.current + AGX_VDM_STREAM_LINK_LENGTH) <= batch->vdm.end &&
           "Failed to reserve sufficient space in encoder");
 
+   agx_batch_record_barriers(batch);
    batch->draws++;
 
    if (unlikely(dev->debug & AGX_DBG_PERF))
@@ -22227,6 +22228,7 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       }
    }
 
+   agx_batch_record_barriers(batch);
    agx_launch(batch, grid, wg, cs, NULL, MESA_SHADER_COMPUTE,
               info->variable_shared_mem, indirect);
 

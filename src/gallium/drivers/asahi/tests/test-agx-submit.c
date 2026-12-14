@@ -649,7 +649,7 @@ check_vertex_dependencies(struct agx_context *ctx)
       CHECK(log->render_flags[1] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
       CHECK(log->render_vdm_barriers[1] == 1 && log->render_cdm_barriers[1] == 1);
       CHECK(log->ta_vdm[1] == none && log->ta_cdm[1] == none);
-      CHECK(log->ta_vdm[2] == 2 && log->ta_cdm[2] == none);
+      CHECK(log->ta_vdm[2] == 1 && log->ta_cdm[2] == none);
       CHECK(log->ta_vdm[3] == none && log->ta_cdm[3] == 1);
       agx_sync_all(ctx, "vertex dependencies after memory barrier");
    }
@@ -910,6 +910,63 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_submit_pending(ctx);
    CHECK(log->computes == 2 && log->compute_cdm_barriers[1] == 1);
    agx_sync_all(ctx, "deferred image barrier");
+
+   /* Disjoint batches recorded before a shader barrier must not serialize on
+    * each other when flushed after the barrier, while a post-barrier batch
+    * still orders after all of them. */
+   coalesced_calls = 0;
+   struct pipe_framebuffer_state saved_fb = ctx->framebuffer;
+   ctx->framebuffer.width = 64;
+   ctx->batch = NULL;
+   struct agx_batch *pre0 = agx_get_batch(ctx);
+   pre0->initialized = true;
+   agx_batch_writes(pre0, &res[0], 0);
+   ctx->framebuffer.width = 128;
+   ctx->batch = NULL;
+   struct agx_batch *pre1 = agx_get_batch(ctx);
+   pre1->initialized = true;
+   CHECK(pre1 != pre0);
+   agx_batch_writes(pre1, &res[1], 0);
+   agx_memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE);
+   agx_batch_queue_or_submit(ctx, pre0, &c, NULL);
+   agx_batch_queue_or_submit(ctx, pre1, &c, NULL);
+   struct agx_batch *post = agx_get_compute_batch(ctx);
+   post->initialized = true;
+   agx_batch_writes_storage(post, &res[2], 0);
+   post->incoherent_writes = true;
+   agx_batch_queue_or_submit(ctx, post, &c, NULL);
+   agx_submit_pending(ctx);
+   CHECK(coalesced_calls == 1 && log->computes == 3);
+   CHECK(log->compute_cdm_barriers[0] == none);
+   CHECK(log->compute_cdm_barriers[1] == none);
+   CHECK(log->compute_cdm_barriers[2] == 2);
+   agx_sync_all(ctx, "pre-barrier disjoint flush");
+
+   /* An active pre-barrier batch that receives new work after the barrier
+    * inherits the new barrier state and waits on earlier pre-barrier work. */
+   coalesced_calls = 0;
+   ctx->framebuffer.width = 64;
+   ctx->batch = NULL;
+   pre0 = agx_get_batch(ctx);
+   pre0->initialized = true;
+   agx_batch_writes(pre0, &res[0], 0);
+   ctx->framebuffer.width = 128;
+   ctx->batch = NULL;
+   pre1 = agx_get_batch(ctx);
+   pre1->initialized = true;
+   CHECK(pre1 != pre0);
+   agx_batch_writes(pre1, &res[1], 0);
+   agx_memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE);
+   agx_batch_reads(pre1, &res[2]);
+   agx_batch_queue_or_submit(ctx, pre0, &c, NULL);
+   agx_batch_queue_or_submit(ctx, pre1, &c, NULL);
+   agx_submit_pending(ctx);
+   CHECK(coalesced_calls == 1 && log->computes == 2);
+   CHECK(log->compute_cdm_barriers[0] == none);
+   CHECK(log->compute_cdm_barriers[1] == 1);
+   ctx->framebuffer = saved_fb;
+   ctx->batch = NULL;
+   agx_sync_all(ctx, "post-barrier work update");
 
    /* A foreign writer and a new timeline publication each start their
     * own group without attaching an acquire to an earlier render. */
