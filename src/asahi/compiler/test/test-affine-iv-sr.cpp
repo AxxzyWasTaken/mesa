@@ -171,8 +171,6 @@ TEST(AffineIvSr, FullReplacementPositiveConstScaleWithBoundsAndExitUse)
    ralloc_free(b.shader);
 }
 
-/* Z-bias folding: bias - (z + k*dz) -> z_b + k*(-dz) with zero extra phis and
- * bias no longer referenced inside the loop. */
 TEST(AffineIvSr, UnsafeScaleProductCannotJustifyAnInverse)
 {
    for (float factor : {1e-18f, 1e18f}) {
@@ -253,6 +251,66 @@ TEST(AffineIvSr, PreserveExactZBiasExit)
    }
 }
 
+TEST(AffineIvSr, RecoverStepOnlyForRelaxedUses)
+{
+   for (bool guarded : {false, true}) {
+      for (bool exact : {false, true}) {
+         SCOPED_TRACE(testing::Message() << "guarded=" << guarded
+                                         << " exact=" << exact);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "step_exit");
+         nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *init = nir_imm_float(&b, 1.0f);
+         nir_def *lid = nir_load_local_invocation_id(&b);
+         nir_def *step = nir_u2f32(&b, nir_channel(&b, lid, 0));
+         /* With step = 1, 41 * round_f32(1 / 41) rounds below 1. */
+         nir_def *scale = guarded ? nir_load_preamble(&b, 1, 32, .base = 4)
+                                  : nir_imm_float(&b, 41.0f);
+         nir_block *pre = nir_cursor_current_block(b.cursor);
+         nir_loop *loop = nir_push_loop(&b);
+         nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+         nir_def_init(&phi->instr, &phi->def, 1, 32);
+         nir_phi_instr_add_src(phi, pre, init);
+         nir_def *iv = &phi->def;
+         nir_def *next = nir_fadd(&b, iv, step);
+         nir_def *a = nir_fmul(&b, iv, scale);
+         nir_def *tap = nir_fmul(&b, nir_fadd(&b, iv, step), scale);
+         nir_store_global(&b, nir_vec2(&b, a, tap), ptr, .align_mul = 8);
+         nir_push_if(&b, nir_flt(&b, a, init));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+         nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &phi->instr);
+         nir_pop_loop(&b, loop);
+
+         /* A relaxed IV exit also forces versioning for the runtime scale. */
+         nir_def *sum = nir_fadd(&b, step, iv);
+         nir_store_global(&b, sum, ptr, .align_mul = 4);
+         nir_intrinsic_instr *store = nullptr;
+         if (exact)
+            store = nir_store_global(&b, step, ptr, .align_mul = 4);
+
+         ASSERT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+         nir_validate_shader(b.shader, "step after strength reduction");
+         EXPECT_EQ(find_first_if(b.shader) != nullptr, guarded);
+         nir_def *used = nir_instr_as_alu(nir_def_instr(sum))->src[0].src.ssa;
+         if (exact) {
+            EXPECT_EQ(store->src[0].ssa, step);
+            EXPECT_EQ(used, step);
+         } else {
+            EXPECT_NE(used, step);
+         }
+         nir_loop *fast = find_first_loop(b.shader);
+         ASSERT_NE(fast, nullptr);
+         EXPECT_EQ(count_loop_phis(fast), 1u);
+         EXPECT_EQ(count_loop_alu(fast, nir_op_fmul), 0u);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* Z-bias folding: bias - (z + k*dz) -> z_b + k*(-dz) with zero extra phis and
+ * bias no longer referenced inside the loop. */
 TEST(AffineIvSr, ZBiasFoldingStandaloneFourTaps)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,

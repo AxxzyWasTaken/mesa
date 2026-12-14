@@ -1368,7 +1368,7 @@ candidate_can_full_replace_uncond(const struct iv_candidate *c)
 static bool
 can_recover_step_after_loop(nir_def *dz_def, nir_loop *loop, nir_block *pre,
                             nir_block *succ, nir_if *version_if,
-                            nir_block *after_if)
+                            nir_block *after_if, bool is_z_bias)
 {
    if (!dz_def || !dz_def->divergent || dz_def->num_components != 1 ||
        dz_def->bit_size != 32)
@@ -1399,26 +1399,27 @@ can_recover_step_after_loop(nir_def *dz_def, nir_loop *loop, nir_block *pre,
       if (version_if && cf_node_inside(&ub->cf_node, &version_if->cf_node))
          continue;
 
-      if (!nir_src_is_if(u) &&
-          nir_src_use_instr(u)->type == nir_instr_type_phi) {
-         nir_phi_src *psrc = container_of(u, nir_phi_src, src);
-         if (nir_block_dominates(exit_dom, psrc->pred)) {
-            has_post_use = true;
-            continue;
-         }
-         if (nir_block_dominates(psrc->pred, before_blk) &&
-             psrc->pred != before_blk)
+      /* A phi uses the step on its incoming edge. */
+      bool phi = !nir_src_is_if(u) &&
+                 nir_src_use_instr(u)->type == nir_instr_type_phi;
+      if (phi)
+         ub = container_of(u, nir_phi_src, src)->pred;
+
+      if (!nir_block_dominates(exit_dom, ub)) {
+         if (nir_block_dominates(ub, before_blk) && (!phi || ub != before_blk))
             continue;
          return false;
       }
 
-      if (nir_block_dominates(exit_dom, ub)) {
-         has_post_use = true;
-         continue;
-      }
-      if (nir_block_dominates(ub, before_blk))
-         continue;
-      return false;
+      /* Undoing a sign flip is exact. Undoing a scale can lose bits even
+       * when it is positive and finite. If any use needs the original step,
+       * keep it live and avoid reconstructing it for the remaining uses.
+       */
+      if (!is_z_bias &&
+          (nir_src_is_if(u) || !can_use_recovered_exit(nir_src_use_instr(u))))
+         return false;
+
+      has_post_use = true;
    }
 
    return has_post_use;
@@ -1778,7 +1779,7 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
       if ((c->is_z_bias || c->scale_proven_pos ||
            (version_if && c->scale_uniform_guardable)) &&
           can_recover_step_after_loop(c->dz.def, loop, pre, succ, version_if,
-                                      after_if)) {
+                                      after_if, c->is_z_bias)) {
          if (!c->is_z_bias && !inv_scale_def) {
             b->cursor = nir_after_block_before_jump(pre);
             inv_scale_def = nir_frcp(b, scale_def);
