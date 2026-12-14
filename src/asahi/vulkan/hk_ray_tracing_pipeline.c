@@ -49,6 +49,7 @@
 #include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_nir_m5_rt_packet.h"
 #include "hk_nir_ray_tracing.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -1334,16 +1335,20 @@ static void hk_rt_dispatch_miss(nir_builder *, struct hk_rt_compiler *,
 
 /* Native AS buffers use the captured Apple layout. Reuse the Vulkan query
  * lowering for traversal; software hk_bvh traversal cannot interpret them. */
-static void
+static nir_variable *
 hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
                     nir_def *as, nir_def *flags, nir_def *mask,
                     nir_def *origin, nir_def *tmin, nir_def *dir,
                     nir_def *tmax, enum hk_native_commit_mode commit_mode)
 {
    struct hk_rt_shader_state *state = &compiler->state;
+   const bool pipeline_skip_aabbs =
+      (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR) != 0;
+   const bool pipeline_skip_triangles =
+      (compiler->flags &
+       VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR) != 0;
    bool has_isec = false, has_ahit = false;
-   if (!(compiler->flags &
-         VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)) {
+   if (!pipeline_skip_aabbs) {
       for (uint32_t i = 0; i < compiler->pipeline->group_count; ++i) {
          if (compiler->pipeline->groups[i].isec_index != VK_SHADER_UNUSED_KHR) {
             has_isec = true;
@@ -1351,8 +1356,7 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
          }
       }
    }
-   if (!(compiler->flags &
-         VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)) {
+   if (!pipeline_skip_triangles) {
       for (uint32_t i = 0; i < compiler->pipeline->group_count; ++i) {
          if (compiler->pipeline->groups[i].ahit_index != VK_SHADER_UNUSED_KHR) {
             has_ahit = true;
@@ -1360,23 +1364,31 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
          }
       }
    }
-   /* RayFlagsOpaqueKHR forces every hit opaque, so any-hit shaders cannot run. */
-   if (has_ahit && nir_def_instr(flags)->type == nir_instr_type_load_const &&
-       (nir_const_value_as_uint(
-           nir_instr_as_load_const(nir_def_instr(flags))->value[0],
-           flags->bit_size) & SpvRayFlagsOpaqueKHRMask)) {
-      has_ahit = false;
-   }
+   bool drain_only = false;
+   nir_def *query_flags = hk_m5_rt_trace_ray_query_flags(
+      b, flags, pipeline_skip_aabbs, pipeline_skip_triangles, &has_isec,
+      &has_ahit,
+      debug_get_bool_option("HK_M5_RT_PIPELINE_PROMOTE_OPAQUE", true),
+      &drain_only);
 
-   /* Each generated traversal drains/terminates its native queue and copies
-    * the committed hit into state before invoking closest-hit or miss code.
-    * Those stages therefore reuse this context for their subsequent traces.
-    * Any application ray-query variables remain separate and retain the
-    * lowerer's multiple-live-query guard. */
-   if (!compiler->native_query) {
-      compiler->native_query = nir_variable_create(b->shader, nir_var_shader_temp,
-         glsl_uint64_t_type(), "rt.query");
-      compiler->native_query->data.ray_query = true;
+   /* On M5 without intersection shaders, give each TraceRay site its own
+    * function-local query variable so hk_nir_lower_m5_ray_queries() preserves
+    * per-site visibility_only and flag facts when coalescing non-overlapping
+    * sites onto a single hardware slot. When intersection shaders are present
+    * (lowered inside separate callee functions) or on Gen1, keep the shared
+    * shader-scope query variable. */
+   nir_variable *query;
+   if (compiler->m5_rt && !has_isec) {
+      query = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
+                                        "rt.query");
+      query->data.ray_query = true;
+   } else {
+      if (!compiler->native_query) {
+         compiler->native_query = nir_variable_create(
+            b->shader, nir_var_shader_temp, glsl_uint64_t_type(), "rt.query");
+         compiler->native_query->data.ray_query = true;
+      }
+      query = compiler->native_query;
    }
    if (has_isec && !compiler->native_hit_kind) {
       compiler->native_hit_kind = nir_variable_create(b->shader,
@@ -1386,37 +1398,13 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
          glsl_array_type(glsl_uint_type(), HK_RAY_HIT_ATTRIBS_SIZE / 4, 0),
          "rt.procedural_hit_attribs");
    }
-   nir_variable *query = compiler->native_query;
    nir_def *q = &nir_build_deref_var(b, query)->def;
-   /* SkipClosestHitShader selects a pipeline stage after traversal; it
-    * does not change the native intersection query. */
-   nir_def *query_flags = nir_iand_imm(b, flags,
-      ~SpvRayFlagsSkipClosestHitShaderKHRMask);
-   if (!has_isec ||
-       (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR))
-      query_flags = nir_ior_imm(b, query_flags, SpvRayFlagsSkipAABBsKHRMask);
-   if (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)
-      query_flags = nir_ior_imm(b, query_flags, SpvRayFlagsSkipTrianglesKHRMask);
-   /* When the pipeline has neither intersection nor any-hit shaders, every
-    * non-opaque triangle candidate is unconditionally confirmed. Unless the
-    * ray culls by opacity (CullOpaque/CullNoOpaque), promote it to OpaqueKHR
-    * (clearing NoOpaqueKHR) so hardware commits triangles directly without
-    * suspending on non-opaque leaves. */
-   if (!has_isec && !has_ahit &&
-       debug_get_bool_option("HK_M5_RT_PIPELINE_PROMOTE_OPAQUE", true)) {
-      nir_def *no_opacity_cull = nir_ieq_imm(
-         b,
-         nir_iand_imm(b, query_flags,
-                      SpvRayFlagsCullOpaqueKHRMask |
-                         SpvRayFlagsCullNoOpaqueKHRMask),
-         0);
-      nir_def *promoted = nir_ior_imm(
-         b, nir_iand_imm(b, query_flags, ~SpvRayFlagsNoOpaqueKHRMask),
-         SpvRayFlagsOpaqueKHRMask);
-      query_flags = nir_bcsel(b, no_opacity_cull, promoted, query_flags);
-   }
    nir_rq_initialize(b, q, as, query_flags, mask, origin, tmin, dir, tmax);
-   if (!has_isec && !has_ahit) {
+   if (drain_only) {
+      nir_push_loop(b);
+      nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
+      nir_pop_loop(b, NULL);
+   } else if (!has_isec && !has_ahit) {
       nir_push_loop(b);
       nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
       {
@@ -1577,6 +1565,7 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
          hk_rt_dispatch_closest_hit(b, compiler);
    }
    nir_pop_if(b, NULL);
+   return query;
 }
 
 static void hk_rt_dispatch_hit_or_miss(nir_builder *, struct hk_rt_compiler *,
@@ -2039,10 +2028,12 @@ hk_hit_object_trace(nir_builder *b, struct hk_rt_compiler *compiler,
       .data = compiler,
    };
 
+   nir_variable *native_query = NULL;
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    if (compiler->native_agx)
-      hk_trace_ray_native(b, compiler, accel_struct, flags, cull_mask,
-                          origin, tmin, dir, tmax, HK_NATIVE_COMMIT_LOAD_ALL);
+      native_query = hk_trace_ray_native(
+         b, compiler, accel_struct, flags, cull_mask, origin, tmin, dir, tmax,
+         HK_NATIVE_COMMIT_LOAD_ALL);
    else
       hk_build_ray_traversal(b, &args);
    nir_pop_if(b, NULL);
@@ -2075,7 +2066,8 @@ hk_hit_object_trace(nir_builder *b, struct hk_rt_compiler *compiler,
       nir_store_deref(b, hk_hobj_attribute(b, hobj, i), word, 0x1);
    }
    if (compiler->native_agx) {
-      nir_def *q = &nir_build_deref_var(b, compiler->native_query)->def;
+      assert(native_query);
+      nir_def *q = &nir_build_deref_var(b, native_query)->def;
       nir_def *type = nir_rq_load(b, 1, 32, q, .committed = true,
          .ray_query_value = nir_ray_query_value_intersection_type);
       nir_push_if(b, nir_iand(b, hit, nir_ieq_imm(b, type, 1)));

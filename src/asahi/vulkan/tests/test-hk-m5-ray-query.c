@@ -6,6 +6,7 @@
  * overlapping ones keep their own.
  */
 #include "hk_m5_rt.h"
+#include "hk_nir_m5_rt_packet.h"
 #include "hk_nir_ray_tracing.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_debug.h"
@@ -1682,6 +1683,369 @@ check_visibility_only_detection(const struct hk_m5_rt_hw_config *hw)
    return true;
 }
 
+static bool
+check_trace_ray_drain_only_case(const struct hk_m5_rt_hw_config *hw,
+                                uint32_t const_flags, bool dynamic_flags,
+                                bool pipeline_has_isec, bool pipeline_has_ahit,
+                                bool promote_opaque, bool expect_drain_only,
+                                bool expect_vis_only)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "trace_ray_drain_only");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *flags = dynamic_flags
+      ? nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, 0x100000008ull),
+                                 .align_mul = 4)
+      : nir_imm_int(&b, const_flags);
+
+   bool has_isec = pipeline_has_isec;
+   bool has_ahit = pipeline_has_ahit;
+   bool drain_only = false;
+   nir_def *qflags = hk_m5_rt_trace_ray_query_flags(
+      &b, flags, false, false, &has_isec, &has_ahit, promote_opaque,
+      &drain_only);
+   CHECK(drain_only == expect_drain_only);
+
+   nir_def *rq = new_query(&b, "rt.query");
+   nir_rq_initialize(&b, rq, as, qflags, nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                     nir_imm_float(&b, 0.01f),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                     nir_imm_float(&b, 100.0f));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   if (!drain_only) {
+      nir_rq_confirm_intersection(&b, rq);
+      nir_push_if(&b, nir_test_mask(&b, flags,
+                                    SpvRayFlagsTerminateOnFirstHitKHRMask));
+      nir_rq_terminate(&b, rq);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_type);
+   nir_store_global(&b, ht, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   NIR_PASS(_, b.shader, nir_opt_dead_cf);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   nir_validate_shader(b.shader, "after trace_ray_drain_only lowering");
+
+   unsigned hdr_stores = 0, vis_stores = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            if (nir_scalar_is_const(f1)) {
+               uint32_t st = nir_scalar_as_uint(f1);
+               if ((st & ~HK_M5_RT_S10_VISIBILITY_ONLY) == 0u) {
+                  /* Match the initial s10 header store (which also writes
+                   * tmin in lane 3). */
+                  nir_scalar f3 = nir_scalar_chase_movs(
+                     nir_get_scalar(intr->src[0].ssa, 3));
+                  if (nir_scalar_is_const(f3) &&
+                      nir_scalar_as_uint(f3) == fui(0.01f)) {
+                     hdr_stores++;
+                     if (st & HK_M5_RT_S10_VISIBILITY_ONLY)
+                        vis_stores++;
+                  }
+               }
+            }
+         }
+      }
+   }
+   CHECK(hdr_stores == 1);
+   CHECK((vis_stores == 1) == expect_vis_only);
+   ralloc_free(b.shader);
+   return true;
+}
+
+static bool
+check_trace_ray_drain_only(const struct hk_m5_rt_hw_config *hw)
+{
+   const uint32_t shadow_opaque =
+      SpvRayFlagsOpaqueKHRMask | SpvRayFlagsTerminateOnFirstHitKHRMask |
+      SpvRayFlagsSkipClosestHitShaderKHRMask;
+   const uint32_t shadow_plain =
+      SpvRayFlagsTerminateOnFirstHitKHRMask |
+      SpvRayFlagsSkipClosestHitShaderKHRMask;
+
+   /* Opaque shadow TraceRay in a pipeline WITH any-hit shaders: Opaque clears
+    * has_ahit -> drain-only loop + VISIBILITY_ONLY. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_opaque, false, false, true,
+                                         true, true, true));
+   /* Plain shadow TraceRay in a triangle-only pipeline with no any-hit:
+    * opaque promotion folds statically -> drain-only loop + VISIBILITY_ONLY. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_plain, false, false, false,
+                                         true, true, true));
+   /* CullNoOpaque shadow TraceRay even with pipeline any-hit shaders. */
+   CHECK(check_trace_ray_drain_only_case(
+      hw, SpvRayFlagsCullNoOpaqueKHRMask | shadow_plain, false, false, true,
+      true, true, true));
+   /* Opaque + SkipAABBs clears both has_isec and has_ahit -> VISIBILITY_ONLY. */
+   CHECK(check_trace_ray_drain_only_case(
+      hw, shadow_opaque | SpvRayFlagsSkipAABBsKHRMask, false, true, true, true,
+      true, true));
+
+   /* Negative: CullOpaque must NOT promote or drop candidate confirmation. */
+   CHECK(check_trace_ray_drain_only_case(
+      hw, SpvRayFlagsCullOpaqueKHRMask | shadow_plain, false, false, false,
+      true, false, false));
+   /* Negative: pipeline has any-hit and ray is NOT Opaque/CullNoOpaque. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_plain, false, false, true,
+                                         true, false, false));
+   /* Negative: dynamic ray flags must keep candidate confirmation. */
+   CHECK(check_trace_ray_drain_only_case(hw, 0, true, false, false, true,
+                                         false, false));
+   /* Negative: pipeline has intersection shader and ray does not SkipAABBs. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_opaque, false, true, false,
+                                         true, false, false));
+   /* Negative: promote_opaque=false on plain ray keeps confirmation. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_plain, false, false, false,
+                                         false, false, false));
+   return true;
+}
+
+/* Verify mixed shadow (visibility-only) + reflection (reads t + barycentrics)
+ * TraceRays in the same raygen shader in BOTH orders, both with distinct
+ * per-site query variables and when sharing one variable: shadow gets
+ * HK_M5_RT_S10_VISIBILITY_ONLY, reflection keeps full committed loads, and
+ * both coalesce onto 1 HW query slot with needs_sw == false. */
+static bool
+check_trace_ray_mixed_order(const struct hk_m5_rt_hw_config *hw,
+                            bool shadow_first, bool shared_var)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "trace_ray_mixed");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q0 = new_query(&b, "rt.query.0");
+   nir_def *q1 = shared_var ? q0 : new_query(&b, "rt.query.1");
+
+   nir_def *shadow_out = NULL;
+   nir_def *refl_out = NULL;
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      const bool is_shadow = shadow_first ? (pass == 0) : (pass == 1);
+      nir_def *rq = pass == 0 ? q0 : q1;
+      if (is_shadow) {
+         bool has_isec = false, has_ahit = true, drain_only = false;
+         nir_def *flags = nir_imm_int(&b,
+            SpvRayFlagsOpaqueKHRMask | SpvRayFlagsTerminateOnFirstHitKHRMask |
+            SpvRayFlagsSkipClosestHitShaderKHRMask);
+         nir_def *qflags = hk_m5_rt_trace_ray_query_flags(
+            &b, flags, false, false, &has_isec, &has_ahit, true, &drain_only);
+         CHECK(drain_only);
+         nir_rq_initialize(&b, rq, as, qflags, nir_imm_int(&b, 0xff),
+                           nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                           nir_imm_float(&b, 0.01f),
+                           nir_imm_vec3(&b, 0.0f, 1.0f, 0.0f),
+                           nir_imm_float(&b, 50.0f));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_pop_loop(&b, NULL);
+         shadow_out = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                  .ray_query_value = nir_ray_query_value_intersection_type);
+      } else {
+         bool has_isec = false, has_ahit = true, drain_only = false;
+         nir_def *flags = nir_imm_int(&b, 0);
+         nir_def *qflags = hk_m5_rt_trace_ray_query_flags(
+            &b, flags, false, false, &has_isec, &has_ahit, true, &drain_only);
+         CHECK(!drain_only);
+         nir_rq_initialize(&b, rq, as, qflags, nir_imm_int(&b, 0xff),
+                           nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                           nir_imm_float(&b, 0.02f),
+                           nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                           nir_imm_float(&b, 100.0f));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_rq_confirm_intersection(&b, rq);
+         nir_pop_loop(&b, NULL);
+         nir_def *t = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                  .ray_query_value = nir_ray_query_value_intersection_t);
+         nir_def *bary = nir_rq_load(&b, 2, 32, rq, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+         nir_def *geom = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+         refl_out = nir_iadd(&b, nir_iadd(&b, t, nir_channel(&b, bary, 0)), geom);
+      }
+   }
+   nir_store_global(&b, nir_iadd(&b, shadow_out, refl_out),
+                    nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   NIR_PASS(_, b.shader, nir_opt_dead_cf);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   nir_validate_shader(b.shader, "after mixed trace_ray lowering");
+
+   unsigned enters = 0, intersects = 0, shadow_vis = 0, refl_novis = 0;
+   unsigned c0_full_loads = 0, c1_loads = 0;
+   bool saw_owner_phi = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_enter_query_agx)
+            enters++;
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_agx) {
+            intersects++;
+            nir_cf_node *parent = block->cf_node.parent;
+            if (parent && parent->type == nir_cf_node_if &&
+                def_depends_on_owner_phi(nir_cf_node_as_if(parent)->condition.ssa, 0))
+               saw_owner_phi = true;
+         }
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            nir_scalar f3 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, 3));
+            if (nir_scalar_is_const(f1) && nir_scalar_is_const(f3)) {
+               uint32_t st = nir_scalar_as_uint(f1);
+               uint32_t tmin_u = nir_scalar_as_uint(f3);
+               if (tmin_u == fui(0.01f) && (st & HK_M5_RT_S10_VISIBILITY_ONLY))
+                  shadow_vis++;
+               if (tmin_u == fui(0.02f) && !(st & HK_M5_RT_S10_VISIBILITY_ONLY))
+                  refl_novis++;
+            }
+         }
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             intr->def.num_components == 4 &&
+             !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            nir_scalar addr = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 0));
+            if (nir_scalar_is_alu(addr) && nir_scalar_alu_op(addr) == nir_op_iadd) {
+               nir_scalar off = nir_scalar_chase_alu_src(addr, 1);
+               if (nir_scalar_is_const(off)) {
+                  uint32_t o = nir_scalar_as_uint(off);
+                  if (o == HK_M5_RT_S10_COMMITTED_B)
+                     c0_full_loads++;
+                  else if (o == 16u)
+                     c1_loads++;
+               }
+            }
+         }
+      }
+   }
+   CHECK(enters == 1);
+   CHECK(intersects == 2);
+   CHECK(shadow_vis == 1);
+   CHECK(refl_novis == 1);
+   CHECK(!saw_owner_phi);
+   CHECK(c0_full_loads > 0);
+   CHECK(c1_loads > 0);
+   /* No software traversal fallback variable or scratch should exist. */
+   nir_foreach_function_temp_variable(v, b.impl) {
+      CHECK(!v->name || !strstr(v->name, "_stack"));
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* Verify >64 sequential per-site queries coalesce onto 1 HW slot without
+ * triggering hw_overlap or losing per-site VISIBILITY_ONLY specialization. */
+static bool
+check_many_sequential_queries(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "many_seq_rq");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *acc = nir_imm_int(&b, 0);
+   const unsigned total = 70;
+   for (unsigned i = 0; i < total; ++i) {
+      nir_def *rq = new_query(&b, "rt.query");
+      const bool vis = (i & 1u) == 0u;
+      nir_rq_initialize(&b, rq, as,
+                        nir_imm_int(&b, vis
+                           ? (SpvRayFlagsOpaqueKHRMask |
+                              SpvRayFlagsTerminateOnFirstHitKHRMask)
+                           : SpvRayFlagsOpaqueKHRMask),
+                        nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                        nir_imm_float(&b, 0.01f),
+                        nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                        nir_imm_float(&b, 100.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_pop_loop(&b, NULL);
+      nir_def *v = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                               .ray_query_value = vis
+                                  ? nir_ray_query_value_intersection_type
+                                  : nir_ray_query_value_intersection_t);
+      acc = nir_iadd(&b, acc, v);
+   }
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   NIR_PASS(_, b.shader, nir_opt_dead_cf);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   nir_validate_shader(b.shader, "after 70 sequential queries lowering");
+
+   unsigned vis_hdrs = 0, full_hdrs = 0, intersects = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_agx)
+            intersects++;
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            nir_scalar f3 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, 3));
+            if (nir_scalar_is_const(f1) && nir_scalar_is_const(f3) &&
+                nir_scalar_as_uint(f3) == fui(0.01f)) {
+               if (nir_scalar_as_uint(f1) & HK_M5_RT_S10_VISIBILITY_ONLY)
+                  vis_hdrs++;
+               else
+                  full_hdrs++;
+            }
+         }
+      }
+   }
+   CHECK(intersects == total);
+   CHECK(vis_hdrs == total / 2);
+   CHECK(full_hdrs == total / 2);
+   nir_foreach_function_temp_variable(v, b.impl) {
+      CHECK(!v->name || !strstr(v->name, "_stack"));
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -1737,6 +2101,12 @@ main(void)
              check_unrotate_proceed_loops(&hw, 1) &&
              check_unrotate_proceed_loops(&hw, 2) &&
              check_visibility_only_detection(&hw) &&
+             check_trace_ray_drain_only(&hw) &&
+             check_trace_ray_mixed_order(&hw, true, false) &&
+             check_trace_ray_mixed_order(&hw, false, false) &&
+             check_trace_ray_mixed_order(&hw, true, true) &&
+             check_trace_ray_mixed_order(&hw, false, true) &&
+             check_many_sequential_queries(&hw) &&
              check_position_fetch(NULL, false) &&
              check_position_fetch(NULL, true) &&
              check_position_fetch(&hw, false) &&

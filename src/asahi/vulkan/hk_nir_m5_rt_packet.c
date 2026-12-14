@@ -172,6 +172,77 @@ hk_m5_rt_no_nonopaque_triangles(nir_scalar flags)
    return no_nonopaque_triangles_rec(flags, &budget);
 }
 
+nir_def *
+hk_m5_rt_trace_ray_query_flags(nir_builder *b, nir_def *flags,
+                               bool pipeline_skip_aabbs,
+                               bool pipeline_skip_triangles,
+                               bool *has_isec, bool *has_ahit,
+                               bool promote_opaque,
+                               bool *out_drain_only)
+{
+   struct hk_m5_rt_flag_bits in_bits =
+      hk_m5_rt_analyze_flags(nir_get_scalar(flags, 0));
+
+   if (*has_isec && (pipeline_skip_aabbs ||
+                     (in_bits.ones & SpvRayFlagsSkipAABBsKHRMask)))
+      *has_isec = false;
+
+   if (*has_ahit) {
+      const bool no_opaque_clear =
+         (in_bits.zeros & SpvRayFlagsNoOpaqueKHRMask) != 0;
+      const bool forced_or_culled =
+         no_opaque_clear &&
+         (in_bits.ones & (SpvRayFlagsOpaqueKHRMask |
+                          SpvRayFlagsCullNoOpaqueKHRMask)) != 0;
+      const bool all_skipped =
+         !*has_isec &&
+         (pipeline_skip_triangles ||
+          (in_bits.ones & SpvRayFlagsSkipTrianglesKHRMask) != 0);
+      if (forced_or_culled || all_skipped)
+         *has_ahit = false;
+   }
+
+   /* SkipClosestHitShader selects a pipeline stage after traversal; it
+    * does not change the native intersection query. */
+   nir_def *query_flags =
+      nir_iand_imm(b, flags, ~SpvRayFlagsSkipClosestHitShaderKHRMask);
+   if (!*has_isec || pipeline_skip_aabbs)
+      query_flags = nir_ior_imm(b, query_flags, SpvRayFlagsSkipAABBsKHRMask);
+   if (pipeline_skip_triangles)
+      query_flags = nir_ior_imm(b, query_flags, SpvRayFlagsSkipTrianglesKHRMask);
+
+   /* When neither intersection nor any-hit shaders can run, every non-opaque
+    * triangle candidate would be unconditionally confirmed. Unless the ray
+    * culls by opacity (CullOpaque/CullNoOpaque), promote it to OpaqueKHR
+    * (clearing NoOpaqueKHR) so hardware commits triangles directly without
+    * suspending on non-opaque leaves. */
+   if (!*has_isec && !*has_ahit && promote_opaque) {
+      const uint32_t opacity_cull_mask =
+         SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask;
+      struct hk_m5_rt_flag_bits qf_bits =
+         hk_m5_rt_analyze_flags(nir_get_scalar(query_flags, 0));
+      if ((qf_bits.zeros & opacity_cull_mask) == opacity_cull_mask) {
+         query_flags = nir_ior_imm(
+            b, nir_iand_imm(b, query_flags, ~SpvRayFlagsNoOpaqueKHRMask),
+            SpvRayFlagsOpaqueKHRMask);
+      } else if (!(qf_bits.ones & opacity_cull_mask)) {
+         nir_def *no_opacity_cull =
+            nir_ieq_imm(b, nir_iand_imm(b, query_flags, opacity_cull_mask), 0);
+         nir_def *promoted = nir_ior_imm(
+            b, nir_iand_imm(b, query_flags, ~SpvRayFlagsNoOpaqueKHRMask),
+            SpvRayFlagsOpaqueKHRMask);
+         query_flags = nir_bcsel(b, no_opacity_cull, promoted, query_flags);
+      }
+   }
+
+   if (out_drain_only) {
+      *out_drain_only =
+         !*has_isec && !*has_ahit &&
+         hk_m5_rt_no_nonopaque_triangles(nir_get_scalar(query_flags, 0));
+   }
+   return query_flags;
+}
+
 static nir_def *
 flag_test_known(nir_builder *b, nir_def *flags,
                 const struct hk_m5_rt_flag_bits *known, uint32_t mask)

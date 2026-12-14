@@ -44,6 +44,7 @@
 #include "compiler/spirv/spirv.h"
 #include "nir_builder.h"
 #include "nir_control_flow.h"
+#include "util/bitset.h"
 #include "util/format/u_formats.h"
 #include "util/hash_table.h"
 
@@ -2478,6 +2479,281 @@ m5_site_from_usage(const struct m5_rq_usage *u)
    return s;
 }
 
+static bool
+bitset_words_equal(const BITSET_WORD *a, const BITSET_WORD *b, unsigned words)
+{
+   for (unsigned w = 0; w < words; ++w) {
+      if (a[w] != b[w])
+         return false;
+   }
+   return true;
+}
+
+static bool
+bitset_words_intersect(const BITSET_WORD *a, const BITSET_WORD *b, unsigned words)
+{
+   for (unsigned w = 0; w < words; ++w) {
+      if (a[w] & b[w])
+         return true;
+   }
+   return false;
+}
+
+static bool
+bitset_words_any(const BITSET_WORD *a, unsigned words)
+{
+   for (unsigned w = 0; w < words; ++w) {
+      if (a[w])
+         return true;
+   }
+   return false;
+}
+
+/* Split a single scalar ray-query variable that has multiple rq_initialize
+ * sites into one variable per initialization whenever forward reaching
+ * definitions prove every non-init rq_* use is reached by a unique
+ * rq_initialize (and never from function entry). m5_coalesce_disjoint_ray_queries()
+ * immediately records each split variable's narrow usage facts in site_ht and
+ * coalesces the disjoint ranges back onto a single variable. */
+static void
+m5_split_disjoint_ray_query_inits(nir_shader *shader)
+{
+   if (exec_list_length(&shader->functions) != 1)
+      return;
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   if (!impl)
+      return;
+
+   void *mem_ctx = ralloc_context(NULL);
+   unsigned nq = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type))
+         nq++;
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type))
+         nq++;
+   }
+   if (nq == 0) {
+      ralloc_free(mem_ctx);
+      return;
+   }
+
+   nir_variable **qvars = ralloc_array(mem_ctx, nir_variable *, nq);
+   bool *eligible = ralloc_array(mem_ctx, bool, nq);
+   unsigned *init_counts = rzalloc_array(mem_ctx, unsigned, nq);
+   struct hash_table *var_idx_ht = _mesa_pointer_hash_table_create(mem_ctx);
+   unsigned idx = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type)) {
+         qvars[idx] = var;
+         eligible[idx] = true;
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(idx + 1));
+         idx++;
+      }
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type)) {
+         qvars[idx] = var;
+         eligible[idx] = true;
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(idx + 1));
+         idx++;
+      }
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type != nir_deref_type_var)
+               continue;
+            struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+            if (!e)
+               continue;
+            unsigned q = (unsigned)(uintptr_t)e->data - 1u;
+            nir_foreach_use(src, &d->def) {
+               nir_instr *u = nir_src_use_instr(src);
+               if (u->type != nir_instr_type_intrinsic ||
+                   !nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(u)->intrinsic) ||
+                   src != &nir_instr_as_intrinsic(u)->src[0]) {
+                  eligible[q] = false;
+                  break;
+               }
+            }
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_initialize)
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || d->deref_type != nir_deref_type_var)
+               continue;
+            struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+            if (e)
+               init_counts[(unsigned)(uintptr_t)e->data - 1u]++;
+         }
+      }
+   }
+
+   nir_index_blocks(impl);
+   unsigned nb = impl->num_blocks;
+   unsigned entry_idx = nir_start_block(impl)->index;
+   bool any_split = false;
+
+   for (unsigned q = 0; q < nq; ++q) {
+      if (!eligible[q] || init_counts[q] < 2)
+         continue;
+      nir_variable *var = qvars[q];
+      unsigned k_inits = init_counts[q];
+      unsigned words = BITSET_WORDS(k_inits + 1);
+      void *vctx = ralloc_context(mem_ctx);
+
+      struct hash_table *init_ht = _mesa_pointer_hash_table_create(vctx);
+      unsigned next_init = 0;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_initialize)
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && d->deref_type == nir_deref_type_var && d->var == var) {
+               _mesa_hash_table_insert(init_ht, intr,
+                                       (void *)(uintptr_t)(++next_init));
+            }
+         }
+      }
+      assert(next_init == k_inits);
+
+      BITSET_WORD *reach_in = rzalloc_array(vctx, BITSET_WORD, nb * words);
+      BITSET_WORD *reach_out = rzalloc_array(vctx, BITSET_WORD, nb * words);
+      BITSET_WORD *cur = rzalloc_array(vctx, BITSET_WORD, words);
+      BITSET_SET(reach_in + entry_idx * words, 0);
+
+      bool changed;
+      do {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            BITSET_WORD *in = reach_in + block->index * words;
+            if (!bitset_words_any(in, words))
+               continue;
+            __bitset_copy(cur, in, words);
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_rq_initialize)
+                  continue;
+               struct hash_entry *ie = _mesa_hash_table_search(init_ht, intr);
+               if (ie) {
+                  __bitset_zero(cur, words);
+                  BITSET_SET(cur, (unsigned)(uintptr_t)ie->data);
+               }
+            }
+            BITSET_WORD *out = reach_out + block->index * words;
+            if (!bitset_words_equal(out, cur, words)) {
+               __bitset_copy(out, cur, words);
+               for (unsigned s = 0; s < 2; ++s) {
+                  nir_block *succ = block->successors[s];
+                  if (!succ || succ == impl->end_block)
+                     continue;
+                  BITSET_WORD *sin = reach_in + succ->index * words;
+                  for (unsigned w = 0; w < words; ++w) {
+                     BITSET_WORD nw = sin[w] | out[w];
+                     if (nw != sin[w]) {
+                        sin[w] = nw;
+                        changed = true;
+                     }
+                  }
+               }
+            }
+         }
+      } while (changed);
+
+      struct hash_table *owner_ht = _mesa_pointer_hash_table_create(vctx);
+      bool can_split = true;
+      nir_foreach_block(block, impl) {
+         if (!can_split)
+            break;
+         __bitset_copy(cur, reach_in + block->index * words, words);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_is_ray_query(intr->intrinsic))
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || d->deref_type != nir_deref_type_var || d->var != var)
+               continue;
+            if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+               struct hash_entry *ie = _mesa_hash_table_search(init_ht, intr);
+               assert(ie);
+               __bitset_zero(cur, words);
+               BITSET_SET(cur, (unsigned)(uintptr_t)ie->data);
+               _mesa_hash_table_insert(owner_ht, intr, ie->data);
+            } else {
+               if (BITSET_TEST(cur, 0)) {
+                  can_split = false;
+                  break;
+               }
+               unsigned found = 0;
+               unsigned cnt = 0;
+               for (unsigned w = 0; w < words; ++w) {
+                  BITSET_WORD mask = cur[w];
+                  while (mask) {
+                     unsigned bit = ffs(mask) - 1;
+                     found = w * BITSET_WORDBITS + bit;
+                     cnt++;
+                     mask &= mask - 1;
+                  }
+               }
+               if (cnt != 1) {
+                  can_split = false;
+                  break;
+               }
+               _mesa_hash_table_insert(owner_ht, intr, (void *)(uintptr_t)found);
+            }
+         }
+      }
+
+      if (can_split) {
+         nir_variable **split_vars = ralloc_array(vctx, nir_variable *, k_inits);
+         for (unsigned k = 0; k < k_inits; ++k) {
+            split_vars[k] = nir_local_variable_create(
+               impl, glsl_uint64_t_type(), "rt.query.split");
+            split_vars[k]->data.ray_query = true;
+         }
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               struct hash_entry *oe = _mesa_hash_table_search(owner_ht, intr);
+               if (!oe)
+                  continue;
+               unsigned owner = (unsigned)(uintptr_t)oe->data - 1u;
+               b.cursor = nir_before_instr(instr);
+               nir_deref_instr *nd = nir_build_deref_var(&b, split_vars[owner]);
+               nir_src_rewrite(&intr->src[0], &nd->def);
+            }
+         }
+         any_split = true;
+      }
+
+      ralloc_free(vctx);
+   }
+
+   if (any_split) {
+      nir_remove_dead_derefs(shader);
+      nir_remove_dead_variables(shader,
+                                nir_var_shader_temp | nir_var_function_temp,
+                                NULL);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   ralloc_free(mem_ctx);
+}
+
 /* Coalesce scalar ray-query variables whose live ranges do not interfere via
  * exact backward CFG dataflow liveness (including inside loops). */
 static void
@@ -2489,21 +2765,44 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
    if (!impl)
       return;
 
-   nir_variable *qvars[64];
+   void *mem_ctx = ralloc_context(NULL);
    unsigned n = 0;
    nir_foreach_variable_in_list(var, &shader->variables) {
-      if (var->data.ray_query && !glsl_type_is_array(var->type) && n < 64)
-         qvars[n++] = var;
+      if (var->data.ray_query && !glsl_type_is_array(var->type))
+         n++;
    }
    nir_foreach_variable_in_list(var, &impl->locals) {
-      if (var->data.ray_query && !glsl_type_is_array(var->type) && n < 64)
-         qvars[n++] = var;
+      if (var->data.ray_query && !glsl_type_is_array(var->type))
+         n++;
    }
-   if (n < 2)
+   if (n < 2) {
+      ralloc_free(mem_ctx);
       return;
+   }
+
+   nir_variable **qvars = ralloc_array(mem_ctx, nir_variable *, n);
+   struct hash_table *var_idx_ht = _mesa_pointer_hash_table_create(mem_ctx);
+   unsigned words = BITSET_WORDS(n);
+   BITSET_WORD *eligible = rzalloc_array(mem_ctx, BITSET_WORD, words);
+   unsigned vi = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type)) {
+         qvars[vi] = var;
+         BITSET_SET(eligible, vi);
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(vi + 1));
+         vi++;
+      }
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type)) {
+         qvars[vi] = var;
+         BITSET_SET(eligible, vi);
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(vi + 1));
+         vi++;
+      }
+   }
 
    /* Only coalesce variables whose derefs are exclusively direct rq_* ops. */
-   uint64_t eligible = (n == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << n) - 1u);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_deref)
@@ -2511,21 +2810,16 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
          nir_deref_instr *d = nir_instr_as_deref(instr);
          if (d->deref_type != nir_deref_type_var)
             continue;
-         int q = -1;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var) {
-               q = (int)i;
-               break;
-            }
-         }
-         if (q < 0)
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
             continue;
+         unsigned q = (unsigned)(uintptr_t)e->data - 1u;
          nir_foreach_use(src, &d->def) {
             nir_instr *u = nir_src_use_instr(src);
             if (u->type != nir_instr_type_intrinsic ||
                 !nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(u)->intrinsic) ||
                 src != &nir_instr_as_intrinsic(u)->src[0]) {
-               eligible &= ~(UINT64_C(1) << q);
+               BITSET_CLEAR(eligible, q);
                break;
             }
          }
@@ -2534,24 +2828,20 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
 
    nir_index_blocks(impl);
    unsigned nb = impl->num_blocks;
-   uint64_t *live_in = calloc(nb, sizeof(uint64_t));
-   uint64_t *live_out = calloc(nb, sizeof(uint64_t));
-   if (!live_in || !live_out) {
-      free(live_in);
-      free(live_out);
-      return;
-   }
+   BITSET_WORD *live_in = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+   BITSET_WORD *live_out = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+   BITSET_WORD *live = rzalloc_array(mem_ctx, BITSET_WORD, words);
 
    bool changed;
    do {
       changed = false;
       nir_foreach_block_reverse(block, impl) {
-         uint64_t live = 0;
+         __bitset_zero(live, words);
          for (unsigned s = 0; s < 2; ++s) {
             if (block->successors[s] && block->successors[s] != impl->end_block)
-               live |= live_in[block->successors[s]->index];
+               __bitset_or(live, live, live_in + block->successors[s]->index * words, words);
          }
-         live_out[block->index] = live;
+         __bitset_copy(live_out + block->index * words, live, words);
          nir_foreach_instr_reverse(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
@@ -2561,31 +2851,28 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
             nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
             if (!d || d->deref_type != nir_deref_type_var)
                continue;
-            int q = -1;
-            for (unsigned i = 0; i < n; ++i) {
-               if (qvars[i] == d->var) {
-                  q = (int)i;
-                  break;
-               }
-            }
-            if (q < 0 || !(eligible & (UINT64_C(1) << q)))
+            struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+            if (!e)
                continue;
-            uint64_t bit = UINT64_C(1) << q;
+            unsigned q = (unsigned)(uintptr_t)e->data - 1u;
+            if (!BITSET_TEST(eligible, q))
+               continue;
             if (intr->intrinsic == nir_intrinsic_rq_initialize)
-               live &= ~bit;
+               BITSET_CLEAR(live, q);
             else
-               live |= bit;
+               BITSET_SET(live, q);
          }
-         if (live != live_in[block->index]) {
-            live_in[block->index] = live;
+         BITSET_WORD *lin = live_in + block->index * words;
+         if (!bitset_words_equal(live, lin, words)) {
+            __bitset_copy(lin, live, words);
             changed = true;
          }
       }
    } while (changed);
 
-   uint64_t interfere[64] = {0};
+   BITSET_WORD *interfere = rzalloc_array(mem_ctx, BITSET_WORD, n * words);
    nir_foreach_block_reverse(block, impl) {
-      uint64_t live = live_out[block->index];
+      __bitset_copy(live, live_out + block->index * words, words);
       nir_foreach_instr_reverse(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -2595,76 +2882,85 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
          nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
          if (!d || d->deref_type != nir_deref_type_var)
             continue;
-         int q = -1;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var) {
-               q = (int)i;
-               break;
-            }
-         }
-         if (q < 0 || !(eligible & (UINT64_C(1) << q)))
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
             continue;
-         uint64_t bit = UINT64_C(1) << q;
-         if (intr->intrinsic == nir_intrinsic_rq_initialize) {
-            live &= ~bit;
-         } else {
-            live |= bit;
-         }
-         uint64_t others = live & ~bit;
-         interfere[q] |= others;
-         uint64_t tmp = others;
-         while (tmp) {
-            unsigned r = ffsll(tmp) - 1;
-            interfere[r] |= bit;
-            tmp &= tmp - 1;
+         unsigned q = (unsigned)(uintptr_t)e->data - 1u;
+         if (!BITSET_TEST(eligible, q))
+            continue;
+         if (intr->intrinsic == nir_intrinsic_rq_initialize)
+            BITSET_CLEAR(live, q);
+         else
+            BITSET_SET(live, q);
+         BITSET_WORD *iq = interfere + q * words;
+         for (unsigned w = 0; w < words; ++w) {
+            BITSET_WORD others = live[w];
+            if (w == BITSET_BITWORD(q))
+               others &= ~BITSET_BIT(q);
+            iq[w] |= others;
+            while (others) {
+               unsigned bit = ffs(others) - 1;
+               unsigned r = w * BITSET_WORDBITS + bit;
+               BITSET_SET(interfere + r * words, q);
+               others &= others - 1;
+            }
          }
       }
    }
    /* Queries live at entry also mutually interfere. */
-   uint64_t entry_live = live_in[nir_start_block(impl)->index];
+   BITSET_WORD *entry_live = live_in + nir_start_block(impl)->index * words;
    for (unsigned i = 0; i < n; ++i) {
-      if (entry_live & (UINT64_C(1) << i))
-         interfere[i] |= entry_live & ~(UINT64_C(1) << i);
+      if (!BITSET_TEST(entry_live, i))
+         continue;
+      BITSET_WORD *ii = interfere + i * words;
+      for (unsigned w = 0; w < words; ++w) {
+         BITSET_WORD others = entry_live[w];
+         if (w == BITSET_BITWORD(i))
+            others &= ~BITSET_BIT(i);
+         ii[w] |= others;
+      }
    }
 
-   free(live_in);
-   free(live_out);
-
-   nir_variable *rep[64];
-   uint64_t group_mask[64] = {0};
+   nir_variable **rep = ralloc_array(mem_ctx, nir_variable *, n);
+   unsigned *group_leader = ralloc_array(mem_ctx, unsigned, n);
+   BITSET_WORD *group_mask = rzalloc_array(mem_ctx, BITSET_WORD, n * words);
    unsigned ngroups = 0;
    bool merged = false;
    for (unsigned i = 0; i < n; ++i) {
-      if (!(eligible & (UINT64_C(1) << i))) {
+      if (!BITSET_TEST(eligible, i)) {
          rep[i] = qvars[i];
          continue;
       }
       unsigned g = 0;
       for (; g < ngroups; ++g) {
-         if ((group_mask[g] & interfere[i]) == 0)
+         if (!bitset_words_intersect(group_mask + g * words,
+                                     interfere + i * words, words))
             break;
       }
       if (g == ngroups) {
          rep[i] = qvars[i];
-         group_mask[ngroups++] = UINT64_C(1) << i;
+         group_leader[ngroups] = i;
+         BITSET_SET(group_mask + ngroups * words, i);
+         ngroups++;
       } else {
-         unsigned leader = ffsll(group_mask[g]) - 1;
-         rep[i] = qvars[leader];
-         group_mask[g] |= UINT64_C(1) << i;
+         rep[i] = qvars[group_leader[g]];
+         BITSET_SET(group_mask + g * words, i);
          merged = true;
       }
    }
 
-   if (!merged)
+   if (!merged) {
+      ralloc_free(mem_ctx);
       return;
+   }
 
    /* Record each original query variable's narrower usage flags on its
     * rq_initialize / rq_proceed sites before coalescing derefs, so an opaque
     * or shadow query coalesced with a full hit query does not inherit unused
     * committed-hit SCS loads or candidate handling. */
-   struct m5_rq_site *var_sites[64] = {0};
+   struct m5_rq_site **var_sites = rzalloc_array(mem_ctx, struct m5_rq_site *, n);
    for (unsigned i = 0; i < n; ++i) {
-      if (!(eligible & (UINT64_C(1) << i)))
+      if (!BITSET_TEST(eligible, i))
          continue;
       struct m5_rq_usage u = analyze_query_usage(shader, qvars[i]);
       struct m5_rq_site *s = ralloc(site_ht, struct m5_rq_site);
@@ -2684,12 +2980,12 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
          nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
          if (!d || d->deref_type != nir_deref_type_var)
             continue;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var && var_sites[i]) {
-               _mesa_hash_table_insert(site_ht, intr, var_sites[i]);
-               break;
-            }
-         }
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
+            continue;
+         unsigned i = (unsigned)(uintptr_t)e->data - 1u;
+         if (var_sites[i])
+            _mesa_hash_table_insert(site_ht, intr, var_sites[i]);
       }
    }
 
@@ -2700,16 +2996,17 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
          nir_deref_instr *d = nir_instr_as_deref(instr);
          if (d->deref_type != nir_deref_type_var)
             continue;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var && rep[i] != d->var) {
-               d->var = rep[i];
-               break;
-            }
-         }
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
+            continue;
+         unsigned i = (unsigned)(uintptr_t)e->data - 1u;
+         if (rep[i] != d->var)
+            d->var = rep[i];
       }
    }
    nir_remove_dead_variables(shader, nir_var_shader_temp | nir_var_function_temp,
                              NULL);
+   ralloc_free(mem_ctx);
 }
 
 static bool
@@ -2742,24 +3039,35 @@ m5_ray_queries_may_overlap_hw(nir_shader *shader)
    if (!impl)
       return true;
 
-   nir_variable *qvars[64];
    unsigned n = 0;
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (!var->data.ray_query)
          continue;
-      if (glsl_type_is_array(var->type) || n >= 64)
+      if (glsl_type_is_array(var->type))
          return true;
-      qvars[n++] = var;
+      n++;
    }
    nir_foreach_variable_in_list(var, &impl->locals) {
       if (!var->data.ray_query)
          continue;
-      if (glsl_type_is_array(var->type) || n >= 64)
+      if (glsl_type_is_array(var->type))
          return true;
-      qvars[n++] = var;
+      n++;
    }
    if (n < 2)
       return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   struct hash_table *var_idx_ht = _mesa_pointer_hash_table_create(mem_ctx);
+   unsigned vi = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query)
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(++vi));
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (var->data.ray_query)
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(++vi));
+   }
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -2772,32 +3080,31 @@ m5_ray_queries_may_overlap_hw(nir_shader *shader)
             nir_instr *u = nir_src_use_instr(src);
             if (u->type != nir_instr_type_intrinsic ||
                 !nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(u)->intrinsic) ||
-                src != &nir_instr_as_intrinsic(u)->src[0])
+                src != &nir_instr_as_intrinsic(u)->src[0]) {
+               ralloc_free(mem_ctx);
                return true;
+            }
          }
       }
    }
 
    nir_index_blocks(impl);
    unsigned nb = impl->num_blocks;
-   uint64_t *live_in = calloc(nb, sizeof(uint64_t));
-   uint64_t *live_out = calloc(nb, sizeof(uint64_t));
-   if (!live_in || !live_out) {
-      free(live_in);
-      free(live_out);
-      return true;
-   }
+   unsigned words = BITSET_WORDS(n);
+   BITSET_WORD *live_in = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+   BITSET_WORD *live_out = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+   BITSET_WORD *live = rzalloc_array(mem_ctx, BITSET_WORD, words);
 
    bool changed;
    do {
       changed = false;
       nir_foreach_block_reverse(block, impl) {
-         uint64_t live = 0;
+         __bitset_zero(live, words);
          for (unsigned si = 0; si < 2; ++si) {
             if (block->successors[si] && block->successors[si] != impl->end_block)
-               live |= live_in[block->successors[si]->index];
+               __bitset_or(live, live, live_in + block->successors[si]->index * words, words);
          }
-         live_out[block->index] = live;
+         __bitset_copy(live_out + block->index * words, live, words);
          nir_foreach_instr_reverse(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
@@ -2807,37 +3114,36 @@ m5_ray_queries_may_overlap_hw(nir_shader *shader)
                continue;
             nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
             if (!d || d->deref_type != nir_deref_type_var) {
-               free(live_in);
-               free(live_out);
+               ralloc_free(mem_ctx);
                return true;
             }
-            int q = -1;
-            for (unsigned i = 0; i < n; ++i) {
-               if (qvars[i] == d->var) {
-                  q = (int)i;
-                  break;
-               }
-            }
-            if (q < 0)
+            struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+            if (!e)
                continue;
-            uint64_t bit = UINT64_C(1) << q;
+            unsigned q = (unsigned)(uintptr_t)e->data - 1u;
             if (intr->intrinsic == nir_intrinsic_rq_initialize)
-               live &= ~bit;
+               BITSET_CLEAR(live, q);
             else
-               live |= bit;
+               BITSET_SET(live, q);
          }
-         if (live != live_in[block->index]) {
-            live_in[block->index] = live;
+         BITSET_WORD *lin = live_in + block->index * words;
+         if (!bitset_words_equal(live, lin, words)) {
+            __bitset_copy(lin, live, words);
             changed = true;
          }
       }
    } while (changed);
 
-   bool overlap = util_bitcount64(live_in[nir_start_block(impl)->index]) > 1;
+   unsigned entry_bits = 0;
+   BITSET_WORD *entry_live = live_in + nir_start_block(impl)->index * words;
+   for (unsigned w = 0; w < words; ++w)
+      entry_bits += util_bitcount(entry_live[w]);
+   bool overlap = entry_bits > 1;
+
    nir_foreach_block_reverse(block, impl) {
       if (overlap)
          break;
-      uint64_t live = live_out[block->index];
+      __bitset_copy(live, live_out + block->index * words, words);
       nir_foreach_instr_reverse(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -2850,29 +3156,29 @@ m5_ray_queries_may_overlap_hw(nir_shader *shader)
             overlap = true;
             break;
          }
-         int q = -1;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var) {
-               q = (int)i;
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
+            continue;
+         unsigned q = (unsigned)(uintptr_t)e->data - 1u;
+         if (intr->intrinsic == nir_intrinsic_rq_initialize)
+            BITSET_CLEAR(live, q);
+         else
+            BITSET_SET(live, q);
+         for (unsigned w = 0; w < words; ++w) {
+            BITSET_WORD others = live[w];
+            if (w == BITSET_BITWORD(q))
+               others &= ~BITSET_BIT(q);
+            if (others) {
+               overlap = true;
                break;
             }
          }
-         if (q < 0)
-            continue;
-         uint64_t bit = UINT64_C(1) << q;
-         if (intr->intrinsic == nir_intrinsic_rq_initialize)
-            live &= ~bit;
-         else
-            live |= bit;
-         if ((live & ~bit) != 0) {
-            overlap = true;
+         if (overlap)
             break;
-         }
       }
    }
 
-   free(live_in);
-   free(live_out);
+   ralloc_free(mem_ctx);
    return overlap;
 }
 
@@ -3662,6 +3968,7 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
                                bool short_stack)
 {
    struct hash_table *site_ht = _mesa_pointer_hash_table_create(NULL);
+   m5_split_disjoint_ray_query_inits(shader);
    m5_coalesce_disjoint_ray_queries(shader, site_ht);
 
    const struct hk_m5_rt_hw_config *eligible_hw =

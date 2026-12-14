@@ -70,6 +70,17 @@ struct hk_m5_rt_flag_bits hk_m5_rt_analyze_flags(nir_scalar flags);
  * (Opaque, CullNoOpaque, or SkipTriangles, with NoOpaque proven clear). */
 bool hk_m5_rt_no_nonopaque_triangles(nir_scalar flags);
 
+/* Derive the native ray-query flags for a TraceRay site, refining *has_isec
+ * and *has_ahit when ray flags statically exclude those stages, and report
+ * in *out_drain_only whether rq_proceed can never yield a candidate (so the
+ * caller can emit a drain-only `while (rq_proceed(q)) {}` loop). */
+nir_def *hk_m5_rt_trace_ray_query_flags(nir_builder *b, nir_def *flags,
+                                        bool pipeline_skip_aabbs,
+                                        bool pipeline_skip_triangles,
+                                        bool *has_isec, bool *has_ahit,
+                                        bool promote_opaque,
+                                        bool *out_drain_only);
+
 /* The ray maximum the intersector is given: a zero or positive subnormal
  * maximum admits no candidate on the hardware, so it becomes the smallest
  * normal binary32. Other values pass unchanged. */
