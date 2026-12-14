@@ -192,7 +192,7 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
        * a GPR on every iteration. */
       return agx_isa_is_agx3(encoding) &&
              src_index == 1 && size == AGX_SIZE_32 && !(value & 1) &&
-             value < 256;
+             value < (encoding == AGX_ISA_ENCODING_AGX3B ? 512 : 256);
    case AGX_OPCODE_PHI:
       /* We would fail validation otherwise */
       return true;
@@ -1165,7 +1165,7 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
       const agx_index x = I->src[j];
       uniform_ok[j] = x.type == AGX_INDEX_UNIFORM &&
                       x.size == AGX_SIZE_32 && !(x.value & 1) &&
-                      x.value + 2 <= 256 && !x.abs && !x.neg && !x.memory;
+                      x.value + 2 <= 512 && !x.abs && !x.neg && !x.memory;
       reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
                  !x.abs && !x.neg && !x.memory && agx_channels(x) == 1;
       will_be_reg32[j] =
@@ -1578,7 +1578,9 @@ agx_lower_uniform_sources(agx_context *ctx)
           I->nr_srcs == 2 &&
           I->src[0].type == AGX_INDEX_UNIFORM &&
           I->src[0].size == AGX_SIZE_32 && !(I->src[0].value & 1) &&
-          I->src[0].value < 256 && !I->src[0].abs && !I->src[0].neg &&
+          I->src[0].value <
+             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ? 512 : 256) &&
+          !I->src[0].abs && !I->src[0].neg &&
           !I->src[0].memory &&
           I->src[1].type == AGX_INDEX_NORMAL &&
           I->src[1].size == AGX_SIZE_32 && !I->src[1].abs && !I->src[1].neg &&
@@ -1701,7 +1703,9 @@ agx_lower_uniform_sources(agx_context *ctx)
             is_int_compare && I->nr_srcs == 2 &&
             I->src[s].type == AGX_INDEX_UNIFORM &&
             I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1) &&
-            I->src[s].value < 256 && !I->src[s].abs && !I->src[s].neg &&
+            I->src[s].value <
+               (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ? 512 : 256) &&
+            !I->src[s].abs && !I->src[s].neg &&
             I->src[1 - s].type == AGX_INDEX_IMMEDIATE &&
             I->src[1 - s].value <= UINT8_MAX && !I->src[1 - s].abs &&
             !I->src[1 - s].neg;

@@ -8396,10 +8396,11 @@ agx3_cf_imm8(agx_index src)
 
 /* An aligned 32-bit uniform the icmp first-operand uniform class addresses. */
 static bool
-agx3_cf_uniform32(agx_index src)
+agx3_cf_uniform32(enum agx_isa_encoding enc, agx_index src)
 {
+   const unsigned limit = enc == AGX_ISA_ENCODING_AGX3B ? 512 : 256;
    return src.type == AGX_INDEX_UNIFORM && src.size == AGX_SIZE_32 &&
-          agx_channels(src) == 1 && !(src.value & 1) && src.value < 256 &&
+          agx_channels(src) == 1 && !(src.value & 1) && src.value < limit &&
           !src.abs && !src.neg;
 }
 
@@ -8667,10 +8668,10 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
     * does) and emit the uniform/immediate icmp loop-guard form. */
    if (!is_float && (enc == AGX_ISA_ENCODING_AGX3B ||
                      enc == AGX_ISA_ENCODING_AGX3C)) {
-      const bool uniform_first = agx3_cf_uniform32(I->src[0]) &&
+      const bool uniform_first = agx3_cf_uniform32(enc, I->src[0]) &&
                                  agx3_cf_imm8(I->src[1]);
       const bool uniform_second = agx3_cf_imm8(I->src[0]) &&
-                                  agx3_cf_uniform32(I->src[1]);
+                                  agx3_cf_uniform32(enc, I->src[1]);
       if (uniform_first || uniform_second) {
          const agx_index uniform = I->src[uniform_first ? 0 : 1];
          const agx_index constant = I->src[uniform_first ? 1 : 0];
@@ -22520,7 +22521,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1) {
             /* Apple's uniform->GPR copy form has no wait field, but the
              * witnessed dual-uniform iseli32 form carries the full scoreboard
-             * wait mask on AGX3B (u < 256) and AGX3C (u < 512). Selecting the
+             * wait mask on AGX3B and AGX3C (u < 512). Selecting the
              * same uniform on both arms of (dest == 0) copies all 32 bits
              * verbatim while retiring `wait` in a single instruction (the wait
              * retires any in-flight WAW/WAR slots on `dest` first). */
