@@ -1132,6 +1132,58 @@ emit_tail_chunk(nir_builder *b, nir_def *cond, nir_cf_list *head,
    }
 }
 
+static bool outer_invariant(nir_def *def, nir_loop *outer, unsigned depth);
+
+static nir_def *
+remat_for_preheader(nir_builder *b, nir_def *def, nir_loop *outer,
+                    struct hash_table *remap)
+{
+   if (def_dominates_loop_preheader(def, outer))
+      return def;
+   struct hash_entry *he = _mesa_hash_table_search(remap, def);
+   if (he)
+      return he->data;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+         remat_for_preheader(b, alu->src[i].src.ssa, outer, remap);
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; ++i)
+         remat_for_preheader(b, intr->src[i].ssa, outer, remap);
+   }
+   nir_instr *clone = nir_instr_clone_deep(b->shader, instr, remap);
+   nir_builder_instr_insert(b, clone);
+   nir_def *result = nir_instr_def(clone);
+   _mesa_hash_table_insert(remap, def, result);
+   return result;
+}
+
+/* Find the outermost enclosing loop preheader where `bound` (and `step_val`
+ * when present) is loop-invariant or rematerializable from values dominating
+ * that preheader, so guard_bound() computations hoist out of outer loops and
+ * can move to the uniform preamble. */
+static nir_loop *
+guard_bound_hoist_target(nir_loop *loop, nir_def *bound, nir_def *step_val)
+{
+   nir_loop *outermost = loop;
+   for (nir_cf_node *p = loop->cf_node.parent; p; p = p->parent) {
+      if (p->type == nir_cf_node_loop) {
+         nir_loop *pl = nir_cf_node_as_loop(p);
+         nir_block *pl_pre = nir_loop_predecessor_block(pl);
+         if (nir_block_is_reachable(pl_pre) &&
+             !nir_block_ends_in_jump(pl_pre) &&
+             outer_invariant(bound, pl, 8) &&
+             (!step_val || outer_invariant(step_val, pl, 8)))
+            outermost = pl;
+         else
+            break;
+      }
+   }
+   return outermost;
+}
+
 static void
 unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
             nir_def *step_val, unsigned factor, unsigned max_instrs,
@@ -1140,11 +1192,27 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
    nir_loop *loop = cl->loop;
    nir_builder b = nir_builder_create(impl);
 
-   /* The guard bound, in the preheader. */
+   /* The guard bound, hoisted to the outermost enclosing loop preheader where
+    * `bound` (and `step_val`) is invariant. */
    nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
-   b.cursor = nir_after_block_before_jump(pre);
    const bool bound_proven = enclosing_if_proves_bound(cl, bound, factor);
-   nir_def *g = guard_bound(&b, cl, bound, step_val, factor, bound_proven);
+   nir_loop *guard_outermost = guard_bound_hoist_target(loop, bound, step_val);
+   nir_block *guard_pre =
+      guard_outermost == loop ? pre : nir_loop_predecessor_block(guard_outermost);
+   nir_builder gb = nir_builder_at(nir_after_block_before_jump(guard_pre));
+   nir_def *hoisted_bound = bound;
+   nir_def *hoisted_step = step_val;
+   if (guard_outermost != loop) {
+      struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+      if (!def_dominates_loop_preheader(bound, guard_outermost))
+         hoisted_bound = remat_for_preheader(&gb, bound, guard_outermost, remap);
+      if (step_val && !def_dominates_loop_preheader(step_val, guard_outermost))
+         hoisted_step = remat_for_preheader(&gb, step_val, guard_outermost, remap);
+      _mesa_hash_table_destroy(remap, NULL);
+   }
+   nir_def *g = guard_bound(&gb, cl, hoisted_bound, hoisted_step, factor,
+                            bound_proven);
+   b.cursor = nir_after_block_before_jump(pre);
 
    /* A rotated loop runs its body before its test, so the original loop,
     * reached after the main loop, runs at least one more iteration. When
@@ -1316,7 +1384,15 @@ unroll_loop(nir_function_impl *impl, struct counted_loop *cl, nir_def *bound,
          nir_def *iv_reg = iv_load->src[0].ssa;
          b.cursor = nir_before_cf_node(&loop->cf_node);
          for (unsigned count = 4; count >= 2; count /= 2) {
-            nir_def *g_tail = guard_bound(&b, cl, bound, NULL, count, bound_proven);
+            nir_def *g_tail;
+            if (guard_outermost != loop) {
+               nir_builder tgb =
+                  nir_builder_at(nir_after_block_before_jump(guard_pre));
+               g_tail = guard_bound(&tgb, cl, hoisted_bound, NULL, count,
+                                    bound_proven);
+            } else {
+               g_tail = guard_bound(&b, cl, bound, NULL, count, bound_proven);
+            }
             nir_def *iv = nir_load_reg(&b, iv_reg);
             nir_def *run = emit_guard_cont(&b, cl, iv, g_tail, true);
             emit_tail_chunk(&b, run, &head, &rest, count);

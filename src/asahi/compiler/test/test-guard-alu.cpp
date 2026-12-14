@@ -110,3 +110,271 @@ TEST(GuardAlu, G18GComputeGuardsExpensiveUniformSelect)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+static unsigned
+count_shader_alu(nir_shader *s, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+/* Two-arm uniform bcsel guarding (VolFogMain Loop4 & TileLight Loop0 light
+ * falloff pattern): true arm computes inverse-square falloff (frcp + ALU) and
+ * false arm computes linear falloff (fsqrt + ALU). Both arms move into an
+ * if/else on the uniform flag while shared dist2 stays before the branch. */
+TEST(GuardAlu, TwoArmUniformLightFalloff)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "falloff");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *inv_radius = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *address = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_def *dist2 = nir_fmul(&b, nir_u2f32(&b, id), nir_u2f32(&b, id));
+
+   /* False arm: linear falloff with fsqrt. */
+   nir_def *dist = nir_fsqrt(&b, dist2);
+   nir_def *lin_t = nir_fsat(&b, nir_fmul(&b, dist, inv_radius));
+   nir_def *lin_atten = nir_fadd(&b, nir_imm_float(&b, 1.0f), nir_fneg(&b, lin_t));
+
+   /* True arm: inverse-square falloff with frcp. */
+   nir_def *inv_r2 = nir_fmul(&b, inv_radius, inv_radius);
+   nir_def *d2r2 = nir_fmul(&b, dist2, inv_r2);
+   nir_def *rcp = nir_frcp(&b, nir_fmax_agx(&b, dist2, nir_imm_float(&b, 1e-4f)));
+   nir_def *w = nir_fadd(&b, nir_imm_float(&b, 1.0f),
+                         nir_fneg(&b, nir_fsat(&b, nir_fmul(&b, d2r2, d2r2))));
+   nir_def *inv_sq_atten = nir_fmul(&b, rcp, nir_fmul(&b, w, w));
+
+   nir_def *cond = nir_ine_imm(&b, nir_ubitfield_extract_imm(&b, flags, 8, 1), 0);
+   nir_def *atten = nir_bcsel(&b, cond, inv_sq_atten, lin_atten);
+   nir_store_global(&b, atten, address, .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_guard_alu(b.shader));
+   nir_validate_shader(b.shader, "two-arm light falloff");
+
+   nir_if *nif = nir_block_get_following_if(nir_def_block(dist2));
+   ASSERT_NE(nif, nullptr);
+   EXPECT_EQ(nif->condition.ssa, cond);
+   nir_block *then_blk = nir_if_first_then_block(nif);
+   nir_block *else_blk = nir_if_first_else_block(nif);
+
+   /* Inverse-square frcp is in then; linear fsqrt is in else; dist2 stays before. */
+   EXPECT_EQ(nir_def_block(rcp), then_blk);
+   EXPECT_EQ(nir_def_block(dist), else_blk);
+   EXPECT_NE(nir_def_block(dist2), then_blk);
+   EXPECT_NE(nir_def_block(dist2), else_blk);
+   EXPECT_EQ(count_shader_alu(b.shader, nir_op_bcsel), 0u);
+
+   ralloc_free(b.shader);
+}
+
+TEST(GuardAlu, TwoArmRejectsDivergentCondition)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "div_2arm");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_def *address = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_u2f32(&b, id);
+
+   nir_def *arm_t = nir_fmul(&b, nir_frcp(&b, nir_fadd_imm(&b, x, 1.0f)), x);
+   nir_def *arm_f = nir_fmul(&b, nir_fsqrt(&b, nir_fadd_imm(&b, x, 2.0f)), x);
+   nir_def *cond = nir_ine_imm(&b, id, 0);
+   nir_def *sel = nir_bcsel(&b, cond, arm_t, arm_f);
+   nir_store_global(&b, sel, address, .align_mul = 4);
+
+   EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+   ralloc_free(b.shader);
+}
+
+/* fsqrt(x) / frsq(x) dedup when x > 0 is proven (fmax_agx(d2, 1e-4)): replaces
+ * fsqrt with a single fmul(x, frsq(x)) without needing a zero guard, in both
+ * frsq-before-fsqrt and fsqrt-before-frsq orders within the same block. */
+TEST(GuardAlu, DedupSqrtRsqProvenPositiveBothOrders)
+{
+   for (bool sqrt_first : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "pos");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *address = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_fmax_agx(&b, nir_u2f32(&b, id), nir_imm_float(&b, 1e-4f));
+
+      nir_def *sq, *rsq;
+      if (sqrt_first) {
+         sq = nir_fsqrt(&b, x);
+         rsq = nir_frsq(&b, x);
+      } else {
+         rsq = nir_frsq(&b, x);
+         sq = nir_fsqrt(&b, x);
+      }
+      nir_store_global(&b, nir_vec2(&b, sq, rsq), address, .align_mul = 8);
+
+      EXPECT_TRUE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      nir_validate_shader(b.shader, "dedup pos");
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fsqrt), 0u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_frsq), 1u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fmul), 1u);
+      /* Proven > 0: no zero guard bcsel/feq emitted. */
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_bcsel), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* When x may be 0.0, fsqrt(x) -> (x == 0.0) ? 0.0 : x * frsq(x) so x == 0.0
+ * evaluates to 0.0 instead of 0.0 * Inf = NaN. */
+TEST(GuardAlu, DedupSqrtRsqGuardsZeroWhenNotProvenPositive)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "zero_grd");
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_def *address = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_fmax(&b, nir_u2f32(&b, id), nir_imm_float(&b, 0.0f));
+
+   nir_def *rsq = nir_frsq(&b, x);
+   nir_def *sq = nir_fsqrt(&b, x);
+   nir_store_global(&b, nir_vec2(&b, sq, rsq), address, .align_mul = 8);
+
+   EXPECT_TRUE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+   nir_validate_shader(b.shader, "dedup zero guard");
+   EXPECT_EQ(count_shader_alu(b.shader, nir_op_fsqrt), 0u);
+   EXPECT_EQ(count_shader_alu(b.shader, nir_op_frsq), 1u);
+   EXPECT_EQ(count_shader_alu(b.shader, nir_op_fmul), 1u);
+   EXPECT_EQ(count_shader_alu(b.shader, nir_op_feq), 1u);
+   EXPECT_EQ(count_shader_alu(b.shader, nir_op_bcsel), 1u);
+   ralloc_free(b.shader);
+}
+
+/* Exact / strict FP controls and non-dominating frsq in a branch must never be
+ * deduplicated. */
+TEST(GuardAlu, DedupSqrtRsqRejectsExactAndNonDominating)
+{
+   const uint32_t strict_ctrls[] = {
+      nir_fp_exact,
+      nir_fp_preserve_inf,
+      nir_fp_preserve_nan,
+      nir_fp_preserve_signed_zero,
+   };
+   for (uint32_t ctrl : strict_ctrls) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "strict");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *address = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_fmax_agx(&b, nir_u2f32(&b, id), nir_imm_float(&b, 1e-4f));
+
+      nir_def *rsq = nir_frsq(&b, x);
+      b.fp_math_ctrl = ctrl;
+      nir_def *sq = nir_fsqrt(&b, x);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_store_global(&b, nir_vec2(&b, sq, rsq), address, .align_mul = 8);
+
+      EXPECT_FALSE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fsqrt), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Non-dominating frsq inside a later branch must not be hoisted. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "nondom");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *address = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_fmax_agx(&b, nir_u2f32(&b, id), nir_imm_float(&b, 1e-4f));
+
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_push_if(&b, nir_ine_imm(&b, id, 0));
+      nir_def *rsq = nir_frsq(&b, x);
+      nir_store_global(&b, nir_fadd(&b, sq, rsq), address, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_dedup_sqrt_rsq(b.shader));
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_fsqrt), 1u);
+      EXPECT_EQ(count_shader_alu(b.shader, nir_op_frsq), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Real VolFogMain Loop4 pattern: two uniform bcsels in the SAME basic block:
+ *  1) Tube-light distance bcsel: 18-op frcp true arm vs 3-op dot(L, L) false arm
+ *     -> must single-arm guard true arm and keep else EMPTY (not 2-arm guard!).
+ *  2) Immediately following light-falloff bcsel: frcp + 9 ALU vs fsqrt + 4 ALU
+ *     -> must NOT be skipped after the first nir_push_if splits the block, and
+ *     must 2-arm guard both arms! */
+TEST(GuardAlu, BackToBackUniformSelectsTubeThenFalloff)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "volfog_2sel");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *inv_radius = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *address = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_def *lx = nir_u2f32(&b, id);
+   nir_def *ly = nir_fadd_imm(&b, lx, 1.0f);
+   nir_def *lz = nir_fadd_imm(&b, lx, 2.0f);
+
+   /* First uniform bcsel: 18-op tube-light arm (with frcp) vs 3-op dot3 arm. */
+   nir_def *dot3 = nir_ffma(&b, lx, lx, nir_ffma(&b, ly, ly, nir_fmul(&b, lz, lz)));
+   nir_def *tube = lx;
+   for (unsigned i = 0; i < 18; ++i)
+      tube = nir_ffma(&b, tube, ly, lz);
+   nir_def *tube_rcp = nir_frcp(&b, tube);
+   nir_def *tube_dist2 = nir_fmul(&b, tube_rcp, tube);
+   nir_def *is_tube = nir_ine_imm(&b, nir_ubitfield_extract_imm(&b, flags, 0, 1), 0);
+   nir_def *dist2 = nir_bcsel(&b, is_tube, tube_dist2, dot3);
+
+   /* Second uniform bcsel in the same block: inv-sq (frcp) vs linear (fsqrt). */
+   nir_def *dist = nir_fsqrt(&b, dist2);
+   nir_def *lin_t = nir_fsat(&b, nir_fmul(&b, dist, inv_radius));
+   nir_def *lin_atten = nir_fadd(&b, nir_imm_float(&b, 1.0f), nir_fneg(&b, lin_t));
+
+   nir_def *inv_r2 = nir_fmul(&b, inv_radius, inv_radius);
+   nir_def *d2r2 = nir_fmul(&b, dist2, inv_r2);
+   nir_def *falloff_rcp =
+      nir_frcp(&b, nir_fmax_agx(&b, dist2, nir_imm_float(&b, 1e-4f)));
+   nir_def *w = nir_fadd(&b, nir_imm_float(&b, 1.0f),
+                         nir_fneg(&b, nir_fsat(&b, nir_fmul(&b, d2r2, d2r2))));
+   nir_def *inv_sq_atten = nir_fmul(&b, falloff_rcp, nir_fmul(&b, w, w));
+
+   nir_def *is_invsq = nir_ine_imm(&b, nir_ubitfield_extract_imm(&b, flags, 8, 1), 0);
+   nir_def *atten = nir_bcsel(&b, is_invsq, inv_sq_atten, lin_atten);
+   nir_store_global(&b, atten, address, .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_guard_alu(b.shader));
+   nir_validate_shader(b.shader, "back to back uniform bcsels");
+
+   /* Both bcsels must be converted into ifs (0 bcsels left). */
+   EXPECT_EQ(count_shader_alu(b.shader, nir_op_bcsel), 0u);
+
+   /* First if (is_tube): else block must stay empty (dot3 stays before if). */
+   nir_if *if_tube = nir_block_get_following_if(nir_def_block(dot3));
+   ASSERT_NE(if_tube, nullptr);
+   EXPECT_EQ(if_tube->condition.ssa, is_tube);
+   EXPECT_EQ(nir_def_block(tube_rcp), nir_if_first_then_block(if_tube));
+   EXPECT_TRUE(exec_list_is_empty(&nir_if_first_else_block(if_tube)->instr_list));
+
+   /* Second if (is_invsq): falloff_rcp in then, dist (fsqrt) in else! */
+   nir_block *after_tube =
+      nir_cf_node_as_block(nir_cf_node_next(&if_tube->cf_node));
+   nir_if *if_falloff = nir_block_get_following_if(after_tube);
+   ASSERT_NE(if_falloff, nullptr);
+   EXPECT_EQ(if_falloff->condition.ssa, is_invsq);
+   EXPECT_EQ(nir_def_block(falloff_rcp), nir_if_first_then_block(if_falloff));
+   EXPECT_EQ(nir_def_block(dist), nir_if_first_else_block(if_falloff));
+
+   ralloc_free(b.shader);
+}

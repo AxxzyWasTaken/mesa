@@ -2823,6 +2823,31 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
       assert(nr_packed == DIV_ROUND_UP(nr, 2));
       value = agx_emit_collect(b, nr_packed, packed);
       mask = BITFIELD_MASK(nr);
+   } else if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+               b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+              fmt == AGX_FORMAT_I8 &&
+              nir_src_bit_size(instr->src[0]) == 8 &&
+              nir_src_num_components(instr->src[0]) == 1) {
+      /* A scalar W8 device_store writes only the low 8 bits of its 16-bit
+       * source register, so skip an explicit u2u8 0xff mask when feeding one. */
+      nir_scalar sc_val = nir_scalar_resolved(instr->src[0].ssa, 0);
+      if (nir_scalar_is_alu(sc_val) &&
+          nir_scalar_alu_op(sc_val) == nir_op_u2u8) {
+         nir_scalar wide = nir_scalar_chase_alu_src(sc_val, 0);
+         if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+             wide.def->num_components == 1 && wide.def->bit_size == 16) {
+            value = agx_def_index(wide.def);
+         } else if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+                    wide.def->num_components == 1 && wide.def->bit_size == 32) {
+            value = agx_temp(b->shader, AGX_SIZE_16);
+            agx_subdivide_to(b, value, agx_def_index(wide.def), 0);
+         } else {
+            value = agx_recollect_vector(b, instr->src[0]);
+         }
+      } else {
+         value = agx_recollect_vector(b, instr->src[0]);
+      }
+      mask = 1;
    } else {
       value = agx_recollect_vector(b, instr->src[0]);
       mask = BITFIELD_MASK(nir_src_num_components(instr->src[0]));
@@ -16134,6 +16159,17 @@ pre_preamble:
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_dce);
       }
+      if (byte_indices || m5) {
+         bool dom_ubo = false;
+         NIR_PASS(dom_ubo, nir, agx_nir_subsume_dom_ubo_bounds, soft_fault);
+         if (dom_ubo) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+            NIR_PASS(_, nir, nir_opt_cse);
+         }
+      }
    }
    if (byte_indices)
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_scalarize_int64);
@@ -27284,7 +27320,8 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
            (nir->info.stage == MESA_SHADER_FRAGMENT ||
             nir->info.stage == MESA_SHADER_VERTEX))) {
          bool guarded_sel = false;
-         if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+         if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+              key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
              nir->info.stage == MESA_SHADER_COMPUTE &&
              !nir->info.internal && !key->is_helper)
             NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_alu);
@@ -27293,6 +27330,16 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_if_merge);
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
+         }
+
+         if (is_agx3 && mesa_shader_stage_is_compute(nir->info.stage)) {
+            bool packed_mux = false;
+            NIR_PASS(packed_mux, nir, agx_nir_opt_pack_narrow_mux_tree);
+            if (packed_mux) {
+               NIR_PASS(_, nir, nir_opt_dce);
+               NIR_PASS(_, nir, nir_opt_cse);
+               nir_divergence_analysis(nir);
+            }
          }
       }
    }
@@ -27445,6 +27492,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
       bool sunk = false;
       NIR_PASS(sunk, nir, agx_nir_opt_sink_single_lane_select);
       if (reduced || sunk) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }

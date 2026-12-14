@@ -407,6 +407,55 @@ is_plain_shared_barrier(const nir_intrinsic_instr *intr)
           nir_intrinsic_memory_semantics(intr) != 0;
 }
 
+/* Between intra-subgroup reduction steps (all active lanes in subgroup 0,
+ * executing in lockstep), shaders may emit a memory-only shared barrier
+ * (execution_scope == SCOPE_NONE, e.g. GroupMemoryBarrier()). */
+static bool
+is_step_shared_barrier(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_barrier &&
+          nir_intrinsic_memory_scope(intr) >= SCOPE_SUBGROUP &&
+          nir_intrinsic_memory_modes(intr) == nir_var_mem_shared &&
+          nir_intrinsic_memory_semantics(intr) != 0;
+}
+
+static bool
+parse_shared_atomic_range(const struct tid_info *t,
+                          const nir_intrinsic_instr *intr,
+                          uint32_t *lo_out, uint32_t *hi_out)
+{
+   if (intr->intrinsic != nir_intrinsic_shared_atomic &&
+       intr->intrinsic != nir_intrinsic_shared_atomic_swap)
+      return false;
+
+   unsigned bit_size = intr->def.bit_size;
+   if (bit_size != 32 && bit_size != 64)
+      return false;
+
+   int base = nir_intrinsic_base(intr);
+   if (base < 0)
+      return false;
+
+   uint64_t scale = 0, c = 0;
+   if (!parse_tid_linear(t, nir_get_scalar(intr->src[0].ssa, 0), 8, &scale, &c))
+      return false;
+
+   /* agx_nir_lower_shared_element_index() only converts load_shared and
+    * store_shared to element indices; shared_atomic and shared_atomic_swap
+    * remain byte-addressed even when shared_element_index_agx is set. */
+   const uint64_t unit_bytes = 1;
+   uint64_t byte_off = (uint64_t)base + c * unit_bytes;
+   uint64_t stride_bytes = scale * unit_bytes;
+   uint64_t access_bytes = bit_size / 8;
+   uint64_t span = (uint64_t)(t->invocations - 1) * stride_bytes + access_bytes;
+   if (byte_off > UINT32_MAX || byte_off + span > UINT32_MAX)
+      return false;
+
+   *lo_out = (uint32_t)byte_off;
+   *hi_out = (uint32_t)(byte_off + span);
+   return true;
+}
+
 static bool
 is_tile_or_unknown_shared(nir_intrinsic_instr *intr)
 {
@@ -420,7 +469,9 @@ is_tile_or_unknown_shared(nir_intrinsic_instr *intr)
    default:
       return nir_is_shared_access(intr) &&
              intr->intrinsic != nir_intrinsic_load_shared &&
-             intr->intrinsic != nir_intrinsic_store_shared;
+             intr->intrinsic != nir_intrinsic_store_shared &&
+             intr->intrinsic != nir_intrinsic_shared_atomic &&
+             intr->intrinsic != nir_intrinsic_shared_atomic_swap;
    }
 }
 
@@ -442,6 +493,8 @@ is_supported_reduce_op(nir_op op, bool *is_int_assoc)
    case nir_op_fmul:
    case nir_op_fmin:
    case nir_op_fmax:
+   case nir_op_fmin_agx:
+   case nir_op_fmax_agx:
       *is_int_assoc = false;
       return true;
    default:
@@ -489,6 +542,13 @@ ranges_overlap(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1)
    return a0 < b1 && b0 < a1;
 }
 
+struct folded_load {
+   nir_intrinsic_instr *load;
+   uint32_t base_bytes;
+   int8_t slot0_comp; /* -1 if not covered */
+   int8_t slot1_comp; /* -1 if not covered */
+};
+
 struct red_array {
    uint32_t base_bytes;
    uint32_t elem_bytes;
@@ -501,17 +561,20 @@ struct red_array {
    bool lhs_is_self[4];
    unsigned fp_math_ctrl[4];
    bool needs_slot0_store;
-   struct util_dynarray slot0_readers; /* nir_intrinsic_instr * */
+   struct util_dynarray slot0_readers;    /* nir_intrinsic_instr * */
+   struct util_dynarray folded_loads;     /* struct folded_load */
+   struct util_dynarray folded_consumers; /* nir_alu_instr * */
 };
 
 struct red_match {
    nir_block *prod_block;     /* block holding prod_stores */
    nir_if *prod_if;           /* NULL if unconditional (wg == 2*S), else if (tid < 2*S) */
    unsigned start_stride;     /* S: 1, 2, 4, 8, or 16 */
-   unsigned num_steps;        /* log2(S) + 1 */
+   unsigned num_steps;        /* log2(S) + 1, or log2(S) if folded_final_step */
+   bool folded_final_step;    /* stride == 1 folded into tid == 0 consumer */
    nir_intrinsic_instr *step_barriers[MAX_REDUCE_STEPS];
    nir_if *step_ifs[MAX_REDUCE_STEPS];
-   nir_intrinsic_instr *trailing_barrier; /* optional barrier after stride==1 */
+   nir_intrinsic_instr *trailing_barrier; /* optional barrier after last step */
    unsigned num_arrays;
    struct red_array arrays[MAX_REDUCE_ARRAYS];
 };
@@ -727,7 +790,7 @@ block_has_single_shared_barrier(nir_block *blk, nir_intrinsic_instr **bar_out)
       if (instr->type != nir_instr_type_intrinsic)
          return false;
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (is_plain_shared_barrier(intr)) {
+      if (is_step_shared_barrier(intr)) {
          if (bar)
             return false;
          bar = intr;
@@ -808,6 +871,197 @@ is_tex_memory_read(const nir_tex_instr *tex)
    }
 }
 
+static const struct folded_load *
+find_folded_load(const struct red_array *a, const nir_def *def)
+{
+   util_dynarray_foreach(&a->folded_loads, struct folded_load, fl) {
+      if (&fl->load->def == def)
+         return fl;
+   }
+   return NULL;
+}
+
+static bool
+check_folded_consumer_alu(const struct tid_info *t, nir_block *export_block,
+                          struct red_array *a, nir_alu_instr *alu)
+{
+   if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
+       alu->op != a->op ||
+       (!a->is_int_assoc && alu->fp_math_ctrl != a->fp_math_ctrl[0]) ||
+       !is_guarded_tid_eq0(t, &alu->instr) ||
+       !nir_block_dominates(export_block, alu->instr.block))
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_movs(
+      nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0));
+   nir_scalar s1 = nir_scalar_chase_movs(
+      nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1));
+
+   const struct folded_load *fl0 = find_folded_load(a, s0.def);
+   const struct folded_load *fl1 = find_folded_load(a, s1.def);
+   if (!fl0 || !fl1)
+      return false;
+
+   const bool s0_is_0 = fl0->slot0_comp >= 0 && (unsigned)fl0->slot0_comp == s0.comp;
+   const bool s0_is_1 = fl0->slot1_comp >= 0 && (unsigned)fl0->slot1_comp == s0.comp;
+   const bool s1_is_0 = fl1->slot0_comp >= 0 && (unsigned)fl1->slot0_comp == s1.comp;
+   const bool s1_is_1 = fl1->slot1_comp >= 0 && (unsigned)fl1->slot1_comp == s1.comp;
+
+   bool lhs_self;
+   if (s0_is_0 && s1_is_1)
+      lhs_self = true;
+   else if (s0_is_1 && s1_is_0)
+      lhs_self = false;
+   else
+      return false;
+
+   if (!a->is_int_assoc && lhs_self != a->lhs_is_self[0])
+      return false;
+
+   bool seen = false;
+   util_dynarray_foreach(&a->folded_consumers, nir_alu_instr *, cptr) {
+      if (*cptr == alu)
+         seen = true;
+   }
+   if (!seen)
+      util_dynarray_append(&a->folded_consumers, alu);
+   return true;
+}
+
+static bool
+validate_folded_array_consumers(const struct tid_info *t,
+                                nir_block *export_block,
+                                struct red_array *a)
+{
+   if (a->num_components != 1 || a->elem_bytes != 4)
+      return false;
+
+   util_dynarray_foreach(&a->folded_loads, struct folded_load, fl) {
+      nir_intrinsic_instr *ld = fl->load;
+      nir_component_mask_t arr_mask =
+         (fl->slot0_comp >= 0 ? BITFIELD_BIT(fl->slot0_comp) : 0) |
+         (fl->slot1_comp >= 0 ? BITFIELD_BIT(fl->slot1_comp) : 0);
+
+      bool has_if_use = false;
+      nir_foreach_if_use(use, &ld->def)
+         has_if_use = true;
+      if (has_if_use && (arr_mask & 1))
+         return false;
+
+      nir_foreach_use(use, &ld->def) {
+         nir_instr *parent = nir_src_use_instr(use);
+         if (parent->type != nir_instr_type_alu)
+            return false;
+
+         nir_alu_instr *alu = nir_instr_as_alu(parent);
+         unsigned src_idx = container_of(use, nir_alu_src, src) - alu->src;
+         nir_component_mask_t rmask = nir_alu_instr_src_read_mask(alu, src_idx);
+         if ((rmask & arr_mask) == 0)
+            continue;
+
+         if (alu->op == nir_op_mov && alu->def.num_components == 1) {
+            bool mov_if_use = false;
+            nir_foreach_if_use(mu, &alu->def)
+               mov_if_use = true;
+            if (mov_if_use)
+               return false;
+            nir_foreach_use(mu, &alu->def) {
+               nir_instr *mp = nir_src_use_instr(mu);
+               if (mp->type != nir_instr_type_alu ||
+                   !check_folded_consumer_alu(t, export_block, a,
+                                              nir_instr_as_alu(mp)))
+                  return false;
+            }
+            continue;
+         }
+
+         if (!check_folded_consumer_alu(t, export_block, a, alu))
+            return false;
+      }
+   }
+
+   return util_dynarray_num_elements(&a->folded_consumers, nir_alu_instr *) > 0;
+}
+
+static nir_component_mask_t
+def_used_component_mask(const nir_def *def)
+{
+   nir_component_mask_t mask = 0;
+   nir_foreach_use(src, def) {
+      nir_instr *parent = nir_src_use_instr(src);
+      if (parent->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(parent);
+         unsigned src_idx = container_of(src, nir_alu_src, src) - alu->src;
+         mask |= nir_alu_instr_src_read_mask(alu, src_idx);
+      } else {
+         mask |= nir_component_mask(def->num_components);
+      }
+   }
+   nir_foreach_if_use(src, def)
+      mask |= 1;
+   return mask;
+}
+
+static void
+shrink_or_remove_folded_load(nir_shader *shader, nir_intrinsic_instr *ld,
+                             uint32_t base_bytes)
+{
+   /* Drop any dead scalar channel-extract moves (e.g. nir_channel) whose only
+    * consumer was a rewritten reduction ALU. */
+   nir_foreach_use_safe(src, &ld->def) {
+      nir_instr *parent = nir_src_use_instr(src);
+      if (parent->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(parent);
+         if (alu->op == nir_op_mov && nir_def_is_unused(&alu->def))
+            nir_instr_remove(&alu->instr);
+      }
+   }
+
+   nir_component_mask_t used = def_used_component_mask(&ld->def);
+   if (!used) {
+      nir_instr_remove(&ld->instr);
+      return;
+   }
+
+   nir_builder b = nir_builder_at(nir_before_instr(&ld->instr));
+   nir_def *comps[4];
+   const unsigned n = ld->def.num_components;
+   for (unsigned c = 0; c < n; c++)
+      comps[c] = nir_undef(&b, 1, 32);
+
+   uint32_t amul = nir_intrinsic_align_mul(ld);
+   if (!amul)
+      amul = 1;
+   const uint32_t aoff_base = nir_intrinsic_align_offset(ld);
+   const enum gl_access_qualifier access = nir_intrinsic_access(ld);
+
+   for (unsigned c = 0; c < n;) {
+      if (!(used & BITFIELD_BIT(c))) {
+         c++;
+         continue;
+      }
+      unsigned end = c + 1;
+      while (end < n && (used & BITFIELD_BIT(end)))
+         end++;
+      const unsigned run = end - c;
+      const uint32_t byte_off = base_bytes + c * 4;
+      nir_def *idx = shader->info.shared_element_index_agx
+                        ? nir_imm_intN_t(&b, byte_off / 4, 16)
+                        : nir_imm_int(&b, byte_off);
+      const uint32_t aoff = (aoff_base + c * 4) % amul;
+      nir_def *sub = nir_load_shared(&b, run, 32, idx, .base = 0,
+                                     .align_mul = amul, .align_offset = aoff,
+                                     .access = access);
+      for (unsigned j = 0; j < run; j++)
+         comps[c + j] = nir_channel(&b, sub, j);
+      c = end;
+   }
+
+   nir_def *repl = (n == 1) ? comps[0] : nir_vec(&b, comps, n);
+   nir_def_rewrite_uses(&ld->def, repl);
+   nir_instr_remove(&ld->instr);
+}
+
 static bool
 audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
                           const struct tid_info *t, struct red_match *m)
@@ -853,7 +1107,7 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (is_plain_shared_barrier(intr)) {
+         if (is_step_shared_barrier(intr)) {
             m->trailing_barrier = intr;
             break;
          }
@@ -974,15 +1228,23 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
             continue;
          }
 
-         /* Shared load or store outside the matched reduction. */
+         /* Shared load, store, or atomic outside the matched reduction. */
          struct shared_addr addr;
-         bool parsed = parse_shared_access(shader, t, intr, &addr);
+         const bool is_atomic =
+            intr->intrinsic == nir_intrinsic_shared_atomic ||
+            intr->intrinsic == nir_intrinsic_shared_atomic_swap;
+         bool parsed = false;
          uint32_t lo_b = 0, hi_b = UINT32_MAX;
-         if (parsed) {
-            lo_b = addr.base_bytes;
-            uint64_t span = (uint64_t)(t->invocations - 1) * addr.tid_stride_bytes +
-                            addr.access_bytes;
-            hi_b = (lo_b + span > UINT32_MAX) ? UINT32_MAX : (uint32_t)(lo_b + span);
+         if (is_atomic) {
+            parsed = parse_shared_atomic_range(t, intr, &lo_b, &hi_b);
+         } else {
+            parsed = parse_shared_access(shader, t, intr, &addr);
+            if (parsed) {
+               lo_b = addr.base_bytes;
+               uint64_t span = (uint64_t)(t->invocations - 1) * addr.tid_stride_bytes +
+                               addr.access_bytes;
+               hi_b = (lo_b + span > UINT32_MAX) ? UINT32_MAX : (uint32_t)(lo_b + span);
+            }
          }
 
          /* In prod_block, an access is before array k's producer store iff its
@@ -1017,6 +1279,9 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
             if (!strictly_after_red)
                return false;
 
+            if (is_atomic)
+               return false;
+
             if (intr->intrinsic == nir_intrinsic_store_shared) {
                /* A later write to A_k is only allowed if it doesn't precede a
                 * reader we replace, and only after a barrier or overwrite. */
@@ -1024,23 +1289,49 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
                continue;
             }
 
-            /* Shared load overlapping A_k after reduction: must be exact slot 0
-             * (and not after any post-reduction write to A_k). */
-            if (!parsed || addr.tid_stride_bytes != 0 ||
-                addr.base_bytes != a->base_bytes ||
-                addr.access_bytes != a->elem_bytes ||
-                addr.num_components != a->num_components ||
-                written_after_red[k])
-               return false;
+            if (m->folded_final_step) {
+               if (!parsed || addr.tid_stride_bytes != 0 ||
+                   addr.bit_size != 32 || written_after_red[k] ||
+                   a->num_components != 1 || a->elem_bytes != 4 ||
+                   !is_guarded_tid_eq0(t, instr) ||
+                   !nir_block_dominates(export_block, block) ||
+                   ranges_overlap(lo_b, hi_b, a0 + 8, a1))
+                  return false;
 
-            /* Only rewrite a tid==0 reader to exported_vals[k] when the
-             * reduction's export block dominates the reader (not e.g. in a
-             * sibling else-branch or after an enclosing uniform-if merge). */
-            if (is_guarded_tid_eq0(t, instr) &&
-                nir_block_dominates(export_block, block)) {
-               util_dynarray_append(&a->slot0_readers, intr);
+               const uint32_t diff = a0 >= lo_b ? (a0 - lo_b) : (lo_b - a0);
+               if (diff % 4 != 0)
+                  return false;
+
+               struct folded_load fl = {
+                  .load = intr,
+                  .base_bytes = addr.base_bytes,
+                  .slot0_comp =
+                     (lo_b <= a0 && hi_b >= a0 + 4) ? (int8_t)((a0 - lo_b) / 4) : -1,
+                  .slot1_comp =
+                     (lo_b <= a0 + 4 && hi_b >= a0 + 8) ? (int8_t)((a0 + 4 - lo_b) / 4) : -1,
+               };
+               if (fl.slot0_comp < 0 && fl.slot1_comp < 0)
+                  return false;
+               util_dynarray_append(&a->folded_loads, fl);
             } else {
-               a->needs_slot0_store = true;
+               /* Shared load overlapping A_k after reduction: must be exact slot 0
+                * (and not after any post-reduction write to A_k). */
+               if (!parsed || addr.tid_stride_bytes != 0 ||
+                   addr.base_bytes != a->base_bytes ||
+                   addr.access_bytes != a->elem_bytes ||
+                   addr.num_components != a->num_components ||
+                   written_after_red[k])
+                  return false;
+
+               /* Only rewrite a tid==0 reader to exported_vals[k] when the
+                * reduction's export block dominates the reader (not e.g. in a
+                * sibling else-branch or after an enclosing uniform-if merge). */
+               if (is_guarded_tid_eq0(t, instr) &&
+                   nir_block_dominates(export_block, block)) {
+                  util_dynarray_append(&a->slot0_readers, intr);
+               } else {
+                  a->needs_slot0_store = true;
+               }
             }
          }
 
@@ -1058,11 +1349,22 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
       }
    }
 
+   if (m->folded_final_step) {
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         if (!validate_folded_array_consumers(t, export_block, &m->arrays[k]))
+            return false;
+      }
+   }
+
    for (unsigned k = 0; k < m->num_arrays; k++) {
       if (!written_after_red[k])
          continue;
       util_dynarray_foreach(&m->arrays[k].slot0_readers, nir_intrinsic_instr *, rptr) {
          if (block_in_loop((*rptr)->instr.block))
+            return false;
+      }
+      util_dynarray_foreach(&m->arrays[k].folded_loads, struct folded_load, fl) {
+         if (block_in_loop(fl->load->instr.block))
             return false;
       }
    }
@@ -1208,13 +1510,39 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
       nir_pop_if(&b, NULL);
    }
 
-   /* Rewrite tid==0 slot-0 readers directly to the SSA reduced values. */
-   for (unsigned k = 0; k < m->num_arrays; k++) {
-      struct red_array *a = &m->arrays[k];
-      util_dynarray_foreach(&a->slot0_readers, nir_intrinsic_instr *, rptr) {
-         nir_intrinsic_instr *reader = *rptr;
-         nir_def_rewrite_uses(&reader->def, exported_vals[k]);
-         nir_instr_remove(&reader->instr);
+   /* Rewrite tid==0 slot-0 readers (or folded stride-1 consumers) directly to
+    * the SSA reduced values. */
+   if (m->folded_final_step) {
+      struct util_dynarray touched_loads;
+      util_dynarray_init(&touched_loads, NULL);
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         struct red_array *a = &m->arrays[k];
+         util_dynarray_foreach(&a->folded_consumers, nir_alu_instr *, cptr) {
+            nir_alu_instr *consumer = *cptr;
+            nir_def_rewrite_uses(&consumer->def, exported_vals[k]);
+            nir_instr_remove(&consumer->instr);
+         }
+         util_dynarray_foreach(&a->folded_loads, struct folded_load, fl) {
+            bool dup = false;
+            util_dynarray_foreach(&touched_loads, struct folded_load, existing) {
+               if (existing->load == fl->load)
+                  dup = true;
+            }
+            if (!dup)
+               util_dynarray_append(&touched_loads, *fl);
+         }
+      }
+      util_dynarray_foreach(&touched_loads, struct folded_load, fl)
+         shrink_or_remove_folded_load(shader, fl->load, fl->base_bytes);
+      util_dynarray_fini(&touched_loads);
+   } else {
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         struct red_array *a = &m->arrays[k];
+         util_dynarray_foreach(&a->slot0_readers, nir_intrinsic_instr *, rptr) {
+            nir_intrinsic_instr *reader = *rptr;
+            nir_def_rewrite_uses(&reader->def, exported_vals[k]);
+            nir_instr_remove(&reader->instr);
+         }
       }
    }
 
@@ -1321,11 +1649,16 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
             .init_val = intr->src[0].ssa,
          };
          util_dynarray_init(&a->slot0_readers, NULL);
+         util_dynarray_init(&a->folded_loads, NULL);
+         util_dynarray_init(&a->folded_consumers, NULL);
       }
 
       if (!ok || m.num_arrays == 0) {
-         for (unsigned k = 0; k < m.num_arrays; k++)
+         for (unsigned k = 0; k < m.num_arrays; k++) {
             util_dynarray_fini(&m.arrays[k].slot0_readers);
+            util_dynarray_fini(&m.arrays[k].folded_loads);
+            util_dynarray_fini(&m.arrays[k].folded_consumers);
+         }
          continue;
       }
 
@@ -1352,11 +1685,11 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
                continue;
             }
             if (seen_all) {
-               if (is_plain_shared_barrier(intr) && !first_bar) {
+               if (is_step_shared_barrier(intr) && !first_bar) {
                   first_bar = intr;
                } else if (nir_is_shared_access(intr) ||
                           is_tile_or_unknown_shared(intr) ||
-                          is_plain_shared_barrier(intr) ||
+                          is_step_shared_barrier(intr) ||
                           !(nir_intrinsic_infos[intr->intrinsic].flags &
                             NIR_INTRINSIC_CAN_ELIMINATE)) {
                   first_bar = NULL;
@@ -1401,7 +1734,9 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
       m.start_stride = start_stride;
       m.num_steps = 0;
 
-      /* Match all halving steps: S, S/2, ..., 1. */
+      /* Match all halving steps: S, S/2, ..., 1 (or stop at 2 when the final
+       * stride == 1 pair reduction is folded directly into a tid == 0
+       * consumer block). */
       unsigned stride = start_stride;
       nir_intrinsic_instr *step_bar = first_bar;
       nir_cf_node *step_node = cur;
@@ -1409,6 +1744,10 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
       while (true) {
          if (!step_node || step_node->type != nir_cf_node_if ||
              m.num_steps >= MAX_REDUCE_STEPS) {
+            if (stride == 1 && m.num_steps > 0) {
+               m.folded_final_step = true;
+               break;
+            }
             matched_all = false;
             break;
          }
@@ -1424,6 +1763,10 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
                                 6, &sbound) ||
              sbound != stride ||
              !match_step_block(shader, t, sthen, stride, &m)) {
+            if (stride == 1 && m.num_steps > 0) {
+               m.folded_final_step = true;
+               break;
+            }
             matched_all = false;
             break;
          }
@@ -1440,6 +1783,10 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
          if (!bar_node || bar_node->type != nir_cf_node_block ||
              !block_has_single_shared_barrier(nir_cf_node_as_block(bar_node),
                                               &step_bar)) {
+            if (stride == 1 && m.num_steps > 0) {
+               m.folded_final_step = true;
+               break;
+            }
             matched_all = false;
             break;
          }
@@ -1447,14 +1794,20 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
       }
 
       if (matched_all && audit_and_lower_reduction(shader, impl, t, &m)) {
-         for (unsigned k = 0; k < m.num_arrays; k++)
+         for (unsigned k = 0; k < m.num_arrays; k++) {
             util_dynarray_fini(&m.arrays[k].slot0_readers);
+            util_dynarray_fini(&m.arrays[k].folded_loads);
+            util_dynarray_fini(&m.arrays[k].folded_consumers);
+         }
          return true;
       }
 
    cleanup_fail:
-      for (unsigned k = 0; k < m.num_arrays; k++)
+      for (unsigned k = 0; k < m.num_arrays; k++) {
          util_dynarray_fini(&m.arrays[k].slot0_readers);
+         util_dynarray_fini(&m.arrays[k].folded_loads);
+         util_dynarray_fini(&m.arrays[k].folded_consumers);
+      }
    }
 
    return false;
