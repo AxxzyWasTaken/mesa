@@ -543,6 +543,68 @@ hk_line_stipple_table_size_B(uint32_t prims_per_inst, uint32_t inst_count,
    return true;
 }
 
+/* Direct geometry-shader and tessellation draws allocate the software VS
+ * output buffer on the CPU via hk_pool_alloc() (32-bit byte size). Reject
+ * draws whose total VS output bytes exceed UINT32_MAX instead of wrapping. */
+static inline bool
+hk_direct_vs_output_size_B(uint32_t vertex_count, uint32_t instance_count,
+                           uint64_t outputs_mask, uint32_t *size_B_out)
+{
+   const uint32_t nr_outputs = util_bitcount64(outputs_mask);
+   if (!nr_outputs || !vertex_count || !instance_count) {
+      *size_B_out = 0;
+      return true;
+   }
+
+   const uint64_t total_verts = (uint64_t)vertex_count * instance_count;
+   const uint64_t stride_B = (uint64_t)nr_outputs * 16u;
+   if (total_verts > UINT32_MAX / stride_B)
+      return false;
+
+   *size_B_out = (uint32_t)(total_verts * stride_B);
+   return true;
+}
+
+/* Direct geometry-shader draws size the per-primitive count buffer and dynamic
+ * output index buffer on the CPU and store 32-bit counts in poly_geometry_params
+ * and hk_pool_alloc(). Validate all products in 64 bits so overflowing draws
+ * are rejected cleanly instead of wrapping to a tiny or zero allocation. */
+static inline bool
+hk_direct_gs_draw_sizes(enum poly_gs_shape shape, uint32_t max_indices,
+                        uint32_t prim_per_instance, uint32_t instance_count,
+                        bool prefix_sum, uint32_t count_buffer_stride,
+                        uint32_t *count_size_B_out,
+                        uint32_t *index_size_B_out)
+{
+   const uint64_t input_primitives =
+      (uint64_t)prim_per_instance * instance_count;
+   if (input_primitives > UINT32_MAX)
+      return false;
+
+   uint32_t count_size_B = 0;
+   if (prefix_sum && count_buffer_stride) {
+      const uint64_t count_bytes = input_primitives * count_buffer_stride;
+      if (count_bytes > UINT32_MAX)
+         return false;
+      count_size_B = (uint32_t)count_bytes;
+   }
+
+   uint32_t index_size_B = 0;
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      const uint64_t index_count = (uint64_t)max_indices * input_primitives;
+      if (index_count > UINT32_MAX / 4u)
+         return false;
+      index_size_B = (uint32_t)(index_count * 4u);
+   } else if (shape == POLY_GS_SHAPE_STATIC_PER_INSTANCE && instance_count) {
+      if ((uint64_t)max_indices * prim_per_instance > UINT32_MAX)
+         return false;
+   }
+
+   *count_size_B_out = count_size_B;
+   *index_size_B_out = index_size_B;
+   return true;
+}
+
 /* Whether two roots agree on their push-constant bytes. */
 static inline bool
 hk_root_matches_push(const struct hk_root_descriptor_table *a, size_t a_size,
