@@ -6691,6 +6691,19 @@ hk_compute_launch_takes_scratch(const struct agx_device *dev)
    return true;
 }
 
+/* Record a G17P inline flags=5 strong tail: clears cdm_stream_has_images for
+ * the open compute stream without advancing memory_flush_end or dropping
+ * pending memory-scoped/transfer visibility flushes. */
+static inline void
+hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
+                                    struct hk_cs *cs)
+{
+   cs->strong_flush_end = cs->current;
+   cs->weak_barrier_end = NULL;
+   if (cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_images = false;
+}
+
 static inline void
 hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_shader *s, struct agx_grid grid,
@@ -6735,17 +6748,20 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    uint32_t usc = uploaded;
 
-   if (s->info.reads_images || s->info.reads_texel_buffers ||
-       s->b.info.texture_state_count != 0 ||
-       s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-       s->b.info.uses_txf || s->info.stage != MESA_SHADER_COMPUTE ||
-       cmd->in_meta) {
+   const bool uses_images =
+      s->info.reads_images || s->info.reads_texel_buffers ||
+      s->b.info.texture_state_count != 0 ||
+      s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
+      s->b.info.uses_txf || s->info.stage != MESA_SHADER_COMPUTE ||
+      cmd->in_meta;
+   if (uses_images)
       cmd->state.cs.cdm_barrier_full_needed = true;
-      cmd->state.cs.cdm_stream_has_images = true;
-   }
 
    hk_reserve_scratch(cmd, cs, s);
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
+   if (uses_images && cs == cmd->current_cs.cs &&
+       cs->current != cs->strong_flush_end)
+      cmd->state.cs.cdm_stream_has_images = true;
 }
 
 void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
