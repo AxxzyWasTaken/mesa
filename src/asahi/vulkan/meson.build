@@ -97,6 +97,7 @@ hk_files = files(
   'hk_nir_opt_compute_kernels.c',
   'hk_nir_lower_m5_ray_queries.c',
   'hk_nir_m5_rt_packet.c',
+  'hk_nir_rt_scratch.c',
   'hk_nir_lower_ray_queries.c',
   'hk_nir_lower_robust_image.c',
   'hk_nir_lower_robust_image.h',
@@ -126,6 +127,7 @@ hk_files = files(
   'hk_query_pool.c',
   'hk_query_reset.c',
   'hk_query_pool.h',
+  'hk_attachment_footprint.h',
   'hk_drm_render_core.c',
   'hk_drm_render_core.h',
   'hk_execution_allowance.h',
@@ -158,7 +160,7 @@ hk_files = files(
 
 hk_drirc = custom_target(
   'hk_drirc',
-  input  : [files('hk_drirc_gen.py'), drirc_gen, '00-hk-defaults.conf'],
+  input  : [files('hk_drirc_gen.py'), drirc_gen, '00-borealis-defaults.conf'],
   output : ['hk_drirc.c', 'hk_drirc.h'],
   command : [
     prog_python, '@INPUT0@',
@@ -1101,7 +1103,7 @@ if with_tests
     executable(
       'hk_m5_ray_query_test',
       files('tests/test-hk-m5-ray-query.c', 'hk_nir_lower_m5_ray_queries.c',
-            'hk_nir_m5_rt_packet.c', 'hk_m5_rt.c'),
+            'hk_nir_m5_rt_packet.c', 'hk_nir_rt_scratch.c', 'hk_m5_rt.c'),
       include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
         inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
       dependencies : [hk_deps],
@@ -1500,18 +1502,18 @@ if with_tests
 endif
 
 libvulkan_asahi = shared_library(
-  'vulkan_asahi',
+  'vulkan_aurora',
   link_whole : [libhk],
   link_args: [ld_args_build_id, borealis_lto_link],
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
 
-icd_file_name = libname_prefix + 'vulkan_asahi.' + libname_suffix
+icd_file_name = libname_prefix + 'vulkan_aurora.' + libname_suffix
 
 asahi_icd = custom_target(
   input : [vk_icd_gen, vk_api_xml],
-  output : 'asahi_icd.' + vulkan_manifest_suffix,
+  output : 'aurora_icd.' + vulkan_manifest_suffix,
   command : [
     prog_python, '@INPUT0@',
     '--api-version', '1.4', '--xml', '@INPUT1@',
@@ -1526,7 +1528,7 @@ asahi_icd = custom_target(
   install : true,
 )
 
-_dev_icdname = 'asahi_devenv_icd.@0@.json'.format(host_machine.cpu())
+_dev_icdname = 'aurora_devenv_icd.@0@.json'.format(host_machine.cpu())
 _dev_icd = custom_target(
   input : [vk_icd_gen, vk_api_xml],
   output : _dev_icdname,
@@ -2770,4 +2772,21 @@ if with_tests
     link_with : [libasahi_compiler, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 60, suite : ['asahi'])
+  test('hk_frame_anatomy', executable('hk_frame_anatomy_test',
+    files('tests/test-hk-frame-anatomy.c', 'hk_frame_anatomy.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps],
+    link_with : [libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_attachment_footprint', executable('hk_attachment_footprint_test',
+    files('tests/test-hk-attachment-footprint.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_layout],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
 endif

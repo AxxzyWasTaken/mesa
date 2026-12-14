@@ -6,6 +6,14 @@
 #include <stdint.h>
 #include "asahi/lib/agx_chip.h"
 
+/* The inline query launch word combines the traversal header and the
+ * address of its SCS launch rows. */
+enum {
+   AGX3_RT_M5_QUERY_HEADER_MASK = 0xff0000,
+   AGX3_RT_M5_QUERY_HEADER_PRIMITIVE = 0x110000,
+   AGX3_RT_M5_QUERY_HEADER_INSTANCE = 0x210000,
+};
+
 /* intersect_ray operands: a constant AS uses f63/f69=3; an AS selected per
  * invocation uses f62/f69=2 and f73 marks its last use. The first operand is
  * a GPR pair. All register indices are in half-register units. */

@@ -239,6 +239,58 @@ check_vertex_scratch(struct hk_device *dev, struct hk_shader *in,
    }
 }
 
+/* Verify hk_shader_serialize() and hk_deserialize_shader() preserve
+ * constant_data (shader->data_size and shader->data_ptr) verbatim and assign a
+ * non-zero constant_data_id on deserialize, while rejecting truncated payloads. */
+static void
+check_constant_data_round_trip(struct hk_device *dev, struct hk_shader *in,
+                               struct hk_shader *out)
+{
+   uint8_t pattern[192];
+   for (unsigned i = 0; i < sizeof(pattern); ++i)
+      pattern[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+
+   memset(in, 0, sizeof(*in));
+   in->info.stage = MESA_SHADER_COMPUTE;
+   in->data_ptr = pattern;
+   in->data_size = sizeof(pattern);
+
+   struct blob blob;
+   serialize(dev, in, &blob);
+
+   memset(out, 0, sizeof(*out));
+   /* Non-NULL sentinel skips hk_fast_link_vertex() on the fake device while
+    * exercising data_ptr restoration and constant_data_id assignment inside
+    * hk_upload_shader(). */
+   out->linked.ht = (struct hash_table *)(uintptr_t)1;
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   assert(hk_deserialize_shader(dev, &reader, out, false, false) == VK_SUCCESS);
+   assert(reader.current == reader.end && !reader.overrun);
+   assert(out->compiled);
+   assert(out->data_size == sizeof(pattern));
+   assert(out->data_ptr != NULL);
+   assert(memcmp(out->data_ptr, pattern, sizeof(pattern)) == 0);
+   assert(out->constant_data_id != 0);
+   free((void *)out->data_ptr);
+   out->data_ptr = NULL;
+   out->linked.ht = NULL;
+
+   /* Truncating inside the serialized constant_data payload must be rejected. */
+   memset(out, 0, sizeof(*out));
+   out->linked.ht = (struct hash_table *)(uintptr_t)1;
+   blob_reader_init(&reader, blob.data, blob.size - 1);
+   assert(hk_deserialize_shader(dev, &reader, out, false, false) ==
+          VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   free((void *)out->data_ptr);
+   out->data_ptr = NULL;
+   out->linked.ht = NULL;
+
+   blob_finish(&blob);
+   in->data_ptr = NULL;
+   in->data_size = 0;
+}
+
 static void
 check_chip(enum agx_chip chip)
 {
@@ -361,6 +413,8 @@ check_chip(enum agx_chip chip)
 
    if (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2)
       check_vertex_scratch(dev, in, out);
+
+   check_constant_data_round_trip(dev, in, out);
 
    free(out);
    free(in);

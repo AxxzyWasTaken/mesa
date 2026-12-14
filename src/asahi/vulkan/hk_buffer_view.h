@@ -12,6 +12,7 @@
 
 #include "vk_buffer_view.h"
 
+struct hk_device_memory;
 struct hk_physical_device;
 
 VkFormatFeatureFlags2
@@ -27,6 +28,8 @@ struct hk_buffer_view {
     */
    uint32_t sampled_heap_index;
    struct hk_g17p_buffer_texture_metadata buffer_metadata;
+   bool alias_fd;
+   struct hk_device_memory *alias_fd_mem;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_buffer_view, vk.base, VkBufferView,

@@ -6,10 +6,13 @@
  * overlapping ones keep their own.
  */
 #include "hk_m5_rt.h"
+#include "hk_nir_m5_rt_packet.h"
 #include "hk_nir_ray_tracing.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_debug.h"
+#include "asahi/compiler/agx_nir.h"
 #include "asahi/compiler/agx3_graphics_program.h"
+#include "compiler/spirv/spirv.h"
 #include <string.h>
 #include "nir_builder.h"
 #include <stdio.h>
@@ -397,7 +400,7 @@ check_disjoint_hw_traversal(const struct hk_m5_rt_hw_config *hw)
 }
 
 static bool
-check_callback(const char *name, nir_shader *nir)
+check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
 {
    CHECK(nir != NULL);
    nir_validate_shader(nir, name);
@@ -406,7 +409,7 @@ check_callback(const char *name, nir_shader *nir)
    agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {
-      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .dev = {.chip = chip, .encoding = AGX_ISA_ENCODING_AGX3C},
       .no_preamble = true,
    };
    struct agx_shader_part part = {0};
@@ -432,15 +435,30 @@ check_callback(const char *name, nir_shader *nir)
       .usc_clusters = 1,
    };
    struct agx3_g17p_graphics_program program;
-   CHECK(agx3_g17g_compute_program_generate(AGX_CHIP_G17S, &desc, &program));
+   CHECK(agx3_g17g_compute_program_generate(chip, &desc, &program));
    CHECK(program.length > 0);
-   printf("callback %s: %u bytes, %u registers, %u entry bytes\n",
-          name, part.info.main_size, part.info.nr_gprs, program.length);
-   if (!strcmp(name, "tri"))
+   const unsigned threads =
+      agx_occupancy_for_register_count(part.info.nr_gprs).max_threads;
+   printf("callback %s (%s): %u bytes, %u registers (t%u), scratch=%u, "
+          "spills=%u, %u entry bytes\n",
+          name, chip == AGX_CHIP_G17C ? "g17c" : "g17s",
+          part.info.main_size, part.info.nr_gprs, threads,
+          part.info.scratch_size, part.info.ra_spill_ops, program.length);
+   if (!strcmp(name, "tri")) {
       CHECK(part.info.nr_gprs <= 104);
+      CHECK(threads == 1024);
+      CHECK(part.info.scratch_size == 0);
+      CHECK(part.info.ra_spill_ops == 0);
+   }
    free(part.binary);
    ralloc_free(nir);
    return true;
+}
+
+static bool
+check_callback(const char *name, nir_shader *nir)
+{
+   return check_callback_chip(name, AGX_CHIP_G17S, nir);
 }
 
 static bool
@@ -1421,6 +1439,2308 @@ check_g18g_gfx_short_stack(void)
    return true;
 }
 
+/* Verify recognition of dxil-spirv rotated do-while ray-query proceed loops:
+ *   mode 0: empty rotated loop -> CullNoOpaque | SkipAABBs, 0 cand loads
+ *   mode 1: triangle-only rotated loop -> SkipAABBs (no CullNoOpaque)
+ *   mode 2: rotated loop with non-empty else branch -> neither flag added
+ *   modes 3/4: empty/triangle loop with observable entry -> neither flag added */
+static bool
+check_unrotate_proceed_loops(const struct hk_m5_rt_hw_config *hw, unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "rq_unrotate");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+   q->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, q)->def;
+   nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+   init(&b, rq, as);
+
+   nir_def *yes = nir_imm_int(&b, 1);
+   nir_def *no = nir_imm_int(&b, 0);
+   nir_def *p0 = nir_rq_proceed(&b, 1, rq);
+   nir_push_if(&b, p0);
+   {
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         if (mode == 1 || mode == 2 || mode == 4) {
+            nir_def *ct = nir_rq_load(&b, 1, 32, rq, .committed = false,
+                                      .ray_query_value = nir_ray_query_value_intersection_type);
+            nir_push_if(&b, nir_ieq_imm(&b, ct, 0));
+            {
+               nir_rq_confirm_intersection(&b, rq);
+               nir_rq_terminate(&b, rq);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_def *p1 = nir_rq_proceed(&b, 1, rq);
+         nir_push_if(&b, p1);
+         nir_push_else(&b, NULL);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, loop);
+   }
+   if (mode == 2) {
+      nir_push_else(&b, NULL);
+      nir_store_global(&b, nir_imm_int(&b, 42), nir_imm_int64(&b, 0x300000000ull),
+                       .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   if (mode >= 3) {
+      nir_def *entered = nir_if_phi(&b, yes, no);
+      nir_store_global(&b, entered, nir_imm_int64(&b, 0x300000000ull),
+                       .align_mul = 4);
+   }
+
+   nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_type);
+   nir_store_global(&b, ht, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after unrotate proceed loop lowering");
+
+   unsigned continues = 0;
+   unsigned cand_loads = 0;
+   bool saw_cull_no_opaque = false;
+   bool saw_skip_aabb = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_continue_ray_agx)
+            continues++;
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            /* SoA s10 header store: {tmax_hw, 0, s10_flags, tmin_hw}. */
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            nir_scalar f2 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4));
+            if (nir_scalar_is_const(f1) && nir_scalar_as_uint(f1) == 0u &&
+                nir_scalar_is_const(f2)) {
+               uint32_t c2 = nir_scalar_as_uint(f2);
+               if (c2 & SpvRayFlagsCullNoOpaqueKHRMask)
+                  saw_cull_no_opaque = true;
+               if (c2 & SpvRayFlagsSkipAABBsKHRMask)
+                  saw_skip_aabb = true;
+            }
+         }
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             intr->def.num_components == 4 &&
+             !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            cand_loads++;
+         }
+      }
+   }
+
+   if (mode == 0) {
+      CHECK(continues == 2);
+      CHECK(saw_cull_no_opaque);
+      CHECK(saw_skip_aabb);
+      CHECK(cand_loads == 0);
+   } else if (mode == 1) {
+      CHECK(continues == 2);
+      CHECK(!saw_cull_no_opaque);
+      CHECK(saw_skip_aabb);
+   } else {
+      CHECK(continues == 2);
+      CHECK(!saw_cull_no_opaque);
+      CHECK(!saw_skip_aabb);
+   }
+
+   ralloc_free(b.shader);
+   return true;
+}
+
+static bool
+check_visibility_only_case(const struct hk_m5_rt_hw_config *hw,
+                           uint32_t ray_flags, bool any_hit,
+                           nir_ray_query_value extra_comm_load,
+                           bool read_extra_comm, bool expect_vis_only)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "rq_vis_only");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+   q->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, q)->def;
+   nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, ray_flags),
+                     nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                     nir_imm_float(&b, 0.01f),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                     nir_imm_float(&b, 100.0f));
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_push_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      if (any_hit)
+         nir_rq_confirm_intersection(&b, rq);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_type);
+   nir_def *out_val = ht;
+   if (read_extra_comm) {
+      unsigned comps =
+         extra_comm_load == nir_ray_query_value_intersection_barycentrics ? 2 : 1;
+      unsigned bits =
+         extra_comm_load == nir_ray_query_value_intersection_front_face ? 1 : 32;
+      nir_def *extra = nir_rq_load(&b, comps, bits, rq, .committed = true,
+                                   .ray_query_value = extra_comm_load);
+      nir_def *ex32 = bits == 1 ? nir_b2i32(&b, extra) : nir_channel(&b, extra, 0);
+      out_val = nir_iadd(&b, out_val, ex32);
+   }
+   nir_store_global(&b, out_val, nir_imm_int64(&b, 0x200000000ull),
+                    .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after visibility-only check lowering");
+
+   bool found_hdr_store = false;
+   bool has_vis_bit = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            nir_scalar f2 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4));
+            if (nir_scalar_is_const(f1) && nir_scalar_is_const(f2)) {
+               uint32_t st = nir_scalar_as_uint(f1);
+               /* Byte +0x07 (bits 24..31) must always stay zero. */
+               CHECK((st >> 24) == 0u);
+               found_hdr_store = true;
+               if (st & HK_M5_RT_S10_VISIBILITY_ONLY)
+                  has_vis_bit = true;
+            }
+         }
+      }
+   }
+   CHECK(found_hdr_store);
+   CHECK(has_vis_bit == expect_vis_only);
+
+   ralloc_free(b.shader);
+   return true;
+}
+
+static bool
+check_visibility_only_detection(const struct hk_m5_rt_hw_config *hw)
+{
+   const uint32_t shadow_flags =
+      SpvRayFlagsOpaqueKHRMask | SpvRayFlagsTerminateOnFirstHitKHRMask;
+
+   /* Positive: shadow ray checking only CommittedIntersectionType. */
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_type,
+                                    false, true));
+   /* Positive: TerminateOnFirstHit with empty proceed loop (promoted opaque
+    * via CullNoOpaque | SkipAABBs) checking only CommittedIntersectionType. */
+   CHECK(check_visibility_only_case(hw, SpvRayFlagsTerminateOnFirstHitKHRMask,
+                                    false, nir_ray_query_value_intersection_type,
+                                    false, true));
+
+   /* Negative: missing TerminateOnFirstHit must NOT set visibility-only. */
+   CHECK(check_visibility_only_case(hw, SpvRayFlagsOpaqueKHRMask, false,
+                                    nir_ray_query_value_intersection_type,
+                                    false, false));
+   /* Negative: reading committed t, barycentrics, primitive_index, front_face,
+    * geometry_index, or instance_id must NOT set visibility-only. */
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_t,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_barycentrics,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_primitive_index,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_front_face,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_geometry_index,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_instance_id,
+                                    true, false));
+   /* Negative: any-hit / confirm intersection must NOT set visibility-only. */
+   CHECK(check_visibility_only_case(hw, SpvRayFlagsTerminateOnFirstHitKHRMask,
+                                    true, nir_ray_query_value_intersection_type,
+                                    false, false));
+   return true;
+}
+
+static bool
+check_trace_ray_drain_only_case(const struct hk_m5_rt_hw_config *hw,
+                                uint32_t const_flags, bool dynamic_flags,
+                                bool pipeline_has_isec, bool pipeline_has_ahit,
+                                bool promote_opaque, bool expect_drain_only,
+                                bool expect_vis_only)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "trace_ray_drain_only");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *flags = dynamic_flags
+      ? nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, 0x100000008ull),
+                                 .align_mul = 4)
+      : nir_imm_int(&b, const_flags);
+
+   bool has_isec = pipeline_has_isec;
+   bool has_ahit = pipeline_has_ahit;
+   bool drain_only = false;
+   nir_def *qflags = hk_m5_rt_trace_ray_query_flags(
+      &b, flags, false, false, &has_isec, &has_ahit, promote_opaque,
+      &drain_only);
+   CHECK(drain_only == expect_drain_only);
+
+   nir_def *rq = new_query(&b, "rt.query");
+   nir_rq_initialize(&b, rq, as, qflags, nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                     nir_imm_float(&b, 0.01f),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                     nir_imm_float(&b, 100.0f));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   if (!drain_only) {
+      nir_rq_confirm_intersection(&b, rq);
+      nir_push_if(&b, nir_test_mask(&b, flags,
+                                    SpvRayFlagsTerminateOnFirstHitKHRMask));
+      nir_rq_terminate(&b, rq);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_type);
+   nir_store_global(&b, ht, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   NIR_PASS(_, b.shader, nir_opt_dead_cf);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   nir_validate_shader(b.shader, "after trace_ray_drain_only lowering");
+
+   unsigned hdr_stores = 0, vis_stores = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            if (nir_scalar_is_const(f1)) {
+               uint32_t st = nir_scalar_as_uint(f1);
+               if ((st & ~HK_M5_RT_S10_VISIBILITY_ONLY) == 0u) {
+                  /* Match the initial s10 header store (which also writes
+                   * tmin in lane 3). */
+                  nir_scalar f3 = nir_scalar_chase_movs(
+                     nir_get_scalar(intr->src[0].ssa, 3));
+                  if (nir_scalar_is_const(f3) &&
+                      nir_scalar_as_uint(f3) == fui(0.01f)) {
+                     hdr_stores++;
+                     if (st & HK_M5_RT_S10_VISIBILITY_ONLY)
+                        vis_stores++;
+                  }
+               }
+            }
+         }
+      }
+   }
+   CHECK(hdr_stores == 1);
+   CHECK((vis_stores == 1) == expect_vis_only);
+   ralloc_free(b.shader);
+   return true;
+}
+
+static bool
+check_trace_ray_drain_only(const struct hk_m5_rt_hw_config *hw)
+{
+   const uint32_t shadow_opaque =
+      SpvRayFlagsOpaqueKHRMask | SpvRayFlagsTerminateOnFirstHitKHRMask |
+      SpvRayFlagsSkipClosestHitShaderKHRMask;
+   const uint32_t shadow_plain =
+      SpvRayFlagsTerminateOnFirstHitKHRMask |
+      SpvRayFlagsSkipClosestHitShaderKHRMask;
+
+   /* Opaque shadow TraceRay in a pipeline WITH any-hit shaders: Opaque clears
+    * has_ahit -> drain-only loop + VISIBILITY_ONLY. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_opaque, false, false, true,
+                                         true, true, true));
+   /* Plain shadow TraceRay in a triangle-only pipeline with no any-hit:
+    * opaque promotion folds statically -> drain-only loop + VISIBILITY_ONLY. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_plain, false, false, false,
+                                         true, true, true));
+   /* CullNoOpaque shadow TraceRay even with pipeline any-hit shaders. */
+   CHECK(check_trace_ray_drain_only_case(
+      hw, SpvRayFlagsCullNoOpaqueKHRMask | shadow_plain, false, false, true,
+      true, true, true));
+   /* Opaque + SkipAABBs clears both has_isec and has_ahit -> VISIBILITY_ONLY. */
+   CHECK(check_trace_ray_drain_only_case(
+      hw, shadow_opaque | SpvRayFlagsSkipAABBsKHRMask, false, true, true, true,
+      true, true));
+
+   /* Negative: CullOpaque must NOT promote or drop candidate confirmation. */
+   CHECK(check_trace_ray_drain_only_case(
+      hw, SpvRayFlagsCullOpaqueKHRMask | shadow_plain, false, false, false,
+      true, false, false));
+   /* Negative: pipeline has any-hit and ray is NOT Opaque/CullNoOpaque. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_plain, false, false, true,
+                                         true, false, false));
+   /* Negative: dynamic ray flags must keep candidate confirmation. */
+   CHECK(check_trace_ray_drain_only_case(hw, 0, true, false, false, true,
+                                         false, false));
+   /* Negative: pipeline has intersection shader and ray does not SkipAABBs. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_opaque, false, true, false,
+                                         true, false, false));
+   /* Negative: promote_opaque=false on plain ray keeps confirmation. */
+   CHECK(check_trace_ray_drain_only_case(hw, shadow_plain, false, false, false,
+                                         false, false, false));
+   return true;
+}
+
+/* Verify mixed shadow (visibility-only) + reflection (reads t + barycentrics)
+ * TraceRays in the same raygen shader in BOTH orders, both with distinct
+ * per-site query variables and when sharing one variable: shadow gets
+ * HK_M5_RT_S10_VISIBILITY_ONLY, reflection keeps full committed loads, and
+ * both coalesce onto 1 HW query slot with needs_sw == false. */
+static bool
+check_trace_ray_mixed_order(const struct hk_m5_rt_hw_config *hw,
+                            bool shadow_first, bool shared_var)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "trace_ray_mixed");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *q0 = new_query(&b, "rt.query.0");
+   nir_def *q1 = shared_var ? q0 : new_query(&b, "rt.query.1");
+
+   nir_def *shadow_out = NULL;
+   nir_def *refl_out = NULL;
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      const bool is_shadow = shadow_first ? (pass == 0) : (pass == 1);
+      nir_def *rq = pass == 0 ? q0 : q1;
+      if (is_shadow) {
+         bool has_isec = false, has_ahit = true, drain_only = false;
+         nir_def *flags = nir_imm_int(&b,
+            SpvRayFlagsOpaqueKHRMask | SpvRayFlagsTerminateOnFirstHitKHRMask |
+            SpvRayFlagsSkipClosestHitShaderKHRMask);
+         nir_def *qflags = hk_m5_rt_trace_ray_query_flags(
+            &b, flags, false, false, &has_isec, &has_ahit, true, &drain_only);
+         CHECK(drain_only);
+         nir_rq_initialize(&b, rq, as, qflags, nir_imm_int(&b, 0xff),
+                           nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                           nir_imm_float(&b, 0.01f),
+                           nir_imm_vec3(&b, 0.0f, 1.0f, 0.0f),
+                           nir_imm_float(&b, 50.0f));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_pop_loop(&b, NULL);
+         shadow_out = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                  .ray_query_value = nir_ray_query_value_intersection_type);
+      } else {
+         bool has_isec = false, has_ahit = true, drain_only = false;
+         nir_def *flags = nir_imm_int(&b, 0);
+         nir_def *qflags = hk_m5_rt_trace_ray_query_flags(
+            &b, flags, false, false, &has_isec, &has_ahit, true, &drain_only);
+         CHECK(!drain_only);
+         nir_rq_initialize(&b, rq, as, qflags, nir_imm_int(&b, 0xff),
+                           nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                           nir_imm_float(&b, 0.02f),
+                           nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                           nir_imm_float(&b, 100.0f));
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+         nir_rq_confirm_intersection(&b, rq);
+         nir_pop_loop(&b, NULL);
+         nir_def *t = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                  .ray_query_value = nir_ray_query_value_intersection_t);
+         nir_def *bary = nir_rq_load(&b, 2, 32, rq, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_barycentrics);
+         nir_def *geom = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                                     .ray_query_value = nir_ray_query_value_intersection_geometry_index);
+         refl_out = nir_iadd(&b, nir_iadd(&b, t, nir_channel(&b, bary, 0)), geom);
+      }
+   }
+   nir_store_global(&b, nir_iadd(&b, shadow_out, refl_out),
+                    nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   NIR_PASS(_, b.shader, nir_opt_dead_cf);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   nir_validate_shader(b.shader, "after mixed trace_ray lowering");
+
+   unsigned enters = 0, intersects = 0, shadow_vis = 0, refl_novis = 0;
+   unsigned c0_full_loads = 0, c1_loads = 0;
+   bool saw_owner_phi = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_enter_query_agx)
+            enters++;
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_agx) {
+            intersects++;
+            nir_cf_node *parent = block->cf_node.parent;
+            if (parent && parent->type == nir_cf_node_if &&
+                def_depends_on_owner_phi(nir_cf_node_as_if(parent)->condition.ssa, 0))
+               saw_owner_phi = true;
+         }
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            nir_scalar f3 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, 3));
+            if (nir_scalar_is_const(f1) && nir_scalar_is_const(f3)) {
+               uint32_t st = nir_scalar_as_uint(f1);
+               uint32_t tmin_u = nir_scalar_as_uint(f3);
+               if (tmin_u == fui(0.01f) && (st & HK_M5_RT_S10_VISIBILITY_ONLY))
+                  shadow_vis++;
+               if (tmin_u == fui(0.02f) && !(st & HK_M5_RT_S10_VISIBILITY_ONLY))
+                  refl_novis++;
+            }
+         }
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             intr->def.num_components == 4 &&
+             !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            nir_scalar addr = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 0));
+            if (nir_scalar_is_alu(addr) && nir_scalar_alu_op(addr) == nir_op_iadd) {
+               nir_scalar off = nir_scalar_chase_alu_src(addr, 1);
+               if (nir_scalar_is_const(off)) {
+                  uint32_t o = nir_scalar_as_uint(off);
+                  if (o == HK_M5_RT_S10_COMMITTED_B)
+                     c0_full_loads++;
+                  else if (o == 16u)
+                     c1_loads++;
+               }
+            }
+         }
+      }
+   }
+   CHECK(enters == 1);
+   CHECK(intersects == 2);
+   CHECK(shadow_vis == 1);
+   CHECK(refl_novis == 1);
+   CHECK(!saw_owner_phi);
+   CHECK(c0_full_loads > 0);
+   CHECK(c1_loads > 0);
+   /* No software traversal fallback variable or scratch should exist. */
+   nir_foreach_function_temp_variable(v, b.impl) {
+      CHECK(!v->name || !strstr(v->name, "_stack"));
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* Verify >64 sequential per-site queries coalesce onto 1 HW slot without
+ * triggering hw_overlap or losing per-site VISIBILITY_ONLY specialization. */
+static bool
+check_many_sequential_queries(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "many_seq_rq");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *as = nir_load_global_constant(&b, 1, 64,
+                                          nir_imm_int64(&b, 0x100000000ull),
+                                          .align_mul = 8);
+   nir_def *acc = nir_imm_int(&b, 0);
+   const unsigned total = 70;
+   for (unsigned i = 0; i < total; ++i) {
+      nir_def *rq = new_query(&b, "rt.query");
+      const bool vis = (i & 1u) == 0u;
+      nir_rq_initialize(&b, rq, as,
+                        nir_imm_int(&b, vis
+                           ? (SpvRayFlagsOpaqueKHRMask |
+                              SpvRayFlagsTerminateOnFirstHitKHRMask)
+                           : SpvRayFlagsOpaqueKHRMask),
+                        nir_imm_int(&b, 0xff),
+                        nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                        nir_imm_float(&b, 0.01f),
+                        nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                        nir_imm_float(&b, 100.0f));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_pop_loop(&b, NULL);
+      nir_def *v = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                               .ray_query_value = vis
+                                  ? nir_ray_query_value_intersection_type
+                                  : nir_ray_query_value_intersection_t);
+      acc = nir_iadd(&b, acc, v);
+   }
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   NIR_PASS(_, b.shader, nir_opt_dead_cf);
+   NIR_PASS(_, b.shader, nir_opt_constant_folding);
+   nir_validate_shader(b.shader, "after 70 sequential queries lowering");
+
+   unsigned vis_hdrs = 0, full_hdrs = 0, intersects = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_agx)
+            intersects++;
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            nir_scalar f3 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, 3));
+            if (nir_scalar_is_const(f1) && nir_scalar_is_const(f3) &&
+                nir_scalar_as_uint(f3) == fui(0.01f)) {
+               if (nir_scalar_as_uint(f1) & HK_M5_RT_S10_VISIBILITY_ONLY)
+                  vis_hdrs++;
+               else
+                  full_hdrs++;
+            }
+         }
+      }
+   }
+   CHECK(intersects == total);
+   CHECK(vis_hdrs == total / 2);
+   CHECK(full_hdrs == total / 2);
+   nir_foreach_function_temp_variable(v, b.impl) {
+      CHECK(!v->name || !strstr(v->name, "_stack"));
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* Count load_scratch and store_scratch ops in a shader, splitting
+ * constant-offset vs dynamic-offset accesses. */
+static void
+count_scratch_ops(nir_shader *shader, unsigned *const_ops, unsigned *dyn_ops)
+{
+   unsigned c = 0, d = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scratch) {
+               if (nir_src_is_const(intr->src[0]))
+                  c++;
+               else
+                  d++;
+            } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+               if (nir_src_is_const(intr->src[1]))
+                  c++;
+               else
+                  d++;
+            }
+         }
+      }
+   }
+   if (const_ops)
+      *const_ops = c;
+   if (dyn_ops)
+      *dyn_ops = d;
+}
+
+/* (a) Mixed static payload [0, 128) + bounded dynamic array [128, 160):
+ * static payload words (32-bit vec4 + 64-bit) promote to SSA while the
+ * dynamic array remains in scratch, and the shader compiles cleanly on AGX3C. */
+static bool
+check_partial_scratch_mixed(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_mixed");
+   b.shader->scratch_size = 160;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *out_va = nir_imm_int64(&b, 0x200000000ull);
+   nir_def *idx = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *v0 = nir_load_global_constant(&b, 4, 32, nir_iadd_imm(&b, in_va, 16),
+                                          .align_mul = 16);
+   nir_def *p64 = nir_load_global_constant(&b, 1, 64, nir_iadd_imm(&b, in_va, 32),
+                                           .align_mul = 8);
+
+   /* Static payload writes across [0, 128). */
+   for (unsigned off = 0; off < 112; off += 16)
+      nir_store_scratch(&b, v0, nir_imm_int(&b, off), .align_mul = 16,
+                        .write_mask = 0xf);
+   nir_store_scratch(&b, p64, nir_imm_int(&b, 112), .align_mul = 8,
+                     .write_mask = 0x1);
+   nir_store_scratch(&b, nir_iadd_imm(&b, idx, 7), nir_imm_int(&b, 120),
+                     .align_mul = 4, .write_mask = 0x1);
+
+   /* Bounded dynamic array in [128, 160): 128 + umin(idx, 7) * 4. */
+   nir_def *dyn_off =
+      nir_iadd_imm(&b, nir_imul_imm(&b, nir_umin(&b, idx, nir_imm_int(&b, 7)), 4),
+                   128);
+   nir_store_scratch(&b, nir_channel(&b, v0, 0), dyn_off, .align_mul = 4,
+                     .write_mask = 0x1);
+   nir_def *dyn_off2 =
+      nir_iadd_imm(&b, nir_ishl_imm(&b, nir_iand_imm(&b, idx, 7), 2), 128);
+   nir_def *dyn_val = nir_load_scratch(&b, 1, 32, dyn_off2, .align_mul = 4);
+
+   /* Static payload reads across [0, 128). */
+   nir_def *acc = dyn_val;
+   for (unsigned off = 0; off < 112; off += 16) {
+      nir_def *lv = nir_load_scratch(&b, 4, 32, nir_imm_int(&b, off), .align_mul = 16);
+      acc = nir_iadd(&b, acc, nir_channel(&b, lv, 0));
+      acc = nir_iadd(&b, acc, nir_channel(&b, lv, 3));
+   }
+   nir_def *lp64 = nir_load_scratch(&b, 1, 64, nir_imm_int(&b, 112), .align_mul = 8);
+   nir_def *l120 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 120), .align_mul = 4);
+   acc = nir_iadd(&b, acc, nir_iadd(&b, nir_u2u32(&b, lp64), l120));
+   nir_store_global(&b, acc, out_va, .align_mul = 4);
+
+   unsigned before_c = 0, before_d = 0;
+   count_scratch_ops(b.shader, &before_c, &before_d);
+   CHECK(before_c == 18);
+   CHECK(before_d == 2);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after partial scratch mixed");
+
+   unsigned after_c = 0, after_d = 0;
+   count_scratch_ops(b.shader, &after_c, &after_d);
+   CHECK(after_c == 0);
+   CHECK(after_d == 2);
+   CHECK(b.shader->scratch_size == 160);
+
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_key key = {
+      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .agx3_native_cprog = true,
+      .has_scratch = true,
+      .max_scratch_B = 1u << 16,
+   };
+   struct agx_shader_part out = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &out));
+   CHECK(out.info.nr_gprs <= 160);
+   free(out.binary);
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (b) Unbounded dynamic scratch access (32-bit wrap possible): MUST fail
+ * closed and leave all static scratch ops untouched. */
+static bool
+check_partial_scratch_unbounded_fail_closed(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_unbounded");
+   b.shader->scratch_size = 160;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *idx = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+
+   nir_store_scratch(&b, nir_imm_int(&b, 42), nir_imm_int(&b, 0),
+                     .align_mul = 4, .write_mask = 0x1);
+   /* Unbounded dynamic offset: idx * 4 + 128 can wrap mod 2^32 to 0! */
+   nir_def *dyn_off = nir_iadd_imm(&b, nir_imul_imm(&b, idx, 4), 128);
+   nir_store_scratch(&b, idx, dyn_off, .align_mul = 4, .write_mask = 0x1);
+   nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+   nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 2);
+   CHECK(d == 1);
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (c) Partial-width / unaligned overlapping static accesses & half-overlapping
+ * 64-bit access: tainted words stay in scratch together; disjoint aligned
+ * static words promote cleanly. */
+static bool
+check_partial_scratch_partial_width_and_unaligned(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_subword");
+   b.shader->scratch_size = 96;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *idx = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *p64 = nir_load_global_constant(&b, 1, 64, nir_iadd_imm(&b, in_va, 8),
+                                           .align_mul = 8);
+
+   /* Clean aligned static word 0 ([0, 4)). */
+   nir_store_scratch(&b, nir_iadd_imm(&b, idx, 11), nir_imm_int(&b, 0),
+                     .align_mul = 4, .write_mask = 0x1);
+   /* Word 4 ([16, 20)) clean, word 5 ([20, 24)) tainted by 8-bit load at 21,
+    * accessed together by a 64-bit store at 16 and 32-bit load at 16. */
+   nir_store_scratch(&b, p64, nir_imm_int(&b, 16), .align_mul = 8,
+                     .write_mask = 0x1);
+   nir_def *b21 = nir_load_scratch(&b, 1, 8, nir_imm_int(&b, 21), .align_mul = 1);
+   nir_def *w4 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 16), .align_mul = 4);
+
+   /* Unaligned 32-bit store at 26 touches words 6 and 7 ([24, 32)):
+    * aligned load at 24 must stay in scratch! */
+   nir_store_scratch(&b, idx, nir_imm_int(&b, 26), .align_mul = 2,
+                     .write_mask = 0x1);
+   nir_def *w6 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 24), .align_mul = 4);
+
+   /* Bounded dynamic array at [64, 96). */
+   nir_def *dyn_off =
+      nir_iadd_imm(&b, nir_ishl_imm(&b, nir_iand_imm(&b, idx, 7), 2), 64);
+   nir_store_scratch(&b, idx, dyn_off, .align_mul = 4, .write_mask = 0x1);
+   nir_def *dyn_v = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+
+   nir_def *w0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, w0, w4),
+                           nir_iadd(&b, nir_u2u32(&b, b21), nir_iadd(&b, w6, dyn_v)));
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after partial width scratch promo");
+
+   /* Remaining constant-offset scratch ops must be ONLY:
+    *   - store word 5 (offset 20, hi half of 64-bit store at 16)
+    *   - load byte at 21
+    *   - unaligned store at 26
+    *   - load word 6 at 24
+    * Word 0 (offset 0) and word 4 (offset 16) must have ZERO scratch ops! */
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 4);
+   CHECK(d == 2);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scratch &&
+             nir_src_is_const(intr->src[0])) {
+            uint32_t off = nir_src_as_uint(intr->src[0]);
+            CHECK(off != 0 && off != 16);
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch &&
+                    nir_src_is_const(intr->src[1])) {
+            uint32_t off = nir_src_as_uint(intr->src[1]);
+            CHECK(off != 0 && off != 16);
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (d) Small constant bcsel scratch offsets fold to constant accesses and then
+ * full nir_lower_scratch_to_var(), eliminating 100% of scratch. */
+static bool
+check_partial_scratch_bcsel_fold(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_bcsel");
+   b.shader->scratch_size = 64;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *v = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *cond = nir_ine_imm(&b, v, 0);
+
+   nir_store_scratch(&b, nir_imm_int(&b, 10), nir_imm_int(&b, 0),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_store_scratch(&b, nir_imm_int(&b, 20), nir_imm_int(&b, 16),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_def *sel_off = nir_bcsel(&b, cond, nir_imm_int(&b, 0), nir_imm_int(&b, 16));
+   nir_store_scratch(&b, v, sel_off, .align_mul = 4, .write_mask = 0x1);
+   nir_def *r = nir_load_scratch(&b, 1, 32, sel_off, .align_mul = 4);
+   nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after bcsel scratch fold");
+
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 0);
+   CHECK(d == 0);
+   CHECK(b.shader->scratch_size == 0);
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (e) Proven strided dynamic access `base + stride * bounded_index + const`
+ * (including NIR's `ior(ishl(idx, shift), field)` form) taints ONLY the
+ * exact accessed word spans, promoting untouched struct fields in the gaps! */
+static bool
+check_partial_scratch_strided_gaps(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_strided_gaps");
+   b.shader->scratch_size = 64;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+
+   /* Dynamic field 0 at {0, 16, 32, 48} via imul + iadd. */
+   nir_def *dyn_f0 = nir_iadd_imm(&b, nir_imul_imm(&b, idx, 16), 0);
+   nir_store_scratch(&b, raw, dyn_f0, .align_mul = 4, .write_mask = 0x1);
+   nir_def *r_f0 = nir_load_scratch(&b, 1, 32, dyn_f0, .align_mul = 4);
+
+   /* Dynamic field 2 at {8, 24, 40, 56} via ior(ishl(idx & 3, 4), 8). */
+   nir_def *dyn_f2 = nir_ior(&b, nir_ishl_imm(&b, nir_iand_imm(&b, raw, 3), 4),
+                             nir_imm_int(&b, 8));
+   nir_store_scratch(&b, nir_iadd_imm(&b, raw, 1), dyn_f2, .align_mul = 4,
+                     .write_mask = 0x1);
+
+   /* Static accesses to gap fields 1 and 3 ({4, 12, 20, 28, 36, 44, 52, 60}):
+    * all strictly disjoint from {0, 8, 16, 24, 32, 40, 48, 56} -> MUST promote! */
+   nir_def *acc = r_f0;
+   const uint32_t gap_offs[] = {4, 12, 20, 28, 36, 44, 52, 60};
+   for (unsigned i = 0; i < ARRAY_SIZE(gap_offs); ++i) {
+      nir_store_scratch(&b, nir_iadd_imm(&b, raw, 100 + i),
+                        nir_imm_int(&b, gap_offs[i]), .align_mul = 4,
+                        .write_mask = 0x1);
+   }
+   /* Static access to tainted offset 16 MUST stay in scratch. */
+   nir_store_scratch(&b, nir_imm_int(&b, 77), nir_imm_int(&b, 16),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_def *r_16 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 16),
+                                    .align_mul = 4);
+   acc = nir_iadd(&b, acc, r_16);
+   for (unsigned i = 0; i < ARRAY_SIZE(gap_offs); ++i) {
+      acc = nir_iadd(&b, acc,
+                     nir_load_scratch(&b, 1, 32, nir_imm_int(&b, gap_offs[i]),
+                                      .align_mul = 4));
+   }
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after strided gap scratch promo");
+
+   /* Only the 2 static ops at tainted offset 16 and the 3 dynamic ops remain. */
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 2);
+   CHECK(d == 3);
+   CHECK(b.shader->scratch_size == 64);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scratch &&
+             nir_src_is_const(intr->src[0])) {
+            CHECK(nir_src_as_uint(intr->src[0]) == 16);
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch &&
+                    nir_src_is_const(intr->src[1])) {
+            CHECK(nir_src_as_uint(intr->src[1]) == 16);
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (f) Cross-word aliasing and partial 16-bit writes in strided dynamic ops:
+ * overlapping boundary words MUST stay tainted; untouched gap words promote. */
+static bool
+check_partial_scratch_strided_cross_word_and_16bit(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_strided_xword");
+   b.shader->scratch_size = 64;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *idx = nir_iand_imm(&b, raw, 3);
+
+   /* 32-bit dynamic store at 2 + 16 * idx -> spans [2,6), [18,22), [34,38),
+    * [50,54): taints BOTH word 0 ([0,4)) AND word 1 ([4,8)) of each 16B slot! */
+   nir_def *xword_off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 4), 2);
+   nir_store_scratch(&b, raw, xword_off, .align_mul = 2, .write_mask = 0x1);
+
+   /* 16-bit dynamic store at 10 + 16 * idx -> spans [10,12), [26,28), ...:
+    * taints word 2 ([8,12)) of each 16B slot; word 3 ([12,16)) stays clean! */
+   nir_def *sub16_off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 4), 10);
+   nir_store_scratch(&b, nir_u2u16(&b, raw), sub16_off, .align_mul = 2,
+                     .write_mask = 0x1);
+
+   /* Static word 1 (offset 4) and word 2 (offset 8) MUST stay in scratch;
+    * static word 3 (offset 12) and word 7 (offset 28) MUST promote! */
+   nir_store_scratch(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 4),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_store_scratch(&b, nir_imm_int(&b, 2), nir_imm_int(&b, 8),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_store_scratch(&b, nir_imm_int(&b, 3), nir_imm_int(&b, 12),
+                     .align_mul = 4, .write_mask = 0x1);
+   nir_store_scratch(&b, nir_imm_int(&b, 4), nir_imm_int(&b, 28),
+                     .align_mul = 4, .write_mask = 0x1);
+
+   nir_def *l4 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+   nir_def *l8 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 8), .align_mul = 4);
+   nir_def *l12 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 12), .align_mul = 4);
+   nir_def *l28 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 28), .align_mul = 4);
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, l4, l8), nir_iadd(&b, l12, l28));
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after strided cross-word promo");
+
+   /* Offsets 4 and 8 stay (4 static ops), offsets 12 and 28 vanish! */
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 4);
+   CHECK(d == 2);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scratch &&
+             nir_src_is_const(intr->src[0])) {
+            uint32_t off = nir_src_as_uint(intr->src[0]);
+            CHECK(off == 4 || off == 8);
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch &&
+                    nir_src_is_const(intr->src[1])) {
+            uint32_t off = nir_src_as_uint(intr->src[1]);
+            CHECK(off == 4 || off == 8);
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (g) Masked 64-bit vectors interleaved with strided dynamic accesses:
+ * untainted 32-bit halves in the gaps promote while tainted halves stay. */
+static bool
+check_partial_scratch_strided_masked_64bit(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "partial_scratch_strided_m64");
+   b.shader->scratch_size = 64;
+   nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+   nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+   nir_def *v64 = nir_load_global_constant(&b, 2, 64, nir_iadd_imm(&b, in_va, 8),
+                                           .align_mul = 8);
+   nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+
+   /* Dynamic 32-bit access at {0, 16, 32, 48}: taints words 0, 4, 8, 12. */
+   nir_def *dyn_off = nir_ishl_imm(&b, idx, 4);
+   nir_store_scratch(&b, raw, dyn_off, .align_mul = 4, .write_mask = 0x1);
+
+   /* Masked 64-bit vec2 store at offset 0 with write_mask=0x2 writes ONLY
+    * component 1 at [8, 16) (words 2, 3 -> clean gap!). */
+   nir_store_scratch(&b, v64, nir_imm_int(&b, 0), .align_mul = 8,
+                     .write_mask = 0x2);
+   /* Full 64-bit vec2 store at offset 16 writes word 4 (tainted) and words
+    * 5, 6, 7 (clean gap!). */
+   nir_store_scratch(&b, v64, nir_imm_int(&b, 16), .align_mul = 8,
+                     .write_mask = 0x3);
+
+   nir_def *l8 = nir_load_scratch(&b, 1, 64, nir_imm_int(&b, 8), .align_mul = 8);
+   nir_def *l16 = nir_load_scratch(&b, 2, 64, nir_imm_int(&b, 16), .align_mul = 8);
+   nir_def *sum = nir_iadd(&b, l8,
+                           nir_iadd(&b, nir_channel(&b, l16, 0),
+                                    nir_channel(&b, l16, 1)));
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0x200000000ull), .align_mul = 8);
+
+   CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+   nir_validate_shader(b.shader, "after strided masked 64-bit promo");
+
+   /* Only word 4 (offset 16, 1 store + 1 load) remains as constant scratch;
+    * words 2, 3, 5, 6, 7 all promote! */
+   unsigned c = 0, d = 0;
+   count_scratch_ops(b.shader, &c, &d);
+   CHECK(c == 2);
+   CHECK(d == 1);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_scratch &&
+             nir_src_is_const(intr->src[0])) {
+            CHECK(nir_src_as_uint(intr->src[0]) == 16);
+         } else if (intr->intrinsic == nir_intrinsic_store_scratch &&
+                    nir_src_is_const(intr->src[1])) {
+            CHECK(nir_src_as_uint(intr->src[1]) == 16);
+         }
+      }
+   }
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* (h) Strided safety refusals: 32-bit wrap, phi cycles, unknown offsets,
+ * out-of-frame spans, and > 8 index cardinalities all fall back safely. */
+static bool
+check_partial_scratch_strided_wrap_cycle_and_unknown(void)
+{
+   /* 1. 32-bit wrap: 0xfffffff0 + 16 * umin(raw, 3) wraps to {0xfffffff0, 0, 16, 32}. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_wrap");
+      b.shader->scratch_size = 64;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *wrap_off =
+         nir_iadd_imm(&b, nir_imul_imm(&b, idx, 16), 0xfffffff0u);
+      nir_store_scratch(&b, raw, wrap_off, .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 5), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Cyclic loop phi with no clamp: i = phi(0, i + 1), off = i * 16. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_phi_cycle");
+      b.shader->scratch_size = 64;
+      nir_def *trip = nir_load_global_constant(&b, 1, 32,
+                                               nir_imm_int64(&b, 0x100000000ull),
+                                               .align_mul = 4);
+      nir_store_scratch(&b, nir_imm_int(&b, 9), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_push_if(&b, nir_uge(&b, i, trip));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_scratch(&b, i, nir_imul_imm(&b, i, 16), .align_mul = 4,
+                           .write_mask = 0x1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Unknown dynamic offset: raw directly -> fail closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_unknown");
+      b.shader->scratch_size = 64;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_store_scratch(&b, raw, raw, .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Out-of-frame strided range (max_end = 52 > scratch_size = 48):
+    * refuses strided narrowing and falls back to full interval [0, 52),
+    * tainting every word in [0, 48). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_oob");
+      b.shader->scratch_size = 48;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_store_scratch(&b, raw, nir_imul_imm(&b, idx, 16), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 7), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *r = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_store_global(&b, r, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. > 8 index values (umin(raw, 8) -> 9 choices): refuses strided narrowing,
+    * falls back to contiguous interval [0, 132) (keeping gap word 4 tainted),
+    * while still promoting disjoint word at offset 144 above the interval! */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "strided_over_limit");
+      b.shader->scratch_size = 160;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 8));
+      nir_store_scratch(&b, raw, nir_imul_imm(&b, idx, 16), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 4),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 2), nir_imm_int(&b, 144),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *r4 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 4), .align_mul = 4);
+      nir_def *r144 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 144),
+                                       .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, r4, r144),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after strided >8 fallback");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      /* Word at 4 stayed (2 ops), word at 144 promoted (0 ops). */
+      CHECK(c == 2);
+      CHECK(d == 1);
+      ralloc_free(b.shader);
+   }
+
+   return true;
+}
+
+/* (i) nir_op_amul (emitted by nir_lower_explicit_io whenever options->has_amul
+ * is true) works in interval bounds, strided gap tainting, and bcsel folding. */
+static bool
+check_partial_scratch_amul_interval_and_strided(void)
+{
+   /* Test strided & interval tainting directly with small-array bcsel
+    * expansion disabled so 4-element read-only loads stay dynamic here. */
+   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+   /* 1. Interval tainting on vec3[4] (stride 12, 12-byte load at [64, 112)):
+    * disjoint payload words in [0, 64) and [112, 128) MUST promote. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "amul_vec3_interval");
+      b.shader->scratch_size = 128;
+      nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+      nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+      nir_def *v3 = nir_load_global_constant(&b, 3, 32, nir_iadd_imm(&b, in_va, 16),
+                                             .align_mul = 4);
+
+      /* Disjoint payload before [0, 64) and after [112, 128). */
+      nir_store_scratch(&b, raw, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_store_scratch(&b, nir_iadd_imm(&b, raw, 5), nir_imm_int(&b, 60),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_iadd_imm(&b, raw, 9), nir_imm_int(&b, 112),
+                        .align_mul = 4, .write_mask = 0x1);
+      /* Populate vec3[4] at [64, 112). */
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, v3, nir_imm_int(&b, 64 + i * 12), .align_mul = 4,
+                           .write_mask = 0x7);
+
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+      nir_def *lv3 = nir_load_scratch(&b, 3, 32, dyn_off, .align_mul = 4);
+
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_def *p60 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 60), .align_mul = 4);
+      nir_def *p112 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 112), .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, p0, p60),
+                              nir_iadd(&b, p112, nir_channel(&b, lv3, 0)));
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after amul interval promo");
+
+      /* Only the 4 static vec3 stores to [64, 112) and the 1 dynamic load stay. */
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 4);
+      CHECK(d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Strided gap tainting with nir_op_amul (stride 12, 4-byte dynamic load):
+    * only offsets {0, 12, 24, 36} are tainted; gap words {4, 8, 16, 20, ...} promote. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "amul_vec3_strided");
+      b.shader->scratch_size = 48;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *dyn_off = nir_amul_imm(&b, idx, 12);
+      nir_def *dx = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+
+      /* Static write+read to tainted 12 stays; gap writes+reads at 4, 8, 16, 44 promote. */
+      const uint32_t gaps[] = {4, 8, 16, 44};
+      for (unsigned i = 0; i < ARRAY_SIZE(gaps); ++i)
+         nir_store_scratch(&b, nir_iadd_imm(&b, raw, i + 1),
+                           nir_imm_int(&b, gaps[i]), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 33), nir_imm_int(&b, 12),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *acc = nir_iadd(&b, dx,
+                              nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 12),
+                                               .align_mul = 4));
+      for (unsigned i = 0; i < ARRAY_SIZE(gaps); ++i)
+         acc = nir_iadd(&b, acc,
+                        nir_load_scratch(&b, 1, 32, nir_imm_int(&b, gaps[i]),
+                                         .align_mul = 4));
+      nir_store_global(&b, acc, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after amul strided promo");
+
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 2);
+      CHECK(d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Small b2i32 + amul folds completely via fold_const_bcsel_scratch. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "amul_b2i32_fold");
+      b.shader->scratch_size = 48;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *cond = nir_ine_imm(&b, raw, 0);
+      nir_store_scratch(&b, nir_imm_int(&b, 11), nir_imm_int(&b, 16),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_imm_int(&b, 22), nir_imm_int(&b, 28),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *off = nir_iadd_imm(&b, nir_amul_imm(&b, nir_b2i32(&b, cond), 12), 16);
+      nir_def *v = nir_load_scratch(&b, 1, 32, off, .align_mul = 4);
+      nir_store_global(&b, v, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after amul b2i32 fold");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 0 && b.shader->scratch_size == 0);
+      ralloc_free(b.shader);
+   }
+
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   return true;
+}
+
+/* (j) Condition-refined bcsel clamps: ult/uge unsigned clamps succeed (including
+ * expressions inside bcsel); signed ilt without non-negative proof fails closed. */
+static bool
+check_partial_scratch_bcsel_clamp_patterns(void)
+{
+   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+   /* 1. bcsel(ult(raw, 4), raw, 3) and bcsel(uge(raw, 4), 3, raw) with amul. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "bcsel_clamp");
+      b.shader->scratch_size = 128;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *dyn_off;
+      if (mode == 0) {
+         nir_def *idx = nir_bcsel(&b, nir_ult_imm(&b, raw, 4), raw,
+                                  nir_imm_int(&b, 3));
+         dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+      } else if (mode == 1) {
+         nir_def *idx = nir_bcsel(&b, nir_uge_imm(&b, raw, 4),
+                                  nir_imm_int(&b, 3), raw);
+         dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+      } else {
+         /* Expression inside bcsel true arm: bcsel(ult(raw, 4), 64 + raw*12, 100). */
+         dyn_off = nir_bcsel(&b, nir_ult_imm(&b, raw, 4),
+                             nir_iadd_imm(&b, nir_amul_imm(&b, raw, 12), 64),
+                             nir_imm_int(&b, 100));
+      }
+      nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+
+      /* Disjoint payload at offset 0 MUST promote; offset 68 (gap for mode 0/1)
+       * also promotes in strided modes. */
+      nir_store_scratch(&b, nir_iadd_imm(&b, raw, 7), nir_imm_int(&b, 0),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_iadd_imm(&b, raw, 13), nir_imm_int(&b, 68),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_def *p68 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 68), .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, dv, nir_iadd(&b, p0, p68)),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after bcsel clamp promo");
+
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(d == 1);
+      if (mode < 2) {
+         /* Strided: both offset 0 and gap offset 68 promoted! */
+         CHECK(c == 0);
+      } else {
+         /* Interval [64, 104): offset 0 promoted, offset 68 stayed (2 ops). */
+         CHECK(c == 2);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Signed ilt(raw, 4) WITHOUT non-negative proof MUST fail closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "bcsel_signed_unsafe");
+      b.shader->scratch_size = 128;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_bcsel(&b, nir_ilt_imm(&b, raw, 4), raw,
+                               nir_imm_int(&b, 3));
+      nir_def *dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+      nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+      nir_store_scratch(&b, raw, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, dv, p0),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Signed ilt(imax(raw, 0), 4) WITH non-negative proof succeeds. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "bcsel_signed_safe");
+      b.shader->scratch_size = 128;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *nn = nir_imax(&b, raw, nir_imm_int(&b, 0));
+      nir_def *idx = nir_bcsel(&b, nir_ilt_imm(&b, nn, 4), nn,
+                               nir_imm_int(&b, 3));
+      nir_def *dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+      nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+      nir_store_scratch(&b, raw, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, dv, p0),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 1);
+      ralloc_free(b.shader);
+   }
+
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   return true;
+}
+
+/* (k) u2u32/i2i32/b2i32 conversions, signed imin/imax clamp idioms, negative
+ * safety checks (unclamped imin, 1-bit i2i32), and stack_ptr cancellation. */
+static bool
+check_partial_scratch_conversions_and_signed_clamps(void)
+{
+   setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+   /* 1. Positive cases: 16-bit u2u32, 64-bit u2u32/i2i32, b2i32, imin(imax),
+    * imax(imin), and stack_ptr + (negative shader_call_data_offset + amul). */
+   for (unsigned mode = 0; mode < 7; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "conv_and_clamp");
+      b.shader->scratch_size = 128;
+      nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+      nir_def *raw32 = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+      nir_def *raw16 = nir_load_global_constant(&b, 1, 16, in_va, .align_mul = 2);
+      nir_def *raw64 = nir_load_global_constant(&b, 1, 64, in_va, .align_mul = 8);
+      nir_def *dyn_off = NULL;
+
+      switch (mode) {
+      case 0: {
+         nir_def *idx = nir_u2u32(&b, nir_umin(&b, raw16, nir_imm_intN_t(&b, 3, 16)));
+         dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+         break;
+      }
+      case 1: {
+         nir_def *idx = nir_u2u32(&b, nir_umin(&b, raw64, nir_imm_int64(&b, 3)));
+         dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+         break;
+      }
+      case 2: {
+         nir_def *idx = nir_i2i32(&b, nir_umin(&b, raw64, nir_imm_int64(&b, 3)));
+         dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+         break;
+      }
+      case 3: {
+         /* b2i32 added to a second bounded index so bcsel-folding doesn't hide it. */
+         nir_def *bit = nir_b2i32(&b, nir_ine_imm(&b, raw32, 0));
+         nir_def *idx = nir_iadd(&b, nir_umin(&b, raw32, nir_imm_int(&b, 2)), bit);
+         dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+         break;
+      }
+      case 4: {
+         nir_def *idx = nir_imin(&b, nir_imax(&b, raw32, nir_imm_int(&b, 0)),
+                                 nir_imm_int(&b, 3));
+         dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+         break;
+      }
+      case 5: {
+         nir_def *idx = nir_imax(&b, nir_imin(&b, raw32, nir_imm_int(&b, 3)),
+                                 nir_imm_int(&b, 0));
+         dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+         break;
+      }
+      case 6: {
+         /* Callee stack_ptr (128) + (shader_call_data_offset (-64) + amul(idx, 12))
+          * == 64 + amul(idx, 12) in [64, 100], disjoint from payload word 0. */
+         nir_def *idx = nir_umin(&b, raw32, nir_imm_int(&b, 3));
+         nir_def *rel = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12),
+                                     (uint32_t)-64);
+         dyn_off = nir_iadd_imm(&b, rel, 128);
+         break;
+      }
+      }
+
+      nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+      nir_store_scratch(&b, raw32, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, dv, p0),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after conv/clamp promo");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative safety: unclamped signed imin(raw, 3) can be negative -> fail closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "imin_neg_unsafe");
+      b.shader->scratch_size = 128;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_imin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+      nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+      nir_store_scratch(&b, raw, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, dv, p0),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative safety: i2i32(1-bit bool) sign-extends true to -1 -> fail closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "i2i32_bool_unsafe");
+      b.shader->scratch_size = 128;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+      nir_def *idx = nir_i2i32(&b, nir_ine_imm(&b, raw, 0));
+      nir_def *dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+      nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+      nir_store_scratch(&b, raw, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, dv, p0),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   return true;
+}
+
+/* (l) End-to-end nir_lower_explicit_io on a vec3[4] temp array + disjoint
+ * scalar payload words: proves nir_lower_explicit_io emits nir_op_amul under
+ * agx_nir_options and hk_nir_promote_disjoint_scratch promotes all payload
+ * words (with HK_M5_RT_SMALL_ARRAY_BCSEL=0) and eliminates 100% of scratch
+ * including vec3[4] (with default HK_M5_RT_SMALL_ARRAY_BCSEL=1). */
+static bool
+check_partial_scratch_end_to_end_explicit_io_vec3_array(void)
+{
+   for (unsigned enable_bcsel = 0; enable_bcsel < 2; ++enable_bcsel) {
+      if (enable_bcsel)
+         unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+      else
+         setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "e2e_explicit_io_vec3_amul");
+      nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+      nir_def *raw = nir_load_global_constant(&b, 1, 32, in_va, .align_mul = 4);
+      nir_def *v3 = nir_load_global_constant(&b, 3, 32, nir_iadd_imm(&b, in_va, 16),
+                                             .align_mul = 4);
+
+      const struct glsl_type *vec3_arr_type =
+         glsl_array_type(glsl_vec_type(3), 4, 0);
+      nir_variable *arr =
+         nir_local_variable_create(b.impl, vec3_arr_type, "local_vec3_arr");
+
+      nir_variable *payload[8];
+      for (unsigned i = 0; i < 8; ++i)
+         payload[i] = nir_local_variable_create(b.impl, glsl_uint_type(), "payload");
+
+      for (unsigned i = 0; i < 8; ++i)
+         nir_store_var(&b, payload[i], nir_iadd_imm(&b, raw, 10 + i), 0x1);
+
+      nir_deref_instr *arr_deref = nir_build_deref_var(&b, arr);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_deref_instr *elem =
+            nir_build_deref_array_imm(&b, arr_deref, i);
+         nir_store_deref(&b, elem, nir_iadd_imm(&b, v3, i), 0x7);
+      }
+
+      nir_def *clamped_idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_deref_instr *dyn_elem =
+         nir_build_deref_array(&b, arr_deref, clamped_idx);
+      nir_def *dyn_v3 = nir_load_deref(&b, dyn_elem);
+
+      nir_def *acc = nir_channel(&b, dyn_v3, 0);
+      for (unsigned i = 0; i < 8; ++i)
+         acc = nir_iadd(&b, acc, nir_load_var(&b, payload[i]));
+      nir_store_global(&b, acc, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_explicit_types,
+               nir_var_function_temp, glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_function_temp,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+      NIR_PASS(_, b.shader, nir_opt_algebraic);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      /* Verify nir_lower_explicit_io actually emitted nir_op_amul for vec3[4]. */
+      bool saw_amul = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_amul)
+               saw_amul = true;
+         }
+      }
+      CHECK(saw_amul);
+
+      unsigned pre_c = 0, pre_d = 0;
+      count_scratch_ops(b.shader, &pre_c, &pre_d);
+      CHECK(pre_c == 20); /* 8 payload stores + 8 payload loads + 4 vec3 stores */
+      CHECK(pre_d == 1);  /* 1 dynamic vec3 load */
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after e2e explicit_io vec3 amul promo");
+
+      unsigned post_c = 0, post_d = 0;
+      count_scratch_ops(b.shader, &post_c, &post_d);
+      if (enable_bcsel) {
+         CHECK(post_c == 0);
+         CHECK(post_d == 0);
+         CHECK(b.shader->scratch_size == 0);
+      } else {
+         CHECK(post_c == 4);
+         CHECK(post_d == 1);
+      }
+
+      ralloc_free(b.shader);
+   }
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   return true;
+}
+
+/* (m) Regression safety checks:
+ * 1. 32<->64-bit phi cycle P = phi(0, u2u32(umin(u2u64(iadd(P, 1)), N))) must
+ *    not recurse infinitely and must fail closed cleanly.
+ * 2. bcsel hint on X whose arm reaches X through a loop phi must be dropped at
+ *    the phi (prev = phi(0, X) holds the previous iteration's unbounded X).
+ * 3. i2i32 of a possibly-negative 16-bit value must fail closed. */
+static bool
+check_partial_scratch_cycle_hint_and_i16_safety(void)
+{
+   /* 1. 32<->64-bit phi cycle: P = phi(0, u2u32(umin(u2u64(iadd(P, 1)), N))). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "phi_cycle_u32_u64");
+      b.shader->scratch_size = 128;
+      nir_def *in_va = nir_imm_int64(&b, 0x100000000ull);
+      nir_def *raw64 = nir_load_global_constant(&b, 1, 64, in_va, .align_mul = 8);
+      nir_def *trip = nir_load_global_constant(&b, 1, 32,
+                                               nir_iadd_imm(&b, in_va, 8),
+                                               .align_mul = 4);
+
+      nir_store_scratch(&b, trip, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+
+      nir_variable *pv = nir_local_variable_create(b.impl, glsl_uint_type(), "p");
+      nir_store_var(&b, pv, nir_imm_int(&b, 0), 0x1);
+      nir_push_loop(&b);
+      {
+         nir_def *p = nir_load_var(&b, pv);
+         nir_push_if(&b, nir_uge(&b, p, trip));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_def *dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, p, 12), 64);
+         nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+         nir_store_global(&b, dv, nir_imm_int64(&b, 0x200000004ull), .align_mul = 4);
+         nir_def *next_p = nir_u2u32(
+            &b, nir_umin(&b, nir_u2u64(&b, nir_iadd_imm(&b, p, 1)), raw64));
+         nir_store_var(&b, pv, next_p, 0x1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_store_global(&b, p0, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      nir_validate_shader(b.shader, "32<->64 phi cycle");
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Loop-carried bcsel hint: x = phi(raw, 0), prev = phi(0, x).
+    * On iteration 1, x == 0 satisfies ult(x, 4), but prev holds iteration 0's
+    * unbounded raw value; hints must be dropped at the phi so this fails closed. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "bcsel_loop_carried_hint");
+      b.shader->scratch_size = 128;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, 0x100000000ull),
+                                              .align_mul = 4);
+
+      nir_store_scratch(&b, raw, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+
+      nir_variable *xv = nir_local_variable_create(b.impl, glsl_uint_type(), "x");
+      nir_variable *prevv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "prev");
+      nir_store_var(&b, xv, raw, 0x1);
+      nir_store_var(&b, prevv, nir_imm_int(&b, 0), 0x1);
+      nir_push_loop(&b);
+      {
+         nir_def *x = nir_load_var(&b, xv);
+         nir_def *prev = nir_load_var(&b, prevv);
+         nir_def *idx =
+            nir_bcsel(&b, nir_ult_imm(&b, x, 4), prev, nir_imm_int(&b, 3));
+         nir_def *dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+         nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+         nir_store_global(&b, dv, nir_imm_int64(&b, 0x200000004ull), .align_mul = 4);
+         nir_push_if(&b, nir_ieq_imm(&b, x, 0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, prevv, x, 0x1);
+         nir_store_var(&b, xv, nir_imm_int(&b, 0), 0x1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_store_global(&b, p0, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      nir_validate_shader(b.shader, "loop-carried bcsel hint");
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. i2i32 of a possibly-negative 16-bit value (both unconstrained and
+    * clamped at the sign-bit boundary 0x8000) must fail closed. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "i2i32_i16_neg_unsafe");
+      b.shader->scratch_size = 128;
+      nir_def *raw16 = nir_load_global_constant(&b, 1, 16,
+                                                nir_imm_int64(&b, 0x100000000ull),
+                                                .align_mul = 2);
+      nir_def *src16 = mode == 0
+         ? raw16
+         : nir_umin(&b, raw16, nir_imm_intN_t(&b, 0x8000, 16));
+      nir_def *idx = nir_i2i32(&b, src16);
+      nir_def *dyn_off = nir_iadd_imm(&b, nir_amul_imm(&b, idx, 12), 64);
+      nir_def *dv = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+      nir_store_scratch(&b, nir_imm_int(&b, 7), nir_imm_int(&b, 0),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *p0 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, dv, p0),
+                       nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "i2i32 possibly-negative 16-bit");
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   return true;
+}
+
+/* Verify hk_nir_promote_disjoint_scratch() preserves shader->constant_data and
+ * nir_intrinsic_load_constant untouched while promoting disjoint static scratch
+ * slots alongside both constant-value and runtime-value residual scratch stores. */
+static bool
+check_partial_scratch_preserves_load_constant(void)
+{
+   for (unsigned enable_bcsel = 0; enable_bcsel < 2; ++enable_bcsel) {
+      if (enable_bcsel)
+         unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+      else
+         setenv("HK_M5_RT_SMALL_ARRAY_BCSEL", "0", 1);
+
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "rt_const_plus_scratch");
+      const uint32_t lut[16] = {
+         0x11110000u, 0x11110001u, 0x11110002u, 0x11110003u,
+         0x11110004u, 0x11110005u, 0x11110006u, 0x11110007u,
+         0x11110008u, 0x11110009u, 0x1111000au, 0x1111000bu,
+         0x1111000cu, 0x1111000du, 0x1111000eu, 0x1111000fu,
+      };
+      b.shader->constant_data_size = sizeof(lut);
+      b.shader->constant_data = ralloc_memdup(b.shader, lut, sizeof(lut));
+      b.shader->scratch_size = 64;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *idx = nir_iand_imm(&b, nir_channel(&b, gid, 0), 15);
+      nir_def *cval = nir_load_constant(&b, 1, 32, nir_imul_imm(&b, idx, 4),
+                                        .base = 0, .range = sizeof(lut),
+                                        .align_mul = 4);
+
+      /* Disjoint static scratch at offset 0 (promotable to SSA). */
+      nir_store_scratch(&b, cval, nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = 0x1);
+
+      /* Dynamic array at [16..32) with one constant-value store and one runtime
+       * store, plus a dynamic load. */
+      nir_store_scratch(&b, nir_imm_int(&b, 0x42u), nir_imm_int(&b, 16),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_store_scratch(&b, nir_channel(&b, gid, 1), nir_imm_int(&b, 20),
+                        .align_mul = 4, .write_mask = 0x1);
+      nir_def *dyn_idx = nir_iand_imm(&b, nir_channel(&b, gid, 2), 3);
+      nir_def *dyn_off = nir_iadd_imm(&b, nir_imul_imm(&b, dyn_idx, 4), 16);
+      nir_def *dval = nir_load_scratch(&b, 1, 32, dyn_off, .align_mul = 4);
+
+      nir_def *sval = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0),
+                                       .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, sval, dval),
+                       nir_imm_int64(&b, 0x300000000ull), .align_mul = 4);
+      nir_validate_shader(b.shader, "before_const_plus_scratch");
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "after_const_plus_scratch");
+
+      CHECK(b.shader->constant_data_size == sizeof(lut));
+      CHECK(memcmp(b.shader->constant_data, lut, sizeof(lut)) == 0);
+
+      unsigned load_const_cnt = 0, const_ld = 0, const_st = 0, dyn_ld = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant) {
+               CHECK(nir_intrinsic_base(intr) == 0);
+               CHECK(nir_intrinsic_range(intr) == sizeof(lut));
+               load_const_cnt++;
+            } else if (intr->intrinsic == nir_intrinsic_load_scratch) {
+               if (nir_src_is_const(intr->src[0]))
+                  const_ld++;
+               else
+                  dyn_ld++;
+            } else if (intr->intrinsic == nir_intrinsic_store_scratch) {
+               if (nir_src_is_const(intr->src[1]))
+                  const_st++;
+            }
+         }
+      }
+      CHECK(load_const_cnt == 1);
+      CHECK(const_ld == 0);
+      if (enable_bcsel) {
+         CHECK(const_st == 0);
+         CHECK(dyn_ld == 0);
+         CHECK(b.shader->scratch_size == 0);
+      } else {
+         CHECK(const_st == 2); /* tainted offsets 16 and 20 kept */
+         CHECK(dyn_ld == 1);
+      }
+
+      ralloc_free(b.shader);
+   }
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   return true;
+}
+
+/* Helper: substitute a specific constant index for load_global_constant at
+ * idx_va (and optionally cond_va for branch condition), constant-fold a clone
+ * of `shader`, and return the constant value stored to out_va. */
+static bool
+eval_promoted_store_global_u32(nir_shader *shader, uint64_t idx_va,
+                               uint32_t idx_val, uint64_t cond_va,
+                               uint32_t cond_val, uint64_t out_va,
+                               uint32_t *out_res)
+{
+   nir_shader *clone = nir_shader_clone(NULL, shader);
+   nir_function_impl *impl = nir_shader_get_entrypoint(clone);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+             !nir_src_is_const(intr->src[0]))
+            continue;
+         uint64_t va = nir_src_as_uint(intr->src[0]);
+         if (va == idx_va || (cond_va && va == cond_va)) {
+            b.cursor = nir_before_instr(instr);
+            uint32_t v = va == idx_va ? idx_val : cond_val;
+            nir_def_rewrite_uses(&intr->def,
+                                 nir_imm_intN_t(&b, v, intr->def.bit_size));
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, clone, nir_opt_constant_folding);
+      NIR_PASS(progress, clone, nir_opt_algebraic);
+      NIR_PASS(progress, clone, nir_opt_copy_prop);
+      NIR_PASS(progress, clone, nir_opt_dead_cf);
+      NIR_PASS(progress, clone, nir_opt_remove_phis);
+      NIR_PASS(progress, clone, nir_opt_undef);
+      NIR_PASS(progress, clone, nir_opt_dce);
+   } while (progress);
+
+   bool found = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_global &&
+             nir_src_is_const(intr->src[1]) &&
+             nir_src_as_uint(intr->src[1]) == out_va &&
+             nir_src_is_const(intr->src[0])) {
+            *out_res = nir_src_as_uint(intr->src[0]);
+            found = true;
+         }
+      }
+   }
+   ralloc_free(clone);
+   return found;
+}
+
+/* Verify small read-only-dynamic array bcsel expansion on BOTH the
+ * explicit-scratch path (hk_nir_promote_disjoint_scratch) and the per-stage
+ * function_temp path (hk_nir_lower_small_readonly_temp_arrays). */
+static bool
+check_small_readonly_array_bcsel(void)
+{
+   unsetenv("HK_M5_RT_SMALL_ARRAY_BCSEL");
+   const uint64_t idx_va = 0x100000000ull;
+   const uint64_t cond_va = 0x100000008ull;
+   const uint64_t out_va = 0x200000000ull;
+
+   /* 1. 4-element read-only-dynamic runtime array via load/store_scratch ->
+    * 0 remaining scratch ops, scratch_size == 0, exact values for idx 0..3. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_4_runtime");
+      b.shader->scratch_size = 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_def *vals[4] = {
+         nir_iadd_imm(&b, raw, 100u),
+         nir_iadd_imm(&b, raw, 200u),
+         nir_iadd_imm(&b, raw, 300u),
+         nir_iadd_imm(&b, raw, 400u),
+      };
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, vals[i], nir_imm_int(&b, 16 + i * 4),
+                           .align_mul = 4, .write_mask = 0x1);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 2), 16);
+      nir_def *ld = nir_load_scratch(&b, 1, 32, off, .align_mul = 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "ro_small_4_runtime");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 0 && b.shader->scratch_size == 0);
+      for (uint32_t k = 0; k < 5; ++k) {
+         uint32_t got = 0;
+         CHECK(eval_promoted_store_global_u32(b.shader, idx_va, k, 0, 0,
+                                              out_va, &got));
+         uint32_t clamped = k < 3 ? k : 3;
+         CHECK(got == k + (clamped + 1u) * 100u);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Dynamic store aliasing the 4-element range MUST be refused (stays
+    * dynamic scratch). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_4_dyn_store");
+      b.shader->scratch_size = 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, nir_imm_int(&b, 10 + i),
+                           nir_imm_int(&b, 16 + i * 4), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 2), 16);
+      nir_store_scratch(&b, raw, off, .align_mul = 4, .write_mask = 0x1);
+      nir_def *ld = nir_load_scratch(&b, 1, 32, off, .align_mul = 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 4 && d == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Unbounded index MUST be refused (stays dynamic scratch). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_unbounded");
+      b.shader->scratch_size = 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, nir_imm_int(&b, i + 1),
+                           nir_imm_int(&b, i * 4), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_def *off = nir_imul_imm(&b, raw, 4);
+      nir_def *ld = nir_load_scratch(&b, 1, 32, off, .align_mul = 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 4 && d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. > 4 choices (5 elements: umin(raw, 4)) MUST be refused. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_5_elem");
+      b.shader->scratch_size = 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      for (unsigned i = 0; i < 5; ++i)
+         nir_store_scratch(&b, nir_imm_int(&b, i + 1),
+                           nir_imm_int(&b, i * 4), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 4));
+      nir_def *ld = nir_load_scratch(&b, 1, 32, nir_imul_imm(&b, idx, 4),
+                                     .align_mul = 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 5 && d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. OOB candidate slot (base=8, stride=4, 4 elems -> end=24 > scratch=20),
+    * volatile/coherent load, and misaligned 32-bit load (off=2+idx*4) MUST all
+    * be refused. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_refuse_sound");
+      b.shader->scratch_size = mode == 0 ? 20 : 32;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      uint32_t base = mode == 0 ? 8 : (mode == 3 ? 2 : 0);
+      enum gl_access_qualifier acc =
+         mode == 1 ? ACCESS_VOLATILE : (mode == 2 ? ACCESS_COHERENT : 0);
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 2), base);
+      nir_def *ld = nir_load_scratch(&b, 1, 32, off, .access = acc,
+                                     .align_mul = mode == 3 ? 2 : 4);
+      nir_store_global(&b, ld, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(!hk_nir_promote_disjoint_scratch(b.shader));
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Vector (vec4[4]), 16-bit (f16/u16[4]), 8-bit stride-1 (u8[4]), and
+    * 64-bit (u64[4]) loads + cross-block if/else constant stores -> 0 scratch
+    * ops, scratch_size == 0, and exact value preserved on every branch/index. */
+   {
+      /* 6a. Cross-block constant stores + vec4[4] dynamic load. */
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_vec4_xblock");
+      b.shader->scratch_size = 64;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_def *cnd = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, cond_va),
+                                              .align_mul = 4);
+      nir_push_if(&b, nir_ine_imm(&b, cnd, 0));
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *v = nir_imm_ivec4(&b, 10 + i, 20 + i, 30 + i, 40 + i);
+         nir_store_scratch(&b, v, nir_imm_int(&b, i * 16), .align_mul = 16,
+                           .write_mask = 0xf);
+      }
+      nir_push_else(&b, NULL);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *v = nir_imm_ivec4(&b, 110 + i, 120 + i, 130 + i, 140 + i);
+         nir_store_scratch(&b, v, nir_imm_int(&b, i * 16), .align_mul = 16,
+                           .write_mask = 0xf);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *v4 = nir_load_scratch(&b, 4, 32, nir_ishl_imm(&b, idx, 4),
+                                     .align_mul = 16);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, nir_channel(&b, v4, 0),
+                                           nir_channel(&b, v4, 1)),
+                              nir_iadd(&b, nir_channel(&b, v4, 2),
+                                       nir_channel(&b, v4, 3)));
+      nir_store_global(&b, sum, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "ro_small_vec4_xblock");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 0 && b.shader->scratch_size == 0);
+      for (uint32_t branch = 0; branch < 2; ++branch) {
+         for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t got = 0;
+            CHECK(eval_promoted_store_global_u32(b.shader, idx_va, k, cond_va,
+                                                 branch, out_va, &got));
+            uint32_t base = branch ? 0u : 400u;
+            CHECK(got == base + 100u + 4u * k);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+   {
+      /* 6b. 16-bit u16[4] (offsets 0, 2, 4, 6) and 8-bit u8[4] (stride 1 at
+       * offsets 8, 9, 10, 11) and 64-bit u64[4] (offsets 16..48). */
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_subword_u64");
+      b.shader->scratch_size = 48;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_store_scratch(&b, nir_imm_intN_t(&b, 0x100u + i, 16),
+                           nir_imm_int(&b, i * 2), .align_mul = 2,
+                           .write_mask = 0x1);
+         nir_store_scratch(&b, nir_imm_intN_t(&b, 0x10u + i, 8),
+                           nir_imm_int(&b, 8 + i), .align_mul = 1,
+                           .write_mask = 0x1);
+         nir_store_scratch(&b, nir_imm_int64(&b, 0x10000ull + i),
+                           nir_imm_int(&b, 16 + i * 8), .align_mul = 8,
+                           .write_mask = 0x1);
+      }
+      nir_def *l16 = nir_load_scratch(&b, 1, 16, nir_ishl_imm(&b, idx, 1),
+                                      .align_mul = 2);
+      nir_def *l8 = nir_load_scratch(&b, 1, 8, nir_iadd_imm(&b, idx, 8),
+                                     .align_mul = 1);
+      nir_def *l64 = nir_load_scratch(&b, 1, 64,
+                                      nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 3), 16),
+                                      .align_mul = 8);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, nir_u2u32(&b, l16),
+                                           nir_u2u32(&b, l8)),
+                              nir_u2u32(&b, l64));
+      nir_store_global(&b, sum, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "ro_small_subword_u64");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 0 && b.shader->scratch_size == 0);
+      for (uint32_t k = 0; k < 4; ++k) {
+         uint32_t got = 0;
+         CHECK(eval_promoted_store_global_u32(b.shader, idx_va, k, 0, 0,
+                                              out_va, &got));
+         CHECK(got == (0x100u + k) + (0x10u + k) + (0x10000u + k));
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 7. Mixed shader: 4-element read-only-dynamic array at [0..16) + disjoint
+    * 8-element dynamic-store array at [32..64) -> [0..16) fully promoted to
+    * SSA while [32..64) stays dynamic scratch. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "ro_small_mixed_disjoint");
+      b.shader->scratch_size = 64;
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_scratch(&b, nir_iadd_imm(&b, raw, 50 + i),
+                           nir_imm_int(&b, i * 4), .align_mul = 4,
+                           .write_mask = 0x1);
+      nir_def *idx4 = nir_umin(&b, raw, nir_imm_int(&b, 3));
+      nir_def *v4 = nir_load_scratch(&b, 1, 32, nir_ishl_imm(&b, idx4, 2),
+                                     .align_mul = 4);
+
+      nir_def *idx8 = nir_umin(&b, raw, nir_imm_int(&b, 7));
+      nir_def *off8 = nir_iadd_imm(&b, nir_ishl_imm(&b, idx8, 2), 32);
+      nir_store_scratch(&b, raw, off8, .align_mul = 4, .write_mask = 0x1);
+      nir_def *v8 = nir_load_scratch(&b, 1, 32, off8, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v4, v8), nir_imm_int64(&b, out_va),
+                       .align_mul = 4);
+
+      CHECK(hk_nir_promote_disjoint_scratch(b.shader));
+      nir_validate_shader(b.shader, "ro_small_mixed_disjoint");
+      unsigned c = 0, d = 0;
+      count_scratch_ops(b.shader, &c, &d);
+      CHECK(c == 0 && d == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Per-stage Path A (hk_nir_lower_small_readonly_temp_arrays): lowers
+    * float[4], f16[4], mat4 with const stores + dynamic load to SSA; refuses
+    * dynamic-store float[4], float[5], and escaping copy_deref temp arrays. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "stage_ro_small_arrays");
+      nir_def *raw = nir_load_global_constant(&b, 1, 32,
+                                              nir_imm_int64(&b, idx_va),
+                                              .align_mul = 4);
+      nir_variable *f4 = nir_local_variable_create(
+         b.impl, glsl_array_type(glsl_uint_type(), 4, 0), "f4");
+      nir_variable *h4 = nir_local_variable_create(
+         b.impl, glsl_array_type(glsl_uint16_t_type(), 4, 0), "h4");
+      nir_variable *m4 = nir_local_variable_create(
+         b.impl, glsl_matrix_type(GLSL_TYPE_FLOAT, 4, 4), "m4");
+      nir_variable *dyn_st = nir_local_variable_create(
+         b.impl, glsl_array_type(glsl_uint_type(), 4, 0), "dyn_st");
+      nir_variable *f5 = nir_local_variable_create(
+         b.impl, glsl_array_type(glsl_uint_type(), 5, 0), "f5");
+
+      nir_deref_instr *f4_d = nir_build_deref_var(&b, f4);
+      nir_deref_instr *h4_d = nir_build_deref_var(&b, h4);
+      nir_deref_instr *m4_d = nir_build_deref_var(&b, m4);
+      nir_deref_instr *ds_d = nir_build_deref_var(&b, dyn_st);
+      nir_deref_instr *f5_d = nir_build_deref_var(&b, f5);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, f4_d, i),
+                         nir_iadd_imm(&b, raw, 10 + i), 0x1);
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, h4_d, i),
+                         nir_imm_intN_t(&b, 20 + i, 16), 0x1);
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, m4_d, i),
+                         nir_imm_ivec4(&b, 30 + i, 0, 0, 0), 0xf);
+      }
+      nir_store_deref(&b, nir_build_deref_array(&b, ds_d, raw), raw, 0x1);
+      for (unsigned i = 0; i < 5; ++i)
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, f5_d, i),
+                         nir_imm_int(&b, 40 + i), 0x1);
+
+      nir_def *r_f4 = nir_load_deref(&b, nir_build_deref_array(&b, f4_d, raw));
+      nir_def *r_h4 = nir_load_deref(&b, nir_build_deref_array(&b, h4_d, raw));
+      nir_def *r_m4 = nir_load_deref(&b, nir_build_deref_array(&b, m4_d, raw));
+      nir_def *r_ds = nir_load_deref(&b, nir_build_deref_array(&b, ds_d, raw));
+      nir_def *r_f5 = nir_load_deref(&b, nir_build_deref_array(&b, f5_d, raw));
+      nir_def *acc = nir_iadd(&b, nir_iadd(&b, r_f4, nir_u2u32(&b, r_h4)),
+                              nir_iadd(&b, nir_channel(&b, r_m4, 0),
+                                       nir_iadd(&b, r_ds, r_f5)));
+      nir_store_global(&b, acc, nir_imm_int64(&b, out_va), .align_mul = 4);
+
+      unsigned expanded = 0;
+      CHECK(hk_nir_lower_small_readonly_temp_arrays(b.shader, &expanded));
+      CHECK(expanded == 3); /* f4, h4, m4 lowered; dyn_st and f5 untouched */
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      NIR_PASS(_, b.shader, nir_remove_dead_variables, nir_var_function_temp,
+               NULL);
+      nir_validate_shader(b.shader, "stage_ro_small_arrays");
+
+      unsigned remaining = 0;
+      nir_foreach_function_temp_variable(v, b.impl) {
+         CHECK(v == dyn_st || v == f5);
+         remaining++;
+      }
+      CHECK(remaining == 2);
+      ralloc_free(b.shader);
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
@@ -1472,6 +3792,33 @@ main(void)
              check_eager_launch(&hw, 0) && check_eager_launch(&hw, 1) &&
              check_eager_launch(&hw, 2) && check_eager_launch(&hw, 3) &&
              check_eager_launch(&hw, 4) &&
+             check_unrotate_proceed_loops(&hw, 0) &&
+             check_unrotate_proceed_loops(&hw, 1) &&
+             check_unrotate_proceed_loops(&hw, 2) &&
+             check_unrotate_proceed_loops(&hw, 3) &&
+             check_unrotate_proceed_loops(&hw, 4) &&
+             check_visibility_only_detection(&hw) &&
+             check_trace_ray_drain_only(&hw) &&
+             check_trace_ray_mixed_order(&hw, true, false) &&
+             check_trace_ray_mixed_order(&hw, false, false) &&
+             check_trace_ray_mixed_order(&hw, true, true) &&
+             check_trace_ray_mixed_order(&hw, false, true) &&
+             check_many_sequential_queries(&hw) &&
+             check_partial_scratch_mixed() &&
+             check_partial_scratch_unbounded_fail_closed() &&
+             check_partial_scratch_partial_width_and_unaligned() &&
+             check_partial_scratch_bcsel_fold() &&
+             check_partial_scratch_strided_gaps() &&
+             check_partial_scratch_strided_cross_word_and_16bit() &&
+             check_partial_scratch_strided_masked_64bit() &&
+             check_partial_scratch_strided_wrap_cycle_and_unknown() &&
+             check_partial_scratch_amul_interval_and_strided() &&
+             check_partial_scratch_bcsel_clamp_patterns() &&
+             check_partial_scratch_conversions_and_signed_clamps() &&
+             check_partial_scratch_end_to_end_explicit_io_vec3_array() &&
+             check_partial_scratch_cycle_hint_and_i16_safety() &&
+             check_partial_scratch_preserves_load_constant() &&
+             check_small_readonly_array_bcsel() &&
              check_position_fetch(NULL, false) &&
              check_position_fetch(NULL, true) &&
              check_position_fetch(&hw, false) &&
@@ -1479,7 +3826,8 @@ main(void)
              check_shared_sw_array(true) &&
              check_shared_sw_array(false) &&
              check_g18g_gfx_short_stack() &&
-             check_callback("tri", hk_m5_rt_build_tri_program(&rt)) &&
+             check_callback_chip("tri", AGX_CHIP_G17S, hk_m5_rt_build_tri_program(&rt)) &&
+             check_callback_chip("tri", AGX_CHIP_G17C, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
              check_callback("nop", hk_m5_rt_build_nop_program(&rt));
    glsl_type_singleton_decref();
