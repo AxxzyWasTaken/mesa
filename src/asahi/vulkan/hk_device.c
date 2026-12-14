@@ -1141,6 +1141,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
+   dev->disable_late_desc_lazy_twins =
+      !debug_get_bool_option("HK_LATE_DESC_LAZY_TWINS", true);
+   simple_mtx_init(&dev->lazy_twin_patch_lock, mtx_plain);
    hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */
    hk_g17p_storage_decomp_device_init(dev, pdev->dev.chip);
@@ -1718,6 +1721,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->host_alias.cmd_lock);
    simple_mtx_destroy(&dev->image_va_binds_lock);
    u_rwlock_destroy(&dev->host_alias.patch_lock);
+   simple_mtx_destroy(&dev->lazy_twin_patch_lock);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);
 }

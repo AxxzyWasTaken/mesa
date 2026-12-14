@@ -295,6 +295,14 @@ hk_flush_deferred_clears_why(struct hk_cmd_buffer *cmd, const char *why)
    abort();
 }
 
+bool
+hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 /* Which dependencies perform a device-to-host domain operation, and after
  * which device work. */
 static void

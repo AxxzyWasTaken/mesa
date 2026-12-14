@@ -313,6 +313,582 @@ same_execution_at_use(const nir_instr *instr, nir_block *use)
    return true;
 }
 
+static bool
+scalar_is_const_u32(nir_scalar s, uint32_t expected)
+{
+   s = nir_scalar_chase_movs(s);
+   return nir_scalar_is_const(s) && s.def->bit_size == 32 &&
+          nir_scalar_as_uint(s) == expected;
+}
+
+static bool
+extract_cmp_zero_val(nir_scalar cond, bool expect_ne, nir_scalar *out_val,
+                     unsigned depth)
+{
+   if (depth == 0)
+      return false;
+
+   cond = nir_scalar_chase_movs(cond);
+   if (!nir_scalar_is_alu(cond))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(cond);
+   if (op == nir_op_inot) {
+      return extract_cmp_zero_val(nir_scalar_chase_alu_src(cond, 0), !expect_ne,
+                                  out_val, depth - 1);
+   }
+
+   if (op != (expect_ne ? nir_op_ine : nir_op_ieq))
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
+      return false;
+
+   if (scalar_is_const_u32(s1, 0)) {
+      *out_val = s0;
+      return true;
+   }
+   if (scalar_is_const_u32(s0, 0)) {
+      *out_val = s1;
+      return true;
+   }
+   return false;
+}
+
+static bool
+is_cmp_zero_of(nir_scalar cond, nir_scalar val, bool expect_ne)
+{
+   nir_scalar cmp_val;
+   if (!extract_cmp_zero_val(cond, expect_ne, &cmp_val, 4))
+      return false;
+   return nir_scalar_equal(cmp_val, nir_scalar_chase_movs(val));
+}
+
+static bool
+cf_node_in_list(const nir_cf_node *target, const struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, n, node, list) {
+      if (n == target)
+         return true;
+   }
+   return false;
+}
+
+static bool
+scalar_proven_nonzero_at_block(nir_scalar val, nir_block *blk)
+{
+   val = nir_scalar_chase_movs(val);
+   if (val.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(val))
+      return nir_scalar_as_uint(val) != 0;
+
+   for (nir_cf_node *cur = &blk->cf_node; cur && cur->parent; cur = cur->parent) {
+      if (cur->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(cur->parent);
+      bool in_then = cf_node_in_list(cur, &nif->then_list);
+      if (is_cmp_zero_of(nir_get_scalar(nif->condition.ssa, 0), val, in_then))
+         return true;
+   }
+   return false;
+}
+
+static bool
+cf_list_is_single_empty_block(const struct exec_list *list)
+{
+   if (!exec_list_is_singular(list))
+      return false;
+   nir_cf_node *n = exec_node_data(nir_cf_node, exec_list_get_head_const(list), node);
+   if (n->type != nir_cf_node_block)
+      return false;
+   return exec_list_is_empty(&nir_cf_node_as_block(n)->instr_list);
+}
+
+static bool
+cf_list_is_single_break_block(const struct exec_list *list)
+{
+   if (!exec_list_is_singular(list))
+      return false;
+   nir_cf_node *n = exec_node_data(nir_cf_node, exec_list_get_head_const(list), node);
+   if (n->type != nir_cf_node_block)
+      return false;
+   nir_block *b = nir_cf_node_as_block(n);
+   if (!exec_list_is_singular(&b->instr_list))
+      return false;
+   nir_instr *first = nir_block_first_instr(b);
+   return first->type == nir_instr_type_jump &&
+          nir_instr_as_jump(first)->type == nir_jump_break;
+}
+
+static void
+scan_loop_jumps(struct exec_list *cf_list, unsigned *nr_breaks,
+                nir_if **break_if, bool *break_in_then, bool *has_continue)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *b = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, b) {
+            if (instr->type != nir_instr_type_jump)
+               continue;
+            nir_jump_type jt = nir_instr_as_jump(instr)->type;
+            if (jt == nir_jump_continue) {
+               *has_continue = true;
+            } else if (jt == nir_jump_break) {
+               (*nr_breaks)++;
+               if (b->cf_node.parent &&
+                   b->cf_node.parent->type == nir_cf_node_if) {
+                  nir_if *pif = nir_cf_node_as_if(b->cf_node.parent);
+                  *break_if = pif;
+                  *break_in_then = cf_node_in_list(&b->cf_node, &pif->then_list);
+               }
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         scan_loop_jumps(&nif->then_list, nr_breaks, break_if, break_in_then,
+                         has_continue);
+         scan_loop_jumps(&nif->else_list, nr_breaks, break_if, break_in_then,
+                         has_continue);
+         break;
+      }
+      case nir_cf_node_loop:
+         /* Jumps inside an inner loop belong to that inner loop. */
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static bool
+match_loop_single_zero_exit(nir_loop *loop, nir_block **out_pre,
+                            nir_block **out_latch, nir_scalar *out_exit_mask)
+{
+   if (nir_loop_has_continue_construct(loop))
+      return false;
+
+   nir_block *header = nir_loop_first_block(loop);
+   if (util_dynarray_num_elements(&header->predecessors, nir_block *) != 2)
+      return false;
+
+   nir_block *pre = NULL, *latch = NULL;
+   util_dynarray_foreach(&header->predecessors, nir_block *, pred_ptr) {
+      nir_block *pred = *pred_ptr;
+      if (block_is_inside_loop(pred, loop)) {
+         if (latch)
+            return false;
+         latch = pred;
+      } else {
+         if (pre)
+            return false;
+         pre = pred;
+      }
+   }
+   if (!pre || !latch || !exec_list_is_empty(&latch->instr_list))
+      return false;
+
+   unsigned nr_breaks = 0;
+   nir_if *break_if = NULL;
+   bool break_in_then = false;
+   bool has_continue = false;
+   scan_loop_jumps(&loop->body, &nr_breaks, &break_if, &break_in_then,
+                   &has_continue);
+   if (has_continue || nr_breaks != 1 || !break_if)
+      return false;
+   if (break_if->cf_node.parent != &loop->cf_node)
+      return false;
+   if (nir_cf_node_next(&break_if->cf_node) != &latch->cf_node)
+      return false;
+
+   const struct exec_list *break_list =
+      break_in_then ? &break_if->then_list : &break_if->else_list;
+   const struct exec_list *cont_list =
+      break_in_then ? &break_if->else_list : &break_if->then_list;
+   if (!cf_list_is_single_break_block(break_list) ||
+       !cf_list_is_single_empty_block(cont_list))
+      return false;
+
+   /* If break is in then, condition must be (exit_mask == 0); else (exit_mask != 0). */
+   if (!extract_cmp_zero_val(nir_get_scalar(break_if->condition.ssa, 0),
+                             !break_in_then, out_exit_mask, 4))
+      return false;
+
+   *out_pre = pre;
+   *out_latch = latch;
+   return true;
+}
+
+static bool
+match_lowbit_one_hot(nir_scalar s, nir_scalar *out_mask)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iand ||
+       s.def->bit_size != 32)
+      return false;
+
+   nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+   for (unsigned flip = 0; flip < 2; ++flip) {
+      nir_scalar m = flip ? b : a;
+      nir_scalar neg = flip ? a : b;
+      if (nir_scalar_is_alu(neg) && nir_scalar_alu_op(neg) == nir_op_ineg &&
+          nir_scalar_equal(nir_scalar_chase_movs(nir_scalar_chase_alu_src(neg, 0)), m)) {
+         *out_mask = m;
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+match_lowest_bit_index(nir_scalar idx, nir_def *mask_phi, nir_block *header)
+{
+   idx = nir_scalar_chase_movs(idx);
+   if (idx.def->bit_size != 32 || !nir_scalar_is_alu(idx) ||
+       nir_def_instr(idx.def)->block != header)
+      return false;
+
+   nir_scalar m_scalar = nir_get_scalar(mask_phi, 0);
+   nir_op op = nir_scalar_alu_op(idx);
+   if (op == nir_op_find_lsb) {
+      return nir_scalar_equal(
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(idx, 0)), m_scalar);
+   }
+   if (op == nir_op_ufind_msb) {
+      nir_scalar lb = nir_scalar_chase_movs(nir_scalar_chase_alu_src(idx, 0));
+      nir_scalar m;
+      return nir_def_instr(lb.def)->block == header &&
+             match_lowbit_one_hot(lb, &m) && nir_scalar_equal(m, m_scalar);
+   }
+   return false;
+}
+
+static bool
+block_is_inside_if_arm(nir_block *blk, nir_if *nif, bool in_then)
+{
+   const struct exec_list *arm = in_then ? &nif->then_list : &nif->else_list;
+   for (nir_cf_node *cur = &blk->cf_node; cur && cur->parent; cur = cur->parent) {
+      if (cur->parent == &nif->cf_node)
+         return cf_node_in_list(cur, arm);
+   }
+   return false;
+}
+
+static bool
+is_zero_or_mask(nir_scalar s, nir_def *mask_phi, nir_if *eq_if, bool in_then,
+                unsigned *budget)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return false;
+   if (s.def == mask_phi && s.comp == 0)
+      return true;
+   if (nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 0)
+      return true;
+   if (!(*budget)--)
+      return false;
+
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
+      return is_zero_or_mask(nir_scalar_chase_alu_src(s, 1), mask_phi, eq_if,
+                             in_then, budget) &&
+             is_zero_or_mask(nir_scalar_chase_alu_src(s, 2), mask_phi, eq_if,
+                             in_then, budget);
+   }
+
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_phi) {
+      if (!block_is_inside_if_arm(instr->block, eq_if, in_then))
+         return false;
+      /* Reject loop header phis inside the arm. */
+      if (instr->block->cf_node.parent &&
+          instr->block->cf_node.parent->type == nir_cf_node_loop &&
+          instr->block ==
+             nir_loop_first_block(nir_cf_node_as_loop(instr->block->cf_node.parent)))
+         return false;
+
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src(src, phi) {
+         if (!is_zero_or_mask(nir_get_scalar(src->src.ssa, s.comp), mask_phi,
+                              eq_if, in_then, budget))
+            return false;
+      }
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+scalar_is_bit_pos(nir_scalar s, nir_scalar idx, nir_scalar bcast)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_equal(s, bcast) || nir_scalar_equal(s, idx))
+      return true;
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iand) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (scalar_is_const_u32(b, 31) &&
+          (nir_scalar_equal(a, bcast) || nir_scalar_equal(a, idx)))
+         return true;
+      if (scalar_is_const_u32(a, 31) &&
+          (nir_scalar_equal(b, bcast) || nir_scalar_equal(b, idx)))
+         return true;
+   }
+   return false;
+}
+
+static bool
+match_bit_clear(nir_scalar cleared, nir_scalar idx, nir_scalar bcast,
+                nir_def *mask_phi, nir_if *eq_if, bool in_then,
+                nir_def **out_m_or_0, bool *out_needs_rewrite)
+{
+   cleared = nir_scalar_chase_movs(cleared);
+   if (!nir_scalar_is_alu(cleared) || nir_scalar_alu_op(cleared) != nir_op_iand ||
+       cleared.def->bit_size != 32 || cleared.def->num_components != 1)
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cleared, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cleared, 1));
+
+   for (unsigned flip = 0; flip < 2; ++flip) {
+      nir_scalar val = flip ? s1 : s0;
+      nir_scalar mask = flip ? s0 : s1;
+      unsigned budget = 32;
+      if (!is_zero_or_mask(val, mask_phi, eq_if, in_then, &budget))
+         continue;
+
+      /* Pattern A: val & ~(1 << (bit_pos & 31)) */
+      if (nir_scalar_is_alu(mask) && nir_scalar_alu_op(mask) == nir_op_inot) {
+         nir_scalar inner =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(mask, 0));
+         if (nir_scalar_is_alu(inner) &&
+             nir_scalar_alu_op(inner) == nir_op_ishl &&
+             scalar_is_const_u32(nir_scalar_chase_alu_src(inner, 0), 1) &&
+             scalar_is_bit_pos(nir_scalar_chase_alu_src(inner, 1), idx, bcast)) {
+            if (val.def->num_components == 1) {
+               *out_m_or_0 = val.def;
+               *out_needs_rewrite = true;
+               return true;
+            }
+         }
+      }
+
+      /* Pattern B: val & (val - 1) */
+      if (nir_scalar_is_alu(mask) && nir_scalar_alu_op(mask) == nir_op_iadd) {
+         nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(mask, 0));
+         nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(mask, 1));
+         if ((nir_scalar_equal(a, val) && scalar_is_const_u32(b, 0xffffffffu)) ||
+             (nir_scalar_equal(b, val) && scalar_is_const_u32(a, 0xffffffffu))) {
+            *out_m_or_0 = val.def;
+            *out_needs_rewrite = false;
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+try_opt_ballot_bit_walk_loop(nir_loop *loop)
+{
+   nir_block *pre = NULL, *latch = NULL;
+   nir_scalar exit_mask;
+   if (!match_loop_single_zero_exit(loop, &pre, &latch, &exit_mask))
+      return false;
+
+   nir_block *header = nir_loop_first_block(loop);
+   nir_cf_node *after_hdr = nir_cf_node_next(&header->cf_node);
+   if (!after_hdr || after_hdr->type != nir_cf_node_if)
+      return false;
+   nir_if *eq_if = nir_cf_node_as_if(after_hdr);
+   nir_cf_node *after_eq = nir_cf_node_next(&eq_if->cf_node);
+   if (!after_eq || after_eq->type != nir_cf_node_block)
+      return false;
+   nir_block *merge_blk = nir_cf_node_as_block(after_eq);
+
+   /* Find a read_first_invocation in the loop header matching the common-mask
+    * ballot bit-walk recurrence. */
+   bool progress = false;
+   nir_foreach_instr_safe(instr, header) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *rfi = nir_instr_as_intrinsic(instr);
+      if (rfi->intrinsic != nir_intrinsic_read_first_invocation ||
+          rfi->def.bit_size != 32 || rfi->def.num_components != 1)
+         continue;
+
+      nir_scalar idx = nir_scalar_chase_movs(nir_get_scalar(rfi->src[0].ssa, 0));
+      if (idx.def->num_components != 1)
+         continue;
+      nir_scalar bcast = nir_get_scalar(&rfi->def, 0);
+
+      /* Check eq_if condition: ieq(bcast, idx) with empty else, or
+       * ine(bcast, idx) with empty then. */
+      nir_scalar cond = nir_scalar_chase_movs(nir_get_scalar(eq_if->condition.ssa, 0));
+      if (!nir_scalar_is_alu(cond))
+         continue;
+      nir_op cop = nir_scalar_alu_op(cond);
+      if (cop != nir_op_ieq && cop != nir_op_ine)
+         continue;
+      nir_scalar c0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+      nir_scalar c1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+      if (!((nir_scalar_equal(c0, bcast) && nir_scalar_equal(c1, idx)) ||
+            (nir_scalar_equal(c0, idx) && nir_scalar_equal(c1, bcast))))
+         continue;
+
+      const bool match_in_then = (cop == nir_op_ieq);
+      const struct exec_list *empty_arm =
+         match_in_then ? &eq_if->else_list : &eq_if->then_list;
+      if (!cf_list_is_single_empty_block(empty_arm))
+         continue;
+      nir_block *empty_blk = match_in_then ? nir_if_first_else_block(eq_if)
+                                           : nir_if_first_then_block(eq_if);
+      nir_block *match_last_blk = match_in_then ? nir_if_last_then_block(eq_if)
+                                                : nir_if_last_else_block(eq_if);
+
+      /* Locate the header mask phi feeding idx = find_lsb(M) or
+       * ufind_msb(M & -M). */
+      nir_phi_instr *mask_phi = NULL;
+      nir_foreach_phi(phi, header) {
+         if (phi->def.bit_size == 32 && phi->def.num_components == 1 &&
+             match_lowest_bit_index(idx, &phi->def, header)) {
+            mask_phi = phi;
+            break;
+         }
+      }
+      if (!mask_phi)
+         continue;
+
+      /* Extract initial and latch values of mask_phi. */
+      nir_def *m_init_def = NULL, *m_next_def = NULL;
+      nir_foreach_phi_src(src, mask_phi) {
+         if (src->pred == pre)
+            m_init_def = src->src.ssa;
+         else if (src->pred == latch)
+            m_next_def = src->src.ssa;
+      }
+      if (!m_init_def || !m_next_def)
+         continue;
+
+      /* Every zero result must exit before reaching the latch. */
+      nir_scalar m_next = nir_scalar_chase_movs(nir_get_scalar(m_next_def, 0));
+      if (!nir_scalar_equal(m_next, exit_mask))
+         continue;
+
+      /* Initial mask must come from a single dominated ballot that does not
+       * escape a partition/waterfall loop, and be guarded nonzero on entry. */
+      nir_scalar m_init = nir_scalar_chase_movs(nir_get_scalar(m_init_def, 0));
+      if (!nir_scalar_is_intrinsic(m_init) ||
+          nir_scalar_intrinsic_op(m_init) != nir_intrinsic_ballot ||
+          m_init.def->bit_size != 32)
+         continue;
+      nir_instr *bal_instr = nir_def_instr(m_init.def);
+      if (!nir_block_dominates(bal_instr->block, pre) ||
+          !same_execution_at_use(bal_instr, pre))
+         continue;
+      if (!scalar_proven_nonzero_at_block(nir_get_scalar(m_init_def, 0), pre) &&
+          !scalar_proven_nonzero_at_block(m_init, pre))
+         continue;
+
+      /* m_next must be a merge phi in merge_blk combining M (from empty_blk)
+       * and M_cleared (from match_last_blk). */
+      nir_instr *m_next_instr = nir_def_instr(m_next.def);
+      if (m_next_instr->type != nir_instr_type_phi ||
+          m_next_instr->block != merge_blk)
+         continue;
+      nir_phi_instr *next_phi = nir_instr_as_phi(m_next_instr);
+      nir_def *from_empty = NULL, *from_match = NULL;
+      unsigned nr_srcs = 0;
+      nir_foreach_phi_src(src, next_phi) {
+         nr_srcs++;
+         if (src->pred == empty_blk)
+            from_empty = src->src.ssa;
+         else if (src->pred == match_last_blk)
+            from_match = src->src.ssa;
+      }
+      if (nr_srcs != 2 || !from_empty || !from_match)
+         continue;
+      if (!nir_scalar_equal(nir_scalar_chase_movs(nir_get_scalar(from_empty, m_next.comp)),
+                            nir_get_scalar(&mask_phi->def, 0)))
+         continue;
+
+      nir_scalar cleared =
+         nir_scalar_chase_movs(nir_get_scalar(from_match, m_next.comp));
+      nir_def *m_or_0 = NULL;
+      bool needs_rewrite = false;
+      if (!match_bit_clear(cleared, idx, bcast, &mask_phi->def, eq_if,
+                           match_in_then, &m_or_0, &needs_rewrite))
+         continue;
+
+      /* Proven: every active lane at the loop header holds the exact same
+       * nonzero mask M and therefore the same lowest-bit index idx. Replace
+       * read_first_invocation(idx) with idx, fold the equality guard condition
+       * directly, and simplify the bit-clear to M_or_0 & (M_or_0 - 1) without
+       * extending M & -M across the body. */
+      nir_def_rewrite_uses(&rfi->def, idx.def);
+      {
+         nir_builder b_cond =
+            nir_builder_at(nir_before_instr(nir_def_instr(cond.def)));
+         nir_src_rewrite(&eq_if->condition,
+                         nir_imm_bool(&b_cond, match_in_then));
+      }
+      if (needs_rewrite) {
+         nir_builder b = nir_builder_at(nir_before_instr(nir_def_instr(cleared.def)));
+         nir_def *next_val = nir_iand(&b, m_or_0, nir_iadd_imm(&b, m_or_0, -1));
+         nir_def_rewrite_uses(cleared.def, next_val);
+      }
+      nir_instr_remove(&rfi->instr);
+      progress = true;
+      break;
+   }
+
+   return progress;
+}
+
+static bool
+opt_ballot_bit_walk_cf_list(struct exec_list *cf_list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= opt_ballot_bit_walk_cf_list(&nif->then_list);
+         progress |= opt_ballot_bit_walk_cf_list(&nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= opt_ballot_bit_walk_cf_list(&loop->body);
+         progress |= try_opt_ballot_bit_walk_loop(loop);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+static bool
+opt_compute_ballot_bit_walk_election(nir_shader *s)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+      bool impl_progress = opt_ballot_bit_walk_cf_list(&impl->body);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 /* Whether a scalar is the same in every invocation of the subgroup that
  * reaches `use`, from the operations that compute it. Conservative:
  * divergence analysis cannot run this early for every stage. */
@@ -861,11 +1437,17 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
 
    bool progress = agx_nir_flush_subgroup_minmax(s);
 
-   /* In compute shaders (no helper invocations), the exclusive/inclusive bit
-    * count of ballot(true) is the hardware active-lane index (+1 for
-    * inclusive). Lower before nir_lower_subgroups expands it to a ballot +
-    * shift + mask + popcount sequence. */
+   /* In compute shaders (no helper invocations), fold redundant subgroup
+    * election in common-mask ballot bit-walk loops before nir_lower_subgroups
+    * expands read_first_invocation, and lower ballot(true) bit counts to
+    * hardware active-lane index. */
    if (mesa_shader_stage_is_compute(s->info.stage)) {
+      if (opt_compute_ballot_bit_walk_election(s)) {
+         progress = true;
+         nir_opt_constant_folding(s);
+         nir_opt_dead_cf(s);
+         nir_opt_dce(s);
+      }
       progress |= nir_shader_intrinsics_pass(
          s, opt_compute_ballot_bit_count, nir_metadata_control_flow, NULL);
    }

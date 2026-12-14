@@ -2431,11 +2431,12 @@ is_buffer_deref_atomic(nir_intrinsic_op op)
 static int64_t
 ssbo_deref_binding(nir_deref_instr *deref)
 {
-   while (deref->deref_type != nir_deref_type_cast) {
+   while (deref && (deref->deref_type != nir_deref_type_cast ||
+                    nir_src_is_deref(deref->parent))) {
       deref = nir_deref_instr_parent(deref);
-      if (!deref)
-         return -1;
    }
+   if (!deref)
+      return -1;
 
    nir_intrinsic_instr *desc = nir_src_as_intrinsic(deref->parent);
    if (!desc || desc->intrinsic != nir_intrinsic_load_vulkan_descriptor)
@@ -2614,10 +2615,15 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
                                page_count)),
          .align_mul = alignof(uint32_t),
          .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
-      nir_def *byte_offset =
-         nir_build_deref_offset(b, leaf, glsl_get_natural_size_align_bytes);
-      if (storage_address_has_map(ctx))
-         byte_offset = nir_iadd(b, byte_offset, nir_channel(b, addr, 3));
+      nir_def *cur_addr =
+         storage_address_has_map(ctx)
+            ? addr
+            : nir_vector_insert_imm(b, addr, nir_imm_int(b, 0), 3);
+      for (unsigned k = 1; path.path[k]; ++k) {
+         cur_addr = nir_explicit_io_address_from_deref(
+            b, path.path[k], cur_addr, ctx->ssbo_addr_format);
+      }
+      nir_def *byte_offset = nir_channel(b, cur_addr, 3);
       nir_def *rw_base = nir_iand_imm(b, base, ~ctx->sparse_ro_offset);
       nir_def *access_addr =
          nir_iadd(b, rw_base, nir_u2u64(b, byte_offset));

@@ -268,6 +268,12 @@ struct hk_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Escape hatch HK_LATE_DESC_LAZY_TWINS=0: keep eager border/minLod
+    * emulation on layouts with late-updated sampled descriptors. */
+   bool disable_late_desc_lazy_twins;
+   /* Serializes submit-time lazy-twin patching of recorded command buffers
+    * without holding host_alias.patch_lock during shader compilation. */
+   simple_mtx_t lazy_twin_patch_lock;
    /* Exact per-page sparse-buffer VA-alias tracker for single-VA binding-only
     * sparse buffers on soft-fault VA-tagged chips. */
    struct hk_sparse_alias sparse_alias;
@@ -897,6 +903,9 @@ hk_device_va_alias_put(struct hk_device *dev)
 void hk_submit_patch_alias_sites(struct hk_device *dev,
                                  struct vk_command_buffer *const *cmds,
                                  unsigned count);
+VkResult hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
+                                         struct vk_command_buffer *const *cmds,
+                                         unsigned count, bool force_full);
 void hk_submit_patch_linear_image_sites(struct hk_device *dev,
                                         struct vk_command_buffer *const *cmds,
                                         unsigned count);

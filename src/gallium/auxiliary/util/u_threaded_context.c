@@ -930,6 +930,31 @@ threaded_context_flush(struct pipe_context *_pipe,
    }
 }
 
+/* Forward declaration for exact threaded_context type check. */
+static void tc_destroy(struct pipe_context *_pipe);
+
+bool
+threaded_context_has_idle_pending_batch(struct pipe_context *_pipe)
+{
+   if (!_pipe || _pipe->destroy != tc_destroy)
+      return false;
+
+   struct threaded_context *tc = threaded_context(_pipe);
+   return tc->batch_slots[tc->next].num_total_slots != 0 &&
+          util_queue_fence_is_signalled(&tc->batch_slots[tc->last].fence);
+}
+
+void
+threaded_context_flush_if_idle(struct pipe_context *_pipe)
+{
+   if (!threaded_context_has_idle_pending_batch(_pipe))
+      return;
+
+   struct threaded_context *tc = threaded_context(_pipe);
+   tc_batch_flush(tc, true);
+   tc->seen_fb_state = false;
+}
+
 static void
 tc_add_to_buffer_list(struct tc_buffer_list *next, struct pipe_resource *buf)
 {
