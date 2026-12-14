@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "agx_tilebuffer.h"
+#include "hk_cmd_buffer.h"
 #include "hk_compute_pair.h"
 #include "hk_device.h"
 #include "hk_image.h"
@@ -16,9 +17,74 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static void
+test_zls_depth_only(void)
+{
+   static_assert(DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY == (1ULL << 58),
+                 "DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY matches kernel UAPI");
+   unsetenv("AURORA_ENABLE_ZLS_DEPTH_ONLY");
+
+   static const struct {
+      enum agx_chip chip;
+      uint64_t features;
+      bool enabled;
+   } devices[] = {
+      {AGX_CHIP_G16G, 0, false},
+      {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES, false},
+      {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
+      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, false},
+      {AGX_CHIP_G17P, 0, true},
+      {AGX_CHIP_G17S, 0, true},
+   };
+   static const struct {
+      bool eligible, no_depth, stencil, color, writes_memory;
+      unsigned sample_size_B, samples;
+   } passes[] = {
+      {.samples = 1, .eligible = true},
+      {.samples = 1, .no_depth = true},
+      {.samples = 1, .stencil = true},
+      /* A spilled colour attachment can use zero tilebuffer bytes. */
+      {.samples = 1, .color = true},
+      {.samples = 1, .sample_size_B = 4},
+      {.samples = 1, .writes_memory = true},
+      {.samples = 4},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(devices); ++i) {
+      const struct agx_device dev = {
+         .chip = devices[i].chip,
+         .params.features = devices[i].features,
+      };
+      for (unsigned j = 0; j < ARRAY_SIZE(passes); ++j) {
+         const struct hk_cs cs = {
+            .cr.depth.buffer = passes[j].no_depth ? 0 : 0x10000,
+            .cr.stencil.buffer = passes[j].stencil ? 0x20000 : 0,
+            .tib.logical_format[1] =
+               passes[j].color ? PIPE_FORMAT_R8G8B8A8_UNORM : PIPE_FORMAT_NONE,
+            .tib.sample_size_B = passes[j].sample_size_B,
+            .m5_shader_writes_memory = passes[j].writes_memory,
+         };
+         struct drm_asahi_cmd_render cmd = {.samples = passes[j].samples};
+         for (unsigned mask = 0; mask < 4; ++mask) {
+            agx_pack(&cmd.zls_ctrl, ZLS_CONTROL, cfg) {
+               cfg.z_load = (mask & 1) != 0;
+               cfg.z_store = (mask & 2) != 0;
+            }
+            const uint64_t original = cmd.zls_ctrl;
+            const bool expected =
+               devices[i].enabled && passes[j].eligible && mask != 0;
+            hk_apply_zls_depth_only(&dev, &cs, &cmd);
+            assert(cmd.zls_ctrl == (original | expected));
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
+   test_zls_depth_only();
+
    struct agx_device dev = {0};
    dev.chip = AGX_CHIP_G17P;
    dev.params.features = HK_G17P_RT_KERNEL_FEATURES;

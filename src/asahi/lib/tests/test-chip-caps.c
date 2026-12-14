@@ -332,17 +332,16 @@ test_fragment_shader_barycentric(void)
    }
 }
 
-/* AGX_CAP_ZLS_DEPTH_ONLY is enabled on G17P and the M5 parts (G17G, G17S,
- * G17C, G17D); G15/G16 kernel validators reject ZLS_CONTROL bit 0. */
+/* G16G also needs the kernel feature at submit time. */
 static void
 test_zls_depth_only(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_ZLS_DEPTH_ONLY) ==
-                    (c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
-                     c == AGX_CHIP_G17D),
+                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
+                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
+                     c == AGX_CHIP_G17C || c == AGX_CHIP_G17D),
                  c);
    }
 }

@@ -685,6 +685,40 @@ hk_render_has_color_attachments(const struct hk_cs *cs)
    return false;
 }
 
+void
+hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
+                        struct drm_asahi_cmd_render *c)
+{
+   /* On M5 (G17S), Metal sets ZLS_CONTROL bit 0 (0x00080045 for D32F,
+    * 0x04080045 for D16 in isolated macOS-HV render.shadow trace t4) on
+    * single-sample depth-only passes with no colour or stencil attachments
+    * (tib=0B). Setting bit 0 on colour-attached passes suppresses colour
+    * output, and trace t4 only covered depth-only passes without stencil, so
+    * restrict it to colour-free, stencil-free single-sample depth passes
+    * without shader memory writes. */
+   if (!agx_chip_has_cap(dev->chip, AGX_CAP_ZLS_DEPTH_ONLY) ||
+       c->samples != 1 || !cs->cr.depth.buffer || cs->cr.stencil.buffer ||
+       cs->m5_shader_writes_memory || hk_render_has_color_attachments(cs))
+      return;
+
+   /* Older G16 kernels reject bit 0 even for eligible passes. */
+   if (dev->chip == AGX_CHIP_G16G &&
+       !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
+      return;
+
+   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on G16G and G17P. */
+   if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
+      return;
+
+   agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
+   if (zls.z_load || zls.z_store) {
+      zls.unknown_0 = true;
+      agx_pack(&c->zls_ctrl, ZLS_CONTROL, cfg) {
+         cfg = zls;
+      }
+   }
+}
+
 static void
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
                        struct drm_asahi_cmd_render *c)
@@ -804,30 +838,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    /* Can be 0 for attachmentless rendering with no draws */
    c->samples = MAX2(cs->tib.nr_samples, 1);
 
-   /* On M5 (G17S), Metal sets ZLS_CONTROL bit 0 (0x00080045 for D32F,
-    * 0x04080045 for D16 in isolated macOS-HV render.shadow trace t4) on
-    * single-sample depth-only passes with no colour or stencil attachments
-    * (tib=0B). Setting bit 0 on colour-attached passes suppresses colour
-    * output, and trace t4 only covered depth-only passes without stencil, so
-    * restrict it to colour-free, stencil-free single-sample depth passes
-    * without shader memory writes on chips with AGX_CAP_ZLS_DEPTH_ONLY
-    * (G17P and M5; G15/G16 kernel validators reject bit 0 with -EINVAL).
-    * Remains overridable via AURORA_ENABLE_ZLS_DEPTH_ONLY=0 on G17P. */
-   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZLS_DEPTH_ONLY) &&
-       (agx_chip_g17_m5(dev->dev.chip) ||
-        debug_get_option_aurora_zls_depth_only()) &&
-       c->samples == 1 &&
-       cs->cr.depth.buffer != 0 && !cs->cr.stencil.buffer &&
-       !cs->m5_shader_writes_memory &&
-       !hk_render_has_color_attachments(cs)) {
-      agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
-      if (zls.z_load || zls.z_store) {
-         zls.unknown_0 = true;
-         agx_pack(&c->zls_ctrl, ZLS_CONTROL, cfg) {
-            cfg = zls;
-         }
-      }
-   }
+   hk_apply_zls_depth_only(&dev->dev, cs, c);
    c->layers = layers;
 
    /* Drawing max size will OOM and fail submission. But vkd3d-proton does this

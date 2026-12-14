@@ -21,6 +21,10 @@ struct hk_pack_cache;
 struct hk_packed_submit;
 struct hk_render_packet;
 
+void hk_apply_zls_depth_only(const struct agx_device *dev,
+                             const struct hk_cs *cs,
+                             struct drm_asahi_cmd_render *c);
+
 static inline void
 hk_queue_apply_absorbed_timestamps(const struct hk_sync_absorbed_ts *abs,
                                    struct drm_asahi_timestamp *primary_end,
