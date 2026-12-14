@@ -2799,6 +2799,8 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
        * programs, but only VDM reads the values. Share their final flush,
        * or upgrade the stream's tail when no helper has flushed it. */
       cs->weak_barrier_end = cs->current;
+      if (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev))
+         hk_m5_compute_resources(cs, scratch_size, 0, local_B, 1);
       cs->pre_gfx_writes_preamble = true;
       cs->stats.cmds++;
       return true;
@@ -5703,6 +5705,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
 
       memcpy(ioto_map, l->bytes, l->length);
       hk_g17p_patch_plan_apply(&l->plan, ranges, ioto_map);
+      hk_gen1_compute_resources(dev, cs, s, linked, local, false);
       ioto_used = l->length;
    }
 
