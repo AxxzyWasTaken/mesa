@@ -1021,6 +1021,18 @@ usc_anchor_strictly_better_coverage(const struct hk_cs *old_anchor,
    return false;
 }
 
+static bool
+hk_g17p_vdm_usc_elide_enabled(void)
+{
+   static int enabled = -1;
+   int v = p_atomic_read_relaxed(&enabled);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_G17P_VDM_USC_ELIDE", true) ? 1 : 0;
+      p_atomic_set(&enabled, v);
+   }
+   return v != 0;
+}
+
 void
 hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -2058,23 +2070,53 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Render-start USC cache invalidate elision on chips advertising
-    * AGX_CAP_VDM_USC_INVAL_ELIDE (currently G17C):
+    * AGX_CAP_VDM_USC_INVAL_ELIDE (G17P, G17G, G17S, G17C):
+    *
     * When an earlier plain-graphics clean render in this same command buffer
     * already ran a render-start USC cache invalidate (st->usc_inval_vdm), no
     * compute stream, HK_SYNC_GFX_MEM write, host-source barrier, or event
-    * intervened, this render is ordered after that anchor on VDM (the G17
-    * kernel preserves tiling-prefix order across render pairs via
-    * tiling_prefix whenever wait_through[0] covers the anchor, implied by
-    * load_hazard_frag together with RENDER_STAGE_PREFIXES_V2), and the
+    * intervened, this render is ordered after that anchor on VDM, and the
     * anchor's TA/fragment coverage covers cs's waits, the USC cache holds no
     * stale data from recycled or externally modified memory and bit 3 of the
-    * initial VDM barrier word can be cleared in place. Restricting anchors and
-    * elision to plain HK_SYNC_GFX non-BRL renders guarantees identical
-    * submit-time TA carry kinds; pure attachment-only XFER/BRL renders keep
-    * their own invalidate without disturbing an existing plain-GFX anchor.
-    * Fragment texture sampling reads through the texture cache, so clean
-    * attachment writes followed by fragment texture reads do not invalidate
-    * the anchor. */
+    * initial VDM barrier word can be cleared in place.
+    *
+    * TA-order and OOM partial-render soundness on G17P without
+    * load_hazard_frag (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS /
+    * fragment_busy == false, e.g. T6041 26B123 and T6040 25G83):
+    * 1. TA ordering: G17 kernels advertising
+    *    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 on G17P always preserve
+    *    tiling-prefix order across physical render pairs via
+    *    tiling_prefix(wait_through[0]) (and refuse direct staged renders when
+    *    a sibling pair holds prefix work), independently of fragment_busy.
+    *    When cs->sync.dep[HK_SYNC_VDM].cut covers the anchor R1, wait_through[0]
+    *    covers R1: non-split renders wait on R1's 3D completion in
+    *    tiling_barriers; FRAGMENT_BARRIERS and STAGE_PREFIXES renders order
+    *    cs's TA after R1's TA via the same-pair TA ring parent or cross-pair
+    *    tiling_barriers (or R1 is already retired). Thus R1's render-start
+    *    USC invalidate always executes strictly before cs's TA starts.
+    *    M5 chips retain the load_hazard_frag check as a minimum-kernel floor
+    *    for older M5 kernels that advertised RENDER_STAGE_PREFIXES_V2 before
+    *    sibling-pair guards.
+    * 2. OOM partial renders: without fragment_busy / ordered_partial, an OOM
+    *    partial 3D pass on an earlier render (or on cs itself overlapping R1's
+    *    final 3D) cannot dirty USC cache lines read by cs's vertex or fragment
+    *    shaders: R1 and every intervening non-HK_SYNC_GFX_MEM render have no
+    *    external shader writes, no XFB, and no linear/sparse/buffer-aliasing
+    *    attachments (and submit-time alias_mem_stale restores bit 3), so
+    *    their partial and final 3D passes write only optimal-tiling,
+    *    non-buffer-aliasing image attachments via fixed-function PBE/ZLS tile
+    *    stores rather than USC memory stores. Clean cs additionally requires
+    *    plain_gfx && !HK_SYNC_GFX_MEM && !brl_transition && !vtx_images (with
+    *    retroactive restore on vtx_images, pre_gfx, and memory writes), so cs's
+    *    shaders sample/load attachments only through the texture cache or ZLS,
+    *    never the USC cache. Tile-sharing renders when !load_hazard_frag also
+    *    raise dep_ta[VDM], ordering both halves.
+    *
+    * Restricting anchors and elision to plain HK_SYNC_GFX non-BRL renders
+    * guarantees identical submit-time TA carry kinds; pure attachment-only
+    * XFER/BRL renders keep their own invalidate without disturbing an existing
+    * plain-GFX anchor. HK_G17P_VDM_USC_ELIDE=0 disables elision on G17P for
+    * A/B measurement. */
    if (!compute) {
       usc_inval_update_coverage(cs);
       const bool non_sim =
@@ -2094,12 +2136,16 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          (v_ta && v_ta->sync.frag_vdm_mem_covered &&
           v_ta->sync.frag_vdm_mem_covered->sync.seq >=
              cs->sync.prev_mem->sync.seq);
+      const bool kernel_ta_ordered =
+         dev &&
+         (dev->dev.params.features &
+          DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+         (dev->dev.chip == AGX_CHIP_G17P ? hk_g17p_vdm_usc_elide_enabled()
+                                         : dev->load_hazard_frag);
       const bool can_elide =
          clean_render && dev &&
          agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
-         dev->load_hazard_frag &&
-         (dev->dev.params.features &
-          DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
+         kernel_ta_ordered &&
          st->usc_inval_vdm && cs->sync.dep[HK_SYNC_VDM].cut &&
          cs->sync.dep[HK_SYNC_VDM].cut->sync.seq >=
             st->usc_inval_vdm->sync.seq &&
@@ -4316,7 +4362,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_sync_state *st = &cmd->sync;
    assert(!st->in_pass && cs->type == HK_CS_VDM);
    assert(cs == list_last_entry(&cmd->control_streams, struct hk_cs, node));
-   if (!st->usc_inval_vdm)
+   if (!st->usc_inval_vdm || (cs->sync.kind & HK_SYNC_GFX_MEM))
       hk_sync_restore_usc_inval(cmd, cs);
    st->epoch++;
 
