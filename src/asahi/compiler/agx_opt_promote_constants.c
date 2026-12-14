@@ -273,7 +273,7 @@ agx3b_isel_best_mask(const agx_context *ctx, const agx_instr *I,
       const agx_index x = I->src[j];
       cand_ok[j] = (avail & (1u << j)) && x.size == AGX_SIZE_32 && !x.abs &&
                    !x.neg && !x.memory && !(uniforms[j] & 1u) &&
-                   uniforms[j] + 2 <= 256;
+                   uniforms[j] + 2 <= 512;
       existing_u[j] = x.type == AGX_INDEX_UNIFORM;
       reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
                  !x.abs && !x.neg && agx_channels(x) == 1;
@@ -849,7 +849,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                 !ctx->is_preamble &&
                 ((I->op == AGX_OPCODE_ICMP && I->nr_srcs == 2) ||
                  (I->op == AGX_OPCODE_ICMPSEL && I->nr_srcs == 4)) &&
-                probe_uniform + 2 <= 256) {
+                probe_uniform + 2 <= 512) {
                unsigned avail = 0;
                unsigned uniforms[4] = {probe_uniform, probe_uniform,
                                        probe_uniform, probe_uniform};

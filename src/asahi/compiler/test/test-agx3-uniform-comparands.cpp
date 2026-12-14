@@ -374,6 +374,19 @@ TEST_F(AGX3UniformComparands, HalfCompareOutsideTheWideFormCopies)
                                    AGX_ICOND_UEQ, false);
       agx_unit_test(b, cmp->dest[0]);
       agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(uniform_copies(b->shader), 0u);
+      EXPECT_EQ(cmp->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(cmp->src[1].value, 300u);
+      EXPECT_EQ(only(b->shader, AGX_OPCODE_ICMPSEL), nullptr);
+   }
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+      agx_index r = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *cmp = agx_icmp_to(b, agx_temp(b->shader, AGX_SIZE_16), r,
+                                   agx_uniform(301, AGX_SIZE_32),
+                                   AGX_ICOND_UEQ, false);
+      agx_unit_test(b, cmp->dest[0]);
+      agx_lower_uniform_sources(b->shader);
       EXPECT_EQ(uniform_copies(b->shader), 1u);
       EXPECT_EQ(only(b->shader, AGX_OPCODE_ICMPSEL), nullptr);
    }
@@ -793,8 +806,8 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesIcmpAndIcmpselConstants)
       EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
    }
 
-   /* 4. High uniform base (>= 256): refuses promotion rather than emitting
-    *    an unencodable high uniform that lowering would copy back. */
+   /* 4a. Upper-bank uniform base (256..510): promotes cleanly on AGX3B with
+    *     zero uniform copies. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17P;
@@ -809,16 +822,36 @@ TEST_F(AGX3UniformComparands, AGX3BPromotesIcmpAndIcmpselConstants)
       agx_lower_uniform_sources(b->shader);
 
       EXPECT_EQ(uniform_copies(b->shader), 0u);
+      EXPECT_EQ(cmp->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(cmp->src[1].value, 256u);
+   }
+
+   /* 4b. Uniform base past the 512-half file: refuses promotion rather than
+    *     emitting an unencodable uniform that lowering would copy back. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->out->push_count = 512;
+      agx_index r = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index cmp_c = agx_mov_imm(b, 32, 4096u);
+      agx_instr *cmp =
+         agx_icmp_to(b, agx_temp(b->shader, AGX_SIZE_16), r, cmp_c,
+                     AGX_ICOND_ULT, false);
+      agx_unit_test(b, cmp->dest[0]);
+      agx_opt_promote_constants(b->shader);
+      agx_lower_uniform_sources(b->shader);
+
+      EXPECT_EQ(uniform_copies(b->shader), 0u);
       EXPECT_EQ(cmp->src[1].type, AGX_INDEX_NORMAL);
       EXPECT_EQ(b->shader->out->rodata.size_16, 0u);
    }
 
-   /* 5. Probe below 256, real slot pushed >= 256 by hotter constants: rewrite
-    *    pass must refuse the high slot with zero uniform copies. */
+   /* 5. Probe below 512, real slot pushed >= 512 by hotter constants: rewrite
+    *    pass must refuse the out-of-file slot with zero uniform copies. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17P;
-      b->shader->out->push_count = 250;
+      b->shader->out->push_count = 506;
       agx_index r = agx_temp(b->shader, AGX_SIZE_32);
       for (unsigned k = 0; k < 4; ++k) {
          agx_index hot = agx_mov_imm(b, 32, 0x10000u + k);
@@ -1003,8 +1036,8 @@ TEST_F(AGX3UniformComparands, FragmentChecksAssignedSlotForEachUse)
       x = agx_fadd(b, x, hot);
 
    /* The probe at 254 succeeds. The shared constant lands at 256, legal for
-    * both fcmpsel comparison and select arms (9-bit f53/f70/f87), but not an
-    * integer test or tied min/max.
+    * fcmpsel (9-bit f53/f70/f87), icmpsel (9-bit f36/f51/f66/f83), and
+    * cf-icmp (9-bit f3/f18) on AGX3B, while tied min/max keeps its form.
     */
    agx_instr *sel = agx_fcmpsel_to(b, agx_temp(ctx, AGX_SIZE_32),
                                    x, c, c, c, AGX_FCOND_LT);
@@ -1020,8 +1053,10 @@ TEST_F(AGX3UniformComparands, FragmentChecksAssignedSlotForEachUse)
    EXPECT_EQ(sel->src[2].value, 256u);
    EXPECT_EQ(sel->src[3].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(sel->src[3].value, 256u);
-   EXPECT_EQ(isel->src[2].type, AGX_INDEX_NORMAL);
-   EXPECT_EQ(branch->src[1].type, AGX_INDEX_NORMAL);
+   EXPECT_EQ(isel->src[2].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(isel->src[2].value, 256u);
+   EXPECT_EQ(branch->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(branch->src[1].value, 256u);
    EXPECT_TRUE(agx_fcmpsel_is_tied_minmax(min));
    agx_lower_uniform_sources(ctx);
    EXPECT_EQ(uniform_copies(ctx), 0u);
