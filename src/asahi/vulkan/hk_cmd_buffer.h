@@ -1114,6 +1114,8 @@ struct hk_attachment {
    struct hk_image_view *resolve_iview;
 
    bool clear;
+   bool g17p_uncompressed_eot;
+   bool g17p_uncompressed_resolve_eot;
    uint32_t clear_colour[4];
 };
 
@@ -2472,6 +2474,9 @@ struct hk_cs {
     * FULLCDMBARRIER; do not merge a following CDM stream into this one at
     * EndCommandBuffer or pack across it at submit time. */
    bool cdm_barrier_split;
+   /* Mandatory CDM stream boundary for a dormant-to-storage intra-CB splice
+    * checkpoint; do not merge this stream with neighbors at EndCommandBuffer. */
+   bool g17p_storage_no_merge;
    struct drm_asahi_g18_compute_resources g18_compute_resources;
    /* Non-owning pointer to this stream's G18G oversized RT global stack BO
     * (owned by cmd's retained BO set, cleared when the stream is recycled). */
@@ -3309,6 +3314,7 @@ hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(const struct hk_cs *cs)
           !cs->uses_sampler_heap &&
           !cs->visible_completion &&
           !cs->cdm_barrier_split &&
+          !cs->g17p_storage_no_merge &&
           !cs->g18_dispatch_sealed &&
           cs->compute_attachments.count == 0 &&
           cs->compute_resources.size == 0 &&
@@ -5979,6 +5985,8 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
 static inline void
 hk_cs_recycle_for_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   if (cmd && cs)
+      hk_g17p_storage_cmd_forget_cs(&cmd->g17p_storage, cs);
    struct hk_cmd_pool *pool =
       cmd && cmd->vk.pool ? hk_cmd_buffer_pool(cmd) : NULL;
    hk_cs_recycle(pool, cs);

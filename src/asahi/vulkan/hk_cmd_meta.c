@@ -3461,6 +3461,8 @@ hk_g17p_block_upload_supported(struct hk_device *dev,
 {
    if (!hk_g17p_block_mip_supported(dev->dev.chip) || info->regionCount == 0 ||
        !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout) ||
+       (image->g17p_storage_decomp &&
+        p_atomic_read(&image->g17p_storage_demoted)) ||
        image->plane_count != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        vk_format_is_depth_or_stencil(image->vk.format) ||
@@ -3697,7 +3699,9 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       /* An exact 2x level that stays compressed takes the compressed PBE,
        * where the PBE compresses it; the raw writes below leave it
        * uncompressed. */
-      if (exact_2x2 && metadata && hk_g17p_block_mip_supported(dev->dev.chip)) {
+      if (exact_2x2 && metadata && hk_g17p_block_mip_supported(dev->dev.chip) &&
+          !(dst->g17p_storage_decomp &&
+            p_atomic_read(&dst->g17p_storage_demoted))) {
          hk_g17p_block_mip_region(cmd, src, dst, info, region);
          continue;
       }
@@ -8768,6 +8772,8 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
        src->vk.extent.depth != dst->vk.extent.depth ||
        (src->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+       (dst->g17p_storage_decomp &&
+        p_atomic_read(&dst->g17p_storage_demoted)) ||
        !hk_g17p_transfer_src_layout_supported(info->srcImageLayout) ||
        !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout))
       return false;

@@ -1408,6 +1408,7 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           g18_merge_ok &&
           !last->cdm_barrier_split &&
+          !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           (!dev->host_qcopy_enabled ||
            hk_cs_has_only_host_qcopies(last) ==

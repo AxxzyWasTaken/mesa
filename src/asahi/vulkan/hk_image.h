@@ -135,7 +135,25 @@ struct hk_image {
     * passes and sampled reads stay compressed; storage descriptors pack
     * uncompressed and decompress lazily on barrier/storage-shader use. */
    bool g17p_storage_decomp;
+   bool g17p_storage_mem_bind_tracked;
    uint32_t g17p_storage_dev_dirty;
+   /* 0 = no app STORAGE_BIT VkImageView created yet (zero-overhead dormant);
+    * 1 = first STORAGE_BIT view registering (promoting dormant entries);
+    * 2 = STORAGE_BIT view registered. Monotonic latch. */
+   uint32_t g17p_storage_view_created;
+   /* Atomic 0/1: set on compressed write or dormant UNDEFINED transition;
+    * paired via SEQ_CST Dekker store-load with g17p_storage_view_created. */
+   uint32_t g17p_storage_ever_compressed;
+   /* Atomic count of real decompresses on this image; once >= threshold,
+    * g17p_storage_demoted latches to 1 so future writes use uncompressed EOT /
+    * fills and leave tile_uncompressed metadata intact. */
+   uint32_t g17p_storage_decompress_count;
+   uint32_t g17p_storage_demoted;
+   /* Atomic bitmask of mip levels (0..31) whose metadata across all array
+    * layers is guaranteed tile_uncompressed and not re-compressed since. */
+   uint32_t g17p_storage_uncomp_mips;
+   /* Atomic 0/1: another live image overlapped this image's BO range. */
+   uint32_t g17p_storage_has_va_alias;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

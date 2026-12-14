@@ -516,6 +516,18 @@ hk_pack_m5_clear_value(enum pipe_format fmt, const VkClearColorValue *color)
    }
 }
 
+static inline struct hk_native_pbe_descriptor
+hk_render_view_eot_pbe(struct hk_device *dev, const struct hk_image_view *view,
+                       bool layered, bool use_uncompressed)
+{
+   if (unlikely(use_uncompressed)) {
+      struct hk_native_pbe_descriptor desc;
+      if (hk_image_view_pack_uncompressed_eot_pbe(dev, view, 0, layered, &desc))
+         return desc;
+   }
+   return layered ? view->planes[0].layered_eot : view->planes[0].eot;
+}
+
 static inline const struct hk_native_texture_descriptor *
 hk_bg_load_texture_desc(const struct hk_image_view *view, bool layered,
                         bool raw32)
@@ -778,8 +790,12 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
                                         VK_ERROR_FORMAT_NOT_SUPPORTED);
             return (struct hk_bg_eot){0};
          }
-         pbe_arguments[rt] = key.tib.layered ? target->planes[0].layered_eot
-                                             : target->planes[0].eot;
+         const bool uncomp =
+            direct_resolve
+               ? render->color_att[logical_rts[rt]].g17p_uncompressed_resolve_eot
+               : render->color_att[logical_rts[rt]].g17p_uncompressed_eot;
+         pbe_arguments[rt] =
+            hk_render_view_eot_pbe(dev, target, key.tib.layered, uncomp);
       }
 
       const uint64_t pbe_argument_va = hk_g17p_bg_eot_upload(
@@ -1265,7 +1281,8 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
                          (agx_tilebuffer_offset_B(&dk->tib, i) & 3) == 0;
       const bool eot_valid = layered ? iview->planes[0].layered_eot_pbe_valid
                                      : iview->planes[0].eot_pbe_valid;
-      da->eot = layered ? iview->planes[0].layered_eot : iview->planes[0].eot;
+      da->eot = hk_render_view_eot_pbe(
+         dev, iview, layered, render->color_att[i].g17p_uncompressed_eot);
       da->background = *hk_bg_load_texture_desc(iview, layered, raw32);
 
       uint32_t aflags = HK_DEV_ATT_PRESENT |
@@ -1277,8 +1294,9 @@ hk_g17p_bg_eot_dev_key_init(struct hk_cmd_buffer *cmd,
             : resolve->planes[0].eot_pbe_valid;
          da->resolve_samples = resolve->vk.image->samples;
          da->resolve_format = resolve->vk.format;
-         da->resolve_eot =
-            layered ? resolve->planes[0].layered_eot : resolve->planes[0].eot;
+         da->resolve_eot = hk_render_view_eot_pbe(
+            dev, resolve, layered,
+            render->color_att[i].g17p_uncompressed_resolve_eot);
          aflags |= HK_DEV_ATT_HAS_RESOLVE |
                    (res_valid ? HK_DEV_ATT_RESOLVE_PBE_VALID : 0u);
          if (render->color_att[i].flags &
@@ -1752,12 +1770,14 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                     "native PBE table stride");
 
       const struct hk_native_pbe_descriptor target_pbe =
-         key->tib.layered ? target->planes[0].layered_eot
-                          : target->planes[0].eot;
+         hk_render_view_eot_pbe(
+            dev, target, key->tib.layered,
+            direct_resolve ? color_att[0].g17p_uncompressed_resolve_eot
+                           : color_att[0].g17p_uncompressed_eot);
       struct hk_native_pbe_descriptor target1_pbe = {0};
       if (dual_mrt_active) {
-         target1_pbe = key->tib.layered ? iview1->planes[0].layered_eot
-                                        : iview1->planes[0].eot;
+         target1_pbe = hk_render_view_eot_pbe(
+            dev, iview1, key->tib.layered, color_att[1].g17p_uncompressed_eot);
       }
       struct hk_native_pbe_descriptor pbe_arguments[4] = {target_pbe};
       /* The native resolve averages in linear space when its PBE requests
@@ -1773,7 +1793,9 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
       if (resolve_view) {
          /* Output 1 resolves the same imageblock. As for the direct resolve,
           * its PBE averages in linear space for an sRGB format. */
-         pbe_arguments[1] = resolve_view->planes[0].eot;
+         pbe_arguments[1] = hk_render_view_eot_pbe(
+            dev, resolve_view, false,
+            color_att[0].g17p_uncompressed_resolve_eot);
          if (util_format_is_srgb(key->tib.logical_format[0]) &&
              !(color_att[0].flags &
                VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR))
@@ -1791,7 +1813,8 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FORMAT_NOT_SUPPORTED);
                return (struct hk_bg_eot){0};
             }
-            pbe_arguments[rt] = view->planes[0].eot;
+            pbe_arguments[rt] = hk_render_view_eot_pbe(
+               dev, view, false, color_att[rt].g17p_uncompressed_eot);
          }
       }
       /* End-of-tile outputs: one per stored target, plus the resolve. */
@@ -2106,7 +2129,12 @@ hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd,
       cache_key.attachments[i].image_view = (uintptr_t)att->imageView;
       cache_key.attachments[i].load_op = att->loadOp;
       cache_key.attachments[i].store_op = att->storeOp;
-      cache_key.attachments[i].flags = vk_get_rendering_attachment_flags(att);
+      uint32_t att_flags = vk_get_rendering_attachment_flags(att);
+      if (cmd->state.gfx.render.color_att[i].g17p_uncompressed_eot)
+         att_flags |= BITFIELD_BIT(30);
+      if (cmd->state.gfx.render.color_att[i].g17p_uncompressed_resolve_eot)
+         att_flags |= BITFIELD_BIT(31);
+      cache_key.attachments[i].flags = att_flags;
       if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
          cache_key.attachments[i].clear = att->clearValue.color;
       if (att->resolveMode != VK_RESOLVE_MODE_NONE) {
@@ -2931,8 +2959,10 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
                            ? view->planes[0].layered_eot_pbe_valid
                            : view->planes[0].eot_pbe_valid))
             goto unsupported;
-         descriptors[i] = key->tib.layered ? view->planes[0].layered_eot
-                                            : view->planes[0].eot;
+         descriptors[i] = hk_render_view_eot_pbe(
+            dev, view, key->tib.layered,
+            resolving ? render->color_att[rt].g17p_uncompressed_resolve_eot
+                      : render->color_att[rt].g17p_uncompressed_eot);
          if (resolving && util_format_is_srgb(key->tib.logical_format[rt]) &&
              !(render->color_att[rt].flags &
                VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR))
@@ -3233,23 +3263,28 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
           !(key->tib.layered ? target->planes[0].layered_eot_pbe_valid
                             : target->planes[0].eot_pbe_valid))
          goto unsupported;
-      const struct hk_native_pbe_descriptor *descriptor = key->tib.layered
-         ? &target->planes[0].layered_eot : &target->planes[0].eot;
-      struct hk_native_pbe_descriptor descriptors[2] = {*descriptor};
+      const struct hk_native_pbe_descriptor target_desc =
+         hk_render_view_eot_pbe(
+            dev, target, key->tib.layered,
+            (final_resolve && !store_source)
+               ? render->color_att[logical].g17p_uncompressed_resolve_eot
+               : render->color_att[logical].g17p_uncompressed_eot);
+      struct hk_native_pbe_descriptor descriptors[2] = {target_desc};
       if (key->m5_store_and_resolve)
-         descriptors[1] = key->tib.layered ? resolve->planes[0].layered_eot
-                                            : resolve->planes[0].eot;
+         descriptors[1] = hk_render_view_eot_pbe(
+            dev, resolve, key->tib.layered,
+            render->color_att[logical].g17p_uncompressed_resolve_eot);
       if (final_resolve && util_format_is_srgb(key->tib.logical_format[0]) &&
           !(render->color_att[logical].flags &
             VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR))
          ((uint8_t *)&descriptors[key->m5_store_and_resolve ? 1 : 0])[15] |= 0x20;
       const unsigned descriptor_count = key->m5_store_and_resolve ? 2 : 1;
       uint64_t pbe = hk_g17p_bg_eot_upload(cmd, dc, descriptors,
-         descriptor_count * sizeof(*descriptor), 32);
+         descriptor_count * sizeof(descriptors[0]), 32);
       if (!pbe)
          return (struct hk_bg_eot){0};
       const uint64_t arguments[] = {
-         pbe, 0, key->tib.layered ? 0 : pbe + sizeof(*descriptor),
+         pbe, 0, key->tib.layered ? 0 : pbe + sizeof(descriptors[0]),
       };
       uint64_t table = hk_g17p_bg_eot_upload(cmd, dc, arguments,
          (key->m5_store_and_resolve ? 3 : 2) * sizeof(uint64_t), 16);
@@ -3433,15 +3468,18 @@ hk_build_agx2_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
             return (struct hk_bg_eot){0};
          }
 
-         const struct hk_native_pbe_descriptor *desc =
-            key->tib.layered ? &iview->planes[0].layered_eot
-                             : &iview->planes[0].eot;
+         const bool uncomp =
+            (key->resolve_mask & BITFIELD_BIT(rt))
+               ? render->color_att[rt].g17p_uncompressed_resolve_eot
+               : render->color_att[rt].g17p_uncompressed_eot;
+         const struct hk_native_pbe_descriptor desc =
+            hk_render_view_eot_pbe(dev, iview, key->tib.layered, uncomp);
 
          agx_usc_pack(&b, TEXTURE, cfg) {
             cfg.start = rt;
             cfg.count = 1;
             cfg.buffer = hk_g17p_bg_eot_upload(
-               cmd, dc, desc, hk_pbe_descriptor_size(descriptor_generation), 8);
+               cmd, dc, &desc, hk_pbe_descriptor_size(descriptor_generation), 8);
          }
 
          nr_tex = rt + 1;
@@ -4921,11 +4959,12 @@ hk_render_marks_g17p_storage_dirty(const struct hk_rendering_state *render)
       if (!att->iview || !att->iview->vk.image)
          continue;
       if ((att->store_op != VK_ATTACHMENT_STORE_OP_STORE && !suspending) ||
-          render->tilebuffer.spilled[i])
+          render->tilebuffer.spilled[i] || att->g17p_uncompressed_eot)
          continue;
       const struct hk_image *img =
          container_of(att->iview->vk.image, struct hk_image, vk);
-      if (img->g17p_storage_decomp)
+      if (img->g17p_storage_decomp &&
+          p_atomic_read(&img->g17p_storage_view_created) != 0)
          return true;
    }
    return false;
@@ -5672,6 +5711,20 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
                VK_FROM_HANDLE(hk_image_view, res_iview, att->resolveImageView);
                render->color_att[i].resolve_mode = att->resolveMode;
                render->color_att[i].resolve_iview = res_iview;
+               render->color_att[i].g17p_uncompressed_resolve_eot = false;
+               if (dev->g17p_storage_decomp.enabled && res_iview &&
+                   res_iview->vk.image) {
+                  struct hk_image *res_img =
+                     container_of(res_iview->vk.image, struct hk_image, vk);
+                  if (res_img->g17p_storage_decomp) {
+                     const uint32_t layers =
+                        MIN2(render->cr.layers, res_iview->vk.layer_count);
+                     render->color_att[i].g17p_uncompressed_resolve_eot =
+                        hk_g17p_storage_should_write_uncompressed(
+                           cmd, res_img, res_iview->vk.base_mip_level, 1,
+                           res_iview->vk.base_array_layer, layers);
+                  }
+               }
             }
          } else {
             /* Inactive resident attachment: preserve Pass 1's store op in EOT. */
@@ -6796,6 +6849,34 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                          &pRenderingInfo->pColorAttachments[i]);
       if (render->color_att[i].iview)
          render->active_color_mask |= BITFIELD_BIT(i);
+      if (dev->g17p_storage_decomp.enabled) {
+         if (render->color_att[i].iview &&
+             render->color_att[i].iview->vk.image) {
+            const struct hk_image_view *v = render->color_att[i].iview;
+            struct hk_image *img =
+               container_of(v->vk.image, struct hk_image, vk);
+            if (img->g17p_storage_decomp) {
+               const uint32_t layers = MIN2(layer_count, v->vk.layer_count);
+               render->color_att[i].g17p_uncompressed_eot =
+                  hk_g17p_storage_should_write_uncompressed(
+                     cmd, img, v->vk.base_mip_level, 1,
+                     v->vk.base_array_layer, layers);
+            }
+         }
+         if (render->color_att[i].resolve_iview &&
+             render->color_att[i].resolve_iview->vk.image) {
+            const struct hk_image_view *v = render->color_att[i].resolve_iview;
+            struct hk_image *img =
+               container_of(v->vk.image, struct hk_image, vk);
+            if (img->g17p_storage_decomp) {
+               const uint32_t layers = MIN2(layer_count, v->vk.layer_count);
+               render->color_att[i].g17p_uncompressed_resolve_eot =
+                  hk_g17p_storage_should_write_uncompressed(
+                     cmd, img, v->vk.base_mip_level, 1,
+                     v->vk.base_array_layer, layers);
+            }
+         }
+      }
    }
 
    hk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment);
@@ -6825,7 +6906,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             continue;
          const struct hk_image *image =
             container_of(view->vk.image, struct hk_image, vk);
-         if (image->planes[view->planes[0].image_plane].layout.compressed)
+         if (image->planes[view->planes[0].image_plane].layout.compressed &&
+             !render->color_att[i].g17p_uncompressed_eot)
             render->cr.color_compressed_mask |= BITFIELD_BIT(i);
       }
    }
@@ -8481,8 +8563,13 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
        (!dst_image->planes[0].addr || !dst_image->planes[0].layout.size_B))
       return false;
 
+   const bool dst_uncomp =
+      dst_image->g17p_storage_decomp &&
+      hk_g17p_storage_should_write_uncompressed(cmd, dst_image, dst_level, 1,
+                                                dst_layer, 1);
    struct hk_native_pbe_descriptor dst_pbe;
-   if (!hk_image_pack_eot_pbe(dev, dst_image, dst_level, dst_layer, &dst_pbe))
+   if (!hk_image_pack_eot_pbe_ex(dev, dst_image, dst_level, dst_layer,
+                                 dst_uncomp, &dst_pbe))
       return false;
 
    struct hk_bg_eot eot =
@@ -8509,7 +8596,7 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
 
    hk_sync_fold_resolve(cmd, cs, dst_image, dst_level, dst_layer,
                         region->extent.width, region->extent.height);
-   if (dst_image->g17p_storage_decomp) {
+   if (dst_image->g17p_storage_decomp && !dst_uncomp) {
       hk_g17p_storage_cmd_mark_dirty(cmd, dst_image, dst_level, 1,
                                      dst_layer, 1);
    }
@@ -22104,7 +22191,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                 (fast->linked_fs && fast->linked_fs->g16_host.n_out) ||
                 (dev->g17p_storage_decomp.enabled &&
                  gfx->shaders_use_storage_images &&
-                 cmd->g17p_storage.dirty.size != 0)))
+                 (cmd->g17p_storage.dormant_untracked ||
+                  hk_g17p_storage_cmd_has_pending_dirty(cmd)))))
       return false;
 
    struct hk_cs *cs = cmd->current_cs.gfx;

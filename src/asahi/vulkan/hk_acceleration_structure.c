@@ -4465,6 +4465,7 @@ hk_host_as_init(struct hk_device *dev)
       return result;
    dev->host_as.queue = container_of(
       list_last_entry(&dev->vk.queues, struct vk_queue, link), struct hk_queue, vk);
+   hk_g17p_storage_queue_mark_internal(dev, dev->host_as.queue);
 
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,

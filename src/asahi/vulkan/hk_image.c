@@ -2044,7 +2044,7 @@ static void
 hk_image_finish(struct hk_device *dev, struct hk_image *image,
                 const VkAllocationCallbacks *pAllocator)
 {
-   if (image->g17p_storage_decomp)
+   if (image->g17p_storage_decomp || image->g17p_storage_mem_bind_tracked)
       hk_g17p_storage_dev_forget_image(dev, image);
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -2592,6 +2592,17 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
                hk_device_memory_note_binding(
                   mem, p->bo_offset_B, p->bo_offset_B + p->layout.size_B,
                   false);
+            }
+         }
+      }
+
+      if (dev->g17p_storage_decomp.enabled) {
+         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+            const struct hk_image_plane *p = &image->planes[plane];
+            if (p->mem == mem && p->layout.size_B) {
+               hk_g17p_storage_note_image_bind(
+                  dev, mem, image, p->bo_offset_B,
+                  p->bo_offset_B + p->layout.size_B);
             }
          }
       }

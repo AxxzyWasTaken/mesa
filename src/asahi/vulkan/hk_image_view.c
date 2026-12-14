@@ -19,6 +19,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
 
@@ -560,7 +561,8 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
 static bool
 pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          enum hk_desc_usage usage, struct hk_native_pbe_descriptor *out,
-         uint64_t *atomic_sw_out, uint32_t *store_window_out)
+         uint64_t *atomic_sw_out, uint32_t *store_window_out,
+         bool force_uncompressed)
 {
    if (store_window_out)
       memset(store_window_out, 0, HK_M5_STORE_WINDOW_SIZE);
@@ -841,7 +843,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
 
       if (layout->compressed && usage != HK_DESC_USAGE_EMRT &&
-          !g17p_storage_uncompressed) {
+          !g17p_storage_uncompressed && !force_uncompressed) {
          cfg.compressed = true;
          cfg.extended = true;
 
@@ -932,9 +934,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
 }
 
 bool
-hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
-                      uint32_t mip_level, uint32_t base_layer,
-                      struct hk_native_pbe_descriptor *out)
+hk_image_pack_eot_pbe_ex(struct hk_device *dev, struct hk_image *image,
+                         uint32_t mip_level, uint32_t base_layer,
+                         bool force_uncompressed,
+                         struct hk_native_pbe_descriptor *out)
 {
    if (image->plane_count != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
        mip_level >= image->vk.mip_levels ||
@@ -956,7 +959,28 @@ hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
          [0] = { .image_plane = 0 },
       },
    };
-   return pack_pbe(dev, &view, 0, HK_DESC_USAGE_BG_EOT, out, NULL, NULL);
+   return pack_pbe(dev, &view, 0, HK_DESC_USAGE_BG_EOT, out, NULL, NULL,
+                   force_uncompressed);
+}
+
+bool
+hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
+                      uint32_t mip_level, uint32_t base_layer,
+                      struct hk_native_pbe_descriptor *out)
+{
+   return hk_image_pack_eot_pbe_ex(dev, image, mip_level, base_layer, false,
+                                   out);
+}
+
+bool
+hk_image_view_pack_uncompressed_eot_pbe(struct hk_device *dev,
+                                        const struct hk_image_view *view,
+                                        unsigned view_plane, bool layered,
+                                        struct hk_native_pbe_descriptor *out)
+{
+   return pack_pbe(dev, (struct hk_image_view *)view, view_plane,
+                   layered ? HK_DESC_USAGE_LAYERED_BG_EOT : HK_DESC_USAGE_BG_EOT,
+                   out, NULL, NULL, true);
 }
 
 /* Put a view texture in the device heap: at the captured index when the view
@@ -1259,22 +1283,22 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
          if (color_att_only) {
             view->planes[p].eot_pbe_valid =
                pack_pbe(dev, view, p, HK_DESC_USAGE_BG_EOT,
-                        &view->planes[p].eot, NULL, NULL);
+                        &view->planes[p].eot, NULL, NULL, false);
             view->planes[p].layered_eot_pbe_valid =
                pack_pbe(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
-                        &view->planes[p].layered_eot, NULL, NULL);
+                        &view->planes[p].layered_eot, NULL, NULL, false);
          } else {
             view->planes[p].storage_pbe_valid = pack_pbe(
                dev, view, p, HK_DESC_USAGE_STORAGE, &view->planes[p].storage,
                &view->planes[p].storage_atomic_sw,
-               view->planes[p].storage_window);
+               view->planes[p].storage_window, false);
             if (!storage_only) {
                view->planes[p].eot_pbe_valid =
                   pack_pbe(dev, view, p, HK_DESC_USAGE_BG_EOT,
-                           &view->planes[p].eot, NULL, NULL);
+                           &view->planes[p].eot, NULL, NULL, false);
                view->planes[p].emrt_pbe_valid = pack_pbe(
                   dev, view, p, HK_DESC_USAGE_EMRT, &view->planes[p].emrt_pbe,
-                  &view->planes[p].emrt_atomic_sw, NULL);
+                  &view->planes[p].emrt_atomic_sw, NULL, false);
                if (agx_chip_agx3_path(dev->dev.chip) &&
                    (view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
                    view->planes[p].emrt_pbe_valid) {
@@ -1293,7 +1317,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                }
                view->planes[p].layered_eot_pbe_valid =
                   pack_pbe(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
-                           &view->planes[p].layered_eot, NULL, NULL);
+                           &view->planes[p].layered_eot, NULL, NULL, false);
             }
          }
       }
@@ -1368,7 +1392,13 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
    /* Compressed data only decodes through its own channel layout. Only a
     * mutable image created without a format list under the
     * hk_mutable_format_srgb_pair application option can reach this. */
-   const struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+   struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+   if (image->g17p_storage_decomp &&
+       !(view->vk.create_flags &
+         VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+       (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+      hk_g17p_storage_note_storage_view(dev, image);
+   }
    if (view->plane_count == 1 && view->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
        !ail_is_view_compatible(
           &image->planes[view->planes[0].image_plane].layout,
