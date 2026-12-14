@@ -687,6 +687,116 @@ test_timestamp_only_cb_intervening_pack(struct hk_device *dev)
       active_queue = NULL;
    }
 
+   /* 4. Absorbed timestamp-only CB carrying CDM tail barriers (COMPUTE->COMPUTE
+    *    and COMPUTE->VERTEX image barrier with bloom) between members with
+    *    hoisted pre_cs must resolve those CDM requirements against last_cdm so
+    *    pre2 waits on pre0 and queue->sync.tail_cdm_img_bloom is preserved for
+    *    later submissions. */
+   dev->ts_alias_pack_enabled = true;
+   {
+      const uint64_t img_bloom = UINT64_C(0x10400020);
+      struct hk_cmd_buffer *cb0 = new_cb(dev);
+      struct hk_cs *pre0 = talloc(sizeof(*pre0));
+      pre0->cmd = cb0;
+      pre0->type = HK_CS_CDM;
+      pre0->stats.cmds = 1;
+      pre0->stats.calls = 1;
+      pre0->sync.kind = HK_SYNC_COMPUTE;
+      pre0->sync.seq = 1;
+      list_addtail(&pre0->node, &cb0->control_streams);
+      cb0->sync.last[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] = pre0;
+      cb0->sync.last_any[HK_SYNC_CDM] = pre0;
+      add_vdm(cb0, dev->dev.chip, 12, NULL, true);
+      cb0->render_pack.head = true;
+      cb0->render_pack.tail = true;
+      cb0->render_pack.head_dep = HK_M5_MERGE_DEP_LOCAL;
+      cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.head_pass);
+      init_pass(&cb0->render_pack.tail_pass);
+
+      struct hk_cmd_buffer *cb1 =
+         make_ts_only_cb(dev, &pool_bo, ts_mem, 7, 8, false);
+      cb1->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM].prior =
+         HK_SYNC_COMPUTE;
+      cb1->sync.req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_CDM].prior =
+         HK_SYNC_COMPUTE;
+      cb1->sync.cdm_img_bloom = img_bloom;
+
+      struct hk_cmd_buffer *cb2 = new_cb(dev);
+      struct hk_cs *pre2 = talloc(sizeof(*pre2));
+      pre2->cmd = cb2;
+      pre2->type = HK_CS_CDM;
+      pre2->stats.cmds = 1;
+      pre2->stats.calls = 1;
+      pre2->sync.kind = HK_SYNC_COMPUTE;
+      pre2->sync.seq = 1;
+      list_addtail(&pre2->node, &cb2->control_streams);
+      cb2->sync.last[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] = pre2;
+      cb2->sync.last_any[HK_SYNC_CDM] = pre2;
+      add_vdm(cb2, dev->dev.chip, 15, NULL, true);
+      cb2->render_pack.head = true;
+      cb2->render_pack.tail = true;
+      cb2->render_pack.head_dep = HK_M5_MERGE_DEP_LOCAL;
+      cb2->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb2->render_pack.head_pass);
+      init_pass(&cb2->render_pack.tail_pass);
+
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk, &cb2->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 3,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      active_queue = &q;
+      assert(hk_render_pack_runs(dev, &q, &submit, &eff));
+      assert(eff.command_buffer_count == 1);
+
+      struct hk_cmd_buffer *pkt =
+         container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+      assert(list_length(&pkt->control_streams) == 3);
+      struct hk_cs *p_streams[3];
+      unsigned si = 0;
+      list_for_each_entry(struct hk_cs, cs, &pkt->control_streams, node)
+         p_streams[si++] = cs;
+      assert(p_streams[0]->type == HK_CS_CDM);
+      assert(p_streams[1]->type == HK_CS_CDM);
+      assert(p_streams[2]->type == HK_CS_VDM);
+
+      /* pre2 must wait on pre0, and pkt must carry CDM tail cuts + bloom. */
+      assert(p_streams[1]->sync.dep[HK_SYNC_CDM].cut == p_streams[0]);
+      assert(pkt->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM].cut ==
+             p_streams[0]);
+      assert(pkt->sync.req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_CDM].cut ==
+             p_streams[0]);
+      assert(pkt->sync.cdm_img_bloom == img_bloom);
+
+      /* Resolve pkt and a follow-up vertex-image render on a queue with
+       * exact_prior: tail_cdm_img_bloom must stay intact and CB3's tiling
+       * wait must point at pre0. */
+      struct hk_queue q_sync = {0};
+      q_sync.sync.exact_prior = true;
+      struct hk_cmd_buffer *sub1[1] = {pkt};
+      assert(hk_sync_resolve_submit(&q_sync, sub1, 1, false, false, 0, NULL));
+      assert(p_streams[1]->sync.resolved.barrier[HK_SYNC_CDM] ==
+             p_streams[0]->sync.resolved.index);
+      assert(q_sync.sync.tail[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_CDM] ==
+             p_streams[0]->sync.resolved.index);
+      assert(q_sync.sync.tail_cdm_img_bloom == img_bloom);
+
+      struct hk_cmd_buffer *cb3 = new_cb(dev);
+      struct hk_cs *vdm3 = add_vdm(cb3, dev->dev.chip, 4, NULL, false);
+      vdm3->sync.vtx_images = true;
+      vdm3->sync.vtx_img_bloom = img_bloom;
+      struct hk_cmd_buffer *sub2[1] = {cb3};
+      assert(hk_sync_resolve_submit(&q_sync, sub2, 1, false, false, 0, NULL));
+      assert(vdm3->sync.resolved.prior_ta[HK_SYNC_CDM] ==
+             p_streams[0]->sync.resolved.index);
+
+      cleanup_queue_rpack(&q);
+      active_queue = NULL;
+   }
+
    dev->dev.params.features = saved_features;
    dev->ts_alias_pack_enabled = saved_alias_pack;
 }

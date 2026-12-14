@@ -4184,8 +4184,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
     * first scope, attach req directly to tail->timestamp.end_aliases[] so the
     * queue's host worker fans out the exact completion timestamp with zero
     * extra empty CDM kicks and while keeping pass-merge / render-pack open. */
-   if (tail && tail != cmd->current_cs.cs && tail->timestamp.end.handle &&
-       !tail->timestamp.end.event &&
+   if (tail && tail != cmd->current_cs.cs && !st->stamp_copy_count &&
+       tail->timestamp.end.handle && !tail->timestamp.end.event &&
        stamps_host_alias_enabled(hk_cmd_buffer_device(cmd)) &&
        hk_timestamp_req_host_aliasable(&tail->timestamp.end) &&
        hk_timestamp_req_host_aliasable(&req) &&

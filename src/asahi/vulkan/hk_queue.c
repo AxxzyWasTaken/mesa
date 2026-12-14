@@ -2658,9 +2658,9 @@ hk_host_ts_alias_execute(const struct hk_host_ts_alias_op *ops,
          (const uint64_t *)((const uint8_t *)op->src_map + op->src_offset_B);
       uint64_t *dst =
          (uint64_t *)((uint8_t *)op->dst_map + op->dst_offset_B);
-      const uint64_t val = __atomic_load_n(src, __ATOMIC_RELAXED);
+      const uint64_t val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
       if (val != LIBAGX_QUERY_UNAVAILABLE)
-         __atomic_store_n(dst, val, __ATOMIC_RELAXED);
+         __atomic_store_n(dst, val, __ATOMIC_RELEASE);
    }
    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
@@ -2685,7 +2685,7 @@ hk_host_qcopy_execute_ops(struct hk_device *dev,
       for (uint32_t q = 0; q < op->query_count; ++q) {
          const uint64_t *src =
             (const uint64_t *)(src_base + (size_t)q * op->pool_stride);
-         uint64_t val = __atomic_load_n(src, __ATOMIC_RELAXED);
+         uint64_t val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
          bool avail = (val != LIBAGX_QUERY_UNAVAILABLE);
 
          if (unlikely(!avail && wait && dev)) {
@@ -4852,6 +4852,7 @@ hk_queue_materialize_ts_aliases(
       }
 
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         struct hk_cs *extra_cdm = NULL;
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             if (mat_cb->sync.last[k][sq]) {
                mat_cb->sync.last[k][sq] = hk_ts_mat_remap_cs(
@@ -4860,13 +4861,15 @@ hk_queue_materialize_ts_aliases(
             if (mat_cb->sync.req[k][sq].cut) {
                struct hk_cs *car = hk_ts_mat_last_carrier_up_to(
                   mat_cb->sync.req[k][sq].cut, old_map, car_prefix, cb_streams);
+               if (car)
+                  extra_cdm = hk_sync_later(extra_cdm, car);
                mat_cb->sync.req[k][sq].cut = hk_ts_mat_remap_cs(
                   mat_cb->sync.req[k][sq].cut, old_map, new_map, cb_streams);
-               if (car) {
-                  mat_cb->sync.req[k][HK_SYNC_CDM].cut = hk_sync_later(
-                     mat_cb->sync.req[k][HK_SYNC_CDM].cut, car);
-               }
             }
+         }
+         if (extra_cdm) {
+            mat_cb->sync.req[k][HK_SYNC_CDM].cut = hk_sync_later(
+               mat_cb->sync.req[k][HK_SYNC_CDM].cut, extra_cdm);
          }
       }
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -12949,6 +12952,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                if (!ok)
                   break;
             }
+            if (n_pre || n_post) {
+               hk_render_pack_add_cdm_tail(&p->cmd, source, NULL, NULL, NULL,
+                                           NULL, last_cdm);
+            }
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
                   carried_req[k][sq] |= source->sync.req[k][sq].prior;
@@ -13312,6 +13319,7 @@ hk_pack_cache_entry_fini(struct hk_device *dev, struct hk_pack_cache_entry *e)
       util_dynarray_fini(&e->packets[i].cs.compute_resources);
       util_dynarray_fini(&e->packets[i].cs.query_access_ranges);
       util_dynarray_fini(&e->packets[i].cs.qcopy_dst_writes);
+      util_dynarray_fini(&e->packets[i].cs.timestamp_end_aliases);
    }
    for (unsigned i = 0; i < e->extra_bo_count; ++i) {
       struct agx_bo *bo = e->extra_bos[i];
@@ -13426,16 +13434,23 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
       packets[p].cs.cmd = &packets[p].cmd;
       hk_pack_relocate_sync(&packets[p].cmd, &packets[p].cs,
                             &runs->packets[p].cs);
+      util_dynarray_init(&packets[p].cs.compute_resources, NULL);
+      util_dynarray_init(&packets[p].cs.query_access_ranges, NULL);
+      util_dynarray_init(&packets[p].cs.qcopy_dst_writes, NULL);
+      util_dynarray_init(&packets[p].cs.timestamp_end_aliases, NULL);
       if (!hk_pack_clone_dynarray(&packets[p].cs.compute_resources,
                                   &runs->packets[p].cs.compute_resources) ||
           !hk_pack_clone_dynarray(&packets[p].cs.query_access_ranges,
                                   &runs->packets[p].cs.query_access_ranges) ||
           !hk_pack_clone_dynarray(&packets[p].cs.qcopy_dst_writes,
-                                  &runs->packets[p].cs.qcopy_dst_writes)) {
+                                  &runs->packets[p].cs.qcopy_dst_writes) ||
+          !hk_pack_clone_dynarray(&packets[p].cs.timestamp_end_aliases,
+                                  &runs->packets[p].cs.timestamp_end_aliases)) {
          for (unsigned j = 0; j <= p; ++j) {
             util_dynarray_fini(&packets[j].cs.compute_resources);
             util_dynarray_fini(&packets[j].cs.query_access_ranges);
             util_dynarray_fini(&packets[j].cs.qcopy_dst_writes);
+            util_dynarray_fini(&packets[j].cs.timestamp_end_aliases);
          }
          free(meta_slab);
          free(packets);

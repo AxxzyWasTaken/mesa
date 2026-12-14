@@ -3398,7 +3398,7 @@ make_ts_only_cb(uint32_t handle, uint32_t offset_B, bool with_alias)
          .handle = handle,
          .offset_B = offset_B + 8,
       };
-      assert(hk_cs_end_alias_add(s, al));
+      T("ts-only cb: add end alias", hk_cs_end_alias_add(s, al));
    }
    return c;
 }
