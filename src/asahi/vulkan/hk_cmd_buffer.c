@@ -898,6 +898,13 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
                hk_m5_compute_resources(p->cs, p->m5_scratch_B, 0,
                                        p->m5_shared_B, p->m5_threads);
             }
+            if (p->m5_vertex_tps)
+               p->cs->m5_vertex_tps = true;
+            if (p->has_m5_render_res) {
+               hk_m5_note_render_stage_resource(
+                  dev, p->cs, p->hw_stage == MESA_SHADER_FRAGMENT,
+                  p->m5_render_primary_B, p->m5_render_secondary_B);
+            }
          }
       }
       __sync_synchronize();
@@ -8094,24 +8101,35 @@ hk_agx3_upload_graphics_program(struct hk_cmd_buffer *cmd,
    if (likely(!s->info.agx3_gen1_fragment_rq &&
               hk_g17p_launch_matches(dev, cmd, stage, slot, s, linked, flags,
                                      hw_vs))) {
-      const uint64_t root =
+      const bool use_fs_root =
          stage && (launch->root_dirty_deps || launch->root_sets_only) &&
-               agx_chip_native_or_m5(dev->dev.chip)
-            ? hk_agx3_fragment_root(cmd, s)
-            : agfx->root;
+         agx_chip_native_or_m5(dev->dev.chip);
+      const uint64_t root =
+         use_fs_root ? hk_agx3_fragment_root(cmd, s) : agfx->root;
       const uint64_t published =
          hk_g17p_launch_replay(cmd, launch, linked, cached, root);
-      if (likely(published))
+      if (likely(published)) {
+         if (stage) {
+            if (!use_fs_root)
+               hk_gfx_invalidate_fs_root(agfx);
+            hk_gfx_note_lazy_fs_root(agfx, use_fs_root);
+         }
          return published;
+      }
       if (vk_command_buffer_has_error(&cmd->vk))
          return 0;
    }
 
-   const uint64_t root =
+   const bool use_fs_root =
       stage && !s->info.agx3_gen1_fragment_rq &&
-            agx_chip_native_or_m5(dev->dev.chip)
-         ? hk_agx3_fragment_root(cmd, s)
-         : agfx->root;
+      agx_chip_native_or_m5(dev->dev.chip);
+   const uint64_t root =
+      use_fs_root ? hk_agx3_fragment_root(cmd, s) : agfx->root;
+   if (stage) {
+      if (!use_fs_root)
+         hk_gfx_invalidate_fs_root(agfx);
+      hk_gfx_note_lazy_fs_root(agfx, use_fs_root);
+   }
    return hk_agx3_upload_graphics_program_slow(cmd, dev, s, linked, cached,
                                                stage, slot, root, hw_vs, flags);
 }
@@ -8168,8 +8186,7 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       const bool vs_late_lazy =
          vs_api && vs_api->late_desc_lazy_twin &&
          (vs_api->border_source || vs_api->min_lod_source);
-      const struct hk_api_shader *fs_api =
-         gfx->fbl_fs ?: gfx->mesh_fs ?: gfx->shaders[MESA_SHADER_FRAGMENT];
+      const struct hk_api_shader *fs_api = hk_bound_fs_obj(gfx);
       const bool fs_late_lazy =
          !cmd->in_meta && fs_api && fs_api->late_desc_lazy_twin &&
          (fs_api->border_source || fs_api->min_lod_source);
@@ -8260,14 +8277,19 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
    if (fs_need_update) {
       gfx->lazy_fs_blend_cpu = NULL;
       if (likely(launches_match)) {
+         const bool use_fs_root =
+            !sets_slice_va &&
+            (fs_launch->root_dirty_deps || fs_launch->root_sets_only);
          const uint64_t fs_root =
-            (!sets_slice_va && (fs_launch->root_dirty_deps ||
-                                fs_launch->root_sets_only))
-               ? hk_agx3_fragment_root(cmd, fs)
-               : gfx->root;
+            use_fs_root ? hk_agx3_fragment_root(cmd, fs) : gfx->root;
          fs_prog = hk_g17p_launch_replay_ex(cmd, fs_launch, fast->linked_fs,
                                             &gfx->g17p_ioto[1], fs_root,
                                             sets_slice_va);
+         if (likely(fs_prog)) {
+            if (!use_fs_root)
+               hk_gfx_invalidate_fs_root(gfx);
+            hk_gfx_note_lazy_fs_root(gfx, use_fs_root);
+         }
       } else {
          fs_prog = 0;
       }
@@ -8355,6 +8377,16 @@ hk_agx3_try_push_only_vs_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
 
    const uint8_t dirty_mask = desc->root_change.dirty_mask;
+   const struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   const bool vs_late_lazy =
+      !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
+      !gfx->shaders[MESA_SHADER_GEOMETRY] && !gfx->shaders[MESA_SHADER_MESH] &&
+      vs_api && vs_api->late_desc_lazy_twin &&
+      (vs_api->border_source || vs_api->min_lod_source);
+   if (vs_late_lazy &&
+       (dirty_mask & ~(HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_VB_BASE |
+                       HK_ROOT_DIRTY_VB_CLAMP)))
+      return 0;
    const unsigned count = launch->count;
    uint32_t vb_base_B = 0;
    uint32_t vb_clamp_B = 0;
@@ -8594,8 +8626,11 @@ hk_agx3_try_blend_const_only_fs_program(struct hk_cmd_buffer *cmd,
       if (published)
          launch->bypass_loader = gfx->g17p_ioto[1].loader;
    }
-   if (published)
+   if (published) {
       gfx->lazy_fs_blend_cpu = blend_up.cpu;
+      hk_gfx_invalidate_fs_root(gfx);
+      hk_gfx_note_lazy_fs_root(gfx, false);
+   }
    return published;
 }
 

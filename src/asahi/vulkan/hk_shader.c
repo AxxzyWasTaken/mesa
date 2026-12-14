@@ -20799,7 +20799,11 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          }
       }
    }
-   if (result == VK_SUCCESS && twin_kind != HK_TWIN_MIN_LOD &&
+   const bool is_emulation_twin =
+      !mesh_fs && (src == obj->border_source || src == obj->min_lod_source ||
+                   src == obj->sparse_bda_source);
+   if (result == VK_SUCCESS && is_emulation_twin &&
+       twin_kind != HK_TWIN_MIN_LOD &&
        twin_kind != HK_TWIN_SPARSE_BDA && obj->min_lod_source &&
        !shader->min_lod_source) {
       shader->min_lod_source = hk_border_source_clone(obj->min_lod_source);
@@ -20821,7 +20825,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          shader->sparse_bda_deferred_min_lod = true;
       }
    }
-   if (result == VK_SUCCESS && obj->late_desc_lazy_twin &&
+   if (result == VK_SUCCESS && is_emulation_twin && obj->late_desc_lazy_twin &&
        (shader->border_source || shader->min_lod_source)) {
       shader->late_desc_lazy_twin = true;
       shader->lazy_twin_ref = hk_lazy_twin_ref_create(shader);
@@ -21165,6 +21169,13 @@ hk_sparse_bda_twin(struct hk_device *dev, struct hk_api_shader *obj)
 struct hk_api_shader *
 hk_fbl_twin(struct hk_device *dev, struct hk_api_shader *obj)
 {
+   if (obj->late_desc_lazy_twin && (obj->border_source || obj->min_lod_source)) {
+      struct hk_api_shader *full = hk_resolve_emulation_twin(dev, obj, true);
+      if (!full)
+         return NULL;
+      if (full->fbl_source)
+         obj = full;
+   }
    return hk_source_twin(dev, obj, obj->fbl_source, HK_TWIN_BORDER);
 }
 
@@ -21189,6 +21200,16 @@ VkResult
 hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
                 const struct hk_shader *mesh, struct hk_api_shader **out)
 {
+   if (obj->late_desc_lazy_twin && (obj->border_source || obj->min_lod_source)) {
+      struct hk_api_shader *full = hk_resolve_emulation_twin(dev, obj, true);
+      if (!full) {
+         *out = NULL;
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      if (full->mesh_source)
+         obj = full;
+   }
+
    struct hk_border_source *src = obj->mesh_source;
    const uint8_t *comps = mesh->g17p_mesh_primitive_comps;
    VkResult result = VK_SUCCESS;

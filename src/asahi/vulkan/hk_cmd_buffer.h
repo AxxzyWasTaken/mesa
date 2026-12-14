@@ -1984,6 +1984,9 @@ struct hk_graphics_state {
       bool active;
    } lazy_vs_bypass;
    const void *lazy_fs_blend_cpu;
+   uint64_t lazy_fs_root_gpu;
+   const struct hk_root_descriptor_table *lazy_fs_root_cpu;
+   uint32_t lazy_fs_root_size;
 
    bool generate_primitive_id;
 
@@ -2163,6 +2166,32 @@ hk_agx3_fragment_root_select(struct hk_graphics_state *gfx, uint8_t root_reads,
    gfx->fs_root_size = gfx->root_size;
    gfx->fs_root_cpu_cached = gfx->root_cpu_cached;
    return gfx->root;
+}
+
+static inline void
+hk_gfx_note_lazy_fs_root(struct hk_graphics_state *gfx, bool used_fs_root)
+{
+   if (used_fs_root && gfx->fs_root) {
+      gfx->lazy_fs_root_gpu = gfx->fs_root;
+      gfx->lazy_fs_root_cpu = gfx->fs_root_cpu;
+      gfx->lazy_fs_root_size = gfx->fs_root_size;
+   } else {
+      gfx->lazy_fs_root_gpu = gfx->root;
+      gfx->lazy_fs_root_cpu = gfx->root_cpu;
+      gfx->lazy_fs_root_size = gfx->root_size;
+   }
+}
+
+static inline void
+hk_gfx_invalidate_fs_root(struct hk_graphics_state *gfx)
+{
+   gfx->fs_root = 0;
+   gfx->fs_root_cpu = NULL;
+   gfx->fs_root_size = 0;
+   gfx->fs_root_checked_root = 0;
+   gfx->fs_root_checked_push_match = false;
+   gfx->fs_root_fragment_snapshot_cpu = NULL;
+   gfx->fs_root_cpu_cached = false;
 }
 
 struct hk_compute_state {
@@ -4718,7 +4747,6 @@ struct hk_lazy_twin_site {
          bool split_local;
          bool in_threads;
          bool g15_hal200_launch;
-         bool ordering_memory_scope;
       } comp;
       struct {
          struct hk_fast_link_key_vs link_key;
@@ -4787,6 +4815,10 @@ struct hk_lazy_twin_staged_patch {
    uint32_t m5_scratch_B;
    uint32_t m5_shared_B;
    uint32_t m5_threads;
+   bool has_m5_render_res;
+   bool m5_vertex_tps;
+   uint32_t m5_render_primary_B;
+   uint32_t m5_render_secondary_B;
 };
 
 struct agx_ptr hk_lazy_twin_patch_alloc_bytes(
@@ -4857,6 +4889,24 @@ bool hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
 void hk_m5_compute_resources(struct hk_cs *cs, uint32_t scratch_B,
                              uint32_t secondary_B, uint32_t shared_B,
                              uint32_t threads);
+void hk_m5_note_render_stage_resource(const struct hk_device *dev,
+                                      struct hk_cs *cs, bool fragment,
+                                      uint32_t primary_B,
+                                      uint32_t secondary_B);
+void hk_cmd_note_fs_lazy_twin_site(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+   enum hk_lazy_twin_site_kind kind, void *record,
+   const struct agx_ppp_hal200_fragment_fields *hal200_fields);
+struct hk_robust_index_batch;
+uint32_t hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
+                                     const struct agx_draw *template_draw,
+                                     uint64_t buffer, uint32_t stride,
+                                     uint32_t start, uint32_t draw_count,
+                                     struct hk_robust_index_batch *batch);
+bool hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
+                               uint64_t count_addr, uint32_t max_draw_count,
+                               uint32_t stride, bool indexed,
+                               bool require_coalesce);
 size_t hk_agx2_vs_usc_max_size(const struct hk_shader *s);
 size_t hk_agx2_pack_vs_usc_into(uint8_t *dst, size_t dst_size,
                                 const struct hk_shader *s,
