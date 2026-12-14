@@ -20,8 +20,10 @@
 #include "agx_device.h"
 #include "asahi/lib/agx_device_aurora.h"
 #include "agx_pack.h"
+#include "asahi/compiler/agx3_compute_program.h"
 #include "asahi/genxml/agx3_cmdstream.h"
 #include "agx_vdm_hal200_bind_tail_core.h"
+#include "libagx_shaders.h"
 #include "decode.h"
 #include "hk_cmd_buffer.h"
 #include "hk_agx3_ioto_program_core.h"
@@ -685,6 +687,40 @@ hk_render_has_color_attachments(const struct hk_cs *cs)
    return false;
 }
 
+void
+hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
+                        struct drm_asahi_cmd_render *c)
+{
+   /* On M5 (G17S), Metal sets ZLS_CONTROL bit 0 (0x00080045 for D32F,
+    * 0x04080045 for D16 in isolated macOS-HV render.shadow trace t4) on
+    * single-sample depth-only passes with no colour or stencil attachments
+    * (tib=0B). Setting bit 0 on colour-attached passes suppresses colour
+    * output, and trace t4 only covered depth-only passes without stencil, so
+    * restrict it to colour-free, stencil-free single-sample depth passes
+    * without shader memory writes. */
+   if (!agx_chip_has_cap(dev->chip, AGX_CAP_ZLS_DEPTH_ONLY) ||
+       c->samples != 1 || !cs->cr.depth.buffer || cs->cr.stencil.buffer ||
+       cs->m5_shader_writes_memory || hk_render_has_color_attachments(cs))
+      return;
+
+   /* Older G16 kernels reject bit 0 even for eligible passes. */
+   if (dev->chip == AGX_CHIP_G16G &&
+       !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
+      return;
+
+   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on G16G and G17P. */
+   if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
+      return;
+
+   agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
+   if (zls.z_load || zls.z_store) {
+      zls.unknown_0 = true;
+      agx_pack(&c->zls_ctrl, ZLS_CONTROL, cfg) {
+         cfg = zls;
+      }
+   }
+}
+
 static void
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
                        struct drm_asahi_cmd_render *c)
@@ -804,30 +840,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    /* Can be 0 for attachmentless rendering with no draws */
    c->samples = MAX2(cs->tib.nr_samples, 1);
 
-   /* On M5 (G17S), Metal sets ZLS_CONTROL bit 0 (0x00080045 for D32F,
-    * 0x04080045 for D16 in isolated macOS-HV render.shadow trace t4) on
-    * single-sample depth-only passes with no colour or stencil attachments
-    * (tib=0B). Setting bit 0 on colour-attached passes suppresses colour
-    * output, and trace t4 only covered depth-only passes without stencil, so
-    * restrict it to colour-free, stencil-free single-sample depth passes
-    * without shader memory writes on chips with AGX_CAP_ZLS_DEPTH_ONLY
-    * (G17P and M5; G15/G16 kernel validators reject bit 0 with -EINVAL).
-    * Remains overridable via AURORA_ENABLE_ZLS_DEPTH_ONLY=0 on G17P. */
-   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_ZLS_DEPTH_ONLY) &&
-       (agx_chip_g17_m5(dev->dev.chip) ||
-        debug_get_option_aurora_zls_depth_only()) &&
-       c->samples == 1 &&
-       cs->cr.depth.buffer != 0 && !cs->cr.stencil.buffer &&
-       !cs->m5_shader_writes_memory &&
-       !hk_render_has_color_attachments(cs)) {
-      agx_unpack(NULL, &c->zls_ctrl, ZLS_CONTROL, zls);
-      if (zls.z_load || zls.z_store) {
-         zls.unknown_0 = true;
-         agx_pack(&c->zls_ctrl, ZLS_CONTROL, cfg) {
-            cfg = zls;
-         }
-      }
-   }
+   hk_apply_zls_depth_only(&dev->dev, cs, c);
    c->layers = layers;
 
    /* Drawing max size will OOM and fail submission. But vkd3d-proton does this
@@ -1786,6 +1799,8 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
 {
    if (!mem)
       return;
+   if (mem->alias_fd)
+      hk_device_memory_promote_alias_fd(dev, mem);
    hk_sync_note_memory_va_alias_all(dev, mem);
    if (!dev->host_qcopy_enabled)
       return;
@@ -4666,11 +4681,195 @@ hk_device_has_active_events(struct hk_device *dev)
  * (agx3_cmdstream.h); flag-free (0) barriers can hang CDM when chained. */
 #define HK_TS_CARRIER_BARRIER_FLAGS 0x5
 
+/* Launch-backed queue timestamp carrier for HAL200 native AGX3 chips without
+ * AGX_RECORD_CDM_BARRIER_ONLY_COMMAND (G16G): builds one self-contained
+ * AIL_PAGESIZE BO in the USC window holding a 1-thread LIBAGX_WRITE_U32 launch
+ * targeting an internal scratch dword, followed by the strong barrier,
+ * terminator, and HK_CS_SPACE_PADDING zero bytes. */
 static VkResult
+hk_queue_ensure_ts_carrier_launch(struct hk_device *dev, struct hk_queue *queue)
+{
+   static_assert(HK_TS_CARRIER_LAUNCH_IOTO_OFF >=
+                    AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE +
+                       AGX3_CDM_STREAM_TERMINATE_SIZE + HK_CS_SPACE_PADDING,
+                 "CDM stream and padding must not overlap the Ioto program");
+   static_assert((HK_TS_CARRIER_LAUNCH_IOTO_OFF % AGX_IOTO_PROGRAM_ALIGNMENT) ==
+                    0,
+                 "Ioto program offset must be 64-byte aligned");
+   static_assert(HK_TS_CARRIER_LAUNCH_ARGS_OFF -
+                       HK_TS_CARRIER_LAUNCH_IOTO_OFF >=
+                    AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE,
+                 "Ioto region must fit the maximum G17P compute program");
+   static_assert((HK_TS_CARRIER_LAUNCH_ARGS_OFF % 64u) == 0,
+                 "Uniform args offset must be cache-line aligned");
+   static_assert((HK_TS_CARRIER_LAUNCH_SCRATCH_OFF % 64u) == 0,
+                 "Scratch target must occupy its own cache line");
+   static_assert(HK_TS_CARRIER_LAUNCH_SCRATCH_OFF + 16u <= AIL_PAGESIZE,
+                 "Scratch target must fit inside AIL_PAGESIZE");
+
+   struct agx_precompiled_shader *prog =
+      agx_get_precompiled(&dev->bg_eot, LIBAGX_WRITE_U32);
+   if (!prog || !prog->bo || !prog->info.main_size || !prog->info.nr_gprs ||
+       prog->info.nr_preamble_gprs ||
+       (prog->info.rodata.size_16 && !prog->rodata_offset) ||
+       (prog->info.printf_uniform &&
+        prog->info.printf_uniform < AGX_ABI_AGX3_PRECOMP_ARG_HALFS) ||
+       !prog->info.agx3_staging_known ||
+       prog->entry_offset > UINT64_MAX - prog->ptr ||
+       prog->b.workgroup.x != 1 || prog->b.workgroup.y != 1 ||
+       prog->b.workgroup.z != 1)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   struct agx_bo *bo =
+      agx_bo_create(&dev->dev, AIL_PAGESIZE, AGX_IOTO_PROGRAM_ALIGNMENT,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Timestamp carrier");
+   if (!bo)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   uint8_t *map = agx_bo_map(bo);
+   if (!map || !bo->va || bo->size < AIL_PAGESIZE) {
+      agx_bo_unreference(&dev->dev, bo);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   const uint64_t bo_va = bo->va->addr;
+   const uint64_t ioto_va = bo_va + HK_TS_CARRIER_LAUNCH_IOTO_OFF;
+   const uint64_t args_va = bo_va + HK_TS_CARRIER_LAUNCH_ARGS_OFF;
+   const uint64_t scratch_va = bo_va + HK_TS_CARRIER_LAUNCH_SCRATCH_OFF;
+   const size_t ioto_cap =
+      HK_TS_CARRIER_LAUNCH_ARGS_OFF - HK_TS_CARRIER_LAUNCH_IOTO_OFF;
+   if ((ioto_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
+       !agx_va_in_usc_window(&dev->dev, ioto_va) ||
+       !agx_va_in_usc_window(&dev->dev, ioto_va + ioto_cap - 1)) {
+      agx_bo_unreference(&dev->dev, bo);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   const struct libagx_write_u32_args args = {
+      .address = scratch_va,
+      .value = 0u,
+   };
+   size_t uniform_data_size = sizeof(args);
+   size_t printf_offset_B = 0;
+   if (prog->info.printf_uniform) {
+      printf_offset_B =
+         (size_t)(prog->info.printf_uniform - AGX_ABI_AGX3_PRECOMP_ARG_HALFS) *
+         2;
+      uniform_data_size =
+         MAX2(uniform_data_size, printf_offset_B + sizeof(uint64_t));
+   }
+
+   uint32_t uploaded_size = 0;
+   uint16_t uniform_size_halfs = 0;
+   if (!hk_agx3_g17p_precompiled_data_layout(
+          uniform_data_size, &uploaded_size, &uniform_size_halfs) ||
+       uploaded_size >
+          HK_TS_CARRIER_LAUNCH_SCRATCH_OFF - HK_TS_CARRIER_LAUNCH_ARGS_OFF) {
+      agx_bo_unreference(&dev->dev, bo);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   memcpy(map + HK_TS_CARRIER_LAUNCH_ARGS_OFF, &args, sizeof(args));
+   memset(map + HK_TS_CARRIER_LAUNCH_ARGS_OFF + sizeof(args), 0,
+          uploaded_size - sizeof(args));
+   if (prog->info.printf_uniform) {
+      memcpy(map + HK_TS_CARRIER_LAUNCH_ARGS_OFF + printf_offset_B,
+             &dev->dev.printf_buffer_address, sizeof(uint64_t));
+   }
+   memset(map + HK_TS_CARRIER_LAUNCH_SCRATCH_OFF, 0, 16);
+
+   struct agx3_ioto_uniform_range ranges[2] = {{
+      .start_halfs = AGX_ABI_AGX3_PRECOMP_ARG_HALFS,
+      .size_halfs = uniform_size_halfs,
+      .address = args_va,
+   }};
+   unsigned range_count = 1;
+   if (prog->info.rodata.size_16) {
+      ranges[range_count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = prog->info.rodata.base_uniform,
+         .size_halfs = prog->info.rodata.size_16,
+         .address = prog->ptr + prog->rodata_offset,
+      };
+   }
+
+   struct agx3_cdm_direct_template_sources launch_sources;
+   if (!agx3_cdm_direct_template_sources_compute(false, false, false,
+                                                  &launch_sources)) {
+      agx_bo_unreference(&dev->dev, bo);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   const struct agx3_g17p_compute_program_desc desc = {
+      .program_va = ioto_va,
+      .shader_va = prog->ptr + prog->entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = range_count,
+      .shader_binary_size = prog->info.main_size,
+      .scratch_size = prog->info.agx3_tps_size,
+      .nr_gprs = prog->info.nr_gprs,
+      .compiler_d_valid = true,
+      .compiler_d = (uint32_t)prog->info.agx3_staging_halfs * 2,
+      .threadgroup_memory_size_B =
+         prog->info.local_size
+            ? MAX2(256u, ALIGN_POT(prog->info.local_size, 64u))
+            : 0,
+      .launch_sources = launch_sources,
+      .ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+   };
+
+   struct agx3_g17p_compute_program *program = malloc(sizeof(*program));
+   if (!program) {
+      agx_bo_unreference(&dev->dev, bo);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   const bool gen_ok =
+      agx3_g17p_compute_program_generate(dev->dev.chip, &desc, program);
+   if (!gen_ok || !program->length || program->length > ioto_cap) {
+      free(program);
+      agx_bo_unreference(&dev->dev, bo);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   memcpy(map + HK_TS_CARRIER_LAUNCH_IOTO_OFF, program->bytes, program->length);
+
+   const struct agx3_compute_direct_grid direct = {
+      .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+      .size = {1, 1, 1},
+      .local_size = {1, 1, 1},
+      .dimensions = 1,
+   };
+   uint8_t dispatch[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE];
+   struct agx3_compute_dispatch_sink sink = {
+      .data = dispatch,
+      .capacity = sizeof(dispatch),
+   };
+   const bool packed =
+      hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
+         &program->launch, &direct, HK_TS_CARRIER_BARRIER_FLAGS,
+         agx_dev_g15_spill_launch(&dev->dev), &sink) &&
+      sink.length == sizeof(dispatch);
+   free(program);
+   if (!packed ||
+       !hk_queue_flush_stream_write(dev->dev.chip, map,
+                                    HK_TS_CARRIER_LAUNCH_IOTO_OFF, dispatch,
+                                    sizeof(dispatch))) {
+      agx_bo_unreference(&dev->dev, bo);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   queue->ts_carrier_bo = bo;
+   return VK_SUCCESS;
+}
+
+VkResult
 hk_queue_ensure_ts_carrier(struct hk_device *dev, struct hk_queue *queue)
 {
    if (queue->ts_carrier_bo)
       return VK_SUCCESS;
+
+   if (hk_ts_carrier_uses_launch(dev->dev.chip))
+      return hk_queue_ensure_ts_carrier_launch(dev, queue);
 
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0, "Timestamp carrier");
@@ -5145,8 +5344,7 @@ hk_queue_materialize_ts_aliases(
       new_fb = (uint8_t *)(new_strip_heap + new_stream_count);
    }
 
-   const size_t carrier_len =
-      AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE;
+   const size_t carrier_len = hk_ts_carrier_stream_len(dev->dev.chip);
    void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
    const unsigned stamp_k = util_logbase2(HK_SYNC_STAMP);
 
@@ -7001,7 +7199,7 @@ check_ts_aliases:
             .cdm_ctrl_stream_base = queue->ts_carrier_bo->va->addr,
             .cdm_ctrl_stream_end =
                queue->ts_carrier_bo->va->addr +
-               AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE,
+               hk_ts_carrier_stream_len(dev->dev.chip),
             .ts.end.handle = uts_cs->timestamp.start.handle,
             .ts.end.offset = uts_cs->timestamp.start.offset_B,
          },
@@ -13245,12 +13443,11 @@ hk_render_pack_note_boundary(struct hk_device *dev,
                          e->next_why);
 }
 
-static bool
+bool
 hk_render_pack_overflow_stamps_ok(const struct hk_device *dev)
 {
    return agx_chip_native_or_m5(dev->dev.chip) &&
-          agx_chip_has_record(dev->dev.chip,
-                              AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+          hk_ts_carrier_supported(dev->dev.chip) &&
           !dev->dev.is_virtio &&
           (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
 }
@@ -13438,9 +13635,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       bool end_aliasable =
          first && dev->ts_alias_pack_enabled &&
          hk_timestamp_req_host_aliasable(&first->timestamp.end);
-      /* An overflow stamp rides on queue->ts_carrier_bo, a compute command
-       * that holds only a barrier (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND).
-       * Elsewhere the run stops at a member whose stamp has no slot. */
+      /* An overflow stamp rides on queue->ts_carrier_bo (barrier-only on
+       * chips with AGX_RECORD_CDM_BARRIER_ONLY_COMMAND, 1-thread dummy launch
+       * on G16G). Elsewhere the run stops at a member whose stamp has no
+       * slot. */
       const bool overflow_stamps_ok = hk_render_pack_overflow_stamps_ok(dev);
       if (first) {
          const unsigned n_first_aliases = hk_cs_end_alias_count(first);
@@ -14165,8 +14363,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          if (run->detach_lead_ts) {
             assert(queue->ts_carrier_bo);
             assert(detached_lead && lead_req.handle);
-            const size_t carrier_len =
-               AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE;
+            const size_t carrier_len = hk_ts_carrier_stream_len(dev->dev.chip);
             void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
             struct hk_cs *lcs = &p->lead_stamp_cs;
             memset(lcs, 0, sizeof(*lcs));
@@ -14210,8 +14407,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          }
          if (n_stamps) {
             assert(queue->ts_carrier_bo);
-            const size_t carrier_len =
-               AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE;
+            const size_t carrier_len = hk_ts_carrier_stream_len(dev->dev.chip);
             void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
             for (unsigned j = 0; j < n_stamps; ++j) {
                struct hk_cs *scs = &p->stamp_cs[j];
@@ -14433,8 +14629,7 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
        submit->image_bind_count || submit->image_opaque_bind_count ||
        queue->sync.serialize || !queue->sync.exact_prior || dev->dev.is_virtio ||
        !agx_chip_native_or_m5(dev->dev.chip) ||
-       !agx_chip_has_record(dev->dev.chip,
-                            AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) ||
+       !hk_ts_carrier_supported(dev->dev.chip) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
       return false;
 
@@ -14468,8 +14663,7 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
        !hk_queue_lead_ts_detach_ensure_wrappers(queue, detach_count))
       return false;
 
-   const size_t carrier_len =
-      AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE;
+   const size_t carrier_len = hk_ts_carrier_stream_len(dev->dev.chip);
    void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
    const uint64_t carrier_addr = queue->ts_carrier_bo->va->addr;
 
@@ -15538,19 +15732,31 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    /* Look at the command buffers before they are submitted: once the work is
     * with the kernel it can complete, and the application may then free or
     * reset them while this callback is still running on a submit thread. */
+   struct hk_g17p_storage_submit_ctx storage_prep_ctx;
+   struct vk_queue_submit *effective_submit = submit;
+   VkResult prep_res = hk_g17p_storage_submit_prepare(
+      dev, queue, submit, &storage_prep_ctx, &effective_submit);
+   if (unlikely(prep_res != VK_SUCCESS))
+      return prep_res;
+
+   const uint32_t effective_submit_flags =
+      (effective_submit == submit) ? submit_flags : 0;
    const bool has_compute =
       queue->kick.watched &&
-      ((submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)
-          ? ((submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE) != 0)
-          : hk_submit_has_compute(submit));
-   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_HEAP_LEASED))
-      hk_submit_count_heap_slots(dev, submit->command_buffers,
-                                 submit->command_buffer_count);
+      ((effective_submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)
+          ? ((effective_submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE) != 0)
+          : hk_submit_has_compute(effective_submit));
+   if (unlikely(effective_submit != submit ||
+                (effective_submit_flags & HK_CMD_SUBMIT_HAS_HEAP_LEASED)))
+      hk_submit_count_heap_slots(dev, effective_submit->command_buffers,
+                                 effective_submit->command_buffer_count);
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
-   VkResult result =
-      queue_submit(dev, queue, submit, submit_flags, &untouched);
+   VkResult result = queue_submit(dev, queue, effective_submit,
+                                  effective_submit_flags, &untouched);
+   hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, result,
+                                 queue->drm.timeline_value);
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
    else if (result == VK_SUCCESS) {
@@ -15862,6 +16068,7 @@ hk_queue_create(struct hk_device *dev,
    }
 
    queue->vk.driver_submit = hk_queue_submit;
+   hk_g17p_storage_queue_init(dev, queue, kick);
    queue->sync.precise_tile_evictions = true;
    queue->sync.direct_single_footprints = true;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
@@ -15897,6 +16104,7 @@ hk_queue_create(struct hk_device *dev,
 
    if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
       mesa_loge("drmSyncobjCreate() failed %d\n", errno);
+      hk_g17p_storage_queue_finish(dev, queue);
       vk_queue_finish(&queue->vk);
       vk_free(&dev->vk.alloc, queue);
 
@@ -16021,6 +16229,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
+   hk_g17p_storage_queue_finish(dev, queue);
    hk_host_qcopy_worker_finish(dev, queue);
    hk_gpu_waits_clear_queue(dev, queue);
    hk_query_stamps_clear_queue(dev, queue);

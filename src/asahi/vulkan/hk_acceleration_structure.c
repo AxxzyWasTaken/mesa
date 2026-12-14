@@ -4026,6 +4026,8 @@ hk_CmdBuildAccelerationStructuresKHR(
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
+   if (m5_dispatch_dev->g17p_storage_decomp.enabled)
+      m5_dispatch_cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdBuildAccelerationStructuresKHR(commandBuffer, infoCount, pInfos, ppBuildRangeInfos);
       return;
@@ -4046,6 +4048,8 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (dev->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdBuildAccelerationStructuresIndirectKHR(
          commandBuffer, infoCount, pInfos, pIndirectDeviceAddresses,
@@ -4222,6 +4226,8 @@ hk_CmdCopyAccelerationStructureKHR(
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
+   if (m5_dispatch_dev->g17p_storage_decomp.enabled)
+      m5_dispatch_cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdCopyAccelerationStructureKHR(commandBuffer, info);
       return;
@@ -4322,6 +4328,8 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
+   if (m5_dispatch_dev->g17p_storage_decomp.enabled)
+      m5_dispatch_cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(commandBuffer, info);
       return;
@@ -4365,6 +4373,8 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
+   if (m5_dispatch_dev->g17p_storage_decomp.enabled)
+      m5_dispatch_cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(commandBuffer, info);
       return;
@@ -4455,6 +4465,7 @@ hk_host_as_init(struct hk_device *dev)
       return result;
    dev->host_as.queue = container_of(
       list_last_entry(&dev->vk.queues, struct vk_queue, link), struct hk_queue, vk);
+   hk_g17p_storage_queue_mark_internal(dev, dev->host_as.queue);
 
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,

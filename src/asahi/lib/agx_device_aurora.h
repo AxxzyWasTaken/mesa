@@ -34,12 +34,28 @@ struct agx_aurora_v2_state {
    const struct drm_aurora_vm_status_page *vm_status;
    size_t vm_status_size;
    uint32_t vm_status_vm_id;
+   bool gpu_cached;
+   bool code_cached;
    simple_mtx_t queues_lock;
    struct agx_aurora_v2_queue queues[AGX_AURORA_V2_MAX_QUEUES];
    /* Optional ioctl override for host unit tests (NULL uses drmIoctl). */
    int (*ioctl_fn)(int fd, unsigned long req, void *arg, void *user);
    void *ioctl_user;
 };
+
+/* Only code chunks and dedicated shader allocations use this flag. Their
+ * original USC VA is retained for the lifetime of the BO, including reuse.
+ * Explicit application VM binds continue to use the ordinary policy. */
+static inline bool
+agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
+                         enum agx_bo_flags flags)
+{
+   if (flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))
+      return false;
+
+   const unsigned code = AGX_BO_SHADER_HEAP | AGX_BO_EXEC | AGX_BO_LOW_VA;
+   return st->gpu_cached || (st->code_cached && (flags & code) == code);
+}
 
 /* Aurora uses the fragment spans to order overlapping renders on M5.
  * Compute attachments remain a separate firmware facility. */

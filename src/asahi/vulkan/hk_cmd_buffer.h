@@ -42,6 +42,7 @@
 #include "hk_conditional_render_core.h"
 #include "hk_early_reject.h"
 #include "hk_fragment_main_tests.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_shader.h"
 #include "hk_compute_pair.h"
 #include "hk_sync.h"
@@ -52,6 +53,7 @@
 #include "hk_cs_root_size.h"
 #include "hk_descriptor_set.h"
 #include "hk_drm_render_core.h"
+#include "hk_attachment_footprint.h"
 #include "hk_g17p_patch.h"
 #include "hk_ioto_arena_core.h"
 #include "hk_nir_root_size.h"
@@ -1117,6 +1119,8 @@ struct hk_attachment {
    struct hk_image_view *resolve_iview;
 
    bool clear;
+   bool g17p_uncompressed_eot;
+   bool g17p_uncompressed_resolve_eot;
    uint32_t clear_colour[4];
 };
 
@@ -1747,6 +1751,8 @@ struct hk_graphics_state {
 
    /* A bound graphics program writes external memory. */
    bool shaders_write_memory;
+   /* A bound graphics program reads or writes a storage image. */
+   bool shaders_use_storage_images;
 
    struct hk_rendering_state render;
    struct hk_descriptor_state descriptors;
@@ -2637,6 +2643,9 @@ struct hk_cs {
     * FULLCDMBARRIER; do not merge a following CDM stream into this one at
     * EndCommandBuffer or pack across it at submit time. */
    bool cdm_barrier_split;
+   /* Mandatory CDM stream boundary for a dormant-to-storage intra-CB splice
+    * checkpoint; do not merge this stream with neighbors at EndCommandBuffer. */
+   bool g17p_storage_no_merge;
    struct drm_asahi_g18_compute_resources g18_compute_resources;
    /* Non-owning pointer to this stream's G18G oversized RT global stack BO
     * (owned by cmd's retained BO set, cleared when the stream is recycled). */
@@ -2987,6 +2996,14 @@ struct hk_cs {
    uint64_t anatomy_last_program;
    uint64_t anatomy_api_src, anatomy_api_dst;
    uint64_t anatomy_api_src_access, anatomy_api_dst_access;
+
+   /* Frame anatomy profiler only, M5 RT phase counts: TraceRays launches
+    * (excluding template captures), inline M5 ray-query compute dispatches,
+    * and M5 AS build / update dispatches. */
+   uint32_t anatomy_m5_rt_trace_rays;
+   uint32_t anatomy_m5_rt_inline_rq;
+   uint32_t anatomy_m5_as_build;
+   uint32_t anatomy_m5_as_update;
 
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
@@ -3493,6 +3510,7 @@ hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(const struct hk_cs *cs)
           !cs->uses_sampler_heap &&
           !cs->visible_completion &&
           !cs->cdm_barrier_split &&
+          !cs->g17p_storage_no_merge &&
           !cs->g18_dispatch_sealed &&
           cs->compute_attachments.count == 0 &&
           cs->compute_resources.size == 0 &&
@@ -3995,6 +4013,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->anatomy_precomp[i].dispatches += b->anatomy_precomp[j].dispatches;
    }
    a->anatomy_precomp_other += b->anatomy_precomp_other;
+   a->anatomy_m5_rt_trace_rays += b->anatomy_m5_rt_trace_rays;
+   a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
+   a->anatomy_m5_as_build += b->anatomy_m5_as_build;
+   a->anatomy_m5_as_update += b->anatomy_m5_as_update;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
 }
@@ -4177,6 +4199,8 @@ struct hk_agx3_direct_dispatch_fast {
    bool cached_cmd_mem;
    bool has_loops;
    bool uses_global_atomics;
+   bool uses_storage_images;
+   bool writes_external_memory;
    /* Cold template and relocation tables last so hot metadata stays in the
     * first cache lines of the struct. */
    struct hk_agx3_push_ioto_reloc root0_relocs[8];
@@ -4466,6 +4490,8 @@ struct hk_cmd_buffer {
       bool robust_index_recording;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
+      /* Adding to the pre-graphics stream's lazy Gen9 storage decompression. */
+      bool g17p_storage_decomp_recording;
       /* Acquiring the compute stream for a G17P indirect dispatch batch. */
       bool pending_indirect_recording;
 
@@ -4481,8 +4507,16 @@ struct hk_cmd_buffer {
        * device stage as their source (hk_CmdWaitEvents2()). */
       bool alias_host_wait;
 
+      /* This recording bound or accessed a buffer/image backed by an fd or
+       * dma-buf import (scoped HK_ALIAS_CAUSE_FD). */
+      bool touches_alias_fd;
+
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
+
+      /* Frame anatomy profiler only: HK_FA_AS_MODE_* bitmask of active M5 AS
+       * build/update recording (zero when HK_FRAME_ANATOMY is unset). */
+      uint8_t anatomy_as_mode;
 
       /* Scoped around independent transfer meta dispatches (e.g. tiled uploads)
        * whose consecutive launches may overlap on AGX3 CDM. */
@@ -4762,6 +4796,9 @@ struct hk_cmd_buffer {
     * when dev->sparse_used is set (hk_submit_patch_sparse_sites()). */
    struct util_dynarray sparse_sites;
 
+   /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
+   struct hk_g17p_storage_cmd_state g17p_storage;
+
    /* Recorded draw/dispatch sites emitted with a border-free / minLod-free
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),
     * patched before submission if border/minLod emulation activates later. */
@@ -4814,6 +4851,27 @@ struct hk_sparse_site {
    uint32_t *word;
    uint32_t value;
 };
+
+static inline void
+hk_cmd_note_alias_fd(struct hk_cmd_buffer *cmd)
+{
+   cmd->state.touches_alias_fd = true;
+}
+
+#define hk_cmd_note_alias_fd_buffer(cmd, buf)                                  \
+   do {                                                                        \
+      if (unlikely((buf) && (buf)->alias_fd))                                  \
+         hk_cmd_note_alias_fd(cmd);                                            \
+   } while (0)
+
+#define hk_cmd_note_alias_fd_image(cmd, img)                                   \
+   do {                                                                        \
+      if (unlikely((img) && (img)->alias_fd))                                  \
+         hk_cmd_note_alias_fd(cmd);                                            \
+   } while (0)
+
+void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
+                              const VkDependencyInfo *dep);
 
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command
@@ -5687,6 +5745,12 @@ hk_pool_vdm_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 }
 
 bool hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_cs_add_direct_resolves(const struct hk_device *dev,
+                               const struct hk_rendering_state *render,
+                               struct hk_cs *cs);
+void hk_cs_capture_fragment_attachments(const struct hk_device *dev,
+                                        const struct hk_rendering_state *render,
+                                        struct hk_cs *cs);
 /* A depth/stencil clear touched the pass's attachment (ZLS elision). */
 void hk_g17p_note_depth_clear(struct hk_cmd_buffer *cmd,
                               VkImageAspectFlags aspects);
@@ -6612,6 +6676,8 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
 static inline void
 hk_cs_recycle_for_cmd(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   if (cmd && cs)
+      hk_g17p_storage_cmd_forget_cs(&cmd->g17p_storage, cs);
    struct hk_cmd_pool *pool =
       cmd && cmd->vk.pool ? hk_cmd_buffer_pool(cmd) : NULL;
    hk_cs_recycle(pool, cs);
@@ -6873,9 +6939,14 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
  * graphics finalization (for example, a native background clear). */
 bool hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
 
+const char *hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd,
+                                        const struct hk_cs *cs,
+                                        bool allow_suspend_resume,
+                                        bool allow_pregfx_heap);
+
 /* Return whether a physical render was finalized (empty renders can vanish). */
 static bool
-hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
+hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
 {
    hk_tess_batch_flush(cmd);
    if (cmd->current_cs.pre_gfx &&
@@ -6921,6 +6992,15 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 
       /* TODO: maybe free scissor/depth_bias now? */
       cs->current = hk_cmd_buffer_emit_vdm_terminate(cmd, cs->current);
+
+      /* A mid-pass physical render end (e.g. an intra-pass BY_REGION barrier
+       * split) stores every non-spilled colour attachment through partial EOT
+       * while the API render pass remains active. Mark Gen9 lazy-decompressed
+       * storage+RT attachments dirty immediately so a subsequent storage-image
+       * draw in the same API render pass decompresses them in pre_gfx. */
+      if (!final_end && cmd->sync.in_pass &&
+          dev->g17p_storage_decomp.enabled)
+         hk_g17p_storage_mark_render_dirty(cmd, &cmd->state.gfx.render, true);
    }
 
    cmd->current_cs.gfx = NULL;
@@ -6942,6 +7022,12 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    cmd->heap_slot_assigned = false;
    cmd->heap_slot = 0;
    return cs != NULL;
+}
+
+static bool
+hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
+{
+   return hk_cmd_buffer_end_graphics_ex(cmd, false);
 }
 
 static inline uint64_t
@@ -7808,6 +7894,13 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
+
+bool hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
+                                     VkImageType image_type,
+                                     const struct ail_layout *layout_in,
+                                     uint64_t base, unsigned level,
+                                     unsigned layer, uint32_t layer_count,
+                                     bool reset_only, unsigned barrier);
 
 bool hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
                                     const struct hk_image *image,

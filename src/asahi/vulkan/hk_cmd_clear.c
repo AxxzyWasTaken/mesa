@@ -190,7 +190,13 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          const uint64_t layer_stride_uint4_64 = layout->layer_stride_B / 16;
 
-         if (ail_is_level_logically_compressed(layout, level)) {
+         const bool skip_fast_clear =
+            !compressed_only && image->g17p_storage_decomp &&
+            hk_g17p_storage_should_write_uncompressed(cmd, image, level, 1,
+                                                      base_array_layer,
+                                                      layer_count);
+         if (ail_is_level_logically_compressed(layout, level) &&
+             !skip_fast_clear) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
             const uint64_t meta_layer_stride_tl_64 =
                layout->compression_layer_stride_B / 8;
@@ -246,6 +252,10 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                     meta_tile_h_log2, blocksize_log2,
                                     samples_log2, c[0], c[1], c[2], c[3], word);
                }
+            }
+            if (image->g17p_storage_decomp) {
+               hk_g17p_storage_cmd_mark_dirty(cmd, image, level, 1,
+                                              base_array_layer, layer_count);
             }
             if (depth_fill && level == 0 &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
@@ -341,6 +351,7 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
+   hk_cmd_note_alias_fd_image(cmd, image);
 
    const VkClearValue value = {.color = *pColor};
    if (hk_defer_clear(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, &value,
@@ -377,6 +388,7 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
+   hk_cmd_note_alias_fd_image(cmd, image);
 
    const VkClearValue value = {.depthStencil = *pDepthStencil};
    if (rangeCount == 1 &&

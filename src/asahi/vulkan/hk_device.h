@@ -27,6 +27,7 @@
 #include "hk_descriptor_table.h"
 #include "hk_gpu_waits.h"
 #include "hk_host_alias.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_sparse_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
@@ -254,6 +255,19 @@ struct hk_device {
       /* The memory-scoped strong flush, written over every patch site
        * (struct hk_alias_site). */
       uint32_t flush_word;
+      /* Per-resource / per-CB scoping of HK_ALIAS_CAUSE_FD
+       * (HK_SCOPED_ALIAS_FD, default on when host_alias.dynamic is active). */
+      bool scoped_fd;
+      /* Live fd/dma-buf imports not promoted globally at alloc time. Updated
+       * and read under host_alias.lock. */
+      uint32_t scoped_fd_live;
+      /* True while scoped_fd_live > 0 coexists with any live host import
+       * (imports.count > 0), holding one ref in alias_live. Protected by lock. */
+      bool fd_host_promoted;
+      /* True when an unattributed UAB descriptor copy promoted all live scoped
+       * fd imports, holding one ref in alias_live until scoped_fd_live drops
+       * to 0. Protected by lock. */
+      bool fd_promoted_all;
       /* The device's live host imports. */
       simple_mtx_t lock;
       struct hk_host_imports imports;
@@ -654,6 +668,9 @@ struct hk_device {
       struct util_dynarray list;
       struct util_dynarray counts;
    } external_bos;
+
+   /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
+   struct hk_g17p_storage_dev_state g17p_storage_decomp;
 };
 
 VkResult hk_init_internal_shaders(struct hk_internal_shaders *s);
@@ -892,6 +909,27 @@ hk_device_va_alias_put(struct hk_device *dev)
 {
    p_atomic_dec(&dev->va_alias_resources);
    hk_device_alias_put(dev, 1);
+}
+
+/* Promotes all currently live scoped fd/dma-buf imports to device-wide
+ * alias_live scope until scoped_fd_live returns to 0. Used when a descriptor
+ * copy from a set carrying an alias_fd resource lands in an update-after-bind
+ * set without direct memory provenance. */
+static inline void
+hk_device_promote_scoped_alias_fd(struct hk_device *dev)
+{
+   if (!dev || !dev->host_alias.dynamic)
+      return;
+   bool first = false;
+   simple_mtx_lock(&dev->host_alias.lock);
+   if (p_atomic_read(&dev->host_alias.scoped_fd_live) > 0 &&
+       !dev->host_alias.fd_promoted_all) {
+      dev->host_alias.fd_promoted_all = true;
+      first = hk_device_alias_add(dev, 1);
+   }
+   simple_mtx_unlock(&dev->host_alias.lock);
+   if (first)
+      hk_device_alias_began(dev, HK_ALIAS_CAUSE_FD);
 }
 
 /* At submission, while an import may alias: writes the patch sites of the

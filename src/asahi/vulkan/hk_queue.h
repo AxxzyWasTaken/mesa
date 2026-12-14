@@ -8,8 +8,10 @@
 #pragma once
 
 #include "hk_gpu_waits.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_pack.h"
 #include "hk_private.h"
+#include "hk_queue_flush.h"
 #include "hk_sync.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
@@ -20,6 +22,10 @@ struct hk_device;
 struct hk_pack_cache;
 struct hk_packed_submit;
 struct hk_render_packet;
+
+void hk_apply_zls_depth_only(const struct agx_device *dev,
+                             const struct hk_cs *cs,
+                             struct drm_asahi_cmd_render *c);
 
 static inline void
 hk_queue_apply_absorbed_timestamps(const struct hk_sync_absorbed_ts *abs,
@@ -413,6 +419,10 @@ struct hk_queue {
        * atomics; sibling routing stays off until it completes. */
       uint64_t packed_atomic_point;
    } sib;
+
+   /* Per-queue lazy command pool + reusable helper CB slots for cross-CB
+    * Gen9 storage-RT decompression prepends. */
+   struct hk_g17p_storage_queue_state g17p_storage;
 };
 
 /* A timestamp carrier already waits for the entire prior command prefix.
@@ -565,6 +575,19 @@ hk_queue_host_qreset_supported(const struct agx_device *dev,
           (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
 }
 
+/* Whether a device may pack aliased end-timestamps onto a producing stream and
+ * fall back to queue->ts_carrier_bo carriers when host qcopy cannot satisfy a
+ * consumer (controlled by HK_TS_ALIAS_PACK, default enabled). */
+static inline bool
+hk_queue_ts_alias_pack_supported(const struct agx_device *dev,
+                                 bool host_qcopy_enabled,
+                                 bool ts_alias_pack_env)
+{
+   return ts_alias_pack_env && host_qcopy_enabled &&
+          hk_ts_carrier_supported(dev->chip) &&
+          (dev->params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) != 0;
+}
+
 struct hk_host_qcopy_op;
 struct hk_host_ts_alias_op;
 struct hk_ts_query_reset;
@@ -714,6 +737,10 @@ enum drm_asahi_priority hk_queue_resolve_drm_priority(
    uint32_t index_in_family);
 
 void hk_queue_share(struct hk_device *dev, struct hk_queue *queue);
+
+VkResult hk_queue_ensure_ts_carrier(struct hk_device *dev,
+                                    struct hk_queue *queue);
+bool hk_render_pack_overflow_stamps_ok(const struct hk_device *dev);
 
 void hk_queue_rpack_free_packets(struct hk_queue *queue);
 void hk_queue_lead_ts_detach_free(struct hk_queue *queue);

@@ -9068,7 +9068,7 @@ hk_nir_lower_bounded_ssbo_vector_stores(
          const bool robust_per_element =
             (it[i].access & ACCESS_ROBUST_PER_ELEMENT) != 0 &&
             (it[i].access & ACCESS_ROBUST_PER_COMPONENT) == 0;
-         if (!robust_per_element && it[i].parsed.valid &&
+         if (it[i].parsed.valid &&
              !(it[i].access & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
             while (i + g < n && g < 16) {
                struct hk_vec_store_item *prev = &it[i + g - 1];
@@ -9213,80 +9213,109 @@ hk_nir_lower_bounded_ssbo_vector_stores(
          nir_push_else(&b, NULL);
          {
             /* Because off0 + (span_B - 1) cannot wrap, rem = usub_sat(bound, off0)
-             * is the exact remaining byte count in [0, span_B - 1]. Emit each full
-             * leading vector chunk guarded by rem >= chunk_end, then select the
-             * single straddling chunk for one shared partial-tail ladder. */
+             * is the exact remaining byte count in [0, span_B - 1]. */
             nir_def *rem = nir_usub_sat(&b, bound, off0);
-            nir_push_if(&b, nir_uge_imm(&b, rem, elem_B));
-            {
-               const uint32_t full_B = 4u * elem_B;
-               nir_def *ge_chunk[16] = {NULL};
-               for (unsigned c = 0; c + 1 < nr_chunks; c++) {
-                  ge_chunk[c + 1] =
-                     nir_uge_imm(&b, rem, chunk_off[c] + chunk_w[c] * elem_B);
-                  nir_push_if(&b, ge_chunk[c + 1]);
-                  nir_def *coff =
-                     chunk_off[c] ? nir_iadd_imm(&b, off0, chunk_off[c]) : off0;
-                  nir_def *gaddr = nir_iadd(&b, base, nir_u2u64(&b, coff));
+            if (robust_per_element) {
+               /* Per-element robustness forbids partial-tail scalar writes.
+                * The fast path already rejected (uint64_t)off0 + span_B <= bound,
+                * so the final element (ending at span_B) is guaranteed OOB.
+                * Guard each preceding element whole-element-at-a-time in a
+                * monotonic nested ladder so fully-OOB threads skip all checks
+                * after the first branch. */
+               unsigned opened = 0;
+               for (unsigned k = 0; k + 1 < g; k++) {
+                  const uint32_t elem_off =
+                     it[i + k].parsed.constant - it[i].parsed.constant;
+                  const uint32_t elem_size = it[i + k].count * elem_B;
+                  nir_push_if(&b, nir_uge_imm(&b, rem, elem_off + elem_size));
+                  opened++;
+                  nir_def *eoff =
+                     elem_off ? nir_iadd_imm(&b, off0, elem_off) : off0;
+                  nir_def *gaddr = nir_iadd(&b, base, nir_u2u64(&b, eoff));
                   nir_store_global(
-                     &b, chunk_val[c], gaddr,
-                     .write_mask = BITFIELD_MASK(chunk_w[c]),
-                     .align_mul = it[i].align_mul,
-                     .align_offset =
-                        (it[i].align_offset + chunk_off[c]) % it[i].align_mul,
-                     .access = it[i].access);
-                  nir_pop_if(&b, NULL);
+                     &b, it[i + k].store_val, gaddr,
+                     .write_mask = BITFIELD_MASK(it[i + k].count),
+                     .align_mul = it[i + k].align_mul,
+                     .align_offset = it[i + k].align_offset,
+                     .access = it[i + k].access);
                }
-               unsigned max_tail = 0;
-               for (unsigned c = 0; c < nr_chunks; c++)
-                  max_tail = MAX2(max_tail, chunk_w[c] - 1);
-               if (max_tail > 0) {
-                  /* Every leading chunk 0..nr_chunks-2 has power-of-two size
-                   * full_B = 4 * elem_B, so the straddling chunk starts at
-                   * off0 + (rem & ~(full_B - 1)) with rem & (full_B - 1)
-                   * remaining bytes. */
-                  nir_def *t_rem = nir_iand_imm(&b, rem, full_B - 1u);
-                  nir_push_if(&b, nir_uge_imm(&b, t_rem, elem_B));
-                  {
-                     nir_def *t_lanes[3] = {NULL, NULL, NULL};
-                     for (unsigned l = 0; l < max_tail; l++) {
-                        t_lanes[l] = (l < chunk_w[0] - 1)
-                           ? nir_channel(&b, chunk_val[0], l)
-                           : nir_undef(&b, 1, bit_size);
-                     }
-                     for (unsigned c = 1; c < nr_chunks; c++) {
+               while (opened--)
+                  nir_pop_if(&b, NULL);
+            } else {
+               /* Emit each full leading vector chunk guarded by rem >= chunk_end,
+                * then select the single straddling chunk for one shared
+                * partial-tail ladder. */
+               nir_push_if(&b, nir_uge_imm(&b, rem, elem_B));
+               {
+                  const uint32_t full_B = 4u * elem_B;
+                  nir_def *ge_chunk[16] = {NULL};
+                  for (unsigned c = 0; c + 1 < nr_chunks; c++) {
+                     ge_chunk[c + 1] =
+                        nir_uge_imm(&b, rem, chunk_off[c] + chunk_w[c] * elem_B);
+                     nir_push_if(&b, ge_chunk[c + 1]);
+                     nir_def *coff =
+                        chunk_off[c] ? nir_iadd_imm(&b, off0, chunk_off[c]) : off0;
+                     nir_def *gaddr = nir_iadd(&b, base, nir_u2u64(&b, coff));
+                     nir_store_global(
+                        &b, chunk_val[c], gaddr,
+                        .write_mask = BITFIELD_MASK(chunk_w[c]),
+                        .align_mul = it[i].align_mul,
+                        .align_offset =
+                           (it[i].align_offset + chunk_off[c]) % it[i].align_mul,
+                        .access = it[i].access);
+                     nir_pop_if(&b, NULL);
+                  }
+                  unsigned max_tail = 0;
+                  for (unsigned c = 0; c < nr_chunks; c++)
+                     max_tail = MAX2(max_tail, chunk_w[c] - 1);
+                  if (max_tail > 0) {
+                     /* Every leading chunk 0..nr_chunks-2 has power-of-two size
+                      * full_B = 4 * elem_B, so the straddling chunk starts at
+                      * off0 + (rem & ~(full_B - 1)) with rem & (full_B - 1)
+                      * remaining bytes. */
+                     nir_def *t_rem = nir_iand_imm(&b, rem, full_B - 1u);
+                     nir_push_if(&b, nir_uge_imm(&b, t_rem, elem_B));
+                     {
+                        nir_def *t_lanes[3] = {NULL, NULL, NULL};
                         for (unsigned l = 0; l < max_tail; l++) {
-                           if (l < chunk_w[c] - 1)
-                              t_lanes[l] = nir_bcsel(
-                                 &b, ge_chunk[c],
-                                 nir_channel(&b, chunk_val[c], l), t_lanes[l]);
+                           t_lanes[l] = (l < chunk_w[0] - 1)
+                              ? nir_channel(&b, chunk_val[0], l)
+                              : nir_undef(&b, 1, bit_size);
                         }
-                     }
-                     nir_def *t_off =
-                        nir_iadd(&b, off0, nir_iand_imm(&b, rem, ~(full_B - 1u)));
-                     nir_def *laddr0 = nir_iadd(&b, base, nir_u2u64(&b, t_off));
-                     nir_store_global(&b, t_lanes[0], laddr0,
-                                      .write_mask = 1,
-                                      .align_mul = elem_B, .align_offset = 0,
-                                      .access = it[i].access);
-                     unsigned opened = 0;
-                     for (unsigned j = 1; j < max_tail; j++) {
-                        nir_push_if(&b, nir_uge_imm(&b, t_rem, (j + 1) * elem_B));
-                        opened++;
-                        nir_def *loff = nir_iadd_imm(&b, t_off, j * elem_B);
-                        nir_def *laddr = nir_iadd(&b, base, nir_u2u64(&b, loff));
-                        nir_store_global(&b, t_lanes[j], laddr,
+                        for (unsigned c = 1; c < nr_chunks; c++) {
+                           for (unsigned l = 0; l < max_tail; l++) {
+                              if (l < chunk_w[c] - 1)
+                                 t_lanes[l] = nir_bcsel(
+                                    &b, ge_chunk[c],
+                                    nir_channel(&b, chunk_val[c], l), t_lanes[l]);
+                           }
+                        }
+                        nir_def *t_off =
+                           nir_iadd(&b, off0, nir_iand_imm(&b, rem, ~(full_B - 1u)));
+                        nir_def *laddr0 = nir_iadd(&b, base, nir_u2u64(&b, t_off));
+                        nir_store_global(&b, t_lanes[0], laddr0,
                                          .write_mask = 1,
                                          .align_mul = elem_B, .align_offset = 0,
                                          .access = it[i].access);
+                        unsigned opened = 0;
+                        for (unsigned j = 1; j < max_tail; j++) {
+                           nir_push_if(&b, nir_uge_imm(&b, t_rem, (j + 1) * elem_B));
+                           opened++;
+                           nir_def *loff = nir_iadd_imm(&b, t_off, j * elem_B);
+                           nir_def *laddr = nir_iadd(&b, base, nir_u2u64(&b, loff));
+                           nir_store_global(&b, t_lanes[j], laddr,
+                                            .write_mask = 1,
+                                            .align_mul = elem_B, .align_offset = 0,
+                                            .access = it[i].access);
+                        }
+                        while (opened--)
+                           nir_pop_if(&b, NULL);
                      }
-                     while (opened--)
-                        nir_pop_if(&b, NULL);
+                     nir_pop_if(&b, NULL);
                   }
-                  nir_pop_if(&b, NULL);
                }
+               nir_pop_if(&b, NULL);
             }
-            nir_pop_if(&b, NULL);
          }
          nir_pop_if(&b, NULL);
 
@@ -9572,23 +9601,17 @@ lower_sparse_texel_buffer_residency(nir_builder *b, nir_instr *instr,
    return true;
 }
 
-/* Whether lower_load_global_bounded() lowers this load: the hard-fault form
- * of a bounded load, or a multi-component per-element robust load
- * (SPV_NV_raw_access_chains RobustnessPerElementNV) which uses a single
- * whole-element bounds check and zero-page address mux instead of per-component
- * bounds_agx selects.
+/* Whether lower_load_global_bounded() lowers this load (hard-fault targets).
+ * On soft-fault targets, lower_load_global_constant_offset_instr() emits a
+ * zero-latency device_load followed by post-load selection against
+ * limit = usub_sat(bound, load_size - 1) (hoistable to the preamble), which
+ * also enforces SPV_NV_raw_access_chains RobustnessPerElementNV via a single
+ * whole-element ult + bcsel over all components.
  */
 static bool
 takes_bounded_check(const nir_intrinsic_instr *intrin,
                     const struct global_load_lowering *state)
 {
-   if ((intrin->intrinsic == nir_intrinsic_load_global_bounded ||
-        intrin->intrinsic == nir_intrinsic_load_global_constant_bounded) &&
-       intrin->num_components >= 2 &&
-       (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
-       !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT))
-      return true;
-
    return (intrin->intrinsic == nir_intrinsic_load_global_bounded &&
            !(state->soft_fault && state->storage_result_select)) ||
           (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
@@ -9841,7 +9864,9 @@ lower_load_global_constant_offset_instr(nir_builder *b,
           * offset < usub_sat(bound, load_size - 1) for every 32-bit offset
           * and bound (including bound == UINT32_MAX). Moving the constant
           * adjustment onto the descriptor bound keeps it uniform so preamble
-          * hoisting and CSE replace per-load uadd_sat. */
+          * hoisting and CSE replace per-load uadd_sat. This exact byte limit
+          * also satisfies ACCESS_ROBUST_PER_ELEMENT whole-element bounds
+          * (no granule rounding). */
          nir_def *limit =
             load_size > 1
                ? nir_usub_sat(b, bound, nir_imm_int(b, load_size - 1))
@@ -13392,9 +13417,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             return;
          }
       } else if (dev->m5_native_as) {
-         /* Sequential queries share one state before it is expanded. */
+         /* Drop unread queries, but leave disjoint-range coalescing to
+          * hk_nir_lower_m5_ray_queries_ex() so it records per-site usage
+          * (visibility_only, flag bits, candidate needs) before merging. */
          NIR_PASS(_, nir, nir_opt_ray_queries);
-         NIR_PASS(_, nir, nir_opt_ray_query_ranges);
          struct hk_m5_rt_hw_config m5_hw = {0};
          const struct hk_m5_rt_hw_config *m5_hw_ptr = NULL;
          if (nir->info.stage == MESA_SHADER_COMPUTE &&
@@ -13410,6 +13436,12 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                .levels = rt->layout.levels,
                .user_B = rt->layout.user_B,
                .driver_B = rt->layout.driver_B,
+               .force_callback =
+                  debug_get_bool_option("HK_M5_RT_FORCE_CALLBACK", false),
+               .disable_first_hit =
+                  !debug_get_bool_option("HK_M5_RT_FIRST_HIT", true),
+               .disable_demand_cands =
+                  !debug_get_bool_option("HK_M5_RT_DEMAND_CANDS", true),
             };
             m5_hw_ptr = &m5_hw;
          }
@@ -15376,6 +15408,43 @@ hk_shader_writes_images(const nir_shader *nir)
    return false;
 }
 
+/* Whether the shader accesses any storage-image descriptor for texel data
+ * (load, store, atomic, or memory-lowered coherent image load/store/atomic).
+ * Excludes sampled texture ops, input attachments (SUBPASS), storage texel
+ * buffers (BUF), and pure size/samples/descriptor queries. */
+static bool
+hk_shader_reads_storage_images(const nir_shader *nir)
+{
+   if (nir->info.use_lowered_image_to_global)
+      return true;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (!strstr(name, "image"))
+               continue;
+            if (strstr(name, "_size") || strstr(name, "_samples") ||
+                strstr(name, "descriptor") ||
+                !strcmp(name, "bindless_image_agx"))
+               continue;
+            if (nir_intrinsic_has_image_dim(intr)) {
+               const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+               if (dim == GLSL_SAMPLER_DIM_BUF ||
+                   dim == GLSL_SAMPLER_DIM_SUBPASS ||
+                   dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+                  continue;
+            }
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* Whether a fragment shader may leave a covered pixel unwritten: it discards,
  * demotes, terminates or writes the sample mask. */
 static bool
@@ -15896,6 +15965,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool reads_images = hk_shader_reads_images(nir);
    const bool reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
    const bool writes_images = hk_shader_writes_images(nir);
+   const bool reads_storage_images = hk_shader_reads_storage_images(nir);
    /* Facts recorded before lowering obscures them. */
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.reads_layer =
@@ -17064,6 +17134,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.reads_images = reads_images;
    shader->info.reads_texel_buffers = reads_texel_buffers;
    shader->info.writes_images = writes_images;
+   shader->info.reads_storage_images = reads_storage_images;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
    shader->b.info.outputs = outputs;
@@ -17283,6 +17354,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.reads_images = meta->reads_images;
    s->info.reads_texel_buffers = meta->reads_texel_buffers;
    s->info.writes_images = meta->writes_images;
+   s->info.reads_storage_images = meta->reads_storage_images;
    s->info.set_count = meta->set_count;
    s->info.agx3_uses_root = meta->agx3_uses_root;
    s->info.agx3_root_reads = meta->agx3_root_reads;
@@ -17905,6 +17977,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.reads_images = hk_shader_reads_images(nir);
    meta.reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
    meta.writes_images = hk_shader_writes_images(nir);
+   meta.reads_storage_images = hk_shader_reads_storage_images(nir);
    meta.may_kill = hk_fs_may_kill(nir);
 
    if (agx_chip_native_or_g18g(dev->dev.chip)) {

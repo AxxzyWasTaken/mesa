@@ -101,8 +101,8 @@ enum agx_chip_cap {
 
    /* Single-sample depth-only render passes (no colour or stencil attachments,
     * no shader memory writes) may set ZLS_CONTROL bit 0 (zls.unknown_0 = true).
-    * Supported by the G17P and M5 (G17G/G17S/G17C/G17D) render submit ABI;
-    * G15/G16 kernel validators reject bit 0 with -EINVAL. */
+    * G16G additionally requires DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY at submit
+    * time. Older G16 kernels reject bit 0 with -EINVAL. */
    AGX_CAP_ZLS_DEPTH_ONLY = 1u << 14,
 };
 
@@ -161,7 +161,8 @@ enum agx_chip_cap {
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
         AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK |            \
-        AGX_CAP_VDM_USC_INVAL_ELIDE | AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC,     \
+        AGX_CAP_VDM_USC_INVAL_ELIDE | AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC |    \
+        AGX_CAP_ZLS_DEPTH_ONLY,                                                \
      __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \

@@ -26,6 +26,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_frame_anatomy.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
@@ -2284,6 +2285,17 @@ hk_m5_cmd_build_acceleration_structures(
    cmd->sync.as_build = true;
    const bool was_as_build = cmd->state.as_build_recording;
    cmd->state.as_build_recording = dev->m5_native_as;
+   const uint8_t was_anatomy_as_mode = cmd->state.anatomy_as_mode;
+   if (unlikely(dev->frame_anatomy)) {
+      uint8_t mode = 0;
+      for (uint32_t i = 0; i < infoCount; ++i) {
+         if (pInfos[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
+            mode |= HK_FA_AS_MODE_UPDATE;
+         else
+            mode |= HK_FA_AS_MODE_BUILD;
+      }
+      cmd->state.anatomy_as_mode = mode;
+   }
    /* Launches of separate build calls, or of a build and the application's
     * work before it, never overlap (hk_dispatch_m5_native()). */
    if (cmd->current_cs.cs) {
@@ -2337,6 +2349,7 @@ hk_m5_cmd_build_acceleration_structures(
          &dev->accel_struct_args);
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   cmd->state.anatomy_as_mode = was_anatomy_as_mode;
    cmd->state.as_build_recording = was_as_build;
    cmd->sync.as_build = was_sync_as_build;
    if (cmd->current_cs.cs) {

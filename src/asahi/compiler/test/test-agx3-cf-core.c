@@ -710,7 +710,33 @@ test_uniform_compare(void)
                                      0, 3, 6, none, out, &len));
    REJECT(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
                                      0, 2, 7, none, out, &len));
+   /* AGX3B encodes f18 as 9-bit half index (0..510 even); 512 is out of range.
+    * AGX3C keeps the 256-half limit. */
+   {
+      uint8_t hi0[AGX3_CF_MAX_LENGTH], hi1[AGX3_CF_MAX_LENGTH];
+      uint8_t hlen0 = 0, hlen1 = 0;
+      ++checks;
+      if (!agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
+                                      0, 2, 256, none, hi0, &hlen0) ||
+          !agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
+                                      0, 2, 510, none, hi1, &hlen1) ||
+          hlen0 != 10 || hlen1 != 10 || !memcmp(hi0, hi1, 10) ||
+          !memcmp(hi0, out, 10)) {
+         fprintf(stderr, "uniform compare upper-bank AGX3B mismatch\n");
+         ++failures;
+      }
+      ++checks;
+      if (!agx3_cf_icmp_reg_uniform32_wait(AGX_ISA_ENCODING_AGX3B,
+                                           AGX3_CF_ICOND_EQ, 0, 2, 510, none,
+                                           1u, hi0, &hlen0) ||
+          hlen0 != 14) {
+         fprintf(stderr, "uniform compare wait upper-bank AGX3B mismatch\n");
+         ++failures;
+      }
+   }
    REJECT(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
+                                     0, 2, 512, none, out, &len));
+   REJECT(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ,
                                      0, 2, 256, none, out, &len));
    REJECT(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B,
                                      (enum agx3_cf_icond)3, 0, 2, 6, none,
@@ -749,7 +775,7 @@ test_uniform_imm_compare(void)
    }
    /* Other uniforms, relations, immediates and slots compose (the packer
     * relies on the whole even-index domain below 256). */
-   static const uint16_t uniforms[] = {0, 2, 18, 64, 128, 254};
+   static const uint16_t uniforms[] = {0, 2, 18, 64, 128, 254, 256, 384, 510};
    static const enum agx3_cf_icond conds[] = {
       AGX3_CF_ICOND_EQ, AGX3_CF_ICOND_ULT, AGX3_CF_ICOND_UGT,
       AGX3_CF_ICOND_SLT, AGX3_CF_ICOND_SGT};
@@ -760,7 +786,7 @@ test_uniform_imm_compare(void)
          if (!agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B, conds[c], 1,
                                        uniforms[u], 7, a, &la) ||
              !agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B, conds[c], 1,
-                                       uniforms[u] == 254 ? 0 : uniforms[u] + 2,
+                                       uniforms[u] == 510 ? 0 : uniforms[u] + 2,
                                        7, b, &lb) ||
              la != 10 || lb != 10 || !memcmp(a, b, la)) {
             fprintf(stderr, "uniform/immediate compare u%u cond %u\n",
@@ -771,7 +797,20 @@ test_uniform_imm_compare(void)
    }
    REJECT(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
                                    0, 7, 0, out, &len));
+   {
+      uint8_t hiw[AGX3_CF_MAX_LENGTH], hlenw = 0;
+      ++checks;
+      if (!agx3_cf_icmp_uniform_imm_wait(AGX_ISA_ENCODING_AGX3B,
+                                         AGX3_CF_ICOND_EQ, 0, 510, 7, 1u,
+                                         hiw, &hlenw) ||
+          hlenw != 14) {
+         fprintf(stderr, "uniform/imm wait upper-bank AGX3B mismatch\n");
+         ++failures;
+      }
+   }
    REJECT(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
+                                   0, 512, 0, out, &len));
+   REJECT(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ,
                                    0, 256, 0, out, &len));
    REJECT(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B,
                                    (enum agx3_cf_icond)3, 0, 6, 0, out, &len));
@@ -885,6 +924,61 @@ main(void)
          ++failures;
       REJECT(agx3_cf_icmp_reg_wait(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ, 0, 2, 4, 0x40u, a, &la));
       REJECT(agx3_cf_fcmp_reg_wait(AGX_ISA_ENCODING_AGX3C, AGX3_CF_FCOND_LT, false, 0, 2, 4, 0x100u, a, &la));
+   }
+
+   /* AGX3B fcmp reg/uniform32 (ep1 10-byte and wait-carrying ep2 14-byte)
+    * covers the full 512-half uniform file (0..510 even) and rejects odd,
+    * out-of-range, AGX3C, invalid or_nan, conflicting hints, and wait >= 64. */
+   {
+      uint8_t a[AGX3_CF_MAX_LENGTH], b[AGX3_CF_MAX_LENGTH];
+      uint8_t la = 0, lb = 0;
+      const struct agx3_cf_source_hints plain = {false, false};
+      const struct agx3_cf_source_hints cached = {true, false};
+      const struct agx3_cf_source_hints discarded = {false, true};
+      const struct agx3_cf_source_hints conflict = {true, true};
+
+      ++checks;
+      if (!agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_LT,
+                                      false, 0, 2, 12, plain, a, &la) ||
+          la != 10 ||
+          !agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_LT,
+                                      false, 0, 2, 268, plain, b, &lb) ||
+          lb != 10 || memcmp(a, b, la) == 0)
+         ++failures;
+
+      ++checks;
+      if (!agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_GT,
+                                      true, 1, 4, 510, cached, a, &la) ||
+          la != 10 ||
+          !agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_GT,
+                                      true, 1, 4, 510, discarded, b, &lb) ||
+          lb != 10 || memcmp(a, b, la) == 0)
+         ++failures;
+
+      ++checks;
+      if (!agx3_cf_fcmp_reg_uniform32_wait(AGX_ISA_ENCODING_AGX3B,
+                                           AGX3_CF_FCOND_EQ, false, 0, 6, 300,
+                                           plain, 0x01u, a, &la) ||
+          la != 14 ||
+          !agx3_cf_fcmp_reg_uniform32_wait(AGX_ISA_ENCODING_AGX3B,
+                                           AGX3_CF_FCOND_EQ, false, 0, 6, 300,
+                                           plain, 0x20u, b, &lb) ||
+          lb != 14 || memcmp(a, b, la) == 0)
+         ++failures;
+
+      REJECT(agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_LT,
+                                        false, 0, 2, 301, plain, a, &la));
+      REJECT(agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_LT,
+                                        false, 0, 2, 512, plain, a, &la));
+      REJECT(agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_EQ,
+                                        true, 0, 2, 12, plain, a, &la));
+      REJECT(agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_LT,
+                                        false, 0, 2, 12, conflict, a, &la));
+      REJECT(agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C, AGX3_CF_FCOND_LT,
+                                        false, 0, 2, 12, plain, a, &la));
+      REJECT(agx3_cf_fcmp_reg_uniform32_wait(AGX_ISA_ENCODING_AGX3B,
+                                             AGX3_CF_FCOND_LT, false, 0, 2, 12,
+                                             plain, 0x40u, a, &la));
    }
 
    if (failures) {

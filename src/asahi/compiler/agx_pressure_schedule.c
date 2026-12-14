@@ -2324,6 +2324,209 @@ ilp_mark_consumed_ssa(unsigned v, const int *load_node,
    }
 }
 
+static void
+ilp_mark_consumed_with_dist(unsigned v, const int *load_id,
+                            agx_instr *const *collect_def, bool *consumed,
+                            unsigned *in_flight, const unsigned *issue_pos,
+                            unsigned cur_pos, uint32_t *issue_dist_sum)
+{
+   const int l = load_id[v];
+   if (l >= 0) {
+      if (!consumed[l]) {
+         consumed[l] = true;
+         if (*in_flight > 0)
+            (*in_flight)--;
+         if (issue_dist_sum && issue_pos) {
+            const unsigned dist =
+               cur_pos > issue_pos[l] ? cur_pos - issue_pos[l] : 0u;
+            *issue_dist_sum += MIN2(dist, 64u);
+         }
+      }
+      return;
+   }
+   const agx_instr *col = collect_def[v];
+   if (!col)
+      return;
+   agx_foreach_ssa_src(col, cj) {
+      ilp_mark_consumed_with_dist(col->src[cj].value, load_id, collect_def,
+                                  consumed, in_flight, issue_pos, cur_pos,
+                                  issue_dist_sum);
+   }
+}
+
+/* Measure simultaneous in-flight sample overlap and issue-to-use distance
+ * across non-loop and loop blocks (ignoring SPLIT/COLLECT plumbing). */
+void
+agx_measure_sample_overlaps(const agx_context *ctx,
+                            struct agx_sample_overlap_stats *out)
+{
+   *out = (struct agx_sample_overlap_stats){0};
+   if (!ctx->alloc)
+      return;
+
+   void *memctx = ralloc_context(NULL);
+   unsigned nr_blocks = 0;
+   agx_foreach_block(ctx, block)
+      nr_blocks = MAX2(nr_blocks, block->index + 1);
+   bool *in_loop = rzalloc_array(memctx, bool, MAX2(nr_blocks, 1));
+   int *sample_id = ralloc_array(memctx, int, ctx->alloc);
+   int *mem_id = ralloc_array(memctx, int, ctx->alloc);
+   agx_instr **sample_collect = rzalloc_array(memctx, agx_instr *, ctx->alloc);
+   agx_instr **mem_collect = rzalloc_array(memctx, agx_instr *, ctx->alloc);
+   if (!in_loop || !sample_id || !mem_id || !sample_collect || !mem_collect) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_successor(block, succ) {
+         if (succ->loop_header && succ->index <= block->index) {
+            for (unsigned i = succ->index; i <= block->index; ++i)
+               in_loop[i] = true;
+         }
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      const bool loop = block->index < nr_blocks && in_loop[block->index];
+      unsigned nsamples = 0, nmem = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         if (ilp_is_sample(ctx, I)) {
+            nsamples++;
+            nmem++;
+         } else if (I->op == AGX_OPCODE_DEVICE_LOAD ||
+                    I->op == AGX_OPCODE_LOCAL_LOAD) {
+            nmem++;
+         }
+      }
+      if (!loop && nsamples >= 2)
+         out->has_nonloop_multi_sample = true;
+      if (nmem < 2)
+         continue;
+
+      bool *s_consumed = rzalloc_array(memctx, bool, MAX2(nsamples, 1));
+      unsigned *s_issue = rzalloc_array(memctx, unsigned, MAX2(nsamples, 1));
+      bool *m_consumed = rzalloc_array(memctx, bool, MAX2(nmem, 1));
+      if (!s_consumed || !s_issue || !m_consumed)
+         continue;
+
+      for (unsigned v = 0; v < ctx->alloc; ++v) {
+         sample_id[v] = -1;
+         mem_id[v] = -1;
+         sample_collect[v] = NULL;
+         mem_collect[v] = NULL;
+      }
+
+      unsigned sid = 0, mid = 0;
+      unsigned s_in_flight = 0, m_in_flight = 0;
+      unsigned pos = 0;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+         if (I->op == AGX_OPCODE_SPLIT &&
+             I->src[0].type == AGX_INDEX_NORMAL) {
+            const unsigned sv = I->src[0].value;
+            if (sv < ctx->alloc) {
+               if (sample_id[sv] >= 0) {
+                  agx_foreach_ssa_dest(I, d)
+                     sample_id[I->dest[d].value] = sample_id[sv];
+               } else if (sample_collect[sv]) {
+                  agx_foreach_ssa_dest(I, d)
+                     sample_collect[I->dest[d].value] = sample_collect[sv];
+               }
+               if (mem_id[sv] >= 0) {
+                  agx_foreach_ssa_dest(I, d)
+                     mem_id[I->dest[d].value] = mem_id[sv];
+               } else if (mem_collect[sv]) {
+                  agx_foreach_ssa_dest(I, d)
+                     mem_collect[I->dest[d].value] = mem_collect[sv];
+               }
+            }
+            continue;
+         }
+         if (I->op == AGX_OPCODE_COLLECT) {
+            bool from_s = false, from_m = false;
+            agx_foreach_ssa_src(I, si) {
+               const unsigned sv = I->src[si].value;
+               if (sv < ctx->alloc) {
+                  if (sample_id[sv] >= 0 || sample_collect[sv])
+                     from_s = true;
+                  if (mem_id[sv] >= 0 || mem_collect[sv])
+                     from_m = true;
+               }
+            }
+            if (from_s) {
+               agx_foreach_ssa_dest(I, d)
+                  sample_collect[I->dest[d].value] = I;
+            }
+            if (from_m) {
+               agx_foreach_ssa_dest(I, d)
+                  mem_collect[I->dest[d].value] = I;
+            }
+            continue;
+         }
+
+         /* Mark any SSA sources consumed before issuing a new sample/load so
+          * dependent fetches do not count as overlapping their producer. */
+         agx_foreach_ssa_src(I, si) {
+            const unsigned sv = I->src[si].value;
+            if (sv < ctx->alloc) {
+               ilp_mark_consumed_with_dist(sv, sample_id, sample_collect,
+                                           s_consumed, &s_in_flight, s_issue,
+                                           pos,
+                                           loop ? NULL : &out->nonloop_issue_dist);
+               ilp_mark_consumed_with_dist(sv, mem_id, mem_collect,
+                                           m_consumed, &m_in_flight, NULL, pos,
+                                           NULL);
+            }
+         }
+
+         if (ilp_is_sample(ctx, I)) {
+            const uint32_t s_ov = MIN2(s_in_flight, 8u);
+            if (!loop) {
+               out->nonloop_overlaps += s_ov;
+               out->nonloop_mem_overlaps += MIN2(m_in_flight, 8u);
+            } else {
+               out->loop_overlaps += s_ov;
+            }
+            s_issue[sid] = pos;
+            s_in_flight++;
+            m_in_flight++;
+            agx_foreach_ssa_dest(I, d) {
+               sample_id[I->dest[d].value] = (int)sid;
+               mem_id[I->dest[d].value] = (int)mid;
+            }
+            sid++;
+            mid++;
+         } else if (I->op == AGX_OPCODE_DEVICE_LOAD ||
+                    I->op == AGX_OPCODE_LOCAL_LOAD) {
+            if (!loop)
+               out->nonloop_mem_overlaps += MIN2(m_in_flight, 8u);
+            m_in_flight++;
+            agx_foreach_ssa_dest(I, d)
+               mem_id[I->dest[d].value] = (int)mid;
+            mid++;
+         }
+         pos++;
+      }
+
+      if (!loop) {
+         for (unsigned s = 0; s < sid; ++s) {
+            if (!s_consumed[s]) {
+               const unsigned dist = pos > s_issue[s] ? pos - s_issue[s] : 0u;
+               out->nonloop_issue_dist += MIN2(dist, 64u);
+            }
+         }
+      }
+   }
+
+   ralloc_free(memctx);
+}
+
 /* Count pure, non-coherent load blocks (>= 3 device loads) that keep at least
  * two independent nearby-load streams simultaneously in flight before their
  * first real consumer (ignoring SPLIT/COLLECT plumbing). */
@@ -4113,8 +4316,12 @@ agx_ilp_effective_register_budget(agx_context *ctx)
       return budget;
 
    if (ctx->out && ctx->out->uses_ray_traversal) {
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
-         return MIN2(budget, AGX_M5_RT_REGISTER_BUDGET);
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+         unsigned rt_budget = ctx->m5_rt_register_budget
+                                 ? ctx->m5_rt_register_budget
+                                 : AGX_M5_RT_REGISTER_BUDGET;
+         return MIN2(budget, rt_budget);
+      }
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           ctx->key->has_scratch)
          return MIN2(budget, AGX_AGX3B_RT_REGISTER_BUDGET);
@@ -4140,6 +4347,64 @@ ilp_dynamic_growth(signed program_peak, signed block_peak, unsigned budget,
       return 0;
 
    return MIN2(MAX2(cap - block_peak, 0), (signed)window_halves);
+}
+
+static bool
+ilp_schedule_m5_dense_sample_block(agx_context *ctx, agx_block *block,
+                                   void *memctx, bool native_uniforms,
+                                   unsigned alu_latency, signed peak,
+                                   unsigned sample_halves, unsigned loads,
+                                   const uint8_t *dense_ra_sizes,
+                                   struct sched_dag_state *dag_state)
+{
+   if (!dense_ra_sizes || ctx->m5_dense_sample_cap == 0)
+      return false;
+
+   const signed dense_cap = MIN2((signed)ctx->m5_dense_sample_cap, 132);
+   const signed ra_peak =
+      ilp_block_ra_demand(ctx, block, dense_ra_sizes, memctx);
+   if (ra_peak <= 0)
+      return false;
+
+   signed cap = dense_cap;
+   signed sample_growth = 0;
+   if (dense_cap > ra_peak && dense_cap > peak) {
+      sample_growth = MIN2(
+         MIN2(dense_cap - peak, dense_cap - ra_peak),
+         (signed)(MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
+                  AGX_ILP_FS_SAMPLE_SLACK));
+   } else {
+      /* Block already reaches dense_cap at its peak: still allow zero-growth
+       * bounded sample batching in its sub-peak regions strictly capped at
+       * the block's existing modeled RA peak. */
+      cap = ra_peak;
+      sample_growth = 0;
+   }
+
+   static const unsigned sample_windows[] = {
+      AGX_ILP_FS_HOIST_SAMPLES, 4, 3, 2,
+   };
+   bool scheduled = false;
+   for (unsigned w = 0; w < ARRAY_SIZE(sample_windows) && !scheduled; ++w) {
+      scheduled = ilp_schedule_block(
+         ctx, block, memctx, native_uniforms, alu_latency, 16 * alu_latency,
+         sample_growth, cap, dense_ra_sizes, false, true,
+         AGX_ILP_FS_SAMPLE_HALVES, sample_windows[w], false, false, true, false,
+         false, false, false, false, false, true, false, dag_state);
+   }
+   if (!scheduled && loads > 0 &&
+       ilp_block_has_chained_loads(ctx, block, memctx, true)) {
+      for (unsigned w = 0; w < ARRAY_SIZE(sample_windows) && !scheduled; ++w) {
+         scheduled = ilp_schedule_block(
+            ctx, block, memctx, native_uniforms, alu_latency, 16 * alu_latency,
+            sample_growth, cap, dense_ra_sizes, false, true,
+            AGX_ILP_FS_SAMPLE_HALVES, sample_windows[w], false, true, true,
+            false, false, true, true, false, false, true, false, dag_state);
+      }
+   }
+   if (scheduled)
+      block->no_hoist_loads = true;
+   return scheduled;
 }
 
 void
@@ -4188,13 +4453,23 @@ agx_ilp_schedule(agx_context *ctx)
    const bool dynamic = ilp_dynamic_caching(ctx);
    const bool m5_compute =
       m5 && ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
+   bool m5_dense_sample_trial = false;
+   if (m5_compute && !ctx->key->dev.emit_agx3d && dynamic &&
+       ctx->m5_dense_sample_cap > 0 && !ctx->ra_budget_cut &&
+       !(ctx->out && ctx->out->uses_ray_traversal)) {
+      unsigned dense_level = AGX_SAMPLED_CAP_DENSE;
+      const unsigned dense_cap_check =
+         agx_sampled_compute_cap_for_ctx(ctx, &dense_level);
+      m5_dense_sample_trial =
+         dense_cap_check != 0 && dense_level == AGX_SAMPLED_CAP_DENSE;
+   }
    const bool agx3b_compute =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
    const bool pf_subpeak_only =
       ctx->sample_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
       !ctx->is_preamble;
-   if (pf_subpeak_only &&
+   if (pf_subpeak_only && !m5_dense_sample_trial &&
        (!dynamic || ctx->key->dev.emit_agx3d || ctx->ra_budget_cut ||
         !(agx3b_compute ||
           (m5_compute &&
@@ -4613,8 +4888,9 @@ agx_ilp_schedule(agx_context *ctx)
          compute_loads ? ilp_block_compute_loads(block, &device_loads) : 0;
       const unsigned samples = ilp_block_samples(ctx, block);
       const bool pure_load_block =
-         !pf_subpeak_only && agx3b_compute && dynamic && !copy &&
-         samples == 0 && device_loads >= 2 &&
+         ((!pf_subpeak_only && agx3b_compute) ||
+          (m5_compute && !ctx->key->dev.emit_agx3d)) &&
+         dynamic && !copy && samples == 0 && device_loads >= 2 &&
          ilp_is_pure_noncoherent_load_block(block);
       if (pure_load_block && ctx->out)
          ctx->out->has_pure_load_block = true;
@@ -4984,8 +5260,18 @@ agx_ilp_schedule(agx_context *ctx)
                      }
                   }
                }
-               if (pf_subpeak_only)
+               if (pf_subpeak_only) {
+                  if (!scheduled && m5_dense_sample_trial &&
+                      !in_loop[block->index] && !copy &&
+                      samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES && ra_size16) {
+                     const uint8_t *dense_ra_sizes =
+                        frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+                     ilp_schedule_m5_dense_sample_block(
+                        ctx, block, memctx, native_uniforms, alu_latency, peak,
+                        sample_halves, loads, dense_ra_sizes, &dag_state);
+                  }
                   continue;
+               }
                const bool agx3_small_sample_only_entry =
                   agx3_small_compute_samples &&
                   samples + loads < AGX_ILP_FS_MIN_SAMPLES &&
@@ -5025,6 +5311,15 @@ agx_ilp_schedule(agx_context *ctx)
                         false, true, true, false, false, pass == 0, chained,
                         false, false, cs_strict_ra, false, &dag_state);
                   }
+               }
+               if (!scheduled && m5_dense_sample_trial &&
+                   !in_loop[block->index] && !copy &&
+                   samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES && ra_size16) {
+                  const uint8_t *dense_ra_sizes =
+                     frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+                  scheduled = ilp_schedule_m5_dense_sample_block(
+                     ctx, block, memctx, native_uniforms, alu_latency, peak,
+                     sample_halves, loads, dense_ra_sizes, &dag_state);
                }
                if (!scheduled && !copy && dynamic &&
                    (m5_compute || agx3b_compute) &&
@@ -5085,7 +5380,14 @@ agx_ilp_schedule(agx_context *ctx)
                   }
                }
             } else if (pf_subpeak_only) {
-               if (agx3b_compute && !in_loop[block->index] &&
+               if (m5_dense_sample_trial && !in_loop[block->index] && !copy &&
+                   samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES && ra_size16) {
+                  const uint8_t *dense_ra_sizes =
+                     frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+                  ilp_schedule_m5_dense_sample_block(
+                     ctx, block, memctx, native_uniforms, alu_latency, peak,
+                     sample_halves, loads, dense_ra_sizes, &dag_state);
+               } else if (agx3b_compute && !in_loop[block->index] &&
                    !ctx->ra_budget_cut &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES && ra_size16) {
                   const uint8_t *chain_sizes =
@@ -5136,6 +5438,8 @@ agx_ilp_schedule(agx_context *ctx)
                         samples >= (loop_samples ? AGX_ILP_M5_LOOP_MIN_SAMPLES
                                                  : AGX_ILP_FS_MIN_SAMPLES)) &&
                        (!dynamic || growth > 0 || agx3_small_compute_samples ||
+                        (m5_dense_sample_trial && !in_loop[block->index] &&
+                         !copy && samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
                         (agx3b_compute && !copy && !ctx->ra_budget_cut &&
                          samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
                          agx3_cs_step_ra_cap > 0 && ra_size16))) {
@@ -5154,6 +5458,14 @@ agx_ilp_schedule(agx_context *ctx)
                    (m5_compute || agx3b_compute) &&
                    !ctx->key->dev.emit_agx3d &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) {
+                  if (m5_dense_sample_trial && !in_loop[block->index] &&
+                      ra_size16) {
+                     const uint8_t *dense_ra_sizes =
+                        frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
+                     scheduled = ilp_schedule_m5_dense_sample_block(
+                        ctx, block, memctx, native_uniforms, alu_latency, peak,
+                        sample_halves, loads, dense_ra_sizes, &dag_state);
+                  }
                   /* When hoisting all samples together exceeds the growth
                    * slack (or for 2-3 sample AGX3B/M5 compute blocks), fall
                    * back to a bounded in-flight sample window inside the
@@ -5165,11 +5477,11 @@ agx_ilp_schedule(agx_context *ctx)
                   signed sample_cap = 0;
                   const uint8_t *sample_sizes = NULL;
                   bool sample_strict_ra = false;
-                  signed sample_growth = ilp_dynamic_growth(
+                  signed sample_growth = !scheduled ? ilp_dynamic_growth(
                      program_peak, peak, load_budget,
                      MIN2(sample_halves, AGX_ILP_FS_SAMPLE_HALVES) +
-                        AGX_ILP_FS_SAMPLE_SLACK);
-                  if ((m5_compute || agx3b_compute) &&
+                        AGX_ILP_FS_SAMPLE_SLACK) : 0;
+                  if (!scheduled && (m5_compute || agx3b_compute) &&
                       !ctx->key->dev.emit_agx3d &&
                       !agx3_small_compute_samples && !ctx->ra_budget_cut &&
                       !(ctx->out && ctx->out->uses_ray_traversal) &&
@@ -6363,14 +6675,33 @@ agx_hoist_loads(agx_context *ctx)
       (agx3b && ctx->alloc) ? BITSET_CALLOC(ctx->alloc) : NULL;
 
    const bool use_ra_cap = ctx->m5_hoist_ra_cap != 0 && agx3;
+   const bool nonloop_only = ctx->m5_dense_sample_cap != 0 && use_ra_cap;
    void *memctx = NULL;
    uint8_t *ra_size16 = NULL;
+   bool *hoist_in_loop = NULL;
+   unsigned hoist_nr_blocks = 0;
    signed ra_cap = 0;
    signed prog_ra_peak = 0;
    if (use_ra_cap) {
       agx_compute_liveness(ctx);
       memctx = ralloc_context(ctx);
       ra_size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
+      if (nonloop_only) {
+         agx_foreach_block(ctx, block)
+            hoist_nr_blocks = MAX2(hoist_nr_blocks, block->index + 1);
+         hoist_in_loop =
+            rzalloc_array(memctx, bool, MAX2(hoist_nr_blocks, 1));
+         if (hoist_in_loop) {
+            agx_foreach_block(ctx, block) {
+               agx_foreach_successor(block, succ) {
+                  if (succ->loop_header && succ->index <= block->index) {
+                     for (unsigned i = succ->index; i <= block->index; ++i)
+                        hoist_in_loop[i] = true;
+                  }
+               }
+            }
+         }
+      }
       if (ra_size16) {
          agx_foreach_instr_global(ctx, I) {
             agx_foreach_ssa_dest(I, d) {
@@ -6401,6 +6732,9 @@ agx_hoist_loads(agx_context *ctx)
 
    agx_foreach_block(ctx, block) {
       if (block->no_hoist_loads)
+         continue;
+      if (hoist_in_loop && block->index < hoist_nr_blocks &&
+          hoist_in_loop[block->index])
          continue;
       /* If the whole program fits, every original block already fits. */
       signed block_eff_cap = ra_cap;

@@ -749,7 +749,9 @@ aurora_decode_packet(const uint8_t *pkt, uint32_t len, unsigned index)
          break;
       }
       case DRM_AURORA_SUB_ATTACHMENTS: {
-         if (compute || !(aurora.feat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS))
+         uint64_t need = compute ? DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS
+                                 : DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+         if (!(aurora.feat & need))
             return aurora_refuse(EOPNOTSUPP, "KICK packet %u: attachments", index);
          struct drm_aurora_attachment a;
          if (attachments || !sub.count || sub.count > DRM_AURORA_MAX_ATTACHMENTS ||

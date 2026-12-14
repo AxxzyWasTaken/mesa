@@ -2567,6 +2567,394 @@ TEST(SharedByteOffsets, SinkEpilogueSkipsPressureIncreasingFanIn)
    ralloc_free(b.shader);
 }
 
+/* Aggressive recursive nir_if + dominator-tree sinking on a CompositeFS-like
+ * fragment shader: when aggressive=false (default for non-spilling shaders),
+ * leaves nested-if txl / load_pixel_coord / Pass C untouched; when
+ * aggressive=true (spilling fragment retry), sinks read-only explicit-LOD txl
+ * past the nested-if loop, rematerializes load_pixel_coord (Pass B), and
+ * rematerializes a cheap 2-op ALU chain whose inputs are already live (Pass C). */
+TEST(SharedByteOffsets, SinkEpilogueNestedIfTxlFragSysvalAndPassC)
+{
+   for (bool aggressive : {false, true}) {
+      SCOPED_TRACE(aggressive);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sink-nested-if-composite-fs");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *outer_cond = nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 6), 0);
+      nir_def *loop_cond = nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 8), 0);
+      nir_def *tex_off = agx_test_load_preamble(&b, 1, 64, 12);
+      nir_def *smp_hdl = agx_test_load_preamble(&b, 1, 64, 16);
+
+      nir_def *pc = nir_load_pixel_coord(&b);
+      nir_def *px_f = nir_u2f32(&b, nir_channel(&b, pc, 0));
+      nir_def *py_f = nir_u2f32(&b, nir_channel(&b, pc, 1));
+      nir_def *pc_tree = nir_fadd_imm(&b, px_f, 0.5f);
+
+      nir_def *live[64];
+      for (unsigned i = 0; i < 64; i++) {
+         nir_def *addr = nir_iadd_imm(&b, base, (i + 1) * 16);
+         live[i] = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      }
+      nir_def *live0_f = live[0];
+      nir_def *live1_f = live[1];
+      nir_def *cheap_pass_c = nir_ffma(&b, nir_fneg(&b, live0_f), live1_f, live0_f);
+
+      nir_push_if(&b, nir_ine_imm(&b, live[2], 0));
+      nir_def *pre_use = nir_fadd(&b, cheap_pass_c, pc_tree);
+      nir_pop_if(&b, NULL);
+      nir_def *pre_phi = nir_if_phi(&b, pre_use, live0_f);
+
+      nir_def *imm_zero = nir_imm_int(&b, 0);
+      nir_block *after_inner_if = NULL;
+      nir_push_if(&b, outer_cond);
+      {
+         nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+         txl->op = nir_texop_txl;
+         txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         txl->dest_type = nir_type_float32;
+         txl->coord_components = 2;
+         txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_vec2(&b, live0_f, py_f));
+         txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_off);
+         txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_hdl);
+         nir_def_init(&txl->instr, &txl->def, 4, 32);
+         nir_builder_instr_insert(&b, &txl->instr);
+
+         nir_def *loop_res = NULL;
+         nir_push_if(&b, loop_cond);
+         {
+            nir_def *zero = nir_imm_int(&b, 0);
+            nir_loop *loop = nir_push_loop(&b);
+            nir_block *pre = nir_loop_predecessor_block(loop);
+            nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+            nir_phi_instr_add_src(idx_phi, pre, zero);
+            nir_phi_instr *acc_phi = create_scalar_phi(b.shader);
+            nir_phi_instr_add_src(acc_phi, pre, zero);
+
+            nir_def *acc = &acc_phi->def;
+            for (unsigned i = 0; i < 64; i++)
+               acc = nir_iadd(&b, acc, nir_ixor(&b, &idx_phi->def, live[i]));
+            nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+            nir_push_if(&b, nir_uge(&b, next, n));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+            nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+            nir_phi_instr_add_src(acc_phi, nir_loop_last_block(loop), acc);
+            nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                             &idx_phi->instr);
+            nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                             &acc_phi->instr);
+            nir_pop_loop(&b, loop);
+            loop_res = acc;
+         }
+         nir_pop_if(&b, NULL);
+         after_inner_if = nir_cursor_current_block(b.cursor);
+         nir_def *lphi = nir_if_phi(&b, loop_res, imm_zero);
+
+         nir_def *sum = nir_fadd(&b, nir_channel(&b, &txl->def, 0),
+                                 nir_channel(&b, &txl->def, 1));
+         sum = nir_fadd(&b, sum, cheap_pass_c);
+         sum = nir_fadd(&b, sum, pc_tree);
+         sum = nir_fadd(&b, sum, pre_phi);
+         nir_store_global(&b, nir_iadd(&b, lphi, nir_f2u32(&b, sum)), base,
+                          .align_mul = 4);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "sink-nested-if setup");
+      bool changed = agx_nir_opt_sink_past_loops_ex(
+         b.shader, AGX_ISA_ENCODING_AGX3C, aggressive);
+      EXPECT_EQ(changed, aggressive);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "sink-nested-if result");
+
+      bool found_txl_after = false;
+      bool found_pc_after = false;
+      bool found_ffma_after = false;
+      nir_foreach_instr(instr, after_inner_if) {
+         if (instr->type == nir_instr_type_tex &&
+             nir_instr_as_tex(instr)->op == nir_texop_txl)
+            found_txl_after = true;
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_pixel_coord)
+            found_pc_after = true;
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_ffma)
+            found_ffma_after = true;
+      }
+      EXPECT_EQ(found_txl_after, aggressive);
+      EXPECT_EQ(found_pc_after, aggressive);
+      EXPECT_EQ(found_ffma_after, aggressive);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Read-only txl sinking in aggressive mode must still refuse to cross a loop
+ * containing a memory store or barrier, and must never sink an implicit-
+ * derivative tex op. */
+TEST(SharedByteOffsets, SinkEpilogueRefusesTxlAcrossSideEffectsOrImplicitDeriv)
+{
+   for (unsigned mode = 0; mode < 3; mode++) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sink-txl-barrier-reject");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *tex_off = agx_test_load_preamble(&b, 1, 64, 12);
+      nir_def *smp_hdl = agx_test_load_preamble(&b, 1, 64, 16);
+
+      nir_def *live[52];
+      for (unsigned i = 0; i < 52; i++)
+         live[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 16),
+                                   .align_mul = 4);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, mode == 2 ? 3 : 4);
+      tex->op = mode == 2 ? nir_texop_tex : nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_vec2(&b, live[0], live[1]));
+      if (mode == 2) {
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_off);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_hdl);
+      } else {
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                           nir_imm_float(&b, 0.0f));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_off);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_hdl);
+      }
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(idx_phi, pre, zero);
+      nir_phi_instr *acc_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+      nir_def *acc = &acc_phi->def;
+      for (unsigned i = 0; i < 52; i++)
+         acc = nir_iadd(&b, acc, nir_ixor(&b, &idx_phi->def, live[i]));
+      if (mode == 0) {
+         nir_store_global(&b, acc, base, .align_mul = 4);
+      } else if (mode == 1) {
+         nir_barrier(&b, .execution_scope = SCOPE_NONE,
+                     .memory_scope = SCOPE_DEVICE,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_global);
+      }
+      nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+      nir_phi_instr_add_src(acc_phi, nir_loop_last_block(loop), acc);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &idx_phi->instr);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_block *after = nir_cursor_current_block(b.cursor);
+      nir_store_global(&b,
+                       nir_iadd(&b, acc, nir_f2u32(&b, nir_channel(&b, &tex->def, 0))),
+                       base, .align_mul = 4);
+
+      agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3C, true);
+      nir_validate_shader(b.shader, "sink-txl-barrier-reject result");
+
+      bool tex_in_after = false;
+      nir_foreach_instr(instr, after) {
+         if (instr->type == nir_instr_type_tex)
+            tex_in_after = true;
+      }
+      EXPECT_FALSE(tex_in_after);
+      ralloc_free(b.shader);
+   }
+}
+
+/* End-to-end AGX3C fragment compile gating: a non-spilling fragment shader
+ * with a loop must NOT run aggressive txl sinking (preserving pre-loop load
+ * placement), while a spilling fragment shader retries with aggressive sinking
+ * and drops spills when sinking relieves pressure. */
+TEST(SharedByteOffsets, SpillingOnlyFragLoopSinkGate)
+{
+   /* 1. Non-spilling AGX3C fragment shader: pre-loop txl stays before loop. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "frag-nonspilling-no-txl-sink");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *tex_off = agx_test_load_preamble(&b, 1, 64, 12);
+      nir_def *smp_hdl = agx_test_load_preamble(&b, 1, 64, 16);
+
+      nir_def *live[52];
+      for (unsigned i = 0; i < 52; i++)
+         live[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 16),
+                                   .align_mul = 4);
+
+      nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+      txl->op = nir_texop_txl;
+      txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txl->dest_type = nir_type_float32;
+      txl->coord_components = 2;
+      txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1,
+                                        nir_vec2(&b, live[0], live[1]));
+      txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                        nir_imm_float16(&b, 0.0f));
+      txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+      txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_hdl);
+      nir_def_init(&txl->instr, &txl->def, 4, 32);
+      nir_builder_instr_insert(&b, &txl->instr);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(idx_phi, pre, zero);
+      nir_phi_instr *acc_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+      nir_def *acc = &acc_phi->def;
+      for (unsigned i = 0; i < 52; i++)
+         acc = nir_iadd(&b, acc, nir_ixor(&b, &idx_phi->def, live[i]));
+      nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+      nir_phi_instr_add_src(acc_phi, nir_loop_last_block(loop), acc);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &idx_phi->instr);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b,
+                       nir_iadd(&b, acc, nir_f2u32(&b, nir_channel(&b, &txl->def, 0))),
+                       base, .align_mul = 4);
+
+      agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17S);
+      struct agx_shader_key k = {};
+      k.dev.chip = AGX_CHIP_G17S;
+      k.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      k.reserved_preamble = 20;
+      k.no_preamble = true;
+      k.has_scratch = true;
+      k.optional_spills = true;
+      k.max_scratch_B = 4096;
+      struct agx_shader_part out = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &k, &out));
+      EXPECT_EQ(out.info.scratch_size, 0u);
+
+      /* Verify the txl was NOT sunk into the post-loop block. */
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      bool tex_in_last = false;
+      nir_foreach_instr(instr, nir_impl_last_block(impl)) {
+         if (instr->type == nir_instr_type_tex)
+            tex_in_last = true;
+      }
+      EXPECT_FALSE(tex_in_last);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Spilling AGX3C fragment shader: pre-loop epilogue-only txl loads push
+    *    pressure past the 248-half file so baseline spills, triggering the
+    *    spilling-only aggressive retry which sinks the txl loads past the loop
+    *    and eliminates spilling. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "frag-spilling-txl-sink-retry");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *n = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *tex_off = agx_test_load_preamble(&b, 1, 64, 12);
+      nir_def *smp_hdl = agx_test_load_preamble(&b, 1, 64, 16);
+
+      /* Hold 114 live 32-bit values (228 halves) across the loop, plus 6
+       * epilogue-only vec4 txl loads (48 halves) -> ~276 halves > 248. */
+      nir_def *live[114];
+      for (unsigned i = 0; i < 114; i++)
+         live[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 16),
+                                   .align_mul = 4);
+
+      nir_def *txl_defs[6];
+      for (unsigned t = 0; t < 6; t++) {
+         nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+         txl->op = nir_texop_txl;
+         txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         txl->dest_type = nir_type_float32;
+         txl->coord_components = 2;
+         txl->src[0] = nir_tex_src_for_ssa(
+            nir_tex_src_backend1, nir_vec2(&b, live[t * 2], live[t * 2 + 1]));
+         txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                           nir_imm_float16(&b, 0.0f));
+         txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+         txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_hdl);
+         nir_def_init(&txl->instr, &txl->def, 4, 32);
+         nir_builder_instr_insert(&b, &txl->instr);
+         txl_defs[t] = &txl->def;
+      }
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_instr *idx_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(idx_phi, pre, zero);
+      nir_phi_instr *acc_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(acc_phi, pre, zero);
+      nir_def *acc = &acc_phi->def;
+      for (unsigned i = 0; i < 114; i++)
+         acc = nir_iadd(&b, acc, nir_ixor(&b, &idx_phi->def, live[i]));
+      nir_def *next = nir_iadd_imm(&b, &idx_phi->def, 1);
+      nir_push_if(&b, nir_uge(&b, next, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(idx_phi, nir_loop_last_block(loop), next);
+      nir_phi_instr_add_src(acc_phi, nir_loop_last_block(loop), acc);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &idx_phi->instr);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &acc_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_def *ep = acc;
+      for (unsigned t = 0; t < 6; t++) {
+         for (unsigned c = 0; c < 4; c++)
+            ep = nir_iadd(&b, ep, nir_f2u32(&b, nir_channel(&b, txl_defs[t], c)));
+      }
+      nir_store_global(&b, ep, base, .align_mul = 4);
+
+      agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17S);
+      struct agx_shader_key k = {};
+      k.dev.chip = AGX_CHIP_G17S;
+      k.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      k.reserved_preamble = 20;
+      k.no_preamble = true;
+      k.has_scratch = true;
+      k.optional_spills = true;
+      k.max_scratch_B = 4096;
+      struct agx_shader_part out = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &k, &out));
+      EXPECT_EQ(out.info.scratch_size, 0u);
+      EXPECT_EQ(out.info.stats.spills, 0u);
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      unsigned tex_in_last = 0;
+      nir_foreach_instr(instr, nir_impl_last_block(impl)) {
+         if (instr->type == nir_instr_type_tex)
+            tex_in_last++;
+      }
+      EXPECT_EQ(tex_in_last, 6u);
+      free(out.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 static uint32_t
 eval_u32_def(nir_def *def, const uint32_t push[3])
 {

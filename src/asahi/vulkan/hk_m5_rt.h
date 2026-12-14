@@ -72,6 +72,9 @@ struct drm_asahi_cmd_compute_with_prior;
  *                     +0x04 status: bits 0..7 cand_count (0..2), bit 8 overflow,
  *                           bit 9 suspended, bit 16 committed_valid,
  *                           bit 17 new_committed (written in current HW batch),
+ *                           bit 18 visibility_only (caller reads only committed
+ *                           hit/miss with TerminateOnFirstHit; callback skips
+ *                           committed attribute packing/+0x200 stores),
  *                           bits 24..31 (+0x07) reserved zero (dedicated byte
  *                           read by the hardware completion wait)
  *                     +0x08 ray_flags (SpvRayFlags)
@@ -117,6 +120,7 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 #define HK_M5_RT_S10_SUSPENDED       (1u << 9)
 #define HK_M5_RT_S10_COMMITTED       (1u << 16)
 #define HK_M5_RT_S10_NEW_COMMITTED   (1u << 17)
+#define HK_M5_RT_S10_VISIBILITY_ONLY (1u << 18)
 
 #define HK_M5_RT_CAND_FRONTFACE     (1u << 0)
 #define HK_M5_RT_CAND_IS_AABB       (1u << 1)
@@ -150,20 +154,18 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 #define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
 
-/* Shipped per-USC SCS clique count for compute ray queries: 40 cliques
- * (1280 thread slots, ~2.9 MiB per USC with the 128 B driver payload). A
- * single USC executes at most 1024 resident threads (32 cliques), so the 8
- * extra cliques give headroom for overlapping dispatches and Stage-B callback
- * waves while allowing every fixed-size compute workgroup (up to 1024 threads)
- * on hardware. Empirically tuned across 32..80 cliques on J714s (M5 Pro, 48 MiB
- * SLC); this value applies to all M5 parts.
+/* Shipped per-USC SCS clique count for compute ray queries: 64 cliques
+ * (2048 thread slots, ~4.3 MiB per USC with the 128 B driver payload). A
+ * single USC executes at most 1024 resident threads (32 cliques), so 64
+ * cliques provide two full resident workgroups of headroom per USC for
+ * overlapping vkCmdTraceRays dispatches and Stage-B callback waves.
  * On M5 compute shaders, the hardware intersector requires each workgroup's
  * clique count (ceil(wg_threads / 32)) to fit inside the declared SCS clique
  * budget, so hk_nir_lower_m5_ray_queries() falls back to software traversal
  * for compute workgroups exceeding cliques * 32 threads or with variable
  * workgroup size. Checked against the occupancy ceiling in
  * hk_m5_rt_layout_test. */
-#define HK_M5_RT_SHIPPED_CLIQUES 40u
+#define HK_M5_RT_SHIPPED_CLIQUES 64u
 
 struct hk_m5_rt_layout {
    uint32_t cliques;  /* resident 32-thread cliques */
@@ -185,6 +187,11 @@ struct hk_m5_rt {
    /* Start of the user payload (section 11): the end of the level records
     * (section 6). */
    uint32_t user_start;
+   /* Per-device s10 driver-payload geometry (0 falls back to shipped defaults
+    * of 128 B stride, 2 candidate slots, suspend threshold 0). */
+   uint32_t s10_stride_shift;
+   uint32_t s10_max_cands;
+   uint32_t s10_suspend_thresh;
 
    struct agx_bo *pool;
    struct agx_bo *code;
@@ -319,6 +326,54 @@ uint64_t hk_m5_rt_upload_entry(struct hk_device *dev,
 nir_shader *hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt);
 nir_shader *hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt);
 nir_shader *hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt);
+
+static inline uint32_t
+hk_m5_rt_s10_stride_shift(const struct hk_m5_rt *rt)
+{
+   return rt && rt->s10_stride_shift ? rt->s10_stride_shift
+                                     : HK_M5_RT_S10_STRIDE_SHIFT;
+}
+
+static inline uint32_t
+hk_m5_rt_s10_max_cands(const struct hk_m5_rt *rt)
+{
+   return rt && rt->s10_max_cands ? rt->s10_max_cands : HK_M5_RT_S10_MAX_CANDS;
+}
+
+static inline uint32_t
+hk_m5_rt_s10_suspend_thresh(const struct hk_m5_rt *rt)
+{
+   return rt && rt->s10_max_cands ? rt->s10_suspend_thresh
+                                  : HK_M5_RT_S10_SUSPEND_THRESH;
+}
+
+/* Compute the power-of-two s10 driver-payload geometry for a requested
+ * non-opaque suspend threshold (0..12), guaranteeing thresh + MAX_WAVE_HITS <=
+ * max_cands (zero candidate overflow). */
+static inline void
+hk_m5_rt_s10_config_for_thresh(uint32_t thresh, uint32_t *stride_shift_out,
+                               uint32_t *max_cands_out, uint32_t *thresh_out)
+{
+   if (thresh > 12u)
+      thresh = 12u;
+   uint32_t shift, max_cands;
+   if (thresh == 0u) {
+      shift = 7u; /* 128 B/ray, 2 candidate slots */
+      max_cands = 2u;
+   } else if (thresh <= 4u) {
+      shift = 8u; /* 256 B/ray, 6 candidate slots */
+      max_cands = 6u;
+   } else {
+      shift = 9u; /* 512 B/ray, 14 candidate slots */
+      max_cands = 14u;
+   }
+   if (stride_shift_out)
+      *stride_shift_out = shift;
+   if (max_cands_out)
+      *max_cands_out = max_cands;
+   if (thresh_out)
+      *thresh_out = thresh;
+}
 
 /* Copy the device's intersector fields into a compute submit. */
 void hk_m5_rt_fill_compute(const struct hk_device *dev,

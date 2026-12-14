@@ -32,6 +32,12 @@ concurrency:
 
 jobs:
   build-test:
+    name: ${{ matrix.compiler == 'clang' && 'build-test' || 'gcc-lto' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only Clang produces the runtime on push and dispatch.
+        compiler: ${{ fromJSON(github.event_name == 'pull_request' && '["clang","gcc"]' || '["clang"]') }}
     # Reserve Namespace for builds that produce the aurora-wip runtime.
     runs-on: >-
       ${{ github.repository == 'aurora-silicon/mesa' &&
@@ -44,9 +50,12 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
         with:
+          # Test the submitted GCC input independently of the Clang merge build.
+          ref: ${{ matrix.compiler == 'gcc' && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
 
       - name: Restore the compiler cache
+        if: matrix.compiler == 'clang'
         id: objects
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
@@ -55,7 +64,20 @@ jobs:
           restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
 
       - name: Build and test
+        if: matrix.compiler == 'clang'
         run: bash .github/ci/mesa-arm64.sh
+
+      - name: Test the AGX compiler with Fedora GCC and LTO
+        if: matrix.compiler == 'gcc'
+        run: bash .github/ci/agx-gcc-lto.sh
+
+      - name: Upload GCC test results
+        if: always() && matrix.compiler == 'gcc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agx-gcc-lto-${{ github.event.pull_request.head.sha }}
+          path: build-gcc/meson-logs/
+          retention-days: 5
 
       - name: Package the tested ARM64 Mesa runtime
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
@@ -70,7 +92,7 @@ jobs:
           import sys
 
           stage = Path(sys.argv[1])
-          manifest, = stage.rglob("asahi_icd*.json")
+          manifest, = stage.rglob("aurora_icd*.json")
           data = json.loads(manifest.read_text())
           library = stage / data["ICD"]["library_path"].lstrip("/")
           if not library.is_file():
@@ -102,7 +124,7 @@ jobs:
           key: ${{ steps.objects.outputs.cache-primary-key }}
 
       - name: Upload test logs
-        if: failure()
+        if: failure() && matrix.compiler == 'clang'
         uses: actions/upload-artifact@v4
         with:
           name: asahi-meson-logs

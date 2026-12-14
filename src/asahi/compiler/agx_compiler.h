@@ -36,6 +36,37 @@ extern "C" {
  * than 128 and 192. Not derived; the snapshot records no numbers.
  */
 #define AGX_M5_RT_REGISTER_BUDGET 160u
+#define AGX_M5_RT_DEFAULT_REGISTER_BUDGET AGX_M5_RT_REGISTER_BUDGET
+
+/* An M5 RT kernel keeps the 640-thread tier of the default budget when
+ * register-allocator spilling (excluding mandatory NIR scratch below
+ * spill_base_B) costs at most this many spill/fill operations, this many bytes
+ * of allocator spill frame, and fewer than AGX_M5_RT_640_INNER_LOOP_SPILL_OPS
+ * allocator ops inside an innermost loop; otherwise it retries at 176/184
+ * halves (576 threads) and above.
+ */
+#define AGX_M5_RT_640_SPILL_OPS            24u
+#define AGX_M5_RT_640_SCRATCH_B            32u
+#define AGX_M5_RT_640_INNER_LOOP_SPILL_OPS 8u
+
+/* An M5 RT kernel that keeps the default budget also tries these smaller
+ * budgets, in order: 144 halves (704 threads), then 128 halves (832 threads).
+ * It keeps each step that adds threads within the same allocator-only spill
+ * bound, and stops at the first step that does not.
+ */
+#define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u}
+
+struct agx_shader_info;
+bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
+                                 const struct agx_shader_info *current);
+bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
+                                     const struct agx_shader_info *current,
+                                     const struct agx_shader_info *trial);
+bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
+                                  const struct agx_shader_info *trial);
+bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand,
+                                      unsigned target);
 
 /* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
  * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
@@ -648,8 +679,8 @@ typedef struct agx_block {
     */
    bool loop_header;
 
-   /* True when live-width load scheduling explicitly bounded in-flight loads
-    * in this block, so agx_hoist_loads() should preserve that order. */
+   /* Set by agx_ilp_schedule() when a block was scheduled with an explicit
+    * live-width or pressure/sample budget so agx_hoist_loads() preserves it. */
    bool no_hoist_loads;
 
    /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
@@ -774,6 +805,8 @@ typedef struct {
     * NIR-level scratch.
     */
    unsigned spill_base_B;
+   unsigned m5_rt_register_budget;
+   unsigned ra_file_alignment;
 
    /* Beginning of stack allocation used for parallel copy lowering */
    bool has_spill_pcopy_reserved;
@@ -809,6 +842,12 @@ typedef struct {
    unsigned m5_load_width_budget;
    unsigned m5_load_width_target;
 
+
+   /* Opt-in strict RA-capped bounded texture sample schedule ceiling (in
+    * register halves, e.g. current occupancy tier ceiling minus 4, <= 132)
+    * for confirmed dense, spill-free, non-loop M5 compute sample blocks
+    * (0 disables the trial). */
+   unsigned m5_dense_sample_cap;
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
     * backstop for memory values that other paths create; when set, register
@@ -1519,6 +1558,17 @@ bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+struct agx_sample_overlap_stats {
+   uint32_t nonloop_overlaps;
+   uint32_t nonloop_issue_dist;
+   uint32_t loop_overlaps;
+   uint32_t nonloop_mem_overlaps;
+   bool has_nonloop_multi_sample;
+};
+void agx_measure_sample_overlaps(const agx_context *ctx,
+                                 struct agx_sample_overlap_stats *out);
+bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
@@ -1876,12 +1926,20 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
  */
 #define AGX3_SMP_HANDLE_MAX_HALF 252
 
+/* Maximum general preamble uniform halves on AGX3B fragment shaders.
+ * Reserves the trailing 12 halves (500..512) for the Borealis fragment
+ * epilog tail: a 4-half aligned eMRT spill heap pointer plus 8 halves of
+ * relocated blend constants (ALIGN_POT(base, 4) <= 512 - 12).
+ */
+#define AGX3B_FRAGMENT_PREAMBLE_LIMIT (512u - 12u)
+
 bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserved,
                                                   unsigned exports_end,
                                                   unsigned *allocated_inout);
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
+                                         unsigned max_allocated,
                                          bool load_bases, bool store_bases,
                                          bool branch_flags, bool select_flags,
                                          bool reg_cmp_flags);

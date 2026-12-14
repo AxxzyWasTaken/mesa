@@ -4923,3 +4923,573 @@ TEST(M5CopySchedule, Agx3BLiveWidthEndToEndComputeCompile)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+/* Live-width load scheduling budgets outstanding destination halves through
+ * SPLIT/COLLECT chains for mixed scalar/vector widths, postpones the final
+ * independent vector load until its predecessor's first real consumer, and
+ * marks scheduled pure-load blocks no_hoist_loads so later agx_hoist_loads()
+ * preserves the live-width schedule. */
+TEST(M5CopySchedule, LiveWidthMixedWidthsAndFinalVecPostponement)
+{
+   for (unsigned budget : {16u, 24u, 32u}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = budget;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index bases[6];
+      for (unsigned i = 0; i < 6; ++i)
+         bases[i] = agx_preload(b, agx_register(2 + i * 4, AGX_SIZE_64));
+      agx_index idx = agx_preload(b, agx_register(28, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+
+      /* Mix 16-bit scalar (1h), 32-bit scalar (2h), xyz vec3 (6h live / 8h RA),
+       * and xyzw vec4 (8h) across distinct bases with SPLIT/COLLECT chains. */
+      agx_index s16 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_device_load_to(b, s16, bases[0], idx, AGX_FORMAT_I16, 0x1, 0, false);
+      agx_index s32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, s32, bases[1], idx, AGX_FORMAT_I32, 0x1, 0, false);
+
+      agx_instr *vec_loads[4] = {};
+      agx_instr *vec_consumers[4] = {};
+      for (unsigned i = 0; i < 4; ++i) {
+         const unsigned comps = (i % 2 == 0) ? 3u : 4u;
+         const unsigned mask = (comps == 3u) ? 0x7u : 0xfu;
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, comps);
+         agx_index dyn_idx = agx_iadd(b, idx, agx_immediate(i * 4), 0);
+         vec_loads[i] = agx_device_load_to(b, v, bases[2 + i], dyn_idx,
+                                           AGX_FORMAT_I32, mask, 2, false);
+         agx_instr *sp = agx_split(b, comps, v);
+         for (unsigned c = 0; c < comps; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index col = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col_i = agx_collect_to(b, col, 2);
+         col_i->src[0] = sp->dest[0];
+         col_i->src[1] = sp->dest[1];
+         agx_instr *sp2 = agx_split(b, 2, col);
+         for (unsigned c = 0; c < 2; ++c)
+            sp2->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *use0 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                       acc, sp2->dest[0]);
+         vec_consumers[i] = use0;
+         acc = agx_fadd(b, use0->dest[0], sp2->dest[1]);
+         acc = agx_fadd(b, acc, sp->dest[2]);
+         if (comps == 4u)
+            acc = agx_fadd(b, acc, sp->dest[3]);
+      }
+      acc = agx_fadd(b, acc, s32);
+      agx_index s16_ext = agx_iadd(b, s16, agx_immediate(1), 0);
+      agx_unit_test(b, acc);
+      agx_unit_test(b, s16_ext);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_TRUE(b->shader->out->has_pure_load_block);
+      EXPECT_TRUE(s.body->no_hoist_loads);
+
+      unsigned max_h = 0;
+      const unsigned max_inflight =
+         max_device_loads_in_flight_real(b->shader, s.body, &max_h);
+      EXPECT_GE(max_inflight, 2u);
+      EXPECT_LE(max_h, budget);
+
+      /* Final vector load (vec_loads[3]) must not issue before predecessor
+       * vector load (vec_loads[2]) has reached a real consumer. */
+      unsigned pos_prev_use = ~0u, pos_last_load = ~0u, idx_pos = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I == vec_consumers[2])
+            pos_prev_use = idx_pos;
+         if (I == vec_loads[3])
+            pos_last_load = idx_pos;
+         idx_pos++;
+      }
+      ASSERT_NE(pos_prev_use, ~0u);
+      ASSERT_NE(pos_last_load, ~0u);
+      EXPECT_GT(pos_last_load, pos_prev_use);
+
+      /* agx_hoist_loads() must leave no_hoist_loads blocks intact. */
+      b->shader->m5_hoist_window = 64;
+      agx_hoist_loads(b->shader);
+      unsigned max_h_after = 0;
+      max_device_loads_in_flight_real(b->shader, s.body, &max_h_after);
+      EXPECT_LE(max_h_after, budget);
+      ralloc_free(s.mem);
+   }
+}
+
+/* Blocks with stores (aliasing), barriers, or coherent loads are rejected from
+ * live-width load mode so DAG, alias, fence, and wait-slot order stay intact. */
+TEST(M5CopySchedule, LiveWidthRejectsAliasesBarriersAndCoherentLoads)
+{
+   /* Case 1: intervening device_store (alias hazard). */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 16;
+      b->cursor = agx_after_block(s.body);
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index v0 = agx_device_load(b, base, agx_immediate(0), AGX_FORMAT_I32,
+                                     0x1, 2, false);
+      agx_instr *st = agx_device_store(b, v0, base, agx_immediate(0),
+                                       AGX_FORMAT_I32, 0x1, 2, false);
+      agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld1 = agx_device_load_to(b, v1, base, agx_immediate(0),
+                                          AGX_FORMAT_I32, 0x1, 2, false);
+      agx_unit_test(b, agx_iadd(b, v0, v1, 0));
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(b->shader->out->has_pure_load_block);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+
+      unsigned pos_st = ~0u, pos_ld1 = ~0u, p = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I == st)
+            pos_st = p;
+         if (I == ld1)
+            pos_ld1 = p;
+         p++;
+      }
+      EXPECT_LT(pos_st, pos_ld1);
+      ralloc_free(s.mem);
+   }
+
+   /* Case 2: coherent device_load. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 16;
+      b->cursor = agx_after_block(s.body);
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index v0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *l0 = agx_device_load_to(b, v0, base, agx_immediate(0),
+                                         AGX_FORMAT_I32, 0x1, 2, false);
+      l0->coherent = true;
+      agx_index v1 = agx_device_load(b, base, agx_immediate(16), AGX_FORMAT_I32,
+                                     0x1, 2, false);
+      agx_unit_test(b, agx_iadd(b, v0, v1, 0));
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(b->shader->out->has_pure_load_block);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+      ralloc_free(s.mem);
+   }
+
+   /* Case 3: barrier between loads. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 16;
+      b->cursor = agx_after_block(s.body);
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index v0 = agx_device_load(b, base, agx_immediate(0), AGX_FORMAT_I32,
+                                     0x1, 2, false);
+      agx_instr *bar = agx_threadgroup_barrier(b);
+      agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *l1 = agx_device_load_to(b, v1, base, agx_immediate(16),
+                                         AGX_FORMAT_I32, 0x1, 2, false);
+      agx_unit_test(b, agx_iadd(b, v0, v1, 0));
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(b->shader->out->has_pure_load_block);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+
+      unsigned pos_bar = ~0u, pos_l1 = ~0u, p = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I == bar)
+            pos_bar = p;
+         if (I == l1)
+            pos_l1 = p;
+         p++;
+      }
+      EXPECT_LT(pos_bar, pos_l1);
+      ralloc_free(s.mem);
+   }
+}
+
+/* Nearby-stream scheduling hint boundary: byte distance < 64 B (e.g. 60 B)
+ * shares a stream and caps narrow loads at 2 in flight, whereas >= 64 B
+ * (e.g. 64 B) is scheduled as a distinct stream and overlaps in flight. */
+TEST(M5CopySchedule, LiveWidthOffset60Vs64ByteStreamBoundary)
+{
+   /* Dynamic index with memory_byte_offset: {0, 4, 8, 60} (< 64 B) vs
+    * {0, 64, 128, 192} (>= 64 B). */
+   for (bool cross_64b : {false, true}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 32;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index idx = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      const unsigned offsets_near[4] = {0u, 4u, 8u, 60u};
+      const unsigned offsets_far[4] = {0u, 64u, 128u, 192u};
+      const unsigned *offs = cross_64b ? offsets_far : offsets_near;
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *ld = agx_device_load_to(b, v, base, idx, AGX_FORMAT_I32,
+                                            0x1, 0, false);
+         ld->memory_byte_offset = offs[i];
+         acc = agx_fadd(b, acc, v);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_TRUE(s.body->no_hoist_loads);
+      if (!cross_64b) {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 2u);
+         EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 0u);
+      } else {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 4u);
+         EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 1u);
+      }
+      ralloc_free(s.mem);
+   }
+
+   /* Scaled immediate index: AGX_FORMAT_I32 (4 B/elem, shift=0) with
+    * imm={0, 1, 2, 15} (60 B < 64 B) vs imm={0, 16, 32, 48} (64 B steps). */
+   for (bool cross_64b : {false, true}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = 32;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      const unsigned imms_near[4] = {0u, 1u, 2u, 15u};
+      const unsigned imms_far[4] = {0u, 16u, 32u, 48u};
+      const unsigned *imms = cross_64b ? imms_far : imms_near;
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, agx_immediate(imms[i]), AGX_FORMAT_I32,
+                            0x1, 0, false);
+         acc = agx_fadd(b, acc, v);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_TRUE(s.body->no_hoist_loads);
+      if (!cross_64b) {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 2u);
+         EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 0u);
+      } else {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 4u);
+         EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 1u);
+      }
+      ralloc_free(s.mem);
+   }
+}
+
+/* Unrelated base streams overlap in flight under live-width budgeting, while
+ * budget=0 leaves the default scheduler untouched. */
+TEST(M5CopySchedule, LiveWidthUnrelatedStreamsOverlapAndOptInDefault)
+{
+   for (unsigned budget : {0u, 16u, 24u, 32u}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      agx_builder *b = s.b;
+      b->shader->m5_load_width_budget = budget;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base0 = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index base1 = agx_preload(b, agx_register(6, AGX_SIZE_64));
+      agx_index idx = agx_preload(b, agx_register(10, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index v0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *l0 = agx_device_load_to(b, v0, base0, idx, AGX_FORMAT_I32,
+                                            0x1, 0, false);
+         l0->memory_byte_offset = i * 4;
+         agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *l1 = agx_device_load_to(b, v1, base1, idx, AGX_FORMAT_I32,
+                                            0x1, 0, false);
+         l1->memory_byte_offset = i * 4;
+         acc = agx_fadd(b, acc, agx_fadd(b, v0, v1));
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_TRUE(b->shader->out->has_pure_load_block);
+      EXPECT_EQ(s.body->no_hoist_loads, budget > 0u);
+      EXPECT_EQ(agx_count_pure_load_stream_overlaps(b->shader), 1u);
+      if (budget > 0u) {
+         EXPECT_EQ(max_device_loads_in_flight(s.body), 4u);
+      }
+      ralloc_free(s.mem);
+   }
+}
+
+/* Confirmed dense, spill-free M5 compute non-loop sample block under
+ * pressure-first mode: m5_dense_sample_cap=0 leaves samples serialized, while
+ * m5_dense_sample_cap=124 batches independent texture loads in flight without
+ * widening ilp_is_pure_noncoherent_load_block(). */
+TEST(M5DenseSampleSchedule, BoundedBatchingInPressureFirstNonLoopBlock)
+{
+   uint32_t base_ov = 0, base_dist = 0;
+   uint32_t cand_ov = 0, cand_dist = 0;
+
+   for (unsigned cap : {0u, 124u}) {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      agx_builder *b = s.b;
+      b->shader->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      b->shader->m5_dense_sample_cap = cap;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = cx;
+         col->src[1] = base_y;
+
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+         agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                             agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x7,
+                             false, false);
+
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index c2 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 3, tex);
+         sp->dest[0] = c0;
+         sp->dest[1] = c1;
+         sp->dest[2] = c2;
+
+         agx_index d0 = agx_fadd(b, c0, agx_immediate_f(-0.5f));
+         agx_index d1 = agx_fadd(b, c1, agx_immediate_f(-0.5f));
+         agx_index d2 = agx_fadd(b, c2, agx_immediate_f(-0.5f));
+         agx_index n = agx_ffma(b, d0, d0, agx_ffma(b, d1, d1, agx_fmul(b, d2, d2)));
+         acc = agx_fadd(b, acc, n);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "m5 dense sample schedule");
+
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(b->shader, &ov);
+      EXPECT_TRUE(ov.has_nonloop_multi_sample);
+      if (cap == 0u) {
+         EXPECT_FALSE(s.body->no_hoist_loads);
+         base_ov = ov.nonloop_overlaps;
+         base_dist = ov.nonloop_issue_dist;
+         EXPECT_EQ(base_ov, 0u);
+      } else {
+         EXPECT_TRUE(s.body->no_hoist_loads);
+         cand_ov = ov.nonloop_overlaps;
+         cand_dist = ov.nonloop_issue_dist;
+      }
+      ralloc_free(s.mem);
+   }
+
+   EXPECT_GT(cand_ov, base_ov);
+   EXPECT_GT(cand_dist, base_dist);
+}
+
+/* Negative tests: bounded dense-sample scheduling must skip loop blocks and
+ * non-dense compute shaders, and RA-capped hoisting under m5_dense_sample_cap
+ * must leave loop blocks untouched. */
+TEST(M5DenseSampleSchedule, SkipsLoopsAndNonDenseShaders)
+{
+   /* Case 1: loop block with 6 samples under pressure-first + dense cap. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, true);
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      agx_builder *b = s.b;
+      b->shader->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      b->shader->m5_dense_sample_cap = 124;
+      b->shader->m5_hoist_window = AGX_HOIST_WINDOW;
+      b->shader->m5_hoist_ra_cap = 124;
+
+      agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      b->cursor = agx_after_block(s.body);
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = cx;
+         col->src[1] = base_y;
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                             agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                             false, false);
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 1, tex);
+         sp->dest[0] = c0;
+         acc = agx_fadd(b, acc, c0);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+      EXPECT_FALSE(agx_hoist_loads(b->shader));
+
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(b->shader, &ov);
+      EXPECT_FALSE(ov.has_nonloop_multi_sample);
+      EXPECT_EQ(ov.loop_overlaps, 0u);
+      ralloc_free(s.mem);
+   }
+
+   /* Case 2: non-dense shader (optional_spills = false) stays untouched. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.has_scratch = true;
+      s.key.optional_spills = false;
+      agx_builder *b = s.b;
+      b->shader->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      b->shader->m5_dense_sample_cap = 124;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index base_x = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index base_y = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index cx = agx_iadd(b, base_x, agx_immediate(i), 0);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = cx;
+         col->src[1] = base_y;
+         agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_load_to(b, tex, coords, agx_immediate(0), agx_immediate(0),
+                             agx_uniform(8, AGX_SIZE_64), agx_immediate(0),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                             false, false);
+         agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sp = agx_split(b, 1, tex);
+         sp->dest[0] = c0;
+         acc = agx_fadd(b, acc, c0);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+      struct agx_sample_overlap_stats ov = {};
+      agx_measure_sample_overlaps(b->shader, &ov);
+      EXPECT_EQ(ov.nonloop_overlaps, 0u);
+      ralloc_free(s.mem);
+   }
+}
+
+/* Strict acceptance-gate boundary checks for agx_m5_dense_sample_sched_better(). */
+TEST(M5DenseSampleSchedule, AcceptanceGateBoundaries)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 127;
+   base.stats.instrs = 600;
+   base.stats.native = 650;
+   base.stats.staging_copies = 40;
+   base.stats.texture_operations = 24;
+   base.stats.carriers = 4;
+   base.stats.cf_drains = 1;
+   base.stats.loop_cf_drains = 0;
+   base.device_loads = 8;
+   base.shared_loads = 2;
+   base.nonloop_sample_overlaps = 10;
+   base.nonloop_sample_issue_dist = 200;
+   base.loop_sample_overlaps = 6;
+   base.nonloop_mem_overlaps = 20;
+
+   /* Exact tie: keep baseline. */
+   struct agx_shader_info cand = base;
+   EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &cand));
+
+   /* Strict sample overlap win within same 832-thread tier (<= 128 halves). */
+   cand = base;
+   cand.nr_gprs = 128;
+   cand.nonloop_sample_overlaps = 16;
+   cand.nonloop_sample_issue_dist = 320;
+   cand.nonloop_mem_overlaps = 26;
+   EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &cand));
+
+   /* Crossing into lower 768-thread tier (128 -> 132) must be rejected. */
+   struct agx_shader_info lower_tier = cand;
+   lower_tier.nr_gprs = 132;
+   EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &lower_tier));
+
+   /* Full-tier t=1024 shader must stay strictly <= 104 halves. */
+   struct agx_shader_info full_base = base;
+   full_base.nr_gprs = 103;
+   struct agx_shader_info full_ok = full_base;
+   full_ok.nr_gprs = 104;
+   full_ok.nonloop_sample_overlaps = 14;
+   EXPECT_TRUE(agx_m5_dense_sample_sched_better(&full_base, &full_ok));
+   struct agx_shader_info full_bad = full_ok;
+   full_bad.nr_gprs = 106;
+   EXPECT_FALSE(agx_m5_dense_sample_sched_better(&full_base, &full_bad));
+
+   /* Equal overlap + greater issue-to-use distance is accepted. */
+   cand = base;
+   cand.nonloop_sample_issue_dist = 220;
+   EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &cand));
+
+   /* Fewer wait carriers with preserved overlap/distance is accepted, but
+    * shortened issue-to-use distance rejects it. */
+   cand = base;
+   cand.stats.carriers = 3;
+   EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &cand));
+   cand.nonloop_sample_issue_dist = 199;
+   EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &cand));
+
+   /* Any spill, scratch, extra load, extra wait/drain, or lost overlap rejects. */
+   cand = base;
+   cand.nonloop_sample_overlaps = 20;
+   {
+      auto bad = cand; bad.stats.spills = 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.scratch_size = 16;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.device_loads = base.device_loads + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.shared_loads = base.shared_loads + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.stats.carriers = base.stats.carriers + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.stats.cf_drains = base.stats.cf_drains + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.stats.loop_cf_drains = 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.loop_sample_overlaps = base.loop_sample_overlaps - 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+   {
+      auto bad = cand; bad.nonloop_mem_overlaps = base.nonloop_mem_overlaps - 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
+   }
+}

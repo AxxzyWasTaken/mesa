@@ -62,6 +62,13 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+void
+hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd, const VkDependencyInfo *dep)
+{
+   (void)cmd;
+   (void)dep;
+}
+
 /* hk_cmd_buffer_get_cs_general() serves every stream slot; fixtures never
  * open a graphics or pre-graphics stream through it. */
 void
@@ -222,6 +229,14 @@ hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
       cmd->current_cs.cs = add(cmd, true);
    }
    hk_queue_write(cmd, address, value, false);
+}
+
+void
+hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
+                                 const VkDependencyInfo *info)
+{
+   (void)cmd;
+   (void)info;
 }
 
 bool

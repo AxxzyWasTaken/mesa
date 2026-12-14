@@ -329,8 +329,36 @@ main(void)
       u.sel_false = 4;
       u.cmp0 = 9; /* misaligned uniform word */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
-      u.cmp0 = 256; /* high uniform file */
+      /* AGX3B f36/f51/f66/f83 are full 9-bit half indices (0..510 even). */
+      u.cmp0 = 256;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.cmp0 = 510;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.cmp0 = 512; /* out of uniform file */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.cmp0 = 257; /* misaligned upper-bank uniform */
+      CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      {
+         struct agx3_isel_desc hi = {.dest = 0, .cmp0 = 2, .cmp1 = 510,
+                                     .cmp1_uniform = true,
+                                     .cond = AGX3_ISEL_ICOND_ULT,
+                                     .explicit_hints = true,
+                                     .sel_true = 4, .sel_false = 6};
+         CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &hi, out, &len));
+         hi.cmp1 = 512;
+         CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &hi, out, &len));
+         hi.cmp1_uniform = false;
+         hi.cmp1 = 0;
+         hi.cmp1_immediate = true;
+         hi.true_kind = AGX3_ISEL_UNIFORM;
+         hi.false_kind = AGX3_ISEL_UNIFORM;
+         hi.sel_true = 256;
+         hi.sel_false = 510;
+         hi.wait_mask = 1u;
+         CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &hi, out, &len));
+         hi.sel_false = 512;
+         CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &hi, out, &len));
+      }
       u.cmp0 = 8;
       u.dest_16 = true; /* 16-bit result (even & odd half) with uniform comparand */
       CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
