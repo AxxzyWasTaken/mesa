@@ -708,9 +708,12 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       }
 
       slot->active = true;
+      slot->ordinals_desynced = false;
       slot->queue_id = v2.queue_id;
       slot->ring_bytes = v2.ring_bytes;
       slot->prod_bytes = 0;
+      slot->submitted_renders = 0;
+      slot->submitted_computes = 0;
       slot->ring = ring_map;
       slot->progress = prog_map;
       simple_mtx_unlock(&st->queues_lock);
@@ -744,6 +747,9 @@ fail_queue:
             munmap(q->ring, q->ring_bytes);
          q->progress = NULL;
          q->ring = NULL;
+         q->submitted_renders = 0;
+         q->submitted_computes = 0;
+         q->ordinals_desynced = false;
          q->active = false;
          simple_mtx_unlock(&q->lock);
       }
@@ -997,20 +1003,34 @@ agx_aurora_v2_unsupported_state(const struct agx_aurora_v2_state *st,
    return false;
 }
 
+/* Exact distance back from the current packet to a prior-submission ordinal
+ * `prior` (1-based on this queue), after `q_submitted` packets of the same
+ * type in earlier submissions and `count` packets so far in this submission.
+ * Falls back conservatively to `count + 1` (the latest packet of earlier
+ * submissions) when ordinals are desynced or `prior` exceeds `q_submitted`. */
+static uint64_t
+agx_aurora_v2_cross_submit_distance(uint64_t q_submitted, bool ordinals_valid,
+                                    uint32_t count, uint64_t prior)
+{
+   if (ordinals_valid && prior > 0 && prior <= q_submitted) {
+      uint64_t dist = (q_submitted - prior) + (uint64_t)count + 1;
+      return MIN2(dist, (uint64_t)UINT32_MAX);
+   }
+   return (uint64_t)count + 1;
+}
+
 /* A compute command's prior_render (struct drm_aurora_pkt_compute) for hk's
  * render barrier: position `barrier` of this submission (0 for the renders of
  * earlier submissions, DRM_ASAHI_BARRIER_NONE for none) and an exact earlier
- * ordinal `prior`, after `renders` render packets of the submission. The
- * kernel counts renders back from the packet: position k is renders - k + 1
- * back, and the renders of earlier submissions start renders + 1 back. A prior
- * ordinal always names one of those, a submission having at most
- * max_commands_per_submission commands, which a 16-bit position covers: the
- * newest of them stands for it, as it ends after it. A position names a later
- * render than any prior ordinal. Without DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR
- * the kernel takes 1, the render just before the packet, which ends after any
- * of them. */
+ * ordinal `prior`, after `q_submitted` renders in earlier submissions and
+ * `renders` render packets of this submission. The kernel counts renders back
+ * from the packet: position k is renders - k + 1 back, and an exact ordinal
+ * `prior` in an earlier submission is (q_submitted - prior) + renders + 1
+ * back. Without DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR the kernel takes 1, the
+ * render just before the packet, which ends after any of them. */
 static uint64_t
-agx_aurora_v2_prior_render(uint64_t feat_compat, uint32_t renders,
+agx_aurora_v2_prior_render(uint64_t feat_compat, uint64_t q_submitted,
+                           bool ordinals_valid, uint32_t renders,
                            uint16_t barrier, uint64_t prior)
 {
    if (barrier == DRM_ASAHI_BARRIER_NONE && !prior)
@@ -1019,21 +1039,29 @@ agx_aurora_v2_prior_render(uint64_t feat_compat, uint32_t renders,
       return 1;
    if (barrier != DRM_ASAHI_BARRIER_NONE && barrier != 0)
       return barrier <= renders ? (uint64_t)renders - barrier + 1 : 1;
-   return (uint64_t)renders + 1;
+   if (barrier == 0)
+      return (uint64_t)renders + 1;
+   return agx_aurora_v2_cross_submit_distance(q_submitted, ordinals_valid,
+                                              renders, prior);
 }
 
 /* Exact render distance back from the current packet, distinguishing an
- * earlier-submission prior (renders + 1) from the immediately preceding render
- * in this submission (1). */
-static uint32_t
-agx_aurora_v2_render_distance_exact(uint32_t renders, uint16_t barrier,
+ * earlier-submission prior ((q_submitted - prior) + renders + 1) from the
+ * immediately preceding render in this submission (1). */
+static uint64_t
+agx_aurora_v2_render_distance_exact(uint64_t q_submitted, bool ordinals_valid,
+                                    uint32_t renders, uint16_t barrier,
                                     uint64_t prior)
 {
-   if (barrier == DRM_ASAHI_BARRIER_NONE)
-      return prior != 0 ? renders + 1 : 0;
+   if (barrier == DRM_ASAHI_BARRIER_NONE) {
+      return prior != 0
+                ? agx_aurora_v2_cross_submit_distance(
+                     q_submitted, ordinals_valid, renders, prior)
+                : 0;
+   }
    if (barrier == 0)
-      return renders + 1;
-   return barrier <= renders ? renders - barrier + 1 : 1;
+      return (uint64_t)renders + 1;
+   return barrier <= renders ? (uint64_t)renders - barrier + 1 : 1;
 }
 
 /* Remember only a short suffix. A missing span or longer lookback keeps
@@ -1043,7 +1071,7 @@ agx_aurora_v2_render_distance_exact(uint32_t renders, uint16_t barrier,
 static bool
 disjoint_render_suffix(const struct drm_asahi_attachment *recent,
                        const struct drm_asahi_attachment *cur,
-                       uint32_t renders, uint32_t back)
+                       uint32_t renders, uint64_t back)
 {
    if (back <= 1 || back > renders || back - 1 > RENDER_LOOKBACK ||
        !cur->size || cur->pointer > UINT64_MAX - cur->size)
@@ -1063,10 +1091,12 @@ disjoint_render_suffix(const struct drm_asahi_attachment *recent,
 /* A render stage's ta_prior_compute / frag_prior_compute (struct
  * drm_aurora_pkt_render) for Borealis's compute barrier: position `barrier` of
  * this submission (0 for earlier submissions' computes, DRM_ASAHI_BARRIER_NONE
- * for none) and exact earlier ordinal `prior`, after `computes` compute
- * packets of this submission. Mirrors agx_aurora_v2_prior_render(). */
+ * for none) and exact earlier ordinal `prior`, after `q_submitted` computes in
+ * earlier submissions and `computes` compute packets of this submission.
+ * Mirrors agx_aurora_v2_prior_render(). */
 static uint64_t
-agx_aurora_v2_prior_compute(uint64_t feat_compat, uint32_t computes,
+agx_aurora_v2_prior_compute(uint64_t feat_compat, uint64_t q_submitted,
+                            bool ordinals_valid, uint32_t computes,
                             uint16_t barrier, uint64_t prior)
 {
    if (barrier == DRM_ASAHI_BARRIER_NONE && !prior)
@@ -1075,7 +1105,10 @@ agx_aurora_v2_prior_compute(uint64_t feat_compat, uint32_t computes,
       return 1;
    if (barrier != DRM_ASAHI_BARRIER_NONE && barrier != 0)
       return barrier <= computes ? (uint64_t)computes - barrier + 1 : 1;
-   return (uint64_t)computes + 1;
+   if (barrier == 0)
+      return (uint64_t)computes + 1;
+   return agx_aurora_v2_cross_submit_distance(q_submitted, ordinals_valid,
+                                              computes, prior);
 }
 
 static int
@@ -1339,12 +1372,15 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_cdm = rp.prior_cdm;
          }
 
-         const uint32_t frag_render_exact =
-            agx_aurora_v2_render_distance_exact(renders, hdr.vdm_barrier,
-                                                prior_vdm);
+         const bool ordinals_valid = !q->ordinals_desynced;
+         const uint64_t frag_render_exact =
+            agx_aurora_v2_render_distance_exact(q->submitted_renders,
+                                                ordinals_valid, renders,
+                                                hdr.vdm_barrier, prior_vdm);
          const uint64_t frag_compute = agx_aurora_v2_prior_compute(
-            st->info.feat_compat, computes, hdr.cdm_barrier, prior_cdm);
-         uint32_t ta_render_exact =
+            st->info.feat_compat, q->submitted_computes, ordinals_valid,
+            computes, hdr.cdm_barrier, prior_cdm);
+         uint64_t ta_render_exact =
             !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) ? frag_render_exact
                                                             : 0;
          uint64_t ta_compute = frag_compute;
@@ -1354,21 +1390,23 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                struct drm_asahi_cmd_render_staged rs;
                memcpy(&rs, ptr, sizeof(rs));
                ta_render_exact = agx_aurora_v2_render_distance_exact(
-                  renders, rs.stage_prefixes.ta_vdm_barrier,
+                  q->submitted_renders, ordinals_valid, renders,
+                  rs.stage_prefixes.ta_vdm_barrier,
                   rs.stage_prefixes.ta_prior_vdm);
                ta_compute = agx_aurora_v2_prior_compute(
-                  st->info.feat_compat, computes,
-                  rs.stage_prefixes.ta_cdm_barrier,
+                  st->info.feat_compat, q->submitted_computes, ordinals_valid,
+                  computes, rs.stage_prefixes.ta_cdm_barrier,
                   rs.stage_prefixes.ta_prior_cdm);
             } else if (hdr.size >=
                        sizeof(struct drm_asahi_cmd_render_with_stage_prefixes)) {
                struct drm_asahi_cmd_render_with_stage_prefixes rs;
                memcpy(&rs, ptr, sizeof(rs));
                ta_render_exact = agx_aurora_v2_render_distance_exact(
-                  renders, rs.ta_vdm_barrier, rs.ta_prior_vdm);
+                  q->submitted_renders, ordinals_valid, renders,
+                  rs.ta_vdm_barrier, rs.ta_prior_vdm);
                ta_compute = agx_aurora_v2_prior_compute(
-                  st->info.feat_compat, computes, rs.ta_cdm_barrier,
-                  rs.ta_prior_cdm);
+                  st->info.feat_compat, q->submitted_computes, ordinals_valid,
+                  computes, rs.ta_cdm_barrier, rs.ta_prior_cdm);
             }
          } else if ((r.flags & DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS) &&
                     hdr.size >=
@@ -1376,8 +1414,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             struct drm_asahi_cmd_render_with_stage_prior rs;
             memcpy(&rs, ptr, sizeof(rs));
             ta_compute = agx_aurora_v2_prior_compute(
-               st->info.feat_compat, computes, rs.ta_cdm_barrier,
-               rs.ta_prior_cdm);
+               st->info.feat_compat, q->submitted_computes, ordinals_valid,
+               computes, rs.ta_cdm_barrier, rs.ta_prior_cdm);
          }
 
          /* A split TA prefix is independent of attachment ordering. Only
@@ -1566,7 +1604,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_cdm = cp.prior_cdm;
          }
          pkt.body.prior_render = agx_aurora_v2_prior_render(
-            st->info.feat_compat, renders, hdr.vdm_barrier, prior_vdm);
+            st->info.feat_compat, q->submitted_renders, !q->ordinals_desynced,
+            renders, hdr.vdm_barrier, prior_vdm);
          pkt.body.prior_compute =
             hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE || prior_cdm != 0;
 
@@ -1673,7 +1712,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          .flags = kick_flags,
       };
       ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &kick);
-      if (ret) {
+      if (!ret) {
+         q->submitted_renders += renders;
+         q->submitted_computes += computes;
+      } else {
          int err = errno;
          /* Packets from ring_cons on were not submitted. A refusal (ENOMEM,
           * ENOSPC) committed none of them and changed no out-sync; any other
@@ -1682,6 +1724,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
          if ((err == ENOMEM || err == ENOSPC) && cons != saved_prod)
             err = EIO;
+         if (cons != saved_prod)
+            q->ordinals_desynced = true;
          q->prod_bytes = cons;
          errno = err;
       }
