@@ -33,6 +33,7 @@
 #include "asahi/vulkan/hk_device.h"
 #include "asahi/vulkan/hk_instance.h"
 #include "asahi/vulkan/hk_m5_acceleration_structure.h"
+#include "asahi/vulkan/hk_nir_lower_image_view_min_lod.h"
 #include "asahi/vulkan/hk_physical_device.h"
 #include "asahi/vulkan/hk_shader.h"
 #include "compiler/glsl_types.h"
@@ -802,7 +803,9 @@ check_chip(enum agx_chip chip)
       create_single_binding_layout(pdev, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
    struct vk_descriptor_set_layout *img_layouts[1] = {&img_layout->vk};
 
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   const uint32_t min_lod_2d_int =
+      HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_INT);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
    p_atomic_set(&pdev->sparse_bda_residency, 1);
    struct hk_api_shader *both_fresh = compile_compute_with_layouts(
       dev, build_min_lod_bda_compute_shader(), 1, img_layouts);
@@ -810,7 +813,7 @@ check_chip(enum agx_chip chip)
    CHECK(!both_fresh->sparse_bda_source && !both_fresh->min_lod_source);
 
    /* Sparse buffer first, then minLod. */
-   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    p_atomic_set(&pdev->sparse_bda_residency, 0);
    struct hk_api_shader *lazy_a = compile_compute_with_layouts(
       dev, build_min_lod_bda_compute_shader(), 1, img_layouts);
@@ -822,20 +825,20 @@ check_chip(enum agx_chip chip)
    CHECK(a_sparse && a_sparse->sparse_bda_guarded);
    CHECK(!a_sparse->sparse_bda_source && a_sparse->min_lod_source);
    CHECK(!a_sparse->min_lod_emulating);
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
    struct hk_api_shader *a_both = hk_min_lod_twin(dev, a_sparse);
    CHECK(a_both && a_both->sparse_bda_guarded && a_both->min_lod_emulating);
    CHECK(!a_both->sparse_bda_source && !a_both->min_lod_source);
    CHECK(instrs(a_both) == instrs(both_fresh));
 
    /* minLod first, then sparse buffer. */
-   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    p_atomic_set(&pdev->sparse_bda_residency, 0);
    struct hk_api_shader *lazy_b = compile_compute_with_layouts(
       dev, build_min_lod_bda_compute_shader(), 1, img_layouts);
    CHECK(lazy_b->sparse_bda_source && lazy_b->min_lod_source);
 
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
    struct hk_api_shader *b_min_lod = hk_min_lod_twin(dev, lazy_b);
    CHECK(b_min_lod && b_min_lod->min_lod_emulating);
    CHECK(!b_min_lod->sparse_bda_guarded && b_min_lod->sparse_bda_source);
@@ -890,7 +893,7 @@ check_chip(enum agx_chip chip)
 
    instance->drirc.misc.image_view_min_lod = false;
    dev->vk.enabled_features.minLod = false;
-   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
 
    blob_finish(&unguarded_blob);
    blob_finish(&guarded_blob);
@@ -995,16 +998,18 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    /* 1. Cache key stays stable across border_emulation and min_lod_emulation
     * (mismatched emulating / deferred-twin blobs are rejected at deserialize
     * instead, so shaders without eligible ops stay cached). */
+   const uint32_t min_lod_2d_float =
+      HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
    blake3_hash h00, h10, h01, h11;
    p_atomic_set(&pdev->border_emulation, 0);
-   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    hk_device_shader_ops.hash_state(&pdev->vk, NULL, &dev->vk.enabled_features,
                                    VK_SHADER_STAGE_COMPUTE_BIT, h00);
    p_atomic_set(&pdev->border_emulation, 1);
    hk_device_shader_ops.hash_state(&pdev->vk, NULL, &dev->vk.enabled_features,
                                    VK_SHADER_STAGE_COMPUTE_BIT, h10);
    p_atomic_set(&pdev->border_emulation, 0);
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
    hk_device_shader_ops.hash_state(&pdev->vk, NULL, &dev->vk.enabled_features,
                                    VK_SHADER_STAGE_COMPUTE_BIT, h01);
    p_atomic_set(&pdev->border_emulation, 1);
@@ -1020,7 +1025,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
 
    /* 2. Fresh compile with both enabled vs fully lazy compile. */
    p_atomic_set(&pdev->border_emulation, 1);
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *both_fresh = compile_compute_with_layouts(
       dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
    CHECK(both_fresh->border_emulating && both_fresh->min_lod_emulating);
@@ -1033,10 +1038,10 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    CHECK(both_fresh->vk.ops->serialize(&dev->vk, &both_fresh->vk, &both_blob));
    CHECK(!both_blob.out_of_memory);
 
-   const uint32_t demote_cases[3][2] = {{0, 0}, {1, 0}, {0, 1}};
+   const uint32_t demote_cases[3][2] = {{0, 0}, {1, 0}, {0, min_lod_2d_float}};
    for (unsigned i = 0; i < ARRAY_SIZE(demote_cases); ++i) {
       p_atomic_set(&pdev->border_emulation, demote_cases[i][0]);
-      p_atomic_set(&pdev->min_lod_emulation, demote_cases[i][1]);
+      p_atomic_set(&pdev->min_lod_emulation_mask, demote_cases[i][1]);
       struct blob_reader reader;
       blob_reader_init(&reader, both_blob.data, both_blob.size);
       struct vk_shader *deser = NULL;
@@ -1046,7 +1051,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       CHECK(res == VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT && deser == NULL);
    }
    p_atomic_set(&pdev->border_emulation, 0);
-   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
 
    /* 3. Flip border first, then minLod. */
    struct hk_api_shader *lazy_a = compile_compute_with_layouts(
@@ -1091,7 +1096,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
 
       p_atomic_set(&pdev->border_emulation, 0);
-      p_atomic_set(&pdev->min_lod_emulation, 1);
+      p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
       struct hk_api_shader *min_lod_fresh = compile_compute_with_layouts(
          dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
       CHECK(!min_lod_fresh->border_emulating && min_lod_fresh->border_source);
@@ -1135,7 +1140,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
 
       p_atomic_set(&pdev->border_emulation, 0);
-      p_atomic_set(&pdev->min_lod_emulation, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
       blob_finish(&lazy_blob);
    }
 
@@ -1145,7 +1150,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    CHECK(!a_border->min_lod_emulating && a_border->min_lod_source);
    CHECK(instrs(a_border) > instrs(lazy_a));
 
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *a_both = hk_min_lod_twin(dev, a_border);
    CHECK(a_both && a_both->border_emulating && a_both->min_lod_emulating);
    CHECK(!a_both->border_source && !a_both->min_lod_source);
@@ -1154,12 +1159,12 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    /* 4. Flip minLod first: hk_min_lod_twin() compiles a twin (twin_of != NULL),
     * which keeps custom-border emulation in as well and matches both_fresh. */
    p_atomic_set(&pdev->border_emulation, 0);
-   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    struct hk_api_shader *lazy_b = compile_compute_with_layouts(
       dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
    CHECK(lazy_b->border_source && lazy_b->min_lod_source);
 
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *b_min_lod = hk_min_lod_twin(dev, lazy_b);
    CHECK(b_min_lod && b_min_lod->min_lod_emulating && !b_min_lod->min_lod_source);
    CHECK(b_min_lod->border_emulating && !b_min_lod->border_source);
@@ -1179,7 +1184,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
     * not disable lazy deferral. */
    if (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2) {
    p_atomic_set(&pdev->border_emulation, 0);
-   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    const struct {
       VkDescriptorSetLayoutCreateFlags set_flags;
       VkDescriptorBindingFlags binding_flags;
@@ -1423,19 +1428,21 @@ check_g17p_lazy_sparse(bool soft_fault)
    struct vk_descriptor_set_layout *both_layouts[2] = {&img_layout->vk,
                                                        &tb_layout->vk};
 
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   const uint32_t min_lod_2d_int =
+      HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_INT);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
    p_atomic_set(&pdev->sparse_bda_residency, 1);
    struct hk_api_shader *both_fresh = compile_compute_with_layouts(
       dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
    CHECK(both_fresh->min_lod_emulating && both_fresh->sparse_bda_guarded);
 
-   p_atomic_set(&pdev->min_lod_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    p_atomic_set(&pdev->sparse_bda_residency, 0);
    struct hk_api_shader *lazy = compile_compute_with_layouts(
       dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
    CHECK(lazy->min_lod_source != NULL && lazy->sparse_bda_source != NULL);
 
-   p_atomic_set(&pdev->min_lod_emulation, 1);
+   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
    struct hk_api_shader *min_lod_only = hk_min_lod_twin(dev, lazy);
    CHECK(min_lod_only && min_lod_only->min_lod_emulating);
    CHECK(!min_lod_only->sparse_bda_guarded &&

@@ -1478,6 +1478,7 @@ struct hk_agx3_direct_draw_fast {
    uint32_t sync_epoch;
    uint32_t border_free_stages;
    uint32_t min_lod_free_stages;
+   uint32_t min_lod_unemulated_mask;
    uint32_t sparse_bda_free_stages;
    uint32_t bind_tail_compact;
    uint32_t draw_state_offset;
@@ -1654,9 +1655,11 @@ struct hk_graphics_state {
     * has an emulating twin to switch to once the device needs it. */
    uint32_t border_free_stages;
 
-   /* Stages bound to a shader compiled without image-view minLod emulation
-    * that has an emulating twin to switch to once the device needs it. */
+   /* Stages bound to a shader with un-emulated image-view minLod candidate
+    * classes that has an emulating twin to switch to once a matching view
+    * appears, and the union of those un-emulated class bits across stages. */
    uint32_t min_lod_free_stages;
+   uint32_t min_lod_unemulated_mask;
 
    /* Stages bound to an M5 shader compiled without sparse-buffer guards
     * that has a guarded twin to switch to once a sparse buffer exists. */

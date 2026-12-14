@@ -9963,10 +9963,11 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   /* A shader compiled without image-view minLod emulation is replaced by its
-    * emulating twin once the device has created a view with minLod > base. */
+   /* A shader with un-emulated image-view minLod candidate classes is replaced
+    * by its emulating twin once the device creates a matching view with
+    * minLod > base. */
    if (shader && unlikely(shader->min_lod_source) &&
-       p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)) {
+       hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), shader)) {
       struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
       if (twin)
          shader = twin;
@@ -10017,16 +10018,22 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       hk_cmd_bind_mesh_spill(cmd, hk_main_mesh_variant(shader)->info.mesh.spill_B);
 
    /* Whether a bound graphics program writes memory, for render pass
-    * continuation (hk_m5_ordered_refusal()). */
+    * continuation (hk_m5_ordered_refusal()), and the union of un-emulated
+    * minLod candidate classes across stages with min_lod_source. */
    bool writes = false;
+   uint32_t min_lod_unemulated = 0;
    for (unsigned s = 0; s < ARRAY_SIZE(cmd->state.gfx.shaders); ++s) {
       struct hk_api_shader *api = cmd->state.gfx.shaders[s];
       if (!api)
          continue;
+      if (api->min_lod_source)
+         min_lod_unemulated |=
+            api->min_lod_candidate_mask & ~api->min_lod_emulated_mask;
       hk_foreach_variant(api, v)
          writes |= v->info.writes_external_memory;
    }
    cmd->state.gfx.shaders_write_memory = writes;
+   cmd->state.gfx.min_lod_unemulated_mask = min_lod_unemulated;
    cmd->state.gfx.shaders_dirty |= BITFIELD_BIT(stage);
    hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
    cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
@@ -19341,9 +19348,14 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
    }
    if (unlikely(gfx->min_lod_free_stages) &&
-       p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)) {
-      u_foreach_bit(stage, gfx->min_lod_free_stages)
-         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
+       (hk_physical_device_min_lod_mask(hk_device_physical(dev)) &
+        gfx->min_lod_unemulated_mask)) {
+      const uint32_t free_stages = gfx->min_lod_free_stages;
+      u_foreach_bit(stage, free_stages) {
+         struct hk_api_shader *s = gfx->shaders[stage];
+         if (s && hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), s))
+            hk_cmd_bind_graphics_shader(cmd, stage, s);
+      }
    }
    if (unlikely(gfx->border_free_stages) &&
        p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
@@ -20895,6 +20907,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->sync_epoch = cmd->sync.epoch;
    fast->border_free_stages = gfx->border_free_stages;
    fast->min_lod_free_stages = gfx->min_lod_free_stages;
+   fast->min_lod_unemulated_mask = gfx->min_lod_unemulated_mask;
    fast->sparse_bda_free_stages = gfx->sparse_bda_free_stages;
    fast->bind_tail_compact =
       is_native_agx3 ? cs->g17p_bind_tail.state_compact : 0;
@@ -21749,7 +21762,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                 p_atomic_read(&hk_device_physical(dev)->sparse_bda_residency)))
       return false;
    if (unlikely(fast->min_lod_free_stages &&
-                p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)))
+                (hk_physical_device_min_lod_mask(hk_device_physical(dev)) &
+                 fast->min_lod_unemulated_mask)))
       return false;
    if (unlikely(fast->border_free_stages &&
                 p_atomic_read(&hk_device_physical(dev)->border_emulation)))

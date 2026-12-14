@@ -702,7 +702,7 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
    }
 
    if (shader && unlikely(shader->min_lod_source) &&
-       p_atomic_read(&hk_device_physical(dev)->min_lod_emulation)) {
+       hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), shader)) {
       struct hk_api_shader *twin = hk_min_lod_twin(dev, shader);
       if (twin) {
          cmd->state.cs.shader = twin;
@@ -8238,7 +8238,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          hk_device_physical(hk_cmd_buffer_device(cmd));
       const struct hk_api_shader *api = fast->api_shader;
       if ((api->sparse_bda_source && p_atomic_read(&pdev->sparse_bda_residency)) ||
-          (api->min_lod_source && p_atomic_read(&pdev->min_lod_emulation)) ||
+          hk_api_shader_needs_min_lod_twin(pdev, api) ||
           (api->border_source && p_atomic_read(&pdev->border_emulation)))
          return false;
    }
@@ -8531,12 +8531,20 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    /* Skip uploading group_count_addr when a zero-base ordinary direct dispatch
     * proves it never reads cs.group_count_addr, so varying grids across
     * barriers do not invalidate the uploaded compute root. */
+   /* Resolve any needed emulation/guard twin before checking skip_group_count
+    * so a compute shader whose minLod candidate classes do not match the
+    * active mask (or whose resolved twin already covers it) keeps the
+    * group_count_addr skip optimization. */
+   hk_cmd_resolve_compute_border(cmd);
+   struct hk_physical_device *pdev =
+      hk_device_physical(hk_cmd_buffer_device(cmd));
    struct hk_api_shader *api = cmd->state.cs.shader;
    const struct hk_shader *s = hk_only_variant(api);
    const bool skip_group_count =
       (baseGroupX | baseGroupY | baseGroupZ) == 0 && s != NULL &&
       (s->info.agx3_root_reads & HK_ROOT_PROVEN_CS_NO_GROUP_COUNT) != 0 &&
-      !api->sparse_bda_source && !api->min_lod_source && !api->border_source &&
+      !api->sparse_bda_source && !hk_api_shader_needs_min_lod_twin(pdev, api) &&
+      !api->border_source &&
       !api->compute_pair && !api->identity_copy4 && !api->tensor_op_primary &&
       !api->depthwise_vec4 && !api->gemm_cmat16 && !api->gemm_cmat32 &&
       !api->gemm_cmat64 && !api->byte_stencil && !api->stencil_2d &&

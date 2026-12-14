@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_gpu_waits.h"
+#include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_physical_device.h"
 
 #include "asahi/compiler/agx_compile.h"
@@ -2208,7 +2209,7 @@ hk_min_lod_emulation_key(struct hk_physical_device *pdev, cache_key key)
 #ifdef ENABLE_SHADER_CACHE
    if (!pdev->vk.disk_cache)
       return false;
-   static const char tag[] = "hk min_lod emulation";
+   static const char tag[] = "hk min_lod emulation v2";
    const char *process = util_get_process_name();
    struct mesa_blake3 ctx;
    blake3_hash hash;
@@ -2233,8 +2234,14 @@ hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
    if (!hk_min_lod_emulation_key(pdev, key))
       return;
    void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
-      p_atomic_set(&pdev->min_lod_emulation, 1);
+   if (seen && size == sizeof(uint32_t)) {
+      uint32_t mask = 0;
+      memcpy(&mask, seen, sizeof(mask));
+      mask &= HK_MIN_LOD_ALL_MASK;
+      if (mask)
+         __atomic_fetch_or(&pdev->min_lod_emulation_mask, mask,
+                           __ATOMIC_RELEASE);
+   }
    free(seen);
 #endif
 }
@@ -2243,10 +2250,13 @@ void
 hk_min_lod_emulation_remember(struct hk_physical_device *pdev)
 {
 #ifdef ENABLE_SHADER_CACHE
-   static const uint8_t seen = 1;
    cache_key key;
-   if (hk_min_lod_emulation_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+   if (hk_min_lod_emulation_key(pdev, key)) {
+      const uint32_t mask =
+         hk_physical_device_min_lod_mask(pdev) & HK_MIN_LOD_ALL_MASK;
+      if (mask)
+         disk_cache_put(pdev->vk.disk_cache, key, &mask, sizeof(mask), NULL);
+   }
 #endif
 }
 

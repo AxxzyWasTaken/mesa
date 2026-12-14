@@ -667,14 +667,24 @@ struct hk_api_shader {
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
 
-   /* Non-NULL for a shader compiled without image-view minLod emulation
-    * because the device had created no view with minLod > baseMipLevel: what
-    * its emulating twin compiles from, and the twin once built
+   /* Non-NULL for a shader that still has at least one un-emulated candidate
+    * (dim, type) class in min_lod_candidate_mask & ~min_lod_emulated_mask:
+    * what its emulating twin compiles from, and the twin once built
     * (hk_min_lod_twin). */
    struct hk_border_source *min_lod_source;
 
-   /* Compiled with image-view minLod emulation that a device without a
-    * non-zero minLod view would have left out (serialized; refused there). */
+   /* Bitmask of HK_MIN_LOD_CLASS_BIT(dim, type) classes present in this shader
+    * when lazy minLod deferral applies (0 when no non-buffer clampable tex ops
+    * exist or when eager lowering ran). */
+   uint32_t min_lod_candidate_mask;
+
+   /* Subset of min_lod_candidate_mask already lowered into this binary
+    * (serialized; refused on a device whose min_lod_emulation_mask does not
+    * contain every bit here). */
+   uint32_t min_lod_emulated_mask;
+
+   /* Equivalent to min_lod_emulated_mask != 0: compiled with scoped image-view
+    * minLod emulation for at least one class. */
    bool min_lod_emulating;
 
    /* In-memory only: set on a freshly compiled emulation twin produced during
@@ -757,8 +767,24 @@ nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
 struct hk_api_shader *hk_border_twin(struct hk_device *dev,
                                      struct hk_api_shader *obj);
 
+static inline bool
+hk_api_shader_needs_min_lod_twin_for_mask(const struct hk_api_shader *obj,
+                                          uint32_t dev_min_lod_mask)
+{
+   if (!obj || !obj->min_lod_source)
+      return false;
+   const uint32_t unemulated =
+      obj->min_lod_candidate_mask & ~obj->min_lod_emulated_mask;
+   return (dev_min_lod_mask & unemulated) != 0;
+}
+
+#define hk_api_shader_needs_min_lod_twin(pdev, obj) \
+   hk_api_shader_needs_min_lod_twin_for_mask(       \
+      (obj), hk_physical_device_min_lod_mask(pdev))
+
 /* The image-view-minLod-emulating twin of a shader with a min_lod source,
- * built on first use. Thread-safe; NULL if it cannot be built. */
+ * built on first use (and refreshed if new active classes appear).
+ * Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_min_lod_twin(struct hk_device *dev,
                                       struct hk_api_shader *obj);
 
