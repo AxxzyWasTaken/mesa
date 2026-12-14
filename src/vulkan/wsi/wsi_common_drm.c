@@ -616,6 +616,68 @@ get_modifier_props(const struct wsi_image_info *info, uint64_t modifier)
    return NULL;
 }
 
+bool
+wsi_drm_select_modifier_list(const struct wsi_drm_image_params *params,
+                             const struct wsi_image_info *info,
+                             uint32_t *num_modifiers_out,
+                             const uint64_t **modifiers_out)
+{
+   static const uint64_t linear_modifier = DRM_FORMAT_MOD_LINEAR;
+
+   for (uint32_t l = 0; l < params->num_modifier_lists; l++) {
+      for (uint32_t i = 0; i < params->num_modifiers[l]; i++) {
+         if (get_modifier_props(info, params->modifiers[l][i])) {
+            *num_modifiers_out = params->num_modifiers[l];
+            *modifiers_out = params->modifiers[l];
+            return true;
+         }
+      }
+
+      if (l == 0 && params->num_modifiers[0] > 0 &&
+          params->linear_scanout_fallback &&
+          get_modifier_props(info, DRM_FORMAT_MOD_LINEAR)) {
+         for (uint32_t m = 1; m < params->num_modifier_lists; m++) {
+            for (uint32_t i = 0; i < params->num_modifiers[m]; i++) {
+               if (params->modifiers[m][i] == DRM_FORMAT_MOD_LINEAR) {
+                  *num_modifiers_out = 1;
+                  *modifiers_out = &linear_modifier;
+                  return true;
+               }
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+bool
+wsi_drm_supported_modifiers_match(const struct wsi_image_info *info,
+                                  uint32_t num_candidates,
+                                  const uint64_t *candidates,
+                                  uint32_t current_num_modifiers,
+                                  const uint64_t *current_modifiers)
+{
+   uint32_t supported_count = 0;
+
+   for (uint32_t i = 0; i < num_candidates; i++) {
+      if (!get_modifier_props(info, candidates[i]))
+         continue;
+      supported_count++;
+      bool mod_found = false;
+      for (uint32_t j = 0; j < current_num_modifiers; j++) {
+         if (candidates[i] == current_modifiers[j]) {
+            mod_found = true;
+            break;
+         }
+      }
+      if (!mod_found)
+         return false;
+   }
+
+   return supported_count == current_num_modifiers;
+}
+
 static VkResult
 wsi_create_native_image_mem(const struct wsi_swapchain *chain,
                             const struct wsi_image_info *info,
@@ -743,32 +805,15 @@ wsi_configure_native_image(const struct wsi_swapchain *chain,
       if (!image_modifiers)
          goto fail_oom;
 
+      uint32_t selected_count = 0;
+      const uint64_t *selected_modifiers = NULL;
       uint32_t image_modifier_count = 0;
-      for (uint32_t l = 0; l < params->num_modifier_lists; l++) {
-         /* Walk the modifier lists and construct a list of supported
-          * modifiers.
-          */
-         for (uint32_t i = 0; i < params->num_modifiers[l]; i++) {
-            if (get_modifier_props(info, params->modifiers[l][i]))
-               image_modifiers[image_modifier_count++] = params->modifiers[l][i];
+      if (wsi_drm_select_modifier_list(params, info,
+                                       &selected_count, &selected_modifiers)) {
+         for (uint32_t i = 0; i < selected_count; i++) {
+            if (get_modifier_props(info, selected_modifiers[i]))
+               image_modifiers[image_modifier_count++] = selected_modifiers[i];
          }
-
-         if (l == 0 && image_modifier_count == 0 && params->num_modifiers[0] > 0 &&
-             params->linear_scanout_fallback &&
-             get_modifier_props(info, DRM_FORMAT_MOD_LINEAR)) {
-            for (uint32_t m = 1; m < params->num_modifier_lists && !image_modifier_count; m++) {
-               for (uint32_t i = 0; i < params->num_modifiers[m]; i++) {
-                  if (params->modifiers[m][i] == DRM_FORMAT_MOD_LINEAR) {
-                     image_modifiers[image_modifier_count++] = DRM_FORMAT_MOD_LINEAR;
-                     break;
-                  }
-               }
-            }
-         }
-
-         /* We only want to take the modifiers from the first list */
-         if (image_modifier_count > 0)
-            break;
       }
 
       if (image_modifier_count > 0) {
