@@ -399,7 +399,7 @@ check_disjoint_hw_traversal(const struct hk_m5_rt_hw_config *hw)
 }
 
 static bool
-check_callback(const char *name, nir_shader *nir)
+check_callback_chip(const char *name, enum agx_chip chip, nir_shader *nir)
 {
    CHECK(nir != NULL);
    nir_validate_shader(nir, name);
@@ -408,7 +408,7 @@ check_callback(const char *name, nir_shader *nir)
    agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {
-      .dev = {.chip = AGX_CHIP_G17S, .encoding = AGX_ISA_ENCODING_AGX3C},
+      .dev = {.chip = chip, .encoding = AGX_ISA_ENCODING_AGX3C},
       .no_preamble = true,
    };
    struct agx_shader_part part = {0};
@@ -434,15 +434,30 @@ check_callback(const char *name, nir_shader *nir)
       .usc_clusters = 1,
    };
    struct agx3_g17p_graphics_program program;
-   CHECK(agx3_g17g_compute_program_generate(AGX_CHIP_G17S, &desc, &program));
+   CHECK(agx3_g17g_compute_program_generate(chip, &desc, &program));
    CHECK(program.length > 0);
-   printf("callback %s: %u bytes, %u registers, %u entry bytes\n",
-          name, part.info.main_size, part.info.nr_gprs, program.length);
-   if (!strcmp(name, "tri"))
+   const unsigned threads =
+      agx_occupancy_for_register_count(part.info.nr_gprs).max_threads;
+   printf("callback %s (%s): %u bytes, %u registers (t%u), scratch=%u, "
+          "spills=%u, %u entry bytes\n",
+          name, chip == AGX_CHIP_G17C ? "g17c" : "g17s",
+          part.info.main_size, part.info.nr_gprs, threads,
+          part.info.scratch_size, part.info.ra_spill_ops, program.length);
+   if (!strcmp(name, "tri")) {
       CHECK(part.info.nr_gprs <= 104);
+      CHECK(threads == 1024);
+      CHECK(part.info.scratch_size == 0);
+      CHECK(part.info.ra_spill_ops == 0);
+   }
    free(part.binary);
    ralloc_free(nir);
    return true;
+}
+
+static bool
+check_callback(const char *name, nir_shader *nir)
+{
+   return check_callback_chip(name, AGX_CHIP_G17S, nir);
 }
 
 static bool
@@ -1535,6 +1550,138 @@ check_unrotate_proceed_loops(const struct hk_m5_rt_hw_config *hw, unsigned mode)
    return true;
 }
 
+static bool
+check_visibility_only_case(const struct hk_m5_rt_hw_config *hw,
+                           uint32_t ray_flags, bool any_hit,
+                           nir_ray_query_value extra_comm_load,
+                           bool read_extra_comm, bool expect_vis_only)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "rq_vis_only");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+   q->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, q)->def;
+   nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, ray_flags),
+                     nir_imm_int(&b, 0xff),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f),
+                     nir_imm_float(&b, 0.01f),
+                     nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f),
+                     nir_imm_float(&b, 100.0f));
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_push_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      if (any_hit)
+         nir_rq_confirm_intersection(&b, rq);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_type);
+   nir_def *out_val = ht;
+   if (read_extra_comm) {
+      unsigned comps =
+         extra_comm_load == nir_ray_query_value_intersection_barycentrics ? 2 : 1;
+      unsigned bits =
+         extra_comm_load == nir_ray_query_value_intersection_front_face ? 1 : 32;
+      nir_def *extra = nir_rq_load(&b, comps, bits, rq, .committed = true,
+                                   .ray_query_value = extra_comm_load);
+      nir_def *ex32 = bits == 1 ? nir_b2i32(&b, extra) : nir_channel(&b, extra, 0);
+      out_val = nir_iadd(&b, out_val, ex32);
+   }
+   nir_store_global(&b, out_val, nir_imm_int64(&b, 0x200000000ull),
+                    .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after visibility-only check lowering");
+
+   bool found_hdr_store = false;
+   bool has_vis_bit = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            nir_scalar f2 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4));
+            if (nir_scalar_is_const(f1) && nir_scalar_is_const(f2)) {
+               uint32_t st = nir_scalar_as_uint(f1);
+               /* Byte +0x07 (bits 24..31) must always stay zero. */
+               CHECK((st >> 24) == 0u);
+               found_hdr_store = true;
+               if (st & HK_M5_RT_S10_VISIBILITY_ONLY)
+                  has_vis_bit = true;
+            }
+         }
+      }
+   }
+   CHECK(found_hdr_store);
+   CHECK(has_vis_bit == expect_vis_only);
+
+   ralloc_free(b.shader);
+   return true;
+}
+
+static bool
+check_visibility_only_detection(const struct hk_m5_rt_hw_config *hw)
+{
+   const uint32_t shadow_flags =
+      SpvRayFlagsOpaqueKHRMask | SpvRayFlagsTerminateOnFirstHitKHRMask;
+
+   /* Positive: shadow ray checking only CommittedIntersectionType. */
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_type,
+                                    false, true));
+   /* Positive: TerminateOnFirstHit with empty proceed loop (promoted opaque
+    * via CullNoOpaque | SkipAABBs) checking only CommittedIntersectionType. */
+   CHECK(check_visibility_only_case(hw, SpvRayFlagsTerminateOnFirstHitKHRMask,
+                                    false, nir_ray_query_value_intersection_type,
+                                    false, true));
+
+   /* Negative: missing TerminateOnFirstHit must NOT set visibility-only. */
+   CHECK(check_visibility_only_case(hw, SpvRayFlagsOpaqueKHRMask, false,
+                                    nir_ray_query_value_intersection_type,
+                                    false, false));
+   /* Negative: reading committed t, barycentrics, primitive_index, front_face,
+    * geometry_index, or instance_id must NOT set visibility-only. */
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_t,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_barycentrics,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_primitive_index,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_front_face,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_geometry_index,
+                                    true, false));
+   CHECK(check_visibility_only_case(hw, shadow_flags, false,
+                                    nir_ray_query_value_intersection_instance_id,
+                                    true, false));
+   /* Negative: any-hit / confirm intersection must NOT set visibility-only. */
+   CHECK(check_visibility_only_case(hw, SpvRayFlagsTerminateOnFirstHitKHRMask,
+                                    true, nir_ray_query_value_intersection_type,
+                                    false, false));
+   return true;
+}
+
 int
 main(void)
 {
@@ -1589,6 +1736,7 @@ main(void)
              check_unrotate_proceed_loops(&hw, 0) &&
              check_unrotate_proceed_loops(&hw, 1) &&
              check_unrotate_proceed_loops(&hw, 2) &&
+             check_visibility_only_detection(&hw) &&
              check_position_fetch(NULL, false) &&
              check_position_fetch(NULL, true) &&
              check_position_fetch(&hw, false) &&
@@ -1596,7 +1744,8 @@ main(void)
              check_shared_sw_array(true) &&
              check_shared_sw_array(false) &&
              check_g18g_gfx_short_stack() &&
-             check_callback("tri", hk_m5_rt_build_tri_program(&rt)) &&
+             check_callback_chip("tri", AGX_CHIP_G17S, hk_m5_rt_build_tri_program(&rt)) &&
+             check_callback_chip("tri", AGX_CHIP_G17C, hk_m5_rt_build_tri_program(&rt)) &&
              check_callback("aabb", hk_m5_rt_build_aabb_program(&rt)) &&
              check_callback("nop", hk_m5_rt_build_nop_program(&rt));
    glsl_type_singleton_decref();

@@ -72,6 +72,9 @@ struct drm_asahi_cmd_compute_with_prior;
  *                     +0x04 status: bits 0..7 cand_count (0..2), bit 8 overflow,
  *                           bit 9 suspended, bit 16 committed_valid,
  *                           bit 17 new_committed (written in current HW batch),
+ *                           bit 18 visibility_only (caller reads only committed
+ *                           hit/miss with TerminateOnFirstHit; callback skips
+ *                           committed attribute packing/+0x200 stores),
  *                           bits 24..31 (+0x07) reserved zero (dedicated byte
  *                           read by the hardware completion wait)
  *                     +0x08 ray_flags (SpvRayFlags)
@@ -117,6 +120,7 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 #define HK_M5_RT_S10_SUSPENDED       (1u << 9)
 #define HK_M5_RT_S10_COMMITTED       (1u << 16)
 #define HK_M5_RT_S10_NEW_COMMITTED   (1u << 17)
+#define HK_M5_RT_S10_VISIBILITY_ONLY (1u << 18)
 
 #define HK_M5_RT_CAND_FRONTFACE     (1u << 0)
 #define HK_M5_RT_CAND_IS_AABB       (1u << 1)

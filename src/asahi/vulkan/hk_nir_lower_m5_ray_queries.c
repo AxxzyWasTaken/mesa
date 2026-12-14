@@ -197,6 +197,7 @@ struct m5_rq_site {
    bool flags_analyzed;
    struct hk_m5_rt_flag_bits flag_bits;
    bool no_nonopaque_triangles;
+   bool visibility_only;
 };
 
 struct m5_rq_vars {
@@ -1436,10 +1437,13 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
 
       /* Clear s6 and initialize the warp-contiguous s10 header (16 bytes):
-       * {committed_t, status (0, keeping reserved byte +0x07 zero), ray_flags,
-       * tmin}. */
+       * {committed_t, status (0 or VISIBILITY_ONLY, keeping reserved byte +0x07
+       * zero), ray_flags, tmin}. */
+      const uint32_t init_status =
+         site->visibility_only ? HK_M5_RT_S10_VISIBILITY_ONLY : 0u;
       m5_scs_store(b, nir_imm_ivec2(b, 0, 0), s6_base);
-      m5_scs_store(b, nir_vec4(b, tmax_hw, nir_imm_int(b, 0), s10_flags, tmin_hw),
+      m5_scs_store(b, nir_vec4(b, tmax_hw, nir_imm_int(b, init_status),
+                               s10_flags, tmin_hw),
                    s10_hdr);
 
       /* Fold extra_flags into statically known flag bits (matching s10_flags).
@@ -1652,9 +1656,12 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             }
             nir_def *has_cl =
                nir_ine_imm(b, rq_load(b, index, vars->closest.kind), M5_HIT_NONE);
+            const uint32_t base_st =
+               site->visibility_only ? HK_M5_RT_S10_VISIBILITY_ONLY : 0u;
             nir_def *init_st =
-               nir_bcsel(b, has_cl, nir_imm_int(b, HK_M5_RT_S10_COMMITTED),
-                         nir_imm_int(b, 0));
+               nir_bcsel(b, has_cl,
+                         nir_imm_int(b, base_st | HK_M5_RT_S10_COMMITTED),
+                         nir_imm_int(b, base_st));
             nir_def *s3_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 6), 0x8000u);
             m5_scs_store(b, hk_m5_rt_admit_tmax(b, cur_t_hw),
                          nir_iadd_imm(b, s3_base, 0x18));
@@ -2462,6 +2469,12 @@ m5_site_from_usage(const struct m5_rq_usage *u)
                              SpvRayFlagsCullNoOpaqueKHRMask |
                              SpvRayFlagsSkipTrianglesKHRMask)) != 0);
    s.no_nonopaque_triangles = !s.needs_candidates || no_no_opaque;
+   s.visibility_only =
+      !s.needs_candidates &&
+      !u->uses_comm_c0_full && !u->uses_comm_c0_t && !u->uses_comm_c1 &&
+      s.flags_analyzed &&
+      (s.flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0 &&
+      s.no_nonopaque_triangles;
    return s;
 }
 
@@ -3464,8 +3477,10 @@ m5_rq_site_for_instr(struct hash_table *site_ht, nir_intrinsic_instr *intr,
 {
    struct hash_entry *e = _mesa_hash_table_search(site_ht, intr);
    struct m5_rq_site s = e ? *(const struct m5_rq_site *)e->data : vars->site;
-   if (vars->needs_sw)
+   if (vars->needs_sw) {
       s.committed_c0_t = true;
+      s.visibility_only = false;
+   }
    return s;
 }
 
@@ -3567,8 +3582,10 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
       glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
    const bool shared_sw =
       needs_sw && !use_hw && n > 1 && m5_single_proceed_index(shader, var);
-   if (needs_sw)
+   if (needs_sw) {
       site.committed_c0_t = true;
+      site.visibility_only = false;
+   }
    struct m5_rq_vars *vars =
       create_rq_vars(ht, shader, var, use_hw, &site, needs_sw, eager_launch,
                      cand_in_scs, shared_sw, short_stack && needs_sw && !use_hw);

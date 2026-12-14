@@ -346,6 +346,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 
    const uint32_t max_cands = hk_m5_rt_s10_max_cands(rt);
    const uint32_t suspend_thresh = hk_m5_rt_s10_suspend_thresh(rt);
+   const bool allow_vis_fast =
+      debug_get_bool_option("HK_M5_RT_VIS_FAST_CB", true);
 
    nir_push_if(&b, nir_iand(&b, nir_inot(&b, skip_ray), nir_ine_imm(&b, leaf_va, 0)));
    {
@@ -502,62 +504,79 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                nir_if *iv_if = nir_push_if(&b, in_iv);
                iv_if->control = nir_selection_control_dont_flatten;
                {
-                  uint32_t fp_b = b.fp_math_ctrl;
-                  b.fp_math_ctrl |= nir_fp_exact;
-                  nir_def *b1 = nir_fmul(&b, vv, inv_det);
-                  nir_def *b2 = nir_fmul(&b, w, inv_det);
-                  b.fp_math_ctrl = fp_b;
-
-                  nir_def *bary = rt_rotate_bary(
-                     &b, nir_ushr_imm(&b, word, M5_PRIM_ROTATION_SHIFT), b1, b2);
-                  nir_def *prim = nir_iand_imm(&b, word, M5_PRIM_INDEX_MASK);
-                  nir_def *geom = nir_iand_imm(&b, d[13], M5_TRI_GEOMETRY_MASK);
-                  nir_def *leaf_lo_h = nir_iand_imm(
-                     &b, nir_unpack_64_2x32_split_x(&b, leaf_va),
-                     HK_M5_RT_S10_LEAF_LO_MASK);
-                  nir_def *leaf_hi_h = nir_unpack_64_2x32_split_y(&b, leaf_va);
-                  nir_def *inst_hi_tagged =
-                     nir_ior(&b,
-                             nir_iand_imm(&b, nir_channel(&b, inst_w, 1),
-                                          HK_M5_RT_S10_INST_HI_MASK),
-                             nir_ishl_imm(&b, leaf_hi_h, HK_M5_RT_S10_LEAF_HI_SHIFT));
-                  nir_def *ff = nir_ixor(&b, all_ge, flip);
-                  nir_def *ff_u = nir_ior(
-                     &b, nir_b2i32(&b, ff),
-                     tri_i ? nir_ior_imm(&b, leaf_lo_h, HK_M5_RT_S10_LEAF_TRI_B)
-                           : leaf_lo_h);
-
-                  nir_push_if(&b, opaque);
-                  {
-                     nir_store_var(&b, has_op_v, nir_imm_true(&b), 1);
-                     nir_store_var(&b, op_t_v, t, 1);
-                     nir_store_var(&b, op_u_v, nir_channel(&b, bary, 0), 1);
-                     nir_store_var(&b, op_v_v, nir_channel(&b, bary, 1), 1);
-                     nir_store_var(&b, op_prim_v, prim, 1);
-                     nir_store_var(&b, op_ff_v, ff_u, 1);
-                  }
-                  nir_push_else(&b, NULL);
-                  {
-                     nir_def *idx = nir_load_var(&b, na_cnt_v);
-                     nir_def *slot = nir_iadd(&b, old_cnt, idx);
-                     nir_store_var(&b, na_cnt_v, nir_iadd_imm(&b, idx, 1), 1);
-                     nir_push_if(&b, nir_ult_imm(&b, slot, max_cands));
+                  if (allow_vis_fast) {
+                     nir_def *vis_fast = nir_iand(
+                        &b,
+                        nir_test_mask(&b, old_status,
+                                      HK_M5_RT_S10_VISIBILITY_ONLY),
+                        term_first);
+                     nir_if *vis_if = nir_push_if(&b, nir_iand(&b, opaque, vis_fast));
+                     vis_if->control = nir_selection_control_dont_flatten;
                      {
-                        nir_def *c_at =
-                           rt_s10_cand_addr(&b, s10_warp, s10_lane, slot);
-                        rt_scs_store(&b,
-                                     nir_vec4(&b, t, nir_channel(&b, bary, 0),
-                                              nir_channel(&b, bary, 1), prim),
-                                     c_at);
-                        rt_scs_store(&b,
-                                     nir_vec4(&b, geom, ff_u,
-                                              nir_channel(&b, inst_w, 0),
-                                              inst_hi_tagged),
-                                     nir_iadd_imm(&b, c_at, 16));
+                        nir_store_var(&b, has_op_v, nir_imm_true(&b), 1);
+                     }
+                     nir_push_else(&b, NULL);
+                  }
+                  {
+                     uint32_t fp_b = b.fp_math_ctrl;
+                     b.fp_math_ctrl |= nir_fp_exact;
+                     nir_def *b1 = nir_fmul(&b, vv, inv_det);
+                     nir_def *b2 = nir_fmul(&b, w, inv_det);
+                     b.fp_math_ctrl = fp_b;
+
+                     nir_def *bary = rt_rotate_bary(
+                        &b, nir_ushr_imm(&b, word, M5_PRIM_ROTATION_SHIFT), b1, b2);
+                     nir_def *prim = nir_iand_imm(&b, word, M5_PRIM_INDEX_MASK);
+                     nir_def *geom = nir_iand_imm(&b, d[13], M5_TRI_GEOMETRY_MASK);
+                     nir_def *leaf_lo_h = nir_iand_imm(
+                        &b, nir_unpack_64_2x32_split_x(&b, leaf_va),
+                        HK_M5_RT_S10_LEAF_LO_MASK);
+                     nir_def *leaf_hi_h = nir_unpack_64_2x32_split_y(&b, leaf_va);
+                     nir_def *inst_hi_tagged =
+                        nir_ior(&b,
+                                nir_iand_imm(&b, nir_channel(&b, inst_w, 1),
+                                             HK_M5_RT_S10_INST_HI_MASK),
+                                nir_ishl_imm(&b, leaf_hi_h, HK_M5_RT_S10_LEAF_HI_SHIFT));
+                     nir_def *ff = nir_ixor(&b, all_ge, flip);
+                     nir_def *ff_u = nir_ior(
+                        &b, nir_b2i32(&b, ff),
+                        tri_i ? nir_ior_imm(&b, leaf_lo_h, HK_M5_RT_S10_LEAF_TRI_B)
+                              : leaf_lo_h);
+
+                     nir_push_if(&b, opaque);
+                     {
+                        nir_store_var(&b, has_op_v, nir_imm_true(&b), 1);
+                        nir_store_var(&b, op_t_v, t, 1);
+                        nir_store_var(&b, op_u_v, nir_channel(&b, bary, 0), 1);
+                        nir_store_var(&b, op_v_v, nir_channel(&b, bary, 1), 1);
+                        nir_store_var(&b, op_prim_v, prim, 1);
+                        nir_store_var(&b, op_ff_v, ff_u, 1);
+                     }
+                     nir_push_else(&b, NULL);
+                     {
+                        nir_def *idx = nir_load_var(&b, na_cnt_v);
+                        nir_def *slot = nir_iadd(&b, old_cnt, idx);
+                        nir_store_var(&b, na_cnt_v, nir_iadd_imm(&b, idx, 1), 1);
+                        nir_push_if(&b, nir_ult_imm(&b, slot, max_cands));
+                        {
+                           nir_def *c_at =
+                              rt_s10_cand_addr(&b, s10_warp, s10_lane, slot);
+                           rt_scs_store(&b,
+                                        nir_vec4(&b, t, nir_channel(&b, bary, 0),
+                                                 nir_channel(&b, bary, 1), prim),
+                                        c_at);
+                           rt_scs_store(&b,
+                                        nir_vec4(&b, geom, ff_u,
+                                                 nir_channel(&b, inst_w, 0),
+                                                 inst_hi_tagged),
+                                        nir_iadd_imm(&b, c_at, 16));
+                        }
+                        nir_pop_if(&b, NULL);
                      }
                      nir_pop_if(&b, NULL);
                   }
-                  nir_pop_if(&b, NULL);
+                  if (allow_vis_fast)
+                     nir_pop_if(&b, NULL);
                }
                nir_pop_if(&b, NULL);
             }
@@ -567,7 +586,14 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                nir_pop_if(&b, NULL);
          }
 
-         nir_push_if(&b, nir_load_var(&b, has_op_v));
+         nir_def *store_comm = nir_load_var(&b, has_op_v);
+         if (allow_vis_fast) {
+            nir_def *vis_fast = nir_iand(
+               &b, nir_test_mask(&b, old_status, HK_M5_RT_S10_VISIBILITY_ONLY),
+               term_first);
+            store_comm = nir_iand(&b, store_comm, nir_inot(&b, vis_fast));
+         }
+         nir_push_if(&b, store_comm);
          {
             nir_def *geom = nir_iand_imm(&b, d[13], M5_TRI_GEOMETRY_MASK);
             nir_def *leaf_hi_h = nir_unpack_64_2x32_split_y(&b, leaf_va);
@@ -610,9 +636,28 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
       nir_def *st = nir_ior_imm(
          &b, old_status, HK_M5_RT_S10_COMMITTED | HK_M5_RT_S10_NEW_COMMITTED);
       st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
-      rt_scs_store(&b, nir_vec2(&b, op_t, st), s10_hdr);
-      rt_scs_store(&b, hk_m5_rt_admit_tmax(&b, op_t),
-                   nir_iadd_imm(&b, rt_s3_base(&b, tid), 0x18));
+      if (allow_vis_fast) {
+         nir_def *vis_fast = nir_iand(
+            &b, nir_test_mask(&b, old_status, HK_M5_RT_S10_VISIBILITY_ONLY),
+            term_first);
+         nir_if *vf_if = nir_push_if(&b, vis_fast);
+         vf_if->control = nir_selection_control_dont_flatten;
+         {
+            rt_scs_store(&b, st,
+                         nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
+         }
+         nir_push_else(&b, NULL);
+         {
+            rt_scs_store(&b, nir_vec2(&b, op_t, st), s10_hdr);
+            rt_scs_store(&b, hk_m5_rt_admit_tmax(&b, op_t),
+                         nir_iadd_imm(&b, rt_s3_base(&b, tid), 0x18));
+         }
+         nir_pop_if(&b, NULL);
+      } else {
+         rt_scs_store(&b, nir_vec2(&b, op_t, st), s10_hdr);
+         rt_scs_store(&b, hk_m5_rt_admit_tmax(&b, op_t),
+                      nir_iadd_imm(&b, rt_s3_base(&b, tid), 0x18));
+      }
    }
    nir_push_else(&b, NULL);
    {
