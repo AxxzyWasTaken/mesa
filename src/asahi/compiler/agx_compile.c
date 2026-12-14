@@ -16001,7 +16001,7 @@ pre_preamble:
          sizes[2]++;
 
       bool umm_prog = false;
-      NIR_PASS(umm_prog, nir, agx_nir_opt_uniform_matmul);
+      NIR_PASS(umm_prog, nir, agx_nir_opt_uniform_matmul, dma_key && dma_key->g17p_uniform_dma);
       if (umm_prog) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);
