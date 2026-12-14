@@ -526,6 +526,421 @@ test_last_member_stamp_has_slot(struct hk_device *dev)
    assert(l.on_render == 2u && l.carried == 0 && l.carriers == 0);
 }
 
+static void
+check_cond(bool cond, const char *expr, int line)
+{
+   if (!cond) {
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, line, expr);
+      exit(EXIT_FAILURE);
+   }
+}
+
+#define CHECK(cond) check_cond((cond), #cond, __LINE__)
+
+/* End-to-end submit-time lead_ts detachment across hk_render_pack_runs() and
+ * hk_lead_ts_detach_submit(), including preserve_pack_load, pre_gfx ordering,
+ * SIMULTANEOUS_USE immutability, and HK_LEAD_TS_DETACH=0 escape hatch. */
+static void
+test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
+{
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+       !agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND))
+      return;
+
+   static uint8_t carrier_map[4096];
+   static struct agx_va carrier_va = {.addr = UINT64_C(0x6100000),
+                                      .size_B = sizeof(carrier_map)};
+   static struct agx_bo carrier = {
+      .size = sizeof(carrier_map),
+      .va = &carrier_va,
+      ._map = carrier_map,
+   };
+
+   const uint64_t saved_features = dev->dev.params.features;
+   const bool saved_detach = dev->lead_ts_detach_enabled;
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   dev->lead_ts_detach_enabled = true;
+
+   const uint16_t lead_mask = HK_SYNC_ALL | HK_SYNC_STAMP | HK_SYNC_QRESET;
+   const struct agx_timestamp_req lead_req = {
+      .handle = 17,
+      .addr = UINT64_C(0x80000),
+      .offset_B = 16,
+   };
+   const struct agx_timestamp_req end_req = {
+      .handle = 17,
+      .addr = UINT64_C(0x80000),
+      .offset_B = 24,
+   };
+
+   /* 1. Two compatible heavy LOAD render CBs packed by hk_render_pack_runs():
+    *    packing is preserved AND cb0's deferred lead_ts detaches onto
+    *    lead_stamp_cs so TA(packed) overlaps prior 3D(A). */
+   {
+      struct hk_cmd_buffer *prior = new_cb(dev);
+      uint8_t dummy_t[AGX_VDM_STREAM_LINK_CORE_LENGTH];
+      struct hk_cs *pr = add_vdm(prior, dev->dev.chip, 10, dummy_t, false);
+      pr->sync.kind = HK_SYNC_GFX;
+      pr->sync.seq = 1;
+      prior->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = pr;
+      prior->sync.last_any[HK_SYNC_VDM] = pr;
+
+      struct hk_cmd_buffer *cb0 = new_cb(dev);
+      struct hk_cmd_buffer *cb1 = new_cb(dev);
+      uint8_t t0[AGX_VDM_STREAM_LINK_CORE_LENGTH], t1[AGX_VDM_STREAM_LINK_CORE_LENGTH];
+      struct hk_cs *v0 = add_vdm(cb0, dev->dev.chip, 40, t0, true);
+      struct hk_cs *v1 = add_vdm(cb1, dev->dev.chip, 40, t1, true);
+      v0->sync.kind = HK_SYNC_GFX;
+      v0->sync.seq = 3;
+      v0->timestamp.vtx_end = lead_req;
+      v0->sync.dep[HK_SYNC_VDM].prior = lead_mask;
+      v0->sync.dep[HK_SYNC_CDM].prior = lead_mask;
+      v0->sync.dep_ta[HK_SYNC_VDM].prior = lead_mask;
+      v0->sync.dep_ta[HK_SYNC_CDM].prior = lead_mask;
+      v0->sync.lead_ts_defer = true;
+      v0->sync.lead_ts_prior[HK_SYNC_VDM] = lead_mask;
+      v0->sync.lead_ts_prior[HK_SYNC_CDM] = lead_mask;
+      v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_VDM] = 0;
+      v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_CDM] = 0;
+      cb0->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = v0;
+      cb0->sync.last_any[HK_SYNC_VDM] = v0;
+      cb0->render_pack.head = cb0->render_pack.tail = true;
+      cb0->render_pack.head_dep = cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.head_pass);
+      init_pass(&cb0->render_pack.tail_pass);
+
+      v1->sync.kind = HK_SYNC_GFX;
+      v1->sync.seq = 2;
+      v1->timestamp.end = end_req;
+      cb1->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = v1;
+      cb1->sync.last_any[HK_SYNC_VDM] = v1;
+      cb1->render_pack.head = cb1->render_pack.tail = true;
+      cb1->render_pack.head_dep = cb1->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb1->render_pack.head_pass);
+      init_pass(&cb1->render_pack.tail_pass);
+
+      struct vk_command_buffer *arr[3] = {&prior->vk, &cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = arr,
+         .command_buffer_count = 3,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      q.sync.exact_prior = true;
+      q.ts_carrier_bo = &carrier;
+      active_queue = &q;
+
+      CHECK(hk_render_pack_runs(dev, &q, &submit, &eff));
+      CHECK(eff.command_buffer_count == 2);
+      struct hk_cmd_buffer *pkt_cmd =
+         container_of(eff.command_buffers[1], struct hk_cmd_buffer, vk);
+      CHECK(pkt_cmd != cb0 && pkt_cmd != cb1);
+      CHECK(list_length(&pkt_cmd->control_streams) == 2);
+
+      struct hk_cs *lcs =
+         list_first_entry(&pkt_cmd->control_streams, struct hk_cs, node);
+      struct hk_cs *pcs =
+         list_last_entry(&pkt_cmd->control_streams, struct hk_cs, node);
+      CHECK(lcs->type == HK_CS_CDM && lcs->addr == carrier_va.addr);
+      CHECK(lcs->timestamp.end.handle == lead_req.handle &&
+            lcs->timestamp.end.offset_B == lead_req.offset_B);
+      CHECK(pcs->type == HK_CS_VDM && !pcs->timestamp.vtx_end.handle);
+      CHECK(pcs->timestamp.end.handle == end_req.handle &&
+            pcs->timestamp.end.offset_B == end_req.offset_B);
+
+      struct hk_cmd_buffer *rlist[2] = {prior, pkt_cmd};
+      struct hk_sync_resolved resolved[3] = {0};
+      CHECK(hk_sync_resolve_submit_ex(&q, rlist, 2, false, false, 0, resolved, NULL));
+      /* Carrier waits on prior VDM #1; packed render TA overlaps prior VDM #1
+       * while FRAG waits on prior VDM #1 and carrier CDM #1. */
+      CHECK(resolved[1].barrier[HK_SYNC_VDM] == 1);
+      CHECK(resolved[2].ta_split);
+      CHECK(resolved[2].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+      CHECK(resolved[2].barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+      CHECK(resolved[2].barrier[HK_SYNC_VDM] == 1);
+      CHECK(resolved[2].barrier[HK_SYNC_CDM] == 1);
+
+      /* Original CBs untouched. */
+      CHECK(v0->timestamp.vtx_end.handle == lead_req.handle &&
+            v0->sync.lead_ts_defer);
+
+      /* Escape hatch (HK_LEAD_TS_DETACH=0): packs without detaching lead_ts. */
+      dev->lead_ts_detach_enabled = false;
+      struct vk_queue_submit eff_off = {0};
+      CHECK(hk_render_pack_runs(dev, &q, &submit, &eff_off));
+      CHECK(eff_off.command_buffer_count == 2);
+      struct hk_cmd_buffer *pkt_off =
+         container_of(eff_off.command_buffers[1], struct hk_cmd_buffer, vk);
+      CHECK(list_is_singular(&pkt_off->control_streams));
+      struct hk_cs *pcs_off =
+         list_first_entry(&pkt_off->control_streams, struct hk_cs, node);
+      CHECK(pcs_off->timestamp.vtx_end.handle == lead_req.handle &&
+            (pcs_off->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
+      dev->lead_ts_detach_enabled = true;
+
+      cleanup_queue_rpack(&q);
+      hk_queue_lead_ts_detach_free(&q);
+      active_queue = NULL;
+   }
+
+   /* 1b. Two compatible LOAD CBs where cb0 also has a pre_gfx CDM stream:
+    *     packed stream order is [pre_cs, lead_stamp_cs, p->cs] so pre_cs and
+    *     TA(p->cs) overlap prior 3D while lead_stamp_cs and FRAG(p->cs) wait. */
+   {
+      struct hk_cmd_buffer *prior = new_cb(dev);
+      uint8_t dummy_t[AGX_VDM_STREAM_LINK_CORE_LENGTH];
+      struct hk_cs *pr = add_vdm(prior, dev->dev.chip, 10, dummy_t, false);
+      pr->sync.kind = HK_SYNC_GFX;
+      pr->sync.seq = 1;
+      prior->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = pr;
+      prior->sync.last_any[HK_SYNC_VDM] = pr;
+
+      struct hk_cmd_buffer *cb0 = new_cb(dev);
+      struct hk_cmd_buffer *cb1 = new_cb(dev);
+      struct hk_cs *pre0 = talloc(sizeof(*pre0));
+      pre0->cmd = cb0;
+      pre0->type = HK_CS_CDM;
+      pre0->stats.cmds = pre0->stats.calls = 1;
+      pre0->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      pre0->sync.seq = 2;
+      list_addtail(&pre0->node, &cb0->control_streams);
+
+      uint8_t t0[AGX_VDM_STREAM_LINK_CORE_LENGTH], t1[AGX_VDM_STREAM_LINK_CORE_LENGTH];
+      struct hk_cs *v0 = add_vdm(cb0, dev->dev.chip, 40, t0, true);
+      struct hk_cs *v1 = add_vdm(cb1, dev->dev.chip, 40, t1, true);
+      v0->sync.kind = HK_SYNC_GFX;
+      v0->sync.seq = 3;
+      v0->sync.pre_count = 1;
+      v0->timestamp.vtx_end = lead_req;
+      v0->sync.dep[HK_SYNC_VDM].prior = lead_mask;
+      v0->sync.dep[HK_SYNC_CDM].prior = lead_mask;
+      v0->sync.dep[HK_SYNC_CDM].cut = pre0;
+      v0->sync.dep_ta[HK_SYNC_VDM].prior = lead_mask;
+      v0->sync.dep_ta[HK_SYNC_CDM].prior = lead_mask;
+      v0->sync.dep_ta[HK_SYNC_CDM].cut = pre0;
+      v0->sync.lead_ts_defer = true;
+      v0->sync.lead_ts_prior[HK_SYNC_VDM] = lead_mask;
+      v0->sync.lead_ts_prior[HK_SYNC_CDM] = lead_mask;
+      v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_VDM] = 0;
+      v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_CDM] = 0;
+      cb0->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM] = pre0;
+      cb0->sync.last[util_logbase2(HK_SYNC_GFX_MEM)][HK_SYNC_CDM] = pre0;
+      cb0->sync.last_any[HK_SYNC_CDM] = pre0;
+      cb0->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = v0;
+      cb0->sync.last_any[HK_SYNC_VDM] = v0;
+      cb0->render_pack.head = cb0->render_pack.tail = true;
+      cb0->render_pack.head_dep = cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.head_pass);
+      init_pass(&cb0->render_pack.tail_pass);
+
+      v1->sync.kind = HK_SYNC_GFX;
+      v1->sync.seq = 2;
+      v1->timestamp.end = end_req;
+      cb1->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = v1;
+      cb1->sync.last_any[HK_SYNC_VDM] = v1;
+      cb1->render_pack.head = cb1->render_pack.tail = true;
+      cb1->render_pack.head_dep = cb1->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb1->render_pack.head_pass);
+      init_pass(&cb1->render_pack.tail_pass);
+
+      struct vk_command_buffer *arr[3] = {&prior->vk, &cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = arr,
+         .command_buffer_count = 3,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      q.sync.exact_prior = true;
+      q.ts_carrier_bo = &carrier;
+      active_queue = &q;
+
+      CHECK(hk_render_pack_runs(dev, &q, &submit, &eff));
+      CHECK(eff.command_buffer_count == 2);
+      struct hk_cmd_buffer *pkt_cmd =
+         container_of(eff.command_buffers[1], struct hk_cmd_buffer, vk);
+      CHECK(list_length(&pkt_cmd->control_streams) == 3);
+
+      struct hk_cs *s0 =
+         list_first_entry(&pkt_cmd->control_streams, struct hk_cs, node);
+      struct hk_cs *s1 = list_entry(s0->node.next, struct hk_cs, node);
+      struct hk_cs *s2 =
+         list_last_entry(&pkt_cmd->control_streams, struct hk_cs, node);
+      CHECK(s0->type == HK_CS_CDM && s0->stats.cmds == 1);
+      CHECK(s1->type == HK_CS_CDM && s1->addr == carrier_va.addr &&
+            s1->timestamp.end.handle == lead_req.handle);
+      CHECK(s2->type == HK_CS_VDM && !s2->timestamp.vtx_end.handle);
+
+      struct hk_cmd_buffer *rlist[2] = {prior, pkt_cmd};
+      struct hk_sync_resolved resolved[4] = {0};
+      CHECK(hk_sync_resolve_submit_ex(&q, rlist, 2, false, false, 0, resolved, NULL));
+      /* s0 (pre_cs CDM #1) overlaps prior VDM #1; s1 (carrier CDM #2) waits on
+       * VDM #1; s2 TA waits only on s0 (CDM #1) while FRAG waits on VDM #1 and
+       * carrier (CDM #2). */
+      CHECK(resolved[1].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+      CHECK(resolved[2].barrier[HK_SYNC_VDM] == 1);
+      CHECK(resolved[3].ta_split);
+      CHECK(resolved[3].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+      CHECK(resolved[3].barrier_ta[HK_SYNC_CDM] == 1);
+      CHECK(resolved[3].barrier[HK_SYNC_VDM] == 1);
+      CHECK(resolved[3].barrier[HK_SYNC_CDM] == 2);
+
+      cleanup_queue_rpack(&q);
+      hk_queue_lead_ts_detach_free(&q);
+      active_queue = NULL;
+   }
+
+   /* 2. Unpacked standalone / SIMULTANEOUS_USE heavy CBs via
+    *    hk_lead_ts_detach_submit(), submitted twice in one submit +
+    *    HK_LEAD_TS_DETACH=0 escape hatch. */
+   {
+      struct hk_cmd_buffer *cb_sim = new_cb(dev);
+      cb_sim->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      uint8_t dummy_t[AGX_VDM_STREAM_LINK_CORE_LENGTH];
+      struct hk_cs *vs = add_vdm(cb_sim, dev->dev.chip, 64, dummy_t, false);
+      vs->sync.kind = HK_SYNC_GFX;
+      vs->sync.seq = 3;
+      vs->timestamp.vtx_end = lead_req;
+      vs->timestamp.end = end_req;
+      vs->sync.dep[HK_SYNC_VDM].prior = lead_mask;
+      vs->sync.dep[HK_SYNC_CDM].prior = lead_mask;
+      vs->sync.dep_ta[HK_SYNC_VDM].prior = lead_mask;
+      vs->sync.dep_ta[HK_SYNC_CDM].prior = lead_mask;
+      vs->sync.lead_ts_defer = true;
+      vs->sync.lead_ts_prior[HK_SYNC_VDM] = lead_mask;
+      vs->sync.lead_ts_prior[HK_SYNC_CDM] = lead_mask;
+      vs->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_VDM] = 0;
+      vs->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_CDM] = 0;
+      cb_sim->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = vs;
+      cb_sim->sync.last_any[HK_SYNC_VDM] = vs;
+
+      struct hk_sync_resolved orig_resolved = vs->sync.resolved;
+
+      struct vk_command_buffer *arr[2] = {&cb_sim->vk, &cb_sim->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = arr,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      q.sync.exact_prior = true;
+      q.ts_carrier_bo = &carrier;
+
+      /* Escape hatch: HK_LEAD_TS_DETACH=0 refuses detach. */
+      dev->lead_ts_detach_enabled = false;
+      CHECK(!hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
+      dev->lead_ts_detach_enabled = true;
+
+      /* Enabled: both occurrences of SIMULTANEOUS_USE CB detach independently
+       * without mutating cb_sim. */
+      CHECK(hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
+      CHECK(eff.command_buffer_count == 2);
+      struct hk_cmd_buffer *w0 =
+         container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cmd_buffer *w1 =
+         container_of(eff.command_buffers[1], struct hk_cmd_buffer, vk);
+      CHECK(w0 != cb_sim && w1 != cb_sim && w0 != w1);
+      CHECK((w0->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0);
+      CHECK(list_length(&w0->control_streams) == 2 &&
+            list_length(&w1->control_streams) == 2);
+
+      struct hk_cmd_buffer *rlist[2] = {w0, w1};
+      struct hk_sync_resolved resolved[4] = {0};
+      CHECK(hk_sync_resolve_submit_ex(&q, rlist, 2, false, false, 0, resolved, NULL));
+      /* 2nd occurrence's carrier waits on 1st render (VDM #1); 2nd render's TA
+       * overlaps 1st render while its FRAG waits on VDM #1 and carrier CDM #2. */
+      CHECK(resolved[2].barrier[HK_SYNC_VDM] == 1);
+      CHECK(resolved[3].ta_split);
+      CHECK(resolved[3].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+      CHECK(resolved[3].barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+      CHECK(resolved[3].barrier[HK_SYNC_VDM] == 1);
+      CHECK(resolved[3].barrier[HK_SYNC_CDM] == 2);
+
+      /* SIMULTANEOUS_USE CB is completely unmutated! */
+      CHECK(list_is_singular(&cb_sim->control_streams));
+      CHECK(vs->timestamp.vtx_end.handle == lead_req.handle);
+      CHECK(vs->sync.lead_ts_defer);
+      CHECK(memcmp(&vs->sync.resolved, &orig_resolved, sizeof(orig_resolved)) == 0);
+
+      hk_queue_lead_ts_detach_free(&q);
+   }
+
+   /* 3. first_multi run with deferred lead_ts on member 0 must NOT overflow
+    *    member 0's vtx_end without planner reservation (no assert, no NULL
+    *    ts_carrier_bo dereference). */
+   {
+      struct hk_cmd_buffer *cb0 = new_cb(dev);
+      struct hk_cmd_buffer *cb1 = new_cb(dev);
+      struct hk_cs *v_pref = add_vdm(cb0, dev->dev.chip, 3, NULL, false);
+      v_pref->sync.kind = HK_SYNC_GFX;
+      v_pref->sync.seq = 1;
+      add_pass_record(cb0, v_pref);
+
+      uint8_t t0[AGX_VDM_STREAM_LINK_CORE_LENGTH], t1[AGX_VDM_STREAM_LINK_CORE_LENGTH];
+      struct hk_cs *v0 = add_vdm(cb0, dev->dev.chip, 40, t0, true);
+      struct hk_cs *v1 = add_vdm(cb1, dev->dev.chip, 40, t1, true);
+      v0->sync.kind = HK_SYNC_GFX;
+      v0->sync.seq = 2;
+      v0->timestamp.vtx_end = lead_req;
+      v0->sync.dep[HK_SYNC_VDM].prior = lead_mask;
+      v0->sync.dep[HK_SYNC_CDM].prior = lead_mask;
+      v0->sync.dep_ta[HK_SYNC_VDM].prior = lead_mask;
+      v0->sync.dep_ta[HK_SYNC_CDM].prior = lead_mask;
+      v0->sync.lead_ts_defer = true;
+      v0->sync.lead_ts_prior[HK_SYNC_VDM] = lead_mask;
+      v0->sync.lead_ts_prior[HK_SYNC_CDM] = lead_mask;
+      v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_VDM] = 0;
+      v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_CDM] = 0;
+      cb0->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = v0;
+      cb0->sync.last_any[HK_SYNC_VDM] = v0;
+      cb0->render_pack.head = false;
+      cb0->render_pack.tail = true;
+      cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.tail_pass);
+
+      v1->sync.kind = HK_SYNC_GFX;
+      v1->sync.seq = 1;
+      cb1->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM] = v1;
+      cb1->sync.last_any[HK_SYNC_VDM] = v1;
+      cb1->render_pack.head = cb1->render_pack.tail = true;
+      cb1->render_pack.head_dep = cb1->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb1->render_pack.head_pass);
+      init_pass(&cb1->render_pack.tail_pass);
+
+      struct vk_command_buffer *arr[2] = {&cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = arr,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      q.sync.exact_prior = true;
+      /* Deliberately leave q.ts_carrier_bo == NULL: planner reserves 0 overflow
+       * stamps and does not detach lead_ts on first_multi, so packer must keep
+       * member 0's vtx_end inline without touching ts_carrier_bo. */
+      q.ts_carrier_bo = NULL;
+      active_queue = &q;
+
+      CHECK(hk_render_pack_runs(dev, &q, &submit, &eff));
+      CHECK(eff.command_buffer_count == 2);
+      struct hk_cmd_buffer *pkt_cmd =
+         container_of(eff.command_buffers[1], struct hk_cmd_buffer, vk);
+      CHECK(pkt_cmd != cb0 && pkt_cmd != cb1);
+      CHECK(list_is_singular(&pkt_cmd->control_streams));
+      struct hk_cs *pcs =
+         list_first_entry(&pkt_cmd->control_streams, struct hk_cs, node);
+      CHECK(pcs->type == HK_CS_VDM);
+      CHECK(pcs->timestamp.vtx_end.handle == lead_req.handle &&
+            pcs->timestamp.vtx_end.offset_B == lead_req.offset_B);
+
+      cleanup_queue_rpack(&q);
+      hk_queue_lead_ts_detach_free(&q);
+      active_queue = NULL;
+   }
+
+   dev->dev.params.features = saved_features;
+   dev->lead_ts_detach_enabled = saved_detach;
+}
+
 static struct hk_cmd_buffer *
 make_ts_only_cb(struct hk_device *dev, struct agx_bo *pool_bo, void *pool_map,
                 uint32_t handle, uint32_t offset_B, bool with_alias)
@@ -822,6 +1237,7 @@ main(void)
       test_overflow_stamp_carrier(&dev);
       test_first_member_stamp_has_slot(&dev);
       test_last_member_stamp_has_slot(&dev);
+      test_lead_ts_detach_submit_and_render_pack(&dev);
       test_timestamp_only_cb_intervening_pack(&dev);
    }
 

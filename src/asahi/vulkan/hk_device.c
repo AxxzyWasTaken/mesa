@@ -1266,6 +1266,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->host_qreset_enabled &&
       (debug_get_bool_option("HK_HOST_QRESET_STATS", false) ||
        (dev->dev.debug & AGX_DBG_PERF) != 0);
+   dev->lead_ts_detach_enabled =
+      debug_get_bool_option("HK_LEAD_TS_DETACH", true);
    dev->ts_alias_pack_enabled =
       debug_get_bool_option("HK_TS_ALIAS_PACK", true) &&
       dev->host_qcopy_enabled &&

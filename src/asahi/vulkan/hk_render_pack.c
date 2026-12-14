@@ -1842,9 +1842,10 @@ add_anatomy(struct hk_cs *cs, const struct hk_cs *item)
 }
 
 bool
-hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                   const struct hk_cmd_buffer *source, const struct hk_cs *item,
-                   bool first, bool last, uint16_t *preceding_kinds)
+hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                      const struct hk_cmd_buffer *source,
+                      const struct hk_cs *item, bool first, bool last,
+                      uint16_t *preceding_kinds, bool drop_lead_ts)
 {
    if (!packet || !cs || !source || !item || !preceding_kinds)
       return false;
@@ -1943,12 +1944,14 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       cs->fragment_attachments = merged_attachments;
    }
 
+   const bool strip_lead_ts = drop_lead_ts && item->sync.lead_ts_defer;
+
    /* A member's vertex-end or fragment-end timestamp becomes the merged
     * render's: its vertex half ends after the member's vertex work, its
     * fragment half after the member's fragment work, and the packet waits
     * for everything the member waited for. A run holds at most one of each
     * (hk_render_pack_stamp_slots()). */
-   if (item->timestamp.vtx_end.handle)
+   if (item->timestamp.vtx_end.handle && !strip_lead_ts)
       cs->timestamp.vtx_end = item->timestamp.vtx_end;
    if (item->timestamp.end.handle)
       cs->timestamp.end = item->timestamp.end;
@@ -1983,8 +1986,13 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
                               item->sync.dep[sq].rpack_vdm_img_bloom);
-      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], item->sync.dep_ta[sq].prior,
-                              item->sync.dep_ta[sq].rpack_vdm_img_bloom);
+      const uint16_t ta_prior =
+         strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_prior[sq]
+                       : item->sync.dep_ta[sq].prior;
+      const uint64_t ta_bloom =
+         strip_lead_ts ? item->sync.lead_ts_saved_dep_ta_bloom[sq]
+                       : item->sync.dep_ta[sq].rpack_vdm_img_bloom;
+      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], ta_prior, ta_bloom);
       /* For a multi-stream tail edge (first member with prefix streams emitted
        * before this packet), in-buffer cuts into the prefix become prior waits
        * against the prefix slice. */
@@ -2051,6 +2059,15 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          (rec_count - out_i) * sizeof(struct hk_sync_pass_record);
    }
    return true;
+}
+
+bool
+hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                   const struct hk_cmd_buffer *source, const struct hk_cs *item,
+                   bool first, bool last, uint16_t *preceding_kinds)
+{
+   return hk_render_pack_add_ex(packet, cs, source, item, first, last,
+                                preceding_kinds, false);
 }
 
 static struct hk_cs *
