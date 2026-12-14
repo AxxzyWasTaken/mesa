@@ -4942,7 +4942,9 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                                                              ? "pre-graphics"
                      : (!allow_pregfx_heap && cmd->current_cs.post_gfx)
                                                              ? "post-graphics"
-                     : cmd->state.oq_pending_render          ? "occlusion query"
+                     : (cmd->state.oq_pending_render &&
+                        (allow_pregfx_heap ||
+                         cmd->state.oq_pending_render != cs)) ? "occlusion query"
                      : (cmd->uses_heap &&
                         (!allow_pregfx_heap || cs->sync.heap_slot == 0))
                                                              ? "heap"
@@ -5486,7 +5488,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
     * bookkeeping changed except through hk_m5_pass_merge_barrier(). */
    if (cmd->in_meta || cmd->state.deferred_clear_count ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
-       cmd->current_cs.post_gfx || cmd->state.oq_pending_render ||
+       cmd->current_cs.post_gfx ||
+       (cmd->state.oq_pending_render && cmd->state.oq_pending_render != cs) ||
        cmd->sync.in_pass ||
        cmd->sync.pending_start_ts.handle)
       why = "state";
@@ -5625,6 +5628,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    cs->m5_layout_proof = layout_proof;
    cmd->state.m5_ordered_split = false;
    cmd->current_cs.gfx = cs;
+   if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
+      cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    *render = *prev;
    render->flags = info->flags;
@@ -5970,6 +5975,8 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
    cmd->current_cs.gfx = cs;
+   if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
+      cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    *render = *prev;
    render->flags = hk_agx3_resumed_render_flags(prev->flags, info->flags);
@@ -7816,8 +7823,10 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    const char *refusal = cs ? hk_m5_pass_merge_refusal(cmd, cs) : "no stream";
    const bool continuable = !refusal;
    const char *rpack_refusal =
-      continuable || !cs ? refusal
-                         : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
+      !cs                            ? "no stream"
+      : cmd->state.oq_pending_render ? "occlusion query"
+      : continuable                  ? NULL
+                                     : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
    const bool suspend_resumable =
       hk_pass_merge_supported(hk_cmd_buffer_device(cmd)->dev.chip) &&
       (render->flags & VK_RENDERING_SUSPENDING_BIT) && !cmd->in_meta && cs &&

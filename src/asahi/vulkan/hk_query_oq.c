@@ -66,7 +66,10 @@ hk_resolve_pending_oq_available(struct hk_cmd_buffer *cmd)
       free_slots[nfree++] = slot;
    }
 
-   if (nfree < render->oq_pending_count) {
+   const unsigned extra_count =
+      util_dynarray_num_elements(&render->oq_pending_extra,
+                                 struct hk_oq_pending);
+   if (nfree < render->oq_pending_count + extra_count) {
       hk_flush_oq_pending(cmd);
       return;
    }
