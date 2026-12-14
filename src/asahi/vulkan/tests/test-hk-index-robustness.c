@@ -506,6 +506,260 @@ main(void)
       assert(hk_robust_idx_unshatter_enabled());
    }
 
+   /* Verify HK_ROBUST_IDX_BATCH toggle and hk_cdm_end_stream_flush() behavior
+    * for pure robust-index pre_gfx streams (no alias site recorded; pending
+    * overlapping-launch weak barrier upgraded to strong at stream close). */
+   {
+      unsetenv("HK_ROBUST_IDX_BATCH");
+      hk_robust_idx_batch_reset_cache();
+      assert(hk_robust_idx_batch_enabled());
+
+      struct hk_device dev;
+      struct hk_cmd_buffer cmd;
+      init_cmd(&dev, &cmd, AGX_CHIP_G17P, true);
+      dev.host_alias.dynamic = true;
+      dev.host_alias.flush_word = 0x12345678u;
+
+      uint8_t stream_buf[256 + HK_CS_SPACE_PADDING];
+      memset(stream_buf, 0, sizeof(stream_buf));
+      struct hk_cs cs = {0};
+      cs.cmd = &cmd;
+      cs.type = HK_CS_CDM;
+      cs.stats.cmds = 2;
+      cs.robust_index_only = true;
+      cs.pending_robust_index_flush = true;
+      cs.start = stream_buf;
+      cs.current = stream_buf + 24;
+      cs.end = stream_buf + sizeof(stream_buf);
+      cs.weak_barrier_end = cs.current;
+      cs.overlap_precomp_end = cs.current;
+
+      hk_cdm_end_stream_flush(&cmd, &cs);
+      assert(!cs.pending_robust_index_flush);
+      assert(cs.strong_flush_end == cs.current);
+      assert(cs.weak_barrier_end == NULL);
+      assert(cs.alias_sites == 0);
+      assert(cs.memory_flush_end == NULL);
+
+      setenv("HK_ROBUST_IDX_BATCH", "0", 1);
+      hk_robust_idx_batch_reset_cache();
+      assert(!hk_robust_idx_batch_enabled());
+      unsetenv("HK_ROBUST_IDX_BATCH");
+      hk_robust_idx_batch_reset_cache();
+      assert(hk_robust_idx_batch_enabled());
+   }
+
+   /* Sub-element range truncation, dedicated odd-U16 zero-tail bounds,
+    * conditional direct OOB hardware bounds, fully OOB direct zero-page
+    * folding, and partially OOB direct-to-indirect lowering on chips with
+    * hardware VDM indirect index bounds. */
+   {
+      for (unsigned i = 0; i < ARRAY_SIZE(native_chips); ++i) {
+         init_cmd(&dev, &cmd, native_chips[i], true);
+         cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+         /* U32 bindings with 1..3 trailing sub-element bytes truncate to the
+          * exact whole-element dword boundary and stay on native HW bounds. */
+         const uint64_t u32_sub[] = {9, 10, 11, UINT32_MAX};
+         const uint64_t u32_exp[] = {8, 8, 8, UINT32_C(0xfffffffc)};
+         for (unsigned k = 0; k < ARRAY_SIZE(u32_sub); ++k) {
+            struct agx_draw d = agx_draw_indexed_indirect(
+               UINT64_C(0x200000000), UINT64_C(0x100000000), u32_sub[k],
+               AGX_INDEX_SIZE_U32, false);
+            assert(!hk_needs_index_robustness(&cmd, &d, NULL));
+            assert(d.index_buffer_range_B == u32_exp[k]);
+         }
+
+         /* Bindings smaller than one complete index fold to the zero page. */
+         struct agx_draw u32_tiny = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 3,
+            AGX_INDEX_SIZE_U32, false);
+         assert(!hk_needs_index_robustness(&cmd, &u32_tiny, NULL));
+         assert(u32_tiny.index_buffer == AGX_ZERO_PAGE_ADDRESS &&
+                u32_tiny.index_buffer_range_B == 4 && u32_tiny.start == 0);
+
+         struct agx_draw u16_tiny = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 1,
+            AGX_INDEX_SIZE_U16, false);
+         assert(!hk_needs_index_robustness(&cmd, &u16_tiny, NULL));
+         assert(u16_tiny.index_buffer == AGX_ZERO_PAGE_ADDRESS &&
+                u16_tiny.index_buffer_range_B == 4 && u16_tiny.start == 0);
+
+         /* U16 4k+1 truncates cleanly to 4k; U16 4k+3 still needs rewrite. */
+         struct agx_draw u16_4kp1 = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 9,
+            AGX_INDEX_SIZE_U16, false);
+         assert(!hk_needs_index_robustness(&cmd, &u16_4kp1, NULL));
+         assert(u16_4kp1.index_buffer_range_B == 8);
+
+         struct agx_draw u16_4kp3 = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 7,
+            AGX_INDEX_SIZE_U16, false);
+         assert(hk_needs_index_robustness(&cmd, &u16_4kp3, NULL));
+
+         /* Dedicated non-host-visible odd-U16 suffix with zeroed 2B tail takes
+          * native HW bounds, while mismatched range, near-4GiB wrap, near-VA
+          * limit, unaligned base, and non-zero-tail bindings stay on rewrite. */
+         cmd.state.gfx.index = (struct hk_index_buffer_state){
+            .buffer = {.addr = UINT64_C(0x100000000), .range = 6},
+            .size = AGX_INDEX_SIZE_U16,
+            .odd_u16_tail_zero = true,
+         };
+         struct agx_draw u16_odd_safe = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 6,
+            AGX_INDEX_SIZE_U16, false);
+         assert(!hk_needs_index_robustness(&cmd, &u16_odd_safe, NULL));
+
+         struct agx_draw u16_odd_mismatch = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 10,
+            AGX_INDEX_SIZE_U16, false);
+         assert(hk_needs_index_robustness(&cmd, &u16_odd_mismatch, NULL));
+
+         cmd.state.gfx.index = (struct hk_index_buffer_state){
+            .buffer = {.addr = UINT64_C(0x100000000), .range = UINT32_C(0xfffffffe)},
+            .size = AGX_INDEX_SIZE_U16,
+            .odd_u16_tail_zero = true,
+         };
+         struct agx_draw u16_odd_4g_wrap = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), UINT32_C(0xfffffffe),
+            AGX_INDEX_SIZE_U16, false);
+         assert(hk_needs_index_robustness(&cmd, &u16_odd_4g_wrap, NULL));
+
+         const uint64_t va_end_addr = (UINT64_C(1) << 48) - 6;
+         cmd.state.gfx.index = (struct hk_index_buffer_state){
+            .buffer = {.addr = va_end_addr, .range = 6},
+            .size = AGX_INDEX_SIZE_U16,
+            .odd_u16_tail_zero = true,
+         };
+         struct agx_draw u16_odd_va_edge = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), va_end_addr, 6, AGX_INDEX_SIZE_U16, false);
+         assert(hk_needs_index_robustness(&cmd, &u16_odd_va_edge, NULL));
+
+         cmd.state.gfx.index = (struct hk_index_buffer_state){0};
+
+         /* Empty direct draws never require index robustness even when
+          * firstIndex is past the bound range. */
+         struct agx_draw empty_oob = agx_draw_indexed(
+            0, 1, 100, 0, 0, UINT64_C(0x100000000), 8, AGX_INDEX_SIZE_U32,
+            false);
+         assert(!hk_needs_index_robustness(&cmd, &empty_oob, NULL));
+
+         /* Fully OOB direct draws fold straight to the 1-dword zero page even
+          * for U8 or unaligned U16 bindings. */
+         struct agx_draw full_oob_u8 = agx_draw_indexed(
+            12, 1, 16, 0, 0, UINT64_C(0x100000000), 16, AGX_INDEX_SIZE_U8,
+            false);
+         assert(!hk_needs_index_robustness(&cmd, &full_oob_u8, NULL));
+         assert(full_oob_u8.index_buffer == AGX_ZERO_PAGE_ADDRESS &&
+                full_oob_u8.index_buffer_range_B == 4 &&
+                full_oob_u8.start == 0);
+
+         struct agx_draw full_oob_u16 = agx_draw_indexed(
+            6, 1, 3, 0, 0, UINT64_C(0x100000002), 6, AGX_INDEX_SIZE_U16, false);
+         assert(!hk_needs_index_robustness(&cmd, &full_oob_u16, NULL));
+         assert(full_oob_u16.index_buffer == AGX_ZERO_PAGE_ADDRESS &&
+                full_oob_u16.index_buffer_range_B == 4 &&
+                full_oob_u16.start == 0);
+
+         /* Partially OOB direct draws can lower to hardware-bounded indirect
+          * draws when the binding meets exact hardware bounds, while U8,
+          * unaligned U16, and >4 GiB bindings remain on software rewrite. */
+         struct agx_draw part_oob_u32 = agx_draw_indexed(
+            6, 1, 0, 0, 0, UINT64_C(0x100000000), 8, AGX_INDEX_SIZE_U32, false);
+         assert(hk_direct_oob_can_lower_to_hw_indirect(&cmd, &part_oob_u32));
+
+         struct agx_draw part_oob_u8 = agx_draw_indexed(
+            6, 1, 0, 0, 0, UINT64_C(0x100004000), 4, AGX_INDEX_SIZE_U8, false);
+         assert(!hk_direct_oob_can_lower_to_hw_indirect(&cmd, &part_oob_u8));
+
+         struct agx_draw part_oob_u16_odd = agx_draw_indexed(
+            6, 1, 0, 0, 0, UINT64_C(0x100000000), 6, AGX_INDEX_SIZE_U16, false);
+         assert(
+            !hk_direct_oob_can_lower_to_hw_indirect(&cmd, &part_oob_u16_odd));
+
+         cmd.state.gfx.index = (struct hk_index_buffer_state){
+            .buffer = {.addr = UINT64_C(0x100000000), .range = 6},
+            .size = AGX_INDEX_SIZE_U16,
+            .odd_u16_tail_zero = true,
+         };
+         assert(
+            hk_direct_oob_can_lower_to_hw_indirect(&cmd, &part_oob_u16_odd));
+         cmd.state.gfx.index = (struct hk_index_buffer_state){0};
+
+         /* Overreading conditional direct draws use hardware indirect bounds
+          * directly when aligned, and still fall back when unaligned/U8. */
+         struct agx_draw cond_oob_direct = agx_draw_indexed(
+            6, 1, 0, 0, 0, UINT64_C(0x100000000), 8, AGX_INDEX_SIZE_U32, false);
+         struct agx_draw cond_oob_ind = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 8,
+            AGX_INDEX_SIZE_U32, false);
+         assert(
+            !hk_needs_index_robustness(&cmd, &cond_oob_ind, &cond_oob_direct));
+
+         struct agx_draw cond_oob_u8_dir = agx_draw_indexed(
+            6, 1, 0, 0, 0, UINT64_C(0x100004000), 4, AGX_INDEX_SIZE_U8, false);
+         struct agx_draw cond_oob_u8_ind = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100004000), 4,
+            AGX_INDEX_SIZE_U8, false);
+         assert(hk_needs_index_robustness(&cmd, &cond_oob_u8_ind,
+                                          &cond_oob_u8_dir));
+      }
+
+      /* Non-HW-bounds chips keep software rewrite for all of the above. */
+      for (unsigned i = 0; i < ARRAY_SIZE(rewrite_chips); ++i) {
+         init_cmd(&dev, &cmd, rewrite_chips[i], true);
+         cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+         struct agx_draw part_oob = agx_draw_indexed(
+            6, 1, 0, 0, 0, UINT64_C(0x100000000), 8, AGX_INDEX_SIZE_U32, false);
+         assert(!hk_direct_oob_can_lower_to_hw_indirect(&cmd, &part_oob));
+
+         struct agx_draw cond_ind = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 8,
+            AGX_INDEX_SIZE_U32, false);
+         assert(hk_needs_index_robustness(&cmd, &cond_ind, &part_oob));
+      }
+
+      /* Frame anatomy breakdown records each remaining fallback reason. */
+      init_cmd(&dev, &cmd, AGX_CHIP_G17P, true);
+      struct hk_cs gfx_cs = {0};
+      cmd.current_cs.gfx = &gfx_cs;
+      dev.frame_anatomy = (struct hk_frame_anatomy *)(uintptr_t)1;
+
+      struct agx_draw r_u8 = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), 16, AGX_INDEX_SIZE_U8,
+         false);
+      assert(hk_needs_index_robustness(&cmd, &r_u8, NULL));
+      struct agx_draw r_4g = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), UINT64_C(1) << 32,
+         AGX_INDEX_SIZE_U32, false);
+      assert(hk_needs_index_robustness(&cmd, &r_4g, NULL));
+      struct agx_draw r_ua = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000002), 8, AGX_INDEX_SIZE_U16,
+         false);
+      assert(hk_needs_index_robustness(&cmd, &r_ua, NULL));
+      struct agx_draw r_ur = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), 6, AGX_INDEX_SIZE_U16,
+         false);
+      assert(hk_needs_index_robustness(&cmd, &r_ur, NULL));
+      struct agx_draw r_dir = agx_draw_indexed(
+         6, 1, 0, 0, 0, UINT64_C(0x100000000), 8, AGX_INDEX_SIZE_U32, false);
+      assert(hk_needs_index_robustness(&cmd, &r_dir, NULL));
+      struct agx_draw r_va = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), (UINT64_C(1) << 48) - 4, 8,
+         AGX_INDEX_SIZE_U32, false);
+      assert(hk_needs_index_robustness(&cmd, &r_va, NULL));
+
+      assert(gfx_cs.anatomy_ridx[HK_ROBUST_IDX_REASON_U8] == 1);
+      assert(gfx_cs.anatomy_ridx[HK_ROBUST_IDX_REASON_RANGE_GT_4G] == 1);
+      assert(gfx_cs.anatomy_ridx[HK_ROBUST_IDX_REASON_ADDR_UNALIGNED] == 1);
+      assert(gfx_cs.anatomy_ridx[HK_ROBUST_IDX_REASON_RANGE_UNALIGNED] == 1);
+      assert(gfx_cs.anatomy_ridx[HK_ROBUST_IDX_REASON_DIRECT_OVERREAD] == 1);
+      assert(gfx_cs.anatomy_ridx[HK_ROBUST_IDX_REASON_VA_LIMIT] == 1);
+   }
+
    puts("hk_index_robustness: ok");
    return 0;
 }

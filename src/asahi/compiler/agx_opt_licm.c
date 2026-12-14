@@ -8,6 +8,7 @@
 #include "util/u_dynarray.h"
 #include "agx3_copy_core.h"
 #include "agx_compiler.h"
+#include "agx_builder.h"
 
 /*
  * Loop-invariant motion of late-materialized operands.
@@ -3005,10 +3006,17 @@ agx_opt_sink_immediates(agx_context *ctx)
 
    bool have_liveness = false;
    bool progress = false;
+   bool has_multi_imm = false;
+   const unsigned orig_alloc = ctx->alloc;
 
-   for (unsigned v = 0; v < ctx->alloc; ++v) {
-      if (!def_instr[v] || !use_block[v] || use_block[v] == MULTI_USE ||
-          use_block[v] == def_block[v])
+   for (unsigned v = 0; v < orig_alloc; ++v) {
+      if (!def_instr[v] || !use_block[v])
+         continue;
+      if (use_block[v] == MULTI_USE) {
+         has_multi_imm = true;
+         continue;
+      }
+      if (use_block[v] == def_block[v])
          continue;
 
       const unsigned def_d = loop_depth[def_block[v]->index];
@@ -3038,6 +3046,237 @@ agx_opt_sink_immediates(agx_context *ctx)
       agx_cursor cursor = agx_before_instr(first_use[v]);
       agx_builder_insert(&cursor, I);
       progress = true;
+   }
+
+   /* When cross-block register pressure is high, unpromoted mov_imm values
+    * defined in an outer block (often block0) and consumed across mutually
+    * exclusive branches or PHIs otherwise stay live across hundreds of blocks,
+    * consuming dozens of GPRs and cutting wave occupancy. Rematerialize such
+    * non-loop immediates into each consuming block (and into predecessor
+    * blocks for PHI sources) so they only live locally and only execute on
+    * taken branches. */
+   if (has_multi_imm && !ctx->is_preamble) {
+      agx_compute_liveness(ctx);
+      have_liveness = true;
+
+      uint8_t *ssa_size16 = calloc(orig_alloc, sizeof(*ssa_size16));
+      unsigned *block_live_in = calloc(nr_blocks, sizeof(*block_live_in));
+      bool *multi_elig = calloc(orig_alloc, sizeof(*multi_elig));
+      unsigned *multi_use_blocks = calloc(orig_alloc, sizeof(*multi_use_blocks));
+      bool *used_in_def_block = calloc(orig_alloc, sizeof(*used_in_def_block));
+      agx_instr **def_block_first_use =
+         calloc(orig_alloc, sizeof(*def_block_first_use));
+
+      if (ssa_size16 && block_live_in && multi_elig && multi_use_blocks &&
+          used_in_def_block && def_block_first_use) {
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I) {
+               agx_foreach_ssa_dest(I, d) {
+                  unsigned v = I->dest[d].value;
+                  if (v < orig_alloc)
+                     ssa_size16[v] = agx_index_size_16(I->dest[d]);
+               }
+            }
+         }
+
+         unsigned max_live_in = 0;
+         agx_foreach_block(ctx, block) {
+            unsigned halves = 0;
+            U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+               halves += (v < orig_alloc && ssa_size16[v]) ? ssa_size16[v] : 2;
+            }
+            block_live_in[block->index] = halves;
+            max_live_in = MAX2(max_live_in, halves);
+         }
+
+         const unsigned pressure_floor =
+            ctx->occupancy_remat_cap
+               ? MIN2(64u, ctx->occupancy_remat_cap / 2)
+               : 64u;
+
+         if (max_live_in >= pressure_floor) {
+            for (unsigned v = 0; v < orig_alloc; ++v) {
+               if (def_instr[v] && use_block[v] == MULTI_USE)
+                  multi_elig[v] = true;
+            }
+
+            /* Check every use: disallow past-CF or deeper-loop uses.
+             * PHI operands are evaluated in their respective predecessor. */
+            agx_block **last_seen_blk = calloc(orig_alloc, sizeof(*last_seen_blk));
+            if (last_seen_blk) {
+               agx_foreach_block(ctx, block) {
+                  bool past_cf = false;
+                  const unsigned blk_d = loop_depth[block->index];
+                  agx_foreach_instr_in_block(block, I) {
+                     if (instr_after_logical_end(I))
+                        past_cf = true;
+                     if (I->op == AGX_OPCODE_PHI)
+                        continue;
+                     agx_foreach_ssa_src(I, s) {
+                        unsigned v = I->src[s].value;
+                        if (v >= orig_alloc || !multi_elig[v])
+                           continue;
+                        if (past_cf || blk_d > loop_depth[def_block[v]->index]) {
+                           multi_elig[v] = false;
+                           continue;
+                        }
+                        if (block == def_block[v]) {
+                           used_in_def_block[v] = true;
+                           if (!def_block_first_use[v])
+                              def_block_first_use[v] = I;
+                        } else if (last_seen_blk[v] != block) {
+                           last_seen_blk[v] = block;
+                           multi_use_blocks[v]++;
+                        }
+                     }
+                  }
+
+                  unsigned pred_idx = 0;
+                  agx_foreach_predecessor(block, pred_ptr) {
+                     agx_block *pred = *pred_ptr;
+                     const unsigned pred_d = loop_depth[pred->index];
+                     agx_foreach_phi_in_block(block, phi) {
+                        agx_index op = phi->src[pred_idx];
+                        if (op.type != AGX_INDEX_NORMAL)
+                           continue;
+                        unsigned v = op.value;
+                        if (v >= orig_alloc || !multi_elig[v])
+                           continue;
+                        if (pred_d > loop_depth[def_block[v]->index]) {
+                           multi_elig[v] = false;
+                           continue;
+                        }
+                        if (pred == def_block[v]) {
+                           used_in_def_block[v] = true;
+                        } else if (last_seen_blk[v] != pred) {
+                           last_seen_blk[v] = pred;
+                           multi_use_blocks[v]++;
+                        }
+                     }
+                     pred_idx++;
+                  }
+               }
+               free(last_seen_blk);
+
+               /* Only rematerialize constants that actually cross at least one
+                * high-pressure block live-in boundary. */
+               bool *crosses_pressure = calloc(orig_alloc, sizeof(*crosses_pressure));
+               if (crosses_pressure) {
+                  agx_foreach_block(ctx, block) {
+                     if (block_live_in[block->index] < pressure_floor)
+                        continue;
+                     U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v) {
+                        if (v < orig_alloc && multi_elig[v])
+                           crosses_pressure[v] = true;
+                     }
+                  }
+
+                  bool any_remat = false;
+                  for (unsigned v = 0; v < orig_alloc; ++v) {
+                     if (!multi_elig[v])
+                        continue;
+                     if (!crosses_pressure[v] || multi_use_blocks[v] == 0 ||
+                         multi_use_blocks[v] > 128) {
+                        multi_elig[v] = false;
+                     } else {
+                        any_remat = true;
+                     }
+                  }
+
+                  if (any_remat) {
+                     agx_index *cur_clone =
+                        calloc(orig_alloc, sizeof(*cur_clone));
+                     if (cur_clone) {
+                        agx_foreach_block(ctx, block) {
+                           unsigned touched_cnt = 0;
+                           agx_foreach_instr_in_block(block, I) {
+                              if (I->op == AGX_OPCODE_PHI)
+                                 continue;
+                              agx_foreach_ssa_src(I, s) {
+                                 unsigned v = I->src[s].value;
+                                 if (v >= orig_alloc || !multi_elig[v] ||
+                                     block == def_block[v])
+                                    continue;
+                                 if (agx_is_null(cur_clone[v])) {
+                                    agx_instr *def = def_instr[v];
+                                    agx_index tmp =
+                                       agx_temp(ctx, def->dest[0].size);
+                                    agx_builder b = agx_init_builder(
+                                       ctx, agx_before_instr(I));
+                                    agx_mov_imm_to(&b, tmp, def->imm);
+                                    cur_clone[v] = tmp;
+                                    touched_cnt++;
+                                 }
+                                 I->src[s] = agx_replace_index(I->src[s],
+                                                               cur_clone[v]);
+                              }
+                           }
+
+                           agx_foreach_successor(block, succ) {
+                              unsigned pred_idx = 0;
+                              agx_foreach_predecessor(succ, pred_ptr) {
+                                 if (*pred_ptr == block) {
+                                    agx_foreach_phi_in_block(succ, phi) {
+                                       agx_index op = phi->src[pred_idx];
+                                       if (op.type != AGX_INDEX_NORMAL)
+                                          continue;
+                                       unsigned v = op.value;
+                                       if (v >= orig_alloc || !multi_elig[v] ||
+                                           block == def_block[v])
+                                          continue;
+                                       if (agx_is_null(cur_clone[v])) {
+                                          agx_instr *def = def_instr[v];
+                                          agx_index tmp =
+                                             agx_temp(ctx, def->dest[0].size);
+                                          agx_builder b = agx_init_builder(
+                                             ctx,
+                                             agx_after_block_logical(block));
+                                          agx_mov_imm_to(&b, tmp, def->imm);
+                                          cur_clone[v] = tmp;
+                                          touched_cnt++;
+                                       }
+                                       phi->src[pred_idx] =
+                                          agx_replace_index(op, cur_clone[v]);
+                                    }
+                                 }
+                                 pred_idx++;
+                              }
+                           }
+
+                           if (touched_cnt)
+                              memset(cur_clone, 0,
+                                     orig_alloc * sizeof(*cur_clone));
+                        }
+                        free(cur_clone);
+
+                        for (unsigned v = 0; v < orig_alloc; ++v) {
+                           if (!multi_elig[v])
+                              continue;
+                           agx_instr *I = def_instr[v];
+                           agx_remove_instruction(I);
+                           if (used_in_def_block[v]) {
+                              agx_cursor cursor =
+                                 def_block_first_use[v]
+                                    ? agx_before_instr(def_block_first_use[v])
+                                    : agx_after_block_logical(def_block[v]);
+                              agx_builder_insert(&cursor, I);
+                           }
+                           progress = true;
+                        }
+                     }
+                  }
+                  free(crosses_pressure);
+               }
+            }
+         }
+      }
+
+      free(def_block_first_use);
+      free(used_in_def_block);
+      free(multi_use_blocks);
+      free(multi_elig);
+      free(block_live_in);
+      free(ssa_size16);
    }
 
    free(first_use);

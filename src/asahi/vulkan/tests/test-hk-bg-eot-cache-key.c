@@ -176,5 +176,79 @@ main(void)
       hk_g17p_bg_eot_dev_cache_finish(&dev);
       assert(dev.g17p_bg_eot_dev_cache == NULL);
    }
+
+   /* Render-pass template signature matching for consecutive-pass dirty-state
+    * elision: identical depth-only cascades and identical color passes match,
+    * while every pipeline/FBL-affecting change invalidates the match. */
+   {
+      struct hk_rendering_state r_a = {0}, r_b = {0};
+      r_a.active_depth = true;
+      r_a.depth_att.vk_format = VK_FORMAT_D32_SFLOAT;
+      r_a.depth_att.layout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+      r_a.tilebuffer = agx_build_tilebuffer_layout_resident(
+         NULL, 0, 1, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+      r_b = r_a;
+
+      struct hk_render_pass_template_sig sig_a, sig_b;
+      hk_render_pass_template_build(&r_a, &sig_a);
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(hk_render_pass_template_matches(&sig_a, &sig_b));
+
+      /* Uninitialized signature never matches. */
+      struct hk_render_pass_template_sig sig_empty = {0};
+      assert(!hk_render_pass_template_matches(&sig_empty, &sig_a));
+
+      /* Depth layout change (affects FBL twin selection) must mismatch. */
+      r_b.depth_att.layout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
+      r_b.depth_att.layout = r_a.depth_att.layout;
+
+      /* Depth format change must mismatch. */
+      r_b.depth_att.vk_format = VK_FORMAT_D16_UNORM;
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
+      r_b.depth_att.vk_format = r_a.depth_att.vk_format;
+
+      /* Stencil presence / layout change must mismatch. */
+      r_b.active_stencil = true;
+      r_b.stencil_att.vk_format = VK_FORMAT_S8_UINT;
+      r_b.stencil_att.layout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
+      r_b = r_a;
+
+      /* Multiview mask change must mismatch. */
+      r_b.view_mask = 0x3;
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
+      r_b = r_a;
+
+      /* Identical color pass (different render area / load_op) must match;
+       * changing color format, count, active mask, or sample count must not. */
+      r_a.color_att_count = 1;
+      r_a.active_color_mask = 1;
+      r_a.color_att[0].vk_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+      r_a.tilebuffer = agx_build_tilebuffer_layout_resident(
+         (enum pipe_format[]){PIPE_FORMAT_R16G16B16A16_FLOAT}, 1, 1, false,
+         AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+      r_b = r_a;
+      r_b.area.extent.width = 512;
+      r_b.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      hk_render_pass_template_build(&r_a, &sig_a);
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(hk_render_pass_template_matches(&sig_a, &sig_b));
+
+      r_b.color_att[0].vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
+
+      r_b = r_a;
+      r_b.tilebuffer = agx_build_tilebuffer_layout_resident(
+         (enum pipe_format[]){PIPE_FORMAT_R16G16B16A16_FLOAT}, 1, 4, false,
+         AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+      hk_render_pass_template_build(&r_b, &sig_b);
+      assert(!hk_render_pass_template_matches(&sig_a, &sig_b));
+   }
    return 0;
 }

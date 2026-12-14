@@ -353,6 +353,9 @@ init_cmd(struct hk_cmd_buffer *cmd, struct hk_cmd_pool *pool,
    cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    cmd->vk.record_result = VK_SUCCESS;
    list_inithead(&cmd->control_streams);
+   cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
+   cmd->vk.dynamic_graphics_state.ms.sample_locations =
+      &cmd->state.gfx._dynamic_sl;
 }
 
 static struct hk_image *
@@ -2134,6 +2137,134 @@ test_fill_uint4_vectorized_64b_tails(void)
    free(pdev);
 }
 
+static void
+test_m5_compressed_copy_avoids_raw_cdm(void)
+{
+   const struct {
+      enum agx_chip chip;
+      bool compressed;
+      bool expect_gfx;
+   } cases[] = {
+      { AGX_CHIP_G17S, true,  true  },
+      { AGX_CHIP_G17S, false, false },
+      { AGX_CHIP_G17P, true,  false },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_instance instance = {0};
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      assert(pdev && dev && pool && cmd);
+
+      vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+      instance.vk.base.client_visible = true;
+      list_inithead(&instance.vk.debug_utils.callbacks);
+      list_inithead(&instance.vk.debug_report.callbacks);
+      vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+      pdev->vk.instance = &instance.vk;
+      pdev->dev.chip = cases[i].chip;
+      pdev->dev.params.num_clusters_total = 4;
+      pdev->vk.properties.maxImageDimension3D = 2048;
+      pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+      dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushDescriptorSetKHR = stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+      dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+      dev->dev = pdev->dev;
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+      assert(hk_device_init_meta(dev) == VK_SUCCESS);
+
+      struct hk_image src = {0}, dst = {0};
+      struct hk_image *imgs[2] = { &src, &dst };
+      for (unsigned j = 0; j < 2; ++j) {
+         imgs[j]->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         imgs[j]->vk.format = VK_FORMAT_R32_SFLOAT;
+         imgs[j]->vk.image_type = VK_IMAGE_TYPE_2D;
+         imgs[j]->vk.extent = (VkExtent3D){ 256, 256, 1 };
+         imgs[j]->vk.mip_levels = 1;
+         imgs[j]->vk.array_layers = 1;
+         imgs[j]->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+         imgs[j]->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         imgs[j]->vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                             VK_IMAGE_USAGE_SAMPLED_BIT |
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+         imgs[j]->plane_count = 1;
+         imgs[j]->planes[0].layout = (struct ail_layout){
+            .width_px = 256,
+            .height_px = 256,
+            .depth_px = 1,
+            .levels = 1,
+            .sample_count_sa = 1,
+            .tiling = AIL_TILING_GPU,
+            .compressed = cases[i].compressed,
+            .format = PIPE_FORMAT_R32_FLOAT,
+         };
+         ail_make_miptree(&imgs[j]->planes[0].layout);
+         assert(imgs[j]->planes[0].layout.compressed == cases[i].compressed);
+         imgs[j]->planes[0].addr = 0x40000000ull + (uint64_t)j * 0x1000000ull;
+      }
+
+      VkImageCopy2 region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         },
+         .dstSubresource = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         },
+         .extent = { 256, 256, 1 },
+      };
+      VkCopyImageInfo2 copy_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = hk_image_to_handle(&src),
+         .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .dstImage = hk_image_to_handle(&dst),
+         .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .regionCount = 1,
+         .pRegions = &region,
+      };
+
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &copy_info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      if (cases[i].expect_gfx) {
+         assert(vk_meta_copy_image_gfx_calls == 1);
+         assert(precomp_dispatches == 0);
+         assert(agx2_compute_dispatches == 0);
+      } else {
+         assert(vk_meta_copy_image_gfx_calls == 0);
+         assert(precomp_dispatches >= 1 || agx2_compute_dispatches >= 1);
+      }
+
+      vk_meta_device_finish(&dev->vk, &dev->meta);
+      vk_object_base_finish(&cmd->vk.base);
+      vk_object_base_finish(&pool->vk.base);
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&pdev->vk.base);
+      vk_object_base_finish(&instance.vk.base);
+      free(cmd);
+      free(pool);
+      free(dev);
+      free(pdev);
+   }
+}
+
 int
 main(void)
 {
@@ -2160,6 +2291,8 @@ main(void)
    test_copy_image_3d_dispatch(AGX_CHIP_G17P);
    test_compressed_tiled_upload(AGX_CHIP_G17P);
    test_compressed_tiled_upload(AGX_CHIP_G17S);
+
+   test_m5_compressed_copy_avoids_raw_cdm();
 
    return 0;
 }
