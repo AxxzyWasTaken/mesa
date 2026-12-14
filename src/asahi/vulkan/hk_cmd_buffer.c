@@ -1409,6 +1409,8 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           (!dev->host_qcopy_enabled ||
            hk_cs_has_only_host_qcopies(last) ==
               hk_cs_has_only_host_qcopies(cs)) &&
+          (!dev->host_qreset_enabled ||
+           hk_cs_is_pure_ts_qreset(last) == hk_cs_is_pure_ts_qreset(cs)) &&
           !last->timestamp.end.handle &&
           !(last->timestamp.start.handle && cs->g17p_timestamp_query) &&
           !(last->timestamp.start.handle && cs->timestamp.start.handle) &&

@@ -2643,6 +2643,10 @@ struct hk_cs {
     * not be recorded in qcopy_dst_writes. */
    bool qcopy_dst_write_untracked;
 
+   /* Set if appending to ts_qresets hit OOM, disqualifying stream-level host
+    * timestamp reset elision for this control stream. */
+   bool ts_qreset_overflow;
+
    /* Query words in kernel-bound timestamp buffers this stream reads or
     * writes (struct hk_query_access_range, stored in query_access_ranges at
     * the tail): copies, resets, availability stores, acceleration-structure
@@ -2885,6 +2889,10 @@ struct hk_cs {
     * for eligible TIMESTAMP copies into private host-coherent TRANSFER_DST
     * buffers. */
    struct util_dynarray host_qcopies;
+   /* Host-CPU timestamp query reset descriptors (struct hk_ts_query_reset)
+    * recorded for VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool calls in this
+    * CDM stream (unlimited count; zero allocation on non-reset streams). */
+   struct util_dynarray ts_qresets;
    /* Exact VA ranges [lo, hi) (struct hk_qcopy_dst_write) written to private
     * host-visible coherent buffers (qcopy_dst_mem != NULL) or accessed (read
     * or written) via raw-address transfer wrappers, used for exact WAW/RAW
@@ -3521,6 +3529,19 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       else
          util_dynarray_clear(&a->host_qcopies);
    }
+   a->ts_qreset_overflow |= b->ts_qreset_overflow;
+   if (b->ts_qresets.size) {
+      if (!a->ts_qresets.data)
+         a->ts_qresets = UTIL_DYNARRAY_INIT;
+      void *dst = util_dynarray_grow_bytes(&a->ts_qresets, 1,
+                                           b->ts_qresets.size);
+      if (dst)
+         memcpy(dst, b->ts_qresets.data, b->ts_qresets.size);
+      else {
+         util_dynarray_clear(&a->ts_qresets);
+         a->ts_qreset_overflow = true;
+      }
+   }
    a->qcopy_dst_write_untracked |= b->qcopy_dst_write_untracked;
    if (b->qcopy_dst_writes.size && !a->qcopy_dst_write_untracked) {
       util_dynarray_foreach(&b->qcopy_dst_writes, struct hk_qcopy_dst_write, w) {
@@ -4151,7 +4172,7 @@ struct hk_cmd_buffer {
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
     * resets and no in-flight GPU work overlaps them. */
-#define HK_CMD_TS_QRESET_INLINE 8u
+#define HK_CMD_TS_QRESET_INLINE 16u
    struct hk_ts_query_reset ts_qreset_inline[HK_CMD_TS_QRESET_INLINE];
    uint8_t ts_qreset_inline_count;
    bool ts_qreset_overflow;
@@ -5037,6 +5058,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->oq_stamps = UTIL_DYNARRAY_INIT;
       cs->query_access_ranges = UTIL_DYNARRAY_INIT;
       cs->host_qcopies = UTIL_DYNARRAY_INIT;
+      cs->ts_qresets = UTIL_DYNARRAY_INIT;
       cs->qcopy_dst_writes = UTIL_DYNARRAY_INIT;
       cs->pending_indirect = UTIL_DYNARRAY_INIT;
       cs->scissor = UTIL_DYNARRAY_INIT;
@@ -5670,6 +5692,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
    util_dynarray_fini(&cs->host_qcopies);
+   util_dynarray_fini(&cs->ts_qresets);
    util_dynarray_fini(&cs->qcopy_dst_writes);
    util_dynarray_fini(&cs->pending_indirect);
    free(cs->rt_stack_replay);
@@ -5716,6 +5739,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
    hk_cs_recycle_dynarray(&cs->host_qcopies);
+   hk_cs_recycle_dynarray(&cs->ts_qresets);
    hk_cs_recycle_dynarray(&cs->qcopy_dst_writes);
    hk_cs_recycle_dynarray(&cs->pending_indirect);
    hk_cs_recycle_dynarray(&cs->scissor);
