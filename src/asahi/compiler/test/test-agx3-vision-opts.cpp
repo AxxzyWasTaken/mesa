@@ -5914,3 +5914,57 @@ TEST(AGX3VisionOpts, UnrollAndJamRejectsUnreachableOuterPreheader)
    nir_validate_shader(b.shader, "after jam-unreach-pre");
    ralloc_free(b.shader);
 }
+
+TEST(AGX3VisionOpts, Agx3bDeviceStoreUniformBaseFold)
+{
+   unsigned instrs_by_mode[4] = {};
+
+   for (int mode = 0; mode < 4; ++mode) {
+      /* mode 0: 4-half-aligned low uniform store base (u4:u5)
+       * mode 1: 4-half-aligned high uniform store base (u256:u257)
+       * mode 2: 2-half-unaligned uniform store base (u6:u7, must copy to GPR)
+       * mode 3: coherent store with aligned uniform base (must stay in GPR)
+       */
+      nir_builder b = make_compute_shader("agx3b-store-uniform-base");
+      b.shader->info.internal = false;
+      int out_base_u = (mode == 1) ? 256 : (mode == 2) ? 6 : 4;
+      nir_def *in_base = nir_pack_64_2x32_split(
+         &b, nir_load_preamble(&b, 1, 32, .base = 0),
+         nir_load_preamble(&b, 1, 32, .base = 2));
+      nir_def *out_base = nir_pack_64_2x32_split(
+         &b, nir_load_preamble(&b, 1, 32, .base = out_base_u),
+         nir_load_preamble(&b, 1, 32, .base = out_base_u + 2));
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *val = nir_load_agx(
+         &b, 1, 32, in_base, idx,
+         .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                         ACCESS_CAN_REORDER),
+         .format = PIPE_FORMAT_R32_UINT);
+      gl_access_qualifier st_acc =
+         (mode == 3) ? ACCESS_COHERENT : (gl_access_qualifier)0;
+      nir_store_agx(&b, nir_iadd_imm(&b, val, 1), out_base, idx,
+                    .access = st_acc, .format = PIPE_FORMAT_R32_UINT);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G17P;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.has_scratch = true;
+      key.no_preamble = true;
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      instrs_by_mode[mode] = part.info.stats.instrs;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Both aligned low (u4:u5) and aligned high (u256:u257) bases fold into
+    * STDEV directly, emitting fewer instructions than unaligned (u6:u7) or
+    * coherent stores that must materialize the 64-bit base in GPRs. */
+   EXPECT_EQ(instrs_by_mode[0], instrs_by_mode[1]);
+   EXPECT_LT(instrs_by_mode[0], instrs_by_mode[2]);
+   EXPECT_LT(instrs_by_mode[0], instrs_by_mode[3]);
+}
