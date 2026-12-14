@@ -1183,8 +1183,8 @@ disjoint_render_suffix(const struct agx_aurora_render_footprint *recent,
                        const struct agx_aurora_render_footprint *cur,
                        uint32_t renders, uint64_t back)
 {
-   if (back <= 1 || back > renders || back - 1 > RENDER_LOOKBACK ||
-       !cur->count)
+   if (back <= 1 || back > (uint64_t)renders + 1 ||
+       back - 1 > RENDER_LOOKBACK || !cur->count)
       return false;
 
    for (uint32_t i = 1; i < back; ++i) {

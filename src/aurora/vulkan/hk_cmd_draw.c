@@ -3926,23 +3926,32 @@ hk_note_render_footprint(struct hk_cmd_buffer *cmd,
                    !hk_img->disjoint && !image->external_handle_types &&
                    image->tiling != VK_IMAGE_TILING_LINEAR &&
                    image->image_type == VK_IMAGE_TYPE_2D &&
+                   view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D &&
                    !(image->create_flags & sparse_flags) &&
-                   hk_img->plane_count > 0;
-   uint64_t lo = UINT64_MAX, hi = 0;
+                   hk_img->plane_count == 1 &&
+                   layers > 0 && layers <= view->vk.layer_count;
+   uint64_t lo = 0, hi = 0;
+   uint64_t sub_lo = 0, sub_hi = 0, meta_lo = 0, meta_hi = 0;
    if (va_exact) {
-      for (unsigned p = 0; p < hk_img->plane_count; ++p) {
-         const struct hk_image_plane *plane = &hk_img->planes[p];
-         if (plane->va || plane->ax03.enabled || !plane->addr ||
-             !plane->layout.size_B ||
-             plane->addr + plane->layout.size_B <= plane->addr) {
-            va_exact = false;
-            break;
-         }
-         lo = MIN2(lo, plane->addr);
-         hi = MAX2(hi, plane->addr + plane->layout.size_B);
-      }
-      if (hi <= lo)
+      const struct hk_image_plane *plane = &hk_img->planes[0];
+      struct hk_attachment_spans spans;
+      if (plane->va || plane->ax03.enabled || !plane->addr ||
+          !plane->layout.size_B ||
+          plane->layout.size_B > UINT64_MAX - plane->addr ||
+          !hk_attachment_plane_spans(&plane->layout, plane->addr, level, 1,
+                                     first_layer, layers, true, &spans) ||
+          spans.count == 0) {
          va_exact = false;
+      } else {
+         lo = plane->addr;
+         hi = plane->addr + plane->layout.size_B;
+         sub_lo = spans.list[0].pointer;
+         sub_hi = sub_lo + spans.list[0].size;
+         if (spans.count > 1) {
+            meta_lo = spans.list[1].pointer;
+            meta_hi = meta_lo + spans.list[1].size;
+         }
+      }
    }
    const VkImageUsageFlags shader_read_usage =
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
@@ -3950,13 +3959,15 @@ hk_note_render_footprint(struct hk_cmd_buffer *cmd,
    const bool aliased = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
    const bool war_eligible =
       aliased || (image->usage & shader_read_usage) != 0;
-   hk_sync_pass_footprint_va_layout(
+   hk_sync_pass_footprint_va_spans(
       cmd, image, level, first_layer, first_layer + layers,
       u_minify(image->extent.width, level),
       u_minify(image->extent.height, level), area, preserve_layers,
       preserve_load, va_exact, war_eligible,
       aliased || hk_layout_allows_shader_read(layout, image->aspects),
-      va_exact ? lo : 0, va_exact ? hi : 0);
+      va_exact ? lo : 0, va_exact ? hi : 0,
+      va_exact ? sub_lo : 0, va_exact ? sub_hi : 0,
+      va_exact ? meta_lo : 0, va_exact ? meta_hi : 0);
 }
 
 static void

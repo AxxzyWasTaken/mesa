@@ -5128,6 +5128,254 @@ test_color_att_only_barrier_narrowing(void)
       T("full GFX -> GFX_FRAG barrier clears covered att_barrier_vdm",
         cmd->sync.att_barrier_vdm == NULL);
    }
+
+   /* 19. 6-mip R11 bloom/downsample chain (512x256..16x8, single layer of a
+    * 32-layer array) after a common predecessor R0 + C0: every mip uses
+    * COLOR_ATTACHMENT_OPTIMAL (shader_read_layout=false) and exact per-mip
+    * subresource spans, separated only by vkd3d-style COLOR_ATT_OUT ->
+    * COLOR_ATT_OUT memory barriers. All 6 mips share R0 as their VDM barrier
+    * (zero inter-mip VDM waits), and a closing compute barrier after mip 5
+    * waits on all 6 mips (R6). */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      const uint64_t plane_base = 0x10000000ull;
+      const uint64_t plane_end = plane_base + 0x1580000ull;
+      static const uint32_t mip_w[6] = {512, 256, 128, 64, 32, 16};
+      static const uint32_t mip_h[6] = {256, 128, 64, 32, 16, 8};
+      static const uint64_t mip_off[7] = {
+         0x000000, 0x080000, 0x0a0000, 0x0a8000, 0x0aa000, 0x0aa800, 0x0ab000,
+      };
+      const VkMemoryBarrier2 pre_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo pre_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &pre_mb,
+      };
+
+      /* Common predecessor render + compute before the 6-mip chain. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(cmd, &img2_obj, 0, 0, 1, 256, 128,
+                                      area_full, false, false, true, true,
+                                      false, 0x20000000ull, 0x20100000ull,
+                                      0x20000000ull, 0x20100000ull, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r0 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      struct hk_cs *c0 = add(cmd, true);
+      hk_sync_pipeline_barrier_info(cmd, &pre_dep, true);
+
+      struct hk_cs *mips[6];
+      for (unsigned m = 0; m < 6; ++m) {
+         const VkRect2D area = {{0, 0}, {mip_w[m], mip_h[m]}};
+         hk_sync_begin_rendering(cmd, false);
+         hk_sync_pass_footprint_va_spans(
+            cmd, &img1_obj, m, 3, 4, mip_w[m], mip_h[m], area, false, true,
+            true, true, false, plane_base, plane_end,
+            plane_base + mip_off[m], plane_base + mip_off[m + 1], 0, 0);
+         hk_sync_pass_footprints_done(cmd);
+         mips[m] = add(cmd, false);
+         /* Simulate descriptor-buffer fragment reads (read_img_bloom=ALL):
+          * COLOR_ATTACHMENT_OPTIMAL without an unwaited transition cannot be
+          * legally sampled, so WAR does not serialize disjoint mips. */
+         mips[m]->sync.read_img_bloom = UINT64_MAX;
+         hk_sync_end_rendering(cmd, false);
+         hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+      }
+
+      /* Closing compute consumes all 6 mips via COLOR_ATT_OUT -> COMPUTE. */
+      const VkMemoryBarrier2 post_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo post_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &post_mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &post_dep, true);
+      struct hk_cs *c1 = add(cmd, true);
+
+      T("6-mip R11 chain resolves", submit(q, cmd));
+      T("all 6 R11 mips wait only on common predecessor r0 and c0",
+        r0->sync.resolved.index == 1 && c0->sync.resolved.index == 1 &&
+        mips[0]->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        mips[1]->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        mips[2]->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        mips[3]->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        mips[4]->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        mips[5]->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      T("closing compute waits for the entire 6-mip chain",
+        c1->sync.resolved.barrier[HK_SYNC_VDM] ==
+           mips[5]->sync.resolved.index);
+   }
+
+   /* 20. Exact subresource byte-span checks for compressed metadata tails
+    * and whole-plane fallbacks:
+    * - Negative: compressed mip 0 vs uncompressed mip tail (mip 5) on the
+    *   same layer has disjoint data spans but overlapping layer metadata ->
+    *   MUST keep the VDM barrier.
+    * - Positive: compressed mip 0 on layer 0 vs uncompressed mip tail on
+    *   layer 1 has disjoint data AND metadata -> skips VDM barrier.
+    * - Positive: compressed mip 0 vs compressed mip 1 on the same layer with
+    *   disjoint cacheline-aligned metadata slices -> skips VDM barrier.
+    * - Negative: whole-plane subresource fallback (unaligned layout) on two
+    *   different mips -> MUST keep the VDM barrier.
+    * - Negative: mixed spans (one side has subresource spans, other doesn't)
+    *   -> fails closed and MUST keep the VDM barrier. */
+   {
+      const uint64_t plane_base = 0x30000000ull;
+      const uint64_t plane_end = 0x30400000ull;
+      const uint64_t meta_l0 = 0x30300000ull;
+      const uint64_t meta_l1 = 0x30320000ull;
+
+      /* (a) Same layer, compressed mip 0 vs uncompressed mip tail (full layer
+       * metadata): MUST wait. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 0, 0, 1, 256, 128, area_full, false, false, true,
+         true, false, plane_base, plane_end, plane_base, plane_base + 0x80000,
+         meta_l0, meta_l0 + 0x10000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 5, 0, 1, 8, 4, (VkRect2D){{0, 0}, {8, 4}}, false,
+         false, true, true, false, plane_base, plane_end,
+         plane_base + 0xaa000, plane_base + 0xaa800, meta_l0,
+         meta_l0 + 0x20000);
+      hk_sync_pass_footprints_done(cmd);
+      struct hk_cs *r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("compressed mip-tail same-layer case resolves", submit(q, cmd));
+      T("compressed mip 0 -> same-layer mip tail MUST keep VDM barrier",
+        r1->sync.resolved.index == 1 &&
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* (b) Different layers, compressed mip 0 (layer 0) vs uncompressed mip
+       * tail (layer 1): disjoint data + metadata -> no wait. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 0, 0, 1, 256, 128, area_full, false, false, true,
+         true, false, plane_base, plane_end, plane_base, plane_base + 0x80000,
+         meta_l0, meta_l0 + 0x10000);
+      hk_sync_pass_footprints_done(cmd);
+      r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 5, 1, 2, 8, 4, (VkRect2D){{0, 0}, {8, 4}}, false,
+         false, true, true, false, plane_base, plane_end,
+         plane_base + 0x1aa000, plane_base + 0x1aa800, meta_l1,
+         meta_l1 + 0x20000);
+      hk_sync_pass_footprints_done(cmd);
+      r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("compressed mip-tail cross-layer case resolves", submit(q, cmd));
+      T("compressed mip 0 (L0) -> mip tail (L1) skips VDM barrier",
+        r1->sync.resolved.index == 1 && waits_on_nothing(r2, HK_SYNC_VDM));
+
+      /* (c) Same layer, compressed mip 0 vs compressed mip 1 with disjoint
+       * metadata slices -> no wait. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 0, 0, 1, 256, 128, area_full, false, false, true,
+         true, false, plane_base, plane_end, plane_base, plane_base + 0x80000,
+         meta_l0, meta_l0 + 0x10000);
+      hk_sync_pass_footprints_done(cmd);
+      r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 1, 0, 1, 128, 64, (VkRect2D){{0, 0}, {128, 64}},
+         false, false, true, true, false, plane_base, plane_end,
+         plane_base + 0x80000, plane_base + 0xa0000, meta_l0 + 0x10000,
+         meta_l0 + 0x14000);
+      hk_sync_pass_footprints_done(cmd);
+      r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("compressed disjoint mip0/mip1 resolves", submit(q, cmd));
+      T("compressed disjoint mip0/mip1 skips VDM barrier",
+        r1->sync.resolved.index == 1 && waits_on_nothing(r2, HK_SYNC_VDM));
+
+      /* (d) Whole-plane subresource fallback on different mips -> MUST wait. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 0, 0, 1, 256, 128, area_full, false, false, true,
+         true, false, plane_base, plane_end, plane_base, plane_end, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 1, 0, 1, 128, 64, (VkRect2D){{0, 0}, {128, 64}},
+         false, false, true, true, false, plane_base, plane_end, plane_base,
+         plane_end, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("whole-plane fallback resolves", submit(q, cmd));
+      T("whole-plane fallback on different mips MUST keep VDM barrier",
+        r1->sync.resolved.index == 1 &&
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+
+      /* (e) Mixed spans (one side has spans, other doesn't) -> MUST wait. */
+      q = new_queue(true);
+      cmd = color_att_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans(
+         cmd, &img1_obj, 0, 0, 1, 256, 128, area_full, false, false, true,
+         true, false, plane_base, plane_end, plane_base, plane_base + 0x80000,
+         meta_l0, meta_l0 + 0x10000);
+      hk_sync_pass_footprints_done(cmd);
+      r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      hk_sync_pipeline_barrier_info(cmd, &att_only_dep, true);
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_layout(
+         cmd, &img1_obj, 1, 0, 1, 128, 64, (VkRect2D){{0, 0}, {128, 64}},
+         false, false, true, true, false, plane_base, plane_end);
+      hk_sync_pass_footprints_done(cmd);
+      r2 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("mixed span vs legacy footprint resolves", submit(q, cmd));
+      T("mixed span vs legacy footprint on different mips MUST keep VDM barrier",
+        r1->sync.resolved.index == 1 &&
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+   }
 }
 
 static struct hk_cmd_buffer *

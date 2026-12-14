@@ -177,13 +177,21 @@ footprints_whole_tiles(const struct hk_sync_footprint *a,
    return !a->partial && !b->partial;
 }
 
+static inline bool
+va_ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
+{
+   return a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1;
+}
+
 /* Exact attachment overlap for pure COLOR_ATTACHMENT_OUTPUT ->
  * COLOR_ATTACHMENT_OUTPUT memory barriers: covers RAW, WAR, and WAW
  * regardless of preserve/load state. Two footprints on the same image plane
- * overlap iff they share a mip level and at least one layer (disjoint mip
- * levels and array layers have cacheline-aligned disjoint pixel data and
- * compression metadata in ail_layout); footprints on different images or
- * planes overlap iff their complete plane GPU VA spans intersect. */
+ * use exact subresource byte spans (data + compression metadata from
+ * hk_attachment_plane_spans()) when present—so uncompressed mip tails of a
+ * compressed image conservatively overlap compressed mips of the same layer—
+ * fail closed if only one side has spans, and otherwise fall back to level +
+ * layer overlap; footprints on different images or planes overlap iff their
+ * complete plane GPU VA spans intersect. */
 static bool
 footprints_overlap_att(const struct hk_sync_footprint *a,
                        const struct hk_sync_footprint *b)
@@ -192,6 +200,20 @@ footprints_overlap_att(const struct hk_sync_footprint *a,
       return true;
    if (a->image == b->image && a->va_start == b->va_start &&
        a->va_end == b->va_end) {
+      const bool a_has_sub = a->sub_va_end > a->sub_va_start;
+      const bool b_has_sub = b->sub_va_end > b->sub_va_start;
+      if (a_has_sub && b_has_sub) {
+         return va_ranges_overlap(a->sub_va_start, a->sub_va_end,
+                                  b->sub_va_start, b->sub_va_end) ||
+                va_ranges_overlap(a->sub_va_start, a->sub_va_end,
+                                  b->meta_va_start, b->meta_va_end) ||
+                va_ranges_overlap(a->meta_va_start, a->meta_va_end,
+                                  b->sub_va_start, b->sub_va_end) ||
+                va_ranges_overlap(a->meta_va_start, a->meta_va_end,
+                                  b->meta_va_start, b->meta_va_end);
+      }
+      if (a_has_sub != b_has_sub)
+         return true;
       return a->level == b->level && a->layer0 < b->layer1 &&
              b->layer0 < a->layer1;
    }
@@ -199,14 +221,16 @@ footprints_overlap_att(const struct hk_sync_footprint *a,
 }
 
 void
-hk_sync_pass_footprint_va_layout(struct hk_cmd_buffer *cmd, const void *image,
-                                 uint32_t level, uint32_t layer0,
-                                 uint32_t layer1, uint32_t level_width,
-                                 uint32_t level_height, VkRect2D area,
-                                 bool preserve_layers, bool preserve_load,
-                                 bool va_exact, bool war_eligible,
-                                 bool shader_read_layout, uint64_t va_start,
-                                 uint64_t va_end)
+hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd, const void *image,
+                                uint32_t level, uint32_t layer0,
+                                uint32_t layer1, uint32_t level_width,
+                                uint32_t level_height, VkRect2D area,
+                                bool preserve_layers, bool preserve_load,
+                                bool va_exact, bool war_eligible,
+                                bool shader_read_layout, uint64_t va_start,
+                                uint64_t va_end, uint64_t sub_va_start,
+                                uint64_t sub_va_end, uint64_t meta_va_start,
+                                uint64_t meta_va_end)
 {
    struct hk_sync_state *st = &cmd->sync;
    const int64_t w = level_width, h = level_height;
@@ -237,10 +261,14 @@ hk_sync_pass_footprint_va_layout(struct hk_cmd_buffer *cmd, const void *image,
       return;
    }
 
+   const bool exact = va_exact && va_end > va_start;
+   const bool has_sub = exact && sub_va_end > sub_va_start;
+   const bool has_meta = has_sub && meta_va_end > meta_va_start;
+
    st->pass_fp[st->pass_fp_count++] = (struct hk_sync_footprint){
       .preserve = partial || preserve_load,
       .partial = partial,
-      .va_exact = va_exact && va_end > va_start,
+      .va_exact = exact,
       .war_eligible = war_eligible,
       .shader_read_layout = shader_read_layout,
       .image = image,
@@ -251,9 +279,30 @@ hk_sync_pass_footprint_va_layout(struct hk_cmd_buffer *cmd, const void *image,
       .cx1 = (int32_t)((x1 - 1) >> HK_SYNC_TILE_CELL_LOG2),
       .cy0 = (int32_t)(y0 >> HK_SYNC_TILE_CELL_LOG2),
       .cy1 = (int32_t)((y1 - 1) >> HK_SYNC_TILE_CELL_LOG2),
-      .va_start = va_exact && va_end > va_start ? va_start : 0,
-      .va_end = va_exact && va_end > va_start ? va_end : 0,
+      .va_start = exact ? va_start : 0,
+      .va_end = exact ? va_end : 0,
+      .sub_va_start = has_sub ? sub_va_start : 0,
+      .sub_va_end = has_sub ? sub_va_end : 0,
+      .meta_va_start = has_meta ? meta_va_start : 0,
+      .meta_va_end = has_meta ? meta_va_end : 0,
    };
+}
+
+void
+hk_sync_pass_footprint_va_layout(struct hk_cmd_buffer *cmd, const void *image,
+                                 uint32_t level, uint32_t layer0,
+                                 uint32_t layer1, uint32_t level_width,
+                                 uint32_t level_height, VkRect2D area,
+                                 bool preserve_layers, bool preserve_load,
+                                 bool va_exact, bool war_eligible,
+                                 bool shader_read_layout, uint64_t va_start,
+                                 uint64_t va_end)
+{
+   hk_sync_pass_footprint_va_spans(cmd, image, level, layer0, layer1,
+                                   level_width, level_height, area,
+                                   preserve_layers, preserve_load, va_exact,
+                                   war_eligible, shader_read_layout, va_start,
+                                   va_end, 0, 0, 0, 0);
 }
 
 void

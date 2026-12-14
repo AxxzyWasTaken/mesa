@@ -366,8 +366,16 @@ struct hk_sync_footprint {
    uint32_t layer0, layer1;
    /* Inclusive 32x32 cell bounds. */
    int32_t cx0, cx1, cy0, cy1;
-   /* Complete attachment plane GPU VA span [va_start, va_end) when va_exact. */
+   /* Complete attachment plane GPU VA span [va_start, va_end) when va_exact.
+    * va_start is always plane->addr so hk_sync_image_bloom(va_start) matches
+    * descriptor/barrier blooms. */
    uint64_t va_start, va_end;
+   /* Optional exact subresource byte spans (data, and compression metadata
+    * when split) from hk_attachment_plane_spans() for same-image overlap
+    * checks. When sub_va_end > sub_va_start, footprints_overlap_att() checks
+    * exact byte-span intersection instead of level/layer alone. */
+   uint64_t sub_va_start, sub_va_end;
+   uint64_t meta_va_start, meta_va_end;
 };
 
 /* A pass footprint and its first and last attachment-producing streams. */
@@ -1340,6 +1348,18 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             uint32_t level_width, uint32_t level_height,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
+void hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd,
+                                     const void *image, uint32_t level,
+                                     uint32_t layer0, uint32_t layer1,
+                                     uint32_t level_width,
+                                     uint32_t level_height, VkRect2D area,
+                                     bool preserve_layers, bool preserve_load,
+                                     bool va_exact, bool war_eligible,
+                                     bool shader_read_layout, uint64_t va_start,
+                                     uint64_t va_end, uint64_t sub_va_start,
+                                     uint64_t sub_va_end,
+                                     uint64_t meta_va_start,
+                                     uint64_t meta_va_end);
 void hk_sync_pass_footprint_va_layout(struct hk_cmd_buffer *cmd,
                                       const void *image, uint32_t level,
                                       uint32_t layer0, uint32_t layer1,
