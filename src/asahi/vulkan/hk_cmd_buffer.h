@@ -2562,6 +2562,10 @@ struct hk_cs {
     * ordered barrier with srcAccessMask == 0 chains visibility onto it. */
    bool m5_att_available;
 
+   /* M5: attachment-local availability stages reachable by a subsequent
+    * barrier's srcStageMask (hk_pass_merge_note_att_avail()). */
+   VkPipelineStageFlags2 m5_att_local_avail_stages;
+
    /* M5: every attachment of the continued instances is in an
     * attachment-only layout, so no descriptor can access one of them and
     * descriptor sets bound for graphics need not end an ordered continuation
@@ -4016,7 +4020,7 @@ struct hk_ioto_arena {
    uint64_t chunk_bytes;
 };
 
-#define HK_MAX_DEFERRED_CLEARS 8
+#define HK_MAX_DEFERRED_CLEARS 16
 
 /* Buffer copy regions dispatched together (hk_cmd_meta.c). The regions
  * live in hk_cmd_buffer::copy_regions and are uploaded as one table when the
@@ -4149,6 +4153,9 @@ struct hk_cmd_buffer {
       /* A recorded barrier between this instance and the next made attachment
        * writes available (hk_m5_barrier_makes_att_visible()). */
       bool att_available;
+      /* Attachment-local availability stages reachable by a subsequent
+       * barrier's srcStageMask without non-local visibility having occurred. */
+      VkPipelineStageFlags2 att_local_avail_stages;
       /* The render state the instance ended with. */
       struct hk_rendering_state render;
    } pass_merge, suspended_pass;
@@ -4309,6 +4316,10 @@ struct hk_cmd_buffer {
          VkFormat format;
          VkClearValue value;
          bool from_gfx;
+         /* True if a barrier recorded after deferring made this clear's writes
+          * visible or WAW-ordered to non-attachment stages/accesses/layouts,
+          * so a disjoint following render pass must flush it first. */
+         bool non_att_visible;
          /* Finalized clear-only VDM stream kept alive when an empty clear
           * pass is deferred on native AGX3 / M5. Dropped if every cleared
           * attachment it owns is absorbed or superseded; left in
@@ -5148,6 +5159,19 @@ bool hk_copy_pending_barrier_keeps(const VkDependencyInfo *dep);
  * is being recorded did not absorb. */
 void hk_flush_deferred_clears_before_render(struct hk_cmd_buffer *cmd);
 
+/* Flush only deferred clears that conflict with `info`, became visible or
+ * WAW-ordered to non-attachment stages, have no kept VDM stream, or overflow
+ * the deferred-clear array; disjoint kept-VDM clears stay deferred across
+ * vkCmdBeginRendering so back-to-back ClearRTV passes accumulate and absorb
+ * into the following multi-RT pass (or batch into one CDM stream at EndCB). */
+void hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
+                                         const VkRenderingInfo *info);
+
+/* Runtime toggle for multi-pass disjoint deferred-clear accumulation
+ * (HK_DEFER_CLEAR_MULTI, default enabled). */
+bool hk_defer_clear_multi_enabled(void);
+void hk_defer_clear_multi_set_for_test(int value);
+
 /* Aspects of the depth/stencil image of the pending store are overwritten as a
  * whole before anything read them: drop those aspect stores (see
  * hk_take_pending_z_store()). */
@@ -5181,6 +5205,8 @@ hk_kill_pending_z_store_aspects(struct hk_cmd_buffer *cmd,
 }
 bool hk_deferred_clear_barrier_flushes(const struct hk_cmd_buffer *cmd,
                                        const VkDependencyInfo *info);
+bool hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
+                                    const VkDependencyInfo *info);
 void hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
                                     uint64_t size);
 bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,

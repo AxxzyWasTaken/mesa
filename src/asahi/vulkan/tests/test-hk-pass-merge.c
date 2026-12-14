@@ -374,6 +374,157 @@ main(void)
    CHECK(hk_pass_merge_effective_color_remap(0, false, true, 0) == 0);
    CHECK(hk_pass_merge_effective_color_remap(1, false, true, 1) == -1);
 
+   /* Attachment-local att_available narrowing and Vulkan execution-chain
+    * promotion invariant (HK_PASS_MERGE_LOCAL_ATT). */
+   {
+      CHECK(hk_pass_merge_barrier_is_att_local_only(
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         false, false));
+      CHECK(hk_pass_merge_barrier_is_att_local_only(
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         false, false));
+      /* Buffer, transition, empty dstStage, non-local stage, or non-local
+       * access MUST NOT classify as attachment-local-only. */
+      CHECK(!hk_pass_merge_barrier_is_att_local_only(
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, true, false));
+      CHECK(!hk_pass_merge_barrier_is_att_local_only(
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, false, true));
+      CHECK(!hk_pass_merge_barrier_is_att_local_only(
+         VK_PIPELINE_STAGE_2_NONE, 0, false, false));
+      CHECK(!hk_pass_merge_barrier_is_att_local_only(
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, false, false));
+      CHECK(!hk_pass_merge_barrier_is_att_local_only(
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_SHADER_READ_BIT, false, false));
+
+      /* 1. COLOR_OUT[COL_W] -> COLOR_OUT[COL_R|COL_W] on an ALIAS_BIT RT
+       * records att_local_avail_stages without setting att_available, so
+       * aliasable RT merges cleanly; chaining COLOR_OUT[0] -> FS[SHADER_READ]
+       * promotes att_available=true and refuses aliasable RT. */
+      bool att_avail = false;
+      VkPipelineStageFlags2 local_stages = 0;
+      hk_pass_merge_note_att_avail(
+         &att_avail, &local_stages,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         false, false, false, false, true, true);
+      CHECK(!att_avail);
+      CHECK(local_stages != 0);
+
+      struct hk_pass_merge_pass_desc p_alias = gbuf;
+      struct hk_pass_merge_pass_desc p2_alias = gbuf;
+      p_alias.color[0].aliasable = true;
+      p2_alias.color[0].aliasable = true;
+      for (unsigned i = 0; i < 5; ++i)
+         p2_alias.color[i].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      p2_alias.depth.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      p2_alias.stencil.load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      bool lp = false;
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G17P, &p_alias, &p2_alias, att_avail, true, false,
+               &lp) == NULL);
+
+      /* Earlier stage VERTEX_SHADER does NOT chain from COLOR_OUT. */
+      hk_pass_merge_note_att_avail(
+         &att_avail, &local_stages, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, 0,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+         false, false, false, false, true, true);
+      CHECK(!att_avail);
+
+      /* Unrelated local image barrier from ALL_GRAPHICS -> FRAGMENT_SHADER
+       * extends execution chain without promoting att_available. */
+      hk_pass_merge_note_att_avail(
+         &att_avail, &local_stages, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false, false, true, false, true,
+         true);
+      CHECK(!att_avail);
+      CHECK((local_stages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) != 0);
+
+      /* Subsequent global FRAGMENT_SHADER[0] -> FRAGMENT_SHADER[SHADER_READ]
+       * chains through the extended stages and MUST promote att_available! */
+      hk_pass_merge_note_att_avail(
+         &att_avail, &local_stages, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+         false, false, false, false, true, true);
+      CHECK(att_avail);
+      CHECK(hk_pass_merge_ordered_subset_refusal(
+               AGX_CHIP_G17P, &p_alias, &p2_alias, att_avail, true, false,
+               &lp) != NULL);
+
+      /* 2. Direct chaining from COLOR_OUT / ALL_GRAPHICS / ALL_COMMANDS /
+       * BOTTOM_OF_PIPE all promote att_available immediately. */
+      static const VkPipelineStageFlags2 chain_srcs[] = {
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+      };
+      for (unsigned i = 0; i < sizeof(chain_srcs) / sizeof(chain_srcs[0]); ++i) {
+         att_avail = false;
+         local_stages = 0;
+         hk_pass_merge_note_att_avail(
+            &att_avail, &local_stages,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            false, false, false, false, true, true);
+         CHECK(!att_avail);
+         hk_pass_merge_note_att_avail(
+            &att_avail, &local_stages, chain_srcs[i], 0,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT, false, false, false, false, true,
+            true);
+         CHECK(att_avail);
+      }
+
+      /* 3. EARLY_Z logically precedes FRAGMENT_SHADER: EARLY_Z[DS_W] ->
+       * EARLY_Z[DS_R] followed by FRAGMENT_SHADER[0] -> FS[SHADER_READ] MUST
+       * promote att_available! */
+      att_avail = false;
+      local_stages = 0;
+      hk_pass_merge_note_att_avail(
+         &att_avail, &local_stages,
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT, false, false, false,
+         false, true, true);
+      CHECK(!att_avail);
+      hk_pass_merge_note_att_avail(
+         &att_avail, &local_stages, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+         false, false, false, false, true, true);
+      CHECK(att_avail);
+
+      /* 4. Escape hatch local_att_enabled=false sets att_available immediately. */
+      att_avail = false;
+      local_stages = 0;
+      hk_pass_merge_note_att_avail(
+         &att_avail, &local_stages,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         false, false, false, false, true, false);
+      CHECK(att_avail);
+      CHECK(local_stages == 0);
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }

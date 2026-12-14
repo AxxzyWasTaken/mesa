@@ -3191,6 +3191,24 @@ hk_sync_forget_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       }
    }
 
+   /* Keep saved dependencies on pending deferred clears free of dangling
+    * pointers to the forgotten stream while preserving transitive waits. */
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      struct hk_deferred_clear *dc = &cmd->state.deferred_clear[i];
+      if (dc->gfx_dep[sq].cut == cs) {
+         dc->gfx_dep[sq].cut = prev;
+         for (unsigned dsq = 0; dsq < HK_SYNC_NUM_SQ; ++dsq) {
+            if (dsq == sq) {
+               hk_sync_dep_merge_prior(&dc->gfx_dep[sq],
+                                       cs->sync.dep[sq].prior,
+                                       cs->sync.dep[sq].rpack_vdm_img_bloom);
+            } else {
+               dep_max(&dc->gfx_dep[dsq], &cs->sync.dep[dsq]);
+            }
+         }
+      }
+   }
+
    /* A stamp the stream carried is not lost: it becomes pending again. */
    if (cs->timestamp.start.handle && !st->pending_start_ts.handle) {
       st->pending_start_ts = cs->timestamp.start;

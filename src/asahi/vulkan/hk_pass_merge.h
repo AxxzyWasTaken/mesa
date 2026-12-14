@@ -231,6 +231,148 @@ hk_pass_merge_image_barrier_makes_att_available(VkPipelineStageFlags2 src_stages
    return !(unrelated_local_image && unified_ext_enabled);
 }
 
+/* Whether a barrier's second scope is strictly attachment-local (no buffer
+ * scope, no layout transition or queue-family ownership transfer, non-empty
+ * dstStageMask subset of {EARLY_Z, LATE_Z, COLOR_OUT}, and dstAccessMask
+ * subset of attachment read/write accesses). Such a barrier makes attachment
+ * writes visible only to attachment operations in those stages, never directly
+ * to descriptors, buffers, or aliased resources. */
+static inline bool
+hk_pass_merge_barrier_is_att_local_only(VkPipelineStageFlags2 dst_stages,
+                                        VkAccessFlags2 dst_access, bool buffer,
+                                        bool transition)
+{
+   const VkPipelineStageFlags2 local_stages =
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkAccessFlags2 local_access =
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT;
+
+   return !buffer && !transition && dst_stages != 0 &&
+          !(dst_stages & ~local_stages) && !(dst_access & ~local_access);
+}
+
+/* Bitmask of srcStageMask bits whose first synchronization scope chains from a
+ * prior barrier's second synchronization scope `dst` (Vulkan 1.3 execution
+ * dependency chaining). */
+static inline VkPipelineStageFlags2
+hk_pass_merge_stage_after_mask(VkPipelineStageFlags2 dst)
+{
+   if (!dst)
+      return 0;
+   if (dst & (VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+              VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+      return ~(VkPipelineStageFlags2)0;
+
+   const VkPipelineStageFlags2 pre_rast_stages =
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+   const VkPipelineStageFlags2 frag_post_early =
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 all_gfx_stages =
+      pre_rast_stages | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      frag_post_early |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+
+   VkPipelineStageFlags2 reach =
+      dst | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+   if (dst & (VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | pre_rast_stages |
+              VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+              VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT)) {
+      reach |= all_gfx_stages;
+   } else {
+      if (dst & VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT)
+         reach |= frag_post_early | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      if (dst & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+         reach |= VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                  VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      if (dst & VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT)
+         reach |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                  VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      if (dst & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+         reach |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   }
+
+   const VkPipelineStageFlags2 xfer_sub =
+      VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+      VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   if (dst & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)
+      reach |= xfer_sub;
+   if (dst & xfer_sub)
+      reach |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+
+   return reach;
+}
+
+/* Track attachment write availability across barriers while separating
+ * attachment-local availability (dst in {EARLY_Z, LATE_Z, COLOR_OUT} with
+ * attachment-only accesses) from non-local visibility to descriptors/aliases.
+ *
+ * Vulkan chaining invariant: if a subsequent non-local barrier (other than an
+ * unrelated local image barrier whose memory scope excludes the attachments)
+ * has a srcStageMask that chains from an earlier attachment-local availability
+ * barrier's reachable stages, immediately promote att_local_avail_stages into
+ * *att_available = true. An unrelated local image barrier that chains only
+ * extends the execution chain in *att_local_avail_stages so a later global or
+ * related visibility barrier still promotes. */
+static inline void
+hk_pass_merge_note_att_avail(bool *att_available,
+                             VkPipelineStageFlags2 *att_local_avail_stages,
+                             VkPipelineStageFlags2 src_stages,
+                             VkAccessFlags2 src_access,
+                             VkPipelineStageFlags2 dst_stages,
+                             VkAccessFlags2 dst_access, bool buffer,
+                             bool transition, bool unrelated_local_image,
+                             bool external_image, bool unified_ext_enabled,
+                             bool local_att_enabled)
+{
+   const bool unrelated_eff = unrelated_local_image && unified_ext_enabled;
+   const bool local_only =
+      local_att_enabled && !external_image &&
+      hk_pass_merge_barrier_is_att_local_only(dst_stages, dst_access, buffer,
+                                              transition);
+
+   if (*att_local_avail_stages && (*att_local_avail_stages & src_stages) != 0) {
+      if (!local_only && !unrelated_eff) {
+         *att_available = true;
+      } else {
+         *att_local_avail_stages |= hk_pass_merge_stage_after_mask(dst_stages);
+      }
+   }
+
+   if (hk_pass_merge_image_barrier_makes_att_available(
+          src_stages, src_access, unrelated_local_image, unified_ext_enabled)) {
+      if (local_only) {
+         *att_local_avail_stages |= hk_pass_merge_stage_after_mask(dst_stages);
+      } else {
+         *att_available = true;
+      }
+   }
+}
+
 /* Whether intra-CB render-pass continuation may merge a pass whose active
  * attachments are a strict subset of the preceding pass's tile-resident
  * attachments (keeping inactive resident attachments untouched in tile memory

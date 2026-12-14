@@ -125,14 +125,19 @@ struct hk_render_pack_edges {
    bool head_att_available;
    bool head_att_not_visible;
    bool head_att_avail_global;
+   bool head_had_barrier;
+   bool head_vis_chain_global;
    bool transitions_overflow;
    bool head_undef_alias_overflow;
    bool head_undef_alias_images_overflow;
    uint8_t head_dep;
    uint8_t transition_count;
    uint8_t head_att_avail_count;
+   uint8_t head_vis_chain_count;
    uint32_t head_undef_alias_mask;
    uint32_t head_epoch;
+   VkPipelineStageFlags2 head_att_local_avail_stages;
+   VkPipelineStageFlags2 head_vis_chain_src;
 
    /* The first render pass instance began the first stream with nothing but
     * those barriers before it: head_pass is how it began, head_dep their
@@ -156,6 +161,7 @@ struct hk_render_pack_edges {
    bool tail_att_not_visible;
    uint8_t tail_dep;
    uint32_t tail_epoch, tail_next_seq, tail_seq;
+   VkPipelineStageFlags2 tail_att_local_avail_stages;
    const struct hk_cs *tail_stream;
    const void *tail_current, *tail_end;
 
@@ -190,6 +196,7 @@ struct hk_render_pack_edges {
    struct hk_render_pack_pass empty_pass;
    const struct vk_image *transitions[HK_RENDER_PACK_TRANSITIONS];
    const struct vk_image *head_att_avail_images[HK_RENDER_PACK_TRANSITIONS];
+   const struct vk_image *head_vis_chain_images[HK_RENDER_PACK_TRANSITIONS];
 };
 
 /* Record a transitioned image in a bounded head tracking list without
@@ -258,6 +265,8 @@ hk_render_pack_reset(struct hk_render_pack_edges *e)
                  offsetof(struct hk_render_pack_edges, transition_count) <
                     offsetof(struct hk_render_pack_edges, head_pass) &&
                  offsetof(struct hk_render_pack_edges, head_att_avail_count) <
+                    offsetof(struct hk_render_pack_edges, head_pass) &&
+                 offsetof(struct hk_render_pack_edges, head_vis_chain_count) <
                     offsetof(struct hk_render_pack_edges, head_pass),
                  "guards must precede guarded render-pack payloads");
    static_assert(offsetof(struct hk_render_pack_edges, tail_pass) >
@@ -267,7 +276,9 @@ hk_render_pack_reset(struct hk_render_pack_edges *e)
                  offsetof(struct hk_render_pack_edges, transitions) >
                     offsetof(struct hk_render_pack_edges, empty_pass) &&
                  offsetof(struct hk_render_pack_edges, head_att_avail_images) >
-                    offsetof(struct hk_render_pack_edges, transitions),
+                    offsetof(struct hk_render_pack_edges, transitions) &&
+                 offsetof(struct hk_render_pack_edges, head_vis_chain_images) >
+                    offsetof(struct hk_render_pack_edges, head_att_avail_images),
                  "guarded render-pack payloads must stay at the tail");
    memset(e, 0, offsetof(struct hk_render_pack_edges, head_pass));
 }
@@ -298,6 +309,9 @@ struct hk_render_pack_run_state {
    /* A barrier in the run made attachment writes available; any ordered
     * barrier after it (even with srcAccessMask == 0) chains visibility. */
    bool att_available;
+   /* Attachment-local availability stages reachable by a subsequent barrier's
+    * srcStageMask without non-local visibility having occurred yet. */
+   VkPipelineStageFlags2 att_local_avail_stages;
    /* An ordered dependency in the run makes attachment writes visible to
     * later shaders (requires attachment-only layouts and non-aliasable images). */
    bool att_visible;
@@ -593,6 +607,11 @@ bool hk_render_pack_pass_aliases_va_ranges(
  * extensions (HK_PASS_MERGE_UNIFIED_EXT, default enabled). */
 bool hk_pass_merge_unified_ext_enabled(void);
 void hk_pass_merge_unified_ext_set_for_test(int value);
+
+/* Runtime toggle for attachment-local att_available narrowing
+ * (HK_PASS_MERGE_LOCAL_ATT, default enabled). */
+bool hk_pass_merge_local_att_enabled(void);
+void hk_pass_merge_local_att_set_for_test(int value);
 
 /* Record a unique transitioned ALIAS_BIT image pointer alongside its coalesced
  * VA intervals so head-pass checks can distinguish an attachment's own

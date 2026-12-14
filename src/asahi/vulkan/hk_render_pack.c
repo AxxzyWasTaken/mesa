@@ -26,6 +26,7 @@ static_assert(AGX_VDM_STREAM_TERMINATE_CORE_LENGTH <=
               "a stream link covers the terminate record it replaces");
 
 static int hk_pass_merge_unified_ext_cache = -1;
+static int hk_pass_merge_local_att_cache = -1;
 
 bool
 hk_pass_merge_unified_ext_enabled(void)
@@ -42,6 +43,23 @@ void
 hk_pass_merge_unified_ext_set_for_test(int value)
 {
    p_atomic_set(&hk_pass_merge_unified_ext_cache, value);
+}
+
+bool
+hk_pass_merge_local_att_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_pass_merge_local_att_cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_PASS_MERGE_LOCAL_ATT", true) ? 1 : 0;
+      p_atomic_set(&hk_pass_merge_local_att_cache, v);
+   }
+   return v != 0;
+}
+
+void
+hk_pass_merge_local_att_set_for_test(int value)
+{
+   p_atomic_set(&hk_pass_merge_local_att_cache, value);
 }
 
 const char *
@@ -485,6 +503,7 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
       .ordered = cs->m5_ordered,
       .non_local_src = cs->m5_non_local_src,
       .att_available = cs->m5_att_available,
+      .att_local_avail_stages = cs->m5_att_local_avail_stages,
       .att_visible = cs->m5_ordered && cs->m5_att_available,
       .writes_memory = cs->m5_shader_writes_memory,
       .unsafe = cs->render_pack_unsafe,
@@ -526,8 +545,30 @@ run_att_available(const struct hk_render_pack_run_state *run,
                   const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
                   const struct hk_cs *bs)
 {
+   const VkPipelineStageFlags2 prev_local =
+      run->att_local_avail_stages | a->render_pack.tail_att_local_avail_stages;
+   const bool local_promoted =
+      prev_local && (prev_local & b->render_pack.head_vis_chain_src) != 0;
    return run->att_available || a->render_pack.tail_att_available ||
-          b->render_pack.head_att_available || bs->m5_att_available;
+          b->render_pack.head_att_available || bs->m5_att_available ||
+          local_promoted;
+}
+
+static VkPipelineStageFlags2
+run_att_local_avail_stages(const struct hk_render_pack_run_state *run,
+                           const struct hk_cmd_buffer *a,
+                           const struct hk_cmd_buffer *b,
+                           const struct hk_cs *bs)
+{
+   VkPipelineStageFlags2 stages =
+      run->att_local_avail_stages |
+      a->render_pack.tail_att_local_avail_stages |
+      b->render_pack.head_att_local_avail_stages |
+      bs->m5_att_local_avail_stages;
+   if (stages && (b->render_pack.head_dep == HK_M5_MERGE_DEP_ORDERED ||
+                  bs->m5_ordered))
+      stages = ~(VkPipelineStageFlags2)0;
+   return stages;
 }
 
 static bool
@@ -743,6 +784,7 @@ hk_render_pack_run_join(struct hk_render_pack_run_state *run,
    run->ordered = run_ordered(run, a, b, bs);
    run->non_local_src = run_non_local_src(run, a, b, bs);
    run->att_available = run_att_available(run, a, b, bs);
+   run->att_local_avail_stages = run_att_local_avail_stages(run, a, b, bs);
    run->att_visible = run_att_visible(run, a, b, bs);
    run->writes_memory |= bs->m5_shader_writes_memory;
    run->unsafe |= bs->render_pack_unsafe;
@@ -1534,9 +1576,22 @@ hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
    }
 
    state->non_local_src |= et->head_non_local_src;
+   if (state->att_local_avail_stages &&
+       (state->att_local_avail_stages & et->head_vis_chain_src) != 0) {
+      bool vis_hits = et->head_vis_chain_global ||
+                      !hk_pass_merge_unified_ext_enabled();
+      for (unsigned i = 0; !vis_hits && i < et->head_vis_chain_count; ++i)
+         vis_hits |= hk_render_pack_pass_aliases_image(
+            next_pass, et->head_vis_chain_images[i]);
+      if (vis_hits)
+         state->att_available = true;
+   }
    state->att_available |= et->head_att_available;
+   state->att_local_avail_stages |= et->head_att_local_avail_stages;
    if (et->head_dep == HK_M5_MERGE_DEP_ORDERED) {
       state->ordered = true;
+      if (state->att_local_avail_stages)
+         state->att_local_avail_stages = ~(VkPipelineStageFlags2)0;
       if (!et->head_att_not_visible)
          state->att_visible = true;
    }
