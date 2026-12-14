@@ -27119,7 +27119,8 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
            (nir->info.stage == MESA_SHADER_FRAGMENT ||
             nir->info.stage == MESA_SHADER_VERTEX))) {
          bool guarded_sel = false;
-         if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+         if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+              key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
              nir->info.stage == MESA_SHADER_COMPUTE &&
              !nir->info.internal && !key->is_helper)
             NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_alu);
@@ -27290,6 +27291,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
       bool sunk = false;
       NIR_PASS(sunk, nir, agx_nir_opt_sink_single_lane_select);
       if (reduced || sunk) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }

@@ -1983,4 +1983,305 @@ TEST(Agx3cSubgroupReduce, G18GSharedTreeReduceEliminatesSharedMemory)
    }
 }
 
+static void
+emit_mem_only_shared_barrier(nir_builder *b)
+{
+   nir_barrier(b, .execution_scope = SCOPE_NONE,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+}
+
+TEST(Agx3cSubgroupReduce, Wg64FoldedFinalPairPackedIntAndMemOnlyBarriers)
+{
+   /* 8x8 workgroup: cross-subgroup stride-32 step followed by strides 16/8/4/2
+    * separated by memory-only shared barriers (execution_scope=NONE), and the
+    * final stride-1 pair folded directly into an if (tid == 0) consumer block
+    * with a vec2 shared load and global store. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "wg64-folded-int-tail");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 256;
+
+   nir_def *tid = nir_load_local_invocation_index(&b);
+   nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+   nir_def *val = nir_load_global(&b, 1, 32,
+                                  nir_iadd(&b, in_addr, nir_u2u64(&b, off)),
+                                  .align_mul = 4);
+   nir_store_shared(&b, val, off, .base = 0, .write_mask = 0x1, .align_mul = 4);
+   emit_shared_barrier(&b);
+
+   /* Stride 32 cross-subgroup step: kept as producer. */
+   nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+   nir_def *lo32 = nir_load_shared(&b, 1, 32, off, .base = 0, .align_mul = 4);
+   nir_def *hi32 = nir_load_shared(&b, 1, 32, off, .base = 128, .align_mul = 4);
+   nir_store_shared(&b, nir_iadd(&b, hi32, lo32), off, .base = 0,
+                    .write_mask = 0x1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   emit_mem_only_shared_barrier(&b);
+
+   /* Strides 16, 8, 4, 2 separated by memory-only barriers. */
+   for (unsigned stride = 16; stride >= 2; stride >>= 1) {
+      nir_push_if(&b, nir_ult_imm(&b, tid, stride));
+      nir_def *lo = nir_load_shared(&b, 1, 32, off, .base = 0, .align_mul = 4);
+      nir_def *hi = nir_load_shared(&b, 1, 32, off, .base = (int)(stride * 4),
+                                    .align_mul = 4);
+      nir_store_shared(&b, nir_iadd(&b, hi, lo), off, .base = 0,
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      if (stride > 2)
+         emit_mem_only_shared_barrier(&b);
+      else
+         emit_shared_barrier(&b);
+   }
+
+   /* Final stride-1 pair consumed directly in tid == 0 block. */
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   nir_def *pair = nir_load_shared(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .align_mul = 4);
+   nir_def *sum = nir_iadd(&b, nir_channel(&b, pair, 1), nir_channel(&b, pair, 0));
+   nir_store_global(&b, sum, out_addr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_shader *e2e_nir = nir_shader_clone(NULL, b.shader);
+
+   EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "wg64 folded int tail");
+
+   /* Only initial store (1) and stride-32 loads (2) survive; all 4 mem-only
+    * barriers and stride 16..1 shared traffic are eliminated. */
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_shared), 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_shared), 2u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+   /* Leading WG barrier survives; trailing WG barrier may survive for non-shared ordering. */
+   EXPECT_LE(count_intr(b.shader, nir_intrinsic_barrier), 2u);
+   ralloc_free(b.shader);
+
+   agx_preprocess_nir_m5(e2e_nir);
+   struct agx_shader_key key = agx3c_key(false);
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(e2e_nir, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+   free(part.binary);
+   ralloc_free(e2e_nir);
+}
+
+TEST(Agx3cSubgroupReduce, Wg64FoldedFinalPairDualFminAgxAndAdjacentAtomicWord)
+{
+   /* Mirrors 8x8 depth extrema: unrelated atomic word 0 plus two 64-word
+    * float arrays at words 1 and 65, fmin_agx with preserve:inf,nan,
+    * memory-only intermediate barriers, and a vec3 load spanning word 0 and
+    * array0[0..1] alongside a vec2 load of array1[0..1]. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "wg64-folded-fmin-agx");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 516;
+   b.shader->info.shared_element_index_agx = true;
+
+   nir_def *tid = nir_load_local_invocation_index(&b);
+   nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   nir_store_shared(&b, nir_imm_int(&b, 0), nir_imm_intN_t(&b, 0, 16),
+                    .base = 0, .write_mask = 0x1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   emit_shared_barrier(&b);
+
+   nir_def *v = nir_load_global(
+      &b, 2, 32, nir_iadd(&b, in_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 3))),
+      .align_mul = 4);
+   nir_shared_atomic(&b, 32, nir_imm_intN_t(&b, 0, 16), nir_channel(&b, v, 0),
+                     .base = 0, .atomic_op = nir_atomic_op_umax);
+
+   nir_def *idx0 = nir_u2u16(&b, nir_iadd_imm(&b, tid, 1));
+   nir_def *idx1 = nir_u2u16(&b, nir_iadd_imm(&b, tid, 65));
+   nir_store_shared(&b, nir_channel(&b, v, 0), idx0, .base = 0,
+                    .write_mask = 0x1, .align_mul = 4);
+   nir_store_shared(&b, nir_channel(&b, v, 1), idx1, .base = 0,
+                    .write_mask = 0x1, .align_mul = 4);
+   emit_shared_barrier(&b);
+
+   const unsigned ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+
+   /* Stride 32 cross-subgroup step. */
+   nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+   nir_def *hi0 = nir_load_shared(&b, 1, 32, idx0, .base = 128, .align_mul = 4);
+   nir_def *hi1 = nir_load_shared(&b, 1, 32, idx1, .base = 128, .align_mul = 4);
+   nir_def *lo0 = nir_load_shared(&b, 1, 32, idx0, .base = 0, .align_mul = 4);
+   nir_def *lo1 = nir_load_shared(&b, 1, 32, idx1, .base = 0, .align_mul = 4);
+   b.fp_math_ctrl = ctrl;
+   nir_def *m0 = nir_fmin_agx(&b, lo0, hi0);
+   nir_def *m1 = nir_fmin_agx(&b, lo1, hi1);
+   b.fp_math_ctrl = 0;
+   nir_store_shared(&b, m0, idx0, .base = 0, .write_mask = 0x1, .align_mul = 4);
+   nir_store_shared(&b, m1, idx1, .base = 0, .write_mask = 0x1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   emit_mem_only_shared_barrier(&b);
+
+   for (unsigned stride = 16; stride >= 2; stride >>= 1) {
+      nir_push_if(&b, nir_ult_imm(&b, tid, stride));
+      nir_def *sh0 = nir_load_shared(&b, 1, 32, idx0, .base = (int)(stride * 4),
+                                     .align_mul = 4);
+      nir_def *sh1 = nir_load_shared(&b, 1, 32, idx1, .base = (int)(stride * 4),
+                                     .align_mul = 4);
+      nir_def *sl0 = nir_load_shared(&b, 1, 32, idx0, .base = 0, .align_mul = 4);
+      nir_def *sl1 = nir_load_shared(&b, 1, 32, idx1, .base = 0, .align_mul = 4);
+      b.fp_math_ctrl = ctrl;
+      nir_def *r0 = nir_fmin_agx(&b, sl0, sh0);
+      nir_def *r1 = nir_fmin_agx(&b, sl1, sh1);
+      b.fp_math_ctrl = 0;
+      nir_store_shared(&b, r0, idx0, .base = 0, .write_mask = 0x1, .align_mul = 4);
+      nir_store_shared(&b, r1, idx1, .base = 0, .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      if (stride > 2)
+         emit_mem_only_shared_barrier(&b);
+      else
+         emit_shared_barrier(&b);
+   }
+
+   /* Consumer spans unrelated word 0 + array0[0..1] in one vec3 load. */
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   nir_def *w0_and_a0 = nir_load_shared(&b, 3, 32, nir_imm_intN_t(&b, 0, 16),
+                                        .base = 0, .align_mul = 4);
+   nir_def *a1 = nir_load_shared(&b, 2, 32, nir_imm_intN_t(&b, 65, 16),
+                                 .base = 0, .align_mul = 4);
+   b.fp_math_ctrl = ctrl;
+   nir_def *fin0 = nir_fmin_agx(&b, nir_channel(&b, w0_and_a0, 1),
+                                nir_channel(&b, w0_and_a0, 2));
+   nir_def *fin1 = nir_fmin_agx(&b, nir_channel(&b, a1, 0),
+                                nir_channel(&b, a1, 1));
+   b.fp_math_ctrl = 0;
+   nir_def *out = nir_vec3(&b, nir_channel(&b, w0_and_a0, 0), fin0, fin1);
+   nir_store_global(&b, out, out_addr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "wg64 folded dual fmin_agx");
+
+   /* 2 arrays * 5 shuffle_xor butterfly steps = 10; 0 nir_reduce (float order
+    * and NaN/Inf/-0.0 semantics preserved). */
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 10u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 0u);
+   /* Word 0 init store (1) + initial array stores (2) = 3 stores survive. */
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_shared), 3u);
+   /* Stride-32 loads (4) + narrowed scalar word-0 load (1) = 5 loads survive. */
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_shared), 5u);
+   /* Word 0 atomic survives. */
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shared_atomic), 1u);
+   /* Two pre-reduction WG barriers + trailing WG barrier (for word 0) = 3;
+    * all 4 mem-only intermediate barriers vanish. */
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 3u);
+
+   /* Verify every emitted fmin_agx inside the shuffle tail kept preserve:inf,nan. */
+   unsigned fmin_cnt = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_fmin_agx) {
+               EXPECT_EQ(nir_instr_as_alu(instr)->fp_math_ctrl, ctrl);
+               fmin_cnt++;
+            }
+         }
+      }
+   }
+   /* 2 stride-32 fmin_agx + 10 butterfly fmin_agx = 12. */
+   EXPECT_EQ(fmin_cnt, 12u);
+   ralloc_free(b.shader);
+}
+
+TEST(Agx3cSubgroupReduce, Wg64FoldedFinalPairNegativeChecks)
+{
+   /* Mode 0: extra reader of slot 0 outside the reduction ALU.
+    * Mode 1: extra reader of intermediate slot 2.
+    * Mode 2: reversed float operand order in final consumer.
+    * Mode 3: mismatched fp_math_ctrl in final consumer. */
+   for (unsigned mode = 0; mode < 4; mode++) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "wg64-folded-neg");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 256;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+      nir_def *val = nir_load_global(&b, 1, 32,
+                                     nir_iadd(&b, in_addr, nir_u2u64(&b, off)),
+                                     .align_mul = 4);
+      nir_store_shared(&b, val, off, .base = 0, .write_mask = 0x1, .align_mul = 4);
+      emit_shared_barrier(&b);
+
+      const unsigned ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+      nir_def *lo32 = nir_load_shared(&b, 1, 32, off, .base = 0, .align_mul = 4);
+      nir_def *hi32 = nir_load_shared(&b, 1, 32, off, .base = 128, .align_mul = 4);
+      b.fp_math_ctrl = ctrl;
+      nir_def *m32 = nir_fmin_agx(&b, lo32, hi32);
+      b.fp_math_ctrl = 0;
+      nir_store_shared(&b, m32, off, .base = 0, .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_mem_only_shared_barrier(&b);
+
+      for (unsigned stride = 16; stride >= 2; stride >>= 1) {
+         nir_push_if(&b, nir_ult_imm(&b, tid, stride));
+         nir_def *lo = nir_load_shared(&b, 1, 32, off, .base = 0, .align_mul = 4);
+         nir_def *hi = nir_load_shared(&b, 1, 32, off, .base = (int)(stride * 4),
+                                       .align_mul = 4);
+         b.fp_math_ctrl = ctrl;
+         nir_def *m = nir_fmin_agx(&b, lo, hi);
+         b.fp_math_ctrl = 0;
+         nir_store_shared(&b, m, off, .base = 0, .write_mask = 0x1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         if (stride > 2)
+            emit_mem_only_shared_barrier(&b);
+         else
+            emit_shared_barrier(&b);
+      }
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *pair = nir_load_shared(&b, 2, 32, nir_imm_int(&b, 0),
+                                      .base = 0, .align_mul = 4);
+      b.fp_math_ctrl = (mode == 3) ? 0 : ctrl;
+      nir_def *res =
+         (mode == 2)
+            ? nir_fmin_agx(&b, nir_channel(&b, pair, 1), nir_channel(&b, pair, 0))
+            : nir_fmin_agx(&b, nir_channel(&b, pair, 0), nir_channel(&b, pair, 1));
+      b.fp_math_ctrl = 0;
+      if (mode == 0)
+         res = nir_fadd(&b, res, nir_channel(&b, pair, 0));
+      if (mode == 1) {
+         nir_def *slot2 = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 8),
+                                          .base = 0, .align_mul = 4);
+         res = nir_fadd(&b, res, slot2);
+      }
+      nir_store_global(&b, res, out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "wg64 folded negative");
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */
