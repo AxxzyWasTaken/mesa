@@ -450,6 +450,17 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
       }
    }
 
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       (I->op == AGX_OPCODE_IF_FCMP || I->op == AGX_OPCODE_WHILE_FCMP ||
+        I->op == AGX_OPCODE_BREAK_IF_FCMP)) {
+      if (ctx->is_preamble || I->nr_srcs != 2 || s != 1 ||
+          I->src[0].type != AGX_INDEX_NORMAL ||
+          I->src[0].size != AGX_SIZE_32 || I->src[0].abs || I->src[0].neg ||
+          I->src[0].memory || agx_channels(I->src[0]) != 1 ||
+          I->src[1].abs || I->src[1].neg || I->src[1].memory)
+         return false;
+   }
+
    if (agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s, uniform, size))
       return true;
 

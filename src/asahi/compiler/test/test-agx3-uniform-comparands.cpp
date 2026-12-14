@@ -1233,3 +1233,93 @@ TEST_F(AGX3UniformComparands, LatePromotesMaterializedBitopAndIaddConstants)
       util_dynarray_fini(&bin);
    }
 }
+
+TEST_F(AGX3UniformComparands, Agx3BCfFcmpKeepsCanonicalizesAndPacksUniform32)
+{
+   /* AGX3B keeps aligned 32-bit uniforms (low and upper bank u0..u510) on
+    * IF_FCMP/WHILE_FCMP/BREAK_IF_FCMP, canonicalizes u op r -> r op' u,
+    * materializes modified/odd/preamble cases, and packs cleanly. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+      key.dev.chip = AGX_CHIP_G17P;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index u_hi = agx_uniform(300, AGX_SIZE_32);
+      agx_index u_low = agx_uniform(12, AGX_SIZE_32);
+      agx_index u_odd = agx_uniform(301, AGX_SIZE_32);
+
+      agx_instr *if_ru =
+         agx_if_fcmp(b, x, u_hi, 1, AGX_FCOND_LT, false, NULL);
+      agx_instr *if_ur =
+         agx_if_fcmp(b, u_hi, x, 1, AGX_FCOND_LE, false, NULL);
+      agx_instr *brk_ru =
+         agx_break_if_fcmp(b, u_low, x, 1, true, AGX_FCOND_LTN, NULL);
+      agx_instr *if_odd =
+         agx_if_fcmp(b, x, u_odd, 1, AGX_FCOND_GT, false, NULL);
+      agx_index neg_x = agx_neg(x);
+      agx_instr *if_mod =
+         agx_if_fcmp(b, neg_x, u_low, 1, AGX_FCOND_LT, false, NULL);
+
+      agx_lower_uniform_sources(b->shader);
+
+      EXPECT_EQ(if_ru->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(if_ru->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(if_ru->src[1].value, 300u);
+
+      /* u <= x canonicalizes to x >= u */
+      EXPECT_EQ(if_ur->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(if_ur->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(if_ur->src[1].value, 300u);
+      EXPECT_EQ(if_ur->fcond, AGX_FCOND_GE);
+
+      /* u <n x (inverted) canonicalizes to x >n u (inverted preserved) */
+      EXPECT_EQ(brk_ru->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(brk_ru->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(brk_ru->src[1].value, 12u);
+      EXPECT_EQ(brk_ru->fcond, AGX_FCOND_GTN);
+      EXPECT_TRUE(brk_ru->invert_cond);
+
+      /* Misaligned uniform and modified GPR fallback materialize to GPR */
+      EXPECT_EQ(if_odd->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(if_mod->src[1].type, AGX_INDEX_NORMAL);
+   }
+
+   /* Preamble and AGX3C keep materializing IF_FCMP uniforms to GPR. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->is_preamble = true;
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_instr *if_pre =
+         agx_if_fcmp(b, x, agx_uniform(12, AGX_SIZE_32), 1, AGX_FCOND_LT,
+                     false, NULL);
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(if_pre->src[1].type, AGX_INDEX_NORMAL);
+   }
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+      key.dev.chip = AGX_CHIP_G17S;
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_instr *if_c =
+         agx_if_fcmp(b, x, agx_uniform(12, AGX_SIZE_32), 1, AGX_FCOND_LT,
+                     false, NULL);
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(if_c->src[1].type, AGX_INDEX_NORMAL);
+   }
+
+   /* End-to-end AGX3B binary pack of IF_FCMP with upper-bank uniform u300. */
+   {
+      agx_builder *pb = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
+      key.dev.chip = AGX_CHIP_G17P;
+      pb->shader->max_reg = 31;
+      agx_if_fcmp(pb, agx_register(0, AGX_SIZE_32),
+                  agx_uniform(300, AGX_SIZE_32), 1, AGX_FCOND_LE, false, NULL);
+      agx_pop_exec(pb, 1);
+      agx_stop(pb);
+      util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      EXPECT_TRUE(agx3_pack_binary(pb->shader, &bin));
+      EXPECT_GT(bin.size, 0u);
+      util_dynarray_fini(&bin);
+   }
+}
