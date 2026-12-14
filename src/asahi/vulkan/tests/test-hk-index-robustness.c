@@ -506,6 +506,49 @@ main(void)
       assert(hk_robust_idx_unshatter_enabled());
    }
 
+   /* Verify HK_ROBUST_IDX_BATCH toggle and hk_cdm_end_stream_flush() behavior
+    * for pure robust-index pre_gfx streams (no alias site recorded; pending
+    * overlapping-launch weak barrier upgraded to strong at stream close). */
+   {
+      unsetenv("HK_ROBUST_IDX_BATCH");
+      hk_robust_idx_batch_reset_cache();
+      assert(hk_robust_idx_batch_enabled());
+
+      struct hk_device dev;
+      struct hk_cmd_buffer cmd;
+      init_cmd(&dev, &cmd, AGX_CHIP_G17P, true);
+      dev.host_alias.dynamic = true;
+      dev.host_alias.flush_word = 0x12345678u;
+
+      uint8_t stream_buf[256 + HK_CS_SPACE_PADDING];
+      memset(stream_buf, 0, sizeof(stream_buf));
+      struct hk_cs cs = {0};
+      cs.cmd = &cmd;
+      cs.type = HK_CS_CDM;
+      cs.stats.cmds = 2;
+      cs.robust_index_only = true;
+      cs.pending_robust_index_flush = true;
+      cs.start = stream_buf;
+      cs.current = stream_buf + 24;
+      cs.end = stream_buf + sizeof(stream_buf);
+      cs.weak_barrier_end = cs.current;
+      cs.overlap_precomp_end = cs.current;
+
+      hk_cdm_end_stream_flush(&cmd, &cs);
+      assert(!cs.pending_robust_index_flush);
+      assert(cs.strong_flush_end == cs.current);
+      assert(cs.weak_barrier_end == NULL);
+      assert(cs.alias_sites == 0);
+      assert(cs.memory_flush_end == NULL);
+
+      setenv("HK_ROBUST_IDX_BATCH", "0", 1);
+      hk_robust_idx_batch_reset_cache();
+      assert(!hk_robust_idx_batch_enabled());
+      unsetenv("HK_ROBUST_IDX_BATCH");
+      hk_robust_idx_batch_reset_cache();
+      assert(hk_robust_idx_batch_enabled());
+   }
+
    puts("hk_index_robustness: ok");
    return 0;
 }

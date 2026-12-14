@@ -558,6 +558,38 @@ void hk_render_pack_bind_post_cuts(struct hk_cs *post, struct hk_cs *render,
 /* The packet's stream is its command buffer's latest of every kind it is. */
 void hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs);
 
+/* Submit-time coalescing of contiguous hoisted robust-index pre_cs CDM streams
+ * inside a render packet into one CDM command. */
+struct hk_device;
+struct hk_rpack_pre_group {
+   unsigned first;
+   unsigned count;
+   size_t offset;
+   size_t bytes;
+};
+
+bool hk_render_pack_pre_cs_coalesce_eligible(const struct hk_device *dev,
+                                             const struct hk_cs *cs,
+                                             const uint8_t *terminate,
+                                             size_t terminate_size,
+                                             bool alias_scope);
+
+size_t hk_render_pack_pre_cs_plan(const struct hk_device *dev,
+                                  const struct hk_cs *pre_cs, unsigned n_pre,
+                                  const uint8_t *terminate,
+                                  size_t terminate_size, bool alias_scope,
+                                  size_t base_offset,
+                                  struct hk_rpack_pre_group *groups,
+                                  unsigned *group_count_out);
+
+unsigned hk_render_pack_pre_cs_coalesce(
+   const struct hk_device *dev, struct hk_cmd_buffer *pkt_cmd,
+   struct hk_cs *render_cs, struct hk_cs *pre_cs, unsigned n_pre,
+   struct hk_cs *post_cs, unsigned n_post,
+   const struct hk_rpack_pre_group *groups, unsigned group_count,
+   uint8_t *buf_cpu, uint64_t buf_gpu, const uint8_t *terminate,
+   size_t terminate_size);
+
 /* Half-open GPU VA interval [lo, hi) (lo < hi) of an ALIAS_BIT image
  * transitioned from UNDEFINED before the command buffer's head render pass. */
 struct hk_render_pack_va_range {

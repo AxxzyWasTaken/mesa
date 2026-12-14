@@ -20527,8 +20527,17 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct agx_draw *draw = &batch->draw;
+   if (cmd->current_cs.pre_gfx &&
+       unlikely(cmd->current_cs.pre_gfx->robust_index_pending.count)) {
+      hk_flush_robust_index_pending(cmd, cmd->current_cs.pre_gfx);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
    /* The rewrite reads the application's index and indirect buffers and
     * writes the driver's heap and the render stream. */
+   const bool prev_recording = cmd->state.robust_index_recording;
+   if (hk_robust_idx_batch_enabled())
+      cmd->state.robust_index_recording = true;
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_batch(cmd, agx_1d(32 * batch->count),
                                   AGX_BARRIER_ALL | AGX_PREGFX, batch->jobs.gpu,
@@ -20541,6 +20550,7 @@ hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
                                   cmd->state.gfx.topology, draw->index_size,
                                   batch->count);
    hk_zclear_internal_end(cmd);
+   cmd->state.robust_index_recording = prev_recording;
    const size_t used_B =
       (size_t)batch->count * sizeof(struct libagx_robust_index_draw);
    batch->jobs.cpu = (uint8_t *)batch->jobs.cpu + used_B;
@@ -20584,16 +20594,31 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   /* Writes the draws' control stream words and the driver's heap, and
-    * nothing else (struct hk_zclear_state). */
+   const bool batch_opt = hk_robust_idx_batch_enabled();
+   const bool overlap =
+      batch_opt && agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+   const enum agx_barrier barrier =
+      (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
+   /* Writes the draws' control stream words and the driver's heap/scratch, and
+    * nothing else (struct hk_zclear_state). Keep robust_index_recording set
+    * while acquiring pre_gfx so pure robust-index streams retain their narrow
+    * sync scope and copy eligibility, and overlap back-to-back batches on
+    * chips that elide intermediate barriers (materialized on stream close or
+    * before non-robust-index pre_gfx work). */
+   const bool prev_recording = cmd->state.robust_index_recording;
+   if (batch_opt)
+      cmd->state.robust_index_recording = true;
    hk_zclear_internal_begin(cmd);
    libagx_draw_robust_index_jobs(
-      cmd, agx_1d(32 * count), AGX_BARRIER_ALL | AGX_PREGFX, jobs,
+      cmd, agx_1d(32 * count), barrier, jobs,
       cs->robust_index_pending.heap, dev->dev.printf_buffer_address,
       cs->robust_index_pending.restart, cs->robust_index_pending.restart_index,
       hk_libagx_record_chip(dev), cs->robust_index_pending.topology,
       cs->robust_index_pending.index_size);
    hk_zclear_internal_end(cmd);
+   cmd->state.robust_index_recording = prev_recording;
+   if (overlap && cmd->current_cs.pre_gfx)
+      cmd->current_cs.pre_gfx->pending_robust_index_flush = true;
 }
 
 /* Adds one draw's repair to the pre-graphics stream's pending launch. Returns
@@ -20652,10 +20677,18 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
       if (pre->m5_native_rq)
          return false;
 
+      /* Inline-scratch jobs (local_job.scratch != 0) never dereference heap in
+       * libagx_resolve_robust_index(), so a geometry-heap job can join an
+       * open inline-scratch batch by promoting its heap pointer instead of
+       * splitting the dispatch. */
+      const bool heap_compat =
+         pre->robust_index_pending.heap == heap ||
+         (hk_robust_idx_batch_enabled() &&
+          (pre->robust_index_pending.heap == 0 || heap == 0));
       if (!pre->robust_index_pending.count ||
           (pre->robust_index_pending.count <
               pre->robust_index_pending.capacity &&
-           pre->robust_index_pending.heap == heap &&
+           heap_compat &&
            pre->robust_index_pending.restart == draw.restart &&
            pre->robust_index_pending.restart_index == restart_index &&
            pre->robust_index_pending.topology == topology &&
@@ -20695,6 +20728,8 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
       pre->robust_index_pending.index_size = draw.index_size;
       gfx->stats.robust_index_dispatches++;
       gfx->stats.robust_index_batches++;
+   } else if (!pre->robust_index_pending.heap && heap) {
+      pre->robust_index_pending.heap = heap;
    }
    ((struct libagx_robust_index_job *)pre->robust_index_pending.jobs.cpu)
       [pre->robust_index_pending.count++] = local_job;

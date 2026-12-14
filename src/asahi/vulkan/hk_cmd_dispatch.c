@@ -1012,11 +1012,13 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    const bool ssbo_image_flush =
       cs->pending_ssbo_image_flush || cs->has_unflushed_xfer_write ||
-      cs->pending_xfer_visibility_flush;
+      cs->pending_xfer_visibility_flush || cs->pending_robust_index_flush;
    cs->pending_ssbo_barrier_end = NULL;
    cs->pending_ssbo_image_flush = false;
    cs->has_unflushed_xfer_write = false;
    cs->pending_xfer_visibility_flush = false;
+   const bool robust_flush_pending = cs->pending_robust_index_flush;
+   cs->pending_robust_index_flush = false;
    if (barrier_pending || flush_pending) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       hk_cdm_cache_flush(dev, cs);
@@ -1041,6 +1043,22 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * submit-time packing of consecutive query-reset command buffers on G17P. */
    if (hk_cs_is_pure_query_reset(cs))
       return;
+
+   /* Pure robust-index repair streams write only driver-owned VDM command
+    * slots and inline scratch / geometry heap memory, never user-bound or
+    * host-aliased device memory. Materialize any deferred overlapping-launch
+    * strong flush (with memory scope only on visible-completion chips) and
+    * skip recording an alias patch site so hoisted render-pack pre_cs streams
+    * remain copy-eligible for submit-time coalescing. */
+   if (cs->robust_index_only && hk_robust_idx_batch_enabled()) {
+      const bool need_mem = hk_cdm_visible_completion(dev);
+      if ((robust_flush_pending || need_mem) &&
+          hk_cdm_visibility_flush_needed(dev, cs, need_mem)) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, need_mem);
+      }
+      return;
+   }
 
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    if ((alias_scope || cs->pre_gfx_writes_preamble || ssbo_image_flush) &&
@@ -2317,6 +2335,16 @@ void
 hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 bool needs_flush, bool writes_images)
 {
+   const bool flush_robust =
+      cs->pending_robust_index_flush && !cmd->state.robust_index_recording;
+   if (flush_robust) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (hk_cdm_visibility_flush_needed(dev, cs, false)) {
+         hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cs, false);
+      }
+      cs->pending_robust_index_flush = false;
+   }
    const bool flush_xfer =
       cs->pending_xfer_visibility_flush && !cmd->state.xfer_upload_recording;
    if (flush_xfer ||
