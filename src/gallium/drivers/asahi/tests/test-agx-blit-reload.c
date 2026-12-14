@@ -131,6 +131,23 @@ check_format(struct pipe_context *pipe, enum pipe_format format, unsigned level,
    struct pipe_blit_info blit = full;
    check_blit(pipe, &full, samples > 1 ? PIPE_CLEAR_DEPTH : 0);
 
+   if (samples == 1) {
+      /* GL enables conditional rendering on blits even without a query. */
+      blit.render_condition_enable = true;
+      check_blit(pipe, &blit, 0);
+
+      /* Invert an empty query so the conditional draw actually executes. */
+      struct pipe_query *query =
+         pipe->create_query(pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+      CHECK(query && pipe->begin_query(pipe, query) &&
+            pipe->end_query(pipe, query));
+      pipe->render_condition(pipe, query, true, PIPE_RENDER_COND_WAIT);
+      check_blit(pipe, &blit, depth ? PIPE_CLEAR_DEPTH : PIPE_CLEAR_COLOR0);
+      pipe->render_condition(pipe, NULL, false, PIPE_RENDER_COND_WAIT);
+      pipe->destroy_query(pipe, query);
+      blit = full;
+   }
+
    if (!depth) {
       blit.mask = PIPE_MASK_R;
       check_blit(pipe, &blit, PIPE_CLEAR_COLOR0);
@@ -157,9 +174,6 @@ check_format(struct pipe_context *pipe, enum pipe_format format, unsigned level,
       blit = full;
       blit.scissor_enable = true;
       blit.scissor = (struct pipe_scissor_state){0, 0, 32, 16};
-      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
-      blit = full;
-      blit.render_condition_enable = true;
       check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
       blit = full;
       blit.num_window_rectangles = 1;
