@@ -15989,6 +15989,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
+
+      if (has_loops) {
+         bool iv_sr = false;
+         NIR_PASS(iv_sr, nir, agx_nir_opt_affine_iv_sr);
+         if (iv_sr) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
    }
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
@@ -20813,7 +20826,6 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       out->has_dense_sample_block = ov.has_nonloop_multi_sample;
    }
    if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        out->has_pure_load_block) {
       out->pure_load_stream_overlaps = agx_count_pure_load_stream_overlaps(ctx);
    }
@@ -27411,6 +27423,125 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
+   /* Trial-selected live-width load scheduling for M5 compute shaders with
+    * pure, non-coherent load blocks: compare the final post-hoist, post-RA,
+    * post-pack schedule at 32, 24, and 16 halves in flight, keeping a candidate
+    * strictly when occupancy improves (or spills drop) with zero new spills,
+    * zero extra waits/drains, zero extra loads, and zero lost independent
+    * load-stream overlaps. */
+   if (m5_compute && !agx3b_main && !g18g_main && out->has_pure_load_block &&
+       out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
+      static const unsigned width_budgets[] = {32u, 24u, 16u};
+      for (unsigned step = 0; step < 2; ++step) {
+         const unsigned cur_gprs = out->nr_gprs;
+         const unsigned cur_threads =
+            agx_occupancy_for_register_count(cur_gprs).max_threads;
+         const unsigned cur_spills = agx_spill_ops(&out->stats);
+         const unsigned cur_scratch = agx_effective_scratch_B(out);
+         if (cur_threads >= max_threads && cur_spills == 0)
+            break;
+
+         unsigned next_target = 0;
+         if (cur_threads < max_threads && cur_spills == 0 && cur_scratch == 0) {
+            const unsigned next =
+               agx_max_registers_for_occupancy(cur_threads + 1);
+            if (cur_gprs > next && cur_gprs - next <= 24u)
+               next_target = next;
+         }
+
+         const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
+         const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+         bool improved = false;
+
+         for (unsigned mode = 0; mode < 3 && !improved; ++mode) {
+            const unsigned target = mode == 0 ? 0u : next_target;
+            const bool split_remat = mode == 2;
+            if (mode > 0 &&
+                (!target || (!out->sampled_cap_dense && step == 0)))
+               continue;
+
+            for (unsigned bi = 0; bi < ARRAY_SIZE(width_budgets); ++bi) {
+               const unsigned wb = width_budgets[bi];
+               struct util_dynarray trial = {0};
+               if (prefix) {
+                  void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+                  if (!data)
+                     break;
+                  memcpy(data, binary->data, prefix);
+               }
+               char refusal[AGX_REFUSAL_SIZE];
+               snprintf(refusal, sizeof(refusal), "%s",
+                        agx_last_compile_refusal());
+               struct agx_shader_info info = initial_out;
+               struct agx_shader_key trial_key = initial_key;
+               unsigned offset = 0;
+               bool shifted = false;
+               const unsigned sampled_cap =
+                  (target && target > 136u) ? AGX_SAMPLED_CAP_OFF
+                                            : AGX_SAMPLED_CAP_DENSE;
+               const bool ok = agx_compile_function_nir(
+                  nir, impl, &trial_key, &trial, &info, &offset, 0,
+                  sampled_cap, selected_budget, opt_select_shifted_half,
+                  &shifted, target, split_remat, selected_sched_mode,
+                  hoist_window, selected_hoist_ra_cap, 0, wb, next_target, NULL,
+                  NULL);
+
+               bool take = false;
+               if (ok && info.nr_gprs > 0) {
+                  const unsigned cand_threads =
+                     agx_occupancy_for_register_count(info.nr_gprs).max_threads;
+                  const unsigned cand_spills = agx_spill_ops(&info.stats);
+                  const unsigned cand_scratch = agx_effective_scratch_B(&info);
+                  const bool tier_or_spill_win =
+                     cand_threads > cur_threads ||
+                     (cand_threads == cur_threads && cand_spills < cur_spills);
+                  const bool no_new_spills =
+                     cand_spills <= cur_spills &&
+                     info.stats.spills <= out->stats.spills &&
+                     info.stats.fills <= out->stats.fills &&
+                     cand_scratch <= cur_scratch &&
+                     (cur_spills > 0 || (cand_spills == 0 && cand_scratch == 0));
+                  const bool no_extra_waits =
+                     info.stats.carriers <= out->stats.carriers &&
+                     info.stats.cf_drains <= out->stats.cf_drains &&
+                     info.stats.loop_cf_drains <= out->stats.loop_cf_drains;
+                  const bool no_extra_loads =
+                     info.device_loads <= out->device_loads &&
+                     info.shared_loads <= out->shared_loads;
+                  const bool streams_ok =
+                     info.pure_load_stream_overlaps >=
+                     out->pure_load_stream_overlaps;
+                  const bool size_ok =
+                     info.stats.instrs <= out->stats.instrs + air_slack &&
+                     info.stats.native <= out->stats.native + native_slack;
+                  take = tier_or_spill_win && no_new_spills && no_extra_waits &&
+                         no_extra_loads && streams_ok && size_ok;
+               }
+
+               if (take) {
+                  util_dynarray_fini(binary);
+                  *binary = trial;
+                  *key = trial_key;
+                  *out = info;
+                  *offset_out = offset;
+                  if (did_select_shifted_half)
+                     *did_select_shifted_half = shifted;
+                  improved = true;
+                  break;
+               }
+
+               util_dynarray_fini(&trial);
+               char *buf = agx_refusal_buffer(false);
+               if (buf)
+                  memcpy(buf, refusal, strlen(refusal) + 1);
+            }
+         }
+
+         if (!improved)
+            break;
+      }
+   }
+
    /* Trial-selected bounded texture sample schedule for spill-free dense
     * sampled compute shaders with non-loop multi-sample blocks on AGX3B:
     * batch independent texture samples under the strict modeled RA ceiling of
@@ -28187,10 +28318,10 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
 }
 
 static bool
-agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
-                    struct agx_shader_part *out, bool post_opt_progress,
-                    bool uses_scs, bool opt_select_shifted_half,
-                    bool *cprog_rejected)
+agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
+                         struct agx_shader_part *out, bool post_opt_progress,
+                         bool uses_scs, bool opt_select_shifted_half,
+                         bool *cprog_rejected, bool aggressive_frag_sink)
 {
    struct util_dynarray binary = UTIL_DYNARRAY_INIT;
    struct agx_shader_info *info = &out->info;
@@ -28198,6 +28329,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
    const bool form_preamble = !key->secondary && !key->no_preamble;
    const bool is_agx3b = key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
    const bool is_agx3 = is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+
    /* Late NIR cleanup can remove main-program uses of values exported by
     * preamble extraction. Preserve their SSA uses inside the CProg, while
     * dropping writes to general uniform slots nobody reads anymore.
@@ -28365,8 +28497,8 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
              (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
               nir->info.stage == MESA_SHADER_FRAGMENT)) {
             bool sunk = false;
-            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_for_encoding,
-                     key->dev.encoding);
+            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_ex,
+                     key->dev.encoding, aggressive_frag_sink);
             if (sunk) {
                post_opt_progress = true;
                NIR_PASS(_, nir, nir_opt_dce);
@@ -29170,6 +29302,70 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
    out->binary = binary.data;
    info->binary_size = binary.size;
    return true;
+}
+
+static bool
+agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
+                    struct agx_shader_part *out, bool post_opt_progress,
+                    bool uses_scs, bool opt_select_shifted_half,
+                    bool *cprog_rejected)
+{
+   /* Run normal baseline compile first so non-spilling fragment shaders and
+    * all other stages are completely untouched. If an AGX3C (!emit_agx3d)
+    * fragment shader with a loop still spills, retry with aggressive recursive
+    * dom-tree loop sinking (txf/txl + fragment sysvals + Pass C) and accept
+    * only when occupancy strictly improves or spills/scratch strictly drop
+    * without losing occupancy. */
+   const bool can_retry_frag_sink =
+      nir->info.stage == MESA_SHADER_FRAGMENT &&
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !key->dev.emit_agx3d && agx_nir_has_loop(nir);
+   nir_shader *retry_nir = NULL;
+   struct agx_shader_part saved_out;
+   struct agx_shader_key saved_key;
+   if (can_retry_frag_sink) {
+      retry_nir = nir_shader_clone(NULL, nir);
+      retry_nir->options = nir->options;
+      saved_out = *out;
+      saved_key = *key;
+   }
+
+   bool ok = agx_compile_backend_once(nir, key, out, post_opt_progress,
+                                      uses_scs, opt_select_shifted_half,
+                                      cprog_rejected, false);
+   if (retry_nir && ok && (!cprog_rejected || !*cprog_rejected) &&
+       (agx_spill_ops(&out->info.stats) > 0 || out->info.scratch_size > 0)) {
+      struct agx_shader_part retry_out = saved_out;
+      struct agx_shader_key retry_key = saved_key;
+      const bool retry_ok = agx_compile_backend_once(
+         retry_nir, &retry_key, &retry_out, post_opt_progress, uses_scs,
+         opt_select_shifted_half, NULL, true);
+      if (retry_ok) {
+         const unsigned base_occ =
+            agx_occupancy_for_register_count(out->info.nr_gprs).max_threads;
+         const unsigned retry_occ =
+            agx_occupancy_for_register_count(retry_out.info.nr_gprs).max_threads;
+         const unsigned base_spills = agx_spill_ops(&out->info.stats);
+         const unsigned retry_spills = agx_spill_ops(&retry_out.info.stats);
+         const unsigned base_scratch = out->info.scratch_size;
+         const unsigned retry_scratch = retry_out.info.scratch_size;
+         if (retry_occ > base_occ ||
+             (retry_occ >= base_occ &&
+              (retry_spills < base_spills ||
+               (retry_spills == base_spills &&
+                retry_scratch < base_scratch)))) {
+            free(out->binary);
+            *out = retry_out;
+            *key = retry_key;
+            nir_shader_replace(nir, retry_nir);
+            return true;
+         }
+      }
+      if (retry_out.binary && retry_out.binary != out->binary)
+         free(retry_out.binary);
+   }
+   ralloc_free(retry_nir);
+   return ok;
 }
 
 /* When a narrower (or un-unrolled) AGX3B compile uses the same nr_gprs as the

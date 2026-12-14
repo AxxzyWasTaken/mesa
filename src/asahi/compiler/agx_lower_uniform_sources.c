@@ -177,6 +177,14 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
        * witnessed uniform-to-half copy, so it is split from its aligned word
        * below, ahead of the export run. */
       return !(encoding == AGX_ISA_ENCODING_AGX3B && size == AGX_SIZE_16);
+   case AGX_OPCODE_IF_FCMP:
+   case AGX_OPCODE_WHILE_FCMP:
+   case AGX_OPCODE_BREAK_IF_FCMP:
+      if (encoding == AGX_ISA_ENCODING_AGX2)
+         return !is_64;
+      return encoding == AGX_ISA_ENCODING_AGX3B &&
+             src_index == 1 && size == AGX_SIZE_32 && !(value & 1) &&
+             value < 512;
    case AGX_OPCODE_IF_ICMP:
    case AGX_OPCODE_WHILE_ICMP:
    case AGX_OPCODE_BREAK_IF_ICMP:
@@ -970,6 +978,36 @@ agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I)
 }
 
 static bool
+agx3_reverse_fcond(enum agx_fcond cond, enum agx_fcond *out)
+{
+   switch (cond) {
+   case AGX_FCOND_EQ:
+      *out = AGX_FCOND_EQ;
+      return true;
+   case AGX_FCOND_LT:
+      *out = AGX_FCOND_GT;
+      return true;
+   case AGX_FCOND_GT:
+      *out = AGX_FCOND_LT;
+      return true;
+   case AGX_FCOND_LTN:
+      *out = AGX_FCOND_GTN;
+      return true;
+   case AGX_FCOND_GTN:
+      *out = AGX_FCOND_LTN;
+      return true;
+   case AGX_FCOND_GE:
+      *out = AGX_FCOND_LE;
+      return true;
+   case AGX_FCOND_LE:
+      *out = AGX_FCOND_GE;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 agx3_reverse_icond(enum agx_icond in, enum agx_icond *rev)
 {
    switch (in) {
@@ -1625,6 +1663,26 @@ agx_lower_uniform_sources(agx_context *ctx)
             I->icond = rev;
          }
       }
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          !ctx->is_preamble &&
+          (I->op == AGX_OPCODE_IF_FCMP || I->op == AGX_OPCODE_WHILE_FCMP ||
+           I->op == AGX_OPCODE_BREAK_IF_FCMP) &&
+          I->nr_srcs == 2 &&
+          I->src[0].type == AGX_INDEX_UNIFORM &&
+          I->src[0].size == AGX_SIZE_32 && !(I->src[0].value & 1) &&
+          I->src[0].value < 512 && !I->src[0].abs && !I->src[0].neg &&
+          !I->src[0].memory &&
+          I->src[1].type == AGX_INDEX_NORMAL &&
+          I->src[1].size == AGX_SIZE_32 && !I->src[1].abs && !I->src[1].neg &&
+          !I->src[1].memory && agx_channels(I->src[1]) == 1) {
+         enum agx_fcond rev;
+         if (agx3_reverse_fcond(I->fcond, &rev)) {
+            agx_index tmp = I->src[0];
+            I->src[0] = I->src[1];
+            I->src[1] = tmp;
+            I->fcond = rev;
+         }
+      }
       m5_canonicalize_isel_uniform_cmp(ctx, I);
       agx3_isel_uniforms_kept(ctx, I, keep_isel_uniform);
       bool keep_m5_fsel_uniform[4];
@@ -1741,14 +1799,24 @@ agx_lower_uniform_sources(agx_context *ctx)
             I->src[1 - s].type == AGX_INDEX_IMMEDIATE &&
             I->src[1 - s].value <= UINT8_MAX && !I->src[1 - s].abs &&
             !I->src[1 - s].neg;
+         const bool is_float_compare =
+            I->op == AGX_OPCODE_IF_FCMP || I->op == AGX_OPCODE_WHILE_FCMP ||
+            I->op == AGX_OPCODE_BREAK_IF_FCMP;
          const bool copy_compare_uniform =
             ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
-            is_int_compare && !uniform_imm_compare &&
-            (I->src[0].type != AGX_INDEX_NORMAL ||
-             I->src[0].size != AGX_SIZE_32 || I->src[0].abs ||
-             I->src[0].neg ||
-             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-              ctx->is_preamble));
+            ((is_int_compare && !uniform_imm_compare &&
+              (I->src[0].type != AGX_INDEX_NORMAL ||
+               I->src[0].size != AGX_SIZE_32 || I->src[0].abs ||
+               I->src[0].neg ||
+               (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                ctx->is_preamble))) ||
+             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+              is_float_compare &&
+              (ctx->is_preamble || I->src[0].type != AGX_INDEX_NORMAL ||
+               I->src[0].size != AGX_SIZE_32 || I->src[0].abs ||
+               I->src[0].neg || I->src[0].memory ||
+               agx_channels(I->src[0]) != 1 || I->src[s].abs ||
+               I->src[s].neg || I->src[s].memory)));
          const bool copy_tex = copy_tex_uniform && (s == 3 || s == 4);
          /* A G17P select compares a uniform (a half, or an aligned word)
           * against an immediate zero directly, as Apple does for constant
