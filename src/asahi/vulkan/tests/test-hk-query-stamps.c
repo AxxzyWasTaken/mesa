@@ -480,6 +480,7 @@ query_test_env_init(struct query_test_env *env, enum agx_chip chip)
    list_inithead(&env->dev.vk.queues);
    env->dev.dev.fd = -1;
    env->dev.dev.chip = chip;
+   env->dev.host_qreset_enabled = true;
 }
 
 static void
@@ -3432,6 +3433,818 @@ check_host_qcopy_heap_reset_and_monotonic(void)
    }
 }
 
+#define T(name, cond)                                                          \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "FAIL [%s:%d]: %s (%s)\n", __FILE__, __LINE__, name,  \
+                 #cond);                                                       \
+         abort();                                                              \
+      }                                                                        \
+   } while (0)
+
+static void
+init_stream_ts_qreset_cs(struct hk_cs *cs, struct hk_cmd_buffer *cmd,
+                         struct hk_query_pool *pool, uint32_t first_query,
+                         uint32_t query_count)
+{
+   init_cdm_cs(cs);
+   cs->cmd = cmd;
+   cs->sync.kind = HK_SYNC_QRESET;
+   cs->query_access = true;
+   cs->stats.cmds = 1;
+   cs->stats.calls = 0;
+   cs->stats.query_reset_dispatches = 1;
+   cs->stats.query_reset_queries = query_count;
+   cs->ts_qresets = UTIL_DYNARRAY_INIT;
+   struct hk_ts_query_reset rec = {
+      .pool = pool,
+      .first_query = first_query,
+      .query_count = query_count,
+   };
+   util_dynarray_append(&cs->ts_qresets, rec);
+   hk_cs_note_query_range(cs, pool->handle,
+                          pool->query_start +
+                             (uint64_t)first_query * pool->query_stride,
+                          (uint64_t)query_count * pool->query_stride);
+}
+
+static void
+check_host_qreset_stream_and_index(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17P);
+   env.dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                                 DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   env.dev.host_qreset_enabled =
+      hk_queue_host_qreset_supported(&env.dev.dev, true);
+   T("host_qreset supported on G17P NO_QUERY_ACCESS",
+     env.dev.host_qreset_enabled);
+   T("HK_HOST_QRESET=0 disables support",
+     !hk_queue_host_qreset_supported(&env.dev.dev, false));
+
+   struct agx_device virt_dev = env.dev.dev;
+   virt_dev.is_virtio = true;
+   T("host_qreset disabled on virtio",
+     !hk_queue_host_qreset_supported(&virt_dev, true));
+
+   struct agx_device no_nqa_dev = env.dev.dev;
+   no_nqa_dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   T("host_qreset disabled without NO_QUERY_ACCESS",
+     !hk_queue_host_qreset_supported(&no_nqa_dev, true));
+
+   hk_query_stamps_init(&env.dev);
+   hk_gpu_waits_init(&env.dev);
+   static const struct vk_sync_type base_sync_type = {
+      .size = sizeof(struct vk_drm_syncobj),
+      .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_TIMELINE |
+                  VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_CPU_WAIT |
+                  VK_SYNC_FEATURE_CPU_SIGNAL | VK_SYNC_FEATURE_CPU_RESET |
+                  VK_SYNC_FEATURE_WAIT_ANY,
+      .init = mock_sync_init,
+      .finish = vk_drm_syncobj_finish,
+      .signal = mock_sync_signal,
+      .reset = mock_sync_reset,
+   };
+   env.pdev.syncobj_base_type = base_sync_type;
+   env.pdev.syncobj_sync_type = base_sync_type;
+   hk_gpu_waits_wrap_type(&env.pdev.syncobj_sync_type,
+                          &env.pdev.syncobj_base_type);
+   reset_mock_syncobj();
+
+   struct hk_queue q1, q2;
+   init_fake_queue(&q1, 1, 10);
+   q1.drm.timeline_value = 15;
+   q1.drm.empty_wait_syncobj = 3;
+   q1.drm.ext_wait_syncobj = 6;
+   q1.sync.exact_prior = true;
+   init_fake_queue(&q2, 2, 20);
+   q2.drm.timeline_value = 25;
+   q2.drm.empty_wait_syncobj = 4;
+   q2.drm.ext_wait_syncobj = 7;
+   q2.sync.exact_prior = true;
+   mock_syncobj_points[1] = 10;
+   mock_syncobj_points[2] = 20;
+   mock_syncobj_points[6] = 0;
+
+   alignas(8) uint64_t ts_slots[64];
+   for (unsigned i = 0; i < ARRAY_SIZE(ts_slots); ++i)
+      ts_slots[i] = 0x10000ull + i;
+   struct hk_query_pool ts_pool;
+   memset(&ts_pool, 0, sizeof(ts_pool));
+   ts_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   ts_pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   ts_pool.vk.query_count = ARRAY_SIZE(ts_slots);
+   ts_pool.query_start = 0;
+   ts_pool.query_stride = sizeof(uint64_t);
+   ts_pool.handle = 77;
+   ts_pool.bo_map = ts_slots;
+
+   /* 1. Mixed CB: [Reset(Q0..Q3), Render(WriteTimestamp Q0..Q3)] ->
+    *    stream-level stripping drops the CDM reset stream to 0 CDM kicks,
+    *    remaps the render's CDM dep cleanly, and host-zeroes Q0..Q3. */
+   {
+      struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
+      T("alloc mixed cb", cb != NULL);
+      cb->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      cb->vk.base.device = &env.dev.vk;
+      list_inithead(&cb->control_streams);
+
+      struct hk_cs cs_reset, cs_render;
+      init_stream_ts_qreset_cs(&cs_reset, cb, &ts_pool, 0, 4);
+      cs_reset.sync.seq = 1;
+      list_addtail(&cs_reset.node, &cb->control_streams);
+
+      memset(&cs_render, 0, sizeof(cs_render));
+      cs_render.cmd = cb;
+      cs_render.type = HK_CS_VDM;
+      cs_render.sync.seq = 2;
+      cs_render.sync.kind = HK_SYNC_GFX | HK_SYNC_STAMP;
+      cs_render.sync.dep[HK_SYNC_CDM].cut = &cs_reset;
+      cs_render.timestamp.end = (struct agx_timestamp_req){
+         .handle = ts_pool.handle,
+         .offset_B = 0,
+      };
+      list_addtail(&cs_render.node, &cb->control_streams);
+
+      T("pure ts_qreset cs recognized", hk_cs_is_pure_ts_qreset(&cs_reset));
+      T("render cs not pure ts_qreset", !hk_cs_is_pure_ts_qreset(&cs_render));
+
+      bool strip_mask[2] = {false, false};
+      unsigned reset_cnt = 0, fb_cnt = 0;
+      struct hk_cmd_buffer *cmds[1] = {cb};
+      unsigned stripped = hk_host_qreset_select_streams(
+         cmds, 1, strip_mask, 2, &reset_cnt, &fb_cnt);
+      T("mixed CB strips reset stream", stripped == 1 && reset_cnt == 1 &&
+                                           fb_cnt == 0 && strip_mask[0] &&
+                                           !strip_mask[1]);
+
+      struct hk_queue q_sync = {0};
+      q_sync.sync.exact_prior = true;
+      T("prepare host_qcopy/qreset buffers",
+        hk_sync_prepare_host_qcopies(&q_sync, 2, 1));
+      uint32_t cdm_cnt = 1;
+      bool tail_raised = false;
+      bool res_ok = hk_sync_resolve_host_qcopies(
+         &q_sync, cmds, 1, false, false, 0, &cdm_cnt, 2, strip_mask, 1,
+         &tail_raised);
+      T("sync strip drops CDM count to 0", res_ok && cdm_cnt == 0);
+      const struct hk_sync_resolved *res = q_sync.sync_resolved.data;
+      T("stripped reset index is 0", res[0].index == 0);
+      T("render CDM dep remapped to NONE",
+        res[1].barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+           res[1].prior[HK_SYNC_CDM] == 0);
+
+      hk_host_reset_timestamp_queries(cs_reset.ts_qresets.data, 1);
+      T("Q0..Q3 zeroed to UNAVAILABLE",
+        ts_slots[0] == LIBAGX_QUERY_UNAVAILABLE &&
+           ts_slots[1] == LIBAGX_QUERY_UNAVAILABLE &&
+           ts_slots[2] == LIBAGX_QUERY_UNAVAILABLE &&
+           ts_slots[3] == LIBAGX_QUERY_UNAVAILABLE &&
+           ts_slots[4] == 0x10004ull);
+
+      util_dynarray_fini(&q_sync.sync_resolved);
+      util_dynarray_fini(&q_sync.qcopy_remap);
+      util_dynarray_fini(&cs_reset.ts_qresets);
+      util_dynarray_fini(&cs_reset.query_access_ranges);
+      free(cb);
+   }
+
+   /* 2. Same-submit [Write(Q0), Reset(Q0), Write(Q0)] -> falls back safely. */
+   {
+      struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
+      T("alloc WAW cb", cb != NULL);
+      cb->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      cb->vk.base.device = &env.dev.vk;
+      list_inithead(&cb->control_streams);
+
+      struct hk_cs cs_w0, cs_rst, cs_w1;
+      init_cdm_cs(&cs_w0);
+      cs_w0.cmd = cb;
+      cs_w0.sync.seq = 1;
+      cs_w0.sync.kind = HK_SYNC_STAMP;
+      cs_w0.timestamp.end = (struct agx_timestamp_req){
+         .handle = ts_pool.handle,
+         .offset_B = 0,
+      };
+      list_addtail(&cs_w0.node, &cb->control_streams);
+
+      init_stream_ts_qreset_cs(&cs_rst, cb, &ts_pool, 0, 1);
+      cs_rst.sync.seq = 2;
+      list_addtail(&cs_rst.node, &cb->control_streams);
+
+      init_cdm_cs(&cs_w1);
+      cs_w1.cmd = cb;
+      cs_w1.sync.seq = 3;
+      cs_w1.sync.kind = HK_SYNC_STAMP;
+      cs_w1.timestamp.end = (struct agx_timestamp_req){
+         .handle = ts_pool.handle,
+         .offset_B = 0,
+      };
+      list_addtail(&cs_w1.node, &cb->control_streams);
+
+      bool strip_mask[3] = {true, true, true};
+      unsigned reset_cnt = 0, fb_cnt = 0;
+      struct hk_cmd_buffer *cmds[1] = {cb};
+      unsigned stripped = hk_host_qreset_select_streams(
+         cmds, 1, strip_mask, 3, &reset_cnt, &fb_cnt);
+      T("same-submit [Write(Q0), Reset(Q0), Write(Q0)] falls back",
+        stripped == 0 && reset_cnt == 0 && fb_cnt == 1 && !strip_mask[1]);
+
+      /* 2b. Same-submit [Copy(Q0), Reset(Q0)] -> falls back safely (WAR). */
+      cs_w0.timestamp.end = (struct agx_timestamp_req){0};
+      cs_w0.query_access = true;
+      hk_cs_note_query_range(&cs_w0, ts_pool.handle, 0, sizeof(uint64_t));
+      stripped = hk_host_qreset_select_streams(cmds, 1, strip_mask, 3,
+                                               &reset_cnt, &fb_cnt);
+      T("same-submit [Copy(Q0), Reset(Q0)] falls back (WAR)",
+        stripped == 0 && reset_cnt == 0 && fb_cnt == 1 && !strip_mask[1]);
+
+      /* 2c. Same-submit [Write(Q0), Reset(Q1), Write(Q1)] (disjoint!) ->
+       *     strips Reset(Q1) cleanly and preserves VDM transitive dep. */
+      util_dynarray_clear(&cs_w0.query_access_ranges);
+      cs_w0.query_access = false;
+      cs_w0.type = HK_CS_VDM;
+      cs_w0.sync.kind = HK_SYNC_GFX | HK_SYNC_STAMP;
+      cs_w0.timestamp.end = (struct agx_timestamp_req){
+         .handle = ts_pool.handle,
+         .offset_B = 0,
+      };
+      util_dynarray_clear(&cs_rst.ts_qresets);
+      util_dynarray_clear(&cs_rst.query_access_ranges);
+      struct hk_ts_query_reset r1 = {
+         .pool = &ts_pool,
+         .first_query = 1,
+         .query_count = 1,
+      };
+      util_dynarray_append(&cs_rst.ts_qresets, r1);
+      hk_cs_note_query_range(&cs_rst, ts_pool.handle, sizeof(uint64_t),
+                             sizeof(uint64_t));
+      cs_rst.sync.dep[HK_SYNC_VDM].cut = &cs_w0;
+      cs_w1.sync.dep[HK_SYNC_CDM].cut = &cs_rst;
+      cs_w1.timestamp.end.offset_B = sizeof(uint64_t);
+
+      stripped = hk_host_qreset_select_streams(cmds, 1, strip_mask, 3,
+                                               &reset_cnt, &fb_cnt);
+      T("disjoint [Write(Q0), Reset(Q1), Write(Q1)] strips Reset(Q1)",
+        stripped == 1 && reset_cnt == 1 && fb_cnt == 0 && !strip_mask[0] &&
+           strip_mask[1] && !strip_mask[2]);
+
+      struct hk_queue q_disj = {0};
+      q_disj.sync.exact_prior = true;
+      T("prepare disjoint sync buffers",
+        hk_sync_prepare_host_qcopies(&q_disj, 3, 2));
+      uint32_t cdm_cnt = 2;
+      bool tail_raised = false;
+      T("disjoint sync strip succeeds",
+        hk_sync_resolve_host_qcopies(&q_disj, cmds, 1, false, false, 0,
+                                     &cdm_cnt, 3, strip_mask, 1, &tail_raised));
+      T("disjoint CDM count drops from 2 to 1", cdm_cnt == 1);
+      const struct hk_sync_resolved *res = q_disj.sync_resolved.data;
+      T("transitive VDM dep preserved onto Write(Q1)",
+        res[2].barrier[HK_SYNC_VDM] == 1);
+
+      util_dynarray_fini(&q_disj.sync_resolved);
+      util_dynarray_fini(&q_disj.qcopy_remap);
+      util_dynarray_fini(&cs_w0.query_access_ranges);
+      util_dynarray_fini(&cs_rst.ts_qresets);
+      util_dynarray_fini(&cs_rst.query_access_ranges);
+      free(cb);
+   }
+
+   /* 3. SIMULTANEOUS_USE CB re-submitted twice without mutating recorded CB
+    *    + HK_HOST_QRESET=0 escape hatch + >16 resets per CB (no overflow!). */
+   {
+      struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
+      T("alloc simultaneous cb", cb != NULL);
+      cb->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      cb->vk.base.device = &env.dev.vk;
+      cb->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      list_inithead(&cb->control_streams);
+
+      struct hk_cs cs;
+      init_cdm_cs(&cs);
+      cs.cmd = cb;
+      cs.sync.kind = HK_SYNC_QRESET;
+      cs.query_access = true;
+      cs.ts_qresets = UTIL_DYNARRAY_INIT;
+      const unsigned n_resets = 20;
+      for (unsigned r = 0; r < n_resets; ++r) {
+         struct hk_ts_query_reset rec = {
+            .pool = &ts_pool,
+            .first_query = r * 2,
+            .query_count = 2,
+         };
+         util_dynarray_append(&cs.ts_qresets, rec);
+         hk_cs_note_query_range(&cs, ts_pool.handle,
+                                (uint64_t)(r * 2) * sizeof(uint64_t),
+                                2 * sizeof(uint64_t));
+         if (r < HK_CMD_TS_QRESET_INLINE)
+            cb->ts_qreset_inline[cb->ts_qreset_inline_count++] = rec;
+      }
+      cs.stats.cmds = n_resets;
+      cs.stats.query_reset_dispatches = n_resets;
+      cs.stats.query_reset_queries = n_resets * 2;
+      list_addtail(&cs.node, &cb->control_streams);
+
+      T("20-reset CB accepted without overflow", hk_cmd_is_pure_ts_qreset(cb));
+
+      struct vk_command_buffer *cbs[1] = {&cb->vk};
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+
+      /* HK_HOST_QRESET=0 escape hatch retains GPU reset stream. */
+      ts_slots[0] = 0xaaaa;
+      ts_slots[39] = 0xbbbb;
+      env.dev.host_qreset_enabled = false;
+      unsigned elided = 99;
+      bool untouched = true;
+      VkResult vr = hk_queue_try_host_reset_submit(&env.dev, &q1, &submit,
+                                                   &elided, &untouched);
+      T("HK_HOST_QRESET=0 retains GPU reset",
+        vr == VK_SUCCESS && elided == 0 && ts_slots[0] == 0xaaaa &&
+           ts_slots[39] == 0xbbbb);
+
+      /* Enable again and submit the same SIMULTANEOUS_USE CB twice. */
+      env.dev.host_qreset_enabled = true;
+      for (unsigned iter = 0; iter < 2; ++iter) {
+         for (unsigned s = 0; s < 40; ++s)
+            ts_slots[s] = 0x20000ull + iter * 100 + s;
+         elided = 0;
+         untouched = true;
+         vr = hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                             &untouched);
+         T("SIMULTANEOUS_USE elision succeeds",
+           vr == VK_SUCCESS && elided == 1 && !untouched);
+         T("all 40 slots zeroed across 20 resets",
+           ts_slots[0] == LIBAGX_QUERY_UNAVAILABLE &&
+              ts_slots[19] == LIBAGX_QUERY_UNAVAILABLE &&
+              ts_slots[39] == LIBAGX_QUERY_UNAVAILABLE &&
+              ts_slots[40] == 0x10028ull);
+         T("recorded CB immutable across re-submits",
+           hk_cmd_is_pure_ts_qreset(cb) && cs.stats.cmds == n_resets &&
+              util_dynarray_num_elements(&cs.ts_qresets,
+                                         struct hk_ts_query_reset) == n_resets);
+      }
+
+      /* 4. Non-timestamp pool (OCCLUSION) is never stripped. */
+      struct hk_query_pool oq_pool = ts_pool;
+      oq_pool.vk.query_type = VK_QUERY_TYPE_OCCLUSION;
+      struct hk_cmd_buffer *oq_cb = calloc(1, sizeof(*oq_cb));
+      T("alloc oq cb", oq_cb != NULL);
+      oq_cb->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      oq_cb->vk.base.device = &env.dev.vk;
+      list_inithead(&oq_cb->control_streams);
+      struct hk_cs oq_cs;
+      init_stream_ts_qreset_cs(&oq_cs, oq_cb, &oq_pool, 0, 2);
+      list_addtail(&oq_cs.node, &oq_cb->control_streams);
+      T("occlusion pool never pure ts_qreset cs",
+        !hk_cs_is_pure_ts_qreset(&oq_cs));
+      T("occlusion pool never pure ts_qreset cmd",
+        !hk_cmd_is_pure_ts_qreset(oq_cb));
+      bool oq_mask[1] = {true};
+      struct hk_cmd_buffer *oq_cmds[1] = {oq_cb};
+      T("occlusion pool never selected for host_qreset",
+        hk_host_qreset_select_streams(oq_cmds, 1, oq_mask, 1, NULL, NULL) == 0);
+      util_dynarray_fini(&oq_cs.ts_qresets);
+      util_dynarray_fini(&oq_cs.query_access_ranges);
+      free(oq_cb);
+
+      /* 5. Wait-only ext_wait_syncobj:
+       *    (a) HK_HOST_QRESET=0 must NOT transfer onto ext_wait_syncobj and
+       *        must still set external_wait_point cleanly.
+       *    (b) HK_HOST_QRESET=1 transfers materialized waits onto
+       *        ext_wait_syncobj, sets BOTH external_wait_point (preserving
+       *        upstream hk_queue_has_pending_external_wait() /
+       *        HK_GPU_WAITS_PURE_GPU_INTERNAL semantics) and
+       *        ext_wait_pending_point, blocks host_qreset while unsignalled,
+       *        and unblocks host_qreset immediately once ext_wait_syncobj
+       *        signals even while GPU frame on q1.drm.syncobj (10 < 15) is
+       *        still in flight. */
+      struct vk_drm_syncobj ext_bin_wait = {
+         .base = {.type = &env.pdev.syncobj_sync_type, .flags = 0},
+         .syncobj = 55,
+      };
+      T("init ext_bin_wait",
+        env.pdev.syncobj_sync_type.init(&env.dev.vk, &ext_bin_wait.base, 0) ==
+           VK_SUCCESS);
+      mock_syncobj_binary_signalled[55] = false;
+      struct vk_sync_wait ext_wait = {
+         .sync = &ext_bin_wait.base,
+         .wait_value = 0,
+      };
+      struct vk_queue_submit ext_submit = {
+         .wait_count = 1,
+         .waits = &ext_wait,
+      };
+
+      /* (a) HK_HOST_QRESET=0: no drmSyncobjTransfer, external_wait_point set. */
+      env.dev.host_qreset_enabled = false;
+      mock_transfer_count = 0;
+      uint64_t ext_pt = 99;
+      bool tracked =
+         hk_queue_track_external_waits(&env.dev, &q1, &ext_submit, &ext_pt);
+      T("HK_HOST_QRESET=0 skips ext_wait transfer",
+        !tracked && ext_pt == 0 && mock_transfer_count == 0);
+      hk_queue_note_external_wait_submit(&q1, tracked, ext_pt);
+      T("HK_HOST_QRESET=0 still sets external_wait_point cleanly",
+        q1.drm.external_wait_point == q1.drm.timeline_value &&
+           q1.drm.ext_wait_pending_point == 0 &&
+           q1.drm.ext_wait_covered_point == 0);
+      T("HK_HOST_QRESET=0 blocks both external_wait helpers until GPU retires",
+        hk_queue_has_pending_external_wait(&env.dev, &q1) &&
+           hk_queue_has_pending_external_wait_for_qreset(&env.dev, &q1));
+      /* Retire point 15 and advance timeline for next submit. */
+      mock_syncobj_points[1] = q1.drm.timeline_value;
+      T("retiring GPU clears external_wait_point",
+        !hk_queue_has_pending_external_wait(&env.dev, &q1) &&
+           q1.drm.external_wait_point == 0);
+
+      /* (b) HK_HOST_QRESET=1: tracks materialized wait while preserving
+       *     external_wait_point for hk_queue_has_pending_external_wait(). */
+      env.dev.host_qreset_enabled = true;
+      q1.drm.timeline_value = 16;
+      mock_syncobj_points[1] = 15;
+      mock_syncobj_points[6] = 0;
+      mock_transfer_count = 0;
+      ext_pt = 0;
+      tracked =
+         hk_queue_track_external_waits(&env.dev, &q1, &ext_submit, &ext_pt);
+      T("HK_HOST_QRESET=1 transfers materialized external wait",
+        tracked && ext_pt == 1 && mock_transfer_count == 1 &&
+           mock_transfers[0].dst_handle == q1.drm.ext_wait_syncobj &&
+           mock_transfers[0].dst_point == 1 &&
+           mock_transfers[0].src_handle == 55);
+      hk_queue_note_external_wait_submit(&q1, tracked, ext_pt);
+      T("tracked wait sets both external_wait_point and ext_wait_pending_point",
+        q1.drm.external_wait_point == 16 &&
+           q1.drm.ext_wait_pending_point == 1 &&
+           q1.drm.ext_wait_covered_point == 16);
+
+      ts_slots[0] = 0xdddd;
+      elided = 99;
+      vr = hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                          &untouched);
+      T("unsignalled ext_wait_syncobj blocks host_qreset",
+        vr == VK_SUCCESS && elided == 0 && ts_slots[0] == 0xdddd);
+
+      mock_syncobj_points[6] = 1;
+      elided = 0;
+      vr = hk_queue_try_host_reset_submit(&env.dev, &q1, &submit, &elided,
+                                          &untouched);
+      T("signalled ext_wait_syncobj unblocks host_qreset despite GPU in-flight",
+        vr == VK_SUCCESS && elided == 1 &&
+           ts_slots[0] == LIBAGX_QUERY_UNAVAILABLE &&
+           q1.drm.ext_wait_pending_point == 0);
+      T("upstream hk_queue_has_pending_external_wait() stays true until GPU retires",
+        hk_queue_has_pending_external_wait(&env.dev, &q1) &&
+           q1.drm.external_wait_point == 16);
+      mock_syncobj_points[1] = 16;
+      T("upstream hk_queue_has_pending_external_wait() clears once GPU retires",
+        !hk_queue_has_pending_external_wait(&env.dev, &q1) &&
+           q1.drm.external_wait_point == 0 &&
+           q1.drm.ext_wait_covered_point == 0);
+
+      util_dynarray_fini(&cs.ts_qresets);
+      util_dynarray_fini(&cs.query_access_ranges);
+      free(cb);
+   }
+
+   /* 6. O(1) hash lookup with > 4096 unrelated live pending stamps:
+    *    5000 live timestamps on slots [100..5099] on q2 must NOT cause a false
+    *    HK_HOST_QRESET_CONFLICT_BUDGET when resetting [0..4), while an
+    *    overlapping reset of [2500..2502) MUST detect HK_HOST_QRESET_CONFLICT_STAMP. */
+   {
+      alignas(8) uint64_t *big_slots = calloc(5200, sizeof(uint64_t));
+      T("alloc big_slots", big_slots != NULL);
+      struct hk_query_pool big_pool;
+      memset(&big_pool, 0, sizeof(big_pool));
+      big_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+      big_pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+      big_pool.vk.query_count = 5200;
+      big_pool.query_start = 0;
+      big_pool.query_stride = sizeof(uint64_t);
+      big_pool.handle = 99;
+      big_pool.bo_map = big_slots;
+
+      for (uint32_t s = 100; s < 5100; ++s) {
+         hk_query_stamps_note_req(&env.dev, &q2, 24, big_pool.handle,
+                                  s * sizeof(uint64_t));
+      }
+
+      const struct hk_ts_query_reset disjoint_resets[2] = {
+         {.pool = &big_pool, .first_query = 0, .query_count = 2},
+         {.pool = &big_pool, .first_query = 2, .query_count = 2},
+      };
+      enum hk_host_qreset_conflict reason = HK_HOST_QRESET_CONFLICT_UNAVAILABLE;
+      bool conflict = hk_query_stamps_host_reset_conflict(
+         &env.dev, disjoint_resets, 2, &reason);
+      T("5000 unrelated pending stamps do NOT hit budget conflict",
+        !conflict && reason == HK_HOST_QRESET_OK);
+
+      const struct hk_ts_query_reset overlap_reset = {
+         .pool = &big_pool,
+         .first_query = 2500,
+         .query_count = 2,
+      };
+      reason = HK_HOST_QRESET_OK;
+      conflict = hk_query_stamps_host_reset_conflict(&env.dev, &overlap_reset,
+                                                     1, &reason);
+      T("overlapping slot 2500 detects STAMP conflict in O(1)",
+        conflict && reason == HK_HOST_QRESET_CONFLICT_STAMP);
+
+      /* Retiring q2 clears conflict cleanly. */
+      mock_syncobj_points[2] = 24;
+      reason = HK_HOST_QRESET_CONFLICT_UNAVAILABLE;
+      conflict = hk_query_stamps_host_reset_conflict(&env.dev, &overlap_reset,
+                                                     1, &reason);
+      T("retiring q2 clears overlapping STAMP conflict",
+        !conflict && reason == HK_HOST_QRESET_OK);
+
+      free(big_slots);
+   }
+
+   /* 9. Single-CB GPU->HOST visibility flush after disjoint ts_qreset:
+    *    dispatch (cs0) -> write_ts(Q0) -> reset(Q1) (cs1, open) ->
+    *    barrier(COMPUTE_WRITE -> HOST_READ).
+    *    hk_sync_host_flush() MUST NOT absorb the flush into elision-eligible
+    *    cs1; it must defer to cmd->sync.host_flush_kinds so stripping cs1
+    *    never drops the GPU->HOST flush. Also verify belt-and-suspenders
+    *    cs->has_host_flush rejection in hk_cs_is_pure_ts_qreset(). */
+   {
+      struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
+      T("alloc single-CB host_flush cb", cb != NULL);
+      cb->vk.base.device = &env.dev.vk;
+      list_inithead(&cb->control_streams);
+
+      struct hk_cs cs0, cs1;
+      init_cdm_cs(&cs0);
+      cs0.cmd = cb;
+      cs0.sync.kind = HK_SYNC_COMPUTE;
+      cs0.sync.seq = ++cb->sync.next_seq;
+      cs0.stats.cmds = 1;
+      cs0.timestamp.end.handle = ts_pool.handle;
+      cs0.timestamp.end.offset_B = 0; /* Q0 */
+      cb->sync.last[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] = &cs0;
+      cb->sync.last_any[HK_SYNC_CDM] = &cs0;
+      list_addtail(&cs0.node, &cb->control_streams);
+
+      init_stream_ts_qreset_cs(&cs1, cb, &ts_pool, 1, 1); /* disjoint Q1 */
+      cs1.sync.seq = ++cb->sync.next_seq;
+      cb->sync.last[util_logbase2(HK_SYNC_QRESET)][HK_SYNC_CDM] = &cs1;
+      cb->sync.last_any[HK_SYNC_CDM] = &cs1;
+      list_addtail(&cs1.node, &cb->control_streams);
+      cb->current_cs.cs = &cs1;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+
+      struct hk_cs *absorbed = hk_sync_host_flush(cb, &dep);
+      T("single-CB host flush not absorbed into ts_qreset stream",
+        absorbed == NULL);
+      T("single-CB host flush deferred in host_flush_kinds",
+        (cb->sync.host_flush_kinds & HK_SYNC_COMPUTE) != 0);
+      T("cs1 remains unflagged for has_host_flush", !cs1.has_host_flush);
+
+      /* Disjoint Q1 reset stream is still strippable while host_flush_kinds
+       * guarantees the GPU->HOST flush executes at submit end. */
+      bool mask[2] = {false, false};
+      unsigned reset_cnt = 0;
+      T("disjoint cs1 strippable with deferred host flush preserved",
+        hk_host_qreset_select_streams(&cb, 1, mask, 2, &reset_cnt, NULL) == 1 &&
+           !mask[0] && mask[1] && reset_cnt == 1);
+
+      /* Belt-and-suspenders: if a stream carries has_host_flush, never treat
+       * it as a pure ts_qreset stream or strip it. */
+      cs1.has_host_flush = true;
+      T("has_host_flush disqualifies hk_cs_is_pure_ts_qreset",
+        !hk_cs_is_pure_ts_qreset(&cs1));
+      T("has_host_flush blocks hk_host_qreset_select_streams",
+        hk_host_qreset_select_streams(&cb, 1, mask, 2, &reset_cnt, NULL) == 0 &&
+           !mask[1]);
+
+      util_dynarray_fini(&cs1.ts_qresets);
+      util_dynarray_fini(&cs1.query_access_ranges);
+      free(cb);
+   }
+
+   /* 10. Cross-CB GPU->HOST visibility flush after pure ts_qreset:
+    *     CB1 = [reset(Q0), barrier(COMPUTE_WRITE -> HOST_READ)].
+    *     hk_sync_host_flush() must defer into CB1->sync.host_flush_kinds so
+    *     hk_cmd_is_pure_ts_qreset(CB1) returns false and the whole-CB
+    *     empty-submit fast path never elides the host flush. */
+   {
+      struct hk_cmd_buffer *cb1 = calloc(1, sizeof(*cb1));
+      T("alloc cross-CB host_flush cb1", cb1 != NULL);
+      cb1->vk.base.device = &env.dev.vk;
+      list_inithead(&cb1->control_streams);
+
+      struct hk_cs cs_r;
+      init_stream_ts_qreset_cs(&cs_r, cb1, &ts_pool, 0, 1);
+      cs_r.sync.seq = ++cb1->sync.next_seq;
+      cb1->sync.last[util_logbase2(HK_SYNC_QRESET)][HK_SYNC_CDM] = &cs_r;
+      cb1->sync.last_any[HK_SYNC_CDM] = &cs_r;
+      list_addtail(&cs_r.node, &cb1->control_streams);
+      cb1->current_cs.cs = &cs_r;
+
+      T("cross-CB pure reset before host barrier",
+        hk_cmd_is_pure_ts_qreset(cb1));
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+
+      struct hk_cs *absorbed = hk_sync_host_flush(cb1, &dep);
+      T("cross-CB host flush not absorbed into sole ts_qreset stream",
+        absorbed == NULL);
+      T("cross-CB host flush recorded in host_flush_kinds",
+        (cb1->sync.host_flush_kinds & HK_SYNC_COMPUTE) != 0);
+      T("cross-CB with deferred host flush is NOT pure ts_qreset",
+        !hk_cmd_is_pure_ts_qreset(cb1));
+
+      /* Belt-and-suspenders: even if host_flush_kinds were 0, has_host_flush
+       * on the sole stream blocks hk_cmd_is_pure_ts_qreset(). */
+      cb1->sync.host_flush_kinds = 0;
+      cs_r.has_host_flush = true;
+      T("cross-CB sole stream with has_host_flush is NOT pure ts_qreset",
+        !hk_cmd_is_pure_ts_qreset(cb1));
+
+      util_dynarray_fini(&cs_r.ts_qresets);
+      util_dynarray_fini(&cs_r.query_access_ranges);
+      free(cb1);
+   }
+
+   /* 11. Host flush must also refuse absorption into an open host_qcopy
+    *     stream, and has_host_flush must disqualify hk_cs_is_pure_host_qcopy(). */
+   {
+      struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
+      T("alloc host_qcopy host_flush cb", cb != NULL);
+      cb->vk.base.device = &env.dev.vk;
+      list_inithead(&cb->control_streams);
+
+      struct hk_cs cs_hq;
+      init_cdm_cs(&cs_hq);
+      cs_hq.cmd = cb;
+      cs_hq.sync.kind = HK_SYNC_XFER;
+      cs_hq.sync.seq = ++cb->sync.next_seq;
+      cs_hq.query_access = true;
+      cs_hq.stats.cmds = 1;
+      cs_hq.stats.query_copy_dispatches = 1;
+      cs_hq.query_copy_alias_gen_valid = true;
+      cs_hq.query_copy_alias_gen = 7;
+      cs_hq.host_qcopies = UTIL_DYNARRAY_INIT;
+      struct hk_host_qcopy_op op = {
+         .pool_handle = ts_pool.handle,
+         .pool_offset = 0,
+         .pool_stride = 8,
+         .query_count = 1,
+      };
+      util_dynarray_append(&cs_hq.host_qcopies, op);
+      list_addtail(&cs_hq.node, &cb->control_streams);
+      cb->current_cs.cs = &cs_hq;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+
+      struct hk_cs *absorbed = hk_sync_host_flush(cb, &dep);
+      T("host flush not absorbed into host_qcopy stream", absorbed == NULL);
+      T("host flush deferred when open stream has host_qcopies",
+        (cb->sync.host_flush_kinds & HK_SYNC_COMPUTE) != 0);
+      T("pure host_qcopy before has_host_flush",
+        hk_cs_is_pure_host_qcopy(&cs_hq, 7));
+      cs_hq.has_host_flush = true;
+      T("has_host_flush disqualifies hk_cs_is_pure_host_qcopy",
+        !hk_cs_is_pure_host_qcopy(&cs_hq, 7));
+
+      util_dynarray_fini(&cs_hq.host_qcopies);
+      free(cb);
+   }
+
+   hk_gpu_waits_finish(&env.dev);
+   hk_query_stamps_finish(&env.dev);
+   query_test_env_fini(&env);
+}
+
+struct host_qreset_tsan_ctx {
+   struct hk_query_pool *pool;
+   uint64_t *slots;
+   uint32_t count;
+   uint32_t iterations;
+   uint32_t done;
+};
+
+static void *
+host_qreset_tsan_writer(void *arg)
+{
+   struct host_qreset_tsan_ctx *ctx = arg;
+   const struct hk_ts_query_reset reset = {
+      .pool = ctx->pool,
+      .first_query = 0,
+      .query_count = ctx->count,
+   };
+
+   for (uint32_t iter = 0; iter < ctx->iterations; ++iter) {
+      for (uint32_t q = 0; q < ctx->count; ++q) {
+         const uint64_t val = 0x100000ull + (uint64_t)iter * ctx->count + q;
+         __atomic_store_n(&ctx->slots[q], val, __ATOMIC_RELEASE);
+      }
+      hk_host_reset_timestamp_queries(&reset, 1);
+   }
+
+   __atomic_store_n(&ctx->done, 1, __ATOMIC_RELEASE);
+   return NULL;
+}
+
+static void
+check_host_qreset_concurrent_get_results(void)
+{
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17P);
+
+   alignas(8) uint64_t ts_slots[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(ts_slots); ++i)
+      ts_slots[i] = LIBAGX_QUERY_UNAVAILABLE;
+
+   struct hk_query_pool ts_pool;
+   memset(&ts_pool, 0, sizeof(ts_pool));
+   ts_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   ts_pool.vk.base.device = &env.dev.vk;
+   ts_pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   ts_pool.vk.query_count = ARRAY_SIZE(ts_slots);
+   ts_pool.query_start = 0;
+   ts_pool.query_stride = sizeof(uint64_t);
+   ts_pool.handle = 88;
+   ts_pool.bo_map = ts_slots;
+
+   struct host_qreset_tsan_ctx ctx = {
+      .pool = &ts_pool,
+      .slots = ts_slots,
+      .count = ARRAY_SIZE(ts_slots),
+      .iterations = 10000,
+      .done = 0,
+   };
+
+   pthread_t writer;
+   T("spawn host_qreset TSan writer",
+     pthread_create(&writer, NULL, host_qreset_tsan_writer, &ctx) == 0);
+
+   uint64_t out[16][2];
+   unsigned polls = 0;
+   while (!__atomic_load_n(&ctx.done, __ATOMIC_ACQUIRE) || polls < 64) {
+      const VkQueryResultFlags flags =
+         (polls & 1)
+            ? (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+            : (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_PARTIAL_BIT |
+               VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      VkResult vr = hk_GetQueryPoolResults(
+         hk_device_to_handle(&env.dev), hk_query_pool_to_handle(&ts_pool), 0,
+         ARRAY_SIZE(ts_slots), sizeof(out), out, sizeof(out[0]), flags);
+      T("concurrent hk_GetQueryPoolResults status ok",
+        vr == VK_SUCCESS || vr == VK_NOT_READY);
+      for (unsigned q = 0; q < ARRAY_SIZE(ts_slots); ++q) {
+         if (out[q][1] != 0) {
+            T("available timestamp result is never LIBAGX_QUERY_UNAVAILABLE",
+              out[q][0] != LIBAGX_QUERY_UNAVAILABLE);
+         }
+      }
+      polls++;
+   }
+
+   T("join host_qreset TSan writer", pthread_join(writer, NULL) == 0);
+   query_test_env_fini(&env);
+}
+#undef T
+
 static void
 check_host_qcopy_robust_index_unshatter(void)
 {
@@ -4455,6 +5268,8 @@ main(int argc, char **argv)
          check_victim_not_ready();
       } else if (strcmp(argv[1], "--check-host-qreset-elision") == 0) {
          check_host_qreset_elision();
+         check_host_qreset_stream_and_index();
+         check_host_qreset_concurrent_get_results();
       } else {
          fprintf(stderr, "unknown option: %s\n", argv[1]);
          return 2;
@@ -5020,6 +5835,8 @@ main(int argc, char **argv)
    check_copy_agx2_bounds();
    check_victim_not_ready();
    check_host_qreset_elision();
+   check_host_qreset_stream_and_index();
+   check_host_qreset_concurrent_get_results();
    check_pre_gfx_no_forward_wait();
    check_pre_gfx_rotated_order();
    check_host_qcopy();

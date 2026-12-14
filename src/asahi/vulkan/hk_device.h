@@ -198,6 +198,27 @@ struct hk_device {
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
+
+   /* Host-CPU timestamp query reset elision controls (HK_HOST_QRESET=0
+    * disables both leading-prefix CB elision and mid-submit stream stripping).
+    * Atomic diagnostic counters are updated only when host_qreset_stats is
+    * true. */
+   bool host_qreset_enabled;
+   bool host_qreset_stats;
+   struct {
+      uint64_t elided_cbs;
+      uint64_t elided_streams;
+      uint64_t elided_resets;
+      uint64_t elided_queries;
+      uint64_t fb_ext_wait;
+      uint64_t fb_wait_pending;
+      uint64_t fb_stamp;
+      uint64_t fb_gpu_access;
+      uint64_t fb_budget;
+      uint64_t fb_unavailable;
+      uint64_t fb_host_qcopy;
+      uint64_t fb_same_submit;
+   } host_qreset_counters;
    struct {
       /* VA-tagged caches (hk_va_tagged_caches()): the device enabled a
        * feature through which memory can get a second address, so the scope
@@ -488,6 +509,15 @@ struct hk_device {
       bool ready;
       bool oom;
       bool gpu_access_oom;
+      /* Set if any noted stamp had an offset not aligned to sizeof(uint64_t),
+       * disabling direct O(1) per-query hash lookups in host-reset checks. */
+      bool has_unaligned_stamp;
+      /* Small set of queues that currently have entries in pending[], used by
+       * hk_query_stamps_host_reset_conflict() to probe slot_index in O(1) per
+       * reset query instead of linearly scanning thousands of pending stamps. */
+      bool stamp_queues_overflow;
+      uint32_t stamp_queue_count;
+      struct hk_queue *stamp_queues[16];
       /* Atomic mirrors of pending / gpu_access element counts for lock-free
        * empty checks. */
       uint32_t pending_count;

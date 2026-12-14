@@ -1259,6 +1259,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->host_qcopy_enabled &&
       (debug_get_bool_option("HK_HOST_QCOPY_STATS", false) ||
        (dev->dev.debug & AGX_DBG_PERF) != 0);
+   const bool host_qreset_env = debug_get_bool_option("HK_HOST_QRESET", true);
+   dev->host_qreset_enabled =
+      hk_queue_host_qreset_supported(&dev->dev, host_qreset_env);
+   dev->host_qreset_stats =
+      dev->host_qreset_enabled &&
+      (debug_get_bool_option("HK_HOST_QRESET_STATS", false) ||
+       (dev->dev.debug & AGX_DBG_PERF) != 0);
    dev->ts_alias_pack_enabled =
       debug_get_bool_option("HK_TS_ALIAS_PACK", true) &&
       dev->host_qcopy_enabled &&
@@ -1620,6 +1627,47 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_cmd_pending_finish(dev);
    simple_mtx_destroy(&dev->cmd_pending_lock);
    hk_events_finish(dev);
+   if (dev->host_qreset_stats) {
+      const uint64_t elided_cbs =
+         p_atomic_read(&dev->host_qreset_counters.elided_cbs);
+      const uint64_t elided_streams =
+         p_atomic_read(&dev->host_qreset_counters.elided_streams);
+      const uint64_t elided_resets =
+         p_atomic_read(&dev->host_qreset_counters.elided_resets);
+      const uint64_t elided_queries =
+         p_atomic_read(&dev->host_qreset_counters.elided_queries);
+      const uint64_t fb_ext_wait =
+         p_atomic_read(&dev->host_qreset_counters.fb_ext_wait);
+      const uint64_t fb_wait_pending =
+         p_atomic_read(&dev->host_qreset_counters.fb_wait_pending);
+      const uint64_t fb_stamp =
+         p_atomic_read(&dev->host_qreset_counters.fb_stamp);
+      const uint64_t fb_gpu_access =
+         p_atomic_read(&dev->host_qreset_counters.fb_gpu_access);
+      const uint64_t fb_budget =
+         p_atomic_read(&dev->host_qreset_counters.fb_budget);
+      const uint64_t fb_unavailable =
+         p_atomic_read(&dev->host_qreset_counters.fb_unavailable);
+      const uint64_t fb_host_qcopy =
+         p_atomic_read(&dev->host_qreset_counters.fb_host_qcopy);
+      const uint64_t fb_same_submit =
+         p_atomic_read(&dev->host_qreset_counters.fb_same_submit);
+      if (elided_cbs || elided_streams || fb_ext_wait || fb_wait_pending ||
+          fb_stamp || fb_gpu_access || fb_budget || fb_unavailable ||
+          fb_host_qcopy || fb_same_submit) {
+         fprintf(stderr,
+                 "borealis: host_qreset stats: elided_cbs=%" PRIu64
+                 " elided_streams=%" PRIu64 " elided_resets=%" PRIu64
+                 " elided_queries=%" PRIu64 " fb_ext_wait=%" PRIu64
+                 " fb_wait_pending=%" PRIu64 " fb_stamp=%" PRIu64
+                 " fb_gpu_access=%" PRIu64 " fb_budget=%" PRIu64
+                 " fb_unavailable=%" PRIu64 " fb_host_qcopy=%" PRIu64
+                 " fb_same_submit=%" PRIu64 "\n",
+                 elided_cbs, elided_streams, elided_resets, elided_queries,
+                 fb_ext_wait, fb_wait_pending, fb_stamp, fb_gpu_access,
+                 fb_budget, fb_unavailable, fb_host_qcopy, fb_same_submit);
+      }
+   }
    hk_query_stamps_finish(dev);
    hk_device_finish_cmd_bos(dev);
    hk_device_finish_vdm_slabs(dev);
