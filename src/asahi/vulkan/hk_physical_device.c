@@ -419,6 +419,7 @@ hk_get_device_extensions(const struct agx_device *dev,
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
+      .NV_raw_access_chains = true,
       .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
    };
@@ -1103,6 +1104,9 @@ hk_get_device_features(
 
       /* VK_KHR_shader_constant_data */
       .shaderConstantData = true,
+
+      /* VK_NV_raw_access_chains */
+      .shaderRawAccessChains = true,
 
 #ifdef HK_USE_WSI_PLATFORM
       /* VK_EXT_present_timing */

@@ -1320,6 +1320,24 @@ enum gl_access_qualifier
     * when an access through it executes (never that speculation is safe).
     */
    ACCESS_BUFFER_BINDING_AGX = (1 << 26),
+
+   /**
+    * Indicates that bounds checking for a vector load or store may be
+    * performed for the entire vector element at once rather than per scalar
+    * component (e.g. SPV_NV_raw_access_chains RobustnessPerElementNV).  If any
+    * byte of the access is out of bounds, the entire load returns zero or the
+    * entire store is dropped.
+    */
+   ACCESS_ROBUST_PER_ELEMENT = (1 << 27),
+
+   /**
+    * Indicates that per-component bounds checking is explicitly required by
+    * the memory access itself (e.g. SPV_NV_raw_access_chains
+    * RobustnessPerComponentNV), even when device or pipeline buffer robustness
+    * is disabled.  Each out-of-bounds component read returns zero and each
+    * out-of-bounds component write is dropped.
+    */
+   ACCESS_ROBUST_PER_COMPONENT = (1 << 28),
 };
 
 enum gl_tess_spacing

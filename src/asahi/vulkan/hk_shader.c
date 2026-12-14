@@ -9009,7 +9009,9 @@ hk_nir_lower_bounded_ssbo_vector_stores(
           * fallback in the else branch. */
          unsigned g = 1;
          uint32_t span_B = it[i].count * it[i].elem_B;
-         if (it[i].parsed.valid &&
+         const bool robust_per_element =
+            (it[i].access & ACCESS_ROBUST_PER_ELEMENT) != 0;
+         if (!robust_per_element && it[i].parsed.valid &&
              !(it[i].access & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
             while (i + g < n && g < 16) {
                struct hk_vec_store_item *prev = &it[i + g - 1];
@@ -9061,28 +9063,30 @@ hk_nir_lower_bounded_ssbo_vector_stores(
                                 .align_offset = it[i].align_offset,
                                 .access = it[i].access);
             }
-            nir_push_else(&b, NULL);
-            {
-               unsigned opened = 0;
-               for (unsigned j = 0; j < it[i].count - 1; ++j) {
-                  nir_push_if(&b, hk_bounded_store_in_bounds(
-                                     &b, it[i].offset, it[i].bound,
-                                     (j + 1) * it[i].elem_B));
-                  opened++;
-                  nir_def *lane_off =
-                     j ? nir_iadd_imm(&b, it[i].offset, j * it[i].elem_B)
-                       : it[i].offset;
-                  nir_def *lane_addr =
-                     nir_iadd(&b, it[i].base, nir_u2u64(&b, lane_off));
-                  nir_store_global(
-                     &b, nir_channel(&b, it[i].store_val, j), lane_addr,
-                     .write_mask = 1, .align_mul = it[i].align_mul,
-                     .align_offset =
-                        (it[i].align_offset + j * it[i].elem_B) % it[i].align_mul,
-                     .access = it[i].access);
+            if (!robust_per_element) {
+               nir_push_else(&b, NULL);
+               {
+                  unsigned opened = 0;
+                  for (unsigned j = 0; j < it[i].count - 1; ++j) {
+                     nir_push_if(&b, hk_bounded_store_in_bounds(
+                                        &b, it[i].offset, it[i].bound,
+                                        (j + 1) * it[i].elem_B));
+                     opened++;
+                     nir_def *lane_off =
+                        j ? nir_iadd_imm(&b, it[i].offset, j * it[i].elem_B)
+                          : it[i].offset;
+                     nir_def *lane_addr =
+                        nir_iadd(&b, it[i].base, nir_u2u64(&b, lane_off));
+                     nir_store_global(
+                        &b, nir_channel(&b, it[i].store_val, j), lane_addr,
+                        .write_mask = 1, .align_mul = it[i].align_mul,
+                        .align_offset =
+                           (it[i].align_offset + j * it[i].elem_B) % it[i].align_mul,
+                        .access = it[i].access);
+                  }
+                  while (opened--)
+                     nir_pop_if(&b, NULL);
                }
-               while (opened--)
-                  nir_pop_if(&b, NULL);
             }
             nir_pop_if(&b, NULL);
 
@@ -9512,12 +9516,21 @@ lower_sparse_texel_buffer_residency(nir_builder *b, nir_instr *instr,
 }
 
 /* Whether lower_load_global_bounded() lowers this load: the hard-fault form
- * of a bounded load.
+ * of a bounded load, or a multi-component per-element robust load
+ * (SPV_NV_raw_access_chains RobustnessPerElementNV) which uses a single
+ * whole-element bounds check and zero-page address mux instead of per-component
+ * bounds_agx selects.
  */
 static bool
 takes_bounded_check(const nir_intrinsic_instr *intrin,
                     const struct global_load_lowering *state)
 {
+   if ((intrin->intrinsic == nir_intrinsic_load_global_bounded ||
+        intrin->intrinsic == nir_intrinsic_load_global_constant_bounded) &&
+       intrin->num_components >= 2 &&
+       (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT))
+      return true;
+
    return (intrin->intrinsic == nir_intrinsic_load_global_bounded &&
            !(state->soft_fault && state->storage_result_select)) ||
           (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
@@ -12221,6 +12234,72 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
    }
 }
 
+/* SPV_NV_raw_access_chains RobustnessPerComponentNV / RobustnessPerElementNV
+ * are per-operation robustness operands that must return zero on OOB reads
+ * and drop OOB writes even when device/pipeline buffer robustness is disabled.
+ * Upgrade effective buffer robustness for any buffer mode carrying such an
+ * access so descriptor lowering, explicit IO lowering, and bounded load/store
+ * passes enforce robustBufferAccess2-level bounds checks. */
+static struct vk_pipeline_robustness_state
+hk_effective_raw_access_robustness(const nir_shader *nir,
+                                   const struct vk_pipeline_robustness_state *rs)
+{
+   struct vk_pipeline_robustness_state eff = *rs;
+   const enum gl_access_qualifier raw_robust =
+      ACCESS_ROBUST_PER_ELEMENT | ACCESS_ROBUST_PER_COMPONENT;
+
+   nir_variable_mode robust_modes = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_has_access(intr) ||
+                !(nir_intrinsic_access(intr) & raw_robust))
+               continue;
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap: {
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (deref)
+                  robust_modes |= deref->modes;
+               break;
+            }
+            case nir_intrinsic_load_global_bounded:
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_store_global:
+               robust_modes |= nir_var_mem_ssbo;
+               break;
+            case nir_intrinsic_load_global_constant_bounded:
+            case nir_intrinsic_load_global_constant:
+               robust_modes |= nir_var_mem_ubo;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   if ((robust_modes & nir_var_mem_ssbo) &&
+       eff.storage_buffers !=
+          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT) {
+      eff.storage_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+   }
+   if ((robust_modes & nir_var_mem_ubo) &&
+       eff.uniform_buffers !=
+          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT) {
+      eff.uniform_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+   }
+   return eff;
+}
+
 /* Finish what hk_lower_nir_ex() left for deferred sparse-buffer guards:
  * insert the guards when lower_sparse, make global and storage-buffer I/O
  * explicit, then optimize and bound it as hk_lower_nir_ex() would have. */
@@ -12231,6 +12310,9 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
 {
    if (HK_PERF(dev, NOROBUST))
       rs = &vk_robustness_disabled;
+   const struct vk_pipeline_robustness_state effective_rs =
+      hk_effective_raw_access_robustness(nir, rs);
+   rs = &effective_rs;
 
    const nir_address_format ssbo_addr_format =
       hk_buffer_addr_format(rs->storage_buffers,
@@ -12753,6 +12835,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (HK_PERF(dev, NOROBUST)) {
       rs = &vk_robustness_disabled;
    }
+   const struct vk_pipeline_robustness_state effective_rs =
+      hk_effective_raw_access_robustness(nir, rs);
+   rs = &effective_rs;
 
    /* Turn Vulkan Memory Model make-visible/available barriers into
     * ACCESS_COHERENT while derefs are intact and BEFORE nir_opt_access() can

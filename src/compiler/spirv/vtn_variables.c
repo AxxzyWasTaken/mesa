@@ -82,6 +82,30 @@ access_align_cb(struct vtn_builder *b, struct vtn_value *val, int member,
       aa->access |= ACCESS_NON_UNIFORM;
       break;
 
+   case SpvDecorationNonReadable:
+      aa->access |= ACCESS_NON_READABLE;
+      break;
+
+   case SpvDecorationNonWritable:
+      aa->access |= ACCESS_NON_WRITEABLE;
+      break;
+
+   case SpvDecorationCoherent:
+      aa->access |= ACCESS_COHERENT;
+      break;
+
+   case SpvDecorationVolatile:
+      aa->access |= ACCESS_VOLATILE;
+      break;
+
+   case SpvDecorationRestrict:
+      aa->access |= ACCESS_RESTRICT;
+      break;
+
+   case SpvDecorationAliased:
+      aa->access &= ~ACCESS_RESTRICT;
+      break;
+
    default:
       break;
    }
@@ -2981,6 +3005,116 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       struct vtn_pointer *ptr = vtn_pointer_dereference(b, base, chain);
       ptr->type = ptr_type;
       ptr->access |= access;
+      vtn_push_pointer(b, w[2], ptr);
+      break;
+   }
+
+   case SpvOpRawAccessChainNV: {
+      vtn_fail_if(count < 7 || count > 8,
+                  "OpRawAccessChainNV expects 7 or 8 words, got %u", count);
+
+      struct vtn_type *ptr_type = vtn_get_type(b, w[1]);
+      vtn_fail_if(ptr_type->base_type != vtn_base_type_pointer ||
+                  !ptr_type->pointed || !ptr_type->pointed->type,
+                  "OpRawAccessChainNV Result Type must be a typed OpTypePointer");
+
+      struct vtn_value *base_val = vtn_pointer_value(b, w[3]);
+      struct vtn_pointer *base = vtn_value_to_pointer(b, base_val);
+      vtn_fail_if(ptr_type->storage_class != base->type->storage_class,
+                  "OpRawAccessChainNV Result Type storage class must match Base");
+      vtn_fail_if(ptr_type->storage_class != SpvStorageClassStorageBuffer &&
+                  ptr_type->storage_class != SpvStorageClassUniform &&
+                  ptr_type->storage_class != SpvStorageClassPhysicalStorageBuffer,
+                  "OpRawAccessChainNV Base must have StorageBuffer, Uniform, "
+                  "or PhysicalStorageBuffer storage class");
+      vtn_fail_if(ptr_type->storage_class == SpvStorageClassUniform &&
+                  base->mode != vtn_variable_mode_ssbo,
+                  "OpRawAccessChainNV Uniform Base must point to a BufferBlock");
+      vtn_fail_if(glsl_type_is_struct_or_ifc(ptr_type->pointed->type) ||
+                  glsl_type_is_array(ptr_type->pointed->type) ||
+                  glsl_type_is_matrix(ptr_type->pointed->type),
+                  "OpRawAccessChainNV Result Type pointee must not be a "
+                  "struct, array, or matrix");
+      vtn_fail_if(!base->deref && vtn_type_is_block_array(b, base->type->pointed),
+                  "OpRawAccessChainNV Base must not be an unindexed block array");
+
+      const uint64_t stride = vtn_constant_uint(b, w[4]);
+
+      struct vtn_value *index_val = vtn_untyped_value(b, w[5]);
+      struct vtn_value *offset_val = vtn_untyped_value(b, w[6]);
+      nir_def *index = vtn_get_nir_ssa(b, w[5]);
+      nir_def *offset = vtn_get_nir_ssa(b, w[6]);
+      vtn_fail_if(index->num_components != 1 || index->bit_size != 32,
+                  "OpRawAccessChainNV Element index must be a 32-bit scalar integer");
+      vtn_fail_if(offset->num_components != 1 || offset->bit_size != 32,
+                  "OpRawAccessChainNV Byte offset must be a 32-bit scalar integer");
+
+      const SpvRawAccessChainOperandsMask operands =
+         count > 7 ? (SpvRawAccessChainOperandsMask)w[7]
+                   : SpvRawAccessChainOperandsMaskNone;
+      const bool per_component =
+         (operands & SpvRawAccessChainOperandsRobustnessPerComponentNVMask) != 0;
+      const bool per_element =
+         (operands & SpvRawAccessChainOperandsRobustnessPerElementNVMask) != 0;
+      vtn_fail_if(per_component && per_element,
+                  "OpRawAccessChainNV cannot specify both "
+                  "RobustnessPerComponentNV and RobustnessPerElementNV");
+      vtn_fail_if((per_component || per_element) &&
+                  ptr_type->storage_class == SpvStorageClassPhysicalStorageBuffer,
+                  "OpRawAccessChainNV robustness operands are invalid on "
+                  "PhysicalStorageBuffer");
+      vtn_fail_if(per_element && stride == 0,
+                  "OpRawAccessChainNV RobustnessPerElementNV requires non-zero Stride");
+
+      enum gl_access_qualifier access = base->access;
+      if (vtn_value_is_non_uniform(b, base_val) ||
+          vtn_value_is_non_uniform(b, index_val) ||
+          vtn_value_is_non_uniform(b, offset_val))
+         access |= ACCESS_NON_UNIFORM;
+      if (base->mode == vtn_variable_mode_ssbo &&
+          b->options->workarounds.force_ssbo_non_uniform)
+         access |= ACCESS_NON_UNIFORM;
+      if (per_element)
+         access |= ACCESS_ROBUST_PER_ELEMENT;
+      else if (per_component)
+         access |= ACCESS_ROBUST_PER_COMPONENT;
+
+      nir_deref_instr *tail = vtn_pointer_to_deref(b, base);
+      const unsigned ptr_bit_size = tail->def.bit_size;
+
+      /* Index and Offset are unsigned 32-bit values per SPV_NV_raw_access_chains;
+       * zero-extend to the pointer bit size so 64-bit PhysicalStorageBuffer
+       * derefs never sign-extend them during explicit IO lowering. */
+      nir_def *off = nir_u2uN(&b->nb, offset, ptr_bit_size);
+      if (stride > 0) {
+         nir_def *idx = nir_u2uN(&b->nb, index, ptr_bit_size);
+         if (stride <= UINT32_MAX) {
+            tail = nir_build_deref_cast(&b->nb, &tail->def, tail->modes,
+                                        glsl_uint8_t_type(), (uint32_t)stride);
+            tail = nir_build_deref_ptr_as_array(&b->nb, tail, idx);
+         } else {
+            off = nir_iadd(&b->nb, nir_imul_imm(&b->nb, idx, stride), off);
+         }
+      }
+
+      if (!nir_def_is_const(off) ||
+          nir_src_as_uint(nir_src_for_ssa(off)) != 0) {
+         tail = nir_build_deref_cast(&b->nb, &tail->def, tail->modes,
+                                     glsl_uint8_t_type(), 1);
+         tail = nir_build_deref_ptr_as_array(&b->nb, tail, off);
+      }
+
+      tail = nir_build_deref_cast(&b->nb, &tail->def, tail->modes,
+                                  vtn_type_get_nir_type(b, ptr_type->pointed,
+                                                        base->mode),
+                                  0);
+
+      struct vtn_pointer *ptr = vtn_zalloc(b, struct vtn_pointer);
+      ptr->type = ptr_type;
+      ptr->mode = base->mode;
+      ptr->var = base->var;
+      ptr->deref = tail;
+      ptr->access = access;
       vtn_push_pointer(b, w[2], ptr);
       break;
    }

@@ -143,6 +143,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .PerViewAttributesNV = true,
    .PhysicalStorageBufferAddresses = true,
    .QuadControlKHR = true,
+   .RawAccessChainsNV = true,
    .RayCullMaskKHR = true,
    .RayQueryKHR = true,
    .RayQueryPositionFetchKHR = true,
@@ -5952,10 +5953,22 @@ vtn_handle_select(struct vtn_builder *b, SpvOp opcode,
       vtn_fail("Result type of OpSelect must be a scalar, composite, or pointer");
    }
 
-   vtn_push_ssa_value(b, w[2],
+   struct vtn_value *res = vtn_push_ssa_value(b, w[2],
       vtn_nir_select(b, vtn_ssa_value(b, w[3]),
                         vtn_ssa_value(b, w[4]),
                         vtn_ssa_value(b, w[5])));
+
+   if (res->value_type == vtn_value_type_pointer) {
+      const enum gl_access_qualifier preserve_mask =
+         ACCESS_NON_UNIFORM | ACCESS_ROBUST_PER_ELEMENT |
+         ACCESS_ROBUST_PER_COMPONENT;
+      enum gl_access_qualifier access = 0;
+      if (obj1_val->value_type == vtn_value_type_pointer)
+         access |= obj1_val->pointer->access & preserve_mask;
+      if (obj2_val->value_type == vtn_value_type_pointer)
+         access |= obj2_val->pointer->access & preserve_mask;
+      res->pointer->access |= access;
+   }
 }
 
 static void
@@ -6607,6 +6620,7 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpPtrAccessChain:
    case SpvOpInBoundsAccessChain:
    case SpvOpInBoundsPtrAccessChain:
+   case SpvOpRawAccessChainNV:
    case SpvOpArrayLength:
    case SpvOpConvertPtrToU:
    case SpvOpConvertUToPtr:
