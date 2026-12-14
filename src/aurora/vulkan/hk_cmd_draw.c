@@ -3888,22 +3888,75 @@ hk_merge_render_iview(struct hk_rendering_state *render,
    }
 }
 
+static inline bool
+hk_layout_allows_shader_read(VkImageLayout layout, VkImageAspectFlags aspects)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      return false;
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+      return aspects != VK_IMAGE_ASPECT_DEPTH_BIT;
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+      return aspects != VK_IMAGE_ASPECT_STENCIL_BIT;
+   default:
+      return true;
+   }
+}
+
 static inline void
 hk_note_render_footprint(struct hk_cmd_buffer *cmd,
-                         const struct hk_image_view *view, VkRect2D area,
-                         uint32_t layers, bool preserve_layers,
-                         bool preserve_load)
+                         const struct hk_image_view *view,
+                         VkImageLayout layout, VkRect2D area, uint32_t layers,
+                         bool preserve_layers, bool preserve_load)
 {
    if (!view)
       return;
 
    const struct vk_image *image = view->vk.image;
+   const struct hk_image *hk_img = container_of(image, struct hk_image, vk);
    const uint32_t level = view->vk.base_mip_level;
    const uint32_t first_layer = view->vk.base_array_layer;
-   hk_sync_pass_footprint(cmd, image, level, first_layer, first_layer + layers,
-                          u_minify(image->extent.width, level),
-                          u_minify(image->extent.height, level), area,
-                          preserve_layers, preserve_load);
+   const VkImageCreateFlags sparse_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   bool va_exact = !hk_img->swapchain_memory && !hk_img->ax03 &&
+                   !hk_img->disjoint && !image->external_handle_types &&
+                   image->tiling != VK_IMAGE_TILING_LINEAR &&
+                   image->image_type == VK_IMAGE_TYPE_2D &&
+                   !(image->create_flags & sparse_flags) &&
+                   hk_img->plane_count > 0;
+   uint64_t lo = UINT64_MAX, hi = 0;
+   if (va_exact) {
+      for (unsigned p = 0; p < hk_img->plane_count; ++p) {
+         const struct hk_image_plane *plane = &hk_img->planes[p];
+         if (plane->va || plane->ax03.enabled || !plane->addr ||
+             !plane->layout.size_B ||
+             plane->addr + plane->layout.size_B <= plane->addr) {
+            va_exact = false;
+            break;
+         }
+         lo = MIN2(lo, plane->addr);
+         hi = MAX2(hi, plane->addr + plane->layout.size_B);
+      }
+      if (hi <= lo)
+         va_exact = false;
+   }
+   const VkImageUsageFlags shader_read_usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   const bool aliased = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+   const bool war_eligible =
+      aliased || (image->usage & shader_read_usage) != 0;
+   hk_sync_pass_footprint_va_layout(
+      cmd, image, level, first_layer, first_layer + layers,
+      u_minify(image->extent.width, level),
+      u_minify(image->extent.height, level), area, preserve_layers,
+      preserve_load, va_exact, war_eligible,
+      aliased || hk_layout_allows_shader_read(layout, image->aspects),
+      va_exact ? lo : 0, va_exact ? hi : 0);
 }
 
 static void
@@ -7327,10 +7380,11 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             render->cr.color_compressed_mask |= BITFIELD_BIT(i);
       }
       hk_merge_render_iview(render, att->iview, false);
-      hk_note_render_footprint(cmd, att->iview, render->area, footprint_layers,
-                               preserve_layers,
+      hk_note_render_footprint(cmd, att->iview, att->layout, render->area,
+                               footprint_layers, preserve_layers,
                                att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
-      hk_note_render_footprint(cmd, att->resolve_iview, render->area,
+      hk_note_render_footprint(cmd, att->resolve_iview,
+                               VK_IMAGE_LAYOUT_GENERAL, render->area,
                                footprint_layers, preserve_layers, false);
    }
 
@@ -7358,12 +7412,14 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
 
    const struct hk_attachment *depth = &render->depth_att;
    const struct hk_attachment *stencil = &render->stencil_att;
-   hk_note_render_footprint(cmd, depth->iview, render->area, footprint_layers,
-                            preserve_layers,
+   hk_note_render_footprint(cmd, depth->iview, depth->layout, render->area,
+                            footprint_layers, preserve_layers,
                             depth->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
-   hk_note_render_footprint(cmd, stencil->iview, render->area, footprint_layers,
-                            preserve_layers,
+   hk_note_render_footprint(cmd, stencil->iview, stencil->layout, render->area,
+                            footprint_layers, preserve_layers,
                             stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+   if (depth->resolve_iview || stencil->resolve_iview)
+      hk_sync_pass_footprint_inexact(cmd);
    hk_sync_pass_footprints_done(cmd);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */

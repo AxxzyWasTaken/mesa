@@ -462,7 +462,12 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
 {
    if (!vk_img || !set->layout || binding >= set->layout->binding_count)
       return;
-   if (!(set->layout->binding[binding].stage_flags & VK_SHADER_STAGE_VERTEX_BIT))
+   const VkShaderStageFlags stages = set->layout->binding[binding].stage_flags;
+   const bool vs = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
+                   !set->layout->has_uab_vs_images;
+   const bool gfx = (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
+                    !set->layout->has_uab_gfx_images;
+   if (!vs && !gfx)
       return;
    const struct hk_image *image = container_of(vk_img, struct hk_image, vk);
    const VkImageCreateFlags unsafe_flags =
@@ -473,12 +478,20 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
        vk_img->tiling != VK_IMAGE_TILING_OPTIMAL || image->swapchain_memory ||
        image->ax03 || image->plane_count == 0 ||
        image->plane_count > ARRAY_SIZE(image->planes)) {
-      __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (vs)
+         __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (gfx)
+         __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
       return;
    }
    const bool is_alias = (vk_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
    uint64_t alias_gen = 0;
    if (is_alias) {
+      /* Graphics read blooms do not follow image VA aliases. */
+      if (gfx)
+         __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
+      if (!vs)
+         return;
       const struct hk_device *dev =
          vk_img->base.device
             ? container_of(vk_img->base.device, struct hk_device, vk)
@@ -492,24 +505,34 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
       alias_gen = __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
    }
    if (__atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
-      __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (vs)
+         __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (gfx)
+         __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
       return;
    }
    uint64_t bloom = 0;
    for (uint8_t p = 0; p < image->plane_count; ++p) {
       if (!image->planes[p].addr) {
-         __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+         if (vs)
+            __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+         if (gfx)
+            __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
          return;
       }
       bloom |= hk_sync_image_bloom(image->planes[p].addr);
    }
-   if (is_alias) {
+   if (vs && is_alias) {
       hk_descriptor_set_merge_vs_img_alias(&set->vs_img_alias_state,
                                            &set->vs_img_unsafe,
                                            hk_vs_img_alias_encode(alias_gen));
    }
-   if (bloom)
-      __atomic_fetch_or(&set->vs_img_bloom, bloom, __ATOMIC_RELAXED);
+   if (bloom) {
+      if (vs)
+         __atomic_fetch_or(&set->vs_img_bloom, bloom, __ATOMIC_RELAXED);
+      if (gfx && !is_alias)
+         __atomic_fetch_or(&set->gfx_img_bloom, bloom, __ATOMIC_RELAXED);
+   }
 }
 
 /* hk_descriptor_set_note_vs_image() for each image an array write names. */
@@ -520,8 +543,14 @@ hk_descriptor_set_note_vs_image_infos(struct hk_descriptor_set *set,
                                       VkDescriptorType descriptor_type)
 {
    if (!data || !set->layout || binding >= set->layout->binding_count ||
-       descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
-       !(set->layout->binding[binding].stage_flags & VK_SHADER_STAGE_VERTEX_BIT))
+       descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER)
+      return;
+   const VkShaderStageFlags stages = set->layout->binding[binding].stage_flags;
+   const bool need_vs = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
+                        !set->layout->has_uab_vs_images;
+   const bool need_gfx = (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
+                         !set->layout->has_uab_gfx_images;
+   if (!need_vs && !need_gfx)
       return;
 
    for (uint32_t i = 0; i < count; ++i) {
@@ -1577,11 +1606,12 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
        binding >= set->layout->binding_count)
       return;
 
-   /* A texel buffer read by the vertex stage has no image to narrow by. */
+   /* A texel buffer read by a graphics stage has no image to narrow by. */
    if (data) {
-      const bool vs_binding =
-         (set->layout->binding[binding].stage_flags &
-          VK_SHADER_STAGE_VERTEX_BIT) != 0;
+      const VkShaderStageFlags stages =
+         set->layout->binding[binding].stage_flags;
+      const bool vs_binding = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0;
+      const bool gfx_binding = (stages & VK_SHADER_STAGE_ALL_GRAPHICS) != 0;
       for (uint32_t i = 0; i < count; ++i) {
          const VkBufferView bv =
             *(const VkBufferView *)((const uint8_t *)data + i * data_stride);
@@ -1589,6 +1619,8 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
             continue;
          if (vs_binding)
             __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+         if (gfx_binding)
+            __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
          VK_FROM_HANDLE(hk_buffer_view, view, bv);
          hk_descriptor_set_note_alias_fd_buffer_view(set, view);
       }
@@ -1830,6 +1862,19 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                   (struct hk_device *)dst->base.device);
             }
          }
+         if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) &&
+             hk_descriptor_type_is_image(dst_binding_layout->type)) {
+            if (src->layout->has_uab_gfx_images ||
+                !(src_binding_layout->stage_flags &
+                  VK_SHADER_STAGE_ALL_GRAPHICS) ||
+                __atomic_load_n(&src->gfx_img_unsafe, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&dst->gfx_img_unsafe, true, __ATOMIC_RELAXED);
+            } else {
+               uint64_t b = __atomic_load_n(&src->gfx_img_bloom, __ATOMIC_RELAXED);
+               if (b)
+                  __atomic_fetch_or(&dst->gfx_img_bloom, b, __ATOMIC_RELAXED);
+            }
+         }
 
          if (last_dst != NULL && last_dst != dst)
             hk_desc_publish_batch_bump(&batch, last_dst);
@@ -1997,8 +2042,10 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
              sizeof(push_set->layout_hash)) != 0;
    if (hash_changed) {
       push_set->vs_img_bloom = 0;
+      push_set->gfx_img_bloom = 0;
       push_set->vs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
       push_set->vs_img_unsafe = false;
+      push_set->gfx_img_unsafe = false;
       push_set->has_alias_fd = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
@@ -2029,8 +2076,10 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .size = sizeof(push_set->data),
       .mapped_ptr = push_set->data,
       .vs_img_bloom = push_set->vs_img_bloom,
+      .gfx_img_bloom = push_set->gfx_img_bloom,
       .vs_img_alias_state = push_set->vs_img_alias_state,
       .vs_img_unsafe = push_set->vs_img_unsafe,
+      .gfx_img_unsafe = push_set->gfx_img_unsafe,
       .has_alias_fd = push_set->has_alias_fd,
    };
    return true;
@@ -2177,7 +2226,9 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
    }
 
    push_set->vs_img_bloom |= set.vs_img_bloom;
+   push_set->gfx_img_bloom |= set.gfx_img_bloom;
    push_set->vs_img_unsafe |= set.vs_img_unsafe;
+   push_set->gfx_img_unsafe |= set.gfx_img_unsafe;
    push_set->has_alias_fd |= set.has_alias_fd;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
                                         &push_set->vs_img_unsafe,
@@ -2842,7 +2893,9 @@ hk_push_descriptor_set_update_template(
    if (track_whole && memcmp(prev, push_set->data, push_set->size) != 0)
       push_set->data_dirty = true;
    push_set->vs_img_bloom |= tmp_set.vs_img_bloom;
+   push_set->gfx_img_bloom |= tmp_set.gfx_img_bloom;
    push_set->vs_img_unsafe |= tmp_set.vs_img_unsafe;
+   push_set->gfx_img_unsafe |= tmp_set.gfx_img_unsafe;
    push_set->has_alias_fd |= tmp_set.has_alias_fd;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
                                         &push_set->vs_img_unsafe,

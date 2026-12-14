@@ -186,15 +186,19 @@ struct hk_descriptor_set {
    /* mapped_ptr is in a CPU-cached pool BO (hk_descriptor_pool::cpu_cached). */
    bool cpu_cached;
 
-   /* Exact-image bloom filter for vertex-visible image descriptors written
-    * into this set (monotonic OR of hk_sync_image_bloom(plane->addr)).
+   /* Exact-image bloom filters for vertex-visible and graphics-visible image
+    * descriptors written into this set (monotonic OR of
+    * hk_sync_image_bloom(plane->addr)).
     * vs_img_alias_state atomically packs (used, image_va_alias_gen) using
     * HK_VS_IMG_ALIAS_NONE / (gen + 1) / HK_VS_IMG_ALIAS_UNSAFE.
-    * vs_img_unsafe is set if any such descriptor is a texel buffer or an
-    * image that may alias, is linear/external/sparse, or uses swapchain memory. */
+    * The *_unsafe flag is set if any such descriptor is a texel buffer or an
+    * image that may alias, is linear/external/sparse, or uses swapchain
+    * memory; graphics-visible ALIAS_BIT images always set gfx_img_unsafe. */
    uint64_t vs_img_bloom;
+   uint64_t gfx_img_bloom;
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
+   bool gfx_img_unsafe;
    /* True if the pool or layout permits update-after-bind / update-while-pending. */
    bool update_after_bind;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
@@ -239,8 +243,10 @@ struct hk_push_descriptor_set {
    /* True whenever push_set->data or layout size changed since last upload. */
    bool data_dirty;
    uint64_t vs_img_bloom;
+   uint64_t gfx_img_bloom;
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
+   bool gfx_img_unsafe;
    bool has_alias_fd;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };
