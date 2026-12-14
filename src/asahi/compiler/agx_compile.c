@@ -20309,6 +20309,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          bool compute_split_remat,
                          enum agx_m5_sample_sched_mode sample_sched_mode,
                          unsigned m5_hoist_window,
+                         unsigned m5_hoist_ra_cap,
                          unsigned *hoist_max_dist_out)
 {
    if (did_select_shifted_half)
@@ -20334,6 +20335,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    ctx->compute_split_remat = compute_split_remat;
    ctx->sample_sched_mode = sample_sched_mode;
    ctx->m5_hoist_window = m5_hoist_window;
+   ctx->m5_hoist_ra_cap = m5_hoist_ra_cap;
    ctx->nir = nir;
    ctx->ra_budget_cut = ra_budget_cut;
    ctx->sampled_cap_level = sampled_cap_level;
@@ -20861,7 +20863,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             next_level, opt_select_shifted_half,
             did_select_shifted_half, occupancy_remat_cap,
             compute_split_remat, sample_sched_mode, m5_hoist_window,
-            hoist_max_dist_out);
+            m5_hoist_ra_cap, hoist_max_dist_out);
       }
 
       /* Spilling only targets total demand; pinned values can still leave the
@@ -20879,7 +20881,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             ra_budget_cut ? ra_budget_cut * 2 : 16,
             sampled_cap_level, opt_select_shifted_half,
             did_select_shifted_half, 0, compute_split_remat,
-            sample_sched_mode, m5_hoist_window, hoist_max_dist_out);
+            sample_sched_mode, m5_hoist_window, m5_hoist_ra_cap,
+            hoist_max_dist_out);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
                       __LINE__);
@@ -20902,7 +20905,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          next_level, opt_select_shifted_half,
          did_select_shifted_half, occupancy_remat_cap,
          compute_split_remat, sample_sched_mode, m5_hoist_window,
-         hoist_max_dist_out);
+         m5_hoist_ra_cap, hoist_max_dist_out);
    }
 
    /* Apple's G17P compiler publishes a 16-byte scratch footprint for compute,
@@ -21003,7 +21006,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                next_level, opt_select_shifted_half,
                did_select_shifted_half, occupancy_remat_cap,
                compute_split_remat, sample_sched_mode, m5_hoist_window,
-               hoist_max_dist_out);
+               m5_hoist_ra_cap, hoist_max_dist_out);
          }
          agx_set_refusal(ctx, "AGX3 scratch frame exceeds target limit",
                          __LINE__);
@@ -25702,7 +25705,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       return agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
          opt_select_shifted_half, did_select_shifted_half, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL);
+         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, NULL);
    }
 
    const struct agx_shader_info initial_out = *out;
@@ -25715,7 +25718,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    bool compiled = agx_compile_function_nir(
       nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
       opt_select_shifted_half, did_select_shifted_half, 0, false,
-      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, &hoist_max_dist);
+      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, 0, &hoist_max_dist);
    const bool try_unhoisted =
       agx_needs_unhoisted_trial(hoist_window, compiled, hoist_max_dist);
 
@@ -25772,7 +25775,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       ok = ok && agx_compile_function_nir(
          nir, impl, &trial_key, &trial, &info, &offset, 0,
          AGX_SAMPLED_CAP_DENSE, opt_select_shifted_half, &shifted, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL);
+         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, NULL);
       bool take_unhoist = ok && !compiled;
       if (ok && compiled) {
          if (check_compute_hoist) {
@@ -25853,22 +25856,33 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    /* On M5 and G18G vertex shaders, hoisting loads across the full
     * 64-instruction window can extend live ranges just enough to cross an
-    * occupancy cliff. Rather than disabling VS hoisting altogether, step down a
-    * window-capped retry ladder (window / 2, window / 4) and keep the widest
-    * window that strictly improves occupancy or reduces spills. */
+    * occupancy cliff. After trying narrower windows, give spill-free
+    * programs one full-window trial constrained by register demand. */
    if (hoist_window == AGX_HOIST_WINDOW && compiled && (m5_main || g18g_main) &&
        nir->info.stage == MESA_SHADER_VERTEX &&
        (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
            max_threads_hoist ||
         agx_spill_ops(&out->stats) > 0)) {
+      const unsigned base_hoist_max_dist = hoist_max_dist;
       static const unsigned vs_ladder[] = {
          AGX_HOIST_WINDOW / 2,
          AGX_HOIST_WINDOW / 4,
+         AGX_HOIST_WINDOW,
       };
       for (unsigned li = 0; li < ARRAY_SIZE(vs_ladder); ++li) {
          const unsigned w = vs_ladder[li];
-         if (hoist_max_dist <= w)
+         const bool capped = w == AGX_HOIST_WINDOW;
+         const unsigned cur_threads =
+            agx_occupancy_for_register_count(out->nr_gprs).max_threads;
+         if (capped) {
+            if (!base_hoist_max_dist || agx_spill_ops(&out->stats) > 0 ||
+                agx_effective_scratch_B(out) > 0 ||
+                cur_threads >= max_threads_hoist ||
+                out->stats.instrs > AGX_MAX_TRIAL_INSTRS)
+               continue;
+         } else if (hoist_max_dist <= w) {
             continue;
+         }
 
          struct util_dynarray trial = {0};
          bool ok = true;
@@ -25888,20 +25902,40 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          ok = ok && agx_compile_function_nir(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, opt_select_shifted_half, &shifted, 0, false,
-            AGX_M5_SAMPLE_SCHED_DEFAULT, w, &trial_max_dist);
+            AGX_M5_SAMPLE_SCHED_DEFAULT, w, capped ? AGX_HOIST_RA_CAP_TIER : 0,
+            &trial_max_dist);
          bool take_trial = false;
          if (ok) {
-            const unsigned cur_threads =
-               agx_occupancy_for_register_count(out->nr_gprs).max_threads;
             const unsigned trial_threads =
                agx_occupancy_for_register_count(info.nr_gprs).max_threads;
             const unsigned cur_spills = agx_spill_ops(&out->stats);
             const unsigned trial_spills = agx_spill_ops(&info.stats);
-            take_trial =
-               (trial_threads > cur_threads ||
-                (trial_threads == cur_threads && trial_spills < cur_spills)) &&
-               info.stats.carriers <= out->stats.carriers &&
-               info.stats.cf_drains <= out->stats.cf_drains;
+            if (capped) {
+               const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
+               const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+               const unsigned staging_slack =
+                  MAX2(8u, out->stats.staging_copies / 8);
+               take_trial =
+                  trial_threads > cur_threads &&
+                  trial_spills == 0 && agx_effective_scratch_B(&info) == 0 &&
+                  info.device_loads <= out->device_loads &&
+                  info.shared_loads <= out->shared_loads &&
+                  info.stats.texture_operations == out->stats.texture_operations &&
+                  info.stats.carriers <= out->stats.carriers &&
+                  info.stats.cf_drains <= out->stats.cf_drains &&
+                  info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+                  info.stats.instrs <= out->stats.instrs + air_slack &&
+                  info.stats.native <= out->stats.native + native_slack &&
+                  info.stats.staging_copies <=
+                     out->stats.staging_copies + staging_slack &&
+                  trial_max_dist > 0;
+            } else {
+               take_trial =
+                  (trial_threads > cur_threads ||
+                   (trial_threads == cur_threads && trial_spills < cur_spills)) &&
+                  info.stats.carriers <= out->stats.carriers &&
+                  info.stats.cf_drains <= out->stats.cf_drains;
+            }
          }
          if (take_trial) {
             util_dynarray_fini(binary);
@@ -26017,7 +26051,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          ok = ok && agx_compile_function_nir(
             cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_TIGHT, opt_select_shifted_half, &shifted, 0, false,
-            selected_sched_mode, hoist_window, NULL);
+            selected_sched_mode, hoist_window, 0, NULL);
 
          /* If a spilling NIR pressure pass reduced spills but spilled down to
           * the full 192-half file instead of staying at the baseline's 184-half
@@ -26042,7 +26076,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             cut_ok = cut_ok && agx_compile_function_nir(
                cand_nir, cand_impl, &cut_key, &cut_trial, &cut_info,
                &cut_offset, 8, AGX_SAMPLED_CAP_TIGHT, opt_select_shifted_half,
-               &cut_shifted, 0, false, selected_sched_mode, hoist_window, NULL);
+               &cut_shifted, 0, false, selected_sched_mode, hoist_window, 0,
+               NULL);
             if (cut_ok && cut_info.nr_gprs <= 184) {
                util_dynarray_fini(&trial);
                trial = cut_trial;
@@ -26279,7 +26314,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             opt_select_shifted_half, &shifted, target, split_remat,
             trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
                                      : selected_sched_mode,
-            trial_hoist_window, &trial_hoist_dist);
+            trial_hoist_window, 0, &trial_hoist_dist);
          skip_unhoisted[i] =
             !agx_needs_unhoisted_trial(trial_hoist_window, ok, trial_hoist_dist);
 

@@ -5567,7 +5567,47 @@ agx_hoist_loads(agx_context *ctx)
    BITSET_WORD *consumed_in_block =
       (agx3b && ctx->alloc) ? BITSET_CALLOC(ctx->alloc) : NULL;
 
+   const bool use_ra_cap = ctx->m5_hoist_ra_cap != 0 && agx3;
+   void *memctx = NULL;
+   uint8_t *ra_size16 = NULL;
+   signed ra_cap = 0;
+   signed prog_ra_peak = 0;
+   if (use_ra_cap) {
+      agx_compute_liveness(ctx);
+      memctx = ralloc_context(ctx);
+      ra_size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
+      if (ra_size16) {
+         agx_foreach_instr_global(ctx, I) {
+            agx_foreach_ssa_dest(I, d) {
+               const uint8_t sz = agx_index_size_16(I->dest[d]);
+               ra_size16[I->dest[d].value] = util_next_power_of_two(sz);
+            }
+         }
+         if (ctx->m5_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER) {
+            agx_foreach_block(ctx, block) {
+               prog_ra_peak = MAX2(
+                  prog_ra_peak,
+                  ilp_block_ra_demand(ctx, block, ra_size16, memctx));
+            }
+            const signed budget = (signed)agx3_register_budget(ctx);
+            const signed step_top =
+               (signed)agx_occupancy_for_register_count(
+                  MIN2(prog_ra_peak, 256)).max_registers;
+            ra_cap = MIN2(step_top, budget);
+         } else {
+            ra_cap = (signed)ctx->m5_hoist_ra_cap;
+         }
+      }
+   }
+
    agx_foreach_block(ctx, block) {
+      /* If the whole program fits, every original block already fits. */
+      signed block_eff_cap = ra_cap;
+      if (ra_size16 && (!prog_ra_peak || prog_ra_peak > ra_cap)) {
+         const signed orig_demand =
+            ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+         block_eff_cap = MAX2(ra_cap, orig_demand);
+      }
       const bool load_dep_if =
          branch_cone_ssa && consumed_in_block &&
          agx3_block_has_load_dependent_if(ctx, block, branch_cone_ssa,
@@ -5593,6 +5633,13 @@ agx_hoist_loads(agx_context *ctx)
          agx_instr *chain[8];
          unsigned chain_len = 1;
          chain[0] = I;
+
+         struct {
+            agx_instr *target;
+            unsigned chain_len;
+            unsigned dist;
+         } cands[AGX_HOIST_WINDOW];
+         unsigned nr_cands = 0;
 
          agx_instr *best_target = NULL;
          unsigned best_chain_len = 0;
@@ -5636,9 +5683,72 @@ agx_hoist_loads(agx_context *ctx)
             best_target = P;
             best_chain_len = chain_len;
             best_dist = n + 1;
+            if (ra_size16 && nr_cands < ARRAY_SIZE(cands)) {
+               cands[nr_cands].target = P;
+               cands[nr_cands].chain_len = chain_len;
+               cands[nr_cands].dist = n + 1;
+               nr_cands++;
+            }
          }
 
-         if (best_target) {
+         if (ra_size16 && nr_cands > 0) {
+            struct list_head *orig_next[8];
+            for (unsigned ci = 0; ci < chain_len; ++ci)
+               orig_next[ci] = chain[ci]->link.next;
+
+            int chosen = -1;
+            const int last = (int)nr_cands - 1;
+            for (int ci = (int)cands[last].chain_len - 1; ci >= 0; --ci) {
+               agx_remove_instruction(chain[ci]);
+               list_addtail(&chain[ci]->link, &cands[last].target->link);
+            }
+            if (ilp_block_ra_demand(ctx, block, ra_size16, memctx) <=
+                block_eff_cap) {
+               chosen = last;
+            } else {
+               for (unsigned ci = 0; ci < cands[last].chain_len; ++ci) {
+                  agx_remove_instruction(chain[ci]);
+                  list_addtail(&chain[ci]->link, orig_next[ci]);
+               }
+
+               /* Pressure need not be monotone across address producers.
+                * Probe a bounded subset and only commit a measured fit. */
+               int lo = 0, hi = last - 1;
+               while (lo <= hi) {
+                  const int mid = lo + (hi - lo) / 2;
+                  const unsigned clen = cands[mid].chain_len;
+                  for (int ci = (int)clen - 1; ci >= 0; --ci) {
+                     agx_remove_instruction(chain[ci]);
+                     list_addtail(&chain[ci]->link, &cands[mid].target->link);
+                  }
+                  const signed d =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  for (unsigned ci = 0; ci < clen; ++ci) {
+                     agx_remove_instruction(chain[ci]);
+                     list_addtail(&chain[ci]->link, orig_next[ci]);
+                  }
+                  if (d <= block_eff_cap) {
+                     chosen = mid;
+                     lo = mid + 1;
+                  } else {
+                     hi = mid - 1;
+                  }
+               }
+
+               if (chosen >= 0) {
+                  for (int ci = (int)cands[chosen].chain_len - 1; ci >= 0; --ci) {
+                     agx_remove_instruction(chain[ci]);
+                     list_addtail(&chain[ci]->link, &cands[chosen].target->link);
+                  }
+               }
+            }
+
+            if (chosen >= 0) {
+               moved = true;
+               ctx->m5_hoist_max_dist =
+                  MAX2(ctx->m5_hoist_max_dist, cands[chosen].dist);
+            }
+         } else if (best_target) {
             moved = true;
             ctx->m5_hoist_max_dist = MAX2(ctx->m5_hoist_max_dist, best_dist);
             for (int ci = (int)best_chain_len - 1; ci >= 0; --ci) {
@@ -5649,6 +5759,7 @@ agx_hoist_loads(agx_context *ctx)
       }
    }
 
+   ralloc_free(memctx);
    free(branch_cone_ssa);
    free(consumed_in_block);
    return moved;

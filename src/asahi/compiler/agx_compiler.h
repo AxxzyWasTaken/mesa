@@ -789,6 +789,11 @@ typedef struct {
    /* Run agx_hoist_loads on this M5 vertex, fragment, or compute program with
     * this instruction-window cap (0 disables M5 load hoisting). */
    unsigned m5_hoist_window;
+   /* Optional per-block RA register-demand cap (in half-registers) for
+    * agx_hoist_loads(). 0 disables capping; AGX_HOIST_RA_CAP_TIER preserves
+    * the pre-hoist occupancy tier and hardware register budget. */
+#define AGX_HOIST_RA_CAP_TIER (~0u)
+   unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
 

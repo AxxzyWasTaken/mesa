@@ -1554,6 +1554,63 @@ TEST_F(HoistLoads, Agx3BGfxSplitRematFragmentAndVertexCompile)
    }
 }
 
+TEST_F(HoistLoads, RespectsPerBlockRaDemandCap)
+{
+   /* Four live 32-bit values (8 halves) plus the first fadd result (10 halves
+    * peak at s0) cross the upper half of the block; hoisting the 32-bit device
+    * load (2 halves) above s0 raises peak demand to 12 halves. Under
+    * m5_hoist_ra_cap == 10, the load stops below s0 (above s1, keeping peak
+    * <= 10), whereas uncapped hoisting moves it to the top of the block. */
+   agx_shader_key m5_key = {};
+   m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   m5_key.dev.chip = AGX_CHIP_G17S;
+
+   auto build = [&](unsigned ra_cap) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &m5_key;
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->m5_hoist_ra_cap = ra_cap;
+      agx_index x0 = agx_mov_imm(b, 32, 1);
+      agx_index x1 = agx_mov_imm(b, 32, 2);
+      agx_index x2 = agx_mov_imm(b, 32, 3);
+      agx_index x3 = agx_mov_imm(b, 32, 4);
+      agx_index s0 = agx_fadd(b, x0, x1);
+      agx_index s1 = agx_fadd(b, x2, x3);
+      agx_index s2 = agx_fadd(b, s0, s1);
+      agx_index v = load(b, agx_immediate(0), false);
+      agx_unit_test(b, s2);
+      agx_unit_test(b, v);
+      agx_hoist_loads(b->shader);
+      unsigned pos = 0, idx = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            pos = idx;
+         idx++;
+      }
+      return pos;
+   };
+
+   const unsigned uncapped_pos = build(0);
+   const unsigned capped_pos = build(10);
+   EXPECT_EQ(uncapped_pos, 0u);
+   EXPECT_EQ(capped_pos, 5u);
+}
+
+TEST_F(HoistLoads, M5VertexHoistCapRecoversOccupancyCliff)
+{
+   /* 20 chained vec4 loads push M5 vertex shaders past the 104-half
+    * (1024-thread) cliff even after window / 2 and window / 4 retries.
+    * Per-block RA-demand-capped load hoisting recovers 1024 threads with
+    * zero spills, zero scratch, and zero wait carriers. */
+   agx_shader_info info = {};
+   compile_m5_chained_loads(MESA_SHADER_VERTEX, 20, &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(info.stats.carriers, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
 TEST_F(HoistLoads, Agx3BAllTierCliffRescueHelperAndLoopingCompute)
 {
    auto check_cliff = [](unsigned gprs, unsigned spills = 0,
