@@ -1642,4 +1642,90 @@ TEST(GuardChains, ShareDiamondGuardedLoadsAgx3BFragmentCompile)
    ralloc_free(b.shader);
 }
 
+TEST(GuardChains, ShareDiamondGuardedLoadsRejectsDifferentUnpackComponents)
+{
+   const gl_access_qualifier full_access =
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                            ACCESS_CAN_SPECULATE);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "diamond-unpack-components");
+   nir_def *pair = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *u = nir_unpack_64_2x32(&b, pair);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *base_lo = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *base_hi = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 14), 0);
+   nir_def *w1 = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_def *w2 = nir_channel(&b, nir_load_frag_coord(&b), 1);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *t_ld = make_guarded_diamond_load(&b, false, nir_channel(&b, u, 0),
+                                             limit, base_lo, base_hi, 1, 16,
+                                             full_access);
+   nir_def *t_val = nir_fmul(&b, nir_channel(&b, t_ld, 0), w1);
+   nir_push_else(&b, nif);
+   nir_pop_if(&b, nif);
+
+   nir_def *merged = nir_if_phi(&b, t_val, zero_f);
+   nir_def *m_ld = make_guarded_diamond_load(&b, false, nir_channel(&b, u, 1),
+                                             limit, base_lo, base_hi, 1, 16,
+                                             full_access);
+   nir_def *sum = nir_ffma(&b, nir_channel(&b, m_ld, 0), w2, merged);
+   nir_store_agx(&b, sum, out_ptr, nir_imm_int(&b, 4),
+                 .base = 0, .format = PIPE_FORMAT_R32_UINT);
+
+   EXPECT_FALSE(agx_nir_has_shareable_diamond_loads(b.shader));
+   EXPECT_FALSE(agx_nir_opt_share_diamond_guarded_loads(b.shader));
+   nir_validate_shader(b.shader, "after diamond-unpack-components");
+   ralloc_free(b.shader);
+}
+
+TEST(GuardChains, ShareDiamondGuardedLoadsBoundsCloneableDagBudget)
+{
+   const gl_access_qualifier full_access =
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                            ACCESS_CAN_SPECULATE);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "diamond-dag-budget");
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 12), 0);
+   nir_def *w1 = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_def *w2 = nir_channel(&b, nir_load_frag_coord(&b), 1);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *t_idx = idx;
+   for (unsigned i = 0; i < 13; ++i)
+      t_idx = nir_bcsel(&b, cond, t_idx, t_idx);
+   nir_def *t_ld = nir_load_constant_agx(&b, 1, 32, out_ptr, t_idx,
+                                         .access = full_access, .base = 0,
+                                         .format = PIPE_FORMAT_R32_UINT,
+                                         .sign_extend = false);
+   nir_def *t_val = nir_fmul(&b, t_ld, w1);
+   nir_push_else(&b, nif);
+   nir_pop_if(&b, nif);
+
+   nir_def *merged = nir_if_phi(&b, t_val, zero_f);
+   nir_def *m_idx = idx;
+   for (unsigned i = 0; i < 13; ++i)
+      m_idx = nir_bcsel(&b, cond, m_idx, m_idx);
+   nir_def *m_ld = nir_load_constant_agx(&b, 1, 32, out_ptr, m_idx,
+                                         .access = full_access, .base = 0,
+                                         .format = PIPE_FORMAT_R32_UINT,
+                                         .sign_extend = false);
+   nir_def *sum = nir_ffma(&b, m_ld, w2, merged);
+   nir_store_agx(&b, sum, out_ptr, nir_imm_int(&b, 4),
+                 .base = 0, .format = PIPE_FORMAT_R32_UINT);
+
+   EXPECT_FALSE(agx_nir_has_shareable_diamond_loads(b.shader));
+   EXPECT_FALSE(agx_nir_opt_share_diamond_guarded_loads(b.shader));
+   nir_validate_shader(b.shader, "after diamond-dag-budget");
+   ralloc_free(b.shader);
+}
+
 } // namespace

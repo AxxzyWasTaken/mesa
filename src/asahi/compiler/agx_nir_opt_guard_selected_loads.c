@@ -346,6 +346,8 @@ diamond_scalars_equal(nir_scalar a, nir_scalar b, nir_block *pre,
       return ina->intrinsic == nir_intrinsic_load_preamble &&
              inb->intrinsic == nir_intrinsic_load_preamble &&
              nir_intrinsic_base(ina) == nir_intrinsic_base(inb) &&
+             nir_intrinsic_preamble_class(ina) ==
+                nir_intrinsic_preamble_class(inb) &&
              a.comp == b.comp && nir_block_dominates(ia->block, pre) &&
              nir_block_dominates(ib->block, pre);
    }
@@ -367,6 +369,9 @@ diamond_scalars_equal(nir_scalar a, nir_scalar b, nir_block *pre,
       return false;
 
    const nir_op_info *info = &nir_op_infos[aa->op];
+   if (info->output_size > 1 && a.comp != b.comp)
+      return false;
+
    if (info->num_inputs == 2 && info->input_sizes[0] == 0 &&
        info->input_sizes[1] == 0 && diamond_alu_commutative(aa->op)) {
       nir_scalar a0 = nir_get_scalar(aa->src[0].src.ssa, aa->src[0].swizzle[a.comp]);
@@ -408,8 +413,12 @@ diamond_scalars_equal(nir_scalar a, nir_scalar b, nir_block *pre,
 
 static bool
 diamond_dag_cloneable(nir_def *def, nir_block *pre, nir_block *then_blk,
-                      unsigned depth)
+                      unsigned depth, unsigned *budget)
 {
+   if (*budget == 0)
+      return false;
+   (*budget)--;
+
    if (nir_block_dominates(nir_def_block(def), pre))
       return true;
 
@@ -428,7 +437,8 @@ diamond_dag_cloneable(nir_def *def, nir_block *pre, nir_block *then_blk,
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
-      if (!diamond_dag_cloneable(alu->src[i].src.ssa, pre, then_blk, depth - 1))
+      if (!diamond_dag_cloneable(alu->src[i].src.ssa, pre, then_blk, depth - 1,
+                                 budget))
          return false;
    }
 
@@ -461,8 +471,11 @@ diamond_loads_match(const nir_intrinsic_instr *then_ld,
        merge_ld->src[1].ssa->num_components != 1)
       return false;
 
-   if (!diamond_dag_cloneable(then_ld->src[0].ssa, pre, then_blk, 16) ||
-       !diamond_dag_cloneable(then_ld->src[1].ssa, pre, then_blk, 16))
+   unsigned clone_budget = 4096;
+   if (!diamond_dag_cloneable(then_ld->src[0].ssa, pre, then_blk, 16,
+                              &clone_budget) ||
+       !diamond_dag_cloneable(then_ld->src[1].ssa, pre, then_blk, 16,
+                              &clone_budget))
       return false;
 
    unsigned budget = 4096;
