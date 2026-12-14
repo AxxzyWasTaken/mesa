@@ -418,9 +418,26 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
        */
       switch (I->op) {
       case AGX_OPCODE_FCMPSEL:
-         if (s >= 2 || I->src[1 - s].type != AGX_INDEX_NORMAL ||
-             I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN)
+         if (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN ||
+             I->saturate)
             return false;
+         if (s < 2) {
+            const agx_index other = I->src[1 - s];
+            const bool reg_other = other.type == AGX_INDEX_NORMAL;
+            const bool zero_other =
+               other.type == AGX_INDEX_IMMEDIATE && other.value == 0 &&
+               !other.abs && !other.neg;
+            const bool imm_sel_nz =
+               (I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value != 0) ||
+               (I->src[3].type == AGX_INDEX_IMMEDIATE && I->src[3].value != 0);
+            if ((!reg_other && !zero_other) || imm_sel_nz)
+               return false;
+         } else {
+            if (I->nr_dests != 1 || size != I->dest[0].size ||
+                (I->src[0].type == AGX_INDEX_IMMEDIATE &&
+                 I->src[1].type == AGX_INDEX_IMMEDIATE))
+               return false;
+         }
          break;
       case AGX_OPCODE_TEXTURE_SAMPLE:
       case AGX_OPCODE_TEXTURE_LOAD:
@@ -567,12 +584,26 @@ constant_use_accepts_uniform_effective(agx_context *ctx, const agx_instr *I,
                                        block_in_loop);
 }
 
-/* The late AGX3 round promotes only float constants that AGX3 constant
- * materialization left in GPRs for native uniform-operand forms. */
+/* The late AGX3 round promotes constants that AGX3 constant materialization
+ * and CF/modifier lowering (e.g. 0x7fffffff/0x80000000 bitops and materialized
+ * IADD/float constants) left in GPRs for native uniform-operand forms. */
 static bool
 late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
 {
+   if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD) {
+      if (I->nr_srcs > 3 || uniform >= AGX_NUM_UNIFORMS)
+         return false;
+      agx_instr candidate = *I;
+      agx_index sources[3];
+      memcpy(sources, I->src, I->nr_srcs * sizeof(*sources));
+      candidate.src = sources;
+      sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
+      struct agx3_uniform_integer_desc desc;
+      return agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
+                                               &candidate, false, &desc);
+   }
+
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
       if (agx3b_avoids_half_float_uniform_in_loop(ctx, I, size, block_in_loop))
          return false;
