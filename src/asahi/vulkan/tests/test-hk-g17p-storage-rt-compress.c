@@ -175,10 +175,11 @@ test_admission_rules(void)
    assert(m.dev->g17p_storage_decomp.stats.admitted ==
           ARRAY_SIZE(admitted_fmts));
 
-   /* 2D array + mip chain + ALIAS_BIT + cube-compatible admitted. */
+   /* 2D array + mip chain + EXTENDED_USAGE_BIT + cube-compatible admitted. */
    {
       VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
-      ci.flags = VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      ci.flags =
+         VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
       ci.mipLevels = 4;
       ci.arrayLayers = 6;
       VkImage img_h = VK_NULL_HANDLE;
@@ -202,7 +203,8 @@ test_admission_rules(void)
          .pViewFormats = compat_views,
       };
       VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R8G8B8A8_UNORM);
-      ci.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT;
+      ci.flags =
+         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
       ci.pNext = &fl;
       VkImage img_h = VK_NULL_HANDLE;
       assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
@@ -255,8 +257,8 @@ test_admission_rules(void)
       hk_DestroyImage(device, img_h, NULL);
    }
 
-   /* Flags / usage / shape exclusions. */
-   for (unsigned k = 0; k < 9; ++k) {
+   /* Flags / usage / shape exclusions (including VK_IMAGE_CREATE_ALIAS_BIT). */
+   for (unsigned k = 0; k < 10; ++k) {
       VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R8G8B8A8_UNORM);
       VkExternalMemoryImageCreateInfo ext = {
          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -272,6 +274,7 @@ test_admission_rules(void)
       case 6: ci.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT; break;
       case 7: ci.extent.width = 8; ci.extent.height = 8; break;
       case 8: ci.tiling = VK_IMAGE_TILING_LINEAR; break;
+      case 9: ci.flags |= VK_IMAGE_CREATE_ALIAS_BIT; break;
       }
       assert(!hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G17P, 0, &ci));
       if (k != 0) { /* skip sparse VMA alloc on mock device */
@@ -466,7 +469,6 @@ test_barriers_dirty_alias_and_cross_cb(void)
    p_atomic_set(&mem_mixed.has_buffer_binding, 1);
 
    VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
-   ci.flags = VK_IMAGE_CREATE_ALIAS_BIT;
    ci.mipLevels = 4;
    ci.arrayLayers = 2;
 

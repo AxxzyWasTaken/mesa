@@ -465,9 +465,13 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
    if (!hk_g17p_compression_color_format(info->format))
       return false;
 
+   /* Exclude VK_IMAGE_CREATE_ALIAS_BIT on Gen9: an aliased storage-RT image
+    * can be overwritten via an uncompressed storage PBE after a no-init
+    * VkMemoryBarrier2 without an UNDEFINED transition, leaving stale aliased
+    * compression metadata behind. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
    const VkImageUsageFlags required_usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
    const VkImageUsageFlags allowed_usage =
