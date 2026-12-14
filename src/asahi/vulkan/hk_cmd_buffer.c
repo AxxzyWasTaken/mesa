@@ -3102,7 +3102,7 @@ hk_bind_buffer_set(struct hk_descriptor_state *desc,
       pipeline_layout->dynamic_descriptor_offset[s];
 }
 
-static void
+static bool
 hk_set_descriptor_buffer_offsets(struct hk_cmd_buffer *cmd,
                                  struct hk_descriptor_state *desc,
                                  const VkSetDescriptorBufferOffsetsInfoEXT *info)
@@ -3135,12 +3135,13 @@ hk_set_descriptor_buffer_offsets(struct hk_cmd_buffer *cmd,
    }
 
    if (!changed)
-      return;
+      return false;
 
    hk_root_mark_sets_dirty(desc);
    desc->generation++;
    desc->non_push_generation++;
    desc->non_dynbuf_generation++;
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3154,8 +3155,8 @@ hk_CmdSetDescriptorBufferOffsets2EXT(
                             VK_SHADER_STAGE_TASK_BIT_EXT |
                             VK_SHADER_STAGE_MESH_BIT_EXT)) {
       hk_cmd_mark_gfx_used(cmd);
-      hk_m5_pass_merge_note_set_bind(cmd);
-      hk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors, pInfo);
+      if (hk_set_descriptor_buffer_offsets(cmd, &cmd->state.gfx.descriptors, pInfo))
+         hk_m5_pass_merge_note_set_bind(cmd);
    }
 
    if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
@@ -3169,7 +3170,7 @@ hk_CmdSetDescriptorBufferOffsets2EXT(
    }
 }
 
-static void
+static bool
 hk_bind_embedded_samplers(struct hk_cmd_buffer *cmd,
                           struct hk_descriptor_state *desc,
                           const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *info)
@@ -3199,13 +3200,14 @@ hk_bind_embedded_samplers(struct hk_cmd_buffer *cmd,
        desc->set_sizes[s] == size &&
        desc->root.set_dynamic_buffer_start[s] ==
           pipeline_layout->dynamic_descriptor_offset[s])
-      return;
+      return false;
 
    hk_bind_buffer_set(desc, pipeline_layout, s, addr, size);
    hk_root_mark_sets_dirty(desc);
    desc->generation++;
    desc->non_push_generation++;
    desc->non_dynbuf_generation++;
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3219,8 +3221,8 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
                             VK_SHADER_STAGE_TASK_BIT_EXT |
                             VK_SHADER_STAGE_MESH_BIT_EXT)) {
       hk_cmd_mark_gfx_used(cmd);
-      hk_m5_pass_merge_note_set_bind(cmd);
-      hk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo);
+      if (hk_bind_embedded_samplers(cmd, &cmd->state.gfx.descriptors, pInfo))
+         hk_m5_pass_merge_note_set_bind(cmd);
    }
 
    if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
