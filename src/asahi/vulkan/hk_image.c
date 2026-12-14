@@ -623,6 +623,16 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    if (agx_chip_native_agx3(dev->chip))
       return false;
 
+   /* Chips with agx_chip_m5_layer_operand() (G17C) keep layered storage views
+    * as native 2D-array Gen10 PBE descriptors, whose mip-chain encoding
+    * (agx_pbe_agx3_core.c) supports compressed levels alongside uncompressed
+    * small mip tails. Qualify B10G11R11_UFLOAT_PACK32 first; chips without a
+    * layer operand (G17G/G17S/G17D) lower layered storage to single-level
+    * compressed 3D PBE descriptors and keep mipLevels == 1. */
+   const bool native_layered_mips =
+      agx_chip_m5_layer_operand(dev->chip) &&
+      info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+
    if (!hk_chip_supports_compressed_storage_pbe(dev->chip) || plane ||
        !chain_ok ||
        (info->flags & ~allowed_flags) ||
@@ -635,7 +645,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
          info->arrayLayers % 6)) ||
        (info->arrayLayers > 1 &&
         (!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_LAYERED) ||
-         info->mipLevels != 1 ||
+         (info->mipLevels != 1 && !native_layered_mips) ||
          info->arrayLayers > HK_M5_STORE_MAX_SLICES)) ||
        info->samples != VK_SAMPLE_COUNT_1_BIT ||
        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
@@ -650,9 +660,10 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
       return false;
 
    /* Layered storage views on G17G/G17S pack as single-level compressed 3D
-    * PBE descriptors (agx_pbe_agx3_core.c). Keep layered compressed storage
-    * to 1-8 byte texels whose layer size is at least one GPU page so the 2D
-    * array and single-level 3D layouts agree (page_aligned_layers = true). */
+    * PBE descriptors (agx_pbe_agx3_core.c), while G17C keeps native 2D-array
+    * PBE descriptors. Keep layered compressed storage to 1-8 byte texels whose
+    * base layer size is at least one GPU page so layers stay page-aligned
+    * (page_aligned_layers = true). */
    if (info->arrayLayers > 1) {
       const enum pipe_format p_format = hk_format_to_pipe_format(info->format);
       const unsigned blocksize_B =
