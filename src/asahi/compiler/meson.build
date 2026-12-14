@@ -55,6 +55,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_iv_divmod.c',
   'agx_nir_opt_const_loop_unroll.c',
   'agx_nir_opt_unswitch_affine_bounds.c',
+  'agx_nir_opt_sink_branch_alu.c',
   'agx_nir_opt_sink_loop_sample_uses.c',
   'agx_nir_opt_sink_conditional_loads.c',
   'agx_nir_opt_uniform_stride_chains.c',
@@ -1206,6 +1207,18 @@ if with_tests
     suite : ['asahi'],
   )
 
+  test(
+    'agx_nir_sink_branch_alu',
+    executable(
+      'agx_nir_sink_branch_alu_test',
+      files('test/test-sink-branch-alu.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
   test(
     'agx_nir_sink_loop_sample_uses',
     executable(

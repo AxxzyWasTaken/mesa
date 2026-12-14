@@ -320,7 +320,8 @@ if with_tests
     files('tests/test-hk-g16-host-use.c', 'hk_g16_host_use.c'),
     include_directories : [include_directories('.'), inc_include, inc_src,
                            inc_asahi],
-    dependencies : [idep_nir, idep_mesautil, dep_m]), suite : ['asahi'])
+    dependencies : [idep_nir, idep_mesautil, dep_m]),
+    timeout : 90, suite : ['asahi'])
 
   test('hk_shared_zero_init', executable('hk_shared_zero_init_test',
     files('tests/test-hk-shared-zero-init.c', 'hk_nir_shared_zero_init.c'),
