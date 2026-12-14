@@ -14595,6 +14595,219 @@ agx_default_sample_positions(unsigned nr_samples)
    }
 }
 
+
+static bool
+agx_batch_is_pure_fast_clear(const struct agx_batch *w)
+{
+   return !w->cdm.bo && w->vdm.bo && w->initialized && !w->draws && !w->draw &&
+          !w->known_prims && !w->prims_unknown && w->clear &&
+          w->resolve == w->clear && !w->key.resolve && !w->feedback &&
+          !w->native_rejected && !w->timestamps.size && !w->query_access &&
+          !w->heap && !w->exported_fence && !w->incoherent_writes;
+}
+
+static bool
+agx_surface_eq_for_clear(const struct pipe_surface *a,
+                         const struct pipe_surface *b)
+{
+   return a->texture == b->texture && a->format == b->format &&
+          a->level == b->level && a->first_layer == b->first_layer &&
+          a->last_layer == b->last_layer;
+}
+
+static unsigned
+agx_batch_bo_fb_slots(const struct agx_batch *w, const struct agx_bo *bo)
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < w->key.nr_cbufs; ++i) {
+      if (w->key.cbufs[i].texture &&
+          agx_resource(w->key.cbufs[i].texture)->bo == bo)
+         n++;
+   }
+   if (w->key.zsbuf.texture) {
+      struct agx_resource *z = agx_resource(w->key.zsbuf.texture);
+      if (z->bo == bo)
+         n++;
+      if (z->separate_stencil && z->separate_stencil->bo == bo)
+         n++;
+   }
+   return n;
+}
+
+static bool
+agx_rt_allows_fast_clear(const struct agx_device *dev,
+                         const struct agx_batch *batch, unsigned rt)
+{
+   if (!agx_chip_native_agx3(dev->chip))
+      return true;
+   const struct agx_tilebuffer_layout *tib = &batch->tilebuffer_layout;
+   const bool clear_all =
+      tib->nr_samples > 1 &&
+      (agx_tilebuffer_spills(tib) ||
+       (agx_chip_uncovered_tile_ms_defect(dev->chip) &&
+        tib->sample_size_B > AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE));
+   return !tib->spilled[rt] && !clear_all;
+}
+
+/* If w is an active pure fast-clear batch whose every cleared attachment is
+ * bound with an identical surface view in batch (and fast-clear eligible),
+ * absorb all of w's clears into batch and completely discard w. Requiring
+ * 100% coverage of w->clear guarantees w is never left half-absorbed (avoiding
+ * VDM EOT store hazards and false BO conflicts). */
+static unsigned
+agx_try_absorb_whole_clear_batch(struct agx_batch *batch, struct agx_batch *w)
+{
+   struct agx_context *ctx = batch->ctx;
+   struct agx_device *dev = agx_device(ctx->base.screen);
+
+   if (!w || w == batch || ctx->batch == w || agx_chip_g17_m5(dev->chip) ||
+       !agx_batch_is_active(w) || !agx_batch_is_pure_fast_clear(w))
+      return 0;
+
+   if (w->key.width != batch->key.width || w->key.height != batch->key.height ||
+       util_framebuffer_get_num_layers(&w->key) !=
+          util_framebuffer_get_num_layers(&batch->key) ||
+       util_framebuffer_get_num_samples(&w->key) !=
+          util_framebuffer_get_num_samples(&batch->key))
+      return 0;
+
+   /* Verify every cleared attachment in w maps cleanly to a matching slot in batch. */
+   int dst_rt_for_src[PIPE_MAX_COLOR_BUFS];
+   unsigned matched_dst_colors = 0;
+   for (unsigned j = 0; j < PIPE_MAX_COLOR_BUFS; ++j)
+      dst_rt_for_src[j] = -1;
+
+   unsigned remaining = w->clear;
+   if (remaining & PIPE_CLEAR_DEPTHSTENCIL) {
+      if (!w->key.zsbuf.texture || !batch->key.zsbuf.texture ||
+          !agx_surface_eq_for_clear(&w->key.zsbuf, &batch->key.zsbuf))
+         return 0;
+      struct agx_resource *zres = agx_resource(batch->key.zsbuf.texture);
+      if (!zres->bo || agx_writer_get(ctx, zres->bo->handle) != w ||
+          agx_batch_bo_fb_slots(w, zres->bo) != 1 ||
+          agx_batch_bo_fb_slots(batch, zres->bo) != 1)
+         return 0;
+      if (zres->separate_stencil) {
+         struct agx_bo *sbo = zres->separate_stencil->bo;
+         if (!sbo || agx_batch_bo_fb_slots(w, sbo) != 1 ||
+             agx_batch_bo_fb_slots(batch, sbo) != 1)
+            return 0;
+         struct agx_batch *sw = agx_writer_get(ctx, sbo->handle);
+         if (sw && sw != w)
+            return 0;
+      }
+      remaining &= ~PIPE_CLEAR_DEPTHSTENCIL;
+   }
+
+   for (unsigned j = 0; j < w->key.nr_cbufs; ++j) {
+      unsigned w_bit = PIPE_CLEAR_COLOR0 << j;
+      if (!(remaining & w_bit))
+         continue;
+      const struct pipe_surface *wsurf = &w->key.cbufs[j];
+      if (!wsurf->texture)
+         return 0;
+      struct agx_resource *rsrc = agx_resource(wsurf->texture);
+      if (!rsrc->bo || agx_writer_get(ctx, rsrc->bo->handle) != w ||
+          agx_batch_bo_fb_slots(w, rsrc->bo) != 1 ||
+          agx_batch_bo_fb_slots(batch, rsrc->bo) != 1)
+         return 0;
+
+      int dst_rt = -1;
+      for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+         if (!(matched_dst_colors & (1u << i)) &&
+             batch->key.cbufs[i].texture &&
+             agx_rt_allows_fast_clear(dev, batch, i) &&
+             agx_surface_eq_for_clear(wsurf, &batch->key.cbufs[i])) {
+            dst_rt = (int)i;
+            break;
+         }
+      }
+      if (dst_rt < 0)
+         return 0;
+      dst_rt_for_src[j] = dst_rt;
+      matched_dst_colors |= (1u << dst_rt);
+      remaining &= ~w_bit;
+   }
+
+   if (remaining != 0)
+      return 0;
+
+   /* Pre-upload all clear colors before mutating w so OOM leaves w intact. */
+   uint64_t uploaded[PIPE_MAX_COLOR_BUFS] = {0};
+   for (unsigned j = 0; j < w->key.nr_cbufs; ++j) {
+      if (dst_rt_for_src[j] < 0)
+         continue;
+      uploaded[j] = agx_pool_upload_aligned(
+         &batch->pool, w->clear_color[j].f, sizeof(w->clear_color[j].f), 16);
+      if (!uploaded[j])
+         return 0;
+   }
+
+   /* Commit absorption and discard w completely. */
+   unsigned absorbed_bits = 0;
+   if (w->clear & PIPE_CLEAR_DEPTH) {
+      batch->clear_depth = w->clear_depth;
+      absorbed_bits |= PIPE_CLEAR_DEPTH;
+   }
+   if (w->clear & PIPE_CLEAR_STENCIL) {
+      batch->clear_stencil = w->clear_stencil;
+      absorbed_bits |= PIPE_CLEAR_STENCIL;
+   }
+   for (unsigned j = 0; j < w->key.nr_cbufs; ++j) {
+      int rt = dst_rt_for_src[j];
+      if (rt < 0)
+         continue;
+      batch->clear_color[rt] = w->clear_color[j];
+      batch->uploaded_clear_color[rt] = uploaded[j];
+      if (rt == 0)
+         batch->g17p_resolve_reload = false;
+      absorbed_bits |= (PIPE_CLEAR_COLOR0 << rt);
+   }
+
+   batch->clear |= absorbed_bits;
+   batch->resolve |= absorbed_bits;
+   w->clear = 0;
+   w->resolve = 0;
+
+   AGX_BATCH_FOREACH_BO(w, entry) {
+      struct agx_bo *bo = *entry;
+      if (agx_writer_get(ctx, bo->handle) == w)
+         agx_writer_remove(ctx, bo->handle);
+   }
+   w->initialized = false;
+   agx_batch_reset(ctx, w);
+   return absorbed_bits;
+}
+
+static unsigned
+agx_absorb_pending_clears(struct agx_batch *batch)
+{
+   struct agx_context *ctx = batch->ctx;
+   unsigned absorbed = 0;
+
+   if (batch->key.zsbuf.texture) {
+      struct agx_resource *zres = agx_resource(batch->key.zsbuf.texture);
+      if (zres->bo) {
+         struct agx_batch *w = agx_writer_get(ctx, zres->bo->handle);
+         if (w)
+            absorbed |= agx_try_absorb_whole_clear_batch(batch, w);
+      }
+   }
+
+   for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+      if (!batch->key.cbufs[i].texture)
+         continue;
+      struct agx_resource *rsrc = agx_resource(batch->key.cbufs[i].texture);
+      if (rsrc->bo) {
+         struct agx_batch *w = agx_writer_get(ctx, rsrc->bo->handle);
+         if (w)
+            absorbed |= agx_try_absorb_whole_clear_batch(batch, w);
+      }
+   }
+
+   return absorbed;
+}
+
 void
 agx_batch_init_state(struct agx_batch *batch)
 {
@@ -14833,6 +15046,8 @@ agx_batch_init_state(struct agx_batch *batch)
       }
    }
 
+   const unsigned absorbed_clears = agx_absorb_pending_clears(batch);
+
    if (batch->key.zsbuf.texture) {
       unsigned level = batch->key.zsbuf.level;
       struct agx_resource *rsrc = agx_resource(batch->key.zsbuf.texture);
@@ -14852,7 +15067,8 @@ agx_batch_init_state(struct agx_batch *batch)
             agx_native_descriptor_reject_batch(
                batch, "incompatible compressed render target");
 
-         if (agx_resource_valid(rsrc, level))
+         if (!(absorbed_clears & (PIPE_CLEAR_COLOR0 << i)) &&
+             agx_resource_valid(rsrc, level))
             batch->load |= PIPE_CLEAR_COLOR0 << i;
 
          agx_batch_writes(batch, rsrc, level);

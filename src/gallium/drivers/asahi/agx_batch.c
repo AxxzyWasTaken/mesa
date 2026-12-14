@@ -4096,7 +4096,7 @@ agx_can_queue_batch(const struct agx_device *dev, const struct agx_batch *batch,
 /* Keep short clear and post-processing runs together, but feed geometry
  * promptly and let completed batches retire before the frame ends. */
 #define AGX_COALESCE_MAX_DRAWS 16
-#define AGX_COALESCE_MAX_CMDS  8
+#define AGX_COALESCE_MAX_CMDS  24
 
 void
 agx_batch_queue_or_submit(struct agx_context *ctx, struct agx_batch *batch,
