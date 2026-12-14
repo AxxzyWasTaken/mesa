@@ -3970,6 +3970,101 @@ test_tier2_alias_opt_att_render_pack(void)
 }
 
 static void
+test_gs_draw_primitive_bound(void)
+{
+   struct hk_cmd_buffer cmd = {0};
+   struct hk_api_shader *gs = calloc(1, sizeof(*gs) +
+                                        hk_num_variants(MESA_SHADER_GEOMETRY) *
+                                           sizeof(struct hk_shader));
+   struct hk_api_shader *tes = calloc(1, sizeof(*tes) +
+                                         hk_num_variants(MESA_SHADER_TESS_EVAL) *
+                                            sizeof(struct hk_shader));
+   assert(gs && tes);
+   cmd.state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs;
+
+   /* 1. Small bounded GS draw (e.g. volumetric fog layered quad: 64 slices x
+    * 1 quad = 64 input quads, 4-vertex TRIANGLE_STRIP output -> 128 tris). */
+   cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_TRIANGLE_STRIP,
+      .max_indices = 4,
+   };
+   struct agx_draw small_fog = {.b = agx_3d(3, 64, 1)};
+   T("small bounded GS layered quad draw returns exact 128-tri bound",
+     hk_draw_primitive_bound(&cmd, &small_fog) == 128);
+
+   /* Single-slice 1-triangle static-list GS (e.g. FWriteToSliceGS single quad
+    * or fullscreen tri): 2 triangles <= 4 (eligible for FEW_PRIMITIVES). */
+   struct agx_draw tiny_gs = {.b = agx_3d(3, 1, 1)};
+   T("tiny bounded GS draw returns 2-tri bound (<= 4)",
+     hk_draw_primitive_bound(&cmd, &tiny_gs) == 2);
+
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_TRIANGLES,
+      .max_indices = 3,
+   };
+   T("64-slice 1-tri static-list GS returns 64-tri bound",
+     hk_draw_primitive_bound(&cmd, &small_fog) == 64);
+
+   /* 2. Large bounded GS draw exceeds small-pass threshold (12288) cleanly. */
+   cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_TRIANGLE_STRIP,
+      .max_indices = 6,
+   };
+   struct agx_draw large_gs = {.b = agx_3d(30000, 1, 1)};
+   T("large bounded GS draw returns exact 40000-tri bound (> 12288)",
+     hk_draw_primitive_bound(&cmd, &large_gs) == 40000);
+
+   /* 3. Indirect GS draw stays conservatively excluded (UINT64_MAX). */
+   struct agx_draw indirect_gs = agx_draw_indirect(0x100000);
+   T("indirect GS draw returns UINT64_MAX",
+     hk_draw_primitive_bound(&cmd, &indirect_gs) == UINT64_MAX);
+
+   /* 4. Overflowing GS draw saturates to UINT64_MAX without UB/wraparound. */
+   cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_POINTS,
+      .max_indices = 1024,
+   };
+   struct agx_draw overflow_gs = {.b = agx_3d(UINT32_MAX, UINT32_MAX, 1)};
+   T("overflowing GS draw saturates to UINT64_MAX",
+     hk_draw_primitive_bound(&cmd, &overflow_gs) == UINT64_MAX);
+
+   /* 5. Multistream GS and tessellation+GS remain conservatively excluded. */
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_TRIANGLES,
+      .max_indices = 3,
+      .multistream = true,
+   };
+   T("multistream GS returns UINT64_MAX",
+     hk_draw_primitive_bound(&cmd, &tiny_gs) == UINT64_MAX);
+
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs.multistream = false;
+   cmd.state.gfx.shaders[MESA_SHADER_TESS_EVAL] = tes;
+   T("tessellation + GS returns UINT64_MAX",
+     hk_draw_primitive_bound(&cmd, &tiny_gs) == UINT64_MAX);
+   cmd.state.gfx.shaders[MESA_SHADER_TESS_EVAL] = NULL;
+
+   /* 6. Adjacency input topology + line-strip output mode. */
+   cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_LINE_STRIP,
+      .max_indices = 5,
+   };
+   struct agx_draw adj_gs = {.b = agx_3d(18, 2, 1)};
+   T("adjacency GS with line-strip output returns 3*2*4 = 24",
+     hk_draw_primitive_bound(&cmd, &adj_gs) == 24);
+
+   free(tes);
+   free(gs);
+}
+
+static void
 test_render_pack_drop_lead_ts(void)
 {
    struct hk_cmd_buffer *c0 = split(40);
@@ -4300,6 +4395,7 @@ main(int argc, char **argv)
    test_va_aware_alias_pack();
    test_undef_alias_va_ranges();
    test_tier2_alias_opt_att_render_pack();
+   test_gs_draw_primitive_bound();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));
