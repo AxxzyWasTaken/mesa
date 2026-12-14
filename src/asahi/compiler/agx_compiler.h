@@ -1487,6 +1487,10 @@ agx_needs_unhoisted_trial(unsigned window, bool compiled, unsigned max_dist)
    return window != 0 && (!compiled || max_dist != 0);
 }
 
+bool agx3b_in_register_cliff_band(unsigned nr_gprs);
+bool agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand);
+
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);

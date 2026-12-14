@@ -17433,40 +17433,95 @@ agx3_registers_overlap(agx_index a, agx_index b)
           b.value < a.value + agx_index_size_16(a);
 }
 
+static bool
+agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J)
+{
+   switch (J->op) {
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_HFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_MOV:
+   case AGX_OPCODE_MOV_IMM:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_CONVERT:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_ROUNDEVEN:
+      break;
+   default:
+      return false;
+   }
+
+   const struct agx_opcode_info info = agx_opcodes_info[J->op];
+   if (!info.can_eliminate || !info.can_reorder ||
+       info.schedule_class != AGX_SCHEDULE_CLASS_NONE)
+      return false;
+
+   /* Never cross r0l (half 0, exec-mask nesting counter), vector/memory ops,
+    * or AGX3 texture-coordinate staging ops. */
+   if (J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
+       J->dest[0].memory || J->dest[0].value == 0 ||
+       agx_channels(J->dest[0]) != 1 || J->agx3_tex_coord_stage ||
+       J->agx3_tex_coord_component || J->agx3_tex_coord_start)
+      return false;
+
+   if (agx3_registers_overlap(I->dest[0], J->dest[0]))
+      return false;
+
+   agx_foreach_src(J, s) {
+      if (J->src[s].memory)
+         return false;
+      if (J->src[s].type != AGX_INDEX_REGISTER &&
+          J->src[s].type != AGX_INDEX_UNIFORM &&
+          J->src[s].type != AGX_INDEX_IMMEDIATE &&
+          J->src[s].type != AGX_INDEX_NULL)
+         return false;
+      if (agx3_registers_overlap(I->dest[0], J->src[s]))
+         return false;
+   }
+
+   return true;
+}
+
 /* Spilling leaves each fill directly before its consumer. Give the
- * thread-private read some independent FP work to overlap, after register
- * assignment so the longer live range cannot itself cause another spill.
- * Preserve the order of every memory operation. Only cross scalar ALU,
- * checking even partial register overlaps before the last-use pass.
+ * thread-private read some independent scalar ALU work to overlap, after
+ * register assignment so the longer live range cannot itself cause another
+ * spill. Preserve the order of every memory, side-effect, and exec-mask
+ * operation, checking even partial half-register overlaps before the last-use
+ * pass.
  */
 void
 agx3_schedule_static_fills(agx_context *ctx)
 {
+   const unsigned max_window = 16;
+
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
          if (I->op != AGX_OPCODE_STACK_LOAD || I->nr_srcs != 1 ||
              I->src[0].type != AGX_INDEX_IMMEDIATE || I->nr_dests != 1 ||
              I->dest[0].type != AGX_INDEX_REGISTER || I->dest[0].memory ||
+             I->dest[0].value == 0 || agx_channels(I->dest[0]) != 1 ||
              I->mask != 1)
             continue;
 
          agx_instr *first = I;
-         for (unsigned i = 0; i < 8; ++i) {
+         for (unsigned i = 0; i < max_window; ++i) {
             if (first->link.prev == &block->instructions)
                break;
             agx_instr *J = list_entry(first->link.prev, agx_instr, link);
-            if ((J->op != AGX_OPCODE_FFMA && J->op != AGX_OPCODE_FADD &&
-                 J->op != AGX_OPCODE_FMUL) ||
-                J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
-                J->dest[0].memory || agx_channels(J->dest[0]) != 1 ||
-                J->agx3_tex_coord_stage || J->agx3_tex_coord_component ||
-                J->agx3_tex_coord_start ||
-                agx3_registers_overlap(I->dest[0], J->dest[0]))
-               break;
-            bool conflict = false;
-            agx_foreach_src(J, s)
-               conflict |= agx3_registers_overlap(I->dest[0], J->src[s]);
-            if (conflict)
+            if (!agx3_can_hoist_static_fill_across(I, J))
                break;
             first = J;
          }
@@ -25207,6 +25262,44 @@ agx_m5_fragment_remat_better(const struct agx_shader_info *base,
           agx_m5_sampled_sched_better(base, cand);
 }
 
+bool
+agx3b_in_register_cliff_band(unsigned nr_gprs)
+{
+   return (nr_gprs > 104u && nr_gprs <= 112u) ||
+          (nr_gprs > 128u && nr_gprs <= 136u);
+}
+
+bool
+agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
+                           const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+   if (cand_threads <= base_threads)
+      return false;
+
+   if (agx_spill_ops(&cand->stats) != 0 || agx_effective_scratch_B(cand) != 0)
+      return false;
+
+   if (cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
+      return false;
+
+   /* Allow at most 3% instruction overhead (both AIR and native). */
+   if ((uint64_t)cand->stats.instrs * 100u >
+          (uint64_t)base->stats.instrs * 103u ||
+       (uint64_t)cand->stats.native * 100u >
+          (uint64_t)base->stats.native * 103u)
+      return false;
+
+   return true;
+}
+
 /* Each optional retry in agx_compile_function() compiles the whole function
  * again. Past this size one backend compile takes seconds, and a soft-fp64
  * ray-tracing kernel of 110,805 instructions went through nine of them. Keep
@@ -25291,11 +25384,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
          m5_fs_hoist_min_threads;
+   const bool check_agx3b_cliff_hoist =
+      try_unhoisted && can_retry && agx3b_main && !check_compute_hoist &&
+      agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
+      agx3b_in_register_cliff_band(out->nr_gprs);
    const bool retry_unhoist_spill =
       try_unhoisted && can_retry && (agx3b_main || g18g_main) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
    if ((try_unhoisted && !compiled) || check_compute_hoist ||
-       check_m5_fs_hoist || retry_unhoist_spill) {
+       check_m5_fs_hoist || check_agx3b_cliff_hoist || retry_unhoist_spill) {
       struct util_dynarray trial = {0};
       bool ok = true;
       if (prefix) {
@@ -25352,6 +25449,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                agx_effective_scratch_B(&info) == 0 &&
                info.stats.carriers <= out->stats.carriers &&
                info.stats.cf_drains <= out->stats.cf_drains;
+         } else if (check_agx3b_cliff_hoist) {
+            take_unhoist =
+               agx3b_cliff_unhoist_better(out, &info) &&
+               info.stats.carriers <= out->stats.carriers &&
+               (!m5_fragment ||
+                info.stats.texture_operations == out->stats.texture_operations);
          } else {
             take_unhoist =
                agx_m5_sampled_sched_better(out, &info) &&
@@ -25704,6 +25807,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * straight-line dense-texture AGX3C compute shaders rely on
        * agx_ilp_schedule to overlap multi-tap texture fetches rather than
        * serializing them to chase an extra occupancy tier. */
+      const bool has_loop = agx_nir_has_loop(nir);
       const bool try_compute_pf =
          m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
@@ -25714,29 +25818,36 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool enabled;
          bool pressure_first;
          bool unhoist;
+         bool cliff_rescue;
       } trials[] = {
-         {remat_cap, false, remat_cap != 0 && !spilling, false, false},
-         {remat_cap, true, remat_cap != 0 && m5_compute, false, false},
-         {remat_cap, true, try_compute_pf, true, false},
-         {remat_cap, false, remat_cap != 0 && !spilling && hoist_window != 0 && agx3b_main, false, true},
-         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_window != 0 && agx3b_main, false, true},
-         {remat_cap, true, try_compute_pf && hoist_window != 0 && agx3b_main, true, true},
-         {0, true, compute_spill_remat, false, false},
-         {0, true, compute_spill_remat && hoist_window != 0 && agx3b_main, false, true},
+         {remat_cap, false, remat_cap != 0 && !spilling, false, false, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute, false, false, false},
+         {remat_cap, true, try_compute_pf, true, false, false},
+         {remat_cap, false, remat_cap != 0 && !spilling && hoist_window != 0 && agx3b_main, false, true, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_window != 0 && agx3b_main, false, true, false},
+         {remat_cap, true, try_compute_pf && hoist_window != 0 && agx3b_main, true, true, false},
+         {0, true, compute_spill_remat, false, false, false},
+         {0, true, compute_spill_remat && hoist_window != 0 && agx3b_main, false, true, false},
          {0, true,
           compute_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
-          true, false},
-         {0, true, agx3b_gfx_spill_remat, false, false},
+          true, false, false},
+         {0, true, agx3b_gfx_spill_remat, false, false, false},
          {0, true,
           agx3b_gfx_spill_remat &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
-          true, true},
+          true, true, false},
          {remat_cap, agx3b_main,
           (m5_fragment || m5_vertex) && remat_cap != 0 &&
              (agx3b_main ||
               selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST),
-          true, false},
+          true, false, false},
+         {remat_cap, agx3b_main,
+          try_unhoisted && agx3b_main && !spilling &&
+             (m5_fragment || m5_vertex) && remat_cap != 0 &&
+             hoist_window != 0 && has_loop &&
+             agx3b_in_register_cliff_band(gprs),
+          true, true, true},
       };
 
       bool lifted_tier = false;
@@ -25777,7 +25888,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned trial_hoist_window =
             (trials[i].unhoist ||
              (agx3b_main && target != 0 && !spilling &&
-              !agx_nir_has_loop(nir) && trials[i].pressure_first))
+              !has_loop && trials[i].pressure_first))
                ? 0
                : hoist_window;
          unsigned trial_hoist_dist = 0;
@@ -25891,6 +26002,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.stats.native <=
                 out->stats.native + MAX2(8u, out->stats.native * 3u / 100u));
          if (ok && fits && ssbo_loads_ok && vertex_remat_ok &&
+             (!trials[i].cliff_rescue ||
+              agx3b_cliff_unhoist_better(out, &info)) &&
              info.stats.instrs <= out->stats.instrs + air_slack &&
              info.stats.native <= out->stats.native + native_slack &&
              remat_better) {
