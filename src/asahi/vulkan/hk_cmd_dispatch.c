@@ -2946,10 +2946,14 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (internal && s->info.stage != MESA_SHADER_VERTEX && s->data_size)
       goto refused;
    if (!internal) {
-      cmd->state.cs.descriptors.root.cs.constant_data_addr = s->data_size
-         ? hk_pool_upload(cmd, s->data_ptr, s->data_size, HK_MIN_UBO_ALIGNMENT) : 0;
-      if (s->data_size && !cmd->state.cs.descriptors.root.cs.constant_data_addr)
+      const uint64_t constant_data =
+         hk_cmd_upload_constants(cmd, s, MESA_SHADER_COMPUTE);
+      if (s->data_size && !constant_data)
          return;
+      if (cmd->state.cs.descriptors.root.cs.constant_data_addr != constant_data) {
+         cmd->state.cs.descriptors.root.cs.constant_data_addr = constant_data;
+         hk_root_mark_dirty(&cmd->state.cs.descriptors);
+      }
    }
    const uint64_t root = internal ? cmd->state.gfx.root :
       hk_cmd_buffer_upload_compute_root(cmd, s);
