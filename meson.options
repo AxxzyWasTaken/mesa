@@ -81,11 +81,12 @@ option(
 
 option(
   'gallium-drivers',
+  deprecated : {'asahi' : 'aurora'},
   type : 'array',
   value : ['auto'],
   choices : [
     'all', 'auto',
-    'asahi', 'crocus', 'd3d12', 'earthqaic_experimental', 'ethosu', 'etnaviv', 'freedreno',
+    'aurora', 'crocus', 'd3d12', 'earthqaic_experimental', 'ethosu', 'etnaviv', 'freedreno',
     'i915', 'iris', 'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
     'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
   ],
@@ -138,9 +139,10 @@ option(
 
 option(
   'gallium-rusticl-enable-drivers',
+  deprecated : {'asahi' : 'aurora'},
   type : 'array',
   value : ['auto'],
-  choices : ['auto', 'asahi', 'freedreno', 'panfrost', 'radeonsi'],
+  choices : ['auto', 'aurora', 'freedreno', 'panfrost', 'radeonsi'],
   description : 'List of gallium drivers for which rusticl will be enabled ' +
                 'by default',
 )
@@ -190,11 +192,12 @@ option(
 
 option(
   'vulkan-drivers',
+  deprecated : {'asahi' : 'aurora'},
   type : 'array',
   value : ['auto'],
   choices : ['auto', 'amd', 'broadcom', 'freedreno', 'intel', 'intel_hasvk',
              'panfrost', 'swrast', 'virtio', 'imagination',
-             'microsoft-experimental', 'nouveau', 'asahi', 'gfxstream',
+             'microsoft-experimental', 'nouveau', 'aurora', 'gfxstream',
              'kosmickrisp', 'all'],
   description : 'List of vulkan drivers to build. If this is set to auto ' +
                 'all drivers applicable to the target OS/architecture ' +
@@ -562,9 +565,10 @@ option(
 
 option(
   'tools',
+  deprecated : {'asahi' : 'aurora'},
   type : 'array',
   value : [],
-  choices : ['amd', 'asahi', 'dlclose-skip', 'drm-shim', 'etnaviv', 'freedreno',  
+  choices : ['amd', 'aurora', 'dlclose-skip', 'drm-shim', 'etnaviv', 'freedreno',
              'gamma', 'glsl', 'imagination', 'intel', 'intel-ui', 'lima', 'nir',
              'nouveau', 'panfrost', 'zink', 'all'],
   description : 'List of tools to build. (Note: `intel-ui` selects `intel`)',
