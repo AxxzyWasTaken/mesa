@@ -891,12 +891,9 @@ struct agx_batch {
     * incoherent, so later independent work need not wait for it. */
    bool storage_only;
 
-   /* If true, this render batch's tiling/vertex work reads or writes a BO with
-    * an in-flight GPU writer (or uses a pre-fragment stage that writes memory),
-    * so tiling must wait for prior renders instead of deferring the barrier to
-    * the fragment stage via DRM_ASAHI_RENDER_FRAGMENT_BARRIERS.
-    */
+   /* Which subqueue dependencies must reach tiling as well as fragment. */
    bool vtx_needs_render_barrier;
+   bool vtx_needs_compute_barrier;
 
    struct agx_pool pool, pipeline_pool;
    struct util_dynarray g17p_vdm_aliases;
@@ -1151,6 +1148,12 @@ struct asahi_blitter {
    void *saved_cs;
 };
 
+/* Snapshot when the batch leaves the active set. A later barrier must not
+ * serialize two commands already queued on the same side of it. */
+struct agx_barrier_state {
+   uint64_t seqnum, shader_epoch, memory_epoch;
+};
+
 struct agx_pending_batch {
    struct agx_batch *batch;
    struct drm_asahi_cmd_compute compute;
@@ -1158,6 +1161,8 @@ struct agx_pending_batch {
    bool has_compute;
    bool has_render;
    bool untracked;
+   struct agx_barrier_state barriers;
+   uint16_t vdm_end, cdm_end; /* Hardware prefixes through this batch. */
 };
 
 struct agx_oq_heap;
@@ -1258,6 +1263,7 @@ struct agx_context {
    struct {
       struct util_dynarray batches; /* struct agx_pending_batch */
       unsigned hw_cmds;
+      uint64_t wait_seqid, wait_gen;
    } pending;
 
    /* Queue handle */
@@ -1270,6 +1276,7 @@ struct agx_context {
    uint64_t memory_barrier_epoch;
    /* Epoch of the last barrier ordering all earlier shader memory accesses. */
    uint64_t shader_barrier_epoch;
+   bool pending_shader_readers;
 
    /* Sibling kernel queues (agx_batch_sibling_queue): independent
     * storage-only compute batches go round-robin to id[0] (queue_id) and the
@@ -2220,8 +2227,8 @@ void agx_batch_writes_storage(struct agx_batch *batch,
 void agx_batch_writes_storage_range(struct agx_batch *batch,
                                     struct agx_resource *rsrc,
                                     unsigned offset, unsigned size);
-void agx_batch_track_image(struct agx_batch *batch,
-                           struct pipe_image_view *image);
+void agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
+                           const struct pipe_image_view *image, bool needs_pbe);
 
 bool agx_any_batch_uses_resource(struct agx_context *ctx,
                                  struct agx_resource *rsrc);
@@ -2368,8 +2375,28 @@ uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
                                       struct agx_bo *bo, uint64_t address);
 
 void agx_batch_init_state(struct agx_batch *batch);
+void agx_flush_shader_readers(struct agx_context *ctx);
+
+static inline void
+agx_batch_require_vtx_barriers(struct agx_batch *batch)
+{
+   batch->vtx_needs_render_barrier = true;
+   batch->vtx_needs_compute_barrier = true;
+}
+
 void agx_batch_note_vtx_read(struct agx_batch *batch,
                              struct agx_resource *rsrc);
+
+/* Resolve an active writer before classifying its final hardware commands. */
+static inline void
+agx_batch_reads_stage(struct agx_batch *batch, struct agx_resource *rsrc,
+                      mesa_shader_stage stage)
+{
+   agx_batch_reads(batch, rsrc);
+   if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE)
+      agx_batch_note_vtx_read(batch, rsrc);
+}
+
 uint8_t agx_nir_analyze_fullscreen_tri(nir_shader *nir,
                                        bool *out_z_in_01,
                                        bool *out_z_in_m11);

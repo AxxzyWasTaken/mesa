@@ -461,6 +461,25 @@ const char *hk_render_pack_member_refusal_for(const struct hk_cmd_buffer *cmd,
 bool hk_render_pack_is_empty_fixup(const struct hk_cmd_buffer *cmd,
                                    bool *is_resume, bool *is_suspend);
 
+/* Whether `cmd` is a pure timestamp-only primary command buffer (only bare
+ * CDM timestamp carriers and classified barriers, zero draws/dispatches/
+ * queries/events/heap) that may be absorbed between compatible render passes. */
+bool hk_render_pack_is_timestamp_only_cb(const struct hk_cmd_buffer *cmd,
+                                         unsigned *stamp_count_out);
+
+/* Whether an intervening timestamp-only command buffer `tcmd` is compatible
+ * with continuing into `next_pass`, updating `state` with any barrier
+ * dependencies recorded inside `tcmd`. */
+bool hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
+                                     const struct hk_render_pack_pass *next_pass,
+                                     struct hk_render_pack_run_state *state);
+
+/* Fold an absorbed intervening timestamp-only command buffer's stream
+ * dependencies and tail requirements into `packet`/`cs`. */
+void hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                              const struct hk_cmd_buffer *source,
+                              uint16_t *preceding_kinds);
+
 /* Whether an empty suspend/resume fixup pass matches `other`'s attachments
  * and geometry. */
 bool hk_render_pack_fixup_matches(const struct hk_render_pack_pass *fixup,
@@ -489,7 +508,15 @@ void hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
 /* Adds member `item` (the stream of `source`): its draws, flags and
  * resources, its synchronization (as hk_pack_fold_member() folds a compute
- * member's) and its tile footprints. */
+ * member's) and its tile footprints. When `drop_lead_ts` is true and `item`
+ * carries a deferred graphics-scoped leading timestamp (`item->sync.lead_ts_defer`),
+ * omit `item->timestamp.vtx_end` from the merged render and fold `item`'s
+ * pre-fold vertex-half dependencies into `cs->sync.dep_ta`. */
+bool hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                           const struct hk_cmd_buffer *source,
+                           const struct hk_cs *item, bool first, bool last,
+                           uint16_t *preceding_kinds, bool drop_lead_ts);
+
 bool hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                         const struct hk_cmd_buffer *source,
                         const struct hk_cs *item, bool first, bool last,

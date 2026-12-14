@@ -37,6 +37,7 @@
 #include "agx3_tex_core.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
+#include "asahi/isa/agx_minifloat.h"
 #include "asahi/isa/disasm.h"
 #include "asahi/lib/agx_abi.h"
 #include "nir_builder.h"
@@ -10083,6 +10084,104 @@ test_agx3_filter_loop(unsigned taps, unsigned steps, bool rolled)
    return ok;
 }
 
+static float
+fold_quadrant(float x)
+{
+   return x <= 1.0f ? x : fabsf(x - 3.0f) - 1.0f;
+}
+
+static bool
+test_agx3b_quadrant_values(void)
+{
+   /* Below 1 both folds return the input, including negative zero. Sweep
+    * every binary32 value in the remaining three quadrants.
+    */
+   if (fui(fold_quadrant(-0.0f)) != fui(-0.0f))
+      return false;
+
+   for (uint32_t bits = fui(1.0f); bits <= fui(4.0f); ++bits) {
+      float x = uif(bits);
+      float old = x <= 1.0f ? x : (x > 3.0f ? x - 4.0f : 2.0f - x);
+      if (fui(fold_quadrant(x)) != fui(old))
+         return false;
+   }
+
+   /* The upstream fract turns either infinity into NaN. */
+   const float turns[] = {NAN, INFINITY, -INFINITY};
+   for (unsigned i = 0; i < ARRAY_SIZE(turns); ++i) {
+      float x = 4.0f * (turns[i] - floorf(turns[i]));
+      if (!isnan(fold_quadrant(x)))
+         return false;
+   }
+   return true;
+}
+
+static bool
+test_agx3b_quadrant_shader(bool half)
+{
+   /* Feed the already reduced NIR op directly, bypassing radians lowering. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "AGX3B sine quadrant");
+   nir_def *x = nir_u2f32(&b, nir_load_vertex_id(&b));
+   nir_def *sine = nir_fsin_agx(&b, half ? nir_f2f16(&b, x) : x);
+   nir_store_uvs_agx(&b, half ? nir_f2f32(&b, sine) : sine,
+                     nir_imm_intN_t(&b, 0, 16));
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+   agx_preprocess_nir_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3B);
+
+   struct agx_shader_key key = {
+      .dev.encoding = AGX_ISA_ENCODING_AGX3B,
+      .no_preamble = true,
+   };
+   struct agx_shader_part part = {0};
+   bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+
+   /* The two adds use r0 for x and r1 for both temporaries. Check the
+    * actual minifloats and the folded source modifier in the binary.
+    */
+   uint8_t sub[AGX3_ALU_MAX_LENGTH], abs_add[AGX3_ALU_MAX_LENGTH];
+   uint8_t sub_len = 0, abs_len = 0;
+   ok &= agx3_alu_fadd_minifloat(key.dev.encoding, 2, 0,
+                                  agx_minifloat_encode(-3.0f), true,
+                                  AGX3_ALU_HINT_CACHE, 0, sub, &sub_len);
+   ok &= agx3_alu_fadd_abs_minifloat(
+      key.dev.encoding, 2, 2, agx_minifloat_encode(-1.0f), true, false,
+      false, AGX3_ALU_HINT_DISCARD, 0, abs_add, &abs_len);
+
+   const uint8_t *code = part.binary;
+   unsigned adds = 0, selects = 0, sincs = 0;
+   bool have_sub = false, have_abs = false;
+   for (unsigned off = 0; ok && off < part.info.binary_size;) {
+      const char *op = NULL;
+      int len = agx3b_instr_length(code + off, part.info.binary_size - off, &op);
+      if (len <= 0 || !op) {
+         ok = false;
+         break;
+      }
+      /* Materializing the comparison threshold would cost the saved op. */
+      ok &= strncmp(op, "ldimm", 5) != 0;
+      adds += !strncmp(op, "f32add", 6);
+      selects += !strncmp(op, "fsel", 4);
+      sincs += !strncmp(op, "f32sinc", 7);
+      have_sub |= len == sub_len && !memcmp(code + off, sub, len);
+      have_abs |= len == abs_len && !memcmp(code + off, abs_add, len);
+      off += len;
+   }
+   free(part.binary);
+   ralloc_free(b.shader);
+
+   /* Half adds a widening and a narrowing move. */
+   return ok && have_sub && have_abs && adds == (half ? 4 : 2) &&
+          selects == 1 && sincs == 1;
+}
+
+static bool
+test_agx3b_quadrant_fold(void)
+{
+   return test_agx3b_quadrant_values() && test_agx3b_quadrant_shader(false) &&
+          test_agx3b_quadrant_shader(true);
+}
+
 static bool
 test_agx3_trig_branch(unsigned waves)
 {
@@ -11769,6 +11868,7 @@ main(int argc, char **argv)
    RUN(test_g17p_half_rgb10_epilog);
    RUN(test_g17p_frag_sidefx_late_depth_once);
    RUN(test_agx3_heavy_branch_loop_unroll_limit);
+   RUN(test_agx3b_quadrant_fold);
    RUN(test_agx3_graphics_costs);
    RUN(test_g17c_txf_layer_saturation);
    RUN(test_agx3_tiny_push_vertex_preamble_inlined);

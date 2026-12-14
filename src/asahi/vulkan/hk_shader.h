@@ -949,6 +949,8 @@ hk_main_mesh_variant(struct hk_api_shader *obj)
     AGX_USC_REGISTERS_LENGTH + AGX_USC_SHADER_LENGTH + AGX_USC_SHARED_LENGTH + \
     AGX_USC_SAMPLER_LENGTH + (AGX_USC_UNIFORM_LENGTH * 9))
 
+#include "hk_g16_host_use.h"
+
 struct hk_linked_shader {
    struct agx_linked_shader b;
 
@@ -1010,6 +1012,9 @@ struct hk_linked_shader {
    bool partial_mrt_opaque_eligible;
    bool m5_cf_general_varyings_ok;
    uint8_t partial_mrt_written_mask;
+
+   /* See struct hk_g16_host_prog; n_out == 0 when unused. */
+   struct hk_g16_host_prog g16_host;
 
    /* An inline-blend fragment program that forms its own constant program
     * (hk_g17p_inline_epilog_part()) has its own uniform layout: this shader

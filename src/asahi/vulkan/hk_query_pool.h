@@ -120,6 +120,9 @@ void hk_query_stamps_note_req(struct hk_device *dev, struct hk_queue *queue,
 void hk_query_stamps_note_untracked_access(struct hk_device *dev,
                                            struct hk_queue *queue,
                                            uint64_t point);
+bool hk_cs_is_pure_ts_qreset(const struct hk_cs *cs);
+const struct hk_ts_query_reset *
+hk_cmd_ts_qresets(const struct hk_cmd_buffer *cmd, unsigned *count_out);
 bool hk_cmd_is_pure_ts_qreset(const struct hk_cmd_buffer *cmd);
 void hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
                                      unsigned count);

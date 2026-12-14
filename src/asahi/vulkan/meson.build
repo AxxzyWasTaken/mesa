@@ -28,6 +28,7 @@ hk_files = files(
   'hk_cmd_dispatch.c',
   'hk_gen1_query_state.c',
   'hk_cmd_draw.c',
+  'hk_g16_host_use.c',
   'hk_cmd_meta.c',
   'hk_cmd_trace_rays.c',
   'hk_cmd_pool.c',
@@ -314,6 +315,13 @@ if with_tests
     files('tests/test-hk-image-store-forward.c', 'hk_nir_forward_image_stores.c'),
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil]), suite : ['asahi'])
+
+  test('hk_g16_host_use', executable('hk_g16_host_use_test',
+    files('tests/test-hk-g16-host-use.c', 'hk_g16_host_use.c'),
+    include_directories : [include_directories('.'), inc_include, inc_src,
+                           inc_asahi],
+    dependencies : [idep_nir, idep_mesautil, dep_m]),
+    timeout : 90, suite : ['asahi'])
 
   test('hk_shared_zero_init', executable('hk_shared_zero_init_test',
     files('tests/test-hk-shared-zero-init.c', 'hk_nir_shared_zero_init.c'),
@@ -2666,6 +2674,14 @@ if with_tests
     timeout : 30, suite : ['asahi'])
   test('hk_g17p_bind_tail_link', executable('hk_g17p_bind_tail_link_test',
     files('tests/test-hk-g17p-bind-tail-link.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
+  test('hk_gs_direct_overflow', executable('hk_gs_direct_overflow_test',
+    files('tests/test-hk-gs-direct-overflow.c'),
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],

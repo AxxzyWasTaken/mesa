@@ -2219,6 +2219,28 @@ test_tail_cs_alive(void)
    pre_post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
    T("tail_cs_alive: pre-graphics CDM + VDM + matching heap reset accepted",
      hk_render_pack_tail_cs_alive(with_pre, pre_vdm));
+
+   /* Multi-stream CB ending in [other, pre_gfx, VDM_tail, post_heap_reset]
+    * stays alive when HK_ROBUST_IDX_UNSHATTER is enabled and reverts to
+    * refusal under HK_ROBUST_IDX_UNSHATTER=0. */
+   struct hk_cmd_buffer *multi_tail = new_cmd();
+   add_stream(multi_tail, false);
+   add_stream(multi_tail, true);
+   struct hk_cs *mt_vdm = add_stream(multi_tail, false);
+   mt_vdm->sync.heap_slot = 3;
+   struct hk_cs *mt_post = add_stream(multi_tail, true);
+   mt_post->stats.cmds = 1;
+   mt_post->sync.heap_slot = 3;
+   mt_post->sync.heap_reset_only = true;
+   mt_post->sync.kind = 0;
+   T("tail_cs_alive: multi-stream CB with trailing ring heap reset accepted",
+     hk_render_pack_tail_cs_alive(multi_tail, mt_vdm));
+   setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
+   hk_robust_idx_unshatter_reset_cache();
+   T("tail_cs_alive: HK_ROBUST_IDX_UNSHATTER=0 restores single-VDM check",
+     !hk_render_pack_tail_cs_alive(multi_tail, mt_vdm));
+   unsetenv("HK_ROBUST_IDX_UNSHATTER");
+   hk_robust_idx_unshatter_reset_cache();
 }
 
 static void
@@ -3379,6 +3401,412 @@ test_zls_full_elision_save_restore(void)
    }
 }
 
+static struct hk_cmd_buffer *
+make_ts_only_cb(uint32_t handle, uint32_t offset_B, bool with_alias)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   c->render_pack.head_open = true;
+   c->render_pack.head_dep = HK_M5_MERGE_DEP_LOCAL;
+   struct hk_cs *s = add_stream(c, true);
+   s->sync.kind = HK_SYNC_STAMP;
+   s->timestamp.end = (struct agx_timestamp_req){
+      .addr = UINT64_C(0x7000000) + offset_B,
+      .handle = handle,
+      .offset_B = offset_B,
+   };
+   if (with_alias) {
+      struct agx_timestamp_req al = {
+         .addr = UINT64_C(0x7000000) + offset_B + 8,
+         .handle = handle,
+         .offset_B = offset_B + 8,
+      };
+      T("ts-only cb: add end alias", hk_cs_end_alias_add(s, al));
+   }
+   return c;
+}
+
+static void
+test_timestamp_only_cb_pack(void)
+{
+   unsigned n_stamps = 0;
+
+   /* Pure timestamp-only CB (1 carrier, and 1 carrier + end_alias) accepted. */
+   struct hk_cmd_buffer *ts1 = make_ts_only_cb(5, 0, false);
+   T("ts-only cb: single bare carrier accepted",
+     hk_render_pack_is_timestamp_only_cb(ts1, &n_stamps) && n_stamps == 1);
+
+   struct hk_cmd_buffer *ts2 = make_ts_only_cb(5, 16, true);
+   T("ts-only cb: bare carrier with end_alias accepted",
+     hk_render_pack_is_timestamp_only_cb(ts2, &n_stamps) && n_stamps == 2);
+
+   /* Refusals: real draw, compute dispatch, flush, query copy, query reset,
+    * event, geometry heap, and END-class barrier. */
+   struct hk_cmd_buffer *r = split(3);
+   T("ts-only cb: render CB refused",
+     !hk_render_pack_is_timestamp_only_cb(r, &n_stamps));
+
+   struct hk_cmd_buffer *cdm_work = make_ts_only_cb(5, 32, false);
+   first_cs(cdm_work)->stats.cmds = 1;
+   T("ts-only cb: compute dispatch refused",
+     !hk_render_pack_is_timestamp_only_cb(cdm_work, &n_stamps));
+
+   struct hk_cmd_buffer *cdm_flush = make_ts_only_cb(5, 40, false);
+   first_cs(cdm_flush)->stats.flushes = 1;
+   T("ts-only cb: compute flush refused",
+     !hk_render_pack_is_timestamp_only_cb(cdm_flush, &n_stamps));
+
+   struct hk_cmd_buffer *qcopy = make_ts_only_cb(5, 48, false);
+   first_cs(qcopy)->query_access = true;
+   T("ts-only cb: query copy/access refused",
+     !hk_render_pack_is_timestamp_only_cb(qcopy, &n_stamps));
+
+   struct hk_cmd_buffer *qreset = make_ts_only_cb(5, 56, false);
+   qreset->sync.has_gpu_query_reset = true;
+   T("ts-only cb: gpu query reset refused",
+     !hk_render_pack_is_timestamp_only_cb(qreset, &n_stamps));
+
+   struct hk_cmd_buffer *ev = make_ts_only_cb(5, 64, false);
+   ev->state.uses_events = true;
+   T("ts-only cb: events refused",
+     !hk_render_pack_is_timestamp_only_cb(ev, &n_stamps));
+
+   struct hk_cmd_buffer *heap = make_ts_only_cb(5, 72, false);
+   heap->uses_heap = true;
+   T("ts-only cb: geometry heap refused",
+     !hk_render_pack_is_timestamp_only_cb(heap, &n_stamps));
+
+   struct hk_cmd_buffer *bad_bar = make_ts_only_cb(5, 80, false);
+   bad_bar->render_pack.head_dep = HK_M5_MERGE_DEP_END;
+   T("ts-only cb: END barrier refused",
+     !hk_render_pack_is_timestamp_only_cb(bad_bar, &n_stamps));
+
+   /* ORDERED barrier inside ts-only CB propagates into run state cleanly,
+    * while preserving sync.dep prior and sync.req onto the packed render. */
+   struct hk_cmd_buffer *ord = make_ts_only_cb(5, 88, false);
+   ord->render_pack.head_dep = HK_M5_MERGE_DEP_ORDERED;
+   ord->render_pack.head_att_available = true;
+   ord->render_pack.head_att_not_visible = false;
+   first_cs(ord)->sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+   ord->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior =
+      HK_SYNC_GFX;
+
+   struct hk_render_pack_pass pass;
+   gbuffer(&pass);
+   struct hk_render_pack_run_state st = {0};
+   T("ts-only cb: ORDERED barrier compatible and updates run state",
+     hk_render_pack_ts_cb_compatible(ord, &pass, &st) && st.ordered &&
+        st.att_available && st.att_visible);
+
+   struct hk_cmd_buffer *cb0 = split(2);
+   struct hk_cmd_buffer *cb2 = split(3);
+   struct hk_cmd_buffer *members[3] = {cb0, ord, cb2};
+   struct hk_cmd_buffer *pkt = test_alloc(sizeof(*pkt));
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   pkt->vk.base.device = cb0->vk.base.device;
+   hk_render_pack_init(pkt, pcs, members, 3);
+   uint16_t prec = 0;
+   T("ts-only cb: packet folds first render, ts cb deps/reqs, and second render",
+     hk_render_pack_add(pkt, pcs, cb0, first_cs(cb0), true, false, &prec) &&
+        (hk_render_pack_add_ts_cb(pkt, pcs, ord, &prec), true) &&
+        hk_render_pack_add(pkt, pcs, cb2, first_cs(cb2), false, true, &prec) &&
+        (pcs->sync.kind & HK_SYNC_STAMP) != 0 &&
+        (pcs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE) != 0 &&
+        (pkt->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior &
+         HK_SYNC_GFX) != 0);
+   util_dynarray_fini(&pcs->render_resources);
+   util_dynarray_fini(&pcs->timestamp_end_aliases);
+   util_dynarray_fini(&pkt->sync_pass_records);
+}
+
+static void
+test_robust_index_unshatter_pack(void)
+{
+   unsetenv("HK_ROBUST_IDX_UNSHATTER");
+   hk_robust_idx_unshatter_reset_cache();
+
+   /* 1. Two compatible single-VDM CBs with inline robust-index pre_gfx
+    *    (heap_slot=0, uses_heap=false, no post_gfx) hoist both pre_gfx streams
+    *    ahead of the merged render with exact CDM->VDM ordering. */
+   {
+      struct hk_cmd_buffer *a = split(6), *b = split(8);
+      struct hk_cs *va = first_cs(a), *vb = first_cs(b);
+      struct hk_cs *pa = test_alloc(sizeof(*pa));
+      struct hk_cs *pb = test_alloc(sizeof(*pb));
+      pa->type = pb->type = HK_CS_CDM;
+      pa->cmd = a;
+      pb->cmd = b;
+      pa->stats.cmds = pb->stats.cmds = 1;
+      pa->sync.kind = pb->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      pa->sync.seq = 1;
+      va->sync.seq = 2;
+      va->sync.dep[HK_SYNC_CDM].cut = pa;
+      va->sync.dep_ta[HK_SYNC_CDM].cut = pa;
+      list_inithead(&a->control_streams);
+      list_addtail(&pa->node, &a->control_streams);
+      list_addtail(&va->node, &a->control_streams);
+
+      pb->sync.seq = 1;
+      vb->sync.seq = 2;
+      vb->sync.dep[HK_SYNC_CDM].cut = pb;
+      vb->sync.dep_ta[HK_SYNC_CDM].cut = pb;
+      list_inithead(&b->control_streams);
+      list_addtail(&pb->node, &b->control_streams);
+      list_addtail(&vb->node, &b->control_streams);
+
+      const struct hk_cs *got_pre = NULL, *got_post = NULL;
+      T("inline robust-index [pre, VDM] admitted as first member",
+        hk_render_pack_member_streams(a, true, &got_pre, &got_post) == va &&
+           got_pre == pa && got_post == NULL);
+      T("inline robust-index [pre, VDM] admitted as second member",
+        hk_render_pack_member_streams(b, false, &got_pre, &got_post) == vb &&
+           got_pre == pb && got_post == NULL);
+
+      struct hk_render_pack_run_state st;
+      hk_render_pack_run_start(&st, a, va);
+      uint16_t vdm_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      uint16_t post_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      T("inline pre_gfx hoists cleanly ahead of merged render",
+        hk_render_pack_boundary(&st, a, b, vb, va) == NULL &&
+           hk_render_pack_pre_cs_refusal(&st, pb, 0, 0, true, va->sync.kind,
+                                         vdm_tail_req, post_tail_req) == NULL);
+
+      /* Also verify inline pre_gfx hoists past an earlier member's ring-heap
+       * post_gfx reset while keeping post_gfx strictly after the merged render. */
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cs *hpre = test_alloc(2 * sizeof(*hpre));
+      struct hk_cs *hpost = test_alloc(sizeof(*hpost));
+      struct hk_cs *post_a = test_alloc(sizeof(*post_a));
+      post_a->type = HK_CS_CDM;
+      post_a->cmd = a;
+      post_a->stats.cmds = 1;
+      post_a->sync.heap_slot = 1;
+      post_a->sync.heap_reset_only = true;
+      post_a->sync.kind = 0;
+      va->sync.heap_slot = 1;
+      pa->sync.heap_slot = 1;
+      list_addtail(&post_a->node, &a->control_streams);
+
+      T("inline pre_gfx (slot 0) hoists past earlier member's slot-1 heap reset",
+        hk_render_pack_pre_cs_refusal(&st, pb, 1, BITFIELD_BIT(0), true,
+                                      va->sync.kind, vdm_tail_req,
+                                      post_tail_req) == NULL);
+
+      struct hk_cmd_buffer *pair[] = {a, b};
+      hk_render_pack_init(pkt, pcs, pair, 2);
+      uint16_t prec = 0;
+      T("mixed heap-slot + inline pre_gfx packet folds cleanly",
+        hk_render_pack_add(pkt, pcs, a, va, true, false, &prec) &&
+           hk_render_pack_add(pkt, pcs, b, vb, false, true, &prec) &&
+           pcs->stats.cmds == 14 &&
+           hk_sync_heap_slots(&pcs->sync) == BITFIELD_BIT(0));
+      hk_render_pack_finish(pkt, pcs);
+
+      hpre[0] = *pa;
+      hpre[1] = *pb;
+      *hpost = *post_a;
+      list_inithead(&hpre[0].node);
+      list_inithead(&hpre[1].node);
+      list_inithead(&hpost->node);
+      hpre[0].cmd = hpre[1].cmd = hpost->cmd = pkt;
+      list_inithead(&pkt->control_streams);
+      hpre[0].sync.seq = 1;
+      hpre[1].sync.seq = 2;
+      pcs->sync.seq = 3;
+      pcs->sync.heap_slot = 0;
+      pcs->sync.dep[HK_SYNC_CDM].cut = &hpre[1];
+      pcs->sync.dep_ta[HK_SYNC_CDM].cut = &hpre[1];
+      hpost->sync.seq = 4;
+      hk_render_pack_bind_post_cuts(hpost, pcs, hpre, 2);
+      list_addtail(&hpre[0].node, &pkt->control_streams);
+      list_addtail(&hpre[1].node, &pkt->control_streams);
+      list_addtail(&pcs->node, &pkt->control_streams);
+      list_addtail(&hpost->node, &pkt->control_streams);
+
+      struct hk_queue *q = new_queue(true);
+      T("packed [pre_a(slot1), pre_b(inline), merged_VDM, post_a(slot1)] resolves",
+        hk_sync_resolve_submit(q, &pkt, 1, false, false, 0, NULL));
+      T("merged render waits on both hoisted pre_gfx CDMs (prefix 2)",
+        pcs->sync.resolved.barrier[HK_SYNC_CDM] == hpre[1].sync.resolved.index &&
+           pcs->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+              hpre[1].sync.resolved.index);
+      T("post_a heap reset waits on merged render AND hoisted pre_gfx",
+        hpost->sync.resolved.barrier[HK_SYNC_VDM] == pcs->sync.resolved.index &&
+           hpost->sync.resolved.barrier[HK_SYNC_CDM] ==
+              hpre[1].sync.resolved.index &&
+           hpost->sync.resolved.index > hpre[1].sync.resolved.index);
+   }
+
+   /* 2. Multi-stream CBs with ring-heap-slot tail/head edges + uses_heap=true:
+    *    tail edge [other, pre_t(slot2), VDM_t(slot2), post_t(slot2)] and
+    *    head edge [pre_h(slot3), VDM_h(slot3), post_h(slot3), VDM_after]. */
+   {
+      struct hk_cmd_buffer *cb_tail = new_cmd();
+      cb_tail->uses_heap = true;
+      struct hk_cs *other = add_stream(cb_tail, false);
+      init_vdm_split_cs(other, 3);
+      struct hk_cs *pre_t = add_stream(cb_tail, true);
+      pre_t->stats.cmds = 1;
+      pre_t->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      pre_t->sync.heap_slot = 2;
+      struct hk_cs *vdm_t = add_stream(cb_tail, false);
+      init_vdm_split_cs(vdm_t, 5);
+      vdm_t->sync.heap_slot = 2;
+      vdm_t->sync.dep[HK_SYNC_CDM].cut = pre_t;
+      vdm_t->sync.dep_ta[HK_SYNC_CDM].cut = pre_t;
+      struct hk_cs *post_t = add_stream(cb_tail, true);
+      post_t->stats.cmds = 1;
+      post_t->sync.kind = 0;
+      post_t->sync.heap_slot = 2;
+      post_t->sync.heap_reset_only = true;
+      post_t->sync.dep[HK_SYNC_VDM].cut = vdm_t;
+      post_t->sync.dep_ta[HK_SYNC_VDM].cut = vdm_t;
+      post_t->sync.dep[HK_SYNC_CDM].cut = pre_t;
+      post_t->sync.dep_ta[HK_SYNC_CDM].cut = pre_t;
+      cb_tail->render_pack.tail = true;
+      gbuffer(&cb_tail->render_pack.tail_pass);
+      set_terminate(cb_tail);
+
+      const struct hk_cs *pre = NULL, *post = NULL;
+      bool multi = false;
+      T("multi-stream tail edge with ring heap slot + uses_heap accepted",
+        hk_render_pack_edge_streams(cb_tail, true, &pre, &post, &multi) ==
+           vdm_t && pre == NULL && post == post_t && multi);
+
+      /* Non-ring heap_pass or heap_slot==0 with uses_heap must still refuse. */
+      cb_tail->sync.heap_pass = true;
+      T("multi-stream tail edge refuses non-ring heap_pass",
+        !strcmp(hk_render_pack_edge_refusal(cb_tail, true) ?: "",
+                "geometry heap"));
+      cb_tail->sync.heap_pass = false;
+
+      vdm_t->sync.heap_slot = 0;
+      T("multi-stream tail edge refuses uses_heap without ring slot",
+        !strcmp(hk_render_pack_edge_refusal(cb_tail, true) ?: "",
+                "geometry heap"));
+      vdm_t->sync.heap_slot = 2;
+
+      list_del(&post_t->node);
+      T("multi-stream tail edge refuses ring slot without post heap reset",
+        !strcmp(hk_render_pack_edge_refusal(cb_tail, true) ?: "",
+                "missing heap reset"));
+      list_addtail(&post_t->node, &cb_tail->control_streams);
+
+      /* Head edge [pre_h(slot3), VDM_h(slot3), post_h(slot3), VDM_after]. */
+      struct hk_cmd_buffer *cb_head = new_cmd();
+      cb_head->uses_heap = true;
+      struct hk_cs *pre_h = add_stream(cb_head, true);
+      pre_h->stats.cmds = 1;
+      pre_h->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      pre_h->sync.heap_slot = 3;
+      struct hk_cs *vdm_h = add_stream(cb_head, false);
+      init_vdm_split_cs(vdm_h, 7);
+      vdm_h->sync.heap_slot = 3;
+      vdm_h->sync.dep[HK_SYNC_CDM].cut = pre_h;
+      vdm_h->sync.dep_ta[HK_SYNC_CDM].cut = pre_h;
+      struct hk_cs *post_h = add_stream(cb_head, true);
+      post_h->stats.cmds = 1;
+      post_h->sync.kind = 0;
+      post_h->sync.heap_slot = 3;
+      post_h->sync.heap_reset_only = true;
+      post_h->sync.dep[HK_SYNC_VDM].cut = vdm_h;
+      post_h->sync.dep_ta[HK_SYNC_VDM].cut = vdm_h;
+      post_h->sync.dep[HK_SYNC_CDM].cut = pre_h;
+      post_h->sync.dep_ta[HK_SYNC_CDM].cut = pre_h;
+      struct hk_cs *vdm_after = add_stream(cb_head, false);
+      init_vdm_split_cs(vdm_after, 4);
+      vdm_after->sync.heap_slot = 3;
+      cb_head->render_pack.head = true;
+      gbuffer(&cb_head->render_pack.head_pass);
+
+      T("multi-stream head edge with ring heap slot + matching post reset accepted",
+        hk_render_pack_edge_streams(cb_head, false, &pre, &post, &multi) ==
+           vdm_h && pre == pre_h && post == NULL && multi);
+
+      /* Mismatched post_h heap slot or missing reset must refuse head edge. */
+      post_h->sync.heap_slot = 4;
+      T("multi-stream head edge refuses mismatched post_h heap slot",
+        !strcmp(hk_render_pack_edge_refusal(cb_head, false) ?: "",
+                "missing heap reset"));
+      post_h->sync.heap_slot = 3;
+
+      /* Resolve prefix(cb_tail) -> packet(vdm_t + vdm_h) -> suffix(post_h, vdm_after)
+       * and verify post_h runs after packet AND before vdm_after reuses slot 3! */
+      struct hk_cmd_buffer *sl_pref = new_cmd();
+      struct hk_cs *sl_pref_cs = test_alloc(2 * sizeof(struct hk_cs));
+      T("multi-stream ring-heap prefix slice builds",
+        hk_render_pack_build_slice(sl_pref, sl_pref_cs, cb_tail, other, pre_t,
+                                   false, true, NULL, NULL, NULL));
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cs *pkt_pre = test_alloc(sizeof(*pkt_pre));
+      struct hk_cs *pkt_post = test_alloc(sizeof(*pkt_post));
+      struct hk_cmd_buffer *members[] = {cb_tail, cb_head};
+      hk_render_pack_init(pkt, pcs, members, 2);
+      uint16_t prec = 0;
+      T("multi-stream ring-heap packet folds slots 2 and 3",
+        hk_render_pack_add(pkt, pcs, cb_tail, vdm_t, true, false, &prec) &&
+           hk_render_pack_add(pkt, pcs, cb_head, vdm_h, false, true, &prec) &&
+           hk_sync_heap_slots(&pcs->sync) ==
+              (BITFIELD_BIT(1) | BITFIELD_BIT(2)));
+      hk_render_pack_finish(pkt, pcs);
+
+      *pkt_pre = *pre_h;
+      *pkt_post = *post_t;
+      list_inithead(&pkt_pre->node);
+      list_inithead(&pkt_post->node);
+      pkt_pre->cmd = pkt_post->cmd = pkt;
+      pkt_pre->sync.dep[HK_SYNC_CDM].cut = NULL;
+      pkt_pre->sync.dep_ta[HK_SYNC_CDM].cut = NULL;
+      pkt_pre->sync.seq = 1;
+      pcs->sync.seq = 2;
+      pcs->sync.heap_slot = 0;
+      pcs->sync.dep[HK_SYNC_CDM].cut = pkt_pre;
+      pcs->sync.dep_ta[HK_SYNC_CDM].cut = pkt_pre;
+      pkt_post->sync.seq = 3;
+      hk_render_pack_bind_post_cuts(pkt_post, pcs, pkt_pre, 1);
+      list_inithead(&pkt->control_streams);
+      list_addtail(&pkt_pre->node, &pkt->control_streams);
+      list_addtail(&pcs->node, &pkt->control_streams);
+      list_addtail(&pkt_post->node, &pkt->control_streams);
+
+      struct hk_cmd_buffer *sl_suf = new_cmd();
+      struct hk_cs *sl_suf_cs = test_alloc(2 * sizeof(struct hk_cs));
+      T("multi-stream ring-heap suffix slice builds [post_h, vdm_after]",
+        hk_render_pack_build_slice(sl_suf, sl_suf_cs, cb_head, post_h,
+                                   vdm_after, true, false, vdm_h, pre_h, NULL));
+
+      struct hk_cmd_buffer *sub[] = {sl_pref, pkt, sl_suf};
+      struct hk_queue *q = new_queue(true);
+      T("prefix -> packed(slot2|slot3) -> suffix(post_h, vdm_after) resolves",
+        hk_sync_resolve_submit(q, sub, 3, false, false, 0, NULL));
+      /* sl_suf_cs[0] is post_h (slot 3 reset), sl_suf_cs[1] is vdm_after (slot 3).
+       * post_h must wait on merged pcs, and vdm_after must wait on post_h! */
+      T("suffix post_h waits on merged render and runs before vdm_after reuses slot 3",
+        sl_suf_cs[0].sync.resolved.barrier[HK_SYNC_VDM] ==
+           pcs->sync.resolved.index &&
+           sl_suf_cs[1].sync.resolved.barrier[HK_SYNC_CDM] ==
+              sl_suf_cs[0].sync.resolved.index &&
+           sl_suf_cs[1].sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+              sl_suf_cs[0].sync.resolved.index);
+
+      /* HK_ROBUST_IDX_UNSHATTER=0 restores legacy multi-stream uses_heap refusal. */
+      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
+      hk_robust_idx_unshatter_reset_cache();
+      T("HK_ROBUST_IDX_UNSHATTER=0 refuses multi-stream tail uses_heap",
+        !strcmp(hk_render_pack_edge_refusal(cb_tail, true) ?: "",
+                "geometry heap"));
+      T("HK_ROBUST_IDX_UNSHATTER=0 refuses multi-stream head uses_heap",
+        !strcmp(hk_render_pack_edge_refusal(cb_head, false) ?: "",
+                "geometry heap"));
+      unsetenv("HK_ROBUST_IDX_UNSHATTER");
+      hk_robust_idx_unshatter_reset_cache();
+   }
+}
+
 static void
 test_tier2_alias_opt_att_render_pack(void)
 {
@@ -3520,6 +3948,75 @@ test_gs_draw_primitive_bound(void)
    free(gs);
 }
 
+static void
+test_render_pack_drop_lead_ts(void)
+{
+   struct hk_cmd_buffer *c0 = split(40);
+   struct hk_cmd_buffer *c1 = split(40);
+   struct hk_cs *v0 = first_cs(c0);
+   struct hk_cs *v1 = first_cs(c1);
+
+   const struct agx_timestamp_req q0 = {
+      .handle = 11,
+      .addr = UINT64_C(0x40000),
+      .offset_B = 8,
+   };
+   const uint16_t lead_mask =
+      HK_SYNC_ALL | HK_SYNC_STAMP | HK_SYNC_QRESET;
+   v0->timestamp.vtx_end = q0;
+   v0->sync.dep[HK_SYNC_VDM].prior = lead_mask;
+   v0->sync.dep[HK_SYNC_CDM].prior = lead_mask;
+   v0->sync.dep_ta[HK_SYNC_VDM].prior = lead_mask;
+   v0->sync.dep_ta[HK_SYNC_CDM].prior = lead_mask;
+   v0->sync.lead_ts_defer = true;
+   v0->sync.lead_ts_prior[HK_SYNC_VDM] = lead_mask;
+   v0->sync.lead_ts_prior[HK_SYNC_CDM] = lead_mask;
+   v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_VDM] = 0;
+   v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_CDM] = 0;
+
+   struct hk_render_pack_run_state run;
+   hk_render_pack_run_start(&run, c0, v0);
+   T("deferred lead_ts LOAD head remains eligible for cross-CB render packing",
+     !hk_render_pack_member_refusal_for(c0, true) &&
+     !hk_render_pack_member_refusal(c1) &&
+     !hk_render_pack_boundary(&run, c0, c1, v1, v0));
+
+   /* drop_lead_ts=true clears vtx_end and restores clean dep_ta while keeping
+    * lead_mask on dep (fragment half). */
+   struct hk_cmd_buffer *members[] = {c0, c1};
+   struct hk_cmd_buffer pkt = {0};
+   struct hk_cs pcs = {0};
+   util_dynarray_init(&pkt.sync_pass_records, NULL);
+   util_dynarray_init(&pcs.render_resources, NULL);
+   hk_render_pack_init(&pkt, &pcs, members, 2);
+   uint16_t prec = 0;
+   T("hk_render_pack_add_ex(drop_lead_ts=true) strips vtx_end and restores dep_ta",
+     hk_render_pack_add_ex(&pkt, &pcs, c0, v0, true, false, &prec, true) &&
+     hk_render_pack_add_ex(&pkt, &pcs, c1, v1, false, true, &prec, false) &&
+     !pcs.timestamp.vtx_end.handle &&
+     pcs.sync.dep_ta[HK_SYNC_VDM].prior == 0 &&
+     pcs.sync.dep_ta[HK_SYNC_CDM].prior == 0 &&
+     (pcs.sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
+
+   /* drop_lead_ts=false preserves legacy vtx_end and dep_ta folding. */
+   struct hk_cmd_buffer pkt_keep = {0};
+   struct hk_cs pcs_keep = {0};
+   util_dynarray_init(&pkt_keep.sync_pass_records, NULL);
+   util_dynarray_init(&pcs_keep.render_resources, NULL);
+   hk_render_pack_init(&pkt_keep, &pcs_keep, members, 2);
+   prec = 0;
+   T("hk_render_pack_add_ex(drop_lead_ts=false) keeps vtx_end and folded dep_ta",
+     hk_render_pack_add_ex(&pkt_keep, &pcs_keep, c0, v0, true, false, &prec, false) &&
+     hk_render_pack_add_ex(&pkt_keep, &pcs_keep, c1, v1, false, true, &prec, false) &&
+     pcs_keep.timestamp.vtx_end.handle == q0.handle &&
+     (pcs_keep.sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
+
+   util_dynarray_fini(&pkt.sync_pass_records);
+   util_dynarray_fini(&pcs.render_resources);
+   util_dynarray_fini(&pkt_keep.sync_pass_records);
+   util_dynarray_fini(&pcs_keep.render_resources);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3583,6 +4080,9 @@ main(int argc, char **argv)
       test_slice_record_allocation_failure();
       test_multi_stream_edges(false);
       test_multi_stream_edges(true);
+      test_render_pack_drop_lead_ts();
+      test_robust_index_unshatter_pack();
+      test_timestamp_only_cb_pack();
    }
 
    ralloc_free(test_context);

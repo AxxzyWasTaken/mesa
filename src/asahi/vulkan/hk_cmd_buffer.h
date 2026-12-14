@@ -397,6 +397,11 @@ struct hk_root_descriptor_table {
    /* Device-private overflow spinlock table for 64-bit shared atomics when
     * user shared memory leaves < 4 B below the 32 KiB threadgroup limit. */
    uint64_t shared_atomic64_locks;
+
+   /* Host-evaluated fragment uniforms (hk_linked_shader::g16_host),
+    * published to uniform halves [0, 2 * n_out). Must stay the last field
+    * (asserted below), so no earlier offset depends on it. */
+   uint32_t g16_host_unif[HK_G16_HOST_MAX_OUT];
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --
@@ -410,6 +415,19 @@ static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
 /* helper macro for computing root descriptor byte offsets */
 #define hk_root_descriptor_offset(member)                                      \
    offsetof(struct hk_root_descriptor_table, member)
+
+/* g16_host_unif follows every other field, so the push constants, dynamic
+ * buffers, printf address and the rest of the shared tail keep the offsets
+ * they have without it, on every chip; only the size of the table grows. */
+static_assert(hk_root_descriptor_offset(g16_host_unif) ==
+                 hk_root_descriptor_offset(shared_atomic64_locks) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->shared_atomic64_locks),
+              "g16_host_unif must directly follow the last shared root field");
+static_assert(sizeof(struct hk_root_descriptor_table) <
+                 hk_root_descriptor_offset(g16_host_unif) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->g16_host_unif) +
+                    8,
+              "g16_host_unif must be the last root field");
 
 /* Counts only these CPU upload paths, enabled by ASAHI_MESA_DEBUG=perf. */
 struct hk_upload_stats {
@@ -541,6 +559,68 @@ hk_line_stipple_table_size_B(uint32_t prims_per_inst, uint32_t inst_count,
       return false;
 
    *size_B_out = (uint32_t)(total_prims * HK_LINE_STIPPLE_RECORD_SIZE_B);
+   return true;
+}
+
+/* Direct geometry-shader and tessellation draws allocate the software VS
+ * output buffer on the CPU via hk_pool_alloc() (32-bit byte size). Reject
+ * draws whose total VS output bytes exceed UINT32_MAX instead of wrapping. */
+static inline bool
+hk_direct_vs_output_size_B(uint32_t vertex_count, uint32_t instance_count,
+                           uint64_t outputs_mask, uint32_t *size_B_out)
+{
+   const uint32_t nr_outputs = util_bitcount64(outputs_mask);
+   if (!nr_outputs || !vertex_count || !instance_count) {
+      *size_B_out = 0;
+      return true;
+   }
+
+   const uint64_t total_verts = (uint64_t)vertex_count * instance_count;
+   const uint64_t stride_B = (uint64_t)nr_outputs * 16u;
+   if (total_verts > UINT32_MAX / stride_B)
+      return false;
+
+   *size_B_out = (uint32_t)(total_verts * stride_B);
+   return true;
+}
+
+/* Direct geometry-shader draws size the per-primitive count buffer and dynamic
+ * output index buffer on the CPU and store 32-bit counts in poly_geometry_params
+ * and hk_pool_alloc(). Validate all products in 64 bits so overflowing draws
+ * are rejected cleanly instead of wrapping to a tiny or zero allocation. */
+static inline bool
+hk_direct_gs_draw_sizes(enum poly_gs_shape shape, uint32_t max_indices,
+                        uint32_t prim_per_instance, uint32_t instance_count,
+                        bool prefix_sum, uint32_t count_buffer_stride,
+                        uint32_t *count_size_B_out,
+                        uint32_t *index_size_B_out)
+{
+   const uint64_t input_primitives =
+      (uint64_t)prim_per_instance * instance_count;
+   if (input_primitives > UINT32_MAX)
+      return false;
+
+   uint32_t count_size_B = 0;
+   if (prefix_sum && count_buffer_stride) {
+      const uint64_t count_bytes = input_primitives * count_buffer_stride;
+      if (count_bytes > UINT32_MAX)
+         return false;
+      count_size_B = (uint32_t)count_bytes;
+   }
+
+   uint32_t index_size_B = 0;
+   if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      const uint64_t index_count = (uint64_t)max_indices * input_primitives;
+      if (index_count > UINT32_MAX / 4u)
+         return false;
+      index_size_B = (uint32_t)(index_count * 4u);
+   } else if (shape == POLY_GS_SHAPE_STATIC_PER_INSTANCE && instance_count) {
+      if ((uint64_t)max_indices * prim_per_instance > UINT32_MAX)
+         return false;
+   }
+
+   *count_size_B_out = count_size_B;
+   *index_size_B_out = index_size_B;
    return true;
 }
 
@@ -2644,6 +2724,14 @@ struct hk_cs {
     * not be recorded in qcopy_dst_writes. */
    bool qcopy_dst_write_untracked;
 
+   /* Set if appending to ts_qresets hit OOM, disqualifying stream-level host
+    * timestamp reset elision for this control stream. */
+   bool ts_qreset_overflow;
+
+   /* Set if hk_sync_host_flush() absorbed a GPU->HOST visibility flush into
+    * this control stream, disqualifying host-side stream stripping/elision. */
+   bool has_host_flush;
+
    /* Query words in kernel-bound timestamp buffers this stream reads or
     * writes (struct hk_query_access_range, stored in query_access_ranges at
     * the tail): copies, resets, availability stores, acceleration-structure
@@ -2733,6 +2821,13 @@ struct hk_cs {
       struct agx_timestamp_req start;
       struct agx_timestamp_req end;
       struct agx_timestamp_req vtx_end;
+      /* Host-published end-timestamp aliases: additional timestamp queries
+       * sharing this stream's end completion timestamp without emitting extra
+       * empty CDM carriers. Overflow beyond inline storage lives in
+       * timestamp_end_aliases below. */
+#define HK_CS_TS_END_ALIASES_INLINE 8u
+      struct agx_timestamp_req end_aliases_inline[HK_CS_TS_END_ALIASES_INLINE];
+      uint8_t end_alias_inline_count;
    } timestamp;
 
    /* G17P and M5: timestamp.start came from a leading TOP_OF_PIPE write on a
@@ -2886,6 +2981,13 @@ struct hk_cs {
     * for eligible TIMESTAMP copies into private host-coherent TRANSFER_DST
     * buffers. */
    struct util_dynarray host_qcopies;
+   /* Host-CPU timestamp query reset descriptors (struct hk_ts_query_reset)
+    * recorded for VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool calls in this
+    * CDM stream (unlimited count; zero allocation on non-reset streams). */
+   struct util_dynarray ts_qresets;
+   /* Overflow host-published end-timestamp aliases (struct agx_timestamp_req)
+    * beyond timestamp.end_aliases_inline[]. */
+   struct util_dynarray timestamp_end_aliases;
    /* Exact VA ranges [lo, hi) (struct hk_qcopy_dst_write) written to private
     * host-visible coherent buffers (qcopy_dst_mem != NULL) or accessed (read
     * or written) via raw-address transfer wrappers, used for exact WAW/RAW
@@ -2955,6 +3057,104 @@ hk_cs_note_qcopy_dst_write(struct hk_cs *cs, uint64_t addr, uint64_t size)
    *slot = (struct hk_qcopy_dst_write){.lo = addr, .hi = hi};
 }
 
+/* Descriptor for a single host-published end-timestamp alias fanout executed by
+ * the queue's host worker after the kernel publishes src_offset_B. BOs are
+ * referenced only when enqueued on a queue worker at submit time. */
+struct hk_host_ts_alias_op {
+   struct agx_bo *src_bo;
+   const void *src_map;
+   uint32_t src_handle;
+   uint32_t src_offset_B;
+   struct agx_bo *dst_bo;
+   void *dst_map;
+   uint32_t dst_handle;
+   uint32_t dst_offset_B;
+};
+
+static inline bool
+hk_timestamp_req_host_aliasable(const struct agx_timestamp_req *req)
+{
+   return req && req->handle != 0 && !req->event && req->pool_bo != NULL &&
+          req->pool_map != NULL &&
+          (((uintptr_t)req->pool_map | req->offset_B) &
+           (alignof(uint64_t) - 1u)) == 0;
+}
+
+static inline unsigned
+hk_cs_end_alias_count(const struct hk_cs *cs)
+{
+   if (!cs)
+      return 0;
+   const unsigned overflow =
+      cs->timestamp_end_aliases.data
+         ? util_dynarray_num_elements(&cs->timestamp_end_aliases,
+                                      struct agx_timestamp_req)
+         : 0;
+   return (unsigned)cs->timestamp.end_alias_inline_count + overflow;
+}
+
+static inline const struct agx_timestamp_req *
+hk_cs_end_alias_get(const struct hk_cs *cs, unsigned idx)
+{
+   assert(cs && idx < hk_cs_end_alias_count(cs));
+   if (idx < cs->timestamp.end_alias_inline_count)
+      return &cs->timestamp.end_aliases_inline[idx];
+   const struct agx_timestamp_req *ov = cs->timestamp_end_aliases.data;
+   return &ov[idx - cs->timestamp.end_alias_inline_count];
+}
+
+static inline void
+hk_cs_end_aliases_clear(struct hk_cs *cs)
+{
+   if (!cs)
+      return;
+   cs->timestamp.end_alias_inline_count = 0;
+   if (cs->timestamp_end_aliases.data)
+      util_dynarray_clear(&cs->timestamp_end_aliases);
+}
+
+static inline bool
+hk_cs_end_alias_add(struct hk_cs *cs, struct agx_timestamp_req req)
+{
+   if (!cs || !req.handle || req.event)
+      return false;
+   if (cs->timestamp.end.handle == req.handle &&
+       cs->timestamp.end.offset_B == req.offset_B)
+      return true;
+   const unsigned count = hk_cs_end_alias_count(cs);
+   for (unsigned i = 0; i < count; ++i) {
+      const struct agx_timestamp_req *e = hk_cs_end_alias_get(cs, i);
+      if (e->handle == req.handle && e->offset_B == req.offset_B)
+         return true;
+   }
+   if (cs->timestamp.end_alias_inline_count < HK_CS_TS_END_ALIASES_INLINE) {
+      cs->timestamp.end_aliases_inline[cs->timestamp.end_alias_inline_count++] =
+         req;
+      return true;
+   }
+   if (!cs->timestamp_end_aliases.data)
+      cs->timestamp_end_aliases = UTIL_DYNARRAY_INIT;
+   struct agx_timestamp_req *slot = util_dynarray_grow(
+      &cs->timestamp_end_aliases, struct agx_timestamp_req, 1);
+   if (!slot)
+      return false;
+   *slot = req;
+   return true;
+}
+
+static inline bool
+hk_cs_end_aliases_copy(struct hk_cs *dst, const struct hk_cs *src)
+{
+   if (!dst || !src)
+      return false;
+   const unsigned count = hk_cs_end_alias_count(src);
+   for (unsigned i = 0; i < count; ++i) {
+      if (!hk_cs_end_alias_add(dst, *hk_cs_end_alias_get(src, i)))
+         return false;
+   }
+   return true;
+}
+
 /* Descriptor for a single vkCmdCopyQueryPoolResults call eligible for host-CPU
  * async execution. BOs are referenced only when enqueued on a queue worker at
  * submit time (never held across command buffer lifetime). */
@@ -2980,7 +3180,7 @@ static inline bool
 hk_cs_has_only_host_qcopies(const struct hk_cs *cs)
 {
    if (!cs || cs->type != HK_CS_CDM || !cs->query_access ||
-       cs->query_reset_pending || cs->stats.calls != 0 ||
+       cs->query_reset_pending || cs->has_host_flush || cs->stats.calls != 0 ||
        cs->stats.cmds == 0 ||
        cs->stats.query_copy_dispatches != cs->stats.cmds ||
        cs->timestamp.start.handle || cs->timestamp.end.handle ||
@@ -3084,7 +3284,7 @@ hk_cs_is_pure_query_reset(const struct hk_cs *cs)
  * the immediately preceding CDM command when that command already covers the
  * carrier's VDM dependency. */
 static inline bool
-hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
+hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(const struct hk_cs *cs)
 {
    return cs->type == HK_CS_CDM &&
           cs->stats.cmds == 0 &&
@@ -3111,6 +3311,13 @@ hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
           cs->compute_attachments.count == 0 &&
           cs->compute_resources.size == 0 &&
           (cs->sync.kind & ~HK_SYNC_GFX_MEM) == HK_SYNC_STAMP;
+}
+
+static inline bool
+hk_cs_is_bare_cdm_stamp_carrier(const struct hk_cs *cs)
+{
+   return hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs) &&
+          hk_cs_end_alias_count(cs) == 0;
 }
 
 /* Whether the vertex program of a draw is published as an AGX3 VDM State
@@ -3311,7 +3518,7 @@ hk_g18_merge_render_resources(struct drm_asahi_g18_render_resources *dst,
    }
 }
 
-static inline void
+static inline bool
 hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
 {
    assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
@@ -3456,7 +3663,11 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    /* The merged command ends where b ended. It starts where a started; a
     * start stamp b carried was a top-of-pipe write, which any earlier value
     * also satisfies. The caller refuses the merge when both have one. */
+   assert(hk_cs_end_alias_count(a) == 0);
    a->timestamp.end = b->timestamp.end;
+   bool aliases_ok = true;
+   if (hk_cs_end_alias_count(b) > 0 && !hk_cs_end_aliases_copy(a, b))
+      aliases_ok = false;
    if (!a->timestamp.start.handle) {
       a->timestamp.start = b->timestamp.start;
       a->unordered_start_ts = b->unordered_start_ts;
@@ -3522,6 +3733,20 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       else
          util_dynarray_clear(&a->host_qcopies);
    }
+   a->ts_qreset_overflow |= b->ts_qreset_overflow;
+   a->has_host_flush |= b->has_host_flush;
+   if (b->ts_qresets.size) {
+      if (!a->ts_qresets.data)
+         a->ts_qresets = UTIL_DYNARRAY_INIT;
+      void *dst = util_dynarray_grow_bytes(&a->ts_qresets, 1,
+                                           b->ts_qresets.size);
+      if (dst)
+         memcpy(dst, b->ts_qresets.data, b->ts_qresets.size);
+      else {
+         util_dynarray_clear(&a->ts_qresets);
+         a->ts_qreset_overflow = true;
+      }
+   }
    a->qcopy_dst_write_untracked |= b->qcopy_dst_write_untracked;
    if (b->qcopy_dst_writes.size && !a->qcopy_dst_write_untracked) {
       util_dynarray_foreach(&b->qcopy_dst_writes, struct hk_qcopy_dst_write, w) {
@@ -3572,13 +3797,14 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    }
    a->anatomy_precomp_other += b->anatomy_precomp_other;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
+   return aliases_ok;
 }
 
-static inline void
+static inline bool
 hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
 {
    assert(a->cmd == b->cmd);
-   hk_cs_merge_cdm_until(a, b, b->current);
+   return hk_cs_merge_cdm_until(a, b, b->current);
 }
 
 static inline uint64_t
@@ -4152,7 +4378,7 @@ struct hk_cmd_buffer {
    /* Recorded VK_QUERY_TYPE_TIMESTAMP vkCmdResetQueryPool ranges for
     * spec-strict host-side elision when a submission holds only pure timestamp
     * resets and no in-flight GPU work overlaps them. */
-#define HK_CMD_TS_QRESET_INLINE 8u
+#define HK_CMD_TS_QRESET_INLINE 16u
    struct hk_ts_query_reset ts_qreset_inline[HK_CMD_TS_QRESET_INLINE];
    uint8_t ts_qreset_inline_count;
    bool ts_qreset_overflow;
@@ -5128,6 +5354,8 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->oq_stamps = UTIL_DYNARRAY_INIT;
       cs->query_access_ranges = UTIL_DYNARRAY_INIT;
       cs->host_qcopies = UTIL_DYNARRAY_INIT;
+      cs->ts_qresets = UTIL_DYNARRAY_INIT;
+      cs->timestamp_end_aliases = UTIL_DYNARRAY_INIT;
       cs->qcopy_dst_writes = UTIL_DYNARRAY_INIT;
       cs->pending_indirect = UTIL_DYNARRAY_INIT;
       cs->scissor = UTIL_DYNARRAY_INIT;
@@ -5615,6 +5843,13 @@ hk_gfx_root_descriptor_size(const struct hk_cmd_buffer *cmd)
 {
    const size_t full = sizeof(struct hk_root_descriptor_table);
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   /* A G16G fragment program with host-evaluated uniforms reads them from
+    * g16_host_unif, the last root field, through a uniform range that the
+    * NIR root-size scan does not see. */
+   const struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
+   if (linked_fs && linked_fs->g16_host.n_out)
+      return full;
    if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
@@ -5761,6 +5996,8 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
    util_dynarray_fini(&cs->host_qcopies);
+   util_dynarray_fini(&cs->ts_qresets);
+   util_dynarray_fini(&cs->timestamp_end_aliases);
    util_dynarray_fini(&cs->qcopy_dst_writes);
    util_dynarray_fini(&cs->pending_indirect);
    free(cs->rt_stack_replay);
@@ -5807,6 +6044,8 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
    hk_cs_recycle_dynarray(&cs->host_qcopies);
+   hk_cs_recycle_dynarray(&cs->ts_qresets);
+   hk_cs_recycle_dynarray(&cs->timestamp_end_aliases);
    hk_cs_recycle_dynarray(&cs->qcopy_dst_writes);
    hk_cs_recycle_dynarray(&cs->pending_indirect);
    hk_cs_recycle_dynarray(&cs->scissor);
@@ -6906,9 +7145,17 @@ void hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
 void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
                          uint64_t attribs_read, struct agx_velem_key *keys);
 
+#define HK_ROBUST_INDEX_INLINE_MAX_B        (64u * 1024u)
+#define HK_ROBUST_INDEX_INLINE_CB_BUDGET_B  (512u * 1024u)
+
 bool hk_needs_index_robustness(struct hk_cmd_buffer *cmd,
                                struct agx_draw *draw,
                                const struct agx_draw *conditional_direct);
+
+bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
+                                     const struct agx_draw *draw,
+                                     enum agx_primitive topology,
+                                     uint32_t *alloc_B);
 
 bool hk_robust_index_rewrite_admitted(const struct hk_device *dev,
                                       struct agx_draw draw,

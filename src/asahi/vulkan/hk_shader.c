@@ -11973,8 +11973,7 @@ hk_lazy_min_lod_enabled(struct hk_device *dev, const nir_shader *nir,
        !(features & HK_FEAT_IMAGE_VIEW_MIN_LOD) ||
        nir->info.internal)
       return false;
-   if (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
-       hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts))
+   if (hk_layouts_have_late_sampled_descriptors(set_layout_count, set_layouts))
       return false;
    return true;
 }
@@ -19180,22 +19179,23 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    /* Compile the custom-border emulation in only once the physical device has
     * a sampler that needs it (hk_CreateSampler). Until then, drop its branches
     * and keep this NIR to compile the emulating twin from. A shader whose
-    * emulation lost the shape it was built with keeps it. On AGX2, shaders
-    * whose layout permits late sampled/sampler descriptor updates keep the
-    * emulation in so already-recorded command buffers remain valid. When
-    * min_lod_nir was already saved right before texture lowering,
-    * hk_border_twin() derives its NIR from min_lod_source instead of keeping
-    * a second copy here. */
+    * emulation lost the shape it was built with keeps it. Shaders whose
+    * layout permits late sampled/sampler descriptor updates (UPDATE_AFTER_BIND,
+    * UPDATE_UNUSED_WHILE_PENDING, or non-push descriptor buffers) keep the
+    * emulation in so already-recorded command buffers remain valid, without
+    * disabling lazy twins for static layouts on devices that merely enable
+    * those features. When min_lod_nir was already saved right before texture
+    * lowering, hk_border_twin() derives its NIR from min_lod_source instead
+    * of keeping a second copy here. */
    void *border_nir = NULL;
    size_t border_nir_size = 0;
    bool need_border_source = false;
    bool border_emulating = false;
    const bool allow_lazy_border =
-      agx_chip_agx3_path(dev->dev.chip) ||
-      (agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2 &&
-       (twin_of ||
-        !hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
-                                                  info->set_layouts)));
+      hk_lazy_border_min_lod_supported(dev->dev.chip) &&
+      (twin_of ||
+       !hk_layouts_have_late_sampled_descriptors(info->set_layout_count,
+                                                 info->set_layouts));
    if (allow_lazy_border) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       struct util_dynarray ifs;

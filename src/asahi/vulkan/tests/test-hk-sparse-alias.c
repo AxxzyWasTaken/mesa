@@ -194,6 +194,71 @@ image_aliases(struct hk_device *dev, struct hk_device_memory *memory)
 }
 
 static void
+partial_image_miptail(struct hk_device *dev)
+{
+   struct agx_bo bo = {.uapi_handle = 2449, .size = 0x2000000};
+   struct hk_device_memory memory = {.bo = &bo};
+   memory.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   struct hk_image image = {.plane_count = 1};
+   image.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   struct ail_layout *layout = &image.planes[0].layout;
+   *layout = (struct ail_layout){
+      .width_px = 1024,
+      .height_px = 64,
+      .depth_px = 1,
+      .levels = 11,
+      .sample_count_sa = 1,
+      .sparse_residency = true,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32_UINT,
+   };
+   ail_make_miptree(layout);
+   assert(layout->mip_tail_first_lod == 1 && layout->mip_tail_stride == 0x18000);
+   const uint64_t tail = UINT64_C(0x5d8bbe4000);
+   struct agx_va va = {.addr = tail - layout->level_offsets_B[1],
+                       .size_B = layout->size_B};
+   image.planes[0].va = &va;
+
+   /* Two 64 KiB blocks at the end of a 32 MiB BO back a 96 KiB tail.
+    * The last 32 KiB of the opaque range is alignment padding.
+    */
+   VkSparseMemoryBind binds[2] = {
+      {.resourceOffset = HK_MIP_TAIL_START_OFFSET,
+       .size = 0x10000,
+       .memory = hk_device_memory_to_handle(&memory),
+       .memoryOffset = 0x1fe0000},
+      {.resourceOffset = HK_MIP_TAIL_START_OFFSET + 0x10000,
+       .size = 0x10000,
+       .memory = hk_device_memory_to_handle(&memory),
+       .memoryOffset = 0x1ff0000},
+   };
+   VkSparseImageOpaqueMemoryBindInfo info = {
+      .image = hk_image_to_handle(&image),
+      .bindCount = ARRAY_SIZE(binds),
+      .pBinds = binds,
+   };
+   assert(hk_sparse_image_opaque_bind_memory(dev, &info) == VK_SUCCESS);
+   assert(recorded_count == 2);
+   check_pair(0, tail, 0x1fe0000, 0x18000, bo.uapi_handle, dev);
+
+   /* Binding just the second block must leave the first block intact. */
+   info.pBinds = &binds[1];
+   info.bindCount = 1;
+   assert(hk_sparse_image_opaque_bind_memory(dev, &info) == VK_SUCCESS);
+   assert(recorded_count == 2);
+   check_pair(0, tail + 0x10000, 0x1ff0000, 0x8000, bo.uapi_handle, dev);
+
+   /* With a second layer, the same block straddles the two tails. */
+   layout->depth_px = 2;
+   va.size_B = 2 * layout->layer_stride_B;
+   assert(hk_sparse_image_opaque_bind_memory(dev, &info) == VK_SUCCESS);
+   assert(recorded_count == 4);
+   check_pair(0, tail + 0x10000, 0x1ff0000, 0x8000, bo.uapi_handle, dev);
+   check_pair(2, tail + layout->layer_stride_B, 0x1ff8000, 0x8000,
+              bo.uapi_handle, dev);
+}
+
+static void
 large_image_sparse_miptail_and_view(struct hk_device *dev)
 {
    const uint64_t gib4 = UINT64_C(4) * 1024 * 1024 * 1024;
@@ -356,6 +421,10 @@ main(void)
    buffer_aliases(dev, &memory);
    image_aliases(dev, &memory);
    large_image_sparse_miptail_and_view(dev);
+
+   dev->dev.chip = AGX_CHIP_G16G;
+   dev->dev.sparse_ro_offset = UINT64_C(1) << 37;
+   partial_image_miptail(dev);
    printf("sparse alias mapping transactions passed (%u VM_BIND batches)\n",
           bind_calls);
    free(dev);
