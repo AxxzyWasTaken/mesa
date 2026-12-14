@@ -12637,6 +12637,13 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                hk_device_physical(dev));
    }
 
+   /* Record texel-buffer reads before agx_nir_lower_texture* lowers
+    * GLSL_SAMPLER_DIM_BUF into 2D texture fetches. nir_shader_gather_info()
+    * does not touch nir->info.texture_buffers, and nir_serialize() preserves
+    * it across variant sources. */
+   if (hk_shader_reads_texel_buffers(nir))
+      BITSET_SET(nir->info.texture_buffers, 0);
+
    bool lowered_tex = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       /* hk_nir_lower_robust_image_access() leaves formatless loads to this
@@ -15055,6 +15062,9 @@ hk_shader_reads_images(const nir_shader *nir)
 bool
 hk_shader_reads_texel_buffers(const nir_shader *nir)
 {
+   if (BITSET_TEST(nir->info.texture_buffers, 0))
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -15079,10 +15089,16 @@ hk_shader_reads_texel_buffers(const nir_shader *nir)
 
 /* Whether a shader may write or atomically modify image texel data (PBE stores
  * or image atomics/texel-address ops). Read-only texture/image loads and
- * size/sample/descriptor queries return false. */
-static bool
+ * size/sample/descriptor queries return false. Image atomics are lowered to
+ * global atomics on raw texel addresses before the callers run, and that
+ * leaves no image intrinsic behind, so the flag the lowering sets counts as
+ * an image write too. */
+bool
 hk_shader_writes_images(const nir_shader *nir)
 {
+   if (nir->info.use_lowered_image_to_global)
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
