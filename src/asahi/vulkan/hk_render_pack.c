@@ -1704,6 +1704,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint8_t zls_elided_all = first->render_pack_zls_elided_aspects;
    uint8_t zls_elided_any = first->render_pack_zls_elided_aspects;
    bool vtx_images = false;
+   bool vtx_exec = false;
    bool vtx_mem = false;
    bool elided_diff = false;
    bool vtx_img_unsafe = false;
@@ -1723,6 +1724,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       kinds |= item->sync.kind;
       heap_slots |= hk_sync_heap_slots(&item->sync);
       vtx_images |= item->sync.vtx_images;
+      vtx_exec |= item->sync.vtx_exec;
       vtx_mem |= item->sync.vtx_mem;
       if (item->render_pack_elided != first->render_pack_elided)
          elided_diff = true;
@@ -1808,6 +1810,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * there, as the resolver applies it to that command buffer's own render
     * (hk_render_pack_add()). */
    cs->sync.vtx_images = vtx_images;
+   cs->sync.vtx_exec = vtx_exec;
    cs->sync.vtx_mem = vtx_mem;
    cs->sync.vtx_img_unsafe = vtx_img_unsafe;
    cs->sync.att_bloom = att_bloom;
@@ -2032,6 +2035,7 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
+      (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
       (cs->sync.vtx_mem ? HK_SYNC_GFX_VTX_MEM : 0);
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;

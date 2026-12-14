@@ -1518,8 +1518,12 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
                   j_ok = false;
                   break;
                }
-               /* Also allow 2-hop pure ALU J -> K -> leaf in W (matches plan->inner). */
-               const agx_instr *K = !in_loop ? ctx->repeat[jv] : NULL;
+               /* Also allow 2-hop pure ALU J -> K -> leaf in W (matches
+                * plan->inner). Inside loops, allow it when actively spilling
+                * (!ctx->remat_only) so cheap scalar ALU recomputation beats
+                * thread-private stack traffic. */
+               const agx_instr *K =
+                  (!in_loop || !ctx->remat_only) ? ctx->repeat[jv] : NULL;
                if (!K || K->op == AGX_OPCODE_DEVICE_LOAD ||
                    K->op == AGX_OPCODE_COLLECT || K->op == AGX_OPCODE_SPLIT) {
                   j_ok = false;
@@ -1545,6 +1549,7 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
                   const dist_t kv_dist =
                      candidate_next_use_dist(ctx, use_entry_nu, kv);
                   const bool k_nearby =
+                     !in_loop &&
                      node_dist < 256 &&
                      kv_dist < 256 &&
                      kv_dist < node_dist + 96;
@@ -4040,6 +4045,280 @@ agx_fold_agx3_spill_constant_phis(agx_context *ctx)
    return progress;
 }
 
+static bool
+is_direct_fill_mov(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && I->nr_srcs == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+          !I->dest[0].has_reg && I->src[0].type == AGX_INDEX_NORMAL &&
+          I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
+          !I->saturate && !I->shift && !I->invert_cond;
+}
+
+static int
+spill_dom_intersect(const int *idom, int a, int b)
+{
+   while (a != b) {
+      while (a > b) {
+         if (idom[a] < 0 || idom[a] >= a)
+            return -1;
+         a = idom[a];
+      }
+      while (b > a) {
+         if (idom[b] < 0 || idom[b] >= b)
+            return -1;
+         b = idom[b];
+      }
+   }
+   return a;
+}
+
+static agx_cursor
+agx_clamp_after_block_header(agx_block *block, agx_cursor cursor)
+{
+   if (cursor.option != agx_cursor_before_instr)
+      return cursor;
+
+   agx_instr *cur = cursor.instr;
+   if (cur->op != AGX_OPCODE_PRELOAD && cur->op != AGX_OPCODE_PHI &&
+       cur->op != AGX_OPCODE_ELSE_ICMP && cur->op != AGX_OPCODE_ELSE_FCMP)
+      return cursor;
+
+   agx_instr *last_hdr = cur;
+   agx_foreach_instr_in_block_from(block, I, cur) {
+      if (I->op == AGX_OPCODE_PRELOAD || I->op == AGX_OPCODE_PHI ||
+          I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP)
+         last_hdr = I;
+      else
+         break;
+   }
+   return agx_after_instr(last_hdr);
+}
+
+/*
+ * Cross-block-only dominator-LCA sinking of direct memory-to-GPR spill fills
+ * (`v = mov mem`) after SSA repair:
+ *
+ * If all uses of `v` are dominated by a strictly deeper block `T != def_blk`
+ * (e.g., a cold branch behind a predicate) that does not enter any new loop
+ * not already containing `def_blk`, sink the fill to the entry of `T`
+ * (immediately after PRELOAD/PHI/ELSE_* headers). Untaken sibling paths then
+ * skip the scratch fill completely and drop `v` from their GPR live sets.
+ *
+ * Never sink fills intra-block down onto their first consumer: pulling fills
+ * down within the same block collapses TPS reload latency hiding across
+ * intervening ALU/SFU/memory ops.
+ */
+void
+agx_spill_sink_fills(agx_context *ctx)
+{
+   if (!ctx->alloc)
+      return;
+
+   unsigned num_fills = 0;
+   agx_foreach_instr_global(ctx, I) {
+      if (is_direct_fill_mov(I))
+         num_fills++;
+   }
+   if (!num_fills)
+      return;
+
+   unsigned nb = 0;
+   agx_foreach_block(ctx, blk)
+      blk->index = nb++;
+   ctx->num_blocks = nb;
+   if (nb == 0)
+      return;
+
+   void *memctx = ralloc_context(NULL);
+   agx_block **by_idx = ralloc_array(memctx, agx_block *, nb);
+   agx_foreach_block(ctx, blk)
+      by_idx[blk->index] = blk;
+
+   /* Cooper-Harvey-Kennedy immediate dominators on the RPO block list. */
+   int *idom = ralloc_array(memctx, int, nb);
+   for (unsigned i = 0; i < nb; ++i)
+      idom[i] = -1;
+   idom[0] = 0;
+
+   bool dom_ok = true;
+   bool changed = true;
+   while (changed && dom_ok) {
+      changed = false;
+      for (unsigned b = 1; b < nb; ++b) {
+         int new_idom = -1;
+         agx_foreach_predecessor(by_idx[b], P) {
+            unsigned p = (*P)->index;
+            if (idom[p] < 0)
+               continue;
+            if (new_idom < 0) {
+               new_idom = (int)p;
+            } else {
+               new_idom = spill_dom_intersect(idom, new_idom, (int)p);
+               if (new_idom < 0) {
+                  dom_ok = false;
+                  break;
+               }
+            }
+         }
+         if (!dom_ok)
+            break;
+         if (new_idom >= (int)b) {
+            dom_ok = false;
+            break;
+         }
+         if (new_idom >= 0 && idom[b] != new_idom) {
+            idom[b] = new_idom;
+            changed = true;
+         }
+      }
+   }
+   if (!dom_ok) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   /* Collect loop intervals [start, end] from back-edges so we never sink a
+    * fill into a loop that did not already contain it. */
+   struct loop_span {
+      unsigned start, end;
+   };
+   struct util_dynarray loops;
+   util_dynarray_init(&loops, memctx);
+   agx_foreach_block(ctx, blk) {
+      unsigned last = blk->index;
+      bool has_backedge = false;
+      agx_foreach_predecessor(blk, P) {
+         if ((*P)->index >= blk->index) {
+            last = MAX2(last, (*P)->index);
+            has_backedge = true;
+         }
+      }
+      if (has_backedge) {
+         struct loop_span l = {blk->index, last};
+         util_dynarray_append(&loops, l);
+      }
+   }
+
+   struct fill_info {
+      agx_instr *instr;
+      agx_block *def_blk;
+      int lca;
+      bool bad;
+   };
+   struct fill_info *fills = rzalloc_array(memctx, struct fill_info, num_fills);
+   int *ssa_to_fill = ralloc_array(memctx, int, ctx->alloc);
+   memset(ssa_to_fill, 0xff, ctx->alloc * sizeof(*ssa_to_fill));
+
+   unsigned fi = 0;
+   agx_foreach_block(ctx, blk) {
+      agx_foreach_instr_in_block(blk, I) {
+         if (!is_direct_fill_mov(I))
+            continue;
+         unsigned v = I->dest[0].value;
+         assert(v < ctx->alloc);
+         ssa_to_fill[v] = (int)fi;
+         fills[fi] = (struct fill_info){
+            .instr = I,
+            .def_blk = blk,
+            .lca = -1,
+            .bad = idom[blk->index] < 0,
+         };
+         fi++;
+      }
+   }
+
+   /* Find the dominator-tree LCA of all effective use blocks of each fill. */
+   agx_foreach_block(ctx, blk) {
+      agx_foreach_instr_in_block(blk, I) {
+         agx_foreach_ssa_src(I, s) {
+            if (I->src[s].memory)
+               continue;
+            unsigned v = I->src[s].value;
+            if (v >= ctx->alloc)
+               continue;
+            int id = ssa_to_fill[v];
+            if (id < 0 || fills[id].bad)
+               continue;
+
+            agx_block *use_blk = blk;
+            if (I->op == AGX_OPCODE_PHI) {
+               if (s >= agx_num_predecessors(blk)) {
+                  fills[id].bad = true;
+                  continue;
+               }
+               use_blk = *util_dynarray_element(&blk->predecessors,
+                                                agx_block *, s);
+            }
+            if (!use_blk || idom[use_blk->index] < 0) {
+               fills[id].bad = true;
+               continue;
+            }
+            int u = (int)use_blk->index;
+            if (fills[id].lca < 0) {
+               fills[id].lca = u;
+            } else {
+               fills[id].lca = spill_dom_intersect(idom, fills[id].lca, u);
+               if (fills[id].lca < 0)
+                  fills[id].bad = true;
+            }
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < num_fills; ++i) {
+      struct fill_info *f = &fills[i];
+      if (f->bad || f->lca < 0)
+         continue;
+
+      const unsigned def_idx = f->def_blk->index;
+      int target = f->lca;
+
+      /* Walk up out of any loop that does not also contain def_idx. */
+      while (target != (int)def_idx) {
+         bool enters_new_loop = false;
+         util_dynarray_foreach(&loops, struct loop_span, l) {
+            if (l->start <= (unsigned)target && (unsigned)target <= l->end &&
+                !(l->start <= def_idx && def_idx <= l->end)) {
+               enters_new_loop = true;
+               break;
+            }
+         }
+         if (!enters_new_loop)
+            break;
+         if (idom[target] < 0 || idom[target] >= target) {
+            target = -1;
+            break;
+         }
+         target = idom[target];
+      }
+
+      /* Cross-block sinking only: never move fills down within def_blk. */
+      if (target < 0 || (unsigned)target == def_idx)
+         continue;
+
+      /* Verify def_idx strictly dominates target. */
+      int check = target;
+      while (check > (int)def_idx) {
+         if (idom[check] < 0 || idom[check] >= check) {
+            check = -1;
+            break;
+         }
+         check = idom[check];
+      }
+      if (check != (int)def_idx)
+         continue;
+
+      agx_block *target_blk = by_idx[target];
+      agx_cursor cursor = agx_clamp_after_block_header(
+         target_blk, agx_before_block(target_blk));
+      agx_remove_instruction(f->instr);
+      agx_builder_insert(&cursor, f->instr);
+   }
+
+   ralloc_free(memctx);
+}
+
 /*
  * Reachability-based dead code elimination after spilling.
  *
@@ -5380,6 +5659,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    /* Remat and constant-PHI folding can leave dead spill stores and dead
     * loop-header PHIs whose backedge reloads are also dead. */
    agx_spill_dce(ctx);
+   if (!remat_only)
+      agx_spill_sink_fills(ctx);
    agx_validate(ctx, "Spilling");
 
    /* Remat can introduce dead code. When every reload of a spilled split

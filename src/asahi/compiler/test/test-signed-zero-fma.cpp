@@ -117,10 +117,10 @@ TEST(SignedZeroFMA, KeepsNativeModifierShapes)
                          agx_neg(x), agx_immediate(48));
          keep = false;
          break;
-      case 5: /* fma(|x|, 2.0, 1.0): likewise */
+      case 5: /* fma(|x|, 2.0, 1.0): AGX3B materializes addend, keeps |x| */
          I = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), agx_abs(x),
                          agx_immediate(64), agx_immediate(48));
-         keep = false;
+         keep = true;
          break;
       }
       agx_lower_agx3_fma_sources(b->shader);
@@ -173,26 +173,36 @@ TEST(SignedZeroFMA, NegatedMultiplicandFoldsIntoImmediate)
                   agx_lower_agx3_fma_sources(b->shader);
 
                   const unsigned r = swap ? 1 : 0;
-                  const bool native_abs =
+                  const bool native_two_imm_abs =
                      part.encoding == AGX_ISA_ENCODING_AGX3C;
+                  const bool agx3b_mul_imm_abs =
+                     part.encoding == AGX_ISA_ENCODING_AGX3B && absolute;
+                  const bool keep_abs = native_two_imm_abs || agx3b_mul_imm_abs;
                   ASSERT_EQ(I->op, AGX_OPCODE_FFMA);
                   EXPECT_FALSE(I->src[r].neg);
-                  EXPECT_EQ(I->src[r].abs, native_abs && absolute);
-                  if (!absolute || native_abs) {
+                  EXPECT_EQ(I->src[r].abs, keep_abs && absolute);
+                  if (!absolute || keep_abs) {
                      EXPECT_EQ(I->src[r].type, AGX_INDEX_NORMAL);
                      EXPECT_EQ(I->src[r].value, x.value);
                   }
                   EXPECT_EQ(I->src[1 - r].type, AGX_INDEX_IMMEDIATE);
                   EXPECT_EQ(I->src[1 - r].value, k ^ 0x80);
-                  EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
-                  EXPECT_EQ(I->src[2].value, add_imm);
+                  if (agx3b_mul_imm_abs) {
+                     EXPECT_EQ(I->src[2].type, AGX_INDEX_NORMAL);
+                  } else {
+                     EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
+                     EXPECT_EQ(I->src[2].value, add_imm);
+                  }
 
                   unsigned mov_imm = 0, bitop = 0, others = 0;
                   agx_foreach_instr_global(b->shader, J) {
                      if (J == I)
                         continue;
                      if (J->op == AGX_OPCODE_MOV_IMM) {
-                        EXPECT_EQ(J->imm, UINT32_C(0x7fffffff));
+                        if (agx3b_mul_imm_abs)
+                           EXPECT_EQ(J->imm, fui(agx_minifloat_decode(add_imm)));
+                        else
+                           EXPECT_EQ(J->imm, UINT32_C(0x7fffffff));
                         mov_imm++;
                      } else if (J->op == AGX_OPCODE_BITOP) {
                         EXPECT_EQ(J->truth_table, 0x8u);
@@ -201,8 +211,8 @@ TEST(SignedZeroFMA, NegatedMultiplicandFoldsIntoImmediate)
                         others++;
                      }
                   }
-                  const bool materialize_abs = absolute && !native_abs;
-                  EXPECT_EQ(mov_imm, materialize_abs ? 1u : 0u);
+                  const bool materialize_abs = absolute && !keep_abs;
+                  EXPECT_EQ(mov_imm, (materialize_abs || agx3b_mul_imm_abs) ? 1u : 0u);
                   EXPECT_EQ(bitop, materialize_abs ? 1u : 0u);
                   EXPECT_EQ(others, 0u);
 

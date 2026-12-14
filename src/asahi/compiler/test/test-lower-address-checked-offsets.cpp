@@ -1936,3 +1936,48 @@ TEST(CheckedOffsets, AccessInBoundsPeelsNuwShiftWhileRobustPreservesWrap)
       ralloc_free(b.shader);
    }
 }
+
+TEST(LowerAddressCheckedOffsets, FragmentFieldOffsetsFoldInAGX3BCompile)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b field offsets");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   nir_def *size = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *px = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+   nir_def *base = nir_ishl_imm(&b, px, 7);
+   nir_def *field = nir_iadd_imm(&b, base, 104);
+   nir_def *rest = nir_usub_sat(&b, size, field);
+   nir_def *first = nir_bounds_agx(&b, px, nir_imm_int(&b, 4), rest);
+   nir_def *last = nir_bounds_agx(&b, px, nir_imm_int(&b, 8), rest);
+   nir_export_agx(&b, nir_iadd(&b, first, last), .base = 8);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 8;
+   key.fs.nr_samples = 1;
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+
+   bool saw_108 = false, saw_112 = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_bounds_agx && nir_src_is_const(alu->src[1].src)) {
+            const uint32_t imm = nir_alu_src_as_uint(alu->src[1]);
+            saw_108 |= (imm == 108u);
+            saw_112 |= (imm == 112u);
+         }
+      }
+   }
+   EXPECT_TRUE(saw_108);
+   EXPECT_TRUE(saw_112);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}

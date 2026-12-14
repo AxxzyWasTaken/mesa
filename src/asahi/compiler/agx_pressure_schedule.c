@@ -1385,6 +1385,9 @@ ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
          return 3 * alu;
       return alu;
    case AGX_OPCODE_SRSQRT:
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+         return MAX2(3 * alu, 5u);
       return sfu_ilp ? 3 * alu : alu;
    case AGX_OPCODE_RCP:
    case AGX_OPCODE_LOG2:
@@ -1403,6 +1406,9 @@ ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
       return alu;
    case AGX_OPCODE_PERSP_RCP_AGX3:
    case AGX_OPCODE_SINC_AGX3:
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+         return MAX2(2 * alu, 4u);
       return sfu_ilp ? 2 * alu : alu;
    case AGX_OPCODE_SPLIT:
       return 0;
@@ -2051,6 +2057,109 @@ ilp_is_pure_int_loop_op(const agx_instr *I)
    }
 }
 
+static bool
+agx3_instr_is_async_load(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_STACK_LOAD:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Return true when `block` ends in an IF_ICMP / IF_FCMP whose condition
+ * transitively depends on an in-block async load. Also populate
+ * `branch_cone_ssa` (SSA defs feeding the branch condition) and
+ * `consumed_in_block` (SSA defs consumed before logical_end, traced back
+ * through SPLITs), so load hoisters can avoid lifting independent live-out
+ * loads ahead of a load-dependent conditional branch. */
+static bool
+agx3_block_has_load_dependent_if(const agx_context *ctx, const agx_block *block,
+                                 BITSET_WORD *branch_cone_ssa,
+                                 BITSET_WORD *consumed_in_block)
+{
+   if (!ctx->alloc || list_is_empty(&block->instructions))
+      return false;
+
+   const agx_instr *branch = NULL;
+   agx_foreach_instr_in_block_rev(block, I) {
+      if (!instr_after_logical_end(I))
+         break;
+      if (I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP) {
+         branch = I;
+         break;
+      }
+   }
+   if (!branch)
+      return false;
+
+   const unsigned words = BITSET_WORDS(ctx->alloc);
+   memset(branch_cone_ssa, 0, words * sizeof(BITSET_WORD));
+   memset(consumed_in_block, 0, words * sizeof(BITSET_WORD));
+
+   agx_foreach_ssa_src(branch, s)
+      BITSET_SET(branch_cone_ssa, branch->src[s].value);
+
+   bool has_load_cond = false;
+   agx_foreach_instr_in_block_rev(block, I) {
+      if (instr_after_logical_end(I))
+         continue;
+
+      bool in_cone = false;
+      agx_foreach_ssa_dest(I, d) {
+         if (BITSET_TEST(branch_cone_ssa, I->dest[d].value)) {
+            in_cone = true;
+            break;
+         }
+      }
+      if (in_cone) {
+         if (agx3_instr_is_async_load(I))
+            has_load_cond = true;
+         agx_foreach_ssa_src(I, s)
+            BITSET_SET(branch_cone_ssa, I->src[s].value);
+      }
+
+      if (I->op == AGX_OPCODE_SPLIT) {
+         bool split_consumed = false;
+         agx_foreach_ssa_dest(I, d) {
+            if (BITSET_TEST(consumed_in_block, I->dest[d].value)) {
+               split_consumed = true;
+               break;
+            }
+         }
+         if (split_consumed && I->nr_srcs == 1 &&
+             I->src[0].type == AGX_INDEX_NORMAL)
+            BITSET_SET(consumed_in_block, I->src[0].value);
+      } else {
+         agx_foreach_ssa_src(I, s)
+            BITSET_SET(consumed_in_block, I->src[s].value);
+      }
+   }
+
+   return has_load_cond;
+}
+
+static bool
+agx3_load_is_independent_live_out(const agx_instr *I,
+                                  const BITSET_WORD *branch_cone_ssa,
+                                  const BITSET_WORD *consumed_in_block)
+{
+   bool has_ssa_dest = false;
+   agx_foreach_ssa_dest(I, d) {
+      has_ssa_dest = true;
+      const unsigned v = I->dest[d].value;
+      if (BITSET_TEST(branch_cone_ssa, v) || BITSET_TEST(consumed_in_block, v))
+         return false;
+   }
+   return has_ssa_dest;
+}
+
 /* Mark hoisted loads feeding SSA value v as consumed, walking through any
  * transitive COLLECT chains (which regroup split/collected channels without
  * consuming them). */
@@ -2193,10 +2302,31 @@ ilp_schedule_block(agx_context *ctx, agx_block *block, void *memctx,
       first_sample = rzalloc_array(memctx, unsigned, n);
       if (!first_sample)
          return false;
+      const bool agx3b =
+         ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+      BITSET_WORD *branch_cone_ssa = NULL;
+      BITSET_WORD *consumed_in_block = NULL;
+      bool load_dep_if = false;
+      if (agx3b && ctx->alloc) {
+         branch_cone_ssa =
+            rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
+         consumed_in_block =
+            rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
+         if (branch_cone_ssa && consumed_in_block) {
+            load_dep_if = agx3_block_has_load_dependent_if(
+               ctx, block, branch_cone_ssa, consumed_in_block);
+         }
+      }
       unsigned ordinal = 0;
       for (unsigned i = 0; i < n; ++i) {
+         const agx_instr *I = nodes[i]->instr;
+         const bool skip_indep =
+            load_dep_if && agx3_instr_is_async_load(I) &&
+            agx3_load_is_independent_live_out(I, branch_cone_ssa,
+                                              consumed_in_block);
          first_sample[i] =
-            ilp_is_hoisted(ctx, nodes[i]->instr, hoist_loads) ? ordinal++ : ~0u;
+            (!skip_indep && ilp_is_hoisted(ctx, I, hoist_loads)) ? ordinal++
+                                                                 : ~0u;
       }
       for (unsigned i = n; i-- > 0;) {
          util_dynarray_foreach(&dependents[i], unsigned, d)
@@ -4711,8 +4841,9 @@ agx_ilp_schedule(agx_context *ctx)
             }
          }
       } else if ((!in_loop[block->index] ||
-                  ((m5_fragment_loop_ilp || agx3b_fragment_ilp) &&
-                   samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
+                  (((m5_fragment_loop_ilp &&
+                     samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
+                    (agx3b_fragment_ilp && samples >= 1)) &&
                    !ctx->any_interlock &&
                    (m5_fragment_ilp ? !frag_loop_unsafe_memory
                                     : !ordered_memory) &&
@@ -4722,9 +4853,10 @@ agx_ilp_schedule(agx_context *ctx)
                  !ctx->is_preamble &&
                  ctx->stage == MESA_SHADER_FRAGMENT &&
                  (samples >= AGX_ILP_FS_MIN_SAMPLES ||
-                  ((m5_fragment_loop_ilp || agx3b_fragment_ilp) &&
-                   in_loop[block->index] &&
+                  (m5_fragment_loop_ilp && in_loop[block->index] &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
+                  (agx3b_fragment_ilp && in_loop[block->index] &&
+                   samples >= 1) ||
                   (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                    !in_loop[block->index] &&
                    samples >= 2 && !ctx->any_interlock &&
@@ -4911,7 +5043,7 @@ agx_ilp_schedule(agx_context *ctx)
                   }
                }
                if (!scheduled) {
-                  static const unsigned windows[] = {6, 4, 2};
+                  static const unsigned windows[] = {6, 4, 2, 1};
                   const uint8_t *step_sizes =
                      frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
                   const signed step_ra_peak =
@@ -4924,7 +5056,11 @@ agx_ilp_schedule(agx_context *ctx)
                      agx3b_step_cap > step_ra_peak
                         ? MIN2(agx3b_eff_slack, agx3b_step_cap - step_ra_peak)
                         : 0;
-                  if (agx3b_step_slack >= AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM) {
+                  const signed min_headroom =
+                     (agx3b_fragment_loop_samples && samples == 1)
+                        ? 2
+                        : AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
+                  if (agx3b_step_slack >= min_headroom) {
                      if (pbr_device_loads >= 2) {
                         for (unsigned w = 0;
                              w < ARRAY_SIZE(windows) && !scheduled;
@@ -5384,8 +5520,18 @@ agx_hoist_loads(agx_context *ctx)
    const unsigned hoist_window =
       ctx->m5_hoist_window ? ctx->m5_hoist_window : AGX_HOIST_WINDOW;
    ctx->m5_hoist_max_dist = 0;
+   const bool agx3b =
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   BITSET_WORD *branch_cone_ssa =
+      (agx3b && ctx->alloc) ? BITSET_CALLOC(ctx->alloc) : NULL;
+   BITSET_WORD *consumed_in_block =
+      (agx3b && ctx->alloc) ? BITSET_CALLOC(ctx->alloc) : NULL;
 
    agx_foreach_block(ctx, block) {
+      const bool load_dep_if =
+         branch_cone_ssa && consumed_in_block &&
+         agx3_block_has_load_dependent_if(ctx, block, branch_cone_ssa,
+                                          consumed_in_block);
       agx_foreach_instr_in_block_safe(block, I) {
          if (instr_after_logical_end(I))
             break;
@@ -5398,6 +5544,10 @@ agx_hoist_loads(agx_context *ctx)
              I->op == AGX_OPCODE_IMAGE_LOAD ||
              hoist_is_explicit_lod_sample(I));
          if (!is_dev_load && !is_tex_load)
+            continue;
+         if (load_dep_if &&
+             agx3_load_is_independent_live_out(I, branch_cone_ssa,
+                                               consumed_in_block))
             continue;
 
          agx_instr *chain[8];
@@ -5459,6 +5609,8 @@ agx_hoist_loads(agx_context *ctx)
       }
    }
 
+   free(branch_cone_ssa);
+   free(consumed_in_block);
    return moved;
 }
 

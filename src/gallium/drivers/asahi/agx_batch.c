@@ -448,6 +448,31 @@ agx_batch_clear_timestamps(struct agx_device *dev, struct agx_batch *batch)
    util_dynarray_clear(&batch->timestamps);
 }
 
+static struct agx_barrier_state
+agx_barrier_state(const struct agx_context *ctx)
+{
+   return (struct agx_barrier_state){
+      .seqnum = ctx->batches.barrier_seqnum,
+      .shader_epoch = ctx->shader_barrier_epoch,
+      .memory_epoch = ctx->memory_barrier_epoch,
+   };
+}
+
+static struct agx_barrier_state
+agx_batch_effective_barriers(const struct agx_context *ctx,
+                             const struct agx_batch *batch)
+{
+   struct agx_barrier_state state = batch->work_barriers;
+   state.memory_epoch = ctx->memory_barrier_epoch;
+   return state;
+}
+
+void
+agx_batch_record_barriers(struct agx_batch *batch)
+{
+   batch->work_barriers = agx_barrier_state(batch->ctx);
+}
+
 static void
 agx_batch_init(struct agx_context *ctx,
                const struct pipe_framebuffer_state *key,
@@ -573,6 +598,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->compute_internal = false;
    batch->storage_min_threads = UINT64_MAX;
    batch->barrier_epoch = ctx->memory_barrier_epoch;
+   batch->work_barriers = agx_barrier_state(ctx);
    batch->storage_only = false;
    batch->vtx_needs_render_barrier = false;
    batch->vtx_needs_compute_barrier = false;
@@ -1335,6 +1361,7 @@ static void
 agx_batch_reads_internal(struct agx_batch *batch, struct agx_resource *rsrc,
                          uint64_t start, uint64_t end)
 {
+   agx_batch_record_barriers(batch);
    agx_batch_add_bo(batch, rsrc->bo);
    agx_batch_note_range(batch, rsrc, start, end);
 
@@ -1370,6 +1397,7 @@ agx_batch_writes_internal(struct agx_batch *batch, struct agx_resource *rsrc,
                           unsigned level, uint64_t start, uint64_t end,
                           bool storage)
 {
+   agx_batch_record_barriers(batch);
    struct agx_context *ctx = batch->ctx;
    struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
 
@@ -1515,15 +1543,6 @@ agx_batch_untracked(const struct agx_batch *batch)
           batch->query_access || batch->ctx->global_buffers.size;
 }
 
-static struct agx_barrier_state
-agx_barrier_state(const struct agx_context *ctx)
-{
-   return (struct agx_barrier_state){
-      .seqnum = ctx->batches.barrier_seqnum,
-      .shader_epoch = ctx->shader_barrier_epoch,
-      .memory_epoch = ctx->memory_barrier_epoch,
-   };
-}
 
 /* A shader barrier orders later stores after earlier reads too. The epoch
  * survives LRU seqnum updates to a still-active reader. */
@@ -1545,7 +1564,7 @@ agx_m5_render_blocks_fragment_barriers(
    const struct agx_pending_batch *entries, unsigned k)
 {
    const struct agx_barrier_state state =
-      entries ? entries[k].barriers : agx_barrier_state(ctx);
+      entries ? entries[k].barriers : agx_batch_effective_barriers(ctx, batch);
 
    if (batch->vs_scratch || batch->vs_preamble_scratch > 0)
       return true;
@@ -1605,7 +1624,7 @@ agx_batch_compute_barriers(struct agx_context *ctx, struct agx_batch *batch,
       return;
 
    const struct agx_barrier_state state =
-      entries ? entries[k].barriers : agx_barrier_state(ctx);
+      entries ? entries[k].barriers : agx_batch_effective_barriers(ctx, batch);
    /* Keep the existing cross-ioctl ordering on non-native queues. */
    const bool exact = agx_chip_native_agx3(dev->chip);
    bool need_vdm = !exact, need_cdm = !exact;
@@ -1627,10 +1646,14 @@ agx_batch_compute_barriers(struct agx_context *ctx, struct agx_batch *batch,
    uint16_t last_cdm = need_cdm ? 0 : DRM_ASAHI_BARRIER_NONE;
    for (unsigned j = 0; j < k; ++j) {
       const struct agx_pending_batch *prev = &entries[j];
-      if (prev->untracked || agx_batch_ordered(prev->batch, state))
-         return;
+      if (prev->untracked) {
+         last_vdm = prev->vdm_end;
+         last_cdm = prev->cdm_end;
+         continue;
+      }
 
-      if (agx_batch_conflicts(prev->batch, batch)) {
+      if (agx_batch_ordered(prev->batch, state) ||
+          agx_batch_conflicts(prev->batch, batch)) {
          if (prev->has_render)
             last_vdm = prev->vdm_end;
          if (prev->has_compute)
@@ -4130,7 +4153,7 @@ agx_batch_queue_or_submit(struct agx_context *ctx, struct agx_batch *batch,
       .has_compute = compute != NULL,
       .has_render = render != NULL,
       .untracked = agx_batch_untracked(batch),
-      .barriers = agx_barrier_state(ctx),
+      .barriers = agx_batch_effective_barriers(ctx, batch),
    };
    if (compute)
       entry.compute = *compute;

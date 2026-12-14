@@ -231,11 +231,18 @@ struct hk_shader_info {
    bool reads_external_memory;
 
    /* The shader samples, loads, stores or queries texel contents of an image
-    * (any texture instruction or image access, bindless included). On G17P
-    * a render whose pre-rasterization shaders read no image does not order
-    * its vertex half after image-only barriers (hk_sync.h, HK_SYNC_GFX_IMG).
+    * (any non-buffer texture instruction or image access, bindless included).
+    * On G17P a render whose pre-rasterization shaders read no image does not
+    * order its vertex half after image-only barriers (hk_sync.h,
+    * HK_SYNC_GFX_IMG). Texel buffers (GLSL_SAMPLER_DIM_BUF, VkBufferView) are
+    * tracked separately in reads_texel_buffers.
     */
    bool reads_images;
+
+   /* The shader reads or accesses texel buffers (GLSL_SAMPLER_DIM_BUF,
+    * VkBufferView). Buffer barriers synchronize these; CDM texture-cache
+    * tracking still inspects this flag alongside reads_images. */
+   bool reads_texel_buffers;
 
    /* The shader may write or atomically modify image texel data (PBE stores or
     * image atomics). Read-only texture/image loads leave this false. */
@@ -336,6 +343,7 @@ struct hk_local_read_shader_meta {
    bool writes_memory;
    bool writes_external_memory;
    bool reads_images;
+   bool reads_texel_buffers;
    bool writes_images;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
@@ -1607,6 +1615,9 @@ void hk_shader_serialize(struct vk_device *vk_dev,
 VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
                                struct hk_shader *shader, bool absent,
                                bool cache_candidate);
+
+bool hk_shader_reads_images(const nir_shader *nir);
+bool hk_shader_reads_texel_buffers(const nir_shader *nir);
 
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;

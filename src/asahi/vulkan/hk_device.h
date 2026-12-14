@@ -198,6 +198,7 @@ struct hk_device {
     * TA(B) can overlap 3D(A). Controlled by HK_LEAD_TS_DETACH (default on). */
    bool lead_ts_detach_enabled;
    bool ts_alias_pack_enabled;
+   bool empty_cdm_coalesce_enabled;
    int32_t host_qcopy_inflight;
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */

@@ -661,6 +661,10 @@ struct agx_encoder {
 
 struct agx_g17p_graphics_template;
 
+struct agx_barrier_state {
+   uint64_t seqnum, shader_epoch, memory_epoch;
+};
+
 struct agx_batch {
    struct agx_context *ctx;
    struct pipe_framebuffer_state key;
@@ -886,6 +890,7 @@ struct agx_batch {
 
    /* agx_context::memory_barrier_epoch when the batch began. */
    uint64_t barrier_epoch;
+   struct agx_barrier_state work_barriers;
 
    /* Set at submission: the batch is compute-only and its writes are all
     * incoherent, so later independent work need not wait for it. */
@@ -1118,11 +1123,11 @@ struct asahi_blitter {
    bool active;
    struct hash_table *blit_cs;
 
-   /* Compressed mip-level compute shaders, by enum agx_g17p_mip_key */
-   void *g17p_mip_cs[32];
+   /* UNORM8 keys followed by two metadata variants per filtered format. */
+   void *g17p_mip_cs[32 + 2 * 5];
 
-   /* HAL200/AGX3B compressed block-mip compute shader and unnormalized linear
-    * sampler for exact 2x2 compressed mip levels. */
+   /* The AGX3B block shader and filtered mip shaders share an
+    * unnormalized linear sampler. */
    void *g17p_block_mip_cs;
    void *g17p_block_mip_sampler;
 
@@ -1150,9 +1155,7 @@ struct asahi_blitter {
 
 /* Snapshot when the batch leaves the active set. A later barrier must not
  * serialize two commands already queued on the same side of it. */
-struct agx_barrier_state {
-   uint64_t seqnum, shader_epoch, memory_epoch;
-};
+
 
 struct agx_pending_batch {
    struct agx_batch *batch;
@@ -2320,6 +2323,12 @@ bool agx_g17p_staged_resolve_blit_shape(const struct pipe_blit_info *info);
 
 bool agx_g17p_stencil_plane_blit_shape(const struct pipe_blit_info *info);
 
+bool agx_sampled_mip_supported(const struct agx_device *dev,
+                               const struct agx_resource *rsrc,
+                               enum pipe_format format, unsigned base_level,
+                               unsigned last_level, unsigned first_layer,
+                               unsigned last_layer);
+
 bool agx_generate_mipmap_agx3_supported(const struct agx_device *dev,
                                         const struct agx_resource *rsrc,
                                         enum pipe_format format,
@@ -2376,6 +2385,7 @@ uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
 
 void agx_batch_init_state(struct agx_batch *batch);
 void agx_flush_shader_readers(struct agx_context *ctx);
+void agx_batch_record_barriers(struct agx_batch *batch);
 
 static inline void
 agx_batch_require_vtx_barriers(struct agx_batch *batch)

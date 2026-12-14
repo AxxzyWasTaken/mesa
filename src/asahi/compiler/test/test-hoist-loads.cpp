@@ -1665,3 +1665,59 @@ TEST_F(HoistLoads, Agx3BAllTierCliffRescueHelperAndLoopingCompute)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+TEST_F(HoistLoads, Agx3DefersIndependentLiveOutLoadBeforeLoadDependentIf)
+{
+   /* Block 0 ends in an IF_ICMP whose condition depends on load `cond_ld`.
+    * `indep_ld` is an independent load that is NOT consumed in block 0 (only
+    * live-out into block 1). On AGX3, agx_hoist_loads() must keep `cond_ld`
+    * hoistable while NOT hoisting `indep_ld` above earlier ALU/cond_ld. */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index base_a = agx_uniform(0, AGX_SIZE_64);
+   agx_index base_b = agx_uniform(4, AGX_SIZE_64);
+   agx_index x0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+   agx_index x1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+   agx_index x2 = agx_mov_imm(b, AGX_SIZE_32, 3);
+   agx_index cond_val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *cond_ld = agx_device_load_to(b, cond_val, base_a,
+                                           agx_immediate(0), AGX_FORMAT_I32,
+                                           1, 0, false);
+   agx_index alu_mid = agx_iadd(b, x0, x1, 0);
+   agx_index alu_mid2 = agx_iadd(b, alu_mid, x2, 0);
+   agx_index indep_val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *indep_ld = agx_device_load_to(b, indep_val, base_b,
+                                            agx_immediate(0), AGX_FORMAT_I32,
+                                            1, 0, false);
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_blk = agx_test_block(b->shader);
+   agx_block_add_successor(entry, then_blk);
+   agx_if_icmp(b, cond_val, agx_immediate(0), 1, AGX_ICOND_UEQ, true, then_blk);
+
+   agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+   agx_unit_test(&tb, agx_iadd(&tb, indep_val, alu_mid2, 0));
+   agx_pop_exec(&tb, 1);
+   agx_stop(&tb);
+
+   EXPECT_TRUE(agx_hoist_loads(b->shader));
+
+   int pos = 0, cond_pos = -1, alu2_pos = -1, indep_pos = -1;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I == cond_ld)
+         cond_pos = pos;
+      else if (I->nr_dests && I->dest[0].value == alu_mid2.value)
+         alu2_pos = pos;
+      else if (I == indep_ld)
+         indep_pos = pos;
+      pos++;
+   }
+   /* cond_ld hoists to the top of the block, while indep_ld stays after alu_mid2. */
+   EXPECT_EQ(cond_pos, 0);
+   EXPECT_GT(indep_pos, alu2_pos);
+   agx_validate(b->shader, "pre-branch independent load deferral");
+}

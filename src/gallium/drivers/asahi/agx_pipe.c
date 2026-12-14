@@ -1869,6 +1869,7 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
          agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
    }
 
+   agx_batch_record_barriers(batch);
    batch->clear |= fastclear;
    batch->resolve |= buffers;
    assert((batch->draw & slowclear) == slowclear);
