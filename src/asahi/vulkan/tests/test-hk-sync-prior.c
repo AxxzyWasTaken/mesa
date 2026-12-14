@@ -6305,6 +6305,136 @@ test_ta_gfx_mem_gate(void)
    }
 }
 
+static void
+test_robust_index_pre_gfx_sync(void)
+{
+   unsetenv("HK_ROBUST_IDX_BATCH");
+   hk_robust_idx_batch_reset_cache();
+   T("HK_ROBUST_IDX_BATCH defaults enabled", hk_robust_idx_batch_enabled());
+
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
+      for (unsigned separate = 0; separate < 2; separate++) {
+         /* 1. Color pass with fragment-only + image-only barriers: pure
+          *    robust-index pre_gfx skips fragment/image waits while the render
+          *    stream keeps them and waits on pre_gfx. */
+         struct hk_cmd_buffer *a = timestamp_cmd(chips[i], true);
+         struct hk_cmd_buffer *b = separate ? timestamp_cmd(chips[i], true) : a;
+         add(a, false);
+         hk_sync_barrier(a, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+
+         hk_sync_begin_rendering(b, false);
+         b->state.gfx.render.color_att_count = 6;
+         b->state.gfx.render.depth_att.iview =
+            (struct hk_image_view *)(uintptr_t)1;
+         struct hk_cs *render = add_slot(b, &b->current_cs.gfx, false);
+         b->state.robust_index_recording = true;
+         struct hk_cs *pre = add_slot(b, &b->current_cs.pre_gfx, true);
+         b->state.robust_index_recording = false;
+         T("pure robust-index pre_gfx sets robust_index_pre_gfx on color pass",
+           pre->sync.robust_index_pre_gfx && !pre->sync.depth_only_pre_gfx);
+         if (!separate) {
+            T("local frag/img wait stays off pure robust-index pre_gfx",
+              pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+         }
+         hk_sync_end_rendering(b, false);
+
+         struct hk_queue *queue = new_queue(true);
+         struct hk_cmd_buffer *pair[] = {a, b};
+         T("robust-index pre_gfx color pass submit resolves",
+           hk_sync_resolve_submit(queue, pair, separate ? 2 : 1,
+                                  false, false, 0, NULL));
+         T("fragment/image-only dependency does not stall robust-index pre_gfx",
+           waits_on_nothing(pre, HK_SYNC_VDM));
+         T("render keeps fragment wait and waits on robust-index pre_gfx",
+           render->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+
+         /* 2. Draw-indirect / vertex-input (HK_SYNC_GFX) barrier MUST still
+          *    order pure robust-index pre_gfx. */
+         struct hk_cmd_buffer *c1 = timestamp_cmd(chips[i], true);
+         struct hk_cmd_buffer *c2 = separate ? timestamp_cmd(chips[i], true) : c1;
+         struct hk_cs *comp = add(c1, true);
+         hk_sync_barrier(c1, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+
+         hk_sync_begin_rendering(c2, false);
+         c2->state.gfx.render.color_att_count = 4;
+         struct hk_cs *r2 = add_slot(c2, &c2->current_cs.gfx, false);
+         c2->state.robust_index_recording = true;
+         struct hk_cs *pre2 = add_slot(c2, &c2->current_cs.pre_gfx, true);
+         c2->state.robust_index_recording = false;
+         if (!separate) {
+            T("compute->GFX barrier orders local robust-index pre_gfx",
+              pre2->sync.dep[HK_SYNC_CDM].cut == comp);
+         }
+         hk_sync_end_rendering(c2, false);
+         struct hk_queue *q2 = new_queue(true);
+         struct hk_cmd_buffer *pair2[] = {c1, c2};
+         T("compute->GFX robust-index submit resolves",
+           hk_sync_resolve_submit(q2, pair2, separate ? 2 : 1,
+                                  false, false, 0, NULL));
+         T("compute->GFX dependency orders robust-index pre_gfx",
+           pre2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+           r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 2);
+
+         /* 3. Promoting robust-index pre_gfx restores fragment/image wait when
+          *    non-robust-index work later joins the same pre_gfx stream. */
+         struct hk_cmd_buffer *p1 = timestamp_cmd(chips[i], true);
+         struct hk_cmd_buffer *p2 = separate ? timestamp_cmd(chips[i], true) : p1;
+         struct hk_cs *prod_p = add(p1, false);
+         hk_sync_barrier(p1, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+         hk_sync_begin_rendering(p2, false);
+         p2->state.gfx.render.color_att_count = 2;
+         add_slot(p2, &p2->current_cs.gfx, false);
+         p2->state.robust_index_recording = true;
+         struct hk_cs *pre_p = add_slot(p2, &p2->current_cs.pre_gfx, true);
+         p2->state.robust_index_recording = false;
+         hk_sync_promote_robust_index_pre_gfx(p2, pre_p);
+         T("promotion clears robust_index_pre_gfx",
+           !pre_p->sync.robust_index_pre_gfx);
+         if (!separate) {
+            T("promotion restores local fragment wait on pre_gfx",
+              pre_p->sync.dep[HK_SYNC_VDM].cut == prod_p);
+         }
+         hk_sync_end_rendering(p2, false);
+         struct hk_queue *qp = new_queue(true);
+         struct hk_cmd_buffer *pair_p[] = {p1, p2};
+         T("promoted pre_gfx submit resolves",
+           hk_sync_resolve_submit(qp, pair_p, separate ? 2 : 1,
+                                  false, false, 0, NULL));
+         T("promoted pre_gfx waits on prior fragment producer",
+           pre_p->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      }
+   }
+
+   /* 4. HK_ROBUST_IDX_BATCH=0 restores legacy fragment wait on color pass. */
+   setenv("HK_ROBUST_IDX_BATCH", "0", 1);
+   hk_robust_idx_batch_reset_cache();
+   T("HK_ROBUST_IDX_BATCH=0 disables batching", !hk_robust_idx_batch_enabled());
+   {
+      struct hk_cmd_buffer *a = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *producer = add(a, false);
+      hk_sync_barrier(a, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      hk_sync_begin_rendering(a, false);
+      a->state.gfx.render.color_att_count = 4;
+      add_slot(a, &a->current_cs.gfx, false);
+      a->state.robust_index_recording = true;
+      struct hk_cs *pre = add_slot(a, &a->current_cs.pre_gfx, true);
+      a->state.robust_index_recording = false;
+      T("HK_ROBUST_IDX_BATCH=0 leaves robust_index_pre_gfx clear and waits",
+        !pre->sync.robust_index_pre_gfx &&
+        pre->sync.dep[HK_SYNC_VDM].cut == producer);
+      hk_sync_end_rendering(a, false);
+   }
+   unsetenv("HK_ROBUST_IDX_BATCH");
+   hk_robust_idx_batch_reset_cache();
+   T("HK_ROBUST_IDX_BATCH re-enabled after unset", hk_robust_idx_batch_enabled());
+}
+
 int
 main(void)
 {
@@ -7912,6 +8042,7 @@ main(void)
    test_xfer_mem_vdm_provenance();
    test_false_gfx_mem_alias_split();
    test_ta_gfx_mem_gate();
+   test_robust_index_pre_gfx_sync();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

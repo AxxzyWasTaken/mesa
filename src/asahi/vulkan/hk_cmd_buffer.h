@@ -2419,6 +2419,18 @@ struct hk_cs {
     * before the first non-upload dispatch or at stream close. */
    bool pending_xfer_visibility_flush;
 
+   /* Pure robust-index repair pre-graphics CDM stream (hk_queue_robust_index()
+    * / hk_flush_robust_index_batch()). Writes only driver-owned VDM slots and
+    * inline scratch / geometry heap memory, never user or host-aliased memory,
+    * so consecutive batches overlap via AGX_BARRIER_OVERLAP and hoisted
+    * render-pack pre_cs streams coalesce at submit time without alias patch
+    * sites. Cleared if non-robust-index work later enters pre_gfx. */
+   bool robust_index_only;
+   /* Deferred device-scoped strong CDM visibility flush after an overlapping
+    * robust-index repair launch; materialized before any non-robust-index
+    * dispatch on pre_gfx or at stream close. */
+   bool pending_robust_index_flush;
+
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
     * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
@@ -5359,11 +5371,19 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    /* Other work for a pre-graphics stream follows the robust-index repairs
     * recorded before it. Launched here, before this call can decide to end
     * the stream, so the launch never runs inside the stream's own end. */
-   if (compute && *ptr && unlikely((*ptr)->robust_index_pending.count) &&
-       !cmd->state.robust_index_recording) {
-      hk_flush_robust_index_pending(cmd, *ptr);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return NULL;
+   if (compute && *ptr && !cmd->state.robust_index_recording) {
+      if (unlikely((*ptr)->robust_index_pending.count)) {
+         hk_flush_robust_index_pending(cmd, *ptr);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return NULL;
+      }
+      if (ptr == &cmd->current_cs.pre_gfx && *ptr &&
+          unlikely((*ptr)->robust_index_only)) {
+         (*ptr)->robust_index_only = false;
+         (*ptr)->overlap_precomp_end = NULL;
+         if ((*ptr)->sync.robust_index_pre_gfx)
+            hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
+      }
    }
    if (compute && *ptr && unlikely((*ptr)->g17p_mesh_skip_pending.count) &&
        !cmd->state.g17p_mesh_skip_recording) {
@@ -5489,6 +5509,10 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       }
 
       *ptr = cs;
+
+      if (compute && before_gfx && cmd->state.robust_index_recording &&
+          hk_robust_idx_batch_enabled())
+         cs->robust_index_only = true;
 
       const bool rpack_head_cs_ok =
          compute && ptr == &cmd->current_cs.cs && !cmd->in_meta &&

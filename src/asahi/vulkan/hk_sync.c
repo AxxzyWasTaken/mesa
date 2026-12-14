@@ -1148,6 +1148,25 @@ hk_robust_idx_unshatter_reset_cache(void)
    p_atomic_set(&hk_robust_idx_unshatter_cached, -1);
 }
 
+static int hk_robust_idx_batch_cached = -1;
+
+bool
+hk_robust_idx_batch_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_robust_idx_batch_cached);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_ROBUST_IDX_BATCH", true) ? 1 : 0;
+      p_atomic_set(&hk_robust_idx_batch_cached, v);
+   }
+   return v != 0;
+}
+
+void
+hk_robust_idx_batch_reset_cache(void)
+{
+   p_atomic_set(&hk_robust_idx_batch_cached, -1);
+}
+
 void
 hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -2033,6 +2052,23 @@ hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
+                                     struct hk_cs *cs)
+{
+   if (!cs || !cs->sync.robust_index_pre_gfx)
+      return;
+   cs->sync.robust_index_pre_gfx = false;
+   uint16_t mask = HK_SYNC_GFX_IMG;
+   if (!cs->sync.depth_only_pre_gfx)
+      mask |= HK_SYNC_GFX_FRAG;
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   req_for_mask(cmd, mask, dep);
+   clamp_dep_before(cmd, cs, dep, true);
+   hk_sync_stream_wait(cs, dep);
+   cmd->sync.epoch++;
+}
+
+void
 hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        struct hk_cs **slot, bool compute)
 {
@@ -2136,16 +2172,22 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          !cmd->state.gfx.render.color_att_count &&
          (cmd->state.gfx.render.depth_att.iview ||
           cmd->state.gfx.render.stencil_att.iview);
-      /* A depth-only pass has no color attachment work in pre_gfx.
-       * Keep fragment-only dependencies on the render itself so draw
-       * preparation can run while the preceding fragment work finishes. */
+      cs->sync.robust_index_pre_gfx =
+         hk_robust_idx_batch_enabled() &&
+         cmd->state.robust_index_recording &&
+         st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
+      /* A depth-only pass or a pure robust-index repair stream has no color
+       * attachment work in pre_gfx. Keep fragment-only dependencies on the
+       * render itself so draw preparation can run while the preceding fragment
+       * work finishes. */
       uint16_t classes = stream_carry(cs);
-      if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
-          !cmd->state.gfx.shaders[MESA_SHADER_TESS_CTRL] &&
-          !cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL] &&
-          !cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] &&
-          !cmd->state.gfx.shaders[MESA_SHADER_TASK] &&
-          !cmd->state.gfx.shaders[MESA_SHADER_MESH])
+      if (cs->sync.robust_index_pre_gfx ||
+          (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
+           !cmd->state.gfx.shaders[MESA_SHADER_TESS_CTRL] &&
+           !cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL] &&
+           !cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] &&
+           !cmd->state.gfx.shaders[MESA_SHADER_TASK] &&
+           !cmd->state.gfx.shaders[MESA_SHADER_MESH]))
          classes &= ~HK_SYNC_GFX_IMG;
       req_for_kinds_ta(cmd, cs->sync.kind, dep);
       u_foreach_bit(k, classes) {
@@ -3358,6 +3400,8 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
     * wait for what the other work writes (a WAIT copy polls availability). */
    into->sync.heap_reset_only &= from->sync.heap_reset_only;
    into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
+   into->sync.robust_index_pre_gfx &= from->sync.robust_index_pre_gfx;
+   into->robust_index_only &= from->robust_index_only;
    if (from->sync.heap_slot) {
       assert(!into->sync.heap_slot ||
              into->sync.heap_slot == from->sync.heap_slot);
