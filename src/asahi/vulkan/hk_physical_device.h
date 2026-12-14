@@ -22,7 +22,7 @@
  * VK_DRIVER_ID_AURORA_BOREALIS, registered by Khronos for Aurora Silicon.
  */
 #define HK_DRIVER_NAME "Borealis"
-#define HK_DRIVER_INFO_SUFFIX ", Borealis, derived from Honeykrisp"
+#define HK_DRIVER_INFO_SUFFIX ", Borealis"
 
 struct hk_instance;
 struct hk_physical_device;

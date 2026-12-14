@@ -878,6 +878,28 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_sync_note_buffer_va_bind(dev, buffer, mem,
                                      pBindInfos[i].memoryOffset);
 
+         if (mem->alias_fd) {
+            buffer->alias_fd = true;
+            buffer->alias_fd_mem = mem;
+            const VkBufferUsageFlags2KHR promote_usage =
+               VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+               VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+               VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+               VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT |
+               VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+               VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+               VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;
+            const VkBufferCreateFlags promote_flags =
+               VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
+               VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT |
+               VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+               VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+               VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+            if (buffer->va || (buffer->vk.usage & promote_usage) ||
+                (buffer->vk.create_flags & promote_flags))
+               hk_device_memory_promote_alias_fd(dev, mem);
+         }
+
          if (dev->host_qcopy_enabled) {
             if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
                const bool had_qcopy =

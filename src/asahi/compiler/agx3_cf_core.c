@@ -149,9 +149,10 @@ agx3_cf_icmp_reg_uniform32(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
                            struct agx3_cf_source_hints hint,
                            uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len)
 {
+   const uint16_t uniform_limit = agx3b(enc) ? 512 : 256;
    if (!agx_isa_is_agx3(enc) ||
        !icond_ok(cond) || !slot_ok(slot) || src0 >= 256 ||
-       (src0 & 1) || uniform >= 256 || (uniform & 1) ||
+       (src0 & 1) || uniform >= uniform_limit || (uniform & 1) ||
        (hint.cache && hint.discard) || !out || !len)
       return false;
    const struct agx3_field_kv base[] = {KV(9, 2), KV(10, 2), KV(24, 3),
@@ -175,8 +176,9 @@ agx3_cf_icmp_uniform_imm(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
                          unsigned slot, uint16_t uniform, uint8_t imm,
                          uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len)
 {
+   const uint16_t uniform_limit = agx3b(enc) ? 512 : 256;
    if (!agx_isa_is_agx3(enc) ||
-       !icond_ok(cond) || !slot_ok(slot) || uniform >= 256 ||
+       !icond_ok(cond) || !slot_ok(slot) || uniform >= uniform_limit ||
        (uniform & 1) || !out || !len)
       return false;
    const struct agx3_field_kv base[] = {KV(9, 3), KV(10, 2), KV(24, 1),
@@ -811,8 +813,9 @@ agx3_cf_icmp_reg_uniform32_wait(enum agx_isa_encoding enc,
       return agx3_cf_icmp_reg_uniform32(enc, cond, slot, src0, uniform, hint,
                                         out, len);
    const bool c = enc == AGX_ISA_ENCODING_AGX3C;
+   const uint16_t uniform_limit = agx3b(enc) ? 512 : 256;
    if ((!agx3b(enc) && !c) || !icond_ok(cond) || !slot_ok(slot) ||
-       src0 >= 256 || (src0 & 1) || uniform >= 256 || (uniform & 1) ||
+       src0 >= 256 || (src0 & 1) || uniform >= uniform_limit || (uniform & 1) ||
        (hint.cache && hint.discard) || !out || !len ||
        (wait_mask >> (c ? 8 : 6)))
       return false;
@@ -839,8 +842,9 @@ agx3_cf_icmp_uniform_imm_wait(enum agx_isa_encoding enc,
    if (wait_mask == 0)
       return agx3_cf_icmp_uniform_imm(enc, cond, slot, uniform, imm, out, len);
    const bool c = enc == AGX_ISA_ENCODING_AGX3C;
+   const uint16_t uniform_limit = agx3b(enc) ? 512 : 256;
    if ((!agx3b(enc) && !c) || !icond_ok(cond) || !slot_ok(slot) ||
-       uniform >= 256 || (uniform & 1) || !out || !len ||
+       uniform >= uniform_limit || (uniform & 1) || !out || !len ||
        (wait_mask >> (c ? 8 : 6)))
       return false;
    const struct agx3_field_kv base[] = {KV(9, 3),  KV(10, 2), KV(24, 1),

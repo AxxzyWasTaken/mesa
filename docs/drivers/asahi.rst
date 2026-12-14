@@ -19,9 +19,12 @@ the Borealis ID yet, so Borealis reports ``VK_DRIVER_ID_MESA_HONEYKRISP`` to
 them. The ``hk_report_honeykrisp_driver_id`` driconf option does this, and can
 be set for other applications that need it.
 
-The sources stay in ``src/asahi/vulkan`` with the ``hk_`` prefix, and the
-library is still ``libvulkan_asahi.so``, so packaging and upstream syncs keep
-working as before.
+The sources stay in ``src/asahi/vulkan`` with the ``hk_`` prefix, so upstream
+syncs keep working as before. The installed files carry the Aurora names: the
+library is ``libvulkan_aurora.so``, its ICD manifest is
+``aurora_icd.<arch>.json``, and the drirc defaults are
+``00-borealis-defaults.conf`` (Vulkan) and ``00-aurora-defaults.conf``
+(Gallium).
 
 .. toctree::
    :maxdepth: 1

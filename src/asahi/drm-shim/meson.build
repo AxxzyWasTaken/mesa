@@ -36,7 +36,7 @@ if with_tests
     include_directories : [inc_include],
     dependencies : [dep_libdrm],
   )
-  foreach features : ['0x3', '0x747']
+  foreach features : ['0x3', '0x747', '0x10003', '0x10747']
     test(
       'asahi-aurora-kick-' + features, prog_python,
       args : [files('../../gallium/drivers/asahi/tests/run-shim.py'),
