@@ -522,6 +522,43 @@ test_capture_fragment_attachments(void)
    assert(set_overlaps(&cs_mv.fragment_attachments, &cs_l2_m0.fragment_attachments));
    assert(set_overlaps(&cs_mv.fragment_attachments, &cs_l0_m1.fragment_attachments));
    assert(!set_overlaps(&cs_mv.fragment_attachments, &cs_l4_m0.fragment_attachments));
+
+   /* Seven compressed resident views consume 14 slots. Adding seven
+    * direct resolves must rebudget the original metadata splits.
+    */
+   struct hk_image images[14];
+   struct hk_image_view views[14];
+   memset(&render, 0, sizeof(render));
+   render.layer_count = 1;
+   render.color_att_count = 7;
+   dev.dev.params.max_attachments = 16;
+   for (unsigned i = 0; i < 14; ++i) {
+      images[i] = r11_img;
+      images[i].planes[0].addr = UINT64_C(0x600000000) + i * UINT64_C(0x10000000);
+      images[i].planes[0].layout =
+         make_m5_layout(PIPE_FORMAT_R8G8B8A8_UNORM, 256, 256, 8, 4, true, false);
+      views[i] = v_l0_m0;
+      views[i].vk.image = &images[i].vk;
+      if (i < 7)
+         render.color_att[i].iview = &views[i];
+   }
+   hk_drm_attachment_set_init(&cs_mv.fragment_attachments);
+   hk_cs_capture_fragment_attachments(&dev, &render, &cs_mv);
+   assert(cs_mv.fragment_attachments.count == 14);
+
+   render.g17p_direct_color_resolve = true;
+   for (unsigned i = 0; i < 7; ++i)
+      render.color_att[i].resolve_iview = &views[i + 7];
+   hk_cs_add_direct_resolves(&dev, &render, &cs_mv);
+   assert(cs_mv.fragment_attachments.complete);
+   assert(cs_mv.fragment_attachments.count == 16);
+   for (unsigned i = 0; i < 14; ++i) {
+      struct hk_drm_attachment_set probe;
+      hk_drm_attachment_set_init(&probe);
+      assert(hk_drm_attachment_set_add(&probe, images[i].planes[0].addr,
+                                       images[i].planes[0].layout.size_B));
+      assert(set_overlaps(&probe, &cs_mv.fragment_attachments));
+   }
 }
 
 int

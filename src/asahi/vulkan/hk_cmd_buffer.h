@@ -5205,12 +5205,9 @@ hk_pool_vdm_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 }
 
 bool hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
-void hk_cs_add_fragment_attachment_view(const struct hk_device *dev,
-                                        struct hk_drm_attachment_set *set,
-                                        const struct hk_image_view *view,
-                                        VkImageAspectFlags aspect,
-                                        uint32_t pass_layers,
-                                        uint32_t remaining_views);
+void hk_cs_add_direct_resolves(const struct hk_device *dev,
+                               const struct hk_rendering_state *render,
+                               struct hk_cs *cs);
 void hk_cs_capture_fragment_attachments(const struct hk_device *dev,
                                         const struct hk_rendering_state *render,
                                         struct hk_cs *cs);

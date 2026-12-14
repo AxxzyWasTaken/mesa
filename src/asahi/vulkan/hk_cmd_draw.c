@@ -5697,26 +5697,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
          cs->cr.process_empty_tiles = true;
          render->empty_tiles_other = true;
 
-         if (agx_uses_fragment_attachments(&dev->dev)) {
-            const uint32_t pass_layers = render->view_mask
-                                            ? util_last_bit(render->view_mask)
-                                            : render->layer_count;
-            unsigned remaining = 0;
-            for (uint32_t i = 0; i < render->color_att_count; ++i) {
-               if (render->color_att[i].resolve_iview)
-                  remaining++;
-            }
-            for (uint32_t i = 0; i < render->color_att_count; ++i) {
-               struct hk_image_view *res_view =
-                  render->color_att[i].resolve_iview;
-               if (!res_view)
-                  continue;
-               remaining--;
-               hk_cs_add_fragment_attachment_view(
-                  dev, &cs->fragment_attachments, res_view,
-                  VK_IMAGE_ASPECT_COLOR_BIT, pass_layers, remaining);
-            }
-         }
+         if (agx_uses_fragment_attachments(&dev->dev))
+            hk_cs_add_direct_resolves(dev, render, cs);
       }
    }
 

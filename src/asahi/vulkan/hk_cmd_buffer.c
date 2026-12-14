@@ -8549,7 +8549,7 @@ hk_apply_conditional_rendering(struct hk_cmd_buffer *cmd, uint64_t source,
    return vk_command_buffer_has_error(&cmd->vk) ? 0 : output.gpu;
 }
 
-void
+static void
 hk_cs_add_fragment_attachment_view(const struct hk_device *dev,
                                    struct hk_drm_attachment_set *set,
                                    const struct hk_image_view *view,
@@ -8663,6 +8663,45 @@ hk_cs_capture_fragment_attachments(const struct hk_device *dev,
       hk_cs_add_fragment_attachment_view(dev, &cs->fragment_attachments, view,
                                          views[i].aspect, pass_layers,
                                          remaining);
+   }
+}
+
+void
+hk_cs_add_direct_resolves(const struct hk_device *dev,
+                          const struct hk_rendering_state *render,
+                          struct hk_cs *cs)
+{
+   const uint32_t pass_layers = render->view_mask
+                                   ? util_last_bit(render->view_mask)
+                                   : render->layer_count;
+   unsigned remaining = 0;
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].resolve_iview)
+         remaining++;
+   }
+
+   /* Pass one could spend spare slots on separate metadata spans. If the
+    * new resolves no longer fit, rebudget the complete resident set (also
+    * includes inactive attachments retained from the first pass).
+    */
+   const unsigned limit = dev->dev.params.max_attachments;
+   const unsigned cap = limit ? MIN2(limit, HK_DRM_MAX_FRAGMENT_ATTACHMENTS)
+                              : HK_DRM_MAX_FRAGMENT_ATTACHMENTS;
+   if (cs->fragment_attachments.count + remaining > cap) {
+      hk_drm_attachment_set_init(&cs->fragment_attachments);
+      hk_cs_capture_fragment_attachments(dev, render, cs);
+      return;
+   }
+
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      struct hk_image_view *res_view =
+         render->color_att[i].resolve_iview;
+      if (!res_view)
+         continue;
+      remaining--;
+      hk_cs_add_fragment_attachment_view(
+         dev, &cs->fragment_attachments, res_view,
+         VK_IMAGE_ASPECT_COLOR_BIT, pass_layers, remaining);
    }
 }
 
