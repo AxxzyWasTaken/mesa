@@ -175,6 +175,31 @@ main(int argc, char **argv)
       return 1;
    if (check_m5_rt_layout_nulls())
       return 1;
+
+   /* Verify tunable s10 suspend threshold / clique combinations stay within
+    * the 24-bit driver-end limit and keep thresh + MAX_WAVE_HITS <= max_cands. */
+   const uint32_t test_cliques[] = {16u, 20u, 24u, 28u, 32u, 40u};
+   const uint32_t test_thresh[] = {0u, 2u, 4u, 6u, 12u};
+   for (unsigned ci = 0; ci < sizeof(test_cliques) / sizeof(test_cliques[0]); ++ci) {
+      for (unsigned ti = 0; ti < sizeof(test_thresh) / sizeof(test_thresh[0]); ++ti) {
+         uint32_t shift = 0, max_cands = 0, thresh = 0;
+         hk_m5_rt_s10_config_for_thresh(test_thresh[ti], &shift, &max_cands, &thresh);
+         CHECK(thresh + HK_M5_RT_S10_MAX_WAVE_HITS <= max_cands);
+         CHECK(HK_M5_RT_S10_CANDS_B + max_cands * HK_M5_RT_S10_CAND_SLOT_B <=
+               32u * (1u << shift));
+         const struct hk_m5_rt_layout tl = {
+            .cliques = test_cliques[ci],
+            .depth = 232,
+            .levels = 1,
+            .user_B = 0,
+            .driver_B = 1u << shift,
+         };
+         const uint64_t tp = hk_m5_rt_pack_layout(&tl);
+         CHECK(tp != 0);
+         CHECK(hk_m5_rt_layout_ends(tp, &stacks, &driver, &total));
+         CHECK(driver <= 0xffffffu);
+      }
+   }
    printf("ok\n");
    return 0;
 }

@@ -185,6 +185,11 @@ struct hk_m5_rt {
    /* Start of the user payload (section 11): the end of the level records
     * (section 6). */
    uint32_t user_start;
+   /* Per-device s10 driver-payload geometry (0 falls back to shipped defaults
+    * of 128 B stride, 2 candidate slots, suspend threshold 0). */
+   uint32_t s10_stride_shift;
+   uint32_t s10_max_cands;
+   uint32_t s10_suspend_thresh;
 
    struct agx_bo *pool;
    struct agx_bo *code;
@@ -319,6 +324,54 @@ uint64_t hk_m5_rt_upload_entry(struct hk_device *dev,
 nir_shader *hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt);
 nir_shader *hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt);
 nir_shader *hk_m5_rt_build_nop_program(const struct hk_m5_rt *rt);
+
+static inline uint32_t
+hk_m5_rt_s10_stride_shift(const struct hk_m5_rt *rt)
+{
+   return rt && rt->s10_stride_shift ? rt->s10_stride_shift
+                                     : HK_M5_RT_S10_STRIDE_SHIFT;
+}
+
+static inline uint32_t
+hk_m5_rt_s10_max_cands(const struct hk_m5_rt *rt)
+{
+   return rt && rt->s10_max_cands ? rt->s10_max_cands : HK_M5_RT_S10_MAX_CANDS;
+}
+
+static inline uint32_t
+hk_m5_rt_s10_suspend_thresh(const struct hk_m5_rt *rt)
+{
+   return rt && rt->s10_max_cands ? rt->s10_suspend_thresh
+                                  : HK_M5_RT_S10_SUSPEND_THRESH;
+}
+
+/* Compute the power-of-two s10 driver-payload geometry for a requested
+ * non-opaque suspend threshold (0..12), guaranteeing thresh + MAX_WAVE_HITS <=
+ * max_cands (zero candidate overflow). */
+static inline void
+hk_m5_rt_s10_config_for_thresh(uint32_t thresh, uint32_t *stride_shift_out,
+                               uint32_t *max_cands_out, uint32_t *thresh_out)
+{
+   if (thresh > 12u)
+      thresh = 12u;
+   uint32_t shift, max_cands;
+   if (thresh == 0u) {
+      shift = 7u; /* 128 B/ray, 2 candidate slots */
+      max_cands = 2u;
+   } else if (thresh <= 4u) {
+      shift = 8u; /* 256 B/ray, 6 candidate slots */
+      max_cands = 6u;
+   } else {
+      shift = 9u; /* 512 B/ray, 14 candidate slots */
+      max_cands = 14u;
+   }
+   if (stride_shift_out)
+      *stride_shift_out = shift;
+   if (max_cands_out)
+      *max_cands_out = max_cands;
+   if (thresh_out)
+      *thresh_out = thresh;
+}
 
 /* Copy the device's intersector fields into a compute submit. */
 void hk_m5_rt_fill_compute(const struct hk_device *dev,

@@ -18,6 +18,7 @@
 #include "drm-uapi/asahi_drm.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 
 #include "hk_device.h"
@@ -92,7 +93,8 @@ static nir_def *
 rt_s10_warp_base(nir_builder *b, nir_def *tid, const struct hk_m5_rt *rt)
 {
    return nir_iadd_imm(
-      b, nir_ishl_imm(b, nir_iand_imm(b, tid, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+      b, nir_ishl_imm(b, nir_iand_imm(b, tid, ~31u),
+                      hk_m5_rt_s10_stride_shift(rt)),
       rt->stacks_end);
 }
 
@@ -342,6 +344,9 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    const enum gl_access_qualifier ro_access =
       ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
 
+   const uint32_t max_cands = hk_m5_rt_s10_max_cands(rt);
+   const uint32_t suspend_thresh = hk_m5_rt_s10_suspend_thresh(rt);
+
    nir_push_if(&b, nir_iand(&b, nir_inot(&b, skip_ray), nir_ine_imm(&b, leaf_va, 0)));
    {
       /* Issue all four 16-byte loads of the 64-byte leaf cache line up front
@@ -536,7 +541,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                      nir_def *idx = nir_load_var(&b, na_cnt_v);
                      nir_def *slot = nir_iadd(&b, old_cnt, idx);
                      nir_store_var(&b, na_cnt_v, nir_iadd_imm(&b, idx, 1), 1);
-                     nir_push_if(&b, nir_ult_imm(&b, slot, HK_M5_RT_S10_MAX_CANDS));
+                     nir_push_if(&b, nir_ult_imm(&b, slot, max_cands));
                      {
                         nir_def *c_at =
                            rt_s10_cand_addr(&b, s10_warp, s10_lane, slot);
@@ -598,7 +603,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_def *susp = nir_iand(
       &b, nir_inot(&b, run_early),
       nir_ior(&b, force_suspend,
-              nir_ugt_imm(&b, total, HK_M5_RT_S10_SUSPEND_THRESH)));
+              nir_ugt_imm(&b, total, suspend_thresh)));
 
    nir_push_if(&b, has_op);
    {
@@ -613,10 +618,10 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    {
       nir_push_if(&b, nir_ior(&b, nir_ine_imm(&b, na_cnt, 0), susp));
       {
-         nir_def *new_cnt = nir_umin(&b, total, nir_imm_int(&b, HK_M5_RT_S10_MAX_CANDS));
+         nir_def *new_cnt = nir_umin(&b, total, nir_imm_int(&b, max_cands));
          nir_def *st = nir_ior(
             &b, nir_iand_imm(&b, old_status, ~HK_M5_RT_S10_CAND_MASK), new_cnt);
-         st = nir_bcsel(&b, nir_ugt_imm(&b, total, HK_M5_RT_S10_MAX_CANDS),
+         st = nir_bcsel(&b, nir_ugt_imm(&b, total, max_cands),
                         nir_ior_imm(&b, st, HK_M5_RT_S10_OVERFLOW), st);
          st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
          rt_scs_store(&b, st, nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
@@ -676,6 +681,9 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    nir_def *run_early = nir_iand(&b, old_cv, term_first);
    nir_def *skip_ray = nir_ior(
       &b, nir_test_mask(&b, ray_flags, SpvRayFlagsSkipAABBsKHRMask), run_early);
+
+   const uint32_t max_cands = hk_m5_rt_s10_max_cands(rt);
+   const uint32_t suspend_thresh = hk_m5_rt_s10_suspend_thresh(rt);
 
    nir_variable *hit_v = nir_local_variable_create(b.impl, glsl_bool_type(), "hit");
    nir_store_var(&b, hit_v, nir_imm_false(&b), 1);
@@ -751,7 +759,7 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
          nir_push_if(&b, box_hit);
          {
             nir_store_var(&b, hit_v, nir_imm_true(&b), 1);
-            nir_push_if(&b, nir_ult_imm(&b, old_cnt, HK_M5_RT_S10_MAX_CANDS));
+            nir_push_if(&b, nir_ult_imm(&b, old_cnt, max_cands));
             {
                nir_def *c_at =
                   rt_s10_cand_addr(&b, s10_warp, s10_lane, old_cnt);
@@ -783,14 +791,14 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    nir_def *susp = nir_iand(
       &b, nir_inot(&b, run_early),
       nir_ior(&b, force_suspend,
-              nir_ugt_imm(&b, total, HK_M5_RT_S10_SUSPEND_THRESH)));
+              nir_ugt_imm(&b, total, suspend_thresh)));
 
    nir_push_if(&b, nir_ior(&b, hit, susp));
    {
-      nir_def *new_cnt = nir_umin(&b, total, nir_imm_int(&b, HK_M5_RT_S10_MAX_CANDS));
+      nir_def *new_cnt = nir_umin(&b, total, nir_imm_int(&b, max_cands));
       nir_def *st = nir_ior(
          &b, nir_iand_imm(&b, old_status, ~HK_M5_RT_S10_CAND_MASK), new_cnt);
-      st = nir_bcsel(&b, nir_ugt_imm(&b, total, HK_M5_RT_S10_MAX_CANDS),
+      st = nir_bcsel(&b, nir_ugt_imm(&b, total, max_cands),
                      nir_ior_imm(&b, st, HK_M5_RT_S10_OVERFLOW), st);
       st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
       rt_scs_store(&b, st, nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
@@ -1061,17 +1069,25 @@ hk_m5_rt_init(struct hk_device *dev)
                                    ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                                    : VK_SUCCESS;
 
-   /* One instance level (a TLAS over BLASes). The stack covers the deepest
-    * node chain the M5 planner builds, seven pending siblings per level.
-    * The 128-byte driver payload holds the per-ray query state, committed
-    * opaque hit, and up to 2 non-opaque/AABB candidates (Stage-B suspends on
-    * the first non-opaque/AABB leaf hit). */
+   /* Allow A/B tuning of per-USC SCS cliques (HK_M5_RT_CLIQUES, 1..128; e.g.
+    * 16/24/28/32 on 40-core M5 Max to stay inside SLC) and Stage-B non-opaque
+    * suspend threshold (HK_M5_RT_SUSPEND_THRESH, 0..12, sizing s10 to 128/256/
+    * 512 B per ray so thresh + MAX_WAVE_HITS <= max_cands). */
+   const int64_t cliques_opt =
+      debug_get_num_option("HK_M5_RT_CLIQUES", HK_M5_RT_SHIPPED_CLIQUES);
+   const uint32_t cliques = (uint32_t)CLAMP(cliques_opt, 1, 128);
+   const int64_t thresh_opt =
+      debug_get_num_option("HK_M5_RT_SUSPEND_THRESH", HK_M5_RT_S10_SUSPEND_THRESH);
+   hk_m5_rt_s10_config_for_thresh((uint32_t)CLAMP(thresh_opt, 0, 12),
+                                  &rt->s10_stride_shift, &rt->s10_max_cands,
+                                  &rt->s10_suspend_thresh);
+
    rt->layout = (struct hk_m5_rt_layout){
-      .cliques = HK_M5_RT_SHIPPED_CLIQUES,
+      .cliques = cliques,
       .depth = 232,
       .levels = 1,
       .user_B = 0,
-      .driver_B = HK_M5_RT_S10_STRIDE_B,
+      .driver_B = 1u << rt->s10_stride_shift,
    };
    rt->scs_layout = hk_m5_rt_pack_layout(&rt->layout);
    uint32_t total_B;

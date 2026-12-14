@@ -640,6 +640,16 @@ m5_hw_release_owner(nir_builder *b, nir_def *index,
                  0x1);
 }
 
+static inline unsigned
+m5_hw_s10_stride_shift(const struct hk_m5_rt_hw_config *hw)
+{
+   if (hw && hw->driver_B == 512u)
+      return 9u;
+   if (hw && hw->driver_B == 256u)
+      return 8u;
+   return HK_M5_RT_S10_STRIDE_SHIFT;
+}
+
 static nir_def *m5_scs_load(nir_builder *b, unsigned n, nir_def *addr);
 
 static void
@@ -660,7 +670,8 @@ terminate_on_first_hit(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
    if (hw && !vars->needs_sw) {
       nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
       nir_def *s10_warp = nir_iadd_imm(
-         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u),
+                         m5_hw_s10_stride_shift(hw)),
          hw->stacks_end);
       nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
       nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
@@ -1418,7 +1429,8 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       nir_def *s3_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 6), 0x8000u);
       nir_def *s6_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 3), hw->driver_end);
       nir_def *s10_warp = nir_iadd_imm(
-         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u),
+                         m5_hw_s10_stride_shift(hw)),
          hw->stacks_end);
       nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
       nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
@@ -1608,7 +1620,8 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
    nir_def *index = p->index;
    nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
    nir_def *s10_warp = nir_iadd_imm(
-      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u),
+                      m5_hw_s10_stride_shift(hw)),
       hw->stacks_end);
    nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
    nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
@@ -2179,7 +2192,8 @@ m5_hw_cand_addr(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
 {
    nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
    nir_def *s10_warp = nir_iadd_imm(
-      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u),
+                      m5_hw_s10_stride_shift(hw)),
       hw->stacks_end);
    nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
    nir_def *meta = rq_load(b, index, vars->hw_meta);
@@ -3598,7 +3612,7 @@ m5_hw_emit_sweep(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
     * is not written back to DRAM on SLC eviction. */
    nir_def *s3 = nir_iadd_imm(b, nir_ishl_imm(b, first, 6), 0x8000u);
    nir_def *s10_warp =
-      nir_iadd_imm(b, nir_ishl_imm(b, first, HK_M5_RT_S10_STRIDE_SHIFT),
+      nir_iadd_imm(b, nir_ishl_imm(b, first, m5_hw_s10_stride_shift(hw)),
                    hw->stacks_end);
 
    const struct {
