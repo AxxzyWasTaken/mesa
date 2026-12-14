@@ -4307,3 +4307,175 @@ TEST(AGX3UniformALU, Agx3BIselAndCfIcmpHighUniforms)
       ralloc_free(mem);
    }
 }
+
+
+TEST(AGX3UniformALU, Agx3bHalfUniformModifiersAndSaturate)
+{
+   for (auto op : {AGX3_UNIFORM_FADD, AGX3_UNIFORM_FMUL, AGX3_UNIFORM_FMA}) {
+      for (unsigned u : {0u, 1u, 255u, 256u, 511u}) {
+         for (bool sat : {false, true}) {
+            for (unsigned mod = 0; mod < 4; ++mod) {
+               const bool u_abs = mod & 1;
+               const bool u_neg = (mod >> 1) & 1;
+               agx3_uniform_float_src src[3] = {};
+               src[0].kind = AGX3_FLOAT_REGISTER;
+               src[0].value = 3;
+               src[0].abs = !u_abs;
+               src[0].neg = !u_neg;
+               src[1].kind = AGX3_FLOAT_UNIFORM;
+               src[1].value = u;
+               src[1].abs = u_abs;
+               src[1].neg = u_neg;
+               if (op == AGX3_UNIFORM_FMA) {
+                  src[2].kind = AGX3_FLOAT_UNIFORM;
+                  src[2].value = u ^ 1u;
+                  src[2].abs = u_neg;
+                  src[2].neg = u_abs;
+               }
+               for (unsigned wait : {0u, 1u, 32u, 63u}) {
+                  uint8_t bytes[16], length = 0;
+                  ASSERT_TRUE(agx3_uniform_half_encode(
+                     AGX_ISA_ENCODING_AGX3B, op, 1, src, sat, true, wait, bytes,
+                     &length))
+                     << "op=" << op << " u=" << u << " sat=" << sat
+                     << " mod=" << mod << " wait=" << wait;
+                  EXPECT_GE(length, 6u);
+                  EXPECT_LE(length, 12u);
+               }
+            }
+         }
+      }
+   }
+
+   /* M5 stays closed for half uniform ALU. */
+   agx3_uniform_float_src src[3] = {};
+   src[0].kind = AGX3_FLOAT_REGISTER;
+   src[0].value = 2;
+   src[1].kind = AGX3_FLOAT_UNIFORM;
+   src[1].value = 12;
+   src[1].neg = true;
+   uint8_t bytes[16], length = 0;
+   EXPECT_FALSE(agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FADD, 0, src, true, false,
+                                         0, bytes, &length));
+}
+
+TEST(AGX3UniformALU, Agx3bF32UniformAbsNegAllSlots)
+{
+   for (auto op : {AGX3_UNIFORM_FADD, AGX3_UNIFORM_FMUL, AGX3_UNIFORM_FMA}) {
+      const unsigned nsrc = op == AGX3_UNIFORM_FMA ? 3u : 2u;
+      for (unsigned uslot = 0; uslot < nsrc; ++uslot) {
+         for (unsigned u : {0u, 14u, 254u, 256u, 510u}) {
+            for (bool sat : {false, true}) {
+               for (unsigned mod = 1; mod < 4; ++mod) {
+                  agx3_uniform_float_src src[3] = {};
+                  for (unsigned s = 0; s < nsrc; ++s) {
+                     if (s == uslot) {
+                        src[s].kind = AGX3_FLOAT_UNIFORM;
+                        src[s].value = u;
+                        src[s].abs = mod & 1;
+                        src[s].neg = (mod >> 1) & 1;
+                     } else {
+                        src[s].kind = AGX3_FLOAT_REGISTER;
+                        src[s].value = 2 * (s + 1);
+                     }
+                  }
+                  uint8_t bytes[16], length = 0;
+                  ASSERT_TRUE(agx3_uniform_float_encode(
+                     AGX_ISA_ENCODING_AGX3B, op, 0, src, sat, false, 0, bytes,
+                     &length))
+                     << "op=" << op << " uslot=" << uslot << " u=" << u
+                     << " sat=" << sat << " mod=" << mod;
+                  EXPECT_LE(length, 12u);
+               }
+            }
+         }
+      }
+   }
+
+   /* Mixed-width half uniform inside f32 op stays plain on AGX3B. */
+   agx3_uniform_float_src mixed[3] = {};
+   mixed[0].kind = AGX3_FLOAT_REGISTER;
+   mixed[0].value = 2;
+   mixed[1].kind = AGX3_FLOAT_UNIFORM;
+   mixed[1].value = 13;
+   mixed[1].half = true;
+   mixed[1].abs = true;
+   uint8_t bytes[16], length = 0;
+   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B,
+                                          AGX3_UNIFORM_FADD, 0, mixed, false,
+                                          false, 0, bytes, &length));
+   mixed[1].abs = false;
+   mixed[1].neg = true;
+   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B,
+                                          AGX3_UNIFORM_FADD, 0, mixed, false,
+                                          false, 0, bytes, &length));
+
+   /* M5 refuses abs on uniform operands. */
+   agx3_uniform_float_src m5[3] = {};
+   m5[0].kind = AGX3_FLOAT_REGISTER;
+   m5[0].value = 2;
+   m5[1].kind = AGX3_FLOAT_UNIFORM;
+   m5[1].value = 12;
+   m5[1].abs = true;
+   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                          AGX3_UNIFORM_FADD, 0, m5, false,
+                                          false, 0, bytes, &length));
+}
+
+TEST(AGX3UniformALU, Agx3bLoweringKeepsModifiedUniformFloatAndHalf)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index r32 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index r16 = agx_temp(b->shader, AGX_SIZE_16);
+   agx_mov_imm_to(b, r32, 0x3f800000);
+   agx_mov_imm_to(b, r16, 0x3c00);
+
+   agx_instr *fadd_sub =
+      agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), r32,
+                  agx_neg(agx_uniform(300, AGX_SIZE_32)));
+   agx_instr *fadd_abs =
+      agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), r32,
+                  agx_abs(agx_uniform(302, AGX_SIZE_32)));
+   agx_instr *fmul_abs =
+      agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), r32,
+                  agx_neg(agx_abs(agx_uniform(304, AGX_SIZE_32))));
+   agx_instr *hadd_sat =
+      agx_hadd_to(b, agx_temp(b->shader, AGX_SIZE_16), agx_neg(r16),
+                  agx_abs(agx_uniform(307, AGX_SIZE_16)));
+   hadd_sat->saturate = true;
+   agx_instr *hfma_sat =
+      agx_hfma_to(b, agx_temp(b->shader, AGX_SIZE_16), r16,
+                  agx_neg(agx_uniform(309, AGX_SIZE_16)),
+                  agx_abs(agx_uniform(311, AGX_SIZE_16)));
+   hfma_sat->saturate = true;
+   /* Mixed-width half uniform with abs in f32 op must still materialize. */
+   agx_instr *mixed_abs =
+      agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), r32,
+                  agx_abs(agx_uniform(15, AGX_SIZE_16)));
+
+   agx_lower_uniform_sources(b->shader);
+
+   EXPECT_EQ(fadd_sub->op, AGX_OPCODE_FADD);
+   EXPECT_EQ(fadd_sub->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_TRUE(fadd_sub->src[1].neg);
+   EXPECT_EQ(fadd_abs->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_TRUE(fadd_abs->src[1].abs);
+   EXPECT_EQ(fmul_abs->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_TRUE(fmul_abs->src[1].abs);
+   EXPECT_TRUE(fmul_abs->src[1].neg);
+   EXPECT_EQ(hadd_sat->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_TRUE(hadd_sat->saturate);
+   EXPECT_EQ(hfma_sat->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(hfma_sat->src[2].type, AGX_INDEX_UNIFORM);
+   EXPECT_NE(mixed_abs->src[1].type, AGX_INDEX_UNIFORM);
+
+   ralloc_free(mem);
+}

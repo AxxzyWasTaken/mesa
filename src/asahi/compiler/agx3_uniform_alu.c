@@ -136,13 +136,18 @@ uniform_float_encode(enum agx_isa_encoding encoding,
       case AGX3_FLOAT_UNIFORM:
          uniform = true;
          if (src[i].value >= 512 || (!source_half && (src[i].value & 1)) ||
-             src[i].abs ||
-             (src[i].neg &&
-              (source_half ||
-               (op != AGX3_UNIFORM_FMA && !(m5 && op == AGX3_UNIFORM_FADD)) ||
-               (!m5 && i != 2))) ||
              src[i].cache || src[i].discard)
             return false;
+         if (m5) {
+            if (src[i].abs ||
+                (src[i].neg &&
+                 (source_half ||
+                  (op != AGX3_UNIFORM_FMA && op != AGX3_UNIFORM_FADD))))
+               return false;
+         } else if (!half && source_half && (src[i].abs || src[i].neg)) {
+            /* Keep mixed-width half uniforms in f32 ops plain. */
+            return false;
+         }
          break;
       case AGX3_FLOAT_REGISTER:
          reg = true;
@@ -157,9 +162,7 @@ uniform_float_encode(enum agx_isa_encoding encoding,
       default:
          return false;
       }
-      /* The initial half-uniform corpus grounds plain operands only. */
-      if (half && (src[i].abs || src[i].neg || saturate))
-         return false;
+
    }
    /* Native main-program witnesses all retain at least one GPR operand.
     * All-uniform/immediate expressions keep one materialized input until

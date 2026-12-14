@@ -259,13 +259,11 @@ agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx, const agx_instr *I,
 }
 
 /*
- * A G17P float operation reads a negated uniform only as an FMA addend.
- * Elsewhere, move the negation to an operand that may carry it instead of
- * copying the uniform into a register: -u * x == u * -x exactly, and
- * x - u == fma(x, 1.0, -u) with the same single rounding.
+ * Cancel double negation on float products and keep negation on a register
+ * multiplicand when paired with an f32 uniform: -u * x == u * -x exactly.
  */
 static agx_instr *
-agx3_move_uniform_negation(agx_context *ctx, agx_instr *I)
+agx3_move_uniform_negation(agx_instr *I)
 {
    if (I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_FFMA) {
       if (I->src[0].neg && I->src[1].neg) {
@@ -284,23 +282,6 @@ agx3_move_uniform_negation(agx_context *ctx, agx_instr *I)
       return I;
    }
 
-   if (I->op != AGX_OPCODE_FADD || I->nr_dests != 1 ||
-       I->dest[0].size != AGX_SIZE_32)
-      return I;
-
-   for (unsigned s = 0; s < 2; ++s) {
-      const agx_index u = I->src[s], x = I->src[1 - s];
-      if (u.type == AGX_INDEX_UNIFORM && u.neg && !u.abs &&
-          u.size == AGX_SIZE_32 && x.type == AGX_INDEX_NORMAL &&
-          x.size == AGX_SIZE_32) {
-         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         agx_instr *fma =
-            agx_ffma_to(&b, I->dest[0], x, agx_immediate_f(1.0f), u);
-         fma->saturate = I->saturate;
-         agx_remove_instruction(I);
-         return fma;
-      }
-   }
    return I;
 }
 
@@ -1536,7 +1517,7 @@ agx_lower_uniform_sources(agx_context *ctx)
       agx3_lower_m5_modified_fma_immediates(ctx, I, indexed_tps);
 
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
-         I = agx3_move_uniform_negation(ctx, I);
+         I = agx3_move_uniform_negation(I);
 
       if (widened)
          I = agx3_widen_uniform_compare(ctx, I, widened, nr_widened);
@@ -1586,8 +1567,7 @@ agx_lower_uniform_sources(agx_context *ctx)
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           (half_float || full_float)) {
          const enum agx_size size = half_float ? AGX_SIZE_16 : AGX_SIZE_32;
-         copy_float_uniforms = I->nr_dests != 1 ||
-                               I->dest[0].size != size || (half_float && I->saturate);
+         copy_float_uniforms = I->nr_dests != 1 || I->dest[0].size != size;
          bool has_gpr = false;
          unsigned half_gprs = 0;
          bool any_mod = false;
@@ -1614,8 +1594,7 @@ agx_lower_uniform_sources(agx_context *ctx)
                copy_float_uniforms |=
                   I->src[s].size != size && !native_half_uniform &&
                   !native_half_gpr;
-            if (half_float)
-               copy_float_uniforms |= I->src[s].abs || I->src[s].neg;
+
             has_gpr |= I->src[s].type != AGX_INDEX_UNIFORM &&
                        I->src[s].type != AGX_INDEX_IMMEDIATE;
             if (first_uniform == UINT_MAX && I->src[s].type == AGX_INDEX_UNIFORM)
@@ -1766,13 +1745,13 @@ agx_lower_uniform_sources(agx_context *ctx)
          const bool copy_minmax = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             I->op == AGX_OPCODE_FCMPSEL &&
             (!native_minmax || (both_minmax_uniform && !(s & 1)));
-         /* Apple may precompute abs(uniform) in its constant program. The
-          * native main-program witness proves negation only on an FMA addend;
-          * retain materialization for the other modified uniform operands. */
+         /* Native AGX3B f32/f16 uniform ALU encodes abs/neg on same-width
+          * uniform operands directly; only mixed-width 16-bit uniforms in f32
+          * ops retain materialization when modified. */
          const bool copy_float_modifier =
             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && full_float &&
-            (I->src[s].abs ||
-             (I->src[s].neg && !(I->op == AGX_OPCODE_FFMA && s == 2)));
+            I->src[s].size == AGX_SIZE_16 &&
+            (I->src[s].abs || I->src[s].neg);
          /* The reg/uniform compare (AGX_G17P_UNIFORM_COMPARE) exists only
           * with a 32-bit register first operand. With an immediate, uniform
           * or 16-bit first operand keep copying the uniform, so the existing
