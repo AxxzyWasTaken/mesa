@@ -6204,6 +6204,138 @@ test_ta_img_sync_tight(void)
       hk_sync_set_ta_img_sync_tight_for_test(1);
    }
 
+   /* 10. Cross-CB WAR data race regression on depth-only pre_gfx streams:
+    * CB1 runs a read-only fragment shader R1 followed by a
+    * VkBufferMemoryBarrier2(FRAGMENT_SHADER -> GEOMETRY_SHADER /
+    * SHADER_STORAGE_WRITE), which records R1 only in HK_SYNC_GFX_FRAG under
+    * HK_TA_IMG_SYNC_TIGHT=1. CB2 runs a depth-only render pass with a
+    * memory-writing GS on pre_gfx. Both when pre_gfx is created after the GS
+    * is bound and when pre_gfx is upgraded via hk_sync_vertex_exec(),
+    * depth_only_pre_gfx must be cleared so pre_gfx carries the VDM barrier
+    * on R1 at submit resolution. */
+   {
+      const VkBufferMemoryBarrier2 war_gs_bar = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      };
+      const VkDependencyInfo war_gs_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &war_gs_bar,
+      };
+      struct hk_api_shader *vs_clean = test_api_shader(MESA_SHADER_VERTEX);
+      struct hk_api_shader *gs_clean = test_api_shader(MESA_SHADER_GEOMETRY);
+      struct hk_api_shader *gs_wr = test_api_shader(MESA_SHADER_GEOMETRY);
+      gs_wr->variants[HK_GS_VARIANT_MAIN].info.writes_external_memory = true;
+
+      /* (a) pre_gfx opens first with depth_only_pre_gfx=true, then a draw
+       * binds a memory-writing GS and calls hk_note_pre_raster_images() ->
+       * hk_sync_vertex_exec() must clear depth_only_pre_gfx. */
+      struct hk_queue *q1 = new_queue(true);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r1 = add(cb1, false);
+      hk_sync_pipeline_barrier_info(cb1, &war_gs_dep, true);
+
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17P, true);
+      hk_sync_begin_rendering(cb2, false);
+      cb2->state.gfx.render.color_att_count = 0;
+      cb2->state.gfx.render.depth_att.iview = (struct hk_image_view *)0x1;
+      struct hk_cs *r2 = test_alloc(sizeof(*r2));
+      r2->type = HK_CS_VDM;
+      list_addtail(&r2->node, &cb2->control_streams);
+      hk_sync_stream_created(cb2, r2, &cb2->current_cs.gfx, false);
+      cb2->current_cs.gfx = r2;
+
+      cb2->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_clean;
+      cb2->state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs_clean;
+      struct hk_cs *pre = test_alloc(sizeof(*pre));
+      pre->type = HK_CS_CDM;
+      list_addtail(&pre->node, &cb2->control_streams);
+      hk_sync_stream_created(cb2, pre, &cb2->current_cs.pre_gfx, true);
+      cb2->current_cs.pre_gfx = pre;
+      T("depth-only clean GS opens pre_gfx with depth_only_pre_gfx=true",
+        pre->sync.depth_only_pre_gfx);
+
+      cb2->state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs_wr;
+      hk_note_pre_raster_images(cb2, r2);
+      T("hk_sync_vertex_exec clears depth_only_pre_gfx on open pre_gfx",
+        !pre->sync.depth_only_pre_gfx && !pre->sync.pre_gfx_no_img_sync);
+      hk_sync_end_rendering(cb2, false);
+      cb2->current_cs.gfx = NULL;
+      cb2->current_cs.pre_gfx = NULL;
+
+      struct hk_cmd_buffer *cbs1[2] = {cb1, cb2};
+      T("cross-CB depth-only pre_gfx upgrade WAR resolves",
+        hk_sync_resolve_submit(q1, cbs1, 2, false, false, 0, NULL));
+      T("cross-CB depth-only pre_gfx upgrade carries VDM barrier on R1",
+        pre->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index);
+
+      /* (b) memory-writing GS already bound when pre_gfx is created in
+       * hk_sync_stream_created() suppresses depth_only_pre_gfx directly. */
+      struct hk_queue *q2 = new_queue(true);
+      struct hk_cmd_buffer *cb3 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r3 = add(cb3, false);
+      hk_sync_pipeline_barrier_info(cb3, &war_gs_dep, true);
+
+      struct hk_cmd_buffer *cb4 = timestamp_cmd(AGX_CHIP_G17P, true);
+      hk_sync_begin_rendering(cb4, false);
+      cb4->state.gfx.render.color_att_count = 0;
+      cb4->state.gfx.render.depth_att.iview = (struct hk_image_view *)0x1;
+      struct hk_cs *r4 = test_alloc(sizeof(*r4));
+      r4->type = HK_CS_VDM;
+      list_addtail(&r4->node, &cb4->control_streams);
+      hk_sync_stream_created(cb4, r4, &cb4->current_cs.gfx, false);
+      cb4->current_cs.gfx = r4;
+
+      cb4->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_clean;
+      cb4->state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs_wr;
+      struct hk_cs *pre2 = test_alloc(sizeof(*pre2));
+      pre2->type = HK_CS_CDM;
+      list_addtail(&pre2->node, &cb4->control_streams);
+      hk_sync_stream_created(cb4, pre2, &cb4->current_cs.pre_gfx, true);
+      cb4->current_cs.pre_gfx = pre2;
+      T("depth-only memory-writing GS suppresses depth_only_pre_gfx at creation",
+        !pre2->sync.depth_only_pre_gfx);
+      hk_sync_end_rendering(cb4, false);
+      cb4->current_cs.gfx = NULL;
+      cb4->current_cs.pre_gfx = NULL;
+
+      struct hk_cmd_buffer *cbs2[2] = {cb3, cb4};
+      T("cross-CB depth-only pre_gfx creation WAR resolves",
+        hk_sync_resolve_submit(q2, cbs2, 2, false, false, 0, NULL));
+      T("cross-CB depth-only pre_gfx creation carries VDM barrier on R1",
+        pre2->sync.resolved.barrier[HK_SYNC_VDM] == r3->sync.resolved.index);
+
+      /* (c) Prior draw in depth-only pass set r->sync.vtx_exec before pre_gfx
+       * opened: hk_sync_stream_created() also suppresses depth_only_pre_gfx. */
+      struct hk_cmd_buffer *cb5 = timestamp_cmd(AGX_CHIP_G17P, true);
+      hk_sync_begin_rendering(cb5, false);
+      cb5->state.gfx.render.color_att_count = 0;
+      cb5->state.gfx.render.depth_att.iview = (struct hk_image_view *)0x1;
+      struct hk_cs *r5 = test_alloc(sizeof(*r5));
+      r5->type = HK_CS_VDM;
+      list_addtail(&r5->node, &cb5->control_streams);
+      hk_sync_stream_created(cb5, r5, &cb5->current_cs.gfx, false);
+      cb5->current_cs.gfx = r5;
+      r5->sync.vtx_exec = true;
+
+      cb5->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_clean;
+      cb5->state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs_clean;
+      struct hk_cs *pre3 = test_alloc(sizeof(*pre3));
+      pre3->type = HK_CS_CDM;
+      list_addtail(&pre3->node, &cb5->control_streams);
+      hk_sync_stream_created(cb5, pre3, &cb5->current_cs.pre_gfx, true);
+      cb5->current_cs.pre_gfx = pre3;
+      T("depth-only pre_gfx after vtx_exec suppresses depth_only_pre_gfx",
+        !pre3->sync.depth_only_pre_gfx);
+      hk_sync_end_rendering(cb5, false);
+      cb5->current_cs.gfx = NULL;
+      cb5->current_cs.pre_gfx = NULL;
+   }
+
    hk_sync_set_ta_img_sync_tight_for_test(-1);
 }
 

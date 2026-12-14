@@ -2327,6 +2327,34 @@ test_cdm_stream_has_images_reset_after_full_flush(void)
       assert(*(uint32_t *)after_l2 == barrier_record(0x1ffu));
       assert(!f.cmd.state.cs.cdm_stream_has_images);
       fixture_fini(&f);
+
+      /* (c) Regression: non-deferred image/meta 0x1ff flush followed by a
+       * pure-SSBO barrier and pure-SSBO dispatch MUST preserve the already-
+       * emitted 0x1ff flush in place (never overwrite it to 0x170), while a
+       * subsequent pure-SSBO barrier narrows to 0x170. */
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      uint32_t *precomp_flush = emit_precomp_launch(&f);
+      assert(*precomp_flush == barrier_record(0x1ffu));
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cs.stats.flushes == 1);
+
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      assert(f.cmd.state.cs.cdm_barrier_pending);
+      assert(f.cmd.state.cs.cdm_barrier_full_needed);
+
+      emit_launch(&f, &pure);
+      assert(*precomp_flush == barrier_record(0x1ffu));
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+      void *after_pure1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+      emit_launch(&f, &pure);
+      assert(*(uint32_t *)after_pure1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+      assert(*precomp_flush == barrier_record(0x1ffu));
+      fixture_fini(&f);
    }
 }
 

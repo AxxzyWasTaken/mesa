@@ -6491,11 +6491,12 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
 
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
-   const bool upgrade_pre =
-      pre && hk_sync_before(pre, cs) &&
+   const bool pre_before = pre && hk_sync_before(pre, cs);
+   const bool upgrade_pre_exec =
+      pre_before &&
       (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx);
    if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
-       !upgrade_pre)
+       !upgrade_pre_exec)
       return;
 
    const bool tight = hk_ta_img_sync_tight_enabled();
@@ -6525,8 +6526,9 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    }
 
+   const bool upgrade_pre_img = pre_before && pre->sync.pre_gfx_no_img_sync;
    if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
-       !upgrade_pre)
+       !upgrade_pre_img)
       return;
 
    const bool vs_reads_images =

@@ -1783,8 +1783,7 @@ hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_sync_restore_usc_inval(cmd, cs);
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool upgrade_pre =
-      pre && hk_sync_before(pre, cs) &&
-      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx);
+      pre && hk_sync_before(pre, cs) && pre->sync.pre_gfx_no_img_sync;
    /* Requirements only grow when the epoch advances. */
    if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
        !upgrade_pre)
@@ -1842,6 +1841,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       req_for_mask(cmd, HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG, pdep);
       clamp_dep_before(cmd, pre, pdep, true);
       pre->sync.pre_gfx_no_img_sync = false;
+      pre->sync.depth_only_pre_gfx = false;
       hk_sync_stream_wait(pre, pdep);
    }
    usc_inval_update_coverage(cs);
@@ -2085,18 +2085,23 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * A spilling render pass's pre-graphics decompression accesses the
        * spilled colour attachments themselves, so it must still honour
        * image barriers. */
+      const bool tight = hk_ta_img_sync_tight_enabled();
+      bool writes_mem = false;
+      const bool non_vs_needs_img =
+         hk_pre_raster_non_vs_image_sync(&cmd->state.gfx, tight, &writes_mem);
+      const bool pre_gfx_writes_mem =
+         tight && (writes_mem || cmd->state.gfx.xfb_enabled ||
+                   (cmd->current_cs.gfx && cmd->current_cs.gfx->sync.vtx_exec));
       cs->sync.depth_only_pre_gfx =
          st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
          !cmd->state.gfx.render.color_att_count &&
          (cmd->state.gfx.render.depth_att.iview ||
-          cmd->state.gfx.render.stencil_att.iview);
+          cmd->state.gfx.render.stencil_att.iview) &&
+         !pre_gfx_writes_mem;
       /* A depth-only pass has no color attachment work in pre_gfx.
        * Keep fragment-only dependencies on the render itself so draw
        * preparation can run while the preceding fragment work finishes. */
       uint16_t classes = stream_carry(cs);
-      const bool tight = hk_ta_img_sync_tight_enabled();
-      const bool non_vs_needs_img =
-         hk_pre_raster_non_vs_image_sync(&cmd->state.gfx, tight, NULL);
       if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
           !non_vs_needs_img &&
           !(cmd->state.gfx.xfb_enabled && tight)) {

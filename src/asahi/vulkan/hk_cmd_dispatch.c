@@ -1072,6 +1072,8 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
       if (gfx_open || !cmd->current_cs.cs ||
           cmd->current_cs.cs->stats.cmds == 0 ||
           cmd->state.cs.cdm_stream_has_images ||
+          (cmd->current_cs.cs->strong_flush_end &&
+           cmd->current_cs.cs->current == cmd->current_cs.cs->strong_flush_end) ||
           !hk_dependency_is_pure_compute_ssbo(dep)) {
          cmd->state.cs.cdm_barrier_full_needed = true;
       }
