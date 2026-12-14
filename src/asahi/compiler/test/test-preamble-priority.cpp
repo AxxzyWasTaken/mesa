@@ -243,7 +243,7 @@ TEST_F(PreamblePriority, FragmentHandleRelocationRespectsEpilogTailOnAGX3B)
    nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
    nir_store_preamble(&pb, nir_imm_int64(&pb, 1), .base = 8,
                       .preamble_class = nir_preamble_class_general);
-   for (unsigned base = 12; base < 496; base += 2) {
+   for (int base = 12; base < 496; base += 2) {
       nir_store_preamble(&pb, nir_imm_int(&pb, base), .base = base,
                          .preamble_class = nir_preamble_class_general);
    }
