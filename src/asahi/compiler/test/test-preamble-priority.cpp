@@ -202,19 +202,86 @@ TEST_F(PreamblePriority, LoopBeatsTopLevelOnAGX3B)
 }
 
 /* On AGX3B fragment shaders, agx_opt_promote_constants stops at
- * AGX3_FRAGMENT_UNIFORM_END (252), so the preamble can use all 512 halves. */
-TEST_F(PreamblePriority, FragmentUsesFullUniformFileOnAGX3B)
+ * AGX3_FRAGMENT_UNIFORM_END (252), so the preamble can expand past 480 halves
+ * while reserving the trailing 12 halves (500..512) for the Borealis fragment
+ * epilog's eMRT spill heap pointer (4 halves) and relocated blend constants
+ * (8 halves). */
+TEST_F(PreamblePriority, FragmentReservesEpilogTailOnAGX3B)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
-                                                  &agx_nir_options, "frag512");
+                                                  &agx_nir_options, "frag500");
    for (unsigned i = 0; i < 252; ++i)
       consume(&b, ubo_load(&b, 1, 4 * i));
 
    unsigned sizes[] = {0, 1000, 1000};
    ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
-   EXPECT_EQ(main_loads(b.shader, 1), 0u);
+   EXPECT_GT(main_loads(b.shader, 1), 0u);
    EXPECT_GT(sizes[0], 480u);
-   EXPECT_LE(sizes[0], 512u);
+   EXPECT_LE(sizes[0], AGX3B_FRAGMENT_PREAMBLE_LIMIT);
+   EXPECT_LE(ALIGN_POT(sizes[0], 4u), AGX3B_FRAGMENT_PREAMBLE_LIMIT);
+   ralloc_free(b.shader);
+}
+
+/* Relocating a high preamble handle or flag must never grow an AGX3B fragment
+ * shader's allocated uniform size past AGX3B_FRAGMENT_PREAMBLE_LIMIT (500)
+ * through alignment padding. */
+TEST_F(PreamblePriority, FragmentHandleRelocationRespectsEpilogTailOnAGX3B)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "reloc500");
+   nir_function *pre = nir_function_create(b.shader, "preamble");
+   nir_function_impl *pre_impl = nir_function_impl_create(pre);
+   b.impl->preamble = pre;
+
+   /* Layout inside [8, 500):
+    * - 8..12:   4-half 64-bit export (align 4)
+    * - 12..496: 242 2-half 32-bit exports (484 halves, even count)
+    * - 496..498: 2-half 32-bit flag export (above 256 -> triggers relocation)
+    * - 498..500: 2-half 32-bit export
+    * Moving the 2-half flag to 8 puts the 4-aligned 64-bit export at 12 (2
+    * halves of padding), growing the layout to 502 > 500. */
+   nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+   nir_store_preamble(&pb, nir_imm_int64(&pb, 1), .base = 8,
+                      .preamble_class = nir_preamble_class_general);
+   for (int base = 12; base < 496; base += 2) {
+      nir_store_preamble(&pb, nir_imm_int(&pb, base), .base = base,
+                         .preamble_class = nir_preamble_class_general);
+   }
+   nir_store_preamble(&pb, nir_imm_int(&pb, 1), .base = 496,
+                      .preamble_class = nir_preamble_class_general);
+   nir_store_preamble(&pb, nir_imm_int(&pb, 2), .base = 498,
+                      .preamble_class = nir_preamble_class_general);
+
+   /* Consume the exports in main, using base 496 as a branch condition so
+    * branch_flags relocation wants to move it low. */
+   nir_def *u64 = nir_load_preamble(&b, 1, 64, .base = 8,
+                                    .preamble_class = nir_preamble_class_general);
+   nir_def *flag_word =
+      nir_load_preamble(&b, 1, 32, .base = 496,
+                        .preamble_class = nir_preamble_class_general);
+   nir_def *tail = nir_load_preamble(&b, 1, 32, .base = 498,
+                                     .preamble_class = nir_preamble_class_general);
+   nir_push_if(&b, nir_ine_imm(&b, flag_word, 0));
+   consume(&b, nir_u2u32(&b, u64));
+   nir_push_else(&b, NULL);
+   consume(&b, tail);
+   nir_pop_if(&b, NULL);
+
+   /* With the 500-half fragment limit, relocation must refuse rather than
+    * growing allocated to 502. */
+   unsigned allocated = 500;
+   EXPECT_FALSE(agx_nir_place_preamble_handles_low(
+      b.shader, 8, allocated, &allocated, AGX3B_FRAGMENT_PREAMBLE_LIMIT, false,
+      false, true, true, false));
+   EXPECT_EQ(allocated, 500u);
+
+   /* With a 512-half limit (non-fragment), the exact same layout relocates and
+    * grows to 502, proving the test exercises the growth path. */
+   EXPECT_TRUE(agx_nir_place_preamble_handles_low(
+      b.shader, 8, allocated, &allocated, 512u, false, false, true, true,
+      false));
+   EXPECT_EQ(allocated, 502u);
+
    ralloc_free(b.shader);
 }
 

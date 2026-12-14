@@ -35,7 +35,7 @@ call. B takes the `transpose_b` layout where all its loads are column-major.
 ## Build
 
 ```sh
-ninja -C build src/asahi/vulkan/libvulkan_asahi.so
+ninja -C build src/asahi/vulkan/libvulkan_aurora.so
 cd src/asahi/tools/gemm16-transpose-probe
 cc -std=gnu11 -O1 -o probe probe.c -lvulkan -lm
 ```
@@ -48,7 +48,7 @@ so the build needs no shader compiler.
 Disable the shader cache, so each setting recompiles:
 
 ```sh
-export VK_ICD_FILENAMES=<build>/src/asahi/vulkan/asahi_devenv_icd.aarch64.json
+export VK_ICD_FILENAMES=<build>/src/asahi/vulkan/aurora_devenv_icd.aarch64.json
 export MESA_SHADER_CACHE_DISABLE=true
 ./probe > probe-default.txt 2>&1; echo "default exit $?"
 AGX_MESA_DEBUG=nocmatk ./probe > probe-nocmatk.txt 2>&1; echo "nocmatk exit $?"

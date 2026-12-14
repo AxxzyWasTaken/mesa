@@ -114,6 +114,19 @@ hk_texel_rgb32(enum pipe_format format)
    return ail_pixel_format[format].channels == AGX_CHANNELS_R32G32B32_EMULATED;
 }
 
+static uint32_t
+hk_texel_raw_mode(enum pipe_format format, uint32_t sparse)
+{
+   if (hk_texel_rgb32(format))
+      return AGX_G17P_BUFFER_TEXTURE_RAW_RGB32;
+   if (!sparse &&
+       (format == PIPE_FORMAT_R32G32B32A32_UINT ||
+        format == PIPE_FORMAT_R32G32B32A32_SINT ||
+        format == PIPE_FORMAT_R32G32B32A32_FLOAT))
+      return AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
+   return AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator,
@@ -172,6 +185,9 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       vk_buffer_view_create(&device->vk, pCreateInfo, pAllocator, sizeof(*view));
    if (!view)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   view->alias_fd = buffer->alias_fd;
+   view->alias_fd_mem = buffer->alias_fd_mem;
 
    uint8_t format_swizzle[4] = {
       desc->swizzle[0],
@@ -253,7 +269,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
          .elements = view->vk.elements,
          .offset_el = tail_offset_el,
          .address = metadata_base,
-         .rgb32 = rgb32,
+         .rgb32 = hk_texel_raw_mode(format, sparse),
          .sparse = sparse,
       };
       /* Gen9 has no AGX2 software tail fields. The shader consumes the
@@ -869,13 +885,15 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
    memcpy(packed + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, &index, sizeof(index));
    memcpy(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, &index, sizeof(index));
 
+   /* The buffer behind the address, as hk_CreateBufferView() knows it */
+   const uint32_t sparse = hk_sparse_texel_word_at(dev, info->address, blocksize_B);
    const struct hk_g17p_buffer_texture_metadata metadata = {
       .elements = elements,
       .offset_el = offset_el,
       .address = info->address,
-      .rgb32 = hk_texel_rgb32(format),
-      /* The buffer behind the address, as hk_CreateBufferView() knows it */
-      .sparse = hk_sparse_texel_word_at(dev, info->address, blocksize_B),
+      .rgb32 = storage ? (uint32_t)hk_texel_rgb32(format)
+                       : hk_texel_raw_mode(format, sparse),
+      .sparse = sparse,
    };
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");
    memcpy(packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, &metadata,

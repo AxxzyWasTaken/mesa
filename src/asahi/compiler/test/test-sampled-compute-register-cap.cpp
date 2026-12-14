@@ -6,6 +6,7 @@
 #include "agx_test.h"
 extern "C" {
 #include "compiler/nir/nir_builder.h"
+#include "agx3_rt_m5_core.h"
 #include "agx_debug.h"
 #include "agx_nir.h"
 }
@@ -1150,4 +1151,508 @@ TEST(SampledComputeRegisterCap,
 
    free(part_dense.binary);
    ralloc_free(nir_dense);
+}
+
+TEST(M5ComputeRegisterRetry, OccupancyTiers)
+{
+   EXPECT_EQ(agx_occupancy_for_register_count(128).max_threads, 832u);
+   EXPECT_EQ(agx_occupancy_for_register_count(144).max_threads, 704u);
+   EXPECT_EQ(agx_occupancy_for_register_count(160).max_threads, 640u);
+   EXPECT_EQ(agx_occupancy_for_register_count(176).max_threads, 576u);
+   EXPECT_EQ(agx_occupancy_for_register_count(184).max_threads, 576u);
+   EXPECT_EQ(agx_occupancy_for_register_count(192).max_threads, 512u);
+   EXPECT_EQ(agx_occupancy_for_register_count(208).max_threads, 512u);
+}
+
+TEST(M5ComputeRegisterRetry, RtStepUp)
+{
+   static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
+   EXPECT_EQ(agx_occupancy_for_register_count(step_up[0]).max_threads, 704u);
+   EXPECT_EQ(agx_occupancy_for_register_count(step_up[1]).max_threads, 832u);
+
+   agx_shader_info base = {};
+   base.nr_gprs = 160;
+   base.stats.gprs = 159;
+
+   agx_shader_info trial = {};
+   trial.nr_gprs = 144;
+   trial.stats.gprs = 143;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&base, &trial));
+
+   agx_shader_info current = {};
+   current.nr_gprs = 144;
+   current.stats.gprs = 143;
+   current.ra_spill_ops = 4;
+   current.ra_spill_bytes = 4;
+   trial = current;
+   trial.nr_gprs = 128;
+   trial.stats.gprs = 127;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&current, &trial));
+
+   /* Mandatory fixed NIR scratch (>= 64 B, many stack ops) with zero
+    * register-allocator spills must NOT disqualify stepping up to 144/128
+    * halves (704/832 threads). */
+   agx_shader_info fixed_nir_base = base;
+   fixed_nir_base.scratch_size = 64;
+   fixed_nir_base.stats.scratch = 64;
+   fixed_nir_base.stats.spills = 20;
+   fixed_nir_base.stats.fills = 20;
+   agx_shader_info fixed_nir_144 = fixed_nir_base;
+   fixed_nir_144.nr_gprs = 144;
+   fixed_nir_144.stats.gprs = 143;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&fixed_nir_base, &fixed_nir_144));
+   agx_shader_info fixed_nir_128 = fixed_nir_144;
+   fixed_nir_128.nr_gprs = 128;
+   fixed_nir_128.stats.gprs = 127;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&fixed_nir_144, &fixed_nir_128));
+
+   agx_shader_info heavy = {};
+   heavy.nr_gprs = 144;
+   heavy.stats.gprs = 143;
+   heavy.ra_spill_ops = 39;
+   heavy.ra_spill_bytes = 44;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &heavy));
+
+   agx_shader_info edge = {};
+   edge.nr_gprs = 144;
+   edge.stats.gprs = 143;
+   edge.ra_spill_ops = AGX_M5_RT_640_SPILL_OPS;
+   edge.ra_spill_bytes = AGX_M5_RT_640_SCRATCH_B;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&base, &edge));
+   edge.ra_spill_ops++;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &edge));
+   edge.ra_spill_ops--;
+   edge.ra_spill_bytes++;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &edge));
+   edge.ra_spill_bytes--;
+   edge.innermost_loop_ra_spill_ops = AGX_M5_RT_640_INNER_LOOP_SPILL_OPS;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &edge));
+
+   trial = {};
+   trial.nr_gprs = 152;
+   trial.stats.gprs = 151;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &trial));
+   trial.nr_gprs = 160;
+   trial.stats.gprs = 159;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &trial));
+
+   trial.nr_gprs = 0;
+   trial.stats.gprs = 0;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &trial));
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(NULL, &trial));
+}
+
+TEST(M5ComputeRegisterRetry, TraversalThresholds)
+{
+   /* Fixed NIR RT payload scratch (>= 64 B, heavy stack traffic) with zero
+    * allocator spills must NEVER trigger stepping up to 176/184/192/208. */
+   agx_shader_info fixed_nir_only = {};
+   fixed_nir_only.nr_gprs = 160;
+   fixed_nir_only.stats.gprs = 159;
+   fixed_nir_only.scratch_size = 96;
+   fixed_nir_only.stats.scratch = 96;
+   fixed_nir_only.stats.spills = 32;
+   fixed_nir_only.stats.fills = 32;
+   fixed_nir_only.ra_spill_ops = 0;
+   fixed_nir_only.ra_spill_bytes = 0;
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 176, &fixed_nir_only));
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 184, &fixed_nir_only));
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 192, &fixed_nir_only));
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 208, &fixed_nir_only));
+
+   agx_shader_info current = {};
+   current.nr_gprs = 160;
+   current.stats.gprs = 159;
+   current.ra_spill_ops = 16;
+   current.ra_spill_bytes = 16;
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 176, &current));
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 184, &current));
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 192, &current));
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 208, &current));
+
+   agx_shader_info edge = {};
+   edge.nr_gprs = 160;
+   edge.stats.gprs = 159;
+   edge.ra_spill_ops = AGX_M5_RT_640_SPILL_OPS;
+   edge.ra_spill_bytes = AGX_M5_RT_640_SCRATCH_B;
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 176, &edge));
+   edge.ra_spill_ops++;
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 176, &edge));
+   edge.ra_spill_ops--;
+   edge.ra_spill_bytes++;
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 176, &edge));
+   edge.ra_spill_bytes--;
+   edge.innermost_loop_ra_spill_ops = AGX_M5_RT_640_INNER_LOOP_SPILL_OPS;
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 176, &edge));
+
+   agx_shader_info heavy = {};
+   heavy.nr_gprs = 160;
+   heavy.stats.gprs = 159;
+   heavy.scratch_size = 128;
+   heavy.stats.scratch = 128;
+   heavy.stats.spills = 40;
+   heavy.stats.fills = 62;
+   heavy.ra_spill_ops = 62;
+   heavy.ra_spill_bytes = 64;
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 176, &heavy));
+   agx_shader_info trial = {};
+   trial.nr_gprs = 176;
+   trial.stats.gprs = 175;
+   trial.scratch_size = 96;
+   trial.stats.scratch = 96;
+   trial.stats.spills = 30;
+   trial.stats.fills = 35;
+   trial.ra_spill_ops = 25;
+   trial.ra_spill_bytes = 32;
+   EXPECT_TRUE(agx_m5_compute_retry_worthwhile(true, 176, &heavy, &trial));
+
+   /* 184 shares the 576-thread occupancy ceiling with 176: any allocator spill
+    * reduction from 176 -> 184 is needed and worthwhile at zero occupancy cost. */
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 184, &trial));
+   agx_shader_info trial184 = trial;
+   trial184.nr_gprs = 184;
+   trial184.stats.gprs = 183;
+   trial184.ra_spill_ops = 20;
+   trial184.ra_spill_bytes = 24;
+   EXPECT_TRUE(agx_m5_compute_retry_worthwhile(true, 184, &trial, &trial184));
+
+   /* If 192 was rejected (still at 576 threads), 208 (512 threads) must not
+    * drop occupancy for a tiny 1-spill improvement. */
+   agx_shader_info trial208_tiny = trial184;
+   trial208_tiny.nr_gprs = 208;
+   trial208_tiny.stats.gprs = 207;
+   trial208_tiny.ra_spill_ops = 19;
+   EXPECT_FALSE(
+      agx_m5_compute_retry_worthwhile(true, 208, &trial184, &trial208_tiny));
+}
+
+/* End-to-end M5 RT compute shader with >= 64 B mandatory fixed NIR payload
+ * scratch and zero allocator spills: must NOT step up past 160 halves to 512
+ * threads and CAN step down to <= 144 / <= 128 halves (704 / 832 threads). */
+TEST(M5ComputeRegisterRetry, FixedNirScratchDoesNotPenalizeRtStepUp)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 rt fixed nir scratch");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->scratch_size = 512;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 6)),
+                                0x100000ull);
+
+   /* Dynamically indexed 512 B NIR scratch array (above the 256 B promotion
+    * ceiling, simulating a live RT payload/continuation frame) so scratch stays
+    * live past NIR optimization and forces >= 64 B total scratch_size plus
+    * > 24 stack load/store ops with 0 allocator spills. */
+   nir_def *dyn_idx = nir_ishl_imm(&b, nir_iand_imm(&b, gid, 0x7f), 2);
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_def *v = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                                   .align_mul = 4);
+      nir_def *off = nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
+      nir_store_scratch(&b, v, off, .align_mul = 4, .write_mask = 1);
+   }
+
+   /* Keep 68 32-bit values live across traversal (~136+ half-registers) so
+    * register allocation lands above 128 halves and exercises the 160 -> 144
+    * step-up and the 160 -> 176/192/208 retry gate. */
+   nir_def *live[68];
+   nir_def *acc = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+      acc = nir_ixor(&b, nir_imul_imm(&b, acc, 0x9e3779b1u + 2u * i),
+                     nir_imm_int(&b, 0x10001u + i));
+      live[i] = acc;
+   }
+
+   nir_enter_query_agx(&b);
+   nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                         nir_imm_int64(&b, 0x200),
+                         nir_imm_int(&b, AGX3_RT_M5_QUERY_HEADER_INSTANCE),
+                         nir_imm_int(&b, 0), gid);
+
+   nir_def *sum = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      sum = nir_iadd(&b, sum, live[i]);
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_def *off = nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
+      nir_def *v = nir_load_scratch(&b, 1, 32, off, .align_mul = 4);
+      sum = nir_iadd(&b, sum, v);
+   }
+
+   nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
+
+   agx_preprocess_nir(b.shader);
+
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   key.has_scratch = true;
+   key.max_scratch_B = 4096;
+   key.no_preamble = true;
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+      << agx_last_compile_refusal();
+   EXPECT_TRUE(part.info.uses_ray_traversal);
+   EXPECT_TRUE(part.info.ray_traversal_depth_nonzero);
+   EXPECT_GE(part.info.scratch_size, 64u);
+   EXPECT_GT(part.info.stats.spills + part.info.stats.fills,
+             AGX_M5_RT_640_SPILL_OPS);
+   EXPECT_EQ(part.info.ra_spill_bytes, 0u);
+   EXPECT_EQ(part.info.ra_spill_ops, 0u);
+   EXPECT_LE(part.info.nr_gprs, 144u);
+   EXPECT_GE(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+             704u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
+TEST(M5ComputeRegisterRetry, RtFixedFrameRematAcceptance)
+{
+   /* Raygen-like M5 traversal shader at 207h (512t) with 128 B fixed payload
+    * frame + 11 RA spill ops (20 B). */
+   agx_shader_info base = {};
+   base.uses_ray_traversal = true;
+   base.spill_base_B = 128;
+   base.nr_gprs = 207;
+   base.stats.gprs = 207;
+   base.stats.instrs = 5273;
+   base.stats.native = 5400;
+   base.stats.spills = 40;
+   base.stats.fills = 43;
+   base.stats.scratch = 148;
+   base.scratch_size = 148;
+   base.ra_spill_ops = 11;
+   base.ra_spill_bytes = 20;
+   base.device_loads = 24;
+   base.shared_loads = 4;
+   base.stats.carriers = 12;
+   base.stats.cf_drains = 4;
+   base.stats.loop_cf_drains = 1;
+
+   /* Lifting to 184h (576t) with identical 128 B fixed frame and 0 RA spills
+    * must be accepted. */
+   agx_shader_info cand = base;
+   cand.nr_gprs = 184;
+   cand.stats.gprs = 183;
+   cand.stats.spills = 35;
+   cand.stats.fills = 37;
+   cand.stats.scratch = 128;
+   cand.scratch_size = 128;
+   cand.ra_spill_ops = 0;
+   cand.ra_spill_bytes = 0;
+   EXPECT_TRUE(agx_m5_rt_fixed_frame_remat_fits(&base, &cand, 184));
+
+   /* Already zero-RA-spill fixed-frame RT shader lifting 183h (576t) -> 160h
+    * (640t) with unchanged fixed scratch must also be accepted. */
+   agx_shader_info base_zero_ra = cand;
+   base_zero_ra.nr_gprs = 183;
+   base_zero_ra.stats.gprs = 183;
+   agx_shader_info cand_640 = base_zero_ra;
+   cand_640.nr_gprs = 160;
+   cand_640.stats.gprs = 159;
+   EXPECT_TRUE(agx_m5_rt_fixed_frame_remat_fits(&base_zero_ra, &cand_640, 160));
+
+   /* Non-traversal or zero fixed frame must not use this path. */
+   agx_shader_info non_rt = base;
+   non_rt.uses_ray_traversal = false;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&non_rt, &cand, 184));
+   agx_shader_info zero_base = base;
+   zero_base.spill_base_B = 0;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&zero_base, &cand, 184));
+
+   /* Target exceeded or same/lower thread tier rejected. */
+   agx_shader_info bad = cand;
+   bad.nr_gprs = 185;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = base_zero_ra;
+   bad.nr_gprs = 176; /* still 576 threads */
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base_zero_ra, &bad, 176));
+
+   /* Any remaining RA spill ops or bytes rejected. */
+   bad = cand;
+   bad.ra_spill_ops = 1;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = cand;
+   bad.ra_spill_bytes = 4;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+
+   /* Changed fixed frame base (larger or smaller) rejected. */
+   bad = cand;
+   bad.spill_base_B = 144;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = cand;
+   bad.spill_base_B = 112;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+
+   /* Added residual stack loads/stores or larger effective scratch rejected. */
+   bad = base_zero_ra;
+   bad.nr_gprs = 160;
+   bad.stats.gprs = 159;
+   bad.stats.spills++;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base_zero_ra, &bad, 160));
+   bad = base_zero_ra;
+   bad.nr_gprs = 160;
+   bad.stats.gprs = 159;
+   bad.stats.fills++;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base_zero_ra, &bad, 160));
+   bad = cand_640;
+   bad.scratch_size += 4;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base_zero_ra, &bad, 160));
+
+   /* Added device/shared loads, carriers, CF drains, or code growth rejected. */
+   bad = cand;
+   bad.device_loads++;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = cand;
+   bad.shared_loads++;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = cand;
+   bad.stats.carriers++;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = cand;
+   bad.stats.cf_drains++;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = cand;
+   bad.stats.loop_cf_drains++;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = cand;
+   bad.stats.instrs = base.stats.instrs + MAX2(8u, base.stats.instrs / 32u) + 1;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+   bad = cand;
+   bad.stats.native = base.stats.native + MAX2(8u, base.stats.native / 32u) + 1;
+   EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
+}
+
+/* End-to-end M5 RT compute shader with a nonzero fixed NIR payload scratch
+ * frame plus rematerializable constants live across traversal: remat_cap lifts
+ * the shader into a higher occupancy tier while keeping the fixed scratch base
+ * identical and register-allocator spills at zero. */
+TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 rt fixed scratch remat lift");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->scratch_size = 512;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 6)),
+                                0x100000ull);
+   nir_def *cond = nir_ieq_imm(
+      &b, nir_load_global(&b, 1, 32, base, .align_mul = 4), 0);
+   nir_def *trip = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4),
+                                   .align_mul = 4);
+
+   /* Mandatory fixed 512 B dynamically-indexed NIR scratch frame. */
+   nir_def *dyn_idx = nir_ishl_imm(&b, nir_iand_imm(&b, gid, 0x7f), 2);
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *v = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 8 + i * 4),
+                                   .align_mul = 4);
+      nir_def *off = nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
+      nir_store_scratch(&b, v, off, .align_mul = 4, .write_mask = 1);
+   }
+
+   /* 12 rematerializable pre-loop uniform selects carried across the traversal
+    * loop; rematerializing them past the loop saves 24 halves. */
+   nir_def *sels[12];
+   for (unsigned i = 0; i < 12; ++i) {
+      nir_def *u_a = nir_load_preamble(&b, 1, 32, .base = (int)(16 + 2 * i));
+      nir_def *u_b = nir_load_preamble(&b, 1, 32, .base = (int)(48 + 2 * i));
+      sels[i] = nir_bcsel(&b, cond, u_a, u_b);
+   }
+
+   nir_variable *acc_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+   nir_variable *i_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *iv = nir_load_var(&b, i_var);
+      nir_push_if(&b, nir_uge(&b, iv, trip));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      /* 68 non-rematerializable 32-bit values (136 halves) live across
+       * traversal + 12 selects (24 halves) + loop/query state push raw demand
+       * into (160, 184] halves (576 threads) unless sels are rematerialized
+       * outside the loop to reach <= 160 halves (640 threads) with 0 RA
+       * spills. */
+      nir_def *live[68];
+      nir_def *x = nir_iadd(&b, nir_load_var(&b, acc_var), iv);
+      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k) {
+         x = nir_ixor(&b, nir_imul_imm(&b, x, 0x9e3779b1u + 2u * k),
+                      nir_imm_int(&b, 0x10001u + k));
+         live[k] = x;
+      }
+
+      nir_enter_query_agx(&b);
+      nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                            nir_imm_int64(&b, 0x200),
+                            nir_imm_int(&b, AGX3_RT_M5_QUERY_HEADER_INSTANCE),
+                            nir_imm_int(&b, 0), iv);
+
+      nir_def *s = nir_load_var(&b, acc_var);
+      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k)
+         s = nir_iadd(&b, s, live[k]);
+      nir_store_var(&b, acc_var, s, 1);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *sum = nir_load_var(&b, acc_var);
+   for (unsigned i = 0; i < 12; ++i)
+      sum = nir_iadd(&b, nir_imul_imm(&b, sum, 3), sels[i]);
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *off = nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
+      sum = nir_iadd(&b, sum, nir_load_scratch(&b, 1, 32, off, .align_mul = 4));
+   }
+   sum = nir_bcsel(&b, cond, sum, nir_inot(&b, sum));
+   nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
+
+   agx_preprocess_nir(b.shader);
+
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   key.has_scratch = true;
+   key.max_scratch_B = 4096;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+
+   /* Pin RT budget at 184h (disabling step_up) so only retry_remat can lift
+    * the fixed-frame RT shader from the 184h (576t) tier to <= 160h (640t). */
+   const char *prev_env = getenv("HK_M5_RT_REG_BUDGET");
+   std::string saved_env = prev_env ? prev_env : "";
+   setenv("HK_M5_RT_REG_BUDGET", "184", 1);
+
+   struct agx_shader_part part = {};
+   bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+
+   if (prev_env)
+      setenv("HK_M5_RT_REG_BUDGET", saved_env.c_str(), 1);
+   else
+      unsetenv("HK_M5_RT_REG_BUDGET");
+
+   ASSERT_TRUE(ok) << agx_last_compile_refusal();
+   EXPECT_TRUE(part.info.uses_ray_traversal);
+   EXPECT_EQ(part.info.spill_base_B, 512u);
+   EXPECT_EQ(part.info.ra_spill_ops, 0u);
+   EXPECT_EQ(part.info.ra_spill_bytes, 0u);
+   EXPECT_LE(part.info.nr_gprs, 160u);
+   EXPECT_GE(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+             640u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
 }

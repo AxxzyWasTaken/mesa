@@ -4316,8 +4316,12 @@ agx_ilp_effective_register_budget(agx_context *ctx)
       return budget;
 
    if (ctx->out && ctx->out->uses_ray_traversal) {
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
-         return MIN2(budget, AGX_M5_RT_REGISTER_BUDGET);
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+         unsigned rt_budget = ctx->m5_rt_register_budget
+                                 ? ctx->m5_rt_register_budget
+                                 : AGX_M5_RT_REGISTER_BUDGET;
+         return MIN2(budget, rt_budget);
+      }
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           ctx->key->has_scratch)
          return MIN2(budget, AGX_AGX3B_RT_REGISTER_BUDGET);

@@ -225,9 +225,11 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
    if (boundary == HK_PACK_BOUNDARY_NONE)
       return NULL;
 
-   /* Events can be observed before the submission completes, and a pending
+   /* Events can be observed before the submission completes, scoped alias_fd
+    * command buffers keep their memory-scoped barriers intact, and a pending
     * top-of-pipe stamp would land on the next member's launch. */
-   if (cmd->state.uses_events || cmd->sync.pending_start_ts.handle ||
+   if (cmd->state.uses_events || cmd->state.touches_alias_fd ||
+       cmd->sync.pending_start_ts.handle ||
        !list_is_singular(&cmd->control_streams))
       return NULL;
 

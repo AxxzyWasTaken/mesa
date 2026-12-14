@@ -26,6 +26,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_frame_anatomy.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_shader.h"
 
@@ -234,6 +235,8 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
                               AGX3_CDM_STREAM_LINK_SIZE);
    cs->calls_stream = true;
    cs->stats.cmds++;
+   if (unlikely(dev->frame_anatomy))
+      hk_frame_anatomy_note_m5_rt(cs, true, false, 0);
    return true;
 }
 
