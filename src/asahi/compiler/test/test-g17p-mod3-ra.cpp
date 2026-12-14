@@ -924,3 +924,244 @@ TEST(G17PMod3RA, AdjacentFmaAccumulatorsAvoidSameBankRuns)
    ralloc_free(mem);
    ralloc_free(nb.shader);
 }
+
+TEST(G17PMod3RA, MultiTierOccupancyCapHelperAndHigherTierGuard)
+{
+   /* Exact AGX3B occupancy-tier ceilings across all tiers (96h Dynamic Caching
+    * floor, then 104/112/128/136/144/160/184/192 halves). */
+   EXPECT_EQ(agx3b_occupancy_tier_cap(0, 192), 96u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(64, 192), 96u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(96, 192), 96u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(97, 192), 104u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(104, 192), 104u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(105, 192), 112u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(112, 192), 112u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(113, 192), 128u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(128, 192), 128u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(129, 192), 136u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(136, 192), 136u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(137, 192), 144u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(144, 192), 144u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(145, 192), 160u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(160, 192), 160u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(161, 192), 184u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(184, 192), 184u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(185, 192), 192u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(192, 192), 192u);
+   EXPECT_EQ(agx3b_occupancy_tier_cap(140, 136), 136u);
+
+   /* A looping G17P shader whose live registers sit right under the 136-half
+    * (768-thread) cliff must not let mod-3 bank tie-breaking step across 136
+    * into 140 halves (704 threads) as the old 2-tier 96/128 cap did. */
+   nir_builder nb = make_compute_shader("g17p-mod3-tier-136-guard");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *latch = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, latch);
+   agx_block_add_successor(latch, loop);
+   agx_block_add_successor(loop, exit);
+
+   /* 64 live 32-bit values across the loop (128 halves + reserved r0..r1 = 132
+    * halves) + 1 vec2 (4 halves) = 136 halves exact. With the old 96/128 cap,
+    * g17p_tier_cap fell through to 192 and bank tie-breaking stepped past 136. */
+   b->cursor = agx_after_block(entry);
+   b->shader->any_cf = true;
+   agx_index live[64];
+   for (unsigned i = 0; i < 64; ++i)
+      live[i] = agx_mov_imm(b, 32, 0x3f800000 + i);
+
+   b->cursor = agx_after_block(loop);
+   agx_index pair = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_device_load_to(b, pair, agx_uniform(0, AGX_SIZE_64), live[0],
+                      AGX_FORMAT_I32, 0x3, 0, false);
+   agx_instr *sp = agx_split(b, 2, pair);
+   agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   sp->dest[0] = p0;
+   sp->dest[1] = p1;
+   agx_index acc = agx_ffma(b, p0, live[5], live[8]);
+   acc = agx_ffma(b, p1, live[6], acc);
+   acc = agx_ffma(b, p0, live[11], acc);
+   acc = agx_ffma(b, p1, live[12], acc);
+   acc = agx_ffma(b, p0, live[17], acc);
+   acc = agx_ffma(b, p1, live[18], acc);
+
+   b->cursor = agx_after_block(exit);
+   for (unsigned i = 0; i < 64; ++i)
+      agx_unit_test(b, live[i]);
+   agx_unit_test(b, acc);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_EQ(b->shader->scratch_size_B, 0u);
+   EXPECT_LE(b->shader->max_reg + 1u, 136u);
+   EXPECT_EQ(agx_occupancy_for_register_count(b->shader->max_reg + 1u).max_threads,
+             768u);
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}
+
+TEST(G17PMod3RA, PickCollectAffinityRespectsOccupancyCap)
+{
+   /* When lower registers are fragmented so no 8-half-aligned hole exists below
+    * the 104-half occupancy ceiling, pick_collect_affinity() must stay inside
+    * occ_cap (falling back to find_regs()) instead of jumping past 104 halves
+    * (dropping 1024 -> 896 threads). */
+   nir_builder nb = make_compute_shader("g17p-collect-affinity-occ-cap");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *entry = agx_start_block(b->shader);
+   b->cursor = agx_after_block(entry);
+
+   /* Pin 46 non-remat 32-bit values (92 halves + reserved r0..r1/base -> 96
+    * halves: halves 0..95) plus a temporary blocker at 96..97 so no 8-half
+    * aligned hole is free below 104 halves when the collect's killed siblings
+    * are allocated. Without occ_cap, pick_collect_affinity() skips 96..103 and
+    * jumps to base = 104 (dropping 1024 -> 896 threads). With occ_cap = 104,
+    * the siblings stay inside 98..103, blocker dies before collect, and RA
+    * packs the whole shader within <= 104 halves (1024 threads). */
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index pinned[43];
+   for (unsigned i = 0; i < 43; ++i) {
+      pinned[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, pinned[i], base, agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1, 0, false);
+   }
+   agx_index blocker[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      blocker[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, blocker[i], base, agx_immediate((43 + i) * 4),
+                         AGX_FORMAT_I32, 0x1, 0, false);
+   }
+
+   /* At this point 0..95 (base + 43 pinned + 3 blockers = 96 halves) plus
+    * blocker_tail at 96..97 occupy every 8-half-aligned block below 104. */
+   agx_index blocker_tail = agx_temp(b->shader, AGX_SIZE_32);
+   agx_device_load_to(b, blocker_tail, base, agx_immediate(46 * 4),
+                      AGX_FORMAT_I32, 0x1, 0, false);
+
+   agx_index c1 = agx_fadd(b, pinned[0], pinned[1]);
+   agx_index c2 = agx_fadd(b, pinned[2], pinned[3]);
+   agx_index c3 = agx_fadd(b, pinned[4], pinned[5]);
+
+   /* Release the 4 blockers (8 halves) before collect so vec4 fits in <= 104h
+    * if and only if c1..c3 stayed inside occ_cap = 104 instead of jumping to
+    * base = 104. */
+   for (unsigned i = 0; i < 3; ++i)
+      agx_unit_test(b, blocker[i]);
+   agx_unit_test(b, blocker_tail);
+
+   agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *col = agx_collect_to(b, vec, 4);
+   col->src[0] = pinned[42]; /* live across collect (!kill) */
+   col->src[1] = c1;
+   col->src[2] = c2;
+   col->src[3] = c3;
+   agx_device_store(b, vec, base, agx_immediate(256), AGX_FORMAT_I32, 0xf, 0,
+                    false);
+
+   for (unsigned i = 0; i < 43; ++i)
+      agx_unit_test(b, pinned[i]);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_EQ(b->shader->scratch_size_B, 0u);
+   EXPECT_LE(b->shader->max_reg + 1u, 104u);
+   EXPECT_EQ(agx_occupancy_for_register_count(b->shader->max_reg + 1u).max_threads,
+             1024u);
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}
+
+TEST(G17PMod3RA, LoopingOccupancyRematCapRescuesCliffWithoutSpilling)
+{
+   /* A looping AGX3B compute shader with 6 live-across-loop MOV_IMM constants
+    * pushing demand into the 129..136 cliff band drops to <= 128 halves (832t)
+    * with zero spills under an explicit occupancy_remat_cap = 128 trial. */
+   nir_builder nb = make_compute_shader("g17p-looping-remat-cap-128");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->occupancy_remat_cap = 128;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *loop = agx_test_block(b->shader);
+   agx_block *latch = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   loop->loop_header = true;
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, latch);
+   agx_block_add_successor(latch, loop);
+   agx_block_add_successor(loop, exit);
+
+   /* 58 non-remat live values (116 halves + reserved r0..r1 = 120 halves)
+    * plus 8 MOV_IMM constants (16 halves) = 136 halves before remat; remat of
+    * the 1-cycle MOV_IMM constants brings the loop strictly inside 128h. */
+   b->cursor = agx_after_block(entry);
+   b->shader->any_cf = true;
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index live[58];
+   for (unsigned i = 0; i < 58; ++i) {
+      live[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, live[i], base, agx_immediate(i * 4),
+                         AGX_FORMAT_I32, 0x1, 0, false);
+   }
+   agx_index imm[8];
+   for (unsigned i = 0; i < 8; ++i)
+      imm[i] = agx_mov_imm(b, 32, 0x3f800000u + (i + 1) * 0x10000u);
+
+   b->cursor = agx_after_block(loop);
+   agx_index acc = live[0];
+   for (unsigned i = 0; i < 8; ++i)
+      acc = agx_ffma(b, acc, imm[i], live[i + 1]);
+   for (unsigned i = 9; i < 58; ++i)
+      acc = agx_fadd(b, acc, live[i]);
+   agx_unit_test(b, acc);
+
+   b->cursor = agx_after_block(exit);
+   for (unsigned i = 0; i < 58; ++i)
+      agx_unit_test(b, live[i]);
+   for (unsigned i = 0; i < 8; ++i)
+      agx_unit_test(b, imm[i]);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_FALSE(b->shader->remat_fallback_spilled);
+   EXPECT_EQ(b->shader->scratch_size_B, 0u);
+   EXPECT_LE(b->shader->max_reg + 1u, 128u);
+   EXPECT_EQ(agx_occupancy_for_register_count(b->shader->max_reg + 1u).max_threads,
+             832u);
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}

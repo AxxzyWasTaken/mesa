@@ -1796,14 +1796,15 @@ candidate_eviction_tier(struct spill_ctx *ctx, unsigned node, dist_t dist,
    const struct spill_block *sb = spill_block(ctx, ctx->block);
    const uint8_t repeat_load = is_source_free_repeat_load(ctx, node, dist);
    if (ctx->allow_remat_only_repeat) {
-      if (dist > 0 && is_remat_alu_tree(ctx, node) &&
-          (!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY))
-         return 2;
-      if (is_safe_remat_only_repeat_alu(ctx, node) &&
-          is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
-         return 2;
-      if (repeat_load >= 1)
-         return 1;
+      if (!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY) {
+         if (dist > 0 && is_remat_alu_tree(ctx, node))
+            return 2;
+         if (is_safe_remat_only_repeat_alu(ctx, node) &&
+             is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
+            return 2;
+         if (repeat_load >= 1)
+            return 1;
+      }
       return 0;
    }
 

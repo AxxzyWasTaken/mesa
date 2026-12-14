@@ -25464,6 +25464,16 @@ agx3b_in_register_cliff_band(unsigned nr_gprs)
 }
 
 bool
+agx3b_should_try_cliff_rescue(const struct agx_shader_info *base)
+{
+   if (!base || agx_spill_ops(&base->stats) != 0 ||
+       agx_effective_scratch_B(base) != 0)
+      return false;
+
+   return agx3b_in_register_cliff_band(base->nr_gprs);
+}
+
+bool
 agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
                            const struct agx_shader_info *cand)
 {
@@ -25632,7 +25642,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool check_agx3b_cliff_hoist =
       try_unhoisted && can_retry && agx3b_main && !check_compute_hoist &&
       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
-      agx3b_in_register_cliff_band(out->nr_gprs);
+      (agx3b_in_register_cliff_band(out->nr_gprs) ||
+       agx3b_should_try_cliff_rescue(out));
    const bool retry_unhoist_spill =
       try_unhoisted && can_retry && (agx3b_main || g18g_main) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
@@ -26063,6 +26074,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
          selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      const bool agx3b_compute_cliff_pf =
+         agx3b_main && m5_compute && remat_cap != 0 && !try_compute_pf &&
+         selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+         agx3b_should_try_cliff_rescue(out);
       const struct {
          unsigned cap;
          bool split_remat;
@@ -26101,7 +26116,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           try_unhoisted && agx3b_main && !spilling &&
              (m5_fragment || m5_vertex) && remat_cap != 0 &&
              hoist_window != 0 && has_loop &&
-             agx3b_in_register_cliff_band(gprs),
+             (agx3b_in_register_cliff_band(gprs) ||
+              agx3b_should_try_cliff_rescue(out)),
+          true, true, true, false},
+         {remat_cap, true, agx3b_compute_cliff_pf, true, false, true, false},
+         {remat_cap, true,
+          agx3b_compute_cliff_pf && try_unhoisted && hoist_window != 0,
           true, true, true, false},
       };
 
