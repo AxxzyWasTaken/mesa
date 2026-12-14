@@ -13209,6 +13209,18 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                rs->storage_buffers !=
                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
    }
+   if (!nir->info.internal &&
+       agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip))) {
+      bool tail_merged = false;
+      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
+      if (tail_merged) {
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    bool lowered_buf_io = false;
    if (!defer_sparse_bda) {
       const nir_address_format ssbo_addr_format = hk_buffer_addr_format(

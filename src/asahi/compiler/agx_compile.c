@@ -15629,6 +15629,27 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                nir_metadata_control_flow, NULL);
    }
 
+   /* Sink large structurally isomorphic if/else suffixes on AGX3B/M5 (excluding
+    * AGX3D/G18G) after set_speculate (so soft-fault loads carry
+    * ACCESS_CAN_SPECULATE for hoisting tiny unmatched nested-block load
+    * prefixes) and before vectorization, address lowering, and preamble
+    * formation. */
+   if ((agx3b || m5) && !g18_scans && !single_block && !nir->info.internal) {
+      bool tail_merged = false;
+      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
+      if (tail_merged) {
+         spec_progress = true;
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+         has_loops = agx_nir_has_loop(nir);
+         single_block = !has_loops && agx_nir_is_single_block(nir);
+      }
+   }
+
    /* Peephole select again after setting the speculate flag but before
     * vectorizing. This cleans up short-circuit loads in unrolled loops.
     *
