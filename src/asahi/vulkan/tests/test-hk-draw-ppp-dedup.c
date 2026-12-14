@@ -950,6 +950,37 @@ test_g17p_primary_face_and_blend_const_dirty(void)
       memcpy(patched, packed0.bind_group, sizeof(patched));
       memcpy(patched + AGX_HAL200_PRIMARY_FACE_OFFSET, rec.bytes, rec.length);
       CHECK(memcmp(patched, packed1.bind_group, sizeof(patched)) == 0);
+
+      /* Also verify incremental patching of stencil compare_mask, write_mask,
+       * and depth_bias_enable in PRIMARY_FACE reproduces full repack bytes
+       * word-for-word (including overlapping OUTPUT word 5 at +0x34). */
+      ds.stencil_front.compare_mask = 0x3cu;
+      ds.stencil_front.write_mask = 0xc3u;
+      ds.stencil_back.compare_mask = 0x5au;
+      ds.stencil_back.write_mask = 0xa5u;
+      ds.depth_bias_enable = true;
+      ds.depth_bias_raw = 0x3f800000u;
+      ds.slope_scale_raw = 0x40000000u;
+      ds.depth_bias_clamp_raw = 0x3dcccccd;
+      struct agx_hal200_draw_state_packed packed2 = {0};
+      CHECK(agx_hal200_draw_state_pack_viewports(chips[c], &ds, &packed2));
+      CHECK(agx_hal200_draw_state_pack_bind_group(chips[c], &ds, &packed2));
+
+      pf.words[0] = (packed0.primary_face[0] &
+                     ~AGX_PPP_HAL200_FRAGMENT_CONTROL_DEPTH_BIAS) |
+                    AGX_PPP_HAL200_FRAGMENT_CONTROL_DEPTH_BIAS;
+      pf.words[1] = (packed0.primary_face[1] & ~0xffu) | 0x9au;
+      pf.words[2] = (packed0.primary_face[2] & ~UINT32_C(0xffff)) |
+                    0xc3u | (0x3cu << 8);
+      pf.words[3] = (packed0.primary_face[3] & ~0xffu) | 0xbcu;
+      pf.words[4] = (packed0.primary_face[4] & ~UINT32_C(0xffff)) |
+                    0xa5u | (0x5au << 8);
+      pf.words[5] = packed0.primary_face[5];
+      CHECK(agx_ppp_hal200_graphics_core_pack(
+         chips[c], AGX_PPP_HAL200_GRAPHICS_PRIMARY_FACE, &pf, &rec));
+      memcpy(patched, packed0.bind_group, sizeof(patched));
+      memcpy(patched + AGX_HAL200_PRIMARY_FACE_OFFSET, rec.bytes, rec.length);
+      CHECK(memcmp(patched, packed2.bind_group, sizeof(patched)) == 0);
    }
 
    /* Verify blend-constant dirty mask state machine + narrow 16B FS upload. */

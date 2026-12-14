@@ -7485,6 +7485,7 @@ bool
 hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
                                   struct hk_agx3_direct_draw_fast *fast,
                                   bool vb_base_changed, bool vb_clamp_changed,
+                                  bool draw_params_changed,
                                   uint64_t current_fs_program,
                                   uint64_t *vs_prog_out, uint64_t *fs_prog_out,
                                   bool *uploaded_root_out)
@@ -7534,6 +7535,7 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       vs_need_update =
          (need_root_upload && vs_launch->root_dirty_deps != 0) ||
          vs_needs_root || vb_base_changed || vb_clamp_changed ||
+         draw_params_changed ||
          (vs_launch->reads_dynbuf && dynbuf_may_change) ||
          (vs_launch->set_mask & dirty_sets) != 0;
       fs_need_update =

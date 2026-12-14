@@ -13531,7 +13531,7 @@ hk_g17p_bind_tail_dyn_capture(const struct vk_dynamic_graphics_state *dyn,
 }
 
 static bool
-hk_g17p_bind_tail_viewport_dyn_matches(
+hk_g17p_bind_tail_viewport_core_dyn_matches(
    const struct vk_dynamic_graphics_state *dyn,
    const struct hk_g17p_bind_tail_dyn_state *snap)
 {
@@ -13540,8 +13540,7 @@ hk_g17p_bind_tail_viewport_dyn_matches(
        snap->depth_clip_negative_one_to_one !=
           dyn->vp.depth_clip_negative_one_to_one ||
        snap->depth_clamp_enable != dyn->rs.depth_clamp_enable ||
-       snap->depth_clip_enable != dyn->rs.depth_clip_enable ||
-       snap->depth_bias_enable != dyn->rs.depth_bias.enable)
+       snap->depth_clip_enable != dyn->rs.depth_clip_enable)
       return false;
 
    if (dyn->rs.depth_clamp_enable &&
@@ -13550,6 +13549,18 @@ hk_g17p_bind_tail_viewport_dyn_matches(
             VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT &&
          memcmp(&snap->depth_clamp_range, &dyn->vp.depth_clamp_range,
                 sizeof(snap->depth_clamp_range)) != 0)))
+      return false;
+
+   return true;
+}
+
+static bool
+hk_g17p_bind_tail_viewport_dyn_matches(
+   const struct vk_dynamic_graphics_state *dyn,
+   const struct hk_g17p_bind_tail_dyn_state *snap)
+{
+   if (!hk_g17p_bind_tail_viewport_core_dyn_matches(dyn, snap) ||
+       snap->depth_bias_enable != dyn->rs.depth_bias.enable)
       return false;
 
    if (dyn->rs.depth_bias.enable &&
@@ -13590,18 +13601,69 @@ hk_g17p_pack_stencil_ref(const struct vk_dynamic_graphics_state *dyn)
                      ((dyn->ds.stencil.back.reference & 0xffu) << 8));
 }
 
+static inline uint32_t
+hk_g17p_pack_stencil_masks(struct hk_cmd_buffer *cmd)
+{
+   if (!hk_stencil_test_enabled(cmd))
+      return 0;
+
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   return (uint32_t)(dyn->ds.stencil.front.write_mask & 0xffu) |
+          ((uint32_t)(dyn->ds.stencil.front.compare_mask & 0xffu) << 8) |
+          ((uint32_t)(dyn->ds.stencil.back.write_mask & 0xffu) << 16) |
+          ((uint32_t)(dyn->ds.stencil.back.compare_mask & 0xffu) << 24);
+}
+
+static inline bool
+hk_g17p_depth_bias_enabled(const struct hk_cmd_buffer *cmd)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   return dyn->rs.depth_bias.enable &&
+          gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE;
+}
+
+static inline void
+hk_g17p_patch_primary_face_words(bool stencil_test,
+                                 const uint32_t base_words[6],
+                                 uint16_t stencil_ref,
+                                 uint32_t stencil_masks,
+                                 bool depth_bias_enable,
+                                 uint32_t out_words[6])
+{
+   memcpy(out_words, base_words, 6 * sizeof(uint32_t));
+   out_words[0] = (base_words[0] & ~AGX_PPP_HAL200_FRAGMENT_CONTROL_DEPTH_BIAS) |
+                  (depth_bias_enable ? AGX_PPP_HAL200_FRAGMENT_CONTROL_DEPTH_BIAS
+                                     : 0);
+   out_words[1] = (base_words[1] & ~0xffu) | (stencil_ref & 0xffu);
+   out_words[3] = (base_words[3] & ~0xffu) | ((stencil_ref >> 8) & 0xffu);
+   if (stencil_test) {
+      out_words[2] = (base_words[2] & ~UINT32_C(0xffff)) |
+                     (stencil_masks & UINT32_C(0xffff));
+      out_words[4] = (base_words[4] & ~UINT32_C(0xffff)) |
+                     ((stencil_masks >> 16) & UINT32_C(0xffff));
+   }
+}
+
 static ATTRIBUTE_NOINLINE bool
 hk_g17p_bind_tail_dyn_matches_slow(
    const struct vk_dynamic_graphics_state *dyn,
-   const struct hk_g17p_bind_tail_dyn_state *snap, bool ignore_incremental)
+   const struct hk_g17p_bind_tail_dyn_state *snap, bool ignore_incremental,
+   bool ignore_viewport_dbias)
 {
    static_assert(sizeof(struct vk_stencil_test_face_state) == 7,
                  "no padding in vk_stencil_test_face_state");
+   static_assert(offsetof(struct vk_stencil_test_face_state, compare_mask) == 4,
+                 "stencil masks and reference must trail stencil ops");
+   static_assert(offsetof(struct vk_stencil_test_face_state, write_mask) == 5,
+                 "stencil write_mask must follow compare_mask");
    static_assert(offsetof(struct vk_stencil_test_face_state, reference) == 6,
                  "stencil reference must be the trailing byte");
    const size_t stencil_cmp_len =
       ignore_incremental
-         ? offsetof(struct vk_stencil_test_face_state, reference)
+         ? offsetof(struct vk_stencil_test_face_state, compare_mask)
          : sizeof(snap->stencil_front);
 
    if (snap->rasterizer_discard_enable != dyn->rs.rasterizer_discard_enable ||
@@ -13627,6 +13689,9 @@ hk_g17p_bind_tail_dyn_matches_slow(
                                snap->front_face != dyn->rs.front_face))
       return false;
 
+   if (ignore_viewport_dbias)
+      return hk_g17p_bind_tail_viewport_core_dyn_matches(dyn, snap);
+
    return hk_g17p_bind_tail_viewport_dyn_matches(dyn, snap);
 }
 
@@ -13638,7 +13703,7 @@ hk_g17p_bind_tail_dyn_matches_impl(
 {
    if (likely(prepared_dynamic_generation == dyn->generation))
       return true;
-   return hk_g17p_bind_tail_dyn_matches_slow(dyn, snap, ignore_cull);
+   return hk_g17p_bind_tail_dyn_matches_slow(dyn, snap, ignore_cull, false);
 }
 
 static bool
@@ -14055,20 +14120,20 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
       }
 
       const uint16_t memo_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
-      const bool stencil_ref_differs =
-         memo_stencil_ref != gfx->g17p_bind_tail_memo.stencil_ref;
+      const uint32_t memo_stencil_masks = hk_g17p_pack_stencil_masks(cmd);
+      const bool memo_depth_bias_enable = hk_g17p_depth_bias_enabled(cmd);
+      const bool primary_face_differs =
+         memo_stencil_ref != gfx->g17p_bind_tail_memo.stencil_ref ||
+         memo_stencil_masks != gfx->g17p_bind_tail_memo.stencil_masks ||
+         memo_depth_bias_enable != gfx->g17p_bind_tail_memo.depth_bias_enable;
       struct agx_ppp_hal200_graphics_fields memo_primary_fields;
       struct agx_ppp_hal200_graphics_core memo_primary_record;
-      if (stencil_ref_differs) {
-         memcpy(memo_primary_fields.words,
-                gfx->g17p_bind_tail_memo.primary_face_words,
-                sizeof(memo_primary_fields.words));
-         memo_primary_fields.words[1] =
-            (memo_primary_fields.words[1] & ~0xffu) |
-            (memo_stencil_ref & 0xffu);
-         memo_primary_fields.words[3] =
-            (memo_primary_fields.words[3] & ~0xffu) |
-            ((memo_stencil_ref >> 8) & 0xffu);
+      if (primary_face_differs) {
+         hk_g17p_patch_primary_face_words(
+            hk_stencil_test_enabled(cmd),
+            gfx->g17p_bind_tail_memo.primary_face_words, memo_stencil_ref,
+            memo_stencil_masks, memo_depth_bias_enable,
+            memo_primary_fields.words);
          if (!agx_ppp_hal200_graphics_core_pack(
                 dev->dev.chip, AGX_PPP_HAL200_GRAPHICS_PRIMARY_FACE,
                 &memo_primary_fields, &memo_primary_record))
@@ -14087,7 +14152,7 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
       memcpy(memo_state.cpu, gfx->g17p_bind_tail_memo.state_cpu,
              memo_state_size);
       memcpy(memo_state.cpu, memo_fs_record.bytes, memo_fs_record.length);
-      if (stencil_ref_differs)
+      if (primary_face_differs)
          memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_PRIMARY_FACE_OFFSET,
                 memo_primary_record.bytes, memo_primary_record.length);
       if (cull_differs)
@@ -14104,10 +14169,12 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
          memcpy(offset, &value, sizeof(value));
       }
       gfx->g17p_bind_tail_memo.fs_fields.stage_program = fragment_program;
-      if (stencil_ref_differs) {
+      if (primary_face_differs) {
          memcpy(gfx->g17p_bind_tail_memo.primary_face_words,
                 memo_primary_fields.words, sizeof(memo_primary_fields.words));
          gfx->g17p_bind_tail_memo.stencil_ref = memo_stencil_ref;
+         gfx->g17p_bind_tail_memo.stencil_masks = memo_stencil_masks;
+         gfx->g17p_bind_tail_memo.depth_bias_enable = memo_depth_bias_enable;
       }
       gfx->g17p_bind_tail_memo.cull_word = memo_cull_word;
       gfx->g17p_bind_tail_memo.state_cpu = memo_state.cpu;
@@ -14116,12 +14183,12 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
       prepared->dynamic_generation = dyn->generation;
       gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
       gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
-      gfx->g17p_bind_tail_dyn.stencil_front.reference =
-         dyn->ds.stencil.front.reference;
-      gfx->g17p_bind_tail_dyn.stencil_back.reference =
-         dyn->ds.stencil.back.reference;
+      gfx->g17p_bind_tail_dyn.stencil_front = dyn->ds.stencil.front;
+      gfx->g17p_bind_tail_dyn.stencil_back = dyn->ds.stencil.back;
       prepared->cull_word = memo_cull_word;
       prepared->stencil_ref = memo_stencil_ref;
+      prepared->stencil_masks = memo_stencil_masks;
+      prepared->depth_bias_enable = memo_depth_bias_enable;
       prepared->descriptor_generation =
          hk_root_dirty(&gfx->descriptors)
             ? gfx->descriptors.uploaded_root_generation
@@ -14246,6 +14313,9 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
       hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
    prepared->cull_word = packed.cull;
    prepared->stencil_ref = hk_g17p_pack_stencil_ref(dyn);
+   prepared->stencil_masks = hk_g17p_pack_stencil_masks(cmd);
+   prepared->depth_bias_enable =
+      (packed.raster_control & AGX_PPP_HAL200_FRAGMENT_CONTROL_DEPTH_BIAS) != 0;
    prepared->render_color0 = render->color_att_count == 1
       ? render->color_att[0].iview : NULL;
    prepared->render_depth =
@@ -14291,6 +14361,8 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
    memcpy(gfx->g17p_bind_tail_memo.primary_face_words, packed.primary_face,
           sizeof(packed.primary_face));
    gfx->g17p_bind_tail_memo.stencil_ref = prepared->stencil_ref;
+   gfx->g17p_bind_tail_memo.stencil_masks = prepared->stencil_masks;
+   gfx->g17p_bind_tail_memo.depth_bias_enable = prepared->depth_bias_enable;
    gfx->g17p_bind_tail_memo.cull_word = packed.cull;
    gfx->g17p_bind_tail_memo.raster_fragment_control = packed.raster_control;
    gfx->g17p_bind_tail_memo.viewport_length = viewport_length;
@@ -14474,6 +14546,8 @@ hk_g17p_publish_native_bind_tail(
       cs->g17p_bind_tail.state_compact = gfx->g17p_bind_tail_memo.state_compact;
       cs->g17p_bind_tail.cull_word = prepared->cull_word;
       cs->g17p_bind_tail.stencil_ref = prepared->stencil_ref;
+      cs->g17p_bind_tail.stencil_masks = prepared->stencil_masks;
+      cs->g17p_bind_tail.depth_bias_enable = prepared->depth_bias_enable;
       cs->g17p_bind_tail.scissor_size = cs->scissor.size;
       cs->g17p_bind_tail.depth_bias_size = cs->depth_bias.size;
       cs->g17p_bind_tail.viewport_count = prepared->viewport_count;
@@ -14574,17 +14648,16 @@ hk_g17p_emit_cull_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 static __attribute__((hot)) bool
 hk_g17p_emit_primary_face_ppp_update(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, uint8_t **out,
-                                     uint16_t stencil_ref)
+                                     uint16_t stencil_ref,
+                                     uint32_t stencil_masks,
+                                     bool depth_bias_enable)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct agx_ppp_hal200_graphics_fields primary_fields;
-   memcpy(primary_fields.words, gfx->g17p_bind_tail_memo.primary_face_words,
-          sizeof(primary_fields.words));
-   primary_fields.words[1] =
-      (primary_fields.words[1] & ~0xffu) | (stencil_ref & 0xffu);
-   primary_fields.words[3] =
-      (primary_fields.words[3] & ~0xffu) | ((stencil_ref >> 8) & 0xffu);
+   hk_g17p_patch_primary_face_words(
+      hk_stencil_test_enabled(cmd), gfx->g17p_bind_tail_memo.primary_face_words,
+      stencil_ref, stencil_masks, depth_bias_enable, primary_fields.words);
 
    struct agx_ppp_hal200_graphics_core primary_record;
    if (!agx_ppp_hal200_graphics_core_pack(
@@ -14616,6 +14689,8 @@ hk_g17p_emit_primary_face_ppp_update(struct hk_cmd_buffer *cmd,
    *out += ppp.length;
 
    cs->g17p_bind_tail.stencil_ref = stencil_ref;
+   cs->g17p_bind_tail.stencil_masks = stencil_masks;
+   cs->g17p_bind_tail.depth_bias_enable = depth_bias_enable;
    if (unlikely(dev->frame_anatomy))
       cs->anatomy_ppp++;
    return true;
@@ -14625,14 +14700,18 @@ static bool hk_g17p_draw_state_offset(struct hk_cmd_buffer *cmd,
                                       struct hk_cs *cs, uint32_t *offset);
 
 /* Emit standalone 8-byte VDM PPP State Update records for the HAL200 viewport
- * payload and (when the clipped scissor or depth-bias records moved) the
- * 8-byte draw-state selector record, leaving the rest of the latched bind
- * tail untouched. Returns false without modifying stream output or scissor /
- * depth-bias arrays if any root-dependent input (line_y_bias, fs_depth_clamp),
- * scissor_enable (raster_control), viewport count, or index limit changed. */
+ * payload (when emit_vp_payload is true) and (when the clipped scissor or
+ * depth-bias records moved) the 8-byte draw-state selector record, leaving the
+ * rest of the latched bind tail untouched. Returns false without modifying
+ * stream output or scissor / depth-bias arrays if any root-dependent input
+ * (line_y_bias, fs_depth_clamp), non-depth-bias raster_control bit, viewport
+ * count, or index limit changed. */
 static ATTRIBUTE_NOINLINE bool
 hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                                 uint8_t **out, bool check_vp_root)
+                                 uint8_t **out, bool check_vp_root,
+                                 bool emit_vp_payload,
+                                 bool allow_depth_bias_toggle,
+                                 bool *depth_bias_enable_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -14679,10 +14758,18 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct agx_hal200_draw_state_packed packed;
    if (unlikely(!agx_hal200_draw_state_pack_viewports(dev->dev.chip, &vp_state,
-                                                      &packed) ||
-                packed.raster_control !=
-                   gfx->g17p_bind_tail_memo.raster_fragment_control))
+                                                      &packed)))
       return false;
+
+   const uint32_t rc_diff =
+      packed.raster_control ^ gfx->g17p_bind_tail_memo.raster_fragment_control;
+   if (unlikely(rc_diff != 0 &&
+                (!allow_depth_bias_toggle ||
+                 (rc_diff & ~AGX_PPP_HAL200_FRAGMENT_CONTROL_DEPTH_BIAS) != 0)))
+      return false;
+   if (depth_bias_enable_out)
+      *depth_bias_enable_out =
+         (packed.raster_control & AGX_PPP_HAL200_FRAGMENT_CONTROL_DEPTH_BIAS) != 0;
 
    const unsigned scissor_bytes = viewport_count * AGX_SCISSOR_LENGTH;
    const unsigned depth_bias_bytes = viewport_count * AGX_DEPTH_BIAS_LENGTH;
@@ -14710,18 +14797,20 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          return false;
    }
 
-   struct agx_ptr vp_mem = hk_pool_vdm_alloc(cmd, packed.viewport.length, 64);
-   struct agx_vdm_ppp_state_core vp_ppp;
-   if (unlikely(!vp_mem.cpu ||
-                !agx_g17p_draw_state_range_valid(vp_mem.gpu,
-                                                 packed.viewport.length) ||
-                !agx_vdm_ppp_state_core_pack(dev->dev.chip,
-                                             (uint32_t)vp_mem.gpu,
-                                             packed.viewport.length / 4,
-                                             &vp_ppp)))
-      return false;
+   struct agx_vdm_ppp_state_core vp_ppp = {0};
+   if (emit_vp_payload) {
+      struct agx_ptr vp_mem = hk_pool_vdm_alloc(cmd, packed.viewport.length, 64);
+      if (unlikely(!vp_mem.cpu ||
+                   !agx_g17p_draw_state_range_valid(vp_mem.gpu,
+                                                    packed.viewport.length) ||
+                   !agx_vdm_ppp_state_core_pack(dev->dev.chip,
+                                                (uint32_t)vp_mem.gpu,
+                                                packed.viewport.length / 4,
+                                                &vp_ppp)))
+         return false;
 
-   memcpy(vp_mem.cpu, packed.viewport.bytes, packed.viewport.length);
+      memcpy(vp_mem.cpu, packed.viewport.bytes, packed.viewport.length);
+   }
 
    struct agx_vdm_ppp_state_core sel_ppp;
    if (!same_tail) {
@@ -14754,16 +14843,19 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
-   memcpy(*out, vp_ppp.bytes, vp_ppp.length);
-   *out += vp_ppp.length;
+   if (emit_vp_payload) {
+      memcpy(*out, vp_ppp.bytes, vp_ppp.length);
+      *out += vp_ppp.length;
+   }
    if (!same_tail) {
       memcpy(*out, sel_ppp.bytes, sel_ppp.length);
       *out += sel_ppp.length;
       cs->g17p_bind_tail.scissor_size = cs->scissor.size;
       cs->g17p_bind_tail.depth_bias_size = cs->depth_bias.size;
    }
+   gfx->g17p_bind_tail_memo.raster_fragment_control = packed.raster_control;
    if (unlikely(dev->frame_anatomy))
-      cs->anatomy_ppp += same_tail ? 1 : 2;
+      cs->anatomy_ppp += (emit_vp_payload ? 1u : 0u) + (same_tail ? 0u : 1u);
    return true;
 }
 
@@ -14789,6 +14881,15 @@ hk_g17p_commit_viewport_update(struct hk_cmd_buffer *cmd,
       memcpy(gfx->g17p_bind_tail_dyn.scissors, dyn->vp.scissors,
              dyn->vp.scissor_count * sizeof(VkRect2D));
    }
+   gfx->g17p_bind_tail_dyn.depth_bias_enable = dyn->rs.depth_bias.enable;
+   gfx->g17p_bind_tail_dyn.depth_bias_exact = dyn->rs.depth_bias.exact;
+   gfx->g17p_bind_tail_dyn.depth_bias_representation =
+      dyn->rs.depth_bias.representation;
+   gfx->g17p_bind_tail_dyn.depth_bias_constant_raw =
+      fui(dyn->rs.depth_bias.constant_factor);
+   gfx->g17p_bind_tail_dyn.depth_bias_clamp_raw = fui(dyn->rs.depth_bias.clamp);
+   gfx->g17p_bind_tail_dyn.depth_bias_slope_raw =
+      fui(dyn->rs.depth_bias.slope_factor);
 
    gfx->g17p_bind_tail_memo.viewport_valid = false;
    if (prepared->valid) {
@@ -14840,7 +14941,10 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   hk_g17p_prepared_bind_tail_matches(cmd, prepared)) &&
                  prepared->fragment_program == cs->g17p_bind_tail.fs_program &&
                  prepared->cull_word == cs->g17p_bind_tail.cull_word &&
-                 prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref)) {
+                 prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref &&
+                 prepared->stencil_masks == cs->g17p_bind_tail.stencil_masks &&
+                 prepared->depth_bias_enable ==
+                    cs->g17p_bind_tail.depth_bias_enable)) {
          if (unlikely(prepared->dynamic_generation !=
                       cmd->vk.dynamic_graphics_state.generation))
             prepared->dynamic_generation =
@@ -14865,16 +14969,20 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             uint32_t new_cull_word = cs->g17p_bind_tail.cull_word;
             bool cull_dyn_changed = false;
             const uint16_t new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
-            bool stencil_ref_dyn_changed = false;
+            const uint32_t new_stencil_masks = hk_g17p_pack_stencil_masks(cmd);
+            const bool new_depth_bias_enable = hk_g17p_depth_bias_enabled(cmd);
+            bool stencil_dyn_changed = false;
             if (unlikely(!dyn_gen_match)) {
                cull_dyn_changed =
                   gfx->g17p_bind_tail_dyn.cull_mode != dyn->rs.cull_mode ||
                   gfx->g17p_bind_tail_dyn.front_face != dyn->rs.front_face;
-               stencil_ref_dyn_changed =
-                  gfx->g17p_bind_tail_dyn.stencil_front.reference !=
-                     dyn->ds.stencil.front.reference ||
-                  gfx->g17p_bind_tail_dyn.stencil_back.reference !=
-                     dyn->ds.stencil.back.reference;
+               stencil_dyn_changed =
+                  memcmp(&gfx->g17p_bind_tail_dyn.stencil_front,
+                         &dyn->ds.stencil.front,
+                         sizeof(dyn->ds.stencil.front)) != 0 ||
+                  memcmp(&gfx->g17p_bind_tail_dyn.stencil_back,
+                         &dyn->ds.stencil.back,
+                         sizeof(dyn->ds.stencil.back)) != 0;
             }
             const bool cull_changed =
                cull_dyn_changed ||
@@ -14937,17 +15045,21 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                fragment_program != cs->g17p_bind_tail.fs_program;
             const bool cull_emit =
                new_cull_word != cs->g17p_bind_tail.cull_word;
-            const bool stencil_ref_emit =
-               new_stencil_ref != cs->g17p_bind_tail.stencil_ref;
+            const bool primary_face_emit =
+               new_stencil_ref != cs->g17p_bind_tail.stencil_ref ||
+               new_stencil_masks != cs->g17p_bind_tail.stencil_masks ||
+               new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable;
             const uint64_t new_desc_gen =
                hk_root_dirty(&gfx->descriptors)
                   ? gfx->descriptors.uploaded_root_generation
                   : gfx->descriptors.generation;
 
-            if (likely(!fs_changed && !cull_emit && !stencil_ref_emit &&
+            if (likely(!fs_changed && !cull_emit && !primary_face_emit &&
                        prepared->fragment_program == fragment_program &&
                        prepared->cull_word == new_cull_word &&
-                       prepared->stencil_ref == new_stencil_ref)) {
+                       prepared->stencil_ref == new_stencil_ref &&
+                       prepared->stencil_masks == new_stencil_masks &&
+                       prepared->depth_bias_enable == new_depth_bias_enable)) {
                /* No-op incremental path: neither FS, CULL, nor PRIMARY_FACE
                 * changed and prepared already matches all three, so
                 * prepared->fs_record_in_tail_valid is already exact. Keep
@@ -14958,11 +15070,11 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
                      gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
                   }
-                  if (stencil_ref_dyn_changed) {
-                     gfx->g17p_bind_tail_dyn.stencil_front.reference =
-                        dyn->ds.stencil.front.reference;
-                     gfx->g17p_bind_tail_dyn.stencil_back.reference =
-                        dyn->ds.stencil.back.reference;
+                  if (stencil_dyn_changed) {
+                     gfx->g17p_bind_tail_dyn.stencil_front =
+                        dyn->ds.stencil.front;
+                     gfx->g17p_bind_tail_dyn.stencil_back =
+                        dyn->ds.stencil.back;
                   }
                   prepared->dynamic_generation = dyn->generation;
                }
@@ -14985,6 +15097,8 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             const uint64_t orig_fs = cs->g17p_bind_tail.fs_program;
             const uint32_t orig_cull = cs->g17p_bind_tail.cull_word;
             const uint16_t orig_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+            const uint32_t orig_stencil_masks = cs->g17p_bind_tail.stencil_masks;
+            const bool orig_dbias_en = cs->g17p_bind_tail.depth_bias_enable;
             const uint32_t orig_ppp = cs->anatomy_ppp;
             bool ok = true;
 
@@ -14992,9 +15106,10 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                ok = hk_g17p_emit_fs_ppp_update(cmd, cs, out, fragment_program);
             if (ok && cull_emit)
                ok = hk_g17p_emit_cull_ppp_update(cmd, cs, out, new_cull_word);
-            if (ok && stencil_ref_emit)
-               ok = hk_g17p_emit_primary_face_ppp_update(cmd, cs, out,
-                                                         new_stencil_ref);
+            if (ok && primary_face_emit)
+               ok = hk_g17p_emit_primary_face_ppp_update(
+                  cmd, cs, out, new_stencil_ref, new_stencil_masks,
+                  new_depth_bias_enable);
 
             if (ok) {
                /* Keep prepared->valid true so subsequent draws with the same
@@ -15007,16 +15122,18 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
                      gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
                   }
-                  if (stencil_ref_dyn_changed) {
-                     gfx->g17p_bind_tail_dyn.stencil_front.reference =
-                        dyn->ds.stencil.front.reference;
-                     gfx->g17p_bind_tail_dyn.stencil_back.reference =
-                        dyn->ds.stencil.back.reference;
+                  if (stencil_dyn_changed) {
+                     gfx->g17p_bind_tail_dyn.stencil_front =
+                        dyn->ds.stencil.front;
+                     gfx->g17p_bind_tail_dyn.stencil_back =
+                        dyn->ds.stencil.back;
                   }
                   prepared->dynamic_generation = dyn->generation;
                }
                prepared->cull_word = new_cull_word;
                prepared->stencil_ref = new_stencil_ref;
+               prepared->stencil_masks = new_stencil_masks;
+               prepared->depth_bias_enable = new_depth_bias_enable;
                prepared->descriptor_generation = new_desc_gen;
                prepared->non_push_descriptor_generation =
                   gfx->descriptors.non_push_generation;
@@ -15035,7 +15152,10 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   fragment_program ==
                      gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
                   new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
-                  new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
+                  new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref &&
+                  new_stencil_masks == gfx->g17p_bind_tail_memo.stencil_masks &&
+                  new_depth_bias_enable ==
+                     gfx->g17p_bind_tail_memo.depth_bias_enable;
                return true;
             }
 
@@ -15043,6 +15163,8 @@ hk_g17p_emit_native_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cs->g17p_bind_tail.fs_program = orig_fs;
             cs->g17p_bind_tail.cull_word = orig_cull;
             cs->g17p_bind_tail.stencil_ref = orig_stencil_ref;
+            cs->g17p_bind_tail.stencil_masks = orig_stencil_masks;
+            cs->g17p_bind_tail.depth_bias_enable = orig_dbias_en;
             cs->anatomy_ppp = orig_ppp;
          }
       }
@@ -18576,6 +18698,14 @@ hk_dyn_g17p_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_VIEWPORTS))
@@ -18684,9 +18814,23 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
 
    if (unlikely(any_dyn_dirty &&
-                (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
-                 BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS))))
+                BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK) &&
+                hk_g17p_fs_may_read_only_early_reject(dev, hk_bound_fs(cmd))))
       return false;
+
+   bool check_vp_root =
+      any_dyn_dirty && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   bool emit_vp_payload =
+      check_vp_root ||
+      (any_dyn_dirty && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
+   const bool dbias_enable_dirty =
+      any_dyn_dirty &&
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+   const bool dbias_factors_dirty =
+      any_dyn_dirty &&
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
+   bool check_vp_rect =
+      emit_vp_payload || dbias_enable_dirty || dbias_factors_dirty;
 
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
    const uint8_t viewport_count = MAX2(dyn->vp.viewport_count, 1);
@@ -18701,7 +18845,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        gfx->g17p_bind_tail_memo.fs != fs ||
        (unlikely(!dyn_gen_match) &&
         !hk_g17p_bind_tail_dyn_matches_slow(dyn, &gfx->g17p_bind_tail_dyn,
-                                            true)) ||
+                                            true, check_vp_rect)) ||
        prepared->in_meta != cmd->in_meta ||
        prepared->linked_vs != linked_vs ||
        prepared->linked_fs != linked_fs ||
@@ -18711,20 +18855,33 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        prepared->render_view_mask != gfx->render.view_mask)
       return false;
 
+   if (unlikely(check_vp_rect) &&
+       hk_g17p_bind_tail_viewport_dyn_matches(dyn, &gfx->g17p_bind_tail_dyn)) {
+      check_vp_rect = false;
+      check_vp_root = false;
+      emit_vp_payload = false;
+   }
+
    uint32_t new_cull_word = cs->g17p_bind_tail.cull_word;
    bool cull_changed = false;
    bool cull_matches_prepared =
       prepared->cull_word == cs->g17p_bind_tail.cull_word;
    const uint16_t new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
-   const bool stencil_ref_changed =
-      new_stencil_ref != cs->g17p_bind_tail.stencil_ref;
-   const bool stencil_ref_matches_prepared =
-      !stencil_ref_changed &&
+   const uint32_t new_stencil_masks = hk_g17p_pack_stencil_masks(cmd);
+   bool new_depth_bias_enable = hk_g17p_depth_bias_enabled(cmd);
+   bool primary_face_changed =
+      new_stencil_ref != cs->g17p_bind_tail.stencil_ref ||
+      new_stencil_masks != cs->g17p_bind_tail.stencil_masks ||
+      new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable;
+   bool primary_face_matches_prepared =
+      !primary_face_changed &&
       prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref &&
-      gfx->g17p_bind_tail_dyn.stencil_front.reference ==
-         dyn->ds.stencil.front.reference &&
-      gfx->g17p_bind_tail_dyn.stencil_back.reference ==
-         dyn->ds.stencil.back.reference;
+      prepared->stencil_masks == cs->g17p_bind_tail.stencil_masks &&
+      prepared->depth_bias_enable == cs->g17p_bind_tail.depth_bias_enable &&
+      memcmp(&gfx->g17p_bind_tail_dyn.stencil_front, &dyn->ds.stencil.front,
+             sizeof(dyn->ds.stencil.front)) == 0 &&
+      memcmp(&gfx->g17p_bind_tail_dyn.stencil_back, &dyn->ds.stencil.back,
+             sizeof(dyn->ds.stencil.back)) == 0;
    if (unlikely(any_dyn_dirty || !dyn_gen_match || !cull_matches_prepared)) {
       if (gfx->g17p_bind_tail_dyn.cull_mode != dyn->rs.cull_mode ||
           gfx->g17p_bind_tail_dyn.front_face != dyn->rs.front_face ||
@@ -18740,7 +18897,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             gfx->g17p_bind_tail_dyn.front_face == dyn->rs.front_face &&
             prepared->cull_word == cs->g17p_bind_tail.cull_word;
       }
-      if (cull_matches_prepared && stencil_ref_matches_prepared)
+      if (cull_matches_prepared && primary_face_matches_prepared &&
+          !check_vp_rect)
          prepared->dynamic_generation = dyn->generation;
    }
 
@@ -18824,12 +18982,23 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
 
       if (likely(blend_handled)) {
-         if (unlikely(fs_blend_emit || cull_changed || stencil_ref_changed)) {
+         if (unlikely(fs_blend_emit || cull_changed || primary_face_changed ||
+                      check_vp_rect)) {
             assert(cs->current + 0x1000 < cs->end && "already ensured space");
             uint8_t *out = cs->current;
             const uint64_t orig_fs = cs->g17p_bind_tail.fs_program;
             const uint32_t orig_cull = cs->g17p_bind_tail.cull_word;
             const uint16_t orig_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+            const uint32_t orig_stencil_masks = cs->g17p_bind_tail.stencil_masks;
+            const bool orig_dbias_en = cs->g17p_bind_tail.depth_bias_enable;
+            const uint32_t orig_bt_scissor = cs->g17p_bind_tail.scissor_size;
+            const uint32_t orig_bt_dbias = cs->g17p_bind_tail.depth_bias_size;
+            const size_t orig_scissor_size = cs->scissor.size;
+            const size_t orig_dbias_size = cs->depth_bias.size;
+            const uint32_t orig_ds_offset = cs->g17p_draw_state.offset;
+            const uint32_t orig_ds_scissor = cs->g17p_draw_state.scissor_size;
+            const uint32_t orig_ds_dbias = cs->g17p_draw_state.depth_bias_size;
+            const uint8_t orig_ds_vp = cs->g17p_draw_state.viewport_count;
             const uint32_t orig_ppp = cs->anatomy_ppp;
             bool ok = true;
 
@@ -18837,13 +19006,31 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                ok = hk_g17p_emit_fs_ppp_update(cmd, cs, &out, new_fs_program);
             if (ok && cull_changed)
                ok = hk_g17p_emit_cull_ppp_update(cmd, cs, &out, new_cull_word);
-            if (ok && stencil_ref_changed)
-               ok = hk_g17p_emit_primary_face_ppp_update(cmd, cs, &out,
-                                                         new_stencil_ref);
+            if (ok && check_vp_rect) {
+               ok = hk_g17p_emit_viewport_ppp_update(
+                  cmd, cs, &out, check_vp_root, emit_vp_payload,
+                  dbias_enable_dirty, &new_depth_bias_enable);
+               if (ok && new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable)
+                  primary_face_changed = true;
+            }
+            if (ok && primary_face_changed)
+               ok = hk_g17p_emit_primary_face_ppp_update(
+                  cmd, cs, &out, new_stencil_ref, new_stencil_masks,
+                  new_depth_bias_enable);
             if (unlikely(!ok)) {
                cs->g17p_bind_tail.fs_program = orig_fs;
                cs->g17p_bind_tail.cull_word = orig_cull;
                cs->g17p_bind_tail.stencil_ref = orig_stencil_ref;
+               cs->g17p_bind_tail.stencil_masks = orig_stencil_masks;
+               cs->g17p_bind_tail.depth_bias_enable = orig_dbias_en;
+               cs->g17p_bind_tail.scissor_size = orig_bt_scissor;
+               cs->g17p_bind_tail.depth_bias_size = orig_bt_dbias;
+               cs->scissor.size = orig_scissor_size;
+               cs->depth_bias.size = orig_dbias_size;
+               cs->g17p_draw_state.offset = orig_ds_offset;
+               cs->g17p_draw_state.scissor_size = orig_ds_scissor;
+               cs->g17p_draw_state.depth_bias_size = orig_ds_dbias;
+               cs->g17p_draw_state.viewport_count = orig_ds_vp;
                cs->anatomy_ppp = orig_ppp;
                return false;
             }
@@ -18851,16 +19038,18 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
          if (unlikely(blend_needs_fs || blend_noop_dirty))
             desc->root_change.blend_const_launched = true;
-         if (unlikely(any_dyn_dirty || cull_changed || stencil_ref_changed ||
-                      blend_needs_fs)) {
+         if (unlikely(any_dyn_dirty || cull_changed || primary_face_changed ||
+                      check_vp_rect || blend_needs_fs)) {
+            if (unlikely(check_vp_rect))
+               hk_g17p_commit_viewport_update(cmd, cs);
             gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
             gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
-            gfx->g17p_bind_tail_dyn.stencil_front.reference =
-               dyn->ds.stencil.front.reference;
-            gfx->g17p_bind_tail_dyn.stencil_back.reference =
-               dyn->ds.stencil.back.reference;
+            gfx->g17p_bind_tail_dyn.stencil_front = dyn->ds.stencil.front;
+            gfx->g17p_bind_tail_dyn.stencil_back = dyn->ds.stencil.back;
             prepared->cull_word = new_cull_word;
             prepared->stencil_ref = new_stencil_ref;
+            prepared->stencil_masks = new_stencil_masks;
+            prepared->depth_bias_enable = new_depth_bias_enable;
             if (blend_needs_fs) {
                /* The narrow blend-constant launch reads blend constants from a
                 * separate pool slice rather than gfx->root. Invalidate prepared
@@ -18877,13 +19066,40 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   prepared->fragment_program ==
                      gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
                   new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
-                  new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
+                  new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref &&
+                  new_stencil_masks == gfx->g17p_bind_tail_memo.stencil_masks &&
+                  new_depth_bias_enable ==
+                     gfx->g17p_bind_tail_memo.depth_bias_enable;
             }
             if (any_dyn_dirty)
                vk_dynamic_graphics_state_clear_dirty(dyn);
          }
          return true;
       }
+   }
+
+   if (unlikely(check_vp_rect)) {
+      assert(cs->current + 0x1000 < cs->end && "already ensured space");
+      uint8_t *vp_out = cs->current;
+      if (unlikely(!hk_g17p_emit_viewport_ppp_update(
+             cmd, cs, &vp_out, check_vp_root, emit_vp_payload,
+             dbias_enable_dirty, &new_depth_bias_enable)))
+         return false;
+      cs->current = vp_out;
+      hk_g17p_commit_viewport_update(cmd, cs);
+      primary_face_changed =
+         new_stencil_ref != cs->g17p_bind_tail.stencil_ref ||
+         new_stencil_masks != cs->g17p_bind_tail.stencil_masks ||
+         new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable;
+      primary_face_matches_prepared =
+         !primary_face_changed &&
+         prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref &&
+         prepared->stencil_masks == cs->g17p_bind_tail.stencil_masks &&
+         prepared->depth_bias_enable == cs->g17p_bind_tail.depth_bias_enable &&
+         memcmp(&gfx->g17p_bind_tail_dyn.stencil_front, &dyn->ds.stencil.front,
+                sizeof(dyn->ds.stencil.front)) == 0 &&
+         memcmp(&gfx->g17p_bind_tail_dyn.stencil_back, &dyn->ds.stencil.back,
+                sizeof(dyn->ds.stencil.back)) == 0;
    }
 
    if (unlikely(dev->frame_anatomy))
@@ -18938,8 +19154,9 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        !(fs->info.agx3_root_reads &
          (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT)));
    const bool tail_known_match =
-      cull_matches_prepared && stencil_ref_matches_prepared && prepared->valid &&
-      desc_gen_match && vb_gen_match && prepared->root == gfx->root &&
+      cull_matches_prepared && primary_face_matches_prepared &&
+      prepared->valid && desc_gen_match && vb_gen_match &&
+      prepared->root == gfx->root &&
       prepared->fragment_dma_set_base ==
          hk_g17p_dma_set_base_from_index(cmd, prepared->fragment_dma_set_index);
 #if defined(MESA_DEBUG) && MESA_DEBUG
@@ -18950,7 +19167,9 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       (is_native_agx3 && tail_known_match &&
        prepared->fragment_program == cs->g17p_bind_tail.fs_program &&
        prepared->cull_word == cs->g17p_bind_tail.cull_word &&
-       prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref)
+       prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref &&
+       prepared->stencil_masks == cs->g17p_bind_tail.stencil_masks &&
+       prepared->depth_bias_enable == cs->g17p_bind_tail.depth_bias_enable)
          ? HK_G17P_BIND_TAIL_ELIDED
          : (tail_known_match ? HK_G17P_BIND_TAIL_KNOWN_MATCH
                              : HK_G17P_BIND_TAIL_UNKNOWN);
@@ -21289,8 +21508,10 @@ static ATTRIBUTE_NOINLINE bool
 hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs,
                                      struct hk_agx3_direct_draw_fast *fast,
-                                     bool vb_dirty, size_t draw_bytes,
-                                     uint8_t **out_p)
+                                     uint32_t base_vertex,
+                                     uint32_t base_instance,
+                                     bool vb_dirty, bool patch_draw_params,
+                                     size_t draw_bytes, uint8_t **out_p)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
@@ -21304,9 +21525,8 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
    } else if (unlikely(!cs->m5_ppp_emitted_valid)) {
       return false;
    }
-   if (unlikely(fast->uses_base_param && !gfx->g17p_draw_params_host_valid))
-      return false;
 
+   uint8_t *out = *out_p;
    size_t extra_vdm_bytes =
       AGX_VDM_STATE_UPDATE_LENGTH + AGX_VDM_PPP_STATE_CORE_LENGTH;
    if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
@@ -21320,9 +21540,18 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
       extra_vdm_bytes += prepared->tail.length + sizeof(uint32_t);
    }
    if (unlikely(!hk_cs_space_fits(
-          (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current),
+          (size_t)((uint8_t *)cs->end - out),
           draw_bytes + extra_vdm_bytes, AGX_VDM_STREAM_LINK_LENGTH)))
       return false;
+
+   const bool need_draw_params =
+      fast->uses_base_param &&
+      (patch_draw_params || !gfx->g17p_draw_params_host_valid);
+   if (unlikely(need_draw_params)) {
+      hk_cmd_upload_draw_params(cmd, base_vertex, base_instance);
+      if (unlikely(!gfx->draw_params || vk_command_buffer_has_error(&cmd->vk)))
+         return false;
+   }
 
    uint64_t new_vb_base[AGX_MAX_VBUFS];
    uint32_t new_vb_clamp[AGX_MAX_VBUFS];
@@ -21352,8 +21581,8 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
    uint64_t fs_prog = 0;
    bool uploaded_root = false;
    if (unlikely(!hk_agx3_fast_desc_rebind_programs(
-          cmd, fast, vb_base_changed, vb_clamp_changed, cur_fs_prog, &vs_prog,
-          &fs_prog, &uploaded_root)))
+          cmd, fast, vb_base_changed, vb_clamp_changed, need_draw_params,
+          cur_fs_prog, &vs_prog, &fs_prog, &uploaded_root)))
       return false;
 
    const bool vs_changed = vs_prog != fast->last_vs_program;
@@ -21361,7 +21590,6 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
    if (unlikely(fast->needs_bind_tail_on_vdm_update && fs_changed))
       return false;
 
-   uint8_t *out = cs->current;
    if (fs_changed) {
       if (fast->is_native_agx3) {
          if (unlikely(!hk_g17p_emit_fs_ppp_update(cmd, cs, &out, fs_prog)))
@@ -21394,6 +21622,11 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
       fast->last_vs_program = vs_prog;
    }
 
+   if (unlikely(need_draw_params)) {
+      fast->last_base_vertex = base_vertex;
+      fast->last_base_instance = base_instance;
+   }
+
    if (unlikely(vb_dirty)) {
       gfx->dirty &= ~HK_DIRTY_VB;
       gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
@@ -21422,7 +21655,10 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
             gfx->g17p_bind_tail_memo.viewport_valid &&
             fs_prog == gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
             prepared->cull_word == gfx->g17p_bind_tail_memo.cull_word &&
-            prepared->stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
+            prepared->stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref &&
+            prepared->stencil_masks == gfx->g17p_bind_tail_memo.stencil_masks &&
+            prepared->depth_bias_enable ==
+               gfx->g17p_bind_tail_memo.depth_bias_enable;
       }
    } else {
       if (hk_root_dirty(desc))
@@ -21979,7 +22215,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    /* Flush pending push descriptors inline when descriptor rebind is armed so
     * push-descriptor root CBV updates stay on the fast direct-draw path. */
    if (unlikely(desc->push_dirty != 0)) {
-      if (!fast->desc_rebind_ready || dyn_moved ||
+      if (!fast->desc_rebind_ready ||
+          (dyn_moved && (!fast->is_native_agx3 ||
+                         !vk_dynamic_graphics_state_any_dirty(dyn) ||
+                         !hk_dyn_g17p_fast_dirty(dyn))) ||
           (desc->root_change.dirty_mask & HK_ROOT_DIRTY_BLEND_CONST) ||
           cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
           gfx->root != fast->root || cmd->sync.epoch != fast->sync_epoch ||
@@ -22020,7 +22259,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       desc_rebind ||
       (!desc_rebind_launched_clean && (dirty_mask & HK_ROOT_DIRTY_OTHER) != 0);
    const bool desc_rebind_allowed =
-      need_desc_rebind && fast->desc_rebind_ready && !dyn_moved &&
+      need_desc_rebind && fast->desc_rebind_ready &&
+      (!dyn_moved || fast->is_native_agx3) &&
       !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST);
 
    if (unlikely(cs != fast->cs || cs->chunk.gpu != fast->cs_chunk_gpu ||
@@ -22078,33 +22318,77 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       unlikely(fast->uses_base_param &&
                (base_vertex != fast->last_base_vertex ||
                 base_instance != fast->last_base_instance));
-   if (unlikely(desc_rebind_allowed)) {
-      if (unlikely(patch_draw_params))
+   if (unlikely(desc_rebind_allowed && !dyn_moved)) {
+      uint8_t *out = cs->current;
+      if (!hk_agx3_fast_direct_draw_desc_rebind(
+             cmd, cs, fast, base_vertex, base_instance, vb_dirty,
+             patch_draw_params, draw_bytes, &out))
          return false;
-      return hk_agx3_fast_direct_draw_desc_rebind(cmd, cs, fast, vb_dirty,
-                                                  draw_bytes, out_p);
+      *out_p = out;
+      return true;
    }
 
    bool restart_changed = false;
    bool new_restart = false;
    bool cull_changed = false;
    uint32_t new_cull_word = 0;
-   bool stencil_changed = false;
+   bool primary_face_changed = false;
    uint16_t new_stencil_ref = 0;
+   uint32_t new_stencil_masks = 0;
+   bool new_depth_bias_enable = false;
    bool blend_value_changed = false;
    bool need_blend_fs = false;
    bool need_blend_noop = false;
    bool check_vp_rect = false;
    bool check_vp_root = false;
+   bool emit_vp_payload = false;
+   bool dbias_enable_dirty = false;
+   bool stencil_write_mask_dirty = false;
+   bool commit_dbias_is_int = false;
+   bool dbias_is_int_val = false;
    if (unlikely(dyn_moved || blend_dirty_allowed)) {
       new_restart = fast->restart_enable;
       new_cull_word = cs->g17p_bind_tail.cull_word;
       new_stencil_ref = cs->g17p_bind_tail.stencil_ref;
+      new_stencil_masks = cs->g17p_bind_tail.stencil_masks;
+      new_depth_bias_enable = cs->g17p_bind_tail.depth_bias_enable;
+      stencil_write_mask_dirty =
+         dyn_moved &&
+         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
+      if (unlikely(stencil_write_mask_dirty &&
+                   hk_g17p_fs_may_read_only_early_reject(dev, hk_bound_fs(cmd))))
+         return false;
+
       check_vp_root =
          dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
-      check_vp_rect =
+      emit_vp_payload =
          check_vp_root ||
          (dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
+      dbias_enable_dirty =
+         dyn_moved &&
+         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      const bool dbias_factors_dirty =
+         dyn_moved &&
+         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
+      check_vp_rect =
+         emit_vp_payload || dbias_enable_dirty || dbias_factors_dirty;
+
+      if (unlikely((dbias_enable_dirty || dbias_factors_dirty) &&
+                   dyn->rs.depth_bias.enable)) {
+         dbias_is_int_val = hk_draw_depth_bias_is_int(gfx, dyn);
+         if (cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
+             (cs->cr.dbias_is_int == U_TRISTATE_YES) != dbias_is_int_val)
+            return false;
+         commit_dbias_is_int = true;
+      }
+
+      if (unlikely(check_vp_rect) &&
+          hk_g17p_bind_tail_viewport_dyn_matches(dyn, &gfx->g17p_bind_tail_dyn)) {
+         check_vp_rect = false;
+         check_vp_root = false;
+         emit_vp_payload = false;
+      }
+
       if (indexed && dyn_moved &&
           BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE)) {
          new_restart = dyn->ia.primitive_restart_enable;
@@ -22134,23 +22418,32 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          cull_changed = new_cull_word != cs->g17p_bind_tail.cull_word;
       }
 
-      const bool check_stencil =
+      const bool check_primary_face =
          dyn_moved &&
-         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
-      if (check_stencil) {
+         (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE) ||
+          BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK) ||
+          stencil_write_mask_dirty || dbias_enable_dirty);
+      if (check_primary_face) {
          if (unlikely(!gfx->g17p_bind_tail_memo.valid ||
                       cs->g17p_bind_tail.state_compact !=
                          gfx->g17p_bind_tail_memo.state_compact))
             return false;
          new_stencil_ref = hk_g17p_pack_stencil_ref(dyn);
-         stencil_changed = new_stencil_ref != cs->g17p_bind_tail.stencil_ref;
+         new_stencil_masks = hk_g17p_pack_stencil_masks(cmd);
+         new_depth_bias_enable = hk_g17p_depth_bias_enabled(cmd);
+         primary_face_changed =
+            new_stencil_ref != cs->g17p_bind_tail.stencil_ref ||
+            new_stencil_masks != cs->g17p_bind_tail.stencil_masks ||
+            new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable;
       }
 
       if (dyn_moved &&
           BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS) &&
           memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
                  sizeof(dyn->cb.blend_constants)) != 0) {
-         if (unlikely((dirty_mask & ~HK_ROOT_DIRTY_BLEND_CONST) != 0 || vb_dirty))
+         if (unlikely(desc_rebind_allowed ||
+                      (dirty_mask & ~HK_ROOT_DIRTY_BLEND_CONST) != 0 ||
+                      vb_dirty))
             return false;
          blend_value_changed = true;
       }
@@ -22177,11 +22470,15 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       !desc->root_change.desc_rebind_launched &&
       (dirty_mask & (HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_DYNBUF |
                      HK_ROOT_DIRTY_VB_BASE | HK_ROOT_DIRTY_VB_CLAMP)) != 0;
-   const bool any_bypass = vb_dirty || root_bypass_pending || patch_draw_params;
+   const bool any_bypass =
+      !desc_rebind_allowed &&
+      (vb_dirty || root_bypass_pending || patch_draw_params);
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
    size_t extra_vdm_bytes = 0;
-   if (unlikely(any_bypass)) {
-      extra_vdm_bytes = AGX_VDM_STATE_UPDATE_LENGTH;
+   if (unlikely(desc_rebind_allowed || any_bypass)) {
+      extra_vdm_bytes = AGX_VDM_STATE_UPDATE_LENGTH +
+                        (desc_rebind_allowed ? AGX_VDM_PPP_STATE_CORE_LENGTH
+                                             : 0u);
       if (unlikely(fast->needs_bind_tail_on_vdm_update)) {
          if (unlikely(!prepared->valid || !prepared->fs_record_in_tail_valid ||
                       !prepared->tail.length ||
@@ -22197,10 +22494,11 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
    if (unlikely(cull_changed))
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
-   if (unlikely(stencil_changed))
+   if (unlikely(primary_face_changed || dbias_enable_dirty))
       extra_vdm_bytes += AGX_VDM_PPP_STATE_CORE_LENGTH;
    if (unlikely(check_vp_rect))
-      extra_vdm_bytes += 2u * AGX_VDM_PPP_STATE_CORE_LENGTH;
+      extra_vdm_bytes +=
+         (emit_vp_payload ? 2u : 1u) * AGX_VDM_PPP_STATE_CORE_LENGTH;
    const size_t total_bytes = draw_bytes + extra_vdm_bytes;
    if (unlikely(!hk_cs_space_fits(
           (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current), total_bytes,
@@ -22228,17 +22526,21 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
 
    struct {
       uint64_t fs;
-      uint32_t cull, bt_scissor, bt_dbias, ds_offset, ds_scissor, ds_dbias, ppp;
+      uint32_t cull, stencil_masks, bt_scissor, bt_dbias, ds_offset, ds_scissor,
+         ds_dbias, ppp;
       size_t scissor_size, depth_bias_size;
       uint16_t stencil_ref;
       uint8_t ds_vp;
+      bool depth_bias_enable;
       bool active;
    } ppp_rb = {0};
-   if (unlikely(fs_blend_emit || cull_changed || stencil_changed ||
+   if (unlikely(fs_blend_emit || cull_changed || primary_face_changed ||
                 check_vp_rect)) {
       ppp_rb.fs = cs->g17p_bind_tail.fs_program;
       ppp_rb.cull = cs->g17p_bind_tail.cull_word;
       ppp_rb.stencil_ref = cs->g17p_bind_tail.stencil_ref;
+      ppp_rb.stencil_masks = cs->g17p_bind_tail.stencil_masks;
+      ppp_rb.depth_bias_enable = cs->g17p_bind_tail.depth_bias_enable;
       ppp_rb.bt_scissor = cs->g17p_bind_tail.scissor_size;
       ppp_rb.bt_dbias = cs->g17p_bind_tail.depth_bias_size;
       ppp_rb.scissor_size = cs->scissor.size;
@@ -22255,16 +22557,27 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          ok = hk_g17p_emit_fs_ppp_update(cmd, cs, &out, new_fs_program);
       if (ok && cull_changed)
          ok = hk_g17p_emit_cull_ppp_update(cmd, cs, &out, new_cull_word);
-      if (ok && stencil_changed)
-         ok = hk_g17p_emit_primary_face_ppp_update(cmd, cs, &out,
-                                                   new_stencil_ref);
-      if (ok && check_vp_rect)
-         ok = hk_g17p_emit_viewport_ppp_update(cmd, cs, &out, check_vp_root);
+      if (ok && check_vp_rect) {
+         ok = hk_g17p_emit_viewport_ppp_update(
+            cmd, cs, &out, check_vp_root, emit_vp_payload, dbias_enable_dirty,
+            &new_depth_bias_enable);
+         if (ok && new_depth_bias_enable != cs->g17p_bind_tail.depth_bias_enable)
+            primary_face_changed = true;
+      }
+      if (ok && primary_face_changed)
+         ok = hk_g17p_emit_primary_face_ppp_update(
+            cmd, cs, &out, new_stencil_ref, new_stencil_masks,
+            new_depth_bias_enable);
       if (unlikely(!ok))
          goto fail_ppp_rollback;
    }
 
-   if (unlikely(any_bypass)) {
+   if (unlikely(desc_rebind_allowed)) {
+      if (unlikely(!hk_agx3_fast_direct_draw_desc_rebind(
+             cmd, cs, fast, base_vertex, base_instance, vb_dirty,
+             patch_draw_params, draw_bytes, &out)))
+         goto fail_ppp_rollback;
+   } else if (unlikely(any_bypass)) {
       if (unlikely(!hk_agx3_fast_direct_draw_bypass(
              cmd, cs, fast, base_vertex, base_instance, vb_dirty,
              patch_draw_params, &out))) {
@@ -22277,12 +22590,13 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
             cmd->ioto.map &&
             cmd->ioto.capacity >=
                cmd->ioto.cursor + fast->ioto_length + HK_IOTO_PROGRAM_ALIGNMENT;
-         if (pools_have_space && !ppp_rb.active && fast->desc_rebind_ready &&
-             !dyn_moved && !patch_draw_params &&
-             !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST))
-            return hk_agx3_fast_direct_draw_desc_rebind(
-               cmd, cs, fast, vb_dirty, draw_bytes, out_p);
-         goto fail_ppp_rollback;
+         if (!(pools_have_space && fast->desc_rebind_ready &&
+               !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST) &&
+               !blend_value_changed &&
+               hk_agx3_fast_direct_draw_desc_rebind(
+                  cmd, cs, fast, base_vertex, base_instance, vb_dirty,
+                  patch_draw_params, draw_bytes, &out)))
+            goto fail_ppp_rollback;
       }
    }
 
@@ -22292,19 +22606,23 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          (fast->draw_header_word & ~(UINT32_C(1) << 16)) |
          (new_restart ? UINT32_C(1) << 16 : 0);
    }
+   if (unlikely(commit_dbias_is_int)) {
+      ASSERTED bool succ = u_tristate_set(&cs->cr.dbias_is_int, dbias_is_int_val);
+      assert(succ && "pre-checked dbias_is_int must succeed");
+   }
+   if (unlikely(stencil_write_mask_dirty))
+      hk_g17p_note_depth_use(cmd);
    if (unlikely(need_blend_fs || need_blend_noop))
       desc->root_change.blend_const_launched = true;
-   if (unlikely(dyn_moved || need_blend_fs || cull_changed || stencil_changed ||
-                check_vp_rect)) {
+   if (unlikely(dyn_moved || need_blend_fs || cull_changed ||
+                primary_face_changed || check_vp_rect)) {
       if (unlikely(check_vp_rect))
          hk_g17p_commit_viewport_update(cmd, cs);
-      if (unlikely(need_blend_fs || cull_changed || stencil_changed)) {
+      if (unlikely(need_blend_fs || cull_changed || primary_face_changed)) {
          gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
          gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
-         gfx->g17p_bind_tail_dyn.stencil_front.reference =
-            dyn->ds.stencil.front.reference;
-         gfx->g17p_bind_tail_dyn.stencil_back.reference =
-            dyn->ds.stencil.back.reference;
+         gfx->g17p_bind_tail_dyn.stencil_front = dyn->ds.stencil.front;
+         gfx->g17p_bind_tail_dyn.stencil_back = dyn->ds.stencil.back;
          if (need_blend_fs) {
             /* The narrow blend-constant launch reads blend constants from a
              * separate pool slice rather than gfx->root. Invalidate prepared
@@ -22315,16 +22633,23 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
             prepared->fs_record_in_tail_valid = false;
             prepared->cull_word = new_cull_word;
             prepared->stencil_ref = new_stencil_ref;
+            prepared->stencil_masks = new_stencil_masks;
+            prepared->depth_bias_enable = new_depth_bias_enable;
          } else if (prepared->valid) {
             prepared->cull_word = new_cull_word;
             prepared->stencil_ref = new_stencil_ref;
+            prepared->stencil_masks = new_stencil_masks;
+            prepared->depth_bias_enable = new_depth_bias_enable;
             prepared->fs_record_in_tail_valid =
                gfx->g17p_bind_tail_memo.valid &&
                gfx->g17p_bind_tail_memo.viewport_valid &&
                prepared->fragment_program ==
                   gfx->g17p_bind_tail_memo.fs_fields.stage_program &&
                new_cull_word == gfx->g17p_bind_tail_memo.cull_word &&
-               new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref;
+               new_stencil_ref == gfx->g17p_bind_tail_memo.stencil_ref &&
+               new_stencil_masks == gfx->g17p_bind_tail_memo.stencil_masks &&
+               new_depth_bias_enable ==
+                  gfx->g17p_bind_tail_memo.depth_bias_enable;
          }
       }
       if (prepared->valid)
@@ -22342,6 +22667,8 @@ fail_ppp_rollback:
       cs->g17p_bind_tail.fs_program = ppp_rb.fs;
       cs->g17p_bind_tail.cull_word = ppp_rb.cull;
       cs->g17p_bind_tail.stencil_ref = ppp_rb.stencil_ref;
+      cs->g17p_bind_tail.stencil_masks = ppp_rb.stencil_masks;
+      cs->g17p_bind_tail.depth_bias_enable = ppp_rb.depth_bias_enable;
       cs->g17p_bind_tail.scissor_size = ppp_rb.bt_scissor;
       cs->g17p_bind_tail.depth_bias_size = ppp_rb.bt_dbias;
       cs->scissor.size = ppp_rb.scissor_size;
