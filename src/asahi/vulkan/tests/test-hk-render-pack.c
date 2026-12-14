@@ -4300,6 +4300,176 @@ test_pass_merge_unrelated_image_barrier_unified(void)
    }
 }
 
+static void
+test_multi_stream_tail_unrelated_barrier_vdm_wait(bool exact)
+{
+   /* Blocker 2 regression: CB1[cs0(imgA), cs1(imgB, dep[VDM].cut == NULL),
+    * trailing unrelated VkImageMemoryBarrier2(imgA) setting
+    * req[GFX_FRAG/IMG][VDM] = { cut = cs1, prior = 0 }] + CB2[cs2(imgB)].
+    * Packing cs1 + cs2 must preserve the VDM wait on CB1's prefix cs0 for
+    * both FS and VS (unsafe and bloom) sampling, and also when CB1 is a
+    * 2-stream shared CB packed with no intervening middle slice. */
+   struct hk_device_memory local_mem = {0};
+   struct hk_image img_a =
+      make_test_image(&local_mem, 0x9000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image img_b =
+      make_test_image(&local_mem, 0xa000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+   const uint64_t bloom_a = hk_image_att_bloom(&img_a.vk);
+   const uint64_t bloom_b = hk_image_att_bloom(&img_b.vk);
+
+   /* Modes: 0 = FS only, 1 = VS unsafe, 2 = VS exact bloom matching imgA. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      struct hk_cs *cs0 = add_stream(cb1, false);
+      init_vdm_split_cs(cs0, 4);
+      cs0->sync.att_bloom = bloom_a;
+      struct hk_cs *cs1 = add_stream(cb1, false);
+      init_vdm_split_cs(cs1, 6);
+      cs1->tib.tile_size = 32 * 32;
+      cs1->tile_resources.stage = 1;
+      cs1->sync.att_bloom = bloom_b;
+      T("blocker2: cs1 starts unwaited on VDM",
+        cs1->sync.dep[HK_SYNC_VDM].cut == NULL &&
+           cs1->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+
+      /* Trailing unrelated image barrier advancing req->cut to cs1 with prior=0. */
+      const uint16_t dst_kind = (mode == 0) ? HK_SYNC_GFX_FRAG : HK_SYNC_GFX_IMG;
+      hk_sync_after_stream(cb1, cs1, dst_kind);
+      T("blocker2: CB1 trailing req has cut==cs1 and prior==0",
+        cb1->sync.req[util_logbase2(dst_kind)][HK_SYNC_VDM].cut == cs1 &&
+           cb1->sync.req[util_logbase2(dst_kind)][HK_SYNC_VDM].prior == 0);
+
+      cb1->render_pack.tail = true;
+      gbuffer(&cb1->render_pack.tail_pass);
+      cb1->render_pack.tail_pass.att[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      cb1->render_pack.tail_dep = HK_M5_MERGE_DEP_ORDERED;
+      cb1->render_pack.tail_att_available = false;
+      cb1->render_pack.tail_att_not_visible = true;
+      set_terminate(cb1);
+
+      struct hk_cmd_buffer *cb2 = split(5);
+      struct hk_cs *cs2 = first_cs(cb2);
+      cs2->sync.att_bloom = bloom_b;
+      if (mode == 1) {
+         cs2->sync.vtx_images = true;
+         cs2->sync.vtx_img_unsafe = true;
+      } else if (mode == 2) {
+         cs2->sync.vtx_images = true;
+         cs2->sync.vtx_img_unsafe = false;
+         cs2->sync.vtx_img_bloom = bloom_a;
+      }
+      cb2->render_pack.head_pass.att[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      cb2->render_pack.head_pass.layout_proof = false;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, cb1, cs1);
+      T("blocker2: boundary permits packing CB1 tail + CB2 head under GENERAL",
+        hk_render_pack_boundary(&run, cb1, cb2, cs2, cs1) == NULL);
+
+      struct hk_cmd_buffer *prefix = new_cmd();
+      struct hk_cs *prefix_cs = test_alloc(sizeof(struct hk_cs));
+      unsigned n_pref = 0;
+      T("blocker2: prefix slice clamps trailing req->cut == cs1 to prefix cs0",
+        hk_render_pack_build_slice(prefix, prefix_cs, cb1, cs0, cs0, false, true,
+                                   NULL, NULL, &n_pref) &&
+           n_pref == 1 &&
+           prefix->sync.req[util_logbase2(dst_kind)][HK_SYNC_VDM].cut ==
+              &prefix_cs[0]);
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *pair[] = {cb1, cb2};
+      hk_render_pack_init(pkt, pcs, pair, 2);
+      uint16_t prec = 0;
+      T("blocker2: packet add succeeds",
+        hk_render_pack_add(pkt, pcs, cb1, cs1, true, false, &prec) &&
+           hk_render_pack_add(pkt, pcs, cb2, cs2, false, true, &prec));
+      hk_render_pack_finish(pkt, pcs);
+
+      struct hk_cmd_buffer *sub[] = {prefix, pkt};
+      struct hk_queue *q = new_queue(exact);
+      T("blocker2: prefix -> packet resolves",
+        hk_sync_resolve_submit(q, sub, 2, false, false, 0, NULL));
+      T("blocker2: packet acquires VDM barrier on prefix cs0 (frag)",
+        wait_of(pcs, HK_SYNC_VDM, 0, exact) ==
+           prefix_cs[0].sync.resolved.index);
+      if (mode == 0) {
+         T("blocker2: FS-only barrier does not stall TA unnecessarily",
+           pcs->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+      } else {
+         T("blocker2: VS sampling acquires VDM TA barrier on prefix cs0",
+           pcs->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              prefix_cs[0].sync.resolved.index);
+      }
+   }
+
+   /* Shared 2-stream CB with NO middle slice: P0(cb0 + cb1.head(cs0)) ->
+    * P1(cb1.tail(cs1) + cb2). hk_render_pack_add() must still preserve the VDM
+    * wait on P0 for both FS and VS sampling. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct hk_cmd_buffer *cb0 = split(3);
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      struct hk_cs *cs0 = add_stream(cb1, false);
+      init_vdm_split_cs(cs0, 4);
+      cs0->sync.att_bloom = bloom_a;
+      struct hk_cs *cs1 = add_stream(cb1, false);
+      init_vdm_split_cs(cs1, 6);
+      cs1->tib.tile_size = 32 * 32;
+      cs1->tile_resources.stage = 1;
+      cs1->sync.att_bloom = bloom_b;
+      const uint16_t dst_kind = (mode == 0) ? HK_SYNC_GFX_FRAG : HK_SYNC_GFX_IMG;
+      hk_sync_after_stream(cb1, cs1, dst_kind);
+      cb1->render_pack.head = true;
+      cb1->render_pack.tail = true;
+      gbuffer(&cb1->render_pack.head_pass);
+      gbuffer(&cb1->render_pack.tail_pass);
+      set_terminate(cb1);
+
+      struct hk_cmd_buffer *cb2 = split(5);
+      struct hk_cs *cs2 = first_cs(cb2);
+      if (mode == 1) {
+         cs2->sync.vtx_images = true;
+         cs2->sync.vtx_img_unsafe = false;
+         cs2->sync.vtx_img_bloom = bloom_a;
+      }
+
+      struct hk_cmd_buffer *p0 = new_cmd();
+      struct hk_cs *pcs0 = test_alloc(sizeof(*pcs0));
+      util_dynarray_init(&pcs0->render_resources, NULL);
+      struct hk_cmd_buffer *m0[] = {cb0, cb1};
+      hk_render_pack_init(p0, pcs0, m0, 2);
+      uint16_t prec0 = 0;
+      T("blocker2 shared 2-stream: P0 builds",
+        hk_render_pack_add(p0, pcs0, cb0, first_cs(cb0), true, false, &prec0) &&
+           hk_render_pack_add(p0, pcs0, cb1, cs0, false, true, &prec0));
+      hk_render_pack_finish(p0, pcs0);
+
+      struct hk_cmd_buffer *p1 = new_cmd();
+      struct hk_cs *pcs1 = test_alloc(sizeof(*pcs1));
+      util_dynarray_init(&pcs1->render_resources, NULL);
+      struct hk_cmd_buffer *m1[] = {cb1, cb2};
+      hk_render_pack_init(p1, pcs1, m1, 2);
+      uint16_t prec1 = 0;
+      T("blocker2 shared 2-stream: P1 builds",
+        hk_render_pack_add(p1, pcs1, cb1, cs1, true, false, &prec1) &&
+           hk_render_pack_add(p1, pcs1, cb2, cs2, false, true, &prec1));
+      hk_render_pack_finish(p1, pcs1);
+
+      struct hk_cmd_buffer *sub[] = {p0, p1};
+      struct hk_queue *q = new_queue(exact);
+      T("blocker2 shared 2-stream: P0 -> P1 resolves",
+        hk_sync_resolve_submit(q, sub, 2, false, false, 0, NULL));
+      T("blocker2 shared 2-stream: P1 waits on P0 (frag)",
+        wait_of(pcs1, HK_SYNC_VDM, 0, exact) == pcs0->sync.resolved.index);
+      if (mode == 1) {
+         T("blocker2 shared 2-stream: P1 VS sampling waits on P0 (TA)",
+           pcs1->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              pcs0->sync.resolved.index);
+      }
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4363,6 +4533,8 @@ main(int argc, char **argv)
       test_slice_record_allocation_failure();
       test_multi_stream_edges(false);
       test_multi_stream_edges(true);
+      test_multi_stream_tail_unrelated_barrier_vdm_wait(false);
+      test_multi_stream_tail_unrelated_barrier_vdm_wait(true);
       test_robust_index_unshatter_pack();
       test_timestamp_only_cb_pack();
    }

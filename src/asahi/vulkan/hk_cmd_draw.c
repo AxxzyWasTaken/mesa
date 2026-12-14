@@ -6034,14 +6034,26 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
 
 static bool
 hk_render_pack_att_whole_level(const struct hk_image_view *iview,
-                               const VkRect2D *area, uint32_t view_mask)
+                               const VkRect2D *area, uint32_t view_mask,
+                               uint32_t layer_count,
+                               VkImageAspectFlags covered_aspects)
 {
-   if (!iview || !area || view_mask ||
-       iview->vk.image->image_type != VK_IMAGE_TYPE_2D)
+   if (!iview || !area || view_mask)
       return false;
-   const unsigned level = iview->vk.base_mip_level;
-   const uint32_t level_w = u_minify(iview->vk.image->extent.width, level);
-   const uint32_t level_h = u_minify(iview->vk.image->extent.height, level);
+   const struct vk_image *image = iview->vk.image;
+   if (!image || image->image_type != VK_IMAGE_TYPE_2D)
+      return false;
+   if (image->mip_levels != 1 || iview->vk.base_mip_level != 0 ||
+       iview->vk.level_count != 1)
+      return false;
+   if (iview->vk.base_array_layer != 0 || layer_count == 0 ||
+       layer_count != image->array_layers ||
+       iview->vk.layer_count < layer_count)
+      return false;
+   if (!covered_aspects || covered_aspects != image->aspects)
+      return false;
+   const uint32_t level_w = u_minify(image->extent.width, 0);
+   const uint32_t level_h = u_minify(image->extent.height, 0);
    return area->offset.x == 0 && area->offset.y == 0 &&
           area->extent.width == level_w && area->extent.height == level_h;
 }
@@ -6049,7 +6061,9 @@ hk_render_pack_att_whole_level(const struct hk_image_view *iview,
 static void
 hk_render_pack_att_from_info(struct hk_render_pack_att *out,
                              const VkRenderingAttachmentInfo *info,
-                             const VkRect2D *area, uint32_t view_mask)
+                             const VkRect2D *area, uint32_t view_mask,
+                             uint32_t layer_count,
+                             VkImageAspectFlags covered_aspects)
 {
    memset(out, 0, sizeof(*out));
    if (!info || info->imageView == VK_NULL_HANDLE)
@@ -6070,8 +6084,8 @@ hk_render_pack_att_from_info(struct hk_render_pack_att *out,
    out->flags = vk_get_rendering_attachment_flags(info);
    out->samples = iview->vk.image->samples;
    out->aliasable = hk_m5_attachment_image_aliasable(iview);
-   out->whole_attachment =
-      hk_render_pack_att_whole_level(iview, area, view_mask);
+   out->whole_attachment = hk_render_pack_att_whole_level(
+      iview, area, view_mask, layer_count, covered_aspects);
    const VkAttachmentFeedbackLoopInfoEXT *loop = vk_find_struct_const(
       info->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
    out->feedback_loop = loop && loop->feedbackLoopEnable;
@@ -6080,7 +6094,9 @@ hk_render_pack_att_from_info(struct hk_render_pack_att *out,
 static void
 hk_render_pack_att_from_render(struct hk_render_pack_att *out,
                                const struct hk_attachment *att,
-                               const VkRect2D *area, uint32_t view_mask)
+                               const VkRect2D *area, uint32_t view_mask,
+                               uint32_t layer_count,
+                               VkImageAspectFlags covered_aspects)
 {
    memset(out, 0, sizeof(*out));
    if (!att->iview)
@@ -6097,8 +6113,8 @@ hk_render_pack_att_from_render(struct hk_render_pack_att *out,
    out->flags = att->flags;
    out->samples = att->iview->vk.image->samples;
    out->aliasable = hk_m5_attachment_image_aliasable(att->iview);
-   out->whole_attachment =
-      hk_render_pack_att_whole_level(att->iview, area, view_mask);
+   out->whole_attachment = hk_render_pack_att_whole_level(
+      att->iview, area, view_mask, layer_count, covered_aspects);
 }
 
 static bool
@@ -6427,13 +6443,20 @@ hk_render_pack_pass_from_render(struct hk_render_pack_pass *p,
    memset(p, 0, sizeof(*p));
    for (unsigned i = 0; i < render->color_att_count; ++i)
       hk_render_pack_att_from_render(&p->att[i], &render->color_att[i],
-                                     &render->area, render->view_mask);
-   hk_render_pack_att_from_render(&p->att[HK_RENDER_PACK_DEPTH],
-                                  &render->depth_att, &render->area,
-                                  render->view_mask);
-   hk_render_pack_att_from_render(&p->att[HK_RENDER_PACK_STENCIL],
-                                  &render->stencil_att, &render->area,
-                                  render->view_mask);
+                                     &render->area, render->view_mask,
+                                     render->layer_count,
+                                     VK_IMAGE_ASPECT_COLOR_BIT);
+   const bool same_ds =
+      render->depth_att.iview && render->stencil_att.iview &&
+      render->depth_att.iview->vk.image == render->stencil_att.iview->vk.image;
+   hk_render_pack_att_from_render(
+      &p->att[HK_RENDER_PACK_DEPTH], &render->depth_att, &render->area,
+      render->view_mask, render->layer_count,
+      VK_IMAGE_ASPECT_DEPTH_BIT | (same_ds ? VK_IMAGE_ASPECT_STENCIL_BIT : 0));
+   hk_render_pack_att_from_render(
+      &p->att[HK_RENDER_PACK_STENCIL], &render->stencil_att, &render->area,
+      render->view_mask, render->layer_count,
+      VK_IMAGE_ASPECT_STENCIL_BIT | (same_ds ? VK_IMAGE_ASPECT_DEPTH_BIT : 0));
    p->area = render->area;
    p->layer_count = render->layer_count;
    p->view_mask = render->view_mask;
@@ -6443,7 +6466,7 @@ hk_render_pack_pass_from_render(struct hk_render_pack_pass *p,
 
 /* A render pass instance begins: the first one of the command buffer may be
  * its head, and the tail closes (the instance's end opens it again). */
-static void
+void
 hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
 {
    struct hk_render_pack_edges *e = &cmd->render_pack;
@@ -6469,13 +6492,29 @@ hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    memset(p, 0, sizeof(*p));
    for (uint32_t i = 0; i < info->colorAttachmentCount; ++i)
       hk_render_pack_att_from_info(&p->att[i], &info->pColorAttachments[i],
-                                   &info->renderArea, info->viewMask);
-   hk_render_pack_att_from_info(&p->att[HK_RENDER_PACK_DEPTH],
-                                info->pDepthAttachment, &info->renderArea,
-                                info->viewMask);
-   hk_render_pack_att_from_info(&p->att[HK_RENDER_PACK_STENCIL],
-                                info->pStencilAttachment, &info->renderArea,
-                                info->viewMask);
+                                   &info->renderArea, info->viewMask,
+                                   info->layerCount, VK_IMAGE_ASPECT_COLOR_BIT);
+   const struct vk_image *d_img =
+      (info->pDepthAttachment &&
+       info->pDepthAttachment->imageView != VK_NULL_HANDLE)
+         ? hk_image_view_from_handle(info->pDepthAttachment->imageView)
+              ->vk.image
+         : NULL;
+   const struct vk_image *s_img =
+      (info->pStencilAttachment &&
+       info->pStencilAttachment->imageView != VK_NULL_HANDLE)
+         ? hk_image_view_from_handle(info->pStencilAttachment->imageView)
+              ->vk.image
+         : NULL;
+   const bool same_ds = d_img && s_img && d_img == s_img;
+   hk_render_pack_att_from_info(
+      &p->att[HK_RENDER_PACK_DEPTH], info->pDepthAttachment, &info->renderArea,
+      info->viewMask, info->layerCount,
+      VK_IMAGE_ASPECT_DEPTH_BIT | (same_ds ? VK_IMAGE_ASPECT_STENCIL_BIT : 0));
+   hk_render_pack_att_from_info(
+      &p->att[HK_RENDER_PACK_STENCIL], info->pStencilAttachment,
+      &info->renderArea, info->viewMask, info->layerCount,
+      VK_IMAGE_ASPECT_STENCIL_BIT | (same_ds ? VK_IMAGE_ASPECT_DEPTH_BIT : 0));
    p->area = info->renderArea;
    p->layer_count = info->layerCount;
    p->view_mask = info->viewMask;

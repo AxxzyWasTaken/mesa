@@ -2030,6 +2030,16 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
+   uint16_t prefix_last_kind[HK_SYNC_NUM_SQ] = {0};
+   if (first && has_prefix && !last) {
+      list_for_each_entry(const struct hk_cs, it, &source->control_streams,
+                          node) {
+         if (it == item)
+            break;
+         if (it->sync.kind)
+            prefix_last_kind[hk_sync_sq(it)] = it->sync.kind;
+      }
+   }
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
                               item->sync.dep[sq].rpack_vdm_img_bloom);
@@ -2057,22 +2067,44 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          if (sq == HK_SYNC_VDM &&
              (req->cut == item || (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
-         if (!last && (carry & BITFIELD_BIT(k)))
-            hk_sync_dep_merge_prior(&cs->sync.dep[sq], req->prior,
-                                    req->rpack_vdm_img_bloom);
-         if (!last && (ta_carry & BITFIELD_BIT(k))) {
+         if (last)
+            continue;
+         uint16_t req_prior = req->prior;
+         uint64_t req_bloom = req->rpack_vdm_img_bloom;
+         if (first && has_prefix && req->cut) {
+            /* A trailing barrier on a multi-stream tail edge (for example an
+             * unrelated VkImageMemoryBarrier2 targeting a prefix pass's
+             * attachment) may set req->cut to `item` (or a prefix stream) with
+             * req->prior == 0. Preserve the wait against the prefix stream on
+             * `sq` for the packet (including shared 2-stream CBs with no
+             * intervening middle slice). */
+            uint16_t cut_kind = 0;
+            if (req->cut->sync.seq < item->sync.seq ||
+                (req->cut->sync.seq == item->sync.seq &&
+                 req->cut->sync.pre_seq < item->sync.pre_seq))
+               cut_kind = req->cut->sync.kind;
+            else
+               cut_kind = prefix_last_kind[sq];
+            if (cut_kind) {
+               req_prior |= cut_kind;
+               req_bloom = UINT64_MAX;
+            }
+         }
+         if (carry & BITFIELD_BIT(k))
+            hk_sync_dep_merge_prior(&cs->sync.dep[sq], req_prior, req_bloom);
+         if (ta_carry & BITFIELD_BIT(k)) {
             if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
                if (sq == HK_SYNC_VDM)
-                  cs->sync.dep_ta_img_prior |= req->prior;
+                  cs->sync.dep_ta_img_prior |= req_prior;
                else if (source->sync.cdm_img_bloom == UINT64_MAX ||
                         (source->sync.cdm_img_bloom & cs->sync.vtx_img_bloom))
-                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
-                                          req->rpack_vdm_img_bloom);
+                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req_prior,
+                                          req_bloom);
                else
-                  cs->sync.dep_ta_cdm_img_prior |= req->prior;
+                  cs->sync.dep_ta_cdm_img_prior |= req_prior;
             } else {
-               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
-                                       req->rpack_vdm_img_bloom);
+               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req_prior,
+                                       req_bloom);
             }
          }
       }
@@ -2299,8 +2331,30 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
          } else if (carry_in_slice_req && req->cut) {
             struct hk_cs *mapped =
                find_slice_copy(req->cut, first_orig, last_orig, cs_storage);
-            if (mapped)
+            if (mapped) {
                slice->sync.req[k][sq].cut = mapped;
+            } else if (req->cut->sync.seq > last_orig->sync.seq ||
+                       (req->cut->sync.seq == last_orig->sync.seq &&
+                        req->cut->sync.pre_seq > last_orig->sync.pre_seq)) {
+               /* A trailing barrier in `source` may have advanced req->cut to
+                * the tail render (strictly after this prefix/middle slice)
+                * while ordering earlier prefix work. Clamp to this slice's
+                * latest stream on `sq` so the packed packet following the
+                * slice still waits on the prefix slice; if a middle slice has
+                * no stream on `sq`, fall back to the already-packed head. */
+               if (slice->sync.last_any[sq]) {
+                  slice->sync.req[k][sq].cut = slice->sync.last_any[sq];
+               } else if (sq == HK_SYNC_VDM && head_vdm) {
+                  hk_sync_dep_merge_prior(&slice->sync.req[k][sq],
+                                          head_vdm->sync.kind, UINT64_MAX);
+               } else if (sq == HK_SYNC_CDM && head_pre) {
+                  hk_sync_dep_merge_prior(&slice->sync.req[k][sq],
+                                          head_pre->sync.kind, UINT64_MAX);
+               }
+            } else if (req->cut == head_vdm || req->cut == head_pre) {
+               hk_sync_dep_merge_prior(&slice->sync.req[k][sq],
+                                       req->cut->sync.kind, UINT64_MAX);
+            }
          }
       }
    }
@@ -2447,6 +2501,8 @@ hk_render_pack_note_undef_alias_image(struct util_dynarray *ranges,
    }
 }
 
+#define HK_RENDER_PACK_MAX_UNDEF_ALIAS_IMAGES 512u
+
 void
 hk_render_pack_note_undef_alias_image_ptr(struct util_dynarray *images,
                                           bool *overflow,
@@ -2461,20 +2517,30 @@ hk_render_pack_note_undef_alias_image_ptr(struct util_dynarray *images,
 
    const unsigned n =
       util_dynarray_num_elements(images, const struct vk_image *);
-   const struct vk_image *const *arr = images->data;
-   if (n > 0 && arr[n - 1] == image)
-      return;
-   for (unsigned i = 0; i < n; ++i) {
-      if (arr[i] == image)
-         return;
+   const struct vk_image **arr = images->data;
+   const uintptr_t key = (uintptr_t)image;
+   unsigned l = 0, h = n;
+   while (l < h) {
+      const unsigned m = l + (h - l) / 2;
+      if ((uintptr_t)arr[m] < key)
+         l = m + 1;
+      else
+         h = m;
    }
-   const struct vk_image **slot =
-      util_dynarray_grow(images, const struct vk_image *, 1);
-   if (!slot) {
+   if (l < n && arr[l] == image)
+      return;
+   if (n >= HK_RENDER_PACK_MAX_UNDEF_ALIAS_IMAGES) {
       *overflow = true;
       return;
    }
-   *slot = image;
+   if (!util_dynarray_grow(images, const struct vk_image *, 1)) {
+      *overflow = true;
+      return;
+   }
+   arr = images->data;
+   if (l < n)
+      memmove(&arr[l + 1], &arr[l], (n - l) * sizeof(*arr));
+   arr[l] = image;
 }
 
 static bool

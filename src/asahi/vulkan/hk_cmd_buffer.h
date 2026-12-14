@@ -6343,6 +6343,8 @@ void hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
 /* Submit-time render packing (hk_render_pack.h, hk_cmd_draw.c): a pipeline
  * barrier beside the command buffer's first or last render pass instance
  * (and its end), and the edges of a command buffer whose recording ends. */
+void hk_render_pack_begin(struct hk_cmd_buffer *cmd,
+                          const VkRenderingInfo *info);
 void hk_render_pack_note_barrier(struct hk_cmd_buffer *cmd,
                                  const VkDependencyInfo *info);
 void hk_render_pack_barrier_done(struct hk_cmd_buffer *cmd);

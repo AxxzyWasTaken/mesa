@@ -1363,6 +1363,205 @@ test_pass_merge_clear_only_vdm_integration(void)
    assert(cmd.render_pack.tail_why &&
           !strcmp(cmd.render_pack.tail_why, "later stream"));
 
+   /* 7. End-to-end Blocker 1 check via hk_CmdBeginRendering:
+    * Pass 0 (cs0, imgA) -> Pass 1 (cs1, imgB) -> unrelated ALIAS_BIT
+    * VkImageMemoryBarrier2 on imgA -> merged Pass 2 (imgB) must clamp
+    * dep[VDM].cut (FS) and dep_ta[VDM].cut (VS bloom) to cs0! */
+   {
+      list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      hk_sync_reset(&cmd);
+      hk_render_pack_reset(&cmd.render_pack);
+      cmd.current_cs.gfx = NULL;
+      cmd.state.deferred_clear_count = 0;
+
+      hk_sync_begin_rendering(&cmd, false);
+      struct hk_cs *cs0 = record_render(&cmd);
+      cs0->sync.att_bloom = hk_image_att_bloom(&unrelated_img.vk);
+      hk_sync_end_rendering(&cmd, false);
+
+      hk_sync_begin_rendering(&cmd, false);
+      struct hk_cs *cs1 = record_render(&cmd);
+      cs1->sync.att_bloom = hk_image_att_bloom(&att_img.vk);
+      cs1->stats.cmds = 0;
+      cs1->cr.width = 3216;
+      cs1->cr.height = 2080;
+      cs1->cr.process_empty_tiles = true;
+      cs1->tib.nr_samples = 1;
+      hk_sync_end_rendering(&cmd, false);
+      assert(cs1->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+      cmd.state.gfx.descriptors.buffer_active = 1;
+      cmd.state.deferred_clear_count = 1;
+      cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+         .image = &att_img,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+         .vdm_cs = cs1,
+      };
+      cmd.pass_merge = (struct hk_pass_merge_candidate){
+         .valid = true,
+         .cs = cs1,
+         .resume_current = cs1->current,
+         .after_current = cs1->current,
+         .end = cs1->end,
+         .next_seq = cmd.sync.next_seq,
+         .sync_epoch = cmd.sync.epoch,
+         .render = {
+            .area = {.offset = {0, 0}, .extent = {3216, 2080}},
+            .layer_count = 1,
+            .color_att_count = 1,
+            .tilebuffer = {.nr_samples = 1},
+            .cr = {.width = 3216, .height = 2080, .whole_attachments = true},
+            .zls_precise = true,
+            .color_att[0] = {
+               .iview = &att_view,
+               .layout = VK_IMAGE_LAYOUT_GENERAL,
+               .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+               .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+         },
+      };
+
+      VkImageMemoryBarrier2 bar_a = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&unrelated_img),
+      };
+      VkDependencyInfo dep_a = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_a,
+      };
+      hk_sync_pipeline_barrier_info(&cmd, &dep_a, true);
+      hk_m5_pass_merge_barrier(&cmd, &dep_a);
+      cmd.pass_merge.sync_epoch = cmd.sync.epoch;
+      assert(cmd.pass_merge.valid && cmd.pass_merge.ordered &&
+             !cmd.pass_merge.att_available);
+      assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
+             cs1);
+      assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM].cut ==
+             cs1);
+
+      cmd.render_pack.head_open = false;
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(&cmd), &next_rp);
+      assert(cmd.current_cs.gfx == cs1);
+      assert(cs1->sync.dep[HK_SYNC_VDM].cut == cs0);
+      hk_sync_vertex_images_bloom(&cmd, cs1,
+                                  hk_image_att_bloom(&unrelated_img.vk));
+      assert(cs1->sync.dep_ta[HK_SYNC_VDM].cut == cs0);
+      cmd.sync.in_pass = false;
+      cmd.current_cs.gfx = NULL;
+      cmd.state.gfx.descriptors.buffer_active = 0;
+   }
+
+   /* 8. hk_render_pack_att_whole_level() tightening via hk_render_pack_begin():
+    * mip_levels > 1, partial array_layers, and single-aspect D32S8 must set
+    * whole_attachment = false, while full single-mip/all-layers and paired
+    * D32S8 depth+stencil set whole_attachment = true. */
+   {
+      struct hk_image mip_img = make_clear_test_image(
+         &local_mem, 0x40000000, 0x100000, 512, 512,
+         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_CREATE_ALIAS_BIT, 2, 1);
+      struct hk_image_view mip_view = make_clear_test_view(
+         &mip_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+      struct hk_image arr_img = make_clear_test_image(
+         &local_mem, 0x41000000, 0x100000, 512, 512,
+         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_CREATE_ALIAS_BIT, 1, 2);
+      struct hk_image_view arr_view = make_clear_test_view(
+         &arr_img, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+      arr_view.vk.layer_count = 2;
+
+      struct hk_image ds_img = make_clear_test_image(
+         &local_mem, 0x42000000, 0x100000, 512, 512,
+         VK_FORMAT_D32_SFLOAT_S8_UINT,
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+         VK_IMAGE_CREATE_ALIAS_BIT, 1, 1);
+      struct hk_image_view ds_view = make_clear_test_view(
+         &ds_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT_S8_UINT,
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0);
+
+      VkRenderingAttachmentInfo col = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&mip_view),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.offset = {0, 0}, .extent = {512, 512}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &col,
+      };
+      list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      hk_sync_reset(&cmd);
+      hk_render_pack_reset(&cmd.render_pack);
+      cmd.render_pack.head_open = true;
+      hk_render_pack_begin(&cmd, &rp);
+      assert(cmd.render_pack.head);
+      assert(!cmd.render_pack.head_pass.att[0].whole_attachment);
+
+      col.imageView = hk_image_view_to_handle(&arr_view);
+      hk_render_pack_reset(&cmd.render_pack);
+      cmd.render_pack.head_open = true;
+      hk_render_pack_begin(&cmd, &rp);
+      assert(cmd.render_pack.head);
+      assert(!cmd.render_pack.head_pass.att[0].whole_attachment);
+
+      rp.layerCount = 2;
+      hk_render_pack_reset(&cmd.render_pack);
+      cmd.render_pack.head_open = true;
+      hk_render_pack_begin(&cmd, &rp);
+      assert(cmd.render_pack.head);
+      assert(cmd.render_pack.head_pass.att[0].whole_attachment);
+
+      VkRenderingAttachmentInfo d_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&ds_view),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      rp.layerCount = 1;
+      rp.colorAttachmentCount = 0;
+      rp.pColorAttachments = NULL;
+      rp.pDepthAttachment = &d_att;
+      rp.pStencilAttachment = NULL;
+      hk_render_pack_reset(&cmd.render_pack);
+      cmd.render_pack.head_open = true;
+      hk_render_pack_begin(&cmd, &rp);
+      assert(cmd.render_pack.head);
+      assert(!cmd.render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].whole_attachment);
+
+      rp.pStencilAttachment = &d_att;
+      hk_render_pack_reset(&cmd.render_pack);
+      cmd.render_pack.head_open = true;
+      hk_render_pack_begin(&cmd, &rp);
+      assert(cmd.render_pack.head);
+      assert(cmd.render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].whole_attachment);
+      assert(cmd.render_pack.head_pass.att[HK_RENDER_PACK_STENCIL].whole_attachment);
+   }
+
    if (cmd.m5_pushed_images)
       _mesa_set_destroy(cmd.m5_pushed_images, NULL);
    list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
