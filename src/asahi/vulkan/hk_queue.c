@@ -13974,12 +13974,16 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                   const struct hk_sync_dep *req = &source->sync.req[k][sq];
                   carried_req[k][sq] |= req->prior;
-                  if (m == 0 && run->first_after_head && req->cut &&
-                      (req->cut == shared_head_vdm ||
-                       req->cut == shared_head_pre)) {
-                     carried_req[k][sq] |= req->cut->sync.kind;
-                     hk_sync_dep_merge_prior(&p->cmd.sync.req[k][sq],
-                                             req->cut->sync.kind, UINT64_MAX);
+                  if (m == 0 && run->first_after_head && req->cut) {
+                     if (req->cut == shared_head_vdm ||
+                         req->cut == shared_head_pre) {
+                        carried_req[k][sq] |= req->cut->sync.kind;
+                        hk_sync_dep_merge_prior(&p->cmd.sync.req[k][sq],
+                                                req->cut->sync.kind, UINT64_MAX);
+                     } else if (sq == HK_SYNC_VDM && shared_head_vdm &&
+                                req->cut == item) {
+                        carried_req[k][sq] |= shared_head_vdm->sync.kind;
+                     }
                   }
                }
             }

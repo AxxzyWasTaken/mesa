@@ -523,6 +523,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
    util_dynarray_fini(&cmd->render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd->render_pack_undef_alias_images);
    util_dynarray_fini(&cmd->oq_ends);
    hk_release_oq_segments(cmd);
    util_dynarray_fini(&cmd->oq_segments);
@@ -564,6 +565,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
    list_inithead(&cmd->alias_link);
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
@@ -829,6 +831,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->suspended_pass.valid = false;
    hk_render_pack_reset(&cmd->render_pack);
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
+   util_dynarray_clear(&cmd->render_pack_undef_alias_images);
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
 }
@@ -1419,6 +1422,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->render_pack.head_open = true;
    cmd->render_pack.head_epoch = cmd->sync.epoch;
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
+   util_dynarray_clear(&cmd->render_pack_undef_alias_images);
 
    return VK_SUCCESS;
 }
@@ -9516,11 +9520,14 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    const bool m5_ms_clear = (agx_chip_hal300_path(dev->dev.chip) ||
                              agx_chip_native_or_m5(dev->dev.chip)) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
+   const bool continued_empty =
+      cs->m5_continued_pass && hk_pass_merge_unified_ext_enabled();
    if ((cs->cr.process_empty_tiles && output_only_through_eot) ||
        (native_eot &&
-        (continuation || (cs->cr.process_empty_tiles &&
-                          (m5_ms_clear ||
-                           !agx_get_precompiled(&dev->bg_eot, LIBAGX_FILL_UINT4)))))) {
+        (continuation || continued_empty ||
+         (cs->cr.process_empty_tiles &&
+          (m5_ms_clear ||
+           !agx_get_precompiled(&dev->bg_eot, LIBAGX_FILL_UINT4)))))) {
       hk_init_empty_vdm_render_state(cs);
       return false;
    }

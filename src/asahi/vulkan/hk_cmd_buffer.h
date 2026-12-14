@@ -2587,6 +2587,12 @@ struct hk_cs {
     * (hk_m5_attachments_exclude_descriptors()). */
    bool m5_layout_proof;
 
+   /* Whether descriptor set/buffer binds or attachment push descriptors while
+    * this ordered continuation is open must split the stream (true when
+    * attachment writes were made available by a barrier, or conservatively
+    * when HK_PASS_MERGE_UNIFIED_EXT=0). */
+   bool m5_ordered_needs_att_split;
+
    /* A draw recorded into this stream could break the memory equivalence of
     * an ordered continuation (hk_m5_ordered_draw_hazard()): transform
     * feedback, conditional rendering, software or mesh stages, or adjacency.
@@ -4172,10 +4178,12 @@ struct hk_cmd_buffer {
     * (hk_render_pack.h). */
    struct hk_render_pack_edges render_pack;
    /* Exact sorted, coalesced GPU VA intervals (`struct hk_render_pack_va_range`)
-    * of ALIAS_BIT images transitioned from UNDEFINED before the command
-    * buffer's first render pass. Kept outside `render_pack` so
-    * hk_render_pack_reset() never zeroes its owned dynarray buffer. */
+    * and unique image pointers (`const struct vk_image *`) of ALIAS_BIT images
+    * transitioned from UNDEFINED before the command buffer's first render pass.
+    * Kept outside `render_pack` so hk_render_pack_reset() never zeroes their
+    * owned dynarray buffers. */
    struct util_dynarray render_pack_undef_alias_va;
+   struct util_dynarray render_pack_undef_alias_images;
 
    /* Per-recording compute group-count cache (384 B) lives outside `state` so
     * empty and graphics-only command buffer resets skip zeroing it. */
@@ -5301,6 +5309,21 @@ hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                         VkRenderingAttachmentInfo *color,
                         VkRenderingAttachmentInfo *depth,
                         VkRenderingAttachmentInfo *stencil);
+
+/* Whether every pending deferred clear in `cmd` is already embodied by the
+ * kept clear-only VDM stream `cs` (and at least one entry is pending). */
+static inline bool
+hk_deferred_clears_owned_by_vdm(const struct hk_cmd_buffer *cmd,
+                                const struct hk_cs *cs)
+{
+   if (!cmd || !cs || !cmd->state.deferred_clear_count)
+      return false;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      if (cmd->state.deferred_clear[i].vdm_cs != cs)
+         return false;
+   }
+   return true;
+}
 
 void hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd,
@@ -6488,6 +6511,8 @@ void hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
 /* Submit-time render packing (hk_render_pack.h, hk_cmd_draw.c): a pipeline
  * barrier beside the command buffer's first or last render pass instance
  * (and its end), and the edges of a command buffer whose recording ends. */
+void hk_render_pack_begin(struct hk_cmd_buffer *cmd,
+                          const VkRenderingInfo *info);
 void hk_render_pack_note_barrier(struct hk_cmd_buffer *cmd,
                                  const VkDependencyInfo *info);
 void hk_render_pack_barrier_done(struct hk_cmd_buffer *cmd);
@@ -6508,7 +6533,7 @@ static inline void
 hk_m5_pass_merge_note_set_bind(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
-   if (unlikely(cs && cs->m5_ordered && !cs->m5_layout_proof))
+   if (unlikely(cs && cs->m5_ordered_needs_att_split && !cs->m5_layout_proof))
       cmd->state.m5_ordered_split = true;
 }
 
