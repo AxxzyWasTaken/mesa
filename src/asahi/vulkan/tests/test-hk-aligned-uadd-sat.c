@@ -2873,6 +2873,70 @@ test_version_dynamic_buffer_clusters_fragment(void)
    }
 }
 
+static void
+test_ubo_granule_64_uniform_windows(void)
+{
+   /* Constant-offset UBO loads tagged with ACCESS_UBO_GRANULE_64_AGX collapse
+    * their per-word bounds_agx immediates to the 64-byte granule end (G + 1),
+    * while unmarked load_global_constant_bounded loads keep exact offset + 4. */
+   for (unsigned tagged = 0; tagged < 2; tagged++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         tagged ? "ubo64_windows_tagged" : "ubo64_windows_unmarked");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *size = nir_load_preamble(&b, 1, 32, .base = 4);
+      const enum gl_access_qualifier acc =
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+         (tagged ? ACCESS_UBO_GRANULE_64_AGX : 0);
+
+      /* Offsets 56, 60 (granule 0) and 64, 68 (granule 64). */
+      const uint32_t offs[4] = {56, 60, 64, 68};
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 4; i++) {
+         nir_def *v = nir_load_global_constant_bounded(
+            &b, 1, 32, base, nir_imm_int(&b, offs[i]), size,
+            .align_mul = 4, .access = acc);
+         sum = nir_iadd(&b, sum, v);
+      }
+      store_at(&b, 0x200000000ull, sum);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "ubo64_windows");
+
+      uint32_t ends[4] = {0};
+      unsigned n_ends = 0;
+      unsigned tagged_loads = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global_constant &&
+                   (nir_intrinsic_access(intr) & ACCESS_UBO_GRANULE_64_AGX))
+                  tagged_loads++;
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_bounds_agx) {
+                  CHECK(n_ends < 4);
+                  CHECK(nir_src_is_const(alu->src[1].src));
+                  ends[n_ends++] = nir_alu_src_as_uint(alu->src[1]);
+               }
+            }
+         }
+      }
+      CHECK(n_ends == 4);
+      if (tagged) {
+         CHECK(tagged_loads == 2);
+         CHECK(ends[0] == 1 && ends[1] == 1 && ends[2] == 65 && ends[3] == 65);
+      } else {
+         CHECK(tagged_loads == 0);
+         CHECK(ends[0] == 60 && ends[1] == 64 && ends[2] == 68 && ends[3] == 72);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -2904,6 +2968,7 @@ main(void)
    test_version_dynamic_buffer_clusters_compute();
    test_merge_32bit_one_hole_gap_bridging();
    test_version_dynamic_buffer_clusters_fragment();
+   test_ubo_granule_64_uniform_windows();
    glsl_type_singleton_decref();
    return 0;
 }

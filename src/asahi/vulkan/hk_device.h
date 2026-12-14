@@ -180,6 +180,19 @@ struct hk_device {
     * HK_SYNC_GFX_MEM. */
    uint32_t buffer_alias_mem_gen;
 
+   /* Protects per-memory live image and buffer VA interval lists
+    * (hk_device_memory::image_va_binds and buffer_va_binds) across
+    * hk_BindImageMemory2(), hk_DestroyImage(), hk_BindBufferMemory2(),
+    * hk_DestroyBuffer(), sparse binds, and hk_FreeMemory(). */
+   simple_mtx_t image_va_binds_lock;
+   /* Monotonic atomic counter incremented whenever a tracked image transitions
+    * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
+    * on a memory with tracked images) or a tracked ALIAS_BIT image is destroyed
+    * or unlinked on memory free. Checked at submit time so CBs that relied on
+    * exact ALIAS_BIT image blooms conservatively degrade to UINT64_MAX on late
+    * aliasing. */
+   uint64_t image_va_alias_gen;
+
    /* Atomic 0->1 sticky flag set once the device creates any linear shader
     * image (VK_IMAGE_TILING_LINEAR or DRM_FORMAT_MOD_LINEAR with SAMPLED or
     * STORAGE usage). While 0, optimal 1D/2D/3D/Cube texture reads cannot
@@ -254,6 +267,12 @@ struct hk_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Escape hatch HK_LATE_DESC_LAZY_TWINS=0: keep eager border/minLod
+    * emulation on layouts with late-updated sampled descriptors. */
+   bool disable_late_desc_lazy_twins;
+   /* Serializes submit-time lazy-twin patching of recorded command buffers
+    * without holding host_alias.patch_lock during shader compilation. */
+   simple_mtx_t lazy_twin_patch_lock;
    /* Exact per-page sparse-buffer VA-alias tracker for single-VA binding-only
     * sparse buffers on soft-fault VA-tagged chips. */
    struct hk_sparse_alias sparse_alias;
@@ -880,6 +899,9 @@ hk_device_va_alias_put(struct hk_device *dev)
 void hk_submit_patch_alias_sites(struct hk_device *dev,
                                  struct vk_command_buffer *const *cmds,
                                  unsigned count);
+VkResult hk_submit_patch_lazy_twin_sites(struct hk_device *dev,
+                                         struct vk_command_buffer *const *cmds,
+                                         unsigned count, bool force_full);
 void hk_submit_patch_linear_image_sites(struct hk_device *dev,
                                         struct vk_command_buffer *const *cmds,
                                         unsigned count);

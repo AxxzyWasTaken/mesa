@@ -852,6 +852,19 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    if (cs->anatomy_republish)
       HK_FA_APPEND(" st=r%u:v%u:n%u:p%u", cs->anatomy_republish,
                    cs->anatomy_vdm, cs->anatomy_vdm_new, cs->anatomy_ppp);
+   if (cs->anatomy_ridx[HK_ROBUST_IDX_REASON_U8] |
+       cs->anatomy_ridx[HK_ROBUST_IDX_REASON_RANGE_GT_4G] |
+       cs->anatomy_ridx[HK_ROBUST_IDX_REASON_ADDR_UNALIGNED] |
+       cs->anatomy_ridx[HK_ROBUST_IDX_REASON_RANGE_UNALIGNED] |
+       cs->anatomy_ridx[HK_ROBUST_IDX_REASON_DIRECT_OVERREAD] |
+       cs->anatomy_ridx[HK_ROBUST_IDX_REASON_VA_LIMIT])
+      HK_FA_APPEND(" ridx=u8:%u:gt4g:%u:ua:%u:ur:%u:dir:%u:va:%u",
+                   cs->anatomy_ridx[HK_ROBUST_IDX_REASON_U8],
+                   cs->anatomy_ridx[HK_ROBUST_IDX_REASON_RANGE_GT_4G],
+                   cs->anatomy_ridx[HK_ROBUST_IDX_REASON_ADDR_UNALIGNED],
+                   cs->anatomy_ridx[HK_ROBUST_IDX_REASON_RANGE_UNALIGNED],
+                   cs->anatomy_ridx[HK_ROBUST_IDX_REASON_DIRECT_OVERREAD],
+                   cs->anatomy_ridx[HK_ROBUST_IDX_REASON_VA_LIMIT]);
    if (cs->anatomy_pass[0] | cs->anatomy_pass[1] | cs->anatomy_pass[2] |
        cs->anatomy_pass[3])
       HK_FA_APPEND(" pt=o%u:t%u:p%u:tp%u:nm%u:zw%u:lz%u", cs->anatomy_pass[0],

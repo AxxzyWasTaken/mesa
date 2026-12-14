@@ -1365,6 +1365,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_raw_access_chains', executable('hk_raw_access_chains_test',
+    files('tests/test-hk-raw-access-chains.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps, idep_vtn], link_with : [libhk, libasahi_lib, libasahi_compiler],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_aligned_uadd_sat', executable('hk_aligned_uadd_sat_test',
     files('tests/test-hk-aligned-uadd-sat.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -1442,6 +1448,14 @@ if with_tests
       '-Wl,--wrap=ioctl']), suite : ['asahi'])
   test('hk_m5_lazy_sparse_bda', executable('hk_m5_lazy_sparse_bda_test',
     files('tests/test-hk-m5-lazy-sparse-bda.c'), hk_bvh_spv,
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_late_desc_lazy_twin_patch', executable('hk_late_desc_lazy_twin_patch_test',
+    files('tests/test-hk-late-desc-lazy-twin-patch.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -1633,6 +1647,12 @@ if with_tests and ld_args_gc_sections.length() > 0
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_index_robustness', executable('hk_index_robustness_test',
     files('tests/test-hk-index-robustness.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_submit_fastpath', executable('hk_submit_fastpath_test',
+    files('tests/test-hk-submit-fastpath.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],

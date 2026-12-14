@@ -218,6 +218,24 @@ struct hk_queue {
        * to 0 once observed complete. While live, host-CPU query copy stays on
        * the GPU so a conflicting submit cannot block a host vkSetEvent(). */
       uint64_t last_event_point;
+
+      /* Latest timeline point of a submission containing a host-signaled
+       * VkEvent wait (alias_host_wait), cleared atomically to 0 once observed
+       * complete. While live, subsequent CBs submitted on any device queue
+       * eagerly patch their late-descriptor lazy-twin sites to full emulation
+       * because the host may create a custom-border sampler or minLod > base
+       * image view before calling vkSetEvent(). */
+      uint64_t pending_host_wait_point;
+
+      /* Latest timeline / empty-wait points of a submission carrying an
+       * unsignalled timeline/external wait (not proven pure device-internal
+       * GPU work), cleared atomically to 0 once observed complete. While live,
+       * subsequent CBs submitted on any device queue eagerly patch their
+       * late-descriptor lazy-twin sites to full emulation because the host may
+       * create a custom-border sampler or minLod > base image view and update
+       * late descriptors before signalling the semaphore. */
+      uint64_t pending_external_wait_point;
+      uint64_t pending_empty_external_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */
@@ -642,6 +660,13 @@ void hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns);
 struct vk_command_buffer *
 hk_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit);
 
+uint32_t hk_submit_aggregate_flags(const struct vk_queue_submit *submit,
+                                   struct vk_command_buffer **errored_out);
+
+void hk_submit_mark_skipped_timeline_waits(const struct vk_sync_wait *waits,
+                                           uint32_t wait_count,
+                                           bool *skip_out);
+
 VkResult hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                             struct vk_queue_submit *submission);
 
@@ -659,6 +684,17 @@ unsigned hk_host_qreset_select_streams(struct hk_cmd_buffer *const *cmds,
 
 bool hk_queue_has_pending_external_wait(struct hk_device *dev,
                                         struct hk_queue *queue);
+bool hk_queue_has_pending_host_wait(struct hk_device *dev,
+                                    struct hk_queue *queue);
+bool hk_device_has_pending_external_wait(struct hk_device *dev,
+                                         struct hk_queue *queue);
+bool hk_submit_has_external_wait(struct hk_device *dev,
+                                 const struct vk_queue_submit *submit);
+bool hk_submit_forces_full_lazy_twins(struct hk_device *dev,
+                                      struct hk_queue *queue,
+                                      const struct vk_queue_submit *submit,
+                                      bool *submit_has_host_wait_out,
+                                      bool *submit_has_external_wait_out);
 bool hk_queue_has_pending_external_wait_for_qreset(struct hk_device *dev,
                                                    struct hk_queue *queue);
 bool hk_queue_track_external_waits(struct hk_device *dev,

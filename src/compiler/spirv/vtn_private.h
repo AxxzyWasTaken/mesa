@@ -835,6 +835,16 @@ vtn_value_to_pointer(struct vtn_builder *b, struct vtn_value *value)
    return value->pointer;
 }
 
+static inline enum gl_access_qualifier
+vtn_merge_pointer_access(enum gl_access_qualifier a,
+                         enum gl_access_qualifier b)
+{
+   enum gl_access_qualifier access = a | b;
+   if (access & ACCESS_ROBUST_PER_COMPONENT)
+      access &= ~ACCESS_ROBUST_PER_ELEMENT;
+   return access;
+}
+
 static inline struct vtn_pointer *
 vtn_pointer(struct vtn_builder *b, uint32_t value_id)
 {
