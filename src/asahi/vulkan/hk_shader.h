@@ -230,6 +230,14 @@ struct hk_shader_info {
     * dep_ta (hk_sync.h). */
    bool reads_external_memory;
 
+   /* The shader may read a uniform buffer (VK_ACCESS_2_UNIFORM_READ_BIT),
+    * including preamble-promoted UBO loads and inline uniform blocks. False
+    * only when positively proven before hk_lower_nir_ex() that the shader
+    * reads no UBO (push constants, VBOs, and sysvals do not require
+    * UNIFORM_READ_BIT). Used on G17P and M5 to gate HK_SYNC_GFX_VTX_UBO on
+    * dep_ta (hk_sync.h). */
+   bool reads_ubo;
+
    /* The shader samples, loads, stores or queries texel contents of an image
     * (any non-buffer texture instruction or image access, bindless included).
     * On G17P a render whose pre-rasterization shaders read no image does not
@@ -845,6 +853,7 @@ bool hk_fs_sample_variant_ready(const struct hk_api_shader *obj, unsigned idx);
 void hk_shader_binary_cache_finish(struct hk_device *dev);
 bool hk_shader_ensure_link_ht_locked(struct hk_shader *shader);
 bool hk_shader_reads_external_memory(nir_shader *nir);
+bool hk_shader_reads_ubo(nir_shader *nir);
 
 static inline unsigned
 hk_api_num_variants(const struct hk_api_shader *obj)

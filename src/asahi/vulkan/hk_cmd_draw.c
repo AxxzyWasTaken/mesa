@@ -579,15 +579,17 @@ hk_build_g17p_mixed_bg_eot(struct hk_cmd_buffer *cmd,
          if (framebuffer_key->op[rt] != order[i])
             continue;
 
-         struct hk_image_view *view = render->color_att[rt].iview;
          if (count == ARRAY_SIZE(views) || rt >= info->colorAttachmentCount ||
-             !view ||
-             view->vk.image->samples != MAX2(key.tib.nr_samples, 1) ||
+             rt >= render->color_att_count ||
+             !render->color_att[rt].iview ||
+             render->color_att[rt].iview->vk.image->samples !=
+                MAX2(key.tib.nr_samples, 1) ||
              info->pColorAttachments[rt].imageView == VK_NULL_HANDLE) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FORMAT_NOT_SUPPORTED);
             return (struct hk_bg_eot){0};
          }
+         struct hk_image_view *view = render->color_att[rt].iview;
 
          key.tib.logical_format[count] = framebuffer_key->tib.logical_format[rt];
          key.tib._offset_B[count] = framebuffer_key->tib._offset_B[rt];
@@ -2828,7 +2830,8 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    bool resolving = false;
    struct agx_bg_eot_key tile_key = *key;
    struct agx_bg_eot_shader *shader = NULL;
-   if (!hk_m5_mrt_tile_layout(render, &tile_key.tib))
+   if (!hk_m5_mrt_tile_layout(render, &tile_key.tib) ||
+       count != render->color_att_count || !hk_m5_mrt_layout_supported(render))
       goto unsupported;
    for (unsigned rt = 0; rt < count; ++rt) {
       if (!render->tilebuffer.spilled[rt]) continue;
@@ -2854,8 +2857,6 @@ hk_build_m5_mrt_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
        * Keep all attachments together on the shared shader resolve path. */
       resolving &= !shader_resolve && !agx_tilebuffer_spills(&render->tilebuffer);
    }
-   if (count != render->color_att_count || !hk_m5_mrt_layout_supported(render))
-      goto unsupported;
    for (unsigned rt = 0; rt < count; ++rt) {
       const VkRenderingAttachmentInfo *att = &info->pColorAttachments[rt];
       if (!render->color_att[rt].iview) {
@@ -3392,6 +3393,9 @@ hk_build_agx2_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    unsigned nr_tex = 0;
 
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
+      if (key->op[rt] == AGX_BG_EOT_NONE)
+         continue;
+      assert(rt < render->color_att_count);
       const VkRenderingAttachmentInfo *att_info = &info->pColorAttachments[rt];
       struct hk_image_view *iview = render->color_att[rt].iview;
 
@@ -5035,13 +5039,15 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd, const char *what,
     * attachment, or an ownership transfer, changes what the continued
     * instance would load. */
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   const bool orig_transition = transition;
+   const bool external_image =
+      image &&
+      hk_image_va_unknown_or_external(container_of(image, struct hk_image, vk));
    const bool unrelated_image =
       image && hk_pass_merge_layout_proof_supported(chip) &&
       !hk_m5_image_is_attachment(&m->render, image) &&
       !hk_m5_image_aliases_attachment(&m->render, image);
-   const bool unrelated_local_image =
-      unrelated_image &&
-      !hk_image_va_unknown_or_external(container_of(image, struct hk_image, vk));
+   const bool unrelated_local_image = unrelated_image && !external_image;
    if (transition && unrelated_image)
       transition = false;
    if (m->render.tilebuffer.nr_samples > 1 && transition) {
@@ -5053,10 +5059,11 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd, const char *what,
 
    if (hk_m5_pass_merge_non_local_src(src, dst))
       m->non_local_src = true;
-   if (hk_pass_merge_image_barrier_makes_att_available(
-          src, src_access, unrelated_local_image,
-          hk_pass_merge_unified_ext_enabled()))
-      m->att_available = true;
+   hk_pass_merge_note_att_avail_chain(
+      &m->att_available, &m->att_local_avail_stages, &m->chain, src, src_access,
+      dst, dst_access, buffer, orig_transition, unrelated_local_image,
+      external_image, hk_pass_merge_unified_ext_enabled(),
+      hk_pass_merge_local_att_enabled());
 
    switch (hk_m5_pass_merge_dependency(src, dst, dst_access, buffer,
                                        transition)) {
@@ -5499,7 +5506,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
     * bookkeeping changed except through hk_m5_pass_merge_barrier(). */
    const bool deferred_ok =
       !cmd->state.deferred_clear_count ||
-      (allow_owned_deferred_clear && hk_deferred_clears_owned_by_vdm(cmd, cs));
+      (allow_owned_deferred_clear &&
+       hk_deferred_clears_owned_by_vdm_unexposed(cmd, cs));
    if (cmd->in_meta || !deferred_ok ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx ||
@@ -5646,6 +5654,8 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
    cs->m5_ordered = ordered;
    cs->m5_non_local_src = non_local_src;
    cs->m5_att_available = att_available;
+   cs->m5_att_local_avail_stages |= m->att_local_avail_stages;
+   hk_pass_merge_chain_append(&cs->m5_chain, &m->chain);
    cs->m5_layout_proof = layout_proof;
    cs->m5_ordered_needs_att_split =
       ordered && (att_available || !hk_pass_merge_unified_ext_enabled());
@@ -5823,7 +5833,7 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
          const struct vk_image *image = res_iview->vk.image;
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
-         render->att_bloom |= hk_image_att_bloom(image);
+         render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
          if (hk_img->swapchain_memory)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
@@ -6212,15 +6222,49 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
    uint8_t dep = HK_M5_MERGE_DEP_LOCAL;
 
    const bool unified_ext = hk_pass_merge_unified_ext_enabled();
+   const bool local_att = hk_pass_merge_local_att_enabled();
 
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
       *non_local_src |=
          hk_m5_pass_merge_non_local_src(b->srcStageMask, b->dstStageMask);
-      if (hk_m5_barrier_makes_att_visible(b->srcStageMask, b->srcAccessMask)) {
-         *att_available = true;
-         if (!pass && e)
-            e->head_att_avail_global = true;
+      if (pass) {
+         hk_pass_merge_note_att_avail_chain(
+            att_available, &e->tail_att_local_avail_stages, &e->tail_chain,
+            b->srcStageMask, b->srcAccessMask, b->dstStageMask,
+            b->dstAccessMask, false, false, false, false, unified_ext,
+            local_att);
+      } else {
+         const bool local_only =
+            local_att &&
+            hk_pass_merge_barrier_is_att_local_only(b->dstStageMask,
+                                                    b->dstAccessMask, false,
+                                                    false);
+         if (e) {
+            hk_render_pack_head_chain_add(e, b->srcStageMask, b->dstStageMask,
+                                          NULL, !local_only);
+         }
+         if (e && e->head_att_local_avail_stages &&
+             (e->head_att_local_avail_stages & b->srcStageMask) != 0) {
+            if (!local_only) {
+               *att_available = true;
+               e->head_att_avail_global = true;
+            } else {
+               e->head_att_local_avail_stages |=
+                  hk_pass_merge_stage_after_mask(b->dstStageMask);
+            }
+         }
+         if (hk_m5_barrier_makes_att_visible(b->srcStageMask,
+                                             b->srcAccessMask)) {
+            if (local_only && e) {
+               e->head_att_local_avail_stages |=
+                  hk_pass_merge_stage_after_mask(b->dstStageMask);
+            } else {
+               *att_available = true;
+               if (e)
+                  e->head_att_avail_global = true;
+            }
+         }
       }
       const uint8_t d = hk_m5_pass_merge_dependency(b->srcStageMask,
                                                     b->dstStageMask,
@@ -6233,10 +6277,28 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
       const bool transfer = b->srcQueueFamilyIndex != b->dstQueueFamilyIndex;
       *non_local_src |=
          hk_m5_pass_merge_non_local_src(b->srcStageMask, b->dstStageMask);
-      if (hk_m5_barrier_makes_att_visible(b->srcStageMask, b->srcAccessMask)) {
-         *att_available = true;
-         if (!pass && e)
+      if (pass) {
+         hk_pass_merge_note_att_avail_chain(
+            att_available, &e->tail_att_local_avail_stages, &e->tail_chain,
+            b->srcStageMask, b->srcAccessMask, b->dstStageMask,
+            b->dstAccessMask, true, transfer, false, false, unified_ext,
+            local_att);
+      } else {
+         if (e) {
+            hk_render_pack_head_chain_add(e, b->srcStageMask, b->dstStageMask,
+                                          NULL, true);
+         }
+         if (e && e->head_att_local_avail_stages &&
+             (e->head_att_local_avail_stages & b->srcStageMask) != 0) {
+            *att_available = true;
             e->head_att_avail_global = true;
+         }
+         if (hk_m5_barrier_makes_att_visible(b->srcStageMask,
+                                             b->srcAccessMask)) {
+            *att_available = true;
+            if (e)
+               e->head_att_avail_global = true;
+         }
       }
       const uint8_t d = hk_m5_pass_merge_dependency(b->srcStageMask,
                                                     b->dstStageMask,
@@ -6258,25 +6320,50 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
          transition && !transfer && hk_pass_merge_layout_proof_supported(chip) &&
          !(image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
          (!undef_alias || !pass || !hk_render_pack_aliases_va(pass, image));
+      const bool external_img =
+         hk_image_va_unknown_or_external(container_of(image, struct hk_image, vk));
       const bool local_img =
-         !transfer && hk_pass_merge_layout_proof_supported(chip) &&
-         !hk_image_va_unknown_or_external(container_of(image, struct hk_image, vk));
+         !transfer && hk_pass_merge_layout_proof_supported(chip) && !external_img;
       *non_local_src |=
          hk_m5_pass_merge_non_local_src(b->srcStageMask, b->dstStageMask);
       if (pass) {
          const bool unrelated_local_image =
             local_img && !hk_render_pack_names_or_aliases(pass, image);
-         if (hk_pass_merge_image_barrier_makes_att_available(
-                b->srcStageMask, b->srcAccessMask, unrelated_local_image,
-                unified_ext))
-            *att_available = true;
-      } else if (hk_m5_barrier_makes_att_visible(b->srcStageMask,
-                                                 b->srcAccessMask)) {
-         *att_available = true;
+         hk_pass_merge_note_att_avail_chain(
+            att_available, &e->tail_att_local_avail_stages, &e->tail_chain,
+            b->srcStageMask, b->srcAccessMask, b->dstStageMask,
+            b->dstAccessMask, false, transition, unrelated_local_image,
+            external_img, unified_ext, local_att);
+      } else {
+         const bool local_only =
+            local_att && !external_img &&
+            hk_pass_merge_barrier_is_att_local_only(b->dstStageMask,
+                                                    b->dstAccessMask, false,
+                                                    transition);
          if (e) {
-            if (!unified_ext || !local_img) {
+            if (local_only) {
+               hk_render_pack_head_chain_add(e, b->srcStageMask,
+                                             b->dstStageMask, NULL, false);
+            } else if (!unified_ext || !local_img) {
+               hk_render_pack_head_chain_add(e, b->srcStageMask,
+                                             b->dstStageMask, NULL, true);
+            } else {
+               hk_render_pack_head_chain_add(e, b->srcStageMask,
+                                             b->dstStageMask, image, true);
+            }
+         }
+         if (e && e->head_att_local_avail_stages &&
+             (e->head_att_local_avail_stages & b->srcStageMask) != 0) {
+            if (local_only) {
+               e->head_att_local_avail_stages |=
+                  hk_pass_merge_stage_after_mask(b->dstStageMask);
+            } else if (!unified_ext || !local_img) {
+               *att_available = true;
                e->head_att_avail_global = true;
             } else {
+               e->head_att_local_avail_stages |=
+                  hk_pass_merge_stage_after_mask(b->dstStageMask);
+               *att_available = true;
                uint32_t ignored_mask = 0;
                bool ignored_undef_ov = false;
                hk_render_pack_note_image_unique(
@@ -6284,6 +6371,28 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
                   ARRAY_SIZE(e->head_att_avail_images),
                   &e->head_att_avail_global, &ignored_mask, &ignored_undef_ov,
                   false, image);
+            }
+         }
+         if (hk_m5_barrier_makes_att_visible(b->srcStageMask,
+                                             b->srcAccessMask)) {
+            if (local_only && e) {
+               e->head_att_local_avail_stages |=
+                  hk_pass_merge_stage_after_mask(b->dstStageMask);
+            } else {
+               *att_available = true;
+               if (e) {
+                  if (!unified_ext || !local_img) {
+                     e->head_att_avail_global = true;
+                  } else {
+                     uint32_t ignored_mask = 0;
+                     bool ignored_undef_ov = false;
+                     hk_render_pack_note_image_unique(
+                        e->head_att_avail_images, &e->head_att_avail_count,
+                        ARRAY_SIZE(e->head_att_avail_images),
+                        &e->head_att_avail_global, &ignored_mask,
+                        &ignored_undef_ov, false, image);
+                  }
+               }
             }
          }
       }
@@ -6545,11 +6654,12 @@ hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    p->color_count = info->colorAttachmentCount;
    p->layout_proof = hk_m5_attachments_exclude_descriptors(cmd, info);
 
-   /* Narrow head_att_available once the head pass's attachments are known:
-    * per-image barriers targeting only unrelated non-aliasing local images do
-    * not make a predecessor tail's attachment writes available. */
-   if (hk_pass_merge_unified_ext_enabled() &&
-       e->head_att_available && !e->head_att_avail_global) {
+   /* Narrow head_att_available and resolve head_chain once the head pass's
+    * attachments are known: per-image barriers targeting only unrelated
+    * non-aliasing local images do not promote attachment visibility, but their
+    * execution-dependency edges remain intact for downstream Vulkan chaining. */
+   const bool unified_ext = hk_pass_merge_unified_ext_enabled();
+   if (unified_ext && e->head_att_available && !e->head_att_avail_global) {
       bool hits_att = false;
       for (unsigned k = 0; k < e->head_att_avail_count; ++k) {
          if (hk_render_pack_names_or_aliases(p, e->head_att_avail_images[k])) {
@@ -6561,6 +6671,14 @@ hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
          e->head_att_available = false;
          if (e->head_dep == HK_M5_MERGE_DEP_ORDERED)
             e->head_att_not_visible = true;
+      }
+   }
+   for (unsigned k = 0; k < e->head_chain_count; ++k) {
+      struct hk_render_pack_head_chain_edge *edge = &e->head_chain[k];
+      if (edge->promotes && edge->image) {
+         if (unified_ext && !hk_render_pack_names_or_aliases(p, edge->image))
+            edge->promotes = false;
+         edge->image = NULL;
       }
    }
 
@@ -6625,7 +6743,9 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 : HK_M5_MERGE_DEP_LOCAL;
    e->tail_non_local_src = cs->m5_non_local_src;
    e->tail_att_available = cs->m5_att_available;
+   e->tail_att_local_avail_stages = cs->m5_att_local_avail_stages;
    e->tail_att_not_visible = cs->m5_ordered && !cs->m5_att_available;
+   hk_pass_merge_chain_reset(&e->tail_chain);
    e->tail_stream = cs;
    e->tail_seq = cs->sync.seq;
    e->tail_current = cs->current;
@@ -6929,7 +7049,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        hk_m5_pass_merge_begin(cmd, pRenderingInfo))
       return;
 
-   memset(render, 0, sizeof(*render));
+   /* color_att[] sits at the tail of struct hk_rendering_state and active
+    * entries [0..color_att_count-1] are immediately overwritten by
+    * hk_attachment_init() below. */
+   static_assert(offsetof(struct hk_rendering_state, color_att) +
+                    sizeof(render->color_att) == sizeof(*render),
+                 "color_att must remain the tail field of hk_rendering_state");
+   memset(render, 0, offsetof(struct hk_rendering_state, color_att));
 
    hk_sync_begin_rendering(
       cmd, pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT);
@@ -7451,7 +7577,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             continue;
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
-         render->att_bloom |= hk_image_att_bloom(image);
+         render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
          if (hk_img->swapchain_memory)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
@@ -7580,10 +7706,18 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       hk_xfer_check_attachments(cmd);
 
    /* The first control stream of the render pass is special since it gets
-    * the clears. Create it and swap in the clear.
+    * the clears. Create it and swap in the clear. Disjoint kept-VDM deferred
+    * clears remain deferred across vkCmdBeginRendering; hold them while
+    * acquiring the graphics stream (still invalidating any untaken pending
+    * depth/stencil store).
     */
    assert(!cmd->current_cs.gfx && "not already in a render pass");
+   cmd->state.pending_z_store.cs = NULL;
+   const bool saved_clear_hold = cmd->state.deferred_clear_hold;
+   if (cmd->state.deferred_clear_count)
+      cmd->state.deferred_clear_hold = true;
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   cmd->state.deferred_clear_hold = saved_clear_hold;
    if (!cs)
       return;
 
@@ -7981,7 +8115,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * hk_take_deferred_clears() otherwise keeps the empty VDM alongside a
     * second full-screen render pass. */
    if (hk_pass_merge_unified_ext_enabled() && cmd->pass_merge.valid &&
-       hk_deferred_clears_owned_by_vdm(cmd, cmd->pass_merge.cs) &&
+       hk_deferred_clears_owned_by_vdm_unexposed(cmd, cmd->pass_merge.cs) &&
        hk_m5_pass_merge_begin_ex(cmd, pRenderingInfo, true)) {
       hk_render_pack_begin(cmd, pRenderingInfo);
       hk_zclear_begin_rendering(cmd, pRenderingInfo);
@@ -7990,12 +8124,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
 
    /* Attachments that take a deferred clear as their load-op clear, then
-    * the other deferred clears, before the pass (hk_flush_deferred_clears()). */
+    * flush any remaining deferred clears that conflict with this pass or
+    * became visible to non-attachment stages (disjoint kept-VDM clears stay
+    * deferred so consecutive ClearRTV passes accumulate). */
    VkRenderingInfo info;
    VkRenderingAttachmentInfo color[HK_MAX_RTS], depth, stencil;
    const VkRenderingInfo *taken = hk_take_deferred_clears(
       cmd, pRenderingInfo, &info, color, &depth, &stencil);
-   hk_flush_deferred_clears_before_render(cmd);
+   hk_flush_deferred_clears_for_render(cmd, taken);
    hk_zclear_begin_rendering(cmd, taken);
    hk_begin_rendering(commandBuffer, taken);
    cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
@@ -8337,7 +8473,13 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       };
    }
 
-   memset(render, 0, sizeof(*render));
+   /* color_att[] sits at the tail of struct hk_rendering_state and active
+    * entries [0..color_att_count-1] are immediately overwritten by
+    * hk_attachment_init() below. */
+   static_assert(offsetof(struct hk_rendering_state, color_att) +
+                    sizeof(render->color_att) == sizeof(*render),
+                 "color_att must remain the tail field of hk_rendering_state");
+   memset(render, 0, offsetof(struct hk_rendering_state, color_att));
 
    hk_sync_end_rendering(cmd, suspending_pass);
 
@@ -8396,6 +8538,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       merge->ordered = false;
       merge->non_local_src = false;
       merge->att_available = false;
+      merge->att_local_avail_stages = cs->m5_att_local_avail_stages;
+      hk_pass_merge_chain_reset(&merge->chain);
       merge->valid = true;
    }
    const bool rpack_cs_alive =
@@ -23800,7 +23944,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 
       if (unlikely(hk_attachmentless_render(cs)))
          hk_note_attachmentless_draws(cmd, cs, 1);
-      hk_note_pre_raster_images(cmd, cs);
+      hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
       hk_m5_note_render_resources(cmd, cs);
       if (unlikely(dev->frame_anatomy)) {
          hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -25025,7 +25169,7 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
          cs->restart_index_set = false;
    }
    hk_note_attachmentless_draws(cmd, cs, 1);
-   hk_note_pre_raster_images(cmd, cs);
+   hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -25583,7 +25727,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
       hk_upload_stat(cmd, draws, emitted);
       if (unlikely(hk_attachmentless_render(cs)))
          hk_note_attachmentless_draws(cmd, cs, emitted);
-      hk_note_pre_raster_images(cmd, cs);
+      hk_note_pre_raster_images_ex(cmd, cs, template_draw->indexed);
       hk_m5_note_render_resources(cmd, cs);
    }
 
@@ -26208,7 +26352,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    cs->stats.cmds++;
    hk_upload_stat(cmd, draws, max_draw_count);
    hk_note_attachmentless_draws(cmd, cs, 1);
-   hk_note_pre_raster_images(cmd, cs);
+   hk_note_pre_raster_images_ex(cmd, cs, indexed);
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -27115,7 +27259,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
              (agx_chip_hal300_path(dev->dev.chip) && indexed))
             cs->restart_index_set = false;
          hk_note_attachmentless_draws(cmd, cs, remaining);
-         hk_note_pre_raster_images(cmd, cs);
+         hk_note_pre_raster_images_ex(cmd, cs, indexed);
          hk_m5_note_render_resources(cmd, cs);
          if (unlikely(dev->frame_anatomy)) {
             hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));

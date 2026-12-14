@@ -4092,3 +4092,136 @@ TEST(AGX3UniformALU, G18gSelectAndBranchUniformCopyElimination)
       ralloc_free(mem);
    }
 }
+
+TEST(AGX3UniformALU, Agx3CollectKeepsAligned32BitUniforms)
+{
+   /* Constant promotion must still see AGX_OPCODE_COLLECT as false on AGX3 so
+    * mov_imm constants are not newly promoted into uniform-file moves, while
+    * AGX2 retains its existing !is_64 acceptance. */
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX2,
+                                         AGX_OPCODE_COLLECT, 0, 16,
+                                         AGX_SIZE_32));
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      EXPECT_FALSE(agx_instr_accepts_uniform(enc, AGX_OPCODE_COLLECT, 0, 16,
+                                             AGX_SIZE_32));
+      EXPECT_FALSE(agx_instr_accepts_uniform(enc, AGX_OPCODE_COLLECT, 0, 272,
+                                             AGX_SIZE_32));
+   }
+
+   struct Target {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool emit_agx3d;
+      const char *name;
+   };
+   const Target targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, "AGX3B/G17P"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, "AGX3C/G17S"},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, "AGX3C/G18G"},
+   };
+
+   /* 1. Aligned 32-bit uniform sources across both low and upper uniform banks
+    *    stay directly on AGX_OPCODE_COLLECT across agx_lower_uniform_sources()
+    *    and pack cleanly through RA + agx3_pack_binary() with zero extra temp
+    *    copies before the collect. */
+   for (const Target &t : targets) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = t.enc;
+      key.dev.chip = t.chip;
+      key.dev.emit_agx3d = t.emit_agx3d;
+
+      agx_shader_info info = {};
+      nir_shader nir = {};
+      nir.info.stage = MESA_SHADER_COMPUTE;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->nir = &nir;
+      b->shader->key = &key;
+      b->shader->out = &info;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index r0 = agx_mov_imm(b, 32, 0x3f800000);
+      agx_index r1 = agx_mov_imm(b, 32, 0x40000000);
+      agx_index u_low = agx_uniform(16, AGX_SIZE_32);
+      agx_index u_high = agx_uniform(510, AGX_SIZE_32);
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *col = agx_collect_to(b, vec, 4);
+      col->src[0] = r0;
+      col->src[1] = u_low;
+      col->src[2] = r1;
+      col->src[3] = u_high;
+      agx_device_store(b, vec, base, agx_immediate(0), AGX_FORMAT_I32, 0xf, 0,
+                       0);
+      agx_stop(b);
+
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(col->src[1].type, AGX_INDEX_UNIFORM) << t.name;
+      EXPECT_EQ(col->src[1].value, 16u) << t.name;
+      EXPECT_EQ(col->src[3].type, AGX_INDEX_UNIFORM) << t.name;
+      EXPECT_EQ(col->src[3].value, 510u) << t.name;
+
+      unsigned pre_ra_movs = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV)
+            pre_ra_movs++;
+      }
+      EXPECT_EQ(pre_ra_movs, 0u) << t.name;
+
+      agx_dce(b->shader, true);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed) << t.name;
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+
+      unsigned post_ra_uniform_movs = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_BITOP &&
+             (I->truth_table & 0xfu) == 0xau &&
+             I->src[0].type == AGX_INDEX_UNIFORM)
+            post_ra_uniform_movs++;
+      }
+      EXPECT_EQ(post_ra_uniform_movs, 2u) << t.name;
+
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      EXPECT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << t.name << ": " << agx3_last_pack_refusal();
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+
+   /* 2. 16-bit uniforms and unaligned 32-bit uniforms still materialize before
+    *    the collect on AGX3B/AGX3C so half-uniform split/extract contracts are
+    *    preserved. */
+   for (const Target &t : targets) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = t.enc;
+      key.dev.chip = t.chip;
+      key.dev.emit_agx3d = t.emit_agx3d;
+
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index h0 = agx_mov_imm(b, 16, 1);
+      agx_index uh = agx_uniform(17, AGX_SIZE_16);
+      agx_index hvec = agx_vec_temp(b->shader, AGX_SIZE_16, 2);
+      agx_instr *hcol = agx_collect_to(b, hvec, 2);
+      hcol->src[0] = h0;
+      hcol->src[1] = uh;
+
+      agx_index w0 = agx_mov_imm(b, 32, 1);
+      agx_index u_odd = agx_uniform(17, AGX_SIZE_32);
+      agx_index wvec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *wcol = agx_collect_to(b, wvec, 2);
+      wcol->src[0] = w0;
+      wcol->src[1] = u_odd;
+
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(hcol->src[1].type, AGX_INDEX_NORMAL) << t.name;
+      EXPECT_EQ(wcol->src[1].type, AGX_INDEX_NORMAL) << t.name;
+      ralloc_free(mem);
+   }
+}

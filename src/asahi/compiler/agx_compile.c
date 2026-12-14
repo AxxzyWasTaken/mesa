@@ -15629,6 +15629,27 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                nir_metadata_control_flow, NULL);
    }
 
+   /* Sink large structurally isomorphic if/else suffixes on AGX3B/M5 (excluding
+    * AGX3D/G18G) after set_speculate (so soft-fault loads carry
+    * ACCESS_CAN_SPECULATE for hoisting tiny unmatched nested-block load
+    * prefixes) and before vectorization, address lowering, and preamble
+    * formation. */
+   if ((agx3b || m5) && !g18_scans && !single_block && !nir->info.internal) {
+      bool tail_merged = false;
+      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
+      if (tail_merged) {
+         spec_progress = true;
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+         has_loops = agx_nir_has_loop(nir);
+         single_block = !has_loops && agx_nir_is_single_block(nir);
+      }
+   }
+
    /* Peephole select again after setting the speculate flag but before
     * vectorizing. This cleans up short-circuit loads in unrolled loops.
     *
@@ -18040,7 +18061,7 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
       agx_index a = add ? agx_immediate_f(1.0f) : P->src[0];
       agx_index b = add ? P->src[0] : P->src[1];
       agx_index c = add ? P->src[1] : (P->op == AGX_OPCODE_FFMA ? P->src[2] : agx_null());
-      if (P->op == AGX_OPCODE_FFMA &&
+      if ((P->op == AGX_OPCODE_FFMA || (is_agx3b && P->op == AGX_OPCODE_FMUL)) &&
           (b.type == AGX_INDEX_UNIFORM ||
            (is_agx3b && b.type == AGX_INDEX_IMMEDIATE)) &&
           a.type == AGX_INDEX_NORMAL) {
@@ -18048,10 +18069,29 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
          a = b;
          b = t;
       }
-      if (!agx3_vertex_alu_operand(a, fma, is_agx3b && fma) ||
-          !agx3_vertex_alu_operand(b, false, false) ||
-          (fma && !agx3_vertex_alu_operand(c, false, false)))
-         continue;
+      if (add) {
+         if (b.type == AGX_INDEX_IMMEDIATE && c.type == AGX_INDEX_NORMAL) {
+            agx_index t = b;
+            b = c;
+            c = t;
+         }
+         agx_index b_chk = b;
+         agx_index c_chk = c;
+         if (b_chk.type == AGX_INDEX_NORMAL)
+            b_chk.neg = false;
+         if (c_chk.type == AGX_INDEX_NORMAL)
+            c_chk.neg = false;
+         if (!agx3_vertex_alu_operand(b_chk, false, false) ||
+             !agx3_vertex_alu_operand(c_chk, false, true))
+            continue;
+      } else {
+         const bool allow_u0 = fma || is_agx3b;
+         const bool allow_i0 = is_agx3b;
+         if (!agx3_vertex_alu_operand(a, allow_u0, allow_i0) ||
+             !agx3_vertex_alu_operand(b, false, false) ||
+             (fma && !agx3_vertex_alu_operand(c, false, false)))
+            continue;
+      }
 
       agx_builder bld = agx_init_builder(ctx, agx_before_instr(I));
       if (fma)

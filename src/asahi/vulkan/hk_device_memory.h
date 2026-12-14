@@ -95,6 +95,17 @@ struct hk_device_memory {
    bool has_gpu_readable_binding;
    bool has_qcopy_dst_binding;
 
+   /* Live non-disjoint optimal images and non-sparse buffers bound to this
+    * memory object, linked via hk_image::va_bind_link and
+    * hk_buffer::va_bind_link and guarded by hk_device::image_va_binds_lock.
+    * has_image_va_binds / has_buffer_va_binds are set atomically on first
+    * tracked bind so untracked memory objects skip the lock in hk_FreeMemory(). */
+   struct list_head image_va_binds;
+   struct list_head buffer_va_binds;
+   bool has_image_va_binds;
+   bool has_buffer_va_binds;
+   bool image_va_binds_all_aliased;
+
    struct hk_memory_shader_reach shader_reach;
 };
 
