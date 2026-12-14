@@ -4098,6 +4098,30 @@ bool hk_copy_image_to_buffer_region_size(const struct hk_image *src_image,
                                          const VkBufferImageCopy2 *region,
                                          uint64_t *size_out);
 
+enum hk_cmd_submit_flag {
+   /* Set by hk_cmd_buffer_finalize_submit_flags() in hk_EndCommandBuffer().
+    * Command buffers without this bit (synthetic wrappers or unit-test CBs)
+    * fall back conservatively to running all submit sub-passes. */
+   HK_CMD_SUBMIT_FLAGS_VALID        = BITFIELD_BIT(0),
+   HK_CMD_SUBMIT_HAS_VDM            = BITFIELD_BIT(1),
+   HK_CMD_SUBMIT_HAS_COMPUTE        = BITFIELD_BIT(2),
+   HK_CMD_SUBMIT_HAS_CDM_ATOMICS    = BITFIELD_BIT(3),
+   HK_CMD_SUBMIT_HAS_ALIAS_SITES    = BITFIELD_BIT(4),
+   HK_CMD_SUBMIT_HAS_SPARSE_SITES   = BITFIELD_BIT(5),
+   HK_CMD_SUBMIT_HAS_HEAP_LEASED    = BITFIELD_BIT(6),
+   HK_CMD_SUBMIT_HAS_ZCLEAR         = BITFIELD_BIT(7),
+   HK_CMD_SUBMIT_HAS_LEAD_TS        = BITFIELD_BIT(8),
+   HK_CMD_SUBMIT_HAS_PURE_TS_QRESET = BITFIELD_BIT(9),
+   HK_CMD_SUBMIT_HAS_UNORDERED_TS   = BITFIELD_BIT(10),
+};
+
+#define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
+   (HK_CMD_SUBMIT_HAS_VDM | HK_CMD_SUBMIT_HAS_COMPUTE |                        \
+    HK_CMD_SUBMIT_HAS_CDM_ATOMICS | HK_CMD_SUBMIT_HAS_ALIAS_SITES |            \
+    HK_CMD_SUBMIT_HAS_SPARSE_SITES | HK_CMD_SUBMIT_HAS_HEAP_LEASED |           \
+    HK_CMD_SUBMIT_HAS_ZCLEAR | HK_CMD_SUBMIT_HAS_LEAD_TS |                     \
+    HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS)
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -4538,6 +4562,10 @@ struct hk_cmd_buffer {
     * or sparse patch sites are rewritten, and cleared on begin/reset/destroy. */
    uint64_t pack_gen;
 
+   /* Summary of submit-time slow-path features (enum hk_cmd_submit_flag),
+    * finalized once in hk_EndCommandBuffer() and cleared on begin/reset. */
+   uint32_t submit_flags;
+
    /* AGX2 reduced-word CDM barrier records emitted while no sparse resource
     * existed (struct hk_sparse_site), upgraded to the full word at submit
     * when dev->sparse_used is set (hk_submit_patch_sparse_sites()). */
@@ -4623,6 +4651,8 @@ void hk_cmd_buffer_patch_alias_sites(struct hk_cmd_buffer *cmd);
 /* Records the just-emitted reduced-word AGX2 barrier record at `word` as a
  * sparse patch site in cs's stream (hk_cdm_flush()). */
 void hk_cdm_note_sparse_site(struct hk_cs *cs, uint32_t *word);
+
+void hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd);
 
 /* Writes each submitted command buffer's sparse patch sites, once
  * dev->sparse_used is set: an upgrade only strengthens the record. */

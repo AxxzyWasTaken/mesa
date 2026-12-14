@@ -1,0 +1,374 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "hk_cmd_buffer.h"
+#include "hk_device.h"
+#include "hk_query_pool.h"
+#include "hk_queue.h"
+#include "hk_sync.h"
+#include "vk_sync.h"
+
+#undef NDEBUG
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void
+init_cmd(struct hk_cmd_buffer *cmd, struct hk_device *dev)
+{
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->vk.record_result = VK_SUCCESS;
+   list_inithead(&cmd->control_streams);
+}
+
+static void
+test_submit_flags(void)
+{
+   struct hk_device dev;
+   memset(&dev, 0, sizeof(dev));
+
+   /* Empty CB: VALID only, no slow-path bits set. */
+   struct hk_cmd_buffer empty_cb;
+   init_cmd(&empty_cb, &dev);
+   hk_cmd_buffer_finalize_submit_flags(&empty_cb);
+   assert(empty_cb.submit_flags == HK_CMD_SUBMIT_FLAGS_VALID);
+
+   /* Pure VDM CB: VALID | HAS_VDM only. */
+   struct hk_cmd_buffer vdm_cb;
+   struct hk_cs vdm_cs = {.type = HK_CS_VDM, .stats = {.cmds = 1}};
+   init_cmd(&vdm_cb, &dev);
+   list_addtail(&vdm_cs.node, &vdm_cb.control_streams);
+   hk_cmd_buffer_finalize_submit_flags(&vdm_cb);
+   assert(vdm_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM));
+
+   /* Pure CDM CB without atomics: VALID | HAS_COMPUTE only. */
+   struct hk_cmd_buffer cdm_cb;
+   struct hk_cs cdm_cs = {.type = HK_CS_CDM, .stats = {.cmds = 1}};
+   init_cmd(&cdm_cb, &dev);
+   list_addtail(&cdm_cs.node, &cdm_cb.control_streams);
+   hk_cmd_buffer_finalize_submit_flags(&cdm_cb);
+   assert(cdm_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE));
+
+   /* CDM CB with uses_global_atomics sets HAS_CDM_ATOMICS. */
+   cdm_cs.uses_global_atomics = true;
+   hk_cmd_buffer_finalize_submit_flags(&cdm_cb);
+   assert(cdm_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE |
+           HK_CMD_SUBMIT_HAS_CDM_ATOMICS));
+   cdm_cs.uses_global_atomics = false;
+
+   /* Individual slow-path features each set their exact bit. */
+   struct hk_cmd_buffer feat_cb;
+   init_cmd(&feat_cb, &dev);
+   feat_cb.alias_sites.size = sizeof(struct hk_alias_site);
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_ALIAS_SITES));
+
+   init_cmd(&feat_cb, &dev);
+   feat_cb.sparse_sites.size = sizeof(struct hk_sparse_site);
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_SPARSE_SITES));
+
+   init_cmd(&feat_cb, &dev);
+   feat_cb.heap_leased = 1;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_HEAP_LEASED));
+
+   init_cmd(&feat_cb, &dev);
+   feat_cb.zclear.has_passes = true;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_ZCLEAR));
+
+   init_cmd(&feat_cb, &dev);
+   feat_cb.sync.has_unordered_start_ts = true;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_UNORDERED_TS));
+
+   /* Deferred leading timestamp sets HAS_LEAD_TS. */
+   struct hk_cs lead_cs = {
+      .type = HK_CS_VDM,
+      .stats = {.cmds = HK_SYNC_LEAD_TS_DETACH_DRAWS},
+      .sync = {.seq = 3, .lead_ts_defer = true},
+      .timestamp = {.vtx_end = {.handle = 1}},
+   };
+   init_cmd(&feat_cb, &dev);
+   list_addtail(&lead_cs.node, &feat_cb.control_streams);
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+           HK_CMD_SUBMIT_HAS_LEAD_TS));
+
+   /* Pure timestamp query reset sets HAS_PURE_TS_QRESET. */
+   uint64_t qpool_mem[4] = {0};
+   struct agx_bo qpool_bo = {
+      ._map = qpool_mem,
+      .size = sizeof(qpool_mem),
+   };
+   struct hk_query_pool qpool = {
+      .vk = {.query_type = VK_QUERY_TYPE_TIMESTAMP, .query_count = 4},
+      .bo = &qpool_bo,
+      .bo_map = qpool_mem,
+      .handle = 1,
+      .query_start = 0,
+      .query_stride = sizeof(uint64_t),
+   };
+   struct hk_ts_query_reset qreset = {
+      .pool = &qpool,
+      .first_query = 0,
+      .query_count = 1,
+   };
+   struct hk_cs qreset_cs = {
+      .type = HK_CS_CDM,
+      .sync = {.kind = HK_SYNC_QRESET},
+      .query_access = true,
+      .stats = {.cmds = 1, .query_reset_dispatches = 1},
+      .ts_qresets = {.data = &qreset, .size = sizeof(qreset)},
+   };
+   init_cmd(&feat_cb, &dev);
+   list_addtail(&qreset_cs.node, &feat_cb.control_streams);
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COMPUTE |
+           HK_CMD_SUBMIT_HAS_PURE_TS_QRESET));
+
+   /* Aggregation across multiple finalized CBs preserves exact union + VALID. */
+   struct vk_command_buffer *list1[2] = {&vdm_cb.vk, &empty_cb.vk};
+   struct vk_queue_submit sub1 = {
+      .command_buffer_count = 2,
+      .command_buffers = list1,
+   };
+   struct vk_command_buffer *err = NULL;
+   uint32_t agg = hk_submit_aggregate_flags(&sub1, &err);
+   assert(!err);
+   assert(agg == (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM));
+
+   /* Unfinalized (synthetic/test) CB falls back conservatively to ALL_SLOW. */
+   struct hk_cmd_buffer unfinalized_cb;
+   init_cmd(&unfinalized_cb, &dev);
+   struct vk_command_buffer *list2[2] = {&vdm_cb.vk, &unfinalized_cb.vk};
+   struct vk_queue_submit sub2 = {
+      .command_buffer_count = 2,
+      .command_buffers = list2,
+   };
+   agg = hk_submit_aggregate_flags(&sub2, &err);
+   assert(!err);
+   assert(!(agg & HK_CMD_SUBMIT_FLAGS_VALID));
+   assert((agg & HK_CMD_SUBMIT_ALL_SLOW_MASK) == HK_CMD_SUBMIT_ALL_SLOW_MASK);
+
+   /* Errored CB is reported in the same single pass. */
+   struct hk_cmd_buffer err_cb;
+   init_cmd(&err_cb, &dev);
+   err_cb.vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct vk_command_buffer *list3[2] = {&vdm_cb.vk, &err_cb.vk};
+   struct vk_queue_submit sub3 = {
+      .command_buffer_count = 2,
+      .command_buffers = list3,
+   };
+   agg = hk_submit_aggregate_flags(&sub3, &err);
+   assert(err == &err_cb.vk);
+   assert(agg == 0);
+}
+
+static void
+ref_mark_skipped_timeline_waits(const struct vk_sync_wait *waits,
+                                uint32_t wait_count, bool *skip_out)
+{
+   for (uint32_t i = 0; i < wait_count; ++i) {
+      bool skip = false;
+      if (wait_count > 1 &&
+          (vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE)) {
+         const uint64_t v1 = waits[i].wait_value;
+         for (uint32_t j = 0; j < wait_count; ++j) {
+            const uint64_t v2 = waits[j].wait_value;
+            if (i != j && waits[i].sync == waits[j].sync &&
+                (v1 < v2 || (v1 == v2 && i < j))) {
+               skip = true;
+               break;
+            }
+         }
+      }
+      skip_out[i] = skip;
+   }
+}
+
+static void
+test_wait_dedup_equivalence(void)
+{
+   static const struct vk_sync_type tl_type = {
+      .features = VK_SYNC_FEATURE_TIMELINE,
+   };
+   static const struct vk_sync_type bin_type = {
+      .features = VK_SYNC_FEATURE_BINARY,
+   };
+
+   struct vk_sync tls[16];
+   struct vk_sync bins[8];
+   memset(tls, 0, sizeof(tls));
+   memset(bins, 0, sizeof(bins));
+   for (unsigned i = 0; i < ARRAY_SIZE(tls); ++i) {
+      tls[i].type = &tl_type;
+      tls[i].flags = VK_SYNC_IS_TIMELINE;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(bins); ++i) {
+      bins[i].type = &bin_type;
+      bins[i].flags = 0;
+   }
+
+   /* Deterministic LCG covering sizes 0..128 (inline, stack-HT, heap-HT). */
+   const uint32_t sizes[] = {0, 1, 2, 3, 4, 5, 8, 16, 32, 33, 64, 65, 128};
+   uint64_t rng = UINT64_C(0x9e3779b97f4a7c15);
+   for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+      const uint32_t n = sizes[s];
+      struct vk_sync_wait waits[128];
+      bool fast_skip[128];
+      bool ref_skip[128];
+      for (unsigned trial = 0; trial < 20; ++trial) {
+         for (uint32_t i = 0; i < n; ++i) {
+            rng = rng * UINT64_C(6364136223846793005) + 1;
+            const bool is_tl = (rng & 3) != 0;
+            uint64_t val = 0;
+            switch ((rng >> 4) & 7) {
+            case 0: val = 0; break;
+            case 1: val = 1; break;
+            case 2: val = 5; break;
+            case 3: val = 5; break; /* frequent equal-value ties */
+            case 4: val = 10; break;
+            case 5: val = UINT64_MAX; break;
+            default: val = (rng >> 16) & 0x1f; break;
+            }
+            waits[i] = (struct vk_sync_wait){
+               .sync = is_tl ? &tls[(rng >> 8) % ARRAY_SIZE(tls)]
+                             : &bins[(rng >> 8) % ARRAY_SIZE(bins)],
+               .wait_value = is_tl ? val : 0,
+            };
+         }
+         memset(fast_skip, 0xaa, sizeof(fast_skip));
+         memset(ref_skip, 0x55, sizeof(ref_skip));
+         hk_submit_mark_skipped_timeline_waits(waits, n, fast_skip);
+         ref_mark_skipped_timeline_waits(waits, n, ref_skip);
+         for (uint32_t i = 0; i < n; ++i)
+            assert(fast_skip[i] == ref_skip[i]);
+      }
+   }
+}
+
+static struct hk_sync_footprint
+make_fp(uintptr_t img_id, uint8_t level, uint16_t layer0, uint16_t layer1,
+        uint16_t cx0, uint16_t cy0, uint16_t cx1, uint16_t cy1, bool preserve,
+        bool partial)
+{
+   return (struct hk_sync_footprint){
+      .image = (const struct vk_image *)(img_id << 8),
+      .level = level,
+      .layer0 = layer0,
+      .layer1 = layer1,
+      .cx0 = cx0,
+      .cy0 = cy0,
+      .cx1 = cx1,
+      .cy1 = cy1,
+      .preserve = preserve,
+      .partial = partial,
+   };
+}
+
+static void
+push_recent(struct hk_sync_queue *q, struct hk_sync_footprint fp,
+            uint64_t point, enum hk_sync_sq sq)
+{
+   if (q->recent_count && point < q->recent_last_point)
+      q->recent_non_monotonic = true;
+   q->recent_last_point = point;
+   struct hk_sync_recent *slot = &q->recent[q->recent_next];
+   q->recent_next = (q->recent_next + 1) % HK_SYNC_RECENT_FOOTPRINTS;
+   if (q->recent_count < HK_SYNC_RECENT_FOOTPRINTS)
+      q->recent_count++;
+   *slot = (struct hk_sync_recent){
+      .fp = fp,
+      .point = point,
+      .sq = sq,
+   };
+   q->recent_max = MAX2(q->recent_max, point);
+   if (fp.preserve)
+      q->last_preserve = MAX2(q->last_preserve, point);
+}
+
+static void
+test_recent_conflict_bloom_parity(void)
+{
+   const unsigned counts[] = {0, 1, 4, 7, 8, 9, 11, 16, 32, 64};
+
+   for (unsigned non_mono = 0; non_mono < 2; ++non_mono) {
+      for (unsigned ci = 0; ci < ARRAY_SIZE(counts); ++ci) {
+         struct hk_sync_queue q;
+         memset(&q, 0, sizeof(q));
+         q.load_hazard_frag = true;
+         q.precise_tile_evictions = true;
+
+         const unsigned live_n = counts[ci];
+         /* Add 4 completed entries first. */
+         for (unsigned i = 0; i < 4; ++i) {
+            push_recent(&q, make_fp(1 + i, 0, 0, 1, 0, 0, 3, 3, true, false),
+                        10 + i, HK_SYNC_VDM);
+         }
+         /* Add live_n entries with point > completed (completed = 20). */
+         for (unsigned i = 0; i < live_n; ++i) {
+            const uint64_t pt = non_mono ? (100 - (i % 7) + i) : (21 + i);
+            const enum hk_sync_sq sq =
+               (i % 3 == 0) ? HK_SYNC_CDM : HK_SYNC_VDM;
+            push_recent(&q,
+                        make_fp(10 + (i % 13), i % 3, i % 2, (i % 2) + 1, 0, 0,
+                                4, 4, (i & 1) != 0, (i % 5) == 0),
+                        pt, sq);
+         }
+
+         /* Probe matching, mismatched-mip, mismatched-layer, disjoint-tile,
+          * disjoint-image, preserve=false, and partial=true footprints. */
+         for (unsigned img = 1; img <= 30; ++img) {
+            for (uint8_t lvl = 0; lvl < 4; ++lvl) {
+               for (unsigned pres = 0; pres < 2; ++pres) {
+                  for (unsigned part = 0; part < 2; ++part) {
+                     struct hk_sync_footprint fp = make_fp(
+                        img, lvl, 0, 2, 1, 1, 3, 3, pres != 0, part != 0);
+                     uint8_t eng = 0, frag = 0;
+                     assert(hk_sync_test_recent_conflict_parity(&q, &fp, 20,
+                                                                &eng, &frag));
+                  }
+               }
+            }
+         }
+
+         /* Eviction > completed must bypass bloom and return all engines. */
+         q.recent_max = MAX2(q.recent_max, 25);
+         q.evicted = 25;
+         q.evicted_preserve = 25;
+         struct hk_sync_footprint disjoint =
+            make_fp(999, 0, 0, 1, 0, 0, 1, 1, true, false);
+         uint8_t eng = 0, frag = 0;
+         assert(hk_sync_test_recent_conflict_parity(&q, &disjoint, 20, &eng,
+                                                    &frag));
+         assert(eng == BITFIELD_MASK(HK_SYNC_NUM_SQ));
+      }
+   }
+}
+
+int
+main(void)
+{
+   test_submit_flags();
+   test_wait_dedup_equivalence();
+   test_recent_conflict_bloom_parity();
+   puts("hk_submit_fastpath: ok");
+   return 0;
+}
