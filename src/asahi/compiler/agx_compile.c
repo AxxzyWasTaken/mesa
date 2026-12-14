@@ -17419,21 +17419,12 @@ agx3_registers_overlap(agx_index a, agx_index b)
 }
 
 static bool
-agx3_fill_sched_wide_enabled(void)
-{
-   const char *env = getenv("AGX_FILL_SCHED_WIDE");
-   return !(env && strcmp(env, "0") == 0);
-}
-
-static bool
-agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J,
-                                  bool wide)
+agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J)
 {
    switch (J->op) {
    case AGX_OPCODE_FFMA:
    case AGX_OPCODE_FADD:
    case AGX_OPCODE_FMUL:
-      break;
    case AGX_OPCODE_HFMA:
    case AGX_OPCODE_HADD:
    case AGX_OPCODE_HMUL:
@@ -17453,8 +17444,6 @@ agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J,
    case AGX_OPCODE_CEIL:
    case AGX_OPCODE_TRUNC:
    case AGX_OPCODE_ROUNDEVEN:
-      if (!wide)
-         return false;
       break;
    default:
       return false;
@@ -17501,8 +17490,7 @@ agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J,
 void
 agx3_schedule_static_fills(agx_context *ctx)
 {
-   const bool wide = agx3_fill_sched_wide_enabled();
-   const unsigned max_window = wide ? 16 : 8;
+   const unsigned max_window = 16;
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
@@ -17518,7 +17506,7 @@ agx3_schedule_static_fills(agx_context *ctx)
             if (first->link.prev == &block->instructions)
                break;
             agx_instr *J = list_entry(first->link.prev, agx_instr, link);
-            if (!agx3_can_hoist_static_fill_across(I, J, wide))
+            if (!agx3_can_hoist_static_fill_across(I, J))
                break;
             first = J;
          }
@@ -25246,13 +25234,6 @@ agx_m5_fragment_remat_better(const struct agx_shader_info *base,
           agx_m5_sampled_sched_better(base, cand);
 }
 
-static bool
-agx3b_cliff_unhoist_enabled(void)
-{
-   const char *env = getenv("AGX_CLIFF_UNHOIST");
-   return !(env && strcmp(env, "0") == 0);
-}
-
 bool
 agx3b_in_register_cliff_band(unsigned nr_gprs)
 {
@@ -25375,10 +25356,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
       agx_occupancy_for_register_count(out->nr_gprs).max_threads <
          m5_fs_hoist_min_threads;
-   const bool agx3b_cliff_unhoist = agx3b_cliff_unhoist_enabled();
    const bool check_agx3b_cliff_hoist =
-      agx3b_cliff_unhoist && try_unhoisted && can_retry && agx3b_main &&
-      !check_compute_hoist &&
+      try_unhoisted && can_retry && agx3b_main && !check_compute_hoist &&
       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
       agx3b_in_register_cliff_band(out->nr_gprs);
    const bool retry_unhoist_spill =
@@ -25836,7 +25815,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
               selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST),
           true, false, false},
          {remat_cap, agx3b_main,
-          agx3b_cliff_unhoist && try_unhoisted && agx3b_main && !spilling &&
+          try_unhoisted && agx3b_main && !spilling &&
              (m5_fragment || m5_vertex) && remat_cap != 0 &&
              hoist_window != 0 && has_loop &&
              agx3b_in_register_cliff_band(gprs),

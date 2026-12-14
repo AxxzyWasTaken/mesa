@@ -939,80 +939,63 @@ TEST_F(LowerSpill, Agx3bScheduleStaticFillsComputeFragmentVertex)
    }
 }
 
-TEST_F(LowerSpill, Agx3bScheduleStaticFillsWideScalarAluWindowAndToggle)
+TEST_F(LowerSpill, Agx3bScheduleStaticFillsWideScalarAluWindow)
 {
-   for (bool wide : {true, false}) {
-      if (wide)
-         unsetenv("AGX_FILL_SCHED_WIDE");
-      else
-         setenv("AGX_FILL_SCHED_WIDE", "0", 1);
+   void *lmem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
 
-      void *lmem = ralloc_context(NULL);
-      agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = AGX_CHIP_G17P;
-      key.has_scratch = true;
+   agx_builder *b = agx_test_builder(lmem);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_COMPUTE;
+   ctx->scratch_size_B = 16;
+   ctx->max_reg = 15;
 
-      agx_builder *b = agx_test_builder(lmem);
-      agx_context *ctx = b->shader;
-      ctx->key = &key;
-      ctx->stage = MESA_SHADER_COMPUTE;
-      ctx->scratch_size_B = 16;
-      ctx->max_reg = 15;
+   agx_index x = agx_register(6, AGX_SIZE_32);
+   agx_index y = agx_register(8, AGX_SIZE_32);
+   agx_index z = agx_register(10, AGX_SIZE_32);
+   agx_index w = agx_register(12, AGX_SIZE_32);
 
-      agx_index x = agx_register(6, AGX_SIZE_32);
-      agx_index y = agx_register(8, AGX_SIZE_32);
-      agx_index z = agx_register(10, AGX_SIZE_32);
-      agx_index w = agx_register(12, AGX_SIZE_32);
+   auto *store = agx_stack_store(b, y, agx_immediate(4), i32, scalar);
+   /* 17th instruction before load: stays above the 16-op hoist window. */
+   auto *op0 = agx_fadd_to(b, y, y, w);
+   /* 16 pure side-effect-free scalar ALU instructions. */
+   auto *op1 = agx_mov_imm_to(b, z, 7);
+   agx_mov_to(b, y, z);
+   agx_iadd_to(b, y, y, w, 0);
+   agx_imad_to(b, z, y, w, z, 0);
+   agx_bitop_to(b, y, y, z, 0x6);
+   agx_bfi_to(b, z, agx_immediate(0), y, z, 0x10);
+   agx_bfeil_to(b, y, y, z, agx_immediate(0), 0x8);
+   agx_extr_to(b, z, y, z, agx_immediate(4), 0x0);
+   agx_asr_to(b, y, z, agx_immediate(2));
+   agx_icmpsel_to(b, z, y, w, y, z, AGX_ICOND_UEQ);
+   agx_fcmpsel_to(b, y, y, w, y, z, AGX_FCOND_LT);
+   agx_convert_to(b, z, agx_immediate(AGX_CONVERT_F_TO_S32), y, AGX_ROUND_RTZ);
+   agx_fadd_to(b, y, y, w);
+   agx_fmul_to(b, z, y, w);
+   agx_ffma_to(b, y, y, z, w);
+   agx_iadd_to(b, z, z, y, 0);
 
-      auto *store = agx_stack_store(b, y, agx_immediate(4), i32, scalar);
-      /* 17th instruction before load: stays above the 16-op hoist window. */
-      auto *op0 = agx_fadd_to(b, y, y, w);
-      /* 16 pure side-effect-free scalar ALU instructions. */
-      auto *op1 = agx_mov_imm_to(b, z, 7);
-      agx_mov_to(b, y, z);
-      agx_iadd_to(b, y, y, w, 0);
-      agx_imad_to(b, z, y, w, z, 0);
-      agx_bitop_to(b, y, y, z, 0x6);
-      agx_bfi_to(b, z, agx_immediate(0), y, z, 0x10);
-      agx_bfeil_to(b, y, y, z, agx_immediate(0), 0x8);
-      agx_extr_to(b, z, y, z, agx_immediate(4), 0x0);
-      agx_asr_to(b, y, z, agx_immediate(2));
-      agx_icmpsel_to(b, z, y, w, y, z, AGX_ICOND_UEQ);
-      agx_fcmpsel_to(b, y, y, w, y, z, AGX_FCOND_LT);
-      agx_convert_to(b, z, agx_immediate(AGX_CONVERT_F_TO_S32), y,
-                     AGX_ROUND_RTZ);
-      agx_fadd_to(b, y, y, w);
-      agx_fmul_to(b, z, y, w);
-      agx_ffma_to(b, y, y, z, w);
-      auto *op16 = agx_iadd_to(b, z, z, y, 0);
+   auto *load = agx_stack_load_to(b, x, agx_immediate(4), i32, scalar);
+   agx_fadd_to(b, y, x, z);
+   agx_stop(b);
 
-      auto *load = agx_stack_load_to(b, x, agx_immediate(4), i32, scalar);
-      agx_fadd_to(b, y, x, z);
-      agx_stop(b);
+   agx3_schedule_static_fills(ctx);
 
-      agx3_schedule_static_fills(ctx);
+   /* Hoists across all 16 pure scalar ALU ops, stopping after op0. */
+   EXPECT_EQ(store->link.next, &op0->link);
+   EXPECT_EQ(op0->link.next, &load->link);
+   EXPECT_EQ(load->link.next, &op1->link);
 
-      if (wide) {
-         /* Hoists across all 16 pure scalar ALU ops, stopping after op0. */
-         EXPECT_EQ(store->link.next, &op0->link);
-         EXPECT_EQ(op0->link.next, &load->link);
-         EXPECT_EQ(load->link.next, &op1->link);
-      } else {
-         /* Legacy mode refuses to cross op16 (IADD). */
-         EXPECT_EQ(op16->link.next, &load->link);
-      }
-
-      ralloc_free(lmem);
-   }
-
-   unsetenv("AGX_FILL_SCHED_WIDE");
+   ralloc_free(lmem);
 }
 
 TEST_F(LowerSpill, Agx3bScheduleStaticFillsRefusesHazardsAndSideEffects)
 {
-   unsetenv("AGX_FILL_SCHED_WIDE");
-
    void *lmem = ralloc_context(NULL);
    agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
