@@ -6910,6 +6910,32 @@ agx_lower_agx3_fma_sources(agx_context *ctx)
             continue;
       }
 
+      /* On AGX3B, two-immediate FFMA lacks src.abs, whereas
+       * agx3_falu_fma_mul_imm_mod() encodes src.abs natively with a register
+       * addend. Materializing the addend immediate drops the masking BITOP
+       * (2 ops instead of 3, and 1 op inside loops once mov_imm is hoisted or
+       * CSEd) while preserving bit-exact IEEE-754 FMA semantics. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
+          agx_channels(I->dest[0]) == 1 &&
+          I->src[2].type == AGX_INDEX_IMMEDIATE &&
+          (I->src[0].type == AGX_INDEX_IMMEDIATE) !=
+             (I->src[1].type == AGX_INDEX_IMMEDIATE)) {
+         const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+         const agx_index imm = I->src[imm0 ? 0 : 1];
+         const agx_index reg = I->src[imm0 ? 1 : 0];
+         if (imm.value <= 0xff && !imm.memory && !imm.abs && !imm.neg &&
+             I->src[2].value <= 0xff && !I->src[2].memory &&
+             !I->src[2].abs && !I->src[2].neg &&
+             (reg.size == AGX_SIZE_32 || reg.size == AGX_SIZE_16) &&
+             !reg.memory && reg.abs && !reg.neg &&
+             agx_channels(reg) == 1) {
+            I->src[2] =
+               agx_mov_imm(&b, 32, fui(agx_minifloat_decode(I->src[2].value)));
+            continue;
+         }
+      }
+
       agx_foreach_src(I, s) {
          const bool absolute = I->src[s].abs, negate = I->src[s].neg;
          if (!absolute && !negate)

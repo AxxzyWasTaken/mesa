@@ -1887,8 +1887,21 @@ hoist_pressure_neutral_loop(nir_function_impl *impl,
          for (unsigned s = 0; s < num_inputs; ++s) {
             nir_def *sd = alu->src[s].src.ssa;
             nir_instr *si = nir_def_instr(sd);
-            if (pn_block_inside_loop(si->block, loop) ||
-                def_is_zero_half_uniform(est, sd))
+            if (pn_block_inside_loop(si->block, loop))
+               continue;
+            /* icmpsel/bcsel cannot encode non-u8 32-bit constants inline;
+             * leaving them in the loop either holds a 2-half GPR across the
+             * loop or emits a per-iteration mov_imm. Track them so hoisting
+             * the invariant bcsel accounts for the freed GPRs. */
+            bool bcsel_mat_const = false;
+            if (alu->op == nir_op_bcsel && s > 0 &&
+                si->type == nir_instr_type_load_const && sd->bit_size == 32) {
+               nir_load_const_instr *lc = nir_instr_as_load_const(si);
+               uint8_t comp0 = alu->src[s].swizzle[0];
+               if (lc->value[comp0].u32 > 0xffu)
+                  bcsel_mat_const = true;
+            }
+            if (!bcsel_mat_const && def_is_zero_half_uniform(est, sd))
                continue;
             const unsigned sc = nir_ssa_alu_instr_src_components(alu, s);
             const unsigned elem_h = DIV_ROUND_UP(sd->bit_size, 16);
@@ -1940,6 +1953,13 @@ hoist_pressure_neutral_loop(nir_function_impl *impl,
             if (ui->type == nir_instr_type_alu &&
                 !pn_alu_uses_comp(nir_instr_as_alu(ui), ec->def, ec->comp))
                continue;
+            if (nir_def_instr(ec->def)->type == nir_instr_type_load_const) {
+               if (!pn_block_inside_loop(ui->block, loop))
+                  continue;
+               if (ui->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(ui)->op != nir_op_bcsel)
+                  continue;
+            }
             still_live = true;
             break;
          }

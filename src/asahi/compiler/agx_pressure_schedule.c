@@ -1385,6 +1385,9 @@ ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
          return 3 * alu;
       return alu;
    case AGX_OPCODE_SRSQRT:
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+         return MAX2(3 * alu, 5u);
       return sfu_ilp ? 3 * alu : alu;
    case AGX_OPCODE_RCP:
    case AGX_OPCODE_LOG2:
@@ -1403,6 +1406,9 @@ ilp_latency(const agx_context *ctx, const agx_instr *I, unsigned alu,
       return alu;
    case AGX_OPCODE_PERSP_RCP_AGX3:
    case AGX_OPCODE_SINC_AGX3:
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+         return MAX2(2 * alu, 4u);
       return sfu_ilp ? 2 * alu : alu;
    case AGX_OPCODE_SPLIT:
       return 0;
@@ -4666,8 +4672,9 @@ agx_ilp_schedule(agx_context *ctx)
             }
          }
       } else if ((!in_loop[block->index] ||
-                  ((m5_fragment_loop_ilp || agx3b_fragment_ilp) &&
-                   samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
+                  (((m5_fragment_loop_ilp &&
+                     samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
+                    (agx3b_fragment_ilp && samples >= 1)) &&
                    !ctx->any_interlock &&
                    (m5_fragment_ilp ? !frag_loop_unsafe_memory
                                     : !ordered_memory) &&
@@ -4677,9 +4684,10 @@ agx_ilp_schedule(agx_context *ctx)
                  !ctx->is_preamble &&
                  ctx->stage == MESA_SHADER_FRAGMENT &&
                  (samples >= AGX_ILP_FS_MIN_SAMPLES ||
-                  ((m5_fragment_loop_ilp || agx3b_fragment_ilp) &&
-                   in_loop[block->index] &&
+                  (m5_fragment_loop_ilp && in_loop[block->index] &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) ||
+                  (agx3b_fragment_ilp && in_loop[block->index] &&
+                   samples >= 1) ||
                   (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                    !in_loop[block->index] &&
                    samples >= 2 && !ctx->any_interlock &&
@@ -4866,7 +4874,7 @@ agx_ilp_schedule(agx_context *ctx)
                   }
                }
                if (!scheduled) {
-                  static const unsigned windows[] = {6, 4, 2};
+                  static const unsigned windows[] = {6, 4, 2, 1};
                   const uint8_t *step_sizes =
                      frag_step_ra_size16 ? frag_step_ra_size16 : ra_size16;
                   const signed step_ra_peak =
@@ -4879,7 +4887,11 @@ agx_ilp_schedule(agx_context *ctx)
                      agx3b_step_cap > step_ra_peak
                         ? MIN2(agx3b_eff_slack, agx3b_step_cap - step_ra_peak)
                         : 0;
-                  if (agx3b_step_slack >= AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM) {
+                  const signed min_headroom =
+                     (agx3b_fragment_loop_samples && samples == 1)
+                        ? 2
+                        : AGX_ILP_M5_FRAG_SAMPLE_MIN_HEADROOM;
+                  if (agx3b_step_slack >= min_headroom) {
                      if (pbr_device_loads >= 2) {
                         for (unsigned w = 0;
                              w < ARRAY_SIZE(windows) && !scheduled;
