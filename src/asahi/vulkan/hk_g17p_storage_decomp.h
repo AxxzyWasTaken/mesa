@@ -83,14 +83,30 @@ struct hk_g17p_storage_inflight {
    bool forgotten;
 };
 
+struct hk_g17p_storage_queue_clock {
+   struct hk_queue *queue;
+   uint64_t queue_id;
+   uint64_t point;
+   uint64_t submit_id;
+};
+
+struct hk_g17p_storage_sync_signal {
+   const struct vk_sync *sync;
+   uint64_t signal_value; /* 0 for binary semaphore, >0 for timeline */
+   bool is_timeline;
+   struct util_dynarray clocks; /* struct hk_g17p_storage_queue_clock */
+};
+
 struct hk_g17p_storage_dev_state {
    simple_mtx_t lock;
-   struct util_dynarray dirty;     /* struct hk_g17p_storage_dirty_entry */
-   struct util_dynarray dormant;   /* struct hk_g17p_storage_dirty_entry */
-   struct util_dynarray inflight;  /* struct hk_g17p_storage_inflight */
-   struct util_dynarray mem_binds; /* struct hk_g17p_storage_mem_bind */
+   struct util_dynarray dirty;        /* struct hk_g17p_storage_dirty_entry */
+   struct util_dynarray dormant;      /* struct hk_g17p_storage_dirty_entry */
+   struct util_dynarray inflight;     /* struct hk_g17p_storage_inflight */
+   struct util_dynarray mem_binds;    /* struct hk_g17p_storage_mem_bind */
+   struct util_dynarray sync_signals; /* struct hk_g17p_storage_sync_signal */
    uint64_t next_inflight_id;
    uint64_t next_submit_id;
+   uint64_t next_queue_id;
    uint32_t dirty_count;           /* atomic count of dirty entries */
    uint32_t dormant_count;         /* atomic count of dormant entries */
    uint32_t inflight_count;        /* atomic count of inflight prep entries */
@@ -108,16 +124,19 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray dormant_dirty;            /* hk_g17p_storage_dirty_entry */
    struct util_dynarray dormant_intra_cb;         /* hk_g17p_storage_intra_cb_entry */
    struct util_dynarray uncomp_writes;            /* hk_g17p_storage_dirty_entry */
+   struct util_dynarray decompresses;             /* hk_g17p_storage_dirty_entry */
    struct util_dynarray clean;                    /* hk_g17p_storage_dirty_entry */
    struct util_dynarray clean_before_storage;     /* hk_g17p_storage_dirty_entry */
    struct util_dynarray clean_after;              /* hk_g17p_storage_dirty_entry */
    struct util_dynarray evict_vas_before_storage; /* hk_g17p_storage_va_range */
    struct util_dynarray evict_vas_after;          /* hk_g17p_storage_va_range */
+   struct util_dynarray barrier_ops;              /* uint8_t (enum hk_g17p_storage_barrier_op) */
    struct hk_cs *dormant_open_cs;
    uint32_t checked_view_gen;
    bool dormant_untracked;
    bool uses_storage_shader;
    bool writes_buffer_mem;
+   bool barrier_buf_alias_flush;
 };
 
 struct hk_g17p_storage_prep_slot {
@@ -125,21 +144,11 @@ struct hk_g17p_storage_prep_slot {
    uint64_t done_point;
 };
 
-#define HK_G17P_STORAGE_QUEUE_SIGNAL_RING 16u
-
-struct hk_g17p_storage_queue_signal {
-   const struct vk_sync *sync;
-   uint64_t signal_value; /* 0 for binary semaphore, >0 for timeline */
-   uint64_t queue_point;
-   uint64_t submit_id;
-};
-
 struct hk_g17p_storage_queue_state {
    VkCommandPool pool;
-   struct util_dynarray slots; /* struct hk_g17p_storage_prep_slot */
-   struct hk_g17p_storage_queue_signal
-      recent_signals[HK_G17P_STORAGE_QUEUE_SIGNAL_RING];
-   uint32_t recent_signal_head;
+   struct util_dynarray slots;    /* struct hk_g17p_storage_prep_slot */
+   struct util_dynarray observed; /* struct hk_g17p_storage_queue_clock */
+   uint64_t queue_id;
    bool is_kick;
    bool counted;
 };
@@ -262,6 +271,9 @@ enum hk_g17p_storage_barrier_op hk_g17p_storage_classify_barrier(
    const struct hk_g17p_storage_cmd_state *st, const struct hk_image *image,
    const VkImageMemoryBarrier2 *bar, uint32_t queue_family_index,
    bool *acquire_out);
+void hk_g17p_storage_cmd_note_skipped_undef(
+   struct hk_cmd_buffer *cmd, struct hk_image *image,
+   const VkImageSubresourceRange *range);
 
 bool hk_g17p_storage_dep_needs_buf_alias_flush(const struct hk_cmd_buffer *cmd,
                                                const VkDependencyInfo *info);
@@ -303,9 +315,12 @@ void hk_g17p_storage_dev_apply_cmd_state_full(
    const struct vk_queue_submit *submit,
    const struct hk_g17p_storage_cmd_state *cmd_st,
    struct util_dynarray *prep_out, struct util_dynarray *intra_cb_out);
-void hk_g17p_storage_queue_note_signals(struct hk_queue *queue,
-                                        uint64_t submit_id,
-                                        const struct vk_queue_submit *submit);
+void hk_g17p_storage_dev_observe_waits(
+   struct hk_g17p_storage_dev_state *dev_st, struct hk_queue *queue,
+   const struct vk_queue_submit *submit);
+void hk_g17p_storage_dev_note_signals(
+   struct hk_g17p_storage_dev_state *dev_st, struct hk_queue *queue,
+   uint64_t submit_id, const struct vk_queue_submit *submit);
 void hk_g17p_storage_stamp_submit_points(
    struct hk_g17p_storage_dev_state *dev_st, struct hk_queue *queue,
    uint64_t submit_id, uint64_t assigned_point);

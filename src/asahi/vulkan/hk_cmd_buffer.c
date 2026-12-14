@@ -1934,6 +1934,8 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
    uint16_t src_kinds = 0;
    bool any = false, ax03 = false;
    *dst_kinds = 0;
+   util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
+   cmd->g17p_storage.barrier_buf_alias_flush = false;
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
       bool acquire;
@@ -1946,8 +1948,26 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
                hk_g17p_storage_classify_barrier(
                   &cmd->g17p_storage, image, bar,
                   cmd->vk.pool->queue_family_index, &acquire);
-            if (op == HK_G17P_STORAGE_BAR_NONE)
+            if (op == HK_G17P_STORAGE_BAR_NONE) {
+               if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+                   bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                  hk_g17p_storage_cmd_note_skipped_undef(
+                     cmd, image, &bar->subresourceRange);
+               }
                continue;
+            }
+            if (cmd->g17p_storage.barrier_ops.size <
+                info->imageMemoryBarrierCount) {
+               uint8_t *buf = util_dynarray_grow(
+                  &cmd->g17p_storage.barrier_ops, uint8_t,
+                  info->imageMemoryBarrierCount -
+                     cmd->g17p_storage.barrier_ops.size);
+               if (buf)
+                  memset(buf, HK_G17P_STORAGE_BAR_NONE,
+                         info->imageMemoryBarrierCount);
+            }
+            if (i < cmd->g17p_storage.barrier_ops.size)
+               ((uint8_t *)cmd->g17p_storage.barrier_ops.data)[i] = (uint8_t)op;
 
             VkImageMemoryBarrier2 b = *bar;
             /* In-place metadata reset / decompression rewrites tile/metadata
@@ -1987,13 +2007,16 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
    }
 
    if (hk_g17p_storage_dep_needs_buf_alias_flush(cmd, info)) {
+      cmd->g17p_storage.barrier_buf_alias_flush = true;
       src_kinds |= HK_SYNC_ALL;
       *dst_kinds |= HK_SYNC_ALL;
       any = true;
    }
 
-   if (!any)
+   if (!any) {
+      util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
       return false;
+   }
    if (ax03)
       src_kinds |= ax03_src;
 
@@ -2015,6 +2038,9 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    hk_cmd_buffer_end_compute(cmd);
    brl_sync_transition_begin(cmd);
 
+   const uint8_t *cached_ops = cmd->g17p_storage.barrier_ops.data;
+   const size_t cached_op_count = cmd->g17p_storage.barrier_ops.size;
+
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
       bool acquire;
@@ -2029,9 +2055,9 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
       VK_FROM_HANDLE(hk_image, image, bar->image);
       if (image && image->g17p_storage_decomp) {
          const enum hk_g17p_storage_barrier_op op =
-            hk_g17p_storage_classify_barrier(
-               &cmd->g17p_storage, image, bar,
-               cmd->vk.pool->queue_family_index, &acquire);
+            i < cached_op_count
+               ? (enum hk_g17p_storage_barrier_op)cached_ops[i]
+               : HK_G17P_STORAGE_BAR_NONE;
          if (op != HK_G17P_STORAGE_BAR_NONE) {
             hk_g17p_storage_emit_image_range(
                cmd, image, &bar->subresourceRange,
@@ -2052,8 +2078,10 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
       }
    }
 
-   if (hk_g17p_storage_dep_needs_buf_alias_flush(cmd, info))
+   if (cmd->g17p_storage.barrier_buf_alias_flush)
       hk_g17p_storage_flush_buf_alias_dirty(cmd, info);
+   util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
+   cmd->g17p_storage.barrier_buf_alias_flush = false;
 
    /* The clears are device writes that the second scope reads, as an
     * application transfer-to-shader dependency would order them. */

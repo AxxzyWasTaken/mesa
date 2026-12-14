@@ -2044,7 +2044,8 @@ static void
 hk_image_finish(struct hk_device *dev, struct hk_image *image,
                 const VkAllocationCallbacks *pAllocator)
 {
-   if (image->g17p_storage_decomp || image->g17p_storage_mem_bind_tracked)
+   if (image->g17p_storage_decomp ||
+       p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
       hk_g17p_storage_dev_forget_image(dev, image);
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {

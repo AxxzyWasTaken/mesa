@@ -135,7 +135,8 @@ struct hk_image {
     * passes and sampled reads stay compressed; storage descriptors pack
     * uncompressed and decompress lazily on barrier/storage-shader use. */
    bool g17p_storage_decomp;
-   bool g17p_storage_mem_bind_tracked;
+   /* Atomic count of live entries for this image in dev_st->mem_binds. */
+   uint32_t g17p_storage_mem_bind_count;
    uint32_t g17p_storage_dev_dirty;
    /* 0 = no app STORAGE_BIT VkImageView created yet (zero-overhead dormant);
     * 1 = first STORAGE_BIT view registering (promoting dormant entries);

@@ -2420,6 +2420,639 @@ test_intra_cb_dormant_cdm_no_merge_and_forget_cs(void)
    mock_device_finish(&m);
 }
 
+static void
+test_disjoint_multiplanar_mem_binds_refcount(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+
+   /* Create a 2-plane DISJOINT image Y (not admitted to g17p_storage_decomp). */
+   VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_DISJOINT_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+      .extent = { 256, 256, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   VkImage imgY_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &imgY_h) == VK_SUCCESS);
+   struct hk_image *imgY = hk_image_from_handle(imgY_h);
+   assert(!imgY->g17p_storage_decomp);
+   assert(imgY->plane_count == 2);
+   assert(p_atomic_read(&imgY->g17p_storage_mem_bind_count) == 0);
+
+   struct hk_device_memory mem0 = {0}, mem1 = {0};
+   hk_g17p_storage_note_image_bind(m.dev, &mem0, imgY, 0, 4096);
+   hk_g17p_storage_note_image_bind(m.dev, &mem1, imgY, 0, 4096);
+   assert(p_atomic_read(&imgY->g17p_storage_mem_bind_count) == 2);
+   assert(util_dynarray_num_elements(&dev_st->mem_binds,
+                                     struct hk_g17p_storage_mem_bind) == 2);
+
+   /* Free mem0 before destroying Y: count decrements to 1 (NOT 0), and
+    * {mem1, Y} stays tracked so hk_DestroyImage(Y) still calls forget_image! */
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem0);
+   assert(p_atomic_read(&imgY->g17p_storage_mem_bind_count) == 1);
+   assert(util_dynarray_num_elements(&dev_st->mem_binds,
+                                     struct hk_g17p_storage_mem_bind) == 1);
+
+   /* Destroy Y: must purge {mem1, Y} so mem_binds has zero dangling pointers. */
+   hk_DestroyImage(device, imgY_h, NULL);
+   assert(dev_st->mem_binds.size == 0);
+
+   /* Freeing mem1 afterwards must not touch freed Y. */
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem1);
+   assert(dev_st->mem_binds.size == 0);
+
+   mock_device_finish(&m);
+}
+
+static void
+test_deferred_clear_dormant_and_demoted_unclean(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_dorm_h = VK_NULL_HANDLE, img_dem_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_dorm_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &img_dem_h) == VK_SUCCESS);
+   struct hk_image *img_dorm = hk_image_from_handle(img_dorm_h);
+   struct hk_image *img_dem = hk_image_from_handle(img_dem_h);
+   img_dorm->planes[0].addr = UINT64_C(0x9800000000);
+   img_dem->planes[0].addr = UINT64_C(0x9810000000);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   list_inithead(&cmd.control_streams);
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+
+   /* 1. Dormant image (view_created == 0) with pending deferred clear:
+    * hk_g17p_storage_flush_dirty_compute() MUST invoke hk_flush_deferred_clears
+    * (observable via deferred_clear_hold being cleared on entry even when
+    * deferred_clear_flushing short-circuits GPU emission in this mock). */
+   cmd.state.deferred_clear[0].image = img_dorm;
+   cmd.state.deferred_clear[0].base_mip_level = 0;
+   cmd.state.deferred_clear[0].base_array_layer = 0;
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear_flushing = true;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+
+   /* 2. Demoted image with uncomp_mips == 0 (unclean metadata):
+    * hk_g17p_storage_flush_dirty_compute() MUST also flush deferred clears! */
+   hk_g17p_storage_note_storage_view(m.dev, img_dem);
+   hk_g17p_storage_note_decompress(m.dev, img_dem, 0, 1, 0, 1);
+   hk_g17p_storage_note_decompress(m.dev, img_dem, 0, 1, 0, 1);
+   assert(p_atomic_read(&img_dem->g17p_storage_demoted) == 1);
+   __atomic_store_n(&img_dem->g17p_storage_uncomp_mips, 0u, __ATOMIC_RELEASE);
+
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   cmd.state.deferred_clear[0].image = img_dem;
+   cmd.state.deferred_clear[0].base_mip_level = 0;
+   cmd.state.deferred_clear[0].base_array_layer = 0;
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear_flushing = true;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(!cmd.state.deferred_clear_hold);
+
+   /* 3. Demoted image whose metadata IS proven tile_uncompressed (uncomp_mips!=0)
+    * and not dirty in cmd: guaranteed to clear uncompressed -> no premature
+    * deferred-clear flush needed. */
+   __atomic_store_n(&img_dem->g17p_storage_uncomp_mips, 1u, __ATOMIC_RELEASE);
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   cmd.state.deferred_clear[0].image = img_dem;
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear_flushing = true;
+   cmd.state.deferred_clear_hold = true;
+   hk_g17p_storage_flush_dirty_compute(&cmd);
+   assert(cmd.state.deferred_clear_hold);
+
+   cmd.state.deferred_clear_count = 0;
+   cmd.state.deferred_clear_flushing = false;
+   hk_DestroyImage(device, img_dorm_h, NULL);
+   hk_DestroyImage(device, img_dem_h, NULL);
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   mock_device_finish(&m);
+}
+
+static void
+test_aborted_cb_no_record_time_mutation_and_submit_uncomp_verify(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_h = VK_NULL_HANDLE, img_alias_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &img_alias_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   struct hk_image *img_alias = hk_image_from_handle(img_alias_h);
+   img->planes[0].addr = UINT64_C(0x9900000000);
+   img_alias->planes[0].addr = UINT64_C(0x9910000000);
+   hk_g17p_storage_note_storage_view(m.dev, img);
+
+   /* 1. Record CB_abort with UNDEFINED clean + 2 recorded decompresses, then
+    * reset/destroy it WITHOUT submitting. Neither uncomp_mips nor
+    * decompress_count/demoted may be mutated at record time! */
+   struct hk_cmd_buffer cb_abort = {0}, cb_real = {0};
+   cb_abort.vk.base.device = &m.dev->vk;
+   cb_real.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb_abort.g17p_storage);
+   hk_g17p_storage_cmd_init(&cb_real.g17p_storage);
+
+   hk_g17p_storage_cmd_mark_clean(&cb_abort, img, 0, 1, 0, 1);
+   struct hk_g17p_storage_dirty_entry dec_rec = {
+      .image = img,
+      .base_mip = 0,
+      .mip_count = 1,
+      .base_layer = 0,
+      .layer_count = 1,
+   };
+   util_dynarray_append_typed(&cb_abort.g17p_storage.decompresses,
+                              struct hk_g17p_storage_dirty_entry, dec_rec);
+   util_dynarray_append_typed(&cb_abort.g17p_storage.decompresses,
+                              struct hk_g17p_storage_dirty_entry, dec_rec);
+
+   assert(__atomic_load_n(&img->g17p_storage_uncomp_mips, __ATOMIC_ACQUIRE) ==
+          0);
+   assert(p_atomic_read(&img->g17p_storage_decompress_count) == 0);
+   assert(p_atomic_read(&img->g17p_storage_demoted) == 0);
+
+   /* Abort CB_abort without submitting. */
+   hk_g17p_storage_cmd_reset(&cb_abort.g17p_storage);
+
+   /* CB_real's UNDEFINED -> COLOR_ATTACHMENT MUST still require BAR_RESET! */
+   bool acq = false;
+   VkImageMemoryBarrier2 b_undef = make_img_barrier(
+      img_h, VK_IMAGE_LAYOUT_UNDEFINED,
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+   assert(hk_g17p_storage_classify_barrier(&cb_real.g17p_storage, img, &b_undef,
+                                           0, &acq) ==
+          HK_G17P_STORAGE_BAR_RESET);
+
+   /* 2. Now actually SUBMIT a CB with 2 recorded decompresses: submit-time
+    * updates uncomp_mips AND latches demoted == 1! */
+   hk_g17p_storage_cmd_mark_clean(&cb_abort, img, 0, 1, 0, 1);
+   util_dynarray_append_typed(&cb_abort.g17p_storage.decompresses,
+                              struct hk_g17p_storage_dirty_entry, dec_rec);
+   util_dynarray_append_typed(&cb_abort.g17p_storage.decompresses,
+                              struct hk_g17p_storage_dirty_entry, dec_rec);
+   struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb_abort.g17p_storage, &prep);
+   assert(prep.size == 0);
+   assert(__atomic_load_n(&img->g17p_storage_uncomp_mips, __ATOMIC_ACQUIRE) ==
+          1);
+   assert(p_atomic_read(&img->g17p_storage_decompress_count) == 2);
+   assert(p_atomic_read(&img->g17p_storage_demoted) == 1);
+
+   /* 3. Record CB_real while demoted & uncomp_mips == 1 (uncompressed write),
+    * then invalidate uncomp_mips before submit via an overlapping alias bind
+    * while dev_st->dirty and dev_st->dormant are empty. Submit-time MUST emit
+    * reset_only prep before CB_real executes! */
+   assert(hk_g17p_storage_should_write_uncompressed(&cb_real, img, 0, 1, 0, 1));
+   assert(util_dynarray_num_elements(&cb_real.g17p_storage.uncomp_writes,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+
+   struct hk_device_memory mem_shared = {0};
+   hk_g17p_storage_note_image_bind(m.dev, &mem_shared, img, 0, 4096);
+   hk_g17p_storage_note_image_bind(m.dev, &mem_shared, img_alias, 0, 4096);
+   assert(__atomic_load_n(&img->g17p_storage_uncomp_mips, __ATOMIC_ACQUIRE) ==
+          0);
+   assert(p_atomic_read(&dev_st->dirty_count) == 0);
+   assert(p_atomic_read(&dev_st->dormant_count) == 0);
+
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb_real.g17p_storage, &prep);
+   assert(util_dynarray_num_elements(&prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   {
+      struct hk_g17p_storage_dirty_entry *pe = prep.data;
+      assert(pe->image == img);
+      assert(pe->reset_only);
+   }
+   assert(__atomic_load_n(&img->g17p_storage_uncomp_mips, __ATOMIC_ACQUIRE) ==
+          1);
+   util_dynarray_clear(&prep);
+
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem_shared);
+   hk_DestroyImage(device, img_h, NULL);
+   hk_DestroyImage(device, img_alias_h, NULL);
+   util_dynarray_fini(&prep);
+   hk_g17p_storage_cmd_fini(&cb_abort.g17p_storage);
+   hk_g17p_storage_cmd_fini(&cb_real.g17p_storage);
+   mock_device_finish(&m);
+}
+
+static void
+test_multiqueue_earlier_wait_transitive_and_many_signals(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+
+   struct hk_queue q0 = {0}, q1 = {0}, q2 = {0}, q_unsync = {0};
+   hk_g17p_storage_queue_init(m.dev, &q0, false);
+   hk_g17p_storage_queue_init(m.dev, &q1, false);
+   hk_g17p_storage_queue_init(m.dev, &q2, false);
+   hk_g17p_storage_queue_init(m.dev, &q_unsync, false);
+   assert(p_atomic_read(&dev_st->created_queue_count) == 4);
+
+   const struct vk_sync_type mock_syncobj_type = {
+      .finish = vk_drm_syncobj_finish,
+   };
+   struct vk_sync s1 = { .type = &mock_syncobj_type, .flags = 0 };
+   struct vk_sync s2 = { .type = &mock_syncobj_type, .flags = 0 };
+   struct vk_sync s_tl = { .type = &mock_syncobj_type,
+                           .flags = VK_SYNC_IS_TIMELINE };
+   struct vk_sync s_extra[24];
+   for (unsigned i = 0; i < ARRAY_SIZE(s_extra); ++i)
+      s_extra[i] = (struct vk_sync){ .type = &mock_syncobj_type, .flags = 0 };
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct hk_cmd_buffer cb_render = {0}, cb_noop = {0}, cb_storage = {0};
+   cb_render.vk.base.device = &m.dev->vk;
+   cb_noop.vk.base.device = &m.dev->vk;
+   cb_storage.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb_render.g17p_storage);
+   hk_g17p_storage_cmd_init(&cb_noop.g17p_storage);
+   hk_g17p_storage_cmd_init(&cb_storage.g17p_storage);
+   cb_storage.g17p_storage.uses_storage_shader = true;
+
+   struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+
+   /* Case A: Earlier wait on same queue (Q0:CB1(S1) -> view -> Q1:CB2(wait S1,
+    * non-storage) -> Q1:CB3(no waits, storage)). */
+   {
+      VkImage imgA_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &imgA_h) == VK_SUCCESS);
+      struct hk_image *imgA = hk_image_from_handle(imgA_h);
+      imgA->planes[0].addr = UINT64_C(0x9a00000000);
+
+      hk_g17p_storage_cmd_reset(&cb_render.g17p_storage);
+      hk_g17p_storage_cmd_mark_dirty(&cb_render, imgA, 0, 1, 0, 1);
+      struct vk_command_buffer *cbs_r[1] = { &cb_render.vk };
+      struct vk_sync_signal sig1 = { .sync = &s1 };
+      struct vk_queue_submit sub1 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs_r,
+         .signal_count = 1,
+         .signals = &sig1,
+      };
+      struct hk_g17p_storage_submit_ctx sctx;
+      struct vk_queue_submit *eff = NULL;
+      assert(hk_g17p_storage_submit_prepare(m.dev, &q0, &sub1, &sctx, &eff) ==
+             VK_SUCCESS);
+      assert(eff == &sub1);
+      p_atomic_set(&q0.drm.signalled_value, 5);
+      hk_g17p_storage_submit_retire(m.dev, &q0, &sctx, VK_SUCCESS, 10);
+
+      /* Q1 submits non-storage CB2 waiting on S1 BEFORE storage view creation
+       * (verifies submit_prepare fast-path still tracks waits on dormant!). */
+      struct vk_command_buffer *cbs_n[1] = { &cb_noop.vk };
+      struct vk_sync_wait wait1 = { .sync = &s1 };
+      struct vk_queue_submit sub2 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs_n,
+         .wait_count = 1,
+         .waits = &wait1,
+      };
+      assert(hk_g17p_storage_submit_prepare(m.dev, &q1, &sub2, &sctx, &eff) ==
+             VK_SUCCESS);
+      hk_g17p_storage_submit_retire(m.dev, &q1, &sctx, VK_SUCCESS, 1);
+
+      /* Promote imgA to dev_st->dirty (Q0 still in-flight at 5 < 10). */
+      hk_g17p_storage_note_storage_view(m.dev, imgA);
+      assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+      /* Unsynchronized q_unsync MUST NOT pop imgA. */
+      hk_g17p_storage_dev_apply_cmd_state_full(
+         m.dev, dev_st, &q_unsync, 500, NULL, &cb_storage.g17p_storage, &prep,
+         NULL);
+      assert(prep.size == 0);
+      assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+      /* Q1 submits CB3 with wait_count == 0 and storage shader: MUST pop imgA
+       * because Q1 already observed Q0 >= 10 in CB2! */
+      hk_g17p_storage_dev_apply_cmd_state_full(
+         m.dev, dev_st, &q1, 501, NULL, &cb_storage.g17p_storage, &prep, NULL);
+      assert(util_dynarray_num_elements(&prep,
+                                        struct hk_g17p_storage_dirty_entry) ==
+             1);
+      assert(((struct hk_g17p_storage_dirty_entry *)prep.data)->image == imgA);
+      assert(p_atomic_read(&dev_st->dirty_count) == 0);
+      util_dynarray_clear(&prep);
+      hk_DestroyImage(device, imgA_h, NULL);
+   }
+
+   /* Case B: Transitive 3-queue chain (Q0:CB1(S1) -> Q1:CB2(wait S1, sig S2)
+    * -> Q2:CB3(wait S2, storage)) AND >16 intervening signals on Q0! */
+   {
+      VkImage imgB_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &imgB_h) == VK_SUCCESS);
+      struct hk_image *imgB = hk_image_from_handle(imgB_h);
+      imgB->planes[0].addr = UINT64_C(0x9a10000000);
+
+      hk_g17p_storage_cmd_reset(&cb_render.g17p_storage);
+      hk_g17p_storage_cmd_mark_dirty(&cb_render, imgB, 0, 1, 0, 1);
+      struct vk_command_buffer *cbs_r[1] = { &cb_render.vk };
+      struct vk_sync_signal sig_tl = { .sync = &s_tl, .signal_value = 30 };
+      struct vk_queue_submit sub_q0 = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs_r,
+         .signal_count = 1,
+         .signals = &sig_tl,
+      };
+      struct hk_g17p_storage_submit_ctx sctx;
+      struct vk_queue_submit *eff = NULL;
+      assert(hk_g17p_storage_submit_prepare(m.dev, &q0, &sub_q0, &sctx, &eff) ==
+             VK_SUCCESS);
+      p_atomic_set(&q0.drm.signalled_value, 15); /* still in-flight */
+      hk_g17p_storage_submit_retire(m.dev, &q0, &sctx, VK_SUCCESS, 30);
+
+      /* 24 intervening signalling submits on Q0 (exceeds old 16-entry ring!). */
+      for (unsigned k = 0; k < ARRAY_SIZE(s_extra); ++k) {
+         struct vk_sync_signal se = { .sync = &s_extra[k] };
+         struct vk_queue_submit sub_e = {
+            .signal_count = 1,
+            .signals = &se,
+         };
+         assert(hk_g17p_storage_submit_prepare(m.dev, &q0, &sub_e, &sctx,
+                                               &eff) == VK_SUCCESS);
+         hk_g17p_storage_submit_retire(m.dev, &q0, &sctx, VK_SUCCESS, 31 + k);
+      }
+
+      /* Q1 relays s_tl@30 -> s2 with a 0-CB submit! */
+      struct vk_sync_wait wait_tl = { .sync = &s_tl, .wait_value = 30 };
+      struct vk_sync_signal sig2 = { .sync = &s2 };
+      struct vk_queue_submit sub_q1 = {
+         .wait_count = 1,
+         .waits = &wait_tl,
+         .signal_count = 1,
+         .signals = &sig2,
+      };
+      assert(hk_g17p_storage_submit_prepare(m.dev, &q1, &sub_q1, &sctx, &eff) ==
+             VK_SUCCESS);
+      p_atomic_set(&q1.drm.signalled_value, 1); /* Q1 still in-flight */
+      hk_g17p_storage_submit_retire(m.dev, &q1, &sctx, VK_SUCCESS, 20);
+
+      /* Promote imgB to dirty while Q0 and Q1 are both still in-flight. */
+      hk_g17p_storage_note_storage_view(m.dev, imgB);
+      assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+      /* Q2 waiting on S2 transitively observes Q0 >= 30 and MUST pop imgB! */
+      struct vk_sync_wait wait2 = { .sync = &s2 };
+      struct vk_queue_submit sub_q2 = {
+         .wait_count = 1,
+         .waits = &wait2,
+      };
+      hk_g17p_storage_dev_apply_cmd_state_full(
+         m.dev, dev_st, &q2, 600, &sub_q2, &cb_storage.g17p_storage, &prep,
+         NULL);
+      assert(util_dynarray_num_elements(&prep,
+                                        struct hk_g17p_storage_dirty_entry) ==
+             1);
+      assert(((struct hk_g17p_storage_dirty_entry *)prep.data)->image == imgB);
+      assert(p_atomic_read(&dev_st->dirty_count) == 0);
+      util_dynarray_clear(&prep);
+      hk_DestroyImage(device, imgB_h, NULL);
+   }
+
+   hk_g17p_storage_queue_finish(m.dev, &q_unsync);
+   hk_g17p_storage_queue_finish(m.dev, &q2);
+   hk_g17p_storage_queue_finish(m.dev, &q1);
+   hk_g17p_storage_queue_finish(m.dev, &q0);
+   util_dynarray_fini(&prep);
+   hk_g17p_storage_cmd_fini(&cb_render.g17p_storage);
+   hk_g17p_storage_cmd_fini(&cb_noop.g17p_storage);
+   hk_g17p_storage_cmd_fini(&cb_storage.g17p_storage);
+   mock_device_finish(&m);
+}
+
+static void
+test_dormant_reset_subset_split_and_buf_alias_eviction(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+
+   /* 1. 2-mip dormant image: UNDEFINED on mips 0..1 + render mip 0 MUST split
+    * reset_only to mip 1 only (zero overlap with mip 0 full decompress!). */
+   VkImageCreateInfo ci2 = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   ci2.mipLevels = 2;
+   VkImage imgA_h = VK_NULL_HANDLE, imgB_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci2, NULL, &imgA_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci2, NULL, &imgB_h) == VK_SUCCESS);
+   struct hk_image *imgA = hk_image_from_handle(imgA_h);
+   struct hk_image *imgB = hk_image_from_handle(imgB_h);
+   imgA->planes[0].addr = UINT64_C(0x9b00000000);
+   imgB->planes[0].addr = UINT64_C(0x9b10000000);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+
+   VkImageMemoryBarrier2 b_undef_A = make_img_barrier(
+      imgA_h, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+   b_undef_A.subresourceRange.levelCount = 2;
+   VkDependencyInfo dep_A = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &b_undef_A,
+   };
+   hk_g17p_storage_cmd_note_barrier(&cmd, &dep_A);
+   hk_g17p_storage_cmd_mark_dirty(&cmd, imgA, 0, 1, 0, 1);
+
+   assert(util_dynarray_num_elements(&cmd.g17p_storage.dormant_dirty,
+                                     struct hk_g17p_storage_dirty_entry) == 2);
+   bool saw_mip0_full = false, saw_mip1_reset = false;
+   util_dynarray_foreach(&cmd.g17p_storage.dormant_dirty,
+                         struct hk_g17p_storage_dirty_entry, e) {
+      if (e->base_mip == 0 && e->mip_count == 1 && !e->reset_only)
+         saw_mip0_full = true;
+      if (e->base_mip == 1 && e->mip_count == 1 && e->reset_only)
+         saw_mip1_reset = true;
+   }
+   assert(saw_mip0_full && saw_mip1_reset);
+
+   /* 2. Companion bug: UNDEFINED on mips 0..1 while dormant, then mid-CB
+    * STORAGE_BIT view creation, then render mip 0 MUST preserve mip 1's
+    * reset_only instead of dropping the whole superset! */
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   VkImageMemoryBarrier2 b_undef_B = make_img_barrier(
+      imgB_h, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+   b_undef_B.subresourceRange.levelCount = 2;
+   VkDependencyInfo dep_B = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &b_undef_B,
+   };
+   hk_g17p_storage_cmd_note_barrier(&cmd, &dep_B);
+   hk_g17p_storage_note_storage_view(m.dev, imgB);
+   hk_g17p_storage_cmd_mark_dirty(&cmd, imgB, 0, 1, 0, 1);
+
+   assert(util_dynarray_num_elements(&cmd.g17p_storage.dirty,
+                                     struct hk_g17p_storage_dirty_entry) == 2);
+   saw_mip0_full = false;
+   saw_mip1_reset = false;
+   util_dynarray_foreach(&cmd.g17p_storage.dirty,
+                         struct hk_g17p_storage_dirty_entry, e) {
+      if (e->base_mip == 0 && e->mip_count == 1 && !e->reset_only)
+         saw_mip0_full = true;
+      if (e->base_mip == 1 && e->mip_count == 1 && e->reset_only)
+         saw_mip1_reset = true;
+   }
+   assert(saw_mip0_full && saw_mip1_reset);
+
+   /* 3. Dormant buffer-aliased image: writes_buffer_mem CB flushes dormant
+    * buffer-aliased image BEFORE buffer write so late STORAGE view + unrelated
+    * storage shader never decompresses over live buffer data! */
+   struct hk_device_memory mem_buf = {0};
+   p_atomic_set(&mem_buf.has_buffer_binding, 1);
+   VkImageCreateInfo ci1 = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_buf_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci1, NULL, &img_buf_h) == VK_SUCCESS);
+   struct hk_image *img_buf = hk_image_from_handle(img_buf_h);
+   img_buf->planes[0].addr = UINT64_C(0x9b20000000);
+   img_buf->planes[0].mem = &mem_buf;
+
+   /* Intra-CB check: dep_needs_buf_alias_flush returns true even while dormant. */
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   hk_g17p_storage_cmd_mark_dirty(&cmd, img_buf, 0, 1, 0, 1);
+   {
+      VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      };
+      VkDependencyInfo dep_buf = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      assert(hk_g17p_storage_dep_needs_buf_alias_flush(&cmd, &dep_buf));
+   }
+
+   /* Cross-CB check: CB1 renders dormant img_buf -> CB2 writes buffer memory ->
+    * img_buf is flushed BEFORE CB2 and removed from dev_st->dormant. */
+   struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd.g17p_storage, &prep);
+   assert(prep.size == 0);
+   assert(p_atomic_read(&dev_st->dormant_count) == 1);
+
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   cmd.g17p_storage.writes_buffer_mem = true;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd.g17p_storage, &prep);
+   assert(util_dynarray_num_elements(&prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(((struct hk_g17p_storage_dirty_entry *)prep.data)->image == img_buf);
+   assert(p_atomic_read(&dev_st->dormant_count) == 0);
+   assert(p_atomic_read(&img_buf->g17p_storage_ever_compressed) == 0);
+   util_dynarray_clear(&prep);
+
+   /* Late STORAGE_BIT view + unrelated storage shader: ZERO decompress over B! */
+   hk_g17p_storage_note_storage_view(m.dev, img_buf);
+   assert(p_atomic_read(&dev_st->dirty_count) == 0);
+   hk_g17p_storage_cmd_reset(&cmd.g17p_storage);
+   cmd.g17p_storage.uses_storage_shader = true;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd.g17p_storage, &prep);
+   assert(prep.size == 0);
+
+   hk_DestroyImage(device, img_buf_h, NULL);
+   hk_DestroyImage(device, imgA_h, NULL);
+   hk_DestroyImage(device, imgB_h, NULL);
+   util_dynarray_fini(&prep);
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   mock_device_finish(&m);
+}
+
+static void
+test_barrier_classify_cache_prevents_toctou(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_dorm_h = VK_NULL_HANDLE, img_act_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_dorm_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &img_act_h) == VK_SUCCESS);
+   struct hk_image *img_dorm = hk_image_from_handle(img_dorm_h);
+   struct hk_image *img_act = hk_image_from_handle(img_act_h);
+   img_dorm->planes[0].addr = UINT64_C(0x9c00000000);
+   /* img_act addr left 0 so emit_image_range fails without touching GPU CS,
+    * while img_dorm has non-zero addr. */
+   hk_g17p_storage_note_storage_view(m.dev, img_act);
+
+   struct vk_command_pool pool = { .queue_family_index = 0 };
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &m.dev->vk;
+   cmd.vk.pool = &pool;
+   list_inithead(&cmd.control_streams);
+   hk_g17p_storage_cmd_init(&cmd.g17p_storage);
+   hk_g17p_storage_cmd_mark_dirty(&cmd, img_dorm, 0, 1, 0, 1);
+
+   VkImageMemoryBarrier2 bars[2] = {
+      make_img_barrier(img_dorm_h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT),
+      make_img_barrier(img_act_h, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_GENERAL,
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 2,
+      .pImageMemoryBarriers = bars,
+   };
+
+   uint16_t dst_kinds = 0;
+   assert(brl_discard_init_prepare(&cmd, &dep, 0, &dst_kinds));
+   assert(cmd.g17p_storage.barrier_ops.size == 2);
+   assert(((uint8_t *)cmd.g17p_storage.barrier_ops.data)[0] ==
+          HK_G17P_STORAGE_BAR_NONE);
+   assert(((uint8_t *)cmd.g17p_storage.barrier_ops.data)[1] ==
+          HK_G17P_STORAGE_BAR_RESET);
+
+   /* Concurrent STORAGE_BIT view creation between prepare() and record():
+    * re-classifying now would return BAR_DECOMPRESS, but record() MUST use
+    * the cached BAR_NONE for img_dorm so no unsynchronized decompress runs! */
+   hk_g17p_storage_note_storage_view(m.dev, img_dorm);
+   bool acq = false;
+   assert(hk_g17p_storage_classify_barrier(&cmd.g17p_storage, img_dorm,
+                                           &bars[0], 0, &acq) ==
+          HK_G17P_STORAGE_BAR_DECOMPRESS);
+
+   brl_discard_init_record(&cmd, &dep, dst_kinds);
+   assert(cmd.g17p_storage.barrier_ops.size == 0);
+   assert(!hk_g17p_storage_cmd_is_clean(&cmd.g17p_storage, img_dorm, 0, 1, 0, 1));
+   assert(cmd.g17p_storage.decompresses.size == 0);
+   /* img_dorm remains tracked and promotes cleanly on next storage-shader check. */
+   assert(hk_g17p_storage_cmd_has_pending_dirty(&cmd));
+
+   hk_DestroyImage(device, img_dorm_h, NULL);
+   hk_DestroyImage(device, img_act_h, NULL);
+   hk_g17p_storage_cmd_fini(&cmd.g17p_storage);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -2443,5 +3076,11 @@ main(void)
    test_intra_cb_dormant_uab_promotion();
    test_demoted_uncomp_write_vs_stale_compressed_cb();
    test_intra_cb_dormant_cdm_no_merge_and_forget_cs();
+   test_disjoint_multiplanar_mem_binds_refcount();
+   test_deferred_clear_dormant_and_demoted_unclean();
+   test_aborted_cb_no_record_time_mutation_and_submit_uncomp_verify();
+   test_multiqueue_earlier_wait_transitive_and_many_signals();
+   test_dormant_reset_subset_split_and_buf_alias_eviction();
+   test_barrier_classify_cache_prevents_toctou();
    return 0;
 }
