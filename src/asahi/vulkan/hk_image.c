@@ -27,6 +27,7 @@
 #include "hk_queue.h"
 #include "hk_device_memory.h"
 #include "util/u_atomic.h"
+#include "util/u_call_once.h"
 #include "hk_entrypoints.h"
 #include "hk_g17p_meta_copy_core.h"
 #include "hk_image_layout_core.h"
@@ -1484,11 +1485,33 @@ hk_GetPhysicalDeviceSparseImageFormatProperties2(
    }
 }
 
+static util_once_flag hk_3d_rt_compress_once = UTIL_ONCE_FLAG_INIT;
+static bool hk_3d_rt_compress_flag = true;
+
+static void
+hk_3d_rt_compress_init(void)
+{
+   hk_3d_rt_compress_flag =
+      hk_3d_rt_compress_parse_opt(getenv("HK_3D_RT_COMPRESS"));
+}
+
+static bool
+hk_3d_rt_compress_enabled(void)
+{
+   util_call_once(&hk_3d_rt_compress_once, hk_3d_rt_compress_init);
+   return hk_3d_rt_compress_flag;
+}
+
 static bool
 hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
+   if (info && info->imageType == VK_IMAGE_TYPE_3D &&
+       (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+       !hk_3d_rt_compress_enabled())
+      return false;
+
    /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
     * zero from its zeroed memory. M5's zeroed compression metadata already
     * decodes as zero (hk_chip_zeroed_compression_reads_zero()); AGX2 and

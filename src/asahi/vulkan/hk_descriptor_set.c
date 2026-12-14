@@ -2736,8 +2736,7 @@ hk_GetDescriptorEXT(VkDevice _device,
       const unsigned tex_size = hk_texture_descriptor_size(generation);
       const unsigned pbe_size = hk_pbe_descriptor_size(generation);
       const bool is_agx3 = hk_descriptor_generation_is_agx3(generation);
-      const uint32_t stride =
-         is_agx3 ? 128 : hk_descriptor_buffer_size(&dev->dev, type);
+      const uint32_t stride = hk_descriptor_buffer_size(&dev->dev, type);
       const uint32_t write_size = MIN2(stride, HK_MAX_DESCRIPTOR_SIZE);
       const struct hk_storage_desc_layout_info ctx = {
          .generation = generation,
