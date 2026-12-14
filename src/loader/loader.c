@@ -54,8 +54,8 @@
 #include "util/u_debug.h"
 #include "git_sha1.h"
 
-#include "asahi/lib/agx_chip.h"
-#include "asahi/lib/agx_drm_names.h"
+#include "aurora/lib/agx_chip.h"
+#include "aurora/lib/agx_drm_names.h"
 #include "drm-uapi/nouveau_drm.h"
 
 #define MAX_DRM_DEVICES 64
@@ -227,18 +227,18 @@ nouveau_zink_predicate(int fd, const char *driver)
 }
 
 /* GL on the GPUs whose chip table row says so (agx_chip_gl_through_zink(),
- * the M5 Ultra today) runs through zink over Borealis; the asahi Gallium
+ * the M5 Ultra today) runs through zink over Borealis; the Aurora Gallium
  * screen refuses them by the same bit. Such a GPU is one whose device tree
  * node has a compatible naming that chip ("apple,agx-g17d",
  * agx_chip_from_compatible()). libdrm reads the compatibles from sysfs
  * without opening the device, so a GL stack (EGL, GBM, the DRI frontends) on
  * the GPU's render node needs no MESA_LOADER_DRIVER_OVERRIDE. The display
- * controller's fd needs nothing here: kmsro tries the asahi screen, which
+ * controller's fd needs nothing here: kmsro tries the Aurora screen, which
  * refuses such a GPU, and falls back to zink. Every other device, the other
  * M5 members included, keeps its driver.
  */
 static bool
-asahi_zink_predicate(int fd, const char *kernel_driver)
+agx_zink_predicate(int fd, const char *kernel_driver)
 {
 #ifndef HAVE_LIBDRM
    return false;
@@ -882,9 +882,16 @@ loader_get_driver_for_fd(int fd)
    if (!driver)
       driver = loader_get_kernel_driver_name(fd);
 
-   if (driver && asahi_zink_predicate(fd, driver)) {
+   if (driver && agx_zink_predicate(fd, driver)) {
       free(driver);
       driver = strdup("zink");
+   } else if (agx_is_native_drm_driver(driver) &&
+              strcmp(driver, AGX_DRM_DRIVER_NAME)) {
+      /* Both kernel ABIs use the Aurora DRI entrypoint. The winsys
+       * selects the UAPI from the actual render node's DRM name.
+       */
+      free(driver);
+      driver = strdup(AGX_DRM_DRIVER_NAME);
    }
 
    return driver;
