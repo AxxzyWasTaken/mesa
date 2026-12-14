@@ -18,6 +18,11 @@
 #define HK_CMD_BO_SIZE     1024 * 128
 #define HK_CMD_POOL_BO_MAX 32
 #define HK_G17P_CMD_POOL_MAIN_BO_MAX 256
+#define HK_CMD_POOL_PUSH_SET_CACHE_MAX 8u
+#define HK_CMD_POOL_SCALE_THRESHOLD 4u
+#define HK_CMD_DEVICE_MAIN_BO_MAX 256u
+#define HK_CMD_DEVICE_ROOT_BO_MAX 64u
+#define HK_CMD_DEVICE_USC_BO_MAX 32u
 
 /* A recording with no recycled BO starts each uploader on a span of a shared
  * slab: one tile upload writes under 8 KiB in total, and a whole BO per
@@ -27,13 +32,6 @@
 /* Two G17P render stream roots, or one compute root. */
 #define HK_CMD_STREAM_SPAN_SIZE (64 * 1024)
 #define HK_CMD_SLAB_MAX_SIZE (4 * 1024 * 1024)
-
-enum hk_cmd_bo_type {
-   HK_CMD_BO_MAIN,
-   HK_CMD_BO_USC,
-   HK_CMD_BO_ROOT,
-   HK_CMD_BO_TYPE_COUNT,
-};
 
 enum hk_cmd_span_bucket {
    HK_CMD_SPAN_BUCKET_SMALL,
@@ -49,16 +47,36 @@ hk_cmd_span_bucket_for_size(uint32_t size)
 }
 
 /*
- * How many free spans a pool keeps. Spans only exist where command memory is
- * cached (hk_g17p_cached_cmd_memory()), so the chip is not checked here; this
- * does not change the whole-BO recycle cap (max_free in hk_cmd_pool.c).
+ * How many free spans a pool keeps. MAIN and USC spans sub-allocate from
+ * shared slabs on every chip (write-combined slabs on AGX2, write-back slabs
+ * where hk_g17p_cached_cmd_memory() holds); this does not change the whole-BO
+ * recycle cap (max_free in hk_cmd_pool.c).
+ * Every native span is 16 KiB (or 64 KiB for stream spans), so keeping up to
+ * HK_G17P_CMD_POOL_MAIN_BO_MAX USC spans costs at most 4 MiB of low VA (one
+ * HK_CMD_SLAB_MAX_SIZE slab, matching hk_cmd_pool_ioto_span_cache_max()) while
+ * avoiding per-reset dev->vdm.lock churn on multi-buffer command pools.
+ */
+/*
+ * How many free whole BOs a pool keeps. Under virtio every BO is an external
+ * object, which the host kernel locks on every submit: keep virtio pools
+ * bounded while letting native pools retain both MAIN and ROOT BOs up to
+ * HK_G17P_CMD_POOL_MAIN_BO_MAX without bouncing through agx_bo_cache.
  */
 static inline unsigned
-hk_cmd_pool_span_cache_max(const struct agx_device *dev,
-                           enum hk_cmd_bo_type type)
+hk_cmd_pool_bo_cache_max(const struct agx_device *dev,
+                         enum hk_cmd_bo_type type)
 {
    return !dev->is_virtio &&
              (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_ROOT)
+             ? HK_G17P_CMD_POOL_MAIN_BO_MAX
+             : HK_CMD_POOL_BO_MAX;
+}
+
+static inline unsigned
+hk_cmd_pool_span_cache_max(const struct agx_device *dev,
+                           UNUSED enum hk_cmd_bo_type type)
+{
+   return !dev->is_virtio
              ? HK_G17P_CMD_POOL_MAIN_BO_MAX
              : HK_CMD_POOL_BO_MAX;
 }
@@ -77,6 +95,43 @@ hk_cmd_pool_vdm_span_cache_max(const struct agx_device *dev)
    return hk_cmd_pool_ioto_span_cache_max(dev);
 }
 
+/*
+ * Scale per-pool cache limits down once a device has more than a handful of
+ * command pools alive, keeping aggregate idle memory bounded across hundreds
+ * or thousands of pools (e.g. D3D12 command allocators). Few-pool workloads
+ * (<= HK_CMD_POOL_SCALE_THRESHOLD) retain their full lock-free per-pool caps.
+ */
+static inline unsigned
+hk_cmd_pool_scaled_max(unsigned base_max, uint32_t num_pools)
+{
+   if (num_pools <= HK_CMD_POOL_SCALE_THRESHOLD)
+      return base_max;
+
+   /* Divide the capacity of four full pools among all live pools.
+    * Virtio scales its smaller local cache too, but discards overflow.
+    */
+   return (base_max * HK_CMD_POOL_SCALE_THRESHOLD) / num_pools;
+}
+
+static inline unsigned
+hk_cmd_device_bo_cache_max(const struct agx_device *dev,
+                           enum hk_cmd_bo_type type)
+{
+   if (dev->is_virtio)
+      return 0;
+
+   switch (type) {
+   case HK_CMD_BO_MAIN:
+      return HK_CMD_DEVICE_MAIN_BO_MAX;
+   case HK_CMD_BO_ROOT:
+      return HK_CMD_DEVICE_ROOT_BO_MAX;
+   case HK_CMD_BO_USC:
+      return HK_CMD_DEVICE_USC_BO_MAX;
+   default:
+      return 0;
+   }
+}
+
 /* Recyclable command buffer BO, used for both push buffers and upload */
 struct hk_cmd_bo {
    struct agx_bo *bo;
@@ -86,6 +141,14 @@ struct hk_cmd_bo {
    /* What this object owns: all of bo, or span of a device slab. */
    uint64_t addr;
    uint32_t size;
+   /* High-water written byte extent in this recording (<= size). Recorded when
+    * an uploader switches away from or burns this BO so cache publication does
+    * not clean unwritten tail bytes of retired BOs. */
+   uint32_t used_size;
+   /* Deferred contiguous root-upload dirty range [dirty_start, dirty_end)
+    * inside HK_CMD_BO_ROOT BOs; inline-flushed hole uploads do not widen it. */
+   uint32_t dirty_start;
+   uint32_t dirty_end;
    struct hk_vdm_allocation *span;
 
    /* Full VA of the G17P VDM alias in the architectural user window. */
@@ -93,6 +156,11 @@ struct hk_cmd_bo {
 
    /* This recording allocated the BO only through uploader.streams. */
    bool stream_only;
+
+   /* At least one control stream referencing this BO was linked (chained or
+    * indirect jump), so hk_cmd_bo_clean_unlinked_streams() cannot derive its
+    * live written range solely from unlinked control_streams entries. */
+   bool stream_linked;
 
    /** Link in a matching command-pool or command-buffer BO list. */
    struct list_head link;
@@ -106,6 +174,8 @@ struct hk_vdm_allocation {
    uint64_t addr;
    uint64_t alias;
    uint64_t size;
+   /* High-water written byte extent in this recording (<= size). */
+   uint32_t used_size;
 };
 
 struct agx_device;
@@ -113,17 +183,32 @@ struct agx_ptr;
 struct hk_device;
 
 /* Command-buffer memory (main/USC/root pools, VDM slabs, Ioto arenas) is
- * CPU-cached on chips with AGX_CAP_CACHED_CMD_MEMORY; recording cleans what it
- * wrote before submission (hk_cmd_buffer_publish_cached_uploads()). */
+ * CPU-cached on single-die AGX3 chips (including G18G); recording cleans what
+ * it wrote before submission (hk_cmd_buffer_publish_cached_uploads()). */
 static inline bool
 hk_g17p_cached_cmd_memory(const struct agx_device *dev)
 {
-   return agx_chip_has_cap(dev->chip, AGX_CAP_CACHED_CMD_MEMORY) &&
+   return (agx_chip_is_agx3_single_die(dev->chip) ||
+           dev->chip == AGX_CHIP_G18G) &&
           util_has_cache_ops();
 }
 
-struct hk_cmd_pool;
+/* MAIN and USC slabs match the whole-BO caching/VA flags on every chip
+ * (write-combined on AGX2, write-back when hk_g17p_cached_cmd_memory() holds).
+ * ROOT always requires AGX_BO_WRITEBACK and shares HK_CMD_SLAB_MAIN, so it can
+ * sub-allocate from a slab only when slabs are write-back. */
+static inline bool
+hk_cmd_bo_can_suballoc_span(const struct agx_device *dev,
+                            enum hk_cmd_bo_type type)
+{
+   return type != HK_CMD_BO_ROOT || hk_g17p_cached_cmd_memory(dev);
+}
 
+struct hk_cmd_pool;
+struct hk_push_descriptor_set;
+
+void hk_cmd_pool_clean_vdm_range(const struct hk_vdm_allocation *allocation,
+                                 size_t size);
 void hk_cmd_pool_clean_vdm(const struct hk_vdm_allocation *allocation);
 
 /* A VDM record's pointer is 40 bits and hardware reads bit 39 as the UAT
@@ -143,6 +228,10 @@ hk_g17p_vdm_low_window_enabled(const struct agx_device *dev)
 struct hk_cmd_pool {
    struct vk_command_pool vk;
 
+   /** Intrusive list of non-pristine command buffers (linked on Begin,
+    * unlinked on reset or destroy) so ResetCommandPool(..., 0) is O(dirty). */
+   struct list_head dirty_cmds;
+
    /** Recyclable hk_cmd_bo lists, kept separate by mapping and VA policy. */
    struct list_head free_bos[HK_CMD_BO_TYPE_COUNT];
    uint32_t num_free_bos[HK_CMD_BO_TYPE_COUNT];
@@ -155,9 +244,12 @@ struct hk_cmd_pool {
    /** Recyclable VDM spans (HK_CMD_SLAB_VDM, HK_G17P_VDM_UPLOAD_CHUNK_SIZE). */
    struct list_head free_vdm_spans;
    uint32_t num_free_vdm_spans;
-   /** Recyclable control-stream descriptors with warm scissor/depth_bias storage. */
+   /** Recyclable control-stream descriptors with warm dynarray storage. */
    struct list_head free_cs;
    uint32_t num_free_cs;
+   /** Recyclable push-descriptor staging buffers (16 KiB each). */
+   struct hk_push_descriptor_set *free_push_sets[HK_CMD_POOL_PUSH_SET_CACHE_MAX];
+   uint32_t num_free_push_sets;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_cmd_pool, vk.base, VkCommandPool,
@@ -199,6 +291,8 @@ void hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
 void hk_device_free_span(struct hk_device *dev,
                          struct hk_vdm_allocation *allocation);
 void hk_device_finish_vdm_slabs(struct hk_device *dev);
+void hk_device_init_cmd_bos(struct hk_device *dev);
+void hk_device_finish_cmd_bos(struct hk_device *dev);
 
 /* Command-memory retirement, independent of API semaphores:
  * - Driver-owned packed compute stream buffers (extra_bo) have no application
@@ -221,6 +315,7 @@ VkResult hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
                               bool already_reaped,
                               struct hk_cmd_pending **out);
 uint32_t hk_cmd_pending_signal(struct hk_cmd_pending *pending);
+void hk_cmd_pending_untried(struct hk_cmd_pending *pending);
 void hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *pending,
                         struct hk_queue *queue, VkResult result);
 void hk_cmd_pending_retain_lost(struct hk_device *dev,

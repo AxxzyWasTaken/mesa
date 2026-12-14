@@ -174,6 +174,9 @@ struct ra_ctx {
    /* SSA values read by G17P's seven-bit texture COPY/CEM source fields. */
    BITSET_WORD *texture_gpr;
 
+   /* Direct-coordinate SSA vectors of G18G TEXTURE_SAMPLE (max base half 60). */
+   BITSET_WORD *g18g_sample_coord_gpr;
+
    /* SSA values read by G17P's 192-half f32log2 operand domain. */
    BITSET_WORD *log2_gpr;
 
@@ -190,6 +193,7 @@ struct ra_ctx {
    const struct g17p_coread_entry *g17p_coread;
    unsigned g17p_tier_cap;
    bool g17p_has_loop;
+   bool any_bank_constrained;
 };
 
 /*
@@ -285,7 +289,8 @@ agx_values_read(agx_context *ctx)
  * linear-time. Depends on liveness information.
  */
 unsigned
-agx_calc_register_demand(agx_context *ctx, bool remat)
+agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
+                                   unsigned *block_demand, unsigned nr_blocks)
 {
    /* Print detailed demand calculation, helpful to debug spilling */
    bool debug = false;
@@ -328,6 +333,7 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
 
    agx_foreach_block(ctx, block) {
       unsigned demand = reserved_size(ctx);
+      unsigned block_max = 0;
 
       /* Everything live-in */
       U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
@@ -335,7 +341,7 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
             demand += widths[i];
       }
 
-      max_demand = MAX2(demand, max_demand);
+      block_max = MAX2(demand, block_max);
 
       /* To handle late-kill sources, this counter tracks the number of
        * registers to be freed after 1 extra instruction.
@@ -364,15 +370,16 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
 
          if (I->op == AGX_OPCODE_PRELOAD) {
             unsigned size = agx_size_align_16(I->src[0].size);
-            max_demand = MAX2(max_demand, I->src[0].value + size);
+            block_max = MAX2(block_max, I->src[0].value + size);
          } else if (I->op == AGX_OPCODE_EXPORT) {
             unsigned size = agx_size_align_16(I->src[0].size);
-            max_demand = MAX2(max_demand, I->imm + size);
+            block_max = MAX2(block_max, I->imm + size);
          }
 
          /* Handle late-kill registers from last instruction */
          demand -= late_kill_count;
          late_kill_count = 0;
+         const bool split = agx_trial_coalesces_split(ctx, I);
 
          /* Late-kill sources the first time we see them. This simplifies RA. We
           * could optimize to early-kill in some situations if we wanted.
@@ -393,8 +400,12 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
                }
             }
 
-            if (!skip)
-               late_kill_count += widths[I->src[s].value];
+            if (!skip) {
+               if (split)
+                  demand -= widths[I->src[s].value];
+               else
+                  late_kill_count += widths[I->src[s].value];
+            }
          }
 
          /* Make destinations live */
@@ -420,10 +431,13 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
             }
          }
 
-         max_demand = MAX2(demand, max_demand);
+         block_max = MAX2(demand, block_max);
       }
 
       demand -= late_kill_count;
+      if (block_demand && block->index < nr_blocks)
+         block_demand[block->index] = block_max;
+      max_demand = MAX2(block_max, max_demand);
    }
 
    free(dest_read);
@@ -432,6 +446,12 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
    if (classes != stack_classes)
       free(classes);
    return max_demand;
+}
+
+unsigned
+agx_calc_register_demand(agx_context *ctx, bool remat)
+{
+   return agx_calc_register_demand_per_block(ctx, remat, NULL, 0);
 }
 
 bool
@@ -564,8 +584,10 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
       limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
    /* So does the move a phi reading the uniform file becomes on that edge.
     * G17P's 32-bit uniform copy also names the upper registers; its 16-bit
-    * one, like G18G's at both widths, does not. */
-   if (I->op == AGX_OPCODE_PHI && phi_reads_uniform(I) &&
+    * one, like G18G's at both widths, does not. A spilled phi gets the
+    * uniform through a scratch register instead, and the memory file cannot
+    * split live ranges to make room under the bound. */
+   if (I->op == AGX_OPCODE_PHI && cls == RA_GPR && phi_reads_uniform(I) &&
        (agx_is_g18g(&rctx->shader->key->dev) ||
         (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          I->dest[d].size == AGX_SIZE_16)))
@@ -578,12 +600,14 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
        ra_class_for_index(I->dest[d]) == RA_GPR &&
        BITSET_TEST(rctx->texture_gpr, I->dest[d].value))
       limit = MIN2(limit, 128);
-   /* The G18G stream packer accepts direct coordinate bases through half
-    * 60. Keep the complete coordinate vector in the low bank, including
-    * after an overlapping TEX destination evicts a still-live value. */
+   /* The G18G sample packer accepts direct coordinate bases through half 60
+    * (whereas G18G TEXTURE_LOAD and IMAGE_LOAD always stage coordinates from
+    * the seven-bit 128-half COPY bank). Keep sample coordinate vectors in the
+    * low 64-half bank, including after an overlapping TEX destination evicts a
+    * still-live value. */
    if (agx_is_g18g(&rctx->shader->key->dev) &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
-       BITSET_TEST(rctx->texture_gpr, I->dest[d].value))
+       BITSET_TEST(rctx->g18g_sample_coord_gpr, I->dest[d].value))
       limit = MIN2(limit, 64);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
@@ -609,12 +633,6 @@ dest_minimum(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
    return 0;
 }
 
-static unsigned
-ssa_texture_gpr_limit(const struct ra_ctx *rctx)
-{
-   return agx_is_g18g(&rctx->shader->key->dev) ? 64 : 128;
-}
-
 static bool
 ssa_has_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
 {
@@ -635,8 +653,8 @@ ssa_has_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
    const unsigned bound = rctx->bound[RA_GPR];
    return (agx3b && BITSET_TEST(rctx->low_gpr, ssa) &&
            bound > rctx->tile_gpr_limit) ||
-          (BITSET_TEST(rctx->texture_gpr, ssa) &&
-           bound > ssa_texture_gpr_limit(rctx)) ||
+          (BITSET_TEST(rctx->texture_gpr, ssa) && bound > 128) ||
+          (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa) && bound > 64) ||
           (agx3b && BITSET_TEST(rctx->log2_gpr, ssa) && bound > 192) ||
           BITSET_TEST(rctx->high_gpr, ssa);
 }
@@ -654,7 +672,9 @@ ssa_bank_range(const struct ra_ctx *rctx, unsigned ssa, unsigned *floor,
    if (agx3b && BITSET_TEST(rctx->low_gpr, ssa))
       *limit = MIN2(*limit, rctx->tile_gpr_limit);
    if (BITSET_TEST(rctx->texture_gpr, ssa))
-      *limit = MIN2(*limit, ssa_texture_gpr_limit(rctx));
+      *limit = MIN2(*limit, 128);
+   if (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa))
+      *limit = MIN2(*limit, 64);
    if (agx3b && BITSET_TEST(rctx->log2_gpr, ssa))
       *limit = MIN2(*limit, 192);
 }
@@ -671,8 +691,8 @@ ssa_has_binding_bank_constraint(const struct ra_ctx *rctx, unsigned ssa)
 
    return (agx3b && BITSET_TEST(rctx->low_gpr, ssa) &&
            bound > rctx->tile_gpr_limit) ||
-          (BITSET_TEST(rctx->texture_gpr, ssa) &&
-           bound > ssa_texture_gpr_limit(rctx)) ||
+          (BITSET_TEST(rctx->texture_gpr, ssa) && bound > 128) ||
+          (BITSET_TEST(rctx->g18g_sample_coord_gpr, ssa) && bound > 64) ||
           (agx3b && BITSET_TEST(rctx->log2_gpr, ssa) && bound > 192) ||
           BITSET_TEST(rctx->high_gpr, ssa);
 }
@@ -681,8 +701,11 @@ static bool
 region_has_bank_constrained_value(const struct ra_ctx *rctx, unsigned base,
                                   unsigned size, bool binding_only)
 {
-   for (unsigned reg = reserved_size(rctx->shader);
-        reg < rctx->bound[RA_GPR];) {
+   if (!rctx->any_bank_constrained)
+      return false;
+
+   const unsigned end = MIN2(base + size, rctx->bound[RA_GPR]);
+   for (unsigned reg = reserved_size(rctx->shader); reg < end;) {
       if (!BITSET_TEST(rctx->used_regs[RA_GPR], reg)) {
          ++reg;
          continue;
@@ -691,7 +714,7 @@ region_has_bank_constrained_value(const struct ra_ctx *rctx, unsigned base,
       unsigned ssa = rctx->reg_to_ssa[reg];
       unsigned width = rctx->ncomps[ssa];
       assert(width && rctx->ssa_to_reg[ssa] == reg);
-      if (reg < base + size && reg + width > base &&
+      if (reg + width > base &&
           (binding_only ? ssa_has_binding_bank_constraint(rctx, ssa)
                         : ssa_has_bank_constraint(rctx, ssa)))
          return true;
@@ -752,6 +775,35 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
       /* Do not evict the same register multiple times. It's not necessary since
        * we're just shuffling, there are enough free registers elsewhere.
        */
+      if (size <= BITSET_WORDBITS) {
+         const unsigned word_idx = base / BITSET_WORDBITS;
+         const unsigned shift = base % BITSET_WORDBITS;
+         const BITSET_WORD mask =
+            size == BITSET_WORDBITS ? ~((BITSET_WORD)0)
+                                    : (((BITSET_WORD)1 << size) - 1u);
+         if ((already_evicted[word_idx] >> shift) & mask)
+            continue;
+
+         /* Keep constrained values in their assigned bank across live-range
+          * splitting. Otherwise a later destination can relocate a valid TEX
+          * coordinate above the seven-bit COPY source range. */
+         if (honor_banks &&
+             region_has_bank_constrained_value(rctx, base, size, false))
+            continue;
+
+         const BITSET_WORD occ =
+            (rctx->used_regs[RA_GPR][word_idx] >> shift) & mask;
+         if (occ == mask)
+            continue;
+
+         unsigned moves = util_bitcount(occ);
+         if ((moves < best_moves) ^ invert) {
+            best_moves = moves;
+            best_base = base;
+         }
+         continue;
+      }
+
       if (BITSET_TEST_COUNT(already_evicted, base, size))
          continue;
 
@@ -1293,6 +1345,9 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
  * so where a value goes no longer changes the register count. Put values
  * without a bank constraint above the low bank there, within the registers
  * already used, unless they feed a low-bank collect.
+ *
+ * G15 and G16G keep lowest first: on G16G this makes the loops of
+ * GPUBench compute.uber 16-26% larger.
  */
 #define G17P_LOW_BANK_HALVES 128
 
@@ -1365,7 +1420,7 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
 {
    if (has_loop_out)
       *has_loop_out = false;
-   if (!agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_MOD3_REG_BANK_RA) ||
+   if (!agx_chip_is_agx3_single_die(ctx->key->dev.chip) ||
        ctx->is_preamble || ctx->alloc == 0)
       return NULL;
 
@@ -2248,7 +2303,7 @@ static bool
 pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
 {
    if (I->op != AGX_OPCODE_PHI ||
-       !agx_chip_g17p_or_m5(rctx->shader->key->dev.chip))
+       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[0]);
@@ -2256,6 +2311,12 @@ pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
    unsigned reg = ~0u;
 
    agx_foreach_ssa_src(I, s) {
+      /* Direct GPR sources on a spilled phi cannot coalesce with any scratch
+       * slot (like immediates/uniforms); ignore them so agreeing memory
+       * sources can still claim their slot in the pre-pass. */
+      if (cls == RA_MEM && ra_class_for_index(I->src[s]) != RA_MEM)
+         continue;
+
       if (!I->src[s].has_reg || ra_class_for_index(I->src[s]) != cls ||
           (reg != ~0u && I->src[s].reg != reg))
          return false;
@@ -2285,7 +2346,7 @@ pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                    unsigned count, unsigned align, unsigned *out)
 {
    if (I->op != AGX_OPCODE_PHI ||
-       !agx_chip_g17p_or_m5(rctx->shader->key->dev.chip))
+       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[d]);
@@ -2437,6 +2498,9 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       if (pick_phi_edge_affinity(rctx, I, d, count, align, &edge_reg))
          return edge_reg;
       agx_foreach_ssa_src(I, s) {
+         if (ra_class_for_index(I->src[s]) != cls)
+            continue;
+
          /* Loop headers have phis with a source preceding the definition */
          bool may_be_unvisited = rctx->block->loop_header;
 
@@ -2502,11 +2566,14 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       return collect_reg;
 
    /* Try to allocate phi sources compatibly with their phis */
-   if (collect_phi && collect_phi->op == AGX_OPCODE_PHI) {
+   if (collect_phi && collect_phi->op == AGX_OPCODE_PHI &&
+       ra_class_for_index(collect_phi->dest[0]) == cls) {
       agx_instr *phi = collect_phi;
       unsigned out;
 
       agx_foreach_ssa_src(phi, s) {
+         if (ra_class_for_index(phi->src[s]) != cls)
+            continue;
          if (try_coalesce_with(rctx, phi->src[s], count, true, &out))
             return out;
       }
@@ -3058,6 +3125,10 @@ agx_ra_assign_local(struct ra_ctx *rctx)
             }
          }
       }
+      if (!coalesce_split && agx_trial_coalesces_split(rctx->shader, I)) {
+         rctx->shader->ra_failed = true;
+         return;
+      }
       if (coalesce_split) {
          assert(ra_class_for_index(I->src[0]) == RA_GPR);
          unsigned reg = ssa_to_reg[I->src[0].value];
@@ -3425,7 +3496,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
  * have only a single successor.
  */
 static void
-agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
+agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
+                           unsigned max_regs, const uint8_t *ncomps)
 {
    bool any_succ = false;
    unsigned nr_phi = 0;
@@ -3494,13 +3566,24 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
        * the phi destinations plus this block's live-outs.  Stay inside the
        * allocated file so the register count is unchanged. */
       agx_index temp = agx_null();
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           block->reg_to_ssa_out[RA_GPR]) {
          const uint32_t *out = block->reg_to_ssa_out[RA_GPR];
-         const unsigned top = ctx->max_reg + 1;
+         BITSET_DECLARE(live_out_gpr, AGX_NUM_REGS) = {0};
+         const unsigned bound = MIN2(max_regs, (unsigned)AGX_NUM_REGS);
+         for (unsigned r = 0; r < bound; ++r) {
+            if (out[r] != ~0u) {
+               const unsigned nr = MIN2((unsigned)ncomps[out[r]],
+                                        (unsigned)AGX_NUM_REGS - r);
+               BITSET_SET_COUNT(live_out_gpr, r, nr);
+            }
+         }
+         const unsigned top = MIN2(ctx->max_reg + 1, bound);
          for (unsigned reg = ALIGN_POT(reserved_size(ctx), 2);
               reg + 2 <= top; reg += 2) {
-            if (out[reg] != ~0u || out[reg + 1] != ~0u)
+            if (BITSET_TEST(live_out_gpr, reg) ||
+                BITSET_TEST(live_out_gpr, reg + 1))
                continue;
 
             bool touched = false;
@@ -3666,13 +3749,18 @@ agx3_tile_store_bank(agx_context *ctx)
       return prefix + payload_halves > 32 ? 64 : 32;
    }
 
+   const bool monolithic_mrt =
+      ctx->agx3_mrt_tile_ops_ordered ||
+      (!ctx->key->no_stop && !ctx->key->fs.ignore_tib_dependencies &&
+       ctx->key->fs.nr_samples <= 1 &&
+       (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND));
    const bool mrt_bank =
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
       ctx->stage == MESA_SHADER_FRAGMENT &&
       (!tile_loads || targets >= 3) &&
       targets >= (ctx->key->g17p_mrt_bg ? 2 : 3) &&
       targets <= AGX_MAX_RTS &&
-      (ctx->key->secondary || ctx->key->g17p_mrt_bg);
+      (ctx->key->secondary || ctx->key->g17p_mrt_bg || monolithic_mrt);
    const bool sample_bank =
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
       ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->secondary &&
@@ -3688,6 +3776,28 @@ agx3_tile_store_bank(agx_context *ctx)
  * operand of a plain cube sample both have seven-bit source fields.
  * Keep the allocation budget aligned to the largest SSA vector, so rounding
  * demand for live-range splitting cannot exceed the reduced file. */
+/* Non-cube texture instructions that reserve agx3_pack_binary's 2-half
+ * ms_array_scratch transient word above observed_max_reg on AGX3B (leaving at
+ * most 184 aligned halves below the 190-half packer ceiling). */
+static bool
+agx3b_instr_needs_packed_array_scratch(const agx_instr *I)
+{
+   if ((I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD) &&
+       I->dim == AGX_DIM_2D_MS_ARRAY)
+      return true;
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE)
+      return false;
+   if (I->dim == AGX_DIM_2D_ARRAY &&
+       ((I->offset && !I->offset_xyz) ||
+        (I->shadow && I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN)))
+      return true;
+   if (I->dim == AGX_DIM_3D &&
+       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN && I->offset &&
+       !I->offset_xyz)
+      return true;
+   return false;
+}
+
 static unsigned
 agx3_cube_register_budget(agx_context *ctx)
 {
@@ -3698,6 +3808,11 @@ agx3_cube_register_budget(agx_context *ctx)
       agx_foreach_ssa_dest(I, d)
          alignment = MAX2(alignment,
                          util_next_power_of_two(agx_index_size_16(I->dest[d])));
+      if (agx3b_instr_needs_packed_array_scratch(I)) {
+         budget = MIN2(budget, AGX3B_NUM_REGS - 8);
+         packed_layer = true;
+         continue;
+      }
       if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
           (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
          continue;
@@ -3709,27 +3824,67 @@ agx3_cube_register_budget(agx_context *ctx)
        * (agx3_reserve_cube_scratch) where it has one. The bias with
        * minimum also places a packed word above the allocation. */
       const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
-      /* With its own scratch, nothing of a cube sample sits above the
-       * allocation but a cube array's packed layer word. Its budget keeps
-       * the shader at 576 threads: Counter-Strike 2's register-heavy
-       * cube-array material passes ran faster at 177 halves than at 185
-       * (512 threads), though they spill a little more. */
       const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+      const bool packed_layer_i =
+         own_scratch && I->dim == AGX_DIM_CUBE_ARRAY &&
+         I->src[1].type != AGX_INDEX_IMMEDIATE &&
+         (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+      /* With its own scratch, nothing sits above the allocation unless a
+       * cube-array register-LOD sample packs its layer word above
+       * observed_max_reg (2 halves <= 190, leaving 184 aligned halves). */
       budget = MIN2(budget,
                     ((I->dim == AGX_DIM_CUBE_ARRAY && !own_scratch) || bias_min)
                        ? AGX3B_CUBE_ARRAY_MAX_REGS
-                       : own_scratch ? AGX3B_NUM_REGS - 16
-                                     : AGX3B_CUBE_MAX_REGS);
+                       : own_scratch
+                          ? (packed_layer_i ? AGX3B_NUM_REGS - 8 : AGX3B_NUM_REGS)
+                          : AGX3B_CUBE_MAX_REGS);
       shared_cem |= !own_scratch;
-      packed_layer |= own_scratch && I->src[1].type != AGX_INDEX_IMMEDIATE &&
-                      (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-                       I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+      packed_layer |= packed_layer_i;
    }
-   /* The shared CEM scratch and a cube array's prepacked layer word both sit
+   /* The shared CEM scratch and any prepacked array/layer word both sit
     * above the allocation, below half 191. */
    if (shared_cem && packed_layer)
       budget = MIN2(budget, AGX3B_NUM_REGS - 16);
    return ROUND_DOWN_TO(budget, alignment);
+}
+
+/* Optional 576-thread occupancy cap for AGX3B own-scratch cube/cube-array
+ * shaders. Keeps moderate-spill passes at <= 184 total halves (including any
+ * 2-half ms_array_scratch transient word), while letting heavy-spilling shaders
+ * fall back to agx3_cube_register_budget()'s full hardware file via
+ * agx_sampled_cap_spills_excessive(). */
+static unsigned
+agx3_cube_optional_cap(agx_context *ctx)
+{
+   unsigned alignment = 8;
+   bool has_cube_own = false, has_packed_layer = false;
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         alignment = MAX2(alignment,
+                         util_next_power_of_two(agx_index_size_16(I->dest[d])));
+      if (agx3b_instr_needs_packed_array_scratch(I)) {
+         has_packed_layer = true;
+         continue;
+      }
+      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
+          (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
+         continue;
+      const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
+      const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+      if (!own_scratch || bias_min)
+         continue;
+      has_cube_own = true;
+      has_packed_layer |=
+         I->dim == AGX_DIM_CUBE_ARRAY &&
+         I->src[1].type != AGX_INDEX_IMMEDIATE &&
+         (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+          I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+   }
+   if (!has_cube_own)
+      return 0;
+   return ROUND_DOWN_TO(
+      has_packed_layer ? AGX3B_NUM_REGS - 16 : AGX3B_NUM_REGS - 8, alignment);
 }
 
 static bool
@@ -3832,6 +3987,7 @@ agx3_register_budget(agx_context *ctx)
     * every fragment without such a read, keeps the whole file.
     */
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       !ctx->key->dev.emit_agx3d &&
        ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble) {
       agx_foreach_instr_global(ctx, I) {
          if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
@@ -3939,6 +4095,22 @@ agx_ra_mem_bound(agx_context *ctx)
  * sized for stays the same. A flat headroom past the boundary changed it and
  * miscompiled programs near the top of the AGX3C file.
  */
+static unsigned
+post_spill_licm_demand(const agx_context *ctx, unsigned effective_demand,
+                       unsigned max_possible_regs, unsigned licm_file)
+{
+   unsigned cap = MIN2(max_possible_regs, licm_file);
+   /* Preserve AGX3B Dynamic Caching tier boundaries (96 / 128 halves) just
+    * like the scheduler and g17p_tier_cap below. */
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      if (effective_demand <= 96u)
+         cap = MIN2(cap, 96u);
+      else if (effective_demand <= 128u)
+         cap = MIN2(cap, 128u);
+   }
+   return cap;
+}
+
 unsigned
 agx_licm_demand_bound(agx_context *ctx, unsigned demand,
                       unsigned max_possible_regs)
@@ -3955,6 +4127,10 @@ agx_ra(agx_context *ctx)
    ctx->uniforms_written = agx_has_uniform_store(ctx);
    agx_lower_agx3b_atomic_returns(ctx);
 
+   /* Spill slots go directly above the program's own scratch. Set their base
+    * before allocation: agx_ra_mem_bound() reads it to bound the slots. */
+   ctx->spill_base_B = ctx->scratch_size_B;
+
    /* CEM has narrower destination fields than the M5 general register file.
     * Own its four words (magnitude/face and two coordinates) in the low bank,
     * reusing an axis word for packed array/LOD after the finalizers.
@@ -3964,8 +4140,12 @@ agx_ra(agx_context *ctx)
     * Register allocation and the rematerializing spiller both reserve it. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       agx_foreach_instr_global(ctx, I) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-             (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)) {
+         if ((I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+              (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)) ||
+             (ctx->key->dev.emit_agx3d &&
+              (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+               I->op == AGX_OPCODE_IMAGE_LOAD) &&
+              I->dim == AGX_DIM_2D_MS_ARRAY)) {
             ctx->agx3_cem_low_scratch = true;
             break;
          }
@@ -4016,8 +4196,11 @@ agx_ra(agx_context *ctx)
       }
    }
 
-   bool force_spilling =
-      (agx_compiler_debug & AGX_DBG_SPILL) && ctx->key->has_scratch;
+   /* Forced spilling needs a spill slot. A program whose own scratch already
+    * fills the frame has none (128 u64vec4 locals are the whole 4 KiB G17P
+    * graphics frame), so it is allocated as usual. */
+   bool force_spilling = (agx_compiler_debug & AGX_DBG_SPILL) &&
+                         ctx->key->has_scratch && agx_ra_mem_bound(ctx) > 0;
 
    /* Determine maximum possible registers. We won't exceed this! */
    unsigned max_possible_regs = AGX_NUM_REGS;
@@ -4052,45 +4235,45 @@ agx_ra(agx_context *ctx)
 
    /* Large native-query kernels benefit from leaving registers available for
     * more resident work, even when this introduces ordinary scratch spills.
-    * Ordinary compute, helpers, preambles and AGX3B retain their existing
-    * budgets.
+    * AGX3C caps at 160 halves (640 threads); AGX3B caps at 144 halves (704
+    * threads vs 512 at 192 halves, +37.5% waves) when scratch is available.
+    * Ordinary compute, helpers and preambles retain their existing budgets.
     */
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
-       !ctx->key->is_helper && ctx->out->uses_ray_traversal) {
-      max_possible_regs = MIN2(max_possible_regs, AGX_M5_RT_REGISTER_BUDGET);
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
+       !ctx->key->is_helper && ctx->out && ctx->out->uses_ray_traversal) {
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+         max_possible_regs = MIN2(max_possible_regs, AGX_M5_RT_REGISTER_BUDGET);
+      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                 ctx->key->has_scratch) {
+         max_possible_regs =
+            MIN2(max_possible_regs, AGX_AGX3B_RT_REGISTER_BUDGET);
+      }
    }
 
    /* Keep more threads resident in ordinary compute programs with several
-    * texture reads (agx_sampled_compute_register_cap() derives the budget).
-    * Helpers and unspillable programs keep their hardware budget. The cap
-    * only trades spills for occupancy, so a retry after a failed allocation
-    * (including RA_MEM exhaustion) drops it and compiles from the whole
-    * file rather than refusing a program that fits there.
+    * texture reads. The first attempt takes the tight budget
+    * (agx_sampled_compute_register_cap_tight()), a retry the loose one
+    * (agx_sampled_compute_register_cap()). Helpers and unspillable programs
+    * keep their hardware budget. The caps only trade spills for occupancy,
+    * so a retry after a failed allocation (including RA_MEM exhaustion)
+    * moves to the next looser cap and finally compiles from the whole file
+    * rather than refusing a program that fits there.
     */
-   const unsigned sampled_cap =
-      agx_sampled_compute_register_cap(&ctx->key->dev);
-   if (sampled_cap && !ctx->ra_budget_cut && !ctx->disable_sampled_cap &&
-       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
-       !ctx->key->is_helper && ctx->key->has_scratch &&
-       ctx->key->optional_spills &&
-       !(ctx->out && ctx->out->uses_ray_traversal)) {
-      unsigned samples = 0;
-      agx_foreach_instr_global(ctx, I) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE || I->op == AGX_OPCODE_TEXTURE_LOAD)
-            samples++;
-      }
-      if (samples >= 4 && sampled_cap < max_possible_regs) {
-         max_possible_regs = sampled_cap;
-         ctx->sampled_cap_applied = true;
-      }
+   unsigned sampled_cap_level = ctx->sampled_cap_level;
+   unsigned sampled_cap =
+      agx_sampled_compute_cap_for_ctx(ctx, &sampled_cap_level);
+   if (sampled_cap && sampled_cap < max_possible_regs) {
+      max_possible_regs = sampled_cap;
+      ctx->sampled_cap_applied = true;
+      ctx->sampled_cap_applied_level = sampled_cap_level;
    }
 
    if (force_spilling) {
       /* Even when testing spilling, we need enough room for preloaded/exported
-       * regs.
+       * regs and for every instruction's own late-kill sources, destinations,
+       * and spill-swap reserve.
        */
-      unsigned d = 24;
+      unsigned d = MAX2(24u, agx_spill_min_registers(ctx));
       unsigned max_ncomps = 8;
 
       agx_foreach_instr_global(ctx, I) {
@@ -4115,7 +4298,9 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      max_possible_regs = ALIGN_POT(d, util_next_power_of_two(max_ncomps));
+      max_possible_regs =
+         MIN2(ALIGN_POT(d, util_next_power_of_two(max_ncomps)),
+              max_possible_regs);
    } else if (ctx->key->is_helper) {
       /* The helper program is unspillable and has a limited register file */
       max_possible_regs = 32;
@@ -4129,27 +4314,49 @@ agx_ra(agx_context *ctx)
    if (budget_cut)
       max_possible_regs =
          ROUND_DOWN_TO(max_possible_regs - MIN2(ctx->ra_budget_cut,
-                                                max_possible_regs / 2), 16);
+                                                max_possible_regs / 2),
+                       ctx->ra_budget_cut < 16 ? ra_file_alignment(ctx) : 16);
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
     */
    agx_compute_liveness(ctx);
    unsigned effective_demand = agx_calc_register_demand(ctx, false);
+
+   /* Optional 576-thread occupancy cap for moderate-pressure AGX3B cube/cube-array
+    * shaders (preserving CS2's 177-half tier while avoiding wasted double-compiles
+    * and spill storms on heavy-spilling shaders whose demand far exceeds the cap). */
+   if (!force_spilling && !budget_cut && !ctx->sampled_cap_applied &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       sampled_cap_level < AGX_SAMPLED_CAP_OFF &&
+       !ctx->is_preamble && !ctx->key->is_helper && ctx->key->has_scratch &&
+       ctx->key->optional_spills) {
+      unsigned cube_cap = agx3_cube_optional_cap(ctx);
+      if (cube_cap && cube_cap < max_possible_regs &&
+          effective_demand <= cube_cap + 24) {
+         max_possible_regs = cube_cap;
+         ctx->sampled_cap_applied = true;
+         ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+      }
+   }
+
    bool spilling = (effective_demand > max_possible_regs);
 
    /* A program that fits can keep loop-invariant operands out of its loops,
     * as long as its demand, and so every decision below, stays the same and
     * the registers assignment will use keep room for each loop's values
     * (agx_licm_demand_bound()). */
-   const unsigned licm_demand =
-      agx_licm_demand_bound(ctx, effective_demand, max_possible_regs);
-   if (!spilling && !(agx_compiler_debug & AGX_DBG_NOOPT) &&
-       agx_opt_licm(ctx, licm_demand,
-                    assignment_file(ctx, licm_demand,
-                                    ra_file_alignment(ctx), max_possible_regs,
-                                    force_spilling)))
-      effective_demand = agx_calc_register_demand(ctx, false);
+   if (!spilling && !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+      const unsigned licm_demand =
+         agx_licm_demand_bound(ctx, effective_demand, max_possible_regs);
+      const unsigned licm_file = assignment_file(
+         ctx, licm_demand, ra_file_alignment(ctx), max_possible_regs,
+         force_spilling);
+      if (agx_opt_licm(ctx, licm_demand, licm_file))
+         effective_demand = agx_calc_register_demand(ctx, false);
+      if (agx_opt_cse_uniform_dom(ctx, effective_demand, licm_file))
+         effective_demand = agx_calc_register_demand(ctx, false);
+   }
 
    bool remat = false;
    const unsigned full_budget = max_possible_regs;
@@ -4158,8 +4365,46 @@ agx_ra(agx_context *ctx)
     * waves. If we only have a single wave regardless, this is pointless.
     * Without a static register split there is no wave to save.
     */
-   if (agx_has_static_register_split(ctx) &&
-       effective_demand > agx_round_registers(1) && !spilling) {
+   bool has_loop = false;
+   agx_foreach_block(ctx, b)
+      has_loop |= b->loop_header;
+   const bool try_remat_occupancy =
+      agx_has_static_register_split(ctx) ||
+      (agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble &&
+       !ctx->key->is_helper && !has_loop);
+   if (ctx->occupancy_remat_cap) {
+      /* The normal remat heuristic leaves room for several constants to be
+       * live together. Here the caller can discard the trial, so only reject
+       * when even the estimate without rematerializable values cannot fit. */
+      const unsigned target = ROUND_DOWN_TO(
+         MIN2(max_possible_regs, ctx->occupancy_remat_cap),
+         ra_file_alignment(ctx));
+      /* Allow AGX3B remat-only occupancy trials up to one 56-half headroom
+       * band above the non-remat estimate (covering repeatable-load and
+       * source-covered ALU evictions that agx_calc_register_demand(true) does
+       * not discount). If the remat-only spiller still falls back to scratch
+       * (ctx->remat_fallback_spilled) or exceeds target, the occupancy_remat_cap
+       * check after agx_spill() sets ctx->ra_failed = true and discards the
+       * trial cleanly without asserting. */
+      const unsigned AGX_OCCUPANCY_REMAT_HEADROOM_HALVES = 56u;
+      const unsigned remat_slack_headroom =
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+            ? AGX_OCCUPANCY_REMAT_HEADROOM_HALVES
+            : 0u;
+      const unsigned dem_remat = agx_calc_register_demand(ctx, true);
+      const bool reject_spilling =
+         ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B && spilling;
+      if (reject_spilling || (effective_demand > target &&
+                              dem_remat >= target + remat_slack_headroom)) {
+         ctx->ra_failed = true;
+         return;
+      }
+
+      remat = effective_demand > target;
+      spilling = false;
+      max_possible_regs = target;
+   } else if (try_remat_occupancy &&
+              effective_demand > agx_round_registers(1) && !spilling) {
       unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
 
       /* Worst-case assume we need 6 16-bit registers for constants, for a
@@ -4211,6 +4456,11 @@ agx_ra(agx_context *ctx)
 
       if (remat && (ctx->remat_fallback_spilled ||
                     effective_demand > max_possible_regs)) {
+         if (ctx->occupancy_remat_cap) {
+            ctx->ra_failed = true;
+            return;
+         }
+
          /* The reduced budget is only an occupancy optimization. The
           * remat-only pass keeps every value it cannot rematerialize in a
           * register (agx_spill.c keep_in_registers()), so it can miss that
@@ -4239,7 +4489,54 @@ agx_ra(agx_context *ctx)
       }
 
       /* The resulting program can now be assigned registers */
+      /* Spill/reload insertion may extend the source of a split we
+       * expected to coalesce. Keep the ordinary allocation if that makes
+       * the trial exceed its register budget.
+       */
+      if (effective_demand > max_possible_regs && ctx->compute_split_remat &&
+          ctx->stage == MESA_SHADER_COMPUTE) {
+         ctx->ra_failed = true;
+         return;
+      }
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
+
+      /* Spilling skipped the pre-spill LICM and dominator uniform-CSE passes
+       * and can also rematerialize constants inside loops. Run both passes now
+       * within the current occupancy step and max_possible_regs so neither pass
+       * can introduce a new spill or cross an occupancy step.
+       */
+      if (effective_demand <= max_possible_regs &&
+          !(agx_compiler_debug & AGX_DBG_NOOPT)) {
+         const unsigned alignment = ra_file_alignment(ctx);
+         unsigned licm_file = assignment_file(
+            ctx, effective_demand, alignment, max_possible_regs,
+            force_spilling);
+         unsigned licm_demand = post_spill_licm_demand(
+            ctx, effective_demand, max_possible_regs, licm_file);
+         /* Apply the same tier ceiling to placement headroom so hoisting does
+          * not fragment the last aligned slot below an AGX3B Dynamic Caching
+          * boundary (96 / 128 halves). */
+         licm_file = MIN2(licm_file, licm_demand);
+         if (effective_demand <= licm_demand) {
+            if (agx_opt_licm(ctx, licm_demand, licm_file)) {
+               effective_demand = agx_calc_register_demand(ctx, false);
+               licm_file = assignment_file(
+                  ctx, effective_demand, alignment, max_possible_regs,
+                  force_spilling);
+               licm_demand = post_spill_licm_demand(
+                  ctx, effective_demand, max_possible_regs, licm_file);
+               licm_file = MIN2(licm_file, licm_demand);
+            }
+            if (effective_demand <= licm_demand &&
+                agx_opt_cse_uniform_dom(ctx, licm_demand, licm_file))
+               effective_demand = agx_calc_register_demand(ctx, false);
+            if (effective_demand <= licm_demand &&
+                agx_opt_cse_bounded_cap(ctx, licm_demand))
+               effective_demand = agx_calc_register_demand(ctx, false);
+         }
+         assert(effective_demand <= max_possible_regs &&
+                "post-spill LICM/CSE invariant");
+      }
    }
 
    /* The cut only lowers the spill target; assignment gets the whole file. */
@@ -4277,45 +4574,102 @@ agx_ra(agx_context *ctx)
     * accumulators): those phis are simultaneously live at block entry and must
     * not be merged into one web.
     */
-   struct phi_web_node *phi_web = calloc(ctx->alloc, sizeof(*phi_web));
-   for (unsigned i = 0; i < ctx->alloc; ++i) {
+   const unsigned alloc = ctx->alloc;
+   const unsigned alloc_words = BITSET_WORDS(alloc);
+   const size_t ra_slab_bytes =
+      ALIGN_POT((size_t)alloc * sizeof(struct phi_web_node), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(agx_instr *), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(enum ra_class), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(enum agx_size), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(unsigned), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(unsigned), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(uint16_t), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
+      ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
+      9u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
+   uint64_t ra_stack_slab[16384 / sizeof(uint64_t)];
+   uint8_t *ra_slab = ra_slab_bytes <= sizeof(ra_stack_slab)
+                         ? (uint8_t *)ra_stack_slab
+                         : calloc(1, ra_slab_bytes ? ra_slab_bytes : 1);
+   if (ra_slab == (uint8_t *)ra_stack_slab)
+      memset(ra_slab, 0, ra_slab_bytes);
+   uint8_t *ra_cursor = ra_slab;
+#define RA_SLAB_TAKE(type, count)                                              \
+   ({                                                                          \
+      type *_p = (type *)ra_cursor;                                            \
+      ra_cursor += ALIGN_POT((size_t)(count) * sizeof(type), 8);               \
+      _p;                                                                      \
+   })
+   struct phi_web_node *phi_web = RA_SLAB_TAKE(struct phi_web_node, alloc);
+   agx_instr **src_to_collect_phi = RA_SLAB_TAKE(agx_instr *, alloc);
+   enum ra_class *classes = RA_SLAB_TAKE(enum ra_class, alloc);
+   enum agx_size *sizes = RA_SLAB_TAKE(enum agx_size, alloc);
+   unsigned *split_source = RA_SLAB_TAKE(unsigned, alloc);
+   unsigned *definition_order = RA_SLAB_TAKE(unsigned, alloc);
+   uint16_t *ssa_to_reg = RA_SLAB_TAKE(uint16_t, alloc);
+   uint8_t *ncomps = RA_SLAB_TAKE(uint8_t, alloc);
+   uint8_t *ncomps_unrounded = RA_SLAB_TAKE(uint8_t, alloc);
+   BITSET_WORD *visited = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *low_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *texture_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *g18g_sample_coord_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *log2_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *high_gpr = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *tex_low128 = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *early_scalar_export = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *effectful_use = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+#undef RA_SLAB_TAKE
+
+   for (unsigned i = 0; i < alloc; ++i) {
       phi_web[i].parent = i;
    }
 
-   uint32_t *phi_edge_owner = calloc(ctx->alloc, sizeof(*phi_edge_owner));
-   agx_foreach_block(ctx, block) {
-      unsigned max_srcs = 0;
-      agx_foreach_phi_in_block(block, phi)
-         max_srcs = MAX2(max_srcs, phi->nr_srcs);
+   if (!list_is_singular(&ctx->blocks)) {
+      uint32_t stack_phi_edge_owner[512];
+      uint32_t *phi_edge_owner =
+         alloc <= ARRAY_SIZE(stack_phi_edge_owner)
+            ? stack_phi_edge_owner
+            : calloc(alloc, sizeof(*phi_edge_owner));
+      if (phi_edge_owner == stack_phi_edge_owner)
+         memset(stack_phi_edge_owner, 0, alloc * sizeof(*phi_edge_owner));
+      agx_foreach_block(ctx, block) {
+         unsigned max_srcs = 0;
+         agx_foreach_phi_in_block(block, phi)
+            max_srcs = MAX2(max_srcs, phi->nr_srcs);
 
-      for (unsigned s = 0; s < max_srcs; ++s) {
-         agx_foreach_phi_in_block(block, phi) {
-            if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
-               continue;
-            const uint32_t owner = phi->dest[0].value + 1;
-            const unsigned v = phi->src[s].value;
-            if (phi_edge_owner[v] == 0)
-               phi_edge_owner[v] = owner;
-            else if (phi_edge_owner[v] != owner)
-               phi_edge_owner[v] = UINT32_MAX;
-         }
+         for (unsigned s = 0; s < max_srcs; ++s) {
+            agx_foreach_phi_in_block(block, phi) {
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
+                  continue;
+               const uint32_t owner = phi->dest[0].value + 1;
+               const unsigned v = phi->src[s].value;
+               if (phi_edge_owner[v] == 0)
+                  phi_edge_owner[v] = owner;
+               else if (phi_edge_owner[v] != owner)
+                  phi_edge_owner[v] = UINT32_MAX;
+            }
 
-         agx_foreach_phi_in_block(block, phi) {
-            if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
-               continue;
-            const unsigned v = phi->src[s].value;
-            if (phi_edge_owner[v] != UINT32_MAX)
-               phi_web_union(phi_web, phi->dest[0].value, v);
-         }
+            agx_foreach_phi_in_block(block, phi) {
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
+                  continue;
+               const unsigned v = phi->src[s].value;
+               if (phi_edge_owner[v] != UINT32_MAX)
+                  phi_web_union(phi_web, phi->dest[0].value, v);
+            }
 
-         agx_foreach_phi_in_block(block, phi) {
-            if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL)
-               continue;
-            phi_edge_owner[phi->src[s].value] = 0;
+            agx_foreach_phi_in_block(block, phi) {
+               if (s >= phi->nr_srcs || phi->src[s].type != AGX_INDEX_NORMAL ||
+                   phi->src[s].memory != phi->dest[0].memory)
+                  continue;
+               phi_edge_owner[phi->src[s].value] = 0;
+            }
          }
       }
+      if (phi_edge_owner != stack_phi_edge_owner)
+         free(phi_edge_owner);
    }
-   free(phi_edge_owner);
 
    /* Record single-use read-modify-write ALU accumulator chains inside loops
     * so intermediate results stay in their loop-header phi's register when
@@ -4323,7 +4677,7 @@ agx_ra(agx_context *ctx)
    unsigned nr_blocks = 0;
    bool any_loop_header = false;
    if (ctx->alloc > 0 &&
-       agx_chip_has_cap(ctx->key->dev.chip, AGX_CAP_MOD3_REG_BANK_RA) &&
+       agx_chip_is_agx3_single_die(ctx->key->dev.chip) &&
        !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          nr_blocks = MAX2(nr_blocks, block->index + 1);
@@ -4611,22 +4965,7 @@ agx_ra(agx_context *ctx)
       free(defs);
    }
 
-   uint8_t *ncomps = calloc(ctx->alloc, sizeof(uint8_t));
-   uint8_t *ncomps_unrounded = calloc(ctx->alloc, sizeof(uint8_t));
-   enum ra_class *classes = calloc(ctx->alloc, sizeof(enum ra_class));
-   agx_instr **src_to_collect_phi = calloc(ctx->alloc, sizeof(agx_instr *));
-   enum agx_size *sizes = calloc(ctx->alloc, sizeof(enum agx_size));
-   BITSET_WORD *visited = BITSET_CALLOC(ctx->alloc);
-   BITSET_WORD *low_gpr = BITSET_CALLOC(ctx->alloc);
-   unsigned *split_source = calloc(ctx->alloc, sizeof(unsigned));
-   BITSET_WORD *texture_gpr = BITSET_CALLOC(ctx->alloc);
-   BITSET_WORD *log2_gpr = BITSET_CALLOC(ctx->alloc);
-   BITSET_WORD *high_gpr = BITSET_CALLOC(ctx->alloc);
-   BITSET_WORD *tex_low128 = BITSET_CALLOC(ctx->alloc);
    unsigned max_ncomps = 1;
-   unsigned *definition_order = calloc(ctx->alloc, sizeof(unsigned));
-   BITSET_WORD *early_scalar_export = BITSET_CALLOC(ctx->alloc);
-   BITSET_WORD *effectful_use = BITSET_CALLOC(ctx->alloc);
    unsigned instruction_order = 0;
    bool any_enter_query_m5 = false;
    bool any_mem = false;
@@ -4701,15 +5040,22 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* G18G has its own direct-coordinate bound. Mark the SSA web so a
-       * low TEX destination cannot relocate its still-live coordinates
-       * into an unencodable high bank. Other operands keep their limits. */
-      if (agx_is_g18g(&ctx->key->dev) &&
-          (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-           I->op == AGX_OPCODE_TEXTURE_LOAD ||
-           I->op == AGX_OPCODE_IMAGE_LOAD) &&
-          I->src[0].type == AGX_INDEX_NORMAL)
-         BITSET_SET(texture_gpr, I->src[0].value);
+      /* G18G TEXTURE_SAMPLE has a 64-half direct-coordinate bound (max base
+       * half 60); mark its coordinate SSA web separately so a low TEX
+       * destination cannot relocate still-live sample coordinates above half
+       * 60. G18G TEXTURE_LOAD and IMAGE_LOAD always stage coordinates from the
+       * 128-half COPY bank, so keep them in texture_gpr instead. */
+      if (agx_is_g18g(&ctx->key->dev)) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->src[0].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(g18g_sample_coord_gpr, I->src[0].value);
+            BITSET_SET(texture_gpr, I->src[0].value);
+         } else if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                     I->op == AGX_OPCODE_IMAGE_LOAD) &&
+                    I->src[0].type == AGX_INDEX_NORMAL) {
+            BITSET_SET(texture_gpr, I->src[0].value);
+         }
+      }
 
       /* Other sampled coordinates and CEM retain their low-bank source
        * constraints. Gradient scalars and shadow references also remain
@@ -4720,9 +5066,12 @@ agx_ra(agx_context *ctx)
            I->op == AGX_OPCODE_TEXTURE_LOAD ||
            I->op == AGX_OPCODE_IMAGE_LOAD)) {
          /* Split M5 fetch and sample coordinates stage x and y through the
-          * wide scalar COPY, which reads the whole register file; the sample
-          * index or layer keeps PACK_SMPIR's seven-bit source. */
-         if (I->src[0].type == AGX_INDEX_NORMAL && !I->agx3_split_coords)
+          * wide scalar COPY, which reads the whole register file; AGX3B stages
+          * x and y through seven-bit COPY, and a sample index or layer keeps
+          * PACK_SMPIR's seven-bit source on both encodings. */
+         if (I->src[0].type == AGX_INDEX_NORMAL &&
+             (!I->agx3_split_coords ||
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B))
             BITSET_SET(texture_gpr, I->src[0].value);
          if (I->agx3_cube_scalar_coords) {
             for (unsigned s = 6; s < 8; ++s) {
@@ -4730,6 +5079,10 @@ agx_ra(agx_context *ctx)
                   BITSET_SET(texture_gpr, I->src[s].value);
             }
          }
+         if (I->agx3_split_coords &&
+             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+             I->src[6].type == AGX_INDEX_NORMAL)
+            BITSET_SET(texture_gpr, I->src[6].value);
          if (I->agx3_split_coords && I->src[7].type == AGX_INDEX_NORMAL)
             BITSET_SET(texture_gpr, I->src[7].value);
 
@@ -4826,6 +5179,9 @@ agx_ra(agx_context *ctx)
       if (I->op == AGX_OPCODE_COLLECT || I->op == AGX_OPCODE_PHI ||
           I->op == AGX_OPCODE_EXPORT || I->op == AGX_OPCODE_SPLIT) {
          agx_foreach_ssa_src(I, s) {
+            if (I->op == AGX_OPCODE_PHI &&
+                I->src[s].memory != I->dest[0].memory)
+               continue;
             src_to_collect_phi[I->src[s].value] = I;
          }
       }
@@ -4901,6 +5257,34 @@ agx_ra(agx_context *ctx)
       }
    }
 
+   /* A split channel inherits its source vector's register, so any bank
+    * constraint placed on a split result (including split texture coordinates
+    * on AGX3B) must also constrain its source vector. */
+   for (unsigned ssa = 0; ssa < ctx->alloc; ++ssa) {
+      if (!split_source[ssa])
+         continue;
+      const bool in_tex = BITSET_TEST(texture_gpr, ssa);
+      const bool in_g18g_sample = BITSET_TEST(g18g_sample_coord_gpr, ssa);
+      const bool in_low = BITSET_TEST(low_gpr, ssa);
+      const bool in_log2 = BITSET_TEST(log2_gpr, ssa);
+      const bool in_t128 = BITSET_TEST(tex_low128, ssa);
+      if (!in_tex && !in_g18g_sample && !in_low && !in_log2 && !in_t128)
+         continue;
+      for (unsigned cur = split_source[ssa]; cur; cur = split_source[cur - 1]) {
+         unsigned src = cur - 1;
+         if (in_tex)
+            BITSET_SET(texture_gpr, src);
+         if (in_g18g_sample)
+            BITSET_SET(g18g_sample_coord_gpr, src);
+         if (in_low)
+            BITSET_SET(low_gpr, src);
+         if (in_log2)
+            BITSET_SET(log2_gpr, src);
+         if (in_t128)
+            BITSET_SET(tex_low128, src);
+      }
+   }
+
    /* The ordered eight-target RGBA8 reload keeps sixteen packed halves live
     * until its terminal tile stores. Its shared texture coordinates are also
     * bank-constrained, so the shuffler cannot evict them from that low bank.
@@ -4966,15 +5350,32 @@ agx_ra(agx_context *ctx)
     * to a NIR invariant, so we do not need special handling for this.
     */
    BITSET_WORD *dest_read = any_enter_query_m5 ? agx_values_read(ctx) : NULL;
-   uint16_t *ssa_to_reg = calloc(ctx->alloc, sizeof(uint16_t));
    uint16_t *pred_ssa_to_reg =
-      list_length(&ctx->blocks) > 1 ? malloc(ctx->alloc * sizeof(uint16_t))
-                                    : NULL;
+      !list_is_singular(&ctx->blocks) ? malloc(ctx->alloc * sizeof(uint16_t))
+                                      : NULL;
    BITSET_WORD *hdr_phi_targets =
       (any_loop_header && g17p_coread && loop_last && nr_blocks)
          ? calloc((size_t)nr_blocks * BITSET_WORDS(AGX_NUM_REGS),
                   sizeof(BITSET_WORD))
          : NULL;
+
+   BITSET_WORD low_any = 0, tex_any = 0, g18g_sample_any = 0, log2_any = 0,
+               high_any = 0;
+   for (unsigned w = 0; w < alloc_words; ++w) {
+      low_any |= low_gpr[w];
+      tex_any |= texture_gpr[w];
+      g18g_sample_any |= g18g_sample_coord_gpr[w];
+      log2_any |= log2_gpr[w];
+      high_any |= high_gpr[w];
+   }
+   const bool is_agx3 = agx_isa_is_agx3(ctx->key->dev.encoding);
+   const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool any_bank_constrained = is_agx3
+      ? ((is_agx3b && low_any && max_regs > tile_gpr_limit) ||
+         (tex_any && max_regs > 128) ||
+         (g18g_sample_any && max_regs > 64) ||
+         (is_agx3b && log2_any && max_regs > 192) || high_any != 0)
+      : (low_any || tex_any || log2_any || high_any);
 
    /* Everything assign_local reads below was allocated above, and nothing the
     * cleanup reads is changed after this point, so it survives a longjmp. */
@@ -5030,12 +5431,14 @@ agx_ra(agx_context *ctx)
          .low_gpr = low_gpr,
          .tile_gpr_limit = tile_gpr_limit,
          .texture_gpr = texture_gpr,
+         .g18g_sample_coord_gpr = g18g_sample_coord_gpr,
          .log2_gpr = log2_gpr,
          .high_gpr = high_gpr,
          .tex_low128 = tex_low128,
          .g17p_coread = g17p_coread,
          .g17p_tier_cap = g17p_tier_cap,
          .g17p_has_loop = g17p_has_loop,
+         .any_bank_constrained = any_bank_constrained,
          .bound[RA_GPR] = max_regs,
          .bound[RA_MEM] = mem_bound,
          .count[RA_GPR] = &reg_count,
@@ -5047,7 +5450,7 @@ agx_ra(agx_context *ctx)
    free(dest_read);
 
    ctx->max_reg = reg_count ? (reg_count - 1) : 0;
-   ctx->spill_base_B = ctx->scratch_size_B;
+   assert(ctx->spill_base_B == ctx->scratch_size_B);
    ctx->scratch_size_B += mem_slot_count * 2;
 
    /* Vertex shaders preload the vertex/instance IDs (r5, r6) even if the shader
@@ -5156,7 +5559,7 @@ agx_ra(agx_context *ctx)
 
    /* Insert parallel copies lowering phi nodes and exports */
    agx_foreach_block(ctx, block) {
-      agx_insert_parallel_copies(ctx, block);
+      agx_insert_parallel_copies(ctx, block, max_regs, ncomps);
    }
 
    lower_exports(ctx);
@@ -5197,30 +5600,15 @@ cleanup:
       }
    }
 
-   free(ssa_to_reg);
    free(pred_ssa_to_reg);
-   free(phi_web);
    free(rmw_phi);
    free(loop_last);
    free(hdr_phi_targets);
    free(g17p_coread);
    util_dynarray_fini(&matrix_groups);
    free(web_matrix_group);
-   free(low_gpr);
-   free(split_source);
-   free(texture_gpr);
-   free(log2_gpr);
-   free(high_gpr);
-   free(tex_low128);
-   free(src_to_collect_phi);
-   free(definition_order);
-   free(early_scalar_export);
-   free(effectful_use);
-   free(ncomps);
-   free(ncomps_unrounded);
-   free(sizes);
-   free(classes);
-   free(visited);
+   if (ra_slab != (uint8_t *)ra_stack_slab)
+      free(ra_slab);
 }
 
 /* Optional occupancy-cap spill cost guard.
@@ -5235,14 +5623,138 @@ cleanup:
  *  - ALU-heavy shaders with few texture reads (8 fetches, 82–290 spills)
  *    regress +8.7% to +47.9% even on G17C.
  *
- * Reject the optional cap (falling back to the whole register file) when the
+ * Reject the optional cap (falling back to the next looser cap, then the
+ * whole register file) for M5 loop spills on dense or tight caps, when the
  * RA spill footprint or scalar spill/fill count exceeds a bounded budget, or
- * when loop-weighted spill/fill traffic outpaces loop-weighted texture ops.
+ * when spill/fill traffic outpaces loop-weighted texture ops.
  */
 #define AGX_SAMPLED_CAP_MAX_SPILL_B        192u
 #define AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS  48u
 #define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
+#define AGX_SAMPLED_CAP_IN_LOOP_WEIGHT     4u
 #define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
+
+static uint8_t *
+agx_compute_loop_depths(const agx_context *ctx, unsigned *nr_blocks_out)
+{
+   unsigned nr_blocks = 0;
+   agx_foreach_block(ctx, block)
+      nr_blocks = MAX2(nr_blocks, block->index + 1);
+   *nr_blocks_out = nr_blocks;
+
+   uint8_t *loop_depth =
+      nr_blocks ? calloc(nr_blocks, sizeof(*loop_depth)) : NULL;
+   if (!loop_depth)
+      return NULL;
+
+   /* In structured AGX control flow each loop spans [header, last backedge].
+    * Iterate per loop header so multiple continue backedges to the same
+    * header count as a single loop nesting level. */
+   agx_foreach_block(ctx, header) {
+      if (!header->loop_header)
+         continue;
+      unsigned last = header->index;
+      bool has_backedge = false;
+      agx_foreach_predecessor(header, pred) {
+         if ((*pred)->index >= header->index) {
+            last = MAX2(last, (*pred)->index);
+            has_backedge = true;
+         }
+      }
+      if (!has_backedge)
+         continue;
+      for (unsigned i = header->index; i <= last && i < nr_blocks; ++i) {
+         if (loop_depth[i] < 4)
+            loop_depth[i]++;
+      }
+   }
+
+   return loop_depth;
+}
+
+unsigned
+agx_sampled_compute_cap_for_ctx(const agx_context *ctx, unsigned *level_inout)
+{
+   unsigned level = *level_inout;
+   if (ctx->ra_budget_cut || level >= AGX_SAMPLED_CAP_OFF ||
+       ctx->stage != MESA_SHADER_COMPUTE || ctx->is_preamble ||
+       ctx->key->is_helper || !ctx->key->has_scratch ||
+       !ctx->key->optional_spills ||
+       (ctx->out && ctx->out->uses_ray_traversal))
+      return 0;
+
+   unsigned tight_cap = 0;
+   unsigned sampled_cap = 0;
+   if (level <= AGX_SAMPLED_CAP_TIGHT) {
+      tight_cap = agx_sampled_compute_register_cap_tight(&ctx->key->dev);
+      if (!tight_cap)
+         level = AGX_SAMPLED_CAP_LOOSE;
+      else
+         sampled_cap = tight_cap;
+   }
+   if (level == AGX_SAMPLED_CAP_LOOSE)
+      sampled_cap = agx_sampled_compute_register_cap(&ctx->key->dev);
+   if (!sampled_cap)
+      return 0;
+
+   unsigned samples = 0;
+   const bool check_dense =
+      level == AGX_SAMPLED_CAP_DENSE &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !agx_is_g18g(&ctx->key->dev) && tight_cap == 144u;
+
+   if (check_dense) {
+      unsigned nr_blocks = 0;
+      uint8_t *loop_depth = agx_compute_loop_depths(ctx, &nr_blocks);
+      uint64_t weighted_instrs = 0;
+      uint64_t weighted_samples = 0;
+      bool needs_16_align = false;
+      agx_foreach_block(ctx, block) {
+         const unsigned depth =
+            (loop_depth && block->index < nr_blocks) ? loop_depth[block->index] : 0;
+         const uint64_t weight = UINT64_C(1) << (3u * depth);
+         agx_foreach_instr_in_block(block, I) {
+            weighted_instrs += weight;
+            agx_foreach_ssa_dest(I, d) {
+               if (agx_index_size_16(I->dest[d]) > 8)
+                  needs_16_align = true;
+            }
+            if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                I->op == AGX_OPCODE_TEXTURE_LOAD) {
+               samples++;
+               weighted_samples += weight;
+            }
+         }
+      }
+      free(loop_depth);
+      /* 136 halves is only 8-half aligned; shaders with >8-half SSA vectors
+       * (e.g. 6-component 3D textureGrad gradients) require 16-half file
+       * alignment in agx_ra() and stay on the 144-half tight tier. */
+      if (!needs_16_align && samples >= 4 &&
+          (samples >= 6 || weighted_samples > samples) &&
+          weighted_instrs <= weighted_samples * 80u) {
+         *level_inout = AGX_SAMPLED_CAP_DENSE;
+         return 136u;
+      }
+      level = AGX_SAMPLED_CAP_TIGHT;
+   } else {
+      if (level == AGX_SAMPLED_CAP_DENSE)
+         level = AGX_SAMPLED_CAP_TIGHT;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+             I->op == AGX_OPCODE_TEXTURE_LOAD) {
+            if (++samples >= 4)
+               break;
+         }
+      }
+   }
+
+   if (samples < 4)
+      return 0;
+
+   *level_inout = level;
+   return sampled_cap;
+}
 
 bool
 agx_sampled_cap_spills_excessive(const agx_context *ctx)
@@ -5256,34 +5768,7 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
       return true;
 
    unsigned nr_blocks = 0;
-   agx_foreach_block(ctx, block)
-      nr_blocks = MAX2(nr_blocks, block->index + 1);
-
-   uint8_t *loop_depth = nr_blocks ? calloc(nr_blocks, sizeof(*loop_depth))
-                                   : NULL;
-   if (loop_depth) {
-      /* In structured AGX control flow each loop spans [header, last backedge].
-       * Iterate per loop header so multiple continue backedges to the same
-       * header count as a single loop nesting level. */
-      agx_foreach_block(ctx, header) {
-         if (!header->loop_header)
-            continue;
-         unsigned last = header->index;
-         bool has_backedge = false;
-         agx_foreach_predecessor(header, pred) {
-            if ((*pred)->index >= header->index) {
-               last = MAX2(last, (*pred)->index);
-               has_backedge = true;
-            }
-         }
-         if (!has_backedge)
-            continue;
-         for (unsigned i = header->index; i <= last && i < nr_blocks; ++i) {
-            if (loop_depth[i] < 4)
-               loop_depth[i]++;
-         }
-      }
-   }
+   uint8_t *loop_depth = agx_compute_loop_depths(ctx, &nr_blocks);
 
    unsigned scalar_spills = 0;
    unsigned scalar_fills = 0;
@@ -5308,10 +5793,24 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
                continue;
 
             const unsigned comps = util_bitcount(I->mask);
+            /* An optional tight occupancy cap never pays for hot-loop TPS
+             * spills or reloads: reject any RA spill/fill inside a loop on
+             * DENSE/TIGHT caps so the shader retries at LOOSE (160 halves /
+             * 640 threads), while LOOSE keeps its weighted spill ceiling
+             * instead of dropping all the way to OFF. */
+            if (depth > 0 &&
+                ctx->sampled_cap_applied_level < AGX_SAMPLED_CAP_LOOSE &&
+                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                !ctx->key->dev.emit_agx3d) {
+               free(loop_depth);
+               return true;
+            }
+            const unsigned scalar_weight =
+               depth ? AGX_SAMPLED_CAP_IN_LOOP_WEIGHT : 1u;
             if (is_store)
-               scalar_spills += comps;
+               scalar_spills += comps * scalar_weight;
             else
-               scalar_fills += comps;
+               scalar_fills += comps * scalar_weight;
             weighted_spill_ops += (uint64_t)comps * weight;
          }
       }

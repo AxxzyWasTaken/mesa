@@ -71,7 +71,8 @@ instr_may_interfere(const nir_instr *instr)
       return true;
 
    if (nir_intrinsic_has_access(intr) &&
-       (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return true;
 
    return false;
@@ -167,12 +168,22 @@ find_sink_target(nir_instr *load)
    if (!def)
       return NULL;
 
+   nir_block *def_block = load->block;
+   if (nir_block_is_unreachable(def_block))
+      return NULL;
+
    nir_block *lca = NULL;
    nir_foreach_use_including_if(use, def) {
-      lca = nir_dominance_lca(lca, nir_src_get_block(use));
+      /* nir_dominance_lca() ignores unreachable blocks, which would sink the
+       * load past an unreachable instruction, if-condition, or phi predecessor
+       * edge and break SSA dominance in NIR validation. */
+      nir_block *use_block = nir_src_get_block(use);
+      if (nir_block_is_unreachable(use_block))
+         return NULL;
+
+      lca = nir_dominance_lca(lca, use_block);
    }
 
-   nir_block *def_block = load->block;
    if (!lca || lca == def_block)
       return NULL;
 

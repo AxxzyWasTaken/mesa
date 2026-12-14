@@ -6,6 +6,8 @@
  * Structures at unaligned offsets exercise traversal-base windows.
  */
 #undef NDEBUG
+#include "hk_acceleration_structure.h"
+#include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_buffer.h"
 #include "hk_entrypoints.h"
@@ -125,6 +127,64 @@ static void destroy(VkAccelerationStructureKHR as)
 {
    hk_DestroyAccelerationStructureKHR(hk_device_to_handle(&dev), as, NULL);
 }
+static void vertex_directory_oom(VkAccelerationStructureKHR src)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   vk_object_base_init(&dev.vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   VkAccelerationStructureKHR dst;
+   assert(create_at(&dst, 0x3000000000, 0) == VK_SUCCESS);
+   const VkCopyAccelerationStructureInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+      .src = src, .dst = dst, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
+   };
+
+   /* With position fetch disabled, no directory entry is needed. */
+   uint64_t entry = UINT64_MAX;
+   assert(hk_vertex_table_entry(cmd, vk_acceleration_structure_from_handle(dst),
+                                &entry));
+   assert(entry == 0 && !vk_command_buffer_has_error(&cmd->vk));
+
+   /* Metadata is already resident. Fail the first vertex directory page
+    * and require the copy to stop before recording a dispatch.
+    */
+   struct agx_bo directory = {0};
+   dev.gen1_as_lock_ready = true;
+   dev.gen1_vertex_directory = &directory;
+   dev.vk.enabled_features.rayTracingPositionFetch = true;
+   init_table(&dev.gen1_vertex_directory_pages, 16);
+   fail_page = pages + 1;
+   hk_CmdCopyAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd), &info);
+   assert(pages == fail_page);
+   assert(cmd->vk.record_result == VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* A compacted-size query must also stop before writing its result or
+    * marking it available. Supply an empty compute stream but no query BO.
+    */
+   cmd->vk.record_result = VK_SUCCESS;
+   struct hk_cs cs = {.cmd = cmd, .type = HK_CS_CDM};
+   cmd->current_cs.cs = &cs;
+   cs.sync.kind = hk_sync_general_cs_kind(cmd);
+   struct hk_query_pool pool = {0};
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_QUERY_POOL);
+   pool.vk.query_type = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+   pool.vk.query_count = 1;
+   fail_page = pages + 1;
+   hk_CmdWriteAccelerationStructuresPropertiesKHR(
+      hk_cmd_buffer_to_handle(cmd), 1, &src, pool.vk.query_type,
+      hk_query_pool_to_handle(&pool), 0);
+   assert(pages == fail_page);
+   assert(cmd->vk.record_result == VK_ERROR_OUT_OF_HOST_MEMORY);
+   vk_object_base_finish(&pool.vk.base);
+   fail_page = 0;
+   finish_table(&dev.gen1_vertex_directory_pages);
+   dev.vk.enabled_features.rayTracingPositionFetch = false;
+   dev.gen1_vertex_directory = NULL;
+   dev.gen1_as_lock_ready = false;
+   destroy(dst);
+   vk_object_base_finish(&cmd->vk.base);
+   free(cmd);
+}
 static uint64_t table_entry(unsigned as_id)
 {
    const unsigned per_page = 16384 / 16;
@@ -189,6 +249,86 @@ static void free_fake_bo(struct agx_bo *bo)
       free(bo);
    }
 }
+static void m5_capture_replay(void)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const bool saved_g17p = dev.g17p_native_as;
+   static struct agx_va m5_va = {.addr = 0x3000000000};
+   dev.dev.chip = AGX_CHIP_G17G;
+   dev.g17p_native_as = false;
+   dev.m5_native_as = true;
+   dev.m5_as_table_va = &m5_va;
+   simple_mtx_init(&dev.m5_as_lock, mtx_plain);
+   util_dynarray_init(&dev.m5_ases, NULL);
+   util_dynarray_init(&dev.m5_as_table_pages, NULL);
+   util_dynarray_init(&dev.m5_pending_as_ids, NULL);
+
+   struct hk_buffer buffer = {0};
+   buffer.vk.device_address = 0x2000000000;
+   vk_object_base_init(&dev.vk, &buffer.vk.base, VK_OBJECT_TYPE_BUFFER);
+
+   VkAccelerationStructureCreateInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+      .createFlags =
+         VK_ACCELERATION_STRUCTURE_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT_KHR,
+      .buffer = hk_buffer_to_handle(&buffer),
+      .offset = 256,
+      .size = 20000,
+      .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      .deviceAddress = 0x2000000100,
+   };
+   VkAccelerationStructureKHR as = VK_NULL_HANDLE;
+   assert(hk_CreateAccelerationStructureKHR(
+             hk_device_to_handle(&dev), &info, NULL, &as) == VK_SUCCESS);
+   assert(as != VK_NULL_HANDLE);
+   const VkAccelerationStructureDeviceAddressInfoKHR addr_info = {
+      .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+      .accelerationStructure = as,
+   };
+   assert(hk_GetAccelerationStructureDeviceAddressKHR(
+             hk_device_to_handle(&dev), &addr_info) == 0x2000000100);
+   struct vk_acceleration_structure *as_obj =
+      vk_acceleration_structure_from_handle(as);
+   assert(as_obj->driver_resource_id == 1);
+   struct agx_bo *page0 = *util_dynarray_element(&dev.m5_as_table_pages,
+                                                 struct agx_bo *, 0);
+   assert(((uint64_t *)page0->_map)[2] == ALIGN_POT(0x2000000100ull, 1024ull));
+
+   /* Wrong replay address must fail cleanly without leaking a table slot. */
+   info.deviceAddress = 0x2000000200;
+   VkAccelerationStructureKHR bad = (VkAccelerationStructureKHR)(uintptr_t)0xdead;
+   assert(hk_CreateAccelerationStructureKHR(
+             hk_device_to_handle(&dev), &info, NULL, &bad) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   assert(bad == VK_NULL_HANDLE);
+   assert(util_dynarray_num_elements(&dev.m5_ases,
+                                     struct vk_acceleration_structure *) == 1);
+
+   /* An unbound buffer (device_address == 0) must not match offset alone. */
+   buffer.vk.device_address = 0;
+   info.deviceAddress = 256;
+   bad = (VkAccelerationStructureKHR)(uintptr_t)0xdead;
+   assert(hk_CreateAccelerationStructureKHR(
+             hk_device_to_handle(&dev), &info, NULL, &bad) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   assert(bad == VK_NULL_HANDLE);
+   assert(util_dynarray_num_elements(&dev.m5_ases,
+                                     struct vk_acceleration_structure *) == 1);
+
+   destroy(as);
+   vk_object_base_finish(&buffer.vk.base);
+   util_dynarray_foreach(&dev.m5_as_table_pages, struct agx_bo *, bo)
+      free_fake_bo(*bo);
+   util_dynarray_fini(&dev.m5_as_table_pages);
+   util_dynarray_fini(&dev.m5_pending_as_ids);
+   util_dynarray_fini(&dev.m5_ases);
+   simple_mtx_destroy(&dev.m5_as_lock);
+   dev.m5_as_table_va = NULL;
+   dev.m5_native_as = false;
+   dev.g17p_native_as = saved_g17p;
+   dev.dev.chip = saved_chip;
+   printf("PASS: M5 acceleration-structure capture/replay match and mismatch\n");
+}
 static double now(void)
 {
    struct timespec ts;clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -222,6 +362,7 @@ int main(void)
    assert(create(&as) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(dev.gen1_as_free_head == 0);
    assert(create(&as) == VK_SUCCESS && id(as) == 1);
+   vertex_directory_oom(as);
    destroy(as);
    const unsigned counts[] = {65536, 1048577};
    for (unsigned iteration = 0; iteration < 2; ++iteration) {
@@ -256,6 +397,7 @@ int main(void)
       }
    }
    windows();
+   m5_capture_replay();
    util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win) {
       free_fake_bo(win->trampolines);
       free(win->va);

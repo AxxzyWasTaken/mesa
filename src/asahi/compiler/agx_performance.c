@@ -138,6 +138,31 @@ agx_sampled_compute_register_cap(const struct agx_device_key *dev)
    return cap;
 }
 
+/*
+ * The budget tried before agx_sampled_compute_register_cap(): the next
+ * occupancy step above it, 144 halves and 704 threads where the cap is 160
+ * and 640. Programs whose spills at that budget are excessive, or that do not
+ * allocate there, retry at agx_sampled_compute_register_cap() before the
+ * whole file, so no program ends below the occupancy the single cap gave it.
+ * On G17C, 144 halves took 0.33% off the compute time of a game frame replay
+ * where 136 halves (768 threads) took 0.17% and no cap matched 160.
+ */
+unsigned
+agx_sampled_compute_register_cap_tight(const struct agx_device_key *dev)
+{
+   const unsigned cap = agx_sampled_compute_register_cap(dev);
+   if (!cap)
+      return 0;
+
+   const unsigned threads = agx_occupancy_for_register_count(cap).max_threads;
+   unsigned tight = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(occupancies); ++i) {
+      if (occupancies[i].max_threads > threads)
+         tight = occupancies[i].max_registers;
+   }
+   return tight < cap ? tight : 0;
+}
+
 /* Crude cycle model for G13G */
 enum alu_unit {
    NONE,
@@ -158,6 +183,10 @@ struct alu_timing op_timings[] = {
    [AGX_OPCODE_FFMA]          = { F32, 2, 1 },
    [AGX_OPCODE_FADD]          = { F32, 2, 1 },
    [AGX_OPCODE_FMUL]          = { F32, 2, 1 },
+   [AGX_OPCODE_F2BF_AGX3]     = { F32, 2, 1 },
+   [AGX_OPCODE_FADD_BF16_AGX3] = { F32, 2, 1 },
+   [AGX_OPCODE_FMUL_BF16_AGX3] = { F32, 2, 1 },
+   [AGX_OPCODE_FFMA_BF16_AGX3] = { F32, 2, 1 },
    /* Fused vertex stores perform the same ALU operation with a staging-file
     * destination. This classification also drives upstream register-cache
     * hints; it is not a measured latency for the subsequent UVSW. */

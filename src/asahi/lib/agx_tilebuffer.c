@@ -95,72 +95,267 @@ agx_build_tilebuffer_layout_bounded(const enum pipe_format *formats,
       formats, nr_cbufs, nr_samples, layered, max_sample_size_B, 0, 0);
 }
 
+static inline bool
+format_is_f16x3(enum pipe_format format)
+{
+   return format != PIPE_FORMAT_NONE &&
+          ail_pixel_format[format].renderable ==
+             (enum pipe_format)AIL_ISA_FORMAT_F16 &&
+          util_format_get_nr_components(format) == 3;
+}
+
+static inline unsigned
+slot_align_B(enum pipe_format format, bool pad_f16x3)
+{
+   if (pad_f16x3 && format_is_f16x3(format))
+      return 8;
+   return format_align_B(format);
+}
+
+static inline unsigned
+slot_size_B(enum pipe_format format, bool pad_f16x3)
+{
+   if (pad_f16x3 && format_is_f16x3(format))
+      return 8;
+   return format_size_B(format);
+}
+
 /* Whether render target a is allocated before b: the targets in first_mask
  * ahead of the others, and within each group in descending order of
  * alignment, which leaves no padding inside a group. */
 static bool
 agx_tilebuffer_allocate_before(const enum pipe_format *formats,
-                               uint8_t first_mask, unsigned a, unsigned b)
+                               uint8_t first_mask, bool pad_f16x3, unsigned a,
+                               unsigned b)
 {
    const bool first_a = first_mask & BITFIELD_BIT(a);
    const bool first_b = first_mask & BITFIELD_BIT(b);
    if (first_a != first_b)
       return first_a;
-   return format_align_B(formats[a]) > format_align_B(formats[b]);
+   return slot_align_B(formats[a], pad_f16x3) >
+          slot_align_B(formats[b], pad_f16x3);
+}
+
+struct agx_tilebuffer_hole {
+   uint32_t lo;
+   uint32_t hi;
+};
+
+static inline bool
+agx_tilebuffer_offset_fits(uint32_t end_B, uint8_t nr_samples,
+                           unsigned max_bytes_per_sample,
+                           unsigned tile_capacity)
+{
+   return (end_B <= max_bytes_per_sample) &&
+          (ALIGN_POT(end_B, 8) * MIN_TILE_SIZE_PX * nr_samples) <=
+             tile_capacity;
+}
+
+/* Place the subset of render targets enabled in active_mask in the order
+ * given by `order[0..nr_cbufs)` (all other active targets are marked spilled).
+ *
+ * When `first_mask != 0`, an alignment jump between group 1 (`first_mask`) and
+ * group 2 (`~first_mask`) opens a 1..3-byte alignment hole. Track those tiny
+ * holes so smaller-aligned targets in group 2 can backfill them instead of
+ * inflating `offset_B`, and never advance `offset_B` for a spilled target. */
+static uint32_t
+agx_tilebuffer_allocate_ordered(struct agx_tilebuffer_layout *tib,
+                                const enum pipe_format *formats,
+                                const uint8_t order[AGX_MAX_RENDER_TARGETS],
+                                uint8_t nr_cbufs, uint8_t nr_samples,
+                                unsigned max_bytes_per_sample,
+                                unsigned tile_capacity, uint8_t first_mask,
+                                uint8_t active_mask, uint32_t *resident_bytes_out,
+                                bool *any_spilled_out)
+{
+   uint32_t offset_B = 0;
+   uint32_t resident_B = 0;
+   bool any_spilled = false;
+   struct agx_tilebuffer_hole holes[AGX_MAX_RENDER_TARGETS];
+   unsigned nr_holes = 0;
+
+   for (unsigned i = 0; i < nr_cbufs; ++i) {
+      const unsigned rt = order[i];
+      const enum pipe_format format = formats[rt];
+      tib->logical_format[rt] = format;
+      tib->spilled[rt] = false;
+      tib->_offset_B[rt] = 0;
+
+      if (format == PIPE_FORMAT_NONE)
+         continue;
+
+      if (!(active_mask & BITFIELD_BIT(rt))) {
+         tib->spilled[rt] = true;
+         any_spilled = true;
+         continue;
+      }
+
+      const bool pad_f16x3 = nr_samples > 1 && tile_capacity > 65536;
+      const unsigned align_B = MAX2(slot_align_B(format, pad_f16x3), 1);
+      const unsigned size_B = slot_size_B(format, pad_f16x3);
+
+      /* Group 2 targets may backfill alignment holes opened after group 1.
+       * Group 1 targets stay strictly packed at the start of the sample. */
+      bool placed_in_hole = false;
+      if (first_mask && !(first_mask & BITFIELD_BIT(rt))) {
+         for (unsigned h = 0; h < nr_holes; ++h) {
+            const uint32_t h_aligned = align(holes[h].lo, align_B);
+            if (h_aligned + size_B <= holes[h].hi) {
+               const uint32_t old_lo = holes[h].lo;
+               const uint32_t old_hi = holes[h].hi;
+               const uint32_t tail_lo = h_aligned + size_B;
+               tib->_offset_B[rt] = h_aligned;
+               resident_B += size_B;
+               placed_in_hole = true;
+
+               /* Replace hole with up to two remaining fragments. */
+               if (h_aligned > old_lo && tail_lo < old_hi) {
+                  holes[h].hi = h_aligned;
+                  if (nr_holes < ARRAY_SIZE(holes))
+                     holes[nr_holes++] =
+                        (struct agx_tilebuffer_hole){tail_lo, old_hi};
+               } else if (h_aligned > old_lo) {
+                  holes[h].hi = h_aligned;
+               } else if (tail_lo < old_hi) {
+                  holes[h].lo = tail_lo;
+               } else {
+                  holes[h] = holes[--nr_holes];
+               }
+               break;
+            }
+         }
+      }
+      if (placed_in_hole)
+         continue;
+
+      /* Padding only arises between the two groups. */
+      const uint32_t aligned_B = align(offset_B, align_B);
+      assert((first_mask || aligned_B == offset_B) &&
+             "loop invariant ensured by the sort");
+
+      /* If allocating this render target would exceed any tilebuffer limits,
+       * spill it without advancing offset_B by its alignment padding. */
+      const uint32_t new_offset_B = aligned_B + size_B;
+      if (agx_tilebuffer_offset_fits(new_offset_B, nr_samples,
+                                     max_bytes_per_sample, tile_capacity)) {
+         if (aligned_B > offset_B && nr_holes < ARRAY_SIZE(holes))
+            holes[nr_holes++] =
+               (struct agx_tilebuffer_hole){offset_B, aligned_B};
+         tib->_offset_B[rt] = aligned_B;
+         offset_B = new_offset_B;
+         resident_B += size_B;
+      } else {
+         tib->spilled[rt] = true;
+         any_spilled = true;
+      }
+   }
+
+   if (resident_bytes_out)
+      *resident_bytes_out = resident_B;
+   if (any_spilled_out)
+      *any_spilled_out = any_spilled;
+   return offset_B;
 }
 
 /* Allocate each render target a tilebuffer offset in the order above, or
- * spill it once it no longer fits. Returns the bytes used per sample. */
+ * spill it once it no longer fits. When spilling leaves unused tilebuffer
+ * bytes, search the <= 2^8 target subsets to strictly maximize resident bytes
+ * (minimizing spilled DRAM traffic) while keeping any fitting first_mask
+ * targets resident. Returns the bytes used per sample. */
 static uint32_t
 agx_tilebuffer_allocate(struct agx_tilebuffer_layout *tib,
                         const enum pipe_format *formats, uint8_t nr_cbufs,
                         uint8_t nr_samples, unsigned max_bytes_per_sample,
                         unsigned tile_capacity, uint8_t first_mask)
 {
-   uint32_t offset_B = 0;
-   uint8_t order[] = {0, 1, 2, 3, 4, 5, 6, 7};
+   /* G18G 2x/4x RGB565 blend epilogs widen LD_TILE(F16, mask=7) to mask=15
+    * (8 bytes), so 3-channel F16 targets need an 8-byte aligned 8-byte slot
+    * in G18G's 96 KiB multisample tiles to stay aligned and disjoint. */
+   const bool pad_f16x3 = nr_samples > 1 && tile_capacity > 65536;
+   uint8_t order[AGX_MAX_RENDER_TARGETS] = {0, 1, 2, 3, 4, 5, 6, 7};
 
    /* Insertion sort: simple, stable, fast for small n, and free for n=1. */
    for (int i = 1; i < nr_cbufs; ++i) {
       for (int j = i; j > 0 && agx_tilebuffer_allocate_before(
-                                  formats, first_mask, order[j], order[j - 1]);
+                                  formats, first_mask, pad_f16x3, order[j],
+                                  order[j - 1]);
            --j) {
          SWAP(order[j], order[j - 1]);
       }
    }
 
+   uint32_t greedy_resident_B = 0;
+   bool any_spilled = false;
+   uint32_t offset_B = agx_tilebuffer_allocate_ordered(
+      tib, formats, order, nr_cbufs, nr_samples, max_bytes_per_sample,
+      tile_capacity, first_mask, BITFIELD_MASK(nr_cbufs), &greedy_resident_B,
+      &any_spilled);
+   if (!any_spilled || nr_samples == 0)
+      return offset_B;
+
+   const unsigned tile_sample_cap =
+      (tile_capacity / (MIN_TILE_SIZE_PX * nr_samples)) & ~7u;
+   const unsigned budget_B = MIN2(max_bytes_per_sample, tile_sample_cap);
+   if (greedy_resident_B >= budget_B)
+      return offset_B;
+
+   /* Keep all fitting first_mask targets pinned; optimize the remaining set. */
+   uint8_t pinned_mask = 0;
+   uint32_t pinned_B = 0;
+   uint8_t flex_rts[AGX_MAX_RENDER_TARGETS];
+   uint8_t flex_sizes[AGX_MAX_RENDER_TARGETS];
+   unsigned nr_flex = 0;
    for (unsigned i = 0; i < nr_cbufs; ++i) {
-      unsigned rt = order[i];
-      enum pipe_format format = formats[rt];
-      tib->logical_format[rt] = format;
-      tib->spilled[rt] = false;
-      tib->_offset_B[rt] = 0;
-
-      /* Padding only arises between the two groups. */
-      const uint32_t aligned_B =
-         align(offset_B, MAX2(format_align_B(format), 1));
-      assert((first_mask || aligned_B == offset_B) &&
-             "loop invariant ensured by the sort");
-      offset_B = aligned_B;
-
-      unsigned size_B = format_size_B(format);
-
-      /* If allocating this render target would exceed any tilebuffer limits, we
-       * need to spill it to memory. Otherwise, allocate it to the tilebuffer.
-       */
-      unsigned new_offset_B = offset_B + size_B;
-      bool fits = (new_offset_B <= max_bytes_per_sample) &&
-                  (ALIGN_POT(new_offset_B, 8) * MIN_TILE_SIZE_PX *
-                   nr_samples) <= tile_capacity;
-      if (fits) {
-         tib->_offset_B[rt] = offset_B;
-         offset_B = new_offset_B;
-      } else {
-         tib->spilled[rt] = true;
+      const unsigned rt = order[i];
+      if (formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+      const unsigned sz = slot_size_B(formats[rt], pad_f16x3);
+      if ((first_mask & BITFIELD_BIT(rt)) && !tib->spilled[rt]) {
+         pinned_mask |= BITFIELD_BIT(rt);
+         pinned_B += sz;
+      } else if (!(first_mask & BITFIELD_BIT(rt))) {
+         flex_rts[nr_flex] = rt;
+         flex_sizes[nr_flex] = sz;
+         nr_flex++;
       }
    }
 
-   return offset_B;
+   if (nr_flex <= 1)
+      return offset_B;
+
+   struct agx_tilebuffer_layout best_tib = *tib;
+   uint32_t best_offset_B = offset_B;
+   uint32_t best_resident_B = greedy_resident_B;
+   const uint32_t total_subsets = 1u << nr_flex;
+
+   for (uint32_t s = 1; s < total_subsets; ++s) {
+      uint32_t sub_B = pinned_B;
+      uint8_t sub_mask = pinned_mask;
+      for (unsigned k = 0; k < nr_flex; ++k) {
+         if (s & BITFIELD_BIT(k)) {
+            sub_B += flex_sizes[k];
+            sub_mask |= BITFIELD_BIT(flex_rts[k]);
+         }
+      }
+      if (sub_B <= best_resident_B || sub_B > budget_B)
+         continue;
+
+      struct agx_tilebuffer_layout cand = *tib;
+      uint32_t cand_resident_B = 0;
+      const uint32_t cand_offset_B = agx_tilebuffer_allocate_ordered(
+         &cand, formats, order, nr_cbufs, nr_samples, max_bytes_per_sample,
+         tile_capacity, first_mask, sub_mask, &cand_resident_B, NULL);
+      if (cand_resident_B > best_resident_B) {
+         best_resident_B = cand_resident_B;
+         best_offset_B = cand_offset_B;
+         best_tib = cand;
+         if (best_resident_B == budget_B)
+            break;
+      }
+   }
+
+   *tib = best_tib;
+   return best_offset_B;
 }
 
 static struct agx_tilebuffer_layout
@@ -406,6 +601,30 @@ agx_tilebuffer_set_samples(struct agx_tilebuffer_layout *tib,
       tib->max_samples_per_tile);
 }
 
+/*
+ * With variableMultisampleRate in an attachmentless render pass, a later draw
+ * may switch to a different rasterization sample count after an earlier draw
+ * already initialized the layout. Rebuild the attachmentless tilebuffer layout
+ * for the new sample count (tile size and limits may change).
+ */
+void
+agx_tilebuffer_reset_samples(struct agx_tilebuffer_layout *tib,
+                             unsigned nr_samples)
+{
+#ifndef NDEBUG
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib->logical_format); ++rt) {
+      assert(tib->logical_format[rt] == PIPE_FORMAT_NONE &&
+             "only attachmentless layouts may vary");
+   }
+#endif
+
+   *tib = (tib->native_imageblock ? agx_build_tilebuffer_layout_for_imageblock
+                                  : agx_build_tilebuffer_layout_with_limits)(
+      tib->logical_format, ARRAY_SIZE(tib->logical_format), nr_samples,
+      tib->layered, tib->max_sample_size_B, tib->max_bytes_per_tile,
+      tib->max_samples_per_tile);
+}
+
 enum pipe_format
 agx_tilebuffer_physical_format(const struct agx_tilebuffer_layout *tib,
                                unsigned rt)
@@ -612,15 +831,14 @@ agx_g18g_kernel_admits_tile(unsigned sample_B, bool kernel_native_samples)
  * the lane width and lane count of Mesa's physical tile format
  * (ail_pixel_format[].renderable) and nothing else of the format:
  *
- *  - 8-bit lanes (lstcol f10 = 0): R8/RG8/RGBA8/RGBX8 Unorm, R8/RG8/RGBA8
- *    Uint/Sint;
- *  - 16-bit lanes (f10 = 1): R16/RG16/RGBA16 Uint/Sint, RGBA16 Float,
- *    RGB10A2 Uint (four lanes), B5G6R5 (three lanes), B5G5R5A1 and B4G4R4A4
- *    (four lanes each);
+ *  - 8-bit lanes (lstcol f10 = 0): R8/RG8/RGBA8/RGBX8/BGRA8/BGRX8 Unorm/Snorm/
+ *    sRGB/Uint/Sint;
+ *  - 16-bit lanes (f10 = 1): R16/RG16/RGBA16 Unorm/Snorm/Uint/Sint/Float,
+ *    RGB10A2/BGR10A2 Uint, R5G6B5/B5G6R5, and 5551/4444 packed Unorm formats;
  *  - 32-bit lanes (f10 = 2): R32/RG32/RGBA32 Uint/Sint/Float, and one packed
- *    word for RGB10A2 Unorm and R11G11B10 Float.
+ *    word for RGB10A2/BGR10A2 Unorm, R11G11B10 Float, and R9G9B9E5 Float.
  *
- * Any other format keeps the existing refusal until a capture shows it. */
+ * Any other format keeps the existing refusal. */
 static bool
 agx_g18g_native_mixed_format(enum pipe_format format)
 {
@@ -629,34 +847,82 @@ agx_g18g_native_mixed_format(enum pipe_format format)
    case PIPE_FORMAT_R8G8_UNORM:
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+   case PIPE_FORMAT_R8G8B8X8_SNORM:
+   case PIPE_FORMAT_B8G8R8A8_SNORM:
+   case PIPE_FORMAT_B8G8R8X8_SNORM:
+   case PIPE_FORMAT_R8_SRGB:
+   case PIPE_FORMAT_R8G8_SRGB:
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+   case PIPE_FORMAT_R8G8B8X8_SRGB:
+   case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_B8G8R8X8_SRGB:
    case PIPE_FORMAT_R8_UINT:
    case PIPE_FORMAT_R8G8_UINT:
    case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8G8B8X8_UINT:
+   case PIPE_FORMAT_B8G8R8A8_UINT:
+   case PIPE_FORMAT_B8G8R8X8_UINT:
    case PIPE_FORMAT_R8_SINT:
    case PIPE_FORMAT_R8G8_SINT:
    case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R8G8B8X8_SINT:
+   case PIPE_FORMAT_B8G8R8A8_SINT:
+   case PIPE_FORMAT_B8G8R8X8_SINT:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
    case PIPE_FORMAT_R16_UINT:
    case PIPE_FORMAT_R16G16_UINT:
    case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16X16_UINT:
    case PIPE_FORMAT_R16_SINT:
    case PIPE_FORMAT_R16G16_SINT:
    case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16G16B16X16_SINT:
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16X16_FLOAT:
    case PIPE_FORMAT_R10G10B10A2_UINT:
+   case PIPE_FORMAT_B10G10R10A2_UINT:
+   case PIPE_FORMAT_R5G6B5_UNORM:
    case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
+   case PIPE_FORMAT_R5G5B5A1_UNORM:
    case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_R5G5B5X1_UNORM:
+   case PIPE_FORMAT_B5G5R5X1_UNORM:
+   case PIPE_FORMAT_R4G4B4A4_UNORM:
    case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_A4B4G4R4_UNORM:
+   case PIPE_FORMAT_A4R4G4B4_UNORM:
    case PIPE_FORMAT_R32_UINT:
    case PIPE_FORMAT_R32G32_UINT:
    case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R32G32B32X32_UINT:
    case PIPE_FORMAT_R32_SINT:
    case PIPE_FORMAT_R32G32_SINT:
    case PIPE_FORMAT_R32G32B32A32_SINT:
+   case PIPE_FORMAT_R32G32B32X32_SINT:
    case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R32G32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
+   case PIPE_FORMAT_R32G32B32X32_FLOAT:
    case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
+   case PIPE_FORMAT_R10G10B10X2_UNORM:
+   case PIPE_FORMAT_B10G10R10X2_UNORM:
    case PIPE_FORMAT_R11G11B10_FLOAT:
+   case PIPE_FORMAT_R9G9B9E5_FLOAT:
       return true;
    default:
       return false;
@@ -678,11 +944,17 @@ agx_g18g_native_mixed_eot_class(enum pipe_format format)
    case AIL_ISA_FORMAT_F16:
       return 1;
    case AIL_ISA_FORMAT_I32:
+   case AIL_ISA_FORMAT_RGB9E5:
       return 2;
    case AIL_ISA_FORMAT_U8NORM:
+   case AIL_ISA_FORMAT_S8NORM:
+   case AIL_ISA_FORMAT_SRGBA8:
    case AIL_ISA_FORMAT_RGB10A2:
    case AIL_ISA_FORMAT_RG11B10F:
       return 3;
+   case AIL_ISA_FORMAT_U16NORM:
+   case AIL_ISA_FORMAT_S16NORM:
+      return 4;
    default:
       return -1;
    }
@@ -713,19 +985,30 @@ agx_g18g_index_order_offsets(const enum pipe_format *formats,
    return end;
 }
 
+static unsigned
+agx_g18g_native_mixed_sample_B(unsigned end)
+{
+   const unsigned sample_B = ALIGN_POT(end, 8);
+   /* Above 72 bytes/sample the G18 kernel's wide_single budget and
+    * g18g_graphics_program_generate() admit 16-byte steps through 128 B
+    * (80, 96, 112, 128). Pad 88/104/120 B layouts to the next 16-byte step
+    * so they stay on the native1130 mixed-format path with unused tail bytes. */
+   return sample_B > 72 ? ALIGN_POT(sample_B, 16) : sample_B;
+}
+
 struct agx_tilebuffer_layout
-agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
-                                      uint8_t nr_cbufs)
+agx_build_tilebuffer_layout_g18_mixed_layered(const enum pipe_format *formats,
+                                              uint8_t nr_cbufs, bool layered)
 {
    uint8_t offset_B[AGX_MAX_RENDER_TARGETS];
    unsigned active;
    const unsigned end =
       agx_g18g_index_order_offsets(formats, nr_cbufs, offset_B, &active);
-   const unsigned sample_B = ALIGN_POT(end, 8);
+   const unsigned sample_B = agx_g18g_native_mixed_sample_B(end);
 
    struct agx_tilebuffer_layout tib = {
       .nr_samples = 1,
-      .layered = false,
+      .layered = layered,
       .sample_size_B = sample_B,
       .max_sample_size_B = sample_B,
       .max_bytes_per_tile = MAX2(sample_B * 32 * 32, 32768),
@@ -743,41 +1026,52 @@ agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
    return tib;
 }
 
+struct agx_tilebuffer_layout
+agx_build_tilebuffer_layout_g18_mixed(const enum pipe_format *formats,
+                                      uint8_t nr_cbufs)
+{
+   return agx_build_tilebuffer_layout_g18_mixed_layered(formats, nr_cbufs,
+                                                        false);
+}
+
 /* The layout and allocation an a42c45c7-era G18 single-sample render builds
  * for these formats, to keep the RGBA8/R32 word and RGBA32/RG32 paths in sole
  * charge of what they already admit. */
 static bool
 agx_g18g_owned_by_existing_path(const enum pipe_format *formats,
-                                unsigned nr_cbufs)
+                                unsigned nr_cbufs, bool layered)
 {
-   /* agx_gallium_tilebuffer_layout's raw32 budget: two to eight resident
-    * RGBA32 attachments of any type. */
-   unsigned active = 0;
-   bool raw32 = true;
-   for (unsigned rt = 0; rt < nr_cbufs && rt < AGX_MAX_RENDER_TARGETS; ++rt) {
-      const enum pipe_format f = formats[rt];
-      if (f == PIPE_FORMAT_NONE)
-         continue;
-      raw32 &= f == PIPE_FORMAT_R32G32B32A32_FLOAT ||
-               f == PIPE_FORMAT_R32G32B32A32_SINT ||
-               f == PIPE_FORMAT_R32G32B32A32_UINT;
-      active++;
+   if (!layered) {
+      /* agx_gallium_tilebuffer_layout's raw32 budget: two to eight resident
+       * RGBA32 attachments of any type. */
+      unsigned active = 0;
+      bool raw32 = true;
+      for (unsigned rt = 0; rt < nr_cbufs && rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+         const enum pipe_format f = formats[rt];
+         if (f == PIPE_FORMAT_NONE)
+            continue;
+         raw32 &= f == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+                  f == PIPE_FORMAT_R32G32B32A32_SINT ||
+                  f == PIPE_FORMAT_R32G32B32A32_UINT;
+         active++;
+      }
+      if (raw32 && active >= 2 && active <= AGX_MAX_RENDER_TARGETS)
+         return true;
    }
-   if (raw32 && active >= 2 && active <= AGX_MAX_RENDER_TARGETS)
-      return true;
 
    const struct agx_tilebuffer_layout sorted =
-      agx_build_tilebuffer_layout_with_limits(formats, nr_cbufs, 1, false, 0,
+      agx_build_tilebuffer_layout_with_limits(formats, nr_cbufs, 1, layered, 0,
                                               32768, 1024);
    return agx_g18g_word_mrt_mask(&sorted) || agx_g18g_raw32_mrt_mask(&sorted);
 }
 
-unsigned
-agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
-                                 unsigned nr_cbufs, unsigned nr_samples,
-                                 bool layered, bool kernel_native_samples)
+static unsigned
+agx_g18g_native_mixed_tile_bytes_impl(const enum pipe_format *formats,
+                                      unsigned nr_cbufs, unsigned nr_samples,
+                                      bool layered, bool allow_layered,
+                                      bool kernel_native_samples)
 {
-   if (nr_samples != 1 || layered)
+   if (nr_samples != 1 || (layered && !allow_layered))
       return 0;
 
    for (unsigned rt = 0; rt < nr_cbufs && rt < AGX_MAX_RENDER_TARGETS; ++rt) {
@@ -790,20 +1084,43 @@ agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
    unsigned active;
    const unsigned end =
       agx_g18g_index_order_offsets(formats, nr_cbufs, offset_B, &active);
-   const unsigned sample_B = ALIGN_POT(end, 8);
-   if (active < 2 || active > AGX_MAX_RENDER_TARGETS || sample_B > 128 ||
+   const unsigned sample_B = agx_g18g_native_mixed_sample_B(end);
+   const unsigned max_sample_B = layered ? 32 : 128;
+   if (active < 2 || active > AGX_MAX_RENDER_TARGETS ||
+       sample_B > max_sample_B ||
        !agx_g18g_kernel_admits_tile(sample_B, kernel_native_samples) ||
-       agx_g18g_owned_by_existing_path(formats, nr_cbufs))
+       agx_g18g_owned_by_existing_path(formats, nr_cbufs, layered))
       return 0;
 
    return sample_B * 32 * 32;
 }
 
+unsigned
+agx_g18g_native_mixed_tile_bytes(const enum pipe_format *formats,
+                                 unsigned nr_cbufs, unsigned nr_samples,
+                                 bool layered, bool kernel_native_samples)
+{
+   return agx_g18g_native_mixed_tile_bytes_impl(
+      formats, nr_cbufs, nr_samples, layered, false, kernel_native_samples);
+}
+
+unsigned
+agx_g18g_native_mixed_layered_tile_bytes(const enum pipe_format *formats,
+                                         unsigned nr_cbufs,
+                                         unsigned nr_samples, bool layered,
+                                         bool kernel_native_samples)
+{
+   return agx_g18g_native_mixed_tile_bytes_impl(
+      formats, nr_cbufs, nr_samples, layered, true, kernel_native_samples);
+}
+
 static unsigned
-agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib)
+agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib,
+                                  bool allow_layered)
 {
    if (!tib || tib->nr_samples != 1 || tib->tile_size != 32 * 32 ||
-       tib->layered || agx_tilebuffer_spills(tib))
+       (tib->layered && (!allow_layered || tib->sample_size_B > 32)) ||
+       agx_tilebuffer_spills(tib))
       return 0;
 
    unsigned mask = 0;
@@ -820,7 +1137,7 @@ agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib)
    unsigned active;
    const unsigned end = agx_g18g_index_order_offsets(
       tib->logical_format, AGX_MAX_RENDER_TARGETS, offset_B, &active);
-   if (active < 2 || tib->sample_size_B != ALIGN_POT(end, 8))
+   if (active < 2 || tib->sample_size_B != agx_g18g_native_mixed_sample_B(end))
       return 0;
 
    u_foreach_bit(rt, mask) {
@@ -833,9 +1150,21 @@ agx_g18g_native_mixed_layout_mask(const struct agx_tilebuffer_layout *tib)
 unsigned
 agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib)
 {
-   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib);
+   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib, false);
    if (!mask || agx_g18g_owned_by_existing_path(tib->logical_format,
-                                                AGX_MAX_RENDER_TARGETS))
+                                                AGX_MAX_RENDER_TARGETS,
+                                                false))
+      return 0;
+   return mask;
+}
+
+unsigned
+agx_g18g_native_mixed_layered_mask(const struct agx_tilebuffer_layout *tib)
+{
+   const unsigned mask = agx_g18g_native_mixed_layout_mask(tib, true);
+   if (!mask || agx_g18g_owned_by_existing_path(tib->logical_format,
+                                                AGX_MAX_RENDER_TARGETS,
+                                                tib->layered))
       return 0;
    return mask;
 }
@@ -843,36 +1172,58 @@ agx_g18g_native_mixed_mask(const struct agx_tilebuffer_layout *tib)
 unsigned
 agx_g18g_native_mixed_epilog_mask(const struct agx_tilebuffer_layout *tib)
 {
-   return agx_g18g_native_mixed_layout_mask(tib);
+   return agx_g18g_native_mixed_layout_mask(tib, false);
+}
+
+unsigned
+agx_g18g_native_mixed_layered_epilog_mask(
+   const struct agx_tilebuffer_layout *tib)
+{
+   return agx_g18g_native_mixed_layout_mask(tib, true);
 }
 
 unsigned
 agx_g18g_ms_mrt_mask(const struct agx_tilebuffer_layout *tib)
 {
-   /* Native G18 retains three RGBA32 attachments in a 96-KiB tile.
-    * Native513 also grounds scalar R32Sint/R32Uint MS partitions. Keep
-    * each layout homogeneous: every target occupies either sixteen or
-    * four consecutive bytes per sample, with eight-byte sample padding. */
+   /* Native G18 retains two or three homogeneous attachments in a resident MS
+    * tile: RGBA32 (16B/target, Native464), scalar R32Sint/R32Uint (4B/target,
+    * Native513), or RGBA8-family (4B/target). Keep each layout homogeneous in
+    * both byte width and tile format class, with eight-byte sample padding. */
    if (!tib || (tib->nr_samples != 2 && tib->nr_samples != 4) ||
        tib->tile_size != (tib->nr_samples == 2 ? 32 * 32 : 32 * 16) ||
        tib->layered || agx_tilebuffer_spills(tib))
       return 0;
 
-   unsigned mask = 0, count = 0, stride = 0;
+   unsigned mask = 0, count = 0, stride = 0, kind = 0;
    for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
       const enum pipe_format format = tib->logical_format[rt];
       if (format == PIPE_FORMAT_NONE)
          continue;
-      const unsigned bytes =
-         (format == PIPE_FORMAT_R32_SINT || format == PIPE_FORMAT_R32_UINT)
-            ? 4
-            : (format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
-               format == PIPE_FORMAT_R32G32B32A32_SINT ||
-               format == PIPE_FORMAT_R32G32B32A32_UINT) ? 16 : 0;
-      if (!bytes || (stride && stride != bytes) ||
+      unsigned bytes = 0, rt_kind = 0;
+      if (format == PIPE_FORMAT_R32_SINT || format == PIPE_FORMAT_R32_UINT) {
+         bytes = 4;
+         rt_kind = 1;
+      } else if (format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+                 format == PIPE_FORMAT_R32G32B32A32_SINT ||
+                 format == PIPE_FORMAT_R32G32B32A32_UINT) {
+         bytes = 16;
+         rt_kind = 2;
+      } else if (format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                 format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                 format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+                 format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+                 format == PIPE_FORMAT_R8G8B8A8_SRGB ||
+                 format == PIPE_FORMAT_B8G8R8A8_SRGB ||
+                 format == PIPE_FORMAT_R8G8B8X8_SRGB ||
+                 format == PIPE_FORMAT_B8G8R8X8_SRGB) {
+         bytes = 4;
+         rt_kind = 3;
+      }
+      if (!bytes || (stride && stride != bytes) || (kind && kind != rt_kind) ||
           tib->_offset_B[rt] != bytes * count)
          return 0;
       stride = bytes;
+      kind = rt_kind;
       mask |= BITFIELD_BIT(rt);
       count++;
    }

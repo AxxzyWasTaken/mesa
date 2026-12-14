@@ -266,6 +266,7 @@ test_template_word_patch_equivalence(void)
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
       AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
    };
    static const uint64_t addrs[] = {
       UINT64_C(0x100000004),
@@ -277,10 +278,11 @@ test_template_word_patch_equivalence(void)
    const uint64_t ib = UINT64_C(0x5a0012340080);
 
    for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      const enum agx_chip record_chip = agx_vdm_index_list_record_chip(chips[ci]);
       for (unsigned indexed = 0; indexed < 2; ++indexed) {
          struct agx_vdm_index_list_indirect_words tmpl;
          CHECK(agx_vdm_index_list_indirect_pack_words(
-            chips[ci], (uint8_t)AGX_PRIMITIVE_TRIANGLES, indexed != 0,
+            record_chip, (uint8_t)AGX_PRIMITIVE_TRIANGLES, indexed != 0,
             indexed != 0, (uint8_t)AGX_INDEX_SIZE_U32, indexed ? ib : 0,
             addrs[0], indexed ? 0xffffffffu : 0u, indexed ? 0x12345u : 0u,
             &tmpl));
@@ -295,7 +297,7 @@ test_template_word_patch_equivalence(void)
 
             struct agx_vdm_index_list_indirect_words ref;
             CHECK(agx_vdm_index_list_indirect_pack_words(
-               chips[ci], (uint8_t)AGX_PRIMITIVE_TRIANGLES, indexed != 0,
+               record_chip, (uint8_t)AGX_PRIMITIVE_TRIANGLES, indexed != 0,
                indexed != 0, (uint8_t)AGX_INDEX_SIZE_U32, indexed ? ib : 0,
                addrs[ai], indexed ? 0xffffffffu : 0u, indexed ? 0x12345u : 0u,
                &ref));
@@ -308,6 +310,62 @@ test_template_word_patch_equivalence(void)
    return 0;
 }
 
+static int
+test_depth_bias_indirect_eligibility(void)
+{
+   uint8_t cs_storage = 0;
+
+   /* depthBiasEnable = false is always admitted regardless of stream state. */
+   CHECK(libagx_vdm_dbias_locked(NULL, U_TRISTATE_UNSET, false, false));
+   CHECK(libagx_vdm_dbias_locked(&cs_storage, U_TRISTATE_YES, false, false));
+   CHECK(libagx_vdm_truncate_dbias_compatible(NULL, U_TRISTATE_UNSET, false,
+                                              false));
+   CHECK(libagx_vdm_truncate_dbias_compatible(&cs_storage, U_TRISTATE_NO, false,
+                                              true));
+
+   /* Fast indirect record emission (skipping hk_flush_gfx_state) requires an
+    * open control stream whose dbias_is_int is already locked to match. */
+   CHECK(!libagx_vdm_dbias_locked(NULL, U_TRISTATE_UNSET, true, false));
+   CHECK(!libagx_vdm_dbias_locked(&cs_storage, U_TRISTATE_UNSET, true, false));
+   CHECK(!libagx_vdm_dbias_locked(&cs_storage, U_TRISTATE_UNSET, true, true));
+   CHECK(libagx_vdm_dbias_locked(&cs_storage, U_TRISTATE_NO, true, false));
+   CHECK(libagx_vdm_dbias_locked(&cs_storage, U_TRISTATE_YES, true, true));
+   CHECK(!libagx_vdm_dbias_locked(&cs_storage, U_TRISTATE_NO, true, true));
+   CHECK(!libagx_vdm_dbias_locked(&cs_storage, U_TRISTATE_YES, true, false));
+
+   /* VDM truncation admits depthBiasEnable = true when no stream is open,
+    * when the open stream has not locked dbias_is_int yet, or when it already
+    * matches; only an opposite dbias_is_int representation is rejected. */
+   CHECK(libagx_vdm_truncate_dbias_compatible(NULL, U_TRISTATE_UNSET, true,
+                                              false));
+   CHECK(libagx_vdm_truncate_dbias_compatible(NULL, U_TRISTATE_UNSET, true,
+                                              true));
+   CHECK(libagx_vdm_truncate_dbias_compatible(&cs_storage, U_TRISTATE_UNSET,
+                                              true, false));
+   CHECK(libagx_vdm_truncate_dbias_compatible(&cs_storage, U_TRISTATE_UNSET,
+                                              true, true));
+   CHECK(libagx_vdm_truncate_dbias_compatible(&cs_storage, U_TRISTATE_NO, true,
+                                              false));
+   CHECK(libagx_vdm_truncate_dbias_compatible(&cs_storage, U_TRISTATE_YES, true,
+                                              true));
+   CHECK(!libagx_vdm_truncate_dbias_compatible(&cs_storage, U_TRISTATE_NO, true,
+                                               true));
+   CHECK(!libagx_vdm_truncate_dbias_compatible(&cs_storage, U_TRISTATE_YES,
+                                               true, false));
+
+   /* Simulating draw 0 locking dbias_is_int on an open stream transitions from
+    * truncate-compatible/unlocked to locked for draws 1..N-1. */
+   enum u_tristate cs_dbias = U_TRISTATE_UNSET;
+   CHECK(libagx_vdm_truncate_dbias_compatible(&cs_storage, cs_dbias, true,
+                                              false));
+   CHECK(!libagx_vdm_dbias_locked(&cs_storage, cs_dbias, true, false));
+   CHECK(u_tristate_set(&cs_dbias, false));
+   CHECK(libagx_vdm_dbias_locked(&cs_storage, cs_dbias, true, false));
+   CHECK(!libagx_vdm_truncate_dbias_compatible(&cs_storage, cs_dbias, true,
+                                               true));
+   return 0;
+}
+
 int
 main(void)
 {
@@ -315,7 +373,8 @@ main(void)
        test_reusable_patch_state_machine() ||
        test_cross_chip_link_roundtrip() ||
        test_stream_split_runtime_guard() ||
-       test_template_word_patch_equivalence())
+       test_template_word_patch_equivalence() ||
+       test_depth_bias_indirect_eligibility())
       return 1;
 
    printf("hk_vdm_indirect_count: %u checks passed\n", checks);

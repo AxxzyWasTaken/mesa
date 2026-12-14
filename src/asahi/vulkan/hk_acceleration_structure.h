@@ -20,9 +20,15 @@ bool hk_gen1_publish_buffer_as_addresses(struct hk_device *dev,
 uint64_t hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd);
 uint64_t hk_gen1_as_metadata_addr(struct hk_cmd_buffer *cmd,
                                   struct vk_acceleration_structure *as);
+/* Only disabled vertex tables yield a successful zero address. On failure
+ * the command buffer has an error and the caller must stop recording.
+ */
+bool hk_vertex_table_entry(struct hk_cmd_buffer *cmd,
+                           struct vk_acceleration_structure *as, uint64_t *address);
 struct hk_agx3_plan_args;
 
 void hk_gen1_rq_finish(struct hk_device *dev);
+void hk_host_as_device_finish(struct hk_device *dev);
 VkResult hk_device_init_accel_struct_state(struct hk_device *device);
 void hk_device_finish_accel_struct_state(struct hk_device *device);
 void hk_m5_as_buffer_bound(struct hk_device *dev, struct vk_buffer *buffer);
@@ -40,7 +46,22 @@ VkResult hk_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
  * GEN1 also has a triangle-pair encoder, M5 a batched one. */
 const uint32_t *hk_agx3_node_encoder_spirv(enum agx_chip chip, size_t *size_B);
 const uint32_t *hk_agx3_refit_spirv(enum agx_chip chip, size_t *size_B);
+const uint32_t *hk_gen1_agx3_plan_spirv(bool fused, bool pairs, size_t *size_B);
 const uint32_t *hk_gen1_agx3_node_encoder_spirv(bool pairs, size_t *size_B);
+/* A GEN1 leaf or refit encoder program and its pipeline name. */
+struct hk_gen1_program {
+   const char *name;
+   const uint32_t *code;
+   size_t size_B;
+};
+/* The GEN1 encoders that place triangle leaf records: quantized blocks first
+ * (G16, G17), or records first (G15, hk_agx3_gen1_records_first(); HK_AGX3_LEAF_RECORD_SLOT_*). */
+struct hk_gen1_leaf_programs {
+   struct hk_gen1_program node, node_pairs, refit_encode,
+      refit_encode_triangles, refit_encode_triangles_batched,
+      refit_encode_direct, refit_encode_direct_batched;
+};
+const struct hk_gen1_leaf_programs *hk_gen1_leaf_programs(bool records_first);
 const uint32_t *hk_gen1_agx3_refit_spirv(size_t *size_B);
 const uint32_t *hk_gen1_agx3_refit_top_spirv(size_t *size_B);
 const uint32_t *hk_gen1_agx3_refit_encode_direct_spirv(size_t *size_B);

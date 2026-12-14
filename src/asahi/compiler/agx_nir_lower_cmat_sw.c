@@ -100,7 +100,8 @@ store_elem(nir_builder *b, nir_deref_instr *mat, unsigned e, nir_def *v)
 
 static nir_def *
 cmat_convert_elem(nir_builder *b, nir_def *v,
-                  enum glsl_base_type src_type, enum glsl_base_type dst_type)
+                  enum glsl_base_type src_type, enum glsl_base_type dst_type,
+                  bool sat)
 {
    if (src_type == dst_type)
       return v;
@@ -110,12 +111,34 @@ cmat_convert_elem(nir_builder *b, nir_def *v,
       if (dst_type == GLSL_TYPE_FLOAT)
          return v;
       src_type = GLSL_TYPE_FLOAT;
+   } else if (src_type == GLSL_TYPE_FLOAT_E4M3FN) {
+      v = nir_e4m3fn2f(b, v);
+      if (dst_type == GLSL_TYPE_FLOAT)
+         return v;
+      src_type = GLSL_TYPE_FLOAT;
+   } else if (src_type == GLSL_TYPE_FLOAT_E5M2) {
+      v = nir_e5m22f(b, v);
+      if (dst_type == GLSL_TYPE_FLOAT)
+         return v;
+      src_type = GLSL_TYPE_FLOAT;
    }
 
    if (dst_type == GLSL_TYPE_BFLOAT16) {
       if (src_type != GLSL_TYPE_FLOAT)
-         v = cmat_convert_elem(b, v, src_type, GLSL_TYPE_FLOAT);
+         v = cmat_convert_elem(b, v, src_type, GLSL_TYPE_FLOAT, false);
       return nir_f2bf(b, v);
+   }
+
+   if (dst_type == GLSL_TYPE_FLOAT_E4M3FN) {
+      if (src_type != GLSL_TYPE_FLOAT)
+         v = cmat_convert_elem(b, v, src_type, GLSL_TYPE_FLOAT, false);
+      return sat ? nir_f2e4m3fn_sat(b, v) : nir_f2e4m3fn(b, v);
+   }
+
+   if (dst_type == GLSL_TYPE_FLOAT_E5M2) {
+      if (src_type != GLSL_TYPE_FLOAT)
+         v = cmat_convert_elem(b, v, src_type, GLSL_TYPE_FLOAT, false);
+      return sat ? nir_f2e5m2_sat(b, v) : nir_f2e5m2(b, v);
    }
 
    nir_alu_type src_alu = nir_get_nir_type_for_glsl_base_type(src_type);
@@ -136,14 +159,17 @@ static nir_def *
 cmat_alu_elem(nir_builder *b, nir_op op, enum glsl_base_type type,
               nir_def *x, nir_def *y)
 {
-   if (type == GLSL_TYPE_BFLOAT16) {
-      x = nir_bf2f(b, x);
+   const bool widen_f32 = type == GLSL_TYPE_BFLOAT16 ||
+                          type == GLSL_TYPE_FLOAT_E4M3FN ||
+                          type == GLSL_TYPE_FLOAT_E5M2;
+   if (widen_f32) {
+      x = cmat_convert_elem(b, x, type, GLSL_TYPE_FLOAT, false);
       if (y)
-         y = nir_bf2f(b, y);
+         y = cmat_convert_elem(b, y, type, GLSL_TYPE_FLOAT, false);
    }
    nir_def *res = y ? nir_build_alu2(b, op, x, y) : nir_build_alu1(b, op, x);
-   if (type == GLSL_TYPE_BFLOAT16)
-      res = nir_f2bf(b, res);
+   if (widen_f32)
+      res = cmat_convert_elem(b, res, GLSL_TYPE_FLOAT, type, false);
    return res;
 }
 
@@ -176,9 +202,41 @@ gather_elem(nir_builder *b, nir_deref_instr *mat, unsigned e, nir_def *owner)
 static nir_deref_instr *
 mem_deref(nir_builder *b, nir_deref_instr *ptr, nir_def *stride,
           nir_def *major, nir_def *minor, enum glsl_base_type elem,
-          unsigned nvec, unsigned scalar_bytes, unsigned tsz)
+          unsigned nvec, unsigned scalar_bytes, unsigned tsz,
+          bool robust_ssbo)
 {
    const unsigned bits = ptr->def.bit_size;
+   if (robust_ssbo && bits == 32 && nir_deref_mode_is(ptr, nir_var_mem_ssbo)) {
+      nir_def *base32 = nir_deref_buffer_offset(b, 32, &ptr->def);
+      nir_def *base64 = nir_u2u64(b, base32);
+      nir_def *stride64 = nir_u2u64(b, stride);
+      nir_def *stride_ok =
+         stride->bit_size > 32
+            ? nir_ior(b, nir_ieq_imm(b, major, 0),
+                      nir_ule_imm(b, stride64, UINT32_MAX))
+            : nir_imm_true(b);
+      nir_def *row_bytes =
+         nir_imul_imm(b, nir_imul(b, nir_u2u64(b, major), stride64),
+                      scalar_bytes * nvec);
+      nir_def *col_bytes = nir_imul_imm(b, nir_u2u64(b, minor), tsz);
+      nir_def *delta64 = nir_iadd(b, row_bytes, col_bytes);
+      nir_def *total64 = nir_iadd(b, base64, delta64);
+      const uint32_t oob_off = UINT32_MAX - (tsz - 1);
+      nir_def *in_u32 =
+         nir_iand(b, stride_ok, nir_ule_imm(b, total64, oob_off));
+      /* base32 <= oob_off holds for any valid storage-buffer binding offset,
+       * so oob_off - base32 does not underflow and lands at exactly oob_off
+       * after nir_lower_explicit_io adds base32 back. */
+      nir_def *delta32 =
+         nir_bcsel(b, in_u32, nir_u2u32(b, delta64),
+                   nir_isub(b, nir_imm_int(b, oob_off), base32));
+      nir_deref_instr *bytes =
+         nir_build_deref_cast(b, &ptr->def, ptr->modes, glsl_uint8_t_type(), 1);
+      bytes = nir_build_deref_ptr_as_array(b, bytes, delta32);
+      return nir_build_deref_cast_with_alignment(
+         b, &bytes->def, ptr->modes, glsl_scalar_type(elem), 0, tsz, 0);
+   }
+
    nir_def *row_comps = nir_udiv_imm(
       b,
       nir_imul_imm(b,
@@ -193,7 +251,8 @@ mem_deref(nir_builder *b, nir_deref_instr *ptr, nir_def *stride,
 }
 
 static bool
-lower_load(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
+lower_load(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
+           bool robust_ssbo)
 {
    struct glsl_cmat_description desc = src_desc(orig, intr->src[0]);
    enum glsl_matrix_layout layout = nir_intrinsic_matrix_layout(intr);
@@ -212,7 +271,7 @@ lower_load(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
                                       nir_imm_int(b, colmaj ? c : r),
                                       nir_imm_int(b, colmaj ? r : c),
                                       desc.element_type, nvec,
-                                      scalar_bytes, tsz);
+                                      scalar_bytes, tsz, robust_ssbo);
       store_elem(b, mat, e, nir_load_deref(b, at));
    }
 
@@ -221,7 +280,8 @@ lower_load(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
 }
 
 static bool
-lower_store(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
+lower_store(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
+            bool robust_ssbo)
 {
    struct glsl_cmat_description desc = src_desc(orig, intr->src[1]);
    enum glsl_matrix_layout layout = nir_intrinsic_matrix_layout(intr);
@@ -245,7 +305,7 @@ lower_store(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
       nir_deref_instr *at = mem_deref(b, ptr, stride,
                                       colmaj ? c : r, colmaj ? r : c,
                                       desc.element_type, nvec,
-                                      scalar_bytes, tsz);
+                                      scalar_bytes, tsz, robust_ssbo);
       nir_store_deref(b, at,
                       nir_load_deref(b, elem_deref(b, mat, e)), 0x1);
       nir_pop_if(b, nif);
@@ -274,9 +334,13 @@ lower_muladd(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
        m * n > AGX_CMAT_MAX_ELEMS)
       return false;
 
-   /* bf16 inputs/accumulators compute in fp32 and round the result back. */
+   /* bf16 and fp8 inputs/accumulators compute in fp32 and round the result back. */
    const enum glsl_base_type compute_type =
-      dc.element_type == GLSL_TYPE_BFLOAT16 ? GLSL_TYPE_FLOAT : dc.element_type;
+      (dc.element_type == GLSL_TYPE_BFLOAT16 ||
+       dc.element_type == GLSL_TYPE_FLOAT_E4M3FN ||
+       dc.element_type == GLSL_TYPE_FLOAT_E5M2)
+         ? GLSL_TYPE_FLOAT
+         : dc.element_type;
 
    unsigned save = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_exact;
@@ -286,20 +350,20 @@ lower_muladd(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
    nir_def *owner = nir_imm_int(b, 0);
    for (unsigned e = 0; e < m * k; e++) {
       av[e] = cmat_convert_elem(b, gather_elem(b, a, e, owner),
-                                da.element_type, compute_type);
+                                da.element_type, compute_type, false);
       owner = owner_next(b, owner, a_cnt);
    }
    owner = nir_imm_int(b, 0);
    for (unsigned e = 0; e < k * n; e++) {
       bv[e] = cmat_convert_elem(b, gather_elem(b, mat_b, e, owner),
-                                db.element_type, compute_type);
+                                db.element_type, compute_type, false);
       owner = owner_next(b, owner, a_cnt);
    }
 
    for (unsigned e = 0; e < m * n; e++) {
       unsigned i = e / n, j = e % n;
       nir_def *acc = cmat_convert_elem(b, load_elem(b, c, e),
-                                       dc.element_type, compute_type);
+                                       dc.element_type, compute_type, false);
       for (unsigned kk = 0; kk < k; kk++) {
          if (glsl_base_type_is_integer(compute_type))
             acc = nir_iadd(b, acc, nir_imul(b, av[i * k + kk], bv[kk * n + j]));
@@ -307,7 +371,7 @@ lower_muladd(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr)
             acc = nir_ffma(b, av[i * k + kk], bv[kk * n + j], acc);
       }
       store_elem(b, d, e,
-                 cmat_convert_elem(b, acc, compute_type, dd.element_type));
+                 cmat_convert_elem(b, acc, compute_type, dd.element_type, false));
    }
 
    b->fp_math_ctrl = save;
@@ -444,11 +508,13 @@ lower_convert(nir_builder *b, struct hash_table *orig,
          owner = owner_next(b, owner, a);
    }
 
+   const bool sat = nir_intrinsic_saturate(intr);
    unsigned save = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
    for (unsigned e = 0; e < dd.rows * dd.cols; e++)
       store_elem(b, dst, e,
-                 cmat_convert_elem(b, sv[e], sd.element_type, dd.element_type));
+                 cmat_convert_elem(b, sv[e], sd.element_type, dd.element_type,
+                                   sat));
    b->fp_math_ctrl = save;
 
    nir_instr_remove(&intr->instr);
@@ -456,7 +522,7 @@ lower_convert(nir_builder *b, struct hash_table *orig,
 }
 
 bool
-agx_nir_lower_cmat_sw(nir_shader *shader)
+agx_nir_lower_cmat_sw(nir_shader *shader, bool robust_ssbo)
 {
    if (shader->info.stage != MESA_SHADER_COMPUTE ||
        !shader->info.cs.has_cooperative_matrix)
@@ -511,10 +577,10 @@ agx_nir_lower_cmat_sw(nir_shader *shader)
                progress |= lower_construct(b, orig, intr);
                break;
             case nir_intrinsic_cmat_load:
-               progress |= lower_load(b, orig, intr);
+               progress |= lower_load(b, orig, intr, robust_ssbo);
                break;
             case nir_intrinsic_cmat_store:
-               progress |= lower_store(b, orig, intr);
+               progress |= lower_store(b, orig, intr, robust_ssbo);
                break;
             case nir_intrinsic_cmat_muladd:
                progress |= lower_muladd(b, orig, intr);

@@ -6,6 +6,8 @@ libasahi_agx_files = files(
   'agx_compile.c',
   'agx_nir_lower_cmat.c',
   'agx_nir_lower_cmat_sw.c',
+  'agx_nir_lower_dot_4x8.c',
+  'agx_nir_lower_float8.c',
   'agx_nir_match_gemm.c',
   'agx_dce.c',
   'agx_liveness.c',
@@ -17,10 +19,13 @@ libasahi_agx_files = files(
   'agx_nir_scalarize_int64.c',
   'agx_nir_lower_divmod64.c',
   'agx_nir_lower_atomics.c',
+  'agx_nir_lower_shared_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
+  'agx_nir_opt_hoist_fanin_alu.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
   'agx_nir_opt_flatten_loads.c',
+  'agx_nir_opt_subgroup_reduce.c',
   'agx_nir_opt_shared_index_sort.c',
   'agx_nir_opt_shared_vec2.c',
   'agx_nir_unroll_and_jam.c',
@@ -28,10 +33,14 @@ libasahi_agx_files = files(
   'agx_nir_narrow_barriers.c',
   'agx_nir_opt_uniform_stride.c',
   'agx_nir_merge_global_words.c',
+  'agx_nir_opt_shifted_index.c',
   'agx_nir_fold_m5_offsets.c',
   'agx_nir_opt_popcount_idiom.c',
   'agx_nir_opt_top2_min.c',
   'agx_nir_opt_factor_loop_mac.c',
+  'agx_nir_opt_uniform_affine_bcsel.c',
+  'agx_nir_opt_loop_accumulators.c',
+  'agx_nir_opt_guard_alu.c',
   'agx_nir_opt_merge_nested_early_exits.c',
   'agx_nir_opt_narrow_subword_loads.c',
   'agx_nir_opt_guard_chains.c',
@@ -52,7 +61,12 @@ libasahi_agx_files = files(
   'agx_nir_lower_clip_m1_1.c',
   'agx_nir_lower_cull_distance.c',
   'agx_nir_lower_fminmax.c',
+  'agx_nir_lower_g18_ftz.c',
+  'agx_nir_lower_fp16_rtz.c',
+  'agx_nir_lower_fp16_ftz.c',
+  'agx_nir_lower_fp32_rtz.c',
   'agx_nir_lower_word_bounds.c',
+  'agx_nir_opt_coarse_ubo_bounds.c',
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
   'agx_nir_lower_sample_mask.c',
@@ -67,11 +81,13 @@ libasahi_agx_files = files(
   'agx_nir_lower_subgroups.c',
   'agx_nir_lower_compute_derivatives.c',
   'agx_nir_lower_workgroup_split.c',
+  'agx_nir_opt_txf_bounds.c',
   'agx_nir_lower_texture.c',
   'agx_nir_m5_mesh.c',
   'agx_nir_gen1_mesh.c',
   'agx3_mesh_core.c',
   'agx_nir_opt_preamble.c',
+  'agx_nir_opt_bcsel_guard.c',
   'agx_lower_64bit.c',
   'agx_lower_divergent_shuffle.c',
   'agx_lower_parallel_copy.c',
@@ -233,7 +249,8 @@ libagx3_compose = static_library(
 libasahi_compiler = static_library(
   'asahi_compiler',
   [libasahi_agx_files, agx_opcodes_c, agx_nir_algebraic_c],
-  dependencies: [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h, idep_mesautil, idep_libagx],
+  dependencies: [idep_nir, idep_agx_pack, idep_agx_opcodes_h, idep_agx_builder_h,
+                 idep_mesautil, idep_libagx],
   link_with : [libagx3_compose, libagx2_disasm, libagx3b_disasm, libagx3c_disasm,
                libagx3d_disasm],
   c_args : [no_override_init_args, '-Wno-c2x-extensions',
@@ -251,6 +268,18 @@ if with_tests
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
       include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_opt_bcsel_guard',
+    executable(
+      'agx_nir_opt_bcsel_guard_test',
+      files('test/test-opt-bcsel-guard.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],
   )
@@ -385,6 +414,43 @@ if with_tests
       ),
       link_with : [libagx3_compose],
       c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3_tile_core',
+    executable(
+      'agx3_tile_core_test',
+      files(
+        'agx3_tile_core.c',
+        'agx3_sr_core.c',
+        'agx3_binder.c',
+        'test/test-agx3-tile-core.c',
+      ),
+      link_with : [libagx3_compose],
+      c_args : [c_msvc_compat_args, no_override_init_args, '-UNDEBUG',
+                '-DAGX3_HAVE_AGX3D_TABLE'],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3_atomic_core',
+    executable(
+      'agx3_atomic_core_test',
+      files(
+        'agx3_atomic_core.c',
+        'agx3_binder.c',
+        'test/test-agx3-atomic-core.c',
+      ),
+      link_with : [libagx3_compose],
+      c_args : [c_msvc_compat_args, no_override_init_args, '-UNDEBUG',
+                '-DAGX3_HAVE_AGX3D_TABLE'],
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
     ),
@@ -610,11 +676,32 @@ if with_tests
     suite : ['asahi'],
   )
 
+  agx3_compile_fail_closed_test = executable(
+    'agx3_compile_fail_closed_test',
+    files('test/test-agx3-compile-fail-closed.c'),
+    c_args : [c_msvc_compat_args, no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
   test(
     'agx3_compile_fail_closed',
+    agx3_compile_fail_closed_test,
+    suite : ['asahi'],
+  )
+  test(
+    'g18g_half_icmpsel',
+    agx3_compile_fail_closed_test,
+    args : ['--g18g-half-icmpsel-only'],
+    env : ['AGX_MESA_DEBUG=shaders'],
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3_cmat_mixed_mma8',
     executable(
-      'agx3_compile_fail_closed_test',
-      files('test/test-agx3-compile-fail-closed.c'),
+      'agx3_cmat_mixed_mma8_test',
+      files('test/test-agx3-cmat-mixed-mma8.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
@@ -624,10 +711,10 @@ if with_tests
   )
 
   test(
-    'agx3_cmat_mixed_mma8',
+    'agx3b_cmat16',
     executable(
-      'agx3_cmat_mixed_mma8_test',
-      files('test/test-agx3-cmat-mixed-mma8.c'),
+      'agx3b_cmat16_test',
+      files('test/test-agx3b-cmat16.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
@@ -680,6 +767,19 @@ if with_tests
     executable(
       'agx_byte_to_float_test',
       files('test/test-agx-byte-to-float.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_mesh_spill',
+    executable(
+      'agx_mesh_spill_test',
+      files('test/test-agx-mesh-spill.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
@@ -787,20 +887,26 @@ if with_tests
          'test/test-compact-constants.cpp',
          'test/test-agx3-pack-binary.cpp',
          'test/test-lower-math.cpp',
+         'test/test-agx3c-first-pass-legalize.cpp',
          'test/test-minifloat.cpp',
          'test/test-optimizer.cpp',
          'test/test-pressure-cse.cpp',
          'test/test-ilp-cprog-cap.cpp',
+         'test/test-agx3b-compute-occupancy-schedule.cpp',
          'test/test-rte-fma.cpp',
          'test/test-image-atomic-metadata.cpp',
          'test/test-ballot-count.cpp',
+         'test/test-shuffle-uniform-index.cpp',
          'test/test-agx3-ballot-modifiers.cpp',
          'test/test-border-index.cpp',
          'test/test-aligned-bounds.cpp',
          'test/test-agx2-image-acquire.cpp',
          'test/test-agx2-cmat.cpp',
+         'test/test-float8.cpp',
          'test/test-agx2-texel-buffer.cpp',
          'test/test-agx3-shared-fence.cpp',
+         'test/test-lower-shared-atomic64.cpp',
+         'test/test-opt-jmp-none.cpp',
          'test/test-byte-swap.cpp',
          'test/test-bitfield-u2f.cpp',
          'test/test-minmax-canonical.cpp',
@@ -813,16 +919,23 @@ if with_tests
          'test/test-iv-divmod.cpp',
          'test/test-agx3-fm-wave2.cpp',
          'test/test-buffer-format-groups.cpp',
+         'test/test-txf-bbox-versioning.cpp',
          'test/test-scalarize-int64.cpp',
          'test/test-lower-divmod64.cpp',
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
+         'test/test-coarse-ubo-bounds.cpp',
          'test/test-spill-phi-sources.cpp',
          'test/test-agx-register-cache.cpp',
          'test/test-agx3c-collect-split.cpp',
+         'test/test-dce-device-load.cpp',
          'test/test-opt-licm.cpp',
+         'test/test-liveness.cpp',
          'test/test-g17p-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
+         'test/test-uniform-affine-bcsel.cpp',
+         'test/test-nir-loop-accumulators.cpp',
+         'test/test-guard-alu.cpp',
          'test/test-ra-early-kill.cpp',
          'test/test-ra-uniform-phi.cpp',
          'test/test-rt-register-pressure.cpp',
@@ -864,15 +977,22 @@ if with_tests
          'test/test-agx3-integer-fusion.cpp',
          'test/test-agx3-integer-lowering.cpp',
          'test/test-agx3-unary-lowering.cpp',
+         'test/test-agx3-pixel-hoist.cpp',
          'test/test-agx3-fsel-uniform.cpp',
          'test/test-agx3-uniform-comparands.cpp',
-         'test/test-agx3-g17g-retry-select.cpp',
          'test/test-agx3-cube-scratch.cpp',
+         'test/test-internal-scratch.cpp',
          'test/test-bg-shader-schedule.cpp',
          'test/test-fminmax-constant-denorm.cpp',
          'test/test-denorm-preserve-fma.cpp',
+         'test/test-g18g-icmpsel-uniform-ftz.cpp',
+         'test/test-fp16-rtz.cpp',
+         'test/test-fp16-ftz.cpp',
+         'test/test-fp32-rtz.cpp',
          'test/test-fminmax-signed-zero.cpp',
+         'test/test-drop-operand-flushes.cpp',
          'test/test-shared-byte-offsets.cpp',
+         'test/test-agx3c-subgroup-reduce.cpp',
          'test/test-m5-runtime-loops.cpp',
          'test/test-agx3-vision-opts.cpp',
          'test/test-device-load-batches.cpp',
@@ -882,15 +1002,21 @@ if with_tests
          'test/test-lower-address-exact-scale.cpp',
          'test/test-lower-address-checked-offsets.cpp',
          'test/test-ftz-subgroup-minmax.cpp',
+         'test/test-lower-atomics.cpp',
+         'test/test-bfdot.cpp',
          'test/test-m5-half-widen-once.cpp',
          'test/test-shrink-memory-loads.cpp',
          'test/test-m5-byte-to-float.cpp',
          'test/test-agx3b-byte-unpack.cpp',
          'test/test-fold-narrowed-half.cpp',
+         'test/test-fold-pixel-coord.cpp',
+         'test/test-frag-shading-rate.cpp',
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
          'test/test-select-shifted-half.cpp',
+         'test/test-lane-function-shuffle.cpp',
          'test/test-m5-copy-schedule.cpp',
+         'test/test-m5-frag-sample-schedule.cpp',
          'test/test-preamble-flag-branches.cpp',
          'test/test-factor-const-mul.cpp',
          'test/test-nonneg-idiv.cpp',
@@ -916,6 +1042,7 @@ if with_tests
     ),
     suite : ['asahi'],
     protocol : 'gtest',
+    timeout : 120,
   )
 
   test(
@@ -1053,6 +1180,18 @@ if with_tests
     ),
     suite : ['asahi'],
   )
+  test(
+    'agx_nir_image_atomic_fences',
+    executable(
+      'agx_nir_image_atomic_fences_test',
+      files('test/test-image-atomic-fences.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
 
   test(
     'agx_nir_merge_nested_early_exits',
@@ -1166,6 +1305,41 @@ if with_tests
     suite : ['asahi'],
   )
 
+  agx3_pso_compile_wave2_test = executable(
+    'agx3_pso_compile_wave2_test',
+    files('test/test-agx3-pso-compile-wave2.c'),
+    c_args : [c_msvc_compat_args, no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
+
+  test(
+    'agx3_pso_compile_wave2',
+    agx3_pso_compile_wave2_test,
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_licm_sparse_liveness',
+    agx3_pso_compile_wave2_test,
+    args : ['--licm-sparse-liveness'],
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_lower_dot_4x8',
+    executable(
+      'agx_lower_dot_4x8_test',
+      files('test/test-agx-lower-dot-4x8.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
   test(
     'agx_uniform_idiv',
     executable(
@@ -1190,5 +1364,53 @@ if with_tests
       link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_select_load',
+    executable(
+      'agx_nir_opt_select_load_test',
+      files('test/test-opt-select-load.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3b_subgroup_partitioned',
+    executable(
+      'agx3b_subgroup_partitioned_test',
+      files('test/test-agx3b-subgroup-partitioned.cpp', '../lib/agx_chip.c'),
+      cpp_args : [cpp_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_vtn, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
+  # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
+  # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
+  # The meson test runs strict in-domain mode (-x); edge probing stays
+  # available by hand via -s/-n/-e/-v.
+  test(
+    'agx3_pack_fuzz',
+    executable(
+      'agx3_fuzz',
+      files('test/fuzz-agx3-pack.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_agx_opcodes_h, idep_agx_builder_h,
+                      idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    args : ['-n', '4096', '-e', 'all', '-x'],
   )
 endif

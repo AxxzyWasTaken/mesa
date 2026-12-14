@@ -5,6 +5,7 @@
 #include "hk_physical_device.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* pipelineCacheUUID and the disk cache are keyed on everything that changes
@@ -106,6 +107,51 @@ main(void)
    chip.params.gpu_generation = 14;
    CHECK(both_differ(base, identity(&chip)));
    CHECK(!layout_same(&dev, &chip));
+
+   /* AURORA_* and BRL_* codegen-affecting env vars must perturb the cache key,
+    * while runtime-only BRL_FRAME_ANATOMY must not. */
+   unsetenv("AURORA_MESA_DEBUG");
+   unsetenv("BRL_PERFTEST");
+   unsetenv("BRL_FRAME_ANATOMY");
+   unsetenv("BRL_FRAME_ANATOMY_DUMP");
+   unsetenv("BRL_PRELINK");
+   unsetenv("BRL_PRELINK_EXTRA");
+   const uint64_t env_base = hk_codegen_env_hash();
+
+   setenv("AURORA_MESA_DEBUG", "nocompress", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("AURORA_MESA_DEBUG");
+   CHECK(hk_codegen_env_hash() == env_base);
+
+   /* Replay and draw must agree on the cache identity. Only the exact
+    * prelink option is runtime-only, including in combination with a
+    * code-generating option.
+    */
+   setenv("BRL_PRELINK", "fragment,unusedr8", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   setenv("BRL_PRELINK_EXTRA", "1", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("BRL_PRELINK_EXTRA");
+   setenv("BRL_PERFTEST", "noborder", 1);
+   const uint64_t with_prelink = hk_codegen_env_hash();
+   CHECK(with_prelink != env_base);
+   unsetenv("BRL_PRELINK");
+   CHECK(hk_codegen_env_hash() == with_prelink);
+   unsetenv("BRL_PERFTEST");
+
+   setenv("BRL_PERFTEST", "noborder", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("BRL_PERFTEST");
+   CHECK(hk_codegen_env_hash() == env_base);
+
+   setenv("BRL_FRAME_ANATOMY", "/tmp/fa.log", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   unsetenv("BRL_FRAME_ANATOMY");
+
+   setenv("BRL_FRAME_ANATOMY_DUMP", "/tmp/fa-dump", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("BRL_FRAME_ANATOMY_DUMP");
+   CHECK(hk_codegen_env_hash() == env_base);
 
    printf("hk_cache_identity: OK\n");
    return 0;

@@ -271,11 +271,15 @@ g17p_sample_shape(const nir_tex_instr *tex, bool m5, bool g17p)
     * (+8,+8) is 0x00080008), not in the compact SMP byte used after
     * agx_emit_tex() folds it.  Admit exactly that generated representation;
     * the backend later maps it to (y << 4) | x. */
-   /* C's texture lowering (generation 10) packs gather offsets like any
-    * other constant offset: compact (y << 4) | x. */
+   /* G17P (generation 9) keeps gather X/Y in separate 16-bit lanes
+    * (0x000y000x), whereas Gen10 (M5 and G18G) packs every constant offset
+    * as compact (y << 4) | x. Local-read shaders also call this helper with
+    * g17p=false on G17P, so accept either representation when !m5 && !g17p. */
    const bool valid_constant_offset =
       tex->op == nir_texop_tg4 && !m5
-         ? (constant_offset & ~0x000f000fu) == 0
+         ? (g17p ? (constant_offset & ~0x000f000fu) == 0
+                 : ((constant_offset & ~0x000f000fu) == 0 ||
+                    constant_offset <= 0xffu))
          : constant_offset <= (three_d ? 0xfffu : 0xffu);
    /* Native bank-6 minimum operands are grounded for 2D, 2D-array and 3D
     * fragment samples, and for biased cube samples. The shared texture lowering has already combined a
@@ -663,7 +667,7 @@ agx_nir_lower_g17g_combined_sampler(
  * signed, or unsigned texel interpretation; the result is a 32-bit register
  * value in each case. Input attachments arrive as 2D-array reads. */
 static bool
-g17p_indexed_fetch_shape(const nir_tex_instr *tex)
+g17p_indexed_fetch_shape(const nir_tex_instr *tex, bool m5)
 {
    const bool multisample = tex->op == nir_texop_txf_ms;
    const bool three_d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
@@ -688,8 +692,8 @@ g17p_indexed_fetch_shape(const nir_tex_instr *tex)
                                  : GLSL_SAMPLER_DIM_2D) ||
        (three_d && tex->is_array) ||
        tex->is_shadow || tex->texture_index ||
-       /* No sparse multisample read is witnessed. */
-       (tex->is_sparse && multisample) ||
+       /* Sparse multisample reads are qualified on AGX3B; keep AGX3C closed. */
+       (tex->is_sparse && multisample && m5) ||
        tex->sampler_index || tex->def.bit_size != 32 ||
        tex->def.num_components != (tex->is_sparse ? 5u : 4u) ||
        (tex->dest_type != nir_type_float32 && tex->dest_type != nir_type_int32 &&
@@ -755,7 +759,7 @@ g17p_sample_heap_index(const nir_tex_instr *tex)
  * heap index; the original handle remains live for robust descriptor bounds
  * loads, which are independent of the hardware fetch operand. */
 static bool
-g17p_indexed_image_fetch_shape(const nir_intrinsic_instr *intr)
+g17p_indexed_image_fetch_shape(const nir_intrinsic_instr *intr, bool m5)
 {
    /* No format condition.  This predicate only decides whether the image's
     * descriptor handle is replaced by a heap index; the rewrite is
@@ -793,7 +797,7 @@ g17p_indexed_image_fetch_shape(const nir_intrinsic_instr *intr)
     * packer refuses the shape it cannot encode. */
    const bool sparse = intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
    if ((intr->intrinsic != nir_intrinsic_bindless_image_load && !sparse) ||
-       (sparse && ms) ||
+       (sparse && ms && m5) ||
       !(ms || image_dim == GLSL_SAMPLER_DIM_2D ||
         image_dim == GLSL_SAMPLER_DIM_1D ||
         image_dim == GLSL_SAMPLER_DIM_CUBE ||
@@ -881,7 +885,7 @@ lower_indexed_samplers(nir_shader *shader, bool m5, bool g17p)
                if (intr->intrinsic == nir_intrinsic_bindless_image_load ||
                    intr->intrinsic ==
                       nir_intrinsic_bindless_image_sparse_load) {
-                  if (!g17p_indexed_image_fetch_shape(intr))
+                  if (!g17p_indexed_image_fetch_shape(intr, m5))
                      return g17p_decline("image_fetch_shape", NULL, intr,
                                          shader->info.stage);
                   image_reads++;
@@ -891,7 +895,7 @@ lower_indexed_samplers(nir_shader *shader, bool m5, bool g17p)
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            const bool fetch = g17p_indexed_fetch_shape(tex);
+            const bool fetch = g17p_indexed_fetch_shape(tex, m5);
             /* txb and txd reach the packer as the same sample instruction
              * with a different LOD mode; the heap-indexed descriptor operand
              * is orthogonal to it. */
@@ -1105,7 +1109,7 @@ agx_nir_lower_g17g_indexed_reads(nir_shader *shader)
                (packed_offset < 0 ||
                 nir_src_is_const(tex->src[packed_offset].src));
             const bool ms_fetch = multisample &&
-               g17p_indexed_fetch_shape(tex) && offset < 0 && packed_offset < 0;
+               g17p_indexed_fetch_shape(tex, true) && offset < 0 && packed_offset < 0;
             const bool fetch = ms_fetch || (!multisample &&
                tex->op == nir_texop_txf &&
                (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
@@ -1953,6 +1957,7 @@ agx_nir_lower_g18g_storage_images(
 
    uint32_t keys[G18G_MAX_STORAGE_IMAGES];
    unsigned key_count = 0, impl_count = 0;
+   uint32_t top_entry_B = 0;
    int table_set = -1;
    bool ok = true;
    nir_foreach_function_impl(impl, shader) {
@@ -1975,17 +1980,22 @@ agx_nir_lower_g18g_storage_images(
                break;
             case nir_intrinsic_bindless_image_load:
             case nir_intrinsic_bindless_image_store: {
+               const bool load =
+                  intr->intrinsic == nir_intrinsic_bindless_image_load;
                uint32_t key;
                uint8_t set;
-               if (!g18g_storage_image_key(
-                      intr,
-                      intr->intrinsic == nir_intrinsic_bindless_image_load,
-                      &key, &set) ||
+               if (!g18g_storage_image_key(intr, load, &key, &set) ||
                    (table_set >= 0 && table_set != set)) {
                   ok = false;
                   break;
                }
+               const uint32_t entry_B = key + (load ? 0u : 32u);
+               if (entry_B < key) {
+                  ok = false;
+                  break;
+               }
                table_set = set;
+               top_entry_B = MAX2(top_entry_B, entry_B);
                unsigned k;
                for (k = 0; k < key_count && keys[k] != key; ++k)
                   ;
@@ -2041,8 +2051,12 @@ agx_nir_lower_g18g_storage_images(
    }
    /* Keys are 32-aligned descriptor offsets: equal keys are one image. A
     * key of one image can not fall on another image's PBE (descriptors do
-    * not overlap), so entries never alias. Bound the table size. */
-   if (top - base > 32 * 1024)
+    * not overlap), so entries never alias. Immediate texture-state indices
+    * on G18G (image_load and imgwci f91) only encode entries 0..15; decline
+    * when sparse or wide-stride descriptors (such as mutable descriptor
+    * arrays) would produce an entry >= 16 so the shader falls back to packed
+    * tables or bindless heap indices. */
+   if (top_entry_B - base >= AGX_G18G_TABLE_MAX_TEXTURES * 32u)
       return false;
 
    nir_foreach_function_impl(impl, shader) {

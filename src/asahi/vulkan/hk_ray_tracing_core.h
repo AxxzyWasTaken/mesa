@@ -59,7 +59,7 @@ extern "C" {
  * pipelines run their stages as continuations from one scheduler loop, which
  * holds one copy of every stage and of traversal at any depth. */
 #define HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH 3
-/* The specification's maximum; KHR requires at least one level. */
+/* Matches D3D12's maximum declarable recursion depth and RADV; KHR requires at least 1. */
 #define HK_G17P_MAX_RAY_RECURSION_DEPTH 31
 /* Defensive ceiling for invalid requests from older stage-library clients. */
 #define HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH 31
@@ -167,15 +167,19 @@ struct hk_rt_stack_sizes {
  * recursion either a closest-hit frame, a miss frame, or an intersection frame
  * with an any-hit frame stacked on it, then for every further level either a
  * closest-hit or a miss frame (an intersection shader cannot itself trace).
- * Callables are bounded separately at the 31 the specification's minimum
- * maxRayRecursionDepth implies.
+ * The callable frames sit on top.  Only raygen, closest-hit, miss and callable
+ * shaders can call a callable, so when `callables_nest` is false (no callable
+ * stage calls another) a call chain stacks at most one callable frame.  When
+ * it is true, callables are bounded at the 31 the specification's minimum
+ * maxRayRecursionDepth implies, which is what lavapipe reserves.
  *
- * This is the same formula lavapipe uses.  It is an upper bound, not a measured
- * dynamic size: VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR cannot
- * shrink it, because the stack is static scratch in the compiled binary.
+ * It is an upper bound, not a measured dynamic size:
+ * VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR cannot shrink it,
+ * because the stack is static scratch in the compiled binary.
  */
 uint32_t hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
-                                   uint32_t recursion_depth);
+                                   uint32_t recursion_depth,
+                                   bool callables_nest);
 
 /*
  * A continuation call record: resume pc, caller stack pointer, caller payload
@@ -190,11 +194,11 @@ uint32_t hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
  * includes its spills).  The stack starts with one return record for raygen.
  * Every call pushes the caller's frame, rounded to 16 bytes, and one record:
  * raygen once, a closest-hit or miss frame at most once per recursion level,
- * and callables at most 31 times, as in hk_rt_pipeline_stack_size().  The
- * innermost frame is at most *max_frame, which also covers the intersection
- * and any-hit frames of a traversal (reserved side by side, as
- * hk_rt_pipeline_stack_size() does), on top of `traversing_frame` when a
- * stage of that frame traverses inline (hit objects).
+ * and callables at most 31 times, as hk_rt_pipeline_stack_size() reserves
+ * when callables nest.  The innermost frame is at most *max_frame, which also
+ * covers the intersection and any-hit frames of a traversal (reserved side by
+ * side, as hk_rt_pipeline_stack_size() does), on top of `traversing_frame`
+ * when a stage of that frame traverses inline (hit objects).
  *
  * A call is taken only when the callee's base plus *max_frame stays inside
  * the reservation, so no call sequence can overflow it; calls within the
@@ -205,6 +209,16 @@ uint32_t hk_rt_continuation_stack_size(const struct hk_rt_stack_sizes *sizes,
                                        bool has_callables,
                                        uint32_t traversing_frame,
                                        uint32_t *max_frame);
+
+/*
+ * Combine a kernel's own scratch reservation with its ray-tracing stack
+ * reservation (optionally 16-byte aligning the base first for continuation
+ * frames).  Returns false when alignment overflows, when `stack_size` is the
+ * saturated UINT32_MAX sentinel, or when the combined total exceeds UINT32_MAX.
+ */
+bool hk_rt_total_scratch_size(uint32_t base_scratch, uint32_t stack_size,
+                              bool align_base_16, uint32_t *out_base,
+                              uint32_t *out_total);
 
 /*
  * vkGetRayTracingShaderGroupStackSizeKHR: the scratch one shader of one group

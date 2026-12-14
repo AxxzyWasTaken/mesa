@@ -207,32 +207,42 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       MIN2(first_bucket + 1, NR_BO_CACHE_SIZE_BUCKETS - 1);
    const unsigned flag_bucket = agx_flag_bucket_index(flags);
 
-   simple_mtx_lock(&dev->bo_cache.lock);
    struct agx_bo *bo = NULL;
 
-   /* Search the matching power-of-two bucket first (LIFO for exact/same-band
-    * reuse), then the next bucket up where <= 2x oversized BOs can reside. */
-   for (unsigned b = first_bucket; b <= last_bucket && !bo; ++b) {
-      struct list_head *bucket = agx_bucket_at(dev, b, flag_bucket);
-      list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
-         if (!agx_bo_cache_entry_fits(entry, size, align, flags))
-            continue;
+   for (;;) {
+      struct agx_bo *candidate = NULL;
+      simple_mtx_lock(&dev->bo_cache.lock);
 
-         agx_bo_cache_remove_locked(dev, entry);
+      /* Search the matching power-of-two bucket first (LIFO for exact/same-band
+       * reuse), then the next bucket up where <= 2x oversized BOs can reside. */
+      for (unsigned b = first_bucket; b <= last_bucket && !candidate; ++b) {
+         struct list_head *bucket = agx_bucket_at(dev, b, flag_bucket);
+         list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
+            if (!agx_bo_cache_entry_fits(entry, size, align, flags))
+               continue;
 
-         /* The kernel may have discarded a purgeable BO's contents under
-          * memory pressure. Such a BO is dead: free it below and keep looking. */
-         if (!agx_bo_cache_advise_willneed(dev, entry)) {
-            list_addtail(&entry->bucket_link, &purged);
-            continue;
+            agx_bo_cache_remove_locked(dev, entry);
+            candidate = entry;
+            break;
          }
-
-         /* This one works, use it */
-         bo = entry;
-         break;
       }
+      simple_mtx_unlock(&dev->bo_cache.lock);
+
+      if (!candidate)
+         break;
+
+      /* The kernel may have discarded a purgeable BO's contents under memory
+       * pressure. Reclaim outside bo_cache.lock so MADVISE ioctls never stall
+       * concurrent fetches or puts; free dead BOs below and keep looking. */
+      if (!agx_bo_cache_advise_willneed(dev, candidate)) {
+         list_addtail(&candidate->bucket_link, &purged);
+         continue;
+      }
+
+      /* This one works, use it */
+      bo = candidate;
+      break;
    }
-   simple_mtx_unlock(&dev->bo_cache.lock);
 
    if (!list_is_empty(&purged)) {
       /* Match the unreference lock order: bo_map_lock, then the cache. */
@@ -695,6 +705,12 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (p_atomic_read(&bo->refcnt) == 0) {
       assert(!p_atomic_read_relaxed(&bo->writer));
 
+      if (bo->live_counted) {
+         bo->live_counted = false;
+         if (dev->live_bo_size_counter)
+            p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+      }
+
       if (dev->debug &
           (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
          agxdecode_track_free(dev->agxdecode, bo);
@@ -711,7 +727,8 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 int
 agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
 {
-   assert(bo != NULL && bo->va != NULL && !(bo->va->flags & AGX_VA_USC));
+   assert(bo != NULL && bo->va != NULL &&
+          !(bo->va->flags & (AGX_VA_USC | AGX_VA_EXTRA)));
 
    if (likely(p_atomic_read(&bo->ro_shadow_bound)))
       return 0;
@@ -726,8 +743,9 @@ agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
 
    int ret = 0;
    if (!p_atomic_read(&bo->ro_shadow_bound)) {
-      ret = agx_bo_bind(dev, bo, agx_rw_addr_to_ro(dev, bo->va->addr),
-                        bo->size, 0, DRM_ASAHI_BIND_READ);
+      ret = agx_bo_bind_with_guard(dev, bo, bo->va,
+                                   agx_rw_addr_to_ro(dev, bo->va->addr),
+                                   bo->size, 0, DRM_ASAHI_BIND_READ, true);
       if (!ret)
          p_atomic_set(&bo->ro_shadow_bound, true);
    }
@@ -738,6 +756,44 @@ agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
    return ret;
 }
 
+/* Hands out a freshly allocated or reused BO. */
+static struct agx_bo *
+agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
+               bool count_live)
+{
+   bo->label = label;
+   p_atomic_set(&bo->refcnt, 1);
+
+   if (count_live && dev->live_bo_size_counter) {
+      bo->live_counted = true;
+      p_atomic_add(&dev->live_bo_size_counter->value, bo->size);
+   }
+
+   if (dev->debug &
+       (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) {
+      agx_bo_map(bo);
+      agxdecode_track_alloc(dev->agxdecode, bo);
+   }
+
+   agx_bo_dump_all_periodic(dev);
+   return bo;
+}
+
+/* A BO whose only GPU address is `va`, which it takes over, also when it
+ * fails. Never cached: the address is free again once the BO is. */
+struct agx_bo *
+agx_bo_create_at(struct agx_device *dev, size_t size, enum agx_bo_flags flags,
+                 struct agx_va *va, const char *label)
+{
+   assert(size > 0 && va != NULL);
+   const bool count_live = !(flags & AGX_BO_UNCOUNTED);
+   flags = (flags & ~AGX_BO_UNCOUNTED) | AGX_BO_NO_CACHE;
+
+   struct agx_bo *bo = dev->ops.bo_alloc(dev, ALIGN_POT(size, AIL_PAGESIZE),
+                                         AIL_PAGESIZE, flags, va);
+   return bo ? agx_bo_publish(dev, bo, label, count_live) : NULL;
+}
+
 struct agx_bo *
 agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
                       enum agx_bo_flags flags, const char *label,
@@ -746,6 +802,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    struct agx_bo *bo;
    bool reused = false;
    assert(size > 0);
+   const bool count_live = !(flags & AGX_BO_UNCOUNTED);
+   flags &= ~AGX_BO_UNCOUNTED;
 
    /* BOs are allocated in pages */
    size = ALIGN_POT(size, AIL_PAGESIZE);
@@ -786,14 +844,14 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
     * flush the cache to make space for the new allocation.
     */
    if (!bo)
-      bo = dev->ops.bo_alloc(dev, size, align, flags);
+      bo = dev->ops.bo_alloc(dev, size, align, flags, NULL);
    if (!bo) {
       bo = agx_bo_cache_fetch(dev, size, align, flags, false);
       reused = bo != NULL;
    }
    if (!bo) {
       agx_bo_cache_evict_all(dev);
-      bo = dev->ops.bo_alloc(dev, size, align, flags);
+      bo = dev->ops.bo_alloc(dev, size, align, flags, NULL);
    }
 
    if (!bo) {
@@ -809,16 +867,19 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       /* A winsys with its own VA allocator does not use these heaps, and
        * printing their untouched sizes would name the wrong resource. */
       {
-         simple_mtx_lock(&dev->vma_lock);
+         simple_mtx_lock(&dev->usc_vma_lock);
          const uint64_t usc_free = dev->usc_heap.free_size;
-         const uint64_t main_free = dev->main_heap.free_size;
+         simple_mtx_unlock(&dev->usc_vma_lock);
+         simple_mtx_lock(&dev->vma_lock);
+         const uint64_t main_free = dev->main_heap.free_size +
+            (dev->extra_heap_initialized ? dev->extra_heap.free_size : 0);
          simple_mtx_unlock(&dev->vma_lock);
 
          fprintf(stderr,
                  "; free USC window %#" PRIx64 " of %#" PRIx64
                  ", free user heap %#" PRIx64 " of %#" PRIx64,
                  usc_free, AGX_USC_WINDOW_SIZE, main_free,
-                 dev->main_heap_size);
+                 dev->main_heap_size + dev->extra_heap_size);
       }
 
       fputc('\n', stderr);
@@ -839,17 +900,12 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       memset(map, 0, bo->size);
    }
 
-   bo->label = label;
-   p_atomic_set(&bo->refcnt, 1);
-
-   if (dev->debug &
-       (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) {
-      agx_bo_map(bo);
-      agxdecode_track_alloc(dev->agxdecode, bo);
-   }
-
-   agx_bo_dump_all_periodic(dev);
-   return bo;
+   agx_bo_trace(dev,
+                "C handle=%u va=%#" PRIx64 " size=%#zx flags=%#x reused=%d "
+                "label=%s",
+                bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size, flags,
+                reused, label ? label : "-");
+   return agx_bo_publish(dev, bo, label, count_live);
 }
 
 struct agx_bo *

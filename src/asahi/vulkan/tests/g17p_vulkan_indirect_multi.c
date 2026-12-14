@@ -282,6 +282,7 @@ struct draw_ctx {
    uint32_t draw_count;
    uint32_t stride;
    bool indexed;
+   bool halfword_offset;
    bool use_count;
    bool edge_counts;
 };
@@ -291,7 +292,9 @@ record_draws(VkCommandBuffer cmd, void *opaque)
 {
    const struct draw_ctx *c = opaque;
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipe);
-   if (c->indexed)
+   if (c->halfword_offset)
+      vkCmdBindIndexBuffer(cmd, c->index_buf, 2, VK_INDEX_TYPE_UINT16);
+   else if (c->indexed)
       vkCmdBindIndexBuffer(cmd, c->index_buf, 0, VK_INDEX_TYPE_UINT32);
 
    if (c->edge_counts) {
@@ -318,6 +321,19 @@ record_draws(VkCommandBuffer cmd, void *opaque)
                                c->stride);
    } else {
       vkCmdDrawIndirect(cmd, c->indirect_buf, 0, c->draw_count, c->stride);
+   }
+}
+
+static void
+verify_plain_center(const char *label, const uint32_t *px, bool drawn)
+{
+   const uint32_t *center = px + 4 * ((IMG_H / 2) * IMG_W + IMG_W / 2);
+   const uint32_t point[4] = {42, 7, 99, 1};
+   const uint32_t clear[4] = {0};
+   if (memcmp(center, drawn ? point : clear, sizeof(point)) != 0) {
+      fprintf(stderr, "FAIL %s center=(%u,%u,%u,%u)\n", label, center[0],
+              center[1], center[2], center[3]);
+      exit(1);
    }
 }
 
@@ -395,6 +411,7 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       .shaderDrawParameters = VK_TRUE,
    };
    VkPhysicalDeviceFeatures feats = {
+      .largePoints = VK_TRUE,
       .multiDrawIndirect = VK_TRUE,
       .drawIndirectFirstInstance = VK_TRUE,
       .robustBufferAccess = robust_buffer_access ? VK_TRUE : VK_FALSE,
@@ -585,17 +602,39 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
          ctx.use_count = counted;
          begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
                                record_draws, &ctx);
-         if (!shim) {
-            const uint32_t *px = readback.map;
-            const uint32_t *center = px + 4 * ((IMG_H / 2) * IMG_W + IMG_W / 2);
-            if (center[0] != 42 || center[1] != 7 || center[2] != 99 ||
-                center[3] != 1) {
-               fprintf(stderr, "FAIL plain non-indexed center=(%u,%u,%u,%u)\n",
-                       center[0], center[1], center[2], center[3]);
-               exit(1);
-            }
-         }
+         if (!shim)
+            verify_plain_center("plain non-indexed", readback.map, true);
       }
+   }
+
+   /* A 16-bit binding starting two bytes into the 12-byte index buffer
+    * needs software robustness even on chips with dword bounds. The plain
+    * VS never republishes draw parameters. Only the last record can draw
+    * a point, so an empty-draw jump that skips it cannot pass unnoticed.
+    */
+   if (robust_buffer_access && !non_indexed_only) {
+      VkDrawIndexedIndirectCommand *draws = ind_buf.map;
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d)
+         draws[d] = (VkDrawIndexedIndirectCommand){.instanceCount = 1};
+
+      struct draw_ctx ctx = {
+         .pipe = pipe_plain,
+         .index_buf = idx_buf.buf,
+         .indirect_buf = ind_buf.buf,
+         .draw_count = DRAW_COUNT,
+         .stride = sizeof(*draws),
+         .indexed = true,
+         .halfword_offset = true,
+      };
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_draws, &ctx);
+      if (!shim)
+         verify_plain_center("empty indexed batch", readback.map, false);
+
+      draws[DRAW_COUNT - 1].indexCount = 1;
+      submit_and_wait(queue, cmd);
+      if (!shim)
+         verify_plain_center("last indexed draw", readback.map, true);
    }
 
    /* 2. Base-param VS (uses_base_param=true, uses_draw_id=false),

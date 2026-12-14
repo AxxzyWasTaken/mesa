@@ -5,6 +5,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "util/u_dynarray.h"
 
 /*
@@ -58,3 +60,46 @@ bool agx3_transcode_agx3d_ioto_with_offsets(struct util_dynarray *binary,
                                             unsigned *offsets, unsigned count,
                                             const char **why,
                                             unsigned *fail_offset);
+
+/* Scan an agx3d Ioto program along decoded instruction boundaries for 6- or
+ * 10-byte ldimm instructions whose 32-bit immediate (stored verbatim at
+ * instruction offset + 2) equals want.
+ *
+ * Returns the number of matching instructions (>= 0). When the return value
+ * is 1 and out_offset is non-NULL, *out_offset receives the byte offset of
+ * the 4-byte immediate. Returns -1 if the stream contains a malformed or
+ * truncated instruction, an unpatchable matching ldimm, or a match whose
+ * immediate offset does not fit in uint16_t. */
+int agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
+                              uint16_t *out_offset);
+
+#define AGX3D_IOTO_PATCH_MAX_RANGES 8u
+
+/* Low-32-bit patch plan for a cached agx3d Ioto program. Each uniform range
+ * either has its own unique ldimm immediate at lo_off[r] (has_lo[r] == 1) or
+ * reuses an earlier range's base register at a fixed delta <= INT16_MAX
+ * (has_lo[r] == 0, base_range[r] < r, base_delta[r]). */
+struct agx3d_ioto_range_patch {
+   uint8_t range_count;
+   uint8_t has_lo[AGX3D_IOTO_PATCH_MAX_RANGES];
+   uint8_t base_range[AGX3D_IOTO_PATCH_MAX_RANGES];
+   uint16_t lo_off[AGX3D_IOTO_PATCH_MAX_RANGES];
+   uint16_t base_delta[AGX3D_IOTO_PATCH_MAX_RANGES];
+};
+
+bool agx3d_ioto_ranges_patch_eligible(const uint64_t *addrs,
+                                      const uint16_t *size_halfs,
+                                      size_t range_count);
+
+bool agx3d_ioto_build_range_patch(const uint8_t *code, size_t len,
+                                  const uint64_t *addrs,
+                                  const uint16_t *size_halfs,
+                                  size_t range_count,
+                                  struct agx3d_ioto_range_patch *out);
+
+bool agx3d_ioto_ranges_match_patch(const struct agx3d_ioto_range_patch *patch,
+                                   const uint64_t *addrs, size_t range_count);
+
+void agx3d_ioto_apply_range_patch(uint8_t *dst,
+                                  const struct agx3d_ioto_range_patch *patch,
+                                  const uint64_t *addrs);

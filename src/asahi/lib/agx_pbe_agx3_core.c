@@ -23,6 +23,13 @@
 #define AGX_PBE_LAYOUT_INTERCHANGE 3u
 
 static bool
+layout_is_strided(uint8_t layout)
+{
+   return layout == AGX_PBE_LAYOUT_LINEAR ||
+          layout == AGX_PBE_LAYOUT_INTERCHANGE;
+}
+
+static bool
 channel_is_uncompressed(uint8_t channels)
 {
    switch (channels) {
@@ -273,7 +280,7 @@ pack_layered(uint32_t generation, const struct agx_pbe_agx3_2d_fields *fields,
            (dimension == AGX_PBE_DIMENSION_2D_ARRAY ||
             (level == 0 && levels == 1))) ||
           gen10_compressed_layered)) ||
-       fields->layout == AGX_PBE_LAYOUT_LINEAR || layers < 1 ||
+       layout_is_strided(fields->layout) || layers < 1 ||
        layers > UINT16_MAX + 1u || !levels || levels > 16 ||
        level >= levels)
       return false;
@@ -421,31 +428,32 @@ agx_pbe_agx3_2d_multisample_pack(
     * sits at word0[57:56] (Gen9) or word0[59:58] (Gen10, supporting 2x/4x/8x).
     * Compressed MSAA packets reuse the single-sample compressed layout with
     * the multisample dimension/selector and Gen10 sRGB bit at word1[61]. */
-   const bool compressed_r32_uint = fields &&
+   const bool compressed_gen10_msaa = fields &&
       generation == AGX_PBE_AGX3_GENERATION_10 &&
       fields->layout == AGX_PBE_LAYOUT_GPU &&
-      fields->channels == 0x21 /* R32 */ && fields->type == 2 /* UINT */ &&
-      !fields->srgb && (samples == 2 || samples == 4);
-   const bool compressed_rgba16 = fields &&
-      generation == AGX_PBE_AGX3_GENERATION_10 &&
-      fields->layout == AGX_PBE_LAYOUT_GPU &&
-      fields->channels == 0x32 /* R16G16B16A16 */ &&
-      (fields->type == 4 /* FLOAT */ || fields->type == 2 /* UINT */) &&
-      !fields->srgb && (samples == 2 || samples == 4);
-   const bool compressed_rgba8 = fields &&
-      generation == AGX_PBE_AGX3_GENERATION_10 &&
-      fields->layout == AGX_PBE_LAYOUT_GPU &&
-      fields->channels == 0x28 /* R8G8B8A8 */ && fields->type == 0 /* UNORM */ &&
-      (samples == 2 || samples == 4);
+      (samples == 2 || samples == 4) &&
+      ((fields->channels == 0x21 /* R32 */ &&
+        (fields->type == 2 /* UINT */ || fields->type == 4 /* FLOAT */) &&
+        !fields->srgb) ||
+       (fields->channels == 0x23 /* R16G16 */ &&
+        fields->type == 4 /* FLOAT */ && !fields->srgb) ||
+       (fields->channels == 0x26 /* R10G10B10A2 */ &&
+        fields->type == 0 /* UNORM */ && !fields->srgb) ||
+       (fields->channels == 0x28 /* R8G8B8A8 */ &&
+        (fields->type == 0 /* UNORM */ ||
+         (fields->type == 1 /* SNORM */ && !fields->srgb))) ||
+       (fields->channels == 0x32 /* R16G16B16A16 */ &&
+        (fields->type == 0 /* UNORM */ || fields->type == 1 /* SNORM */ ||
+         fields->type == 2 /* UINT */ || fields->type == 4 /* FLOAT */) &&
+        !fields->srgb));
    if ((generation != AGX_PBE_AGX3_GENERATION_9 &&
         generation != AGX_PBE_AGX3_GENERATION_10) || !fields ||
-       (fields->compressed && !compressed_r32_uint && !compressed_rgba16 &&
-        !compressed_rgba8 &&
+       (fields->compressed && !compressed_gen10_msaa &&
         !(generation == AGX_PBE_AGX3_GENERATION_9 &&
           fields->layout == AGX_PBE_LAYOUT_GPU)) ||
        (samples != 2 && samples != 4 &&
         !(generation == AGX_PBE_AGX3_GENERATION_10 && samples == 8)) ||
-       fields->layout == AGX_PBE_LAYOUT_LINEAR ||
+       layout_is_strided(fields->layout) ||
        !agx_pbe_agx3_2d_pack(generation, fields, out))
       return false;
 
@@ -500,7 +508,7 @@ agx_pbe_agx3_2d_mip_pack(
     * fields; both surface and metadata addresses remain at level 0. */
    if ((generation != AGX_PBE_AGX3_GENERATION_9 &&
         generation != AGX_PBE_AGX3_GENERATION_10) || !levels || levels > 16 ||
-       (fields && fields->layout == AGX_PBE_LAYOUT_LINEAR &&
+       (fields && layout_is_strided(fields->layout) &&
         (level || levels != 1)) ||
        level >= levels || !agx_pbe_agx3_2d_pack(generation, fields, out))
       return false;
@@ -578,6 +586,7 @@ agx_pbe_agx3_2d_unpack(uint32_t generation, const void *bytes, size_t size,
       word0_mask | (compressed ? UINT64_C(1) << compression_bit : 0);
    if ((word0 & 0xf) != AGX_PBE_DIMENSION_2D ||
        (word0 & ~permitted_word0) || (word1 & ~word1_mask) ||
+       (compressed && !(word1 & (UINT64_C(1) << 63))) ||
        (compressed ? (word2 & ~((UINT64_C(1) << 44) - 1)) : word2) ||
        word3)
       return false;

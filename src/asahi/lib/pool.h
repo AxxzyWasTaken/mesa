@@ -27,19 +27,29 @@ struct agx_pool {
    struct agx_bo *transient_bo;
 
    /* Within the topmost transient BO, how much has been used? */
-   unsigned transient_offset;
+   size_t transient_offset;
 
    /* BO flags to use in the pool */
    unsigned create_flags;
 
    /* Label for pool allocations */
    const char *label;
+
+   /* Set when an allocation could not get GPU memory (agx_pool_fail), or by
+    * the owner when its own GPU allocation failed. The owner must not let the
+    * GPU see anything recorded since. Cleared only by the owner. */
+   bool failed;
+
+   /* Host memory handed out after a failure, freed by agx_pool_cleanup */
+   struct util_dynarray host;
 };
 
 void agx_pool_init(struct agx_pool *pool, struct agx_device *dev,
                    const char *label, unsigned create_flags, bool prealloc);
 
 void agx_pool_cleanup(struct agx_pool *pool);
+
+void *agx_pool_fail(struct agx_pool *pool, size_t sz);
 
 struct agx_ptr agx_pool_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
                                               unsigned alignment,

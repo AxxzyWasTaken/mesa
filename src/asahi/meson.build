@@ -99,6 +99,28 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     suite : ['asahi'],
   )
 
+  # A Wayland surface is supported exactly when it has a format to list: the
+  # compositor setups of KWin compositing in software, on the M3 Pro identity
+  # where vkcube crashed on one.
+  if with_platform_wayland
+    test(
+      'hk-g15s-wsi-wayland-formats',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_wsi_wayland_formats,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=g15s',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endif
+
   # HAL200 bind-tail elision / incremental 28B FS PPP update vs non-FS PPP
   # state changes (scissor, viewport, cull mode, depth op, color blend).
   test(
@@ -137,7 +159,7 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
       'ASAHI_MESA_DEBUG=verify',
       'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
       'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
-      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,0,4',
+      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=5,4,0,4,1',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_asahi],
@@ -158,12 +180,40 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
       'ASAHI_MESA_DEBUG=verify',
       'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
       'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
-      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,0,4',
+      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=4,5,0,4,2',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_asahi],
     suite : ['asahi'],
   )
+
+  # AGX3 direct-draw fast path extensions (static depth_bias.enable,
+  # non-ordered continued passes vs ordered continuations, dynamic UBO offset
+  # patching, and combined push+dynbuf updates) validated end-to-end across
+  # HAL200 (g17p/t6041) and M5 (g17s-kernel).
+  foreach chip : ['g17p', 't6041', 'g17s-kernel']
+    test(
+      'hk-' + chip + '-fast-direct-draw-ext',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        agx3_vulkan_fast_direct_draw_ext,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_MESA_DEBUG=verify',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ] + (chip == 'g17s-kernel'
+           ? ['ASAHI_SHIM_M5_EXPECT_VALID=1']
+           : [
+               'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+               'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
+             ]),
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endforeach
 
   # Ray tracing pipeline binaries: an exported binary creates the pipeline
   # again; one whose shader groups were edited and resealed is refused.
@@ -315,6 +365,47 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
       'ASAHI_SHIM_CHIP=g17p',
       'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
       'ASAHI_MESA_DEBUG=perf',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
+  )
+
+  # Standalone compute mipmap blits record source and destination attachments
+  # in DRM_ASAHI_SET_COMPUTE_ATTACHMENTS across block-mip, compressed raw-write
+  # and uncompressed GPU-tiled paths.
+  test(
+    'brl-g17p-mip-blit-attachments',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_mip_blit_attachments,
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g17p',
+      'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
+  )
+
+  # Multi-dispatch compute meta upload and copy loops record compute attachments
+  # on every emitted compute stream when G18G's per-stream launch cap rotates
+  # mid-loop.
+  test(
+    'brl-g18g-meta-loop-attachments',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_mip_blit_attachments,
+      '--g18g-loop-split',
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g18g',
+      'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_asahi],
@@ -494,7 +585,8 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
         files('../gallium/drivers/asahi/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_descriptor_buffer_texel,
-      ] + (chip == 'g17s' ? ['m5'] : []),
+        'strict',
+      ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
@@ -507,23 +599,54 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
   # A render on one queue read by compute on another, ordered by timeline
   # semaphores, including waits made by submissions without command buffers;
   # recorded and submitted, not executed (the ordering check needs the GPU).
-  test(
-    'hk-g17p-cross-queue',
-    prog_python,
-    args : [
-      files('../gallium/drivers/asahi/tests/run-shim.py'),
-      libasahi_noop_drm_shim,
-      g17p_vulkan_cross_queue,
-      '--shim',
-    ],
-    env : [
-      'ASAHI_SHIM_CHIP=g17p',
-      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
-    ],
-    depends : [_dev_icd, libvulkan_asahi],
-    suite : ['asahi'],
-    timeout : 120,
-  )
+  # t6041 advertises independent queues and runs the submission path; g17p
+  # exposes one queue and verifies the exit-77 skip path.
+  foreach chip : ['t6041', 'g17p']
+    test(
+      'hk-' + chip + '-cross-queue',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        g17p_vulkan_cross_queue,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
+
+  # Synchronization regression cases: recorded, submitted and waited for,
+  # without checking contents (the pixel oracles need the GPU). The t6041
+  # profile has independent queues, so Borealis exposes the two queues the
+  # cases need.
+  foreach sync_case : ['layer-disjoint-queues', 'layer-shared-secondary',
+                       'feedback-loop-outside-area',
+                       'same-image-ordered-halves', 'same-image-disjoint-tiles']
+    test(
+      'borealis-sync-' + sync_case,
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        borealis_sync,
+        '--shim',
+        sync_case,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=t6041',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+      timeout : 120,
+    )
+  endforeach
 
   # Background/end-of-tile shader cache shared by command buffers recording
   # on several threads.
@@ -543,6 +666,43 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     depends : [_dev_icd, libvulkan_asahi],
     suite : ['asahi'],
     timeout : 120,
+  )
+
+  # Buffer device address capture/replay through capture/replay memory alone.
+  foreach chip : ['g13g', 'g17p']
+    test(
+      'brl-' + chip + '-capture-replay',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_capture_replay,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A wait for a host-set event, also one without barriers, gives its
+  # command buffer memory scope at its end, before memory first aliases.
+  test(
+    'brl-g17p-event-alias',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_event_alias,
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g17p',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
   )
 
   # Explicit DRM plane layouts: placement, requirements, subresource layouts
@@ -575,6 +735,28 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
         files('../gallium/drivers/asahi/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         brl_vulkan_ubo_element_bounds,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # Strided SSBO word-field lowering: compile and submit across null,
+  # mid-word, mid-record, last-word, >= 2^30 wraparound and nonzero-offset
+  # storage-buffer bindings.
+  foreach chip : ['g13g', 'g14g']
+    test(
+      'brl-' + chip + '-ssbo-word-fields',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        brl_vulkan_ssbo_word_fields,
         '--shim',
       ],
       env : [

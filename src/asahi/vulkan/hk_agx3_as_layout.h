@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "hk_agx3_as_format.h"
+#include "libagx/m5_as_metadata.h"
 
 /* Encoding scratch aliases the common builder's finished sort workspace.
  * All offsets are relative to the first byte after vk_ir_header. */
@@ -25,9 +26,12 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
    if (!out)
       return false;
    const uint32_t alignment = hk_agx3_as_image_align(format);
+   const uint32_t metadata = format == HK_AGX3_AS_FORMAT_M5
+                              ? LIBAGX_M5_AS_METADATA_BYTES : 0;
    if (!leaves) {
       *out = (struct hk_agx3_as_layout){.slot_bound = 3,
-         .as_bytes = 192 + (alignment == HK_AGX3_GEN1_IMAGE_ALIGN ? 0 : alignment - 1)};
+         .as_bytes = LIBAGX_M5_AS_EMPTY_IMAGE_BYTES + metadata +
+                     (alignment == HK_AGX3_GEN1_IMAGE_ALIGN ? 0 : alignment - 1)};
       return true;
    }
    const uint64_t nodes = (uint64_t)leaves + (leaves > 1 ? leaves : 2) - 1;
@@ -53,7 +57,7 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
       .node_status = status, .envelope_status = status + nodes * 4,
       .refit_levels = refit_levels,
       .encode_bytes = end, .node_bound = nodes, .slot_bound = slots,
-      .as_bytes = slots * HK_AGX3_AS_SLOT_B + 184 +
+      .as_bytes = slots * HK_AGX3_AS_SLOT_B + 184 + metadata +
                   (alignment == HK_AGX3_GEN1_IMAGE_ALIGN ? 0 : alignment - 1),
    };
    return true;
@@ -73,10 +77,15 @@ hk_gen1_as_layout_init(uint32_t leaves, struct hk_agx3_as_layout *out)
    return hk_agx3_as_layout_init_format(HK_AGX3_AS_FORMAT_GEN1, leaves, out);
 }
 
+/* The empty image's header and the zeroed driver metadata that follows it. */
+#define HK_M5_AS_EMPTY_HEADER_WORDS \
+   ((LIBAGX_M5_AS_EMPTY_IMAGE_BYTES - HK_AGX3_AS_SLOT_B + \
+     LIBAGX_M5_AS_METADATA_BYTES) / 4)
+
 static inline void
-hk_agx3_as_empty_header(uint32_t header[28])
+hk_agx3_as_empty_header(uint32_t header[HK_M5_AS_EMPTY_HEADER_WORDS])
 {
-   for (unsigned i = 0; i < 28; ++i)
+   for (unsigned i = 0; i < HK_M5_AS_EMPTY_HEADER_WORDS; ++i)
       header[i] = i >= 4 && i < 10 ? 0x7fc00000u : 0;
 }
 
@@ -158,5 +167,39 @@ hk_agx3_refit_uses_direct_triangles(bool skips_leaves, bool in_place,
    return skips_leaves && in_place && geometry_count == 1u &&
           leaf_node_count > 0u && primitive_count == leaf_node_count &&
           hk_agx3_refit_fused_all(leaf_node_count);
+}
+
+/* Multi-geometry in-place small/medium triangle updates can also skip prepare
+ * and triangle placement when encoded via the batched direct triangle pass
+ * using a geometry descriptor table. */
+static inline bool
+hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
+                                          uint32_t non_empty_geometries,
+                                          uint32_t total_primitives,
+                                          uint32_t leaf_node_count)
+{
+   return skips_leaves && in_place && non_empty_geometries >= 1u &&
+          leaf_node_count > 0u && total_primitives == leaf_node_count &&
+          hk_agx3_refit_fused_all(leaf_node_count);
+}
+
+/* Use the batched direct triangle encoder whenever multiple direct updates are
+ * present or a single direct update cannot use the single-geometry fast path
+ * (e.g. multiple raw geometries, even if only one is non-empty). */
+static inline bool
+hk_agx3_refit_uses_batch_direct(uint32_t direct_count,
+                                bool any_non_single_direct)
+{
+   return direct_count > 1u || (direct_count == 1u && any_non_single_direct);
+}
+
+/* Fused small-build planning dispatches node encoding directly with a host
+ * grid size, so DRAW_INDIRECT visibility is only needed after the final
+ * planning phase when at least one unfused build in the batch dispatches
+ * indirectly. */
+static inline bool
+hk_agx3_plan_barrier_needs_indirect(bool last_phase, bool any_unfused)
+{
+   return last_phase && any_unfused;
 }
 #endif

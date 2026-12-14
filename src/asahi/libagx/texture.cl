@@ -37,8 +37,8 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
     * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
     * this just gets used internally for blits.
     */
-   if (is_2d && is_array && d.layout == AGX_LAYOUT_LINEAR)
-      size.z = d.depth_linear;
+   if (is_2d && is_array)
+      size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
    if (is_1d && is_array)
@@ -118,8 +118,9 @@ libagx_lower_txf_robustness(constant struct agx_texture_packed *ptr,
       valid &= layer < (linear ? d.depth_linear : d.depth);
    }
 
-   /* The maximum tail offset is 0xF so by returning 0xFFF0 for out-of-bounds we
-    * stay under 0xFFFF and keep robustness after offsetting.
+   /* 0xFFF0 exceeds every 2D/3D/array texture width and stays below 0xFFFF
+    * even after a small texelFetchOffset, giving an out-of-bounds hardware
+    * fetch. Buffer textures are lowered separately in lower_buffer_texture().
     */
    return valid ? x : 0xFFF0;
 }
@@ -272,6 +273,47 @@ libagx_bound_image_texel_address(uint4 base, uint4 layout, uint4 coord,
    return address + offset;
 }
 
+/* Validate that a Gen9/Gen10 PBE descriptor describes an uncompressed,
+ * non-extended, non-interchange image whose texel blocksize matches the
+ * shader's bytes_per_sample_B.  Software-lowered image atomics and coherent
+ * memory-path image accesses multiply the tiled pixel index by the shader's
+ * bytes_per_sample_B; if a view with a smaller format (e.g. R8/R16), a null
+ * PBE (AGX_CHANNELS_R8), or a sampled-only/zeroed slot is bound, addressing
+ * through the PBE would stretch 2x-8x past the image BO into adjacent GPU
+ * allocations.
+ *
+ * Gen9 and Gen10 PBE descriptors share bit positions for Layout [5:4],
+ * Channels [12:6], and Extended [127].
+ */
+bool
+libagx_pbe_atomic_valid_gen9(constant const struct agx_pbe_gen9_packed *ptr,
+                             uint bytes_per_sample_B)
+{
+   const uint w0 = ptr->opaque[0];
+   const uint layout = (w0 >> 4) & 0x3u;
+   const uint channels = (w0 >> 6) & 0x7fu;
+   const bool extended = (ptr->opaque[3] & (1u << 31)) != 0;
+
+   if (extended || layout == AGX_LAYOUT_INTERCHANGE)
+      return false;
+
+   if (bytes_per_sample_B == 4)
+      return channels >= AGX_CHANNELS_R32 &&
+             channels <= AGX_CHANNELS_R8G8B8A8;
+   if (bytes_per_sample_B == 8)
+      return channels == AGX_CHANNELS_R32G32 ||
+             channels == AGX_CHANNELS_R16G16B16A16;
+   if (bytes_per_sample_B == 16)
+      return channels == AGX_CHANNELS_R32G32B32A32;
+   if (bytes_per_sample_B == 2)
+      return channels >= AGX_CHANNELS_R16 &&
+             channels <= AGX_CHANNELS_R5G5B5A1;
+   if (bytes_per_sample_B == 1)
+      return channels == AGX_CHANNELS_R8 &&
+             (ptr->opaque[2] != 0 || (ptr->opaque[3] & 0xfffu) != 0);
+   return false;
+}
+
 uint64_t
 libagx_image_texel_address_gen9(
    constant const struct agx_pbe_gen9_packed *ptr,
@@ -387,10 +429,13 @@ libagx_texture_load_rgb32(constant struct agx_texture_packed *ptr, uint coord,
     */
    uint64_t addr =
       d.address + ((uint64_t)(coord * 3 + d.buffer_offset_sw)) * 4;
-   typedef uint3 __attribute__((aligned(4))) uint3_align4;
-   constant uint3_align4 *data = (constant uint3_align4 *)addr;
+   /* vload3 reads exactly three words. Dereferencing a uint3 pointer may load
+    * four (an OpenCL uint3 occupies 16 bytes), which runs past the end of the
+    * buffer on its last element.
+    */
+   uint3 data = vload3(0, (constant uint *)addr);
 
-   return (uint4)(*data, is_float ? as_uint(1.0f) : 1);
+   return (uint4)(data, is_float ? as_uint(1.0f) : 1);
 }
 
 uint
@@ -458,9 +503,12 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
    /* From the Vulkan spec:
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
+    *
+    * Keep this branchless so identical queries on one descriptor CSE and hoist
+    * into the preamble instead of splitting control flow around each texel
+    * fetch. Every field read below lies in the same 32-byte descriptor.
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
+   const bool is_null = (d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -471,8 +519,8 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
     * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
     * this just gets used internally for blits.
     */
-   if (is_2d && is_array && d.layout == AGX_LAYOUT_LINEAR)
-      size.z = d.depth_linear;
+   if (is_2d && is_array)
+      size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
    if (is_1d && is_array)
@@ -493,7 +541,7 @@ libagx_txs_gen9(constant struct agx_texture_gen9_packed *ptr, uint16_t lod,
    if (is_cube)
       size.y = size.x;
 
-   return size;
+   return is_null ? (uint3)(0) : size;
 }
 
 uint
@@ -502,11 +550,7 @@ libagx_texture_samples_gen9(constant struct agx_texture_gen9_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
    /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-
-   /* We may assume the input is multisampled, so just check the samples */
-   return 2u << d.samples;
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS)) ? 0u : (2u << d.samples);
 }
 
 /* Gen10 widens the dimensions and moves the sample field. Decode the
@@ -522,8 +566,7 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
+   const bool is_null = (d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -534,8 +577,8 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
     * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
     * this just gets used internally for blits.
     */
-   if (is_2d && is_array && d.layout == AGX_LAYOUT_LINEAR)
-      size.z = d.depth_linear;
+   if (is_2d && is_array)
+      size.z = (d.layout == AGX_LAYOUT_LINEAR) ? d.depth_linear : size.z;
 
    /* 1D Arrays have their second component as the layer count */
    if (is_1d && is_array)
@@ -556,7 +599,7 @@ libagx_txs_gen10(constant struct agx_texture_gen10_packed *ptr, uint16_t lod,
    if (is_cube)
       size.y = size.x;
 
-   return size;
+   return is_null ? (uint3)(0) : size;
 }
 
 uint
@@ -564,16 +607,13 @@ libagx_texture_samples_gen10(constant struct agx_texture_gen10_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
 
-   /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-
    /* Single-sampled views use an ordinary 2D dimension; the sample field
     * encodes 2/4/8 only for multisampled dimensions. */
    const bool multisampled =
       d.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
       d.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
-   return multisampled ? (2u << d.samples) : 1u;
+   const uint samples = multisampled ? (2u << d.samples) : 1u;
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS)) ? 0u : samples;
 }
 
 uint
@@ -581,10 +621,9 @@ libagx_texture_levels_gen10(constant struct agx_texture_gen10_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN10, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-   else
-      return (d.last_level - d.first_level) + 1;
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS))
+             ? 0u
+             : ((d.last_level - d.first_level) + 1u);
 }
 
 /* robustImageAccess2 reads outside a view return (0, 0, 0, 1) for a format
@@ -603,10 +642,9 @@ libagx_texture_levels_gen9(constant struct agx_texture_gen9_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE_GEN9, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-   else
-      return (d.last_level - d.first_level) + 1;
+   return ((d.address == 0) | (d.address == AGX_ZERO_PAGE_ADDRESS))
+             ? 0u
+             : ((d.last_level - d.first_level) + 1u);
 }
 
 /*
@@ -637,8 +675,9 @@ libagx_lower_txf_robustness_gen10(constant struct agx_texture_gen10_packed *ptr,
       valid &= layer < (linear ? d.depth_linear : d.depth);
    }
 
-   /* The maximum tail offset is 0xF so by returning 0xFFF0 for out-of-bounds we
-    * stay under 0xFFFF and keep robustness after offsetting.
+   /* 0xFFF0 exceeds every 2D/3D/array texture width and stays below 0xFFFF
+    * even after a small texelFetchOffset, giving an out-of-bounds hardware
+    * fetch. Buffer textures are lowered separately in lower_buffer_texture().
     */
    return valid ? x : 0xFFF0;
 }
@@ -664,8 +703,9 @@ libagx_lower_txf_robustness_gen9(constant struct agx_texture_gen9_packed *ptr,
       valid &= layer < (linear ? d.depth_linear : d.depth);
    }
 
-   /* The maximum tail offset is 0xF so by returning 0xFFF0 for out-of-bounds we
-    * stay under 0xFFFF and keep robustness after offsetting.
+   /* 0xFFF0 exceeds every 2D/3D/array texture width and stays below 0xFFFF
+    * even after a small texelFetchOffset, giving an out-of-bounds hardware
+    * fetch. Buffer textures are lowered separately in lower_buffer_texture().
     */
    return valid ? x : 0xFFF0;
 }

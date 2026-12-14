@@ -6,6 +6,8 @@
  */
 #include "hk_sampler.h"
 
+#include <math.h>
+
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
@@ -163,8 +165,20 @@ translate_reduction_mode(VkSamplerReductionMode mode)
    }
 }
 
+static uint32_t
+translate_max_anisotropy(bool enable, float max_anisotropy)
+{
+   if (!enable)
+      return 1;
+   if (!isfinite(max_anisotropy) || max_anisotropy > 16.0f)
+      return 0;
+   if (max_anisotropy <= 1.0f)
+      return 1;
+   return util_next_power_of_two((unsigned)max_anisotropy);
+}
+
 static bool
-pack_sampler(const struct hk_physical_device *pdev,
+pack_sampler(struct hk_physical_device *pdev,
              const struct VkSamplerCreateInfo *info, bool custom_to_1,
              bool workaround_rgba4, bool int_border_custom,
              VkSamplerReductionMode reduction_mode,
@@ -175,9 +189,7 @@ pack_sampler(const struct hk_physical_device *pdev,
       .maximum_lod = info->maxLod,
       .lod_bias = info->mipLodBias,
       .maximum_anisotropy =
-         info->anisotropyEnable
-            ? util_next_power_of_two(MAX2(info->maxAnisotropy, 1))
-            : 1,
+         translate_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy),
       .magnify = translate_filter(info->magFilter),
       .minify = translate_filter(info->minFilter),
       .mip_filter =
@@ -212,6 +224,17 @@ pack_sampler(const struct hk_physical_device *pdev,
        !info->anisotropyEnable && !info->compareEnable)
       point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
 
+   /* With fake_minmax, approximate unsupported MIN/MAX with ordinary
+    * filtering. Unlike point sampling, this can change the result.
+    */
+   if ((point_state.reduction_mode == HK_SAMPLER_REDUCTION_MINIMUM ||
+        point_state.reduction_mode == HK_SAMPLER_REDUCTION_MAXIMUM) &&
+       hk_physical_device_instance(pdev)->drirc.misc.fake_minmax &&
+       !hk_sampler_reduction_supported(
+          agx_chip_sampler_generation(pdev->dev.chip),
+          point_state.reduction_mode))
+      point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
+
    return hk_pack_native_sampler(pdev->dev.chip, out, &point_state);
 }
 
@@ -242,10 +265,13 @@ hk_sampler_add(struct hk_device *dev, const struct hk_sampler_capture *replay,
                const struct hk_native_sampler_descriptor *desc,
                struct hk_rc_sampler **out)
 {
-   const uint16_t index =
-      replay ? (unbiased ? replay->unbiased[plane] : replay->hw[plane]) : 0;
-   if (index)
+   if (replay) {
+      const uint16_t index =
+         unbiased ? replay->unbiased[plane] : replay->hw[plane];
+      if (!index)
+         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
       return hk_sampler_heap_add_at(dev, desc, index - 1, out);
+   }
    if (capture)
       return hk_sampler_heap_add_capture(dev, desc, out);
    return hk_sampler_heap_add(dev, desc, out);
@@ -257,6 +283,8 @@ hk_CreateSampler(VkDevice device,
                  const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+   if (!info || !pSampler)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    struct hk_sampler *sampler;
    VkResult result;
@@ -276,15 +304,22 @@ hk_CreateSampler(VkDevice device,
    if (!sampler)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const VkSamplerReductionMode reduction_mode = sampler->vk.reduction_mode;
+
    const VkOpaqueCaptureDescriptorDataCreateInfoEXT *replay_info =
       (info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)
          ? vk_find_struct_const(info->pNext,
                                 OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
          : NULL;
    struct hk_sampler_capture replay_data;
-   if (replay_info)
+   if (replay_info) {
+      if (!replay_info->opaqueCaptureDescriptorData) {
+         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+      }
       memcpy(&replay_data, replay_info->opaqueCaptureDescriptorData,
              sizeof(replay_data));
+   }
    const struct hk_sampler_capture *replay = replay_info ? &replay_data : NULL;
    const bool capture =
       info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
@@ -324,9 +359,28 @@ hk_CreateSampler(VkDevice device,
          sampler->ycbcr.chroma_reconstruction = false;
    }
 
+   /* Hardware probe on M4 Pro (G16S/G17P) confirms native
+    * AGX_BORDER_COLOUR_OPAQUE_BLACK still returns (1,0,0,0) on R4G4B4A4_UNORM
+    * and (0,0,1,0) on B4G4R4A4_UNORM, so workaround_rgba4 stays required.
+    * Native INT_OPAQUE_BLACK/WHITE returns exact integer borders on all
+    * UINT/SINT formats, so int_border_custom is only needed when scaled image
+    * formats are sampleable. */
+   const bool is_native_agx3 = agx_chip_native_agx3(dev->dev.chip);
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
-                           agx_chip_native_agx3(dev->dev.chip);
-   bool int_border_custom = agx_chip_native_agx3(dev->dev.chip);
+                           is_native_agx3;
+   bool int_border_custom = pdev->scaled_sampling;
+   bool deferred_rgba4_border = false;
+   if (is_native_agx3 && agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
+       uses_border(info) &&
+       info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
+       !capture && !replay && !sampler->vk.ycbcr_conversion) {
+      p_atomic_xchg(&pdev->has_rgba4_border_sampler, 1);
+      if (!p_atomic_read(&pdev->has_rgba4_image) &&
+          !p_atomic_read(&pdev->border_emulation)) {
+         deferred_rgba4_border = true;
+         workaround_rgba4 = false;
+      }
+   }
    bool custom_border =
       uses_border(info) &&
       is_border_color_custom(info->borderColor, workaround_rgba4,
@@ -361,10 +415,9 @@ hk_CreateSampler(VkDevice device,
 
    struct hk_native_sampler_descriptor samp;
    if (!pack_sampler(pdev, info, true, workaround_rgba4, int_border_custom,
-                     sampler->vk.reduction_mode, &samp)) {
+                     reduction_mode, &samp)) {
       hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-      return hk_sampler_pack_error(dev, info, sampler->vk.reduction_mode,
-                                   "base plane");
+      return hk_sampler_pack_error(dev, info, reduction_mode, "base plane");
    }
 
    /* Gen4 has no bias field, so shaders fetch it from the descriptor set.
@@ -411,12 +464,10 @@ hk_CreateSampler(VkDevice device,
          plane2_info.minFilter = chroma_filter;
 
          if (!pack_sampler(pdev, &plane2_info, false, workaround_rgba4,
-                          int_border_custom,
-                           sampler->vk.reduction_mode, &samp)) {
+                          int_border_custom, reduction_mode, &samp)) {
             hk_DestroySampler(device, hk_sampler_to_handle(sampler),
                               pAllocator);
-            return hk_sampler_pack_error(dev, &plane2_info,
-                                         sampler->vk.reduction_mode,
+            return hk_sampler_pack_error(dev, &plane2_info, reduction_mode,
                                          "chroma plane");
          }
          result = hk_sampler_add(dev, replay, capture, sampler->plane_count,
@@ -431,14 +482,19 @@ hk_CreateSampler(VkDevice device,
 
          sampler->plane_count++;
       }
-   } else if (custom_border) {
+   } else if (custom_border || deferred_rgba4_border) {
       /* If the sampler uses custom border colours, we need both clamp-to-1
        * and clamp-to-0 variants. We treat these as planes.
+       * For a deferred G17P FLOAT_OPAQUE_BLACK sampler, planes[0] keeps
+       * native OPAQUE_BLACK, planes[1] holds TRANSPARENT_BLACK, and
+       * rgba4_clamp_1_hw holds OPAQUE_WHITE in case an RGBA4 view is created
+       * later.
        */
-      if (!pack_sampler(pdev, info, false, workaround_rgba4, int_border_custom,
-                        sampler->vk.reduction_mode, &samp)) {
+      const bool border_rgba4 = workaround_rgba4 || deferred_rgba4_border;
+      if (!pack_sampler(pdev, info, false, border_rgba4, int_border_custom,
+                        reduction_mode, &samp)) {
          hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-         return hk_sampler_pack_error(dev, info, sampler->vk.reduction_mode,
+         return hk_sampler_pack_error(dev, info, reduction_mode,
                                       "custom border clamp-to-0 plane");
       }
       result = hk_sampler_add(dev, replay, capture, sampler->plane_count,
@@ -451,6 +507,22 @@ hk_CreateSampler(VkDevice device,
       }
 
       sampler->plane_count++;
+
+      if (deferred_rgba4_border) {
+         if (!pack_sampler(pdev, info, true, true, int_border_custom,
+                           reduction_mode, &samp)) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
+                              pAllocator);
+            return hk_sampler_pack_error(dev, info, reduction_mode,
+                                         "deferred rgba4 clamp-to-1");
+         }
+         result = hk_sampler_heap_add(dev, &samp, &sampler->rgba4_clamp_1_hw);
+         if (result != VK_SUCCESS) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
+                              pAllocator);
+            return result;
+         }
+      }
 
       /* We also need to record the border.
        *
@@ -469,13 +541,14 @@ hk_CreateSampler(VkDevice device,
        * hk_border_swizzle_word()), and the mapping given here must match
        * the view's, so swizzling here as well would apply it twice. */
       if (swiz_info &&
-          agx_chip_descriptor_generation(pdev->dev.chip) != 9) {
+          !agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip)) {
          const bool is_int = vk_border_color_is_int(info->borderColor);
          bc = vk_swizzle_color_value(bc, swiz_info->components, is_int);
       }
 
       sampler->custom_border = bc;
       sampler->has_border = true;
+      sampler->deferred_rgba4_border = deferred_rgba4_border;
       sampler->border_is_int = vk_border_color_is_int(info->borderColor);
    }
 
@@ -490,12 +563,13 @@ hk_CreateSampler(VkDevice device,
                sampler->vk.ycbcr_conversion->state.chroma_filter;
          }
 
+         const bool plane_rgba4 =
+            workaround_rgba4 || (deferred_rgba4_border && plane == 1);
          if (!pack_sampler(pdev, &unbiased_info, plane == 0,
-                           workaround_rgba4, int_border_custom,
-                           sampler->vk.reduction_mode, &samp)) {
+                           plane_rgba4, int_border_custom,
+                           reduction_mode, &samp)) {
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-            return hk_sampler_pack_error(dev, &unbiased_info,
-                                         sampler->vk.reduction_mode,
+            return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
                                          "unbiased plane");
          }
 
@@ -503,6 +577,23 @@ hk_CreateSampler(VkDevice device,
                                  &sampler->planes[plane].unbiased);
          if (result != VK_SUCCESS) {
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+            return result;
+         }
+      }
+
+      if (deferred_rgba4_border) {
+         if (!pack_sampler(pdev, &unbiased_info, true, true, int_border_custom,
+                           reduction_mode, &samp)) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
+                              pAllocator);
+            return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
+                                         "deferred rgba4 unbiased clamp-to-1");
+         }
+         result = hk_sampler_heap_add(dev, &samp,
+                                      &sampler->rgba4_clamp_1_unbiased);
+         if (result != VK_SUCCESS) {
+            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
+                              pAllocator);
             return result;
          }
       }
@@ -528,6 +619,10 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
       if (sampler->planes[plane].unbiased)
          hk_sampler_heap_remove(dev, sampler->planes[plane].unbiased);
    }
+   if (sampler->rgba4_clamp_1_hw)
+      hk_sampler_heap_remove(dev, sampler->rgba4_clamp_1_hw);
+   if (sampler->rgba4_clamp_1_unbiased)
+      hk_sampler_heap_remove(dev, sampler->rgba4_clamp_1_unbiased);
 
    vk_sampler_destroy(&dev->vk, pAllocator, &sampler->vk);
 }
@@ -537,11 +632,17 @@ hk_GetSamplerOpaqueCaptureDescriptorDataEXT(
    VkDevice device, const VkSamplerCaptureDescriptorDataInfoEXT *pInfo,
    void *pData)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (!pInfo || !pData)
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
    VK_FROM_HANDLE(hk_sampler, sampler, pInfo->sampler);
+   if (!sampler)
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
 
    struct hk_sampler_capture capture = {0};
    for (unsigned p = 0; p < sampler->plane_count; ++p) {
-      capture.hw[p] = sampler->planes[p].hw->index + 1;
+      if (sampler->planes[p].hw)
+         capture.hw[p] = sampler->planes[p].hw->index + 1;
       if (sampler->planes[p].unbiased)
          capture.unbiased[p] = sampler->planes[p].unbiased->index + 1;
    }

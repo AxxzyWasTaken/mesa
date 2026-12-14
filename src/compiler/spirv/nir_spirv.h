@@ -41,6 +41,8 @@ enum nir_spirv_execution_environment {
    NIR_SPIRV_OPENGL,
 };
 
+struct nir_shader;
+
 struct spirv_to_nir_options {
    enum nir_spirv_execution_environment environment;
 
@@ -73,6 +75,9 @@ struct spirv_to_nir_options {
 
    /* Whether or not the driver wants consume debug information (Debugging purposes). */
    bool debug_info;
+
+   /* Optional transform for driver-owned Vulkan shaders before inlining. */
+   bool (*nir_pre_inline)(struct nir_shader *nir);
 
    const struct spirv_capabilities *capabilities;
 
@@ -135,6 +140,9 @@ struct spirv_to_nir_options {
 
       /* Whether OpFMin/OpFMax/OpFClamp should behave like the NMax versions. */
       bool force_nan_preserve_min_max;
+
+      /* Whether GLSL.std.450 Fma should be always exact. */
+      bool force_exact_glsl_fma;
    } workarounds;
 
    /* In Debug Builds, instead of emitting an OS break on failure, just return NULL from

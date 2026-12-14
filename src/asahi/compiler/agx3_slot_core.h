@@ -44,13 +44,12 @@ extern "C" {
 #define AGX3_SLOT_RESOURCE_HALVES 256u
 #define AGX3_SLOT_CPROG_INPUT_TOKEN \
    (AGX3_SLOT_RESOURCE_TOKEN_BASE + AGX3_SLOT_RESOURCE_HALVES)
-#define AGX3_SLOT_TPS_TOKEN_BASE \
-   (AGX3_SLOT_CPROG_INPUT_TOKEN + 1u)
-#define AGX3_SLOT_TPS_HALF_TOKENS 32768u
-#define AGX3_SLOT_TEX_COORD_TOKEN                                        \
-   (AGX3_SLOT_TPS_TOKEN_BASE + AGX3_SLOT_TPS_HALF_TOKENS)
+#define AGX3_SLOT_TEX_COORD_TOKEN (AGX3_SLOT_CPROG_INPUT_TOKEN + 1u)
 #define AGX3_SLOT_DYNAMIC_TPS_TOKEN (AGX3_SLOT_TEX_COORD_TOKEN + 1u)
-#define AGX3_SLOT_NUM_TOKENS (AGX3_SLOT_DYNAMIC_TPS_TOKEN + 1u)
+#define AGX3_SLOT_TPS_TOKEN_BASE (AGX3_SLOT_DYNAMIC_TPS_TOKEN + 1u)
+#define AGX3_SLOT_TPS_HALF_TOKENS 32768u
+#define AGX3_SLOT_NUM_TOKENS \
+   (AGX3_SLOT_TPS_TOKEN_BASE + AGX3_SLOT_TPS_HALF_TOKENS)
 
 /* A 3D gradient+minimum sample reads six coordinate halves, fourteen LOD
  * halves, and two four-half descriptor operands. Keep the full dependency
@@ -61,7 +60,7 @@ extern "C" {
  * linear, so emission retires every outstanding generation before a
  * draining control-flow boundary (agx3_slot_cf_kind() in
  * agx3_pack_binary.c). Assignment starts the code after such a boundary from
- * an empty scoreboard, and agx3_slot_retire_at_cf() reports the drains. */
+ * an empty scoreboard, and agx3_slot_cf_drains() reports the drains. */
 enum agx3_slot_cf {
    AGX3_SLOT_CF_NONE = 0,
    /* Emission retires everything outstanding before this instruction. */
@@ -92,6 +91,30 @@ enum agx3_slot_cf {
  * earlier one left in flight.
  */
 
+/* Address ordering metadata for an AGX3 non-coherent device load.
+ *
+ * Issuing two non-coherent device loads from the same base and index while
+ * the first is still in flight in descending or overlapping byte order can
+ * return stale data on AGX3. Track live non-coherent loads per scoreboard
+ * slot; a later load retires any still-pending slot that has overflowed its
+ * tracking cap or holds a live load with the same base (uniform or unmodified
+ * 64-bit GPR pair) and same index (both immediate, or same unmodified 32-bit
+ * index GPR, scale, and signedness) whose exclusive end byte is > the later
+ * load's start byte. Loads with distinct bases or distinct dynamic index
+ * registers stay in flight without serializing.
+ */
+struct agx3_slot_load_order {
+   bool active;
+   bool base_is_uniform;
+   bool has_idx_reg;
+   bool idx_signed;
+   uint8_t idx_shift;
+   uint16_t base_reg;
+   uint16_t idx_reg;
+   int32_t byte_start;
+   int32_t byte_end;
+};
+
 struct agx3_slot_instr {
    bool is_async;   /* produces a scoreboard-tracked result */
    bool drain;      /* retire preceding async operations before a fence */
@@ -115,9 +138,44 @@ struct agx3_slot_instr {
     * never sees those registers. Loads latch their address at issue and keep
     * this clear, which the native corpus requires. */
    bool latches_srcs;
+   /* This asynchronous instruction reads memory through the texture unit
+    * that a later write of the shader may alias: an image load. */
+   bool texture_read;
+   /* This instruction writes memory: an image store through the pixel
+    * backend, or a device store or atomic. Neither path is ordered with the
+    * texture unit, so a texture read issued earlier but still in flight can
+    * return the value this write stores. Retire every slot holding a
+    * texture_read generation before the write. */
+   bool after_texture_reads;
+   /* Retire this asynchronous instruction before the next instruction that
+    * changes the execution mask: an if (or loop) push, an else, a pop or a
+    * break. Set for stack (thread-private storage) loads and stores, and for
+    * a returned G17P device atomic, whose result comes back through the same
+    * TPS reload. A spill-heavy G17P ray tracing kernel that kept them in
+    * flight across such boundaries returned wrong values on hardware, and
+    * passed when the boundaries drained (mesa#2029). Where none is in
+    * flight, the joins keep other results in flight as before. */
+   bool retire_before_cf;
+   /* This asynchronous instruction completes before a later threadgroup
+    * store issues. Set on AGX3B for stack (thread-private storage) loads and
+    * stores, including the TPS reload of a returned G17P atomic. On G16G, a
+    * threadgroup store issued while one of them was still in flight
+    * intermittently left wrong data in threadgroup memory under forced
+    * spilling (mesa#2338). Retiring the stack accesses alone cleared it;
+    * draining at barriers, branches or threadgroup loads did not. The
+    * hardware mechanism is not known, so this wait is the narrowest one
+    * shown to work on hardware, not a redundant one. Threadgroup atomics
+    * and device loads are left out: no failing case needed them. */
+   bool before_local_store;
+   /* A threadgroup store: it first retires every before_local_store
+    * generation still in flight. */
+   bool local_store;
    /* Selected sources read through completion, independently of ordinary
-    * issue-time GPR inputs. Native SMP uses this for its staging group while
-    * its descriptor operands retain the existing issue-time contract. */
+    * issue-time GPR inputs, so a later write of one waits for this
+    * instruction. Native SMP uses this for its staging group, and AGX3C for
+    * register texture and sampler descriptors of SMP and, without
+    * emit_agx3d, the register texture descriptor of TEX
+    * (agx3_pack_binary.c). */
    uint32_t late_src_mask;
    uint8_t preferred_slot; /* 0=round-robin, otherwise required slot */
    /* 0 = any slot. Otherwise the round-robin choice is limited to slots
@@ -147,11 +205,13 @@ struct agx3_slot_instr {
    uint8_t join_class;
    uint8_t join_limit;
    bool prefer_join;
+   struct agx3_slot_load_order load_order;
 };
 
 struct agx3_slot_result {
    uint8_t slot;       /* 1..nslots for async instructions, 0 otherwise */
    uint16_t wait_mask; /* bit (s-1) set => wait scoreboard slot s */
+   uint16_t pending_before; /* outstanding slots on entry, before this wait */
 };
 
 /* An asynchronous producer outside this instruction region. For example,
@@ -197,17 +257,10 @@ struct agx3_slot_live_range {
 bool agx3_slot_assign(const struct agx3_slot_instr *instrs, unsigned n,
                       unsigned nslots, struct agx3_slot_result *out);
 
-/*
- * After assignment: remove any wait on a generation that a control-flow
- * drain (instrs[i].cf) already retired, until a later producer reuses the
- * slot. entry_wait holds the slots pending on entry to the region. When
- * `drained` is not NULL, drained[i] is set when the drain before instrs[i]
- * retires a generation instrs[i] does not read; such a drain costs latency
- * that state carried across the branch would not.
- */
-void agx3_slot_retire_at_cf(const struct agx3_slot_instr *instrs, unsigned n,
-                            uint16_t entry_wait, struct agx3_slot_result *res,
-                            bool *drained);
+/* Report branches that retire an outstanding slot their condition doesn't
+ * read. Use assignment's incoming state, including the joined generations. */
+void agx3_slot_cf_drains(const struct agx3_slot_instr *instrs, unsigned n,
+                         const struct agx3_slot_result *res, bool *drained);
 
 /* Import pending results into the same scoreboard ledger as instructions.
  * For example, the G17P loader publishes packed constant-program inputs in

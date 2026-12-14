@@ -53,17 +53,18 @@ struct hk_ray_tracing_pipeline {
    struct hk_rt_stage_nir **stages;
    struct hk_ray_tracing_group *groups;
 
-   /* The compiled megakernel.  NULL on M5, which compiles kernels instead,
-    * and for a pipeline library, which is never executable. */
+   /* The compiled megakernel.  NULL on G17P and M5, which compile per-raygen
+    * kernels instead, and for a pipeline library, which is never executable. */
    struct hk_api_shader *shader;
 
    /*
-    * On M5, one compute kernel per ray-generation group.  Each kernel inlines only
-    * its own raygen plus every hit/miss/intersection/callable stage reachable
-    * through the shader binding table; vkCmdTraceRays selects the kernel on the
-    * GPU from the raygen record's group handle (hk_cmd_trace_rays.c), because
-    * the record's contents are only required to be valid at execution time.
-    * Empty elsewhere and for a pipeline library, which is never executable.
+    * On G17P and M5, one compute kernel per ray-generation group.  Each kernel
+    * inlines only its own raygen plus every hit/miss/intersection/callable
+    * stage reachable through the shader binding table; vkCmdTraceRays selects
+    * the kernel on the GPU from the raygen record's group handle
+    * (hk_cmd_trace_rays.c), because the record's contents are only required to
+    * be valid at execution time.  Empty elsewhere and for a pipeline library,
+    * which is never executable.
     */
    uint32_t kernel_count;
    struct hk_rt_kernel {
@@ -78,7 +79,20 @@ struct hk_ray_tracing_pipeline {
     * so the dynamic stack-size state cannot change it. */
    struct hk_rt_stack_sizes stack_sizes;
    uint32_t stack_size;
+
+   /* Non-zero on G18G when the pipeline's RT call stack is backed by a
+    * device-global buffer (stride bytes per concurrent thread slot) rather
+    * than compute TPS scratch. */
+   uint32_t global_stack_stride;
 };
+
+/* G18G compute TPS scratch pool is bounded by the kernel's dynamic-high VA
+ * window; keep RT stacks above this threshold in a global per-slot BO with a
+ * bounded grid-stride launch. */
+#define HK_G18G_RT_TPS_STACK_LIMIT       2048u
+#define HK_G18G_RT_GLOBAL_STACK_GROUPS   8u
+#define HK_G18G_RT_GLOBAL_STACK_SLOTS    \
+   (HK_G18G_RT_GLOBAL_STACK_GROUPS * HK_RT_WORKGROUP_SIZE_X)
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_ray_tracing_pipeline, base.base, VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE);

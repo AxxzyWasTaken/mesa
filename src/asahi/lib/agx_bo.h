@@ -50,6 +50,11 @@ enum agx_bo_flags {
     * is the application's pointer, which is never unmapped or moved, and the
     * BO is never cached. Implies AGX_BO_NO_CACHE. */
    AGX_BO_HOST_PTR = 1 << 8,
+
+   /* Caller accounts this BO externally (e.g., VkDeviceMemory); exclude it
+    * from dev->live_bo_size_counter. Stripped before BO-cache lookup and
+    * allocation so cache reuse between counted and uncounted BOs stays intact. */
+   AGX_BO_UNCOUNTED = 1 << 9,
 };
 
 enum agx_va_flags {
@@ -64,12 +69,29 @@ enum agx_va_flags {
 
    /* Take the lowest free address instead of the heap's default end. */
    AGX_VA_LOW = (1 << 3),
+
+   /* Allocation requires a sparse read-only shadow at +sparse_ro_offset; must
+    * stay in the sparse-capable lower window (main_heap or replay_heap). */
+   AGX_VA_SPARSE_ALIAS = (1 << 4),
+
+   /* Internal: allocation came from dev->extra_heap (outside main_heap and
+    * its sparse read-only alias window). */
+   AGX_VA_EXTRA = (1 << 5),
 };
 
 struct agx_va {
    enum agx_va_flags flags;
    uint64_t addr;
    uint64_t size_B;
+
+   /* True once the trailing dev->guard_size bytes have dev->zero_bo mapped
+    * read-only so branchless bounded vector loads on !soft_fault targets can
+    * safely overread up to 16 bytes past the end of a BO/buffer without
+    * faulting. Closing a BO's GEM handle does not unbind dev->zero_bo, so
+    * agx_va_free() must unbind these ranges before returning the VA to the
+    * VMA heap. */
+   bool guard_bound;
+   bool ro_guard_bound;
 };
 
 struct agx_ptr {
@@ -107,6 +129,9 @@ struct agx_bo {
 
    /* True once mmap_offset holds the kernel's immutable GEM mmap offset. */
    bool has_mmap_offset;
+
+   /* True while this BO's size is accounted in dev->live_bo_size_counter. */
+   bool live_counted;
 
    /* Creation attributes */
    enum agx_bo_flags flags;
@@ -184,6 +209,9 @@ struct agx_bo *agx_bo_create_checked(struct agx_device *dev, size_t size,
 struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
                              unsigned align, enum agx_bo_flags flags,
                              const char *label);
+struct agx_bo *agx_bo_create_at(struct agx_device *dev, size_t size,
+                                enum agx_bo_flags flags, struct agx_va *va,
+                                const char *label);
 
 int agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo);
 
@@ -202,7 +230,7 @@ enum agx_host_ptr_access {
 };
 
 struct agx_bo *agx_bo_import_host_ptr(struct agx_device *dev, void *ptr,
-                                      size_t size,
+                                      size_t size, unsigned align,
                                       enum agx_host_ptr_access access);
 int agx_bo_set_resident(struct agx_device *dev, struct agx_bo *bo, bool keep);
 int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);

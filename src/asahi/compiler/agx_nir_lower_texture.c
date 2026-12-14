@@ -12,6 +12,7 @@
 #include "agx_nir.h"
 #include "asahi/layout/layout.h"
 #include "asahi/lib/agx_abi.h"
+#include "asahi/lib/agx_native_descriptor.h"
 #include "agx_nir_texture.h"
 #include "glsl_types.h"
 #include "libagx.h"
@@ -23,6 +24,7 @@
 #include "util/format/u_format.h"
 
 struct agx_texture_lower_options {
+   enum agx_descriptor_generation descriptor_generation;
    bool gen9;
    bool gen10;
    /* G18G (AGX_NIR_TEXTURE_GENERATION_G18G): Gen10 plus the forms the J873
@@ -43,6 +45,9 @@ struct agx_texture_lower_options {
     * saturate wide layer, LOD and sample indices before 16-bit narrowing and
     * validate nonzero LODs and multisample indices against the view. */
    bool hw_txf_bounds;
+   /* Set by lower_regular_texture when a post-fetch zero-OOB bcsel was fused
+    * into g17p_txf_oob, so lower_texture() cleans up the dead bcsel. */
+   bool fused_txf_oob;
    /* Offset between a sparse resource's read/write mapping and its read-only
     * alias; see agx_device::sparse_ro_offset.  The residency map is indexed
     * from the primary mapping, so a descriptor that addresses the alias has
@@ -58,12 +63,104 @@ struct agx_texture_lower_options {
    bool sparse_buffer_residency;
 };
 
+static_assert(AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET ==
+                 AGX_NATIVE_DESCRIPTOR_AGX3_SIZE,
+              "AGX3 storage texture/PBE spacing must match layout helper");
+
+static inline bool
+buffer_uses_sideband_metadata(const struct agx_texture_lower_options *options)
+{
+   return options && (options->gen9 || options->buffer_metadata);
+}
+
+static nir_def *
+storage_field_from_pbe(nir_builder *b, nir_def *pbe_desc,
+                       enum agx_descriptor_generation generation,
+                       unsigned offset)
+{
+   const struct agx_storage_descriptor_layout layout =
+      agx_storage_descriptor_layout(generation);
+   assert(layout.pbe > layout.texture);
+   return nir_iadd_imm(b, pbe_desc,
+                       (int)layout.texture + (int)offset - (int)layout.pbe);
+}
+
 static nir_def *
 load_buffer_metadata(nir_builder *b, nir_def *descriptor, unsigned offset,
                      unsigned bits)
 {
    return nir_load_global_constant(b, 1, bits,
       nir_iadd_imm(b, descriptor, offset), .align_mul = bits / 8);
+}
+
+static nir_def *
+load_buffer_view_size(nir_builder *b, nir_def *tex_desc, bool buffer_metadata,
+                      const struct agx_texture_lower_options *options)
+{
+   assert(options != NULL);
+   if (buffer_metadata) {
+      return load_buffer_metadata(b, tex_desc,
+                                  AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET, 32);
+   } else if (options->gen10) {
+      /* Gallium's Gen10 buffer texture keeps its element count in the
+       * descriptor's last word on M5 (agx_pack_texture), where Gen10 leaves it
+       * free; Gen10 has no G17P metadata record. G18G does not populate this
+       * word and relies on Gallium's nir_lower_robust_access() pass (plus
+       * ACCESS_IN_BOUNDS) and stage-uniform buffer sizes instead.
+       * options->g18g cannot assert that here because Gallium sets it for all
+       * HAL300 chips, including M5.
+       */
+      return load_buffer_metadata(b, tex_desc,
+                                  AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET, 32);
+   } else {
+      return nir_channel(
+         b,
+         libagx_txs(b, tex_desc, nir_imm_intN_t(b, 0, 16), nir_imm_int(b, 1),
+                    nir_imm_bool(b, true), nir_imm_bool(b, false),
+                    nir_imm_bool(b, false), nir_imm_bool(b, false),
+                    nir_imm_bool(b, false)),
+         0);
+   }
+}
+
+static nir_def *
+apply_buffer_tail_offset(nir_builder *b, nir_def *desc, nir_def *tex_desc,
+                         nir_def *coord, bool buffer_metadata,
+                         const struct agx_texture_lower_options *options,
+                         bool is_pbe)
+{
+   assert(options != NULL);
+   if (buffer_metadata) {
+      return nir_iadd(b, coord,
+                      load_buffer_metadata(
+                         b, tex_desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET, 32));
+   } else if (options->gen10) {
+      /* Native Gen10 descriptors have no software tail offset field
+       * (agx_native_texture_supported enforces buffer_tail_offset == 0). */
+      return coord;
+   } else if (is_pbe) {
+      return libagx_buffer_image_offset(b, desc, coord);
+   } else {
+      return libagx_buffer_texture_offset(b, desc, coord);
+   }
+}
+
+/*
+ * Map an out-of-bounds 1D buffer coordinate to an out-of-bounds coordinate for
+ * hardware robustness2 semantics. Must run after applying any buffer tail
+ * offset (so a nonzero offset cannot wrap -1 back into the view or a shared
+ * texel window) and before coords_for_buffer_texture().
+ *
+ * -1 (0xFFFFFFFF) remaps to (16383, 262143) = (0x3FFF, 0x3FFFF). Both AGX2
+ * (agx_emit_image_store) and AGX3 (imgwci) pack 32-bit coordinates, and
+ * 0x3FFFF has all low 18 bits set so any unsigned hardware truncation to >= 15
+ * bits still yields a row >= 32767 (65535 at 16 bits), strictly past
+ * AGX_TEXTURE_BUFFER_MAX_HEIGHT (16384) on every generation.
+ */
+static nir_def *
+buffer_coord_with_oob(nir_builder *b, nir_def *coord, nir_def *oob)
+{
+   return oob ? nir_bcsel(b, oob, nir_imm_int(b, -1), coord) : coord;
 }
 
 /* Residency flags are inverted from NIR */
@@ -86,16 +183,175 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_fence_pbe_to_tex_agx(b);
       return true;
 
+   default:
+      return false;
+   }
+}
+
+static bool
+is_image_atomic(const nir_intrinsic_instr *intr, const void *data)
+{
+   switch (intr->intrinsic) {
    case nir_intrinsic_image_atomic:
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic_swap:
-      nir_fence_mem_to_tex_agx(b);
       return true;
-
    default:
       return false;
    }
+}
+
+/* What a pending image atomic must be fenced ahead of, as
+ * hk_nir_opt_dead_tex_fences() counts fence consumers: a texture read, an
+ * image access through the texture or PBE path, a call, a barrier, interlock
+ * or ray query that hands the atomic to other invocations or memory paths,
+ * and a terminate, after which the invocation never reaches the end-of-shader
+ * fence. Not load_from_texture_handle_agx: it reads a descriptor, which an
+ * image atomic never writes, and it precedes every lowered atomic.
+ */
+static bool
+needs_atomic_fence(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_tex || instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_barrier:
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_image_samples_identical:
+   case nir_intrinsic_bindless_image_samples_identical:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_store_block_agx:
+   case nir_intrinsic_bindless_image_store_block_agx:
+   case nir_intrinsic_rq_initialize:
+   case nir_intrinsic_rq_proceed:
+   case nir_intrinsic_rq_terminate:
+   case nir_intrinsic_rq_confirm_intersection:
+   case nir_intrinsic_rq_generate_intersection:
+   case nir_intrinsic_rq_load:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/*
+ * Image atomics are lowered to global memory, while image loads and stores go
+ * through the texture and PBE paths. The fence orders an atomic before a
+ * later texture-path access of the same invocation, a barrier or interlock
+ * that passes it to another invocation, or the shader's end. So fence before
+ * the first of those that an atomic can reach without passing a fence, not
+ * after every atomic, and ahead of an if or loop containing one rather than
+ * in each of its paths: FSR 2 scatters four depth atomics per pixel and
+ * writes one image afterwards.
+ *
+ * Walks block from pending, inserting the fences if inserted is non-NULL, and
+ * returns whether an unfenced atomic reaches its end.
+ */
+static bool
+cf_needs_atomic_fence(nir_cf_node *node)
+{
+   nir_foreach_block_in_cf_node(block, node) {
+      nir_foreach_instr(instr, block) {
+         if (needs_atomic_fence(instr))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+atomic_pending_after(nir_block *block, bool pending, nir_intrin_filter_cb atomic,
+                     bool *inserted)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          atomic(nir_instr_as_intrinsic(instr), NULL)) {
+         pending = true;
+      } else if (pending && needs_atomic_fence(instr)) {
+         if (inserted) {
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_fence_mem_to_tex_agx(&b);
+            *inserted = true;
+         }
+         pending = false;
+      }
+   }
+
+   /* Fence once ahead of an if or loop that needs it, rather than in each of
+    * its paths. */
+   nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+   if (pending && next && cf_needs_atomic_fence(next)) {
+      if (inserted) {
+         nir_builder b = nir_builder_at(nir_after_block_before_jump(block));
+         nir_fence_mem_to_tex_agx(&b);
+         *inserted = true;
+      }
+      pending = false;
+   }
+
+   return pending;
+}
+
+static bool
+fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_metadata_require(impl, nir_metadata_block_index);
+      BITSET_WORD *out = BITSET_RZALLOC(NULL, impl->num_blocks);
+
+      /* Whether an unfenced atomic can reach each block's end; blocks are in
+       * program order, so this settles after one pass per loop nesting. */
+      for (bool changed = true; changed;) {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            bool in = false;
+            nir_foreach_pred(pred, block)
+               in |= BITSET_TEST(out, pred->index);
+
+            bool o = atomic_pending_after(block, in, atomic, NULL);
+            if (o && !BITSET_TEST(out, block->index)) {
+               BITSET_SET(out, block->index);
+               changed = true;
+            }
+         }
+      }
+
+      bool p = false;
+      nir_foreach_block(block, impl) {
+         bool in = false;
+         nir_foreach_pred(pred, block)
+            in |= BITSET_TEST(out, pred->index);
+
+         /* A later dispatch or render pass may read the image through the
+          * texture path; hk_nir_opt_dead_tex_fences() drops this fence where
+          * the command stream orders that already. */
+         if (atomic_pending_after(block, in, atomic, &p) &&
+             block->successors[0] == impl->end_block) {
+            nir_builder b = nir_builder_at(nir_after_block_before_jump(block));
+            nir_fence_mem_to_tex_agx(&b);
+            p = true;
+         }
+      }
+
+      ralloc_free(out);
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
 }
 
 static nir_def *
@@ -124,19 +380,12 @@ bound_image_atomic(const nir_intrinsic_instr *intr, const void *data)
           intr->def.bit_size == 32;
 }
 
-static bool
-fence_bound_image_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
-{
-   return bound_image_atomic(intr, NULL) && fence_image(b, intr, NULL);
-}
-
 /* Gallium G18 supplies explicit view metadata at binding lowering. Preserve
  * the same fences as the later image lowering before removing the atomics. */
 bool
 agx_nir_lower_bound_image_atomics(nir_shader *s)
 {
-   nir_shader_intrinsics_pass(s, fence_bound_image_atomic,
-                              nir_metadata_control_flow, NULL);
+   fence_image_atomics(s, bound_image_atomic);
    return nir_lower_image_atomics_to_global(s, bound_image_atomic, NULL);
 }
 
@@ -238,9 +487,9 @@ has_nonzero_lod(nir_tex_instr *tex)
  * descriptor records as a constant-one alpha swizzle.
  */
 static nir_def *
-g17p_robust_oob_value(nir_builder *b, nir_def *texture_descriptor,
-                      nir_alu_type dest_type, unsigned num_components,
-                      unsigned bit_size)
+g17p_robust_oob_value_ex(nir_builder *b, nir_def *texture_descriptor,
+                         nir_alu_type dest_type, unsigned num_components,
+                         unsigned bit_size, nir_def *zero_oob)
 {
    nir_def *zero = nir_imm_zero(b, num_components, bit_size);
    if (num_components != 4)
@@ -250,8 +499,77 @@ g17p_robust_oob_value(nir_builder *b, nir_def *texture_descriptor,
                      ? nir_imm_floatN_t(b, 1.0, bit_size)
                      : nir_imm_intN_t(b, 1, bit_size);
    nir_def *alpha_one = libagx_image_oob_alpha_one_gen9(b, texture_descriptor);
+   if (zero_oob)
+      alpha_one = nir_iand(b, alpha_one, nir_inot(b, zero_oob));
    return nir_vector_insert_imm(
       b, zero, nir_bcsel(b, alpha_one, one, nir_channel(b, zero, 3)), 3);
+}
+
+static nir_def *
+g17p_robust_oob_value(nir_builder *b, nir_def *texture_descriptor,
+                      nir_alu_type dest_type, unsigned num_components,
+                      unsigned bit_size)
+{
+   return g17p_robust_oob_value_ex(b, texture_descriptor, dest_type,
+                                   num_components, bit_size, NULL);
+}
+
+/* Match a sole-use same-block bcsel(zero_oob, 0, tex) after a texel fetch,
+ * such as hk_nir_lower_image_view_min_lod's integer minLod guard, whose
+ * scalar bool predicate already dominates tex. Fusing zero_oob into
+ * g17p_txf_oob avoids emitting a second 4-channel bcsel after the fetch while
+ * preserving all-zero results (including alpha=0) whenever zero_oob is true. */
+static nir_alu_instr *
+match_txf_zero_oob_bcsel(nir_tex_instr *tex)
+{
+   if (!list_is_singular(&tex->def.uses))
+      return NULL;
+
+   nir_src *use = list_first_entry(&tex->def.uses, nir_src, use_link);
+   if (nir_src_is_if(use))
+      return NULL;
+   nir_instr *parent = nir_src_use_instr(use);
+   if (parent->type != nir_instr_type_alu ||
+       parent->block != tex->instr.block)
+      return NULL;
+
+   nir_alu_instr *alu = nir_instr_as_alu(parent);
+   if (alu->op != nir_op_bcsel ||
+       alu->def.num_components != tex->def.num_components ||
+       alu->def.bit_size != tex->def.bit_size)
+      return NULL;
+
+   if (alu->src[0].src.ssa->bit_size != 1 ||
+       alu->src[0].src.ssa->num_components != 1)
+      return NULL;
+   if (alu->src[2].src.ssa != &tex->def)
+      return NULL;
+   for (unsigned c = 0; c < alu->def.num_components; ++c) {
+      if (alu->src[0].swizzle[c] != 0 || alu->src[2].swizzle[c] != c)
+         return NULL;
+   }
+
+   nir_const_value *zero = nir_src_as_const_value(alu->src[1].src);
+   if (!zero)
+      return NULL;
+   for (unsigned c = 0; c < alu->def.num_components; ++c) {
+      if (nir_const_value_as_uint(zero[alu->src[1].swizzle[c]],
+                                  alu->def.bit_size) != 0)
+         return NULL;
+   }
+
+   nir_instr *cond_instr = nir_def_instr(alu->src[0].src.ssa);
+   if (cond_instr->block == tex->instr.block) {
+      for (nir_instr *it = &tex->instr; it && it != &alu->instr;
+           it = nir_instr_next(it)) {
+         if (it == cond_instr)
+            return NULL;
+      }
+      if (cond_instr == &alu->instr)
+         return NULL;
+   }
+
+   return alu;
 }
 
 static bool
@@ -273,30 +591,30 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
    assert(nr_comps <= 3);
 
    int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   nir_def *lod = lod_idx >= 0 ? nir_u2u16(b, tex->src[lod_idx].src.ssa)
-                               : nir_imm_intN_t(b, 0, 16);
+   const bool lod_is_zero =
+      lod_idx < 0 ||
+      nir_scalar_is_zero(nir_scalar_resolved(tex->src[lod_idx].src.ssa, 0));
+   nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
+                              : nir_u2u16(b, tex->src[lod_idx].src.ssa);
 
    nir_def *res;
    const bool gen9 = options && options->gen9;
-   if (options && options->buffer_metadata && tex->op == nir_texop_txs &&
-       tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
-      res = load_buffer_metadata(b, ptr, AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET, 32);
-   } else if (options && options->gen10 && tex->op == nir_texop_txs &&
-              tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
-      /* Gallium's Gen10 buffer texture keeps its element count in the
-       * descriptor's last word (agx_pack_texture), where Gen10 leaves it
-       * free; Gen10 has no G17P metadata record. */
-      res = load_buffer_metadata(b, ptr, AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET, 32);
+   if (tex->op == nir_texop_txs && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+      res = load_buffer_view_size(b, ptr, buffer_uses_sideband_metadata(options),
+                                  options);
    } else if (options && options->level_zero_extent && tex->op == nir_texop_txs &&
-              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
-              nr_comps == 2 && nir_scalar_is_zero(nir_get_scalar(lod, 0))) {
-      /* The packed word is zero for a null image. A Vulkan 2D view always
-       * has two nonzero dimensions, each at most 32768. */
+              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && lod_is_zero &&
+              ((!tex->is_array && nr_comps == 2) ||
+               (tex->is_array && nr_comps == 3 &&
+                !(nir_def_components_read(&tex->def) & BITFIELD_BIT(2))))) {
+      /* The packed word is zero for a null image. A Vulkan 2D or 2D_ARRAY view
+       * always has two nonzero spatial dimensions, each at most 32768. */
       nir_def *extent = load_buffer_metadata(b, ptr, AGX_GEN10_IMAGE_EXTENT_OFFSET, 32);
-      res = nir_vec2(b, nir_iand_imm(b, extent, 0xffff),
-                     nir_ushr_imm(b, extent, 16));
-   } else if (gen9 && tex->op == nir_texop_txs &&
-       tex->sampler_dim != GLSL_SAMPLER_DIM_BUF) {
+      nir_def *w = nir_iand_imm(b, extent, 0xffff);
+      nir_def *h = nir_ushr_imm(b, extent, 16);
+      res = nr_comps == 3 ? nir_vec3(b, w, h, nir_undef(b, 1, 32))
+                          : nir_vec2(b, w, h);
+   } else if (gen9 && tex->op == nir_texop_txs) {
       res = libagx_txs_gen9(b, ptr, lod, nir_imm_int(b, nr_comps),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D),
@@ -306,9 +624,7 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
       res = libagx_texture_levels_gen9(b, ptr);
    } else if (gen9 && tex->op == nir_texop_texture_samples) {
       res = libagx_texture_samples_gen9(b, ptr);
-   } else if (options && options->gen10 && tex->op == nir_texop_txs &&
-              /* G18G sizes a buffer through the generic crawl below. */
-              !(options->g18g && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)) {
+   } else if (options && options->gen10 && tex->op == nir_texop_txs) {
       res = libagx_txs_gen10(b, ptr, lod, nir_imm_int(b, nr_comps),
                            nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
                            nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D),
@@ -465,7 +781,8 @@ lower_sparse_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
    nir_def *coord = tex->src[coord_idx].src.ssa;
 
    nir_def *elements =
-      load_buffer_metadata(b, desc, AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET, 32);
+      load_buffer_view_size(b, desc, buffer_uses_sideband_metadata(options),
+                            options);
    nir_def *oob = nir_uge(b, coord, elements);
 
    /* An out-of-bounds fetch returns a defined zero texel through hardware
@@ -540,10 +857,10 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
    nir_def *desc =
       bound_metadata ? NULL : buffer_texture_descriptor_ptr(b, tex, options);
    nir_def *view_coord = coord;
-   coord = bound_metadata ? coord : buffer_metadata
-      ? nir_iadd(b, coord, load_buffer_metadata(
-           b, desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET, 32))
-      : libagx_buffer_texture_offset(b, desc, coord);
+   coord = bound_metadata
+              ? coord
+              : apply_buffer_tail_offset(b, desc, desc, coord, buffer_metadata,
+                                         options, false);
 
    /* The descriptor names the primary mapping, so an unbound page reads the
     * shared scratch page rather than zero.  Decide residency from the texel's
@@ -556,10 +873,7 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
          ? buffer_texel_resident(b, desc, view_coord, options)
          : NULL;
 
-   /* Map out-of-bounds indices to out-of-bounds coordinates for robustness2
-    * semantics from the hardware.
-    */
-   coord = nir_bcsel(b, oob, nir_imm_int(b, -1), coord);
+   coord = buffer_coord_with_oob(b, coord, oob);
 
    bool is_float = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
 
@@ -775,8 +1089,8 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
       nir_def *coord = tex[i]->src[nir_tex_instr_src_index(tex[i], nir_tex_src_coord)].src.ssa;
       largest = nir_umax(&b, largest, coord);
    }
-   nir_def *size = load_buffer_metadata(
-      &b, desc, AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET, 32);
+   nir_def *size = load_buffer_view_size(
+      &b, desc, buffer_uses_sideband_metadata(options), options);
    nir_if *all = nir_push_if(&b, nir_ult(&b, largest, size));
    nir_def *rgb[2][32];
    for (unsigned path = 0; path < 2; ++path) {
@@ -880,6 +1194,23 @@ pack_g17p_lod_field(nir_builder *b, nir_def *lod, float minimum, unsigned shift)
    return nir_ishl_imm(b, nir_iand_imm(b, x64, 0xfff), shift);
 }
 
+static nir_def *
+txf_texture_size(nir_builder *b, nir_tex_instr *tex)
+{
+   int src_lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_def *lod_u32 =
+      has_nonzero_lod(tex) ? nir_u2u32(b, tex->src[src_lod].src.ssa) : NULL;
+
+   nir_def *size = nir_get_texture_size(b, tex);
+   if (lod_u32) {
+      nir_tex_instr *txs = nir_def_as_tex(size);
+      int dst_lod = nir_tex_instr_src_index(txs, nir_tex_src_lod);
+      assert(dst_lod >= 0);
+      nir_src_rewrite(&txs->src[dst_lod].src, lod_u32);
+   }
+   return size;
+}
+
 /*
  * NIR indexes into array textures with unclamped floats (integer for txf). AGX
  * requires the index to be a clamped integer. Lower tex_src_coord into
@@ -904,7 +1235,7 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
       return false;
 
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
-      return lower_buffer_texture(b, tex, options && options->buffer_metadata,
+      return lower_buffer_texture(b, tex, buffer_uses_sideband_metadata(options),
                                   options, -1, false, NULL);
    }
 
@@ -929,6 +1260,11 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
    /* Apply txf workaround, see libagx_lower_txf_robustness */
    bool is_txf = ((tex->op == nir_texop_txf) || (tex->op == nir_texop_txf_ms));
    nir_def *g17p_txf_oob = NULL;
+   nir_alu_instr *g17p_txf_zero_oob_alu =
+      is_txf ? match_txf_zero_oob_bcsel(tex) : NULL;
+   nir_def *g17p_txf_zero_oob =
+      g17p_txf_zero_oob_alu ? g17p_txf_zero_oob_alu->src[0].src.ssa : NULL;
+   bool g17p_txf_handled = false;
 
    /* G17P's raw integer fetch is memory-safe but does not return the Vulkan
     * robustness value for every out-of-view coordinate. Without image
@@ -946,29 +1282,24 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
        nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0 &&
        !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
       /* The size at the fetched level also counts array layers. A constant
-       * zero component lies inside every valid level and layer, so only the
-       * level check below can fail for it; a null descriptor already swizzles
-       * every channel to zero. Skipping those components drops the size query,
-       * which depends on a varying level, from a fetch of texel 0. */
-      if (options->gen10) {
-         nir_def *size = NULL;
-         g17p_txf_oob = nir_imm_false(b);
-         for (unsigned c = 0; c < tex->coord_components; ++c) {
-            if (nir_scalar_is_zero(nir_get_scalar(coord, c)))
-               continue;
+       * zero component lies inside every valid level and layer (every valid
+       * Gen9/Gen10 descriptor has extent >= 1 at every valid level, and a null
+       * descriptor already swizzles every channel to zero on both Gen9 and
+       * Gen10), so only the level check below can fail for it when there is no
+       * separate texel offset. Skipping those components drops the size query
+       * and bounds-check boilerplate from fetches of texel 0 or layer 0. */
+      const bool no_offset =
+         nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0;
+      nir_def *size = NULL;
+      g17p_txf_handled = true;
+      for (unsigned c = 0; c < tex->coord_components; ++c) {
+         if (no_offset && nir_scalar_is_zero(nir_scalar_resolved(coord, c)))
+            continue;
 
-            size = size ?: nir_get_texture_size(b, tex);
-            g17p_txf_oob = nir_ior(
-               b, g17p_txf_oob,
-               nir_uge(b, nir_channel(b, coord, c), nir_channel(b, size, c)));
-         }
-      } else {
-         /* Gen9 keeps the whole-vector check: the zero-component skip is
-          * qualified on M5 only. */
-         const unsigned n = tex->coord_components;
-         nir_def *size = nir_trim_vector(b, nir_get_texture_size(b, tex), n);
-         nir_def *checked = nir_trim_vector(b, coord, n);
-         g17p_txf_oob = nir_bany(b, nir_uge(b, checked, size));
+         size = size ?: txf_texture_size(b, tex);
+         nir_def *oob_c =
+            nir_uge(b, nir_channel(b, coord, c), nir_channel(b, size, c));
+         g17p_txf_oob = g17p_txf_oob ? nir_ior(b, g17p_txf_oob, oob_c) : oob_c;
       }
 
       if (has_nonzero_lod(tex)) {
@@ -979,16 +1310,25 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
          nir_def *lod = nir_u2u32(b, lod_src->ssa);
          nir_def *levels = nir_build_texture_query(
             b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
+         nir_def *oob_lod = nir_uge(b, lod, levels);
          g17p_txf_oob =
-            nir_ior(b, g17p_txf_oob, nir_uge(b, lod, levels));
+            g17p_txf_oob ? nir_ior(b, g17p_txf_oob, oob_lod) : oob_lod;
+         if (g17p_txf_zero_oob)
+            g17p_txf_oob = nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob);
          nir_src_rewrite(lod_src,
                          nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
+      } else if (g17p_txf_zero_oob) {
+         g17p_txf_oob = g17p_txf_oob
+               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
+               : g17p_txf_zero_oob;
       }
 
-      coord = nir_bcsel(b, g17p_txf_oob,
-                        nir_imm_zero(b, coord->num_components,
-                                     coord->bit_size),
-                        coord);
+      if (g17p_txf_oob) {
+         coord = nir_bcsel(b, g17p_txf_oob,
+                           nir_imm_zero(b, coord->num_components,
+                                        coord->bit_size),
+                           coord);
+      }
    } else if (hw_txf_bounds && tex->op == nir_texop_txf &&
               (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
                tex->sampler_dim == GLSL_SAMPLER_DIM_3D) &&
@@ -1005,6 +1345,10 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
       nir_def *levels = nir_build_texture_query(
          b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
       g17p_txf_oob = nir_uge(b, lod, levels);
+      if (g17p_txf_zero_oob)
+         g17p_txf_oob = g17p_txf_oob
+               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
+               : g17p_txf_zero_oob;
       nir_src_rewrite(lod_src,
                       nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
    } else if (hw_txf_bounds && tex->op == nir_texop_txf_ms && ms_idx &&
@@ -1017,6 +1361,10 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
       nir_def *samples = nir_build_texture_query(
          b, tex, nir_texop_texture_samples, 1, nir_type_int32, false, false);
       g17p_txf_oob = nir_uge(b, sample, samples);
+      if (g17p_txf_zero_oob)
+         g17p_txf_oob = g17p_txf_oob
+               ? nir_ior(b, g17p_txf_oob, g17p_txf_zero_oob)
+               : g17p_txf_zero_oob;
       ms_idx = nir_bcsel(b, g17p_txf_oob, nir_imm_intN_t(b, 0, 16), ms_idx);
    }
 
@@ -1028,7 +1376,7 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
    const bool check_txf_layer =
       tex->is_array && (!native_bounds || robust_texel_fetch);
 
-   if (is_txf && !g17p_txf_oob &&
+   if (is_txf && !g17p_txf_handled && !g17p_txf_oob &&
        (has_nonzero_lod(tex) || check_txf_layer ||
         nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0) &&
        !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
@@ -1389,12 +1737,18 @@ offset_lowered:
 
    if (g17p_txf_oob) {
       b->cursor = nir_before_instr(instr);
-      nir_def *oob_value = g17p_robust_oob_value(
+      nir_def *oob_value = g17p_robust_oob_value_ex(
          b, texture_descriptor_ptr(b, tex), tex->dest_type,
-         tex->def.num_components, tex->def.bit_size);
+         tex->def.num_components, tex->def.bit_size, g17p_txf_zero_oob);
       b->cursor = nir_after_instr(instr);
       nir_def *robust = nir_bcsel(b, g17p_txf_oob, oob_value, &tex->def);
-      nir_def_rewrite_uses_after(&tex->def, robust);
+      if (g17p_txf_zero_oob_alu) {
+         nir_def_rewrite_uses(&g17p_txf_zero_oob_alu->def, robust);
+         if (options)
+            ((struct agx_texture_lower_options *)options)->fused_txf_oob = true;
+      } else {
+         nir_def_rewrite_uses_after(&tex->def, robust);
+      }
    }
 
    return true;
@@ -1453,11 +1807,70 @@ txs_for_image(nir_builder *b, nir_intrinsic_instr *intr,
    return res;
 }
 
+static bool
+lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
+                                 UNUSED void *data)
+{
+   bool swap;
+   if (intr->intrinsic == nir_intrinsic_bindless_image_atomic)
+      swap = false;
+   else if (intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap)
+      swap = true;
+   else
+      return false;
+
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   const nir_atomic_op atomic_op = nir_intrinsic_atomic_op(intr);
+   enum pipe_format format = nir_intrinsic_format(intr);
+   const unsigned num_comps = intr->def.num_components;
+   const unsigned bit_size = intr->def.bit_size;
+
+   if (format == PIPE_FORMAT_NONE) {
+      nir_alu_type type_ = nir_atomic_op_type(atomic_op);
+      enum util_format_type format_type =
+         type_ == nir_type_float ? UTIL_FORMAT_TYPE_FLOAT :
+         type_ == nir_type_int   ? UTIL_FORMAT_TYPE_SIGNED :
+                                   UTIL_FORMAT_TYPE_UNSIGNED;
+      format = util_format_get_array(format_type, bit_size, num_comps, false,
+                                     type_ != nir_type_float);
+   }
+
+   const unsigned blocksize_B = util_format_get_blocksize(format);
+   nir_def *desc_address = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
+   nir_def *valid =
+      libagx_pbe_atomic_valid_gen9(b, desc_address, nir_imm_int(b, blocksize_B));
+   nir_def *zero = nir_imm_zero(b, num_comps, bit_size);
+
+   nir_push_if(b, valid);
+   nir_def *address = nir_bindless_image_texel_address(
+      b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+      .image_dim = dim, .image_array = nir_intrinsic_image_array(intr),
+      .format = format, .access = nir_intrinsic_access(intr));
+   nir_def *global =
+      swap ? nir_global_atomic_swap(b, bit_size, address, intr->src[3].ssa,
+                                    intr->src[4].ssa, .atomic_op = atomic_op,
+                                    .access = nir_intrinsic_access(intr))
+           : nir_global_atomic(b, bit_size, address, intr->src[3].ssa,
+                               .atomic_op = atomic_op,
+                               .access = nir_intrinsic_access(intr));
+   nir_pop_if(b, NULL);
+
+   b->shader->info.use_lowered_image_to_global = true;
+   nir_def_replace(&intr->def, nir_if_phi(b, global, zero));
+   return true;
+}
+
 static nir_def *
 image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
-                    bool return_index, bool gen9, bool gen10,
+                    bool return_index,
+                    enum agx_descriptor_generation descriptor_generation,
                     bool buffer_metadata, bool image_sideband)
 {
+   const bool gen9 = descriptor_generation == AGX_DESCRIPTOR_GENERATION_9;
+   const bool gen10 = descriptor_generation == AGX_DESCRIPTOR_GENERATION_10;
+
    /* First, calculate the address of the PBE descriptor */
    nir_def *desc_address =
       nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
@@ -1486,8 +1899,8 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
        * Gallium has no such record: the PBE is a plain linear packet whose
        * buffer field names the texels, so it falls through to the generic
        * path below. */
-      nir_def *desc = nir_iadd_imm(
-         b, desc_address, -AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET);
+      nir_def *desc =
+         storage_field_from_pbe(b, desc_address, descriptor_generation, 0);
       nir_def *base = load_buffer_metadata(
          b, desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, 64);
       /* The base is the view's exact address: a texture tail offset counts
@@ -1517,11 +1930,14 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
          /* MS storage uses a linear PBE over the tiled allocation. Its
           * native width is the buffer window, not the source image width.
           * Reuse the eMRT store index and original aligned-width sideband. */
-         nir_def *width_address = nir_iadd_imm(
-            b, desc_address, AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET -
-                                AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET);
+         nir_def *width_address = storage_field_from_pbe(
+            b, desc_address, descriptor_generation,
+            AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET);
+         nir_def *ms_coord =
+            layered ? coord
+                    : nir_vector_insert_imm(b, coord, nir_imm_int(b, 0), 2);
          nir_def *index = libagx_emrt_ms_index_gen9(
-            b, sw_address, width_address, coord,
+            b, sw_address, width_address, ms_coord,
             nir_u2u32(b, intr->src[2].ssa), blocksize_B);
          if (return_index)
             return nir_u2u64(b, index);
@@ -1554,40 +1970,71 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
                    bool buffer_metadata,
                    const struct agx_texture_lower_options *options)
 {
+   assert(options != NULL);
    nir_def *coord_vector = intr->src[1].ssa;
    nir_def *coord = nir_channel(b, coord_vector, 0);
    /* The coordinate in the view, before the texture's tail offset */
    nir_def *view_coord = coord;
+   const bool known_in_bounds =
+      (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) != 0;
+   nir_def *oob = NULL;
    nir_def *resident = NULL;
+
+   const bool need_tail_offset = buffer_metadata || !options->gen10;
 
    /* If we're not bindless, assume we don't need an offset (GL driver) */
    if (intr->intrinsic == nir_intrinsic_bindless_image_load ||
        intr->intrinsic == nir_intrinsic_bindless_image_sparse_load) {
 
-      nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
-      coord = buffer_metadata
-         ? nir_iadd(b, coord, load_buffer_metadata(
-              b, desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET, 32))
-         : libagx_buffer_texture_offset(b, desc, coord);
+      if (!known_in_bounds || need_tail_offset) {
+         nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
+         if (!known_in_bounds) {
+            nir_def *size =
+               load_buffer_view_size(b, desc, buffer_metadata, options);
+            oob = nir_uge(b, view_coord, size);
+         }
 
-      /* imageLoad() reads the primary mapping, so an unbound page yields the
-       * scratch page: mask it in software.  The hardware residency component
-       * of a sparse load is no better here -- a texel buffer's descriptor is a
-       * plain linear 2D texture, never AGX_IMAGE_MODE_SPARSE, so the unit has
-       * nothing to report residency from. */
-      if (buffer_metadata && options && options->sparse_buffer_residency)
-         resident = buffer_texel_resident(b, desc, view_coord, options);
+         coord = apply_buffer_tail_offset(b, desc, desc, coord, buffer_metadata,
+                                          options, false);
+
+         /* imageLoad() reads the primary mapping, so an unbound page yields the
+          * scratch page: mask it in software.  The hardware residency component
+          * of a sparse load is no better here -- a texel buffer's descriptor is
+          * a plain linear 2D texture, never AGX_IMAGE_MODE_SPARSE, so the unit
+          * has nothing to report residency from.  Out-of-bounds loads return a
+          * defined zero texel through hardware robustness and count as
+          * resident, matching lower_sparse_buffer_texture(). */
+         if (buffer_metadata && options->sparse_buffer_residency) {
+            resident = buffer_texel_resident(b, desc, view_coord, options);
+            if (oob)
+               resident = nir_ior(b, oob, resident);
+         }
+      }
    } else if (intr->intrinsic == nir_intrinsic_bindless_image_store) {
-      /* A store's handle addresses the PBE, which follows the native texture
-       * at the start of the texel-buffer descriptor.
-       */
-      nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
-      coord = buffer_metadata
-         ? nir_iadd(b, coord, load_buffer_metadata(
-              b, desc, AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET -
-                          AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET, 32))
-         : libagx_buffer_image_offset(b, desc, coord);
+      if (!known_in_bounds || need_tail_offset) {
+         /* A store's handle addresses the PBE, which follows the native texture
+          * at the start of the storage descriptor according to the generation's
+          * storage layout.
+          */
+         nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
+         nir_def *tex_desc = NULL;
+         if (!known_in_bounds || buffer_metadata) {
+            tex_desc = storage_field_from_pbe(b, desc,
+                                              options->descriptor_generation, 0);
+         }
+
+         if (!known_in_bounds) {
+            nir_def *size =
+               load_buffer_view_size(b, tex_desc, buffer_metadata, options);
+            oob = nir_uge(b, view_coord, size);
+         }
+
+         coord = apply_buffer_tail_offset(b, desc, tex_desc, coord,
+                                          buffer_metadata, options, true);
+      }
    }
+
+   coord = buffer_coord_with_oob(b, coord, oob);
 
    /* Lower the buffer load/store to a 2D image load/store, matching the 2D
     * texture/PBE descriptor the driver supplies for buffer images.
@@ -1763,8 +2210,9 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    b->cursor = nir_before_instr(&intr->instr);
    const struct agx_texture_lower_options *options = data;
-   const bool gen9 = options && options->gen9;
-   const bool g18g = options && options->g18g;
+   assert(options != NULL);
+   const bool gen9 = options->gen9;
+   const bool g18g = options->g18g;
 
    switch (intr->intrinsic) {
    case nir_intrinsic_image_load:
@@ -1772,8 +2220,12 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_bindless_image_load:
    case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_bindless_image_store: {
-      /* Legalize MSAA index */
-      nir_src_rewrite(&intr->src[2], nir_u2u16(b, intr->src[2].ssa));
+      /* Legalize MSAA index; non-multisample images ignore it and SPIR-V
+       * passes undef, which later AGX3 matchers expect folded to 0. */
+      nir_src_rewrite(&intr->src[2],
+                      nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS
+                         ? nir_u2u16(b, intr->src[2].ssa)
+                         : nir_imm_intN_t(b, 0, 16));
 
       /* AGX3's imgwci storage image store encoding requires 32-bit data
        * channels. Widen sub-32-bit values (such as lowp/mediump spilled MRT
@@ -1820,8 +2272,7 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          return true;
 
       case GLSL_SAMPLER_DIM_BUF:
-         lower_buffer_image(b, intr,
-                            gen9 || (options && options->buffer_metadata),
+         lower_buffer_image(b, intr, buffer_uses_sideband_metadata(options),
                             options);
          return true;
 
@@ -1840,11 +2291,11 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
 
    case nir_intrinsic_bindless_image_texel_address:
-      nir_def_rewrite_uses(&intr->def,
-                           image_texel_address(b, intr, false, gen9,
-                                               options && options->gen10,
-                                               options && options->buffer_metadata,
-                                               options && options->image_sideband));
+      nir_def_rewrite_uses(
+         &intr->def,
+         image_texel_address(b, intr, false, options->descriptor_generation,
+                             buffer_uses_sideband_metadata(options),
+                             options->image_sideband));
       return true;
 
    case nir_intrinsic_is_sparse_texels_resident:
@@ -1872,9 +2323,15 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /*
- * Map out-of-bounds storage texel buffer accesses and multisampled image stores
- * to -1 indices, which will become an out-of-bounds hardware access. This gives
- * cheap robustness2.
+ * Map out-of-bounds multisampled image stores (and optional 2D image loads) to
+ * 0xFFF0, which will become an out-of-bounds hardware access. This gives cheap
+ * robustness2.
+ *
+ * Storage texel buffers are bounds-checked in lower_buffer_image() after
+ * adding the buffer offset and before 2D remapping, matching
+ * lower_buffer_texture(): 0xFFF0 maps to row 3 of a 16384-wide buffer texture,
+ * which lies in bounds for large views and shared descriptor-buffer texel
+ * windows.
  */
 static bool
 lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
@@ -1883,7 +2340,6 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
-   case nir_intrinsic_image_deref_sparse_load:
    case nir_intrinsic_image_deref_store:
       break;
    default:
@@ -1908,7 +2364,7 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    nir_def *deref = intr->src[0].ssa;
    nir_def *coord = intr->src[1].ssa;
 
-   if (!lower_2d && dim != GLSL_SAMPLER_DIM_BUF &&
+   if (!lower_2d &&
        !(dim == GLSL_SAMPLER_DIM_MS &&
          intr->intrinsic == nir_intrinsic_image_deref_store))
       return false;
@@ -1930,10 +2386,10 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    }
 
    /* Replace the last coordinate component with a large coordinate for
-    * out-of-bounds. We pick 0xFFF0 as it fits in 16-bit, and it is not signed
-    * as 32-bit so we won't get in-bounds coordinates for arrays due to two's
-    * complement wraparound. Additionally it still meets this requirement after
-    * adding 0xF, the maximum tail offset.
+    * out-of-bounds. We pick 0xFFF0 as it fits in 16-bit, exceeds every 2D
+    * image extent and array layer bound, and is not signed as 32-bit so we
+    * won't get in-bounds coordinates for arrays due to two's complement
+    * wraparound.
     *
     * This ensures the resulting hardware coordinate is definitely
     * out-of-bounds, giving hardware-level robustness2 behaviour.
@@ -2066,13 +2522,13 @@ lower_g17p_projected_3d_runtime_offset(nir_builder *b, nir_instr *instr,
 }
 
 /* nir_lower_tex intentionally leaves rectangle samples implicit because
- * they have no mip chain. G17P still requires an explicit level outside a
+ * they have no mip chain. AGX3 still requires an explicit level outside a
  * derivative-capable stage. The sampler retains unnormalized coordinates;
  * this changes only the LOD operand, just like ordinary non-fragment tex.
  * Run after sampler-bias lowering, whose bias is ignored in these stages.
  */
 static bool
-lower_g17p_rectangle_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+lower_rectangle_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
    if (nir_shader_supports_implicit_lod(b->shader) ||
        tex->sampler_dim != GLSL_SAMPLER_DIM_RECT ||
@@ -2084,6 +2540,13 @@ lower_g17p_rectangle_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
    tex->op = nir_texop_txl;
    nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0));
    return true;
+}
+
+bool
+agx_nir_lower_rectangle_lod(nir_shader *s)
+{
+   return nir_shader_tex_pass(s, lower_rectangle_lod,
+                              nir_metadata_control_flow, NULL);
 }
 
 bool
@@ -2113,8 +2576,7 @@ agx_nir_lower_g17p_texture_early(nir_shader *s, bool support_lod_bias,
     * it like any other bias. */
    progress |= lower_texture_early(s, support_lod_bias, false,
                                    sampler_has_lod_bias);
-   NIR_PASS(progress, s, nir_shader_tex_pass, lower_g17p_rectangle_lod,
-            nir_metadata_control_flow, NULL);
+   NIR_PASS(progress, s, agx_nir_lower_rectangle_lod);
 
    /* No qualified runtime-offset ABI can place 3D Z beside the gradient
     * banks, and the inferred bank-8 continuation fails filtered samples on
@@ -2230,6 +2692,20 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
    return true;
 }
 
+/* AGX3B samples a cube comparison with a bias and a minimum LOD, but has no
+ * such form for a cube array comparison (agx3_emit_texture_sample()), so
+ * sample those at the clamped level. */
+static bool
+lower_agx3b_cube_array_shadow_min_lod(nir_builder *b, nir_tex_instr *tex,
+                                      void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || !tex->is_array ||
+       !tex->is_shadow)
+      return false;
+
+   return lower_agx3d_implicit_min_lod(b, tex, data);
+}
+
 static nir_def *
 agx3d_get_texture_levels(nir_builder *b, nir_tex_instr *tex)
 {
@@ -2340,6 +2816,26 @@ lower_agx3d_runtime_offset(const nir_instr *instr, UNUSED const void *data)
  *  - non-gather runtime texel offsets (folded into normalized coordinates,
  *    scaled by the sampled mip level for explicit LOD)
  */
+/* Lower nir_tex_src_min_lod introduced after agx_nir_lower_agx3d_texture_early
+ * (e.g. by VK_EXT_image_view_min_lod eager or lazy twin lowering) to explicit
+ * LOD, since AGX3D does not encode hardware min_lod on implicit/biased/gradient
+ * samples. */
+bool
+agx_nir_lower_agx3d_min_lod(nir_shader *s)
+{
+   bool progress = false;
+
+   NIR_PASS(progress, s, nir_shader_tex_pass, lower_agx3d_implicit_min_lod,
+            nir_metadata_control_flow, NULL);
+
+   NIR_PASS(progress, s, nir_lower_tex,
+            &(nir_lower_tex_options){
+               .lower_txd_clamp = true,
+            });
+
+   return progress;
+}
+
 bool
 agx_nir_lower_agx3d_texture_early(nir_shader *s, bool support_lod_bias,
                                   bool sampler_has_lod_bias)
@@ -2471,11 +2967,15 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
                    AGX_NIR_TEXTURE_HW_TXF_BOUNDS |
                    AGX_NIR_TEXTURE_GENERATION_G18G |
                    AGX_NIR_TEXTURE_IMAGE_SIDEBAND);
-   const bool gen9 = generation == 9;
-   const struct agx_texture_lower_options options = {
+   const enum agx_descriptor_generation descriptor_generation =
+      generation ? (enum agx_descriptor_generation)generation
+                 : AGX_DESCRIPTOR_GENERATION_7;
+   const bool gen9 = descriptor_generation == AGX_DESCRIPTOR_GENERATION_9;
+   struct agx_texture_lower_options options = {
+      .descriptor_generation = descriptor_generation,
       .gen9 = gen9,
-      .gen10 = generation == 10,
-      .g18g = g18g && generation == 10,
+      .gen10 = descriptor_generation == AGX_DESCRIPTOR_GENERATION_10,
+      .g18g = g18g && descriptor_generation == AGX_DESCRIPTOR_GENERATION_10,
       .buffer_metadata = buffer_metadata,
       .image_sideband = image_sideband,
       .level_zero_extent = level_zero_extent,
@@ -2501,6 +3001,12 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
     */
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, fence_image,
             nir_metadata_control_flow, NULL);
+   NIR_PASS(progress, s, fence_image_atomics, is_image_atomic);
+
+   if (gen9 || options.gen10) {
+      NIR_PASS(progress, s, nir_shader_intrinsics_pass,
+               lower_agx3_bindless_image_atomic, nir_metadata_none, NULL);
+   }
 
    NIR_PASS(progress, s, nir_lower_image_atomics_to_global, NULL, NULL);
 
@@ -2508,6 +3014,24 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_images,
             nir_metadata_control_flow, (void *)&options);
+   /* AGX3 samples in the explicit-level stages have no gradient form with a
+    * minimum LOD (the packers refuse it), so a clamped gradient sample there,
+    * from the API or from image view minLod, samples the clamped level its
+    * gradients select. */
+   if ((gen9 || options.gen10) &&
+       agx3_vertex_explicit_lod_stage(s->info.stage,
+                                      gen9 ? AGX_ISA_ENCODING_AGX3B
+                                           : AGX_ISA_ENCODING_AGX3C)) {
+      NIR_PASS(progress, s, nir_lower_tex,
+               &(nir_lower_tex_options){
+                  .lower_txd_clamp = true,
+               });
+   }
+   if (gen9) {
+      NIR_PASS(progress, s, nir_shader_tex_pass,
+               lower_agx3b_cube_array_shadow_min_lod,
+               nir_metadata_control_flow, NULL);
+   }
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_lod_clamp,
             nir_metadata_control_flow, NULL);
    if (hw_txf_bounds) {
@@ -2534,8 +3058,13 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
     * generates txs for array textures).
     */
    NIR_PASS(progress, s, lower_buffer_format_groups, &options);
+   if (gen9 && robust_texel_fetch && !hw_txf_bounds) {
+      NIR_PASS(progress, s, agx_nir_opt_txf_bounds);
+   }
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_regular_texture,
             nir_metadata_none, (void *)&options);
+   if (options.fused_txf_oob)
+      NIR_PASS(_, s, nir_opt_dce);
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_tex_crawl,
             nir_metadata_control_flow, (void *)&options);
 
@@ -2619,16 +3148,45 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr,
    /* G18G: native eMRT tables carry software geometry outside the hardware
     * PBE. This path is selected by the epilog's explicit private-table ABI. */
    if (generation == 9 ||
+       generation == (10 | AGX_NIR_TEXTURE_IMAGE_SIDEBAND) ||
        generation == (10 | AGX_NIR_TEXTURE_GENERATION_G18G)) {
+      const enum agx_descriptor_generation desc_gen =
+         generation == 9 ? AGX_DESCRIPTOR_GENERATION_9
+                         : AGX_DESCRIPTOR_GENERATION_10;
+      const bool layered = nir_intrinsic_image_array(intr);
+      const enum pipe_format format = nir_intrinsic_format(intr);
+      const unsigned blocksize_B =
+         format != PIPE_FORMAT_NONE ? util_format_get_blocksize(format) : 1;
       nir_def *pbe = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
-      index_px = libagx_emrt_ms_index_gen9(b,
-         nir_iadd_imm(b, pbe, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE),
-         nir_iadd_imm(b, pbe, AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET - 32),
-         intr->src[1].ssa, nir_u2u32(b, intr->src[2].ssa),
-         nir_imm_int(b, util_format_get_blocksize(nir_intrinsic_format(intr))));
+      nir_def *coord = intr->src[1].ssa;
+      nir_def *width_ptr = storage_field_from_pbe(
+         b, pbe, desc_gen, AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET);
+      nir_def *ms_coord =
+         layered && format != PIPE_FORMAT_NONE
+            ? coord
+            : nir_vector_insert_imm(b, coord, nir_imm_int(b, 0), 2);
+      index_px = libagx_emrt_ms_index_gen9(
+         b, nir_iadd_imm(b, pbe, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE), width_ptr,
+         ms_coord, nir_u2u32(b, intr->src[2].ssa), nir_imm_int(b, blocksize_B));
+      if (layered && format == PIPE_FORMAT_NONE) {
+         nir_def *layer_stride_sa =
+            load_buffer_metadata(b, width_ptr, sizeof(uint32_t), 32);
+         index_px = nir_iadd(
+            b, index_px, nir_imul(b, nir_channel(b, coord, 2), layer_stride_sa));
+      }
+      /* lower_robustness() in this file replaces the last active coordinate
+       * component (y for non-layered 2D MS, z for layered 2D MS) with 0xFFF0
+       * when x/y/layer/sample is out of bounds. Map that sentinel to
+       * UINT32_MAX so coords_for_buffer_texture() lands outside the linear
+       * buffer PBE instead of aliasing an in-bounds texel. */
+      nir_def *oob =
+         nir_ieq_imm(b, nir_channel(b, coord, layered ? 2 : 1), 0xFFF0);
+      index_px = nir_bcsel(b, oob, nir_imm_int(b, UINT32_MAX), index_px);
    } else {
-      index_px = nir_u2u32(b, image_texel_address(b, intr, true, false, false, false,
-                                                     false));
+      /* Non-eMRT path: uses the AGX2 image_texel_address() encoding. */
+      index_px = nir_u2u32(
+         b, image_texel_address(b, intr, true, AGX_DESCRIPTOR_GENERATION_7,
+                                false, false));
    }
    nir_def *coord2d = coords_for_buffer_texture(b, index_px);
 

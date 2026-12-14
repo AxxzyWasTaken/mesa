@@ -1,7 +1,42 @@
 /* SPDX-License-Identifier: MIT */
 #include "agx_ppp_hal300_graphics_core.h"
+#include "agx_chip_caps.h"
 #include "agx_vdm_state_core.h"
 #include <string.h>
+
+static void
+agx_ppp_hal300_emit_records(
+   struct agx_ppp_hal300_graphics_core *out,
+   const uint32_t records[AGX_PPP_HAL300_GRAPHICS_RECORDS][7],
+   const uint8_t program_bytes[AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE])
+{
+   static const uint16_t offsets[AGX_PPP_HAL300_GRAPHICS_RECORDS] = {
+      0, 20, 48, 72, 92, 120, 140, 152, 160,
+   };
+   static const uint8_t lengths[AGX_PPP_HAL300_GRAPHICS_RECORDS] = {
+      20, 28, 24, 20, 28, 20, 12, 8, 12,
+   };
+   _Static_assert(160u + 12u == AGX_PPP_HAL300_GRAPHICS_BYTES,
+                  "HAL300 PPP graphics core byte total");
+
+   memcpy(out->offsets, offsets, sizeof(offsets));
+   memcpy(out->lengths, lengths, sizeof(lengths));
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+   for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i)
+      memcpy(out->bytes + offsets[i], records[i], lengths[i]);
+#else
+   for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
+      const unsigned off = offsets[i];
+      const unsigned len = lengths[i];
+      for (unsigned j = 0; j < len; ++j)
+         out->bytes[off + j] = records[i][j / 4] >> (8 * (j % 4));
+   }
+#endif
+   memcpy(out->bytes + offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
+             AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
+          program_bytes, AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
+}
 
 /* The j873 G18G packer, unchanged; chip is AGX_CHIP_G18G. */
 static bool
@@ -44,11 +79,14 @@ agx_ppp_hal300_graphics_core_pack_g18g(
           fields->varying_table >= (UINT64_C(1) << 48))
          return false;
    } else {
+      const unsigned max_user_words = agx_chip_max_uvs_user_words(chip);
+      const unsigned max_uvs_words = agx_chip_max_uvs_words(chip);
       if (fields->vertex_varying_components >
              ((fields->rasterizer_discard ||
-               !fields->fragment_varying_components) ? 124 : 8) ||
+               !fields->fragment_varying_components) ? max_user_words : 8) ||
           4 + fields->point_size_output + fields->layer_output +
-             fields->clip_distance_words + fields->vertex_varying_components > 128 ||
+             fields->clip_distance_words + fields->vertex_varying_components >
+             max_uvs_words ||
           fields->fragment_varying_components >
              fields->vertex_varying_components ||
           fields->needs_primitive_id)
@@ -206,7 +244,9 @@ agx_ppp_hal300_graphics_core_pack_g18g(
        face | fields->back_stencil_reference,
        fields->stencil_active ? fields->front_stencil : 0x0e000000,
        fields->stencil_active ? fields->back_stencil : 0x0e000000,
-       fields->occlusion_query_index << 17},
+       fields->occlusion_query_mode
+          ? (uint32_t)fields->occlusion_query_index << 17
+          : 0},
       /* On HAL300 (M5) the fragment pass type lives in bits 29..31 of this
        * secondary record's word1, and stays there unchanged across
        * render-state emission. They do not belong in the primary face record,
@@ -237,25 +277,11 @@ agx_ppp_hal300_graphics_core_pack_g18g(
                       (fields->primitive_msaa ? 0x8000 : 0)},
       {0x00000400, 0, 0},
    };
-   const uint8_t lengths[] = {20, 28, 24, 20, 28, 20, 12, 8, 12};
-   struct agx_ppp_hal300_graphics_core staged = {0};
-   unsigned offset = 0;
-   for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
-      staged.offsets[i] = offset;
-      staged.lengths[i] = lengths[i];
-      for (unsigned j = 0; j < lengths[i]; ++j)
-         staged.bytes[offset + j] = records[i][j / 4] >> (8 * (j % 4));
-      offset += lengths[i];
-   }
-
    /* Native fragment record uses the same full 48-bit Ioto pair as VDM
     * vertex state. The captured 01000000/00005c1c points to 0x10000170700.
     * Metal's cull mode and front-facing winding map to cull bits 0..1 and
     * winding bit 16 above. */
-   memcpy(staged.bytes + staged.offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
-             AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
-          program.bytes, AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
-   *out = staged;
+   agx_ppp_hal300_emit_records(out, records, program.bytes);
    return true;
 }
 
@@ -282,9 +308,15 @@ agx_ppp_hal300_graphics_core_pack(
        ((ti_spill_quads || ti_staging_quads) && !agx_chip_g17_m5(chip)))
       return false;
 
+   const unsigned max_user_words = agx_chip_max_uvs_user_words(chip);
+   const unsigned max_uvs_words = agx_chip_max_uvs_words(chip);
+
    if (fields->general_varyings) {
       /* HAL300's native VSStateConfig and VIT producer retain the shared
-       * all-f32 UVS/CF ABI: 128 total UVS words and 127 coefficients. */
+       * all-f32 UVS/CF ABI: up to max_user_words user words (124 API plus
+       * default Layer on M5), max_uvs_words total UVS words (including
+       * position, optional PointSize, packed layer/viewport, and up to 8 clip
+       * distances), and 127 coefficients. */
       const unsigned smooth = fields->varying_counts_32 & 0xff;
       const unsigned flat = (fields->varying_counts_32 >> 8) & 0xff;
       const unsigned linear = (fields->varying_counts_32 >> 16) & 0xff;
@@ -295,12 +327,12 @@ agx_ppp_hal300_graphics_core_pack(
              ? 0x10000 : 0) |
          (fields->fragment_reads_depth ? 0x200000 : 0) |
          ((UINT32_C(1) << fields->clip_distance_words) - 1);
-      if (fields->vertex_varying_components > 124 ||
+      if (fields->vertex_varying_components > max_user_words ||
           fields->fragment_varying_components >
              fields->vertex_varying_components ||
           fields->varying_counts_16 || (fields->varying_counts_32 >> 24) ||
           smooth + flat + linear != fields->vertex_varying_components ||
-          fields->uvs_words > 128 ||
+          fields->uvs_words > max_uvs_words ||
           fields->uvs_words != 4 + fields->vertex_varying_components +
              fields->point_size_output + fields->layer_output +
              fields->clip_distance_words ||
@@ -314,9 +346,10 @@ agx_ppp_hal300_graphics_core_pack(
    } else {
       if (fields->vertex_varying_components >
              ((fields->rasterizer_discard ||
-               !fields->fragment_varying_components) ? 124 : 8) ||
+               !fields->fragment_varying_components) ? max_user_words : 8) ||
           4 + fields->point_size_output + fields->layer_output +
-             fields->clip_distance_words + fields->vertex_varying_components > 128 ||
+             fields->clip_distance_words + fields->vertex_varying_components >
+             max_uvs_words ||
           fields->fragment_varying_components >
              fields->vertex_varying_components || fields->needs_primitive_id)
          return false;
@@ -432,8 +465,9 @@ agx_ppp_hal300_graphics_core_pack(
        (uint32_t)fields->varying_table, (uint32_t)ti_staging_quads, 0, 0, 0},
       {0x00000001, 0x000007aa, 0xe2e00000, 0xf0c00000,
        0x00023020, 0x0001ffff},
-      {0x0c280000, output_select, 0,
-       fields->viewport_count ? fields->viewport_count - 1 : 0, uvs_words},
+      /* The viewport payload carries the count. Leave this OUTPUT word
+       * zero, as in the single-viewport case. */
+      {0x0c280000, output_select, 0, 0, uvs_words},
       {0x020000e0, control,
        face | fields->front_stencil_reference,
        face | fields->back_stencil_reference,
@@ -466,21 +500,7 @@ agx_ppp_hal300_graphics_core_pack(
                       (fields->primitive_msaa ? 0x8000 : 0)},
       {0x00000400, 0, 0},
    };
-   const uint8_t lengths[] = {20, 28, 24, 20, 28, 20, 12, 8, 12};
-   struct agx_ppp_hal300_graphics_core staged = {0};
-   unsigned offset = 0;
-   for (unsigned i = 0; i < AGX_PPP_HAL300_GRAPHICS_RECORDS; ++i) {
-      staged.offsets[i] = offset;
-      staged.lengths[i] = lengths[i];
-      for (unsigned j = 0; j < lengths[i]; ++j)
-         staged.bytes[offset + j] = records[i][j / 4] >> (8 * (j % 4));
-      offset += lengths[i];
-   }
-
-   memcpy(staged.bytes + staged.offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
-             AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
-          program.bytes, AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
-   *out = staged;
+   agx_ppp_hal300_emit_records(out, records, program.bytes);
    return true;
 }
 
@@ -489,14 +509,22 @@ agx_ppp_hal300_graphics_core_patch_program(
    enum agx_chip chip, struct agx_ppp_hal300_graphics_core *core,
    uint64_t fragment_program)
 {
-   if (!core || !fragment_program)
+   if ((chip != AGX_CHIP_G18G && !agx_chip_g17_m5(chip)) || !core ||
+       !fragment_program)
+      return false;
+
+   const size_t min_len = AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET +
+                          AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE;
+   const size_t rec_off = core->offsets[AGX_PPP_HAL300_PROGRAM_RECORD];
+   const size_t rec_len = core->lengths[AGX_PPP_HAL300_PROGRAM_RECORD];
+   if (rec_len < min_len || rec_off > sizeof(core->bytes) ||
+       rec_len > sizeof(core->bytes) - rec_off)
       return false;
 
    /* The pair's template bits belong to the layout the core was packed with
     * (the fragment TI spill on the G17G family, the depth-write bit on G18G),
     * so keep the ones already in the record and replace only the address. */
-   uint8_t *pair_bytes = core->bytes +
-                         core->offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
+   uint8_t *pair_bytes = core->bytes + rec_off +
                          AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET;
    uint64_t old_program;
    uint32_t raw_template;
@@ -504,6 +532,7 @@ agx_ppp_hal300_graphics_core_patch_program(
    if (!agx_vdm_state_vertex_pipeline_pair_unpack(
           chip, pair_bytes, AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE,
           &old_program, &raw_template) ||
+       !old_program ||
        !agx_vdm_state_vertex_pipeline_pair_pack(chip, fragment_program,
                                                 raw_template, &program))
       return false;

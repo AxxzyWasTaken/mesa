@@ -20,6 +20,7 @@ extern const struct drm_driver_descriptor vc4_driver_descriptor;
 extern const struct drm_driver_descriptor panfrost_driver_descriptor;
 extern const struct drm_driver_descriptor panthor_driver_descriptor;
 extern const struct drm_driver_descriptor aurora_driver_descriptor;
+extern const struct drm_driver_descriptor aurora_agx_driver_descriptor;
 extern const struct drm_driver_descriptor asahi_driver_descriptor;
 extern const struct drm_driver_descriptor etnaviv_driver_descriptor;
 extern const struct drm_driver_descriptor rknpu_driver_descriptor;
@@ -29,5 +30,6 @@ extern const struct drm_driver_descriptor tegra_driver_descriptor;
 extern const struct drm_driver_descriptor lima_driver_descriptor;
 extern const struct drm_driver_descriptor zink_driver_descriptor;
 extern const struct drm_driver_descriptor kmsro_driver_descriptor;
+extern const struct drm_driver_descriptor qaic_driver_descriptor;
 
 #endif /* _DRM_HELPER_PUBLIC_H */

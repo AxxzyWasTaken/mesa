@@ -33,6 +33,8 @@ libasahi_lib_files = files(
   'agx_border.c',
   'agx_chip.c',
   'agx_device.c',
+  'agx_device_aurora.c',
+  'agx_device_aurora.h',
   'agx_bytes.h',
   'agx_linker.c',
   'agx_bg_eot.c',
@@ -67,6 +69,8 @@ libasahi_lib_files = files(
   'agx_ppp_w_clamp_cull2_core.h',
   'agx_pbe_agx3_core.c',
   'agx_pbe_agx3_core.h',
+  'agx_native_descriptor.c',
+  'agx_native_descriptor.h',
   'agx_scs_layout.c',
   'agx_scs_layout.h',
   'agx_scratch.c',
@@ -182,7 +186,7 @@ libasahi_lib = static_library(
   'asahi_lib',
   [libasahi_lib_files, libagx_shaders, agx_pack, sha1_h],
   include_directories : libasahi_lib_includes,
-  c_args : [
+  c_args : [borealis_lto_args,
     no_override_init_args,
     '-Wno-c2x-extensions',
   ],
@@ -491,8 +495,14 @@ if with_tests
     executable(
       'asahi-g17p-mrt-mixed',
       files('tests/test-agx-g17p-mrt-mixed.c'),
-      include_directories : [inc_include, inc_src, inc_asahi],
-      dependencies : [idep_nir, idep_mesautil],
+      include_directories : [
+        inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+        include_directories('../libagx'),
+      ],
+      dependencies : [
+        idep_nir, idep_mesautil, idep_agx_opcodes_h, idep_libagx_shaders_h,
+        idep_agx_pack,
+      ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
     ),
     suite : ['asahi'],
@@ -758,6 +768,22 @@ if with_tests
   )
 
   test(
+    'asahi-lib-native-descriptor',
+    executable(
+      'asahi-lib-native-descriptor',
+      files(
+        'agx_native_descriptor.c',
+        'agx_pbe_agx3_core.c',
+        'tests/test-agx-native-descriptor.c',
+      ),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_agx_pack, idep_mesautil],
+      c_args : [c_msvc_compat_args, no_override_init_args],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
     'asahi-ppp-hal300-graphics-core',
     executable(
       'asahi-ppp-hal300-graphics-core',
@@ -904,4 +930,15 @@ if with_tests
     ['tests/test-scs-layout.c', 'agx_scs_layout.c'],
     c_args: ['-UNDEBUG'],
     include_directories: include_directories('.')), suite: ['asahi'])
+  test('agx_aurora_submit', executable('agx_aurora_submit',
+    'tests/test-aurora-submit.c',
+    c_args: ['-UNDEBUG'],
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_agx_pack, idep_mesautil, dep_libdrm, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout]), suite: ['asahi'])
 endif

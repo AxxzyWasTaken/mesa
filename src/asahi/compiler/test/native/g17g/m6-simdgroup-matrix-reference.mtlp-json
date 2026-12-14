@@ -1,0 +1,1 @@
+{"pipelines":{"compute_pipelines":[{"compute_function":"m6_sgm_half"},{"compute_function":"m6_sgm_float"},{"compute_function":"m6_sgm_half_f32acc"},{"compute_function":"m6_sgm_half_single"},{"compute_function":"m6_sgm_half_noload"},{"compute_function":"m6_sgm_half_chain"},{"compute_function":"m6_sgm_half_mul"},{"compute_function":"m6_sgm_bfloat"}]}}

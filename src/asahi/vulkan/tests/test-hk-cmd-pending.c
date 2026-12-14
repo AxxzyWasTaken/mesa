@@ -8,6 +8,7 @@
 #include "hk_device.h"
 #include "hk_queue.h"
 #include "asahi/lib/agx_bo.h"
+#include "asahi/lib/agx_device_aurora.h"
 #include "util/u_atomic.h"
 
 #undef NDEBUG
@@ -212,6 +213,9 @@ test_vm_status_mirror_fast_reap(void)
 
       int32_t vm_ok = 0;
       dev.vm_status_mirror.word = &vm_ok;
+      struct drm_aurora_vm_status_page status = {.deferred_ok = 1};
+      struct agx_aurora_v2_state aurora = {.vm_status = &status};
+      dev.dev.aurora_v2 = &aurora;
       dev.cmd_syncobjs[0] = 0xdead;
       dev.cmd_syncobj_count = 1;
 
@@ -280,9 +284,9 @@ test_vm_status_mirror_fast_reap(void)
       simple_mtx_destroy(&dev.dev.bo_map_lock);
    }
 
-   /* Case 3: non-zero vm_status_mirror, lost device, or multi-chunk submit
-    * must all fall back to per-syncobj polling (never fast-reap on fd == -1). */
-   for (unsigned mode = 0; mode < 3; ++mode) {
+   /* A VM error, device loss, multiple chunks, async submission or Aurora
+    * cancellation each require polling. An invalid fd cannot prove success. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
       struct hk_device dev;
       struct hk_queue queue;
       init_test_device(&dev, AGX_CHIP_G17S);
@@ -293,6 +297,13 @@ test_vm_status_mirror_fast_reap(void)
       dev.vm_status_mirror.word = &vm_word;
       if (mode == 1)
          p_atomic_set(&dev.vk._lost.lost, 1);
+      if (mode == 3)
+         queue.drm.async_submit = true;
+
+      struct drm_aurora_vm_status_page status = {0};
+      struct agx_aurora_v2_state aurora = {.vm_status = &status};
+      if (mode == 4)
+         dev.dev.aurora_v2 = &aurora;
 
       const unsigned chunks = (mode == 2) ? 2 : 1;
       for (unsigned i = 0; i < chunks; ++i)
@@ -320,6 +331,64 @@ test_vm_status_mirror_fast_reap(void)
       hk_cmd_pending_finish(&dev);
       assert(p_atomic_read(&extra.refcnt) == 2);
       assert(extra.flags & AGX_BO_NO_CACHE);
+      simple_mtx_destroy(&dev.cmd_pending_lock);
+      simple_mtx_destroy(&dev.dev.bo_map_lock);
+   }
+
+   /* Case 4: submit-path reap skips drmSyncobjQuery when signalled_value
+    * already covers oldest->point, reaping oldest while leaving newer entries
+    * queued and keeping cached_valid false. */
+   {
+      struct hk_device dev;
+      struct hk_queue queue;
+      init_test_device(&dev, AGX_CHIP_G17S);
+      memset(&queue, 0, sizeof(queue));
+      list_inithead(&queue.cmd_pending);
+
+      int32_t vm_ok = 0;
+      dev.vm_status_mirror.word = &vm_ok;
+      dev.cmd_syncobjs[0] = 0x1111;
+      dev.cmd_syncobjs[1] = 0x2222;
+      dev.cmd_syncobj_count = 2;
+
+      struct agx_bo extra1 = { .refcnt = 2 };
+      struct agx_bo extra2 = { .refcnt = 2 };
+      struct agx_bo *extras1[1] = { &extra1 };
+      struct agx_bo *extras2[1] = { &extra2 };
+      struct hk_cmd_pending *p1 = NULL, *p2 = NULL;
+
+      assert(hk_cmd_pending_begin(&dev, 1, extras1, 1, &queue, NULL, NULL,
+                                  true, &p1) == VK_SUCCESS);
+      assert(hk_cmd_pending_signal(p1) == 0x2222);
+      queue.drm.timeline_value = 5;
+      hk_cmd_pending_end(&dev, p1, &queue, VK_SUCCESS);
+
+      assert(hk_cmd_pending_begin(&dev, 1, extras2, 1, &queue, NULL, NULL,
+                                  true, &p2) == VK_SUCCESS);
+      assert(hk_cmd_pending_signal(p2) == 0x1111);
+      queue.drm.timeline_value = 10;
+      hk_cmd_pending_end(&dev, p2, &queue, VK_SUCCESS);
+
+      hk_queue_note_signalled(&queue, 5);
+      bool cached_valid = false;
+      uint64_t cached_done = 0;
+      hk_cmd_pending_reap_cached(&dev, &queue, &cached_valid, &cached_done);
+
+      assert(!cached_valid);
+      assert(p_atomic_read(&extra1.refcnt) == 2);
+      assert(p_atomic_read(&extra2.refcnt) == 3);
+      assert(dev.cmd_syncobj_count == 1 && dev.cmd_syncobjs[0] == 0x2222);
+      assert(list_is_singular(&queue.cmd_pending));
+
+      hk_queue_note_signalled(&queue, 10);
+      hk_cmd_pending_reap_cached(&dev, &queue, &cached_valid, &cached_done);
+      assert(list_is_empty(&queue.cmd_pending));
+      assert(p_atomic_read(&dev.cmd_pending_active) == 0);
+      assert(p_atomic_read(&extra2.refcnt) == 2);
+      assert(dev.cmd_syncobj_count == 2);
+
+      dev.cmd_syncobj_count = 0;
+      hk_cmd_pending_finish(&dev);
       simple_mtx_destroy(&dev.cmd_pending_lock);
       simple_mtx_destroy(&dev.dev.bo_map_lock);
    }

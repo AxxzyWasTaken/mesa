@@ -47,6 +47,20 @@ hk_partial_mrt_classify_clear_value(enum pipe_format fmt,
 }
 
 /*
+ * On AGX3C a single-sample MRT punch-through draw without depth writes
+ * can lose earlier colours where the fragment shader discards. Keep those
+ * draws ordered even if every attachment has a colour export. The export
+ * mask describes attachments, not which samples survive the discard.
+ */
+static inline bool
+hk_mrt_needs_ordered_punch_through(enum agx_chip chip, unsigned samples,
+                                   unsigned color_count, bool depth_write)
+{
+   return agx_chip_g17_m5(chip) && samples == 1 && color_count > 1 &&
+          !depth_write;
+}
+
+/*
  * Select the effective hardware pass type (AGX_PASS_TYPE_*) for a graphics
  * draw and advance the render stream's pending opaque colour-attachment write
  * mask (`*opaque_color_written`).
@@ -74,7 +88,7 @@ hk_partial_mrt_hsr_select_pass_type(uint8_t linked_pass_type,
                                     bool tag_write_disable,
                                     bool rasterizer_discard,
                                     bool force_translucent,
-                                    bool promote_pt_for_full_quads,
+                                    bool order_punch_through,
                                     uint8_t color_written,
                                     uint8_t preserved_color_mask,
                                     uint8_t *opaque_color_written)
@@ -99,7 +113,7 @@ hk_partial_mrt_hsr_select_pass_type(uint8_t linked_pass_type,
          pass_type = AGX_PASS_TYPE_PUNCH_THROUGH;
    }
 
-   if (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH && promote_pt_for_full_quads)
+   if (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH && order_punch_through)
       pass_type = AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
 
    if (tag_write_disable)

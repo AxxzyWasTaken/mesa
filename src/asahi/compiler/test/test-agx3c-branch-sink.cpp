@@ -331,53 +331,60 @@ TEST(Agx3cBranchSink, EndToEndParticleShapePreservesIfAndSinksLoad)
 
 TEST(Agx3cBranchSink, JmpNoneWeightsSfuWithoutJumpingCheapBoundsChecks)
 {
-   void *mem_ctx = ralloc_context(NULL);
-   struct agx_shader_key key = agx3c_key();
-
-   auto count_jmps = [&](bool include_rsqrt, unsigned loads, unsigned alus) {
-      agx_builder *b = agx_test_builder(mem_ctx);
-      b->shader->key = &key;
-      agx_block *b0 = agx_start_block(b->shader);
-      agx_block *b1 = agx_test_block(b->shader);
-      agx_block *b2 = agx_test_block(b->shader);
-
-      b->cursor = agx_after_block(b0);
-      agx_if_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_LT, false, b2);
-
-      b->cursor = agx_after_block(b1);
-      for (unsigned i = 0; i < loads; ++i) {
-         agx_device_load_to(b, agx_register(2 * i, AGX_SIZE_32),
-                            agx_uniform(0, AGX_SIZE_64),
-                            agx_register(16, AGX_SIZE_32), AGX_FORMAT_I32, 0x3,
-                            1, false);
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d);
+      void *mem_ctx = ralloc_context(NULL);
+      struct agx_shader_key key = agx3c_key();
+      if (emit_agx3d) {
+         key.dev.chip = AGX_CHIP_G17G;
+         key.dev.emit_agx3d = true;
       }
-      if (include_rsqrt)
-         agx_rsqrt_to(b, agx_register(8, AGX_SIZE_32),
-                      agx_register(0, AGX_SIZE_32));
-      for (unsigned i = 0; i < alus; ++i)
-         agx_fadd_to(b, agx_register(10, AGX_SIZE_32),
-                     agx_register(10, AGX_SIZE_32),
-                     agx_register(8, AGX_SIZE_32));
 
-      b->cursor = agx_after_block(b2);
-      agx_pop_exec(b, 1);
+      auto count_jmps = [&](bool include_rsqrt, unsigned loads, unsigned alus) {
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->key = &key;
+         agx_block *b0 = agx_start_block(b->shader);
+         agx_block *b1 = agx_test_block(b->shader);
+         agx_block *b2 = agx_test_block(b->shader);
 
-      agx_opt_jmp_none(b->shader);
+         b->cursor = agx_after_block(b0);
+         agx_if_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_LT, false, b2);
 
-      unsigned jmps = 0;
-      agx_foreach_instr_global(b->shader, I) {
-         if (I->op == AGX_OPCODE_JMP_EXEC_NONE)
-            jmps++;
-      }
-      return jmps;
-   };
+         b->cursor = agx_after_block(b1);
+         for (unsigned i = 0; i < loads; ++i) {
+            agx_device_load_to(b, agx_register(2 * i, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64),
+                               agx_register(16, AGX_SIZE_32), AGX_FORMAT_I32,
+                               0x3, 1, false);
+         }
+         if (include_rsqrt)
+            agx_rsqrt_to(b, agx_register(8, AGX_SIZE_32),
+                         agx_register(0, AGX_SIZE_32));
+         for (unsigned i = 0; i < alus; ++i)
+            agx_fadd_to(b, agx_register(10, AGX_SIZE_32),
+                        agx_register(10, AGX_SIZE_32),
+                        agx_register(8, AGX_SIZE_32));
 
-   /* Particle collision body (1 load + rsqrt + 14 ALU = 40 >= 38) skips. */
-   EXPECT_EQ(count_jmps(true, 1, 14), 1u);
-   /* Cheap bounds check (2 loads + 5 ALU = 25 < 38) does not insert a jump. */
-   EXPECT_EQ(count_jmps(false, 2, 5), 0u);
+         b->cursor = agx_after_block(b2);
+         agx_pop_exec(b, 1);
 
-   ralloc_free(mem_ctx);
+         agx_opt_jmp_none(b->shader);
+
+         unsigned jmps = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_JMP_EXEC_NONE)
+               jmps++;
+         }
+         return jmps;
+      };
+
+      /* Particle collision body (1 load + rsqrt + 14 ALU = 40 >= 38) skips. */
+      EXPECT_EQ(count_jmps(true, 1, 14), 1u);
+      /* Cheap bounds check (2 loads + 5 ALU = 25 < 38) does not insert a jump. */
+      EXPECT_EQ(count_jmps(false, 2, 5), 0u);
+
+      ralloc_free(mem_ctx);
+   }
 }
 
 TEST(Agx3cBranchSink, Agx3bEndToEndParticleShapePreservesIfAndSinksLoad)
@@ -573,6 +580,130 @@ TEST(Agx3cBranchSink, GalliumPreprocessPreservesAgx3bAndFlattensAgx2)
    agx_preprocess_nir_m5(m5_d3d);
    EXPECT_TRUE(has_op(m5_d3d, nir_op_f2i32_sat));
    ralloc_free(m5_d3d);
+}
+
+/* nir_dominance_lca() skips unreachable blocks. When a load has an unreachable
+ * use outside the candidate branch alongside a reachable use inside an if,
+ * sinking the load into the if breaks SSA dominance for the unreachable use. */
+TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachableSiblingUse)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-unreachable-sibling-use");
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+   nir_def *val =
+      make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                       (gl_access_qualifier)ACCESS_CAN_REORDER);
+
+   /* First if contains an unreachable merge block that consumes `val`. */
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   {
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 1));
+      nir_jump(&b, nir_jump_return);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+
+      /* Unreachable block preceding the second if in CF order. */
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* Second if holds the only reachable use of `val`. */
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   {
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before sink unreachable sibling use");
+   EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+   nir_validate_shader(b.shader, "after sink unreachable sibling use");
+   EXPECT_FALSE(instr_inside_if(nir_def_instr(val)));
+   ralloc_free(b.shader);
+}
+
+/* A merge phi whose unreachable predecessor edge reads `val` must not be
+ * ignored by nir_dominance_lca(), otherwise sinking `val` into a later
+ * reachable branch moves the def after the phi and fails NIR validation. */
+TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachablePhiEdgeUse)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-unreachable-phi-edge");
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+   nir_def *val =
+      make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                       (gl_access_qualifier)ACCESS_CAN_REORDER);
+
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   {
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 1));
+      nir_jump(&b, nir_jump_return);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+      /* Unreachable fallthrough block feeding the merge phi below. */
+   }
+   nir_push_else(&b, NULL);
+   {
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *merged = nir_if_phi(&b, val, tid);
+   make_store_global(&b, merged, nir_iadd(&b, out_base, off), 4);
+
+   /* Second if holds the only reachable use of `val`. */
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   {
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before sink unreachable phi edge");
+   EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+   nir_validate_shader(b.shader, "after sink unreachable phi edge");
+   EXPECT_FALSE(instr_inside_if(nir_def_instr(val)));
+   ralloc_free(b.shader);
+}
+
+/* An unreachable fallthrough block after an if/else whose arms both return
+ * must also prevent sinking `val` into the reachable branch. */
+TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachablePostIfUse)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-unreachable-post-if-use");
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+   nir_def *val =
+      make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                       (gl_access_qualifier)ACCESS_CAN_REORDER);
+
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   {
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+      nir_jump(&b, nir_jump_return);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_jump(&b, nir_jump_return);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* Unreachable fallthrough block after both arms return. */
+   make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+
+   nir_validate_shader(b.shader, "before sink unreachable post-if use");
+   EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+   nir_validate_shader(b.shader, "after sink unreachable post-if use");
+   EXPECT_FALSE(instr_inside_if(nir_def_instr(val)));
+   ralloc_free(b.shader);
 }
 
 } /* namespace */

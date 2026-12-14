@@ -38,6 +38,7 @@ void vk_shader_module_init(struct vk_device *device,
    vk_object_base_init(device, &module->base, VK_OBJECT_TYPE_SHADER_MODULE);
 
    module->nir = NULL;
+   module->spirv_fs_discard = 0;
 
    module->size = create_info->codeSize;
    memcpy(module->data, create_info->pCode, module->size);

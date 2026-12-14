@@ -24,14 +24,18 @@
  * native bytes by test-hk-native-descriptor.c.
  *
  * Every format here has a tilebuffer footprint of at most 8 bytes per
- * sample, and none has a different store class (R11G11B10 and RGB9E5 are
- * stored as R32_UINT words). At 1x, with at most seven other render targets
- * of at most 16 bytes, a G17P tilebuffer (120 bytes per sample) never spills
- * one of these; test-tilebuffer.cpp checks both properties at 1x. At 2x/4x
- * MSAA, wide MRT framebuffers (such as 5x RGBA16F at 4x) can exceed the
- * tilebuffer byte budget and spill, so Gallium pre-decompresses spilling
- * private targets via agx_decompress() in agx_set_framebuffer_state() rather
- * than relying on AGX2-only in-place decompression.
+ * sample. R11G11B10_FLOAT is included for Gallium GL (stored through its own
+ * R11G11B10 PBE class on both Gen9 and Gen10, matching M5 and Borealis's
+ * own-class EOT path; OpenGL does not require NaN preservation in
+ * R11F_G11F_B10F, while Borealis Vulkan keeps its separate
+ * hk_g17p_compression_color_format() policy). RGB9E5 stays excluded. At 1x,
+ * with at most seven other render targets of at most 16 bytes, a G17P
+ * tilebuffer (120 bytes per sample) never spills one of these;
+ * test-tilebuffer.cpp checks both properties at 1x. At 2x/4x MSAA, wide MRT
+ * framebuffers (such as 5x RGBA16F at 4x) can exceed the tilebuffer byte
+ * budget and spill, so Gallium pre-decompresses spilling private targets via
+ * agx_decompress() in agx_set_framebuffer_state() rather than relying on
+ * AGX2-only in-place decompression.
  */
 static inline bool
 agx_g17p_compression_color_format(enum pipe_format format)
@@ -74,6 +78,7 @@ agx_g17p_compression_color_format(enum pipe_format format)
    case PIPE_FORMAT_B10G10R10A2_UNORM:
    case PIPE_FORMAT_R10G10B10X2_UNORM:
    case PIPE_FORMAT_B10G10R10X2_UNORM:
+   case PIPE_FORMAT_R11G11B10_FLOAT:
    case PIPE_FORMAT_R16G16_UNORM:
    case PIPE_FORMAT_R16G16_SNORM:
    case PIPE_FORMAT_R16G16_UINT:
@@ -126,16 +131,16 @@ agx_g17p_compression_color_format_16b(enum pipe_format format)
 }
 
 /* Whether a chip enables compressed 2D Interchange
- * (DRM_FORMAT_MOD_APPLE_INTERCHANGE), sharing AGX_CAP_GEN9_2D_COMPRESSION
- * with Gallium depth compression and Borealis interchange so they cannot drift
- * apart (private Gen9 colour compression is gated separately by
- * agx_chip_gen9_color_compression() for G16G and G17P). Which modifiers the
- * display accepts comes from the display's own modifier list.
+ * (DRM_FORMAT_MOD_APPLE_INTERCHANGE) via AGX_CAP_GEN9_INTERCHANGE, shared
+ * between Gallium and Borealis so they cannot drift apart (private Gen9 colour
+ * compression is gated separately by agx_chip_gen9_color_compression(), and
+ * Gen9 2D depth compression by AGX_CAP_GEN9_2D_COMPRESSION). Which modifiers
+ * the display accepts comes from the display's own modifier list.
  */
 static inline bool
 agx_chip_supports_interchange(enum agx_chip chip)
 {
-   return agx_chip_has_cap(chip, AGX_CAP_GEN9_2D_COMPRESSION);
+   return agx_chip_has_cap(chip, AGX_CAP_GEN9_INTERCHANGE);
 }
 
 /* The plain 32-bit 8-bit and 10-bit RGB/RGBA formats an Interchange image

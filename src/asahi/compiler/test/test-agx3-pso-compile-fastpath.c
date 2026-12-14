@@ -580,9 +580,10 @@ test_post_lower_m5_compute_shuffle_xor(void)
    return true;
 }
 
-/* Verify that G18G quad ops and clustered reductions are lowered by the first
- * preprocess (leaving native 1x32 ballot/read_invocation) and pass
- * agx_preprocess_nir_post_lower() without asserting. */
+/* Verify that G18G keeps native quad ops and quad (cluster_size == 4)
+ * reductions while lowering non-quad clustered reductions (cluster_size == 8)
+ * during the first preprocess, and passes agx_preprocess_nir_post_lower()
+ * without asserting. */
 static bool
 test_post_lower_g18g_quad_clustered(void)
 {
@@ -595,15 +596,18 @@ test_post_lower_g18g_quad_clustered(void)
    nir_def *lane_addr = nir_iadd(&b, addr, nir_u2u64(&b, nir_imul_imm(&b, lid, 4)));
    nir_def *val = nir_load_global(&b, 1, 32, lane_addr);
    nir_def *q = nir_quad_swap_horizontal(&b, val);
-   nir_def *c = nir_reduce(&b, q, .reduction_op = nir_op_iadd,
-                           .cluster_size = 4);
-   nir_store_global(&b, c, lane_addr);
+   nir_def *c4 = nir_reduce(&b, q, .reduction_op = nir_op_iadd,
+                            .cluster_size = 4);
+   nir_def *c8 = nir_reduce(&b, c4, .reduction_op = nir_op_iadd,
+                            .cluster_size = 8);
+   nir_store_global(&b, c8, lane_addr);
 
    agx_preprocess_nir_g18g(b.shader);
    agx_preprocess_nir_post_lower(b.shader, AGX_CHIP_G18G);
 
    bool saw_quad = false;
-   bool saw_clustered = false;
+   bool saw_quad_reduce = false;
+   bool saw_cluster8 = false;
    nir_foreach_function_impl(impl, b.shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -612,18 +616,124 @@ test_post_lower_g18g_quad_clustered(void)
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_quad_swap_horizontal)
                saw_quad = true;
-            if (intr->intrinsic == nir_intrinsic_reduce &&
-                nir_intrinsic_cluster_size(intr) == 4)
-               saw_clustered = true;
+            if (intr->intrinsic == nir_intrinsic_reduce) {
+               unsigned cluster = nir_intrinsic_cluster_size(intr);
+               if (cluster == 4)
+                  saw_quad_reduce = true;
+               else if (cluster == 8)
+                  saw_cluster8 = true;
+            }
          }
       }
    }
    ralloc_free(b.shader);
-   if (saw_quad || saw_clustered) {
+   if (!saw_quad || !saw_quad_reduce || saw_cluster8) {
       fprintf(stderr,
-              "FAIL: g18g post_lower saw_quad=%d saw_clustered=%d\n",
-              saw_quad, saw_clustered);
+              "FAIL: g18g post_lower saw_quad=%d saw_quad_reduce=%d saw_cluster8=%d\n",
+              saw_quad, saw_quad_reduce, saw_cluster8);
       return false;
+   }
+   return true;
+}
+
+/* Verify that all native G18G quad clustered reductions (cluster_size == 4)
+ * compile end-to-end to AGX3D binaries emitting native qRed* instructions
+ * (word0&0x003f==0x002b, word1&0x0800==0x0800, word2&0x0007 in {6,7}), while
+ * DenormFlushToZero(32) lowers fadd/fmul and DenormPreserve(32) lowers
+ * fmin/fmax. */
+static bool
+binary_contains_agx3d_qred(const struct agx_shader_part *part)
+{
+   const uint8_t *p = (const uint8_t *)part->binary;
+   if (!p || part->info.binary_size < 6)
+      return false;
+   for (size_t i = 0; i + 6 <= part->info.binary_size; i += 2) {
+      uint16_t w0 = (uint16_t)p[i] | ((uint16_t)p[i + 1] << 8);
+      uint16_t w1 = (uint16_t)p[i + 2] | ((uint16_t)p[i + 3] << 8);
+      uint16_t w2 = (uint16_t)p[i + 4] | ((uint16_t)p[i + 5] << 8);
+      if ((w0 & 0x003f) == 0x002b && (w1 & 0x0800) == 0x0800 &&
+          ((w2 & 0x0007) == 6 || (w2 & 0x0007) == 7))
+         return true;
+   }
+   return false;
+}
+
+static bool
+test_g18g_native_quad_reduce_compile(void)
+{
+   static const struct {
+      const char *name;
+      nir_op op;
+      unsigned bits;
+      unsigned fp_mode;
+      bool expect_qred;
+   } cases[] = {
+      {"iadd32", nir_op_iadd, 32, 0, true},
+      {"imin32", nir_op_imin, 32, 0, true},
+      {"imax32", nir_op_imax, 32, 0, true},
+      {"umin32", nir_op_umin, 32, 0, true},
+      {"umax32", nir_op_umax, 32, 0, true},
+      {"iand32", nir_op_iand, 32, 0, true},
+      {"ior32", nir_op_ior, 32, 0, true},
+      {"ixor32", nir_op_ixor, 32, 0, true},
+      {"fadd32", nir_op_fadd, 32, 0, true},
+      {"fmul32", nir_op_fmul, 32, 0, true},
+      {"fmin32", nir_op_fmin, 32, 0, true},
+      {"fmax32", nir_op_fmax, 32, 0, true},
+      {"fmin32_ftz", nir_op_fmin, 32, FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32, true},
+      {"fmax32_ftz", nir_op_fmax, 32, FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32, true},
+      {"fadd32_ftz", nir_op_fadd, 32, FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32, false},
+      {"fmul32_ftz", nir_op_fmul, 32, FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32, false},
+      {"fmin32_pres", nir_op_fmin, 32, FLOAT_CONTROLS_DENORM_PRESERVE_FP32, false},
+      {"fmax32_pres", nir_op_fmax, 32, FLOAT_CONTROLS_DENORM_PRESERVE_FP32, false},
+      {"fadd16", nir_op_fadd, 16, 0, true},
+      {"fmul16", nir_op_fmul, 16, 0, true},
+      {"iadd16", nir_op_iadd, 16, 0, true},
+      {"imin16", nir_op_imin, 16, 0, true},
+      {"imax16", nir_op_imax, 16, 0, true},
+      {"umin16", nir_op_umin, 16, 0, true},
+      {"umax16", nir_op_umax, 16, 0, true},
+      {"iand16", nir_op_iand, 16, 0, true},
+      {"ior16", nir_op_ior, 16, 0, true},
+      {"ixor16", nir_op_ixor, 16, 0, true},
+   };
+
+   struct agx_shader_key key = {
+      .dev.chip = AGX_CHIP_G18G,
+      .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+      .dev.emit_agx3d = true,
+      .reserved_preamble = 8,
+      .no_preamble = true,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", cases[i].name);
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.float_controls_execution_mode = cases[i].fp_mode;
+      nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *off = nir_u2u64(&b, nir_imul_imm(&b, lid, cases[i].bits / 8));
+      nir_def *v = nir_load_global(&b, 1, cases[i].bits, nir_iadd(&b, in, off));
+      nir_def *r = nir_reduce(&b, v, .reduction_op = cases[i].op,
+                              .cluster_size = 4);
+      nir_store_global(&b, r, nir_iadd(&b, out, off));
+      agx_preprocess_nir_g18g(b.shader);
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      bool has_qred = ok && binary_contains_agx3d_qred(&part);
+      free(part.binary);
+      ralloc_free(b.shader);
+      if (!ok || has_qred != cases[i].expect_qred) {
+         fprintf(stderr,
+                 "FAIL g18g quad reduce %s: compiled=%d has_qred=%d expect=%d\n",
+                 cases[i].name, ok, has_qred, cases[i].expect_qred);
+         return false;
+      }
    }
    return true;
 }
@@ -1228,6 +1338,89 @@ test_preoptimized_epilog_frag_coord(void)
    return lowered && !raw;
 }
 
+static bool
+test_g18g_inline_blend_protocol(bool blended)
+{
+   nir_shader *src = build_test_fs_main(false);
+
+   struct agx_shader_key g18_key = {0};
+   g18_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   g18_key.dev.chip = AGX_CHIP_G18G;
+   g18_key.dev.emit_agx3d = true;
+   g18_key.no_preamble = true;
+   g18_key.fs.nr_samples = 1;
+   g18_key.reserved_preamble = 8;
+
+   nir_shader *ref_nir = nir_shader_clone(NULL, src);
+   nir_shader *ref_epilog = build_test_epilog(blended);
+   inline_and_resolve(ref_nir, ref_epilog);
+   ralloc_free(ref_epilog);
+
+   struct agx_shader_part ref_part = {0};
+   bool ok = agx_compile_shader_nir(ref_nir, &g18_key, &ref_part);
+   ralloc_free(ref_nir);
+
+   struct blob mono_blob;
+   blob_init(&mono_blob);
+   struct agx_shader_key standalone_key = g18_key;
+   standalone_key.no_stop = true;
+   struct agx_shader_part standalone_part = {0};
+   ok &= agx_compile_shader_nir_capture(src, &standalone_key, &standalone_part,
+                                        &mono_blob);
+   ralloc_free(src);
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, mono_blob.data, mono_blob.size);
+   nir_shader *fast_nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   ok &= fast_nir != NULL && !reader.overrun;
+
+   struct agx_shader_part fast_part = {0};
+   if (ok) {
+      nir_shader *fast_epilog = build_test_epilog(blended);
+      agx_prepare_preoptimized_epilog_nir(fast_epilog, &g18_key);
+      inline_and_resolve(fast_nir, fast_epilog);
+      ralloc_free(fast_epilog);
+      ok &= agx_compile_shader_nir_preoptimized(fast_nir, &g18_key, &fast_part,
+                                                blended, false);
+      ok &= ref_part.info.binary_size > 0 &&
+            ref_part.info.binary_size == fast_part.info.binary_size &&
+            memcmp(ref_part.binary, fast_part.binary,
+                   ref_part.info.binary_size) == 0;
+   }
+
+   /* Verify the G18G monolithic pixel protocol bytes that
+    * hk_g17p_mono_part_refusal() checks: pixwait512 gate at entry_offset and
+    * final pixrel(..., last=true, wait=0) directly before 2-byte AGX3D END. */
+   if (ok) {
+      static const uint8_t gate_c[6] = {0x07, 0x30, 0x00, 0x05, 0x00, 0x00};
+      const uint8_t *code =
+         (const uint8_t *)fast_part.binary + fast_part.info.main_offset;
+      const size_t n = fast_part.info.main_size;
+      const uint32_t off = fast_part.info.agx3_colour_link.entry_offset;
+      ok &= fast_part.info.agx3_colour_link.entry_emitted &&
+            !fast_part.info.agx3_colour_link.rt_query_write_acquired &&
+            fast_part.info.agx3_colour_link.colour_classes == 1u &&
+            (off & 1u) == 0 && off <= n && n - off >= sizeof(gate_c) &&
+            memcmp(code + off, gate_c, sizeof(gate_c)) == 0;
+      ok &= n >= 8 && code[n - 2] == 0x08 && code[n - 1] == 0x04 &&
+            (code[n - 8] & 0x07) == 0x07 && (code[n - 7] & 0x10) != 0 &&
+            code[n - 6] == 0x00 && code[n - 5] == 0x04 &&
+            code[n - 4] == 0x00 && code[n - 3] == 0x00;
+   }
+
+   if (!ok) {
+      fprintf(stderr, "g18g_inline_blend_protocol(blended=%d) failed\n",
+              blended);
+   }
+
+   blob_finish(&mono_blob);
+   free(ref_part.binary);
+   free(standalone_part.binary);
+   free(fast_part.binary);
+   ralloc_free(fast_nir);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1236,6 +1429,7 @@ main(void)
    ok &= test_post_lower_native_ballot();
    ok &= test_post_lower_m5_compute_shuffle_xor();
    ok &= test_post_lower_g18g_quad_clustered();
+   ok &= test_g18g_native_quad_reduce_compile();
 #ifndef NDEBUG
    ok &= test_subgroup_predicate_matches_lowering();
 #endif
@@ -1253,6 +1447,8 @@ main(void)
    ok &= test_preoptimized_fs_inline_loop_invariant_reassoc(true, true);
    ok &= test_postopt_fs_inline_equivalence();
    ok &= test_fp_math_ctrl_fast_paths();
+   ok &= test_g18g_inline_blend_protocol(false);
+   ok &= test_g18g_inline_blend_protocol(true);
    if (!ok)
       return 1;
    if (!test_preoptimized_epilog_frag_coord())

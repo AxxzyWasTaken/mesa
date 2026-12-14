@@ -7,10 +7,24 @@
 
 #include "agx3_binder.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
 #define NELEM(a) (sizeof(a) / sizeof((a)[0]))
+
+static bool
+ranges_overlap(const void *a, size_t a_len, const void *b, size_t b_len)
+{
+   if (a == NULL || b == NULL || a_len == 0 || b_len == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   if (a_start <= b_start)
+      return (b_start - a_start) < a_len;
+   return (a_start - b_start) < b_len;
+}
 
 /*
  * Per-mnemonic canonical baselines, taken verbatim from the decoded bare
@@ -113,8 +127,14 @@ is_b(enum agx_isa_encoding e)
 bool
 agx3_funop_carries_wait(enum agx_isa_encoding enc, enum agx3_funop op)
 {
-   return agx_isa_is_agx3(enc) &&
-          op < AGX3_FUNOP_COUNT && forms[op].wait_ok;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !agx_encoding_is_g17_class(enc)) ||
+       (unsigned)op >= AGX3_FUNOP_COUNT)
+      return false;
+
+   if (is_b(enc) && forms[op].base_b == NULL)
+      return false;
+
+   return forms[op].wait_ok;
 }
 
 static bool
@@ -124,8 +144,15 @@ agx3_funop_encode_impl(enum agx_isa_encoding enc, enum agx3_funop op, uint16_t d
                   uint8_t out[AGX3_FUNOP_MAX_LENGTH],
                   uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_FUNOP_MAX_LENGTH, len, sizeof(*len)))
       return false;
+
+   const bool has_runtime = runtime != NULL;
+   struct agx3_funop_runtime rt = {0};
+   if (has_runtime)
+      rt = *runtime;
+
    memset(out, 0, AGX3_FUNOP_MAX_LENGTH);
    *len = 0;
 
@@ -139,27 +166,52 @@ agx3_funop_encode_impl(enum agx_isa_encoding enc, enum agx3_funop op, uint16_t d
     * lifetimes and waits are the caller's, is admitted for agx3d.
     */
    if ((enc != AGX_ISA_ENCODING_AGX3B && !agx_encoding_is_g17_class(enc)) ||
-        op >= AGX3_FUNOP_COUNT || (enc == AGX_ISA_ENCODING_AGX3D && !runtime))
+        (unsigned)op >= AGX3_FUNOP_COUNT ||
+        (enc == AGX_ISA_ENCODING_AGX3D && !has_runtime))
       return false;
 
    const bool root = op == AGX3_FUNOP_RSQRT || op == AGX3_FUNOP_SQRT_STEP;
-   if (root && !runtime)
+   if (root && !has_runtime)
       return false;
-   if (runtime && (!agx_encoding_is_g17_class(enc) ||
-                   (op > AGX3_FUNOP_EXP2 && !root) ||
-                   (runtime->src_cache && runtime->src_discard)))
+   if (has_runtime && (!agx_encoding_is_g17_class(enc) ||
+                       (op > AGX3_FUNOP_EXP2 && !root) ||
+                       (rt.src_cache && rt.src_discard)))
       return false;
 
-   const bool dest_16 = runtime && runtime->dest_16;
-   const bool src_16 = runtime && runtime->src_16;
-   if (runtime &&
+   const bool dest_16 = has_runtime && rt.dest_16;
+   const bool src_16 = has_runtime && rt.src_16;
+   if (has_runtime &&
        ((op <= AGX3_FUNOP_RINT && (dest_16 || src_16)) ||
         (op == AGX3_FUNOP_RSQRT && (dest_16 != src_16)) ||
         (op == AGX3_FUNOP_SQRT_STEP && (dest_16 || src_neg || saturate))))
       return false;
 
-   /* Native scalar half registers may be odd; float registers are pairs. */
-   if (dest >= 128 || src >= 128 || (!dest_16 && (dest & 1)) ||
+   /* Native scalar half registers may be odd; float registers are pairs,
+    * so a 32-bit h254 operand encodes as h254:h255 and a 32-bit h255 is
+    * refused.
+    *
+    * The runtime entry point (agx3_funop_encode_runtime() /
+    * agx3_funop_encode_g17g()) admits the full eight-bit half-index
+    * namespace (h0-h255) that the AGX3C packers, including
+    * agx3_alu_unary_m5(), already use. The encoder helper itself supports
+    * all five G17-class scalar register unary forms -- f32rint (including
+    * AGX3_FUNOP_RINT), f32log2, f32exp2, f32rsqrt and f32sqrtstep -- each
+    * of which deposits all of the destination and source index bits
+    * identically in the AGX3C and AGX3D (G18G) tables. In production,
+    * agx3_emit_funop() routes only G18G f32log2, f32exp2, f32rsqrt and
+    * f32sqrtstep here (all four rounding ops fall through to
+    * agx3_alu_unary_m5(), and SRSQRT and unsaturated RSQRT are caught
+    * earlier in agx3_pack_binary.c by separate ALU helpers). Encodable is not
+    * allocatable: RA caps AGX3C and AGX3D at 252 halves (AGX3C_NUM_REGS,
+    * AGX3D_NUM_REGS), so h252-h255 only occur in encoder tests.
+    *
+    * The legacy entry point, agx3_funop_encode_source_lifetime(), keeps its
+    * 128-half limit. It serves the fixed AGX3B/AGX3C replay forms and the
+    * remaining qualified production forms, and RA constrains the SSA webs of
+    * those forms to the low bank (texture_gpr in agx_register_allocate.c), so
+    * 128 is the contract those forms are allocated against. */
+   const unsigned nr_regs = has_runtime ? 256 : 128;
+   if (dest >= nr_regs || src >= nr_regs || (!dest_16 && (dest & 1)) ||
        (!src_16 && (src & 1)))
       return false;
 
@@ -201,29 +253,36 @@ agx3_funop_encode_impl(enum agx_isa_encoding enc, enum agx3_funop op, uint16_t d
     * source (f27=1, f29=0), while their last-use counterparts set f29.
     * The same fields are independently witnessed for all four rint modes.
     * Copying the canonical last-use template here discards live inputs. */
-   if (runtime) {
+   if (has_runtime) {
       ov[n++] = (struct agx3_field_kv)KV(10, dest_16 ? 1 : 2);
       ov[n++] = (struct agx3_field_kv)KV(26, src_16 ? 1 : 2);
-      ov[n++] = (struct agx3_field_kv)KV(11, runtime->dest_cache);
-      ov[n++] = (struct agx3_field_kv)KV(27, runtime->src_cache);
-      ov[n++] = (struct agx3_field_kv)KV(29, runtime->src_discard);
+      ov[n++] = (struct agx3_field_kv)KV(11, rt.dest_cache);
+      ov[n++] = (struct agx3_field_kv)KV(27, rt.src_cache);
+      ov[n++] = (struct agx3_field_kv)KV(29, rt.src_discard);
    }
    /* Wait bits f35..f40 (b) / f35..f42 (c), one per scoreboard slot; on the
     * canonical AGX3b baseline the slot-6 field doubles as the f40 hint. */
    for (unsigned i = 0; i < nslots; ++i) {
-      if (runtime || (wait_mask & (1u << i)))
+      if (has_runtime || (wait_mask & (1u << i)))
          ov[n++] = (struct agx3_field_kv)KV(35 + i, !!(wait_mask & (1u << i)));
    }
 
    const struct agx3_field_kv *base = is_b(enc) ? F->base_b : F->base_c;
    const unsigned nbase = is_b(enc) ? F->nbase_b : F->nbase_c;
 
+   uint8_t staged[2 * AGX3_MAX_WORDS] = {0};
+   uint8_t staged_len = 0;
    if (!agx3_bind_compose(enc, F->mnemonic, agx3_bind_ep(enc, 0), base, nbase,
-                          ov, n, out, len)) {
+                          ov, n, staged, &staged_len) ||
+       staged_len == 0 || staged_len > AGX3_FUNOP_MAX_LENGTH) {
       memset(out, 0, AGX3_FUNOP_MAX_LENGTH);
       *len = 0;
       return false;
    }
+
+   memset(out, 0, AGX3_FUNOP_MAX_LENGTH);
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
    return true;
 }
 
@@ -256,8 +315,17 @@ agx3_funop_encode_runtime(enum agx_isa_encoding enc, enum agx3_funop op,
                           const struct agx3_funop_runtime *runtime,
                           uint8_t out[AGX3_FUNOP_MAX_LENGTH], uint8_t *len)
 {
-   return runtime && agx_encoding_is_g17_class(enc) &&
-          agx3_funop_encode_impl(enc, op, dest, src, src_abs, src_neg,
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_FUNOP_MAX_LENGTH, len, sizeof(*len)))
+      return false;
+
+   if (!runtime) {
+      memset(out, 0, AGX3_FUNOP_MAX_LENGTH);
+      *len = 0;
+      return false;
+   }
+
+   return agx3_funop_encode_impl(enc, op, dest, src, src_abs, src_neg,
                                  saturate, wait_mask, false, runtime, out,
                                  len);
 }

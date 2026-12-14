@@ -41,6 +41,7 @@
 #include "util/perf/cpu_trace.h"
 #include "util/ralloc.h"
 #include "util/timespec.h"
+#include "c11/time.h"
 
 /* Breaks linking cycles since WSI common depends on runtime,
  * and Meson does not allow runtime to depend on WSI common. */
@@ -217,8 +218,6 @@ vk_device_init(struct vk_device *device,
 
    p_atomic_set(&device->private_data_next_index, 0);
 
-   list_inithead(&device->queues);
-
    device->mem_cache = NULL;
 
    device->timeline_mode = get_timeline_mode(physical_device);
@@ -249,12 +248,11 @@ vk_device_init(struct vk_device *device,
       UNREACHABLE("Invalid timeline mode");
    }
 
-#ifdef VK_USE_PLATFORM_ANDROID_KHR
    mtx_init(&device->swapchain_private_mtx, mtx_plain);
    device->swapchain_private = NULL;
-#endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
    simple_mtx_init(&device->trace_mtx, mtx_plain);
+   simple_mtx_init(&device->host_seq_mtx, mtx_plain);
 
    vk_foreach_struct_const (sType, ext, pCreateInfo->pNext) {
       switch (sType) {
@@ -270,7 +268,8 @@ vk_device_init(struct vk_device *device,
    }
 
    if (device->enabled_extensions.KHR_calibrated_timestamps ||
-       device->enabled_extensions.EXT_calibrated_timestamps) {
+       device->enabled_extensions.EXT_calibrated_timestamps ||
+       device->enabled_extensions.AMD_anti_lag) {
       /* sorted by preference */
       const VkTimeDomainKHR calibrate_domains[] = {
          VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR,
@@ -304,6 +303,12 @@ vk_device_init(struct vk_device *device,
       .null_storage_buffer_descriptor = device->enabled_features.nullDescriptor,
    };
 
+   result = vk_device_queue_list_init(device);
+   if (result != VK_SUCCESS) {
+      vk_free(&device->alloc, device->memory_reports);
+      return result;
+   }
+
    simple_mtx_init(&device->shader_binary_validation.lock, mtx_plain);
 
    device->disable_lto = false;
@@ -323,7 +328,7 @@ void
 vk_device_finish(struct vk_device *device)
 {
    /* Drivers should tear down their own queues */
-   assert(list_is_empty(&device->queues));
+   vk_device_queue_list_finish(device);
 
    if (device->sync)
       device->sync->finalize(device->sync);
@@ -336,15 +341,17 @@ vk_device_finish(struct vk_device *device)
 
    vk_memory_trace_finish(device);
 
-#ifdef VK_USE_PLATFORM_ANDROID_KHR
    if (device->swapchain_private) {
       hash_table_foreach(device->swapchain_private, entry)
          util_sparse_array_finish(entry->data);
       ralloc_free(device->swapchain_private);
    }
-#endif /* VK_USE_PLATFORM_ANDROID_KHR */
+   mtx_destroy(&device->swapchain_private_mtx);
 
    simple_mtx_destroy(&device->trace_mtx);
+   simple_mtx_destroy(&device->host_seq_mtx);
+
+   vk_free(&device->alloc, device->app_workarounds_dispatch_table);
 
    vk_object_base_finish(&device->base);
 }
@@ -375,27 +382,174 @@ vk_device_enable_threaded_submit(struct vk_device *device)
 }
 
 VkResult
+vk_device_queue_list_init(struct vk_device *device)
+{
+   list_inithead(&device->queues);
+   device->queues_readers = 0;
+   if (mtx_init(&device->queues_mutex, mtx_plain) != thrd_success)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (cnd_init(&device->queues_idle) != thrd_success) {
+      mtx_destroy(&device->queues_mutex);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   return VK_SUCCESS;
+}
+
+void
+vk_device_queue_list_finish(struct vk_device *device)
+{
+   assert(list_is_empty(&device->queues));
+   assert(device->queues_readers == 0);
+   cnd_destroy(&device->queues_idle);
+   mtx_destroy(&device->queues_mutex);
+}
+
+void
+vk_device_begin_queue_walk(struct vk_device *device)
+{
+   mtx_lock(&device->queues_mutex);
+   device->queues_readers++;
+   mtx_unlock(&device->queues_mutex);
+}
+
+void
+vk_device_end_queue_walk(struct vk_device *device)
+{
+   mtx_lock(&device->queues_mutex);
+   if (--device->queues_readers == 0)
+      cnd_broadcast(&device->queues_idle);
+   mtx_unlock(&device->queues_mutex);
+}
+
+static void
+vk_device_lock_queue_list_for_write(struct vk_device *device)
+{
+   mtx_lock(&device->queues_mutex);
+   while (device->queues_readers > 0) {
+      if (cnd_wait(&device->queues_idle, &device->queues_mutex) != thrd_success)
+         abort();
+   }
+}
+
+void
+vk_device_add_queue(struct vk_device *device, struct vk_queue *queue)
+{
+   vk_device_lock_queue_list_for_write(device);
+   list_addtail(&queue->link, &device->queues);
+   mtx_unlock(&device->queues_mutex);
+}
+
+void
+vk_device_remove_queue(struct vk_device *device, struct vk_queue *queue)
+{
+   vk_device_lock_queue_list_for_write(device);
+   list_del(&queue->link);
+   mtx_unlock(&device->queues_mutex);
+}
+
+VkResult
 vk_device_flush(struct vk_device *device)
 {
    if (device->submit_mode != VK_QUEUE_SUBMIT_MODE_DEFERRED)
       return VK_SUCCESS;
 
+   VkResult result = VK_SUCCESS;
+   vk_device_begin_queue_walk(device);
    bool progress;
    do {
       progress = false;
 
       vk_foreach_queue(queue, device) {
          uint32_t queue_submit_count;
-         VkResult result = vk_queue_flush(queue, &queue_submit_count);
+         result = vk_queue_flush(queue, &queue_submit_count);
          if (unlikely(result != VK_SUCCESS))
-            return result;
+            goto done;
 
          if (queue_submit_count)
             progress = true;
       }
    } while (progress);
 
-   return VK_SUCCESS;
+done:
+   vk_device_end_queue_walk(device);
+   return result;
+}
+
+VkResult
+vk_device_flush_deferred(struct vk_device *device)
+{
+   if (likely(p_atomic_read(&device->deferred_submit_count) == 0))
+      return VK_SUCCESS;
+
+   VkResult result = VK_SUCCESS;
+   vk_device_begin_queue_walk(device);
+   bool progress;
+   bool was_lost;
+   do {
+      progress = false;
+      was_lost = vk_device_is_lost_no_report(device);
+
+      vk_foreach_queue(queue, device) {
+         uint32_t queue_submit_count = 0;
+         VkResult queue_result = vk_queue_flush_deferred(queue, &queue_submit_count);
+         if (unlikely(queue_result != VK_SUCCESS))
+            result = queue_result;
+
+         if (queue_submit_count)
+            progress = true;
+      }
+
+      /* Queues visited before a failing callback may still be parked. */
+      progress |= !was_lost && vk_device_is_lost_no_report(device);
+   } while (progress && p_atomic_read(&device->deferred_submit_count) > 0);
+
+   vk_device_end_queue_walk(device);
+   return result;
+}
+
+void
+vk_device_reap_lost_submissions(struct vk_device *device)
+{
+   assert(vk_device_is_lost_no_report(device));
+   if (device->submit_mode != VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND)
+      return;
+
+   /* A queue may have handed the parked batches to its worker. Join the
+    * current owner outside submit and driver locks before returning to the
+    * application, which may immediately destroy the referenced objects.
+    */
+   vk_device_begin_queue_walk(device);
+   vk_foreach_queue(queue, device)
+      vk_queue_wait_lost_submissions(queue);
+   vk_device_end_queue_walk(device);
+}
+
+VkResult
+vk_device_check_status_after_wait(struct vk_device *device)
+{
+   VkResult result = vk_device_check_status(device);
+   if (unlikely(result == VK_ERROR_DEVICE_LOST))
+      vk_device_reap_lost_submissions(device);
+   return result;
+}
+
+VkResult
+vk_device_escalate_deferred_queues(struct vk_device *device)
+{
+   if (likely(p_atomic_read(&device->deferred_submit_count) == 0))
+      return VK_SUCCESS;
+
+   VkResult result = VK_SUCCESS;
+   vk_device_begin_queue_walk(device);
+   vk_foreach_queue(queue, device) {
+      result = vk_queue_escalate_deferred(queue);
+      if (unlikely(result != VK_SUCCESS))
+         goto done;
+   }
+
+done:
+   vk_device_end_queue_walk(device);
+   return result;
 }
 
 static const char *
@@ -417,8 +571,9 @@ _vk_device_report_lost(struct vk_device *device)
 {
    assert(p_atomic_read(&device->_lost.lost) > 0);
 
-   device->_lost.reported = true;
+   p_atomic_set(&device->_lost.reported, true);
 
+   vk_device_begin_queue_walk(device);
    vk_foreach_queue(queue, device) {
       if (queue->_lost.lost) {
          __vk_errorf(queue, VK_ERROR_DEVICE_LOST,
@@ -426,6 +581,8 @@ _vk_device_report_lost(struct vk_device *device)
                      "%s", queue->_lost.error_msg);
       }
    }
+
+   vk_device_end_queue_walk(device);
 
    vk_logd(VK_LOG_OBJS(device), "Timeline mode is %s.",
            timeline_mode_str(device));
@@ -440,8 +597,11 @@ _vk_device_set_lost(struct vk_device *device,
    if (vk_device_is_lost(device))
       return VK_ERROR_DEVICE_LOST;
 
+   /* Publishing loss must also work inside a submit callback. Host waits
+    * observe it without depending on a queue flush from this thread.
+    */
    p_atomic_inc(&device->_lost.lost);
-   device->_lost.reported = true;
+   p_atomic_set(&device->_lost.reported, true);
 
    va_list ap;
    va_start(ap, msg);
@@ -793,14 +953,15 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
          goto fail;
    } else if (signal_count > 0) {
       /* Wait for time points to materialize */
-      result = vk_sync_wait_many(device, wait_count, waits,
-                                 VK_SYNC_WAIT_PENDING, UINT64_MAX);
+      result = vk_sync_wait_pending_from_host(device, wait_count, waits);
       if (result != VK_SUCCESS)
          goto fail;
 
       STACK_ARRAY(uint64_t, tokens, signal_count);
-      for (uint32_t i = 0; i < signal_count; i++)
+      for (uint32_t i = 0; i < signal_count; i++) {
+         vk_sync_note_gpu_signal(signals[i].sync);
          tokens[i] = vk_sync_pending_begin(signals[i].sync);
+      }
 
       /* Now do the copy */
       result = device->copy_sync_payloads(device, wait_count, waits,
@@ -852,6 +1013,14 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
       signal_points[i] = NULL;
    }
 
+   /* A copied payload can satisfy a submission parked inline on a timeline
+    * wait. Nothing else submits it, so flush here as vkSignalSemaphore()
+    * does.
+    */
+   if (signal_count > 0 &&
+       unlikely(p_atomic_read(&device->deferred_submit_count) > 0))
+      result = vk_device_flush_deferred(device);
+
 fail:
 
    for (uint32_t i = 0; i < signal_count; i++) {
@@ -895,12 +1064,8 @@ vk_device_get_timestamp(struct vk_device *device, VkTimeDomainKHR domain,
       clockid = CLOCK_MONOTONIC;
       break;
    case VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR:
-      /* The "RAW" clocks on Linux are called "FAST" on FreeBSD */
 #if defined(CLOCK_MONOTONIC_RAW)
       clockid = CLOCK_MONOTONIC_RAW;
-      break;
-#elif defined(CLOCK_MONOTONIC_FAST)
-      clockid = CLOCK_MONOTONIC_FAST;
       break;
 #else
       FALLTHROUGH;

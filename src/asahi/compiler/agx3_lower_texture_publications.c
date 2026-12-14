@@ -22,6 +22,17 @@ same_register_value(agx_index a, agx_index b)
           a.abs == b.abs && a.neg == b.neg;
 }
 
+/* A plain 2D sample reads the first four halves of either XY or XY+ref.
+ * Keep the full reservation until the last user. The resource lowerer
+ * tracks each read's own width through completion. A comparison (or a 3D
+ * sample) still needs an exact match on the third component.
+ */
+static bool
+publication_covers(agx_index available, agx_index required)
+{
+   return agx_is_null(required) || same_register_value(available, required);
+}
+
 static bool
 overlaps_register(agx_index a, agx_index b)
 {
@@ -31,10 +42,35 @@ overlaps_register(agx_index a, agx_index b)
           b.value < a.value + agx_index_size_16(a);
 }
 
-/* Native register-only instructions preserve the sampler-private file. Keep
- * compound memory/texture operations, control flow, coverage changes and
- * arithmetic publications as region boundaries until their native resource
- * effects are represented. This classifies effects; it does not reorder them.
+static bool
+dest_overlaps_register(const agx_instr *I, unsigned d, agx_index b)
+{
+   const agx_index a = I->dest[d];
+   if (a.type != AGX_INDEX_REGISTER || b.type != AGX_INDEX_REGISTER ||
+       a.memory != b.memory)
+      return false;
+
+   unsigned a_size = agx_index_size_16(a);
+   if (I->op == AGX_OPCODE_DEVICE_LOAD && d == 0) {
+      unsigned load_halfs;
+      if (I->memory_is_packed) {
+         const unsigned bytes = I->format == AGX_FORMAT_I8 ? 1 :
+                                I->format == AGX_FORMAT_I16 ? 2 : 4;
+         load_halfs = DIV_ROUND_UP(util_bitcount(I->mask) * bytes, 4) * 2;
+      } else {
+         load_halfs = agx_size_align_16(a.size) * util_bitcount(I->mask);
+      }
+      a_size = MAX2(a_size, load_halfs);
+   }
+   return a.value < b.value + agx_index_size_16(b) &&
+          b.value < a.value + a_size;
+}
+
+/* Native register-only instructions preserve the sampler-private file;
+ * keep compound memory/texture operations, control flow, coverage changes
+ * and arithmetic publications as region boundaries until their native
+ * resource effects are represented. This classifies effects; it does not
+ * reorder them.
  */
 static bool
 preserves_publications(const agx_instr *I)
@@ -61,6 +97,276 @@ preserves_publications(const agx_instr *I)
    }
 }
 
+/* M5 staging-copy lookahead also crosses DEVICE_LOAD (which writes only GPRs;
+ * destination-overlap checks invalidate any cached register it aliases) while
+ * leaving general AGX3B publication reuse unchanged. */
+static bool
+m5_preserves_staging(const agx_instr *I)
+{
+   if (preserves_publications(I))
+      return true;
+   return I->op == AGX_OPCODE_DEVICE_LOAD && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_REGISTER && !I->dest[0].memory;
+}
+
+/* The M5 packer can retain an ordinary XY publication without allocating a
+ * separate publication slot or extending any GPR live range. Only match
+ * samples that stage just XY, or XY and the same packed explicit level.
+ * A comparison also publishes XY at the same base, with its reference
+ * at base + 4. It can supply XY but must always stage its own reference.
+ * Immediate LOD and offsets are encoded in SMP itself. */
+static bool
+m5_xy_sample(const agx_instr *I, bool producer)
+{
+   const bool split = I->agx3_split_coords;
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_2D &&
+          I->nr_srcs == (split ? 8 : 6) && !agx_texture_resource(I) &&
+          !I->agx3_tex_coords_staged && !I->sparse &&
+          (!I->shadow || (producer && I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+                          !I->offset && I->gather == AGX_GATHER_NONE)) &&
+          !I->query_lod && (!I->offset || I->offset_xyz) &&
+          I->src[0].type == AGX_INDEX_REGISTER &&
+          I->src[0].size == AGX_SIZE_32 &&
+          agx_channels(I->src[0]) == (split ? 1 : 2) &&
+          (!split || (I->src[6].type == AGX_INDEX_REGISTER &&
+                      I->src[6].size == AGX_SIZE_32 &&
+                      agx_channels(I->src[6]) == 1)) &&
+          (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
+           (I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+            (I->src[1].type == AGX_INDEX_IMMEDIATE ||
+             (I->memory_is_packed && I->src[1].type == AGX_INDEX_REGISTER))));
+}
+
+static bool
+m5_plain_fetch(const agx_instr *I)
+{
+   const bool split = I->agx3_split_coords;
+   if (I->op != AGX_OPCODE_TEXTURE_LOAD || I->dim != AGX_DIM_2D ||
+       I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
+       I->agx3_tex_coords_staged || I->offset || I->shadow || I->sparse ||
+       I->query_lod || I->gather != AGX_GATHER_NONE ||
+       I->src[1].type != AGX_INDEX_IMMEDIATE || I->src[1].memory ||
+       I->src[1].abs || I->src[1].neg ||
+       !((I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->src[1].value == 0) ||
+         (I->lod_mode == AGX_LOD_MODE_LOD_MIN && I->src[1].value <= 31)))
+      return false;
+
+   if (split) {
+      if (!agx_is_null(I->src[7]))
+         return false;
+      for (unsigned c = 0; c < 2; ++c) {
+         const agx_index coord = agx3_tex_coord(I, c);
+         if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
+             coord.neg || coord.size != AGX_SIZE_32 ||
+             agx_channels(coord) != 1 || (coord.value & 1) ||
+             coord.value + 2 > 256)
+            return false;
+      }
+      return true;
+   }
+
+   const agx_index coord = I->src[0];
+   return coord.type == AGX_INDEX_REGISTER && !coord.memory && !coord.abs &&
+          !coord.neg && coord.size == AGX_SIZE_32 &&
+          agx_channels(coord) == 2 && !(coord.value & 1) &&
+          coord.value + 4 <= 128;
+}
+
+const agx_instr *
+agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
+                      bool allow_samples)
+{
+   if (!m5_plain_fetch(fetch))
+      return NULL;
+
+   const agx_index x = agx3_tex_coord(fetch, 0);
+   const agx_index y = agx3_tex_coord(fetch, 1);
+   unsigned intervening_tex = 0;
+   const agx_instr *I = fetch;
+   for (;;) {
+      agx_foreach_dest(I, d) {
+         if (dest_overlaps_register(I, d, x) ||
+             dest_overlaps_register(I, d, y))
+            return NULL;
+      }
+
+      if (I->link.next == &block->instructions)
+         return NULL;
+
+      I = list_entry(I->link.next, agx_instr, link);
+      if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
+         if (!m5_plain_fetch(I))
+            return NULL;
+         if (I->src[1].value == fetch->src[1].value &&
+             same_register_value(agx3_tex_coord(I, 0), x) &&
+             same_register_value(agx3_tex_coord(I, 1), y))
+            return I;
+         /* Bound live bank hold distance so cached banks never starve the
+          * 8-bank fetch file and trigger extra retirement wait carriers. */
+         if (++intervening_tex >= 4)
+            return NULL;
+         continue;
+      }
+      if (allow_samples && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         if (m5_xy_sample(I, false) && ++intervening_tex < 4)
+            continue;
+         return NULL;
+      }
+      if (!m5_preserves_staging(I))
+         return NULL;
+   }
+}
+
+const agx_instr *
+agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
+                       bool allow_interleaved)
+{
+   if (!m5_xy_sample(sample, true))
+      return NULL;
+
+   const agx_index x = agx3_tex_coord(sample, 0);
+   const agx_index y = agx3_tex_coord(sample, 1);
+   const bool packed_level = sample->lod_mode == AGX_LOD_MODE_LOD_MIN &&
+                             sample->src[1].type == AGX_INDEX_REGISTER;
+   unsigned intervening_tex = 0;
+   const agx_instr *I = sample;
+   for (;;) {
+      /* Include the sample's own result and partial register writes. The
+       * physical sources can have identical addresses after a redefinition. */
+      agx_foreach_dest(I, d) {
+         if (dest_overlaps_register(I, d, x) ||
+             dest_overlaps_register(I, d, y) ||
+             (packed_level && dest_overlaps_register(I, d, sample->src[1])))
+            return NULL;
+      }
+
+      if (I->link.next == &block->instructions)
+         return NULL;
+
+      I = list_entry(I->link.next, agx_instr, link);
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         if (!m5_xy_sample(I, false))
+            return NULL;
+         if (I->lod_mode == sample->lod_mode && I->offset == sample->offset &&
+             I->offset_xyz == sample->offset_xyz &&
+             same_register_value(agx3_tex_coord(I, 0), x) &&
+             same_register_value(agx3_tex_coord(I, 1), y) &&
+             (I->lod_mode != AGX_LOD_MODE_LOD_MIN ||
+              (packed_level
+                  ? same_register_value(I->src[1], sample->src[1])
+                  : I->src[1].type == AGX_INDEX_IMMEDIATE)))
+            return I;
+         if (allow_interleaved && ++intervening_tex < 4)
+            continue;
+         return NULL;
+      }
+      if (allow_interleaved && I->op == AGX_OPCODE_TEXTURE_LOAD) {
+         if (m5_plain_fetch(I) && ++intervening_tex < 4)
+            continue;
+         return NULL;
+      }
+      /* Skip register-only instructions and M5 device loads within the block.
+       * Any other publication, memory access, or coverage change ends the group. */
+      if (!m5_preserves_staging(I))
+         return NULL;
+   }
+}
+
+static bool
+m5_grad_sample(const agx_instr *I)
+{
+   const bool split = I->agx3_split_coords;
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->dim != AGX_DIM_2D ||
+       I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
+       agx_texture_resource(I) || I->agx3_tex_coords_staged || I->shadow ||
+       I->sparse || I->query_lod || I->gather != AGX_GATHER_NONE ||
+       (I->offset && !I->offset_xyz) ||
+       I->lod_mode != AGX_LOD_MODE_LOD_GRAD)
+      return false;
+
+   if (I->src[1].type != AGX_INDEX_REGISTER || I->src[1].memory ||
+       I->src[1].abs || I->src[1].neg || I->src[1].size != AGX_SIZE_32 ||
+       agx_channels(I->src[1]) != 4 || (I->src[1].value & 1) ||
+       I->src[1].value + 6 >= 128)
+      return false;
+
+   if (split) {
+      if (!agx_is_null(I->src[7]))
+         return false;
+      for (unsigned c = 0; c < 2; ++c) {
+         const agx_index coord = agx3_tex_coord(I, c);
+         if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
+             coord.neg || coord.size != AGX_SIZE_32 ||
+             agx_channels(coord) != 1 || (coord.value & 1) ||
+             coord.value + 2 > 256)
+            return false;
+      }
+      return true;
+   }
+
+   const agx_index coord = I->src[0];
+   return coord.type == AGX_INDEX_REGISTER && !coord.memory && !coord.abs &&
+          !coord.neg && coord.size == AGX_SIZE_32 &&
+          agx_channels(coord) == 2 && !(coord.value & 3) &&
+          coord.value + 4 <= 128;
+}
+
+const agx_instr *
+agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
+                         bool allow_interleaved, bool *reuse_grad_out)
+{
+   if (reuse_grad_out)
+      *reuse_grad_out = false;
+   if (!m5_grad_sample(sample))
+      return NULL;
+
+   const agx_index x = agx3_tex_coord(sample, 0);
+   const agx_index y = agx3_tex_coord(sample, 1);
+   const agx_index grad = sample->src[1];
+   bool grad_alive = true;
+   unsigned intervening_tex = 0;
+   const agx_instr *I = sample;
+   for (;;) {
+      agx_foreach_dest(I, d) {
+         if (dest_overlaps_register(I, d, x) ||
+             dest_overlaps_register(I, d, y))
+            return NULL;
+         if (dest_overlaps_register(I, d, grad))
+            grad_alive = false;
+      }
+
+      if (I->link.next == &block->instructions)
+         return NULL;
+
+      I = list_entry(I->link.next, agx_instr, link);
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         if (m5_grad_sample(I)) {
+            if (I->offset == sample->offset &&
+                I->offset_xyz == sample->offset_xyz &&
+                same_register_value(agx3_tex_coord(I, 0), x) &&
+                same_register_value(agx3_tex_coord(I, 1), y)) {
+               if (reuse_grad_out)
+                  *reuse_grad_out =
+                     grad_alive && same_register_value(I->src[1], grad);
+               return I;
+            }
+            /* Every 2D LOD_GRAD stages into fixed halves 0..15, so a
+             * non-matching gradient sample overwrites the cached bank. */
+            return NULL;
+         }
+         if (allow_interleaved && m5_xy_sample(I, false) && ++intervening_tex < 4)
+            continue;
+         return NULL;
+      }
+      if (allow_interleaved && I->op == AGX_OPCODE_TEXTURE_LOAD) {
+         if (m5_plain_fetch(I) && ++intervening_tex < 4)
+            continue;
+         return NULL;
+      }
+      if (!m5_preserves_staging(I))
+         return NULL;
+   }
+}
 /* This is the relocatable coordinate ABI, independent of shader identity or
  * instruction neighbourhood. Other native operand ABIs still have compound
  * lowering. Arithmetic-to-staging retains its helper-lane provenance.
@@ -117,7 +423,7 @@ agx3_lower_texture_publications(agx_context *ctx)
             unsigned match = count;
             for (unsigned j = 0; j < count; ++j) {
                if (same_register_value(available[j].coordinates, I->src[0]) &&
-                   same_register_value(available[j].reference, reference)) {
+                   publication_covers(available[j].reference, reference)) {
                   match = j;
                   break;
                }
@@ -160,8 +466,8 @@ agx3_lower_texture_publications(agx_context *ctx)
          for (unsigned j = 0; j < count;) {
             bool overwritten = false;
             agx_foreach_dest(I, d) {
-               overwritten |= overlaps_register(I->dest[d], available[j].coordinates) ||
-                              overlaps_register(I->dest[d], available[j].reference);
+               overwritten |= dest_overlaps_register(I, d, available[j].coordinates) ||
+                              dest_overlaps_register(I, d, available[j].reference);
             }
             if (!overwritten) {
                ++j;
@@ -302,7 +608,9 @@ split_coords_candidate(const agx_instr *I)
 bool
 agx3_split_texture_coordinates(agx_context *ctx)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble)
+   if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C) ||
+       ctx->is_preamble)
       return false;
 
    /* G18G re-encodes the vector-coordinate fetch/sample forms. Its emitter
@@ -313,8 +621,8 @@ agx3_split_texture_coordinates(agx_context *ctx)
    if (agx_is_g18g(&ctx->key->dev))
       return false;
 
-   /* Every M5 stage stages its fetch and sample coordinates
-    * (agx3_pack_binary.c). */
+   /* Every M5 stage and every non-task AGX3B stage stages its fetch and sample
+    * coordinates (agx3_pack_binary.c). */
    switch (ctx->stage) {
    case MESA_SHADER_VERTEX:
    case MESA_SHADER_FRAGMENT:
@@ -322,7 +630,10 @@ agx3_split_texture_coordinates(agx_context *ctx)
    case MESA_SHADER_TESS_CTRL:
    case MESA_SHADER_GEOMETRY:
    case MESA_SHADER_MESH:
+      break;
    case MESA_SHADER_TASK:
+      if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+         return false;
       break;
    default:
       return false;
@@ -533,7 +844,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
             for (unsigned j = 0; j < count; ++j) {
                if (same_register_value(available[j].x, x) &&
                    same_register_value(available[j].y, y) &&
-                   same_register_value(available[j].reference, reference)) {
+                   publication_covers(available[j].reference, reference)) {
                   match = j;
                   break;
                }
@@ -618,6 +929,7 @@ texture_publications_fit(agx_context *ctx)
          if (I->agx3_tex_coords_staged) {
             if (active == UINT32_MAX)
                goto done;
+            values[active].fixed_base = UINT16_MAX;
             ids[I->imm] = active + 1;
             active = UINT32_MAX;
          } else {
@@ -670,9 +982,25 @@ staging_without_resource(const agx_instr *I)
 static bool
 fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
 {
-   if (!I || I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3 || I->nr_dests != 1 ||
+   if (!I || I->nr_dests != 1 ||
        I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32 ||
        agx_channels(I->dest[0]) != 1 || I->saturate || I->agx3_tex_coord_stage)
+      return false;
+
+   if (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_PERSP_MUL_AGX3) {
+      if (I->nr_srcs != 2 ||
+          (I->op == AGX_OPCODE_PERSP_MUL_AGX3 && I->imm > 0x7f))
+         return false;
+      for (unsigned i = 0; i < 2; ++i) {
+         const agx_index src = I->src[i];
+         if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
+             agx_channels(src) != 1 || src.memory || src.abs || src.neg)
+            return false;
+      }
+      return true;
+   }
+
+   if (I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3)
       return false;
    unsigned special = 0;
    for (unsigned i = 0; i < 3; ++i) {
@@ -701,27 +1029,33 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
-       ctx->key->fs.ignore_tib_dependencies || list_length(&ctx->blocks) != 1)
+       ctx->key->fs.ignore_tib_dependencies)
       return false;
    agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
+   agx_block **def_block = rzalloc_array(ctx, agx_block *, ctx->alloc);
    unsigned *uses = rzalloc_array(ctx, unsigned, ctx->alloc);
-   if (!defs || !uses)
+   if (!defs || !def_block || !uses)
       return false;
    bool immutable = true;
-   agx_foreach_instr_global(ctx, I) {
-      immutable &= I->op != AGX_OPCODE_UNIFORM_STORE &&
-                   I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
-                   I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
-                   I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
-      agx_foreach_ssa_src(I, i)
-         uses[I->src[i].value]++;
-      agx_foreach_ssa_dest(I, i)
-         defs[I->dest[i].value] = I;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         immutable &= I->op != AGX_OPCODE_UNIFORM_STORE &&
+                      I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
+                      I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
+                      I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
+         agx_foreach_ssa_src(I, i)
+            uses[I->src[i].value]++;
+         agx_foreach_ssa_dest(I, i) {
+            defs[I->dest[i].value] = I;
+            def_block[I->dest[i].value] = block;
+         }
+      }
    }
    bool measured = false;
    bool progress = false;
    unsigned demand = 0;
-   agx_foreach_instr_global_safe(ctx, publication) {
+   agx_foreach_block(ctx, pub_block) {
+      agx_foreach_instr_in_block_safe(pub_block, publication) {
       if (publication->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
           publication->agx3_tex_coords_staged ||
           publication->nr_srcs != 3 || !agx_is_null(publication->src[2]))
@@ -732,7 +1066,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          const agx_index src = publication->src[c];
          if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
              agx_channels(src) != 1 || src.abs || src.neg || src.memory ||
-             uses[src.value] != 1 ||
+             uses[src.value] != 1 || def_block[src.value] != pub_block ||
              !fma_staging_producer(defs[src.value], immutable)) {
             valid = false;
             break;
@@ -743,7 +1077,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          continue;
       unsigned earlier = 0, found = 0;
       bool crosses_staging = false;
-      agx_foreach_instr_global(ctx, I) {
+      agx_foreach_instr_in_block(pub_block, I) {
          if (I == publication)
             break;
          if (I == producer[0] || I == producer[1]) {
@@ -816,6 +1150,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
          list_addtail(&producer[earlier ^ 1]->link, next[earlier ^ 1]);
          list_addtail(&producer[earlier]->link, next[earlier]);
          agx_compute_liveness(ctx);
+      }
       }
    }
    return progress;

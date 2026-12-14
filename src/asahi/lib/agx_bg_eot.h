@@ -26,6 +26,12 @@ struct agx_precompiled_shader {
    struct agx_precompiled_kernel_info info;
 };
 
+enum agx_bg_eot_error {
+   AGX_BG_EOT_NO_ERROR,
+   AGX_BG_EOT_HOST_OOM,
+   AGX_BG_EOT_DEVICE_OOM,
+};
+
 struct agx_bg_eot_cache {
    struct agx_device *dev;
    struct agx_pool pool;
@@ -86,15 +92,38 @@ struct agx_bg_eot_key {
     * floats with two FLTNORMs per pixel. Only agx_g17p_packed_clear_ok()
     * layouts set it. */
    bool packed_clear;
-   /* Per-RT bitmasks for M5 background shaders:
+   /* Per-RT bitmasks for native AGX3 and M5 background shaders:
     * - packed_clear_mask: clear values arrive pre-packed in each RT's clear
     *   uniform slot (see agx_m5_packed_clear_format_ok()).
     * - raw32_load_mask: uncompressed 32-bit targets (R11G11B10_FLOAT) bound
     *   through a raw R32_UINT background texture descriptor, loaded directly as
-    *   one 32-bit word without float unpack/repack. */
+    *   one 32-bit word without float unpack/repack.
+    * - raw16_load_mask: uncompressed 16-bit float targets bound through their
+    *   bit-equivalent R16*_UINT background texture descriptor and narrowed with
+    *   u2u16 so tile reloads preserve raw half-float bits (including NaN
+    *   payloads) without F16->F32->F16 conversion. */
    uint8_t packed_clear_mask;
    uint8_t raw32_load_mask;
+   uint8_t raw16_load_mask;
 };
+
+/* Return the integer format with the identical per-channel 16-bit layout as a
+ * pure half-float format (excluding RGBX formats whose synthesized 1.0 alpha
+ * differs between float and integer), or PIPE_FORMAT_NONE for other formats. */
+static inline enum pipe_format
+agx_raw_f16_uint_format(enum pipe_format fmt)
+{
+   switch (fmt) {
+   case PIPE_FORMAT_R16_FLOAT:
+      return PIPE_FORMAT_R16_UINT;
+   case PIPE_FORMAT_R16G16_FLOAT:
+      return PIPE_FORMAT_R16G16_UINT;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+      return PIPE_FORMAT_R16G16B16A16_UINT;
+   default:
+      return PIPE_FORMAT_NONE;
+   }
+}
 
 static inline bool
 agx_m5_packed_clear_format_ok(enum pipe_format fmt)
@@ -112,10 +141,11 @@ agx_m5_packed_clear_format_ok(enum pipe_format fmt)
    }
 }
 
-/* Whether RT @rt may use an M5 pre-packed background clear. R16_FLOAT stores a
- * 16-bit lane (2-byte aligned); every other packed-clear format stores one or
- * two raw 32-bit R32_UINT words, which require a 4-byte-aligned tilebuffer
- * offset so hardware word alignment does not overwrite a neighbouring target. */
+/* Whether RT @rt may use a native AGX3 / M5 pre-packed background clear.
+ * R16_FLOAT stores a 16-bit lane (2-byte aligned); every other packed-clear
+ * format stores one or two raw 32-bit R32_UINT words, which require a
+ * 4-byte-aligned tilebuffer offset so hardware word alignment does not
+ * overwrite a neighbouring target. */
 static inline bool
 agx_m5_packed_clear_rt_ok(const struct agx_tilebuffer_layout *tib, unsigned rt)
 {
@@ -201,6 +231,11 @@ agx_g17g_rt0_eot_physical_format_supported(enum pipe_format physical)
 }
 
 struct agx_shader_part;
+
+struct agx_bg_eot_shader *
+agx_get_bg_eot_shader_checked(struct agx_bg_eot_cache *cache,
+                              struct agx_bg_eot_key *key,
+                              enum agx_bg_eot_error *error);
 
 struct agx_bg_eot_shader *agx_get_bg_eot_shader(struct agx_bg_eot_cache *cache,
                                                 struct agx_bg_eot_key *key);

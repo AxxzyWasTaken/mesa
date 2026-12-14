@@ -4,27 +4,39 @@
  */
 
 /*
- * M5 loads and stores add a signed 16-bit byte offset to base + index. Move
- * constant parts of buffer offsets there, in two cases agx_nir_lower_address
- * cannot see once agx_nir_fuse_lea has turned the offset into a LEA:
+ * AGX3 (AGX3B and AGX3C/M5) loads and stores add a signed 16-bit byte offset
+ * to base + index. Move constant parts of buffer offsets there, in two cases
+ * agx_nir_lower_address cannot see once agx_nir_fuse_lea has turned the offset
+ * into a LEA:
  *
  * 1. An array element base + u2u64(amul(i + c, s)), as nir_lower_explicit_io
- *    emits for buf[i + c]. A valid access has 0 <= i + c < 2^31 / s (buffers
- *    are limited to INT32_MAX bytes on M5), so sext(i) * s + c * s is the
- *    same address and needs no add: the unrolled iterations of a loop over
- *    buf[i], buf[i + 1], ... all index with i.
+ *    emits for buf[i + c]. On M5 (INT32_MAX bindings) a valid access has
+ *    0 <= i + c < 2^31 / s; on AGX3B (full_u32_range = true, UINT32_MAX
+ *    bindings) 0 <= i + c < 2^32 / s, which still keeps sext(i) * s + c * s
+ *    exact for s >= 4 (any sign) and for s == 2 with non-negative byte offsets
+ *    (including all sibling groups anchored at cmin). The unrolled iterations
+ *    of a loop over buf[i], buf[i + 1], ... all index with i.
  *
- * 2. Byte buffers addressed as base + u2u64(X + c) by the shader itself.
- *    zext(X + c) = zext(X + c0) + (c - c0) unless X + c wraps between them;
- *    then one of the two offsets is past 2^32 - 2^16, outside every M5
- *    buffer. When accesses at X + c0 and X + c run together (one block,
- *    nothing between them that ends the invocation), a shader that executes
- *    them on such offsets has undefined behaviour, so all of them may share
- *    the index X + c0 with byte offsets c - c0.
+ * 2. Other offsets X + c, such as byte buffers addressed by the shader itself
+ *    or array elements whose stride is not a power of two (the 18-byte blocks
+ *    of a quantized matrix, read 16 bits at a time), indexed in bytes. On M5
+ *    (INT32_MAX bindings), zext(X + c) = zext(X + c0) + (c - c0) unless X + c
+ *    wraps between them; then one of the two offsets is past 2^32 - 2^16,
+ *    outside every M5 buffer. When accesses at X + c0 and X + c run together
+ *    (one block, nothing between them that ends the invocation), a shader that
+ *    executes them on such offsets has undefined behaviour, so all of them may
+ *    share the index X + c0 with byte offsets c - c0. On AGX3B (full_u32_range
+ *    = true, UINT32_MAX bindings), fold byte-indexed siblings with a
+ *    zero-extended shared index only when (uint64_t)(uint32_t)(X + c0) +
+ *    (cmax - c0) <= UINT32_MAX is proven unconditionally (either via
+ *    nir_unsigned_upper_bound() or a modular no-carry proof from power-of-two
+ *    term alignment), guaranteeing zero 32-bit wrap even on speculative lanes.
  */
 
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_range_analysis.h"
+#include "util/hash_table.h"
 #include "util/u_dynarray.h"
 
 #include "agx_nir_linear.h"
@@ -33,6 +45,7 @@ struct access {
    nir_intrinsic_instr *intr;
    nir_def *base, *offset;
    struct lin lin;
+   bool is_binding_base;
    /* An array element: offset = amul(index, 1 << log_stride). */
    bool array;
    nir_scalar index;
@@ -40,10 +53,11 @@ struct access {
 };
 
 /* base + u2u64(offset) with a 32-bit offset into a buffer binding (see
- * agx_lin_binding_base: the binding's range is what both cases below rely
- * on). */
+ * agx_lin_binding_base) or a 64-bit BDA pointer (agx_lin_bda_base, which
+ * requires an unconditional 32-bit no-wrap proof before folding). */
 static bool
-split_address(nir_def *addr, nir_def **base, nir_def **offset)
+split_address(nir_def *addr, nir_def **base, nir_def **offset,
+              bool *is_binding_base)
 {
    nir_scalar s = nir_scalar_resolved(addr, 0);
    if (addr->bit_size != 64 || addr->num_components != 1 ||
@@ -56,11 +70,19 @@ split_address(nir_def *addr, nir_def **base, nir_def **offset)
       if (agx_lin_is_op(u, nir_op_u2u64) && !agx_lin_is_op(other, nir_op_u2u64) &&
           other.def->num_components == 1) {
          nir_scalar off = nir_scalar_chase_alu_src(u, 0);
-         if (off.def->bit_size == 32 && off.def->num_components == 1 &&
-             agx_lin_binding_base(other.def)) {
-            *base = other.def;
-            *offset = off.def;
-            return true;
+         if (off.def->bit_size == 32 && off.def->num_components == 1) {
+            if (agx_lin_binding_base(other.def)) {
+               *base = other.def;
+               *offset = off.def;
+               *is_binding_base = true;
+               return true;
+            }
+            if (agx_lin_bda_base(other.def)) {
+               *base = other.def;
+               *offset = off.def;
+               *is_binding_base = false;
+               return true;
+            }
          }
       }
    }
@@ -73,6 +95,14 @@ access_bit_size(nir_intrinsic_instr *intr)
    return intr->intrinsic == nir_intrinsic_store_global
              ? nir_src_bit_size(intr->src[0])
              : intr->def.bit_size;
+}
+
+static unsigned
+access_num_components(nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_store_global
+             ? nir_src_num_components(intr->src[0])
+             : intr->def.num_components;
 }
 
 static nir_src *
@@ -90,8 +120,10 @@ format_for(unsigned bit_size)
       return PIPE_FORMAT_R8_UINT;
    case 16:
       return PIPE_FORMAT_R16_UINT;
-   default:
+   case 32:
       return PIPE_FORMAT_R32_UINT;
+   default:
+      UNREACHABLE("unsupported bit size");
    }
 }
 
@@ -158,9 +190,26 @@ match_array(struct access *a)
    return false;
 }
 
-/* Case 1: base + u2u64(amul(iadd(i, #c), #s)). */
+/* Case 1: base + u2u64(amul(iadd(i, #c), #s)).
+ *
+ * When full_u32_range is false (M5 2 GiB / INT32_MAX bindings), valid indices
+ * satisfy 0 <= i + c < 2^31 / s:
+ * - For s >= 2 (log_s >= 1), 0 <= i + c < 2^30 and |c| <= 16384, so i stays
+ *   strictly within signed int32_t and sext(i) * s + c * s is exact for both
+ *   positive and negative c.
+ * - For s == 1 (log_s == 0), 0 <= i + c < 2^31, so sext(i) is exact whenever
+ *   c >= 0 (i <= 2^31 - 1 and i >= -32767); negative c could wrap i to 2^31.
+ *
+ * When full_u32_range is true (AGX3B 4 GiB bindings), valid indices satisfy
+ * 0 <= i + c < 2^32 / s:
+ * - For s >= 4 (log_s >= 2), 0 <= i + c < 2^30 and |c| <= 8192, so i stays
+ *   strictly within signed int32_t and sext(i) * s + c * s is exact for both
+ *   positive and negative c.
+ * - For s == 2 (log_s == 1), 0 <= i + c < 2^31, so sext(i) is exact whenever
+ *   c >= 0 (i <= 2^31 - 1 and i >= -16384); negative c could wrap i to 2^31.
+ * - For s == 1 (log_s == 0), valid i + c can reach 2^32 - 1, so skip. */
 static bool
-fold_array_element(nir_builder *b, struct access *a)
+fold_array_element(nir_builder *b, struct access *a, bool full_u32_range)
 {
    nir_scalar off = nir_scalar_chase_movs(nir_get_scalar(a->offset, 0));
    if (!agx_lin_is_op(off, nir_op_amul))
@@ -181,6 +230,8 @@ fold_array_element(nir_builder *b, struct access *a)
       const unsigned log_s = util_logbase2_64(s);
       if (log_s < format_shift || log_s > format_shift + 2)
          return false;
+      if (full_u32_range && log_s == 0)
+         return false;
 
       for (unsigned j = 0; j < 2; ++j) {
          nir_scalar k = nir_scalar_chase_alu_src(index, j);
@@ -189,6 +240,8 @@ fold_array_element(nir_builder *b, struct access *a)
             continue;
          const int64_t byte_offset = nir_scalar_as_int(k) * (int64_t)s;
          if (byte_offset < INT16_MIN || byte_offset > INT16_MAX)
+            return false;
+         if (byte_offset < 0 && (full_u32_range ? log_s == 1 : log_s == 0))
             return false;
          b->cursor = nir_before_instr(&a->intr->instr);
          emit_native(b, a->intr, a->base, nir_channel(b, rest.def, rest.comp),
@@ -220,7 +273,8 @@ ends_invocation(nir_instr *instr)
 
 static bool
 fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
-           bool soft_fault)
+           struct hash_table *ranges, bool soft_fault, bool full_u32_range,
+           bool checked_offsets)
 {
    bool progress = false;
    util_dynarray_clear(list);
@@ -242,34 +296,49 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
           intr->intrinsic != nir_intrinsic_load_global_constant &&
           intr->intrinsic != nir_intrinsic_store_global)
          continue;
+      if (checked_offsets && !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+         continue;
+
+      /* Native load_agx/store_agx only support 8/16/32-bit formats with 1..4
+       * components and full-width stores (no write_mask). */
+      const unsigned bit_size = access_bit_size(intr);
+      const unsigned num_components = access_num_components(intr);
+      if ((bit_size != 8 && bit_size != 16 && bit_size != 32) ||
+          num_components == 0 || num_components > 4)
+         continue;
+      if (intr->intrinsic == nir_intrinsic_store_global &&
+          nir_intrinsic_write_mask(intr) != nir_component_mask(num_components))
+         continue;
 
       /* Without soft faults, a speculatable access may have been hoisted out
        * of the code that guarded it, so its offset need not be one the
        * program accesses. With soft faults (and unchecked offsets),
        * set_speculate() marks every access ACCESS_CAN_SPECULATE; folding
        * stays sound when byte-sibling groups sign-extend their shared index
-       * (valid M5 buffer offsets lie in [0, 2^31), so
-       * sext(X + cmin) + (c - cmin) == zext(X + c) for every executed lane
-       * even if an earlier sibling was hoisted from a guard, while soft
-       * faults absorb out-of-bounds reads on discarded lanes). */
+       * (valid M5 buffer offsets lie in [0, 2^31), while full_u32_range skips
+       * byte siblings entirely, so sext(X + cmin) + (c - cmin) == zext(X + c)
+       * for every executed lane even if an earlier sibling was hoisted from a
+       * guard, while soft faults absorb out-of-bounds reads on discarded
+       * lanes). */
       if (!soft_fault && (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
          continue;
 
       struct access a = {.intr = intr};
-      if (!split_address(address_src(intr)->ssa, &a.base, &a.offset))
+      if (!split_address(address_src(intr)->ssa, &a.base, &a.offset,
+                         &a.is_binding_base))
          continue;
 
       a.lin = (struct lin){.valid = true};
-      if (match_array(&a)) {
+      if (a.is_binding_base && match_array(&a)) {
          lin_parse(&a.lin, a.index, 1, 8);
-      } else if (access_bit_size(intr) == 8) {
-         lin_parse(&a.lin, nir_get_scalar(a.offset, 0), 1, 8);
       } else {
-         continue;
+         lin_parse(&a.lin, nir_get_scalar(a.offset, 0), 1, 8);
       }
-      if (!a.lin.valid || a.lin.n == 0)
+      if (!a.lin.valid)
          continue;
       lin_normalize(&a.lin);
+      if (a.lin.n == 0)
+         continue;
       util_dynarray_append(list, a);
       util_dynarray_append(&segs, segment);
    }
@@ -284,11 +353,12 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          continue;
 
       /* The group of i: same base and terms; array elements of one stride,
-       * or bytes in one segment. */
+       * or byte-indexed offsets in one segment. */
       unsigned members[64], m = 0;
       uint32_t cmin = acc[i].lin.constant;
       for (unsigned j = i; j < n && m < ARRAY_SIZE(members); ++j) {
          if (done[j] || acc[j].base != acc[i].base ||
+             acc[j].is_binding_base != acc[i].is_binding_base ||
              acc[j].array != acc[i].array ||
              (acc[i].array ? acc[j].log_stride != acc[i].log_stride
                            : seg[j] != seg[i]) ||
@@ -296,7 +366,9 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
             continue;
          /* Keep the spread small enough for the byte offset. */
          int32_t d = (int32_t)(acc[j].lin.constant - acc[i].lin.constant);
-         if (d < -0x3fff || d > 0x3fff)
+         int64_t byte_d =
+            acc[i].array ? (int64_t)d * (INT64_C(1) << acc[i].log_stride) : d;
+         if (byte_d < -0x3fff || byte_d > 0x3fff)
             continue;
          members[m++] = j;
          if ((int32_t)(acc[j].lin.constant - cmin) < 0)
@@ -305,56 +377,105 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       for (unsigned k = 0; k < m; ++k)
          done[members[k]] = true;
 
+      /* Replacing an earlier access of the block also replaced its result,
+       * which may be what indexes this group (idx = a[i + 1]; b[idx] + b[idx + 3])
+       * or a binding descriptor load that produced its base. Re-read the live
+       * address and skip if the base or pattern no longer matches. */
+      bool live_binding = false;
+      if (!split_address(address_src(acc[i].intr)->ssa, &acc[i].base,
+                         &acc[i].offset, &live_binding) ||
+          live_binding != acc[i].is_binding_base ||
+          (acc[i].array && !match_array(&acc[i])))
+         continue;
+
       bool distinct = false;
       for (unsigned k = 1; k < m; ++k)
          distinct |= acc[members[k]].lin.constant != acc[members[0]].lin.constant;
       if (m < 2 || !distinct) {
          /* A lone array element still folds its own constant addend. */
-         if (acc[i].array && fold_array_element(b, &acc[i]))
+         if (acc[i].array && fold_array_element(b, &acc[i], full_u32_range))
             progress = true;
          continue;
       }
 
       if (acc[i].array) {
          /* Array elements X + c of one array, as unrolled iterations read
-          * them: one index X + cmin, sign-extended (valid indices are
-          * nonnegative and below 2^31 / stride, so X + cmin, at most
-          * c - cmin below a valid index, does not overflow), and byte
-          * offsets (c - cmin) * stride. */
+          * them: one index X + cmin, sign-extended, and non-negative byte
+          * offsets (c - cmin) * stride. On full_u32_range (4 GiB bindings),
+          * valid indices have 0 <= X + c < 2^32 / stride <= 2^31 whenever
+          * log_stride >= 1, and X + cmin <= X + c keeps X + cmin in int32_t;
+          * skip byte arrays (log_stride == 0) whose valid index can reach
+          * 2^32 - 1. */
+         if (full_u32_range && acc[i].log_stride == 0)
+            continue;
          b->cursor = nir_before_instr(&acc[i].intr->instr);
          nir_def *index =
             nir_iadd_imm(b, nir_channel(b, acc[i].index.def, acc[i].index.comp),
                          (uint32_t)(cmin - acc[i].lin.constant));
          for (unsigned k = 0; k < m; ++k) {
             struct access *a = &acc[members[k]];
-            const int64_t off = (int64_t)(int32_t)(a->lin.constant - cmin)
-                                << a->log_stride;
+            const int64_t off =
+               (int64_t)(int32_t)(a->lin.constant - cmin) *
+               (INT64_C(1) << a->log_stride);
             const unsigned fs = util_logbase2(access_bit_size(a->intr) / 8);
             if (off < INT16_MIN || off > INT16_MAX)
                continue;
-            emit_native(b, a->intr, a->base, index, a->log_stride - fs,
+            emit_native(b, a->intr, acc[i].base, index, a->log_stride - fs,
                         (int32_t)off, true);
          }
          progress = true;
          continue;
       }
 
-      /* The shared index X + cmin, computed at the first access (i): its
-       * offset value dominates every later one in the block. Sign-extend the
-       * shared index when any member is speculatable so a hoisted earlier
-       * sibling (e.g. X = -1 while X + 1 = 0 executes) cannot wrap the
-       * executed lane past 2^32. */
       bool any_speculative = false;
       for (unsigned k = 0; k < m; ++k)
          any_speculative |=
             (nir_intrinsic_access(acc[members[k]].intr) & ACCESS_CAN_SPECULATE) != 0;
+
+      /* On full 4 GiB AGX3B bindings or raw BDA pointers, byte-indexed siblings
+       * cannot be sign-extended (valid offsets reach >= 2^31 or arbitrary VA)
+       * and arbitrary wrapping byte offsets (x + k) can cross 2^32. Fold them
+       * with a zero-extended shared index only when the minimum sibling offset
+       * plus the group span is unconditionally proven <= UINT32_MAX (no 32-bit
+       * carry possible). */
+      const bool require_nowrap = full_u32_range || !acc[i].is_binding_base;
+      if (require_nowrap) {
+         uint64_t span = 0;
+         int min_idx = -1;
+         for (unsigned k = 0; k < m; ++k) {
+            uint32_t disp = (uint32_t)(acc[members[k]].lin.constant - cmin);
+            if (disp > span)
+               span = disp;
+            if (min_idx < 0 && acc[members[k]].lin.constant == cmin)
+               min_idx = (int)members[k];
+         }
+         nir_def *min_base = NULL, *min_offset = NULL;
+         bool min_binding = false;
+         if (min_idx < 0 ||
+             !split_address(address_src(acc[min_idx].intr)->ssa, &min_base,
+                            &min_offset, &min_binding) ||
+             !agx_lin_u32_offset_cannot_wrap(
+                b->shader, ranges, nir_get_scalar(min_offset, 0), span))
+            continue;
+      }
+
+      /* The shared index X + cmin, computed at the first access (i): its
+       * offset value dominates every later one in the block. On M5 (2 GiB
+       * bindings), sign-extend the shared index when any member is speculatable
+       * so a hoisted earlier sibling (e.g. X = -1 while X + 1 = 0 executes)
+       * cannot wrap the executed lane past 2^32; under full_u32_range or BDA,
+       * the modular/range check above guarantees zero 32-bit wrap
+       * unconditionally, keeping the shared index zero-extended. */
       b->cursor = nir_before_instr(&acc[i].intr->instr);
       nir_def *index = nir_iadd_imm(b, acc[i].offset,
                                     (uint32_t)(cmin - acc[i].lin.constant));
       for (unsigned k = 0; k < m; ++k) {
          struct access *a = &acc[members[k]];
-         emit_native(b, a->intr, a->base, index, 0,
-                     (int32_t)(a->lin.constant - cmin), any_speculative);
+         emit_native(b, a->intr, acc[i].base, index,
+                     access_bit_size(a->intr) == 8 ? 0
+                                                   : AGX_NIR_MEMORY_INDEX_BYTES,
+                     (int32_t)(a->lin.constant - cmin),
+                     require_nowrap ? false : any_speculative);
       }
       progress = true;
    }
@@ -365,7 +486,8 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
 }
 
 bool
-agx_nir_fold_m5_offsets(nir_shader *shader, bool soft_fault)
+agx_nir_fold_m5_offsets_checked(nir_shader *shader, bool soft_fault,
+                                bool full_u32_range, bool checked_offsets)
 {
    bool any = false;
    struct util_dynarray list;
@@ -374,12 +496,29 @@ agx_nir_fold_m5_offsets(nir_shader *shader, bool soft_fault)
    nir_foreach_function_impl(impl, shader) {
       nir_index_ssa_defs(impl);
       nir_builder b = nir_builder_create(impl);
+      struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
       bool progress = false;
       nir_foreach_block(block, impl)
-         progress |= fold_block(&b, block, &list, soft_fault);
+         progress |= fold_block(&b, block, &list, ranges, soft_fault,
+                                full_u32_range, checked_offsets);
+      _mesa_hash_table_destroy(ranges, NULL);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 
    util_dynarray_fini(&list);
    return any;
+}
+
+bool
+agx_nir_fold_m5_offsets_ex(nir_shader *shader, bool soft_fault,
+                           bool full_u32_range)
+{
+   return agx_nir_fold_m5_offsets_checked(shader, soft_fault, full_u32_range,
+                                          false);
+}
+
+bool
+agx_nir_fold_m5_offsets(nir_shader *shader, bool soft_fault)
+{
+   return agx_nir_fold_m5_offsets_ex(shader, soft_fault, false);
 }

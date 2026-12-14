@@ -31,6 +31,7 @@
 struct hk_device;
 struct hk_queue;
 struct hk_cs;
+struct hk_sync_resolved;
 struct hk_shader;
 struct drm_asahi_cmd_render;
 struct drm_asahi_cmd_compute;
@@ -86,6 +87,8 @@ void hk_frame_anatomy_note_precomp(struct hk_cs *cs, unsigned program,
 struct hk_frame_anatomy_submit *
 hk_frame_anatomy_begin_submit(struct hk_device *dev, struct hk_queue *queue,
                               unsigned command_count);
+void hk_frame_anatomy_set_command_count(struct hk_frame_anatomy_submit *s,
+                                        unsigned command_count);
 
 /* Record one hardware command of a sampled submit. header_offset is the
  * payload offset at which the command's drm_asahi_cmd_header is appended
@@ -93,6 +96,7 @@ hk_frame_anatomy_begin_submit(struct hk_device *dev, struct hk_queue *queue,
  * one a query already owns). */
 void hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                              struct hk_device *dev, const struct hk_cs *cs,
+                             const struct hk_sync_resolved *sync,
                              struct drm_asahi_cmd_render *c,
                              unsigned cmdbuf_index, unsigned command_index,
                              size_t header_offset);

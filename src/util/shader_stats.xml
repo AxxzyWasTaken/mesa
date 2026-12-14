@@ -45,6 +45,7 @@
       <stat name="Staging copies">AGX3: copies into the staging register file</stat>
       <stat name="Loop immediates">Immediate moves inside loops after register allocation</stat>
       <stat name="Loop uniform copies">Copies from the uniform file inside loops after register allocation</stat>
+      <stat name="Texture operations">Number of texture samples, texture loads and image loads</stat>
     </isa>
 
    <family name="Pan">
@@ -224,4 +225,11 @@
          <stat name="Control inst group count">Number of control instruction groups</stat>
       </isa>
    </family>
+
+   <isa name="Vivante">
+      <stat name="Instructions" display="Instrs">Instruction count</stat>
+      <stat name="Temps" type="u16">Number of temporary registers used</stat>
+      <stat name="Uniforms used" type="u16">Number of uniform registers used</stat>
+      <stat name="Code size">Binary size in bytes</stat>
+   </isa>
 </shaderdb>

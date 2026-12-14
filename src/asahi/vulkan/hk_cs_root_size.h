@@ -22,9 +22,18 @@
  * first command BO and a stream that outgrows its root links on. */
 #define HK_M5_CDM_ROOT_SIZE   16384u
 
+/* AGX2 control streams link via agx_cs_jump() when a pass outgrows its root.
+ * Keeping roots at 16 KiB lets up to four small render or compute passes share
+ * one 64 KiB stream span (and eight share a 128 KiB BO) while leaving room for
+ * HK_GFX_DRAW_RESERVATION + stream link + HK_CS_SPACE_PADDING. */
+#define HK_AGX2_CS_ROOT_SIZE  16384u
+
 static inline size_t
 hk_cs_root_size(enum agx_chip chip, bool compute)
 {
+   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2)
+      return HK_AGX2_CS_ROOT_SIZE;
+
    if (agx_chip_g17_m5(chip))
       return compute ? HK_M5_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
 

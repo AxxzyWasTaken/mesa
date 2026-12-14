@@ -62,14 +62,23 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
    key->native_epilog = chip == AGX_CHIP_G18G;
    if (chip == AGX_CHIP_G18G &&
        (key->nr_samples == 1 || key->nr_samples == 2 || key->nr_samples == 4)) {
-      /* Match the render-pass layout. Native G18's 48-byte MS samples
-       * retain 32x32 at 2x and 32x16 at 4x: 96 KiB and 2048 raster samples.
-       * Single-sample MRT keeps its previous byte and raster limits. */
-      key->max_bytes_per_tile = key->nr_samples == 1 ? 32768 : 98304;
-      key->max_samples_per_tile = key->nr_samples == 1 ? 1024 : 2048;
+      /* Match the render-pass layout when the caller leaves tile budgets unset.
+       * Native G18's 48-byte MS samples retain 32x32 at 2x and 32x16 at 4x:
+       * 96 KiB and 2048 raster samples. Single-sample MRT defaults to 32 KiB
+       * and 1024 samples, while Gallium's 2-8 RGBA32 MRT layout supplies
+       * 128 KiB and must not be overwritten. */
+      if (!key->max_bytes_per_tile)
+         key->max_bytes_per_tile = key->nr_samples == 1 ? 32768 : 98304;
+      if (!key->max_samples_per_tile)
+         key->max_samples_per_tile = key->nr_samples == 1 ? 1024 : 2048;
    }
    key->m5_coverage = agx_chip_g17_m5(chip);
    key->g17p_tile_formats = g17p || agx_chip_g17_m5(chip);
+   /* Without a constant program the source products are computed per pixel;
+    * writing the destination term first keeps them off the dependency chain
+    * of the tile load (agx3_hoist_pixel_independent()). */
+   key->blend_dst_first =
+      agx_chip_native_agx3(chip) && !agx_chip_native_preamble(chip);
 }
 
 bool
@@ -409,10 +418,6 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          const uint32_t off = part->info.agx3_colour_link.entry_offset;
          if (entry_seen) {
             if (off != 0 && !part->info.agx3_colour_link.entry_unspanned) {
-               /* The NOP fill below is agx3b/agx3c bytes. G18G (agx3d)
-                * refuses a spanned later entry, as j873 did. */
-               if (dev->chip == AGX_CHIP_G18G)
-                  return false;
                nop_entry[i] = true;
             } else {
                drop_entry[i] = true;
@@ -462,6 +467,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    bool reads_tib = false, writes_sample_mask = false,
         disable_tri_merging = false, tag_write_disable = true;
    bool sampled_fragment = false;
+   bool msaa_tri_merge_safe = fragment;
 
    if (nr_samples_shaded) {
       size += sizeof(sample_loop_header);
@@ -489,6 +495,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       reads_tib |= part->info.reads_tib;
       writes_sample_mask |= part->info.writes_sample_mask;
       disable_tri_merging |= part->info.disable_tri_merging;
+      msaa_tri_merge_safe &= part->info.msaa_tri_merge_safe;
       linked->uses_base_param |= part->info.uses_base_param;
       linked->uses_txf |= part->info.uses_txf;
       sampled_fragment |= part->info.g17p_sampled_fragment;
@@ -619,8 +626,9 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          if (nop_entry[i]) {
             uint8_t *gate = linked_map + offset +
                             part->info.agx3_colour_link.entry_offset;
+            const uint8_t nop_lo = dev->chip == AGX_CHIP_G18G ? 0x08 : 0x06;
             for (unsigned h = 0; h < AGX3_PIXEL_MAX_LENGTH; h += 2) {
-               gate[h] = 0x06;
+               gate[h] = nop_lo;
                gate[h + 1] = 0x00;
             }
          }
@@ -767,6 +775,8 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          cfg.unk_5 = 0x0;
       }
 
+      linked->msaa_tri_merge_safe = msaa_tri_merge_safe;
+
       /* If we skip the fragment shader, we can optimize the pass type */
       if (tag_write_disable) {
          reads_tib = false;
@@ -833,8 +843,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
 
    /* The linked program is what runs; its parts are dumped at compile. */
    if ((agx_get_compiler_debug() & AGX_DBG_SHADERS) &&
-       (dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip) ||
-        dev->chip == AGX_CHIP_G18G)) {
+       agx_chip_agx3_path(dev->chip)) {
       fprintf(stderr, "AGX3 linked: fragment=%u size=%zu hex=", fragment, size);
       for (size_t i = 0; i < size; ++i)
          fprintf(stderr, "%02x", linked_map[i]);

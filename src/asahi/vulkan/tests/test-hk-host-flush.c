@@ -117,7 +117,7 @@ dep(const VkMemoryBarrier2 *b, uint32_t count)
 static struct hk_cs *
 pipeline_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 {
-   uint8_t src, dst;
+   uint16_t src, dst;
    hk_sync_dependency_kinds(info, false, &src, &dst);
    hk_sync_barrier(cmd, src, dst);
    return hk_sync_host_flush(cmd, info);
@@ -125,7 +125,7 @@ pipeline_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 
 struct flush {
    bool ok;
-   uint8_t kinds;
+   uint16_t kinds;
    uint16_t barrier[HK_SYNC_NUM_SQ];
    uint64_t prior[HK_SYNC_NUM_SQ];
    uint64_t cdm_after;
@@ -214,6 +214,35 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* The depth value tracking counts here; nothing reads the counters. */
+uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+bool hk_zclear_stats_enabled;
+
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 void
 hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                        uint64_t address, uint64_t size, uint32_t value)
@@ -276,7 +305,7 @@ test_kinds(void)
       VkPipelineStageFlags2 src, dst;
       VkAccessFlags2 src_access, dst_access;
       bool host;
-      uint8_t kinds;
+      uint16_t kinds;
    } cases[] = {
       /* An empty or host-only first scope follows no device write. */
       {"NONE -> HOST_READ", VK_PIPELINE_STAGE_2_NONE, HOST, 0, H_R, true, 0},
@@ -327,7 +356,7 @@ test_kinds(void)
    {
       const VkMemoryBarrier2 b = mem(HOST, H_W, CS, S_R);
       const VkDependencyInfo info = dep(&b, 1);
-      uint8_t src, dst;
+      uint16_t src, dst;
       hk_sync_dependency_kinds(&info, false, &src, &dst);
       T("HOST_WRITE -> SHADER_READ: no device source", src == 0);
    }
@@ -426,8 +455,8 @@ test_render_barrier_render(bool exact)
    T("barrier-only command buffer sends no command",
      list_is_empty(&c1->control_streams));
    T("second render waits on the first render",
-     r1->sync.barrier[HK_SYNC_VDM] == 1 &&
-        r1->sync.barrier[HK_SYNC_CDM] == NONE && r1->sync.prior[1] == 0);
+     r1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        r1->sync.resolved.barrier[HK_SYNC_CDM] == NONE && r1->sync.resolved.prior[1] == 0);
    T("flush follows both renders",
      f.barrier[HK_SYNC_VDM] == 2 && f.prior[HK_SYNC_VDM] == 0);
    T("flush waits on no compute",
@@ -444,11 +473,11 @@ test_render_barrier_render(bool exact)
    const struct flush g = submit(q, later, 1, false);
    T("next submission resolves", g.ok && g.kinds == 0);
    T("later compute does not wait on the flush",
-     next->sync.barrier[HK_SYNC_CDM] == NONE &&
-        next->sync.prior[HK_SYNC_CDM] == 0);
+     next->sync.resolved.barrier[HK_SYNC_CDM] == NONE &&
+        next->sync.resolved.prior[HK_SYNC_CDM] == 0);
    T("later compute waits on the renders",
-     exact ? next->sync.prior[HK_SYNC_VDM] == 2
-           : next->sync.barrier[HK_SYNC_VDM] == 0);
+     exact ? next->sync.resolved.prior[HK_SYNC_VDM] == 2
+           : next->sync.resolved.barrier[HK_SYNC_VDM] == 0);
 }
 
 /* A render, then a copy in the open compute stream and TRANSFER_WRITE ->
@@ -472,8 +501,8 @@ test_copy_host_read_in_stream(void)
    T("submission sends no flush command of its own",
      f.ok && f.kinds == 0 && f.cdm_after == 1);
    T("the copy keeps its waits",
-     copy->sync.barrier[HK_SYNC_VDM] == NONE &&
-        copy->sync.prior[HK_SYNC_VDM] == 0);
+     copy->sync.resolved.barrier[HK_SYNC_VDM] == NONE &&
+        copy->sync.resolved.prior[HK_SYNC_VDM] == 0);
 
    /* SHADER_WRITE -> HOST_READ after a dispatch in the same stream. */
    q = new_queue(true);
@@ -484,6 +513,29 @@ test_copy_host_read_in_stream(void)
    const VkDependencyInfo dc = dep(&cs, 1);
    T("SHADER_WRITE -> HOST_READ: the dispatch's stream takes the flush",
      pipeline_barrier(c, &dc) == dispatch && c->sync.host_flush_kinds == 0);
+}
+
+/* A compute-stage host dependency must retain earlier compute work without
+ * speculating that the render subqueue held compute work. The dependency
+ * still follows the earlier CDM stream and its CDM prior. */
+static void
+test_compute_host_read_g17p(void)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   set_chip(c, AGX_CHIP_G17P);
+   add(c, false);
+   struct hk_cs *earlier = add(c, true);
+   struct hk_cs *dispatch = open_compute(c);
+   const VkMemoryBarrier2 b = mem(CS, S_W, HOST | CS, H_R | VK_ACCESS_2_SHADER_READ_BIT);
+   const VkDependencyInfo d = dep(&b, 1);
+
+   T("G17P compute host availability uses the open stream",
+     pipeline_barrier(c, &d) == dispatch && c->sync.host_flush_kinds == 0);
+   T("the compute prefix remains ordered",
+     dispatch->sync.dep[HK_SYNC_CDM].cut == earlier &&
+     (dispatch->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE));
+   T("the render subqueue has no compute prior",
+     dispatch->sync.dep[HK_SYNC_VDM].prior == 0);
 }
 
 /* Where the open compute stream cannot take the flush, it is deferred, and
@@ -539,11 +591,11 @@ test_deferred_behind_render(void)
      g.ok && g.barrier[HK_SYNC_VDM] == 1 && g.barrier[HK_SYNC_CDM] == 1);
 }
 
-/* A render before the open compute stream, then COLOR_WRITE -> HOST_READ:
- * the stream takes the flush and waits for the render on chips without CDM
- * overlap splitting (G15), while on chips with AGX_CAP_CDM_OVERLAP_SPLIT
- * (G16G, G17P and M5) it defers instead of delaying the work the open stream already
- * holds behind an unrelated render. */
+/* A render before the open compute stream, then COLOR_WRITE -> HOST_READ: the
+ * stream takes the flush and waits for the render on chips without CDM overlap
+ * splitting (G17D), while on single-die AGX3 chips (native AGX3B and
+ * single-die M5) it defers instead of delaying the work the open stream
+ * already holds behind an unrelated render. */
 static void
 test_render_scope_in_stream(void)
 {
@@ -552,24 +604,26 @@ test_render_scope_in_stream(void)
 
    struct hk_queue *q = new_queue(true);
    struct hk_cmd_buffer *c = new_cmd();
-   set_chip(c, AGX_CHIP_G15G);
+   set_chip(c, AGX_CHIP_G17D);
    struct hk_cs *r = add(c, false);
    struct hk_cs *s = open_compute(c);
-   T("G15G: the open stream takes the flush", pipeline_barrier(c, &d) == s);
+   T("G17D: the open stream takes the flush", pipeline_barrier(c, &d) == s);
    T("and waits for the render", s->sync.dep[HK_SYNC_VDM].cut == r);
    struct hk_cmd_buffer *cmds[] = {c};
    const struct flush f = submit(q, cmds, 1, false);
-   T("G15G: no flush command",
-     f.ok && f.kinds == 0 && s->sync.barrier[HK_SYNC_VDM] == 1);
+   T("G17D: no flush command",
+     f.ok && f.kinds == 0 && s->sync.resolved.barrier[HK_SYNC_VDM] == 1);
 
-   const enum agx_chip split_chips[] = { AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
-                                         AGX_CHIP_G17C };
+   const enum agx_chip split_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+   };
    for (unsigned i = 0; i < ARRAY_SIZE(split_chips); ++i) {
       c = new_cmd();
       set_chip(c, split_chips[i]);
       add(c, false);
       open_compute(c);
-      T("G16G/G17P/M5: deferred instead of delaying the stream's work",
+      T("single-die AGX3: deferred instead of delaying the stream's work",
         !pipeline_barrier(c, &d) && c->sync.host_flush_kinds == HK_SYNC_GFX);
    }
 }
@@ -802,6 +856,39 @@ test_flush_lists(void)
    util_dynarray_fini(&p);
 }
 
+/* Host-availability flush gating by chip: G17P and M5 take deferred host
+ * flushes; G16G keeps hk_cdm_memory_scope_form() for intra-stream VA-alias
+ * flushes but must not submit standalone shader-less host-flush streams. */
+static void
+test_chip_gating(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      bool memory_scope;
+      bool host_flush;
+   } cases[] = {
+      {AGX_CHIP_G13G, false, false},
+      {AGX_CHIP_G15S, false, false},
+      {AGX_CHIP_G16G, true, false},
+      {AGX_CHIP_G17A, false, false},
+      {AGX_CHIP_G17P, true, true},
+      {AGX_CHIP_G17G, true, true},
+      {AGX_CHIP_G17S, true, true},
+      {AGX_CHIP_G17C, true, true},
+      {AGX_CHIP_G17D, true, true},
+      {AGX_CHIP_G18G, false, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_device dev = {0};
+      dev.dev.chip = cases[i].chip;
+      T("chip memory-scope form matches",
+        hk_cdm_memory_scope_form(&dev) == cases[i].memory_scope);
+      T("chip host-flush gating matches",
+        hk_cdm_host_flush_needed(&dev) == cases[i].host_flush);
+   }
+}
+
 int
 main(void)
 {
@@ -813,6 +900,7 @@ main(void)
    test_render_barrier_render(true);
    test_render_barrier_render(false);
    test_copy_host_read_in_stream();
+   test_compute_host_read_g17p();
    test_deferred_behind_render();
    test_render_scope_in_stream();
    test_memory_write_earlier_submission();
@@ -821,6 +909,7 @@ main(void)
    test_prefix();
    test_flush_stream_storage();
    test_flush_lists();
+   test_chip_gating();
    ralloc_free(ctx);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

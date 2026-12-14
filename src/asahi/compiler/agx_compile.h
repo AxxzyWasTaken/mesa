@@ -30,6 +30,13 @@
 #define AGX3B_CUBE_ARRAY_MAX_REGS (112)
 #define AGX3B_CUBE_MAX_REGS       (AGX3B_NUM_REGS - 8)
 
+/* Internal fragment-only varying slots used between agx_nir_lower_interpolation()
+ * and agx_compile.c to represent hardware-generated BARYCENTRIC_COORD bindings.
+ * These slots never appear in fragment inputs otherwise and consume 0 UVS words.
+ */
+#define AGX_BARYCENTRIC_PERSP_SLOT  VARYING_SLOT_TESS_LEVEL_OUTER
+#define AGX_BARYCENTRIC_LINEAR_SLOT VARYING_SLOT_TESS_LEVEL_INNER
+
 struct agx_cf_binding {
    /* Base coefficient register */
    uint8_t cf_base;
@@ -52,8 +59,22 @@ struct agx_cf_binding {
    /* Perspective correct interpolation */
    bool perspective : 1;
 
-   uint8_t pad;
+   /* Hardware-generated barycentric coordinate coefficient source (vec2) */
+   uint8_t barycentric : 1;
+
+   /* Explicit per-vertex flat binding (VK_KHR_fragment_shader_barycentric) */
+   uint8_t explicit_vertex : 1;
+
+   /* Logical vertex index (0, 1, or 2) when explicit_vertex is set */
+   uint8_t vertex : 2;
+
+   uint8_t pad : 4;
 };
+static_assert(sizeof(struct agx_cf_binding) == 4, "packed");
+
+/* Internal flat varying slot carrying per-line Bresenham stipple setup
+ * ({start_coord, (s0 << 1) | is_y_major}) from VS/GS/Mesh to the FS prolog. */
+#define AGX_LINE_STIPPLE_SLOT VARYING_SLOT_BFC0
 
 /* Conservative bound, * 4 due to offsets (TODO: maybe worth eliminating
  * coefficient register aliasing?)
@@ -151,9 +172,9 @@ struct agx_shader_info {
    /* Number of uniforms */
    uint16_t push_count;
 
-   /* G17P load_preamble declarations and bindless texture/sampler heap bases
-    * after NIR optimization, in native half-register units. This is a publication contract, not a CProg TPS
-    * import layout. Consumers must also publish compiler rodata separately. */
+   /* AGX3 load_preamble declarations and bindless texture/sampler heap bases
+    * after NIR optimization, in native half-register units. This records
+    * publication requirements separately from CProg TPS imports and rodata. */
    uint64_t agx3_uniform_halfs[AGX3_CPROG_INPUT_WORDS];
    bool agx3_uniform_halfs_valid;
 
@@ -283,7 +304,7 @@ struct agx_shader_info {
     * This is deliberately narrower than disable_tri_merging, which also covers
     * memory writes and wide subgroup intrinsics. Apple's own G17P shader
     * metadata leaves the native merge-disable bit clear for those, and neither
-    * needs quad coherence, so G17P consumes only this term.
+    * needs quad coherence, so single-sample HAL200 consumes only this term.
     */
    bool needs_quad_derivatives;
 
@@ -310,6 +331,10 @@ struct agx_shader_info {
 
    /* Number of texture/sampler state registers pushed by the preamble. */
    uint8_t texture_state_count, sampler_state_count;
+
+   /* The part computes the same colour for either primitive at a pixel,
+    * with no observable effect beyond storing it to covered samples. */
+   bool msaa_tri_merge_safe;
 
    /* Number of 16-bit registers used by the main shader and preamble
     * respectively.
@@ -354,6 +379,15 @@ struct agx_shader_info {
    struct agx_rodata rodata;
 
    struct agx2_stats stats;
+
+   /* Register-allocator spill summary for the main program (excluding NIR
+    * explicit scratch below spill_base_B and non-spill TPS reservations). */
+   uint32_t ra_spill_ops;
+   uint32_t innermost_loop_ra_spill_ops;
+   uint32_t ra_spill_bytes;
+   uint32_t device_loads;
+   uint32_t shared_loads;
+   bool sampled_cap_dense;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -494,6 +528,11 @@ struct agx_fs_shader_key {
     * zero and must be preserved.
     */
    bool inside_sample_loop;
+
+   /* The only tile reads come from a generated colour epilog. For an
+    * inlined epilog the API shader must not already read the framebuffer.
+    */
+   bool generated_blend;
 
    /* Base coefficient register. 0 for API shaders but nonzero for FS prolog */
    uint8_t cf_base;
@@ -641,6 +680,16 @@ struct agx_shader_key {
     * carried in the key, never in process-global state that concurrently
     * compiling threads read. */
    bool g17p_native_uniforms;
+
+   /* Preflight checks applied right after compiling a native AGX3 constant
+    * program (preamble) and before compiling the main program, so an
+    * unlaunchable constant program fails fast without compiling the main
+    * shader body.
+    */
+   bool agx3_cprog_require_qualified;
+   bool agx3_cprog_reject_tex_state;
+   uint32_t agx3_cprog_max_spill_B;
+   uint32_t agx3_cprog_max_local_B;
 
    /* G17P uniform DMA: copy constant-index loads into driver-published
     * uniform ranges (agx_shader_info::agx3_uniform_dma) when they read
@@ -792,6 +841,7 @@ void agx_preprocess_nir_g17p(nir_shader *nir);
 void agx_preprocess_nir_native(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_native_defer_idiv(nir_shader *nir, enum agx_chip chip);
 void agx_preprocess_nir_g18g(nir_shader *nir);
+void agx_preprocess_nir_g18g_defer_idiv(nir_shader *nir);
 /* Fast second-stage preprocessing for shaders already preprocessed once before
  * simple I/O or push-constant lowering. Falls back to full preprocessing if any
  * temporary variables were introduced. */
@@ -850,11 +900,30 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
  * its last spill word. Hardware qualification is required before publication. */
 #define AGX3_CPROG_STATIC_SPILL_MAX_B 360u
 #define AGX3_CPROG_STATIC_SPILL_VERSION 1u
-/* Fragment TI resources have a separate hardware qualification scope. Keep
- * the published vertex version/range unchanged and never cross-admit tags. */
-#define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 192u
+/* Fragment: the HAL200 PPP fragment record carries the thread-invariant spill
+ * quad count in an 18-bit field (agx_ppp_hal200_fragment_ti_resources()), and
+ * the compiler bounds G17P graphics scratch frames to AGX3_G17P_MAX_SPILL_B
+ * (4 KiB). Keep the published vertex version/range unchanged and never
+ * cross-admit tags. */
+#define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
+
+/* The bounded native CProg shape graphics and G17P compute stages admit:
+ * imported uniform inputs stored in, and exactly filling, the preamble's TPS
+ * frame (or a certified static-spill frame), with a known staging footprint. */
+static inline bool
+agx3_native_cprog_qualified(const struct agx_shader_info *info)
+{
+   return info->has_preamble && info->preamble_size &&
+          info->agx3_preamble_staging_known && info->nr_preamble_gprs &&
+          info->nr_preamble_gprs <= 256 &&
+          (info->preamble_scratch_size ==
+              info->agx3_preamble_inputs.storage_bytes ||
+           agx3_cprog_static_spill_info_valid(info)) &&
+          (!!info->agx3_preamble_inputs.count ==
+           info->agx3_preamble_tps_inputs);
+}
 
 struct blob;
 
@@ -894,6 +963,18 @@ unsigned agx_register_file_halves(const struct agx_device_key *dev);
  * from the register file and the occupancy steps; 0 means no cap. */
 unsigned agx_sampled_compute_register_cap(const struct agx_device_key *dev);
 
+/* A tighter budget tried before agx_sampled_compute_register_cap(), one
+ * occupancy step further; 0 means no tighter step. */
+unsigned
+agx_sampled_compute_register_cap_tight(const struct agx_device_key *dev);
+
+enum agx_sampled_cap_level {
+   AGX_SAMPLED_CAP_DENSE = 0,
+   AGX_SAMPLED_CAP_TIGHT = 1,
+   AGX_SAMPLED_CAP_LOOSE = 2,
+   AGX_SAMPLED_CAP_OFF = 3,
+};
+
 /* Vertex attributes a vertex prolog can hand to the main shader on this
  * device through the register ABI (AGX_ABI_VIN_ATTRIB): component i of the
  * compacted attribute slots occupies half-registers 2 * (8 + i) and the one
@@ -915,9 +996,17 @@ agx_round_registers(unsigned halfregs)
    return agx_occupancy_for_register_count(halfregs).max_registers;
 }
 
+const nir_shader_compiler_options *
+agx_get_nir_options(enum agx_isa_encoding encoding, mesa_shader_stage stage);
+
 static const nir_shader_compiler_options agx_nir_options = {
    .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
-   .float_mul_add32 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
+   /* Frontends such as Rusticl run nir_opt_algebraic before the driver's
+    * explicit-RTE FMA repair. ffma_weak (OpenCL mad(), GLSL fma()) must reach
+    * that repair as ffma_weak; agx_nir_lower_ffma_weak() lowers it after. */
+   .float_mul_add32 = nir_float_muladd_support_has_ffma |
+                      nir_float_muladd_support_fuse |
+                      nir_float_muladd_support_keep_weak_ffma,
    .lower_flrp16 = true,
    .lower_flrp32 = true,
    .lower_flrp64 = true,
@@ -928,8 +1017,6 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_bitfield_insert = true,
    .lower_ifind_msb = true,
    .lower_find_lsb = true,
-   .lower_uadd_carry = true,
-   .lower_usub_borrow = true,
    .lower_fisnormal = true,
    .lower_scmp = true,
    .lower_isign = true,
@@ -954,6 +1041,7 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_unpack_unorm_4x8 = true,
    .lower_unpack_snorm_4x8 = true,
    .lower_extract_byte = true,
+   .keep_masked_nibble_bytes = true,
    .lower_insert_byte = true,
    .lower_insert_word = true,
    .has_cs_global_id = true,
@@ -961,6 +1049,17 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_hadd = true,
    .has_amul = true,
    .has_isub = true,
+   /* agx_nir_lower_dot_4x8() splits operands with word masks for the
+    * 16x16+32 imad instead of extracting each byte. */
+   .has_sdot_4x8 = true,
+   .has_udot_4x8 = true,
+   .has_sudot_4x8 = true,
+   .has_sdot_4x8_sat = true,
+   .has_udot_4x8_sat = true,
+   .has_sudot_4x8_sat = true,
+   /* agx_nir_lower_float8() lowers it bit-exactly, cheaper than
+    * f2e4m3fn_sat behind the isinf(x) ? NaN : x that vkd3d-proton emits. */
+   .has_f2e4m3fn_satfn = true,
    .has_load_global_bounded = true,
    .support_16bit_alu = true,
    .max_unroll_iterations = 32,

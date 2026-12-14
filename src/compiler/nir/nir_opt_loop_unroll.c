@@ -1018,6 +1018,15 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
 
    const bool unrolled_child_block = progress;
 
+   const nir_shader *shader = impl->function->shader;
+   if (!progress && !has_nested_loop && loop->control == nir_loop_control_none &&
+       shader->options->keep_loop && shader->options->keep_loop(shader, loop)) {
+      /* Only the hint changed. Sibling loops can still be unrolled. */
+      loop->control = nir_loop_control_dont_unroll;
+      *has_nested_loop_out = true;
+      return true;
+   }
+
    /* Don't attempt to unroll a second inner loop in this pass, wait until the
     * next pass as we have altered the cf.
     */

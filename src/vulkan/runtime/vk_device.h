@@ -23,6 +23,7 @@
 #ifndef VK_DEVICE_H
 #define VK_DEVICE_H
 
+#include "c11/threads.h"
 #include "rmv/vk_rmv_common.h"
 #include "vk_dispatch_table.h"
 #include "vk_extensions.h"
@@ -43,6 +44,8 @@ extern "C" {
 struct vk_acceleration_structure_build_ops;
 struct vk_command_buffer_ops;
 struct vk_device_shader_ops;
+struct vk_queue;
+struct vk_frame_pacer;
 struct vk_sync_signal;
 struct vk_sync_wait;
 
@@ -146,6 +149,9 @@ struct vk_device {
     */
    const struct vk_device_dispatch_table *command_dispatch_table;
 
+   /** App workarounds dispatch table */
+   struct vk_device_dispatch_table *app_workarounds_dispatch_table;
+
    /** Command buffer vtable when using the common command pool */
    const struct vk_command_buffer_ops *command_buffer_ops;
 
@@ -180,15 +186,46 @@ struct vk_device {
    uint64_t sync_poll_misses;
    uint64_t sync_poll_miss_expire_ns;
 
+   /** Host-visible submit sequences (optional)
+    *
+    * A driver that makes the GPU write a per-queue sequence number to
+    * CPU-visible memory at the end of a submit can record that sequence on
+    * the timeline syncobjs the submit signals (vk_drm_syncobj_set_host_seq())
+    * and implement this callback, which returns true once the GPU has
+    * written sequence \p seq (or a later one) for \p src.
+    *
+    * Plain host waits and value queries on DRM syncobjs then check the
+    * sequence first, which avoids waiting for the kernel to signal the
+    * syncobj (an interrupt round trip) when the work is already done.
+    */
+   bool (*host_seq_passed)(struct vk_device *device, const void *src,
+                           uint32_t seq);
+
+   /** How long, in microseconds, a host wait may spin on host_seq_passed
+    * before falling back to the kernel wait.  Zero only checks once.
+    */
+   uint32_t host_seq_spin_us;
+
+   /** Miss back-off for host_seq_spin_us: consecutive spins that ran out
+    * of budget, and the number of upcoming waits that skip the spin.
+    * Accessed with p_atomic helpers.
+    */
+   uint32_t host_seq_spin_misses;
+   uint32_t host_seq_spin_skip;
+
+   /** Protects the host sequence records in struct vk_drm_syncobj */
+   simple_mtx_t host_seq_mtx;
+
    /** Acceleration structure build vtable for common BVH building. */
    const struct vk_acceleration_structure_build_ops *as_build_ops;
 
-   /**
-    * Write data to a buffer from the command processor. This is simpler than
-    * setting up a staging buffer and faster for small writes, but is not
-    * meant for larger amounts of data. \p data is owned by the caller and the
-    * driver is expected to write it out directly to the command stream as
-    * part of an immediate write packet.
+   /* Write data to a buffer from the command processor (only used by the
+    * acceleration structure framework for drivers that implement
+    * vk_acceleration_structure_build_ops::init_update_scratch instead of
+    * init_scratch). This is simpler than setting up a staging buffer and
+    * faster for small writes, but is not meant for larger amounts of data.
+    * The driver is expected to write it out directly to the command stream
+    * as part of an immediate write packet.
     */
    void (*write_buffer_cp)(VkCommandBuffer cmdbuf, VkDeviceAddress addr,
                            void *data, uint32_t size);
@@ -232,6 +269,11 @@ struct vk_device {
    uint32_t private_data_next_index;
 
    struct list_head queues;
+   /* Keep queue links and their storage alive across runtime traversals.
+    * The mutex protects the reader count, never a driver callback. */
+   mtx_t queues_mutex;
+   cnd_t queues_idle;
+   unsigned queues_readers;
 
    struct {
       int lost;
@@ -243,8 +285,8 @@ struct vk_device {
     * This is expected to return either VK_SUCCESS or VK_ERROR_DEVICE_LOST.
     * It is called before ``vk_queue::driver_submit`` and after every non-trivial
     * wait operation to ensure the device is still around.  This gives the
-    * driver a hook to ask the kernel if its device is still valid.  If the
-    * kernel says the device has been lost, it MUST call vk_device_set_lost().
+    * driver a hook to ask the kernel if its device is still valid.  Drivers
+    * should use vk_device_set_lost() to record a driver-specific reason.
     *
     * This function may be called from any thread at any time.
     */
@@ -342,12 +384,19 @@ struct vk_device {
     */
    enum vk_queue_submit_mode submit_mode;
 
+   /** Number of submits parked in private deferred queues under
+    * VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND.
+    */
+   uint32_t deferred_submit_count;
+
    struct vk_memory_trace_data memory_trace_data;
 
    mtx_t swapchain_private_mtx;
    struct hash_table *swapchain_private;
    mtx_t swapchain_name_mtx;
    struct hash_table *swapchain_name;
+
+   struct vk_frame_pacer *frame_pacer;
 
    /* For VK_KHR_pipeline_binary */
    bool disable_internal_cache;
@@ -423,7 +472,20 @@ vk_device_supports_threaded_submit(const struct vk_device *device)
           device->submit_mode == VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND;
 }
 
+VkResult vk_device_queue_list_init(struct vk_device *device);
+void vk_device_queue_list_finish(struct vk_device *device);
+
+/* Keep links and queue storage stable without holding the list mutex.
+ * Readers may nest. Queue teardown waits without holding any queue lock.
+ */
+void vk_device_begin_queue_walk(struct vk_device *device);
+void vk_device_end_queue_walk(struct vk_device *device);
+void vk_device_add_queue(struct vk_device *device, struct vk_queue *queue);
+void vk_device_remove_queue(struct vk_device *device, struct vk_queue *queue);
+
 VkResult vk_device_flush(struct vk_device *device);
+VkResult vk_device_flush_deferred(struct vk_device *device);
+VkResult vk_device_escalate_deferred_queues(struct vk_device *device);
 
 VkResult PRINTFLIKE(4, 5)
 _vk_device_set_lost(struct vk_device *device,
@@ -445,7 +507,8 @@ static inline bool
 vk_device_is_lost(struct vk_device *device)
 {
    int lost = vk_device_is_lost_no_report(device);
-   if (unlikely(lost && !device->_lost.reported))
+   /* Workers and host waits read this while another thread reports. */
+   if (unlikely(lost && !p_atomic_read_relaxed(&device->_lost.reported)))
       _vk_device_report_lost(device);
    return lost;
 }
@@ -462,11 +525,17 @@ vk_device_check_status(struct vk_device *device)
    VkResult result = device->check_status(device);
 
    assert(result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST);
-   if (result == VK_ERROR_DEVICE_LOST)
-      assert(vk_device_is_lost_no_report(device));
+   if (unlikely(result == VK_ERROR_DEVICE_LOST && !vk_device_is_lost_no_report(device)))
+      return vk_device_set_lost(device, "Driver reported device loss");
 
    return result;
 }
+
+void
+vk_device_reap_lost_submissions(struct vk_device *device);
+
+VkResult
+vk_device_check_status_after_wait(struct vk_device *device);
 
 /** Copy semaphore payloads to other semaphores/fences
  *

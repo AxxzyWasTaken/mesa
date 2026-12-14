@@ -5,6 +5,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <vector>
 #include "util/sparse_bitset.h"
 
 
@@ -123,6 +124,43 @@ TEST(sparse_bitset, set_foreach)
    }
 
    EXPECT_EQ(i, ARRAY_SIZE(arr));
+
+   u_sparse_bitset_free(&set);
+}
+
+/* Dense words and word and node edges: iteration takes the rest of a word
+ * without searching again. */
+TEST(sparse_bitset, set_foreach_dense_words)
+{
+   struct u_sparse_bitset set;
+   u_sparse_bitset_init(&set, 8192, NULL);
+
+   std::vector<bool> ref(8192);
+   const unsigned edges[] = {0, 1, 30, 31, 32, 33, 63, 64, 1023, 1024, 1025,
+                             2047, 4095, 4096, 8160, 8191};
+   for (unsigned b : edges)
+      ref[b] = true;
+   uint32_t x = 12345;
+   for (unsigned b = 5000; b < 7000; ++b) {
+      x = x * 1103515245 + 12345;
+      if ((x >> 16) % 3 == 0)
+         ref[b] = true;
+   }
+   for (unsigned b = 0; b < ref.size(); ++b) {
+      if (ref[b])
+         u_sparse_bitset_set(&set, b);
+   }
+
+   std::vector<bool> got(ref.size());
+   unsigned last = 0, n = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&set, it) {
+      if (n++) {
+         EXPECT_GT(it, last);
+      }
+      last = it;
+      got[it] = true;
+   }
+   EXPECT_EQ(got, ref);
 
    u_sparse_bitset_free(&set);
 }

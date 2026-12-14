@@ -68,7 +68,7 @@ static bool
 visit_cf_list(struct exec_list *list, struct divergence_state *state);
 
 bool
-nir_def_is_divergent_at_use_block(nir_def *def, nir_block *block)
+nir_def_is_divergent_at_use_block(const nir_def *def, const nir_block *block)
 {
    if (def->divergent)
       return true;
@@ -141,10 +141,22 @@ visit_alu(nir_alu_instr *instr, struct divergence_state *state)
    if (instr->def.divergent)
       return false;
 
-   unsigned num_src = nir_op_infos[instr->op].num_inputs;
+   const unsigned num_src = nir_op_infos[instr->op].num_inputs;
+   const bool check_id_z =
+      (state->options & nir_divergence_uniform_local_invocation_id_z) != 0;
+
+   if (likely(!check_id_z && !state->consider_loop_invariance)) {
+      for (unsigned i = 0; i < num_src; i++) {
+         if (instr->src[i].src.ssa->divergent) {
+            instr->def.divergent = true;
+            return true;
+         }
+      }
+      return false;
+   }
 
    for (unsigned i = 0; i < num_src; i++) {
-      if ((state->options & nir_divergence_uniform_local_invocation_id_z) &&
+      if (check_id_z &&
           nir_src_is_intrinsic(instr->src[i].src) &&
           nir_src_as_intrinsic(instr->src[i].src)->intrinsic == nir_intrinsic_load_local_invocation_id &&
           instr->src[i].swizzle[0] == 2 &&
@@ -209,12 +221,22 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_warp_id_arm:
    case nir_intrinsic_load_ttmp_register_wg_div_amd:
    case nir_intrinsic_load_scalar_arg_wg_div_amd:
+   case nir_intrinsic_load_gs_wave_id_amd:
+   case nir_intrinsic_load_merged_wave_info_amd:
       /* VS/TES/GS invocations of the same primitive can be in different
        * subgroups, so subgroup ops are always divergent between vertices of
        * the same primitive.
        */
       is_divergent = (state->options & nir_divergence_vertex) ||
                      (state->options & nir_divergence_across_subgroups);
+      break;
+
+   case nir_intrinsic_clper_pan:
+      /* CLPER can be uniform when all its sources are uniform and
+       * the cluster_size is zero (AKA full warp). */
+      is_divergent |= nir_intrinsic_cluster_size(instr) != 0;
+      for (unsigned i = 0; i < nir_intrinsic_infos[instr->intrinsic].num_srcs; ++i)
+         is_divergent |= src_divergent(instr->src[i], state);
       break;
 
    case nir_intrinsic_as_uniform:
@@ -235,6 +257,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
 
    /* Intrinsics which are always uniform */
    case nir_intrinsic_load_preamble:
+   case nir_intrinsic_load_provoking_last:
    case nir_intrinsic_load_push_constant_zink:
    case nir_intrinsic_load_work_dim:
    case nir_intrinsic_load_num_workgroups:
@@ -248,6 +271,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_raw_vertex_offset:
    case nir_intrinsic_load_first_vertex:
    case nir_intrinsic_load_draw_id:
+   case nir_intrinsic_load_draw_id_offset_ir3:
    case nir_intrinsic_load_is_indexed_draw:
    case nir_intrinsic_load_viewport_scale:
    case nir_intrinsic_load_user_clip_plane:
@@ -306,7 +330,6 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_pipeline_stat_query_enabled_amd:
    case nir_intrinsic_load_prim_gen_query_enabled_amd:
    case nir_intrinsic_load_prim_xfb_query_enabled_amd:
-   case nir_intrinsic_load_merged_wave_info_amd:
    case nir_intrinsic_load_clamp_vertex_color_amd:
    case nir_intrinsic_load_cull_face_negative_determinant_enabled_amd:
    case nir_intrinsic_load_cull_face_positive_determinant_enabled_amd:
@@ -333,7 +356,6 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_num_vertices_per_primitive_amd:
    case nir_intrinsic_load_streamout_buffer_amd:
    case nir_intrinsic_load_ordered_id_amd:
-   case nir_intrinsic_load_gs_wave_id_amd:
    case nir_intrinsic_load_provoking_vtx_in_prim_amd:
    case nir_intrinsic_load_lds_ngg_gs_out_vertex_base_amd:
    case nir_intrinsic_load_btd_shader_type_intel:
@@ -373,6 +395,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_sample_positions_agx:
    case nir_intrinsic_load_active_subgroup_count_agx:
    case nir_intrinsic_load_depth_never_agx:
+   case nir_intrinsic_load_is_first_fan_agx:
    case nir_intrinsic_load_root_agx:
    case nir_intrinsic_load_descriptor_set_agx:
    case nir_intrinsic_load_sm_count_nv:
@@ -403,18 +426,20 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_ttmp_register_amd:
    case nir_intrinsic_load_scalar_arg_amd:
    case nir_intrinsic_load_ro_sink_address_poly:
+   case nir_intrinsic_load_input_topology_poly:
+   case nir_intrinsic_load_vs_outputs_poly:
+   case nir_intrinsic_load_vertex_param_buffer_poly:
+   case nir_intrinsic_load_geometry_param_buffer_poly:
+   case nir_intrinsic_load_tess_param_buffer_poly:
+   case nir_intrinsic_load_stat_query_address_poly:
    case nir_intrinsic_load_frame_arg_pan:
    case nir_intrinsic_load_noperspective_varyings_pan:
    case nir_intrinsic_load_multisampled_pan:
    case nir_intrinsic_load_rt_conversion_pan:
    case nir_intrinsic_subgroup_barrier_index_intel:
+   case nir_intrinsic_load_fs_meta_pco:
+   case nir_intrinsic_load_sysval_etna:
       is_divergent = false;
-      break;
-
-   case nir_intrinsic_load_push_data_intel:
-      is_divergent =
-         (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM) &&
-         src_divergent(instr->src[0], state);
       break;
 
    case nir_intrinsic_load_ubo_uniform_block_intel:
@@ -459,6 +484,11 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       is_divergent = false;
       break;
 
+   case nir_intrinsic_load_local_invocation_id_intel:
+      is_divergent = nir_intrinsic_component(instr) != 2 ||
+         !(state->options & nir_divergence_uniform_local_invocation_id_z);
+      break;
+
    case nir_intrinsic_decl_reg:
    case nir_intrinsic_load_sysval_nv:
       is_divergent = nir_intrinsic_divergent(instr);
@@ -478,7 +508,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       is_divergent = src_divergent(instr->src[0], state);
 
       if (stage == MESA_SHADER_FRAGMENT) {
-         is_divergent |= !(options & nir_divergence_single_prim_per_subgroup);
+         is_divergent |= !(options & nir_divergence_single_prim_per_fs_subgroup);
       } else if (stage == MESA_SHADER_TESS_EVAL) {
          /* Patch input loads are uniform between vertices of the same primitive. */
          if (state->options & nir_divergence_vertex)
@@ -488,27 +518,25 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       } else {
          is_divergent = true;
       }
-      if (options & nir_divergence_across_subgroups)
-         is_divergent = true;
       break;
    case nir_intrinsic_load_per_vertex_input:
       is_divergent = src_divergent(instr->src[0], state) ||
                      src_divergent(instr->src[1], state);
-      if (stage == MESA_SHADER_TESS_CTRL)
+      if (stage == MESA_SHADER_TESS_CTRL) {
          is_divergent |= !(options & nir_divergence_single_patch_per_tcs_subgroup);
-      if (stage == MESA_SHADER_TESS_EVAL)
-         is_divergent |= !(options & nir_divergence_single_patch_per_tes_subgroup);
-      else
+      } else if (stage == MESA_SHADER_TESS_EVAL) {
+         is_divergent |= !(options & nir_divergence_single_patch_per_tes_subgroup) &&
+                         !(options & nir_divergence_vertex);
+      } else {
          is_divergent = true;
-      if (options & nir_divergence_across_subgroups)
-         is_divergent = true;
+      }
       break;
    case nir_intrinsic_load_input_vertex:
    case nir_intrinsic_load_input_vertex_amd:
       if (instr->intrinsic == nir_intrinsic_load_input_vertex)
          is_divergent |= src_divergent(instr->src[1], state);
       assert(stage == MESA_SHADER_FRAGMENT);
-      is_divergent |= !(options & nir_divergence_single_prim_per_subgroup);
+      is_divergent |= !(options & nir_divergence_single_prim_per_fs_subgroup);
       break;
    case nir_intrinsic_load_output:
       is_divergent = src_divergent(instr->src[0], state);
@@ -530,8 +558,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       }
       break;
    case nir_intrinsic_load_per_view_output:
-      is_divergent = instr->src[0].ssa->divergent ||
-                     instr->src[1].ssa->divergent ||
+      is_divergent = src_divergent(instr->src[0], state) ||
+                     src_divergent(instr->src[1], state) ||
                      (stage == MESA_SHADER_TESS_CTRL &&
                       !(options & nir_divergence_single_patch_per_tcs_subgroup));
       break;
@@ -554,7 +582,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_front_face_fsign:
    case nir_intrinsic_load_back_face_agx:
       assert(stage == MESA_SHADER_FRAGMENT || state->shader->info.internal);
-      is_divergent = !(options & nir_divergence_single_prim_per_subgroup);
+      is_divergent = !(options & nir_divergence_single_prim_per_fs_subgroup);
       break;
    case nir_intrinsic_load_view_index:
    case nir_intrinsic_load_amplification_id_kk:
@@ -562,14 +590,14 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       if (options & nir_divergence_view_index_uniform)
          is_divergent = false;
       else if (stage == MESA_SHADER_FRAGMENT)
-         is_divergent = !(options & nir_divergence_single_prim_per_subgroup);
+         is_divergent = !(options & nir_divergence_single_prim_per_fs_subgroup);
       else
          is_divergent = true;
       break;
    case nir_intrinsic_load_fs_input_interp_deltas:
       assert(stage == MESA_SHADER_FRAGMENT);
       is_divergent = src_divergent(instr->src[0], state);
-      is_divergent |= !(options & nir_divergence_single_prim_per_subgroup);
+      is_divergent |= !(options & nir_divergence_single_prim_per_fs_subgroup);
       break;
    case nir_intrinsic_load_instance_id:
       is_divergent = !(state->options & nir_divergence_vertex);
@@ -582,7 +610,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       break;
    case nir_intrinsic_load_primitive_id:
       if (stage == MESA_SHADER_FRAGMENT)
-         is_divergent = !(options & nir_divergence_single_prim_per_subgroup);
+         is_divergent = !(options & nir_divergence_single_prim_per_fs_subgroup);
       else if (stage == MESA_SHADER_TESS_CTRL)
          is_divergent = !(state->options & nir_divergence_vertex) &&
                         !(options & nir_divergence_single_patch_per_tcs_subgroup);
@@ -600,12 +628,14 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       break;
    case nir_intrinsic_load_tess_level_inner:
    case nir_intrinsic_load_tess_level_outer:
-      if (stage == MESA_SHADER_TESS_CTRL)
+      if (stage == MESA_SHADER_TESS_CTRL) {
          is_divergent = !(options & nir_divergence_single_patch_per_tcs_subgroup);
-      else if (stage == MESA_SHADER_TESS_EVAL)
-         is_divergent = !(options & nir_divergence_single_patch_per_tes_subgroup);
-      else
+      } else if (stage == MESA_SHADER_TESS_EVAL) {
+         is_divergent = !(options & nir_divergence_single_patch_per_tes_subgroup) &&
+                        !(options & nir_divergence_vertex);
+      } else {
          UNREACHABLE("Invalid stage for load_primitive_tess_level_*");
+      }
       break;
 
    case nir_intrinsic_load_shared_base_ptr:
@@ -616,14 +646,38 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
          is_divergent |= (options & nir_divergence_multiple_workgroup_per_compute_subgroup);
       break;
 
+   case nir_intrinsic_subgroup_partition_nv: {
+      /* Floating-point NaN lanes form singleton partitions even when the
+       * source is uniform (e.g. lane 0 gets 0x1, lane 1 gets 0x2). Treat
+       * non-integer / float partition sources as divergent. */
+      nir_alu_type base_type =
+         nir_alu_type_get_base_type(nir_intrinsic_src_type(instr));
+      if (base_type != nir_type_int && base_type != nir_type_uint &&
+          base_type != nir_type_bool) {
+         is_divergent = true;
+      } else {
+         is_divergent = src_divergent(instr->src[0], state) ||
+                        (state->options & nir_divergence_vertex) ||
+                        (state->options & nir_divergence_across_subgroups);
+      }
+      break;
+   }
+
    /* Clustered reductions are uniform if cluster_size == subgroup_size or
+    * the source is uniform and the operation is invariant.
+    * Partitioned reductions are uniform if the ballot is uniform or
     * the source is uniform and the operation is invariant.
     * Inclusive scans are uniform if
     * the source is uniform and the operation is invariant
     */
    case nir_intrinsic_reduce:
-      if (nir_intrinsic_cluster_size(instr) == 0) {
-         /* Cluster size of 0 means the subgroup size.
+   case nir_intrinsic_partitioned_reduce_nv:
+      if ((instr->intrinsic == nir_intrinsic_reduce &&
+           nir_intrinsic_cluster_size(instr) == 0) ||
+          (instr->intrinsic == nir_intrinsic_partitioned_reduce_nv &&
+           !src_divergent(instr->src[1], state))) {
+         /* Cluster size of 0 means the subgroup size (and a uniform partition
+          * ballot places all active invocations in the same partition).
           * This is uniform within a subgroup, but divergent between
           * vertices of the same primitive because they may be in
           * different subgroups.
@@ -633,6 +687,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
          break;
       }
       FALLTHROUGH;
+   case nir_intrinsic_partitioned_inclusive_scan_nv:
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_inclusive_scan_clusters_ir3: {
       nir_op op = nir_intrinsic_reduction_op(instr);
@@ -659,7 +714,9 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_ldc_nv:
    case nir_intrinsic_ldcx_nv:
       is_divergent = (src_divergent(instr->src[0], state) &&
-                      (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM)) ||
+                      ((nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM) ||
+                       (state->options & nir_divergence_vertex) ||
+                       (state->options & nir_divergence_across_subgroups))) ||
                      src_divergent(instr->src[1], state);
       break;
 
@@ -668,7 +725,9 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_uav_ir3:
    case nir_intrinsic_load_ssbo_intel:
       is_divergent = (src_divergent(instr->src[0], state) &&
-                      (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM)) ||
+                      ((nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM) ||
+                       (state->options & nir_divergence_vertex) ||
+                       (state->options & nir_divergence_across_subgroups))) ||
                      src_divergent(instr->src[1], state) ||
                      load_may_tear(state, instr);
       break;
@@ -687,6 +746,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_offset:
    case nir_intrinsic_load_global_nv:
    case nir_intrinsic_load_agx:
+   case nir_intrinsic_load_global_pan:
+   case nir_intrinsic_load_etna:
    case nir_intrinsic_load_deref: {
       if (load_may_tear(state, instr)) {
          is_divergent = true;
@@ -708,7 +769,9 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_deref_buffer_array_length:
    case nir_intrinsic_deref_buffer_address:
       is_divergent = src_divergent(instr->src[0], state) &&
-                     (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM);
+                     ((nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM) ||
+                      (state->options & nir_divergence_vertex) ||
+                      (state->options & nir_divergence_across_subgroups));
       break;
 
    case nir_intrinsic_deref_buffer_offset:
@@ -724,7 +787,9 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_bindless_image_fragment_mask_load_amd:
    case nir_intrinsic_image_heap_fragment_mask_load_amd:
       is_divergent = (src_divergent(instr->src[0], state) &&
-                      (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM)) ||
+                      ((nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM) ||
+                       (state->options & nir_divergence_vertex) ||
+                       (state->options & nir_divergence_across_subgroups))) ||
                      src_divergent(instr->src[1], state) ||
                      load_may_tear(state, instr);
       break;
@@ -734,13 +799,16 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_bindless_image_texel_address:
    case nir_intrinsic_image_heap_texel_address:
       is_divergent = (src_divergent(instr->src[0], state) &&
-                      (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM)) ||
+                      ((nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM) ||
+                       (state->options & nir_divergence_vertex) ||
+                       (state->options & nir_divergence_across_subgroups))) ||
                      src_divergent(instr->src[1], state) ||
                      src_divergent(instr->src[2], state);
       break;
 
    case nir_intrinsic_image_load:
    case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_input_attachment_load:
    case nir_intrinsic_bindless_image_load:
    case nir_intrinsic_image_heap_load:
    case nir_intrinsic_image_sparse_load:
@@ -748,7 +816,9 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_image_heap_sparse_load:
       is_divergent = (src_divergent(instr->src[0], state) &&
-                      (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM)) ||
+                      ((nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM) ||
+                       (state->options & nir_divergence_vertex) ||
+                       (state->options & nir_divergence_across_subgroups))) ||
                      src_divergent(instr->src[1], state) ||
                      src_divergent(instr->src[2], state) ||
                      src_divergent(instr->src[3], state) ||
@@ -764,6 +834,15 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       /* Without fetch inactive, reads for inactive lanes have to return 0. */
       is_divergent = !nir_intrinsic_fetch_inactive(instr) ||
                      src_divergent(instr->src[0], state);
+      break;
+
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_rotate_pan:
+      /* We can't know which lanes will be inactive and which ones won't
+       * so let's assume it's always divergent. */
+      is_divergent = true;
       break;
 
    /* Intrinsics with divergence depending on sources */
@@ -797,6 +876,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_quad_vote_all:
    case nir_intrinsic_load_shared2_amd:
    case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_constant_etna:
    case nir_intrinsic_load_global_amd:
    case nir_intrinsic_load_uniform:
    case nir_intrinsic_load_constant:
@@ -834,6 +914,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_attr_pan:
    case nir_intrinsic_lea_attr_pan:
    case nir_intrinsic_lea_buf_pan:
+   case nir_intrinsic_fsin_table_pan:
+   case nir_intrinsic_fcos_table_pan:
    case nir_intrinsic_cubeface_pan:
    case nir_intrinsic_cube_ssel_pan:
    case nir_intrinsic_cube_tsel_pan:
@@ -844,6 +926,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_texc2_pan:
    case nir_intrinsic_load_tex_pan:
    case nir_intrinsic_lea_tex_pan:
+   case nir_intrinsic_ro_to_rw_poly:
    case nir_intrinsic_atomic_counter_read:
    case nir_intrinsic_atomic_counter_read_deref:
    case nir_intrinsic_is_sparse_texels_resident:
@@ -855,7 +938,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_image_deref_load_param_intel:
    case nir_intrinsic_image_heap_load_param_intel:
    case nir_intrinsic_image_load_raw_intel:
-   case nir_intrinsic_load_buffer_ptr_deref:
+   case nir_intrinsic_load_heap_descriptor_deref:
    case nir_intrinsic_get_ubo_size:
    case nir_intrinsic_load_ssbo_address:
    case nir_intrinsic_load_global_bounded:
@@ -864,6 +947,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_reg:
    case nir_intrinsic_load_constant_agx:
    case nir_intrinsic_load_texture_handle_agx:
+   case nir_intrinsic_load_bindless_texture_descriptor_etna:
    case nir_intrinsic_load_from_texture_handle_agx:
    case nir_intrinsic_load_vbo_base_agx:
    case nir_intrinsic_load_attrib_clamp_agx:
@@ -888,8 +972,20 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_viewport_z_range_kk:
    case nir_intrinsic_load_texture_scale:
    case nir_intrinsic_load_inline_data_intel:
+   case nir_intrinsic_load_push_data_intel:
    case nir_intrinsic_resource_intel:
-   case nir_intrinsic_load_push_constant: {
+   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_load_tex_state_pco:
+   case nir_intrinsic_load_smp_state_pco:
+   case nir_intrinsic_load_tex_meta_pco:
+   case nir_intrinsic_load_smp_meta_pco:
+   case nir_intrinsic_smp_pco:
+   case nir_intrinsic_smp_coeffs_pco:
+   case nir_intrinsic_smp_raw_pco:
+   case nir_intrinsic_pack_pco:
+   case nir_intrinsic_pck_prog_pco:
+   case nir_intrinsic_unpack_pco:
+   case nir_intrinsic_is_null_descriptor: {
       unsigned num_srcs = nir_intrinsic_infos[instr->intrinsic].num_srcs;
       for (unsigned i = 0; i < num_srcs; i++) {
          if (src_divergent(instr->src[i], state)) {
@@ -932,6 +1028,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_color1_amd:
    case nir_intrinsic_load_sample_id:
    case nir_intrinsic_load_sample_mask_in:
+   case nir_intrinsic_load_poly_line_smooth_coverage:
    case nir_intrinsic_load_interpolated_input:
    case nir_intrinsic_load_interpolated_input_amd:
    case nir_intrinsic_load_point_coord_maybe_flipped:
@@ -952,6 +1049,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_var_special_pan:
    case nir_intrinsic_load_persp_center_rhw_ir3:
    case nir_intrinsic_load_input_attachment_coord:
+   case nir_intrinsic_load_depth_input_attachment_coord:
+   case nir_intrinsic_load_stencil_input_attachment_coord:
    case nir_intrinsic_interp_deref_at_offset:
    case nir_intrinsic_interp_deref_at_sample:
    case nir_intrinsic_interp_deref_at_centroid:
@@ -966,7 +1065,6 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_frag_coord_w:
    case nir_intrinsic_load_frag_coord_w_rcp:
    case nir_intrinsic_load_frag_coord_unscaled_ir3:
-   case nir_intrinsic_load_frag_coord_gmem_ir3:
    case nir_intrinsic_load_pixel_coord:
    case nir_intrinsic_load_pixel_coord_intel:
    case nir_intrinsic_load_fully_covered:
@@ -979,6 +1077,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_local_invocation_id:
    case nir_intrinsic_load_local_invocation_index:
    case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx:
    case nir_intrinsic_load_global_invocation_id:
    case nir_intrinsic_load_global_invocation_index:
    case nir_intrinsic_load_subgroup_invocation:
@@ -1018,7 +1118,11 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_task_payload_atomic:
    case nir_intrinsic_task_payload_atomic_swap:
    case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_pan:
    case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_global_atomic_swap_pan:
+   case nir_intrinsic_atomic_etna:
+   case nir_intrinsic_atomic_swap_etna:
    case nir_intrinsic_alpha_to_coverage:
    case nir_intrinsic_global_atomic_amd:
    case nir_intrinsic_global_atomic_agx:
@@ -1053,6 +1157,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_atomic_counter_comp_swap_deref:
    case nir_intrinsic_exclusive_scan:
    case nir_intrinsic_exclusive_scan_clusters_ir3:
+   case nir_intrinsic_partitioned_exclusive_scan_nv:
    case nir_intrinsic_ballot_bit_count_exclusive:
    case nir_intrinsic_ballot_bit_count_inclusive:
    case nir_intrinsic_write_invocation_amd:
@@ -1063,6 +1168,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_elect:
    case nir_intrinsic_elect_any_ir3:
    case nir_intrinsic_load_tlb_color_brcm:
+   case nir_intrinsic_load_tlb_depth_stencil_brcm:
    case nir_intrinsic_load_tess_rel_patch_id_amd:
    case nir_intrinsic_load_gs_vertex_offset_amd:
    case nir_intrinsic_is_subgroup_invocation_lt_amd:
@@ -1120,6 +1226,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_ipa_nv:
    case nir_intrinsic_ldtram_nv:
    case nir_intrinsic_cmat_muladd_nv:
+   case nir_intrinsic_ttuld_nv:
    case nir_intrinsic_printf:
    case nir_intrinsic_abort:
    case nir_intrinsic_load_gs_header_ir3:
@@ -1162,6 +1269,10 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_transpose_amd:
    case nir_intrinsic_load_deref_transpose_amd:
    case nir_intrinsic_load_global_tr_amd:
+   case nir_intrinsic_trace_ray_intel:
+   case nir_intrinsic_smp_write_pco:
+   case nir_intrinsic_load_instance_num_pco:
+   case nir_intrinsic_load_savmsk_vm_pco:
       is_divergent = true;
       break;
 
@@ -1200,7 +1311,7 @@ visit_tex(nir_tex_instr *instr, struct divergence_state *state)
 
    if (instr->op == nir_texop_sparse_residency_intel ||
        instr->op == nir_texop_sparse_residency_txf_intel)
-      return true;
+      return false;
 
    bool is_divergent = false;
 
@@ -1211,14 +1322,18 @@ visit_tex(nir_tex_instr *instr, struct divergence_state *state)
       case nir_tex_src_sampler_handle:
       case nir_tex_src_sampler_offset:
          is_divergent |= src_divergent(instr->src[i].src, state) &&
-                         instr->sampler_non_uniform;
+                         (instr->sampler_non_uniform ||
+                          (state->options & nir_divergence_vertex) ||
+                          (state->options & nir_divergence_across_subgroups));
          break;
       case nir_tex_src_texture_deref:
       case nir_tex_src_texture_2_deref:
       case nir_tex_src_texture_handle:
       case nir_tex_src_texture_offset:
          is_divergent |= src_divergent(instr->src[i].src, state) &&
-                         instr->texture_non_uniform;
+                         (instr->texture_non_uniform ||
+                          (state->options & nir_divergence_vertex) ||
+                          (state->options & nir_divergence_across_subgroups));
          break;
       default:
          is_divergent |= src_divergent(instr->src[i].src, state);
@@ -1303,7 +1418,7 @@ nir_variable_is_uniform(nir_shader *shader, nir_variable *var,
    mesa_shader_stage stage = shader->info.stage;
 
    if (stage == MESA_SHADER_FRAGMENT &&
-       (options & nir_divergence_single_prim_per_subgroup) &&
+       (options & nir_divergence_single_prim_per_fs_subgroup) &&
        var->data.mode == nir_var_shader_in &&
        var->data.interpolation == INTERP_MODE_FLAT)
       return true;
@@ -1389,14 +1504,6 @@ visit_jump(nir_jump_instr *jump, struct divergence_state *state)
 }
 
 static bool
-set_ssa_def_not_divergent(nir_def *def, void *invariant)
-{
-   def->divergent = false;
-   def->loop_invariant = *(bool *)invariant;
-   return true;
-}
-
-static bool
 instr_is_loop_invariant(nir_instr *instr, struct divergence_state *state)
 {
    if (!state->loop)
@@ -1454,15 +1561,39 @@ static bool
 visit_block(nir_block *block, struct divergence_state *state)
 {
    bool has_changed = false;
+   const bool first_visit = state->first_visit;
+   const bool in_loop = state->loop != NULL;
 
    nir_foreach_instr(instr, block) {
       /* phis are handled when processing the branches */
       if (instr->type == nir_instr_type_phi)
          continue;
 
-      if (state->first_visit) {
-         bool invariant = state->loop_all_invariant || instr_is_loop_invariant(instr, state);
-         nir_foreach_def(instr, set_ssa_def_not_divergent, &invariant);
+      if (instr->type == nir_instr_type_load_const) {
+         if (first_visit) {
+            nir_def *def = &nir_instr_as_load_const(instr)->def;
+            def->divergent = false;
+            def->loop_invariant = in_loop;
+         }
+         continue;
+      }
+      if (instr->type == nir_instr_type_undef) {
+         if (first_visit) {
+            nir_def *def = &nir_instr_as_undef(instr)->def;
+            def->divergent = false;
+            def->loop_invariant = in_loop;
+         }
+         continue;
+      }
+
+      if (first_visit) {
+         nir_def *def = nir_instr_def(instr);
+         if (def) {
+            def->divergent = false;
+            def->loop_invariant =
+               in_loop &&
+               (state->loop_all_invariant || instr_is_loop_invariant(instr, state));
+         }
       }
 
       if (instr->type == nir_instr_type_jump) {

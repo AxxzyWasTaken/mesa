@@ -149,10 +149,102 @@ check_policy(void)
       CHECK(!hk_allow_vs_cprog(other_chips[i], agx_chip_native_preamble(other_chips[i]), ep | v2, true,
                                MESA_SHADER_VERTEX, false));
    }
+
+   /* Native AGX3B compute constant programs admit ray-traversal shaders when
+    * native compute preambles are available, while continuing to reject
+    * resource-info queries and unqualified preambles. */
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G16S,
+      AGX_CHIP_G17P,
+   };
+   struct hk_shader_info hk_info = {0};
+   struct agx_shader_info rt_info = {
+      .has_preamble = true,
+      .preamble_size = 64,
+      .nr_preamble_gprs = 32,
+      .preamble_scratch_size = 64,
+      .agx3_staging_known = true,
+      .agx3_preamble_staging_known = true,
+      .agx3_preamble_tps_inputs = true,
+      .agx3_preamble_inputs = {.count = 4, .storage_bytes = 64},
+      .uses_ray_traversal = true,
+      .ray_traversal_depth_nonzero = true,
+   };
+   const unsigned max_spill_B = 16384u;
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3b_chips); ++i) {
+      const enum agx_chip chip = agx3b_chips[i];
+      CHECK(hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &rt_info, max_spill_B));
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, false, MESA_SHADER_COMPUTE, &hk_info, &rt_info, max_spill_B));
+
+      struct agx_shader_info res_info = rt_info;
+      res_info.uses_resource_info_query = true;
+      CHECK(hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &res_info, max_spill_B));
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, false, MESA_SHADER_COMPUTE, &hk_info, &res_info, max_spill_B));
+
+      struct agx_shader_info unqualified = rt_info;
+      unqualified.agx3_preamble_tps_inputs = false;
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &unqualified, max_spill_B));
+   }
+}
+
+static void
+check_main_tps_policy(void)
+{
+   const uint64_t ep = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   const uint64_t v1 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES;
+   const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   const uint64_t feature_sets[] = {0, ep, v1, v2, ep | v1, ep | v2,
+                                    ep | v1 | v2};
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+      AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G15S, AGX_CHIP_G13G,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool native = agx_chip_native_preamble(chip);
+      for (unsigned f = 0; f < ARRAY_SIZE(feature_sets); ++f) {
+         const uint64_t features = feature_sets[f];
+         const bool prefixes = agx_chip_g17_m5(chip) && (features & ep) &&
+                               (features & (v1 | v2));
+         CHECK(hk_m5_stage_prefixes(chip, features) == prefixes);
+
+         /* An M5 hardware vertex program takes its constant program either
+          * always (no stage prefixes) or only beside main-body TPS (stage
+          * prefixes), never both and never neither. */
+         const bool always = hk_allow_vs_cprog(chip, native, features, true,
+                                               MESA_SHADER_VERTEX, false);
+         const bool beside = hk_m5_vs_cprog_beside_main_tps(
+            chip, features, true, MESA_SHADER_VERTEX, false);
+         CHECK(beside == prefixes);
+         if (agx_chip_g17_m5(chip))
+            CHECK(always != beside);
+         else
+            CHECK(!beside);
+
+         /* Only hardware vertex programs, and never a gen1 ray-query
+          * fragment's vertex program. */
+         CHECK(!hk_m5_vs_cprog_beside_main_tps(chip, features, false,
+                                               MESA_SHADER_VERTEX, false));
+         CHECK(!hk_m5_vs_cprog_beside_main_tps(chip, features, true,
+                                               MESA_SHADER_VERTEX, true));
+         CHECK(!hk_m5_vs_cprog_beside_main_tps(chip, features, true,
+                                               MESA_SHADER_FRAGMENT, false));
+         CHECK(!hk_m5_vs_cprog_beside_main_tps(chip, features, true,
+                                               MESA_SHADER_COMPUTE, false));
+      }
+   }
 }
 
 static nir_shader *
-build_stage_nir(mesa_shader_stage stage)
+build_stage_nir(mesa_shader_stage stage, bool main_scratch, unsigned set)
 {
    nir_builder b =
       nir_builder_init_simple_shader(stage, &agx_nir_options, "m5_vs_cprog");
@@ -162,7 +254,7 @@ build_stage_nir(mesa_shader_stage stage)
    const unsigned ubo_bits = nir_address_format_bit_size(ubo_fmt);
    nir_def *idx = nir_vulkan_resource_index(
       &b, ubo_comps, ubo_bits, nir_imm_int(&b, 0),
-      .desc_set = 0, .binding = 0,
+      .desc_set = set, .binding = 0,
       .desc_type = nir_descriptor_type_uniform_buffer);
    nir_def *desc = nir_load_vulkan_descriptor(
       &b, ubo_comps, ubo_bits, idx,
@@ -186,6 +278,28 @@ build_stage_nir(mesa_shader_stage stage)
 
    if (stage == MESA_SHADER_VERTEX) {
       nir_def *vid = nir_i2f32(&b, nir_load_vertex_id(&b));
+      if (main_scratch) {
+         /* An indexed local array above AGX_SCRATCH_ARRAY_THRESHOLD_B lives
+          * in per-invocation scratch, so the main body keeps TPS of its own
+          * whatever the constant program takes. */
+         nir_variable *arr = nir_local_variable_create(
+            b.impl, glsl_array_type(glsl_float_type(), 80, 4), "spill");
+         nir_def *id = nir_load_vertex_id(&b);
+         nir_deref_instr *arr_deref = nir_build_deref_var(&b, arr);
+         nir_store_deref(&b,
+                         nir_build_deref_array(&b, arr_deref,
+                                               nir_iand_imm(&b, id, 63)),
+                         vid, 0x1);
+         nir_store_deref(
+            &b,
+            nir_build_deref_array(&b, arr_deref,
+                                  nir_iand_imm(&b, nir_iadd_imm(&b, id, 1), 63)),
+            nir_fadd_imm(&b, vid, 1.0f), 0x1);
+         vid = nir_load_deref(
+            &b, nir_build_deref_array(&b, arr_deref,
+                                      nir_iand_imm(&b, nir_imul_imm(&b, id, 3),
+                                                   63)));
+      }
       nir_def *pos = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, ubo, 0), vid),
                               nir_channel(&b, ubo, 1), nir_channel(&b, ubo, 2),
                               nir_channel(&b, ubo, 3));
@@ -242,9 +356,40 @@ build_stage_nir(mesa_shader_stage stage)
    return b.shader;
 }
 
+static nir_shader *
+build_scratch_stage_nir(mesa_shader_stage stage)
+{
+   nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
+                                                   "scheduled_vertex_scratch");
+   b.shader->info.internal = false;
+   nir_def *id;
+   if (stage == MESA_SHADER_TESS_EVAL) {
+      b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+      b.shader->info.tess.tcs_vertices_out = 3;
+      b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+      id = nir_channel(&b, nir_load_tess_coord(&b), 0);
+   } else {
+      id = nir_load_vertex_id(&b);
+   }
+   /* The invocation selects between two initialized locations. */
+   b.shader->scratch_size = 32;
+   nir_store_scratch(&b, id, nir_imm_int(&b, 0), .align_mul = 16);
+   nir_store_scratch(&b, nir_iadd_imm(&b, id, 1), nir_imm_int(&b, 16),
+                     .align_mul = 16);
+   nir_def *value = nir_load_scratch(&b, 1, 32, nir_iand_imm(&b, id, 16),
+                                     .align_mul = 16);
+   nir_store_output(&b, nir_replicate(&b, value, 4), nir_imm_int(&b, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .write_mask = 0xf);
+   b.shader->info.io_lowered = true;
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
 static void
-compile_production_case(enum agx_chip chip, uint64_t features,
-                        mesa_shader_stage sw_stage, bool expect_cprog)
+compile_production_layout(enum agx_chip chip, uint64_t features,
+                          mesa_shader_stage sw_stage, bool main_scratch,
+                          bool expect_cprog, bool static_ubo)
 {
    fake_code_next = 0;
 
@@ -259,7 +404,14 @@ compile_production_case(enum agx_chip chip, uint64_t features,
       .array_size = 1,
       .dynamic_buffer_index = 0,
    };
-   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   struct vk_descriptor_set_layout *layouts[] = {
+      &layout->vk, &layout->vk, &layout->vk, &layout->vk,
+   };
+   if (static_ubo) {
+      layout->vk.dynamic_descriptor_count = 0;
+      layout->binding[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      layout->binding[0].stride = sizeof(struct hk_buffer_address);
+   }
 
    struct hk_instance *instance = calloc(1, sizeof(*instance));
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
@@ -276,13 +428,16 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    dev->vk.alloc = *vk_default_allocator();
    dev->dev = pdev->dev;
 
-   nir_shader *nir = build_stage_nir(sw_stage);
+   const bool agx2 = agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
+   nir_shader *nir = agx2
+      ? build_scratch_stage_nir(sw_stage)
+      : build_stage_nir(sw_stage, main_scratch, static_ubo ? 2 : 0);
    struct vk_shader_compile_info info = {
       .stage = sw_stage,
       .nir = nir,
       .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
       .robustness = &vk_robustness_disabled,
-      .set_layout_count = 1,
+      .set_layout_count = static_ubo ? ARRAY_SIZE(layouts) : 1,
       .set_layouts = layouts,
    };
    struct vk_features vk_feats = {0};
@@ -297,6 +452,32 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    CHECK(shader->compiled);
    CHECK(shader->b.info.stage == MESA_SHADER_VERTEX);
 
+   if (agx2) {
+      const bool fallback = (features & DRM_ASAHI_FEATURE_SCHEDULED_QUEUES) &&
+                            !(features & DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH);
+      const struct hk_shader *compute = &api_shader->variants[HK_VS_VARIANT_SW];
+      CHECK(shader->b.info.scratch_size > 0);
+      CHECK(hk_vertex_scratch_needs_compute(&dev->dev, shader) == fallback);
+      CHECK(compute->compiled == fallback);
+      if (fallback) {
+         CHECK(compute->b.info.stage == MESA_SHADER_COMPUTE);
+         CHECK(compute->b.info.scratch_size > 0);
+      }
+      goto destroy_shader;
+   }
+
+   /* The dynamic UBO comes from the root. A static UBO in set 2 needs
+    * the original slots through set 2 but no reservation for set 3. */
+   if (sw_stage == MESA_SHADER_VERTEX) {
+      CHECK(shader->info.set_count == (static_ubo ? 3 : 0));
+      CHECK(shader->b.info.agx3_uniform_halfs_valid);
+   } else {
+      CHECK(shader->info.set_count == info.set_layout_count);
+   }
+
+   if (main_scratch)
+      CHECK(shader->b.info.scratch_size > 0);
+
    if (expect_cprog) {
       CHECK(shader->b.info.has_preamble);
       CHECK(shader->b.info.preamble_scratch_size > 0);
@@ -307,7 +488,7 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    } else {
       CHECK(!shader->b.info.has_preamble);
       CHECK(shader->b.info.preamble_scratch_size == 0);
-      CHECK(shader->b.info.scratch_size == 0);
+      CHECK(main_scratch || shader->b.info.scratch_size == 0);
       CHECK(shader->agx3_vdm_state_update.source_layout ==
             AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT);
       CHECK(shader->agx3_vdm_state_update.template_info.raw_state_load_count_12 == 0);
@@ -366,6 +547,19 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    CHECK(hk_g17p_graphics_uniform_ranges(cmd, shader, linked, root_va, ranges,
                                          &count, sources));
 
+   if (expect_cprog) {
+      bool found_root = false;
+      for (size_t i = 0; i < count; ++i) {
+         if (sources[i] == HK_G17P_RANGE_SOURCE_ROOT &&
+             ranges[i].start_halfs == shader->info.agx3_root_uniform) {
+            CHECK(ranges[i].address == root_va);
+            CHECK(ranges[i].size_halfs == (static_ubo ? 16 : 4));
+            found_root = true;
+         }
+      }
+      CHECK(found_root);
+   }
+
    if (sw_stage == MESA_SHADER_VERTEX && !expect_cprog) {
       /* API VS uses uniform DMA for its dynamic UBO buffer; verify both the
        * compiler span and the emitted graphics loader range (address,
@@ -416,6 +610,7 @@ compile_production_case(enum agx_chip chip, uint64_t features,
 
    free(cmd);
 
+destroy_shader:
    /* Zero fake BO pointers before hk_api_shader_destroy so it does not try to
     * unreference static test storage. */
    const unsigned nvariants = hk_num_variants(sw_stage);
@@ -438,11 +633,35 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    free(layout);
 }
 
+static void
+compile_production_case_ex(enum agx_chip chip, uint64_t features,
+                           mesa_shader_stage sw_stage, bool main_scratch,
+                           bool expect_cprog)
+{
+   compile_production_layout(chip, features, sw_stage, main_scratch,
+                             expect_cprog, false);
+}
+
+static void
+compile_production_case(enum agx_chip chip, uint64_t features,
+                        mesa_shader_stage sw_stage, bool expect_cprog)
+{
+   compile_production_case_ex(chip, features, sw_stage, false, expect_cprog);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_policy();
+   check_main_tps_policy();
+
+   const uint64_t scheduled = DRM_ASAHI_FEATURE_SCHEDULED_QUEUES;
+   const uint64_t scratch = DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
+   compile_production_case(AGX_CHIP_G13G, scheduled, MESA_SHADER_VERTEX, false);
+   compile_production_case(AGX_CHIP_G14G, scheduled, MESA_SHADER_TESS_EVAL, false);
+   compile_production_case(AGX_CHIP_G13G, scheduled | scratch, MESA_SHADER_VERTEX, false);
+   compile_production_case(AGX_CHIP_G13G, 0, MESA_SHADER_VERTEX, false);
 
    const uint64_t ep = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
    const uint64_t v1 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES;
@@ -453,6 +672,9 @@ main(void)
    compile_production_case(AGX_CHIP_G17C, ep | v2, MESA_SHADER_VERTEX, false);
    compile_production_case(AGX_CHIP_G17C, ep | v1, MESA_SHADER_VERTEX, false);
 
+   /* AGX3D uses the same VS uniform layout with no constant program. */
+   compile_production_case(AGX_CHIP_G18G, ep | v2, MESA_SHADER_VERTEX, false);
+
    /* M5 lacking either exact prior barriers or stage prefixes preserves the
     * VS CProg. */
    compile_production_case(AGX_CHIP_G17C, 0, MESA_SHADER_VERTEX, true);
@@ -460,8 +682,28 @@ main(void)
    compile_production_case(AGX_CHIP_G17C, v2, MESA_SHADER_VERTEX, true);
    compile_production_case(AGX_CHIP_G17C, v1, MESA_SHADER_VERTEX, true);
 
+   /* A vertex shader whose main body keeps TPS of its own already holds the
+    * render's vertex half to the full prefix, so stage-prefix M5 gives it
+    * its constant program after all: the encoded VDM state then carries the
+    * constant program's TI resources beside the main body's scratch. */
+   compile_production_case_ex(AGX_CHIP_G17S, ep | v2, MESA_SHADER_VERTEX,
+                              true, true);
+   compile_production_case_ex(AGX_CHIP_G17C, ep | v1, MESA_SHADER_VERTEX,
+                              true, true);
+   compile_production_case_ex(AGX_CHIP_G17S, 0, MESA_SHADER_VERTEX, true,
+                              true);
+   compile_production_case_ex(AGX_CHIP_G17P, ep | v2, MESA_SHADER_VERTEX,
+                              true, true);
+
    /* G17P preserves the VS CProg even with exact prior + stage prefixes v2. */
    compile_production_case(AGX_CHIP_G17P, ep | v2, MESA_SHADER_VERTEX, true);
+
+   /* Exercise both G15 launch ABIs, including a nonzero static set. */
+   const uint64_t spill = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+   compile_production_case(AGX_CHIP_G15S, 0, MESA_SHADER_VERTEX, false);
+   compile_production_case(AGX_CHIP_G15S, spill, MESA_SHADER_VERTEX, true);
+   compile_production_layout(AGX_CHIP_G15S, spill, MESA_SHADER_VERTEX,
+                             false, true, true);
 
    /* Native TES and GS raster hardware vertex variants compile cleanly without
     * a CProg on stage-prefix-capable M5 and retain direct root loads. */

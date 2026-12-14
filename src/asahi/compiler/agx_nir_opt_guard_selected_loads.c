@@ -46,12 +46,15 @@ is_readonly_reorderable_load(const nir_instr *instr)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (intr->intrinsic == nir_intrinsic_load_constant_agx)
-      return true;
+   if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+      enum gl_access_qualifier access = nir_intrinsic_access(intr);
+      return !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+   }
 
    if (intr->intrinsic == nir_intrinsic_load_agx) {
       enum gl_access_qualifier access = nir_intrinsic_access(intr);
-      return (access & ACCESS_CAN_REORDER) && (access & ACCESS_NON_WRITEABLE);
+      return (access & ACCESS_CAN_REORDER) && (access & ACCESS_NON_WRITEABLE) &&
+             !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
    }
 
    return false;
@@ -71,6 +74,9 @@ static bool
 all_uses_in_slice(const nir_def *def, const BITSET_WORD *in_slice,
                   unsigned max_instr_idx)
 {
+   if (list_is_empty(&def->uses))
+      return false;
+
    nir_foreach_use_including_if(use, def) {
       if (nir_src_is_if(use))
          return false;
@@ -161,7 +167,7 @@ try_guard_select_in_block(nir_builder *b, nir_block *block,
          unsigned slice_loads = 0;
          unsigned slice_count = chain_len;
          nir_foreach_instr_reverse(cand, block) {
-            if (cand->index >= max_instr_idx)
+            if (cand->index >= max_instr_idx || cand->index >= root->instr.index)
                continue;
             if (BITSET_TEST(in_slice, cand->index))
                continue;
@@ -229,6 +235,7 @@ agx_nir_opt_guard_selected_loads(nir_shader *shader)
       bool changed;
       do {
          changed = false;
+         nir_metadata_require(impl, nir_metadata_dominance);
          nir_index_instrs(impl);
          unsigned max_idx = 0;
          nir_foreach_block(block, impl) {
@@ -242,6 +249,8 @@ agx_nir_opt_guard_selected_loads(nir_shader *shader)
                                                BITSET_WORDS(max_idx));
          nir_builder b = nir_builder_create(impl);
          nir_foreach_block_safe(block, impl) {
+            if (nir_block_is_unreachable(block))
+               continue;
             if (try_guard_select_in_block(&b, block, max_idx, in_slice,
                                           guarded_roots)) {
                changed = true;
@@ -516,12 +525,18 @@ same_base_ptr(nir_def *a, nir_def *b)
 static bool
 instr_may_alias_or_sync(const nir_instr *instr)
 {
-   if (instr->type == nir_instr_type_call)
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call)
       return true;
    if (instr->type != nir_instr_type_intrinsic)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return true;
+
    switch (intr->intrinsic) {
    case nir_intrinsic_load_agx:
    case nir_intrinsic_load_constant_agx:
@@ -543,8 +558,21 @@ static bool
 is_raw_forwarding_format(enum pipe_format fmt, unsigned bit_size,
                          unsigned num_components)
 {
-   return util_format_is_pure_integer(fmt) &&
-          util_format_get_blocksizebits(fmt) == bit_size * num_components;
+   if (!util_format_is_pure_integer(fmt) ||
+       util_format_get_blocksizebits(fmt) != bit_size * num_components)
+      return false;
+
+   const struct util_format_description *desc = util_format_description(fmt);
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->nr_channels != num_components)
+      return false;
+
+   for (unsigned c = 0; c < num_components; ++c) {
+      if (desc->channel[c].size != bit_size ||
+          desc->channel[c].type == UTIL_FORMAT_TYPE_VOID)
+         return false;
+   }
+   return true;
 }
 
 static bool
@@ -553,9 +581,9 @@ store_matches_load(const nir_intrinsic_instr *store,
 {
    enum pipe_format fmt = nir_intrinsic_format(load);
    return (nir_intrinsic_access(store) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT)) == 0 &&
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) == 0 &&
           (nir_intrinsic_access(load) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT)) == 0 &&
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) == 0 &&
           is_raw_forwarding_format(fmt, load->def.bit_size,
                                    load->def.num_components) &&
           nir_intrinsic_base(store) == nir_intrinsic_base(load) &&
@@ -617,9 +645,12 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
 
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;
+      nir_metadata_require(impl, nir_metadata_dominance);
       nir_index_ssa_defs(impl);
 
       nir_foreach_block(block, impl) {
+         if (nir_block_is_unreachable(block))
+            continue;
          nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
          if (prev && prev->type == nir_cf_node_if &&
              util_dynarray_num_elements(&block->predecessors, nir_block *) == 2) {
@@ -640,7 +671,7 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
                      nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
                      if (load->intrinsic == nir_intrinsic_load_agx &&
                          !(nir_intrinsic_access(load) &
-                           (ACCESS_VOLATILE | ACCESS_COHERENT))) {
+                           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) {
                         if (is_raw_forwarding_format(
                                nir_intrinsic_format(load), load->def.bit_size,
                                load->def.num_components)) {
@@ -685,7 +716,7 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
                   cur_store = NULL;
                   enum pipe_format fmt = nir_intrinsic_format(intr);
                   if (!(nir_intrinsic_access(intr) &
-                        (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+                        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) &&
                       is_raw_forwarding_format(
                          fmt, intr->src[0].ssa->bit_size,
                          intr->src[0].ssa->num_components))
@@ -1278,4 +1309,185 @@ agx_nir_opt_narrow_u8_fadd_tree(nir_shader *shader)
    }
 
    return progress;
+}
+
+/* A uniform blend mode can select between two complete RGB or RGBA
+ * expressions. Only move private scalar arithmetic, keeping fetches, shared
+ * subexpressions and all side effects where they were.
+ */
+struct blend_arm {
+   nir_instr *ops[96];
+   unsigned count, cost, sfu;
+};
+
+/* Scalar, side-effect-free operations that can run under a narrower
+ * execution mask. In particular, no derivatives or subgroup operations.
+ */
+static bool
+blend_alu(nir_op op)
+{
+   switch (op) {
+   case nir_op_fadd:
+   case nir_op_fmul:
+   case nir_op_ffma:
+   case nir_op_fneg:
+   case nir_op_fsat:
+   case nir_op_fmin_agx:
+   case nir_op_fmax_agx:
+   case nir_op_ffloor:
+   case nir_op_bcsel:
+   case nir_op_u2f32:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_fabs:
+   case nir_op_ftrunc:
+   case nir_op_f2i32:
+   case nir_op_i2f32:
+   case nir_op_imadshl_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+blend_private(nir_def *def, nir_alu_instr **sels, unsigned n,
+              const struct blend_arm *arm, unsigned side)
+{
+   if (nir_def_is_unused(def))
+      return false;
+
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return false;
+      bool found = false;
+      for (unsigned i = 0; i < n; i++)
+         found |= use == &sels[i]->src[side].src;
+      for (unsigned i = 0; i < arm->count && !found; i++)
+         found = nir_src_use_instr(use) == arm->ops[i];
+      if (!found)
+         return false;
+   }
+   return true;
+}
+
+static bool
+guard_blend(nir_builder *b, nir_alu_instr *first)
+{
+   nir_def *cond = first->src[0].src.ssa;
+   if (cond->num_components != 1 || cond->divergent)
+      return false;
+
+   nir_alu_instr *sels[8];
+   nir_instr *last = &first->instr;
+   unsigned n = 0;
+   /* Each block can select different values with the same condition.
+    * Bound the walk even for a predicate shared throughout a shader.
+    */
+   unsigned uses = 0;
+   nir_foreach_use_including_if(use, cond) {
+      if (++uses > 32)
+         return false;
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *i = nir_src_use_instr(use);
+      if (i->block != first->instr.block)
+         continue;
+      if (n == ARRAY_SIZE(sels) || i->type != nir_instr_type_alu ||
+          i->index < first->instr.index)
+         return false;
+      nir_alu_instr *sel = nir_instr_as_alu(i);
+      if (sel->op != nir_op_bcsel || use != &sel->src[0].src ||
+          sel->def.num_components != 1 || sel->def.bit_size != 32 ||
+          sel->src[1].src.ssa->num_components != 1 ||
+          sel->src[2].src.ssa->num_components != 1)
+         return false;
+      sels[n++] = sel;
+      if (i->index > last->index)
+         last = i;
+   }
+   if (n < 3)
+      return false;
+
+   /* Insert the merge at the last select. No earlier consumer may lose
+    * dominance, including a use in another channel's expression.
+    */
+   for (unsigned j = 0; j < n; j++) {
+      nir_foreach_use(use, &sels[j]->def) {
+         nir_instr *i = nir_src_use_instr(use);
+         if (i->block == last->block && i->index <= last->index)
+            return false;
+      }
+   }
+
+   struct blend_arm arms[2] = {0};
+   unsigned budget = 160;
+   for (nir_instr *i = nir_instr_prev(last); i && budget;
+        i = nir_instr_prev(i), budget--) {
+      if (i->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(i);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
+          !blend_alu(alu->op))
+         continue;
+
+      for (unsigned j = 0; j < 2; j++) {
+         struct blend_arm *arm = &arms[j];
+         if (arm->count < ARRAY_SIZE(arm->ops) &&
+             blend_private(&alu->def, sels, n, arm, j + 1)) {
+            arm->ops[arm->count++] = i;
+            arm->cost += alu->op != nir_op_fneg && alu->op != nir_op_fabs;
+            arm->sfu += alu->op == nir_op_fexp2 || alu->op == nir_op_flog2;
+            break;
+         }
+      }
+   }
+
+   /* For a one-sided effect, require twice the usual work or an
+    * expensive transfer function (for example, three LOG2/EXP2 pairs).
+    */
+   bool profitable = MIN2(arms[0].cost, arms[1].cost) >= 16;
+   for (unsigned j = 0; j < 2; ++j) {
+      profitable |= arms[j].cost >= 32 || arms[j].sfu >= 6 ||
+                    (arms[j].cost >= 24 && arms[j].sfu >= 2);
+   }
+   if (!profitable)
+      return false;
+
+   b->cursor = nir_before_instr(last);
+   nir_if *nif = nir_push_if(b, cond);
+   for (unsigned j = 0; j < 2; j++) {
+      nir_block *dest = j ? nir_if_first_else_block(nif)
+                          : nir_if_first_then_block(nif);
+      struct blend_arm *arm = &arms[j];
+      while (arm->count)
+         nir_instr_move(nir_after_block(dest), arm->ops[--arm->count]);
+   }
+   nir_pop_if(b, nif);
+
+   for (unsigned j = 0; j < n; j++) {
+      nir_alu_instr *sel = sels[j];
+      nir_def *result = nir_if_phi(b, sel->src[1].src.ssa, sel->src[2].src.ssa);
+      nir_def_replace(&sel->def, result);
+   }
+   return true;
+}
+
+bool
+agx_nir_guard_uniform_blend(nir_shader *s)
+{
+   nir_shader_preserve_all_metadata(s);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_metadata_require(impl, nir_metadata_divergence);
+   nir_index_instrs(impl);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_bcsel &&
+             guard_blend(&b, nir_instr_as_alu(instr)))
+            return nir_progress(true, impl, nir_metadata_none);
+      }
+   }
+   return false;
 }

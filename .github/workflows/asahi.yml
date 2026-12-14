@@ -5,7 +5,22 @@ name: asahi
 
 on:
   push:
+    branches: [aurora-wip]
+    paths-ignore:
+      - '.github/ci/Containerfile.mesa'
+      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/pr-*.yml'
+      - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/CODEOWNERS'
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - '.github/ci/Containerfile.mesa'
+      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/pr-*.yml'
+      - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/CODEOWNERS'
+      - '**.md'
   workflow_dispatch:
 
 permissions:
@@ -17,41 +32,74 @@ concurrency:
 
 jobs:
   build-test:
-    runs-on: ubuntu-24.04-arm
-    container: fedora:44
+    # Reserve Namespace for builds that produce the aurora-wip runtime.
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/mesa' &&
+          github.ref == 'refs/heads/aurora-wip' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 120
     steps:
-      - name: Install build dependencies
-        run: |
-          dnf -y install dnf-plugins-core git
-          dnf -y builddep mesa
-          # The GLVND EGL dispatcher (libEGL.so.1). builddep installs
-          # libglvnd-core-devel but not libglvnd-egl, and Mesa built against
-          # GLVND provides just the vendor library, so the asahi-egl-priority
-          # tests' dlopen of libEGL.so.1 would find nothing.
-          dnf -y install ccache clang libglvnd-egl
-
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
-          key: ccache-asahi-${{ github.sha }}
-          restore-keys: ccache-asahi-
+          key: ccache-mesa-fedora44-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: ccache-mesa-fedora44-${{ runner.arch }}-
 
-      - name: Configure
+      - name: Build and test
+        run: bash .github/ci/mesa-arm64.sh
+
+      - name: Package the tested ARM64 Mesa runtime
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
+        shell: bash
         run: |
-          CC="ccache clang" CXX="ccache clang++" meson setup build \
-            -Dgallium-drivers=asahi -Dvulkan-drivers=asahi \
-            -Dplatforms=wayland,x11 -Dbuild-tests=true -Dtools=drm-shim
+          stage="$RUNNER_TEMP/mesa-edge"
+          meson install -C build --no-rebuild --tags runtime --destdir "$stage"
+          python3 - "$stage" <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import sys
 
-      - name: Build
-        run: meson compile -C build
+          stage = Path(sys.argv[1])
+          manifest, = stage.rglob("asahi_icd*.json")
+          data = json.loads(manifest.read_text())
+          library = stage / data["ICD"]["library_path"].lstrip("/")
+          if not library.is_file():
+              raise SystemExit(f"Missing staged Vulkan driver: {library}")
+          data["ICD"]["library_path"] = os.path.relpath(library, manifest.parent)
+          manifest.write_text(json.dumps(data, indent=2) + "\n")
+          PYTHON
+          printf '%s\n' "$GITHUB_SHA" > "$stage/SOURCE_COMMIT"
+          cp -a licenses "$stage/"
+          cp docs/license.rst "$stage/LICENSE.rst"
+          tar -C "$stage" -czf "$RUNNER_TEMP/mesa-edge-$GITHUB_SHA.tar.gz" .
 
-      - name: Test
-        run: meson test -C build --suite asahi --suite poly --num-processes "$(nproc)" --print-errorlogs
+      - name: Upload the ARM64 Mesa runtime
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-edge-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/mesa-edge-${{ github.sha }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      # PR caches are scoped to one merge ref and displace shared objects.
+      - name: Save the tested default branch compiler cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip' && steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
 
       - name: Upload test logs
         if: failure()

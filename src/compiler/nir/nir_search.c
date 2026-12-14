@@ -23,6 +23,7 @@
 
 #include "nir_search.h"
 #include <inttypes.h>
+#include "util/bitscan.h"
 #include "util/half_float.h"
 #include "util/u_call_once.h"
 #include "nir_builder.h"
@@ -41,7 +42,22 @@ struct match_variable {
 struct match_state {
    unsigned fp_math_ctrl;
    uint8_t comm_op_direction;
+
+   /* Commutative expressions whose direction bit a failed attempt looked at,
+    * and whether that attempt called an expression or variable condition.
+    * Combinations that agree on the looked-at bits fail the same way and are
+    * skipped, but only after an attempt that called no condition: a condition
+    * may count or record its calls, so every combination that would reach one
+    * is still tried, in order.
+    */
+   uint8_t comm_mask_used;
+   bool cond_called;
    unsigned variables_seen;
+
+   /* Index in table->transform_cond[] of the transform being matched, or
+    * UINT16_MAX if it has no transform condition.
+    */
+   uint16_t transform_cond_index;
 
    /* Used for running the automaton on newly-constructed instructions. */
    struct util_dynarray *states;
@@ -60,21 +76,27 @@ static inline uint16_t
 nir_algebraic_automaton_alu_state(nir_alu_instr *alu, const uint16_t *states_data,
                                   const struct per_op_table *tbl)
 {
+   /* Calculate a mixed-radix index using each source's filtered dimension.
+    * The index must match the iteration order of Python's
+    * itertools.product(), which was used to emit the transition table.
+    */
+   const unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+   const struct per_src_filter *srcs = tbl->srcs;
    unsigned index = 0;
-   if (tbl->filter) {
-      const unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
-      const unsigned num_filtered = tbl->num_filtered_states;
-      const uint16_t *filter = tbl->filter;
-      if (num_inputs == 1) {
-         index = filter[states_data[alu->src[0].src.ssa->index]];
-      } else if (num_inputs == 2) {
-         index = filter[states_data[alu->src[0].src.ssa->index]] * num_filtered +
-                 filter[states_data[alu->src[1].src.ssa->index]];
-      } else {
-         for (unsigned i = 0; i < num_inputs; i++) {
-            index = index * num_filtered +
-                    filter[states_data[alu->src[i].src.ssa->index]];
-         }
+   if (num_inputs == 1) {
+      if (srcs[0].filter)
+         index = srcs[0].filter[states_data[alu->src[0].src.ssa->index]];
+   } else if (num_inputs == 2) {
+      if (srcs[0].filter)
+         index = srcs[0].filter[states_data[alu->src[0].src.ssa->index]];
+      index *= srcs[1].num_filtered_states;
+      if (srcs[1].filter)
+         index += srcs[1].filter[states_data[alu->src[1].src.ssa->index]];
+   } else {
+      for (unsigned i = 0; i < num_inputs; i++) {
+         index *= srcs[i].num_filtered_states;
+         if (srcs[i].filter)
+            index += srcs[i].filter[states_data[alu->src[i].src.ssa->index]];
       }
    }
    return tbl->table[index];
@@ -84,14 +106,9 @@ static bool
 nir_algebraic_automaton_alu(nir_alu_instr *alu, struct util_dynarray *states,
                            const struct per_op_table *tbl)
 {
-   if (tbl->num_filtered_states == 0)
+   if (tbl->table == NULL)
       return false;
 
-   /* Calculate the index into the transition table. Note the index
-    * calculated must match the iteration order of Python's
-    * itertools.product(), which was used to emit the transition
-    * table.
-    */
    uint16_t *states_data = states->data;
    const uint16_t next = nir_algebraic_automaton_alu_state(alu, states_data, tbl);
    uint16_t *state = &states_data[alu->def.index];
@@ -292,6 +309,7 @@ match_variable_cond(const nir_algebraic_table *table,
    for (unsigned i = 0; i < num_components; ++i)
       new_swizzle[i] = instr->src[src].swizzle[swizzle[i]];
 
+   state->cond_called = true;
    if (!table->variable_cond[var->cond_index](state->state, instr,
                                               src, num_components, new_swizzle))
       return false;
@@ -299,18 +317,14 @@ match_variable_cond(const nir_algebraic_table *table,
    const unsigned var_bit = 1u << var->variable;
    if (state->variables_seen & var_bit) {
       const struct match_variable *existing = &state->variables[var->variable];
-      if (existing->def != instr->src[src].src.ssa)
+      if (existing->def != instr->src[src].src.ssa ||
+          existing->num_components != num_components)
          return false;
 
       if (num_components == 1)
          return existing->swizzle[0] == new_swizzle[0];
 
-      for (unsigned i = 0; i < num_components; ++i) {
-         uint8_t es = i < existing->num_components ? existing->swizzle[i] : 0;
-         if (es != new_swizzle[i])
-            return false;
-      }
-      return true;
+      return !memcmp(existing->swizzle, new_swizzle, num_components);
    } else {
       state->variables_seen |= var_bit;
       struct match_variable *dst = &state->variables[var->variable];
@@ -373,15 +387,15 @@ match_value(const nir_algebraic_table *table,
       const unsigned var_bit = 1u << var->variable;
       if (state->variables_seen & var_bit) {
          const struct match_variable *existing = &state->variables[var->variable];
-         if (existing->def != instr->src[src].src.ssa)
+         if (existing->def != instr->src[src].src.ssa ||
+             existing->num_components != num_components)
             return false;
 
          if (likely(num_components == 1))
             return existing->swizzle[0] == instr->src[src].swizzle[swizzle[0]];
 
          for (unsigned i = 0; i < num_components; ++i) {
-            uint8_t es = i < existing->num_components ? existing->swizzle[i] : 0;
-            if (es != instr->src[src].swizzle[swizzle[i]])
+            if (existing->swizzle[i] != instr->src[src].swizzle[swizzle[i]])
                return false;
          }
          return true;
@@ -416,19 +430,28 @@ match_value(const nir_algebraic_table *table,
           * 1-bit float types.  This prevents potential assertion failures in
           * nir_src_comp_as_float.
           */
-         if (load->def.bit_size < 16)
+         const unsigned bit_size = load->def.bit_size;
+         if (bit_size < 16)
             return false;
 
+         const double target = const_val->data.d;
+         const bool target_pos_zero = dui(target) == 0;
          for (unsigned i = 0; i < num_components; ++i) {
-            double val = nir_src_comp_as_float(instr->src[src].src,
-                                               instr->src[src].swizzle[swizzle[i]]);
-            if (val != const_val->data.d)
+            const unsigned comp = instr->src[src].swizzle[swizzle[i]];
+            double val;
+            if (likely(bit_size == 32))
+               val = (double)load->value[comp].f32;
+            else if (bit_size == 64)
+               val = load->value[comp].f64;
+            else
+               val = (double)_mesa_half_to_float(load->value[comp].u16);
+            if (val != target)
                return false;
 
             /* The comparison above does not check the sign bit for 0.0,
              * so do it manually.
              */
-            if ((dui(val) == 0) != (dui(const_val->data.d) == 0))
+            if ((dui(val) == 0) != target_pos_zero)
                return false;
          }
          return true;
@@ -437,12 +460,39 @@ match_value(const nir_algebraic_table *table,
       case nir_type_int:
       case nir_type_uint:
       case nir_type_bool: {
-         unsigned bit_size = nir_src_bit_size(instr->src[src].src);
-         uint64_t mask = u_uintN_max(bit_size);
+         nir_load_const_instr *const load =
+            nir_def_as_load_const(instr->src[src].src.ssa);
+         const unsigned bit_size = load->def.bit_size;
+         if (likely(bit_size == 32)) {
+            const uint32_t target = (uint32_t)const_val->data.u;
+            for (unsigned i = 0; i < num_components; ++i) {
+               if (load->value[instr->src[src].swizzle[swizzle[i]]].u32 != target)
+                  return false;
+            }
+            return true;
+         }
+         const uint64_t mask = u_uintN_max(bit_size);
+         const uint64_t target = const_val->data.u & mask;
          for (unsigned i = 0; i < num_components; ++i) {
-            uint64_t val = nir_src_comp_as_uint(instr->src[src].src,
-                                                instr->src[src].swizzle[swizzle[i]]);
-            if ((val & mask) != (const_val->data.u & mask))
+            const unsigned comp = instr->src[src].swizzle[swizzle[i]];
+            uint64_t val;
+            switch (bit_size) {
+            case 64:
+               val = load->value[comp].u64;
+               break;
+            case 16:
+               val = load->value[comp].u16;
+               break;
+            case 8:
+               val = load->value[comp].u8;
+               break;
+            case 1:
+               val = load->value[comp].b;
+               break;
+            default:
+               UNREACHABLE("Invalid bit size");
+            }
+            if (val != target)
                return false;
          }
          return true;
@@ -469,28 +519,29 @@ match_expression_sources(const nir_algebraic_table *table,
     * up its direction for the current search operation.  We'll use that value
     * to possibly flip the sources for the match.
     */
-   unsigned comm_op_flip =
+   state->comm_mask_used |= expr->comm_expr_mask;
+   const unsigned comm_op_flip =
       !!(state->comm_op_direction & expr->comm_expr_mask);
 
+   const nir_search_value_union *values = table->values;
+   const unsigned src1_is_const = expr->src1_is_const;
    const unsigned num_inputs = info->num_inputs;
-   bool matched = true;
    for (unsigned i = 0; i < num_inputs; i++) {
       /* If src1 of the search expression is a constant, check that first since it's faster. */
-      unsigned src_idx = i < 2 ? i ^ expr->src1_is_const : i;
+      unsigned src_idx = i < 2 ? i ^ src1_is_const : i;
       unsigned instr_src = i < 2 ? src_idx ^ comm_op_flip : src_idx;
 
       /* 2src_commutative instructions that have 3 sources are only commutative
        * in the first two sources.  Source 2 is always source 2.
        */
-      if (!match_value(table, &state->table->values[expr->srcs[src_idx]].value, instr,
+      if (!match_value(table, &values[expr->srcs[src_idx]].value, instr,
                        instr_src, info->input_sizes[instr_src],
                        num_components, swizzle, state)) {
-         matched = false;
-         break;
+         return false;
       }
    }
 
-   return matched;
+   return true;
 }
 
 static bool
@@ -498,8 +549,11 @@ match_expression(const nir_algebraic_table *table, const nir_search_expression *
                  unsigned num_components, const uint8_t *swizzle,
                  struct match_state *state)
 {
-   if (expr->cond_index != -1 && !table->expression_cond[expr->cond_index](instr))
-      return false;
+   if (expr->cond_index != -1) {
+      state->cond_called = true;
+      if (!table->expression_cond[expr->cond_index](instr))
+         return false;
+   }
 
    if (!nir_op_matches_search_op(instr->op, expr->opcode))
       return false;
@@ -564,7 +618,9 @@ construct_value(nir_builder *build,
       unsigned dst_bit_size = replace_bitsize(value, search_bitsize, state);
       nir_op op = nir_op_for_search_op(expr->opcode, dst_bit_size);
 
-      if (nir_op_infos[op].output_size != 0)
+      if (expr->replace_num_components)
+         num_components = expr->replace_num_components;
+      else if (nir_op_infos[op].output_size != 0)
          num_components = nir_op_infos[op].output_size;
 
       nir_alu_instr *alu = nir_alu_instr_create(build->shader, op);
@@ -775,8 +831,8 @@ add_uses_to_worklist(nir_instr *instr,
 static inline bool
 state_has_transforms(const nir_algebraic_table *table, uint16_t xform_idx)
 {
-   return table->transforms[table->transform_offsets[xform_idx]].condition_offset !=
-          ~0u;
+   return table->transforms[table->transform_offsets[xform_idx]].condition_flag_offset !=
+          UINT16_MAX;
 }
 
 static void
@@ -809,75 +865,145 @@ nir_algebraic_update_automaton(nir_instr *new_instr,
    nir_instr_worklist_fini(&automaton_worklist);
 }
 
-static bool
-nir_replace_instr(nir_builder *build, nir_alu_instr *instr,
-                  const nir_search_state *search_state,
-                  struct util_dynarray *states,
-                  const nir_algebraic_table *table,
-                  const nir_search_expression *search,
-                  const nir_search_value *replace,
-                  nir_instr_worklist *algebraic_worklist,
-                  struct exec_list *dead_instrs)
+/* Match the search expression at the root, then run the transform's
+ * condition on the matched variables. A transform condition counts as a
+ * condition call, so the commutative retries are never pruned after it fails.
+ */
+static inline bool
+match_root(const nir_algebraic_table *table,
+           const nir_search_expression *search,
+           nir_alu_instr *instr, const nir_op_info *info, bool direct_root,
+           unsigned num_components, struct match_state *state)
 {
-   struct match_state state;
-   state.state = search_state;
-   state.pass_op_table = table->pass_op_table;
-   state.table = table;
+   const bool matched = direct_root
+      ? match_expression_sources(table, search, instr, info, num_components,
+                                 identity_swizzle, state)
+      : match_expression(table, search, instr, num_components,
+                         identity_swizzle, state);
+   if (!matched || likely(state->transform_cond_index == UINT16_MAX))
+      return matched;
 
-   STATIC_ASSERT(sizeof(state.comm_op_direction) * 8 >= NIR_SEARCH_MAX_COMM_OPS);
-   STATIC_ASSERT(sizeof(search->comm_expr_mask) * 8 >= NIR_SEARCH_MAX_COMM_OPS);
+   state->cond_called = true;
 
-   unsigned comm_expr_combinations =
-      1 << MIN2(search->comm_exprs, NIR_SEARCH_MAX_COMM_OPS);
-
-   const bool direct_root = search->cond_index == -1;
-   const nir_op_info *info = NULL;
-   if (direct_root) {
-      if (!nir_op_matches_search_op(instr->op, search->opcode) ||
-          (search->value.bit_size > 0 &&
-           instr->def.bit_size != search->value.bit_size) ||
-          (search->fp_math_ctrl_exclude & instr->fp_math_ctrl) ||
-          (search->swizzle >= 0 &&
-           (instr->def.num_components != 1 || search->swizzle != 0)))
-         return false;
-      info = &nir_op_infos[instr->op];
-      assert(info->num_inputs > 0);
+   nir_match_variable vars[NIR_SEARCH_MAX_VARIABLES];
+   u_foreach_bit(i, state->variables_seen) {
+      const struct match_variable *mvar = &state->variables[i];
+      vars[i].num_components = mvar->num_components;
+      vars[i].src.src = nir_src_for_ssa(mvar->def);
+      for (unsigned c = 0; c < NIR_MAX_VEC_COMPONENTS; c++)
+         vars[i].src.swizzle[c] = c < mvar->num_components ? mvar->swizzle[c] : 0;
    }
-   const unsigned root_fp_math_ctrl = nir_fp_fast_math |
-      (direct_root ? instr->fp_math_ctrl : 0);
 
-   bool found = false;
-   for (unsigned comb = 0; comb < comm_expr_combinations; comb++) {
-      /* The bitfield of directions is just the current iteration.  Hooray for
-       * binary.
-       */
-      state.comm_op_direction = comb;
-      state.fp_math_ctrl = root_fp_math_ctrl;
-      state.variables_seen = 0;
+   return table->transform_cond[state->transform_cond_index](state->state, vars);
+}
 
-      const bool matched = direct_root
-         ? match_expression_sources(table, search, instr, info,
-                                    instr->def.num_components,
-                                    identity_swizzle, &state)
-         : match_expression(table, search, instr,
-                            instr->def.num_components,
-                            identity_swizzle, &state);
-      if (matched) {
-         found = true;
-         break;
+static inline uint64_t
+comm_equiv_mask64(unsigned comb6, uint8_t used6)
+{
+   uint64_t kill = UINT64_C(1) << (comb6 & used6);
+   if (!(used6 & 1u))
+      kill |= kill << 1;
+   if (!(used6 & 2u))
+      kill |= kill << 2;
+   if (!(used6 & 4u))
+      kill |= kill << 4;
+   if (!(used6 & 8u))
+      kill |= kill << 8;
+   if (!(used6 & 16u))
+      kill |= kill << 16;
+   if (!(used6 & 32u))
+      kill |= kill << 32;
+   return kill;
+}
+
+static ATTRIBUTE_NOINLINE bool
+match_comm_multi(const nir_algebraic_table *table,
+                 const nir_search_expression *search,
+                 nir_alu_instr *instr, const nir_op_info *info,
+                 bool direct_root, unsigned root_fp_math_ctrl,
+                 unsigned comm_bits, struct match_state *state)
+{
+   if (comm_bits <= 6) {
+      const unsigned comm_expr_combinations = 1u << comm_bits;
+      const uint8_t all_bits = (uint8_t)(comm_expr_combinations - 1u);
+      uint64_t todo = (comm_bits == 6)
+                         ? ~UINT64_C(0)
+                         : ((UINT64_C(1) << comm_expr_combinations) - 1u);
+      while (todo) {
+         const unsigned comb = u_bit_scan64(&todo);
+         state->comm_op_direction = (uint8_t)comb;
+         state->comm_mask_used = 0;
+         state->cond_called = false;
+         state->fp_math_ctrl = root_fp_math_ctrl;
+         state->variables_seen = 0;
+
+         const bool matched = match_root(table, search, instr, info, direct_root,
+                       instr->def.num_components, state);
+         if (matched)
+            return true;
+
+         if (state->cond_called)
+            continue;
+         const uint8_t used = state->comm_mask_used & all_bits;
+         if (!used)
+            return false;
+         if (used != all_bits)
+            todo &= ~comm_equiv_mask64(comb, used);
+      }
+      return false;
+   }
+
+   const unsigned nwords = 1u << (comm_bits - 6);
+   const uint8_t all_bits = (uint8_t)((1u << comm_bits) - 1u);
+   uint64_t todo[4] = {
+      ~UINT64_C(0),
+      ~UINT64_C(0),
+      nwords > 2 ? ~UINT64_C(0) : 0u,
+      nwords > 2 ? ~UINT64_C(0) : 0u,
+   };
+   for (unsigned w = 0; w < nwords; ++w) {
+      while (todo[w]) {
+         const unsigned bit = u_bit_scan64(&todo[w]);
+         const unsigned comb = (w << 6) | bit;
+         state->comm_op_direction = (uint8_t)comb;
+         state->comm_mask_used = 0;
+         state->cond_called = false;
+         state->fp_math_ctrl = root_fp_math_ctrl;
+         state->variables_seen = 0;
+
+         const bool matched = match_root(table, search, instr, info, direct_root,
+                       instr->def.num_components, state);
+         if (matched)
+            return true;
+
+         if (state->cond_called)
+            continue;
+         const uint8_t used = state->comm_mask_used & all_bits;
+         if (!used)
+            return false;
+         if (used != all_bits) {
+            const uint64_t kill64 = comm_equiv_mask64(bit, used & 0x3fu);
+            const unsigned used_hi = used >> 6;
+            const unsigned w_match = w & used_hi;
+            for (unsigned kw = w; kw < nwords; ++kw) {
+               if ((kw & used_hi) == w_match)
+                  todo[kw] &= ~kill64;
+            }
+         }
       }
    }
-   if (!found)
-      return false;
+   return false;
+}
 
-#if 0
-   fprintf(stderr, "matched: ");
-   dump_value(table, &search->value);
-   fprintf(stderr, " -> ");
-   dump_value(table, replace);
-   fprintf(stderr, " ssa_%d\n", instr->def.index);
-#endif
-
+static ATTRIBUTE_NOINLINE void
+nir_apply_replacement(nir_builder *build, nir_alu_instr *instr,
+                      struct util_dynarray *states,
+                      const nir_algebraic_table *table,
+                      const nir_search_value *replace,
+                      struct match_state *state,
+                      nir_instr_worklist *algebraic_worklist,
+                      struct exec_list *dead_instrs)
+{
    /* If the instruction at the root of the expression tree being replaced is
     * a unary operation, insert the replacement instructions at the location
     * of the source of the unary operation.  Otherwise, insert the replacement
@@ -914,12 +1040,12 @@ nir_replace_instr(nir_builder *build, nir_alu_instr *instr,
       build->cursor = nir_before_instr(&instr->instr);
    }
 
-   state.states = states;
+   state->states = states;
 
    nir_alu_src val = construct_value(build, replace,
                                      instr->def.num_components,
                                      instr->def.bit_size,
-                                     &state, &instr->instr);
+                                     state, &instr->instr);
 
    /* Note that NIR builder will elide the MOV if it's a no-op, which may
     * allow more work to be done in a single pass through algebraic.
@@ -944,7 +1070,8 @@ nir_replace_instr(nir_builder *build, nir_alu_instr *instr,
    nir_instr_remove(&instr->instr);
    exec_list_push_tail(dead_instrs, &instr->instr.node);
 
-   return true;
+   nir_invalidate_fp_analysis_state(state->state->range_ht);
+   nir_num_lsb_cache_clear(state->state->numlsb);
 }
 
 static bool
@@ -977,14 +1104,13 @@ nir_algebraic_automaton(nir_instr *instr, struct util_dynarray *states,
 
 static bool
 nir_algebraic_instr(nir_builder *build, nir_instr *instr,
-                    const nir_search_state *state,
+                    const nir_search_state *search_state,
                     const bool *condition_flags,
                     const nir_algebraic_table *table,
                     struct util_dynarray *states,
                     nir_instr_worklist *worklist,
                     struct exec_list *dead_instrs)
 {
-
    if (instr->type != nir_instr_type_alu)
       return false;
 
@@ -992,16 +1118,80 @@ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
 
    int xform_idx = *util_dynarray_element(states, uint16_t,
                                           alu->def.index);
-   for (const struct transform *xform = &table->transforms[table->transform_offsets[xform_idx]];
-        xform->condition_offset != ~0;
-        xform++) {
-      if (condition_flags[xform->condition_offset] &&
-          nir_replace_instr(build, alu, state, states, table,
-                            &table->values[xform->search].expression,
-                            &table->values[xform->replace].value, worklist, dead_instrs)) {
-         nir_invalidate_fp_analysis_state(state->range_ht);
-         if (state->numlsb_ht->entries)
-            _mesa_hash_table_clear(state->numlsb_ht, NULL);
+   const struct transform *xform =
+      &table->transforms[table->transform_offsets[xform_idx]];
+   if (xform->condition_flag_offset == UINT16_MAX)
+      return false;
+
+   STATIC_ASSERT(sizeof(((struct match_state *)0)->comm_op_direction) * 8 >=
+                 NIR_SEARCH_MAX_COMM_OPS);
+   STATIC_ASSERT(sizeof(((const nir_search_expression *)0)->comm_expr_mask) * 8 >=
+                 NIR_SEARCH_MAX_COMM_OPS);
+   STATIC_ASSERT(NIR_SEARCH_MAX_COMM_OPS <= 8);
+
+   const nir_search_value_union *values = table->values;
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   const nir_op alu_op = alu->op;
+   const uint8_t alu_bs = alu->def.bit_size;
+   const unsigned alu_fp_ctrl = alu->fp_math_ctrl;
+   const uint8_t alu_comps = alu->def.num_components;
+
+   struct match_state mstate;
+   mstate.state = search_state;
+   mstate.pass_op_table = table->pass_op_table;
+   mstate.table = table;
+
+   for (; xform->condition_flag_offset != UINT16_MAX; xform++) {
+      if (!condition_flags[xform->condition_flag_offset])
+         continue;
+
+      mstate.transform_cond_index = xform->cond_index;
+
+      const nir_search_expression *search = &values[xform->search].expression;
+      const bool direct_root = search->cond_index == -1;
+      if (direct_root) {
+         if (!nir_op_matches_search_op(alu_op, search->opcode) ||
+             (search->value.bit_size > 0 && alu_bs != search->value.bit_size) ||
+             (search->fp_math_ctrl_exclude & alu_fp_ctrl) ||
+             (search->swizzle >= 0 && (alu_comps != 1 || search->swizzle != 0)))
+            continue;
+      }
+
+      const unsigned root_fp_math_ctrl = nir_fp_fast_math |
+         (direct_root ? alu_fp_ctrl : 0);
+      const unsigned comm_bits = MIN2(search->comm_exprs, NIR_SEARCH_MAX_COMM_OPS);
+
+      bool found;
+      if (comm_bits == 0) {
+         mstate.comm_op_direction = 0;
+         mstate.fp_math_ctrl = root_fp_math_ctrl;
+         mstate.variables_seen = 0;
+         found = match_root(table, search, alu, info, direct_root,
+                       alu_comps, &mstate);
+      } else if (comm_bits == 1) {
+         mstate.comm_op_direction = 0;
+         mstate.comm_mask_used = 0;
+         mstate.cond_called = false;
+         mstate.fp_math_ctrl = root_fp_math_ctrl;
+         mstate.variables_seen = 0;
+         found = match_root(table, search, alu, info, direct_root,
+                       alu_comps, &mstate);
+         if (!found && ((mstate.comm_mask_used & 1u) || mstate.cond_called)) {
+            mstate.comm_op_direction = 1;
+            mstate.fp_math_ctrl = root_fp_math_ctrl;
+            mstate.variables_seen = 0;
+            found = match_root(table, search, alu, info, direct_root,
+                       alu_comps, &mstate);
+         }
+      } else {
+         found = match_comm_multi(table, search, alu, info, direct_root,
+                                  root_fp_math_ctrl, comm_bits, &mstate);
+      }
+
+      if (unlikely(found)) {
+         nir_apply_replacement(build, alu, states, table,
+                               &values[xform->replace].value, &mstate,
+                               worklist, dead_instrs);
          return true;
       }
    }
@@ -1046,7 +1236,7 @@ nir_algebraic_impl(nir_function_impl *impl,
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             const uint16_t op = nir_op_to_search_op[alu->op];
             const struct per_op_table *tbl = &table->pass_op_table[op];
-            if (tbl->num_filtered_states == 0) {
+            if (tbl->table == NULL) {
                if (state0_has_transforms)
                   nir_instr_worklist_push_tail(&worklist, instr);
                continue;
@@ -1072,11 +1262,14 @@ nir_algebraic_impl(nir_function_impl *impl,
 
    nir_fp_analysis_state range_ht = nir_create_fp_analysis_state(impl);
 
-   struct hash_table numlsb_ht = { 0 };
+   nir_num_lsb_cache numlsb = { 0 };
 
    nir_search_state state;
+   state.shader = impl->function->shader;
+   state.options = state.shader->options;
+   state.info = &state.shader->info;
    state.range_ht = &range_ht;
-   state.numlsb_ht = &numlsb_ht;
+   state.numlsb = &numlsb;
 
    /* Put our instrs in the worklist such that we're popping the last instr
     * first.  This will encourage us to match the biggest source patterns when
@@ -1111,8 +1304,7 @@ nir_algebraic_impl(nir_function_impl *impl,
    nir_instr_free_list(&dead_instrs);
 
    nir_instr_worklist_fini(&worklist);
-   if (numlsb_ht.table)
-      _mesa_hash_table_fini(&numlsb_ht, NULL);
+   nir_num_lsb_cache_fini(&numlsb);
    nir_free_fp_analysis_state(&range_ht);
    util_dynarray_fini(&states);
 

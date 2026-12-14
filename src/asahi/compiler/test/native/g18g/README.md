@@ -18,15 +18,18 @@ not produce any of it.
 
 Each `.bin` is the stage object's raw `__TEXT,__text`:
 `_agc.main.constant_program` at offset 0 (64 bytes) followed by `_agc.main`
-at offset 0x40, as `manifest.json` records under `symbols`. There are 128
-shaders (103 probe functions and 25 oracle stages), each for both
-architectures, so 256 texts. Several shaders share a text, which leaves
-111 distinct G17G/G18G pairs.
+at offset 0x40, as `manifest.json` records under `symbols`. There are 136
+shaders (111 probe functions and 25 oracle stages), each for both
+architectures, so 272 texts. Several shaders share a text, which leaves
+119 distinct G17G/G18G pairs.
 
-The texts were produced with Apple metal 32023.921 (metalfe-32023.921.6),
-AIR-NT 32023.921 and Metal toolchain 27.1.266.1 on macOS 27.0 (26A428), as
-`manifest.json` records under `toolchain`. A different toolchain may
-schedule or allocate differently.
+The texts were produced with Apple metal 32023.922 (metalfe-32023.922.4),
+AIR-NT 32023.922 and Metal toolchain 27.2.47.0 on macOS 26.6.2 (25G83), as
+`manifest.json` records under `toolchain`. The 128 shaders first captured
+with metal 32023.921 / toolchain 27.1.266.1 on macOS 27.0 (26A428) compile
+byte-identically under this toolchain (`--check`); the eight
+`m6-simdgroup-matrix-reference` functions were added under it. A different
+toolchain may schedule or allocate differently.
 
 ## Device witness
 
@@ -40,11 +43,11 @@ no device counterpart.
 
 ## What the corpus shows
 
-- 0 of 128 G18G texts equal their G17G build. 7 have the same length:
+- 0 of 136 G18G texts equal their G17G build. 7 have the same length:
   `oracle.compute-add.compute`, `m5_sample_array_level_zero`,
   `glm_fsel16_regs`, `cf_float_if`, `m5_half_full_add`, `and16_of32_live`
   and `ld_u8_ptr`.
-- Over the 111 distinct pairs, `_agc.main` is 12128 bytes on G17G and 11744
+- Over the 119 distinct pairs, `_agc.main` is 15262 bytes on G17G and 14446
   bytes on G18G.
 - G17G texts use the AGX3c encoding (`src/asahi/isa/AGX3c.xml`); G18G texts
   use AGX3d (`src/asahi/isa/AGX3d.xml`).

@@ -35,7 +35,7 @@
 #include "agx_vdm_tessellate_core.h"
 #include "decode.h"
 
-_Static_assert(sizeof(struct drm_asahi_params_global) == 616,
+_Static_assert(sizeof(struct drm_asahi_params_global) == 624,
                "drm_asahi_params_global ABI");
 _Static_assert(offsetof(struct drm_asahi_params_global, usc_generation) == 592,
                "USC generation ABI");
@@ -47,6 +47,9 @@ _Static_assert(offsetof(struct drm_asahi_params_global, memory_limit) == 600,
 _Static_assert(offsetof(struct drm_asahi_params_global,
                         client_memory_limit) == 608,
                "client memory limit ABI");
+_Static_assert(offsetof(struct drm_asahi_params_global,
+                        max_mesh_workgroups) == 616,
+               "mesh workgroup bound ABI");
 _Static_assert(DRM_ASAHI_GPU_HAL_LEGACY == 0, "legacy HAL ABI");
 _Static_assert(DRM_ASAHI_GPU_HAL_200 == 200, "HAL200 ABI");
 _Static_assert(DRM_ASAHI_GPU_HAL_300 == 300, "HAL300 ABI");
@@ -120,6 +123,7 @@ static unsigned checks;
    ROW(agx_chip_agx3_path(c), "0000 01110 0100 101111 1 0")                     \
    ROW(agx_chip_native_or_m5(c), "0000 01110 0100 101111 0 0")                  \
    ROW(agx_chip_native_or_g18g(c), "0000 01110 0100 100000 1 0")                \
+   ROW(agx_chip_direct_compute_uniform_dma(c), "0000 01110 0100 100000 1 0")    \
    ROW(agx_chip_g17p_or_m5(c), "0000 00000 0000 101111 0 0")                    \
    /* Capabilities and quirks. */                                              \
    ROW(agx_chip_has_native_render_context(c), "0000 00000 0000 100000 0 0")     \
@@ -138,23 +142,31 @@ static unsigned checks;
    ROW(agx_chip_usc_base_page_fill_returns_for(c, 4),                          \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_explicit_robust_image_bounds(c), "0000 01110 0100 000000 0 0")  \
-   ROW(agx_chip_vdm_indirect_index_bounds(c), "0000 01110 0100 101110 0 0")     \
-   ROW(agx_chip_hw_texel_fetch_bounds(c), "0000 00000 0000 001110 0 0")         \
+   ROW(agx_chip_vdm_indirect_index_bounds(c), "0000 01110 0100 101110 1 0")     \
+   ROW(agx_chip_hw_texel_fetch_bounds(c), "0000 00000 0000 001110 1 0")         \
    ROW(agx_chip_native_imageblock(c), "0000 01110 0100 100000 0 0")             \
    ROW(agx_chip_uncovered_tile_ms_defect(c), "0000 01110 0100 100000 0 0")      \
-   ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8140, 2),                 \
+   ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6030, 2),                 \
+       "0000 01010 0000 100000 0 0")                                            \
+   ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6030, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
+   ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8132, 2),                 \
+       "0000 01010 0000 100000 0 0")                                            \
+   ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8132, 4),                 \
+       "0000 01110 0100 100000 0 0")                                            \
+   ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8140, 2),                 \
+       "0000 01010 0000 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x8140, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6040, 2),                 \
-       "0000 01110 0100 000000 0 0")                                            \
+       "0000 01010 0000 000000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6040, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6041, 2),                 \
-       "0000 01110 0100 000000 0 0")                                            \
+       "0000 01010 0000 000000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6041, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
-   ROW(agx_chip_tri_merge_across_side_effects(c), "0000 01000 0100 101110 0 0") \
+   ROW(agx_chip_tri_merge_across_side_effects(c), "0000 01110 0100 101110 1 0") \
    ROW(agx_chip_image_load_misses_own_store(c), "0000 00000 0000 100000 0 0")   \
    ROW(agx_chip_exact_fma32(c), "1111 11111 1111 111111 1 1")                   \
    ROW(agx_chip_sampler_has_lod_bias(c), "0000 00000 1111 111111 1 0")          \
@@ -163,8 +175,8 @@ static unsigned checks;
    ROW(agx_chip_has_hardware_ray_tracing(c), "0000 01111 1111 111111 1 0")      \
    ROW(agx_chip_has_agx3_ray_opcodes(c), "0000 01111 1111 111111 0 0")          \
    ROW(agx_chip_needs_scheduling_stalls(c), "0000 01000 0000 000000 0 0")       \
-   ROW(agx_chip_cooperative_matrix_supported(c), "1111 01111 1111 111111 0 0")  \
-   ROW(agx_chip_local_read_tilebuffer(c), "0000 00000 1111 111111 0 0")         \
+   ROW(agx_chip_cooperative_matrix_supported(c), "1111 01111 1111 111111 1 0")  \
+   ROW(agx_chip_local_read_tilebuffer(c), "0000 01111 1111 111111 0 0")         \
    /* Per-record allowlists: VDM. */                                           \
    ROW(agx_vdm_state_vertex_pipeline_pair_supported(c),                        \
        "0000 01111 0111 101111 1 0")                                            \
@@ -407,10 +419,12 @@ test_chip_sets(void)
       const bool m5 = agx_chip_g17_m5(c);
 
       CHECK(agx_chip_hal300_path(c) == (m5 || c == AGX_CHIP_G18G));
-      CHECK(agx_chip_uses_shade_model_5(c) == (m5 || c == AGX_CHIP_G18G));
+      CHECK(agx_chip_uses_shade_model_5(c) == m5);
       CHECK(agx_chip_agx3_path(c) == (native || m5 || c == AGX_CHIP_G18G));
       CHECK(agx_chip_native_or_m5(c) == (native || m5));
       CHECK(agx_chip_native_or_g18g(c) == (native || c == AGX_CHIP_G18G));
+      CHECK(agx_chip_direct_compute_uniform_dma(c) ==
+            (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_g17p_or_m5(c) == (c == AGX_CHIP_G17P || m5));
       CHECK(m5 == (c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
                    c == AGX_CHIP_G17C || c == AGX_CHIP_G17D));

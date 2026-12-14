@@ -36,6 +36,7 @@
 typedef int (*ioctl_fn_t)(int fd, unsigned long request, void *arg);
 
 struct shim_bo;
+struct shim_fd;
 
 struct shim_device {
    /* Mapping from int fd to struct shim_fd *. */
@@ -63,6 +64,9 @@ struct shim_device {
    int driver_ioctl_count;
 
    void (*driver_bo_free)(struct shim_bo *bo);
+
+   /* Called when a device fd closes, before its GEM handles go. */
+   void (*driver_fd_close)(struct shim_fd *shim_fd);
 
    /* Returned by drmGetVersion(). */
    const char *driver_name;
@@ -94,6 +98,7 @@ struct shim_bo {
 /* Core support. */
 extern const int render_node_minor;
 bool drm_shim_inited(void);
+void drm_shim_init(void);
 void drm_shim_device_init(void);
 void drm_shim_pci_device_setup(uint16_t vendor_id, uint16_t device_id,
                                const char *pci_slot, const char *driver_name);

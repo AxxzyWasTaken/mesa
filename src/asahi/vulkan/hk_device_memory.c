@@ -14,6 +14,7 @@
 #include "hk_physical_device.h"
 
 #include "asahi/lib/agx_bo.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
 
@@ -35,15 +36,26 @@
  * max(1 GiB, 2% of RAM) available. Applications that allocate per tensor
  * (tens of MiB per call) are covered. Smaller allocations always pass:
  * below the reserve every vkAllocateMemory would fail, including ones the
- * compositor needs.
+ * compositor needs. heapBudget leaves out the same reserve.
  */
 #define HK_MEMORY_RESERVE_MIN   (1ull << 30)
 #define HK_MEMORY_CHECK_MIN     (1ull << 20)
 
+uint64_t
+hk_memory_reserve(void)
+{
+   uint64_t total;
+   uint64_t reserve = HK_MEMORY_RESERVE_MIN;
+   if (os_get_total_physical_memory(&total))
+      reserve = MAX2(reserve, total / 50);
+
+   return reserve;
+}
+
 static bool
 hk_system_memory_fits(uint64_t size)
 {
-   uint64_t available, total;
+   uint64_t available;
 
    if (size < HK_MEMORY_CHECK_MIN)
       return true;
@@ -52,11 +64,8 @@ hk_system_memory_fits(uint64_t size)
    if (!os_get_available_system_memory(&available))
       return true;
 
-   uint64_t reserve = HK_MEMORY_RESERVE_MIN;
-   if (os_get_total_physical_memory(&total))
-      reserve = MAX2(reserve, total / 50);
-
-   return available >= size + reserve;
+   const uint64_t reserve = hk_memory_reserve();
+   return available >= reserve && size <= available - reserve;
 }
 
 static bool
@@ -203,7 +212,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    }
 
    uint32_t type_bits = 0;
-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
+   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -287,47 +296,54 @@ hk_host_import_tracks_alias(const struct hk_device *dev)
    return !agx_chip_g17_m5(dev->dev.chip) || dev->host_alias.dynamic;
 }
 
-/* The class of the mappings over [pointer, pointer + size) in
- * /proc/self/maps (hk_host_maps_classify_fd()); HK_HOST_MAP_OTHER when the
- * file cannot be read. */
-static enum hk_host_map_class
-hk_host_maps_classify_self(const void *pointer, uint64_t size)
+/* Inspect the mappings over [pointer, pointer + size) in /proc/self/maps
+ * (hk_host_maps_inspect_fd()); falls back to HK_HOST_MAP_OTHER when the file
+ * cannot be read. */
+static void
+hk_host_maps_inspect_self(const void *pointer, uint64_t size,
+                          struct hk_host_map_info *out)
 {
+   memset(out, 0, sizeof(*out));
+   out->cls = HK_HOST_MAP_OTHER;
    const uintptr_t start = (uintptr_t)pointer;
    if (size == 0 || size > UINTPTR_MAX - start)
-      return HK_HOST_MAP_OTHER;
+      return;
 
    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
    if (fd < 0)
-      return HK_HOST_MAP_OTHER;
-   const enum hk_host_map_class cls =
-      hk_host_maps_classify_fd(fd, start, start + (uintptr_t)size);
+      return;
+   hk_host_maps_inspect_fd(fd, start, start + (uintptr_t)size, out);
    close(fd);
-   return cls;
 }
 
 /* Enter a host import into the device's set so va_alias_resources (and
- * alias_live on M5 with host_alias.dynamic) only counts imports that may
- * alias another GPU virtual address (hk_host_import_aliases()). A
+ * alias_live with host_alias.dynamic) only counts imports that may alias
+ * another GPU virtual address (hk_host_import_aliases()). A
  * GPU-writable import of pages that are all private anonymous memory of this
  * process (/proc/self/maps), and that no other live import overlaps, has its
- * pages at no other GPU address. A read-only one needs only private mappings:
- * the GPU writes none of its pages through it, and writes them through
- * another address only through a writable import of a shared mapping, which
- * aliases itself, or of the same pages, which overlaps it. An import whose
- * maps cannot be read aliases. The mappings are read before the kernel pins
- * the pages (before_pin) and again now, and the worse of the two counts, so
- * an application that replaces the mapping meanwhile is not taken at its
- * word. What the maps cannot show: pages a private mapping holds that are
- * pinned already, see hk_host_alias.h on mremap.
+ * pages at no other GPU address. Likewise, a Linux memfd (/memfd:...,
+ * major == 0, inode != 0) import whose sorted, non-self-overlapping backing
+ * extents (dev_major, dev_minor, inode, [file_start, file_end)) match before
+ * and after kernel pinning and overlap no other live import of this device has
+ * its pages at no other GPU address within this device. A read-only one needs
+ * only private mappings: the GPU writes none of its pages through it, and
+ * writes them through another address only through a writable import of a
+ * shared mapping, which aliases itself (or overlaps by memfd extent), or of
+ * the same pages, which overlaps it. An import whose maps cannot be read
+ * aliases. The mappings are read before the kernel pins the pages (before_pin)
+ * and again now, and the worse of the two counts (and memfd extents must match
+ * identically across the pin), so an application that replaces the mapping
+ * meanwhile is not taken at its word. What the maps cannot show: pages a
+ * private mapping holds that are pinned already, see hk_host_alias.h on mremap.
  *
- * Costs two reads of /proc/self/maps up to the lines that cover the range.
- * The imports that began to alias count in va_alias_resources (and
- * alias_live via hk_device_alias_add() on M5) before the import is returned. */
+ * Costs two reads of /proc/self/maps (O(log N) via PROCMAP_QUERY when
+ * available). The imports that began to alias count in va_alias_resources (and
+ * alias_live via hk_device_alias_add() with host_alias.dynamic) before the
+ * import is returned. */
 static VkResult
 hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
                      const void *pointer, uint64_t size,
-                     enum hk_host_map_class before_pin)
+                     const struct hk_host_map_info *before_pin)
 {
    if (!hk_host_import_tracks_alias(dev)) {
       /* Under the per-device rule nothing is tracked; say the import
@@ -341,16 +357,25 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    const uintptr_t start = (uintptr_t)pointer;
    const uintptr_t end =
       size <= UINTPTR_MAX - start ? start + (uintptr_t)size : UINTPTR_MAX;
-   const enum hk_host_map_class cls =
-      MAX2(before_pin, hk_host_maps_classify_self(pointer, size));
+   struct hk_host_map_info after_pin;
+   hk_host_maps_inspect_self(pointer, size, &after_pin);
 
+   const enum hk_host_map_class cls = MAX2(before_pin->cls, after_pin.cls);
    const bool gpu_writes = !(mem->bo->flags & AGX_BO_READONLY);
+   const bool memfd_ok = before_pin->memfd_tracked && after_pin.memfd_tracked &&
+                         hk_host_map_extents_equal(before_pin, &after_pin);
+   const bool ro_file_ok =
+      !gpu_writes && before_pin->ro_file_safe && after_pin.ro_file_safe;
    const struct hk_host_import import = {
       .start = start,
       .end = end,
       .owner = mem,
       .gpu_writes = gpu_writes,
-      .maps_alias = hk_host_import_maps_alias(gpu_writes, cls),
+      .maps_alias = (memfd_ok || ro_file_ok)
+                       ? false
+                       : hk_host_import_maps_alias(gpu_writes, cls),
+      .extents = memfd_ok ? after_pin.extents : NULL,
+      .extent_count = memfd_ok ? after_pin.extent_count : 0,
    };
 
    /* The counts change with the set, under its lock, so a free of an
@@ -364,6 +389,8 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
       first = hk_device_alias_add(dev, (uint32_t)began);
    }
    simple_mtx_unlock(&dev->host_alias.lock);
+   const uint32_t ext_count = import.extent_count;
+   hk_host_map_info_fini(&after_pin);
    if (began < 0)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -373,8 +400,8 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
 
    if (dev->host_alias.trace)
       fprintf(stderr, "M5_HOST_ALIAS import %p+%#" PRIx64 " writes=%u maps=%u "
-              "began=%d live=%u\n", pointer, size, gpu_writes, (unsigned)cls,
-              began, p_atomic_read(&dev->alias_live));
+              "ext=%u began=%d live=%u\n", pointer, size, gpu_writes,
+              (unsigned)cls, ext_count, began, p_atomic_read(&dev->alias_live));
    return VK_SUCCESS;
 }
 
@@ -397,19 +424,6 @@ hk_host_import_untrack(struct hk_device *dev, struct hk_device_memory *mem)
    if (dev->host_alias.trace)
       fprintf(stderr, "M5_HOST_ALIAS free %p stopped=%u live=%u\n",
               (void *)mem, stopped, p_atomic_read(&dev->alias_live));
-}
-
-/* Memory mapped again in the capture/replay region (replay_va) counts from
- * its mapping to its release (hk_device_va_alias_get()). */
-static void
-hk_memory_release_replay_va(struct hk_device *dev,
-                            struct hk_device_memory *mem)
-{
-   if (!mem->replay_va)
-      return;
-   agx_va_free(&dev->dev, mem->replay_va, true);
-   mem->replay_va = NULL;
-   hk_device_va_alias_put(dev);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -462,7 +476,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkMemoryType *type = &pdev->mem_types[pAllocateInfo->memoryTypeIndex];
    /* The mappings over a host import before its pages are pinned
     * (hk_host_import_track()). */
-   enum hk_host_map_class host_maps_before_pin = HK_HOST_MAP_OTHER;
+   struct hk_host_map_info host_maps_before_pin = {
+      .cls = HK_HOST_MAP_OTHER,
+   };
 
    VkExternalMemoryHandleTypeFlagBits handle_types = 0;
    if (export_info != NULL)
@@ -482,12 +498,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
     * BO: a request whose page rounding below wraps to 0 would otherwise
     * reach agx_bo_create() as a 0-byte BO and fail in the kernel. */
    if (!(fd_info && fd_info->handleType) &&
-       pAllocateInfo->allocationSize > heap->size) {
+       pAllocateInfo->allocationSize > heap->allocation_limit) {
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "allocationSize %" PRIu64 " exceeds heap %u "
+                       "allocationSize %" PRIu64 " exceeds heap %u allocation limit "
                        "(%" PRIu64 " bytes)",
                        (uint64_t)pAllocateInfo->allocationSize,
-                       type->heapIndex, (uint64_t)heap->size);
+                       type->heapIndex, (uint64_t)heap->allocation_limit);
    }
 
    /* The spec requires allocationSize > 0 when nothing is imported
@@ -499,7 +515,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
    uint64_t used = p_atomic_read(heap->used);
-   if (used > heap->size || aligned_size > heap->size - used)
+   uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
+   if (used > limit || aligned_size > limit - used)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
@@ -558,10 +575,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          : instance->drirc.misc.host_memory_read_only ? AGX_HOST_PTR_ANY
                                                        : AGX_HOST_PTR_WRITABLE;
       if (hk_host_import_tracks_alias(dev))
-         host_maps_before_pin = hk_host_maps_classify_self(
-            host_info->pHostPointer, pAllocateInfo->allocationSize);
+         hk_host_maps_inspect_self(host_info->pHostPointer, aligned_size,
+                                   &host_maps_before_pin);
+      /* D3D12 promises 64 KiB alignment for heap addresses, including heaps
+       * opened over host memory, and this costs only virtual address space. */
       mem->bo = agx_bo_import_host_ptr(&dev->dev, host_info->pHostPointer,
-                                       pAllocateInfo->allocationSize, access);
+                                       pAllocateInfo->allocationSize,
+                                       64 * 1024, access);
       if (mem->bo == NULL) {
          const int err = errno;
          result = vk_errorf(dev,
@@ -588,16 +608,71 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
 
+      /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
+       * from dev->live_bo_size_counter so that counter isolates driver-internal
+       * BOs without double-counting or self-import subtraction races. */
+      flags |= AGX_BO_UNCOUNTED;
+
+      /* Capture/replay memory is never cached (agx_bo_create_at()). */
+      const bool capture_replay =
+         mem->vk.alloc_flags &
+         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+
       /* A BO from the cache allocates nothing new. Fetch from the cache once
        * and run hk_system_memory_fits() only on a real miss (including after
        * discarding purged entries), avoiding both a duplicate cache-lock walk
-       * and per-allocation /proc/meminfo reads. */
+       * and per-allocation /proc/meminfo reads. Capture/replay memory always
+       * allocates. */
+      const bool kernel_reclaims = !dev->dev.is_virtio &&
+         (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
       bool mem_rejected = false;
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
        * only virtual address space. */
-      mem->bo = agx_bo_create_checked(&dev->dev, aligned_size, 64 * 1024, flags,
-                                      "App memory", hk_allow_bo_alloc,
-                                      &mem_rejected);
+      if (capture_replay) {
+         /* Not from the cache, but as in agx_bo_create_checked(), idle cached
+          * BOs must not be why it fails: evict them and ask once more. */
+         if (!kernel_reclaims && !hk_system_memory_fits(aligned_size)) {
+            agx_bo_cache_evict_all(&dev->dev);
+            mem_rejected = !hk_system_memory_fits(aligned_size);
+         }
+      } else {
+         mem->bo = agx_bo_create_checked(
+            &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+            kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+      }
+
+      if (capture_replay && !mem_rejected) {
+         /* Capture/replay memory has one address, in the capture/replay
+          * region and the captured one on replay. Buffers and images bound
+          * to it take it plus their offset, so they replay with it. */
+         const uint64_t fixed_addr =
+            capture_info ? capture_info->opaqueCaptureAddress : 0;
+         enum agx_va_flags va_flags = fixed_addr ? AGX_VA_FIXED : 0;
+         if (dev->dev.replay_heap_initialized)
+            va_flags |= AGX_VA_CAPTURE_REPLAY;
+         /* As in agx_bo_create_checked(), a kernel refusal evicts the idle
+          * cached BOs and tries once more; with bit 49 this is the only
+          * eviction. A failed agx_bo_create_at() frees its address. */
+         for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
+            if (attempt)
+               agx_bo_cache_evict_all(&dev->dev);
+            struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024,
+                                             va_flags, fixed_addr);
+            if (!va) {
+               /* A replay address that is already taken is the application's
+                * error to handle, not an out-of-memory condition. */
+               result =
+                  fixed_addr
+                     ? vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
+                                 "Capture/replay address %#llx is in use",
+                                 (unsigned long long)fixed_addr)
+                     : vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               goto fail_alloc;
+            }
+            mem->bo = agx_bo_create_at(&dev->dev, aligned_size, flags, va,
+                                       "App memory");
+         }
+      }
       if (!mem->bo) {
          if (mem_rejected) {
             result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -610,75 +685,17 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       }
    }
 
-   /* VK_EXT_descriptor_buffer capture/replay: image descriptors embed the
-    * address of the image's memory, so memory allocated for capture/replay
-    * also maps at an address in the capture/replay region, the captured one
-    * on replay when that is one. Buffers and images bound to it take that
-    * address (hk_device_memory_addr()); buffers with a capture/replay address
-    * of their own keep it. */
-   if ((mem->vk.alloc_flags &
-        VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) &&
-       dev->vk.enabled_features.descriptorBufferCaptureReplay &&
-       dev->dev.replay_heap_initialized) {
-      const uint64_t fixed_addr =
-         capture_info ? capture_info->opaqueCaptureAddress : 0;
-      /* The range follows the requested size, not the BO's: a BO from the
-       * cache can be up to twice as large, so its size differs between
-       * capture and replay, and a larger replayed range would cover the next
-       * captured address. Bindings only reach offsets below that size. */
-      mem->replay_va = agx_va_alloc(
-         &dev->dev, aligned_size, 64 * 1024,
-         AGX_VA_CAPTURE_REPLAY | (fixed_addr ? AGX_VA_FIXED : 0), fixed_addr);
-      if (mem->replay_va &&
-          (agx_bo_bind(&dev->dev, mem->bo, mem->replay_va->addr,
-                       aligned_size, 0,
-                       DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE) ||
-           agx_bo_bind(&dev->dev, mem->bo,
-                       agx_rw_addr_to_ro(&dev->dev, mem->replay_va->addr),
-                       aligned_size, 0, DRM_ASAHI_BIND_READ))) {
-         agx_va_free(&dev->dev, mem->replay_va, true);
-         mem->replay_va = NULL;
-         agx_bo_unreference(&dev->dev, mem->bo);
-         mem->bo = NULL;
-         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         goto fail_alloc;
-      }
-      /* An address this region cannot take was not captured with the
-       * feature (on a device without it, it is the BO's own address): keep
-       * buffer device address replay as it was, through the buffers' own
-       * capture/replay addresses. */
-      /* The memory is reached through two read-write addresses now. */
-      if (mem->replay_va)
-         hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_CAPTURE_REPLAY);
-   }
-
-   if (mem->vk.alloc_flags &
-       VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
-      mem->opaque_capture_address =
-         mem->replay_va ? mem->replay_va->addr
-         : capture_info && capture_info->opaqueCaptureAddress
-            ? capture_info->opaqueCaptureAddress
-            : mem->bo->va->addr;
-   }
-
-   /* Shadow map in case this is used for a sparse resident buffer. The mapping
-    * persists with the BO across userspace cache reuse, so cached allocations
-    * skip the redundant VM_BIND ioctl. */
-   int ret = agx_bo_ensure_ro_shadow(&dev->dev, mem->bo);
-   if (ret) {
-      /* The bind fails once the VM carries a sticky error. */
-      hk_memory_release_replay_va(dev, mem);
-      agx_bo_unreference(&dev->dev, mem->bo);
-      mem->bo = NULL;
-      vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
-      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   }
+   /* Sparse buffers/images and capture/replay buffers own their own VA and
+    * bind mem->bo directly into both halves (+sparse_ro_offset). Ordinary
+    * VkDeviceMemory allocations never read through a shadow mapping, so skip
+    * binding a read-only shadow here and allow non-sparse BOs to use the full
+    * user VA window. */
 
    if (host_info && host_info->handleType) {
       result = hk_host_import_track(dev, mem, host_info->pHostPointer,
-                                    mem->bo->size, host_maps_before_pin);
+                                    mem->bo->size, &host_maps_before_pin);
+      hk_host_map_info_fini(&host_maps_before_pin);
       if (result != VK_SUCCESS) {
-         hk_memory_release_replay_va(dev, mem);
          agx_bo_unreference(&dev->dev, mem->bo);
          mem->bo = NULL;
          vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
@@ -707,7 +724,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       hk_set_memory_priority(dev, mem, priority_info->priority);
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
-   if (heap_used > heap->size) {
+   if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");
@@ -727,11 +744,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       close(fd_info->fd);
    }
 
+   simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
 
 fail_alloc:
+   hk_host_map_info_fini(&host_maps_before_pin);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
    return result;
 }
@@ -798,6 +817,10 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
+   if (dev->host_qcopy_enabled && mem->copy_map &&
+       p_atomic_read(&mem->has_qcopy_dst_binding) &&
+       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+      hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
    if (mem->map_owned)
       agx_bo_unmap_owned(mem->bo, mem->map, mem->map_size);
    if (mem->copy_map)
@@ -806,8 +829,6 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    /* The BO may outlive this object in the BO cache. */
    hk_set_memory_priority(dev, mem, 0.5f);
 
-   hk_memory_release_replay_va(dev, mem);
-
    if (mem->alias_import)
       p_atomic_dec(&dev->va_alias_resources);
 
@@ -815,9 +836,13 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    hk_host_import_untrack(dev, mem);
    if (mem->alias_fd)
       hk_device_alias_put(dev, 1);
+   if (mem->sparse_direct_bind_counted ||
+       p_atomic_read(&dev->sparse_alias.bo_entries_live))
+      hk_sparse_alias_memory_free(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
+   simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
 
@@ -1025,5 +1050,72 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
 {
    VK_FROM_HANDLE(hk_device_memory, memory, pInfo->memory);
 
-   return memory->opaque_capture_address;
+   return hk_device_memory_addr(memory);
+}
+
+/* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:
+ * a shader can write them from now on (struct hk_memory_shader_reach).
+ * other_address: the binding has a GPU address of its own. */
+void
+hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
+                              uint64_t hi, bool other_address)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   simple_mtx_lock(&r->lock);
+   if (other_address)
+      r->other_address = true;
+   if (!r->all && lo < hi) {
+      /* The kept ranges neither overlap nor touch, so the ones the new range
+       * takes in are found in one pass. */
+      unsigned kept = 0;
+      for (unsigned i = 0; i < r->count; ++i) {
+         if (r->ranges[i].lo <= hi && lo <= r->ranges[i].hi) {
+            lo = MIN2(lo, r->ranges[i].lo);
+            hi = MAX2(hi, r->ranges[i].hi);
+         } else {
+            r->ranges[kept++] = r->ranges[i];
+         }
+      }
+      if (kept == HK_MEMORY_SHADER_RANGES) {
+         r->all = true;
+      } else {
+         r->ranges[kept].lo = lo;
+         r->ranges[kept].hi = hi;
+         kept++;
+      }
+      r->count = kept;
+   }
+   simple_mtx_unlock(&r->lock);
+}
+
+/* Whether the writes command buffers record by GPU address are all the GPU
+ * writes bytes [lo, hi) of the memory's BO can get: false when the bytes are
+ * mapped at a second address or outside this device, and, with `shaders`,
+ * when a shader whose bindings are not known could write them. Only what is
+ * bound when this is asked counts, so it is asked when the work is
+ * submitted. */
+bool
+hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
+                                     uint64_t lo, uint64_t hi, bool shaders)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
+       mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_import || mem->host_alias_tracked ||
+       mem->alias_fd)
+      return false;
+
+   bool recorded = true;
+   simple_mtx_lock(&r->lock);
+   if (r->other_address) {
+      recorded = false;
+   } else if (shaders) {
+      recorded = !r->all;
+      for (unsigned i = 0; i < r->count && recorded; ++i)
+         recorded = !(r->ranges[i].lo < hi && lo < r->ranges[i].hi);
+   }
+   simple_mtx_unlock(&r->lock);
+   return recorded;
 }

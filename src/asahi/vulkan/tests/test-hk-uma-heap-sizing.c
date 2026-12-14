@@ -6,6 +6,7 @@
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
+#include "util/os_time.h"
 
 #include <assert.h>
 #include <math.h>
@@ -20,6 +21,7 @@
 extern const agx_device_ops_t agx_device_drm_ops;
 
 __typeof__(drmIoctl) __wrap_drmIoctl;
+__typeof__(os_time_get_nano) __wrap_os_time_get_nano;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
 
@@ -39,9 +41,19 @@ __wrap_os_get_total_physical_memory(uint64_t *size)
    return true;
 }
 
+static int64_t sample_time;
+static unsigned mem_reads;
+
+int64_t
+__wrap_os_time_get_nano(void)
+{
+   return sample_time;
+}
+
 bool
 __wrap_os_get_available_system_memory(uint64_t *size)
 {
+   mem_reads++;
    if (!fake_meminfo_ok)
       return false;
    *size = fake_avail_ram_B;
@@ -112,16 +124,19 @@ test_get_params_tail_detection(void)
    fake_kernel_params.memory_limit = 0;
    fake_kernel_params.client_memory_limit = 0;
    got = dev.ops.get_params(&dev, &dev.params, sizeof(dev.params));
-   assert((size_t)got == full_size);
+   /* The kernel does not write back the size: the request's comes back. */
+   assert((size_t)got == sizeof(dev.params));
    assert(dev.params.memory_limit == 0);
    assert(dev.params.client_memory_limit == 0);
    assert(!dev.is_virtio && (size_t)got >= full_size);
+   /* Fields past the kernel's reply stay zero. */
+   assert(dev.params.max_mesh_workgroups == 0);
 
    /* Current 616-byte Aurora kernel with active device and client limits. */
    fake_kernel_params.memory_limit = kernel_pct_of(MIB(63742), 67);
    fake_kernel_params.client_memory_limit = kernel_pct_of(MIB(63742), 50);
    got = dev.ops.get_params(&dev, &dev.params, sizeof(dev.params));
-   assert((size_t)got == full_size);
+   assert((size_t)got == sizeof(dev.params));
    assert(dev.params.memory_limit == fake_kernel_params.memory_limit);
    assert(dev.params.client_memory_limit ==
           fake_kernel_params.client_memory_limit);
@@ -136,8 +151,8 @@ test_resolve_uma_sysmem_heap(void)
    assert(hk_resolve_uma_sysmem_heap(0, 0.0f, true, GIB(4), GIB(4), &pct) == 0);
    assert(pct == -1.0f);
 
-   /* Legacy kernel / virtio (has_memory_limits = false) preserves the 50%
-    * fallback across UMA tiers even if struct fields are non-zero.
+   /* Legacy kernel / virtio (has_memory_limits = false) reports all of RAM
+    * across UMA tiers even if struct fields are non-zero.
     */
    const uint64_t tiers[] = {
       MIB(7400), GIB(8), MIB(15800), MIB(31800), MIB(63742), GIB(128),
@@ -146,12 +161,12 @@ test_resolve_uma_sysmem_heap(void)
       uint64_t ram = tiers[i];
       pct = 0.0f;
       uint64_t heap = hk_resolve_uma_sysmem_heap(ram, 0.0f, false, 0, 0, &pct);
-      assert(heap == ROUND_DOWN_TO(ram / 2, MIB(1)));
-      assert(near_f(pct, 0.5f, 0.001f));
+      assert(heap == ROUND_DOWN_TO(ram, MIB(1)));
+      assert(near_f(pct, 1.0f, 0.001f));
    }
    assert(hk_resolve_uma_sysmem_heap(GIB(64), 0.0f, false, GIB(48), GIB(48),
-                                     &pct) == GIB(32));
-   assert(pct == 0.5f);
+                                     &pct) == GIB(64));
+   assert(pct == 1.0f);
 
    /* Default Aurora kernel (mem_limit_pct = 67, client_mem_limit_pct = 50)
     * sizes the heap to the 50% per-client admission limit.
@@ -209,30 +224,22 @@ test_resolve_uma_sysmem_heap(void)
    }
 
    /* Disabled driver limits on a 616-byte Aurora kernel (has_memory_limits =
-    * true, limits = 0, 0) keep Borealis's 50% default cap to avoid swapping
-    * unless explicitly raised via driconf.
+    * true, limits = 0, 0) report all of RAM; heapBudget is the live signal.
     */
    for (unsigned i = 0; i < ARRAY_SIZE(tiers); i++) {
       uint64_t ram = tiers[i];
       pct = 0.0f;
       uint64_t heap = hk_resolve_uma_sysmem_heap(ram, 0.0f, true, 0, 0, &pct);
-      assert(heap == ROUND_DOWN_TO(ram / 2, MIB(1)));
-      assert(near_f(pct, 0.5f, 0.001f));
-   }
-   {
-      const uint64_t ram = MIB(63742);
-      pct = 0.0f;
-      uint64_t heap = hk_resolve_uma_sysmem_heap(ram, 0.0f, true, 0, 0, &pct);
-      assert(heap == ROUND_DOWN_TO(ram / 2, MIB(1)));
-      assert(pct == 0.5f);
+      assert(heap == ROUND_DOWN_TO(ram, MIB(1)));
+      assert(near_f(pct, 1.0f, 0.001f));
    }
 
    /* Explicit driconf heap_memory_percent overrides:
     * - Lower than kernel limit (0.25 with 50% kernel limit) -> 25%.
     * - Higher than kernel limit (0.80 / 0.90 with 67% / 50% kernel limits) ->
     *   clamped to 50% so VkMemoryHeap::size never exceeds kernel admission.
-    * - Higher overrides with disabled driver limits (0, 0) -> raises the heap
-    *   above the 50% default cap (80%, 90%, 100%).
+    * - Overrides with disabled driver limits (0, 0) set the heap to that
+    *   share of RAM (80%, 90%, 100%).
     */
    {
       const uint64_t ram = GIB(64);
@@ -285,6 +292,7 @@ init_mock_pdev(struct hk_physical_device *pdev, struct hk_instance *instance,
    pdev->mem_heap_count = 1;
    pdev->mem_heaps[0] = (struct hk_memory_heap){
       .used = &usage->used[0],
+      .internal = &usage->internal[0],
       .cached = &usage->cached[0],
       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
    };
@@ -295,6 +303,9 @@ test_memory_budget_multi_pdev(void)
 {
    struct hk_instance instance = {0};
    vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   vk_instance_to_handle(&instance.vk);
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
    instance.drirc.misc.heap_memory_percent = OS_GPU_HEAP_SIZE_HEURISTIC;
 
    fake_total_ram_B = GIB(64);
@@ -302,7 +313,7 @@ test_memory_budget_multi_pdev(void)
    fake_meminfo_ok = true;
 
    /* Two physical devices under one VkInstance: pdev_a has 82% kernel limits,
-    * pdev_b is a legacy/virtio device without memory limits (50% fallback).
+    * pdev_b is a legacy/virtio device without memory limits (all of RAM).
     * Resolving pdev_a must not mutate instance.drirc.misc.heap_memory_percent
     * or corrupt pdev_b, and VK_EXT_memory_budget must report non-zero scaled
     * budgets <= heap.size on both devices.
@@ -312,27 +323,41 @@ test_memory_budget_multi_pdev(void)
    init_mock_pdev(&pdev_a, &instance, &usage_a);
    init_mock_pdev(&pdev_b, &instance, &usage_b);
 
+   simple_mtx_init(&pdev_a.budget_sample.lock, mtx_plain);
+   simple_mtx_init(&pdev_b.budget_sample.lock, mtx_plain);
+   sample_time = 1;
    pdev_a.dev.has_memory_limits = true;
    pdev_a.dev.params.memory_limit = kernel_pct_of(fake_total_ram_B, 85);
    pdev_a.dev.params.client_memory_limit = kernel_pct_of(fake_total_ram_B, 82);
 
    pdev_b.dev.has_memory_limits = false;
 
-   pdev_a.mem_heaps[0].size = hk_get_sysmem_heap_size(&pdev_a);
+   pdev_a.mem_heaps[0].size = hk_get_sysmem_heap_size(
+      &pdev_a, &pdev_a.mem_heaps[0].allocation_limit);
    assert(instance.drirc.misc.heap_memory_percent ==
           OS_GPU_HEAP_SIZE_HEURISTIC);
-   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(&pdev_b);
+   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(
+      &pdev_b, &pdev_b.mem_heaps[0].allocation_limit);
    assert(instance.drirc.misc.heap_memory_percent ==
           OS_GPU_HEAP_SIZE_HEURISTIC);
 
    assert(pdev_a.mem_heaps[0].size ==
           ROUND_DOWN_TO(pdev_a.dev.params.client_memory_limit, MIB(1)));
-   assert(pdev_b.mem_heaps[0].size == GIB(32));
+   assert(pdev_b.mem_heaps[0].size == GIB(64));
+   assert(pdev_a.mem_heaps[0].allocation_limit == pdev_a.mem_heaps[0].size);
+   assert(pdev_b.mem_heaps[0].allocation_limit == GIB(32));
+   pdev_b.dev.has_memory_limits = true;
+   pdev_b.dev.params.memory_limit = pdev_b.dev.params.client_memory_limit = 0;
+   assert(hk_get_sysmem_heap_size(&pdev_b, &pdev_b.mem_heaps[0].allocation_limit) == GIB(64));
+   assert(pdev_b.mem_heaps[0].allocation_limit == GIB(32));
    assert(near_f(pdev_a.sysmem_heap_percent, 0.82f, 0.002f));
-   assert(pdev_b.sysmem_heap_percent == 0.5f);
+   assert(pdev_b.sysmem_heap_percent == 1.0f);
 
    usage_a.used[0] = GIB(2);
    usage_b.used[0] = GIB(1);
+   /* The budget leaves out the free memory vkAllocateMemory keeps,
+    * max(1 GiB, 2% of RAM). */
+   const uint64_t free_B = fake_avail_ram_B - fake_total_ram_B / 50;
 
    for (unsigned iter = 0; iter < 2; iter++) {
       VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_a = {
@@ -349,7 +374,7 @@ test_memory_budget_multi_pdev(void)
       assert(budget_a.heapBudget[0] > 0);
       assert(budget_a.heapBudget[0] <= props_a.memoryProperties.memoryHeaps[0].size);
       uint64_t expected_a = vk_physical_device_heap_budget(
-         fake_avail_ram_B, 0.9f * pdev_a.sysmem_heap_percent,
+         free_B, 0.9f * pdev_a.sysmem_heap_percent,
          pdev_a.mem_heaps[0].size, usage_a.used[0]);
       assert(budget_a.heapBudget[0] == expected_a);
 
@@ -367,17 +392,17 @@ test_memory_budget_multi_pdev(void)
       assert(budget_b.heapBudget[0] > 0);
       assert(budget_b.heapBudget[0] <= props_b.memoryProperties.memoryHeaps[0].size);
       uint64_t expected_b = vk_physical_device_heap_budget(
-         fake_avail_ram_B, 0.9f * 0.5f, pdev_b.mem_heaps[0].size,
+         free_B, 0.9f * 1.0f, pdev_b.mem_heaps[0].size,
          usage_b.used[0]);
-      assert(budget_b.heapBudget[0] == expected_b);
-      assert(budget_a.heapBudget[0] > budget_b.heapBudget[0]);
+      assert(budget_b.heapBudget[0] == MIN2(expected_b, GIB(32)));
    }
 
    /* HK_SYSMEM override also populates sysmem_heap_percent so the fallback
     * branch when used >= sysmem still reports a non-zero budget.
     */
    pdev_b.sysmem = GIB(8);
-   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(&pdev_b);
+   pdev_b.mem_heaps[0].size = hk_get_sysmem_heap_size(
+      &pdev_b, &pdev_b.mem_heaps[0].allocation_limit);
    assert(pdev_b.mem_heaps[0].size == GIB(8));
    assert(pdev_b.sysmem_heap_percent == 0.125f);
    usage_b.used[0] = GIB(8);
@@ -392,6 +417,99 @@ test_memory_budget_multi_pdev(void)
       hk_physical_device_to_handle(&pdev_b), &props_sysmem);
    assert(budget_sysmem.heapBudget[0] == GIB(8));
 
+   pdev_b.sysmem = 0;
+   /* Give the two devices independent samples even at the same time. */
+   unsigned reads = mem_reads;
+   sample_time += 499999;
+   usage_b.used[0] = MIB(2);
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   assert(mem_reads == reads);
+   assert(budget_sysmem.heapUsage[0] == MIB(2));
+   sample_time++;
+   fake_avail_ram_B = GIB(2);
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   reads++;
+   assert(mem_reads == reads);
+   /* Low headroom forces a fresh query even within the sample period. */
+   fake_meminfo_ok = false;
+   usage_b.used[0] = MIB(2);
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   assert(budget_sysmem.heapBudget[0] == MIB(2));
+   assert(mem_reads == reads + 1);
+
+   fake_meminfo_ok = true;
+   fake_avail_ram_B = 1;
+   usage_b.used[0] = 0;
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   assert(budget_sysmem.heapBudget[0] == 1);
+   for (unsigned i = 1; i < VK_MAX_MEMORY_HEAPS; ++i)
+      assert(budget_sysmem.heapBudget[i] == 0);
+
+   /* Driver-internal live BOs count in heapUsage alongside VkDeviceMemory
+    * allocations, while idle BO-cache entries only reduce heapBudget. */
+   fake_meminfo_ok = true;
+   fake_total_ram_B = GIB(64);
+   fake_avail_ram_B = GIB(48);
+   usage_a.used[0] = GIB(2);
+   p_atomic_set(&usage_a.internal[0].value, MIB(512));
+   p_atomic_set(&usage_a.cached[0].value, MIB(256));
+   {
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_int = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+      };
+      VkPhysicalDeviceMemoryProperties2 props_int = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+         .pNext = &budget_int,
+      };
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapUsage[0] == GIB(2) + MIB(512));
+      assert(budget_int.heapBudget[0] >= budget_int.heapUsage[0]);
+
+      /* Imported / re-imported app memory adds to used without disturbing
+       * internal bytes. */
+      usage_a.used[0] = GIB(3);
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapUsage[0] == GIB(3) + MIB(512));
+
+      /* Freeing the internal BOs drops heapUsage back to app allocations. */
+      p_atomic_set(&usage_a.internal[0].value, 0);
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapUsage[0] == GIB(3));
+
+      /* The legacy limit applies to the app alone. Internal allocations
+       * must leave the same headroom when the app limit binds.
+       */
+      pdev_a.mem_heaps[0].allocation_limit = GIB(4);
+      for (unsigned i = 0; i < 2; i++) {
+         uint64_t internal = i * MIB(512);
+         p_atomic_set(&usage_a.internal[0].value, internal);
+         for (unsigned app = 3; app <= 4; app++) {
+            usage_a.used[0] = GIB(app);
+            hk_GetPhysicalDeviceMemoryProperties2(
+               hk_physical_device_to_handle(&pdev_a), &props_int);
+            assert(budget_int.heapUsage[0] == GIB(app) + internal);
+            assert(budget_int.heapBudget[0] == GIB(4) + internal);
+            assert(budget_int.heapBudget[0] - budget_int.heapUsage[0] ==
+                   GIB(4 - app));
+         }
+      }
+
+      /* The advertised heap size remains an absolute budget ceiling. */
+      pdev_a.mem_heaps[0].size = GIB(4);
+      hk_GetPhysicalDeviceMemoryProperties2(
+         hk_physical_device_to_handle(&pdev_a), &props_int);
+      assert(budget_int.heapBudget[0] == GIB(4));
+   }
+
+   simple_mtx_destroy(&pdev_a.budget_sample.lock);
+   simple_mtx_destroy(&pdev_b.budget_sample.lock);
    vk_object_base_finish(&pdev_b.vk.base);
    vk_object_base_finish(&pdev_a.vk.base);
    vk_object_base_finish(&instance.vk.base);

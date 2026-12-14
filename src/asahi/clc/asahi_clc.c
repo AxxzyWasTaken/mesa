@@ -101,14 +101,11 @@ target_is_agx3(const char *target)
 
 /* Whether a target decompresses spilled compressed colour attachments in place
  * (libagx_agx3_decompress, and libagx_reset_compression_metadata for the
- * attachments a pass discards): native HAL200, and the chips with private
- * Gen10 compression (AGX_CAP_GEN10_2D_COMPRESSION). */
+ * attachments a pass discards): native AGX3B/Gen9, and M5 (Gen10). */
 static bool
 target_has_spill_decompress(const char *target)
 {
-   const enum agx_chip chip = target_chip(target);
-   return agx_chip_native_hal200(chip) ||
-          agx_chip_has_cap(chip, AGX_CAP_GEN10_2D_COMPRESSION);
+   return agx_chip_native_or_m5(target_chip(target));
 }
 
 static const struct spirv_to_nir_options spirv_options = {
@@ -129,7 +126,6 @@ optimize(nir_shader *nir)
    do {
       progress = false;
 
-      NIR_PASS(progress, nir, nir_split_var_copies);
       NIR_PASS(progress, nir, nir_split_struct_vars, nir_var_function_temp);
       NIR_PASS(progress, nir, nir_lower_var_copies);
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
@@ -350,7 +346,9 @@ remap_variant(nir_function *func, unsigned variant, const char *target)
 static bool
 target_supports_program(const char *target, const nir_function *func)
 {
-   if (!strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
+   if (!strcmp(func->name, "libagx_ax03_decode_y") ||
+       !strcmp(func->name, "libagx_ax03_decode_uv") ||
+       !strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
        !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
@@ -378,10 +376,10 @@ target_supports_program(const char *target, const nir_function *func)
     * AGX3 target. libagx_decompress is NOT qualified: it fails to compile
     * even for strict g17p (spilling decoder), so it stays AGX2-only. */
    return !target_is_agx3(target) ||
-          /* M5 native acceleration-structure copy, compaction,
+          /* M5/G18G native acceleration-structure copy, compaction,
            * serialization and property kernels (copy.cl, C87 GPU-side AS
-           * operations). Native AS images exist only on G17S. */
-          (!strcmp(target, "g17g") &&
+           * operations). */
+          ((!strcmp(target, "g17g") || !strcmp(target, "g18g")) &&
            !strncmp(func->name, "libagx_agx3_as_", strlen("libagx_agx3_as_"))) ||
           !strcmp(func->name, "libagx_fill_uint4") ||
           !strcmp(func->name, "libagx_gen1_as_property") ||
@@ -439,17 +437,22 @@ target_supports_program(const char *target, const nir_function *func)
            * into the mesh dispatch record and the draw's execute word. */
           (!strcmp(target, "g17g") &&
            !strcmp(func->name, "libagx_m5_task_dispatch")) ||
-          /* G17P software task draws: one invocation of constant loads, a
-           * heap allocation and global stores into the task record. */
-          (!strcmp(target, "g17p") &&
-           !strcmp(func->name, "libagx_task_setup")) ||
+          /* GEN1 native AGX3 software task draws: one invocation of constant
+           * loads, a heap allocation and global stores into the task record. */
+          (target_is_native_agx3(target) &&
+           (!strcmp(func->name, "libagx_task_setup") ||
+            !strcmp(func->name, "libagx_g17p_patch_mesh_skip"))) ||
           (!strcmp(target, "g18g") &&
            (!strcmp(func->name, "libagx_g18_noop") ||
             !strcmp(func->name, "libagx_g18_indirect_launch"))) ||
           !strcmp(func->name, "libagx_draw_robust_index") ||
           !strcmp(func->name, "libagx_draw_robust_index_batch") ||
+          !strcmp(func->name, "libagx_draw_robust_index_jobs") ||
           !strcmp(func->name, "libagx_unroll_restart") ||
+          !strcmp(func->name, "libagx_unroll_restart_patches") ||
+          !strcmp(func->name, "libagx_line_stipple_setup") ||
           !strcmp(func->name, "libagx_gs_setup_indirect") ||
+          !strcmp(func->name, "libagx_gs_setup_indirect_batch") ||
           !strcmp(func->name, "libagx_prefix_sum_geom") ||
           /* Query batches use the same native pointer loads/global stores as
            * the existing copy-query helpers; qualify their batch launch too. */
@@ -471,6 +474,8 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_setup_indirect_dispatch") ||
           !strcmp(func->name, "libagx_copy_timestamps") ||
           !strcmp(func->name, "libagx_increment_statistic") ||
+          /* One invocation of uniform loads, global loads and stores. */
+          !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */
           !strcmp(func->name, "libagx_tess_setup_indirect") ||
           !strcmp(func->name, "libagx_tess_isoline") ||
