@@ -434,6 +434,10 @@ typedef struct {
     * of the subgroup. */
    bool uniform_cond : 1;
 
+   /* jmp_exec_none_after targeting a loop footer's exit pop (AGX3
+    * loop_exit_offset) rather than the block's final instruction. */
+   bool loop_exit : 1;
+
    /*
     * G17P carries a texture coordinate offset as an immediate field in the
     * sample instruction (f43), while the depth comparator is a staged
