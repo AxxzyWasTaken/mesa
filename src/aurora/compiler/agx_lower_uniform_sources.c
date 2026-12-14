@@ -1533,6 +1533,10 @@ agx_lower_uniform_sources(agx_context *ctx)
    }
 
    agx_foreach_instr_global_safe(ctx, I) {
+      if (!ctx->is_preamble &&
+          agx3b_cf_uniform_minifloat(ctx->key->dev.encoding, I))
+         continue;
+
       agx3_lower_m5_modified_fma_immediates(ctx, I, indexed_tps);
 
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)

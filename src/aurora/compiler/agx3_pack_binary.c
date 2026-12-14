@@ -8520,10 +8520,9 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
    /* Branching on a float against a constant: f18, the compare's second
     * operand, holds the minifloat. */
    if (is_float && (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
-       ((agx3_cf_fminifloat(I->src[1]) &&
-         agx3_cf_immediate_freg(I->src[0])) ||
-        (agx3_cf_fminifloat(I->src[0]) &&
-         agx3_cf_immediate_freg(I->src[1])))) {
+       (agx3b_cf_uniform_minifloat(enc, I) ||
+        (agx3_cf_fminifloat(I->src[1]) && agx3_cf_immediate_freg(I->src[0])) ||
+        (agx3_cf_fminifloat(I->src[0]) && agx3_cf_immediate_freg(I->src[1])))) {
       const bool zero_first=agx3_cf_fminifloat(I->src[0]);
       const agx_index source=I->src[zero_first?1:0];
       const agx_index constant=I->src[zero_first?0:1];
@@ -8564,6 +8563,14 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
       enum agx3_cf_fcond condition;bool or_nan;
       const bool mapped =
          agx3_cf_map_fcond(relation, &condition, &or_nan, invert);
+      if (source.type == AGX_INDEX_UNIFORM) {
+         return mapped &&
+                agx3_cf_fcmp_uniform32_imm_wait(enc, condition, or_nan, flag_slot,
+                                                source.value, minifloat,
+                                                wait_mask, bytes, &len) &&
+                (!emission || agx3_append(emission, bytes, len));
+      }
+
       const bool encoded =
          mapped && !source.kill && !source.abs && agx_channels(source) == 1 &&
          agx3_cf_fcmp_zero_imm(

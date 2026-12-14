@@ -147,6 +147,20 @@ agx3_cf_icmp_imm16_runtime_g18g(enum agx_isa_encoding enc,
                                 uint8_t out[AGX3_CF_MAX_LENGTH],
                                 uint8_t *len);
 
+/* AGX3B f32 uniform (half index) against an 8-bit minifloat. */
+bool
+agx3_cf_fcmp_uniform32_imm(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
+                           bool or_nan, unsigned slot, uint16_t uniform,
+                           unsigned minifloat, uint8_t out[AGX3_CF_MAX_LENGTH],
+                           uint8_t *len);
+
+bool
+agx3_cf_fcmp_uniform32_imm_wait(enum agx_isa_encoding enc,
+                                enum agx3_cf_fcond cond, bool or_nan,
+                                unsigned slot, uint16_t uniform,
+                                unsigned minifloat, uint16_t wait_mask,
+                                uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
+
 bool agx3_cf_fcmp_reg(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
                       bool or_nan, unsigned slot, uint16_t src0, uint16_t src1,
                       uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);

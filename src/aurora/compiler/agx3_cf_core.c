@@ -323,6 +323,45 @@ agx3_cf_icmp_zero16_runtime(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
                                      out, len);
 }
 
+/* AGX3B fcmp uses f3 for the full nine-bit uniform half index and f18
+ * for the minifloat. Try the compact forms first, including their limited
+ * set of wait masks. The 14-byte form carries all six waits independently. */
+bool
+agx3_cf_fcmp_uniform32_imm_wait(enum agx_isa_encoding enc,
+                                enum agx3_cf_fcond cond, bool or_nan,
+                                unsigned slot, uint16_t uniform,
+                                unsigned minifloat, uint16_t wait_mask,
+                                uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len)
+{
+   if (!agx3b(enc) || !fcond_ok(cond) || (or_nan && cond == AGX3_CF_FCOND_EQ) ||
+       !slot_ok(slot) || uniform >= 512 || (uniform & 1) ||
+       minifloat > UINT8_MAX || (wait_mask >> 6) || !out || !len)
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      KV(9, 3), KV(10, 2), KV(26, 1), KV(27, 2),
+   };
+   struct agx3_field_kv fields[11] = {
+      KV(3, uniform), KV(18, minifloat), KV(34, or_nan), KV(35, slot),
+      KV(46, cond + (or_nan ? 4 : 0)),
+   };
+   for (unsigned i = 0; i < 6; ++i)
+      fields[5 + i] = (struct agx3_field_kv)KV(38 + i, !!(wait_mask & (1u << i)));
+
+   return agx3_bind_compose(enc, AGX3_MN_fcmp, AGX3_BIND_APPLE_ORDER, base, 4,
+                            fields, 11, out, len);
+}
+
+bool
+agx3_cf_fcmp_uniform32_imm(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
+                           bool or_nan, unsigned slot, uint16_t uniform,
+                           unsigned minifloat, uint8_t out[AGX3_CF_MAX_LENGTH],
+                           uint8_t *len)
+{
+   return agx3_cf_fcmp_uniform32_imm_wait(enc, cond, or_nan, slot, uniform,
+                                          minifloat, 0, out, len);
+}
+
 bool
 agx3_cf_fcmp_reg(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
                  bool or_nan, unsigned slot, uint16_t src0, uint16_t src1,

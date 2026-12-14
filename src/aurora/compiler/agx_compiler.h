@@ -1793,6 +1793,24 @@ agx_fcmpsel_is_tied_minmax(const agx_instr *I)
    return true;
 }
 
+/* Both constant legalization passes and uniform lowering must preserve the
+ * same pair of operands that the AGX3B branch packer can encode directly. */
+static inline bool
+agx3b_cf_uniform_minifloat(enum agx_isa_encoding enc, const agx_instr *I)
+{
+   if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_srcs != 2 ||
+       (I->op != AGX_OPCODE_IF_FCMP && I->op != AGX_OPCODE_WHILE_FCMP &&
+        I->op != AGX_OPCODE_BREAK_IF_FCMP))
+      return false;
+
+   const unsigned s = I->src[0].type == AGX_INDEX_IMMEDIATE;
+   const agx_index u = I->src[s], imm = I->src[1 - s];
+   return u.type == AGX_INDEX_UNIFORM && u.size == AGX_SIZE_32 &&
+          agx_channels(u) == 1 && u.value < 512 && !(u.value & 1) &&
+          !u.abs && !u.neg && !u.memory && imm.type == AGX_INDEX_IMMEDIATE &&
+          imm.value <= UINT8_MAX && !imm.abs && !imm.neg;
+}
+
 /* The M5 select with a uniform first comparand that native G17G
  * fragments use (agx3_alu_fcmp_select32_gpu1 cmp0_uniform): a 32-bit
  * result choosing a zero immediate or a 32-bit register after comparing an
