@@ -30,18 +30,9 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
        d->op > AGX3_UI_ANDC || (int)d->op < 0 ||
        d->dest >= gprs || (!d->half && (d->dest & 1)) ||
        (!m5 && d->wait_mask >= 64) ||
-       (d->shift && (d->op != AGX3_UI_ADD || d->shift != 3)))
+       !agx3_uniform_integer_operands_valid(encoding, d))
       return false;
 
-   /* M5 witnesses: full-width unshifted ADD in either operand order;
-    * SUB has a varying first operand and uniform second operand. */
-   if (m5 && (d->half || d->shift ||
-              (d->op != AGX3_UI_ADD && d->op != AGX3_UI_SUB &&
-               d->op != AGX3_UI_MAD) ||
-              (d->op == AGX3_UI_SUB &&
-               (d->src[0].kind != AGX3_UI_REGISTER ||
-                d->src[1].kind != AGX3_UI_UNIFORM))))
-      return false;
    const bool mad = d->op == AGX3_UI_MAD;
    const bool bitwise = d->op >= AGX3_UI_AND;
    const unsigned count = mad ? 3 : 2, width = d->half ? 1 : 2;
@@ -51,16 +42,9 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
       if (!source_valid(src[i], d->half, mad && i == 2, gprs))
          return false;
 
-   /* Main-program witnesses have one varying multiplicand/binary operand.
-    * Canonicalize commutative forms to Apple's uniform-first specimens. */
-   if (!((src[0].kind == AGX3_UI_UNIFORM && src[1].kind == AGX3_UI_REGISTER) ||
-         (src[0].kind == AGX3_UI_REGISTER && src[1].kind == AGX3_UI_UNIFORM)))
-      return false;
-   if (!m5 && src[1].kind == AGX3_UI_UNIFORM && d->op != AGX3_UI_SUB &&
-       d->op != AGX3_UI_ANDC) {
-      /* A shifted ADD is src0 + (src1 << shift); swapping would change it. */
-      if (d->shift)
-         return false;
+   /* Canonicalize commutative AGX3B forms with a uniform multiplier or
+    * binary operand. Keep the registers in R/R/U in their original order. */
+   if (!m5 && src[1].kind == AGX3_UI_UNIFORM && d->op != AGX3_UI_SUB) {
       struct agx3_uniform_integer_src tmp = src[0];
       src[0] = src[1];
       src[1] = tmp;
@@ -68,9 +52,6 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    if (m5 && mad) {
       /* Native full-width endpoints: R/U/U (cs_loop, ld_constant) and
        * U/R/R (sr_ids). Keep absent/immediate C and narrow operands closed. */
-      if (src[2].kind != AGX3_UI_REGISTER &&
-          src[2].kind != AGX3_UI_UNIFORM)
-         return false;
       const bool uniform_first = src[2].kind == AGX3_UI_REGISTER;
       if ((src[0].kind == AGX3_UI_UNIFORM) != uniform_first) {
          struct agx3_uniform_integer_src tmp = src[0];
@@ -78,8 +59,6 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
          src[1] = tmp;
       }
    }
-   if (d->op == AGX3_UI_ANDC && src[0].kind != AGX3_UI_UNIFORM)
-      return false;
 
    enum agx3_mnemonic mnemonic = AGX3_MN_NONE;
    unsigned endpoint = 0;
