@@ -358,7 +358,8 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
                (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_MS ||
                 I->dim == AGX_DIM_2D_ARRAY)) ||
               (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-               I->dim == AGX_DIM_2D)));
+               (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+                I->dim == AGX_DIM_3D))));
       return 2;
    }
 

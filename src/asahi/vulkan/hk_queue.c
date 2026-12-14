@@ -15136,10 +15136,14 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * memory scope at their patch sites (hk_cdm_alias_scope()), before
     * anything reads their streams: submit packing copies them, holding
     * host_alias.patch_lock shared (queue_submit()). */
-   if (unlikely(dev->host_alias.dynamic) &&
-       p_atomic_read(&dev->alias_live))
-      hk_submit_patch_alias_sites(dev, submit->command_buffers,
-                                  submit->command_buffer_count);
+   if (unlikely(dev->host_alias.dynamic)) {
+      if (p_atomic_read(&dev->alias_live))
+         hk_submit_patch_alias_sites(dev, submit->command_buffers,
+                                     submit->command_buffer_count);
+      else if (unlikely(p_atomic_read(&dev->had_linear_shader_image)))
+         hk_submit_patch_linear_image_sites(dev, submit->command_buffers,
+                                            submit->command_buffer_count);
+   }
 
    /* Command buffers recorded before the device held a sparse resource
     * carry the reduced AGX2 barrier word at their patch sites; write the

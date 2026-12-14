@@ -154,6 +154,8 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
 
       static_assert(sizeof(cmd->state.gfx.shaders) == sizeof(save->shaders));
       memcpy(save->shaders, cmd->state.gfx.shaders, sizeof(save->shaders));
+      save->folded_gs = cmd->state.gfx.folded_gs;
+      cmd->state.gfx.folded_gs = false;
 
       /* Pause queries */
       save->occlusion = cmd->state.gfx.occlusion.mode;
@@ -332,6 +334,10 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
 
       for (uint32_t stage = 0; stage < ARRAY_SIZE(save->shaders); stage++) {
          hk_cmd_bind_graphics_shader(cmd, stage, save->shaders[stage]);
+      }
+      if (cmd->state.gfx.folded_gs != save->folded_gs) {
+         cmd->state.gfx.folded_gs = save->folded_gs;
+         cmd->state.gfx.shaders_dirty |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
       }
 
       hk_cmd_bind_vertex_buffer(cmd, 0, save->vb0);

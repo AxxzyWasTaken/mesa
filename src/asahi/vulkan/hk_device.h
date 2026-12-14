@@ -181,6 +181,12 @@ struct hk_device {
     * HK_SYNC_GFX_MEM. */
    uint32_t buffer_alias_mem_gen;
 
+   /* Atomic 0->1 sticky flag set once the device creates any linear shader
+    * image (VK_IMAGE_TILING_LINEAR or DRM_FORMAT_MOD_LINEAR with SAMPLED or
+    * STORAGE usage). While 0, optimal 1D/2D/3D/Cube texture reads cannot
+    * legally observe bytes written via a VkBuffer SSBO store. */
+   uint32_t had_linear_shader_image;
+
    /* Monotonic counter incremented atomically whenever a GPU-readable buffer
     * or an image aliases an hk_device_memory that also backs a
     * TRANSFER_DST-only buffer. Checked by host-CPU async query copy so late
@@ -798,6 +804,11 @@ hk_cdm_caches_pending(const struct hk_device *dev)
  * alias appears. Returns how many command buffers it wrote. */
 unsigned hk_device_patch_alias_sites(struct hk_device *dev);
 
+/* Writes the patch sites only of executable command buffers that deferred an
+ * SSBO visibility flush across a read-only optimal texture dispatch
+ * (linear_img_deferred_ro_tex), leaving pure-SSBO recordings untouched. */
+unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
+
 /* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum hk_alias_cause {
    HK_ALIAS_CAUSE_IMPORT,
@@ -873,6 +884,9 @@ hk_device_va_alias_put(struct hk_device *dev)
 void hk_submit_patch_alias_sites(struct hk_device *dev,
                                  struct vk_command_buffer *const *cmds,
                                  unsigned count);
+void hk_submit_patch_linear_image_sites(struct hk_device *dev,
+                                        struct vk_command_buffer *const *cmds,
+                                        unsigned count);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)
