@@ -928,6 +928,7 @@ if with_tests
          'test/test-spill-phi-sources.cpp',
          'test/test-agx-register-cache.cpp',
          'test/test-agx3c-collect-split.cpp',
+         'test/test-dce-device-load.cpp',
          'test/test-opt-licm.cpp',
          'test/test-liveness.cpp',
          'test/test-g17p-mod3-ra.cpp',
