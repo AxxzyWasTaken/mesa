@@ -6,6 +6,15 @@ mesa_python_path = [
   join_paths(dir_source_root, 'src/vulkan/util/'),
 ]
 
+# Cross-inline command recording and state validation on aarch64 GCC builds.
+# Keep the shader compiler and its floating-point options untouched.
+borealis_lto_args = []
+borealis_lto_link = []
+if with_asahi_vk and host_machine.cpu_family() == 'aarch64' and cc.get_id() == 'gcc'
+  borealis_lto_args = ['-flto=6', '-ffat-lto-objects']
+  borealis_lto_link = ['-flto=6']
+endif
+
 subdir('gtest')
 subdir('c11/impl')
 subdir('android_stub')

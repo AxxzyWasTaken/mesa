@@ -80,9 +80,9 @@ enum agx_chip_cap {
    /* Clean render passes ordered after an earlier clean render in the same
     * command buffer (with no intervening compute, memory-write, host-source
     * barrier, or event) may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their
-    * initial VDM barrier word (hk_sync_stream_created()). Qualified on G17G,
-    * G17S, and G17C; G17D keeps unconditional USC invalidates until verified
-    * on hardware. */
+    * initial VDM barrier word (hk_sync_stream_created()). Qualified on G17P,
+    * G17G, G17S, and G17C; G17D keeps unconditional USC invalidates until
+    * verified on hardware. */
    AGX_CAP_VDM_USC_INVAL_ELIDE = 1u << 11,
 
    /* Compressed single-sample depth layers holding a tracked uniform clear
@@ -92,6 +92,18 @@ enum agx_chip_cap {
     * Qualified on G17C; G17G, G17S, G17D, and G18G stay off until verified
     * on hardware. */
    AGX_CAP_ZCLEAR_DEPTH_LOAD = 1u << 12,
+
+   /* VK_KHR_fragment_shader_barycentric (hardware barycentric coordinate
+    * interpolation and explicit per-vertex flat bindings) is enabled on this
+    * chip. Qualified on G16G and G17P; other chips stay off until
+    * hardware-verified. */
+   AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC = 1u << 13,
+
+   /* Single-sample depth-only render passes (no colour or stencil attachments,
+    * no shader memory writes) may set ZLS_CONTROL bit 0 (zls.unknown_0 = true).
+    * Supported by the G17P and M5 (G17G/G17S/G17C/G17D) render submit ABI;
+    * G15/G16 kernel validators reject bit 0 with -EINVAL. */
+   AGX_CAP_ZLS_DEPTH_ONLY = 1u << 14,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -106,12 +118,15 @@ enum agx_chip_cap {
    (AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |   \
     AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |                   \
     AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_CDM_BATCHED_INDIRECT |                \
-    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_CDM_PURE_SSBO_WEAK)
+    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_CDM_PURE_SSBO_WEAK |              \
+    AGX_CAP_VDM_USC_INVAL_ELIDE | AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC |        \
+    AGX_CAP_ZLS_DEPTH_ONLY)
 
 /* What the M5 parts (G17G, G17S, G17C, G17D) share. */
 #define AGX_CAPS_M5                                                            \
    (AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |                     \
-    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128)
+    AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128 |                   \
+    AGX_CAP_ZLS_DEPTH_ONLY)
 
 /*
  * One row per chip of AGX_CHIPS, in the same order: chip, capabilities.
@@ -145,7 +160,8 @@ enum agx_chip_cap {
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
-        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
+        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK |            \
+        AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC,                                   \
      __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \

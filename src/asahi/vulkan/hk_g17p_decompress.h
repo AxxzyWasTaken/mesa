@@ -26,9 +26,26 @@ static inline bool
 hk_g17p_decompress_image_type_supported(VkImageType image_type)
 {
    /* 2D layer offsets and compression_layer_stride_B address 2D array layers,
-    * not 3D depth slices; refuse 3D images here (note ail_layout::depth_px
-    * holds arrayLayers for 2D arrays, so check the API image type directly). */
+    * not mipmapped 3D depth slices; refuse 3D images for general mipmapped
+    * callers here (note ail_layout::depth_px holds arrayLayers for 2D arrays,
+    * so check the API image type directly). */
    return image_type != VK_IMAGE_TYPE_3D;
+}
+
+static inline bool
+hk_g17p_decompress_image_level_supported(VkImageType image_type,
+                                         unsigned mip_levels,
+                                         unsigned level)
+{
+   if (hk_g17p_decompress_image_type_supported(image_type))
+      return level < mip_levels;
+
+   /* Single-level 3D volumes store each Z slice as a 2D GPU-tiled layer at
+    * layer_stride_B with per-slice compression metadata at
+    * compression_layer_stride_B (ail_make_miptree()), identical to a
+    * single-level 2D array. Mipmapped 3D volumes shrink depth across levels
+    * and stay refused. */
+   return image_type == VK_IMAGE_TYPE_3D && mip_levels == 1 && level == 0;
 }
 
 static inline bool

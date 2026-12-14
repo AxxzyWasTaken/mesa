@@ -10,6 +10,7 @@
 #include "spirv/spirv.h"
 #include "util/blob.h"
 #include "util/set.h"
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
@@ -319,7 +320,8 @@ __wrap_vk_common_CreatePipelineBinariesKHR(
    VkDevice d, const VkPipelineBinaryCreateInfoKHR *ci,
    const VkAllocationCallbacks *a, VkPipelineBinaryHandlesInfoKHR *out)
 {
-   if (dev.dev.chip != AGX_CHIP_G17P && !agx_chip_g17_m5(dev.dev.chip)) {
+   if (dev.dev.chip != AGX_CHIP_G17P &&
+       hk_agx3_as_format_for_chip(dev.dev.chip) != HK_AGX3_AS_FORMAT_M5) {
       classic_delegations++;
       return VK_NOT_READY;
    }
@@ -334,7 +336,8 @@ VkResult
 __wrap_vk_common_GetPipelineKeyKHR(
    VkDevice d, const VkPipelineCreateInfoKHR *ci, VkPipelineBinaryKeyKHR *key)
 {
-   if (dev.dev.chip != AGX_CHIP_G17P && !agx_chip_g17_m5(dev.dev.chip)) {
+   if (dev.dev.chip != AGX_CHIP_G17P &&
+       hk_agx3_as_format_for_chip(dev.dev.chip) != HK_AGX3_AS_FORMAT_M5) {
       classic_delegations++;
       return VK_NOT_READY;
    }
@@ -800,7 +803,8 @@ main(int argc, char **argv)
    pdev.vk.properties.maxSubgroupSize = 32;
    device = hk_device_to_handle(&dev);
    for (enum agx_chip chip = AGX_CHIP_G13G; chip < AGX_CHIP_UNKNOWN; ++chip) {
-      if (chip == AGX_CHIP_G17P || agx_chip_g17_m5(chip))
+      if (chip == AGX_CHIP_G17P ||
+          hk_agx3_as_format_for_chip(chip) == HK_AGX3_AS_FORMAT_M5)
          continue;
       dev.dev.chip = chip;
       VkRayTracingPipelineCreateInfoKHR rt = {
@@ -1151,6 +1155,139 @@ main(int argc, char **argv)
    }
    vk_pipeline_cache_destroy(dev.vk.mem_cache, NULL);
    dev.vk.mem_cache = NULL;
+
+   /* M5 (G17C) internal-cache pipeline binary lookup and key sensitivity. */
+   {
+      dev.dev.chip = AGX_CHIP_G17C;
+      dev.m5_native_as = true;
+      dev.m5_rt.enabled = true;
+      dev.m5_rt.layout = (struct hk_m5_rt_layout){
+         .cliques = HK_M5_RT_SHIPPED_CLIQUES,
+         .depth = 232,
+         .levels = 1,
+         .user_B = 0,
+         .driver_B = HK_M5_RT_S10_STRIDE_B,
+      };
+      dev.m5_rt.scs_layout = hk_m5_rt_pack_layout(&dev.m5_rt.layout);
+      uint32_t total_B = 0;
+      CHECK(hk_m5_rt_layout_ends(dev.m5_rt.scs_layout, &dev.m5_rt.stacks_end,
+                                 &dev.m5_rt.driver_end, &total_B));
+      dev.m5_rt.user_start =
+         dev.m5_rt.driver_end + dev.m5_rt.layout.cliques * 256u;
+
+      dev.vk.mem_cache = vk_pipeline_cache_create(
+         &dev.vk,
+         &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                                 .skip_disk_cache = true,
+                                                 .weak_ref = true},
+         NULL);
+      CHECK(dev.vk.mem_cache);
+
+      VkShaderModule m5_rgen = VK_NULL_HANDLE;
+      VkShaderModuleCreateInfo m5_mi = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(raygen),
+         .pCode = raygen,
+      };
+      CHECK(vk_common_CreateShaderModule(device, &m5_mi, NULL, &m5_rgen) ==
+            VK_SUCCESS);
+      VkPipelineShaderStageCreateInfo m5_stages[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+            .module = m5_rgen,
+            .pName = "main",
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+            .module = m5_rgen,
+            .pName = "main",
+         },
+      };
+      VkRayTracingShaderGroupCreateInfoKHR m5_groups[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+            .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+            .generalShader = 0,
+            .closestHitShader = VK_SHADER_UNUSED_KHR,
+            .anyHitShader = VK_SHADER_UNUSED_KHR,
+            .intersectionShader = VK_SHADER_UNUSED_KHR,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+            .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+            .generalShader = 1,
+            .closestHitShader = VK_SHADER_UNUSED_KHR,
+            .anyHitShader = VK_SHADER_UNUSED_KHR,
+            .intersectionShader = VK_SHADER_UNUSED_KHR,
+         },
+      };
+      VkRayTracingPipelineCreateInfoKHR m5_ci = info(0);
+      m5_ci.stageCount = 2;
+      m5_ci.pStages = m5_stages;
+      m5_ci.groupCount = 2;
+      m5_ci.pGroups = m5_groups;
+
+      VkPipelineCreateInfoKHR w = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, .pNext = &m5_ci};
+      VkPipelineBinaryKeyKHR key_base = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+      VkPipelineBinaryKeyKHR key_other = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+      CHECK(hk_GetPipelineKeyKHR(device, &w, &key_base) == VK_SUCCESS);
+
+      /* M5 SCS layout and device feature changes must perturb the pipeline key. */
+      dev.m5_rt.scs_layout ^= UINT64_C(1) << 24;
+      CHECK(hk_GetPipelineKeyKHR(device, &w, &key_other) == VK_SUCCESS);
+      CHECK(memcmp(key_base.key, key_other.key, BLAKE3_OUT_LEN) != 0);
+      dev.m5_rt.scs_layout ^= UINT64_C(1) << 24;
+
+      dev.vk.enabled_features.rayTracingPositionFetch = true;
+      CHECK(hk_GetPipelineKeyKHR(device, &w, &key_other) == VK_SUCCESS);
+      CHECK(memcmp(key_base.key, key_other.key, BLAKE3_OUT_LEN) != 0);
+      dev.vk.enabled_features.rayTracingPositionFetch = false;
+
+      VkPipelineBinaryCreateInfoKHR from_cache = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR,
+         .pPipelineCreateInfo = &w};
+      VkPipelineBinaryHandlesInfoKHR out = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+      CHECK(hk_CreatePipelineBinariesKHR(device, &from_cache, &alloc, &out) ==
+            VK_PIPELINE_BINARY_MISSING_KHR);
+
+      VkPipeline mp = VK_NULL_HANDLE;
+      CHECK(create(VK_NULL_HANDLE, &m5_ci, &mp) == VK_SUCCESS);
+      CHECK(hk_ray_tracing_pipeline_from_handle(mp)->kernel_count == 2);
+      CHECK(hk_CreatePipelineBinariesKHR(device, &from_cache, &alloc, &out) ==
+            VK_SUCCESS);
+      CHECK(out.pipelineBinaryCount == 1);
+      VkPipelineBinaryKHR bin = VK_NULL_HANDLE;
+      out.pPipelineBinaries = &bin;
+      CHECK(hk_CreatePipelineBinariesKHR(device, &from_cache, &alloc, &out) ==
+            VK_SUCCESS);
+      CHECK(bin);
+      destroy(mp);
+
+      VkPipelineBinaryInfoKHR use = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+         .binaryCount = 1,
+         .pPipelineBinaries = &bin};
+      m5_ci.pNext = &use;
+      m5_ci.pStages = NULL;
+      unsigned b = backends;
+      CHECK(create(VK_NULL_HANDLE, &m5_ci, &mp) == VK_SUCCESS);
+      CHECK(backends == b &&
+            hk_ray_tracing_pipeline_from_handle(mp)->kernel_count == 2);
+      destroy(mp);
+      vk_common_DestroyPipelineBinaryKHR(device, bin, &alloc);
+      vk_common_DestroyShaderModule(device, m5_rgen, NULL);
+      vk_pipeline_cache_destroy(dev.vk.mem_cache, NULL);
+      dev.vk.mem_cache = NULL;
+      memset(&dev.m5_rt, 0, sizeof(dev.m5_rt));
+      dev.m5_native_as = false;
+      dev.dev.chip = AGX_CHIP_G17P;
+   }
    hk_rt_device_finish(&dev);
    CHECK(live_nir == 0 && layout->ref_cnt == 1);
    vk_common_DestroyShaderModule(device, module, NULL);

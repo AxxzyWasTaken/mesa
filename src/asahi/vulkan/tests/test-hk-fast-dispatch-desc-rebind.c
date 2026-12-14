@@ -33,6 +33,7 @@
 #include "hk_cmd_pool.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
@@ -994,6 +995,53 @@ test_declines_rollback_and_zero_range(void)
                                 cmd->g17p_cs_fast.program_va,
                                 f.ioto_map + fast_off,
                                 cmd->g17p_cs_fast.ioto_length, true);
+      fixture_fini(&f);
+   }
+
+   /* 9. Scoped min_lod fast compute dispatch preservation: fast path stays
+    * active when the shader's un-emulated min_lod candidate mask does not
+    * intersect pdev->min_lod_emulation_mask (both for non-matching base
+    * shaders and already-covering partial twins), and declines immediately
+    * when a matching class bit appears. */
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+      struct hk_api_shader *api = cmd->state.cs.shader;
+      const uint32_t bit_2d =
+         HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
+      const uint32_t bit_cube =
+         HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_CUBE, HK_MIN_LOD_TYPE_FLOAT);
+
+      /* Prime fast direct dispatch state cleanly. */
+      hk_CmdDispatchBase(cb, 0, 0, 0, 2, 1, 1);
+      CHECK(cmd->g17p_cs_fast.valid);
+
+      /* Simulate a shader with min_lod_source whose un-emulated candidate is
+       * CUBE while device min_lod_emulation_mask only has 2D. */
+      int dummy_source = 0;
+      api->min_lod_source = (struct hk_border_source *)&dummy_source;
+      api->min_lod_candidate_mask = bit_cube;
+      api->min_lod_emulated_mask = 0;
+      cmd->g17p_cs_fast.has_twin_sources = true;
+      p_atomic_set(&f.pdev.min_lod_emulation_mask, bit_2d);
+      CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 2, 1, 1));
+
+      /* Partial twin covering 2D with un-emulated CUBE also stays fast while
+       * only 2D is active. */
+      api->min_lod_candidate_mask = bit_2d | bit_cube;
+      api->min_lod_emulated_mask = bit_2d;
+      CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 2, 1, 1));
+
+      /* Once CUBE appears, fast dispatch must decline to allow twin refresh. */
+      p_atomic_set(&f.pdev.min_lod_emulation_mask, bit_2d | bit_cube);
+      CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 2, 1, 1));
+
+      api->min_lod_source = NULL;
+      api->min_lod_candidate_mask = 0;
+      api->min_lod_emulated_mask = 0;
+      p_atomic_set(&f.pdev.min_lod_emulation_mask, 0);
       fixture_fini(&f);
    }
 

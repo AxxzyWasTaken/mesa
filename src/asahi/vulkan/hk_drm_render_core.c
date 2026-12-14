@@ -5,6 +5,7 @@
 
 #include "hk_drm_render_core.h"
 
+#include <assert.h>
 #include <string.h>
 
 #define HK_DRM_GPU_VA_LIMIT (UINT64_C(1) << 48)
@@ -338,6 +339,48 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
    };
    hk_drm_attachment_set_copy(set, &staged);
    return true;
+}
+
+/* A set built by hk_drm_attachment_set_add has disjoint, non-adjacent
+ * ranges, in no particular order. Bridge the smallest gaps first. Each
+ * merge removes just one gap, so this covers the fewest extra bytes for
+ * the given slot count. Never modify a recorded command on submission.
+ */
+void
+hk_drm_attachment_cover(const struct hk_drm_attachment_set *set,
+                        uint32_t limit, void *dst)
+{
+   struct drm_asahi_attachment spans[HK_DRM_MAX_FRAGMENT_ATTACHMENTS];
+   assert(limit && limit < set->count &&
+          set->count <= HK_DRM_MAX_FRAGMENT_ATTACHMENTS);
+
+   for (uint32_t i = 0; i < set->count; ++i) {
+      uint32_t j = i;
+      while (j && spans[j - 1].pointer > set->list[i].pointer) {
+         spans[j] = spans[j - 1];
+         --j;
+      }
+      spans[j] = set->list[i];
+   }
+
+   for (uint32_t n = set->count; n > limit; --n) {
+      uint32_t best = 1;
+      uint64_t smallest = UINT64_MAX;
+      for (uint32_t i = 1; i < n; ++i) {
+         const uint64_t gap =
+            spans[i].pointer - (spans[i - 1].pointer + spans[i - 1].size);
+         if (gap < smallest) {
+            best = i;
+            smallest = gap;
+         }
+      }
+
+      spans[best - 1].size =
+         spans[best].pointer + spans[best].size - spans[best - 1].pointer;
+      memmove(&spans[best], &spans[best + 1], (n - best - 1) * sizeof(spans[0]));
+   }
+
+   memcpy(dst, spans, limit * sizeof(spans[0]));
 }
 
 bool

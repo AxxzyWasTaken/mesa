@@ -283,6 +283,87 @@ TEST(Packing, CfBindingsSelectPerspective)
    EXPECT_EQ(packed[2].opaque[0] & ~BITFIELD_RANGE(2, 3), 0x789u << 5);
 }
 
+TEST(Packing, LinkVaryingsBarycentricAndExplicitVertex)
+{
+   struct agx_varyings_vs vs = {};
+   vs.slots[VARYING_SLOT_VAR0] = 4;
+
+   struct agx_varyings_fs fs = {};
+   fs.nr_cf = 17;
+   fs.nr_bindings = 6;
+   fs.bindings[0] = {
+      .cf_base = 0, .slot = VARYING_SLOT_POS, .offset = 3, .count = 1,
+      .smooth = true, .perspective = false,
+   };
+   fs.bindings[1] = {
+      .cf_base = 1, .slot = AGX_BARYCENTRIC_PERSP_SLOT, .offset = 0, .count = 2,
+      .smooth = true, .perspective = true, .barycentric = 1,
+   };
+   fs.bindings[2] = {
+      .cf_base = 3, .slot = AGX_BARYCENTRIC_LINEAR_SLOT, .offset = 0, .count = 2,
+      .smooth = true, .perspective = false, .barycentric = 1,
+   };
+   for (unsigned v = 0; v < 3; ++v) {
+      fs.bindings[3 + v] = {
+         .cf_base = (uint8_t)(5 + v * 4), .slot = VARYING_SLOT_VAR0,
+         .offset = 0, .count = 4, .smooth = false, .perspective = false,
+         .explicit_vertex = 1, .vertex = (uint8_t)v,
+      };
+   }
+
+   const enum agx_shade_model expected_flat[3][3] = {
+      /* provoking = 0: logical 0,1,2 -> hw 0,1,2 */
+      {AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2},
+      /* provoking = 1: logical 0,1,2 -> hw 1,2,0 */
+      {AGX_SHADE_MODEL_FLAT_VERTEX_1, AGX_SHADE_MODEL_FLAT_VERTEX_2, AGX_SHADE_MODEL_FLAT_VERTEX_0},
+      /* provoking = 2: logical 0,1,2 -> hw 2,0,1 */
+      {AGX_SHADE_MODEL_FLAT_VERTEX_2, AGX_SHADE_MODEL_FLAT_VERTEX_0, AGX_SHADE_MODEL_FLAT_VERTEX_1},
+   };
+
+   for (unsigned prov = 0; prov < 3; ++prov) {
+      uint8_t buf[AGX_CF_BINDING_HEADER_LENGTH + 6 * AGX_CF_BINDING_LENGTH] = {};
+      bool gen_prim_id = true;
+      agx_link_varyings_vs_fs(buf, &vs, 4, &fs, prov, 0, &gen_prim_id);
+      EXPECT_FALSE(gen_prim_id);
+
+      const uint8_t *p = buf + AGX_CF_BINDING_HEADER_LENGTH;
+
+      agx_unpack(stderr, p + 1 * AGX_CF_BINDING_LENGTH, CF_BINDING, bp);
+      EXPECT_EQ(bp.source, AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD);
+      EXPECT_EQ(bp.components, 2u);
+      EXPECT_EQ(bp.base_slot, 0u);
+      EXPECT_EQ(bp.base_coefficient_register, 1u);
+      EXPECT_EQ(bp.shade_model, AGX_SHADE_MODEL_PERSPECTIVE);
+
+      agx_unpack(stderr, p + 2 * AGX_CF_BINDING_LENGTH, CF_BINDING, bl);
+      EXPECT_EQ(bl.source, AGX_COEFFICIENT_SOURCE_BARYCENTRIC_COORD);
+      EXPECT_EQ(bl.components, 2u);
+      EXPECT_EQ(bl.base_slot, 0u);
+      EXPECT_EQ(bl.base_coefficient_register, 3u);
+      EXPECT_EQ(bl.shade_model, AGX_SHADE_MODEL_LINEAR);
+
+      for (unsigned v = 0; v < 3; ++v) {
+         agx_unpack(stderr, p + (3 + v) * AGX_CF_BINDING_LENGTH, CF_BINDING, fv);
+         EXPECT_EQ(fv.source, AGX_COEFFICIENT_SOURCE_VARYING);
+         EXPECT_EQ(fv.components, 4u);
+         EXPECT_EQ(fv.base_slot, 1u);
+         EXPECT_EQ(fv.base_coefficient_register, 5u + v * 4u);
+         EXPECT_EQ(fv.shade_model, expected_flat[prov][v]);
+      }
+
+      /* Verify HAL300 perspective rewrite only affects perspective barycentric */
+      agx_cf_bindings_select_perspective(buf, &fs);
+      const struct agx_cf_binding_packed *packed =
+         (const struct agx_cf_binding_packed *)p;
+      EXPECT_EQ((packed[1].opaque[0] >> 2) & 0x7u, 5u);
+      EXPECT_EQ((packed[2].opaque[0] >> 2) & 0x7u, (unsigned)AGX_SHADE_MODEL_LINEAR);
+      for (unsigned v = 0; v < 3; ++v) {
+         EXPECT_EQ((packed[3 + v].opaque[0] >> 2) & 0x7u,
+                   (unsigned)expected_flat[prov][v]);
+      }
+   }
+}
+
 TEST(Border, InverseSwizzleNonSelfInverseAndReplicated)
 {
    const float r = 0.25f, g = 0.50f, b = 0.75f, a = 1.0f;

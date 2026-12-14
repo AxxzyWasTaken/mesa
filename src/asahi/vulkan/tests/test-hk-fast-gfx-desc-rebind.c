@@ -489,6 +489,58 @@ bind_initial_and_arm(struct test_fixture *f, bool use_descbuf)
 }
 
 static void
+test_vertex_uniform_prefixes(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, true);
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   const uint64_t root = f.root_va.addr;
+   size_t count = 0;
+
+   /* Four attributes, with only the first and third bases read. The
+    * preamble needs set 0 but the pipeline also declares set 1. */
+   BITSET_SET_RANGE(vs->info.vs.attrib_components_read, 0, 15);
+   vs->info.vs.use_prolog = false;
+   vs->info.agx3_root_uniform = 36;
+   vs->b.info.agx3_preamble_in_base_half = 40;
+   vs->b.info.agx3_preamble_out_start_half = 48;
+   vs->b.info.agx3_uniform_dma[0].pointer = 36;
+   vs->b.info.agx3_uniform_dma[0].dest = 56;
+   vs->b.info.agx3_uniform_halfs[0] =
+      BITFIELD64_RANGE(0, 4) | BITFIELD64_RANGE(8, 4) | BITFIELD64_RANGE(40, 4);
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 3 && sources[0] == HK_G17P_RANGE_SOURCE_ATTRIB_BASE);
+   CHECK(ranges[0].size_halfs == 12);
+   CHECK(sources[1] == HK_G17P_RANGE_SOURCE_ROOT && ranges[1].size_halfs == 8);
+   CHECK(sources[2] == HK_G17P_RANGE_SOURCE_PUSH);
+
+   /* Even half of the second clamp keeps both dwords at the original
+    * location, after all four base slots. */
+   vs->b.info.agx3_uniform_halfs[0] |= BITFIELD64_BIT(19);
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 4 && sources[1] == HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP);
+   CHECK(ranges[1].start_halfs == 16 && ranges[1].size_halfs == 4);
+   CHECK(ranges[1].address == root + hk_root_descriptor_offset(draw.attrib_clamps));
+
+   /* A separate prolog keeps both tables. Unknown reads also keep every
+    * descriptor-set pointer. */
+   for (unsigned prolog = 0; prolog <= 1; ++prolog) {
+      vs->info.vs.use_prolog = prolog;
+      vs->b.info.agx3_uniform_halfs_valid = prolog;
+      CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
+                                            ranges, &count, sources));
+      CHECK(count == 4 && ranges[0].size_halfs == 16);
+      CHECK(ranges[1].size_halfs == 8);
+      CHECK(ranges[2].size_halfs == (prolog ? 8 : 12));
+   }
+   fixture_fini(&f);
+}
+
+static void
 test_fs_only_sets_rebind_and_zero_root_upload(void)
 {
    struct test_fixture f;
@@ -740,9 +792,22 @@ test_declines_and_guardrails(void)
    CHECK(!fast->valid);
    gfx->g17p_hoist_preamble_requested = false;
 
+   /* Host-evaluated fragment uniforms decline arming direct_draw_fast so push
+    * constant updates always re-run the host evaluator before root upload. */
+   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
+   CHECK(!fast->valid);
+   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
+
    /* Re-arm cleanly. */
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, draw, false, false, false, false);
    CHECK(fast->valid && fast->desc_rebind_ready);
+
+   /* Even if already armed, a host-evaluated FS declines fast direct-draw
+    * replay cleanly. */
+   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
 
    /* Pending push descriptors decline desc rebind. */
    VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
@@ -865,6 +930,7 @@ test_declines_and_guardrails(void)
 int
 main(void)
 {
+   test_vertex_uniform_prefixes();
    test_fs_only_sets_rebind_and_zero_root_upload();
    test_preamble_vs_descbuf_and_full_obj_rebind();
    test_declines_and_guardrails();

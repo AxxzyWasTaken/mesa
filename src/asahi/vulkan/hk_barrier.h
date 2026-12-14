@@ -110,7 +110,27 @@ bool hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep);
  * rejecting broad SHADER_READ / SHADER_WRITE, uniform/sampled/transfer/indirect/
  * host accesses, non-NULL pNext, non-zero dependencyFlags, image barriers, and
  * queue-family ownership transfers. */
+enum hk_cdm_ssbo_barrier_flags {
+   /* Admit batched same-layout, non-metadata-init VkImageMemoryBarrier2
+    * entries (e.g. GENERAL -> GENERAL under VK_KHR_unified_image_layouts)
+    * when no prior dispatch in the open stream wrote images. */
+   HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES = 1u << 0,
+   /* Admit ALL_COMMANDS_BIT, MEMORY_WRITE_BIT, and multi-entry batched
+    * graphics+compute memory/buffer barriers (still requiring at least one
+    * compute-capable producer and consumer, and still rejecting MEMORY_READ,
+    * DESCRIPTOR_BUFFER_READ, HOST, QFOTs, and non-compute transfer writes). */
+   HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS = 1u << 1,
+};
+
+bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
+                                             uint32_t flags);
 bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
+
+/* Whether a sync2 dependency only publishes transfer writes to non-transfer,
+ * non-host GPU consumers (optionally batched with empty-source layout-init
+ * transitions), so its CDM cache flush can be deferred across consecutive
+ * independent CopyBufferToImage uploads in the same AGX3 CDM stream. */
+bool hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep);
 
 const char *hk_barrier_split_reason_name(enum hk_barrier_split_reason reason);
 

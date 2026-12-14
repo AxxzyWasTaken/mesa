@@ -434,6 +434,10 @@ typedef struct {
     * of the subgroup. */
    bool uniform_cond : 1;
 
+   /* jmp_exec_none_after targeting a loop footer's exit pop (AGX3
+    * loop_exit_offset) rather than the block's final instruction. */
+   bool loop_exit : 1;
+
    /*
     * G17P carries a texture coordinate offset as an immediate field in the
     * sample instruction (f43), while the depth comparator is a staged
@@ -667,6 +671,7 @@ typedef struct {
    mesa_shader_stage stage;
    struct util_dynarray collect_split_hints;
    bool is_preamble;
+   bool has_preamble;
    bool uniforms_written;
    /* The spiller reloaded a value by repeating its device load */
    bool spilled_by_load;
@@ -1426,19 +1431,22 @@ bool agx_opt_select_shifted_half(agx_context *ctx);
 bool agx_compile_shader_nir_without_select_shifted_half(
    nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out);
 void agx_lower_spill(agx_context *ctx);
+void agx3_schedule_static_fills(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
                                        const agx_instr *fetch,
-                                       bool allow_samples);
+                                       bool allow_samples, bool same_op_only);
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
-                                        bool allow_interleaved);
+                                        bool allow_interleaved,
+                                        bool allow_packed_level);
 const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           const agx_instr *sample,
                                           bool allow_interleaved,
                                           bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);
@@ -1450,6 +1458,7 @@ void agx_lower_agx3_immediates(agx_context *ctx);
 bool agx3_merge_m5_word_loads(agx_context *ctx);
 bool agx_lower_agx3_cf_constants(agx_context *ctx);
 void agx_opt_cse(agx_context *ctx);
+bool agx_opt_dedup_phis(agx_context *ctx);
 bool agx_opt_collect_split(agx_context *ctx);
 void agx_opt_cse_pressure(agx_context *ctx);
 bool agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs);
@@ -1479,13 +1488,25 @@ agx_needs_unhoisted_trial(unsigned window, bool compiled, unsigned max_dist)
    return window != 0 && (!compiled || max_dist != 0);
 }
 
+bool agx3b_in_register_cliff_band(unsigned nr_gprs);
+bool agx3b_should_try_cliff_rescue(const struct agx_shader_info *base);
+bool agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand);
+bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
+bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
+                                  const struct agx_shader_info *cand);
+unsigned agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs);
+
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
+signed agx_block_peak_pressure(agx_context *ctx, agx_block *block,
+                               const uint8_t *size16);
 bool agx3_lower_uniform_program(agx_context *ctx);
 /* Success/refusal, not a progress flag. Call only for AGX3B preambles. */
 bool agx3_lower_cprog_inputs(agx_context *ctx);
@@ -1572,10 +1593,13 @@ bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
+bool agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,
+                                    const struct agx_shader_info *coarse);
 
 unsigned agx_spill_min_registers(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
+void agx_spill_sink_fills(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
 void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
@@ -1819,6 +1843,10 @@ bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
 bool agx_nir_opt_preamble_ex(nir_shader *s, unsigned *sizes, bool g17p,
                              bool agx3c, bool agx3d,
                              const nir_opt_peephole_select_options *flatten);
+bool agx_nir_opt_preamble_capped(nir_shader *s, unsigned *sizes, bool g17p,
+                                 bool agx3c, bool agx3d,
+                                 unsigned max_general_uniforms,
+                                 const nir_opt_peephole_select_options *flatten);
 bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);
 bool agx_nir_cancel_preamble_fneg(nir_shader *s, unsigned reserved);
 bool agx_nir_remove_unused_preamble_exports(nir_shader *s, unsigned reserved);
@@ -1854,6 +1882,7 @@ bool agx_nir_lower_shared_bitsize(nir_shader *shader, bool element_indices);
 bool agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p);
 void agx_lower_agx3_fma_sources(agx_context *ctx);
 void agx_lower_agx3_half_converts(agx_context *ctx);
+bool agx_opt_agx3_fsel_immediates(agx_context *ctx);
 void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
@@ -1890,6 +1919,74 @@ bool agx3_coalesce_uniform_half_stores(agx_context *ctx);
 
 bool agx_lower_agx3_device_atomic_sources(agx_context *ctx);
 nir_alu_type agx_image_store_base_type(const nir_intrinsic_instr *intr);
+
+static inline bool
+agx3c_narrow_reg_src_ok(agx_index src, bool allow_half)
+{
+   return (src.type == AGX_INDEX_NORMAL || src.type == AGX_INDEX_REGISTER ||
+           src.type == AGX_INDEX_UNIFORM) &&
+          !src.memory && agx_channels(src) == 1 &&
+          (src.size == AGX_SIZE_32 || (allow_half && src.size == AGX_SIZE_16));
+}
+
+/*
+ * True when an immediate-bearing FADD/FFMA with a scalar 16-bit destination
+ * has a grounded single-instruction AGX3C narrowing encoding:
+ *  - Plain f2f16 (`fadd d16, r32, #-0.0`) on both M5 and G18G
+ *    (agx3_falu_narrow_f32).
+ *  - On M5 (!g18g), `fadd d16, r32, #imm` (agx3_falu_add_imm_narrow_m5) and
+ *    `ffma d16` with an immediate addend, one immediate multiplier, or one
+ *    immediate multiplier plus an immediate addend
+ *    (agx3_falu_fma_{addend,mul,two}_imm_narrow_m5).
+ */
+static inline bool
+agx3c_native_narrow_imm_falu(const agx_instr *I, bool emit_agx3d)
+{
+   if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2) {
+      const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+      const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
+      if (imm0 == imm1)
+         return false;
+      const agx_index imm = I->src[imm0 ? 0 : 1];
+      const agx_index reg = I->src[imm0 ? 1 : 0];
+      const bool plain_imm = imm.value <= UINT8_MAX && !imm.memory &&
+                             !imm.abs && !imm.neg && agx_channels(imm) == 1;
+      const bool plain_f2f16 = imm.value == 0x80 && !reg.abs && !reg.neg;
+      if (!plain_imm || !agx3c_narrow_reg_src_ok(reg, false))
+         return false;
+      if (plain_f2f16)
+         return true;
+      return !emit_agx3d && !I->no_contraction;
+   }
+
+   if (!emit_agx3d && !I->no_contraction && I->op == AGX_OPCODE_FFMA &&
+       I->nr_srcs == 3) {
+      const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
+      const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
+      const bool imm2 = I->src[2].type == AGX_INDEX_IMMEDIATE;
+      if (imm2 && !imm0 && !imm1) {
+         return I->src[2].value <= UINT8_MAX && !I->src[2].memory &&
+                agx3c_narrow_reg_src_ok(I->src[0], true) &&
+                agx3c_narrow_reg_src_ok(I->src[1], true);
+      }
+      if (imm0 != imm1 && !imm2) {
+         const agx_index imm = I->src[imm0 ? 0 : 1];
+         const agx_index reg = I->src[imm0 ? 1 : 0];
+         return imm.value <= UINT8_MAX && !imm.memory &&
+                agx3c_narrow_reg_src_ok(reg, true) &&
+                agx3c_narrow_reg_src_ok(I->src[2], true);
+      }
+      if (imm0 != imm1 && imm2) {
+         const agx_index imm = I->src[imm0 ? 0 : 1];
+         const agx_index reg = I->src[imm0 ? 1 : 0];
+         return imm.value <= UINT8_MAX && !imm.memory &&
+                I->src[2].value <= UINT8_MAX && !I->src[2].memory &&
+                agx3c_narrow_reg_src_ok(reg, false);
+      }
+   }
+
+   return false;
+}
 
 #ifdef __cplusplus
 } /* extern C */

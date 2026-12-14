@@ -259,15 +259,19 @@ hk_descriptor_stride_align_for_layout(
                                             alignment))
       return false;
 
-   /* In a descriptor buffer, element i of a mutable binding sits at i times
-    * the largest descriptor size of its types (VK_EXT_descriptor_buffer),
+   /* In a non-push descriptor buffer, element i of a mutable binding sits at i
+    * times the largest descriptor size of its types (VK_EXT_descriptor_buffer),
     * with no padding to their largest alignment. The alignment the hardware
     * needs, the 32-byte PBE record of storage images and texel buffers,
-    * belongs to types of the largest size, so every element keeps it.
+    * belongs to types of the largest size, so every element keeps it. A push
+    * layout's memory is the driver's own and keeps the packed aligned stride
+    * from hk_descriptor_stride_align_for_type().
     */
-   if ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
-       type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT && type_list != NULL &&
-       type_list->descriptorTypeCount > 0) {
+   const bool descriptor_buffer =
+      (flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+      !(flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+   if (descriptor_buffer && type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+       type_list != NULL && type_list->descriptorTypeCount > 0) {
       uint32_t max_stride = 0;
       for (unsigned i = 0; i < type_list->descriptorTypeCount; i++) {
          uint32_t desc_stride = 0, desc_align = 0;
@@ -283,8 +287,7 @@ hk_descriptor_stride_align_for_layout(
       *stride = max_stride;
    }
 
-   if ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
-       !(flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR))
+   if (descriptor_buffer)
       *stride = hk_descriptor_buffer_stride(*stride);
 
    return true;

@@ -1184,6 +1184,95 @@ run_two_loops_ranges_reset_case(void)
    return ok;
 }
 
+static bool
+run_soft_fault_clone_cap_case(const char *name, unsigned num_loops,
+                              unsigned extra_loads, unsigned pad_ops,
+                              unsigned expect_ifs, unsigned expect_loops)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "%s", name);
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 0);
+   nir_def *base = nir_load_global_constant_offset(
+      &b, 1, 64, ds, nir_imm_int(&b, 0),
+      .access = ACCESS_CAN_SPECULATE, .align_mul = 8);
+   nir_def *bound = nir_load_global_constant_offset(
+      &b, 1, 32, ds, nir_imm_int(&b, 8),
+      .access = ACCESS_CAN_SPECULATE, .align_mul = 4);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
+   nir_def *idx_ptr = nir_imm_int64(&b, 0x300000000ULL);
+   nir_def *limit = nir_load_global(&b, 1, 32, idx_ptr, .align_mul = 4);
+
+   for (unsigned l = 0; l < num_loops; l++) {
+      const unsigned n_loads = (l == 0) ? 18 : extra_loads;
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *preheader = nir_loop_predecessor_block(loop);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(iv_phi, preheader, zero);
+      nir_def *iv = &iv_phi->def;
+
+      nir_push_if(&b, nir_uge(&b, iv, limit));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *raw_ib = nir_load_global(
+         &b, 1, 32,
+         nir_iadd(&b, idx_ptr, nir_u2u64(&b, nir_ishl_imm(&b, iv, 2))),
+         .align_mul = 4);
+      nir_def *ib = nir_iand_imm(&b, raw_ib, 0xff);
+      nir_def *rec_off = nir_ishl_imm(&b, ib, 7); /* stride = 128 */
+      nir_def *sum = zero;
+      for (unsigned f = 0; f < n_loads; f++) {
+         nir_def *off = f ? nir_iadd_imm(&b, rec_off, f * 4) : rec_off;
+         nir_def *v = nir_load_global_bounded(&b, 1, 32, base, off, bound,
+                                              .align_mul = 4);
+         sum = nir_iadd(&b, sum, v);
+      }
+      for (unsigned p = 0; p < pad_ops; p++)
+         sum = nir_ixor(&b, sum, iv);
+      nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+      nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      nir_phi_instr_add_src(iv_phi, latch, iv_next);
+      b.cursor = nir_before_block(header);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+      nir_pop_loop(&b, loop);
+   }
+
+   nir_validate_shader(b.shader, "before soft_fault_clone_cap");
+   bool changed = hk_nir_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT, true);
+   nir_validate_shader(b.shader, "after soft_fault_clone_cap");
+
+   unsigned top_ifs = 0, top_loops = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if)
+         top_ifs++;
+      else if (node->type == nir_cf_node_loop)
+         top_loops++;
+   }
+
+   bool ok = changed == (expect_ifs > 0) && top_ifs == expect_ifs &&
+             top_loops == expect_loops;
+   if (!ok) {
+      fprintf(stderr,
+              "FAIL %s: changed=%d top_ifs=%u top_loops=%u (want %u, %u)\n",
+              name, changed, top_ifs, top_loops, expect_ifs, expect_loops);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1210,8 +1299,14 @@ main(void)
    ok &= run_wrap_ib_case("pow2_stride32_oob_ib_zero_page", 32, 64,
                           2u, true, false);
    ok &= run_two_loops_ranges_reset_case();
+   ok &= run_soft_fault_clone_cap_case("soft_fault_clone_cap_2400_high_savings",
+                                       2, 18, 820, 2, 0);
+   ok &= run_soft_fault_clone_cap_case("soft_fault_clone_cap_1500_low_savings",
+                                       2, 9, 850, 1, 1);
+   ok &= run_soft_fault_clone_cap_case("soft_fault_clone_cap_over_2400_rejected",
+                                       3, 18, 820, 2, 1);
    if (!ok)
       return 1;
-   printf("hk_aligned_robust_loop_test: PASS (17/17 cases)\n");
+   printf("hk_aligned_robust_loop_test: PASS (20/20 cases)\n");
    return 0;
 }

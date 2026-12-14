@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 
 #include "asahi_g15s_stream_gate.h"
+#include "aurora_noop.h"
 #include "asahi_m5_submit_gate.h"
 #include "asahi_g17p_stream_validator.h"
 #include "util/macros.h"
@@ -2463,6 +2464,7 @@ drm_shim_driver_init(void)
    shim_device.driver_name = "asahi";
    shim_device.driver_ioctls = driver_ioctls;
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
+   aurora_shim_init();
 
    /* libdrm tells the bus from this link; without it drmGetDevices2() skips
     * the node, and Vulkan and the Gallium loader find no device. */

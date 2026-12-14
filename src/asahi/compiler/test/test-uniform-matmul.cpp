@@ -1,0 +1,313 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <gtest/gtest.h>
+#include "agx_test.h"
+#include "compiler/nir/nir_builder.h"
+extern "C" {
+#include "agx_nir.h"
+#include "agx_compiler.h"
+}
+
+static nir_def *
+load_u32_f(nir_builder *b, unsigned offset)
+{
+   return nir_load_ubo(b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, offset),
+                       .align_mul = 4, .range_base = 0, .range = 1024);
+}
+
+static void
+mat4_mul_vec4(nir_builder *b, unsigned ubo_base, nir_def *in[4],
+              nir_def *out[4])
+{
+   for (unsigned r = 0; r < 4; ++r) {
+      nir_def *acc = nir_fmul(b, load_u32_f(b, ubo_base + (r * 4 + 0) * 4), in[0]);
+      for (unsigned c = 1; c < 4; ++c) {
+         acc = nir_ffma(b, load_u32_f(b, ubo_base + (r * 4 + c) * 4), in[c], acc);
+      }
+      out[r] = acc;
+   }
+}
+
+static unsigned
+count_main_float_alu(nir_shader *s)
+{
+   unsigned n = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_fadd || alu->op == nir_op_fmul ||
+             alu->op == nir_op_ffma || alu->op == nir_op_fneg)
+            n++;
+      }
+   }
+   return n;
+}
+
+TEST(UniformMatmul, CollapsesChainedMat4AndHoistsToPreamble)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options,
+                                                  "chained-mat4");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+
+   nir_def *pos = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_def *v0[4] = {
+      nir_channel(&b, pos, 0),
+      nir_channel(&b, pos, 1),
+      nir_channel(&b, pos, 2),
+      nir_imm_float(&b, 1.0f),
+   };
+   nir_def *v1[4], *v2[4], *v3[4];
+   mat4_mul_vec4(&b, 0, v0, v1);
+   mat4_mul_vec4(&b, 64, v1, v2);
+   mat4_mul_vec4(&b, 128, v2, v3);
+
+   for (unsigned i = 0; i < 4; ++i)
+      nir_store_uvs_agx(&b, v3[i], nir_imm_intN_t(&b, i, 16));
+
+   ASSERT_TRUE(agx_nir_opt_uniform_matmul(b.shader, false));
+   nir_validate_shader(b.shader, "after agx_nir_opt_uniform_matmul");
+   nir_opt_dce(b.shader);
+
+   unsigned preamble_sizes[3] = {0, 0, 0};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, preamble_sizes, false, false, NULL));
+   nir_validate_shader(b.shader, "after agx_nir_opt_preamble");
+   nir_opt_dce(b.shader);
+
+   /* 3x4x4 chained multiply (48 per-vertex ops) collapses to 4x3 = 12 ops
+    * over the 3-component divergent basis (x, y, z) plus preamble-hoisted
+    * combined matrix + bias. */
+   EXPECT_LE(count_main_float_alu(b.shader), 12u);
+   EXPECT_GT(preamble_sizes[0], 0u);
+   ralloc_free(b.shader);
+}
+
+TEST(UniformMatmul, RespectsExactFpMathCtrl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options,
+                                                  "exact-mat4");
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *pos = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_def *v0[4] = {
+      nir_channel(&b, pos, 0),
+      nir_channel(&b, pos, 1),
+      nir_channel(&b, pos, 2),
+      nir_imm_float(&b, 1.0f),
+   };
+   nir_def *v1[4], *v2[4];
+   mat4_mul_vec4(&b, 0, v0, v1);
+   mat4_mul_vec4(&b, 64, v1, v2);
+   for (unsigned i = 0; i < 4; ++i)
+      nir_store_uvs_agx(&b, v2[i], nir_imm_intN_t(&b, i, 16));
+
+   EXPECT_FALSE(agx_nir_opt_uniform_matmul(b.shader, false));
+   ralloc_free(b.shader);
+}
+
+TEST(UniformMatmul, SkipsScalarSingleBasisChains)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "scalar-chain");
+   nir_def *t = nir_u2f32(&b, nir_channel(&b, nir_load_local_invocation_id(&b), 0));
+   nir_def *acc = t;
+   for (unsigned k = 0; k < 8; ++k)
+      acc = nir_ffma(&b, acc, load_u32_f(&b, k * 4), t);
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0x1000));
+
+   EXPECT_FALSE(agx_nir_opt_uniform_matmul(b.shader, true));
+   ralloc_free(b.shader);
+}
+
+TEST(UniformMatmul, SkipsBasisExceedingFour)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options,
+                                                  "five-basis");
+   nir_def *a = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_def *e = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0), .base = 1);
+   nir_def *v[5] = {
+      nir_channel(&b, a, 0), nir_channel(&b, a, 1),
+      nir_channel(&b, a, 2), nir_channel(&b, a, 3), e,
+   };
+   nir_def *s = nir_fmul(&b, v[0], load_u32_f(&b, 0));
+   for (unsigned i = 1; i < 5; ++i)
+      s = nir_ffma(&b, v[i], load_u32_f(&b, i * 4), s);
+   nir_def *s2 = nir_ffma(&b, s, load_u32_f(&b, 20), load_u32_f(&b, 24));
+   nir_def *s3 = nir_ffma(&b, s2, load_u32_f(&b, 28), load_u32_f(&b, 32));
+   nir_store_uvs_agx(&b, s3, nir_imm_intN_t(&b, 0, 16));
+
+   EXPECT_FALSE(agx_nir_opt_uniform_matmul(b.shader, false));
+   ralloc_free(b.shader);
+}
+
+TEST(UniformMatmul, CrossComponentSharedUexprDominates)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options,
+                                                  "cross-comp-dom");
+   nir_def *p0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_def *p1 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0), .base = 1);
+
+   nir_def *u0 = load_u32_f(&b, 0);
+   nir_def *u1 = load_u32_f(&b, 4);
+   nir_def *u2 = load_u32_f(&b, 8);
+   nir_def *u3 = load_u32_f(&b, 12);
+
+   /* Component A starts earlier, but its final sink is emitted AFTER Component B. */
+   nir_def *a0 = nir_ffma(&b, nir_channel(&b, p0, 0), u0,
+                          nir_fmul(&b, nir_channel(&b, p0, 1), u1));
+   nir_def *a1 = nir_ffma(&b, a0, u2, nir_fmul(&b, nir_channel(&b, p0, 0), u3));
+
+   /* Component B shares the exact same (u0*u2 + u3) uniform coefficient and
+    * finishes earlier in program order than Component A's sink. */
+   nir_def *b0 = nir_ffma(&b, nir_channel(&b, p1, 0), u0,
+                          nir_fmul(&b, nir_channel(&b, p1, 1), u1));
+   nir_def *b1 = nir_ffma(&b, b0, u2, nir_fmul(&b, nir_channel(&b, p1, 0), u3));
+   nir_def *b2 = nir_ffma(&b, b1, u0, nir_fmul(&b, nir_channel(&b, p1, 1), u2));
+   nir_def *b3 = nir_ffma(&b, b2, u1, nir_fmul(&b, nir_channel(&b, p1, 0), u0));
+   nir_store_uvs_agx(&b, b3, nir_imm_intN_t(&b, 0, 16));
+
+   nir_def *a2 = nir_ffma(&b, a1, u0, nir_fmul(&b, nir_channel(&b, p0, 1), u2));
+   nir_def *a3 = nir_ffma(&b, a2, u1, nir_fmul(&b, nir_channel(&b, p0, 0), u0));
+   nir_store_uvs_agx(&b, a3, nir_imm_intN_t(&b, 1, 16));
+
+   ASSERT_TRUE(agx_nir_opt_uniform_matmul(b.shader, false));
+   /* nir_validate_shader verifies strict SSA dominance of all shared uexprs. */
+   nir_validate_shader(b.shader, "cross-component dominance");
+   ralloc_free(b.shader);
+}
+
+TEST(UniformMatmul, CollapsesFourChainedMat4)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options,
+                                                  "chained-4x-mat4");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+
+   nir_def *pos = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_def *v0[4] = {
+      nir_channel(&b, pos, 0),
+      nir_channel(&b, pos, 1),
+      nir_channel(&b, pos, 2),
+      nir_imm_float(&b, 1.0f),
+   };
+   nir_def *v1[4], *v2[4], *v3[4], *v4[4];
+   mat4_mul_vec4(&b, 0, v0, v1);
+   mat4_mul_vec4(&b, 64, v1, v2);
+   mat4_mul_vec4(&b, 128, v2, v3);
+   mat4_mul_vec4(&b, 192, v3, v4);
+
+   for (unsigned i = 0; i < 4; ++i)
+      nir_store_uvs_agx(&b, v4[i], nir_imm_intN_t(&b, i, 16));
+
+   ASSERT_TRUE(agx_nir_opt_uniform_matmul(b.shader, false));
+   nir_validate_shader(b.shader, "after 4x mat4 uniform_matmul");
+   nir_opt_dce(b.shader);
+
+   unsigned preamble_sizes[3] = {0, 0, 0};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, preamble_sizes, false, false, NULL));
+   nir_validate_shader(b.shader, "after 4x mat4 preamble");
+   nir_opt_dce(b.shader);
+
+   EXPECT_LE(count_main_float_alu(b.shader), 12u);
+   EXPECT_GT(preamble_sizes[0], 0u);
+   ralloc_free(b.shader);
+}
+
+TEST(UniformMatmul, SharedIntermediateUexprDominatesAcrossComponents)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options,
+                                                  "shared-intermediate-dom");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+
+   nir_def *p0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_def *p1 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0), .base = 1);
+   nir_def *u0 = load_u32_f(&b, 0);
+   nir_def *u1 = load_u32_f(&b, 4);
+   nir_def *u2 = load_u32_f(&b, 8);
+   nir_def *u3 = load_u32_f(&b, 12);
+   nir_def *u4 = load_u32_f(&b, 16);
+
+   /* Component A starts first, finishes last; uses shared intermediate (u0*u2 + u3)
+    * scaled by u4. */
+   nir_def *a0 = nir_ffma(&b, nir_channel(&b, p0, 0), u0,
+                          nir_fmul(&b, nir_channel(&b, p0, 1), u1));
+   nir_def *a1 = nir_ffma(&b, a0, u2, nir_fmul(&b, nir_channel(&b, p0, 0), u3));
+
+   /* Component B starts later, finishes earlier; shares the exact intermediate
+    * node (u0*u2 + u3) inside a different outer uniform scale (u1). */
+   nir_def *b0 = nir_ffma(&b, nir_channel(&b, p1, 0), u0,
+                          nir_fmul(&b, nir_channel(&b, p1, 1), u1));
+   nir_def *b1 = nir_ffma(&b, b0, u2, nir_fmul(&b, nir_channel(&b, p1, 0), u3));
+   nir_def *b2 = nir_ffma(&b, b1, u1, nir_fmul(&b, nir_channel(&b, p1, 1), u4));
+   nir_def *b3 = nir_ffma(&b, b2, u0, nir_fmul(&b, nir_channel(&b, p1, 0), u2));
+   nir_store_uvs_agx(&b, b3, nir_imm_intN_t(&b, 0, 16));
+
+   nir_def *a2 = nir_ffma(&b, a1, u4, nir_fmul(&b, nir_channel(&b, p0, 1), u2));
+   nir_def *a3 = nir_ffma(&b, a2, u1, nir_fmul(&b, nir_channel(&b, p0, 0), u0));
+   nir_store_uvs_agx(&b, a3, nir_imm_intN_t(&b, 1, 16));
+
+   ASSERT_TRUE(agx_nir_opt_uniform_matmul(b.shader, false));
+   nir_validate_shader(b.shader, "shared intermediate uexpr dominance");
+   ralloc_free(b.shader);
+}
+
+TEST(UniformMatmul, PrivateMultiuseLeafPreservedAcrossChainedMat4)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options,
+                                                  "private-leaf-mat4");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = VARYING_BIT_POS;
+
+   nir_def *local = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0), .base = 0);
+   nir_def *chunk = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0), .base = 1);
+   nir_def *scale = load_u32_f(&b, 256);
+
+   /* Each axis sums two single-use divergent scalars (local*scale + chunk*16 + off).
+    * Keeping pos[0..2] as opaque basis leaves prevents 6-basis expansion and lets
+    * M2 * M1 * pos collapse cleanly to 12 matrix FMAs plus the 6 leaf ops. */
+   nir_def *v0[4];
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *off = load_u32_f(&b, 260 + 4 * i);
+      nir_def *li = nir_f2f32(&b, nir_channel(&b, local, i));
+      nir_def *ci = nir_f2f32(&b, nir_channel(&b, chunk, i));
+      /* Make scalar single-use values matching scalarized vertex unpack. */
+      nir_def *ls = nir_u2f32(&b, nir_f2u32(&b, li));
+      nir_def *cs = nir_u2f32(&b, nir_f2u32(&b, ci));
+      v0[i] = nir_ffma(&b, cs, nir_imm_float(&b, 16.0f),
+                       nir_ffma(&b, ls, scale, off));
+   }
+   v0[3] = nir_imm_float(&b, 1.0f);
+
+   nir_def *v1[4], *v2[4];
+   mat4_mul_vec4(&b, 0, v0, v1);
+   mat4_mul_vec4(&b, 64, v1, v2);
+   for (unsigned i = 0; i < 4; ++i)
+      nir_store_uvs_agx(&b, v2[i], nir_imm_intN_t(&b, i, 16));
+
+   ASSERT_TRUE(agx_nir_opt_uniform_matmul(b.shader, false));
+   nir_validate_shader(b.shader, "after private-leaf mat4");
+   nir_opt_dce(b.shader);
+
+   unsigned preamble_sizes[3] = {0, 0, 0};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, preamble_sizes, false, false, NULL));
+   nir_validate_shader(b.shader, "after private-leaf preamble");
+   nir_opt_dce(b.shader);
+
+   /* 6 ops for pos[0..2] + <= 12 ops for collapsed (M2 * M1) * pos. */
+   EXPECT_LE(count_main_float_alu(b.shader), 18u);
+   ralloc_free(b.shader);
+}

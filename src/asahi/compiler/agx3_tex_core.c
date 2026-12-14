@@ -120,8 +120,8 @@ fetch_ok(enum agx_isa_encoding enc, const struct agx3_tex_fetch_desc *d)
       return false;
 
    /* Sparse reads use AGX3b ep4 or the 22-byte AGX3c ep3 form.
-    * No sparse multisample form is qualified. */
-   if (d->sparse && d->multisample)
+    * Sparse multisample is admitted on AGX3b; AGX3c stays fail-closed. */
+   if (d->sparse && d->multisample && enc != AGX_ISA_ENCODING_AGX3B)
       return false;
 
    const unsigned slots = enc == AGX_ISA_ENCODING_AGX3C ? 8 : 6;

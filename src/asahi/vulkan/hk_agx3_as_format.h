@@ -17,9 +17,10 @@
  *    one record; every child has a 64-byte record slot; images are aligned
  *    to 16 KiB (hk_acceleration_structure.c, libagx/gen1_as.h,
  *    compiler/agx3_rt_gen1_*).
- *  - M5: G17G and G17S. bvh/agx3_*.comp encode one node per 8-lane
- *    workgroup, batched through a dense job map, with 48-byte bounding-box
- *    records; images are aligned to 1 KiB (hk_m5_acceleration_structure.c).
+ *  - M5: G17G, G17S, G17C, G17D, and G18G. bvh/agx3_*.comp encode one node
+ *    per 8-lane workgroup, batched through a dense job map, with 48-byte
+ *    bounding-box records; images are aligned to 1 KiB
+ *    (hk_m5_acceleration_structure.c).
  */
 enum hk_agx3_as_format {
    HK_AGX3_AS_FORMAT_GEN1,
@@ -29,7 +30,9 @@ enum hk_agx3_as_format {
 static inline enum hk_agx3_as_format
 hk_agx3_as_format_for_chip(enum agx_chip chip)
 {
-   return agx_chip_g17_m5(chip) ? HK_AGX3_AS_FORMAT_M5 : HK_AGX3_AS_FORMAT_GEN1;
+   return (agx_chip_g17_m5(chip) || chip == AGX_CHIP_G18G)
+             ? HK_AGX3_AS_FORMAT_M5
+             : HK_AGX3_AS_FORMAT_GEN1;
 }
 
 /* Whether GEN1 triangle leaves put their records before their quantized

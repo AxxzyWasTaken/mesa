@@ -1,9 +1,8 @@
 name: overlay-build
 run-name: overlay ${{ inputs.ref }} fc${{ inputs.fedora }} ${{ inputs.label }}
 
-# Build-only Mesa overlay on the Namespace arm64 runners, so lanes stop
-# building Mesa on the shared buildbox. Dispatch it on aurora-wip and name
-# the commit to build in `ref` (any branch, tag or SHA in this repository).
+# Build-only Mesa overlay on GitHub-hosted Arm64. Dispatch on aurora-wip
+# and name the commit to build in `ref` (any branch, tag or SHA here).
 # The artifact is a DESTDIR tarball of the Gallium + Vulkan drivers for
 # Fedora 44 or 45 aarch64 plus build-info.txt and SHA256SUMS. Nothing is
 # published. Wrapper: work/swarm/tools/cloud-build.sh mesa <ref> mesa.
@@ -37,7 +36,7 @@ permissions:
 
 jobs:
   mesa:
-    runs-on: namespace-profile-linux-arm64-8x16
+    runs-on: ubuntu-24.04-arm
     # fc44 reuses the asahi.yml CI image (build deps preinstalled).
     container: ${{ inputs.fedora == '45' && 'registry.fedoraproject.org/fedora:45' || 'ghcr.io/aurora-silicon/mesa-ci:fedora44' }}
     timeout-minutes: 90
@@ -113,7 +112,7 @@ jobs:
             [[ -f "stage/usr/share/vulkan/icd.d/$icd" ]] || icd=asahi_icd.aarch64.json
             echo "repo=$GITHUB_REPOSITORY"; echo "sha=$sha"; echo "drivers=$drv"
             echo "fedora=$REL"; echo "llvm=$(llvm-config --version 2>/dev/null || true)"; echo "extra=$EXTRA"
-            echo "label=$LABEL"; echo "runner=namespace-profile-linux-arm64-8x16 ($(nproc) CPUs)"
+            echo "label=$LABEL"; echo "runner=ubuntu-24.04-arm ($(nproc) CPUs)"
             echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "use: tar -C <dir> -xf $name.tar.zst; LD_LIBRARY_PATH=<dir>/usr/lib64 LIBGL_DRIVERS_PATH=<dir>/usr/lib64/dri VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/$icd"
           } > "$D/build-info.txt"

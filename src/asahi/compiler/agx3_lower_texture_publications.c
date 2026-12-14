@@ -22,6 +22,17 @@ same_register_value(agx_index a, agx_index b)
           a.abs == b.abs && a.neg == b.neg;
 }
 
+/* A plain 2D sample reads the first four halves of either XY or XY+ref.
+ * Keep the full reservation until the last user. The resource lowerer
+ * tracks each read's own width through completion. A comparison (or a 3D
+ * sample) still needs an exact match on the third component.
+ */
+static bool
+publication_covers(agx_index available, agx_index required)
+{
+   return agx_is_null(required) || same_register_value(available, required);
+}
+
 static bool
 overlaps_register(agx_index a, agx_index b)
 {
@@ -101,14 +112,18 @@ m5_preserves_staging(const agx_instr *I)
 /* The M5 packer can retain an ordinary XY publication without allocating a
  * separate publication slot or extending any GPR live range. Only match
  * samples that stage just XY, or XY and the same packed explicit level.
+ * A comparison also publishes XY at the same base, with its reference
+ * at base + 4. It can supply XY but must always stage its own reference.
  * Immediate LOD and offsets are encoded in SMP itself. */
 static bool
-m5_xy_sample(const agx_instr *I)
+m5_xy_sample(const agx_instr *I, bool producer, bool allow_packed_level)
 {
    const bool split = I->agx3_split_coords;
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_2D &&
           I->nr_srcs == (split ? 8 : 6) && !agx_texture_resource(I) &&
-          !I->agx3_tex_coords_staged && !I->shadow && !I->sparse &&
+          !I->agx3_tex_coords_staged && !I->sparse &&
+          (!I->shadow || (producer && I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+                          !I->offset && I->gather == AGX_GATHER_NONE)) &&
           !I->query_lod && (!I->offset || I->offset_xyz) &&
           I->src[0].type == AGX_INDEX_REGISTER &&
           I->src[0].size == AGX_SIZE_32 &&
@@ -119,14 +134,16 @@ m5_xy_sample(const agx_instr *I)
           (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
            (I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
             (I->src[1].type == AGX_INDEX_IMMEDIATE ||
-             (I->memory_is_packed && I->src[1].type == AGX_INDEX_REGISTER))));
+             (allow_packed_level && I->memory_is_packed &&
+              I->src[1].type == AGX_INDEX_REGISTER))));
 }
 
 static bool
 m5_plain_fetch(const agx_instr *I)
 {
    const bool split = I->agx3_split_coords;
-   if (I->op != AGX_OPCODE_TEXTURE_LOAD || I->dim != AGX_DIM_2D ||
+   if ((I->op != AGX_OPCODE_TEXTURE_LOAD &&
+        I->op != AGX_OPCODE_IMAGE_LOAD) || I->dim != AGX_DIM_2D ||
        I->nr_srcs != (split ? 8 : 6) || I->nr_dests != 1 ||
        I->agx3_tex_coords_staged || I->offset || I->shadow || I->sparse ||
        I->query_lod || I->gather != AGX_GATHER_NONE ||
@@ -159,7 +176,7 @@ m5_plain_fetch(const agx_instr *I)
 
 const agx_instr *
 agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
-                      bool allow_samples)
+                      bool allow_samples, bool same_op_only)
 {
    if (!m5_plain_fetch(fetch))
       return NULL;
@@ -179,10 +196,11 @@ agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
          return NULL;
 
       I = list_entry(I->link.next, agx_instr, link);
-      if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
+      if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+          I->op == AGX_OPCODE_IMAGE_LOAD) {
          if (!m5_plain_fetch(I))
             return NULL;
-         if (I->src[1].value == fetch->src[1].value &&
+         if ((!same_op_only || I->op == fetch->op) &&
              same_register_value(agx3_tex_coord(I, 0), x) &&
              same_register_value(agx3_tex_coord(I, 1), y))
             return I;
@@ -193,7 +211,7 @@ agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
          continue;
       }
       if (allow_samples && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if (m5_xy_sample(I) && ++intervening_tex < 4)
+         if (m5_xy_sample(I, false, true) && ++intervening_tex < 4)
             continue;
          return NULL;
       }
@@ -204,9 +222,9 @@ agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
 
 const agx_instr *
 agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
-                       bool allow_interleaved)
+                       bool allow_interleaved, bool allow_packed_level)
 {
-   if (!m5_xy_sample(sample))
+   if (!m5_xy_sample(sample, true, allow_packed_level))
       return NULL;
 
    const agx_index x = agx3_tex_coord(sample, 0);
@@ -230,7 +248,7 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
 
       I = list_entry(I->link.next, agx_instr, link);
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if (!m5_xy_sample(I))
+         if (!m5_xy_sample(I, false, allow_packed_level))
             return NULL;
          if (I->lod_mode == sample->lod_mode && I->offset == sample->offset &&
              I->offset_xyz == sample->offset_xyz &&
@@ -245,7 +263,9 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
             continue;
          return NULL;
       }
-      if (allow_interleaved && I->op == AGX_OPCODE_TEXTURE_LOAD) {
+      if (allow_interleaved &&
+          (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD)) {
          if (m5_plain_fetch(I) && ++intervening_tex < 4)
             continue;
          return NULL;
@@ -339,11 +359,13 @@ agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
              * non-matching gradient sample overwrites the cached bank. */
             return NULL;
          }
-         if (allow_interleaved && m5_xy_sample(I) && ++intervening_tex < 4)
+         if (allow_interleaved && m5_xy_sample(I, false, true) && ++intervening_tex < 4)
             continue;
          return NULL;
       }
-      if (allow_interleaved && I->op == AGX_OPCODE_TEXTURE_LOAD) {
+      if (allow_interleaved &&
+          (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD)) {
          if (m5_plain_fetch(I) && ++intervening_tex < 4)
             continue;
          return NULL;
@@ -408,7 +430,7 @@ agx3_lower_texture_publications(agx_context *ctx)
             unsigned match = count;
             for (unsigned j = 0; j < count; ++j) {
                if (same_register_value(available[j].coordinates, I->src[0]) &&
-                   same_register_value(available[j].reference, reference)) {
+                   publication_covers(available[j].reference, reference)) {
                   match = j;
                   break;
                }
@@ -579,13 +601,17 @@ split_coords_candidate(const agx_instr *I)
        I->src[0].abs || I->src[0].neg || I->src[0].size != AGX_SIZE_32)
       return false;
 
-   if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
-      return I->dim == AGX_DIM_2D && agx_channels(I->src[0]) == 2;
+   if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+      return (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+              I->dim == AGX_DIM_3D) &&
+             agx_channels(I->src[0]) == (I->dim == AGX_DIM_2D ? 2 : 3);
+   }
 
-   return I->op == AGX_OPCODE_TEXTURE_LOAD && !I->offset && !I->shadow &&
-          I->gather == AGX_GATHER_NONE &&
+   return (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD) &&
+          !I->offset && !I->shadow && I->gather == AGX_GATHER_NONE &&
           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_MS ||
-           I->dim == AGX_DIM_2D_ARRAY) &&
+           I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_3D) &&
           agx_channels(I->src[0]) == (I->dim == AGX_DIM_2D ? 2 : 3) &&
           agx_is_null(I->src[5]);
 }
@@ -676,7 +702,8 @@ agx3_split_texture_coordinates(agx_context *ctx)
        * sample does not: filter taps pair each coordinate with several
        * others (a PCF footprint reads x0 with y0 and y1, x1 with both), so a
        * pair hint per tap only constrains where the coordinates may live. */
-      if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
+      if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+          I->op == AGX_OPCODE_IMAGE_LOAD) {
          if (!ctx->collect_split_hints.data)
             util_dynarray_init(&ctx->collect_split_hints, ctx);
          agx_instr *hint = agx_alloc_instr(&b, AGX_OPCODE_COLLECT, 1, n);
@@ -829,7 +856,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
             for (unsigned j = 0; j < count; ++j) {
                if (same_register_value(available[j].x, x) &&
                    same_register_value(available[j].y, y) &&
-                   same_register_value(available[j].reference, reference)) {
+                   publication_covers(available[j].reference, reference)) {
                   match = j;
                   break;
                }

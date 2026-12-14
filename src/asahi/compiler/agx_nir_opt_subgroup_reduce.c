@@ -420,7 +420,7 @@ is_step_shared_barrier(const nir_intrinsic_instr *intr)
 }
 
 static bool
-parse_shared_atomic_range(const nir_shader *shader, const struct tid_info *t,
+parse_shared_atomic_range(const struct tid_info *t,
                           const nir_intrinsic_instr *intr,
                           uint32_t *lo_out, uint32_t *hi_out)
 {
@@ -440,7 +440,10 @@ parse_shared_atomic_range(const nir_shader *shader, const struct tid_info *t,
    if (!parse_tid_linear(t, nir_get_scalar(intr->src[0].ssa, 0), 8, &scale, &c))
       return false;
 
-   uint64_t unit_bytes = shader->info.shared_element_index_agx ? (bit_size / 8) : 1;
+   /* agx_nir_lower_shared_element_index() only converts load_shared and
+    * store_shared to element indices; shared_atomic and shared_atomic_swap
+    * remain byte-addressed even when shared_element_index_agx is set. */
+   const uint64_t unit_bytes = 1;
    uint64_t byte_off = (uint64_t)base + c * unit_bytes;
    uint64_t stride_bytes = scale * unit_bytes;
    uint64_t access_bytes = bit_size / 8;
@@ -1233,7 +1236,7 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
          bool parsed = false;
          uint32_t lo_b = 0, hi_b = UINT32_MAX;
          if (is_atomic) {
-            parsed = parse_shared_atomic_range(shader, t, intr, &lo_b, &hi_b);
+            parsed = parse_shared_atomic_range(t, intr, &lo_b, &hi_b);
          } else {
             parsed = parse_shared_access(shader, t, intr, &addr);
             if (parsed) {

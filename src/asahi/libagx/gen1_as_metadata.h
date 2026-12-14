@@ -10,6 +10,14 @@
 #define LIBAGX_GEN1_AS_METADATA_SLOTS 2048u
 #define LIBAGX_GEN1_AS_METADATA_STRIDE 64u
 
+/* A position-fetch vertex table: a {magic, geometry count, vertices offset,
+ * primitive count} header, the geometries' first primitives, then 36 bytes of
+ * positions per primitive from the 16-aligned vertices offset. A structure's
+ * entry in the vertex directory is {table address low, high, geometry count,
+ * primitive count}.
+ */
+#define LIBAGX_GEN1_VERTEX_TABLE_MAGIC 0x534f5056u
+
 /* Driver-owned sidecar, never stored in undocumented native header fields.
  * Each construction/copy publishes its entry on the GPU. Object creation
  * assigns the ID only; CPU recording never changes live build metadata.

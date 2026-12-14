@@ -361,10 +361,21 @@ DRM_DRIVER_DESCRIPTOR(asahi, asahi_driconf, ARRAY_SIZE(asahi_driconf))
  * MESA_LOADER_DRIVER_OVERRIDE and dri_driver settings that name it.
  */
 DRM_DRIVER_DESCRIPTOR_ALIAS(asahi, aurora, asahi_driconf, ARRAY_SIZE(asahi_driconf))
+/* drm/aurora's name (AGX_DRM_DRIVER_NAME_AURORA), which is no identifier. */
+const struct drm_driver_descriptor aurora_agx_driver_descriptor = {
+   .driver_name = "aurora-agx",
+   .driconf = asahi_driconf,
+   .driconf_count = ARRAY_SIZE(asahi_driconf),
+   .create_screen = pipe_asahi_create_screen,
+};
 
 #else
 DRM_DRIVER_DESCRIPTOR_STUB(asahi)
 DRM_DRIVER_DESCRIPTOR_STUB(aurora)
+const struct drm_driver_descriptor aurora_agx_driver_descriptor = {
+   .driver_name = "aurora-agx",
+   .create_screen = pipe_asahi_create_screen,
+};
 #endif
 
 #ifdef GALLIUM_ETNAVIV

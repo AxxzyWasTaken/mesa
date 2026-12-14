@@ -7,6 +7,7 @@
 #include "compiler/nir/nir_range_analysis.h"
 #include "util/bitset.h"
 #include "util/hash_table.h"
+#include "util/set.h"
 #include "util/u_math.h"
 #include "util/u_dynarray.h"
 #include "asahi/lib/agx_abi.h"
@@ -684,12 +685,36 @@ struct dom_ubo_ctx {
    nir_function_impl *main_impl;
    nir_def *pre_def[DOM_UBO_PREAMBLE_SLOTS];
    uint8_t pre_comp[DOM_UBO_PREAMBLE_SLOTS];
+   bool pre_occupied[DOM_UBO_PREAMBLE_SLOTS];
    bool pre_ambiguous[DOM_UBO_PREAMBLE_SLOTS];
+   uint16_t pre_span_start[DOM_UBO_PREAMBLE_SLOTS];
+   uint16_t pre_span_end[DOM_UBO_PREAMBLE_SLOTS];
    struct dom_ubo_fact facts[DOM_UBO_MAX_FACTS];
    unsigned num_facts;
    bool soft_fault;
    bool progress;
 };
+
+static void
+dom_ubo_mark_ambiguous(struct dom_ubo_ctx *ctx, unsigned lo, unsigned hi)
+{
+   unsigned cur_lo = lo;
+   unsigned cur_hi = MIN2(hi, DOM_UBO_PREAMBLE_SLOTS);
+   for (unsigned i = lo; i < cur_hi; i++) {
+      if (ctx->pre_occupied[i]) {
+         cur_lo = MIN2(cur_lo, (unsigned)ctx->pre_span_start[i]);
+         cur_hi = MAX2(cur_hi, (unsigned)ctx->pre_span_end[i]);
+      }
+   }
+   cur_hi = MIN2(cur_hi, DOM_UBO_PREAMBLE_SLOTS);
+   for (unsigned i = cur_lo; i < cur_hi; i++) {
+      ctx->pre_ambiguous[i] = true;
+      ctx->pre_occupied[i] = true;
+      ctx->pre_def[i] = NULL;
+      ctx->pre_span_start[i] = cur_lo;
+      ctx->pre_span_end[i] = cur_hi;
+   }
+}
 
 static bool
 dom_ubo_in_main(const struct dom_ubo_ctx *ctx, const nir_def *def)
@@ -719,13 +744,21 @@ dom_ubo_chase_scalar(nir_scalar s, const struct dom_ubo_ctx *ctx)
       if (intr->intrinsic == nir_intrinsic_load_preamble &&
           nir_intrinsic_preamble_class(intr) == nir_preamble_class_general) {
          unsigned base = nir_intrinsic_base(intr);
-         unsigned stride = MAX2(s.def->bit_size, 16u) / 16u;
+         unsigned stride = MAX2(1u, DIV_ROUND_UP(s.def->bit_size, 16u));
          unsigned slot = base + s.comp * stride;
-         if (slot < DOM_UBO_PREAMBLE_SLOTS && !ctx->pre_ambiguous[slot] &&
-             ctx->pre_def[slot] &&
+         if (slot + stride <= DOM_UBO_PREAMBLE_SLOTS && ctx->pre_def[slot] &&
              ctx->pre_def[slot]->bit_size == s.def->bit_size) {
-            s = nir_scalar_chase_movs(
-               nir_get_scalar(ctx->pre_def[slot], ctx->pre_comp[slot]));
+            bool clean = true;
+            for (unsigned h = slot; h < slot + stride; h++) {
+               if (ctx->pre_ambiguous[h]) {
+                  clean = false;
+                  break;
+               }
+            }
+            if (clean) {
+               s = nir_scalar_chase_movs(
+                  nir_get_scalar(ctx->pre_def[slot], ctx->pre_comp[slot]));
+            }
          }
       }
    }
@@ -988,10 +1021,14 @@ dom_ubo_zero_page_load_fact(nir_intrinsic_instr *load,
       return false;
 
    int32_t byte_off = (int16_t)(base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
-   uint64_t idx = nir_src_as_uint(load->src[1]);
+   int64_t idx = nir_intrinsic_sign_extend(load)
+                    ? nir_src_as_int(load->src[1])
+                    : (int64_t)nir_src_as_uint(load->src[1]);
+   if (idx < 0 || (uint64_t)idx >= AGX_ZERO_PAGE_SIZE)
+      return false;
    uint64_t scaled = (base & AGX_NIR_MEMORY_INDEX_BYTES)
-                        ? idx
-                        : (idx * 4ull << (base & 3u));
+                        ? (uint64_t)idx
+                        : ((uint64_t)idx * 4ull << (base & 3u));
    int64_t start = (int64_t)scaled + byte_off;
    if (start < 0 ||
        (uint64_t)start + (uint64_t)load->def.num_components * 4ull >
@@ -1338,36 +1375,71 @@ dom_ubo_collect_cond_facts(nir_scalar cond, bool want_true,
    }
 }
 
-static void
+static bool
 dom_ubo_clear_speculate_on_users(nir_def *cmp_def)
 {
-   nir_foreach_use(u1, cmp_def) {
-      nir_instr *i1 = nir_src_use_instr(u1);
-      if (i1->type != nir_instr_type_alu)
-         continue;
-      nir_alu_instr *sel = nir_instr_as_alu(i1);
-      if (sel->op != nir_op_bcsel)
-         continue;
-      nir_foreach_use(u2, &sel->def) {
-         nir_instr *i2 = nir_src_use_instr(u2);
-         if (i2->type != nir_instr_type_alu)
-            continue;
-         nir_alu_instr *pack = nir_instr_as_alu(i2);
-         if (pack->op != nir_op_pack_64_2x32_split)
-            continue;
-         nir_foreach_use(u3, &pack->def) {
-            nir_instr *i3 = nir_src_use_instr(u3);
-            if (i3->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *load = nir_instr_as_intrinsic(i3);
-            if (load->intrinsic == nir_intrinsic_load_constant_agx &&
-                u3 == &load->src[0]) {
-               nir_intrinsic_set_access(
-                  load, nir_intrinsic_access(load) & ~ACCESS_CAN_SPECULATE);
-            }
+   struct set *visited = _mesa_pointer_set_create(NULL);
+   if (!visited)
+      return false;
+
+   struct util_dynarray stack = UTIL_DYNARRAY_INIT;
+   struct util_dynarray intrs = UTIL_DYNARRAY_INIT;
+   bool complete = true;
+
+   if (!_mesa_set_add(visited, cmp_def)) {
+      complete = false;
+      goto out;
+   }
+   util_dynarray_append(&stack, cmp_def);
+
+   while (util_dynarray_num_elements(&stack, nir_def *) > 0) {
+      nir_def *cur = util_dynarray_pop(&stack, nir_def *);
+      nir_foreach_use_including_if(u, cur) {
+         /* If the comparison (or a derived value) feeds a nir_if condition on
+          * a non-soft-fault target, folding it could remove a branch guard
+          * around speculatable loads inside the branch; fail closed. */
+         if (nir_src_is_if(u)) {
+            complete = false;
+            goto out;
          }
+
+         nir_instr *instr = nir_src_use_instr(u);
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_has_access(intr))
+               util_dynarray_append(&intrs, intr);
+            continue;
+         }
+
+         nir_def *next = NULL;
+         if (instr->type == nir_instr_type_alu)
+            next = &nir_instr_as_alu(instr)->def;
+         else if (instr->type == nir_instr_type_phi)
+            next = &nir_instr_as_phi(instr)->def;
+         else
+            continue;
+
+         bool found = false;
+         if (!_mesa_set_search_or_add(visited, next, &found)) {
+            complete = false;
+            goto out;
+         }
+         if (!found)
+            util_dynarray_append(&stack, next);
       }
    }
+
+   util_dynarray_foreach(&intrs, nir_intrinsic_instr *, p) {
+      nir_intrinsic_instr *intr = *p;
+      nir_intrinsic_set_access(
+         intr, nir_intrinsic_access(intr) & ~ACCESS_CAN_SPECULATE);
+   }
+
+out:
+   util_dynarray_fini(&intrs);
+   util_dynarray_fini(&stack);
+   _mesa_set_destroy(visited, NULL);
+   return complete;
 }
 
 static void
@@ -1401,8 +1473,8 @@ dom_ubo_walk_cf_list(struct exec_list *cf_list, struct dom_ubo_ctx *ctx)
                continue;
             }
 
-            if (!ctx->soft_fault)
-               dom_ubo_clear_speculate_on_users(&alu->def);
+            if (!ctx->soft_fault && !dom_ubo_clear_speculate_on_users(&alu->def))
+               continue;
             nir_builder b = nir_builder_at(nir_before_instr(instr));
             nir_def_replace(&alu->def, nir_imm_bool(&b, fold_val));
             ctx->progress = true;
@@ -1482,46 +1554,45 @@ agx_nir_subsume_dom_ubo_bounds(nir_shader *s, bool soft_fault)
                continue;
 
             unsigned base = nir_intrinsic_base(intr);
+            if (base >= DOM_UBO_PREAMBLE_SLOTS)
+               continue;
             nir_def *val = intr->src[0].ssa;
-            unsigned halves =
-               MAX2(val->bit_size, 16u) * val->num_components / 16u;
+            unsigned stride = MAX2(1u, DIV_ROUND_UP(val->bit_size, 16u));
+            unsigned halves = stride * val->num_components;
             unsigned end = MIN2(base + halves, DOM_UBO_PREAMBLE_SLOTS);
+            bool supported =
+               (val->bit_size == 32) ||
+               ((val->bit_size == 1 || val->bit_size == 16 ||
+                 val->bit_size == 64) &&
+                val->num_components == 1);
 
-            if (!top_level) {
-               for (unsigned i = base; i < end; i++) {
-                  ctx.pre_ambiguous[i] = true;
-                  ctx.pre_def[i] = NULL;
-               }
+            if (!top_level || !supported) {
+               dom_ubo_mark_ambiguous(&ctx, base, end);
                continue;
             }
 
             bool overlap = false;
             for (unsigned i = base; i < end; i++) {
-               if (ctx.pre_ambiguous[i] || ctx.pre_def[i])
+               if (ctx.pre_ambiguous[i] || ctx.pre_occupied[i])
                   overlap = true;
             }
             if (overlap) {
-               for (unsigned i = base; i < end; i++) {
-                  ctx.pre_ambiguous[i] = true;
-                  ctx.pre_def[i] = NULL;
-               }
+               dom_ubo_mark_ambiguous(&ctx, base, end);
                continue;
             }
 
-            if (val->bit_size == 32) {
-               for (unsigned c = 0; c < val->num_components; c++) {
-                  unsigned slot = base + c * 2;
-                  if (slot < DOM_UBO_PREAMBLE_SLOTS) {
-                     ctx.pre_def[slot] = val;
-                     ctx.pre_comp[slot] = c;
+            for (unsigned c = 0; c < val->num_components; c++) {
+               unsigned slot = base + c * stride;
+               if (slot + stride <= DOM_UBO_PREAMBLE_SLOTS) {
+                  ctx.pre_def[slot] = val;
+                  ctx.pre_comp[slot] = c;
+                  for (unsigned h = slot; h < slot + stride; h++) {
+                     ctx.pre_occupied[h] = true;
+                     ctx.pre_span_start[h] = slot;
+                     ctx.pre_span_end[h] = slot + stride;
                   }
-               }
-            } else if ((val->bit_size == 1 || val->bit_size == 16 ||
-                        val->bit_size == 64) &&
-                       val->num_components == 1) {
-               if (base < DOM_UBO_PREAMBLE_SLOTS) {
-                  ctx.pre_def[base] = val;
-                  ctx.pre_comp[base] = 0;
+               } else if (slot < DOM_UBO_PREAMBLE_SLOTS) {
+                  dom_ubo_mark_ambiguous(&ctx, slot, DOM_UBO_PREAMBLE_SLOTS);
                }
             }
          }

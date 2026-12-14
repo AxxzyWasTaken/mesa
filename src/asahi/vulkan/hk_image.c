@@ -27,6 +27,7 @@
 #include "hk_queue.h"
 #include "hk_device_memory.h"
 #include "util/u_atomic.h"
+#include "util/u_call_once.h"
 #include "hk_entrypoints.h"
 #include "hk_g17p_meta_copy_core.h"
 #include "hk_image_layout_core.h"
@@ -366,9 +367,9 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
 }
 
 static VkFormatFeatureFlags2
-vk_image_usage_to_format_features(VkImageUsageFlagBits usage_flag)
+vk_image_usage_to_format_features(VkImageUsageFlagBits2KHR usage_flag)
 {
-   assert(util_bitcount(usage_flag) == 1);
+   assert(util_bitcount64(usage_flag) == 1);
    switch (usage_flag) {
    case VK_IMAGE_USAGE_TRANSFER_SRC_BIT:
       return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
@@ -622,6 +623,16 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    if (agx_chip_native_agx3(dev->chip))
       return false;
 
+   /* Chips with agx_chip_m5_layer_operand() (G17C) keep layered storage views
+    * as native 2D-array Gen10 PBE descriptors, whose mip-chain encoding
+    * (agx_pbe_agx3_core.c) supports compressed levels alongside uncompressed
+    * small mip tails. Qualify B10G11R11_UFLOAT_PACK32 first; chips without a
+    * layer operand (G17G/G17S/G17D) lower layered storage to single-level
+    * compressed 3D PBE descriptors and keep mipLevels == 1. */
+   const bool native_layered_mips =
+      agx_chip_m5_layer_operand(dev->chip) &&
+      info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+
    if (!hk_chip_supports_compressed_storage_pbe(dev->chip) || plane ||
        !chain_ok ||
        (info->flags & ~allowed_flags) ||
@@ -634,7 +645,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
          info->arrayLayers % 6)) ||
        (info->arrayLayers > 1 &&
         (!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_LAYERED) ||
-         info->mipLevels != 1 ||
+         (info->mipLevels != 1 && !native_layered_mips) ||
          info->arrayLayers > HK_M5_STORE_MAX_SLICES)) ||
        info->samples != VK_SAMPLE_COUNT_1_BIT ||
        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
@@ -649,9 +660,10 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
       return false;
 
    /* Layered storage views on G17G/G17S pack as single-level compressed 3D
-    * PBE descriptors (agx_pbe_agx3_core.c). Keep layered compressed storage
-    * to 1-8 byte texels whose layer size is at least one GPU page so the 2D
-    * array and single-level 3D layouts agree (page_aligned_layers = true). */
+    * PBE descriptors (agx_pbe_agx3_core.c), while G17C keeps native 2D-array
+    * PBE descriptors. Keep layered compressed storage to 1-8 byte texels whose
+    * base layer size is at least one GPU page so layers stay page-aligned
+    * (page_aligned_layers = true). */
    if (info->arrayLayers > 1) {
       const enum pipe_format p_format = hk_format_to_pipe_format(info->format);
       const unsigned blocksize_B =
@@ -917,6 +929,10 @@ hk_GetPhysicalDeviceImageFormatProperties2(
 {
    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
 
+   const VkImageUsageFlags2KHR all_usage =
+      vk_image_format_info_2_usage(pImageFormatInfo) |
+      vk_image_format_info_2_stencil_usage(pImageFormatInfo);
+
    const VkPhysicalDeviceExternalImageFormatInfo *external_info =
       vk_find_struct_const(pImageFormatInfo->pNext,
                            PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
@@ -997,7 +1013,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    if (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
                                   VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
-       (pImageFormatInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+       (all_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (features == 0)
@@ -1162,12 +1178,28 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       sampleCounts &= attachmentSampleCounts;
    }
 
-   /* Residency sample counts must agree with the feature bits. In
-    * particular, exposing ordinary 2x/4x attachments does not enable sparse
-    * multisampling. The sparse format query delegates to this query too.
+   /* Residency sample counts must agree with the feature bits. The sparse
+    * format query delegates to this query too.
     */
-   if (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)
-      sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+   if (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
+      const struct vk_features *supported = &pdev->vk.supported_features;
+      VkSampleCountFlags sparse_samples = VK_SAMPLE_COUNT_1_BIT;
+      if (pImageFormatInfo->type == VK_IMAGE_TYPE_2D) {
+         if (supported->sparseResidency2Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_2_BIT;
+         if (supported->sparseResidency4Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_4_BIT;
+         if (supported->sparseResidency8Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_8_BIT;
+         if (supported->sparseResidency16Samples)
+            sparse_samples |= VK_SAMPLE_COUNT_16_BIT;
+      }
+      if ((pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          !(pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) &&
+          pdev->vk.properties.storageImageSampleCounts)
+         sparse_samples &= pdev->vk.properties.storageImageSampleCounts;
+      sampleCounts &= sparse_samples;
+   }
 
    /* From the Vulkan 1.2.199 spec:
     *
@@ -1180,8 +1212,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
     * different usage than the image so we can't always filter on usage.
     * There is one exception to this below for storage.
     */
-   const VkImageUsageFlags image_usage = pImageFormatInfo->usage;
-   VkImageUsageFlags view_usage = image_usage;
+   VkImageUsageFlags2KHR view_usage = all_usage;
    if (pImageFormatInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
       view_usage = 0;
 
@@ -1192,9 +1223,9 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       }
    }
 
-   u_foreach_bit(b, view_usage) {
+   u_foreach_bit64(b, view_usage) {
       VkFormatFeatureFlags2 usage_features =
-         vk_image_usage_to_format_features(1 << b);
+         vk_image_usage_to_format_features(1ull << b);
       if (usage_features && !(features & usage_features))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -1395,10 +1426,19 @@ hk_fill_sparse_image_fmt_props(enum pipe_format format, unsigned samples,
       1,
    };
 
+   /* For 2x MSAA, 8/32/128-bit formats produce a 2:1 (wider-than-tall) tile
+    * while Vulkan's standard 2x MSAA block shapes are 1:2 (taller-than-wide);
+    * 16/64-bit 2x MSAA and all 4x MSAA formats match the standard table.
+    */
+   const bool nonstandard =
+      sliced_3d || (samples == 2 && ail_size.width_el != ail_size.height_el);
+
    return (VkSparseImageFormatProperties){
       .aspectMask = aspects,
       .flags = VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT |
-               (sliced_3d ? VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT : 0),
+               (nonstandard
+                   ? VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT
+                   : 0),
       .imageGranularity = granularity,
    };
 }
@@ -1456,11 +1496,33 @@ hk_GetPhysicalDeviceSparseImageFormatProperties2(
    }
 }
 
+static util_once_flag hk_3d_rt_compress_once = UTIL_ONCE_FLAG_INIT;
+static bool hk_3d_rt_compress_flag = true;
+
+static void
+hk_3d_rt_compress_init(void)
+{
+   hk_3d_rt_compress_flag =
+      hk_3d_rt_compress_parse_opt(getenv("HK_3D_RT_COMPRESS"));
+}
+
+static bool
+hk_3d_rt_compress_enabled(void)
+{
+   util_call_once(&hk_3d_rt_compress_once, hk_3d_rt_compress_init);
+   return hk_3d_rt_compress_flag;
+}
+
 static bool
 hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
+   if (info && info->imageType == VK_IMAGE_TYPE_3D &&
+       (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+       !hk_3d_rt_compress_enabled())
+      return false;
+
    /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
     * zero from its zeroed memory. M5's zeroed compression metadata already
     * decodes as zero (hk_chip_zeroed_compression_reads_zero()); AGX2 and
@@ -2092,6 +2154,16 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       }
    }
 
+   if (((image->vk.usage | image->vk.stencil_usage) &
+        (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+       (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+        (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+         image->planes[0].layout.tiling == AIL_TILING_LINEAR))) {
+      if (p_atomic_xchg(&dev->had_linear_shader_image, 1) == 0 &&
+          dev->host_alias.dynamic)
+         hk_device_patch_linear_image_sites(dev);
+   }
+
    *pImage = hk_image_to_handle(image);
 
    return VK_SUCCESS;
@@ -2432,8 +2504,17 @@ static bool
 hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                     struct hk_device_memory *mem, uint64_t memory_offset_B)
 {
-   if (plane->ax03.enabled)
-      return hk_ax03_plane_bind(plane, mem, memory_offset_B);
+   if (plane->ax03.enabled) {
+      if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
+         return false;
+      if (!p_atomic_read(&mem->has_image_binding)) {
+         p_atomic_set(&mem->has_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
+      if (p_atomic_read(&dev->sparse_alias.active_objects))
+         hk_sparse_alias_note_direct_bind(dev, mem);
+      return true;
+   }
 
    if (plane->va) {
 #if 0
@@ -2460,9 +2541,21 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       plane->mem = mem;
       plane->bo_offset_B = bo_offset_B;
       plane->rem = mem_size_B - bo_offset_B;
+      const bool had_qcopy =
+         dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (dev->host_qcopy_enabled &&
+             p_atomic_read(&mem->has_qcopy_dst_binding))
+            p_atomic_inc(&dev->qcopy_alias_gen);
+      }
+      if (dev->host_qcopy_enabled &&
+          (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
+          unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+         hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+      if (p_atomic_read(&dev->sparse_alias.active_objects)) {
+         hk_sparse_alias_note_direct_bind(dev, mem);
       }
    }
 

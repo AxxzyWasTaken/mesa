@@ -2284,4 +2284,64 @@ TEST(Agx3cSubgroupReduce, Wg64FoldedFinalPairNegativeChecks)
    }
 }
 
+TEST(Agx3cSubgroupReduce, SharedElementIndexByteAddressedAtomicAliasesReduction)
+{
+   /* shared_element_index_agx only converts load_shared/store_shared to element
+    * indices; shared_atomic remains byte-addressed. A 32-bit shared_atomic at
+    * byte offset 64 aliases slot 16 of a 32-word reduction buffer [0, 128), so
+    * the pass must not delete the reduction stores or barriers. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shared-elem-idx-atomic-alias");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 256;
+   b.shader->info.shared_element_index_agx = true;
+
+   nir_def *tid = nir_load_local_invocation_index(&b);
+   nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *idx = nir_u2u16(&b, tid);
+
+   nir_def *val = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, in_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+      .align_mul = 4);
+   /* Reduction array occupies bytes [128, 256) (slots 0..31 at base=128). */
+   nir_store_shared(&b, val, idx, .base = 128, .write_mask = 0x1, .align_mul = 4);
+   emit_shared_barrier(&b);
+
+   for (unsigned stride = 16; stride >= 1; stride >>= 1) {
+      nir_push_if(&b, nir_ult_imm(&b, tid, stride));
+      nir_def *lo = nir_load_shared(&b, 1, 32, idx, .base = 128, .align_mul = 4);
+      nir_def *hi = nir_load_shared(&b, 1, 32, idx, .base = 128 + (int)(stride * 4),
+                                    .align_mul = 4);
+      nir_store_shared(&b, nir_iadd(&b, lo, hi), idx, .base = 128,
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+   }
+
+   /* Byte-addressed atomic at byte offset 132 (slot 1 inside [128, 136) for
+    * every stride >= 1, whereas mistakenly scaling by 4 would place it at
+    * byte offset 528, completely outside [128, 256)). */
+   nir_def *atom = nir_shared_atomic(&b, 32, nir_imm_intN_t(&b, 132, 16), val,
+                                     .base = 0, .atomic_op = nir_atomic_op_iadd);
+
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   nir_def *res = nir_load_shared(&b, 1, 32, nir_imm_intN_t(&b, 0, 16),
+                                  .base = 128, .align_mul = 4);
+   nir_store_global(&b, nir_iadd(&b, res, atom), out_addr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   unsigned stores_before = count_intr(b.shader, nir_intrinsic_store_shared);
+   unsigned barriers_before = count_intr(b.shader, nir_intrinsic_barrier);
+
+   EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader));
+   nir_validate_shader(b.shader, "shared elem idx atomic alias");
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_shared), stores_before);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), barriers_before);
+   ralloc_free(b.shader);
+}
+
 } /* namespace */

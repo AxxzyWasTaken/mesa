@@ -30,6 +30,13 @@
 #define AGX3B_CUBE_ARRAY_MAX_REGS (112)
 #define AGX3B_CUBE_MAX_REGS       (AGX3B_NUM_REGS - 8)
 
+/* Internal fragment-only varying slots used between agx_nir_lower_interpolation()
+ * and agx_compile.c to represent hardware-generated BARYCENTRIC_COORD bindings.
+ * These slots never appear in fragment inputs otherwise and consume 0 UVS words.
+ */
+#define AGX_BARYCENTRIC_PERSP_SLOT  VARYING_SLOT_TESS_LEVEL_OUTER
+#define AGX_BARYCENTRIC_LINEAR_SLOT VARYING_SLOT_TESS_LEVEL_INNER
+
 struct agx_cf_binding {
    /* Base coefficient register */
    uint8_t cf_base;
@@ -52,8 +59,18 @@ struct agx_cf_binding {
    /* Perspective correct interpolation */
    bool perspective : 1;
 
-   uint8_t pad;
+   /* Hardware-generated barycentric coordinate coefficient source (vec2) */
+   uint8_t barycentric : 1;
+
+   /* Explicit per-vertex flat binding (VK_KHR_fragment_shader_barycentric) */
+   uint8_t explicit_vertex : 1;
+
+   /* Logical vertex index (0, 1, or 2) when explicit_vertex is set */
+   uint8_t vertex : 2;
+
+   uint8_t pad : 4;
 };
+static_assert(sizeof(struct agx_cf_binding) == 4, "packed");
 
 /* Internal flat varying slot carrying per-line Bresenham stipple setup
  * ({start_coord, (s0 << 1) | is_y_major}) from VS/GS/Mesh to the FS prolog. */
@@ -155,9 +172,9 @@ struct agx_shader_info {
    /* Number of uniforms */
    uint16_t push_count;
 
-   /* G17P load_preamble declarations and bindless texture/sampler heap bases
-    * after NIR optimization, in native half-register units. This is a publication contract, not a CProg TPS
-    * import layout. Consumers must also publish compiler rodata separately. */
+   /* AGX3 load_preamble declarations and bindless texture/sampler heap bases
+    * after NIR optimization, in native half-register units. This records
+    * publication requirements separately from CProg TPS imports and rodata. */
    uint64_t agx3_uniform_halfs[AGX3_CPROG_INPUT_WORDS];
    bool agx3_uniform_halfs_valid;
 
@@ -287,7 +304,7 @@ struct agx_shader_info {
     * This is deliberately narrower than disable_tri_merging, which also covers
     * memory writes and wide subgroup intrinsics. Apple's own G17P shader
     * metadata leaves the native merge-disable bit clear for those, and neither
-    * needs quad coherence, so G17P consumes only this term.
+    * needs quad coherence, so single-sample HAL200 consumes only this term.
     */
    bool needs_quad_derivatives;
 
@@ -314,6 +331,10 @@ struct agx_shader_info {
 
    /* Number of texture/sampler state registers pushed by the preamble. */
    uint8_t texture_state_count, sampler_state_count;
+
+   /* The part computes the same colour for either primitive at a pixel,
+    * with no observable effect beyond storing it to covered samples. */
+   bool msaa_tri_merge_safe;
 
    /* Number of 16-bit registers used by the main shader and preamble
     * respectively.
@@ -508,6 +529,11 @@ struct agx_fs_shader_key {
     */
    bool inside_sample_loop;
 
+   /* The only tile reads come from a generated colour epilog. For an
+    * inlined epilog the API shader must not already read the framebuffer.
+    */
+   bool generated_blend;
+
    /* Base coefficient register. 0 for API shaders but nonzero for FS prolog */
    uint8_t cf_base;
 
@@ -677,6 +703,12 @@ struct agx_shader_key {
    uint16_t g17p_dma_root;
    /* Guaranteed resident prefix at g17p_dma_root for speculative VS loads. */
    uint16_t preamble_root_size_B;
+   /* Optional cap on general preamble uniform halves (0 uses the stage
+    * default). Gallium AGX3 fragment constant programs reserve the final 12
+    * uniform halves for a spilling epilog heap pointer and blend constants,
+    * so capping the preamble keeps overflowing shaders qualified instead of
+    * discarding the preamble and falling back to an unpromoted main body. */
+   uint16_t max_preamble_uniforms;
    uint8_t g17p_dma_set_mask;
    uint8_t g17p_dma_static_set_mask;
    uint8_t g17p_dma_buffer_count;
@@ -840,6 +872,9 @@ bool agx_nir_lower_sample_mask(nir_shader *s);
 #define AGX_SAMPLE_MASK_FULL_OR_KILL (1u << 2)
 /* Proof about the unmasked source; not permission to emit a full update. */
 #define AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL (1u << 3)
+/* Marks the fragment's own testing coverage update so AGX3B still brackets it
+ * with class-1 wait/release even when LIVE folds to 0 (unconditional discard). */
+#define AGX_SAMPLE_MASK_FORCE_TESTS (1u << 4)
 /* sample_mask_agx3 IMM bit: stage the word at staging 2 with scoreboard slot
  * 2 and no class transaction (native1121 psdiscard's update word). */
 #define AGX_SAMPLE_MASK_AGX3_SECOND_STAGING (1u << 2)
@@ -970,6 +1005,9 @@ agx_round_registers(unsigned halfregs)
    return agx_occupancy_for_register_count(halfregs).max_registers;
 }
 
+const nir_shader_compiler_options *
+agx_get_nir_options(enum agx_isa_encoding encoding, mesa_shader_stage stage);
+
 static const nir_shader_compiler_options agx_nir_options = {
    .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
    /* Frontends such as Rusticl run nir_opt_algebraic before the driver's
@@ -1020,6 +1058,14 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_hadd = true,
    .has_amul = true,
    .has_isub = true,
+   /* agx_nir_lower_dot_4x8() splits operands with word masks for the
+    * 16x16+32 imad instead of extracting each byte. */
+   .has_sdot_4x8 = true,
+   .has_udot_4x8 = true,
+   .has_sudot_4x8 = true,
+   .has_sdot_4x8_sat = true,
+   .has_udot_4x8_sat = true,
+   .has_sudot_4x8_sat = true,
    /* agx_nir_lower_float8() lowers it bit-exactly, cheaper than
     * f2e4m3fn_sat behind the isinf(x) ? NaN : x that vkd3d-proton emits. */
    .has_f2e4m3fn_satfn = true,

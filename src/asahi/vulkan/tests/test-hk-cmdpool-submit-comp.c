@@ -226,6 +226,175 @@ test_cmd_pool_lifo_and_caps(void)
 }
 
 static void
+test_cmd_pool_multipool_sharing_and_bounds(void)
+{
+   /* Few-pool workloads keep full lock-free per-pool caps. */
+   for (uint32_t n = 1; n <= HK_CMD_POOL_SCALE_THRESHOLD; ++n) {
+      assert(hk_cmd_pool_scaled_max(HK_G17P_CMD_POOL_MAIN_BO_MAX, n) ==
+             HK_G17P_CMD_POOL_MAIN_BO_MAX);
+      assert(hk_cmd_pool_scaled_max(HK_CMD_POOL_BO_MAX, n) ==
+             HK_CMD_POOL_BO_MAX);
+   }
+
+   /* BO and span caps share the same curve, including on virtio (32). */
+   assert(hk_cmd_pool_scaled_max(256, 5) == 204);
+   assert(hk_cmd_pool_scaled_max(32, 5) == 25);
+   assert(hk_cmd_pool_scaled_max(256, 8) == 128);
+   assert(hk_cmd_pool_scaled_max(256, 32) == 32);
+   assert(hk_cmd_pool_scaled_max(32, 128) == 1);
+   assert(hk_cmd_pool_scaled_max(32, 129) == 0);
+   assert(hk_cmd_pool_scaled_max(256, 1024) == 1);
+   assert(hk_cmd_pool_scaled_max(256, 1025) == 0);
+
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   hk_device_init_cmd_bos(&dev);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX);
+
+   struct hk_cmd_pool pool_a, pool_b;
+   init_mock_pool(&pool_a, &dev);
+   init_mock_pool(&pool_b, &dev);
+   dev.num_cmd_pools = 1;
+
+   /* Pool A caches 4 BOs while num_cmd_pools <= threshold. */
+   struct agx_bo backings[16];
+   struct list_head bos;
+   list_inithead(&bos);
+   for (unsigned i = 0; i < 4; ++i) {
+      backings[i] = (struct agx_bo){ .refcnt = 2 };
+      struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+      assert(bo);
+      bo->bo = &backings[i];
+      list_addtail(&bo->link, &bos);
+   }
+   hk_cmd_pool_free_bo_list(&pool_a, HK_CMD_BO_MAIN, &bos);
+   assert(pool_a.num_free_bos[HK_CMD_BO_MAIN] == 4);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+
+   /* When pool count grows high, freeing on Pool A trims its local cache and
+    * moves all idle standalone BOs into the shared device cache. */
+   dev.num_cmd_pools = 1025;
+   backings[4] = (struct agx_bo){ .refcnt = 2 };
+   struct hk_cmd_bo *bo_extra = calloc(1, sizeof(*bo_extra));
+   assert(bo_extra);
+   bo_extra->bo = &backings[4];
+   list_addtail(&bo_extra->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_a, HK_CMD_BO_MAIN, &bos);
+   assert(pool_a.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+
+   /* Pool B reuses the hottest warm BO directly from the shared device cache. */
+   struct hk_cmd_bo *reused = NULL;
+   assert(hk_cmd_pool_alloc_bo(&pool_b, HK_CMD_BO_MAIN, &reused) == VK_SUCCESS);
+   assert(reused == bo_extra);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 4);
+   struct hk_cmd_bo *second = NULL;
+   assert(hk_cmd_pool_alloc_bo(&pool_b, HK_CMD_BO_MAIN, &second) == VK_SUCCESS);
+   assert(second->bo == &backings[3]);
+   list_addtail(&second->link, &bos);
+   list_addtail(&reused->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(pool_b.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+
+   /* CreateCommandPool / DestroyCommandPool track num_cmd_pools and drain
+    * dev->cmd_bos when the last live pool is destroyed (and TrimCommandPool
+    * drains it immediately). */
+   dev.num_cmd_pools = 0;
+   VkCommandPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+   };
+   VkCommandPool cp1 = VK_NULL_HANDLE, cp2 = VK_NULL_HANDLE;
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp1) == VK_SUCCESS);
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp2) == VK_SUCCESS);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 2);
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp1, NULL);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 1);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp2, NULL);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   for (unsigned i = 0; i < 5; ++i)
+      assert(backings[i].refcnt == 1);
+
+   /* vkTrimCommandPool drains the shared device cache as well as the pool. */
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp1) == VK_SUCCESS);
+   dev.num_cmd_pools = 1025;
+   backings[5] = (struct agx_bo){ .refcnt = 2 };
+   struct hk_cmd_bo *bo_trim = calloc(1, sizeof(*bo_trim));
+   assert(bo_trim);
+   bo_trim->bo = &backings[5];
+   list_addtail(&bo_trim->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev), cp1, 0) == VK_SUCCESS);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev), cp1,
+                              VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) ==
+          VK_SUCCESS);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(backings[5].refcnt == 1);
+
+   backings[6] = (struct agx_bo){ .refcnt = 2 };
+   bo_trim = calloc(1, sizeof(*bo_trim));
+   assert(bo_trim);
+   bo_trim->bo = &backings[6];
+   list_addtail(&bo_trim->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   hk_TrimCommandPool(hk_device_to_handle(&dev), cp1, 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(backings[6].refcnt == 1);
+   dev.num_cmd_pools = 1;
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp1, NULL);
+
+   /* Pushing past the device-wide USC cap destroys the overflow BOs. */
+   dev.num_cmd_pools = 1025;
+   const unsigned usc_total = HK_CMD_DEVICE_USC_BO_MAX + 5;
+   struct agx_bo *usc_backings = calloc(usc_total, sizeof(*usc_backings));
+   assert(usc_backings);
+   for (unsigned i = 0; i < usc_total; ++i) {
+      usc_backings[i].refcnt = 2;
+      struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+      assert(bo);
+      bo->bo = &usc_backings[i];
+      list_addtail(&bo->link, &bos);
+   }
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_USC, &bos);
+   assert(pool_b.num_free_bos[HK_CMD_BO_USC] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_USC] == HK_CMD_DEVICE_USC_BO_MAX);
+   /* When admission is limited, evict the five oldest BOs. */
+   for (unsigned i = 0; i < usc_total; ++i)
+      assert(usc_backings[i].refcnt == (i < 5 ? 1 : 2));
+
+   /* Device teardown destroys every remaining cached BO. */
+   hk_device_finish_cmd_bos(&dev);
+   for (unsigned i = 0; i < usc_total; ++i)
+      assert(usc_backings[i].refcnt == 1);
+   free(usc_backings);
+   finish_mock_device(&dev);
+
+   /* Virtio keeps the device-wide BO cache disabled. */
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, true);
+   hk_device_init_cmd_bos(&dev);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) == 0);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) == 0);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) == 0);
+   hk_device_finish_cmd_bos(&dev);
+   finish_mock_device(&dev);
+}
+
+static void
 test_hk_cs_warm_dynarrays(void)
 {
    struct hk_instance inst;
@@ -1621,6 +1790,7 @@ int
 main(void)
 {
    test_cmd_pool_lifo_and_caps();
+   test_cmd_pool_multipool_sharing_and_bounds();
    test_hk_cs_warm_dynarrays();
    test_cmd_buffer_pristine_and_release_bos();
    test_partial_reset_and_cs_create_poisoning();
