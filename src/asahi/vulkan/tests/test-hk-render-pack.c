@@ -3970,6 +3970,623 @@ test_tier2_alias_opt_att_render_pack(void)
 }
 
 static void
+test_pass_merge_unrelated_image_barrier_unified(void)
+{
+   /* Verify env var escape hatch HK_PASS_MERGE_UNIFIED_EXT (default enabled,
+    * =0 disables, =1/unset enables). */
+   unsetenv("HK_PASS_MERGE_UNIFIED_EXT");
+   hk_pass_merge_unified_ext_set_for_test(-1);
+   T("unified_ext: default enabled when env unset",
+     hk_pass_merge_unified_ext_enabled());
+   setenv("HK_PASS_MERGE_UNIFIED_EXT", "0", 1);
+   hk_pass_merge_unified_ext_set_for_test(-1);
+   T("unified_ext: HK_PASS_MERGE_UNIFIED_EXT=0 disables extension",
+     !hk_pass_merge_unified_ext_enabled());
+   setenv("HK_PASS_MERGE_UNIFIED_EXT", "1", 1);
+   hk_pass_merge_unified_ext_set_for_test(-1);
+   T("unified_ext: HK_PASS_MERGE_UNIFIED_EXT=1 enables extension",
+     hk_pass_merge_unified_ext_enabled());
+   unsetenv("HK_PASS_MERGE_UNIFIED_EXT");
+   hk_pass_merge_unified_ext_set_for_test(1);
+
+   /* === Part A: unrelated VkImageMemoryBarrier2 does not set att_available === */
+   const VkPipelineStageFlags2 src_att =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkAccessFlags2 acc_att_w = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   T("partA: unrelated local image barrier does not set att_available",
+     !hk_pass_merge_image_barrier_makes_att_available(
+        src_att, acc_att_w, true, hk_pass_merge_unified_ext_enabled()));
+   T("partA: global/buffer/aliasing/attachment barrier still sets att_available",
+     hk_pass_merge_image_barrier_makes_att_available(
+        src_att, acc_att_w, false, hk_pass_merge_unified_ext_enabled()));
+   T("partA: escape hatch restores att_available on unrelated image barrier",
+     hk_pass_merge_image_barrier_makes_att_available(src_att, acc_att_w, true,
+                                                     false));
+
+   /* Ordered continuation with descriptor_buffer_bound=true + GENERAL + ALIAS_BIT:
+    * allowed when att_available=false (unrelated image barrier), refused when
+    * att_available=true (global memory barrier or attachment/aliasing barrier). */
+   struct hk_pass_merge_pass_desc p_gen = {
+      .area = {.offset = {0, 0}, .extent = {3216, 2080}},
+      .layer_count = 1,
+      .color_count = 1,
+      .samples = 1,
+      .whole_attachments = true,
+      .zls_precise = true,
+      .width = 3216,
+      .height = 2080,
+   };
+   p_gen.color[0] = (struct hk_pass_merge_att_desc){
+      .iview = views[0],
+      .layout = VK_IMAGE_LAYOUT_GENERAL,
+      .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      .samples = 1,
+      .aliasable = true,
+   };
+   struct hk_pass_merge_pass_desc p_gen_next = p_gen;
+   p_gen_next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   bool lp = true;
+   T("partA: GENERAL + descriptor_buffer + ALIAS_BIT merges when att_available=false",
+     hk_pass_merge_ordered_subset_refusal(AGX_CHIP_G17P, &p_gen, &p_gen_next,
+                                          false, false, true, &lp) == NULL &&
+        !lp);
+   T("partA: GENERAL + descriptor_buffer + ALIAS_BIT refuses when att_available=true",
+     hk_pass_merge_ordered_subset_refusal(AGX_CHIP_G17P, &p_gen, &p_gen_next,
+                                          true, false, true, &lp) != NULL);
+
+   /* Non-aliasable GENERAL + descriptor_buffer refuses with descriptor buffer
+    * bound when att_available=true, and succeeds with COLOR_ATTACHMENT_OPTIMAL. */
+   struct hk_pass_merge_pass_desc p_opt = p_gen;
+   p_opt.color[0].aliasable = false;
+   struct hk_pass_merge_pass_desc p_opt_next = p_gen_next;
+   p_opt_next.color[0].aliasable = false;
+   const char *why_gen = hk_pass_merge_ordered_subset_refusal(
+      AGX_CHIP_G17P, &p_opt, &p_opt_next, true, false, true, &lp);
+   T("partA: GENERAL + descriptor_buffer refuses on global barrier (att_available=true)",
+     why_gen && !strcmp(why_gen, "descriptor buffer bound") && !lp);
+
+   p_opt.color[0].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   p_opt_next.color[0].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   T("partA: COLOR_ATTACHMENT_OPTIMAL proves layout_proof for intra-CB and cross-CB",
+     hk_pass_merge_layout_excludes_descriptors(
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) &&
+        hk_pass_merge_ordered_subset_refusal(AGX_CHIP_G17P, &p_opt, &p_opt_next,
+                                             true, false, true, &lp) == NULL &&
+        lp);
+
+   /* Cross-CB boundary: ORDERED tail with unrelated image barrier
+    * (tail_att_available=false, tail_att_not_visible=true) packs even when
+    * head_pass is GENERAL (layout_proof=false), whereas global barrier
+    * (tail_att_available=true) refuses unless layout_proof=true. */
+   {
+      struct hk_cmd_buffer *ca = split(2), *cb = split(3);
+      struct hk_cs *as = first_cs(ca), *bs = first_cs(cb);
+      ca->render_pack.tail_dep = HK_M5_MERGE_DEP_ORDERED;
+      ca->render_pack.tail_att_available = false;
+      ca->render_pack.tail_att_not_visible = true;
+      ca->render_pack.tail_pass.att[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      cb->render_pack.head_pass.att[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      cb->render_pack.head_pass.layout_proof = false;
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, ca, as);
+      T("partA: cross-CB ordered GENERAL boundary packs when att_available=false",
+        hk_render_pack_boundary(&run, ca, cb, bs, as) == NULL);
+
+      ca->render_pack.tail_att_available = true;
+      ca->render_pack.tail_att_not_visible = false;
+      T("partA: cross-CB ordered GENERAL boundary refuses when att_available=true",
+        hk_render_pack_boundary(&run, ca, cb, bs, as) != NULL);
+
+      ca->render_pack.tail_pass.att[0].layout =
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      cb->render_pack.head_pass.att[0].layout =
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      cb->render_pack.head_pass.layout_proof = true;
+      T("partA: cross-CB ordered COLOR_ATTACHMENT_OPTIMAL packs with layout_proof=true",
+        hk_render_pack_boundary(&run, ca, cb, bs, as) == NULL);
+   }
+
+   /* === Part B: multi-stream edge deferred-clear scoping === */
+   struct hk_device_memory local_mem = {0};
+   struct hk_device_memory import_mem = {0};
+   import_mem.alias_import = true;
+   struct hk_image head_att =
+      make_test_image(&local_mem, 0x1000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image other_img =
+      make_test_image(&local_mem, 0x2000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image alias_head_img =
+      make_test_image(&local_mem, 0x1080000, 0x080000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image ext_img =
+      make_test_image(&import_mem, 0x3000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+
+   {
+      struct hk_cmd_buffer *mc = new_cmd();
+      struct hk_cs *vdm_head = add_stream(mc, false);
+      init_vdm_split_cs(vdm_head, 2);
+      struct hk_cs *vdm_tail = add_stream(mc, false);
+      init_vdm_split_cs(vdm_tail, 3);
+      mc->render_pack.head = true;
+      mc->render_pack.head_pass.color_count = 1;
+      mc->render_pack.head_pass.att[0].image = &head_att.vk;
+      mc->render_pack.tail = true;
+      mc->render_pack.tail_pass.color_count = 1;
+      mc->render_pack.tail_pass.att[0].image = &head_att.vk;
+
+      /* Pending deferred clear on unrelated image at suffix of CB:
+       * - tail edge MUST refuse ("deferred clear") for strict ordering
+       * - head edge ALLOWS packing (deferred clear belongs strictly after head). */
+      mc->state.deferred_clear_count = 1;
+      mc->state.deferred_clear[0] = (struct hk_deferred_clear){
+         .image = &other_img,
+         .vdm_cs = NULL,
+      };
+      const char *tail_why = hk_render_pack_edge_refusal(mc, true);
+      const char *head_why = hk_render_pack_edge_refusal(mc, false);
+      T("partB: pending deferred clear still refuses tail edge",
+        tail_why && !strcmp(tail_why, "deferred clear"));
+      T("partB: unrelated suffix deferred clear does not block multi-stream head edge",
+        head_why == NULL);
+
+      /* Escape hatch disables head-edge deferred-clear narrowing. */
+      hk_pass_merge_unified_ext_set_for_test(0);
+      head_why = hk_render_pack_edge_refusal(mc, false);
+      T("partB: HK_PASS_MERGE_UNIFIED_EXT=0 restores blanket deferred-clear refusal",
+        head_why && !strcmp(head_why, "deferred clear"));
+      hk_pass_merge_unified_ext_set_for_test(1);
+
+      /* Negative controls on head edge: targeting head attachment, aliasing
+       * head attachment, owning head VDM, NULL image, or external image. */
+      mc->state.deferred_clear[0].image = &head_att;
+      T("partB: deferred clear targeting head attachment refuses head edge",
+        hk_render_pack_edge_refusal(mc, false) != NULL);
+
+      mc->state.deferred_clear[0].image = &alias_head_img;
+      T("partB: deferred clear aliasing head attachment refuses head edge",
+        hk_render_pack_edge_refusal(mc, false) != NULL);
+
+      mc->state.deferred_clear[0].image = &other_img;
+      mc->state.deferred_clear[0].vdm_cs = vdm_head;
+      T("partB: deferred clear owned by head VDM refuses head edge",
+        hk_render_pack_edge_refusal(mc, false) != NULL);
+
+      mc->state.deferred_clear[0].vdm_cs = NULL;
+      mc->state.deferred_clear[0].image = NULL;
+      T("partB: deferred clear with NULL image refuses head edge",
+        hk_render_pack_edge_refusal(mc, false) != NULL);
+
+      mc->state.deferred_clear[0].image = &ext_img;
+      T("partB: deferred clear with external VA refuses head edge",
+        hk_render_pack_edge_refusal(mc, false) != NULL);
+
+      /* Once flushed (deferred_clear_count == 0), both edges succeed. */
+      mc->state.deferred_clear_count = 0;
+      T("partB: flushed deferred clears unblock both head and tail edges",
+        hk_render_pack_edge_refusal(mc, true) == NULL &&
+           hk_render_pack_edge_refusal(mc, false) == NULL);
+   }
+
+   /* === Part C: hk_deferred_clears_owned_by_vdm & draws=0 clear-only merge === */
+   {
+      struct hk_cmd_buffer *c = new_cmd();
+      struct hk_cs *v0 = add_stream(c, false);
+      struct hk_cs *v1 = add_stream(c, false);
+      T("partC: owned_by_vdm is false when deferred_clear_count == 0",
+        !hk_deferred_clears_owned_by_vdm(c, v0));
+
+      c->state.deferred_clear_count = 2;
+      c->state.deferred_clear[0].vdm_cs = v0;
+      c->state.deferred_clear[1].vdm_cs = v0;
+      T("partC: owned_by_vdm is true when all deferred clears belong to v0",
+        hk_deferred_clears_owned_by_vdm(c, v0) &&
+           !hk_deferred_clears_owned_by_vdm(c, v1));
+
+      c->state.deferred_clear[1].vdm_cs = NULL;
+      T("partC: owned_by_vdm is false when any deferred clear has vdm_cs == NULL",
+        !hk_deferred_clears_owned_by_vdm(c, v0));
+
+      c->state.deferred_clear[1].vdm_cs = v1;
+      T("partC: owned_by_vdm is false when deferred clears span multiple VDMs",
+        !hk_deferred_clears_owned_by_vdm(c, v0));
+
+      /* Clear-only Pass 1 (CS:CS) -> Pass 2 (LS:LS or L/DONT_CARE) continuation. */
+      struct hk_pass_merge_subset_result res;
+      T("partC: CS:CS clear-only head continues into LS:LS draw pass",
+        hk_pass_merge_eval_subset(AGX_CHIP_G17P, &p_gen, &p_gen_next, &res) ==
+           NULL &&
+           !res.is_subset && !res.color_eot_changed);
+
+      struct hk_pass_merge_pass_desc p_drop = p_gen_next;
+      p_drop.color[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      T("partC: CS:CS clear-only head continues into L/DONT_CARE and flags EOT rebuild",
+        hk_pass_merge_eval_subset(AGX_CHIP_G17P, &p_gen, &p_drop, &res) ==
+           NULL &&
+           res.color_eot_changed);
+
+      /* Cross-CB render_pack still rejects draws=0 stream, and accepts once
+       * merged with draws >= 1. */
+      struct hk_cmd_buffer *empty_cb = split(1);
+      first_cs(empty_cb)->stats.cmds = 0;
+      first_cs(empty_cb)->cr.process_empty_tiles = true;
+      T("partC: cross-CB render_pack refuses unmerged draws=0 stream",
+        hk_render_pack_member_refusal(empty_cb) != NULL);
+      first_cs(empty_cb)->stats.cmds = 1;
+      T("partC: merged stream with draws=1 is accepted by cross-CB render_pack",
+        hk_render_pack_member_refusal(empty_cb) == NULL);
+   }
+
+   /* === Part D: narrow rp_head UNDEFINED ALIAS_BIT refusal === */
+   {
+      struct hk_image rt_img = make_test_image(
+         &local_mem, 0x5000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+      struct hk_image z_img = make_test_image(
+         &local_mem, 0x6000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+      struct hk_image res_img = make_test_image(
+         &local_mem, 0x7000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+      /* Contiguously packed DX12 heap neighbors touching rt_img on both sides. */
+      struct hk_image nbr_lo = make_test_image(
+         &local_mem, 0x4f00000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+      struct hk_image nbr_hi = make_test_image(
+         &local_mem, 0x5100000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+      /* Distinct foreign aliased image overlapping rt_img. */
+      struct hk_image foreign_overlap = make_test_image(
+         &local_mem, 0x5080000, 0x080000, VK_IMAGE_CREATE_ALIAS_BIT);
+      struct hk_image ds_img = make_test_image(
+         &local_mem, 0x8000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+
+      struct util_dynarray ranges = UTIL_DYNARRAY_INIT;
+      struct util_dynarray imgs = UTIL_DYNARRAY_INIT;
+      bool va_ov = false, img_ov = false;
+
+      hk_render_pack_note_undef_alias_image(&ranges, &va_ov, &nbr_lo.vk);
+      hk_render_pack_note_undef_alias_image_ptr(&imgs, &img_ov, &nbr_lo.vk);
+      hk_render_pack_note_undef_alias_image(&ranges, &va_ov, &rt_img.vk);
+      hk_render_pack_note_undef_alias_image_ptr(&imgs, &img_ov, &rt_img.vk);
+      hk_render_pack_note_undef_alias_image(&ranges, &va_ov, &nbr_hi.vk);
+      hk_render_pack_note_undef_alias_image_ptr(&imgs, &img_ov, &nbr_hi.vk);
+      /* Duplicate self insertion must stay deduplicated and clean. */
+      hk_render_pack_note_undef_alias_image_ptr(&imgs, &img_ov, &rt_img.vk);
+
+      /* 1. Positive: whole-attachment CLEAR on rt_img + LOAD on disjoint z_img,
+       * even when packed touching neighbors coalesced into one VA range! */
+      struct hk_render_pack_pass pass = {0};
+      pass.color_count = 1;
+      pass.att[0].image = &rt_img.vk;
+      pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      pass.att[0].whole_attachment = true;
+      pass.att[HK_RENDER_PACK_DEPTH].image = &z_img.vk;
+      pass.att[HK_RENDER_PACK_DEPTH].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      pass.att[HK_RENDER_PACK_DEPTH].whole_attachment = true;
+      T("partD: own whole-attachment CLEAR + packed touching neighbors allowed",
+        !va_ov && !img_ov &&
+           !hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs,
+                                                     va_ov, img_ov));
+
+      /* 2. Positive: whole-attachment DONT_CARE on rt_img allowed. */
+      pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      T("partD: own whole-attachment DONT_CARE allowed",
+        !hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                  img_ov));
+
+      /* 3. Escape hatch: HK_PASS_MERGE_UNIFIED_EXT=0 rejects own CLEAR/DONT_CARE. */
+      hk_pass_merge_unified_ext_set_for_test(0);
+      T("partD: HK_PASS_MERGE_UNIFIED_EXT=0 rejects own UNDEFINED transition",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                 img_ov));
+      hk_pass_merge_unified_ext_set_for_test(1);
+
+      /* 4. Negative: RESUMING pass ignores loadOp -> MUST reject! */
+      pass.flags = VK_RENDERING_RESUMING_BIT;
+      pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      T("partD: RESUMING pass rejects even with CLEAR loadOp",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                 img_ov));
+      pass.flags = 0;
+
+      /* 5. Negative: LOAD_OP_LOAD rejects. */
+      pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      T("partD: LOAD_OP_LOAD rejects own UNDEFINED transition",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                 img_ov));
+
+      /* 6. Negative: LOAD_OP_NONE preserves memory -> MUST reject! */
+      pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_NONE;
+      T("partD: LOAD_OP_NONE rejects own UNDEFINED transition",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                 img_ov));
+
+      /* 7. Negative: partial renderArea (whole_attachment == false) MUST reject! */
+      pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      pass.att[0].whole_attachment = false;
+      T("partD: partial renderArea rejects own CLEAR UNDEFINED transition",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                 img_ov));
+      pass.att[0].whole_attachment = true;
+
+      /* 8. Negative: resolve_image overlapping UNDEFINED range MUST reject! */
+      pass.att[0].resolve_image = &rt_img.vk;
+      T("partD: resolve_image overlapping UNDEFINED range rejects",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                 img_ov));
+      pass.att[0].resolve_image = &res_img.vk;
+      T("partD: disjoint resolve_image still allowed",
+        !hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                  img_ov));
+      pass.att[0].resolve_image = NULL;
+
+      /* 9. Negative: RT0 (CLEAR) aliases a LOAD_OP_LOAD depth attachment -> MUST reject! */
+      pass.att[HK_RENDER_PACK_DEPTH].image = &foreign_overlap.vk;
+      T("partD: CLEAR RT0 overlapping LOAD depth rejects",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                 img_ov));
+      pass.att[HK_RENDER_PACK_DEPTH].image = &z_img.vk;
+
+      /* 10. Negative: distinct foreign aliased image overlapping rt_img
+       * alongside rt_img itself MUST reject! */
+      {
+         struct util_dynarray r2 = UTIL_DYNARRAY_INIT;
+         struct util_dynarray i2 = UTIL_DYNARRAY_INIT;
+         bool ov2 = false, iov2 = false;
+         util_dynarray_append_dynarray(&r2, &ranges);
+         util_dynarray_append_dynarray(&i2, &imgs);
+         hk_render_pack_note_undef_alias_image(&r2, &ov2, &foreign_overlap.vk);
+         hk_render_pack_note_undef_alias_image_ptr(&i2, &iov2,
+                                                   &foreign_overlap.vk);
+         T("partD: foreign aliased image overlapping CLEAR rt_img rejects",
+           hk_render_pack_pass_aliases_va_ranges_ex(&pass, &r2, &i2, ov2,
+                                                    iov2));
+         util_dynarray_fini(&r2);
+         util_dynarray_fini(&i2);
+      }
+
+      /* 11. Negative: ONLY foreign aliased image transitioned (not rt_img) -> rejects! */
+      {
+         struct util_dynarray r3 = UTIL_DYNARRAY_INIT;
+         struct util_dynarray i3 = UTIL_DYNARRAY_INIT;
+         bool ov3 = false, iov3 = false;
+         hk_render_pack_note_undef_alias_image(&r3, &ov3, &foreign_overlap.vk);
+         hk_render_pack_note_undef_alias_image_ptr(&i3, &iov3,
+                                                   &foreign_overlap.vk);
+         T("partD: foreign-only UNDEFINED transition overlapping CLEAR rt_img rejects",
+           hk_render_pack_pass_aliases_va_ranges_ex(&pass, &r3, &i3, ov3,
+                                                    iov3));
+         util_dynarray_fini(&r3);
+         util_dynarray_fini(&i3);
+      }
+
+      /* 12. Combined D32S8: both CLEAR/DONT_CARE allowed, mixed LOAD+CLEAR rejected! */
+      {
+         struct util_dynarray rds = UTIL_DYNARRAY_INIT;
+         struct util_dynarray ids = UTIL_DYNARRAY_INIT;
+         bool ovds = false, iovds = false;
+         hk_render_pack_note_undef_alias_image(&rds, &ovds, &ds_img.vk);
+         hk_render_pack_note_undef_alias_image_ptr(&ids, &iovds, &ds_img.vk);
+
+         struct hk_render_pack_pass dsp = {0};
+         dsp.att[HK_RENDER_PACK_DEPTH].image = &ds_img.vk;
+         dsp.att[HK_RENDER_PACK_DEPTH].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         dsp.att[HK_RENDER_PACK_DEPTH].whole_attachment = true;
+         dsp.att[HK_RENDER_PACK_STENCIL].image = &ds_img.vk;
+         dsp.att[HK_RENDER_PACK_STENCIL].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+         dsp.att[HK_RENDER_PACK_STENCIL].whole_attachment = true;
+         T("partD: combined D32S8 CLEAR+DONT_CARE own UNDEFINED allowed",
+           !hk_render_pack_pass_aliases_va_ranges_ex(&dsp, &rds, &ids, ovds,
+                                                     iovds));
+
+         dsp.att[HK_RENDER_PACK_DEPTH].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+         T("partD: combined D32S8 mixed LOAD depth + CLEAR stencil rejects",
+           hk_render_pack_pass_aliases_va_ranges_ex(&dsp, &rds, &ids, ovds,
+                                                    iovds));
+         util_dynarray_fini(&rds);
+         util_dynarray_fini(&ids);
+      }
+
+      /* 13. Negative: images_overflow (OOM) or NULL undef_images or external VA fails closed! */
+      T("partD: images_overflow fails closed",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, &imgs, va_ov,
+                                                 true));
+      T("partD: NULL undef_images fails closed",
+        hk_render_pack_pass_aliases_va_ranges_ex(&pass, &ranges, NULL, va_ov,
+                                                 false));
+      {
+         struct util_dynarray oom_imgs = UTIL_DYNARRAY_INIT;
+         bool oom_ov = false;
+         fail_dynarray_grow_slow = true;
+         hk_render_pack_note_undef_alias_image_ptr(&oom_imgs, &oom_ov,
+                                                   &rt_img.vk);
+         fail_dynarray_grow_slow = false;
+         T("partD: image-ptr dynarray OOM sets overflow and fails closed",
+           oom_ov && hk_render_pack_pass_aliases_va_ranges_ex(
+                        &pass, &ranges, &oom_imgs, va_ov, oom_ov));
+         util_dynarray_fini(&oom_imgs);
+      }
+      {
+         struct hk_render_pack_pass ep = {0};
+         ep.color_count = 1;
+         ep.att[0].image = &ext_img.vk;
+         ep.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         ep.att[0].whole_attachment = true;
+         T("partD: external VA CLEAR attachment fails closed",
+           hk_render_pack_pass_aliases_va_ranges_ex(&ep, &ranges, &imgs, va_ov,
+                                                    img_ov));
+      }
+
+      util_dynarray_fini(&ranges);
+      util_dynarray_fini(&imgs);
+   }
+}
+
+static void
+test_multi_stream_tail_unrelated_barrier_vdm_wait(bool exact)
+{
+   /* Blocker 2 regression: CB1[cs0(imgA), cs1(imgB, dep[VDM].cut == NULL),
+    * trailing unrelated VkImageMemoryBarrier2(imgA) setting
+    * req[GFX_FRAG/IMG][VDM] = { cut = cs1, prior = 0 }] + CB2[cs2(imgB)].
+    * Packing cs1 + cs2 must preserve the VDM wait on CB1's prefix cs0 for
+    * both FS and VS (unsafe and bloom) sampling, and also when CB1 is a
+    * 2-stream shared CB packed with no intervening middle slice. */
+   struct hk_device_memory local_mem = {0};
+   struct hk_image img_a =
+      make_test_image(&local_mem, 0x9000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+   struct hk_image img_b =
+      make_test_image(&local_mem, 0xa000000, 0x100000, VK_IMAGE_CREATE_ALIAS_BIT);
+   const uint64_t bloom_a = hk_image_att_bloom(&img_a.vk);
+   const uint64_t bloom_b = hk_image_att_bloom(&img_b.vk);
+
+   /* Modes: 0 = FS only, 1 = VS unsafe, 2 = VS exact bloom matching imgA. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      struct hk_cs *cs0 = add_stream(cb1, false);
+      init_vdm_split_cs(cs0, 4);
+      cs0->sync.att_bloom = bloom_a;
+      struct hk_cs *cs1 = add_stream(cb1, false);
+      init_vdm_split_cs(cs1, 6);
+      cs1->tib.tile_size = 32 * 32;
+      cs1->tile_resources.stage = 1;
+      cs1->sync.att_bloom = bloom_b;
+      T("blocker2: cs1 starts unwaited on VDM",
+        cs1->sync.dep[HK_SYNC_VDM].cut == NULL &&
+           cs1->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
+
+      /* Trailing unrelated image barrier advancing req->cut to cs1 with prior=0. */
+      const uint16_t dst_kind = (mode == 0) ? HK_SYNC_GFX_FRAG : HK_SYNC_GFX_IMG;
+      hk_sync_after_stream(cb1, cs1, dst_kind);
+      T("blocker2: CB1 trailing req has cut==cs1 and prior==0",
+        cb1->sync.req[util_logbase2(dst_kind)][HK_SYNC_VDM].cut == cs1 &&
+           cb1->sync.req[util_logbase2(dst_kind)][HK_SYNC_VDM].prior == 0);
+
+      cb1->render_pack.tail = true;
+      gbuffer(&cb1->render_pack.tail_pass);
+      cb1->render_pack.tail_pass.att[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      cb1->render_pack.tail_dep = HK_M5_MERGE_DEP_ORDERED;
+      cb1->render_pack.tail_att_available = false;
+      cb1->render_pack.tail_att_not_visible = true;
+      set_terminate(cb1);
+
+      struct hk_cmd_buffer *cb2 = split(5);
+      struct hk_cs *cs2 = first_cs(cb2);
+      cs2->sync.att_bloom = bloom_b;
+      if (mode == 1) {
+         cs2->sync.vtx_images = true;
+         cs2->sync.vtx_img_unsafe = true;
+      } else if (mode == 2) {
+         cs2->sync.vtx_images = true;
+         cs2->sync.vtx_img_unsafe = false;
+         cs2->sync.vtx_img_bloom = bloom_a;
+      }
+      cb2->render_pack.head_pass.att[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      cb2->render_pack.head_pass.layout_proof = false;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, cb1, cs1);
+      T("blocker2: boundary permits packing CB1 tail + CB2 head under GENERAL",
+        hk_render_pack_boundary(&run, cb1, cb2, cs2, cs1) == NULL);
+
+      struct hk_cmd_buffer *prefix = new_cmd();
+      struct hk_cs *prefix_cs = test_alloc(sizeof(struct hk_cs));
+      unsigned n_pref = 0;
+      T("blocker2: prefix slice clamps trailing req->cut == cs1 to prefix cs0",
+        hk_render_pack_build_slice(prefix, prefix_cs, cb1, cs0, cs0, false, true,
+                                   NULL, NULL, &n_pref) &&
+           n_pref == 1 &&
+           prefix->sync.req[util_logbase2(dst_kind)][HK_SYNC_VDM].cut ==
+              &prefix_cs[0]);
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *pair[] = {cb1, cb2};
+      hk_render_pack_init(pkt, pcs, pair, 2);
+      uint16_t prec = 0;
+      T("blocker2: packet add succeeds",
+        hk_render_pack_add(pkt, pcs, cb1, cs1, true, false, &prec) &&
+           hk_render_pack_add(pkt, pcs, cb2, cs2, false, true, &prec));
+      hk_render_pack_finish(pkt, pcs);
+
+      struct hk_cmd_buffer *sub[] = {prefix, pkt};
+      struct hk_queue *q = new_queue(exact);
+      T("blocker2: prefix -> packet resolves",
+        hk_sync_resolve_submit(q, sub, 2, false, false, 0, NULL));
+      T("blocker2: packet acquires VDM barrier on prefix cs0 (frag)",
+        wait_of(pcs, HK_SYNC_VDM, 0, exact) ==
+           prefix_cs[0].sync.resolved.index);
+      if (mode == 0) {
+         T("blocker2: FS-only barrier does not stall TA unnecessarily",
+           pcs->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+      } else {
+         T("blocker2: VS sampling acquires VDM TA barrier on prefix cs0",
+           pcs->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              prefix_cs[0].sync.resolved.index);
+      }
+   }
+
+   /* Shared 2-stream CB with NO middle slice: P0(cb0 + cb1.head(cs0)) ->
+    * P1(cb1.tail(cs1) + cb2). hk_render_pack_add() must still preserve the VDM
+    * wait on P0 for both FS and VS sampling. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct hk_cmd_buffer *cb0 = split(3);
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      struct hk_cs *cs0 = add_stream(cb1, false);
+      init_vdm_split_cs(cs0, 4);
+      cs0->sync.att_bloom = bloom_a;
+      struct hk_cs *cs1 = add_stream(cb1, false);
+      init_vdm_split_cs(cs1, 6);
+      cs1->tib.tile_size = 32 * 32;
+      cs1->tile_resources.stage = 1;
+      cs1->sync.att_bloom = bloom_b;
+      const uint16_t dst_kind = (mode == 0) ? HK_SYNC_GFX_FRAG : HK_SYNC_GFX_IMG;
+      hk_sync_after_stream(cb1, cs1, dst_kind);
+      cb1->render_pack.head = true;
+      cb1->render_pack.tail = true;
+      gbuffer(&cb1->render_pack.head_pass);
+      gbuffer(&cb1->render_pack.tail_pass);
+      set_terminate(cb1);
+
+      struct hk_cmd_buffer *cb2 = split(5);
+      struct hk_cs *cs2 = first_cs(cb2);
+      if (mode == 1) {
+         cs2->sync.vtx_images = true;
+         cs2->sync.vtx_img_unsafe = false;
+         cs2->sync.vtx_img_bloom = bloom_a;
+      }
+
+      struct hk_cmd_buffer *p0 = new_cmd();
+      struct hk_cs *pcs0 = test_alloc(sizeof(*pcs0));
+      util_dynarray_init(&pcs0->render_resources, NULL);
+      struct hk_cmd_buffer *m0[] = {cb0, cb1};
+      hk_render_pack_init(p0, pcs0, m0, 2);
+      uint16_t prec0 = 0;
+      T("blocker2 shared 2-stream: P0 builds",
+        hk_render_pack_add(p0, pcs0, cb0, first_cs(cb0), true, false, &prec0) &&
+           hk_render_pack_add(p0, pcs0, cb1, cs0, false, true, &prec0));
+      hk_render_pack_finish(p0, pcs0);
+
+      struct hk_cmd_buffer *p1 = new_cmd();
+      struct hk_cs *pcs1 = test_alloc(sizeof(*pcs1));
+      util_dynarray_init(&pcs1->render_resources, NULL);
+      struct hk_cmd_buffer *m1[] = {cb1, cb2};
+      hk_render_pack_init(p1, pcs1, m1, 2);
+      uint16_t prec1 = 0;
+      T("blocker2 shared 2-stream: P1 builds",
+        hk_render_pack_add(p1, pcs1, cb1, cs1, true, false, &prec1) &&
+           hk_render_pack_add(p1, pcs1, cb2, cs2, false, true, &prec1));
+      hk_render_pack_finish(p1, pcs1);
+
+      struct hk_cmd_buffer *sub[] = {p0, p1};
+      struct hk_queue *q = new_queue(exact);
+      T("blocker2 shared 2-stream: P0 -> P1 resolves",
+        hk_sync_resolve_submit(q, sub, 2, false, false, 0, NULL));
+      T("blocker2 shared 2-stream: P1 waits on P0 (frag)",
+        wait_of(pcs1, HK_SYNC_VDM, 0, exact) == pcs0->sync.resolved.index);
+      if (mode == 1) {
+         T("blocker2 shared 2-stream: P1 VS sampling waits on P0 (TA)",
+           pcs1->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              pcs0->sync.resolved.index);
+      }
+   }
+}
+
+static void
 test_gs_draw_primitive_bound(void)
 {
    struct hk_cmd_buffer cmd = {0};
@@ -4395,6 +5012,7 @@ main(int argc, char **argv)
    test_va_aware_alias_pack();
    test_undef_alias_va_ranges();
    test_tier2_alias_opt_att_render_pack();
+   test_pass_merge_unrelated_image_barrier_unified();
    test_gs_draw_primitive_bound();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
@@ -4421,6 +5039,8 @@ main(int argc, char **argv)
       test_slice_record_allocation_failure();
       test_multi_stream_edges(false);
       test_multi_stream_edges(true);
+      test_multi_stream_tail_unrelated_barrier_vdm_wait(false);
+      test_multi_stream_tail_unrelated_barrier_vdm_wait(true);
       test_render_pack_drop_lead_ts();
       test_robust_index_unshatter_pack();
       test_robust_index_pre_cs_coalesce();

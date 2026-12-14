@@ -1322,13 +1322,22 @@ enum gl_access_qualifier
    ACCESS_BUFFER_BINDING_AGX = (1 << 26),
 
    /**
+    * On Asahi, this load originates from a regular uniform buffer binding
+    * (not an inline uniform block or storage buffer) whose robustness window
+    * is rounded up to HK_MIN_UBO_ALIGNMENT (64 bytes). Constant-offset reads
+    * wholly inside a single 64-byte granule [G, G + 64) below
+    * AGX_ZERO_PAGE_SIZE may share the single granule predicate (G < bound).
+    */
+   ACCESS_UBO_GRANULE_64_AGX = (1 << 27),
+
+   /**
     * Indicates that bounds checking for a vector load or store may be
     * performed for the entire vector element at once rather than per scalar
     * component (e.g. SPV_NV_raw_access_chains RobustnessPerElementNV).  If any
     * byte of the access is out of bounds, the entire load returns zero or the
     * entire store is dropped.
     */
-   ACCESS_ROBUST_PER_ELEMENT = (1 << 27),
+   ACCESS_ROBUST_PER_ELEMENT = (1 << 28),
 
    /**
     * Indicates that per-component bounds checking is explicitly required by
@@ -1337,7 +1346,7 @@ enum gl_access_qualifier
     * is disabled.  Each out-of-bounds component read returns zero and each
     * out-of-bounds component write is dropped.
     */
-   ACCESS_ROBUST_PER_COMPONENT = (1 << 28),
+   ACCESS_ROBUST_PER_COMPONENT = (1 << 29),
 };
 
 enum gl_tess_spacing

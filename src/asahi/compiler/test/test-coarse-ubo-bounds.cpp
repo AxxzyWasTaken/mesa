@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <gtest/gtest.h>
+#include "asahi/lib/agx_abi.h"
 #include "compiler/nir/nir_builder.h"
 #include "agx_test.h"
 
@@ -270,25 +271,7 @@ TEST(CoarseUboBounds, ThresholdAndNegativeControls)
       ralloc_free(b.shader);
    }
 
-   /* 3. Shaders with shared memory do not split. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo shared mem");
-      b.shader->info.internal = false;
-      b.shader->info.shared_size = 256;
-      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
-      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
-      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
-      nir_def *s0 = emit_checked_ubo_sum(&b, d0, 5, 0x10);
-      nir_store_global(&b, s0, out_ptr, .write_mask = 1, .align_mul = 4);
-
-      bool progress = false;
-      NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
-      EXPECT_FALSE(progress);
-      ralloc_free(b.shader);
-   }
-
-   /* 4. Internal meta shaders do not split. */
+   /* 2. Internal meta shaders do not split. */
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo internal");
@@ -302,6 +285,283 @@ TEST(CoarseUboBounds, ThresholdAndNegativeControls)
       bool progress = false;
       NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
       EXPECT_FALSE(progress);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(CoarseUboBounds, SharedMemoryAndBarrierComputeSplitsSafely)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo shared barrier");
+   b.shader->info.internal = false;
+   b.shader->info.shared_size = 256;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+   nir_def *s0 = emit_checked_ubo_sum(&b, d0, 5, 0x10); /* 20 checks */
+
+   nir_def *sh_off = nir_ishl_imm(&b, lid, 2);
+   nir_store_shared(&b, s0, sh_off, .write_mask = 1, .align_mul = 4);
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+   nir_def *peer = nir_load_shared(
+      &b, 1, 32, nir_ishl_imm(&b, nir_ixor(&b, lid, nir_imm_int(&b, 1)), 2),
+      .align_mul = 4);
+   nir_store_global(&b, nir_iadd(&b, s0, peer),
+                    nir_iadd(&b, out_ptr, nir_u2u64(&b, sh_off)),
+                    .write_mask = 1, .align_mul = 4);
+
+   bool progress = false;
+   NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, NULL, false);
+   EXPECT_TRUE(progress);
+
+   nir_divergence_analysis(b.shader);
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *nif = find_first_if(impl);
+   ASSERT_NE(nif, nullptr);
+   /* all_ok must be strictly uniform so every thread in the workgroup takes
+    * the same arm across the shared-memory barrier. */
+   EXPECT_FALSE(nif->condition.ssa->divergent);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->then_list), 0u);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 20u);
+
+   auto count_barriers = [](struct exec_list *cf_list) {
+      unsigned n = 0;
+      foreach_list_typed(nir_cf_node, node, node, cf_list) {
+         if (node->type != nir_cf_node_block)
+            continue;
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_barrier)
+               n++;
+         }
+      }
+      return n;
+   };
+   EXPECT_EQ(count_barriers(&nif->then_list), 1u);
+   EXPECT_EQ(count_barriers(&nif->else_list), 1u);
+
+   /* End-to-end AGX3B compilation with shared memory + barrier. */
+   struct agx_shader_key key = make_g17p_key();
+   key.no_preamble = true;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(UboGranuleZeroPage, Collapses64BGranulesAndRespectsBoundaryEdges)
+{
+   /* 1. 64 constant-offset UBO words across 4 64-byte granules (16 vec4 loads,
+    * 64 bounds_agx) collapse to 4 zero-page pointer muxes and 0 bounds_agx
+    * (-93.75% checks, -100% bounds_agx). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ubo granule 64 collapse");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, d0, 0),
+                                             nir_channel(&b, d0, 1));
+      nir_def *size = nir_channel(&b, d0, 2);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned vec = 0; vec < 16; ++vec) {
+         const uint32_t granule = (vec * 16u) & ~63u;
+         nir_def *v = nir_load_constant_agx(
+            &b, 4, 32, base, nir_imm_int(&b, vec),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER |
+                                                 ACCESS_CAN_SPECULATE |
+                                                 ACCESS_UBO_GRANULE_64_AGX),
+            .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *w = nir_bounds_agx(&b, nir_channel(&b, v, c),
+                                        nir_imm_int(&b, granule + 1u), size);
+            acc = nir_iadd(&b, acc, w);
+         }
+      }
+      nir_store_global(&b, acc, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      EXPECT_EQ(count_bounds_in_cf_list(&b.impl->body), 64u);
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_ubo_granule_zero_page);
+      EXPECT_TRUE(progress);
+      nir_validate_shader(b.shader, "after ubo granule zero page");
+      EXPECT_EQ(count_bounds_in_cf_list(&b.impl->body), 0u);
+
+      unsigned zero_page_muxes = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bcsel && alu->def.bit_size == 64 &&
+                nir_src_is_const(alu->src[2].src) &&
+                nir_alu_src_as_uint(alu->src[2]) == AGX_ZERO_PAGE_ADDRESS) {
+               zero_page_muxes++;
+            }
+         }
+      }
+      EXPECT_EQ(zero_page_muxes, 4u);
+
+      /* End-to-end AGX3B compilation succeeds cleanly. */
+      struct agx_shader_key key = make_g17p_key();
+      key.no_preamble = true;
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Exact 64B boundary edge cases (offsets 60, 64, 68 across sizes
+    * 0, 64, 65, 128): verify zero-page redirect evaluates exact OOB behavior,
+    * while unmarked SSBOs, boundary-straddling loads (offset 60 vec2), and
+    * loads >= AGX_ZERO_PAGE_SIZE stay untouched. */
+   const struct {
+      uint32_t size;
+      bool exp_60_valid;
+      bool exp_64_valid;
+      bool exp_68_valid;
+   } cases[] = {
+      {0u,   false, false, false},
+      {64u,  true,  false, false},
+      {65u,  true,  true,  true},
+      {128u, true,  true,  true},
+   };
+   const uint64_t ubo_base = UINT64_C(0x400000000);
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.size);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ubo granule boundary");
+      b.shader->info.internal = false;
+
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, d0, 0),
+                                             nir_channel(&b, d0, 1));
+      nir_def *size = nir_channel(&b, d0, 2);
+
+      /* Granule 0: offsets 56 and 60 (both inside [0, 64)). */
+      nir_def *l56 = nir_load_constant_agx(
+         &b, 1, 32, base, nir_imm_int(&b, 14),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *l60 = nir_load_constant_agx(
+         &b, 1, 32, base, nir_imm_int(&b, 15),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *w56 = nir_bounds_agx(&b, l56, nir_imm_int(&b, 1), size);
+      nir_def *w60 = nir_bounds_agx(&b, l60, nir_imm_int(&b, 1), size);
+
+      /* Granule 64: offsets 64 and 68 (both inside [64, 128)). */
+      nir_def *l64 = nir_load_constant_agx(
+         &b, 1, 32, base, nir_imm_int(&b, 16),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *l68 = nir_load_constant_agx(
+         &b, 1, 32, base, nir_imm_int(&b, 17),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *w64 = nir_bounds_agx(&b, l64, nir_imm_int(&b, 65), size);
+      nir_def *w68 = nir_bounds_agx(&b, l68, nir_imm_int(&b, 65), size);
+
+      /* Negative controls:
+       * (a) Unmarked read-only SSBO (no ACCESS_UBO_GRANULE_64_AGX) at offset 64/68
+       * (b) Straddling vec2 at offset 60 (bytes [60, 68) crosses 64B boundary)
+       * (c) Load at offset 65536 (>= AGX_ZERO_PAGE_SIZE) */
+      nir_def *ssbo = nir_load_constant_agx(
+         &b, 2, 32, base, nir_imm_int(&b, 16),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *ssbo0 = nir_bounds_agx(&b, nir_channel(&b, ssbo, 0),
+                                      nir_imm_int(&b, 65), size);
+      nir_def *ssbo1 = nir_bounds_agx(&b, nir_channel(&b, ssbo, 1),
+                                      nir_imm_int(&b, 65), size);
+
+      nir_def *straddle = nir_load_constant_agx(
+         &b, 2, 32, base, nir_imm_int(&b, 15),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *st0 = nir_bounds_agx(&b, nir_channel(&b, straddle, 0),
+                                    nir_imm_int(&b, 1), size);
+      nir_def *st1 = nir_bounds_agx(&b, nir_channel(&b, straddle, 1),
+                                    nir_imm_int(&b, 1), size);
+
+      nir_def *past_zp = nir_load_constant_agx(
+         &b, 2, 32, base, nir_imm_int(&b, AGX_ZERO_PAGE_SIZE / 4),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_UBO_GRANULE_64_AGX),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = 1);
+      nir_def *pz0 = nir_bounds_agx(&b, nir_channel(&b, past_zp, 0),
+                                    nir_imm_int(&b, AGX_ZERO_PAGE_SIZE + 1), size);
+      nir_def *pz1 = nir_bounds_agx(&b, nir_channel(&b, past_zp, 1),
+                                    nir_imm_int(&b, AGX_ZERO_PAGE_SIZE + 1), size);
+
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, w56, w60), nir_iadd(&b, w64, w68));
+      sum = nir_iadd(&b, sum, nir_iadd(&b, ssbo0, ssbo1));
+      sum = nir_iadd(&b, sum, nir_iadd(&b, st0, st1));
+      sum = nir_iadd(&b, sum, nir_iadd(&b, pz0, pz1));
+      nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_ubo_granule_zero_page(b.shader));
+      nir_validate_shader(b.shader, "ubo granule boundary cases");
+
+      /* 4 valid UBO checks dropped; 6 negative-control checks preserved. */
+      EXPECT_EQ(count_bounds_in_cf_list(&b.impl->body), 6u);
+
+      /* Substitute concrete base & size and constant-fold to verify exact
+       * zero-page address selection for offsets 60, 64, and 68! */
+      b.cursor = nir_after_instr(nir_def_instr(d0));
+      nir_def_rewrite_uses(base, nir_imm_int64(&b, ubo_base));
+      nir_def_rewrite_uses(size, nir_imm_int(&b, tc.size));
+      bool cf;
+      do {
+         cf = false;
+         NIR_PASS(cf, b.shader, nir_opt_copy_prop);
+         NIR_PASS(cf, b.shader, nir_opt_constant_folding);
+         NIR_PASS(cf, b.shader, nir_opt_algebraic);
+         NIR_PASS(cf, b.shader, nir_opt_dce);
+      } while (cf);
+
+      auto check_load_base = [&](nir_def *ld_def, bool expect_valid) {
+         nir_intrinsic_instr *ld = nir_def_as_intrinsic(ld_def);
+         ASSERT_TRUE(nir_src_is_const(ld->src[0]));
+         uint64_t got = nir_src_as_uint(ld->src[0]);
+         EXPECT_EQ(got, expect_valid ? ubo_base : AGX_ZERO_PAGE_ADDRESS);
+      };
+      check_load_base(l60, tc.exp_60_valid);
+      check_load_base(l64, tc.exp_64_valid);
+      check_load_base(l68, tc.exp_68_valid);
+
       ralloc_free(b.shader);
    }
 }
@@ -637,6 +897,115 @@ TEST(CoarseUboBounds, OverflowingLargeShaderSplitsUpTo6144Instrs)
    EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 480u);
 
    ralloc_free(b.shader);
+}
+
+TEST(CoarseUboBounds, WordBoundsGranule64UpperBoundNoOob)
+{
+   /* Regression test: an 8-bit robust load at constant offset 1048512 has
+    * exclusive end == 1048513 ((end & 63) == 1, ((end - 1) >> 6) == 16383),
+    * which gives units = ((end - 1) >> 6) + 1 == 16384 -> window == 64.
+    * agx_nir_lower_word_bounds() must exclude it so it never indexes past
+    * windows[64] / window_words[64], while preserving exact bounds semantics
+    * for both the excluded check and lower in-range 64B-granule checks. */
+   const uint32_t test_sizes[] = {0u, 1048448u, 1048449u, 1048512u, 1048513u,
+                                  UINT32_MAX};
+   for (uint32_t sz : test_sizes) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "word bounds granule64 oob");
+      b.shader->info.internal = false;
+
+      nir_function_impl *pre_impl = nir_shader_get_preamble(b.shader);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+
+      nir_def *size = nir_load_preamble(&pb, 1, 32, .base = 0);
+      nir_def *v0 = nir_imm_int(&pb, 0x1111u);
+      nir_def *v1 = nir_imm_int(&pb, 0x2222u);
+      nir_def *v2 = nir_imm_int(&pb, 0x3333u);
+      nir_def *v3 = nir_imm_int(&pb, 0x4444u);
+      nir_def *v_edge = nir_imm_int(&pb, 0x5555u);
+
+      /* In-range 64B-granule checks (enough to make rewriting cheaper:
+       * byte_cost = 5 > word_cost = 2 + 2 = 4): ends 257, 321, 385, 449
+       * (window 0), plus max valid end 1048449 (units 16383, window 63). */
+      nir_def *c0 = nir_bounds_agx(&pb, v0, nir_imm_int(&pb, 257u), size);
+      nir_def *c1 = nir_bounds_agx(&pb, v1, nir_imm_int(&pb, 321u), size);
+      nir_def *c2 = nir_bounds_agx(&pb, v2, nir_imm_int(&pb, 385u), size);
+      nir_def *c3 = nir_bounds_agx(&pb, v3, nir_imm_int(&pb, 449u), size);
+      nir_def *c4 = nir_bounds_agx(&pb, v3, nir_imm_int(&pb, 1048449u), size);
+
+      /* Out-of-range 64B-granule check: end == 1048513 (offset 1048512, 8-bit). */
+      nir_def *c_edge =
+         nir_bounds_agx(&pb, v_edge, nir_imm_int(&pb, 1048513u), size);
+
+      nir_def *sum = nir_iadd(&pb, nir_iadd(&pb, c0, c1),
+                              nir_iadd(&pb, nir_iadd(&pb, c2, c3), c4));
+      nir_store_preamble(&pb, sum, .base = 4);
+      nir_store_preamble(&pb, c_edge, .base = 6);
+
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *r0 = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *r1 = nir_load_preamble(&b, 1, 32, .base = 6);
+      nir_store_global(&b, nir_iadd(&b, r0, r1), out_ptr, .write_mask = 1,
+                       .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_word_bounds(b.shader));
+      nir_validate_shader(b.shader, "word bounds granule64 oob");
+
+      /* The excluded end == 1048513 check must remain as an exact bounds_agx
+       * with constant end == 1048513. */
+      bool found_edge_bounds = false;
+      nir_foreach_block(blk, pre_impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bounds_agx &&
+                nir_src_is_const(alu->src[1].src) &&
+                nir_alu_src_as_uint(alu->src[1]) == 1048513u) {
+               found_edge_bounds = true;
+            }
+         }
+      }
+      EXPECT_TRUE(found_edge_bounds);
+
+      /* Substitute concrete size and constant-fold to verify exact bounds for
+       * the rewritten in-range checks (including window 63 at end == 1048449). */
+      pb.cursor = nir_after_instr(nir_def_instr(size));
+      nir_def_rewrite_uses(size, nir_imm_int(&pb, sz));
+      bool cf;
+      do {
+         cf = false;
+         NIR_PASS(cf, b.shader, nir_opt_copy_prop);
+         NIR_PASS(cf, b.shader, nir_opt_constant_folding);
+         NIR_PASS(cf, b.shader, nir_opt_algebraic);
+         NIR_PASS(cf, b.shader, nir_opt_dce);
+      } while (cf);
+
+      /* Verify the rewritten sum stored at preamble base 4 matches exact
+       * end <= sz semantics. */
+      uint32_t expected_sum = (257u <= sz ? 0x1111u : 0u) +
+                              (321u <= sz ? 0x2222u : 0u) +
+                              (385u <= sz ? 0x3333u : 0u) +
+                              (449u <= sz ? 0x4444u : 0u) +
+                              (1048449u <= sz ? 0x4444u : 0u);
+      bool checked_sum = false;
+      nir_foreach_block(blk, pre_impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_preamble &&
+                nir_intrinsic_base(intr) == 4) {
+               ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+               EXPECT_EQ(nir_src_as_uint(intr->src[0]), expected_sum);
+               checked_sum = true;
+            }
+         }
+      }
+      EXPECT_TRUE(checked_sum);
+
+      ralloc_free(b.shader);
+   }
 }
 
 } // namespace

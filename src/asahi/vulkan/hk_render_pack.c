@@ -14,6 +14,8 @@
 #include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/set.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
@@ -24,6 +26,43 @@ static_assert(HK_RENDER_PACK_COLORS == HK_MAX_RTS,
 static_assert(AGX_VDM_STREAM_TERMINATE_CORE_LENGTH <=
                  AGX_VDM_STREAM_LINK_CORE_LENGTH,
               "a stream link covers the terminate record it replaces");
+
+static int hk_pass_merge_unified_ext_cache = -1;
+static int hk_pass_merge_local_att_cache = -1;
+
+bool
+hk_pass_merge_unified_ext_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_pass_merge_unified_ext_cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_PASS_MERGE_UNIFIED_EXT", true) ? 1 : 0;
+      p_atomic_set(&hk_pass_merge_unified_ext_cache, v);
+   }
+   return v != 0;
+}
+
+void
+hk_pass_merge_unified_ext_set_for_test(int value)
+{
+   p_atomic_set(&hk_pass_merge_unified_ext_cache, value);
+}
+
+bool
+hk_pass_merge_local_att_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_pass_merge_local_att_cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_PASS_MERGE_LOCAL_ATT", true) ? 1 : 0;
+      p_atomic_set(&hk_pass_merge_local_att_cache, v);
+   }
+   return v != 0;
+}
+
+void
+hk_pass_merge_local_att_set_for_test(int value)
+{
+   p_atomic_set(&hk_pass_merge_local_att_cache, value);
+}
 
 const char *
 hk_render_pack_continues(const struct hk_render_pack_pass *a,
@@ -466,6 +505,7 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
       .ordered = cs->m5_ordered,
       .non_local_src = cs->m5_non_local_src,
       .att_available = cs->m5_att_available,
+      .att_local_avail_stages = cs->m5_att_local_avail_stages,
       .att_visible = cs->m5_ordered && cs->m5_att_available,
       .writes_memory = cs->m5_shader_writes_memory,
       .unsafe = cs->render_pack_unsafe,
@@ -474,59 +514,116 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
    };
 }
 
-/* Whether the run is ordered once `b` follows `a`: a dependency recorded
- * between them, or one inside either stream (as hk_m5_pass_merge_begin()
- * counts one recorded before an earlier continuation of a stream; its first
- * scope reaches every earlier member, its second every later one), or one
- * earlier in the run. */
-static bool
-run_ordered(const struct hk_render_pack_run_state *run,
-            const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
-            const struct hk_cs *bs)
+static void
+hk_render_pack_head_chain_replay(const struct hk_render_pack_edges *e,
+                                 const struct hk_render_pack_pass *pass,
+                                 bool *att_available,
+                                 VkPipelineStageFlags2 *stages)
 {
-   const uint8_t dep = MAX2(a->render_pack.tail_dep, b->render_pack.head_dep);
-   return run->ordered || dep == HK_M5_MERGE_DEP_ORDERED || bs->m5_ordered;
+   if (!e || !stages || !*stages)
+      return;
+   const bool unified_ext = hk_pass_merge_unified_ext_enabled();
+   for (unsigned k = 0; k < e->head_chain_count; ++k) {
+      const struct hk_render_pack_head_chain_edge *edge = &e->head_chain[k];
+      if ((*stages & edge->src) == 0)
+         continue;
+      bool promotes = edge->promotes;
+      if (promotes && edge->image && pass && unified_ext &&
+          !hk_render_pack_pass_aliases_image(pass, edge->image))
+         promotes = false;
+      if (promotes)
+         *att_available = true;
+      else
+         *stages |= edge->dst_reach;
+   }
+   if (e->head_chain_overflow && *stages) {
+      *stages = ~(VkPipelineStageFlags2)0;
+      if (e->head_chain_overflow_promotes)
+         *att_available = true;
+   }
 }
 
-/* Whether any barrier between or inside the run's members had a graphics first
- * scope outside the attachment stages (hk_m5_pass_merge_non_local_src()). */
-static bool
-run_non_local_src(const struct hk_render_pack_run_state *run,
-                  const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
-                  const struct hk_cs *bs)
+static void
+run_apply_tail(struct hk_render_pack_run_state *st,
+               const struct hk_cmd_buffer *a)
 {
-   return run->non_local_src || a->render_pack.tail_non_local_src ||
-          b->render_pack.head_non_local_src || bs->m5_non_local_src;
+   if (!st || !a || st->tail_applied)
+      return;
+
+   const struct hk_render_pack_edges *ea = &a->render_pack;
+   st->non_local_src |= ea->tail_non_local_src;
+   hk_pass_merge_chain_replay(&ea->tail_chain, &st->att_available,
+                              &st->att_local_avail_stages);
+   st->att_available |= ea->tail_att_available;
+   st->att_local_avail_stages |= ea->tail_att_local_avail_stages;
+   if (ea->tail_dep == HK_M5_MERGE_DEP_ORDERED) {
+      st->ordered = true;
+      if (!ea->tail_att_not_visible)
+         st->att_visible = true;
+   }
+   if (st->ordered && st->att_available)
+      st->att_visible = true;
+   st->tail_applied = true;
 }
 
-/* Whether any barrier between or inside the run's members made attachment
- * writes available (regardless of whether that barrier was local or ordered).
- * A later ordered barrier with srcAccessMask == 0 chains visibility onto it. */
-static bool
-run_att_available(const struct hk_render_pack_run_state *run,
-                  const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
-                  const struct hk_cs *bs)
+void
+hk_render_pack_run_note_tail(struct hk_render_pack_run_state *run,
+                             const struct hk_cmd_buffer *a)
 {
-   return run->att_available || a->render_pack.tail_att_available ||
-          b->render_pack.head_att_available || bs->m5_att_available;
+   run_apply_tail(run, a);
 }
 
-static bool
-run_att_visible(const struct hk_render_pack_run_state *run,
-                const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
-                const struct hk_cs *bs)
+/* Evaluate the run state once `b` (stream `bs`) follows `a` in chronological
+ * barrier order: `a` tail (unless already applied ahead of timestamp-only CBs)
+ * -> `b` head -> `bs` intra-CB merged barriers. */
+static struct hk_render_pack_run_state
+run_eval_next(const struct hk_render_pack_run_state *run,
+              const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
+              const struct hk_cs *bs)
 {
-   const bool tail_vis =
-      a->render_pack.tail_dep == HK_M5_MERGE_DEP_ORDERED &&
-      !a->render_pack.tail_att_not_visible;
-   const bool head_vis =
-      b->render_pack.head_dep == HK_M5_MERGE_DEP_ORDERED &&
-      !b->render_pack.head_att_not_visible;
-   const bool chained =
-      run_ordered(run, a, b, bs) && run_att_available(run, a, b, bs);
-   return run->att_visible || tail_vis || head_vis || chained ||
-          (bs->m5_ordered && bs->m5_att_available);
+   struct hk_render_pack_run_state next = *run;
+   const struct hk_render_pack_edges *eb = &b->render_pack;
+
+   run_apply_tail(&next, a);
+
+   next.non_local_src |= eb->head_non_local_src;
+   hk_render_pack_head_chain_replay(eb, &eb->head_pass, &next.att_available,
+                                    &next.att_local_avail_stages);
+   next.att_available |= eb->head_att_available;
+   next.att_local_avail_stages |= eb->head_att_local_avail_stages;
+   if (eb->head_dep == HK_M5_MERGE_DEP_ORDERED) {
+      next.ordered = true;
+      if (!eb->head_att_not_visible)
+         next.att_visible = true;
+      else if (eb->head_chain_count == 0 && !eb->head_chain_overflow &&
+               next.att_local_avail_stages)
+         next.att_available = true;
+   }
+
+   next.non_local_src |= bs->m5_non_local_src;
+   hk_pass_merge_chain_replay(&bs->m5_chain, &next.att_available,
+                              &next.att_local_avail_stages);
+   next.att_available |= bs->m5_att_available;
+   next.att_local_avail_stages |= bs->m5_att_local_avail_stages;
+   if (bs->m5_ordered) {
+      next.ordered = true;
+      if (bs->m5_att_available)
+         next.att_visible = true;
+      else if (bs->m5_chain.count == 0 && !bs->m5_chain.overflow &&
+               next.att_local_avail_stages)
+         next.att_available = true;
+   }
+
+   if (next.ordered && next.att_available)
+      next.att_visible = true;
+
+   next.writes_memory |= bs->m5_shader_writes_memory;
+   next.unsafe |= bs->render_pack_unsafe;
+   next.pushed_attachment |= pushes_attachment(b, &eb->head_pass);
+   next.tail_applied = false;
+   return next;
 }
+
 const char *
 hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
                         const struct hk_cmd_buffer *a,
@@ -551,9 +648,10 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    if (first->sync.usc_inval_elided)
       return "usc inval needed";
 
-   const bool ordered = run_ordered(run, a, b, bs);
-   const bool non_local_src = run_non_local_src(run, a, b, bs);
-   const bool att_visible = run_att_visible(run, a, b, bs);
+   const struct hk_render_pack_run_state next = run_eval_next(run, a, b, bs);
+   const bool ordered = next.ordered;
+   const bool non_local_src = next.non_local_src;
+   const bool att_visible = next.att_visible;
    const char *why = hk_render_pack_continues(&ea->tail_pass, &eb->head_pass,
                                               ordered, non_local_src,
                                               att_visible);
@@ -566,12 +664,11 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
     * descriptor a member pushed names an attachment (descriptor sets cannot,
     * hk_render_pack_continues() requires attachment-only layouts). */
    if (ordered) {
-      if (run->writes_memory || bs->m5_shader_writes_memory)
+      if (next.writes_memory)
          return "ordered, writes memory";
-      if (run->unsafe || bs->render_pack_unsafe)
+      if (next.unsafe)
          return "ordered, draw hazard";
-      if (att_visible &&
-          (run->pushed_attachment || pushes_attachment(b, &eb->head_pass)))
+      if (att_visible && next.pushed_attachment)
          return "ordered, attachment pushed as a descriptor";
    }
 
@@ -721,13 +818,7 @@ hk_render_pack_run_join(struct hk_render_pack_run_state *run,
 {
    if (!run || !a || !b || !bs)
       return;
-   run->ordered = run_ordered(run, a, b, bs);
-   run->non_local_src = run_non_local_src(run, a, b, bs);
-   run->att_available = run_att_available(run, a, b, bs);
-   run->att_visible = run_att_visible(run, a, b, bs);
-   run->writes_memory |= bs->m5_shader_writes_memory;
-   run->unsafe |= bs->render_pack_unsafe;
-   run->pushed_attachment |= pushes_attachment(b, &b->render_pack.head_pass);
+   *run = run_eval_next(run, a, b, bs);
 }
 
 bool
@@ -1177,6 +1268,33 @@ hk_render_pack_cut_has_kind(const struct hk_cs *cut)
    return !cut || cut->sync.kind != 0;
 }
 
+static bool
+hk_render_pack_deferred_clear_blocks_edge(const struct hk_cmd_buffer *cmd,
+                                          const struct hk_cs *cs,
+                                          bool is_tail_edge)
+{
+   if (!cmd->state.deferred_clear_count)
+      return false;
+   if (!hk_pass_merge_unified_ext_enabled())
+      return true;
+   /* Any deferred clear still pending on a tail edge has not been emitted
+    * before the tail render stream and would run after (or modify) it. */
+   if (is_tail_edge || !cmd->render_pack.head)
+      return true;
+   /* On a multi-stream head edge, pending deferred clears belong strictly to
+    * the suffix after `cs` (BeginRendering already flushed any earlier clears
+    * before `cs` began). Allow the head edge when no pending clear owns `cs`
+    * or targets/aliases any attachment of `head_pass`. */
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      const struct hk_deferred_clear *dc = &cmd->state.deferred_clear[i];
+      if (dc->vdm_cs == cs || !dc->image ||
+          hk_render_pack_pass_aliases_image(&cmd->render_pack.head_pass,
+                                            &dc->image->vk))
+         return true;
+   }
+   return false;
+}
+
 static const char *
 hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
                                     bool is_tail_edge,
@@ -1224,8 +1342,6 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
       return "start stamp";
    if (cmd->sync.has_gpu_query_reset)
       return "query reset";
-   if (cmd->state.deferred_clear_count)
-      return "deferred clear";
 
    const struct hk_cs *pre = NULL, *cs = NULL, *post = NULL;
    bool multi = false;
@@ -1241,6 +1357,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
          return "geometry heap";
       if (cs->sync.heap_slot && !post)
          return "missing heap reset";
+      if (hk_render_pack_deferred_clear_blocks_edge(cmd, cs, true))
+         return "deferred clear";
       if (post) {
          const char *why = hk_render_pack_aux_cdm_refusal(post, true, false);
          if (why)
@@ -1307,6 +1425,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
               next_cs->sync.dep_ta[HK_SYNC_CDM].cut != pre))
             return "post in-buffer dependency";
       }
+      if (hk_render_pack_deferred_clear_blocks_edge(cmd, cs, false))
+         return "deferred clear";
       if (pre) {
          const char *why = hk_render_pack_aux_cdm_refusal(pre, false, false);
          if (why)
@@ -1514,11 +1634,17 @@ hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
    }
 
    state->non_local_src |= et->head_non_local_src;
+   hk_render_pack_head_chain_replay(et, next_pass, &state->att_available,
+                                    &state->att_local_avail_stages);
    state->att_available |= et->head_att_available;
+   state->att_local_avail_stages |= et->head_att_local_avail_stages;
    if (et->head_dep == HK_M5_MERGE_DEP_ORDERED) {
       state->ordered = true;
       if (!et->head_att_not_visible)
          state->att_visible = true;
+      else if (et->head_chain_count == 0 && !et->head_chain_overflow &&
+               state->att_local_avail_stages)
+         state->att_available = true;
    }
    if (state->ordered && state->att_available)
       state->att_visible = true;
@@ -2042,6 +2168,16 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
+   uint16_t prefix_last_kind[HK_SYNC_NUM_SQ] = {0};
+   if (first && has_prefix && !last) {
+      list_for_each_entry(const struct hk_cs, it, &source->control_streams,
+                          node) {
+         if (it == item)
+            break;
+         if (it->sync.kind)
+            prefix_last_kind[hk_sync_sq(it)] = it->sync.kind;
+      }
+   }
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
                               item->sync.dep[sq].rpack_vdm_img_bloom);
@@ -2074,22 +2210,44 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          if (sq == HK_SYNC_VDM &&
              (req->cut == item || (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
-         if (!last && (carry & BITFIELD_BIT(k)))
-            hk_sync_dep_merge_prior(&cs->sync.dep[sq], req->prior,
-                                    req->rpack_vdm_img_bloom);
-         if (!last && (ta_carry & BITFIELD_BIT(k))) {
+         if (last)
+            continue;
+         uint16_t req_prior = req->prior;
+         uint64_t req_bloom = req->rpack_vdm_img_bloom;
+         if (first && has_prefix && req->cut) {
+            /* A trailing barrier on a multi-stream tail edge (for example an
+             * unrelated VkImageMemoryBarrier2 targeting a prefix pass's
+             * attachment) may set req->cut to `item` (or a prefix stream) with
+             * req->prior == 0. Preserve the wait against the prefix stream on
+             * `sq` for the packet (including shared 2-stream CBs with no
+             * intervening middle slice). */
+            uint16_t cut_kind = 0;
+            if (req->cut->sync.seq < item->sync.seq ||
+                (req->cut->sync.seq == item->sync.seq &&
+                 req->cut->sync.pre_seq < item->sync.pre_seq))
+               cut_kind = req->cut->sync.kind;
+            else
+               cut_kind = prefix_last_kind[sq];
+            if (cut_kind) {
+               req_prior |= cut_kind;
+               req_bloom = UINT64_MAX;
+            }
+         }
+         if (carry & BITFIELD_BIT(k))
+            hk_sync_dep_merge_prior(&cs->sync.dep[sq], req_prior, req_bloom);
+         if (ta_carry & BITFIELD_BIT(k)) {
             if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
                if (sq == HK_SYNC_VDM)
-                  cs->sync.dep_ta_img_prior |= req->prior;
+                  cs->sync.dep_ta_img_prior |= req_prior;
                else if (source->sync.cdm_img_bloom == UINT64_MAX ||
                         (source->sync.cdm_img_bloom & cs->sync.vtx_img_bloom))
-                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
-                                          req->rpack_vdm_img_bloom);
+                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req_prior,
+                                          req_bloom);
                else
-                  cs->sync.dep_ta_cdm_img_prior |= req->prior;
+                  cs->sync.dep_ta_cdm_img_prior |= req_prior;
             } else {
-               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
-                                       req->rpack_vdm_img_bloom);
+               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req_prior,
+                                       req_bloom);
             }
          }
       }
@@ -2325,8 +2483,30 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
          } else if (carry_in_slice_req && req->cut) {
             struct hk_cs *mapped =
                find_slice_copy(req->cut, first_orig, last_orig, cs_storage);
-            if (mapped)
+            if (mapped) {
                slice->sync.req[k][sq].cut = mapped;
+            } else if (req->cut->sync.seq > last_orig->sync.seq ||
+                       (req->cut->sync.seq == last_orig->sync.seq &&
+                        req->cut->sync.pre_seq > last_orig->sync.pre_seq)) {
+               /* A trailing barrier in `source` may have advanced req->cut to
+                * the tail render (strictly after this prefix/middle slice)
+                * while ordering earlier prefix work. Clamp to this slice's
+                * latest stream on `sq` so the packed packet following the
+                * slice still waits on the prefix slice; if a middle slice has
+                * no stream on `sq`, fall back to the already-packed head. */
+               if (slice->sync.last_any[sq]) {
+                  slice->sync.req[k][sq].cut = slice->sync.last_any[sq];
+               } else if (sq == HK_SYNC_VDM && head_vdm) {
+                  hk_sync_dep_merge_prior(&slice->sync.req[k][sq],
+                                          head_vdm->sync.kind, UINT64_MAX);
+               } else if (sq == HK_SYNC_CDM && head_pre) {
+                  hk_sync_dep_merge_prior(&slice->sync.req[k][sq],
+                                          head_pre->sync.kind, UINT64_MAX);
+               }
+            } else if (req->cut == head_vdm || req->cut == head_pre) {
+               hk_sync_dep_merge_prior(&slice->sync.req[k][sq],
+                                       req->cut->sync.kind, UINT64_MAX);
+            }
          }
       }
    }
@@ -2473,6 +2653,48 @@ hk_render_pack_note_undef_alias_image(struct util_dynarray *ranges,
    }
 }
 
+#define HK_RENDER_PACK_MAX_UNDEF_ALIAS_IMAGES 512u
+
+void
+hk_render_pack_note_undef_alias_image_ptr(struct util_dynarray *images,
+                                          bool *overflow,
+                                          const struct vk_image *image)
+{
+   if (!images || !overflow || *overflow)
+      return;
+   if (!image) {
+      *overflow = true;
+      return;
+   }
+
+   const unsigned n =
+      util_dynarray_num_elements(images, const struct vk_image *);
+   const struct vk_image **arr = images->data;
+   const uintptr_t key = (uintptr_t)image;
+   unsigned l = 0, h = n;
+   while (l < h) {
+      const unsigned m = l + (h - l) / 2;
+      if ((uintptr_t)arr[m] < key)
+         l = m + 1;
+      else
+         h = m;
+   }
+   if (l < n && arr[l] == image)
+      return;
+   if (n >= HK_RENDER_PACK_MAX_UNDEF_ALIAS_IMAGES) {
+      *overflow = true;
+      return;
+   }
+   if (!util_dynarray_grow(images, const struct vk_image *, 1)) {
+      *overflow = true;
+      return;
+   }
+   arr = images->data;
+   if (l < n)
+      memmove(&arr[l + 1], &arr[l], (n - l) * sizeof(*arr));
+   arr[l] = image;
+}
+
 static bool
 hk_image_overlaps_va_ranges(const struct vk_image *vk_img,
                             const struct hk_render_pack_va_range *r, unsigned n)
@@ -2499,9 +2721,10 @@ hk_image_overlaps_va_ranges(const struct vk_image *vk_img,
 }
 
 bool
-hk_render_pack_pass_aliases_va_ranges(const struct hk_render_pack_pass *pass,
-                                      const struct util_dynarray *ranges,
-                                      bool overflow)
+hk_render_pack_pass_aliases_va_ranges_ex(
+   const struct hk_render_pack_pass *pass, const struct util_dynarray *ranges,
+   const struct util_dynarray *undef_images, bool overflow,
+   bool images_overflow)
 {
    if (!pass || overflow || !ranges)
       return true;
@@ -2511,16 +2734,70 @@ hk_render_pack_pass_aliases_va_ranges(const struct hk_render_pack_pass *pass,
    if (n == 0)
       return false;
 
+   /* Resuming dynamic rendering ignores loadOp and continues the suspended
+    * pass's tile contents, so every attachment must stay strictly disjoint
+    * from UNDEFINED ALIAS_BIT transitions. */
+   const bool allow_self_undef =
+      hk_pass_merge_unified_ext_enabled() &&
+      !(pass->flags & VK_RENDERING_RESUMING_BIT) && undef_images &&
+      !images_overflow;
+   const unsigned n_imgs =
+      allow_self_undef
+         ? util_dynarray_num_elements(undef_images, const struct vk_image *)
+         : 0;
+   const struct vk_image *const *imgs = allow_self_undef ? undef_images->data
+                                                         : NULL;
    const struct hk_render_pack_va_range *r = ranges->data;
+
    for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
-      if (pass->att[s].image &&
-          hk_image_overlaps_va_ranges(pass->att[s].image, r, n))
-         return true;
       if (pass->att[s].resolve_image &&
           hk_image_overlaps_va_ranges(pass->att[s].resolve_image, r, n))
          return true;
+      const struct vk_image *att_vk = pass->att[s].image;
+      if (!att_vk || !hk_image_overlaps_va_ranges(att_vk, r, n))
+         continue;
+
+      /* Only a whole-attachment CLEAR or DONT_CARE slot (strictly excluding
+       * LOAD_OP_LOAD and LOAD_OP_NONE) may tolerate an UNDEFINED transition,
+       * and ONLY when every overlapping transitioned ALIAS_BIT image is that
+       * exact attachment image itself (zero overlapping foreign aliases). */
+      const bool slot_overwrites =
+         allow_self_undef && pass->att[s].whole_attachment &&
+         (pass->att[s].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+          pass->att[s].load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+      if (!slot_overwrites)
+         return true;
+
+      const struct hk_image *att_img = container_of(att_vk, struct hk_image, vk);
+      if (hk_image_va_unknown_or_external(att_img))
+         return true;
+
+      bool found_self = false;
+      for (unsigned i = 0; i < n_imgs; ++i) {
+         const struct vk_image *t = imgs[i];
+         if (!t)
+            return true;
+         if (t == att_vk) {
+            found_self = true;
+            continue;
+         }
+         if (hk_images_va_overlap_exact(att_img,
+                                        container_of(t, struct hk_image, vk)))
+            return true;
+      }
+      if (!found_self)
+         return true;
    }
    return false;
+}
+
+bool
+hk_render_pack_pass_aliases_va_ranges(const struct hk_render_pack_pass *pass,
+                                      const struct util_dynarray *ranges,
+                                      bool overflow)
+{
+   return hk_render_pack_pass_aliases_va_ranges_ex(pass, ranges, NULL, overflow,
+                                                   true);
 }
 
 bool
