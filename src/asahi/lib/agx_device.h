@@ -101,6 +101,11 @@ struct agx_aurora_v2_state;
 #define BARRIER_RENDER  (1 << DRM_ASAHI_SUBQUEUE_RENDER)
 #define BARRIER_COMPUTE (1 << DRM_ASAHI_SUBQUEUE_COMPUTE)
 
+/* bo_bind failed after applying a prefix of the array. errno describes
+ * the failed ioctl, but the caller cannot retry the batch as a whole.
+ */
+#define AGX_BO_BIND_PARTIAL 1
+
 struct agx_submit_virt {
    uint32_t extres_count;
    struct asahi_ccmd_submit_res *extres;
@@ -339,6 +344,9 @@ struct agx_device {
 
    /* Simplified device selection */
    enum agx_chip chip;
+
+   /* Cached per-ioctl VM_BIND cap once an oversized bind hits EINVAL. */
+   uint32_t vm_bind_limit;
 
    struct {
       uint64_t num;

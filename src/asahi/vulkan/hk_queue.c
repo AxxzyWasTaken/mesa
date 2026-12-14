@@ -1524,22 +1524,24 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
 {
    b->result = hk_flush_bind(b);
 
-   /* Submit everything to the kernel at once */
+   /* Publish residency only after all mappings have succeeded. */
    if (b->result == VK_SUCCESS && b->binds.size > 0) {
       const unsigned op_count =
          util_dynarray_num_elements(&b->binds, struct drm_asahi_gem_bind_op);
 
       /* One op per hardware tile plus its read-only shadow, so a large
-       * layered mip chain submits thousands.  The kernel copies and stages
-       * the whole batch, so the op count is what decides whether this bind
-       * can be satisfied when memory is tight -- print it when asked, rather
-       * than leaving a VM_BIND ENOMEM with no size attached to it. */
+       * layered mip chain submits thousands. Log the total even if the
+       * backend splits the array across multiple VM_BIND ioctls. */
       perf_debug_dev(&b->dev->dev, "Sparse bind batch: %u ops (%u bytes)",
                      op_count, (unsigned)b->binds.size);
 
       int ret = b->dev->dev.ops.bo_bind(&b->dev->dev, b->binds.data,
                                         op_count);
-      if (ret) {
+      if (ret == AGX_BO_BIND_PARTIAL) {
+         /* The kernel mappings no longer match the sparse maps. */
+         b->result = vk_device_set_lost(&b->dev->vk,
+                                        "Partial sparse VM_BIND: %m");
+      } else if (ret) {
          const int error = errno ? errno : EIO;
          b->result = vk_errorf(
             b->dev,

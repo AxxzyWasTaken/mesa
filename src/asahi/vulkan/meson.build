@@ -2326,6 +2326,13 @@ if with_tests
 endif
 
 if with_tests
+  test('hk_sparse_bind_batch', executable('hk_sparse_bind_batch_test',
+    files('tests/test-hk-sparse-bind-batch.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_wrap_test_link_args, '-Wl,--wrap=drmIoctl']),
+    timeout : 30, suite : ['asahi'])
   test('hk_sparse_submit_wait', executable('hk_sparse_submit_wait_test',
     files('tests/test-hk-sparse-submit-wait.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
