@@ -106,7 +106,7 @@ if with_tests and dep_libdrm.found()
       ],
       link_with : libvulkan_wsi,
     ),
-    suite : ['vulkan'] + (with_asahi_vk ? ['asahi'] : []),
+    suite : ['vulkan'] + (with_aurora_vk ? ['asahi'] : []),
   )
 
   test(
@@ -121,7 +121,7 @@ if with_tests and dep_libdrm.found()
       ],
       link_with : libvulkan_wsi,
     ),
-    suite : ['vulkan'] + (with_asahi_vk ? ['asahi'] : []),
+    suite : ['vulkan'] + (with_aurora_vk ? ['asahi'] : []),
   )
 
   if system_has_kms_drm and not with_platform_android
@@ -137,7 +137,7 @@ if with_tests and dep_libdrm.found()
         ],
         link_with : libvulkan_wsi,
       ),
-      suite : ['vulkan'] + (with_asahi_vk ? ['asahi'] : []),
+      suite : ['vulkan'] + (with_aurora_vk ? ['asahi'] : []),
     )
   endif
 endif
