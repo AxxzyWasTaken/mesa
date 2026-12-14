@@ -132,14 +132,14 @@ TEST(RAEarlyKill, LowBankTextureEvictionSkipsPendingAsyncResult)
     * evict a non-async value rather than copying r1 (which would stall the
     * scoreboard waiting for the first sample before issuing the second).
     */
-   agx_index live[62];
-   for (unsigned i = 0; i < 62; ++i)
-      live[i] = agx_preload(b, agx_register(4 + 2 * i, AGX_SIZE_32));
-
    agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
    agx_index phys_coords = agx_register(4, AGX_SIZE_32);
    phys_coords.channels_m1 = 1;
    agx_preload_to(b, coords, phys_coords);
+
+   agx_index live[60];
+   for (unsigned i = 0; i < 60; ++i)
+      live[i] = agx_preload(b, agx_register(8 + 2 * i, AGX_SIZE_32));
 
    agx_index s1 = agx_temp(b->shader, AGX_SIZE_32);
    agx_texture_sample_to(b, s1, coords, agx_immediate(0), agx_immediate(0),
@@ -155,7 +155,7 @@ TEST(RAEarlyKill, LowBankTextureEvictionSkipsPendingAsyncResult)
 
    agx_index sum = agx_fadd(b, s1, s2);
    agx_unit_test(b, sum);
-   for (unsigned i = 0; i < 62; ++i)
+   for (unsigned i = 0; i < 60; ++i)
       agx_unit_test(b, live[i]);
 
    agx_ra(b->shader);
