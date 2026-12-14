@@ -15935,8 +15935,10 @@ pre_preamble:
       if (sizes[2] == 0)
          sizes[2]++;
 
-      NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble_ex, sizes,
-               byte_indices || m5, m5, g18_scans, &peephole_select_options);
+      NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble_capped, sizes,
+               byte_indices || m5, m5, g18_scans,
+               dma_key ? dma_key->max_preamble_uniforms : 0,
+               &peephole_select_options);
 
       *preamble_size = sizes[0];
 

@@ -1673,9 +1673,10 @@ widen_agx3c_branch_flag_exports(nir_shader *nir)
 }
 
 bool
-agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
-                        bool agx3c, bool agx3d,
-                        const nir_opt_peephole_select_options *flatten)
+agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
+                            bool agx3c, bool agx3d,
+                            unsigned max_general_uniforms,
+                            const nir_opt_peephole_select_options *flatten)
 {
    bool progress = false;
    nir_opt_preamble_options options = preamble_options;
@@ -1712,11 +1713,19 @@ agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
        * shaders untouched. */
       options.preamble_storage_size[nir_preamble_class_general] =
          nir->info.stage == MESA_SHADER_FRAGMENT ? 512 : 504;
+      if (max_general_uniforms)
+         options.preamble_storage_size[nir_preamble_class_general] =
+            MIN2(options.preamble_storage_size[nir_preamble_class_general],
+                 max_general_uniforms);
       branches = surviving_branches(nir, &options, sizes, flatten);
       weight_ctx.branches = branches;
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
+      if (max_general_uniforms)
+         options.preamble_storage_size[nir_preamble_class_general] =
+            MIN2(options.preamble_storage_size[nir_preamble_class_general],
+                 max_general_uniforms);
       nir_divergence_analysis(nir);
       options.avoid_instr_cb =
          agx3c_non_g18g ? agx3c_avoid_zero_hi_pack : agx3d_avoid_zero_hi_pack;
@@ -1783,11 +1792,21 @@ agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
 }
 
 bool
+agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
+                        bool agx3c, bool agx3d,
+                        const nir_opt_peephole_select_options *flatten)
+{
+   return agx_nir_opt_preamble_capped(nir, sizes, g17p, agx3c, agx3d, 0,
+                                      flatten);
+}
+
+bool
 agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
                      bool agx3c,
                      const nir_opt_peephole_select_options *flatten)
 {
-   return agx_nir_opt_preamble_ex(nir, sizes, g17p, agx3c, false, flatten);
+   return agx_nir_opt_preamble_capped(nir, sizes, g17p, agx3c, false, 0,
+                                      flatten);
 }
 
 /* General preamble exports are read through load_preamble, or implicitly as
