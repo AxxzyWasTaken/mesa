@@ -12394,6 +12394,7 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    };
 
    /* Count instructions and register-allocator spill/fill placement. */
+   ctx->out->spill_base_B = ctx->spill_base_B;
    ctx->out->ra_spill_ops = 0;
    ctx->out->innermost_loop_ra_spill_ops = 0;
    ctx->out->device_loads = 0;
@@ -25624,6 +25625,50 @@ agx_m5_sampled_sched_better(const struct agx_shader_info *base,
 }
 
 bool
+agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand,
+                                 unsigned target)
+{
+   if (!base || !cand || !target || !base->uses_ray_traversal ||
+       base->spill_base_B == 0)
+      return false;
+
+   if (!base->nr_gprs || !cand->nr_gprs || cand->nr_gprs > target)
+      return false;
+
+   if (agx_occupancy_for_register_count(cand->nr_gprs).max_threads <=
+       agx_occupancy_for_register_count(base->nr_gprs).max_threads)
+      return false;
+
+   if (cand->ra_spill_ops != 0 || cand->ra_spill_bytes != 0)
+      return false;
+
+   if (cand->spill_base_B != base->spill_base_B)
+      return false;
+
+   if (cand->stats.spills > base->stats.spills ||
+       cand->stats.fills > base->stats.fills ||
+       agx_spill_ops(&cand->stats) > agx_spill_ops(&base->stats) ||
+       agx_effective_scratch_B(cand) > agx_effective_scratch_B(base))
+      return false;
+
+   if (cand->device_loads > base->device_loads ||
+       cand->shared_loads > base->shared_loads ||
+       cand->stats.carriers > base->stats.carriers ||
+       cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
+      return false;
+
+   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32u);
+   const unsigned native_slack = MAX2(8u, base->stats.native / 32u);
+   if (cand->stats.instrs > base->stats.instrs + air_slack ||
+       cand->stats.native > base->stats.native + native_slack)
+      return false;
+
+   return agx_m5_sampled_sched_better(base, cand);
+}
+
+bool
 agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                              const struct agx_shader_info *cand)
 {
@@ -26260,11 +26305,19 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    /* Allow one follow-up occupancy step when a tier-lift trial succeeds. */
    for (unsigned step = 0; step < 2; ++step) {
       const bool spilling = agx_spill_ops(&out->stats) != 0;
+      const bool had_ra_spills =
+         out->ra_spill_ops != 0 || out->ra_spill_bytes != 0;
+      const bool m5_rt_fixed_frame =
+         m5_main && nir->info.stage == MESA_SHADER_COMPUTE &&
+         out->uses_ray_traversal && out->spill_base_B > 0;
+      const bool m5_rt_fixed_frame_remat =
+         m5_rt_fixed_frame && (step == 0 || !had_ra_spills);
       const bool compute_spill_remat =
          step == 0 && m5_compute && spilling;
       const bool agx3b_gfx_spill_remat =
          step == 0 && agx3b_main && (m5_fragment || m5_vertex) && spilling;
-      if (spilling && !compute_spill_remat && !agx3b_gfx_spill_remat)
+      if (spilling && !compute_spill_remat && !agx3b_gfx_spill_remat &&
+          !m5_rt_fixed_frame_remat)
          break;
 
       const unsigned gprs = out->nr_gprs;
@@ -26330,7 +26383,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool cliff_rescue;
          bool gfx_split_remat;
       } trials[] = {
-         {remat_cap, false, remat_cap != 0 && !spilling, false, false, false, false},
+         {remat_cap, false,
+          remat_cap != 0 && (!spilling || (m5_rt_fixed_frame && !had_ra_spills)),
+          false, false, false, false},
          {remat_cap, true, remat_cap != 0 && m5_compute, false, false, false, false},
          {remat_cap, true, agx3b_gfx_cliff_split_remat, false, false, false, true},
          {remat_cap, true, try_compute_pf, true, false, false, false},
@@ -26452,8 +26507,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned air_slack = MAX2(MAX2(8u, out->stats.instrs / 32), occ_air_slack);
          const unsigned native_slack = MAX2(MAX2(8u, out->stats.native / 32), occ_native_slack);
          const bool fits = target
-            ? info.nr_gprs <= target && !agx_spill_ops(&info.stats) &&
-              !agx_effective_scratch_B(&info)
+            ? (m5_rt_fixed_frame
+                  ? agx_m5_rt_fixed_frame_remat_fits(out, &info, target)
+                  : (info.nr_gprs <= target && !agx_spill_ops(&info.stats) &&
+                     !agx_effective_scratch_B(&info)))
             : info.stats.spills <= out->stats.spills &&
               info.stats.fills <= out->stats.fills;
          const unsigned carrier_slack =
@@ -26535,8 +26592,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             if (trials[i].unhoist || !trial_hoist_window)
                hoist_window = 0;
             const bool cleared_spills =
-               target == 0 && spilling && !agx_spill_ops(&out->stats) &&
-               !agx_effective_scratch_B(out);
+               target == 0 && spilling &&
+               ((!agx_spill_ops(&out->stats) && !agx_effective_scratch_B(out)) ||
+                (m5_rt_fixed_frame && had_ra_spills &&
+                 out->ra_spill_ops == 0 && out->ra_spill_bytes == 0));
             lifted_tier = cleared_spills ||
                (target != 0 &&
                 agx_occupancy_for_register_count(out->nr_gprs).max_threads >

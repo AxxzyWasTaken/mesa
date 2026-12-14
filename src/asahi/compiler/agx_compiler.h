@@ -64,6 +64,9 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
+bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand,
+                                      unsigned target);
 
 /* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
  * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
