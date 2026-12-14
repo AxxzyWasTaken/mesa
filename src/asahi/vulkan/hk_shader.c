@@ -1482,7 +1482,7 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
     * binaries do not depend on them stay cached across a 0 -> 1 transition. */
    struct hk_physical_device *pdev =
       container_of(device, struct hk_physical_device, vk);
-   if (agx_chip_g17p_or_m5(pdev->dev.chip)) {
+   if (hk_chip_lazy_sparse_bda(pdev->dev.chip)) {
       const uint32_t sparse_bda =
          p_atomic_read(&pdev->sparse_bda_residency) != 0;
       _mesa_blake3_update(&blake3_ctx, &sparse_bda, sizeof(sparse_bda));
@@ -12175,7 +12175,7 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
 static bool
 hk_lazy_sparse_bda_enabled(const struct hk_device *dev, const nir_shader *nir)
 {
-   return agx_chip_g17p_or_m5(dev->dev.chip) &&
+   return hk_chip_lazy_sparse_bda(dev->dev.chip) &&
           dev->vk.enabled_features.sparseResidencyBuffer &&
           !nir->info.internal;
 }
@@ -19394,7 +19394,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          min_lod_nir_size = twin_of->nir_size;
       }
       const bool min_lod_sparse_texel =
-         !agx_chip_g17p_or_m5(dev->dev.chip) || sparse_bda_guarded ||
+         !hk_chip_lazy_sparse_bda(dev->dev.chip) || sparse_bda_guarded ||
          hk_sparse_bda_guarded(dev);
       can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, target,
                                              min_lod_sparse_texel, false);
@@ -23521,7 +23521,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        (clip_z ? !dev->vk.physical->supported_features.depthClipControl
                : dev->vk.enabled_features.depthClipControl) ||
        ((has_sparse_bda_source || sparse_bda_guarded) &&
-        !agx_chip_g17p_or_m5(dev->dev.chip)) ||
+        !hk_chip_lazy_sparse_bda(dev->dev.chip)) ||
        (has_sparse_bda_source && sparse_bda_guarded) ||
        (has_border_source && border_emulating) ||
        ((min_lod_candidate_mask & ~HK_MIN_LOD_ALL_MASK) != 0) ||
