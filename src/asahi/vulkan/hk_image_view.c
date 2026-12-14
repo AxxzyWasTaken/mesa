@@ -480,11 +480,20 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
        * decompressed in place before the render pass and written through an
        * uncompressed eMRT PBE. Keeping emrt_texture uncompressed avoids
        * compressed-read vs uncompressed-write texture-cache hazards during
-       * in-pass blending. */
+       * in-pass blending. Likewise, lazy-decompressed Gen9 storage+RT images
+       * pack application HK_DESC_USAGE_STORAGE views uncompressed so storage
+       * reads/writes operate directly on tile_uncompressed tiles. */
+      const bool g17p_storage_uncompressed =
+         agx_chip_native_agx3(dev->dev.chip) &&
+         image->g17p_storage_decomp &&
+         usage == HK_DESC_USAGE_STORAGE &&
+         !(view->vk.create_flags &
+           VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
       const bool compressed_tex =
          layout->compressed &&
          !(agx_chip_native_agx3(dev->dev.chip) &&
-           usage == HK_DESC_USAGE_EMRT);
+           usage == HK_DESC_USAGE_EMRT) &&
+         !g17p_storage_uncompressed;
       if (compressed_tex) {
          cfg.compressed = true;
          cfg.extended = true;
@@ -824,7 +833,15 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             cfg.samples = agx_translate_sample_count(image->vk.samples);
       }
 
-      if (layout->compressed && usage != HK_DESC_USAGE_EMRT) {
+      const bool g17p_storage_uncompressed =
+         agx_chip_native_agx3(dev->dev.chip) &&
+         image->g17p_storage_decomp &&
+         usage == HK_DESC_USAGE_STORAGE &&
+         !(view->vk.create_flags &
+           VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+
+      if (layout->compressed && usage != HK_DESC_USAGE_EMRT &&
+          !g17p_storage_uncompressed) {
          cfg.compressed = true;
          cfg.extended = true;
 
@@ -836,7 +853,8 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
        * the last 8 bytes as a sideband to accelerate image atomics.
        */
       if (hk_native_pbe_supported(generation) && !cfg.extended &&
-          (layout->writeable_image || usage == HK_DESC_USAGE_EMRT)) {
+          (layout->writeable_image || usage == HK_DESC_USAGE_EMRT ||
+           g17p_storage_uncompressed)) {
 
          if (msaa) {
             assert(denom.x == 1 && "no MSAA of block-compressed");
@@ -867,7 +885,8 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
        * shader-side Gen9 decoder consumes this word independently of the
        * native PBE. */
       if (atomic_sw_out && (generation == 9 || generation == 10) && !cfg.extended &&
-          (layout->writeable_image || usage == HK_DESC_USAGE_EMRT)) {
+          (layout->writeable_image || usage == HK_DESC_USAGE_EMRT ||
+           g17p_storage_uncompressed)) {
          /* A linear image addresses texels through the native PBE's row
           * stride and is never layered here, so its sideband carries no tile
           * geometry or layer stride. */

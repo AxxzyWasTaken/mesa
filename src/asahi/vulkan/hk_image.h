@@ -130,6 +130,12 @@ struct hk_image {
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
    struct agx_bo *ax03_shadow;
+
+   /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE image: render
+    * passes and sampled reads stay compressed; storage descriptors pack
+    * uncompressed and decompress lazily on barrier/storage-shader use. */
+   bool g17p_storage_decomp;
+   uint32_t g17p_storage_dev_dirty;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

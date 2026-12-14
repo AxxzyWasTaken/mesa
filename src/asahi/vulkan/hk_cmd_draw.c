@@ -4912,7 +4912,26 @@ hk_xfer_check_draw(struct hk_cmd_buffer *cmd, uint64_t extra_lo,
  * the stream list, the sync epoch and the stream's own state
  * (hk_m5_pass_merge_begin()).
  */
-static const char *
+static bool
+hk_render_marks_g17p_storage_dirty(const struct hk_rendering_state *render)
+{
+   const bool suspending = (render->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      const struct hk_attachment *att = &render->color_att[i];
+      if (!att->iview || !att->iview->vk.image)
+         continue;
+      if ((att->store_op != VK_ATTACHMENT_STORE_OP_STORE && !suspending) ||
+          render->tilebuffer.spilled[i])
+         continue;
+      const struct hk_image *img =
+         container_of(att->iview->vk.image, struct hk_image, vk);
+      if (img->g17p_storage_decomp)
+         return true;
+   }
+   return false;
+}
+
+const char *
 hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                             bool allow_suspend_resume, bool allow_pregfx_heap)
 {
@@ -4975,6 +4994,9 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
     * would. */
    if (msaa && (render->layer_count != 1 || cs->tib.nr_samples != samples))
       return "multisampled layers";
+
+   if (hk_render_marks_g17p_storage_dirty(render))
+      return "g17p storage decomp";
 
    unsigned attachments = 0;
    for (unsigned i = 0; i < render->color_att_count; ++i) {
@@ -6557,20 +6579,19 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
 }
 
 bool
-hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
-                               const struct hk_image *image, unsigned plane,
-                               unsigned level, unsigned layer,
-                               uint32_t layer_count, bool reset_only,
-                               unsigned barrier)
+hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
+                                VkImageType image_type,
+                                const struct ail_layout *layout_in,
+                                uint64_t base, unsigned level, unsigned layer,
+                                uint32_t layer_count, bool reset_only,
+                                unsigned barrier)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   assert(plane < image->plane_count);
-   struct ail_layout *layout = (struct ail_layout *)&image->planes[plane].layout;
-   if (!hk_g17p_decompress_image_type_supported(image->vk.image_type) ||
+   struct ail_layout *layout = (struct ail_layout *)layout_in;
+   if (!layout || !hk_g17p_decompress_image_type_supported(image_type) ||
        !ail_is_level_logically_compressed(layout, level))
       return false;
 
-   const uint64_t base = hk_image_base_address(image, plane);
    if (!base)
       return false;
 
@@ -6651,6 +6672,20 @@ hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
       ail_metadata_tile(layout).height_el, 0, pack_mode,
       util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
    return true;
+}
+
+bool
+hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
+                               const struct hk_image *image, unsigned plane,
+                               unsigned level, unsigned layer,
+                               uint32_t layer_count, bool reset_only,
+                               unsigned barrier)
+{
+   assert(plane < image->plane_count);
+   return hk_agx3_decompress_layout_level(
+      cmd, image->vk.image_type, &image->planes[plane].layout,
+      hk_image_base_address(image, plane), level, layer, layer_count,
+      reset_only, barrier);
 }
 
 static bool
@@ -7427,6 +7462,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                                                  VK_ERROR_FEATURE_NOT_PRESENT);
                      return;
                   }
+                  if (image->g17p_storage_decomp) {
+                     hk_g17p_storage_cmd_mark_clean(cmd, image, level, 1,
+                                                    layer, layer_count);
+                  }
                   continue;
                }
 
@@ -7817,7 +7856,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cs == render->zls_first_cs && cmd->sync.pass_vdm == cs &&
       cs->stats.cmds > 0 && !cmd->current_cs.pre_gfx &&
       !cmd->current_cs.post_gfx && !cmd->state.oq_pending_render &&
-      !cmd->uses_heap && !cs->timestamp.start.handle;
+      !cmd->uses_heap && !cs->timestamp.start.handle &&
+      !hk_render_marks_g17p_storage_dirty(render);
 
    /* The stream the command buffer's first instance began, for submit-time
     * render packing (hk_render_pack_end_cmd()). */
@@ -8025,8 +8065,13 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    if (empty_fixup_cand)
       hk_render_pack_pass_from_render(&empty_fixup_pass, render);
 
+   /* Mark Gen9 lazy-decompressed storage+RT colour attachments dirty when
+    * stored via compressed EOT (including meta renders and direct resolves).
+    * Spilled attachments were decompressed in place and stored via eMRT. */
+   hk_g17p_storage_mark_render_dirty(cmd, render, false);
+
    perf_debug(cmd, "End rendering");
-   if (!hk_cmd_buffer_end_graphics(cmd))
+   if (!hk_cmd_buffer_end_graphics_ex(cmd, true))
       cs = NULL;
 
    if (continuable || !rpack_refusal)
@@ -8464,6 +8509,10 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
 
    hk_sync_fold_resolve(cmd, cs, dst_image, dst_level, dst_layer,
                         region->extent.width, region->extent.height);
+   if (dst_image->g17p_storage_decomp) {
+      hk_g17p_storage_cmd_mark_dirty(cmd, dst_image, dst_level, 1,
+                                     dst_layer, 1);
+   }
 
    cmd->pass_merge.valid = false;
    if (cmd->render_pack.head && cmd->render_pack.head_stream == cs) {
@@ -10036,9 +10085,11 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       hk_cmd_bind_mesh_spill(cmd, hk_main_mesh_variant(shader)->info.mesh.spill_B);
 
    /* Whether a bound graphics program writes memory, for render pass
-    * continuation (hk_m5_ordered_refusal()), and the union of un-emulated
-    * minLod candidate classes across stages with min_lod_source. */
+    * continuation (hk_m5_ordered_refusal()), the union of un-emulated
+    * minLod candidate classes across stages with min_lod_source, or accesses
+    * storage images. */
    bool writes = false;
+   bool uses_storage = false;
    uint32_t min_lod_unemulated = 0;
    for (unsigned s = 0; s < ARRAY_SIZE(cmd->state.gfx.shaders); ++s) {
       struct hk_api_shader *api = cmd->state.gfx.shaders[s];
@@ -10047,10 +10098,13 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       if (api->min_lod_source)
          min_lod_unemulated |=
             api->min_lod_candidate_mask & ~api->min_lod_emulated_mask;
-      hk_foreach_variant(api, v)
+      hk_foreach_variant(api, v) {
          writes |= v->info.writes_external_memory;
+         uses_storage |= hk_shader_uses_storage_images(v);
+      }
    }
    cmd->state.gfx.shaders_write_memory = writes;
+   cmd->state.gfx.shaders_use_storage_images = uses_storage;
    cmd->state.gfx.min_lod_unemulated_mask = min_lod_unemulated;
    cmd->state.gfx.shaders_dirty |= BITFIELD_BIT(stage);
    hk_agx3_direct_draw_fast_drop(&cmd->state.gfx);
@@ -19917,6 +19971,13 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                             MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)))
       hk_flush_shaders(cmd);
 
+   if (!cmd->in_meta && dev->g17p_storage_decomp.enabled) {
+      if (unlikely(gfx->shaders_write_memory))
+         cmd->g17p_storage.writes_buffer_mem = true;
+      if (unlikely(gfx->shaders_use_storage_images))
+         hk_g17p_storage_flush_dirty_gfx(cmd);
+   }
+
    const bool geom = gfx->shaders[MESA_SHADER_GEOMETRY];
    const bool tess = gfx->shaders[MESA_SHADER_TESS_EVAL];
    bool adj =
@@ -22040,7 +22101,10 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
 
    if (unlikely(!fast->valid || fast->indexed != indexed ||
-                (fast->linked_fs && fast->linked_fs->g16_host.n_out)))
+                (fast->linked_fs && fast->linked_fs->g16_host.n_out) ||
+                (dev->g17p_storage_decomp.enabled &&
+                 gfx->shaders_use_storage_images &&
+                 cmd->g17p_storage.dirty.size != 0)))
       return false;
 
    struct hk_cs *cs = cmd->current_cs.gfx;
@@ -26690,6 +26754,8 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
    hk_cmd_mark_gfx_used(cmd);
+   if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
    /* The counter copies write application buffers ahead of the render. */
    hk_m5_pass_merge_end_ordered(cmd, "transform feedback");
 

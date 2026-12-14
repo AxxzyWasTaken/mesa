@@ -797,6 +797,7 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *texel = nir_load_global(b, channels, 32, address, .align_mul = 4,
                                     .access = access & (ACCESS_COHERENT |
                                                         ACCESS_VOLATILE));
+   b->shader->info.use_lowered_image_to_global = true;
    nir_pop_if(b, NULL);
    texel = nir_if_phi(b, texel, zero);
 
@@ -860,6 +861,7 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
                     address, .align_mul = 4,
                     .write_mask = BITFIELD_MASK(channels),
                     .access = access & (ACCESS_COHERENT | ACCESS_VOLATILE));
+   b->shader->info.use_lowered_image_to_global = true;
    nir_pop_if(b, NULL);
 
    /* Later texture-path reads of the image in this invocation must see the

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "hk_gpu_waits.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_pack.h"
 #include "hk_private.h"
 #include "hk_sync.h"
@@ -358,6 +359,10 @@ struct hk_queue {
        * atomics; sibling routing stays off until it completes. */
       uint64_t packed_atomic_point;
    } sib;
+
+   /* Per-queue lazy command pool + reusable helper CB slots for cross-CB
+    * Gen9 storage-RT decompression prepends. */
+   struct hk_g17p_storage_queue_state g17p_storage;
 };
 
 /* A timestamp carrier already waits for the entire prior command prefix.

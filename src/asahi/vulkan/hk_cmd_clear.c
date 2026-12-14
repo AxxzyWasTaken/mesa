@@ -247,6 +247,10 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                     samples_log2, c[0], c[1], c[2], c[3], word);
                }
             }
+            if (image->g17p_storage_decomp) {
+               hk_g17p_storage_cmd_mark_dirty(cmd, image, level, 1,
+                                              base_array_layer, layer_count);
+            }
             if (depth_fill && level == 0 &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
                hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,

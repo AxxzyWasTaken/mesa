@@ -27,6 +27,7 @@
 #include "hk_descriptor_table.h"
 #include "hk_gpu_waits.h"
 #include "hk_host_alias.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_sparse_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
@@ -624,6 +625,9 @@ struct hk_device {
       struct util_dynarray list;
       struct util_dynarray counts;
    } external_bos;
+
+   /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
+   struct hk_g17p_storage_dev_state g17p_storage_decomp;
 };
 
 VkResult hk_init_internal_shaders(struct hk_internal_shaders *s);

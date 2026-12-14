@@ -1016,8 +1016,12 @@ test_compression_admission(void)
                   VK_IMAGE_USAGE_SAMPLED_BIT,
       };
       assert(image_compresses(AGX_CHIP_G17S, &info));
-      /* Native HAL200 (G15/G16/G17P) keeps storage images plain. */
-      assert(!image_compresses(AGX_CHIP_G17P, &info));
+      /* Native HAL200 (G15/G16/G17P) compresses COLOR_ATTACHMENT | STORAGE via
+       * lazy decompression, while storage-only images stay plain. */
+      assert(image_compresses(AGX_CHIP_G17P, &info));
+      VkImageCreateInfo storage_only = info;
+      storage_only.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      assert(!image_compresses(AGX_CHIP_G17P, &storage_only));
    }
 
    /* M5 mutable R8 (RT+storage) and RGBA32F (storage) without format list. */

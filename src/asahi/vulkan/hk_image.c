@@ -8,6 +8,7 @@
 #include "hk_frame_anatomy.h"
 #include "hk_instance.h"
 #include "hk_g17p_compression.h"
+#include "hk_g17p_storage_decomp.h"
 #include "agx_bg_eot_key.h"
 #include "hk_native_descriptor.h"
 #include "asahi/layout/layout.h"
@@ -1501,6 +1502,9 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
     * until their packets are recovered. */
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
+   const bool g17p_storage_rt =
+      hk_g17p_storage_rt_compress_enabled() &&
+      hk_g17p_storage_rt_compression_eligible(dev->chip, plane, info);
    const bool g17p_shared =
       hk_g17p_shared_compression_eligible(dev->chip, plane, info);
    bool allow_agx3 =
@@ -1509,7 +1513,7 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                                             dev->params.features) ||
       hk_m5_depth_msaa_transfer_eligible(dev->chip, plane, info,
                                          dev->params.features) ||
-      m5_storage ||
+      m5_storage || g17p_storage_rt ||
       hk_hal200_compression_eligible(dev->chip, dev->params.chip_id, plane,
                                      info) ||
       g17p_shared ||
@@ -1521,7 +1525,7 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
       allow_agx3 = false;
 
    const bool allow_storage_compress =
-      m5_storage ||
+      m5_storage || g17p_storage_rt ||
       (g17p_shared &&
        hk_m5_shared_storage_compression_supported(dev->chip, info->format));
 
@@ -1816,6 +1820,11 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       bool compressed =
          hk_map_compression(dev, &plane_info, plane, image->vk.drm_format_mod);
+      if (plane == 0 && compressed &&
+          dev->g17p_storage_decomp.enabled &&
+          pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+          (pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT))
+         image->g17p_storage_decomp = true;
 
       image->planes[plane].layout = (struct ail_layout){
          .policy = ail_layout_policy_for_descriptor_generation(
@@ -2035,6 +2044,9 @@ static void
 hk_image_finish(struct hk_device *dev, struct hk_image *image,
                 const VkAllocationCallbacks *pAllocator)
 {
+   if (image->g17p_storage_decomp)
+      hk_g17p_storage_dev_forget_image(dev, image);
+
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       hk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,
                             pAllocator);
@@ -2119,6 +2131,9 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
          return result;
       }
    }
+
+   if (image->g17p_storage_decomp)
+      p_atomic_inc(&dev->g17p_storage_decomp.stats.admitted);
 
    *pImage = hk_image_to_handle(image);
 

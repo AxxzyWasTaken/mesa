@@ -14750,14 +14750,23 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    /* Look at the command buffers before they are submitted: once the work is
     * with the kernel it can complete, and the application may then free or
     * reset them while this callback is still running on a submit thread. */
+   struct hk_g17p_storage_submit_ctx storage_prep_ctx;
+   struct vk_queue_submit *effective_submit = submit;
+   VkResult prep_res = hk_g17p_storage_submit_prepare(
+      dev, queue, submit, &storage_prep_ctx, &effective_submit);
+   if (unlikely(prep_res != VK_SUCCESS))
+      return prep_res;
+
    const bool has_compute =
-      queue->kick.watched && hk_submit_has_compute(submit);
-   hk_submit_count_heap_slots(dev, submit->command_buffers,
-                              submit->command_buffer_count);
+      queue->kick.watched && hk_submit_has_compute(effective_submit);
+   hk_submit_count_heap_slots(dev, effective_submit->command_buffers,
+                              effective_submit->command_buffer_count);
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
-   VkResult result = queue_submit(dev, queue, submit, &untouched);
+   VkResult result = queue_submit(dev, queue, effective_submit, &untouched);
+   hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, result,
+                                 queue->drm.timeline_value);
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
    else if (result == VK_SUCCESS && has_compute &&
@@ -15057,6 +15066,7 @@ hk_queue_create(struct hk_device *dev,
    }
 
    queue->vk.driver_submit = hk_queue_submit;
+   hk_g17p_storage_queue_init(dev, queue, kick);
    queue->sync.precise_tile_evictions = true;
    queue->sync.direct_single_footprints = true;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
@@ -15092,6 +15102,7 @@ hk_queue_create(struct hk_device *dev,
 
    if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
       mesa_loge("drmSyncobjCreate() failed %d\n", errno);
+      hk_g17p_storage_queue_finish(dev, queue);
       vk_queue_finish(&queue->vk);
       vk_free(&dev->vk.alloc, queue);
 
@@ -15216,6 +15227,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
+   hk_g17p_storage_queue_finish(dev, queue);
    hk_host_qcopy_worker_finish(dev, queue);
    hk_gpu_waits_clear_queue(dev, queue);
    hk_query_stamps_clear_queue(dev, queue);

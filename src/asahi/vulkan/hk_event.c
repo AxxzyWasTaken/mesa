@@ -560,6 +560,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
        * that scope passed in so its decode waits for the set's work. A host
        * operation there needs no GPU wait: the host sets the event before it
        * submits the wait (VUID-vkSetEvent-event-09543). */
+      hk_g17p_storage_cmd_note_barrier(cmd, &pDependencyInfos[i]);
       uint16_t init_dst;
       const bool init = brl_discard_init_prepare(
          cmd, &pDependencyInfos[i],

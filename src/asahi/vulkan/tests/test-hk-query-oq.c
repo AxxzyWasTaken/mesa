@@ -224,6 +224,14 @@ hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
    hk_queue_write(cmd, address, value, false);
 }
 
+void
+hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
+                                 const VkDependencyInfo *info)
+{
+   (void)cmd;
+   (void)info;
+}
+
 bool
 brl_discard_init_prepare(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
                          uint16_t ax03_src, uint16_t *dst_kinds)

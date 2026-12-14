@@ -41,6 +41,7 @@
 #include "hk_conditional_render_core.h"
 #include "hk_early_reject.h"
 #include "hk_fragment_main_tests.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_shader.h"
 #include "hk_compute_pair.h"
 #include "hk_sync.h"
@@ -1673,6 +1674,8 @@ struct hk_graphics_state {
 
    /* A bound graphics program writes external memory. */
    bool shaders_write_memory;
+   /* A bound graphics program reads or writes a storage image. */
+   bool shaders_use_storage_images;
 
    struct hk_rendering_state render;
    struct hk_descriptor_state descriptors;
@@ -3974,6 +3977,8 @@ struct hk_agx3_direct_dispatch_fast {
    bool cached_cmd_mem;
    bool has_loops;
    bool uses_global_atomics;
+   bool uses_storage_images;
+   bool writes_external_memory;
    /* Cold template and relocation tables last so hot metadata stays in the
     * first cache lines of the struct. */
    struct hk_agx3_push_ioto_reloc root0_relocs[8];
@@ -4220,6 +4225,8 @@ struct hk_cmd_buffer {
       bool robust_index_recording;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
+      /* Adding to the pre-graphics stream's lazy Gen9 storage decompression. */
+      bool g17p_storage_decomp_recording;
       /* Acquiring the compute stream for a G17P indirect dispatch batch. */
       bool pending_indirect_recording;
 
@@ -4504,6 +4511,9 @@ struct hk_cmd_buffer {
     * existed (struct hk_sparse_site), upgraded to the full word at submit
     * when dev->sparse_used is set (hk_submit_patch_sparse_sites()). */
    struct util_dynarray sparse_sites;
+
+   /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
+   struct hk_g17p_storage_cmd_state g17p_storage;
 };
 
 /* A patch site: the stream word of a barrier record an application
@@ -6203,9 +6213,14 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
  * graphics finalization (for example, a native background clear). */
 bool hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
 
+const char *hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd,
+                                        const struct hk_cs *cs,
+                                        bool allow_suspend_resume,
+                                        bool allow_pregfx_heap);
+
 /* Return whether a physical render was finalized (empty renders can vanish). */
 static bool
-hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
+hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
 {
    hk_tess_batch_flush(cmd);
    if (cmd->current_cs.pre_gfx &&
@@ -6251,6 +6266,15 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 
       /* TODO: maybe free scissor/depth_bias now? */
       cs->current = hk_cmd_buffer_emit_vdm_terminate(cmd, cs->current);
+
+      /* A mid-pass physical render end (e.g. an intra-pass BY_REGION barrier
+       * split) stores every non-spilled colour attachment through partial EOT
+       * while the API render pass remains active. Mark Gen9 lazy-decompressed
+       * storage+RT attachments dirty immediately so a subsequent storage-image
+       * draw in the same API render pass decompresses them in pre_gfx. */
+      if (!final_end && cmd->sync.in_pass &&
+          dev->g17p_storage_decomp.enabled)
+         hk_g17p_storage_mark_render_dirty(cmd, &cmd->state.gfx.render, true);
    }
 
    cmd->current_cs.gfx = NULL;
@@ -6272,6 +6296,12 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    cmd->heap_slot_assigned = false;
    cmd->heap_slot = 0;
    return cs != NULL;
+}
+
+static bool
+hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
+{
+   return hk_cmd_buffer_end_graphics_ex(cmd, false);
 }
 
 static inline uint64_t
@@ -6902,6 +6932,13 @@ bool hk_attachmentless_render(const struct hk_cs *cs);
 
 void hk_attachmentless_vdm_bounds(const struct hk_cs *cs, uint32_t *width_px,
                                   uint32_t *height_px, uint32_t *layers);
+
+bool hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
+                                     VkImageType image_type,
+                                     const struct ail_layout *layout_in,
+                                     uint64_t base, unsigned level,
+                                     unsigned layer, uint32_t layer_count,
+                                     bool reset_only, unsigned barrier);
 
 bool hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
                                     const struct hk_image *image,

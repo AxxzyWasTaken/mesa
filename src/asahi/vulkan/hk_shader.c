@@ -14851,6 +14851,43 @@ hk_shader_writes_images(const nir_shader *nir)
    return false;
 }
 
+/* Whether the shader accesses any storage-image descriptor for texel data
+ * (load, store, atomic, or memory-lowered coherent image load/store/atomic).
+ * Excludes sampled texture ops, input attachments (SUBPASS), storage texel
+ * buffers (BUF), and pure size/samples/descriptor queries. */
+static bool
+hk_shader_reads_storage_images(const nir_shader *nir)
+{
+   if (nir->info.use_lowered_image_to_global)
+      return true;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (!strstr(name, "image"))
+               continue;
+            if (strstr(name, "_size") || strstr(name, "_samples") ||
+                strstr(name, "descriptor") ||
+                !strcmp(name, "bindless_image_agx"))
+               continue;
+            if (nir_intrinsic_has_image_dim(intr)) {
+               const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+               if (dim == GLSL_SAMPLER_DIM_BUF ||
+                   dim == GLSL_SAMPLER_DIM_SUBPASS ||
+                   dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+                  continue;
+            }
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
 /* Whether a fragment shader may leave a covered pixel unwritten: it discards,
  * demotes, terminates or writes the sample mask. */
 static bool
@@ -15370,6 +15407,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
    const bool reads_images = hk_shader_reads_images(nir);
    const bool writes_images = hk_shader_writes_images(nir);
+   const bool reads_storage_images = hk_shader_reads_storage_images(nir);
    /* Facts recorded before lowering obscures them. */
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.reads_layer =
@@ -16535,6 +16573,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.writes_external_memory = writes_external_memory;
    shader->info.reads_images = reads_images;
    shader->info.writes_images = writes_images;
+   shader->info.reads_storage_images = reads_storage_images;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
    shader->b.info.outputs = outputs;
@@ -16753,6 +16792,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.writes_external_memory = meta->writes_external_memory;
    s->info.reads_images = meta->reads_images;
    s->info.writes_images = meta->writes_images;
+   s->info.reads_storage_images = meta->reads_storage_images;
    s->info.set_count = meta->set_count;
    s->info.agx3_uses_root = meta->agx3_uses_root;
    s->info.agx3_root_reads = meta->agx3_root_reads;
@@ -17365,6 +17405,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_external_memory = hk_shader_writes_external_memory(nir);
    meta.reads_images = hk_shader_reads_images(nir);
    meta.writes_images = hk_shader_writes_images(nir);
+   meta.reads_storage_images = hk_shader_reads_storage_images(nir);
    meta.may_kill = hk_fs_may_kill(nir);
 
    if (agx_chip_native_or_g18g(dev->dev.chip)) {

@@ -1038,6 +1038,11 @@ void hk_sync_inherit_stream(struct hk_cmd_buffer *cmd, struct hk_cs *dst,
 void hk_sync_after_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           uint16_t dst_kinds);
 
+/* Make an already-created pre-graphics stream wait on all prior requirements
+ * strictly before it (used when lazy storage decompression appends to an
+ * existing pre_gfx stream). */
+void hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx);
+
 /* Hooks from the control-stream machinery. */
 void hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_cs **slot, bool compute);
