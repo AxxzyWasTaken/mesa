@@ -1136,6 +1136,8 @@ void hk_sync_heap_slot_used(struct hk_cmd_buffer *cmd, uint8_t slot);
 void hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
                                          const struct hk_cs *cs);
+bool hk_robust_idx_unshatter_enabled(void);
+void hk_robust_idx_unshatter_reset_cache(void);
 
 /* Tile hazards: a written attachment of the pass instance being begun, then
  * the end of the list, before the instance creates its first stream. */

@@ -6821,9 +6821,17 @@ void hk_g17p_meta_wait_addr(struct hk_cmd_buffer *cmd, uint64_t address,
 void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
                          uint64_t attribs_read, struct agx_velem_key *keys);
 
+#define HK_ROBUST_INDEX_INLINE_MAX_B        (64u * 1024u)
+#define HK_ROBUST_INDEX_INLINE_CB_BUDGET_B  (512u * 1024u)
+
 bool hk_needs_index_robustness(struct hk_cmd_buffer *cmd,
                                struct agx_draw *draw,
                                const struct agx_draw *conditional_direct);
+
+bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
+                                     const struct agx_draw *draw,
+                                     enum agx_primitive topology,
+                                     uint32_t *alloc_B);
 
 bool hk_robust_index_rewrite_admitted(const struct hk_device *dev,
                                       struct agx_draw draw,
