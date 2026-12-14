@@ -10025,6 +10025,12 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   {
+      VK_FROM_HANDLE(hk_image, src, pBlitImageInfo->srcImage);
+      VK_FROM_HANDLE(hk_image, dst, pBlitImageInfo->dstImage);
+      hk_cmd_note_alias_fd_image(cmd, src);
+      hk_cmd_note_alias_fd_image(cmd, dst);
+   }
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
@@ -10042,7 +10048,10 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
 
    /* Folded into the pass before it or not, the resolve is recorded here. */
    {
+      VK_FROM_HANDLE(hk_image, src, pResolveImageInfo->srcImage);
       VK_FROM_HANDLE(hk_image, dst, pResolveImageInfo->dstImage);
+      hk_cmd_note_alias_fd_image(cmd, src);
+      hk_cmd_note_alias_fd_image(cmd, dst);
       hk_zclear_write_image(cmd, dst);
    }
 
@@ -10379,6 +10388,13 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    if (!info->regionCount)
       return;
 
+   {
+      VK_FROM_HANDLE(hk_buffer, src_buf, info->srcBuffer);
+      VK_FROM_HANDLE(hk_buffer, dst_buf, info->dstBuffer);
+      hk_cmd_note_alias_fd_buffer(cmd, src_buf);
+      hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
+   }
+
    if (hk_copy_buffer_queue(cmd, info))
       return;
    hk_copy_pending_drain(cmd);
@@ -10459,6 +10475,8 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
 
    VK_FROM_HANDLE(hk_buffer, src_buf, pCopyBufferToImageInfo->srcBuffer);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
+   hk_cmd_note_alias_fd_buffer(cmd, src_buf);
+   hk_cmd_note_alias_fd_image(cmd, dst_image);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && src_buf && src_buf->raw_addr_wrapper);
 
@@ -10497,6 +10515,8 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    VK_FROM_HANDLE(hk_buffer, dst_buf, pCopyImageToBufferInfo->dstBuffer);
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageToBufferInfo->srcImage);
+   hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
+   hk_cmd_note_alias_fd_image(cmd, src_image);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_buffer_may_alias_qcopy_dst(dst_buf));
 
@@ -10532,6 +10552,12 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   {
+      VK_FROM_HANDLE(hk_image, src, pCopyImageInfo->srcImage);
+      VK_FROM_HANDLE(hk_image, dst, pCopyImageInfo->dstImage);
+      hk_cmd_note_alias_fd_image(cmd, src);
+      hk_cmd_note_alias_fd_image(cmd, dst);
+   }
 
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
@@ -10558,6 +10584,7 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
     * class for every recorded dependency. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VK_FROM_HANDLE(hk_buffer, dst_buf, dstBuffer);
+   hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    const uint64_t fill_range = vk_buffer_range(&dst_buf->vk, dstOffset, dstRange);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_buffer_may_alias_qcopy_dst(dst_buf));
@@ -10588,6 +10615,7 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VK_FROM_HANDLE(hk_buffer, dst_buf, dstBuffer);
+   hk_cmd_note_alias_fd_buffer(cmd, dst_buf);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_buffer_may_alias_qcopy_dst(dst_buf));
    /* Transfer stage: the streams recorded here belong to the transfer
@@ -10611,6 +10639,7 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
+   hk_cmd_note_alias_fd_buffer(cmd, buffer);
 
    const uint16_t src_kinds = hk_sync_kinds_src(stage);
    uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);

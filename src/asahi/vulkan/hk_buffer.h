@@ -42,6 +42,10 @@ struct hk_buffer {
     * at [vk.size, vk.size + 2) are mapped and zeroed for the buffer's lifetime. */
    bool odd_u16_tail_zero;
 
+   /* True when bound to an fd/dma-buf imported VkDeviceMemory (alias_fd_mem). */
+   bool alias_fd;
+   struct hk_device_memory *alias_fd_mem;
+
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 

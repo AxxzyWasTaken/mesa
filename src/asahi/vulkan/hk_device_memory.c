@@ -384,9 +384,17 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    simple_mtx_lock(&dev->host_alias.lock);
    const int began = hk_host_imports_add(&dev->host_alias.imports, &import);
    bool first = false;
-   if (began > 0) {
-      p_atomic_add(&dev->va_alias_resources, (int32_t)began);
-      first = hk_device_alias_add(dev, (uint32_t)began);
+   if (began >= 0) {
+      uint32_t alias_add = (uint32_t)began;
+      if (began > 0)
+         p_atomic_add(&dev->va_alias_resources, (int32_t)began);
+      if (p_atomic_read(&dev->host_alias.scoped_fd_live) > 0 &&
+          !dev->host_alias.fd_host_promoted) {
+         dev->host_alias.fd_host_promoted = true;
+         alias_add++;
+      }
+      if (alias_add > 0)
+         first = hk_device_alias_add(dev, alias_add);
    }
    simple_mtx_unlock(&dev->host_alias.lock);
    const uint32_t ext_count = import.extent_count;
@@ -414,10 +422,15 @@ hk_host_import_untrack(struct hk_device *dev, struct hk_device_memory *mem)
    simple_mtx_lock(&dev->host_alias.lock);
    const unsigned stopped =
       hk_host_imports_remove(&dev->host_alias.imports, mem);
-   if (stopped > 0) {
+   uint32_t alias_put = stopped;
+   if (stopped > 0)
       p_atomic_add(&dev->va_alias_resources, -(int32_t)stopped);
-      hk_device_alias_put(dev, stopped);
+   if (dev->host_alias.imports.count == 0 && dev->host_alias.fd_host_promoted) {
+      dev->host_alias.fd_host_promoted = false;
+      alias_put++;
    }
+   if (alias_put > 0)
+      hk_device_alias_put(dev, alias_put);
    simple_mtx_unlock(&dev->host_alias.lock);
    mem->host_alias_tracked = false;
 
@@ -709,14 +722,37 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 
    /* An fd or dma-buf import has an address of its own, and another import,
-    * of this device or of another device or process, may map the same pages:
-    * it counts for its lifetime (hk_cdm_alias_scope()). An export reaches
-    * other devices and processes only across a submission boundary, after
-    * the memory-scoped flush that ends every command; brought back into this
-    * device it is an import, which counts here. */
+    * of this device or of another device or process, may map the same pages.
+    * Non-BDA imports stay scoped per resource/command buffer (tracked via
+    * scoped_fd_live) and promote to device-wide HK_ALIAS_CAUSE_FD only on
+    * BDA, host-import coexistence, vkGetDescriptorEXT, or when scoped_fd is
+    * disabled. An export reaches other devices and processes only across a
+    * submission boundary, after the memory-scoped flush that ends every
+    * command; brought back into this device it is an import, which counts
+    * here. */
    if (fd_info && fd_info->handleType) {
       mem->alias_fd = true;
-      hk_device_alias_get(dev, 1, HK_ALIAS_CAUSE_FD);
+      const VkMemoryAllocateFlags bda_flags =
+         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+      if (!dev->host_alias.dynamic || !dev->host_alias.scoped_fd ||
+          (mem->vk.alloc_flags & bda_flags)) {
+         p_atomic_set(&mem->alias_fd_global, 1);
+         hk_device_alias_get(dev, 1, HK_ALIAS_CAUSE_FD);
+      } else {
+         bool first = false;
+         simple_mtx_lock(&dev->host_alias.lock);
+         p_atomic_inc(&dev->host_alias.scoped_fd_live);
+         if (dev->host_alias.imports.count > 0 &&
+             !dev->host_alias.fd_host_promoted) {
+            dev->host_alias.fd_host_promoted = true;
+            first = hk_device_alias_add(dev, 1);
+         }
+         simple_mtx_unlock(&dev->host_alias.lock);
+         mem->alias_fd_scoped = true;
+         if (first)
+            hk_device_alias_began(dev, HK_ALIAS_CAUSE_FD);
+      }
    }
 
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
@@ -842,8 +878,26 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    /* No work that may still run reaches this memory any more. */
    hk_host_import_untrack(dev, mem);
-   if (mem->alias_fd)
+   if (p_atomic_read(&mem->alias_fd_global))
       hk_device_alias_put(dev, 1);
+   if (mem->alias_fd_scoped) {
+      simple_mtx_lock(&dev->host_alias.lock);
+      const uint32_t rem = p_atomic_dec_return(&dev->host_alias.scoped_fd_live);
+      if (rem == 0) {
+         uint32_t drop = 0;
+         if (dev->host_alias.fd_host_promoted) {
+            dev->host_alias.fd_host_promoted = false;
+            drop++;
+         }
+         if (dev->host_alias.fd_promoted_all) {
+            dev->host_alias.fd_promoted_all = false;
+            drop++;
+         }
+         if (drop)
+            hk_device_alias_put(dev, drop);
+      }
+      simple_mtx_unlock(&dev->host_alias.lock);
+   }
    if (mem->sparse_direct_bind_counted ||
        p_atomic_read(&dev->sparse_alias.bo_entries_live))
       hk_sparse_alias_memory_free(dev, mem);

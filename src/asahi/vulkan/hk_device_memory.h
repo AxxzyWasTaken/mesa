@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "hk_device.h"
 #include "hk_private.h"
 
 #include "asahi/lib/agx_bo.h"
@@ -66,9 +67,13 @@ struct hk_device_memory {
     * hk_device::va_alias_resources (and hk_device::alias_live with
     * host_alias.dynamic) only while it may alias. */
    bool host_alias_tracked;
-   /* An fd or dma-buf import, counted in hk_device::alias_live for its
-    * lifetime (hk_device_alias_get()). */
+   /* An fd or dma-buf import. Under host_alias.scoped_fd, non-BDA imports
+    * stay scoped (alias_fd_scoped, counted in host_alias.scoped_fd_live) and
+    * promote atomically to alias_fd_global (holding one ref in alias_live) if
+    * bound to BDA/descriptor-buffer/sparse/AS or written into a UAB set. */
    bool alias_fd;
+   bool alias_fd_scoped;
+   uint32_t alias_fd_global;
 
    /* Protected by dev->sparse_alias.lock: true once this memory's non-sparse
     * binding has been counted in its BO's direct_bind_count. */
@@ -100,6 +105,20 @@ struct hk_device_memory {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
+
+/* Promotes an individual fd/dma-buf memory allocation from scoped tracking to
+ * device-wide alias_live (idempotent, thread-safe). */
+static inline void
+hk_device_memory_promote_alias_fd(struct hk_device *dev,
+                                  struct hk_device_memory *mem)
+{
+   if (!dev || !mem || !mem->alias_fd || !dev->host_alias.dynamic)
+      return;
+   if (p_atomic_read(&mem->alias_fd_global))
+      return;
+   if (p_atomic_cmpxchg(&mem->alias_fd_global, 0, 1) == 0)
+      hk_device_alias_get(dev, 1, HK_ALIAS_CAUSE_FD);
+}
 
 /* The device address of the start of the memory object */
 static inline uint64_t

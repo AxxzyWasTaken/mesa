@@ -940,7 +940,7 @@ barrier_source_dependencies_from_req(
 
    if (xfer_img_bloom && xfer_img_bloom != UINT64_MAX &&
        (src_kinds & HK_SYNC_XFER) && dep[HK_SYNC_CDM].cut &&
-       !cmd->state.alias_host_wait) {
+       !cmd->state.alias_host_wait && !cmd->state.touches_alias_fd) {
       struct hk_cs *non_xfer_cut = NULL;
       u_foreach_bit(k, src_kinds & ~HK_SYNC_XFER)
          non_xfer_cut = hk_sync_later(non_xfer_cut, cmd->sync.last[k][HK_SYNC_CDM]);

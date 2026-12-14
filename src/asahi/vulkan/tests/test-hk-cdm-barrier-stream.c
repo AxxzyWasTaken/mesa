@@ -13,9 +13,11 @@
 #include <string.h>
 
 #include "hk_barrier.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
@@ -3133,6 +3135,190 @@ test_wave7_cdm_flush_narrowing(void)
    hk_cdm_flush_narrow_set_for_test(-1);
 }
 
+static void
+test_g17p_scoped_alias_fd(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f.dev.dev.params.num_clusters_total = 2;
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.scoped_fd = true;
+   simple_mtx_init(&f.dev.host_alias.lock, mtx_plain);
+   simple_mtx_init(&f.dev.host_alias.cmd_lock, mtx_plain);
+   list_inithead(&f.dev.host_alias.cmd_buffers);
+
+   const struct agx3_cdm_barrier_info mem_info = {
+      .chip = AGX_CHIP_G17P,
+      .flags = 0x5,
+      .wide_visibility = agx_chip_cdm_wide_visibility(AGX_CHIP_G17P),
+      .flush_memory = true,
+   };
+   const struct agx3_cdm_barrier_info va_info = {
+      .chip = AGX_CHIP_G17P,
+      .flags = 0x5,
+      .wide_visibility = agx_chip_cdm_wide_visibility(AGX_CHIP_G17P),
+      .flush_memory = false,
+   };
+   uint8_t mem_packed[AGX3_CDM_BARRIER_SIZE];
+   uint8_t va_packed[AGX3_CDM_BARRIER_SIZE];
+   assert(agx3_cdm_barrier_pack(&mem_info, mem_packed));
+   assert(agx3_cdm_barrier_pack(&va_info, va_packed));
+   const uint32_t mem_word = agx3_cmdstream_load_le32(mem_packed);
+   const uint32_t va_word = agx3_cmdstream_load_le32(va_packed);
+   assert(mem_word != va_word);
+   f.dev.host_alias.flush_word = mem_word;
+   f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+
+   /* Simulate a live non-BDA DMA-BUF import on the device (alias_live == 0). */
+   struct hk_device_memory fd_mem = {
+      .alias_fd = true,
+      .alias_fd_scoped = true,
+   };
+   p_atomic_set(&f.dev.host_alias.scoped_fd_live, 1);
+
+   struct hk_buffer fd_buf = {
+      .alias_fd = true,
+      .alias_fd_mem = &fd_mem,
+   };
+   vk_object_base_init(&f.dev.vk, &fd_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   VkMemoryBarrier2 ssbo_mb;
+   const VkDependencyInfo ssbo_dep = make_ssbo_dep(&ssbo_mb);
+   const VkMemoryBarrier2 img_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo img_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &img_mb,
+   };
+
+   /* (a) Unrelated CB does NOT get poisoned: pure_ssbo_weak preserved (0
+    *     flushes), image barrier gets VA-local word (not memory-scoped), and
+    *     vkCmdBindDescriptorBuffersEXT does not mark touches_alias_fd (any
+    *     FD resource reachable via descriptor buffers is promoted via
+    *     vkGetDescriptorEXT or DEVICE_ADDRESS). */
+   agx3_reset_cs_with_weak_barrier(&f);
+   util_dynarray_clear(&f.cmd.alias_sites);
+   f.cs.alias_sites = 0;
+   const VkDescriptorBufferBindingInfoEXT db_bind = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+      .address = 0x100000,
+      .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
+   };
+   hk_CmdBindDescriptorBuffersEXT(cb, 1, &db_bind);
+   assert(!f.cmd.state.touches_alias_fd);
+   assert(!hk_cmd_alias_scope(&f.cmd));
+   uint32_t *weak_word = (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   assert(f.cs.stats.flushes == 0);
+   assert(*weak_word != mem_word && *weak_word != va_word);
+   assert(f.cmd.alias_sites.size == sizeof(struct hk_alias_site));
+
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   hk_CmdPipelineBarrier2(cb, &img_dep);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(f.cs.memory_flush_end == NULL);
+   assert(*weak_word == va_word);
+
+   /* (b) Fail-closed device-wide promotion while unrelated CB is registered in
+    *     host_alias.cmd_buffers patches its recorded barrier to mem_word! */
+   simple_mtx_lock(&f.dev.host_alias.cmd_lock);
+   list_addtail(&f.cmd.alias_link, &f.dev.host_alias.cmd_buffers);
+   p_atomic_set(&f.cmd.alias_registered, 1);
+   simple_mtx_unlock(&f.dev.host_alias.cmd_lock);
+   hk_device_memory_promote_alias_fd(&f.dev, &fd_mem);
+   assert(p_atomic_read(&f.dev.alias_live) == 1);
+   assert(*weak_word == mem_word);
+   assert(p_atomic_read(&f.cmd.alias_patched) == 1);
+   assert(p_atomic_read(&f.cmd.alias_registered) == 0);
+
+   /* Undo promotion to test per-CB scoping directly. */
+   hk_device_alias_put(&f.dev, 1);
+   p_atomic_set(&fd_mem.alias_fd_global, 0);
+   p_atomic_set(&f.cmd.alias_patched, 0);
+   assert(p_atomic_read(&f.dev.alias_live) == 0);
+
+   /* (c) CB touching an alias_fd buffer gets memory-scoped flush even on a
+    *     pure SSBO barrier, and hk_pack_run_member declines to pack it. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   util_dynarray_clear(&f.cmd.alias_sites);
+   f.cs.alias_sites = 0;
+   f.cmd.state.touches_alias_fd = false;
+   const VkBufferMemoryBarrier2 fd_bmb = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      .buffer = hk_buffer_to_handle(&fd_buf),
+      .offset = 0,
+      .size = VK_WHOLE_SIZE,
+   };
+   const VkDependencyInfo fd_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &fd_bmb,
+   };
+   weak_word = (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+   *weak_word = 0;
+   hk_CmdPipelineBarrier2(cb, &fd_dep);
+   assert(f.cmd.state.touches_alias_fd);
+   assert(hk_cmd_alias_scope(&f.cmd));
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(*weak_word == mem_word);
+
+   /* (d) Late mid-CB touch upgrades earlier recorded patch sites via
+    *     hk_cmd_buffer_patch_alias_sites(). */
+   agx3_reset_cs_with_weak_barrier(&f);
+   util_dynarray_clear(&f.cmd.alias_sites);
+   f.cs.alias_sites = 0;
+   f.cmd.state.touches_alias_fd = false;
+   p_atomic_set(&f.cmd.alias_patched, 0);
+   uint32_t *early_word =
+      (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+   *early_word = 0;
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   assert(*early_word != mem_word);
+   hk_cmd_note_alias_fd(&f.cmd);
+   assert(hk_cmd_alias_scope(&f.cmd));
+   hk_cmd_buffer_patch_alias_sites(&f.cmd);
+   assert(*early_word == mem_word);
+
+   /* (e) HK_SCOPED_ALIAS_FD=0 (device-wide alias_live > 0) restores full
+    *     memory-scoped flush on unrelated CBs. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   util_dynarray_clear(&f.cmd.alias_sites);
+   f.cs.alias_sites = 0;
+   f.cmd.state.touches_alias_fd = false;
+   p_atomic_set(&f.dev.alias_live, 1);
+   weak_word = (uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE);
+   *weak_word = 0;
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(*weak_word == mem_word);
+   p_atomic_set(&f.dev.alias_live, 0);
+
+   vk_object_base_finish(&fd_buf.vk.base);
+   util_dynarray_fini(&f.cmd.alias_sites);
+   simple_mtx_destroy(&f.dev.host_alias.cmd_lock);
+   simple_mtx_destroy(&f.dev.host_alias.lock);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -3158,6 +3344,7 @@ main(void)
    test_cdm_stream_has_images_reset_after_full_flush();
    test_cdm_war_exec_only_narrowing();
    test_wave7_cdm_flush_narrowing();
+   test_g17p_scoped_alias_fd();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

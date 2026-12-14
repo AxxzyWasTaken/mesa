@@ -1161,6 +1161,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (agx3_cdm_barrier_pack(&info, packed)) {
          dev->host_alias.flush_word = agx3_cmdstream_load_le32(packed);
          dev->host_alias.dynamic = true;
+         dev->host_alias.scoped_fd =
+            debug_get_bool_option("HK_SCOPED_ALIAS_FD", true);
          dev->may_alias_memory = false;
       }
    }

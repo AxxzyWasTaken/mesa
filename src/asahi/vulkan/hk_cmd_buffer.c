@@ -239,6 +239,27 @@ hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd, const void *from,
    }
 }
 
+void
+hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd, const VkDependencyInfo *dep)
+{
+   if (unlikely(cmd->state.touches_alias_fd) || !dep)
+      return;
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      VK_FROM_HANDLE(hk_buffer, buf, dep->pBufferMemoryBarriers[i].buffer);
+      if (unlikely(buf && buf->alias_fd)) {
+         cmd->state.touches_alias_fd = true;
+         return;
+      }
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+      VK_FROM_HANDLE(hk_image, img, dep->pImageMemoryBarriers[i].image);
+      if (unlikely(img && img->alias_fd)) {
+         cmd->state.touches_alias_fd = true;
+         return;
+      }
+   }
+}
+
 /* At vkEndCommandBuffer, once nothing moves the streams any more: a command
  * buffer that waits for a host-set event gets memory scope throughout
  * (hk_cmd_alias_scope()), one recorded while a resource may alias by now is
@@ -250,7 +271,7 @@ hk_cmd_buffer_end_alias_sites(struct hk_cmd_buffer *cmd)
    if (!cmd->alias_sites.size)
       return;
 
-   if (cmd->state.alias_host_wait) {
+   if (cmd->state.alias_host_wait || cmd->state.touches_alias_fd) {
       hk_cmd_buffer_patch_alias_sites(cmd);
       return;
    }
@@ -2274,6 +2295,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        pDependencyInfo->imageMemoryBarrierCount == 0)
       return;
 
+   hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
+
    cmd->suspended_pass.valid = false;
 
    perf_debug(cmd, "Pipeline barrier");
@@ -2743,6 +2766,8 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
       const unsigned s = i + first_set;
       const uint32_t bit = BITFIELD_BIT(s);
       VK_FROM_HANDLE(hk_descriptor_set, set, descriptor_sets[i]);
+      if (unlikely(set && __atomic_load_n(&set->has_alias_fd, __ATOMIC_ACQUIRE)))
+         hk_cmd_note_alias_fd(cmd);
       const bool same_set =
          desc->sets[s] == set && !(push_or_buf_active & bit);
       bool set_dynbufs_unchanged =
@@ -3409,6 +3434,8 @@ hk_push_descriptor_set(struct hk_cmd_buffer *cmd,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
+   if (unlikely(push_set->has_alias_fd))
+      hk_cmd_note_alias_fd(cmd);
    hk_cmd_finish_push_descriptors(desc, info->set, push_set);
 }
 
@@ -3535,6 +3562,8 @@ hk_CmdPushDescriptorSetWithTemplate2KHR(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
+   if (unlikely(push_set->has_alias_fd))
+      hk_cmd_note_alias_fd(cmd);
    hk_cmd_finish_push_descriptors(
       desc, pPushDescriptorSetWithTemplateInfo->set, push_set);
 }

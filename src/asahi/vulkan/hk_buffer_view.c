@@ -173,6 +173,9 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    if (!view)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   view->alias_fd = buffer->alias_fd;
+   view->alias_fd_mem = buffer->alias_fd_mem;
+
    uint8_t format_swizzle[4] = {
       desc->swizzle[0],
       desc->swizzle[1],

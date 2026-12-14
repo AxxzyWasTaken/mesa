@@ -130,9 +130,17 @@ struct hk_image {
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
    struct agx_bo *ax03_shadow;
+
+   /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
+   bool alias_fd;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+
+struct hk_device;
+
+void hk_image_promote_alias_fd(struct hk_device *dev,
+                               const struct hk_image *image);
 
 static inline uint64_t
 hk_image_plane_base_address(const struct hk_image_plane *plane)

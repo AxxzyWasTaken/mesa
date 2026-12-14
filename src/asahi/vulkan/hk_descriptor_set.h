@@ -131,6 +131,9 @@ struct hk_descriptor_pool {
    /* The pool BO is CPU-cached: every CPU write is cleaned to the point of
     * coherency as it is made, and queue submission fences those cleans. */
    bool cpu_cached;
+
+   /* True if created with VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT. */
+   bool update_after_bind;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_descriptor_pool, base, VkDescriptorPool,
@@ -166,6 +169,11 @@ struct hk_descriptor_set {
     * image that may alias, is linear/external/sparse, or uses swapchain memory. */
    uint64_t vs_img_bloom;
    bool vs_img_unsafe;
+   /* True if the pool or layout permits update-after-bind / update-while-pending. */
+   bool update_after_bind;
+   /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
+    * written or copied into this set. */
+   bool has_alias_fd;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
@@ -204,6 +212,7 @@ struct hk_push_descriptor_set {
    bool data_dirty;
    uint64_t vs_img_bloom;
    bool vs_img_unsafe;
+   bool has_alias_fd;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };
 
