@@ -948,6 +948,23 @@ TEST(M5CopySchedule, AGX3BFragmentRespects184HalfCeiling)
              1u);
 }
 
+/* When a peak block sits within the occupancy-step margin of a tier boundary
+ * below the 184-half ceiling (e.g. 142/144 or 158/160 halves, zeroing
+ * agx3b_frag_cap/agx3b_ra_cap), genuinely sub-peak sample blocks still batch
+ * independent texture samples strictly below step_top - 16 without crossing an
+ * occupancy tier. */
+TEST(M5CopySchedule, AGX3BFragmentSubpeakSamplesBatchWhenOtherBlockAtStepTop)
+{
+   for (unsigned prefix_live_32 : {70u, 78u}) {
+      SCOPED_TRACE(prefix_live_32);
+      EXPECT_EQ(emit_frag_samples_and_count(
+                   AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, AGX_DIM_2D,
+                   FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD,
+                   false, false, prefix_live_32),
+                5u);
+   }
+}
+
 /* AGX3B shaders with a cube-array sample carry a 112-half register budget:
  * relocatable 2D samples in the same shader may hoist below 104 halves, but
  * are refused when the program already exceeds the 112-half ceiling. */
@@ -3004,14 +3021,26 @@ vertex_loop_shader_init(copy_shader *s, bool loop)
 }
 
 /* AGX3B vertex loops batch in-flight device loads and interleave independent
- * SFU/ALU chains (RSQRT, RCP) while keeping straight-line vertex blocks in
- * tight pressure order and staying inside the 48-half register granule. */
+ * SFU/ALU chains (RSQRT, RCP), short straight-line vertex blocks (< 8 loads)
+ * keep tight pressure order, and long straight-line vertex blocks (>= 8 loads)
+ * overlap loads/SFUs via flat_vertex while staying inside the 48-half register
+ * granule. */
 TEST(M5CopySchedule, Agx3bVertexLoopDeviceLoadsBatchAndInterleaveSfu)
 {
-   for (bool loop : {false, true}) {
-      SCOPED_TRACE(loop);
+   struct {
+      bool loop;
+      unsigned pairs;
+      bool expect_batch;
+   } cases[] = {
+      {false, 3, false},
+      {false, 4, true},
+      {true, 4, true},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.loop);
+      SCOPED_TRACE(c.pairs);
       copy_shader s;
-      vertex_loop_shader_init(&s, loop);
+      vertex_loop_shader_init(&s, c.loop);
       agx_builder *b = s.b;
 
       agx_block *entry = agx_start_block(b->shader);
@@ -3021,7 +3050,7 @@ TEST(M5CopySchedule, Agx3bVertexLoopDeviceLoadsBatchAndInterleaveSfu)
 
       b->cursor = agx_after_block(s.body);
       agx_index acc[2] = {agx_mov_imm(b, 32, 0), agx_mov_imm(b, 32, 0)};
-      for (unsigned i = 0; i < 4; ++i) {
+      for (unsigned i = 0; i < c.pairs; ++i) {
          agx_index v0 = agx_temp(b->shader, AGX_SIZE_32);
          agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
          agx_device_load_to(b, v0, address, agx_immediate(i * 8),
@@ -3047,11 +3076,11 @@ TEST(M5CopySchedule, Agx3bVertexLoopDeviceLoadsBatchAndInterleaveSfu)
          rsqrts_before_first_ffma += I->op == AGX_OPCODE_RSQRT;
       }
 
-      if (loop) {
+      if (c.expect_batch) {
          EXPECT_GE(in_flight, 4u);
          EXPECT_LE(in_flight, 8u);
          EXPECT_GE(rsqrts_before_first_ffma, 2u);
-         EXPECT_LE(block_peak_halves(b->shader, s.body), 40u);
+         EXPECT_LE(block_peak_halves(b->shader, s.body), c.loop ? 40u : 44u);
       } else {
          EXPECT_EQ(in_flight, 2u);
          EXPECT_EQ(rsqrts_before_first_ffma, 1u);

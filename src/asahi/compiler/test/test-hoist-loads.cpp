@@ -1553,3 +1553,171 @@ TEST_F(HoistLoads, Agx3BGfxSplitRematFragmentAndVertexCompile)
       EXPECT_TRUE(saw_cliff_or_spill) << "stage=" << stage;
    }
 }
+
+TEST_F(HoistLoads, Agx3BAllTierCliffRescueHelperAndLoopingCompute)
+{
+   auto check_cliff = [](unsigned gprs, unsigned spills = 0,
+                         unsigned scratch = 0) {
+      agx_shader_info info = {};
+      info.nr_gprs = gprs;
+      info.stats.spills = spills;
+      info.stats.scratch = scratch;
+      return agx3b_should_try_cliff_rescue(&info);
+   };
+
+   /* Out-of-range, max-occupancy (<= 104), and spilling/scratch shaders. */
+   EXPECT_FALSE(agx3b_should_try_cliff_rescue(NULL));
+   EXPECT_FALSE(check_cliff(0));
+   EXPECT_FALSE(check_cliff(64));
+   EXPECT_FALSE(check_cliff(104));
+   EXPECT_FALSE(check_cliff(193));
+   EXPECT_FALSE(check_cliff(111, 1, 0));
+   EXPECT_FALSE(check_cliff(111, 0, 16));
+
+   /* Every AGX3B occupancy cliff band (104/112/128/136/144/160/184) is
+    * covered, while wide tier interiors (121..128, 177..184) are skipped. */
+   EXPECT_TRUE(check_cliff(105));
+   EXPECT_TRUE(check_cliff(112));
+   EXPECT_TRUE(check_cliff(113));
+   EXPECT_TRUE(check_cliff(120));
+   EXPECT_FALSE(check_cliff(121));
+   EXPECT_FALSE(check_cliff(128));
+   EXPECT_TRUE(check_cliff(129));
+   EXPECT_TRUE(check_cliff(136));
+   EXPECT_TRUE(check_cliff(137));
+   EXPECT_TRUE(check_cliff(144));
+   EXPECT_TRUE(check_cliff(145));
+   EXPECT_TRUE(check_cliff(160));
+   EXPECT_TRUE(check_cliff(161));
+   EXPECT_TRUE(check_cliff(176));
+   EXPECT_FALSE(check_cliff(177));
+   EXPECT_FALSE(check_cliff(184));
+   EXPECT_TRUE(check_cliff(185));
+   EXPECT_TRUE(check_cliff(192));
+
+   /* End-to-end AGX3B looping SSBO compute shader near an occupancy cliff:
+    * compiles cleanly with zero spills through the compute cliff-rescue path. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "AGX3B looping compute cliff rescue test");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *iters = agx_test_load_preamble(&b, 1, 32, 8);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   nir_variable *acc_var =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+   nir_variable *i_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, acc_var, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f), 0xf);
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 0x1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *iv = nir_load_var(&b, i_var);
+      nir_push_if(&b, nir_uge(&b, iv, iters));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *acc = nir_load_var(&b, acc_var);
+      nir_def *row_off =
+         nir_u2u64(&b, nir_imul_imm(&b, nir_iadd(&b, gid, iv), 12 * 16));
+      nir_def *row_base = nir_iadd(&b, base, row_off);
+      for (unsigned k = 0; k < 12; ++k) {
+         nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)k * 16);
+         nir_def *val = nir_load_global(&b, 4, 32, addr);
+         nir_intrinsic_set_align(nir_def_as_intrinsic(val), 16, 0);
+         nir_def *scaled =
+            nir_fmul(&b, val, nir_imm_float(&b, 1.0f + 0.01f * k));
+         acc = nir_fadd(&b, acc, nir_fmax(&b, scaled, acc));
+      }
+      nir_store_var(&b, acc_var, acc, 0xf);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 0x1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *final_acc = nir_load_var(&b, acc_var);
+   nir_intrinsic_instr *store = nir_store_global(
+      &b, final_acc, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, gid, 16))));
+   nir_intrinsic_set_align(store, 16, 0);
+
+   agx_preprocess_nir_g17p(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.no_preamble = true;
+   key.reserved_preamble = 10;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+      << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   EXPECT_EQ(part.info.scratch_size, 0u);
+   EXPECT_GT(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+             0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST_F(HoistLoads, Agx3DefersIndependentLiveOutLoadBeforeLoadDependentIf)
+{
+   /* Block 0 ends in an IF_ICMP whose condition depends on load `cond_ld`.
+    * `indep_ld` is an independent load that is NOT consumed in block 0 (only
+    * live-out into block 1). On AGX3, agx_hoist_loads() must keep `cond_ld`
+    * hoistable while NOT hoisting `indep_ld` above earlier ALU/cond_ld. */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index base_a = agx_uniform(0, AGX_SIZE_64);
+   agx_index base_b = agx_uniform(4, AGX_SIZE_64);
+   agx_index x0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+   agx_index x1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+   agx_index x2 = agx_mov_imm(b, AGX_SIZE_32, 3);
+   agx_index cond_val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *cond_ld = agx_device_load_to(b, cond_val, base_a,
+                                           agx_immediate(0), AGX_FORMAT_I32,
+                                           1, 0, false);
+   agx_index alu_mid = agx_iadd(b, x0, x1, 0);
+   agx_index alu_mid2 = agx_iadd(b, alu_mid, x2, 0);
+   agx_index indep_val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *indep_ld = agx_device_load_to(b, indep_val, base_b,
+                                            agx_immediate(0), AGX_FORMAT_I32,
+                                            1, 0, false);
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_blk = agx_test_block(b->shader);
+   agx_block_add_successor(entry, then_blk);
+   agx_if_icmp(b, cond_val, agx_immediate(0), 1, AGX_ICOND_UEQ, true, then_blk);
+
+   agx_builder tb = agx_init_builder(b->shader, agx_after_block(then_blk));
+   agx_unit_test(&tb, agx_iadd(&tb, indep_val, alu_mid2, 0));
+   agx_pop_exec(&tb, 1);
+   agx_stop(&tb);
+
+   EXPECT_TRUE(agx_hoist_loads(b->shader));
+
+   int pos = 0, cond_pos = -1, alu2_pos = -1, indep_pos = -1;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I == cond_ld)
+         cond_pos = pos;
+      else if (I->nr_dests && I->dest[0].value == alu_mid2.value)
+         alu2_pos = pos;
+      else if (I == indep_ld)
+         indep_pos = pos;
+      pos++;
+   }
+   /* cond_ld hoists to the top of the block, while indep_ld stays after alu_mid2. */
+   EXPECT_EQ(cond_pos, 0);
+   EXPECT_GT(indep_pos, alu2_pos);
+   agx_validate(b->shader, "pre-branch independent load deferral");
+}

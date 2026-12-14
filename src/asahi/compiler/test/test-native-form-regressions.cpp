@@ -10074,17 +10074,22 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
    }
 
    /* 2. Direct AGX IR pass check: `hi` and `lo` stay unconsumed across an
-    * intervening coherent store, so `agx3_order_fragment_device_loads` itself
-    * must hoist `lo` ahead of `hi` while clearing its live table at the store
+    * intervening ALU op, so `agx3_order_fragment_device_loads` itself must
+    * hoist `lo` ahead of `hi` (on both AGX3C and AGX3B compute even with
+    * m5_hoist_window == 0) while clearing its live table at the coherent store
     * so `after` does not cross it. */
-   {
+   for (const enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3C, AGX_ISA_ENCODING_AGX3B}) {
+      SCOPED_TRACE(enc);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G17S;
+      key.dev.encoding = enc;
+      key.dev.chip = enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P
+                                                   : AGX_CHIP_G17S;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->m5_hoist_window = 0;
 
       agx_index base = agx_uniform(0, AGX_SIZE_64);
       agx_index idx = agx_preload(b, agx_register(2, AGX_SIZE_32));

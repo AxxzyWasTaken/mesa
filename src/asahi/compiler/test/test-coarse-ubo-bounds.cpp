@@ -448,7 +448,7 @@ TEST(CoarseUboBounds, CapsLargeShadersAndSparseBoundsDensity)
       nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
 
       unsigned main_instrs = 0;
-      EXPECT_FALSE(agx_nir_opt_coarse_ubo_bounds_ex(b.shader, NULL, false,
+      EXPECT_FALSE(agx_nir_opt_coarse_ubo_bounds_ex(b.shader, NULL, false, 0,
                                                     &main_instrs));
       EXPECT_EQ(main_instrs, 0u);
       EXPECT_EQ(find_first_if(nir_shader_get_entrypoint(b.shader)), nullptr);
@@ -532,7 +532,7 @@ TEST(CoarseUboBounds, LargeShaderRollbackPredicateAndCompile)
    /* First confirm coarse fires with > 1024 instrs on a clone. */
    nir_shader *probe = nir_shader_clone(NULL, b.shader);
    unsigned probe_instrs = 0;
-   EXPECT_TRUE(agx_nir_opt_coarse_ubo_bounds_ex(probe, NULL, false,
+   EXPECT_TRUE(agx_nir_opt_coarse_ubo_bounds_ex(probe, NULL, false, 0,
                                                 &probe_instrs));
    EXPECT_GT(probe_instrs, 1024u);
    EXPECT_LE(probe_instrs, 2048u);
@@ -548,6 +548,94 @@ TEST(CoarseUboBounds, LargeShaderRollbackPredicateAndCompile)
    EXPECT_GT(part.info.main_size, 0u);
 
    free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(CoarseUboBounds, FragmentPreambleFlagUses496HalfLimit)
+{
+   /* 1. Fragment shader with preamble_size=300 (> old 252 limit) places the
+    * coarse predicate flag in @preamble at 300 -> 302. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "frag preamble 300");
+      b.shader->info.internal = false;
+
+      nir_function_impl *pre_impl = nir_shader_get_preamble(b.shader);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      nir_def *pv = nir_load_preamble(&pb, 1, 32, .base = 0);
+      nir_store_preamble(&pb, nir_iadd_imm(&pb, pv, 1), .base = 298);
+
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 1);
+      nir_def *sum = emit_checked_ubo_sum(&b, d0, 5, 0x10); /* 20 checks */
+      nir_export_agx(&b, sum, .base = 8);
+
+      uint16_t pre_size = 300;
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, &pre_size,
+               true);
+      EXPECT_TRUE(progress);
+      EXPECT_EQ(pre_size, 302u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Fragment shader at 496 halves must not emit the preamble flag into
+    * the reserved spill/blend tail above 496. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "frag preamble 496");
+      b.shader->info.internal = false;
+
+      nir_function_impl *pre_impl = nir_shader_get_preamble(b.shader);
+      nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+      nir_def *pv = nir_load_preamble(&pb, 1, 32, .base = 0);
+      nir_store_preamble(&pb, nir_iadd_imm(&pb, pv, 1), .base = 494);
+
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 1);
+      nir_def *sum = emit_checked_ubo_sum(&b, d0, 5, 0x10); /* 20 checks */
+      nir_export_agx(&b, sum, .base = 8);
+
+      uint16_t pre_size = 496;
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_coarse_ubo_bounds, &pre_size,
+               true);
+      EXPECT_TRUE(progress);
+      EXPECT_EQ(pre_size, 496u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(CoarseUboBounds, OverflowingLargeShaderSplitsUpTo6144Instrs)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "coarse ubo overflow >2048");
+   b.shader->info.internal = false;
+
+   nir_function_impl *pre_impl = nir_shader_get_preamble(b.shader);
+   nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+   nir_def *pv = nir_load_preamble(&pb, 1, 32, .base = 0);
+   nir_store_preamble(&pb, nir_iadd_imm(&pb, pv, 1), .base = 438);
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+   /* 120 vec4s => 480 bounds_agx checks and > 2400 NIR instructions. */
+   nir_def *sum = emit_checked_ubo_sum(&b, d0, 120, 0x10);
+   nir_export_agx(&b, sum, .base = 8);
+
+   uint16_t pre_size = 440; /* >= 400 overflow threshold */
+   unsigned main_instrs = 0;
+   EXPECT_TRUE(agx_nir_opt_coarse_ubo_bounds_ex(b.shader, &pre_size, true, 0,
+                                                &main_instrs));
+   EXPECT_GT(main_instrs, 2048u);
+   EXPECT_LE(main_instrs, 6144u);
+   EXPECT_EQ(pre_size, 442u);
+
+   nir_if *nif = find_first_if(nir_shader_get_entrypoint(b.shader));
+   ASSERT_NE(nif, nullptr);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->then_list), 0u);
+   EXPECT_EQ(count_bounds_in_cf_list(&nif->else_list), 480u);
+
    ralloc_free(b.shader);
 }
 
