@@ -6140,6 +6140,103 @@ TEST(AGX3VisionOpts, PackNarrowMuxTreeAndFoldIsub)
    }
 }
 
+TEST(AGX3VisionOpts, PackNarrowMuxTreePreheaderPhis)
+{
+   /* Verify that when an if/else immediately preceding the loop produces
+    * multiple 8-bit nir_phi_instr nodes in the loop preheader feeding a narrow
+    * mux tree, packing inserts u2u32/imadshl_agx after all trailing phis so
+    * phis remain contiguous at the top of the preheader. */
+   nir_builder b = make_compute_shader("pack_mux_preheader_phis");
+   nir_def *base0 = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *base1 = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *sel = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *cond = nir_ine_imm(&b, sel, 0);
+
+   nir_variable *leaf_vars[16];
+   for (unsigned i = 0; i < 16; ++i)
+      leaf_vars[i] = nir_local_variable_create(b.impl, glsl_uint8_t_type(), "leaf");
+
+   nir_if *nif = nir_push_if(&b, cond);
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_def *v = nir_load_agx(&b, 1, 8, base0, nir_imm_int(&b, i),
+                                .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                .format = PIPE_FORMAT_R8_UINT);
+      nir_store_var(&b, leaf_vars[i], v, 1);
+   }
+   nir_push_else(&b, nif);
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_def *v = nir_load_agx(&b, 1, 8, base1, nir_imm_int(&b, i),
+                                .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                .format = PIPE_FORMAT_R8_UINT);
+      nir_store_var(&b, leaf_vars[i], v, 1);
+   }
+   nir_pop_if(&b, nif);
+
+   /* Preheader block immediately after if/else now holds 16 8-bit phis. */
+   nir_def *leaves[16];
+   for (unsigned i = 0; i < 16; ++i)
+      leaves[i] = nir_load_var(&b, leaf_vars[i]);
+
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_variable *iv_var = nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, iv_var, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *iv = nir_load_var(&b, iv_var);
+   nir_if *brk = nir_push_if(&b, nir_ige_imm(&b, iv, 24));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, brk);
+
+   nir_def *idx = nir_iand_imm(&b, iv, 15);
+   auto build_tree = [&](auto &&self, unsigned lo, unsigned hi) -> nir_def * {
+      if (hi - lo == 1)
+         return leaves[lo];
+      unsigned mid = (lo + hi) / 2;
+      nir_def *l = self(self, lo, mid);
+      nir_def *r = self(self, mid, hi);
+      return nir_bcsel(&b, nir_ilt_imm(&b, idx, (int32_t)mid), l, r);
+   };
+   nir_def *picked = build_tree(build_tree, 0, 16);
+   nir_store_var(&b, acc_var,
+                 nir_iadd(&b, nir_load_var(&b, acc_var), nir_u2u32(&b, picked)), 1);
+   nir_store_var(&b, iv_var, nir_iadd_imm(&b, iv, 1), 1);
+   nir_pop_loop(&b, loop);
+
+   nir_store_agx(&b, nir_load_var(&b, acc_var), out_base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "before pack_mux preheader phis");
+
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   unsigned pre_phis_before = 0;
+   nir_foreach_instr(instr, pre) {
+      if (instr->type == nir_instr_type_phi)
+         pre_phis_before++;
+   }
+   ASSERT_GE(pre_phis_before, 2u);
+
+   bool progress = agx_nir_opt_pack_narrow_mux_tree(b.shader);
+   nir_validate_shader(b.shader, "after pack_mux preheader phis");
+   EXPECT_TRUE(progress);
+
+   bool seen_non_phi = false;
+   unsigned pre_phis_after = 0;
+   nir_foreach_instr(instr, pre) {
+      if (instr->type == nir_instr_type_phi) {
+         EXPECT_FALSE(seen_non_phi);
+         pre_phis_after++;
+      } else {
+         seen_non_phi = true;
+      }
+   }
+   EXPECT_EQ(pre_phis_after, pre_phis_before);
+
+   ralloc_free(b.shader);
+}
+
 TEST(AGX3VisionOpts, PackNarrowMuxTreePreNegateAndMaskPeel)
 {
    /* Verify the exact 8-bit complement identity across all byte pairs. */

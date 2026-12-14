@@ -1772,7 +1772,7 @@ mux_cursor_after_pair(nir_block *pre, nir_def *d0, nir_def *d1)
       if (pi == i0 || pi == i1)
          latest = pi;
    }
-   return latest ? nir_after_instr(latest) : nir_after_phis(pre);
+   return latest ? nir_after_instr_and_phis(latest) : nir_after_phis(pre);
 }
 
 static bool
@@ -1878,7 +1878,7 @@ pack_mux_trees_in_cf_list(nir_function_impl *impl, struct exec_list *cf_list,
                      uint8_t val = nir_instr_as_load_const(li)->value[0].u8;
                      bytes[c] = nir_imm_int(&b, val);
                   } else {
-                     b.cursor = (li->block == pre) ? nir_after_instr(li)
+                     b.cursor = (li->block == pre) ? nir_after_instr_and_phis(li)
                                                    : nir_after_phis(pre);
                      bytes[c] = nir_u2u32(&b, leaf);
                   }

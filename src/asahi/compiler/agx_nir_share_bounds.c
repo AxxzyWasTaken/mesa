@@ -7,6 +7,7 @@
 #include "compiler/nir/nir_range_analysis.h"
 #include "util/bitset.h"
 #include "util/hash_table.h"
+#include "util/set.h"
 #include "util/u_math.h"
 #include "util/u_dynarray.h"
 #include "asahi/lib/agx_abi.h"
@@ -1338,19 +1339,24 @@ dom_ubo_collect_cond_facts(nir_scalar cond, bool want_true,
    }
 }
 
-static void
+static bool
 dom_ubo_clear_speculate_on_users(nir_def *cmp_def)
 {
-   nir_def *stack[128];
-   nir_def *visited[128];
-   unsigned sp = 0;
-   unsigned n_visited = 0;
+   struct set *visited = _mesa_pointer_set_create(NULL);
+   if (!visited)
+      return false;
 
-   stack[sp++] = cmp_def;
-   visited[n_visited++] = cmp_def;
+   struct util_dynarray stack = UTIL_DYNARRAY_INIT;
+   bool complete = true;
 
-   while (sp > 0) {
-      nir_def *cur = stack[--sp];
+   if (!_mesa_set_add(visited, cmp_def)) {
+      complete = false;
+      goto out;
+   }
+   util_dynarray_append(&stack, cmp_def);
+
+   while (util_dynarray_num_elements(&stack, nir_def *) > 0) {
+      nir_def *cur = util_dynarray_pop(&stack, nir_def *);
       nir_foreach_use(u, cur) {
          nir_instr *instr = nir_src_use_instr(u);
          if (instr->type == nir_instr_type_intrinsic) {
@@ -1370,19 +1376,20 @@ dom_ubo_clear_speculate_on_users(nir_def *cmp_def)
          else
             continue;
 
-         bool seen = false;
-         for (unsigned i = 0; i < n_visited; i++) {
-            if (visited[i] == next) {
-               seen = true;
-               break;
-            }
+         bool found = false;
+         if (!_mesa_set_search_or_add(visited, next, &found)) {
+            complete = false;
+            goto out;
          }
-         if (!seen && n_visited < ARRAY_SIZE(visited)) {
-            visited[n_visited++] = next;
-            stack[sp++] = next;
-         }
+         if (!found)
+            util_dynarray_append(&stack, next);
       }
    }
+
+out:
+   util_dynarray_fini(&stack);
+   _mesa_set_destroy(visited, NULL);
+   return complete;
 }
 
 static void
@@ -1416,8 +1423,8 @@ dom_ubo_walk_cf_list(struct exec_list *cf_list, struct dom_ubo_ctx *ctx)
                continue;
             }
 
-            if (!ctx->soft_fault)
-               dom_ubo_clear_speculate_on_users(&alu->def);
+            if (!ctx->soft_fault && !dom_ubo_clear_speculate_on_users(&alu->def))
+               continue;
             nir_builder b = nir_builder_at(nir_before_instr(instr));
             nir_def_replace(&alu->def, nir_imm_bool(&b, fold_val));
             ctx->progress = true;
