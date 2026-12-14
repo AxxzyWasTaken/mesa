@@ -48,6 +48,16 @@ agx_uses_fragment_attachments(const struct agx_device *dev)
            (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS));
 }
 
+/* Only Aurora devices with multiple render pairs can skip a later render. */
+static inline bool
+agx_aurora_render_prior(const struct agx_device *dev)
+{
+   const uint64_t required = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+                             DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   return dev->aurora_v2 &&
+          (dev->aurora_v2->info.feat_compat & required) == required;
+}
+
 extern const agx_device_ops_t agx_aurora_v2_ops;
 
 bool agx_aurora_v2_open_device(struct agx_device *dev);

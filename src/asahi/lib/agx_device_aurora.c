@@ -222,7 +222,7 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    p->vm_kernel_min_size = info.vm_kernel_min_size;
    p->max_commands_per_submission =
       (info.max_submit_ring_bytes >= 262144u) ? 256 : 64;
-   p->max_attachments = 16;
+   p->max_attachments = DRM_AURORA_MAX_ATTACHMENTS;
    p->command_timestamp_frequency_hz = info.timestamp_freq_hz;
    p->usc_generation = (info.gpu_generation >= 15) ? 3 : 2;
    if (info.hal_generation >= 300)
@@ -822,6 +822,32 @@ agx_aurora_v2_helper_is_empty(const struct drm_asahi_helper_program *helper)
    return !helper->binary && !helper->cfg && !helper->data;
 }
 
+struct agx_aurora_v2_attachments {
+   struct drm_aurora_sub_hdr hdr;
+   const uint8_t *data;
+};
+
+static void
+agx_aurora_v2_write_attachments(struct agx_aurora_v2_queue *q,
+                                const struct agx_aurora_v2_attachments *att)
+{
+   if (!att->hdr.count)
+      return;
+
+   agx_aurora_v2_ring_write(q, &att->hdr, sizeof(att->hdr));
+   for (uint32_t i = 0; i < att->hdr.count; i++) {
+      struct drm_asahi_attachment in;
+      memcpy(&in, att->data + (size_t)i * sizeof(in), sizeof(in));
+      const struct drm_aurora_attachment out = {
+         .pointer = in.pointer,
+         .size = in.size,
+         .pad = in.pad,
+         .flags = in.flags,
+      };
+      agx_aurora_v2_ring_write(q, &out, sizeof(out));
+   }
+}
+
 /* A command's ray-query state as DRM_AURORA_SUB_RAY_QUERY carries it: the
  * sub-block header and its struct drm_aurora_ray_query entries, one for a
  * compute command, two (vertex, fragment) for a render. */
@@ -1010,6 +1036,30 @@ agx_aurora_v2_render_distance_exact(uint32_t renders, uint16_t barrier,
    return barrier <= renders ? renders - barrier + 1 : 1;
 }
 
+/* Remember only a short suffix. A missing span or longer lookback keeps
+ * the original barrier. A distance of two skips one packet. */
+#define RENDER_LOOKBACK 8
+
+static bool
+disjoint_render_suffix(const struct drm_asahi_attachment *recent,
+                       const struct drm_asahi_attachment *cur,
+                       uint32_t renders, uint32_t back)
+{
+   if (back <= 1 || back > renders || back - 1 > RENDER_LOOKBACK ||
+       !cur->size || cur->pointer > UINT64_MAX - cur->size)
+      return false;
+
+   for (uint32_t i = 1; i < back; ++i) {
+      const struct drm_asahi_attachment *a =
+         &recent[(renders - i) % RENDER_LOOKBACK];
+      if (!a->size || a->pointer > UINT64_MAX - a->size ||
+          (a->pointer < cur->pointer + cur->size &&
+           cur->pointer < a->pointer + a->size))
+         return false;
+   }
+   return true;
+}
+
 /* A render stage's ta_prior_compute / frag_prior_compute (struct
  * drm_aurora_pkt_render) for Borealis's compute barrier: position `barrier` of
  * this submission (0 for earlier submissions' computes, DRM_ASAHI_BARRIER_NONE
@@ -1103,19 +1153,16 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    const uint8_t *rres_progs = NULL;
    uint32_t rres_count = 0;
    bool rres_v2 = false;
-   /* DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS does the same for the fragment
-    * attachments of the following render commands, whose packets carry them
-    * as DRM_AURORA_SUB_ATTACHMENTS where the kernel orders a queue's renders
-    * on its two render pairs by them (DRM_AURORA_FEAT_RENDER_ATTACHMENTS).
-    * Elsewhere they stay unsent, as before. */
-   const bool send_attachments =
-      st->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
-   const uint8_t *fatt = NULL;
-   uint32_t fatt_count = 0;
+   /* Fragment ranges order renders across pairs. Compute ranges populate
+    * the MCache write table. Each list persists until replaced or cleared
+    * and is sent only on packets of its own type. */
+   struct agx_aurora_v2_attachments fatt = {0}, catt = {0};
    /* The render and compute packets of the submission so far, which barriers
     * count back over (agx_aurora_v2_prior_render, agx_aurora_v2_prior_compute). */
    uint32_t renders = 0;
    uint32_t computes = 0;
+   const bool narrow_render = agx_aurora_render_prior(dev);
+   struct drm_asahi_attachment recent[RENDER_LOOKBACK];
    bool has_cmds = false;
    bool kick_no_query_access = true;
 
@@ -1183,17 +1230,27 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          rres_progs = hdr.size ? ptr : NULL;
          rres_count = n;
          rres_v2 = true;
-      } else if (hdr.cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS &&
-                 send_attachments) {
+      } else if ((hdr.cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS &&
+                  (st->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS)) ||
+                 (hdr.cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS &&
+                  (st->info.feat_compat & DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS))) {
+         const unsigned count = hdr.size / sizeof(struct drm_asahi_attachment);
          if (hdr.size % sizeof(struct drm_asahi_attachment) ||
-             hdr.size / sizeof(struct drm_asahi_attachment) >
-                DRM_AURORA_MAX_ATTACHMENTS) {
+             count > DRM_AURORA_MAX_ATTACHMENTS) {
             errno = EINVAL;
             ret = -1;
             break;
          }
-         fatt = hdr.size ? ptr : NULL;
-         fatt_count = hdr.size / sizeof(struct drm_asahi_attachment);
+         struct agx_aurora_v2_attachments *att =
+            hdr.cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS ? &catt : &fatt;
+         const size_t bytes =
+            sizeof(att->hdr) + count * sizeof(struct drm_aurora_attachment);
+         att->data = count ? ptr : NULL;
+         att->hdr = (struct drm_aurora_sub_hdr){
+            .type = DRM_AURORA_SUB_ATTACHMENTS,
+            .count = count,
+            .size_bytes = count ? bytes : 0,
+         };
       } else if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER) {
          struct drm_asahi_cmd_render r;
          memset(&r, 0, sizeof(r));
@@ -1285,7 +1342,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          const uint32_t frag_render_exact =
             agx_aurora_v2_render_distance_exact(renders, hdr.vdm_barrier,
                                                 prior_vdm);
-         bool has_frag_render = frag_render_exact != 0;
          const uint64_t frag_compute = agx_aurora_v2_prior_compute(
             st->info.feat_compat, computes, hdr.cdm_barrier, prior_cdm);
          uint32_t ta_render_exact =
@@ -1324,11 +1380,30 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                rs.ta_prior_cdm);
          }
 
-         pkt.body.frag_prior_render = has_frag_render;
+         /* A split TA prefix is independent of attachment ordering. Only
+          * narrow the fragment wait (and a matching TA wait) when every
+          * skipped render in this submit has a known disjoint write. */
+         bool render_prior_narrow = false;
+         if (narrow_render) {
+            struct drm_asahi_attachment cur = {0};
+            if (fatt.hdr.count == 1 &&
+                (r.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS) &&
+                !(r.flags & DRM_ASAHI_RENDER_SHADER_WRITES))
+               memcpy(&cur, fatt.data, sizeof(cur));
+
+            render_prior_narrow =
+               disjoint_render_suffix(recent, &cur, renders, frag_render_exact);
+            recent[renders % RENDER_LOOKBACK] = cur;
+         }
+
+         pkt.body.frag_prior_render =
+            render_prior_narrow ? frag_render_exact : (frag_render_exact != 0);
+         const bool split_ta =
+            (st->info.feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR) &&
+            ta_render_exact > 1 && frag_render_exact > 0 &&
+            ta_render_exact > frag_render_exact;
          pkt.body.ta_prior_render =
-            ((st->info.feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR) &&
-             ta_render_exact > 1 && frag_render_exact > 0 &&
-             ta_render_exact > frag_render_exact)
+            (split_ta || (render_prior_narrow && ta_render_exact == frag_render_exact))
                ? ta_render_exact
                : (ta_render_exact != 0);
          pkt.body.frag_prior_compute = frag_compute;
@@ -1373,17 +1448,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             rres_sub.size_bytes = rres_sz;
             total_sz += rres_sz;
          }
-         struct drm_aurora_sub_hdr att_sub;
-         size_t att_sz = 0;
-         if (fatt_count) {
-            att_sz = sizeof(att_sub) +
-                     (size_t)fatt_count * sizeof(struct drm_aurora_attachment);
-            memset(&att_sub, 0, sizeof(att_sub));
-            att_sub.type = DRM_AURORA_SUB_ATTACHMENTS;
-            att_sub.count = fatt_count;
-            att_sub.size_bytes = att_sz;
-            total_sz += att_sz;
-         }
+         total_sz += fatt.hdr.size_bytes;
          struct agx_aurora_v2_ray_sub rq_sub;
          const ssize_t rq_sz =
             agx_aurora_v2_render_ray(st, ptr, hdr.size, &rq_sub);
@@ -1452,20 +1517,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                agx_aurora_v2_ring_write(q, &out, sizeof(out));
             }
          }
-         if (att_sz) {
-            agx_aurora_v2_ring_write(q, &att_sub, sizeof(att_sub));
-            for (uint32_t i = 0; i < fatt_count; i++) {
-               struct drm_asahi_attachment in;
-               memcpy(&in, fatt + (size_t)i * sizeof(in), sizeof(in));
-               const struct drm_aurora_attachment out = {
-                  .pointer = in.pointer,
-                  .size = in.size,
-                  .pad = in.pad,
-                  .flags = in.flags,
-               };
-               agx_aurora_v2_ring_write(q, &out, sizeof(out));
-            }
-         }
+         agx_aurora_v2_write_attachments(q, &fatt);
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
          renders++;
@@ -1548,6 +1600,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             res_sub.size_bytes = res_sz;
             total_sz += res_sz;
          }
+         total_sz += catt.hdr.size_bytes;
          struct agx_aurora_v2_ray_sub rq_sub;
          const ssize_t rq_sz =
             agx_aurora_v2_compute_ray(st, ptr, hdr.size, &rq_sub);
@@ -1592,6 +1645,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                agx_aurora_v2_ring_write(q, &out, sizeof(out));
             }
          }
+         agx_aurora_v2_write_attachments(q, &catt);
          if (rq_sz)
             agx_aurora_v2_ring_write(q, &rq_sub, rq_sz);
          computes++;
