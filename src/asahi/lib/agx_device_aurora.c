@@ -1124,31 +1124,23 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       return -1;
    }
 
-   uint32_t total_syncs = submit->in_sync_count + submit->out_sync_count;
-   struct drm_aurora_sync stack_syncs[16];
-   struct drm_aurora_sync *v2_syncs = NULL;
-   if (total_syncs) {
-      v2_syncs = total_syncs <= ARRAY_SIZE(stack_syncs)
-                    ? stack_syncs
-                    : calloc(total_syncs, sizeof(*v2_syncs));
-      if (!v2_syncs) {
-         errno = ENOMEM;
-         return -1;
-      }
-      const struct drm_asahi_sync *in_syncs =
-         (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
-      for (uint32_t i = 0; i < total_syncs; i++) {
-         v2_syncs[i].sync_type = in_syncs[i].sync_type;
-         v2_syncs[i].handle = in_syncs[i].handle;
-         v2_syncs[i].timeline_value = in_syncs[i].timeline_value;
-      }
-   }
+   /* Both ioctls read the same array of inputs followed by outputs. */
+   STATIC_ASSERT(sizeof(struct drm_asahi_sync) == sizeof(struct drm_aurora_sync));
+   STATIC_ASSERT(offsetof(struct drm_asahi_sync, sync_type) ==
+                 offsetof(struct drm_aurora_sync, sync_type));
+   STATIC_ASSERT(offsetof(struct drm_asahi_sync, handle) ==
+                 offsetof(struct drm_aurora_sync, handle));
+   STATIC_ASSERT(offsetof(struct drm_asahi_sync, timeline_value) ==
+                 offsetof(struct drm_aurora_sync, timeline_value));
+   STATIC_ASSERT((int)DRM_ASAHI_SYNC_SYNCOBJ == (int)DRM_AURORA_SYNC_SYNCOBJ);
+   STATIC_ASSERT((int)DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ ==
+                 (int)DRM_AURORA_SYNC_TIMELINE_SYNCOBJ);
+   STATIC_ASSERT((int)DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE ==
+                 (int)DRM_AURORA_SYNC_TIMELINE_CUMULATIVE);
 
    simple_mtx_lock(&q->lock);
    if (!q->active || q->queue_id != submit->queue_id || !q->ring) {
       simple_mtx_unlock(&q->lock);
-      if (v2_syncs && v2_syncs != stack_syncs)
-         free(v2_syncs);
       errno = ENOENT;
       return -1;
    }
@@ -1693,7 +1685,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          .prod_bytes = q->prod_bytes,
          .in_sync_count = submit->in_sync_count,
          .out_sync_count = submit->out_sync_count,
-         .syncs_ptr = (uintptr_t)v2_syncs,
+         .syncs_ptr = submit->syncs,
          .flags = kick_flags,
       };
       ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &kick);
@@ -1720,8 +1712,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
    simple_mtx_unlock(&q->lock);
 
-   if (v2_syncs && v2_syncs != stack_syncs)
-      free(v2_syncs);
    return ret;
 }
 

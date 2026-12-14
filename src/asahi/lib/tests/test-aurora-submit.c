@@ -405,6 +405,7 @@ test_single_kick(void)
    assert(submit_n(&dev, 40, syncs, 1, 2) == 0);
    assert(m.kick_calls == 1);
    assert(m.last_in_sync_count == 1 && m.last_out_sync_count == 2);
+   assert(m.last_syncs_ptr == (uintptr_t)syncs);
    assert(m.executed_count == 40);
    for (unsigned i = 0; i < 40; i++)
       assert(m.executed_ids[i] == i);
@@ -414,6 +415,7 @@ test_single_kick(void)
    assert(submit_n(&dev, 0, syncs, 1, 2) == 0);
    assert(m.kick_calls == 2 && m.executed_count == 40);
    assert(m.last_in_sync_count == 1 && m.last_out_sync_count == 2);
+   assert(m.last_syncs_ptr == (uintptr_t)syncs);
 
    teardown_device_and_queue(&dev);
 }
