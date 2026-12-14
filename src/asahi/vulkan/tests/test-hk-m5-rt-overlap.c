@@ -224,19 +224,21 @@ main(void)
    assert(!f.cs.app_dispatch_end);
    assert(dispatch_delta_B(&f, true, 0, 0) == full);
 
-   /* 3. Ray-tracing pipeline dispatches (trace_rays_addr != 0) stay isolated
-    * by default, and elide weak barriers when HK_M5_RT_OVERLAP_TRACE_RAYS=1
-    * without a shared rt_global_stack_bo. */
-   assert(dispatch_delta_B(&f, true, 0, 0x1000) == full);
-   assert(!f.cs.app_dispatch_end);
-   assert(dispatch_delta_B(&f, true, 0, 0) == full);
-   setenv("HK_M5_RT_OVERLAP_TRACE_RAYS", "1", 1);
+   /* 3. Ray-tracing pipeline dispatches (trace_rays_addr != 0) elide weak
+    * barriers by default when no shared rt_global_stack_bo is active, and stay
+    * isolated when HK_M5_RT_OVERLAP_TRACE_RAYS=0 or rt_global_stack_bo is set. */
    assert(dispatch_delta_B(&f, true, 0, 0x1000) == elided);
    assert(f.cs.app_dispatch_end == f.cs.current);
    assert(dispatch_delta_B(&f, true, 0, 0x2000) == elided);
-   unsetenv("HK_M5_RT_OVERLAP_TRACE_RAYS");
+   setenv("HK_M5_RT_OVERLAP_TRACE_RAYS", "0", 1);
    assert(dispatch_delta_B(&f, true, 0, 0x3000) == full);
    assert(!f.cs.app_dispatch_end);
+   assert(dispatch_delta_B(&f, true, 0, 0) == full);
+   unsetenv("HK_M5_RT_OVERLAP_TRACE_RAYS");
+   f.cs.rt_global_stack_bo = (struct agx_bo *)1;
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == full);
+   assert(!f.cs.app_dispatch_end);
+   f.cs.rt_global_stack_bo = NULL;
    assert(dispatch_delta_B(&f, true, 0, 0) == full);
 
    /* 4. Large-scratch RT dispatch (> HK_M5_OVERLAP_MAX_SCRATCH_B) stays isolated. */
@@ -289,7 +291,7 @@ main(void)
    f.shader.data_ptr = const_a;
    f.shader.data_size = sizeof(const_a);
    f.shader.constant_data_id = 101;
-   assert(dispatch_delta_B(&f, true, 0, 0x4000) == full);
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == elided);
    const uint64_t addr_a =
       f.cmd->state.cs.descriptors.root.cs.constant_data_addr;
    assert(addr_a != 0);
@@ -298,7 +300,7 @@ main(void)
                     (addr_a - f.cmd->uploader.main.base),
                  const_a, sizeof(const_a)) == 0);
    const uint32_t main_off_after_a = f.cmd->uploader.main.offset;
-   assert(dispatch_delta_B(&f, true, 0, 0x4000) == full);
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == elided);
    assert(f.cmd->state.cs.descriptors.root.cs.constant_data_addr == addr_a);
    assert(f.cmd->uploader.main.offset == main_off_after_a);
 
@@ -307,13 +309,13 @@ main(void)
    f.shader.data_ptr = NULL;
    f.shader.data_size = 0;
    f.shader.constant_data_id = 0;
-   assert(dispatch_delta_B(&f, false, 0, 0) == full);
+   assert(dispatch_delta_B(&f, false, 0, 0) == elided);
    assert(f.cmd->state.cs.descriptors.root.cs.constant_data_addr == 0);
 
    f.shader.data_ptr = const_a;
    f.shader.data_size = sizeof(const_a);
    f.shader.constant_data_id = 101;
-   assert(dispatch_delta_B(&f, true, 0, 0x4000) == full);
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == elided);
    assert(f.cmd->state.cs.descriptors.root.cs.constant_data_addr == addr_a);
    assert(f.cmd->uploader.main.offset == main_off_after_a);
 
@@ -321,7 +323,7 @@ main(void)
    f.shader.data_ptr = const_b;
    f.shader.data_size = sizeof(const_b);
    f.shader.constant_data_id = 102;
-   assert(dispatch_delta_B(&f, true, 0, 0x4000) == full);
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == elided);
    const uint64_t addr_b =
       f.cmd->state.cs.descriptors.root.cs.constant_data_addr;
    assert(addr_b != 0 && addr_b != addr_a);

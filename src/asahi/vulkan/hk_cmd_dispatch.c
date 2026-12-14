@@ -3129,10 +3129,12 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * The two then run side by side; a barrier recorded after them waits for
     * both. M5 indirect dispatches are single hardware records with the same
     * weak tail and obey the same Vulkan barrier rules, so they can overlap
-    * with adjacent application dispatches too. Ray-tracing pipeline kernels
-    * keep their barrier, and so does a kernel with a large per-thread scratch
-    * frame: it runs slower the more of its threads are in flight, so it stays
-    * alone. Ray-query compute dispatches overlap too: enter_query gives each
+    * with adjacent application dispatches too. A kernel with a large per-thread
+    * scratch frame keeps its barrier: it runs slower the more of its threads are
+    * in flight, so it stays alone (and ray-tracing pipelines with continuation
+    * or large scratch stay isolated through that cap or a global stack, or when
+    * HK_M5_RT_OVERLAP_TRACE_RAYS=0 is set). Ray-query and low-scratch
+    * ray-tracing pipeline dispatches overlap too: enter_query gives each
     * warp a clique of its own, whose query descriptor and s3/s6/s10 headers
     * the warp writes before it launches traversal, and the per-USC
     * traversal context every workgroup writes holds only the device's one
@@ -3145,13 +3147,13 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * and batches a build's indirect launches like an application's, through
     * pending_indirect), M5 indirect launches are single hardware records whose
     * argument buffers are written before the preceding phase barrier,
-    * consistent with M5 indirect application dispatches. Explicit API barriers and ray-tracing pipelines
-    * still force a full CDM barrier. */
+    * consistent with M5 indirect application dispatches. Explicit API barriers
+    * always force a full CDM barrier. */
    const bool is_trace_rays =
       cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0;
    const bool overlap_trace_rays =
       is_trace_rays && !cs->rt_global_stack_bo &&
-      debug_get_bool_option("HK_M5_RT_OVERLAP_TRACE_RAYS", false);
+      debug_get_bool_option("HK_M5_RT_OVERLAP_TRACE_RAYS", true);
    const uint32_t rt_max_scratch =
       (s->b.info.uses_ray_traversal || is_trace_rays)
          ? (uint32_t)MAX2(
