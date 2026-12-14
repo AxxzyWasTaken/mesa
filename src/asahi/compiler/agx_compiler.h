@@ -1460,6 +1460,10 @@ bool agx3_m5_isel_native_uniform(const agx_context *ctx, const agx_instr *I);
  * (agx3_alu_fcmp_select32_gpu1). */
 bool agx3_m5_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I);
 
+struct agx3b_uniform_shift;
+bool agx3b_uniform_shift_instruction(const agx_context *ctx, const agx_instr *I,
+                                    bool post_ra, struct agx3b_uniform_shift *out);
+
 bool agx_instr_accepts_uniform(enum agx_isa_encoding encoding,
                                enum agx_opcode op, unsigned src_index,
                                unsigned value, enum agx_size size);

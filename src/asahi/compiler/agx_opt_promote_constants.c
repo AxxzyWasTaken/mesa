@@ -402,6 +402,24 @@ m5_constant_fma_pair(agx_context *ctx, const agx_instr *I,
  * Private qualification switch; shader cache must be disabled in both arms.
  */
 static bool
+agx3_integer_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+                            unsigned s, unsigned uniform, enum agx_size size)
+{
+   if (I->nr_srcs > 3 || uniform >= AGX_NUM_UNIFORMS)
+      return false;
+
+   agx_instr candidate = *I;
+   agx_index sources[3];
+   memcpy(sources, I->src, I->nr_srcs * sizeof(*sources));
+   candidate.src = sources;
+   sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
+   struct agx3_uniform_integer_desc desc;
+   return agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
+                                            &candidate, false, &desc) ||
+          agx3b_uniform_shift_instruction(ctx, &candidate, false, NULL);
+}
+
+static bool
 constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
                              unsigned uniform, enum agx_size size,
                              bool block_in_loop)
@@ -459,18 +477,7 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
        agx3_m5_float_accepts_uniform(ctx, I, s, uniform, size))
       return true;
 
-   if (I->nr_srcs > 3 ||
-       uniform >= AGX_NUM_UNIFORMS)
-      return false;
-
-   agx_instr candidate = *I;
-   agx_index sources[3];
-   memcpy(sources, I->src, I->nr_srcs * sizeof(*sources));
-   candidate.src = sources;
-   sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
-   struct agx3_uniform_integer_desc desc;
-   return agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
-                                            &candidate, false, &desc);
+   return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 }
 
 /* The native R/U/U (AGX3C) and U/R/U (AGX3B) IMADD endpoints can promote two
@@ -591,18 +598,11 @@ static bool
 late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
 {
-   if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD) {
-      if (I->nr_srcs > 3 || uniform >= AGX_NUM_UNIFORMS)
-         return false;
-      agx_instr candidate = *I;
-      agx_index sources[3];
-      memcpy(sources, I->src, I->nr_srcs * sizeof(*sources));
-      candidate.src = sources;
-      sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
-      struct agx3_uniform_integer_desc desc;
-      return agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
-                                               &candidate, false, &desc);
-   }
+   if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD ||
+       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+        (I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+         I->op == AGX_OPCODE_ASR)))
+      return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
       if (agx3b_avoids_half_float_uniform_in_loop(ctx, I, size, block_in_loop))
