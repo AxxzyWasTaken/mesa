@@ -3294,6 +3294,12 @@ stamps_host_published(const struct hk_device *dev)
    return dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 }
 
+static inline bool
+stamps_host_alias_enabled(const struct hk_device *dev)
+{
+   return dev && dev->ts_alias_pack_enabled && stamps_host_published(dev);
+}
+
 /* An end stamp is written when a command completes, so ordering it after
  * earlier work orders that command's completion: for a render, its fragment
  * half alone. */
@@ -3585,12 +3591,28 @@ stamp_copies_current(struct hk_cmd_buffer *cmd)
  * pending start timestamp, or once later work was recorded after the copied
  * stamp, the launch stays too. */
 static bool
+stamp_copies_host_aliasable(const struct hk_sync_state *st)
+{
+   for (unsigned i = 0; i < st->stamp_copy_count; ++i) {
+      if (!hk_timestamp_req_host_aliasable(&st->stamp_copies[i].src) ||
+          !hk_timestamp_req_host_aliasable(&st->stamp_copies[i].dst))
+         return false;
+   }
+   return true;
+}
+
+static bool
 stamp_copies_as_carriers(struct hk_cmd_buffer *cmd)
 {
    const struct hk_sync_state *st = &cmd->sync;
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const unsigned max_count =
+      stamps_host_alias_enabled(dev) && stamp_copies_host_aliasable(st)
+         ? HK_SYNC_STAMP_COPIES
+         : HK_SYNC_STAMP_CARRIER_RUN;
    return st->stamp_copy_count && !st->stamp_copy_must_copy &&
-          st->stamp_copy_count <= HK_SYNC_STAMP_CARRIER_RUN &&
-          stamps_host_published(hk_cmd_buffer_device(cmd)) && !st->in_pass &&
+          st->stamp_copy_count <= max_count &&
+          stamps_host_published(dev) && !st->in_pass &&
           !st->internal_active && !st->pin_cs &&
           !st->pending_start_ts.handle &&
           !stamp_carrier_run_full(cmd, last_stream(cmd)) &&
@@ -3606,7 +3628,7 @@ stamp_copies_carry(struct hk_cmd_buffer *cmd,
 {
    struct hk_sync_state *st = &cmd->sync;
    const unsigned count = st->stamp_copy_count;
-   struct hk_stamp_copy copies[HK_SYNC_STAMP_CARRIER_RUN];
+   struct hk_stamp_copy copies[HK_SYNC_STAMP_COPIES];
    assert(count <= ARRAY_SIZE(copies));
    memcpy(copies, st->stamp_copies, count * sizeof(copies[0]));
    st->stamp_copy_count = 0;
@@ -3630,7 +3652,45 @@ stamp_copies_carry(struct hk_cmd_buffer *cmd,
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    memcpy(dep, after, sizeof(dep));
+
+   /* Where host-published timestamp aliasing is enabled and the latest closed
+    * stream already carries the source end stamp, fold matching host-aliasable
+    * copies directly onto its end_aliases[] instead of emitting extra empty
+    * CDM carriers. */
+   struct hk_cs *alias_tail = NULL;
+   if (stamps_host_alias_enabled(hk_cmd_buffer_device(cmd))) {
+      struct hk_cs *tail = last_stream(cmd);
+      if (tail && tail != cmd->current_cs.cs && tail->timestamp.end.handle &&
+          !tail->timestamp.end.event &&
+          hk_timestamp_req_host_aliasable(&tail->timestamp.end)) {
+         bool covered = true;
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+            if (after[sq].cut && after[sq].cut->sync.seq > tail->sync.seq) {
+               covered = false;
+               break;
+            }
+            if (after[sq].prior &&
+                (after[sq].prior & ~tail->sync.dep[sq].prior)) {
+               covered = false;
+               break;
+            }
+         }
+         if (covered)
+            alias_tail = tail;
+      }
+   }
+
    for (unsigned i = 0; i < count; ++i) {
+      if (alias_tail &&
+          copies[i].src.handle == alias_tail->timestamp.end.handle &&
+          copies[i].src.offset_B == alias_tail->timestamp.end.offset_B &&
+          hk_timestamp_req_host_aliasable(&copies[i].dst) &&
+          hk_cs_end_alias_add(alias_tail, copies[i].dst)) {
+         st->has_end_aliases = true;
+         continue;
+      }
+      alias_tail = NULL;
+
       /* A stream of its own, never one that already holds work or a stamp. */
       hk_sync_end_cs_if_timestamped(cmd);
       if (cmd->current_cs.cs)
@@ -4050,6 +4110,14 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
                          carrier, dep);
          stamp_wait(cmd, carrier, dep);
          if (carrier->timestamp.end.handle) {
+            if (!carrier->timestamp.end.event &&
+                stamps_host_alias_enabled(hk_cmd_buffer_device(cmd)) &&
+                hk_timestamp_req_host_aliasable(&carrier->timestamp.end) &&
+                hk_timestamp_req_host_aliasable(&req) &&
+                hk_cs_end_alias_add(carrier, req)) {
+               st->has_end_aliases = true;
+               return;
+            }
             if (st->stamp_copy_count == HK_SYNC_STAMP_COPIES)
                hk_sync_flush_stamp_copies(cmd);
             if (st->stamp_copy_count == HK_SYNC_STAMP_COPIES)
@@ -4086,6 +4154,14 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       stamp_wait(cmd, gfx, dep);
 
       if (gfx->timestamp.end.handle) {
+         if (!gfx->timestamp.end.event &&
+             stamps_host_alias_enabled(hk_cmd_buffer_device(cmd)) &&
+             hk_timestamp_req_host_aliasable(&gfx->timestamp.end) &&
+             hk_timestamp_req_host_aliasable(&req) &&
+             hk_cs_end_alias_add(gfx, req)) {
+            st->has_end_aliases = true;
+            return;
+         }
          /* A copy of the render's end stamp, pending with the command
           * buffer's other copies until they launch together in a
           * timestamp-only command after the render
@@ -4209,6 +4285,30 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
       return;
    }
 
+   /* Multi-slot host-published timestamp aliasing: when the kernel publishes
+    * tail's end timestamp on the host and tail already covers this stamp's
+    * first scope, attach req directly to tail->timestamp.end_aliases[] so the
+    * queue's host worker fans out the exact completion timestamp with zero
+    * extra empty CDM kicks and while keeping pass-merge / render-pack open. */
+   if (tail && tail != cmd->current_cs.cs && !st->stamp_copy_count &&
+       tail->timestamp.end.handle && !tail->timestamp.end.event &&
+       stamps_host_alias_enabled(hk_cmd_buffer_device(cmd)) &&
+       hk_timestamp_req_host_aliasable(&tail->timestamp.end) &&
+       hk_timestamp_req_host_aliasable(&req) &&
+       stamp_covered(cmd, tail, dep) && hk_cs_end_alias_add(tail, req)) {
+      st->has_end_aliases = true;
+      if (pass_merge_tail(cmd, tail))
+         cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+      if (cmd->render_pack.tail_open &&
+          cmd->render_pack.tail_stream == tail &&
+          cmd->render_pack.tail_seq == tail->sync.seq &&
+          cmd->render_pack.tail_next_seq == cmd->sync.next_seq &&
+          cmd->render_pack.tail_epoch + 1 == cmd->sync.epoch) {
+         cmd->render_pack.tail_epoch = cmd->sync.epoch;
+      }
+      return;
+   }
+
    /* Nothing was recorded since tail took its end stamp and nothing this
     * stamp waits for is missing from it: copy that stamp instead of
     * recording a command for this one alone. Not where the kernel publishes
@@ -4308,7 +4408,7 @@ hk_sync_stamp_event(struct hk_cmd_buffer *cmd, struct agx_timestamp_req req,
    hk_sync_flush_pending_timestamp(cmd);
 
    struct hk_cs *tail = last_stream(cmd);
-   if (!tail)
+   if (!tail || hk_cs_end_alias_count(tail) > 0)
       return false;
 
    if (tail->type == HK_CS_VDM) {

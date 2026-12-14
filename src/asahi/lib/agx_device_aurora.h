@@ -18,9 +18,12 @@
 
 struct agx_aurora_v2_queue {
    bool active;
+   bool ordinals_desynced;
    uint32_t queue_id;
    uint32_t ring_bytes;
    uint32_t prod_bytes;
+   uint64_t submitted_renders;
+   uint64_t submitted_computes;
    uint8_t *ring; /* ring_bytes of command packets */
    const struct drm_aurora_queue_progress *progress;
    simple_mtx_t lock;

@@ -1266,6 +1266,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->host_qreset_enabled &&
       (debug_get_bool_option("HK_HOST_QRESET_STATS", false) ||
        (dev->dev.debug & AGX_DBG_PERF) != 0);
+   dev->ts_alias_pack_enabled =
+      debug_get_bool_option("HK_TS_ALIAS_PACK", true) &&
+      dev->host_qcopy_enabled &&
+      agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) !=
+         0;
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);

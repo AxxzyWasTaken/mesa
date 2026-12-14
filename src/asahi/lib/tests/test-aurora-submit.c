@@ -2442,6 +2442,154 @@ test_split_ta_render_prior(void)
    }
 }
 
+static void
+test_cross_submit_exact_priors(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.hal_generation = 300;
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+                                      DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR |
+                                      DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR;
+
+   /* Submit 1: 3 renders (ordinals 1..3) + 3 computes (ordinals 1..3). */
+   memset(&cs, 0, sizeof(cs));
+   for (unsigned i = 0; i < 3; ++i) {
+      struct drm_asahi_cmd_render r = {
+         .vdm_ctrl_stream_base = 0x20000 + i * 0x100,
+         .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+      };
+      stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   }
+   for (unsigned i = 0; i < 3; ++i) {
+      struct drm_asahi_cmd_compute c = {
+         .cdm_ctrl_stream_base = 0x10000 + i * 0x100,
+         .cdm_ctrl_stream_end = 0x10040 + i * 0x100,
+      };
+      stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+   }
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 3);
+   assert(dev.aurora_v2->queues[0].submitted_computes == 3);
+
+   /* Refused submission (ENOMEM, 0 committed) must not advance submitted counts. */
+   m.script_len = 1;
+   m.commit_pkts[0] = 0;
+   m.fail_errno[0] = ENOMEM;
+   m.kick_calls = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == ENOMEM);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 3);
+   assert(dev.aurora_v2->queues[0].submitted_computes == 3);
+   assert(!dev.aurora_v2->queues[0].ordinals_desynced);
+
+   /* Submit 2: verify exact cross-submission distances skip the latest render/compute. */
+   m.script_len = 0;
+   m.kick_calls = 0;
+   const uint32_t s2_start = dev.aurora_v2->queues[0].prod_bytes;
+   memset(&cs, 0, sizeof(cs));
+
+   /* Compute 0: waits on prior render ordinal 1 (skipping renders 2 and 3) -> dist = 3. */
+   struct drm_asahi_cmd_compute_with_prior c0 = {
+      .legacy = {
+         .cdm_ctrl_stream_base = 0x11000,
+         .cdm_ctrl_stream_end = 0x11040,
+      },
+      .prior_vdm = 1,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c0, sizeof(c0));
+
+   /* Render 0: FRAG waits on render 3 (dist 1), TA waits on render 1 (dist 3)
+    * and compute 1 (dist = (3 - 1) + 1 + 1 = 4, skipping computes 2, 3, and C0). */
+   struct drm_asahi_cmd_render_staged r0 = {
+      .render.legacy = {
+         .legacy = {
+            .vdm_ctrl_stream_base = 0x21000,
+            .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+            .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+         },
+         .prior_vdm = 3,
+      },
+      .stage_prefixes = {
+         .ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .ta_prior_vdm = 1,
+         .ta_prior_cdm = 1,
+      },
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r0, sizeof(r0));
+
+   /* Render 1 (renders == 1): FRAG waits on local Render 0 (barrier=1 -> dist 1),
+    * TA waits on earlier-submit render 2 (dist = (3 - 2) + 1 + 1 = 3, skipping r3 and R0). */
+   struct drm_asahi_cmd_render_staged r1 = {
+      .render.legacy.legacy = {
+         .vdm_ctrl_stream_base = 0x21100,
+         .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+         .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+      },
+      .stage_prefixes = {
+         .ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .ta_prior_vdm = 2,
+      },
+   };
+   size_t off_r1 = cs.size;
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r1, sizeof(r1));
+   struct drm_asahi_cmd_header hdr;
+   memcpy(&hdr, cs.buf + off_r1, sizeof(hdr));
+   hdr.vdm_barrier = 1;
+   memcpy(cs.buf + off_r1, &hdr, sizeof(hdr));
+
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 5);
+   assert(dev.aurora_v2->queues[0].submitted_computes == 4);
+
+   uint32_t off = s2_start;
+   struct drm_aurora_pkt_hdr phdr;
+   struct drm_aurora_pkt_compute pc;
+   mock_ring_copy(&m, off, &phdr, sizeof(phdr));
+   mock_ring_copy(&m, off + sizeof(phdr), &pc, sizeof(pc));
+   assert(phdr.type == DRM_AURORA_PKT_COMPUTE && pc.prior_render == 3);
+   off += phdr.size_bytes;
+
+   struct drm_aurora_pkt_render pr0;
+   mock_ring_copy(&m, off, &phdr, sizeof(phdr));
+   mock_ring_copy(&m, off + sizeof(phdr), &pr0, sizeof(pr0));
+   assert(phdr.type == DRM_AURORA_PKT_RENDER &&
+          pr0.frag_prior_render == 1 && pr0.ta_prior_render == 3 &&
+          pr0.ta_prior_compute == 4);
+   off += phdr.size_bytes;
+
+   struct drm_aurora_pkt_render pr1;
+   mock_ring_copy(&m, off, &phdr, sizeof(phdr));
+   mock_ring_copy(&m, off + sizeof(phdr), &pr1, sizeof(pr1));
+   assert(phdr.type == DRM_AURORA_PKT_RENDER &&
+          pr1.frag_prior_render == 1 && pr1.ta_prior_render == 3);
+
+   /* Partial failure marks ordinals_desynced so subsequent submits fall back
+    * conservatively to count + 1. */
+   m.script_len = 1;
+   m.commit_pkts[0] = 1;
+   m.fail_errno[0] = EIO;
+   m.kick_calls = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EIO);
+   assert(dev.aurora_v2->queues[0].ordinals_desynced);
+
+   m.script_len = 0;
+   m.kick_calls = 0;
+   const uint32_t s3_start = dev.aurora_v2->queues[0].prod_bytes;
+   assert(submit_stream(&dev, &cs) == 0);
+   mock_ring_copy(&m, s3_start, &phdr, sizeof(phdr));
+   mock_ring_copy(&m, s3_start + sizeof(phdr), &pc, sizeof(pc));
+   assert(phdr.type == DRM_AURORA_PKT_COMPUTE && pc.prior_render == 1);
+
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -2479,6 +2627,7 @@ main(void)
    test_render_prior();
    test_other_pair_render_prior();
    test_split_ta_render_prior();
+   test_cross_submit_exact_priors();
    test_kick_no_query_access_flag();
    test_exact_compute_prior();
    test_progress_timeline_and_large_ring();

@@ -634,12 +634,15 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                     offsetof(struct hk_cs, tib) &&
                  offsetof(struct hk_cs, ts_qresets) >
                     offsetof(struct hk_cs, tib) &&
+                 offsetof(struct hk_cs, timestamp_end_aliases) >
+                    offsetof(struct hk_cs, tib) &&
                  offsetof(struct hk_cs, qcopy_dst_writes) >
                     offsetof(struct hk_cs, tib),
                  "packet dynarrays must sit past the zeroed CDM prefix");
    util_dynarray_clear(&cs->compute_resources);
    util_dynarray_clear(&cs->query_access_ranges);
    util_dynarray_clear(&cs->ts_qresets);
+   util_dynarray_clear(&cs->timestamp_end_aliases);
    util_dynarray_clear(&cs->qcopy_dst_writes);
 
    memset(cs, 0, offsetof(struct hk_cs, tib));
