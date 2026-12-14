@@ -7206,6 +7206,7 @@ hk_sync_absorb_bare_stamp_carriers_ex(
    } prev_kind = ABSORB_PREV_NONE;
    unsigned prev_idx = 0;
    uint64_t prev_vdm_abs = 0;
+   uint64_t prev_vdm_dep_abs = 0;
    uint64_t prev_cdm_abs = 0;
    struct agx_timestamp_req prev_start = {0};
    struct agx_timestamp_req prev_vtx_end = {0};
@@ -7272,6 +7273,9 @@ hk_sync_absorb_bare_stamp_carriers_ex(
                prev_kind = ABSORB_PREV_VDM;
                prev_idx = stream_idx;
                prev_vdm_abs = prior_base[HK_SYNC_VDM] + sync->index;
+               prev_vdm_dep_abs = sync_resolved_abs_dep(
+                  prior_base[HK_SYNC_VDM], sync->barrier[HK_SYNC_VDM],
+                  sync->prior[HK_SYNC_VDM]);
                prev_cdm_abs = sync_resolved_abs_dep(
                   prior_base[HK_SYNC_CDM], sync->barrier[HK_SYNC_CDM],
                   sync->prior[HK_SYNC_CDM]);
@@ -7315,6 +7319,8 @@ hk_sync_absorb_bare_stamp_carriers_ex(
          if (prev_kind == ABSORB_PREV_VDM &&
              hk_cs_is_bare_cdm_stamp_carrier(cs) &&
              cs_vdm_abs > 0 && cs_vdm_abs <= prev_vdm_abs &&
+             MIN2(cs_vdm_abs, prev_vdm_abs - 1) <=
+                MAX2(prev_vdm_dep_abs, q->retired_ord[HK_SYNC_VDM]) &&
              cs_cdm_abs <= prev_cdm_abs &&
              !sync_same_ts_req(prev_start, cs->timestamp.end) &&
              !sync_same_ts_req(prev_vtx_end, cs->timestamp.end)) {
@@ -7324,9 +7330,13 @@ hk_sync_absorb_bare_stamp_carriers_ex(
              * carrier may also have carried an unretired pre-submit CDM wait
              * (<= prior_base[HK_SYNC_CDM]). When no earlier CDM remains in
              * this submission (new_cdm == 0), retain at least
-             * prior_base[HK_SYNC_CDM] so co-folded compute waits survive. */
+             * prior_base[HK_SYNC_CDM] if it is still unretired so co-folded
+             * compute waits survive. */
             const uint64_t min_prior =
-               new_cdm == 0 ? prior_base[HK_SYNC_CDM] : 0;
+               (new_cdm == 0 &&
+                prior_base[HK_SYNC_CDM] > q->retired_ord[HK_SYNC_CDM])
+                  ? prior_base[HK_SYNC_CDM]
+                  : 0;
             map[old_cdm] = (struct hk_sync_cdm_remap){
                .index = new_cdm,
                .prior = MAX2(MAX2(map[old_cdm - 1].prior, cs_cdm_prior),

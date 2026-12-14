@@ -3194,6 +3194,81 @@ test_deferred_lead_ts_detach_and_vdm_absorb(void)
         abs_ok == 0 && !absorbed_mask[1] && absorbed_ts[0].handle == 0 &&
         sq_cdm == 1);
    }
+
+   /* 9. Unretired slow render R1 (VDM ordinal k-1) + independent untimestamped
+    *    fast render R2 (VDM ordinal k, no VDM dep on R1) + bare CDM stamp
+    *    carrier C(Q2) with cs_vdm_abs == k (and k-1): C must NOT be absorbed
+    *    onto R2 while R1 is unretired and R2 does not wait on R1, and MUST be
+    *    absorbed when R2 waits on R1 or when R1 is already retired. */
+   {
+      for (unsigned mode = 0; mode < 4; mode++) {
+         /* mode 0: R1 unretired, R2 independent, C waits on k   -> NOT absorbed
+          * mode 1: R1 unretired, R2 independent, C waits on k-1 -> NOT absorbed
+          * mode 2: R1 unretired, R2 waits on R1, C waits on k   -> absorbed
+          * mode 3: R1 retired,   R2 independent, C waits on k   -> absorbed */
+         struct hk_queue *q = new_queue(true);
+         struct hk_cmd_buffer *cb_r1 = new_cmd(AGX_CHIP_G17P, true);
+         (void)render(cb_r1);
+         struct hk_cmd_buffer *pre_cmds[] = {cb_r1};
+         T("submit prior slow render R1 at VDM ordinal 1",
+           submit(q, pre_cmds, 1) && q->sync.submitted[HK_SYNC_VDM] == 1);
+
+         if (mode == 3)
+            q->sync.retired_ord[HK_SYNC_VDM] = 1;
+
+         struct hk_cmd_buffer *cb_r2 = new_cmd(AGX_CHIP_G17P, true);
+         if (mode == 2)
+            hk_sync_barrier(cb_r2, HK_SYNC_GFX, HK_SYNC_GFX);
+         (void)render(cb_r2);
+
+         struct hk_cmd_buffer *cb_c = new_cmd(AGX_CHIP_G17P, true);
+         stamp_all(cb_c, 45 + mode);
+         hk_sync_flush_lead_timestamp(cb_c);
+
+         struct hk_sync_cdm_pre_state pre_cdm;
+         hk_sync_capture_cdm_pre_state(&q->sync, &pre_cdm);
+
+         struct hk_cmd_buffer *cmds[] = {cb_r2, cb_c};
+         struct hk_sync_resolved resolved[2] = {0};
+         uint64_t prior_base[HK_SYNC_NUM_SQ] = {
+            q->sync.submitted[HK_SYNC_VDM], q->sync.submitted[HK_SYNC_CDM]
+         };
+         uint32_t sq_cdm = 1;
+         bool absorbed_mask[2] = {0};
+         struct agx_timestamp_req absorbed_ts[2] = {0};
+         T("resolve [R2], [C] after prior render R1",
+           hk_sync_resolve_submit_ex(q, cmds, 2, false, false, 0, resolved,
+                                     NULL));
+         if (mode == 1) {
+            /* Carrier waiting on R1 (k-1 = 1) directly. */
+            resolved[1].barrier[HK_SYNC_VDM] = DRM_ASAHI_BARRIER_NONE;
+            resolved[1].prior[HK_SYNC_VDM] = 1;
+         }
+
+         if (mode == 2) {
+            T("R2 waits on unretired prior R1",
+              resolved[0].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+              resolved[0].prior[HK_SYNC_VDM] == 1);
+         } else {
+            T("R2 is independent of prior R1",
+              resolved[0].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+              resolved[0].prior[HK_SYNC_VDM] == 0);
+         }
+
+         unsigned abs_ok = hk_sync_absorb_bare_stamp_carriers_ex(
+            &q->sync, cmds, 2, false, NULL, false, prior_base, &sq_cdm,
+            resolved, 2, absorbed_mask, absorbed_ts, true, &pre_cdm);
+         if (mode == 0 || mode == 1) {
+            T("carrier is NOT absorbed onto independent fast R2 while R1 is unretired",
+              abs_ok == 0 && !absorbed_mask[1] && absorbed_ts[0].handle == 0 &&
+              sq_cdm == 1);
+         } else {
+            T("carrier IS absorbed onto R2 when R2 waits on R1 or R1 is retired",
+              abs_ok == 1 && absorbed_mask[1] &&
+              same_req(absorbed_ts[0], query(45 + mode)) && sq_cdm == 0);
+         }
+      }
+   }
 }
 
 int
