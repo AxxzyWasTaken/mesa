@@ -223,8 +223,16 @@ hk_sync_dep_merge_prior(struct hk_sync_dep *dst, uint16_t prior, uint64_t bloom)
  * The kernel/firmware uses the handle/offset_B to write. We use the address to
  * read the results back. We could deduplicate this, but this is convenient.
  */
+struct agx_bo;
+
 struct agx_timestamp_req {
    uint64_t addr;
+   /* Host-mapped backing BO and base CPU pointer of the timestamp query pool
+    * (offset 0 of pool->bo), populated when the slot is 8-byte aligned and
+    * in-bounds for host-published timestamp aliasing. Never reference-counted
+    * across command buffer lifetime (submit pins pool_bo while in flight). */
+   struct agx_bo *pool_bo;
+   void *pool_map;
    uint32_t handle;
    uint32_t offset_B;
    /* A VkEvent status word set by the retirement timestamp
@@ -639,6 +647,10 @@ struct hk_sync_state {
     * could then latch them after that later timestamp, so they must stay
     * value copies of their sources. */
    bool stamp_copy_must_copy;
+   /* True if any control stream in this command buffer carries host-published
+    * end-timestamp aliases (hk_cs::timestamp.end_aliases_inline /
+    * timestamp_end_aliases). Fast guard for reset/copy/event hazard checks. */
+   bool has_end_aliases;
    struct hk_cs *stamp_copy_after[HK_SYNC_NUM_SQ];
 
    /* Source kinds of the host-availability dependencies recorded and not yet

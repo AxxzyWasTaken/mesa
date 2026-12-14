@@ -6247,6 +6247,21 @@ hk_render_pack_leading_buf_compute(const struct hk_cmd_buffer *cmd)
    return true;
 }
 
+static bool
+hk_render_pack_leading_ts_only(const struct hk_cmd_buffer *cmd)
+{
+   if (cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
+       cmd->current_cs.post_gfx || cmd->current_cs.cs)
+      return false;
+   if (list_is_empty(&cmd->control_streams))
+      return false;
+   list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+      if (!hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs))
+         return false;
+   }
+   return true;
+}
+
 /* A pipeline barrier beside the command buffer's first (head) or last (tail)
  * render pass instance. */
 void
@@ -6256,7 +6271,8 @@ hk_render_pack_note_barrier(struct hk_cmd_buffer *cmd,
    struct hk_render_pack_edges *e = &cmd->render_pack;
    if (e->head_open) {
       if (!list_is_empty(&cmd->control_streams) &&
-          !hk_render_pack_leading_buf_compute(cmd)) {
+          !hk_render_pack_leading_buf_compute(cmd) &&
+          !hk_render_pack_leading_ts_only(cmd)) {
          e->head_open = false;
          e->head_why = "stream";
       } else {

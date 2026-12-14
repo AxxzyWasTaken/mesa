@@ -193,6 +193,7 @@ struct hk_device {
     * skip all host-qcopy worker locks. */
    bool host_qcopy_enabled;
    bool host_qcopy_stats;
+   bool ts_alias_pack_enabled;
    int32_t host_qcopy_inflight;
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
