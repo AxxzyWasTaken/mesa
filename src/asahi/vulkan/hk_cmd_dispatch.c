@@ -1543,6 +1543,37 @@ hk_g17p_compute_uniform_ranges(
    return true;
 }
 
+static void
+hk_m5_compute_resources(struct hk_cs *cs, uint32_t scratch_B,
+                        uint32_t secondary_B, uint32_t shared_B, uint32_t threads);
+
+static uint32_t
+hk_linked_spill_bytes(const struct hk_linked_shader *linked)
+{
+   return MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size);
+}
+
+static uint32_t
+hk_shared_bytes(const struct hk_shader *s)
+{
+   return s->b.info.local_size ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
+                               : 0;
+}
+
+static void
+hk_gen1_compute_resources(const struct hk_device *dev, struct hk_cs *cs,
+                          const struct hk_shader *s,
+                          const struct hk_linked_shader *linked,
+                          struct agx_workgroup wg, bool grid_helper)
+{
+   if (!dev->gen1_native_rq || !hk_gen1_rq_resources(&dev->dev))
+      return;
+
+   /* The indirect helper receives the target shape but runs a single thread. */
+   hk_m5_compute_resources(cs, hk_linked_spill_bytes(linked), 0,
+                           hk_shared_bytes(s), grid_helper ? 1 : wg.x * wg.y * wg.z);
+}
+
 /* The launch description of a linked compute-stage program. */
 static bool
 hk_g17p_linked_program_desc(const struct hk_device *dev, struct hk_shader *s,
@@ -1590,14 +1621,13 @@ hk_g17p_linked_program_desc(const struct hk_device *dev, struct hk_shader *s,
       .uniform_range_count = range_count,
       .shader_binary_size = linked->b.size,
       .scratch_size =
-         MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size),
+         hk_linked_spill_bytes(linked),
       .nr_gprs = MAX2(linked->b.nr_gprs, s->b.info.nr_preamble_gprs),
       .compiler_d_valid = s->b.info.agx3_staging_known,
       .compiler_d = MAX2((uint32_t)s->b.info.agx3_staging_halfs * 2,
                          (uint32_t)s->b.info.agx3_preamble_staging_halfs * 2),
       .threadgroup_memory_size_B =
-         s->b.info.local_size ? MAX2(256u, ALIGN_POT(s->b.info.local_size, 64u))
-                              : 0,
+         hk_shared_bytes(s),
       .imageblock_stride_B = s->b.info.imageblock_stride,
       .launch_sources = launch_sources,
       .ldshdr_f1 = kind,
@@ -1643,6 +1673,9 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               struct hk_g17p_compute_program_ref *out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   /* A stream can mix native ray queries with ordinary, cached launches. */
+   hk_gen1_compute_resources(dev, cs, s, linked, local_size,
+                             kind == AGX3_G17P_GRID_HELPER_LDSHDR_F1);
    const bool cache_eligible =
       !internal_graphics && !s->b.info.uses_ray_traversal &&
       kind != AGX3_G17P_GRID_HELPER_LDSHDR_F1 &&
@@ -2365,6 +2398,12 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (!hk_g17p_get_precomp_program(cmd, prog, idx, data, data_size,
                                     indirect, &program))
       return;
+   if (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev)) {
+      const uint32_t shared = prog->info.local_size
+         ? MAX2(256u, ALIGN_POT(prog->info.local_size, 64u)) : 0;
+      hk_m5_compute_resources(cs, prog->info.agx3_tps_size, 0, shared,
+                              local_size.x * local_size.y * local_size.z);
+   }
 
    if (indirect) {
       hk_agx3_prepare_cdm_dispatch(cmd, cs, true);

@@ -159,6 +159,20 @@ hk_required_subgroup_size_mesh_stages(enum agx_chip chip, bool task_shader,
           (mesh_shader ? VK_SHADER_STAGE_MESH_BIT_EXT : 0);
 }
 
+/* Resource-list queues size both engines from the submitted programs.
+ * Older kernels can advertise all three list formats without supporting
+ * the Gen1 intersection register layout on this command path. */
+static inline bool
+hk_gen1_rq_resources(const struct agx_device *dev)
+{
+   const uint64_t required = DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES |
+                             DRM_ASAHI_FEATURE_COMPUTE_RESOURCES |
+                             DRM_ASAHI_FEATURE_RENDER_RESOURCES |
+                             DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 |
+                             DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   return (dev->params.features & required) == required;
+}
+
 /* Native ray tracing on the GEN1 runtime: G17P and G16G, decided from the
  * kernel feature bits. The name predates G16G; the kernel contract is the same
  * on both. */
@@ -166,8 +180,9 @@ static inline bool
 hk_g17p_rt_enabled(const struct agx_device *dev)
 {
    return agx_chip_gen1_rt(dev->chip) &&
-          (dev->params.features & HK_G17P_RT_KERNEL_FEATURES) ==
-             HK_G17P_RT_KERNEL_FEATURES;
+          ((dev->params.features & HK_G17P_RT_KERNEL_FEATURES) ==
+              HK_G17P_RT_KERNEL_FEATURES ||
+           hk_gen1_rq_resources(dev));
 }
 
 /* Fallback for kernels that advertise the bounded AS execution allowance and

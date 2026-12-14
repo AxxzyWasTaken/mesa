@@ -3711,8 +3711,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
    dev->gen1_rq_instances = dev->gen1_native_rq;
    dev->gen1_rq_candidates = dev->gen1_rq_instances;
-   dev->gen1_native_fragment_rq = dev->gen1_rq_candidates &&
-      (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RAY_QUERY);
+   dev->gen1_native_fragment_rq = dev->gen1_rq_candidates;
    dev->gen1_native_graphics_rq = dev->gen1_native_fragment_rq;
    if (dev->gen1_native_rq) {
       /* Finalize after selecting the candidate profile: the initial image
