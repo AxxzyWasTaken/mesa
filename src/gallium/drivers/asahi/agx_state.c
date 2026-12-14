@@ -19318,6 +19318,7 @@ agx_multidraw_emit_body(struct agx_context *ctx, struct agx_batch *batch,
    assert((batch->vdm.current + AGX_VDM_STREAM_LINK_LENGTH) <= batch->vdm.end &&
           "Failed to reserve sufficient space in encoder");
 
+   agx_batch_record_barriers(batch);
    batch->draws++;
 
    if (unlikely(dev->debug & AGX_DBG_PERF))
@@ -20836,6 +20837,7 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
     * batch of many replays keeps the first draw's count and is submitted with
     * DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
    agx_batch_note_draw_prims(batch, info, draw);
+   agx_batch_record_barriers(batch);
    batch->draws++;
 
    if (unlikely(dev->debug & AGX_DBG_PERF))
@@ -21660,6 +21662,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (first_draw)
       agx_try_elide_color_reload(ctx, batch, info, indirect, draws);
 
+   agx_batch_record_barriers(batch);
    batch->draws++;
    if (ctx->stage[MESA_SHADER_FRAGMENT].shader)
       batch->last_fs_source = ctx->stage[MESA_SHADER_FRAGMENT].shader->source_hash;
@@ -21718,6 +21721,8 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
       agx_device(ctx->base.screen)->chip == AGX_CHIP_G18G;
    if (!linked && agx_is_shader_empty(&cs->b) && !native_g18_compute)
       return;
+
+   agx_batch_record_barriers(batch);
 
    /* To implement load_num_workgroups, the number of workgroups needs to be
     * available in GPU memory. This is either the indirect buffer, or just a

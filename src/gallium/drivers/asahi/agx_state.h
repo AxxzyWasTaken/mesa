@@ -661,6 +661,10 @@ struct agx_encoder {
 
 struct agx_g17p_graphics_template;
 
+struct agx_barrier_state {
+   uint64_t seqnum, shader_epoch, memory_epoch;
+};
+
 struct agx_batch {
    struct agx_context *ctx;
    struct pipe_framebuffer_state key;
@@ -886,6 +890,7 @@ struct agx_batch {
 
    /* agx_context::memory_barrier_epoch when the batch began. */
    uint64_t barrier_epoch;
+   struct agx_barrier_state work_barriers;
 
    /* Set at submission: the batch is compute-only and its writes are all
     * incoherent, so later independent work need not wait for it. */
@@ -1150,9 +1155,7 @@ struct asahi_blitter {
 
 /* Snapshot when the batch leaves the active set. A later barrier must not
  * serialize two commands already queued on the same side of it. */
-struct agx_barrier_state {
-   uint64_t seqnum, shader_epoch, memory_epoch;
-};
+
 
 struct agx_pending_batch {
    struct agx_batch *batch;
@@ -2376,6 +2379,7 @@ uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
 
 void agx_batch_init_state(struct agx_batch *batch);
 void agx_flush_shader_readers(struct agx_context *ctx);
+void agx_batch_record_barriers(struct agx_batch *batch);
 
 static inline void
 agx_batch_require_vtx_barriers(struct agx_batch *batch)

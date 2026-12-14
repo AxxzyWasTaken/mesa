@@ -457,6 +457,11 @@ struct hk_sync_stream {
     * so VDM waits only on renders whose att_bloom intersects it. */
    bool vtx_images;
    bool vtx_img_unsafe;
+   /* Pre-rasterization work writes external memory or transform feedback: its
+    * vertex half requires full execution ordering against all earlier graphics
+    * barriers (HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG), including buffer-only
+    * barriers that may protect a write-after-read hazard. */
+   bool vtx_exec;
    /* For a render: it draws with a pre-rasterization stage that may read or
     * write external memory (SSBO/BDA/texel-buffer/image/XFB/SW stage), so its
     * vertex half joins HK_SYNC_GFX_VTX_MEM as of vtx_mem_epoch. */
@@ -481,6 +486,11 @@ struct hk_sync_stream {
    /* Pre-rasterization helpers in a depth-only render do not access
     * spilled color attachments on behalf of the fragment stages. */
    bool depth_only_pre_gfx;
+   /* Pre-graphics CDM stream created while no active pre-rasterization stage
+    * reads images or writes external memory and the tilebuffer does not spill:
+    * HK_SYNC_GFX_IMG is omitted from its carried requirements unless upgraded
+    * by hk_sync_vertex_images() / hk_sync_vertex_exec(). */
+   bool pre_gfx_no_img_sync;
    /* 1..HK_HEAP_SLOTS when this stream belongs to a geometry-heap slot pass. */
    uint8_t heap_slot;
    /* Pure ring-heap-slot reset post-graphics stream: carries no application
@@ -531,6 +541,8 @@ hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
    uint16_t carry = hk_sync_full_kinds(kind);
    if (stream->depth_only_pre_gfx)
       carry &= ~HK_SYNC_GFX_FRAG;
+   if (stream->pre_gfx_no_img_sync)
+      carry &= ~HK_SYNC_GFX_IMG;
    return carry;
 }
 
@@ -1058,8 +1070,11 @@ struct hk_cs *hk_query_command_cs(struct hk_cmd_buffer *cmd);
 /* The render stream draws with a pre-rasterization shader that reads images:
  * its vertex half joins the image-barrier requirements (HK_SYNC_GFX_IMG). */
 void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
+bool hk_ta_img_sync_tight_enabled(void);
+void hk_sync_set_ta_img_sync_tight_for_test(int val);
 /* The render stream draws with a pre-rasterization stage that may read or
  * write external memory: its vertex half joins HK_SYNC_GFX_VTX_MEM. */
 void hk_sync_vertex_mem(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
@@ -1335,6 +1350,22 @@ unsigned hk_sync_strip_host_qcopies(
    struct hk_sync_resolved *resolved, unsigned stream_count,
    const bool *strip_mask, struct hk_sync_cdm_remap *map);
 
+/* Per-stream absorbed end timestamps attached at submit time: up to 1 primary
+ * end-timestamp slot (ts.end / ts_frag.end) plus 8 kernel end-timestamp copy
+ * slots (ts_end_copies[8] / ts_frag_end_copies[8]). */
+#define HK_SYNC_ABSORB_MAX_TS 9u
+
+struct hk_sync_absorbed_slot {
+   uint64_t addr;
+   uint32_t handle;
+   uint32_t offset_B;
+};
+
+struct hk_sync_absorbed_ts {
+   uint8_t count;
+   struct hk_sync_absorbed_slot ts[HK_SYNC_ABSORB_MAX_TS];
+};
+
 /* Snapshot of pre-resolve queue CDM ordinals so absorbing a leading CDM
  * carrier (mapped prefix 0) onto a preceding VDM stream never drops unretired
  * pre-submit CDM ordinals. */
@@ -1373,22 +1404,46 @@ bool hk_sync_build_lead_ts_detached_cb(
    uint64_t carrier_addr, void *carrier_cpu, size_t carrier_len,
    unsigned *count_out);
 
-/* Absorb bare CDM timestamp carriers into the immediately preceding CDM
- * command (and, when `allow_vdm_absorb` is true, into an immediately preceding
- * untimestamped VDM command whose completion already covers the carrier's VDM
- * and CDM dependencies). Must run immediately after hk_sync_resolve_submit_ex()
- * (while queue->sync.undo is active) and before hk_sync_host_flush_prefix().
- * Updates resolved[], queue->sync ordinals, and *sq_cdm_count. Returns the
- * number of absorbed CDM commands. */
+struct hk_sync_absorb_opts {
+   /* Allow absorbing bare CDM timestamp carriers onto immediately preceding
+    * VDM renders (ts_frag.end and/or ts_frag_end_copies[8]) with strict
+    * cross-engine and render monotonicity guards. */
+   bool allow_vdm_absorb;
+   /* Kernel advertises DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES (8 copy slots
+    * in drm_asahi_cmd_render::ts_frag_end_copies). */
+   bool render_ts_copies;
+   /* Kernel advertises DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES (8 copy slots
+    * in drm_asahi_cmd_compute::ts_end_copies). */
+   bool compute_ts_copies;
+   /* Caller has already scheduled host-published alias fanout for streams with
+    * timestamp_end_aliases, so bare carriers carrying aliases may absorb too. */
+   bool allow_aliased_carriers;
+   /* Optional per-stream mask of streams already stripped before this pass
+    * (e.g. host query copies / host query resets). */
+   const bool *skip_mask;
+   /* Optional pre-submit CDM ordinal state for unretired prior preservation. */
+   const struct hk_sync_cdm_pre_state *pre_cdm;
+};
+
+/* Absorb bare CDM timestamp carriers into the immediately preceding CDM or VDM
+ * command in the same submission when that command has free primary or kernel
+ * end-timestamp copy capacity and already satisfies the carrier's dependencies
+ * and monotonicity invariants. Must run immediately after
+ * hk_sync_resolve_submit_ex() / hk_sync_resolve_host_qcopies() (while
+ * queue->sync.undo is active) and before hk_sync_host_flush_prefix(). Updates
+ * resolved[], queue->sync ordinals, and *sq_cdm_count without mutating any
+ * recorded hk_cmd_buffer or hk_cs. Returns the number of absorbed CDM
+ * commands. */
 unsigned hk_sync_absorb_bare_stamp_carriers_ex(
    struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
    unsigned cmdbuf_count, bool first_cdm_is_flush, const struct hk_cs *uts_cs,
    bool ts_carrier, const uint64_t prior_base[HK_SYNC_NUM_SQ],
    uint32_t *sq_cdm_count, struct hk_sync_resolved *resolved,
    unsigned stream_count, bool *absorbed_mask,
-   struct agx_timestamp_req *absorbed_ts, bool allow_vdm_absorb,
-   const struct hk_sync_cdm_pre_state *pre_cdm);
+   struct hk_sync_absorbed_ts *absorbed_ts,
+   const struct hk_sync_absorb_opts *opts);
 
+/* Compatibility wrapper performing single-slot untimestamped-CDM absorption. */
 unsigned hk_sync_absorb_bare_stamp_carriers(
    struct hk_sync_queue *q, struct hk_cmd_buffer *const *cmdbufs,
    unsigned cmdbuf_count, bool first_cdm_is_flush, const struct hk_cs *uts_cs,

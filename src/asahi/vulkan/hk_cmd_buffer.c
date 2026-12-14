@@ -2477,6 +2477,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, alias_scope);
+      } else if (cs->current == cs->strong_flush_end &&
+                 cs == cmd->current_cs.cs) {
+         cmd->state.cs.cdm_stream_has_images = false;
       }
       if (!alias_scope)
          hk_cdm_note_alias_site(cmd, cs);

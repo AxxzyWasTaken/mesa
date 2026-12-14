@@ -22,6 +22,30 @@ struct hk_pack_cache;
 struct hk_packed_submit;
 struct hk_render_packet;
 
+static inline void
+hk_queue_apply_absorbed_timestamps(const struct hk_sync_absorbed_ts *abs,
+                                   struct drm_asahi_timestamp *primary_end,
+                                   struct drm_asahi_timestamp end_copies[8],
+                                   bool allow_copies)
+{
+   (void)allow_copies;
+   unsigned copy_idx = 0;
+   for (unsigned a = 0; a < abs->count; ++a) {
+      const struct drm_asahi_timestamp ts = {
+         .handle = abs->ts[a].handle,
+         .offset = abs->ts[a].offset_B,
+      };
+      assert(ts.handle != 0);
+      if (!primary_end->handle) {
+         *primary_end = ts;
+      } else {
+         assert(allow_copies);
+         assert(copy_idx < 8u);
+         end_copies[copy_idx++] = ts;
+      }
+   }
+}
+
 /* Queues advertised per family when the kernel reports independent queues
  * (DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES), and the most Vulkan queues of one
  * device that keep a kernel queue of their own (hk_queue_independent_budget()).
@@ -251,6 +275,9 @@ struct hk_queue {
    struct util_dynarray sync_resolved;
    /* CDM ordinal and dependency map for host query copy removal. */
    struct util_dynarray qcopy_remap;
+   /* Scratch for submit-time bare CDM timestamp carrier coalescing/absorption. */
+   struct util_dynarray absorb_mask;
+   struct util_dynarray absorb_ts;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it

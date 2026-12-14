@@ -2151,6 +2151,213 @@ test_g17p_indirect_ssbo_weak_barrier(void)
    fixture_fini(&f);
 }
 
+/* Full CDM visibility flushes (including inline strong-tail flushes and AGX2
+ * default-word flushes) clear cdm_stream_has_images so subsequent pure-SSBO
+ * barriers regain CDM_PURE_SSBO_WEAK / AGX2 0x170 narrowing, without altering
+ * cross-stream hk_sync stream kinds or skipping flushes for later image writes. */
+static void
+test_cdm_stream_has_images_reset_after_full_flush(void)
+{
+   /* 1. AGX3 (G17P): image_write -> strong flush -> SSBO dispatch -> weak SSBO
+    * barrier; and already-strong-flushed stream (inline flags=5 tail) clears
+    * cdm_stream_has_images cleanly on visibility flush / barrier. */
+   {
+      struct fixture f;
+      fixture_init(&f, AGX_CHIP_G17P, 16, 0);
+      list_inithead(&f.cmd.control_streams);
+      list_addtail(&f.cs.node, &f.cmd.control_streams);
+      f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+      f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+      VkMemoryBarrier2 cs_raw = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      };
+      VkDependencyInfo cs_raw_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &cs_raw,
+      };
+
+      /* (a) Image write -> barrier emits strong flush & resets
+       * cdm_stream_has_images -> subsequent SSBO dispatch + SSBO barrier stays
+       * weak while cs->sync.kind stays intact for cross-stream consumers. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cs.sync.kind = HK_SYNC_COMPUTE;
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cs.stats.flushes == 1);
+      assert(f.cs.sync.kind == HK_SYNC_COMPUTE);
+
+      /* Next SSBO-only dispatch + SSBO barrier stays weak (0 extra flushes). */
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      f.cs.current = f.stream + 128;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.stats.cmds++;
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(f.cs.strong_flush_end != f.cs.current);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(f.cs.stats.flushes == 1);
+
+      /* (b) Stream already ending in strong_flush_end (e.g. inline flags=5
+       * precomp tail) with sticky cdm_stream_has_images=true: both
+       * hk_cdm_visibility_flush() and hk_CmdPipelineBarrier2() reset
+       * cdm_stream_has_images=false without emitting a duplicate flush. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cs.strong_flush_end = f.cs.current;
+      f.cs.weak_barrier_end = NULL;
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      hk_cdm_visibility_flush(&f.dev, &f.cs, false);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cs.stats.flushes == 0);
+
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cs.stats.flushes == 0);
+
+      /* Subsequent SSBO dispatch + SSBO barrier now takes pure_ssbo_weak. */
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
+      f.cs.current = f.stream + 128;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.stats.cmds++;
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(f.cs.strong_flush_end != f.cs.current);
+      assert(f.cs.pending_ssbo_image_flush);
+      assert(f.cs.stats.flushes == 0);
+
+      /* (c) Negative control: an unflushed image-writing dispatch after a
+       * strong flush sets cdm_stream_has_images=true again, so the next SSBO
+       * barrier MUST emit a strong flush. */
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cs.stats.flushes == 1);
+      f.cs.current = f.stream + 192;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.stats.cmds++;
+      hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cs.stats.flushes == 2);
+
+      /* (d) Regression: G17P inline flags=5 tail does NOT advance
+       * memory_flush_end, so under active VA aliasing (alias_live > 0 /
+       * may_alias_memory) it MUST clear cdm_stream_has_images WITHOUT
+       * dropping pending_xfer_visibility_flush or has_unflushed_xfer_write.
+       * Stream close then upgrades the tail in place to memory scope. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      p_atomic_set(&f.dev.alias_live, 1);
+      f.cmd.state.cs.cdm_stream_has_images = true;
+      f.cs.has_unflushed_xfer_write = true;
+      f.cs.pending_xfer_visibility_flush = true;
+      hk_cdm_note_g17p_inline_strong_tail(&f.cmd, &f.cs);
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(f.cs.memory_flush_end == NULL);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(f.cs.has_unflushed_xfer_write);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      assert(f.cs.memory_flush_end == f.cs.current);
+      assert(*(uint32_t *)((uint8_t *)f.cs.current - AGX3_CDM_BARRIER_SIZE) ==
+             f.dev.host_alias.flush_word);
+      assert(!f.cs.pending_xfer_visibility_flush);
+      assert(!f.cs.has_unflushed_xfer_write);
+      p_atomic_set(&f.dev.alias_live, 0);
+
+      util_dynarray_fini(&f.cmd.alias_sites);
+      fixture_fini(&f);
+   }
+
+   /* 2. AGX2 (G14X): full 0x1ff flush after image launch clears
+    * cdm_stream_has_images so a subsequent pure->pure SSBO barrier narrows to
+    * 0x170; negative control: pure -> barrier -> img keeps
+    * cdm_stream_has_images=true after img launches so the next barrier emits
+    * 0x1ff. */
+   {
+      struct fixture f;
+      struct agx_shader_info pure = make_compute_shader_info(false);
+      struct agx_shader_info img = make_compute_shader_info(true);
+      VkMemoryBarrier2 mb;
+      VkDependencyInfo dep_ssbo = make_ssbo_dep(&mb);
+
+      /* (a) img -> barrier (0x1ff, clears flag) -> pure -> barrier (0x170) -> pure */
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      emit_launch(&f, &img);
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+      void *after_l1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      assert(f.cmd.state.cs.cdm_barrier_full_needed);
+
+      emit_launch(&f, &pure);
+      assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+      void *after_l2 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+      emit_launch(&f, &pure);
+      assert(*(uint32_t *)after_l2 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+      fixture_fini(&f);
+
+      /* (b) Negative control: pure -> barrier -> img -> barrier -> pure:
+       * both barriers MUST emit 0x1ff (img's writes are not yet flushed until
+       * the second barrier!). */
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      emit_launch(&f, &pure);
+      after_l1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      emit_launch(&f, &img);
+      assert(*(uint32_t *)after_l1 == barrier_record(0x1ffu));
+      assert(f.cmd.state.cs.cdm_stream_has_images);
+
+      after_l2 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      assert(f.cmd.state.cs.cdm_barrier_full_needed);
+      emit_launch(&f, &pure);
+      assert(*(uint32_t *)after_l2 == barrier_record(0x1ffu));
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      fixture_fini(&f);
+
+      /* (c) Regression: non-deferred image/meta 0x1ff flush followed by a
+       * pure-SSBO barrier and pure-SSBO dispatch MUST preserve the already-
+       * emitted 0x1ff flush in place (never overwrite it to 0x170), while a
+       * subsequent pure-SSBO barrier narrows to 0x170. */
+      fixture_init(&f, AGX_CHIP_G14X, 14, 0);
+      uint32_t *precomp_flush = emit_precomp_launch(&f);
+      assert(*precomp_flush == barrier_record(0x1ffu));
+      assert(f.cs.strong_flush_end == f.cs.current);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+      assert(f.cs.stats.flushes == 1);
+
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      assert(f.cmd.state.cs.cdm_barrier_pending);
+      assert(f.cmd.state.cs.cdm_barrier_full_needed);
+
+      emit_launch(&f, &pure);
+      assert(*precomp_flush == barrier_record(0x1ffu));
+      assert(f.cs.stats.flushes == 1);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+
+      void *after_pure1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      assert(!f.cmd.state.cs.cdm_barrier_full_needed);
+      emit_launch(&f, &pure);
+      assert(*(uint32_t *)after_pure1 == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+      assert(*precomp_flush == barrier_record(0x1ffu));
+      fixture_fini(&f);
+   }
+}
+
 static void
 test_cdm_war_exec_only_narrowing(void)
 {
@@ -2404,6 +2611,7 @@ test_cdm_war_exec_only_narrowing(void)
    }
 }
 
+
 int
 main(void)
 {
@@ -2426,6 +2634,7 @@ main(void)
    test_agx3_war_and_layout_barrier_flushes();
    test_agx3_defer_xfer_visibility_flush();
    test_g17p_indirect_ssbo_weak_barrier();
+   test_cdm_stream_has_images_reset_after_full_flush();
    test_cdm_war_exec_only_narrowing();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
