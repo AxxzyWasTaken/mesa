@@ -591,6 +591,22 @@ hk_queue_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
    hk_query_stamps_note_cs(dev, queue, point, cs);
 }
 
+static void
+hk_queue_emit_absorbed_timestamps(struct hk_device *dev,
+                                  struct hk_queue *queue,
+                                  const struct hk_sync_absorbed_ts *abs,
+                                  struct drm_asahi_timestamp *primary_end,
+                                  struct drm_asahi_timestamp end_copies[8],
+                                  bool allow_copies)
+{
+   hk_queue_apply_absorbed_timestamps(abs, primary_end, end_copies,
+                                      allow_copies);
+   for (unsigned a = 0; a < abs->count; ++a) {
+      hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
+                               abs->ts[a].handle, abs->ts[a].offset_B);
+   }
+}
+
 /* Neither attachment storage nor empty-tile operations may observe the
  * layers or tiles outside active draw scissors eliminated below.
  */
@@ -6270,15 +6286,30 @@ check_ts_aliases:
     * sync_resolved storage because another queue can submit the same command
     * buffer concurrently. */
    const unsigned resolved_count = command_count - prepend_cdm - host_flush;
-   /* Both passes remap the original CDM ordinals. Run at most one. */
-   const bool can_absorb_bare_cdm =
-      !stripped_total &&
+   const unsigned remaining_streams =
+      resolved_count > stripped_total ? resolved_count - stripped_total : 0;
+   const uint64_t remaining_cdm =
+      recorded_sq_count[HK_SYNC_CDM] > stripped_total
+         ? recorded_sq_count[HK_SYNC_CDM] - stripped_total
+         : 0;
+   const bool empty_cdm_coalesce = dev->empty_cdm_coalesce_enabled;
+   const uint64_t min_absorb_cdm = dev->lead_ts_detach_enabled ? 1u : 2u;
+   bool can_absorb_bare_cdm =
       queue->sync.exact_prior && !queue->sync.serialize && !dev->dev.is_virtio &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) &&
-      recorded_sq_count[HK_SYNC_CDM] >= (dev->lead_ts_detach_enabled ? 1u : 2u) &&
-      resolved_count >= 2 &&
-      command_count <= max_commands_per_submit(dev) &&
-      resolved_count <= 128;
+      (empty_cdm_coalesce
+          ? (remaining_streams >= 2 && remaining_cdm >= min_absorb_cdm &&
+             post_strip_command_count <= max_commands_per_submit(dev))
+          : (!stripped_total &&
+             recorded_sq_count[HK_SYNC_CDM] >= min_absorb_cdm &&
+             resolved_count >= 2 &&
+             command_count <= max_commands_per_submit(dev)));
+   if (can_absorb_bare_cdm &&
+       (!util_dynarray_resize(&queue->absorb_mask, bool, resolved_count) ||
+        !util_dynarray_resize(&queue->absorb_ts, struct hk_sync_absorbed_ts,
+                              resolved_count))) {
+      can_absorb_bare_cdm = false;
+   }
    const bool need_resolved =
       resolved_count &&
       (submit->command_buffer_count > 1 || queue->sib.count > 1 ||
@@ -6668,18 +6699,20 @@ check_ts_aliases:
    const bool chain_first =
       wait_count > 0 &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
-   bool absorbed_mask[128];
-   struct agx_timestamp_req absorbed_ts[128];
+   bool *const absorbed_mask =
+      can_absorb_bare_cdm ? queue->absorb_mask.data : NULL;
+   struct hk_sync_absorbed_ts *const absorbed_ts =
+      can_absorb_bare_cdm ? queue->absorb_ts.data : NULL;
    unsigned absorbed_cdm = 0;
    unsigned emitted_command_count = post_strip_command_count;
    bool tail_raised = false;
    if (may_refuse)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
-   struct hk_sync_cdm_pre_state absorb_pre_cdm;
-   const bool capture_absorb_pre_cdm =
+   struct hk_sync_cdm_pre_state pre_cdm;
+   const bool capture_pre_cdm =
       resolve && can_absorb_bare_cdm && dev->lead_ts_detach_enabled;
-   if (capture_absorb_pre_cdm)
-      hk_sync_capture_cdm_pre_state(&queue->sync, &absorb_pre_cdm);
+   if (capture_pre_cdm)
+      hk_sync_capture_cdm_pre_state(&queue->sync, &pre_cdm);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
@@ -6706,16 +6739,36 @@ check_ts_aliases:
          &tail_raised);
    }
    if (sync_ok && resolve && can_absorb_bare_cdm) {
+      const struct hk_sync_absorb_opts absorb_opts = {
+         .allow_vdm_absorb = dev->lead_ts_detach_enabled,
+         .render_ts_copies =
+            empty_cdm_coalesce &&
+            (dev->dev.params.features &
+             DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0,
+         .compute_ts_copies =
+            empty_cdm_coalesce &&
+            (dev->dev.params.features &
+             DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0,
+         .allow_aliased_carriers =
+            empty_cdm_coalesce && host_ts_alias_count > 0 && host_job != NULL,
+         .skip_mask =
+            (empty_cdm_coalesce && stripped_total) ? combined_strip_mask : NULL,
+         .pre_cdm = capture_pre_cdm ? &pre_cdm : NULL,
+      };
       absorbed_cdm = hk_sync_absorb_bare_stamp_carriers_ex(
          &queue->sync, cmds, submit->command_buffer_count, prepend_cdm, uts_cs,
          ts_carrier, prior_base, &sq_count[HK_SYNC_CDM],
          queue->sync_resolved.data, resolved_count, absorbed_mask, absorbed_ts,
-         dev->lead_ts_detach_enabled,
-         capture_absorb_pre_cdm ? &absorb_pre_cdm : NULL);
+         &absorb_opts);
       if (absorbed_cdm) {
          emitted_command_count -= absorbed_cdm;
-         if (unlikely(anatomy))
+         if (unlikely(anatomy)) {
             hk_frame_anatomy_set_command_count(anatomy, emitted_command_count);
+            if (empty_cdm_coalesce) {
+               hk_frame_anatomy_note(dev, "empty_cdm_coalesce absorbed=%u",
+                                     absorbed_cdm);
+            }
+         }
       }
    }
    if (may_refuse)
@@ -6893,9 +6946,17 @@ check_ts_aliases:
             packed_atomics = true;
          const struct hk_sync_resolved *sync =
             resolved ? resolved++ : &cs->sync.resolved;
-         if ((stripped_total && combined_strip_mask[cur_stream_idx]) ||
-             (absorbed_cdm && absorbed_mask[cur_stream_idx]))
+         if (stripped_total && combined_strip_mask[cur_stream_idx])
             continue;
+         if (absorbed_cdm && absorbed_mask[cur_stream_idx]) {
+            const unsigned n_al = hk_cs_end_alias_count(cs);
+            for (unsigned a = 0; a < n_al; ++a) {
+               const struct agx_timestamp_req *al = hk_cs_end_alias_get(cs, a);
+               hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
+                                        al->handle, al->offset_B);
+            }
+            continue;
+         }
 
          const bool deferrable = hk_sync_cs_is_deferrable_heap_reset(queue, cs);
          if (!deferrable && hk_sync_heap_slots(&cs->sync)) {
@@ -7083,13 +7144,12 @@ check_ts_aliases:
                cmd.legacy.ts.start.handle = 0;
                cmd.legacy.ts.start.offset = 0;
             }
-            if (absorbed_cdm && absorbed_ts[cur_stream_idx].handle) {
-               assert(!cmd.legacy.ts.end.handle);
-               cmd.legacy.ts.end.handle = absorbed_ts[cur_stream_idx].handle;
-               cmd.legacy.ts.end.offset = absorbed_ts[cur_stream_idx].offset_B;
-               hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
-                                        absorbed_ts[cur_stream_idx].handle,
-                                        absorbed_ts[cur_stream_idx].offset_B);
+            if (absorbed_cdm && absorbed_ts[cur_stream_idx].count) {
+               hk_queue_emit_absorbed_timestamps(
+                  dev, queue, &absorbed_ts[cur_stream_idx], &cmd.legacy.ts.end,
+                  cmd.legacy.ts_end_copies,
+                  (dev->dev.params.features &
+                   DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0);
             }
             cmd.legacy.flags |= hk_as_build_flags(dev->dev.chip,
                                                   dev->dev.params.features,
@@ -7210,15 +7270,14 @@ check_ts_aliases:
                cmd.legacy.ts_vtx.start.handle = 0;
                cmd.legacy.ts_vtx.start.offset = 0;
             }
-            if (absorbed_cdm && absorbed_ts[cur_stream_idx].handle) {
-               assert(!cmd.legacy.ts_frag.end.handle);
-               cmd.legacy.ts_frag.end.handle = absorbed_ts[cur_stream_idx].handle;
-               cmd.legacy.ts_frag.end.offset = absorbed_ts[cur_stream_idx].offset_B;
-               hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
-                                        absorbed_ts[cur_stream_idx].handle,
-                                        absorbed_ts[cur_stream_idx].offset_B);
-            }
             hk_query_stamps_note_cs(dev, queue, queue->drm.timeline_value, cs);
+            if (absorbed_cdm && absorbed_ts[cur_stream_idx].count) {
+               hk_queue_emit_absorbed_timestamps(
+                  dev, queue, &absorbed_ts[cur_stream_idx],
+                  &cmd.legacy.ts_frag.end, cmd.legacy.ts_frag_end_copies,
+                  (dev->dev.params.features &
+                   DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0);
+            }
 
             /* Prefer DRM_ASAHI_RENDER_FRAGMENT_BARRIERS over staged render
              * prefixes whenever the vertex half needs no render prefix and the
@@ -15486,6 +15545,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    hk_pack_cache_fini(dev, queue);
    util_dynarray_fini(&queue->sync_resolved);
    util_dynarray_fini(&queue->qcopy_remap);
+   util_dynarray_fini(&queue->absorb_mask);
+   util_dynarray_fini(&queue->absorb_ts);
    util_dynarray_fini(&queue->submit_payload);
    hk_queue_pack_free_packets(queue);
    hk_queue_rpack_free_packets(queue);

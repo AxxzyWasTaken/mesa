@@ -1274,6 +1274,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) !=
          0;
+   dev->empty_cdm_coalesce_enabled =
+      debug_get_bool_option("HK_EMPTY_CDM_COALESCE", true);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
