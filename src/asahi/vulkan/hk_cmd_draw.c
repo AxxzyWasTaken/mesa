@@ -19371,6 +19371,87 @@ hk_conditional_direct_fits_32bit_bytes(const struct agx_draw *d)
    return start_B <= UINT32_MAX && count_B <= UINT32_MAX - start_B;
 }
 
+static bool
+hk_vdm_indirect_index_bounds_exact(const struct hk_cmd_buffer *cmd,
+                                   struct agx_draw *draw,
+                                   enum hk_robust_index_reason *reason_out)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_vdm_indirect_index_bounds(dev->dev.chip))
+      return false;
+
+   if (draw->index_size == AGX_INDEX_SIZE_U8) {
+      if (reason_out)
+         *reason_out = HK_ROBUST_IDX_REASON_U8;
+      return false;
+   }
+
+   const uint64_t va_limit = UINT64_C(1) << 48;
+   if (draw->index_buffer >= va_limit) {
+      if (reason_out)
+         *reason_out = HK_ROBUST_IDX_REASON_VA_LIMIT;
+      return false;
+   }
+
+   if ((draw->index_buffer & 3) != 0) {
+      if (reason_out)
+         *reason_out = HK_ROBUST_IDX_REASON_ADDR_UNALIGNED;
+      return false;
+   }
+
+   const uint64_t el_mask =
+      (uint64_t)agx_index_size_to_B(draw->index_size) - 1;
+   const uint64_t eff_range_B = draw->index_buffer_range_B & ~el_mask;
+   if (eff_range_B == 0) {
+      draw->index_buffer = AGX_ZERO_PAGE_ADDRESS;
+      draw->index_buffer_range_B = 4;
+      draw->start = 0;
+      return true;
+   }
+
+   if (eff_range_B > UINT32_MAX) {
+      if (reason_out)
+         *reason_out = HK_ROBUST_IDX_REASON_RANGE_GT_4G;
+      return false;
+   }
+
+   if ((eff_range_B & 3) == 0) {
+      if (eff_range_B > va_limit - draw->index_buffer) {
+         if (reason_out)
+            *reason_out = HK_ROBUST_IDX_REASON_VA_LIMIT;
+         return false;
+      }
+      draw->index_buffer_range_B = eff_range_B;
+      return true;
+   }
+
+   /* An odd-U16 ((range & 3) == 2) suffix of a dedicated non-host-visible
+    * buffer has two permanently zeroed mapped padding bytes past its end, so
+    * rounding the dword hardware bound up by 2 bytes preserves exact zero
+    * substitution for index range_B / 2. */
+   if (draw->index_size == AGX_INDEX_SIZE_U16 &&
+       (draw->index_buffer_range_B & 3) == 2 &&
+       cmd->state.gfx.index.odd_u16_tail_zero &&
+       draw->index_buffer == cmd->state.gfx.index.buffer.addr &&
+       draw->index_buffer_range_B == cmd->state.gfx.index.buffer.range) {
+      if (draw->index_buffer_range_B > UINT32_MAX - 2) {
+         if (reason_out)
+            *reason_out = HK_ROBUST_IDX_REASON_RANGE_GT_4G;
+         return false;
+      }
+      if (draw->index_buffer_range_B + 2 > va_limit - draw->index_buffer) {
+         if (reason_out)
+            *reason_out = HK_ROBUST_IDX_REASON_VA_LIMIT;
+         return false;
+      }
+      return true;
+   }
+
+   if (reason_out)
+      *reason_out = HK_ROBUST_IDX_REASON_RANGE_UNALIGNED;
+   return false;
+}
+
 bool
 hk_needs_index_robustness(struct hk_cmd_buffer *cmd, struct agx_draw *draw,
                           const struct agx_draw *conditional_direct)
@@ -19425,42 +19506,113 @@ hk_needs_index_robustness(struct hk_cmd_buffer *cmd, struct agx_draw *draw,
       return false;
 
    /* A conditionally lowered direct draw has an immutable indirect record:
-    * apply the direct draw's exact range test instead of conservatively
-    * treating it as application-authored indirect data, provided its accessed
-    * span stays within 32-bit byte addressing. */
+    * apply the direct draw's exact range test first, and if it overreads,
+    * fall through to the hardware indirect index-bounds check below since the
+    * conditional draw is already lowered to an indirect VDM record. */
    if (agx_is_indirect(draw->b)) {
       if (conditional_direct) {
          if (!hk_conditional_direct_fits_32bit_bytes(conditional_direct))
             return true;
-         return agx_direct_draw_overreads_indices(*conditional_direct);
+         if (!conditional_direct->b.count[0] ||
+             !conditional_direct->b.count[1] ||
+             !agx_direct_draw_overreads_indices(*conditional_direct))
+            return false;
       }
 
       /* Where agx_chip_vdm_indirect_index_bounds() holds, the indirect VDM
        * INDEX_LIST bounds index fetches in dword units and substitutes index
        * 0 for out-of-range indices (both partial and fully out-of-bounds
-       * draws, including with primitive restart and vertex offsets). When the index buffer range fits within 32-bit byte
-       * bounds, the base and range are 4-byte aligned, the index type is 16-
-       * or 32-bit, and the address/range stay within the 48-bit VA limit,
-       * hardware bounds are exact and no pre-graphics robust index rewrite
-       * pass is needed.
+       * draws, including with primitive restart and vertex offsets). When the
+       * effective whole-element index range fits within 32-bit byte bounds,
+       * the base and range are 4-byte aligned (or an odd-U16 dedicated buffer
+       * with permanently zeroed 2-byte tail), the index type is 16- or 32-bit,
+       * and the address/range stay within the 48-bit VA limit, hardware bounds
+       * are exact and no pre-graphics robust index rewrite pass is needed.
        *
        * Oversized bindings (> UINT32_MAX, including 4 GiB and 4 GiB + 4),
-       * unaligned 16-bit ranges, and 8-bit index buffers retain their full
-       * 64-bit byte range and take the software rewrite path. */
-      const uint64_t va_limit = UINT64_C(1) << 48;
-      if (agx_chip_vdm_indirect_index_bounds(dev->dev.chip) &&
-          draw->index_size != AGX_INDEX_SIZE_U8 &&
-          draw->index_buffer_range_B <= UINT32_MAX &&
-          (draw->index_buffer & 3) == 0 &&
-          (draw->index_buffer_range_B & 3) == 0 &&
-          draw->index_buffer < va_limit &&
-          draw->index_buffer_range_B <= va_limit - draw->index_buffer)
+       * unaligned 16-bit bases/ranges without zero-tail proof, and 8-bit index
+       * buffers retain their full 64-bit byte range and take the software
+       * rewrite path. */
+      enum hk_robust_index_reason reason = HK_ROBUST_IDX_REASON_COUNT;
+      if (hk_vdm_indirect_index_bounds_exact(cmd, draw, &reason))
          return false;
+
+      if (unlikely(dev->frame_anatomy) && cmd->current_cs.gfx &&
+          reason < HK_ROBUST_IDX_REASON_COUNT)
+         cmd->current_cs.gfx->anatomy_ridx[reason]++;
 
       return true;
    }
 
-   return agx_direct_draw_overreads_indices(*draw);
+   if (!draw->b.count[0] || !draw->b.count[1])
+      return false;
+
+   if (!agx_direct_draw_overreads_indices(*draw))
+      return false;
+
+   /* A direct draw whose firstIndex is already at or past the last complete
+    * index reads index 0 for every vertex; bind the 1-dword zero page directly
+    * instead of scheduling a pre-graphics software rewrite. */
+   if (agx_chip_vdm_indirect_index_bounds(dev->dev.chip) &&
+       draw->index_size <= AGX_INDEX_SIZE_U32 &&
+       draw->start >= (draw->index_buffer_range_B >> draw->index_size)) {
+      draw->index_buffer = AGX_ZERO_PAGE_ADDRESS;
+      draw->index_buffer_range_B = 4;
+      draw->start = 0;
+      return false;
+   }
+
+   if (unlikely(dev->frame_anatomy) && cmd->current_cs.gfx)
+      cmd->current_cs.gfx->anatomy_ridx[HK_ROBUST_IDX_REASON_DIRECT_OVERREAD]++;
+
+   return true;
+}
+
+bool
+hk_direct_oob_can_lower_to_hw_indirect(struct hk_cmd_buffer *cmd,
+                                       const struct agx_draw *draw)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+
+   if (!agx_chip_vdm_indirect_index_bounds(dev->dev.chip) || !draw->indexed ||
+       agx_is_indirect(draw->b) || !draw->b.count[0] || !draw->b.count[1] ||
+       draw->index_size > AGX_INDEX_SIZE_U32 ||
+       gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ||
+       mesa_prim_has_adjacency(
+          vk_topology_to_mesa(dyn->ia.primitive_topology)))
+      return false;
+
+   if (!agx_direct_draw_overreads_indices(*draw))
+      return false;
+
+   /* Fully out-of-bounds direct draws already fold to AGX_ZERO_PAGE_ADDRESS
+    * directly without needing an indirect record upload. */
+   if (draw->start >= (draw->index_buffer_range_B >> draw->index_size))
+      return false;
+
+   const struct hk_api_shader *api_vs = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_shader *vs =
+      api_vs ? &api_vs->variants[HK_VS_VARIANT_HW] : NULL;
+   if (hk_vertex_robustness_level(dev, vs, dyn->vertex_input_robustness) ==
+       AGX_ROBUSTNESS_DISABLED)
+      return false;
+
+   struct agx_draw probe = agx_draw_indexed_indirect(
+      4, draw->index_buffer, draw->index_buffer_range_B, draw->index_size,
+      draw->restart);
+   if (!hk_vdm_indirect_index_bounds_exact(cmd, &probe, NULL))
+      return false;
+
+   const enum agx_primitive topology =
+      translate_hw_primitive_topology(
+         vk_topology_to_mesa(dyn->ia.primitive_topology));
+   return agx_vdm_draw_supported(agx_vdm_index_list_record_chip(dev->dev.chip),
+                                 probe, topology);
 }
 
 static void
@@ -20100,9 +20252,19 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    vk_cmd_set_index_buffer_type(&cmd->vk, indexType);
 
    hk_cmd_mark_gfx_used(cmd);
+   const struct hk_addr_range addr_range =
+      hk_buffer_addr_range(buffer, offset, size, true);
+   const bool odd_u16_tail_zero =
+      buffer != NULL && buffer->odd_u16_tail_zero &&
+      indexType == VK_INDEX_TYPE_UINT16 &&
+      (addr_range.addr & 3) == 0 &&
+      (addr_range.range & 3) == 2 &&
+      offset <= buffer->vk.size &&
+      addr_range.range == buffer->vk.size - offset;
    cmd->state.gfx.index = (struct hk_index_buffer_state){
-      .buffer = hk_buffer_addr_range(buffer, offset, size, true),
+      .buffer = addr_range,
       .size = agx_translate_index_size(vk_index_type_to_bytes(indexType)),
+      .odd_u16_tail_zero = odd_u16_tail_zero,
    };
 }
 
@@ -22582,11 +22744,17 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
     * older path does in hk_needs_index_robustness. The one-dword range bounds
     * hardware fetches to the zero page; it is not a count limit.
     */
-   if (agx_chip_agx3_path(dev->dev.chip) &&
-       draw_.indexed && draw_.index_buffer_range_B == 0) {
-      draw_.index_buffer = AGX_ZERO_PAGE_ADDRESS;
-      draw_.index_buffer_range_B = 4;
-      draw_.start = 0;
+   if (agx_chip_agx3_path(dev->dev.chip) && draw_.indexed) {
+      if (draw_.index_size <= AGX_INDEX_SIZE_U32) {
+         const uint64_t el_mask =
+            (uint64_t)agx_index_size_to_B(draw_.index_size) - 1;
+         draw_.index_buffer_range_B &= ~el_mask;
+      }
+      if (draw_.index_buffer_range_B == 0) {
+         draw_.index_buffer = AGX_ZERO_PAGE_ADDRESS;
+         draw_.index_buffer_range_B = 4;
+         draw_.start = 0;
+      }
    }
    const struct agx_draw api_draw = draw_;
    bool conditional_direct_indexed = false;
@@ -22661,6 +22829,18 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
    const bool software_index_fetch =
       cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] ||
       cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL];
+
+   /* On chips with hardware indirect index bounds, a partially out-of-bounds
+    * direct indexed draw whose binding meets exact hardware bounds lowers to a
+    * 20-byte CPU-uploaded indirect draw record rather than scheduling a
+    * pre-graphics robust-index compute dispatch. */
+   if (!agx_is_indirect(draw_.b) && draw_.indexed && !software_index_fetch &&
+       hk_direct_oob_can_lower_to_hw_indirect(cmd, &draw_)) {
+      draw_ = hk_draw_as_indexed_indirect(cmd, draw_);
+      if (!draw_.b.ptr)
+         return;
+   }
+
    /* A direct draw of a topology without adjacency reaches
     * hk_g17p_emit_draw() with these very values, unless it turns out to
     * need index robustness (hk_flush_gfx_state()) and takes the robust path
@@ -22681,8 +22861,10 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       struct agx_draw robust_draw = draw_;
       const bool robust_index = hk_needs_index_robustness(
          cmd, &robust_draw, conditional_direct_indexed ? &api_draw : NULL);
+      struct agx_draw hw_bounds_probe = robust_draw;
       const bool conditional_direct_in_bounds =
          !conditional_direct_indexed || robust_index ||
+         hk_vdm_indirect_index_bounds_exact(cmd, &hw_bounds_probe, NULL) ||
          (valid_index_size &&
           agx_vdm_hal200_index_range(
              api_draw.index_buffer, api_draw.index_buffer_range_B,
@@ -22697,9 +22879,10 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                  !conditional_direct_in_bounds)
               : !robust_index &&
                    !agx_vdm_hal200_index_range(
-                      draw_.index_buffer, draw_.index_buffer_range_B,
-                      draw_.start, draw_.b.count[0],
-                      agx_index_size_to_B(draw_.index_size), &address,
+                      robust_draw.index_buffer,
+                      robust_draw.index_buffer_range_B, robust_draw.start,
+                      robust_draw.b.count[0],
+                      agx_index_size_to_B(robust_draw.index_size), &address,
                       &size_word))) {
          mesa_loge("native G17P indexed draw requires a valid "
                    "uint8/uint16/uint32 range");
@@ -23917,10 +24100,17 @@ hk_g17p_normalize_indirect_draw(const struct hk_cmd_buffer *cmd,
 
    draw->restart = dyn->ia.primitive_restart_enable && draw->indexed;
    draw->index_size = cmd->state.gfx.index.size;
-   if (draw->indexed && draw->index_buffer_range_B == 0) {
-      draw->index_buffer = AGX_ZERO_PAGE_ADDRESS;
-      draw->index_buffer_range_B = 4;
-      draw->start = 0;
+   if (draw->indexed) {
+      if (draw->index_size <= AGX_INDEX_SIZE_U32) {
+         const uint64_t el_mask =
+            (uint64_t)agx_index_size_to_B(draw->index_size) - 1;
+         draw->index_buffer_range_B &= ~el_mask;
+      }
+      if (draw->index_buffer_range_B == 0) {
+         draw->index_buffer = AGX_ZERO_PAGE_ADDRESS;
+         draw->index_buffer_range_B = 4;
+         draw->start = 0;
+      }
    }
 }
 
@@ -26140,11 +26330,17 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          agx_draw_indexed_indirect(in, ib.addr, ib.range, 0, 0);
       probe.restart = dyn->ia.primitive_restart_enable;
       probe.index_size = gfx->index.size;
-      if (agx_chip_agx3_path(dev->dev.chip) &&
-          probe.index_buffer_range_B == 0) {
-         probe.index_buffer = AGX_ZERO_PAGE_ADDRESS;
-         probe.index_buffer_range_B = 4;
-         probe.start = 0;
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         if (probe.index_size <= AGX_INDEX_SIZE_U32) {
+            const uint64_t el_mask =
+               (uint64_t)agx_index_size_to_B(probe.index_size) - 1;
+            probe.index_buffer_range_B &= ~el_mask;
+         }
+         if (probe.index_buffer_range_B == 0) {
+            probe.index_buffer = AGX_ZERO_PAGE_ADDRESS;
+            probe.index_buffer_range_B = 4;
+            probe.start = 0;
+         }
       }
       if ((probe.index_size != AGX_INDEX_SIZE_U8 &&
            probe.index_size != AGX_INDEX_SIZE_U16 &&

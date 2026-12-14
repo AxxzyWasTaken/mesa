@@ -1332,6 +1332,10 @@ hk_render_has_active_stencil(const struct hk_rendering_state *render)
 struct hk_index_buffer_state {
    struct hk_addr_range buffer;
    enum agx_index_size size;
+   /* True when the bound range is an odd-U16 ((range & 3) == 2, (addr & 3) == 0)
+    * suffix of a dedicated non-host-visible buffer whose two trailing padding
+    * bytes at [addr + range, addr + range + 2) are mapped and permanently zero. */
+   bool odd_u16_tail_zero;
 };
 
 /* Dirty tracking bits for state not tracked by vk_dynamic_graphics_state or
@@ -2351,6 +2355,16 @@ hk_zclear_stat_inc(enum hk_zclear_stat stat)
       p_atomic_inc(&hk_zclear_stats[stat]);
 }
 
+enum hk_robust_index_reason {
+   HK_ROBUST_IDX_REASON_U8 = 0,
+   HK_ROBUST_IDX_REASON_RANGE_GT_4G,
+   HK_ROBUST_IDX_REASON_ADDR_UNALIGNED,
+   HK_ROBUST_IDX_REASON_RANGE_UNALIGNED,
+   HK_ROBUST_IDX_REASON_DIRECT_OVERREAD,
+   HK_ROBUST_IDX_REASON_VA_LIMIT,
+   HK_ROBUST_IDX_REASON_COUNT,
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -2812,6 +2826,9 @@ struct hk_cs {
     * vertex-program state updates and how many named a program other than
     * the stream's previous one, and PPP state records emitted. */
    uint32_t anatomy_republish, anatomy_vdm, anatomy_vdm_new, anatomy_ppp;
+   /* Frame anatomy profiler only: remaining robust-index software rewrite
+    * triggers by reason (enum hk_robust_index_reason). */
+   uint32_t anatomy_ridx[HK_ROBUST_IDX_REASON_COUNT];
    /* Colour attachments whose load the first draw made unnecessary. */
    uint8_t anatomy_covered;
    /* Frame anatomy profiler only, M5: draws by the latched fragment pass type
@@ -7224,6 +7241,9 @@ void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
 bool hk_needs_index_robustness(struct hk_cmd_buffer *cmd,
                                struct agx_draw *draw,
                                const struct agx_draw *conditional_direct);
+
+bool hk_direct_oob_can_lower_to_hw_indirect(struct hk_cmd_buffer *cmd,
+                                            const struct agx_draw *draw);
 
 bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                      const struct agx_draw *draw,

@@ -36,6 +36,12 @@ struct hk_buffer {
     * hk_address_range_buffer() (VK_KHR_device_address_commands). */
    bool raw_addr_wrapper;
 
+   /* True when this odd-U16-sized ((vk.size & 3) == 2) index buffer is backed
+    * by a private, non-sparse, non-external, non-host-visible, non-BDA
+    * dedicated VkDeviceMemory allocation at offset 0 whose two padding bytes
+    * at [vk.size, vk.size + 2) are mapped and zeroed for the buffer's lifetime. */
+   bool odd_u16_tail_zero;
+
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
