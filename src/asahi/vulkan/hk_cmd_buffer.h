@@ -6999,7 +6999,8 @@ hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx, bool tight,
  * work that writes external memory (stores, atomics, transform feedback) is
  * ordered after all earlier graphics barriers (hk_sync_vertex_exec). */
 static inline void
-hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             bool indexed)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    if (!hk_sync_image_class(cmd))
@@ -7016,10 +7017,17 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
       non_vs_pre_raster;
 
-   if (hk_ta_gfx_mem_gate_enabled() &&
-       (pre_raster_complex || hw_vs->info.reads_external_memory) &&
-       (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
-      hk_sync_vertex_mem(cmd, cs);
+   if (hk_ta_gfx_mem_gate_enabled()) {
+      if ((pre_raster_complex || hw_vs->info.reads_external_memory) &&
+          (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
+         hk_sync_vertex_mem(cmd, cs);
+      if ((pre_raster_complex || indexed || hw_vs->info.vs.attribs_read != 0) &&
+          (!cs->sync.vtx_vb || cs->sync.vtx_vb_epoch != cmd->sync.epoch))
+         hk_sync_vertex_vb(cmd, cs);
+      if ((pre_raster_complex || hw_vs->info.reads_ubo) &&
+          (!cs->sync.vtx_ubo || cs->sync.vtx_ubo_epoch != cmd->sync.epoch))
+         hk_sync_vertex_ubo(cmd, cs);
+   }
 
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool pre_before = pre && hk_sync_before(pre, cs);
@@ -7067,11 +7075,22 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    uint64_t draw_bloom = 0;
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
       if (desc->push_active & BITFIELD_BIT(s)) {
          if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {
             hk_sync_vertex_images(cmd, cs);
             return;
+         }
+         const uint64_t push_state = desc->push[s]->vs_img_alias_state;
+         if (push_state != HK_VS_IMG_ALIAS_NONE) {
+            if (push_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (push_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE)) {
+               hk_sync_vertex_images(cmd, cs);
+               return;
+            }
+            hk_sync_note_alias_att_bloom(cmd, push_state - 1);
          }
          draw_bloom |= desc->push[s]->vs_img_bloom;
       } else if (desc->sets[s]) {
@@ -7081,11 +7100,28 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
             hk_sync_vertex_images(cmd, cs);
             return;
          }
+         const uint64_t set_state =
+            __atomic_load_n(&set->vs_img_alias_state, __ATOMIC_ACQUIRE);
+         if (set_state != HK_VS_IMG_ALIAS_NONE) {
+            if (set_state == HK_VS_IMG_ALIAS_UNSAFE || !dev ||
+                (set_state - 1) !=
+                   __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE)) {
+               hk_sync_vertex_images(cmd, cs);
+               return;
+            }
+            hk_sync_note_alias_att_bloom(cmd, set_state - 1);
+         }
          draw_bloom |= __atomic_load_n(&set->vs_img_bloom, __ATOMIC_RELAXED);
       }
    }
 
    hk_sync_vertex_images_bloom(cmd, cs, draw_bloom);
+}
+
+static inline void
+hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   hk_note_pre_raster_images_ex(cmd, cs, false);
 }
 
 /* AGX2 returns its shader-base-relative USC offset.  G17P returns the absolute

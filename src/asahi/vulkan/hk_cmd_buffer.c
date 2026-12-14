@@ -2480,7 +2480,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool xfer_forgets_to_gfx =
       (src_kinds & HK_SYNC_XFER) &&
       (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG |
-                    HK_SYNC_GFX_VTX_MEM)) &&
+                    HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
+                    HK_SYNC_GFX_VTX_UBO)) &&
       hk_sync_xfer_pending(&cmd->sync);
    const bool xfer_blocks_weak =
       (wide_vis_cdm || !narrow)

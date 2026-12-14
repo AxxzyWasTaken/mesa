@@ -180,6 +180,19 @@ struct hk_device {
     * HK_SYNC_GFX_MEM. */
    uint32_t buffer_alias_mem_gen;
 
+   /* Protects per-memory live image and buffer VA interval lists
+    * (hk_device_memory::image_va_binds and buffer_va_binds) across
+    * hk_BindImageMemory2(), hk_DestroyImage(), hk_BindBufferMemory2(),
+    * hk_DestroyBuffer(), sparse binds, and hk_FreeMemory(). */
+   simple_mtx_t image_va_binds_lock;
+   /* Monotonic atomic counter incremented whenever a tracked image transitions
+    * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind
+    * on a memory with tracked images) or a tracked ALIAS_BIT image is destroyed
+    * or unlinked on memory free. Checked at submit time so CBs that relied on
+    * exact ALIAS_BIT image blooms conservatively degrade to UINT64_MAX on late
+    * aliasing. */
+   uint64_t image_va_alias_gen;
+
    /* Atomic 0->1 sticky flag set once the device creates any linear shader
     * image (VK_IMAGE_TILING_LINEAR or DRM_FORMAT_MOD_LINEAR with SAMPLED or
     * STORAGE usage). While 0, optimal 1D/2D/3D/Cube texture reads cannot
