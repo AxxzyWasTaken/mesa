@@ -27118,6 +27118,16 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
          }
+
+         if (is_agx3 && mesa_shader_stage_is_compute(nir->info.stage)) {
+            bool packed_mux = false;
+            NIR_PASS(packed_mux, nir, agx_nir_opt_pack_narrow_mux_tree);
+            if (packed_mux) {
+               NIR_PASS(_, nir, nir_opt_dce);
+               NIR_PASS(_, nir, nir_opt_cse);
+               nir_divergence_analysis(nir);
+            }
+         }
       }
    }
 

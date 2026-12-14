@@ -536,6 +536,7 @@ bool agx_nir_opt_bcsel_guard(struct nir_shader *shader);
 bool agx_nir_opt_forward_merge_loads(struct nir_shader *shader);
 bool agx_nir_fold_const_select_alu(struct nir_shader *shader);
 bool agx_nir_opt_narrow_u8_fadd_tree(struct nir_shader *shader);
+bool agx_nir_opt_pack_narrow_mux_tree(struct nir_shader *shader);
 bool agx_nir_fuse_all_imul_adds(struct nir_shader *shader);
 
 bool agx_nir_is_shared_phase_barrier(struct nir_instr *instr);
