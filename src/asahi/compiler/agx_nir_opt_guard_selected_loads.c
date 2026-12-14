@@ -1974,13 +1974,15 @@ pack_mux_trees_in_cf_list(nir_function_impl *impl, struct exec_list *cf_list,
                                                  : sub->src[1].src.ssa;
                         bool c_u8 = false;
                         nir_instr *ci = nir_def_instr(c);
-                        if (ci->type == nir_instr_type_load_const) {
-                           c_u8 = nir_instr_as_load_const(ci)->value[0].u32 <= 255;
-                        } else if (ci->type == nir_instr_type_alu) {
-                           nir_alu_instr *ca = nir_instr_as_alu(ci);
-                           if (ca->op == nir_op_u2u32 &&
-                               ca->src[0].src.ssa->bit_size == 8)
-                              c_u8 = true;
+                        if (c->num_components == 1) {
+                           if (ci->type == nir_instr_type_load_const) {
+                              c_u8 = nir_instr_as_load_const(ci)->value[0].u32 <= 255;
+                           } else if (ci->type == nir_instr_type_alu) {
+                              nir_alu_instr *ca = nir_instr_as_alu(ci);
+                              if (ca->op == nir_op_u2u32 &&
+                                  ca->src[0].src.ssa->bit_size == 8)
+                                 c_u8 = true;
+                           }
                         }
                         if (c_u8 && !mux_block_in_loop(ci->block, enclosing_loop)) {
                            nir_alu_instr *neg = NULL;
@@ -2011,7 +2013,8 @@ pack_mux_trees_in_cf_list(nir_function_impl *impl, struct exec_list *cf_list,
                                 (sel->src[1].src.ssa == &sub->def &&
                                  sel->src[2].src.ssa == &neg->def))) {
                               nir_def *inv_cond = sel->src[0].src.ssa;
-                              if (!mux_block_in_loop(nir_def_instr(inv_cond)->block,
+                              if (inv_cond->num_components == 1 &&
+                                  !mux_block_in_loop(nir_def_instr(inv_cond)->block,
                                                      enclosing_loop)) {
                                  bool neg_is_true = (sel->src[1].src.ssa == &neg->def);
                                  bool flip_when_true = (byte_is_rhs != neg_is_true);
@@ -2076,6 +2079,8 @@ fold_iadd_ineg_to_isub(nir_function_impl *impl)
             nir_def *neg_def = add->src[s].src.ssa;
             nir_def *other = add->src[1 - s].src.ssa;
             if (add->src[s].swizzle[0] != 0 || add->src[1 - s].swizzle[0] != 0)
+               continue;
+            if (other->num_components != 1 || neg_def->num_components != 1)
                continue;
             if (nir_def_instr(other)->type == nir_instr_type_load_const)
                continue;

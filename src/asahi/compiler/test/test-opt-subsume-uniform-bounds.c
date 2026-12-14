@@ -306,6 +306,191 @@ test_dom_ubo_iand_chained_clears_speculate(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_dom_ubo_preamble_partial_overwrite(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "dom_ubo_pre_partial_overwrite");
+
+   nir_function *pre_fn = nir_function_create(b.shader, "preamble");
+   pre_fn->is_preamble = true;
+   nir_function_impl *pre_impl = nir_function_impl_create(pre_fn);
+   b.impl->preamble = pre_fn;
+
+   nir_builder pb = nir_builder_at(nir_before_impl(pre_impl));
+   nir_def *pre_root = nir_load_preamble(&pb, 1, 64, .base = 0);
+   nir_def *pre_desc = nir_load_constant_agx(
+      &pb, 4, 32, pre_root, nir_imm_int(&pb, 64u),
+      .format = PIPE_FORMAT_R32_UINT,
+      .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+   nir_def *pre_hdr = emit_zero_page_ubo_load(
+      &pb, pre_desc, 200u,
+      ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE, NULL);
+   /* 32-bit write occupies half-slots [20, 22), then 16-bit write at 21
+    * partially overwrites the upper half. */
+   nir_store_preamble(&pb, pre_hdr, .base = 20,
+                      .preamble_class = nir_preamble_class_general);
+   nir_store_preamble(&pb, nir_imm_intN_t(&pb, 1, 16), .base = 21,
+                      .preamble_class = nir_preamble_class_general);
+
+   nir_def *hdr = nir_load_preamble(&b, 1, 32, .base = 20,
+                                    .preamble_class = nir_preamble_class_general);
+   nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *desc = nir_load_constant_agx(
+      &b, 4, 32, root, nir_imm_int(&b, 64u),
+      .format = PIPE_FORMAT_R32_UINT,
+      .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+
+   nir_push_if(&b, nir_ine_imm(&b, hdr, 0));
+   {
+      nir_def *v0 = emit_zero_page_ubo_load(
+         &b, desc, 64u, ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE, NULL);
+      nir_store_global(&b, v0, nir_imm_int64(&b, 0x4000000000ull),
+                       .write_mask = 0x1, .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before dom_ubo partial overwrite");
+   CHECK(!agx_nir_subsume_dom_ubo_bounds(b.shader, true));
+   CHECK(count_ult_ops(b.shader) == 1);
+   nir_validate_shader(b.shader, "after dom_ubo partial overwrite");
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_dom_ubo_signed_negative_index_rejected(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "dom_ubo_sign_extend_neg");
+
+   nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *desc = nir_load_constant_agx(
+      &b, 4, 32, root, nir_imm_int(&b, 64u),
+      .format = PIPE_FORMAT_R32_UINT,
+      .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+
+   nir_def *zero_lo = nir_imm_int(&b, (uint32_t)AGX_ZERO_PAGE_ADDRESS);
+   nir_def *zero_hi = nir_imm_int(&b, (uint32_t)(AGX_ZERO_PAGE_ADDRESS >> 32));
+   nir_def *in_bounds = nir_ult(&b, nir_imm_int(&b, 200u),
+                                nir_channel(&b, desc, 2));
+   nir_def *lo = nir_bcsel(&b, in_bounds, nir_channel(&b, desc, 0), zero_lo);
+   nir_def *hi = nir_bcsel(&b, in_bounds, nir_channel(&b, desc, 1), zero_hi);
+   nir_def *base = nir_pack_64_2x32_split(&b, lo, hi);
+   /* 16-bit 0xff00 with sign_extend = true is -256, not in the zero page. */
+   nir_def *hdr = nir_load_constant_agx(
+      &b, 1, 32, base, nir_imm_intN_t(&b, 0xff00, 16),
+      .format = PIPE_FORMAT_R32_UINT, .sign_extend = true,
+      .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+
+   nir_push_if(&b, nir_ine_imm(&b, hdr, 0));
+   {
+      nir_def *v0 = emit_zero_page_ubo_load(
+         &b, desc, 64u, ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE, NULL);
+      nir_store_global(&b, v0, nir_imm_int64(&b, 0x4000000000ull),
+                       .write_mask = 0x1, .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before dom_ubo sign_extend neg");
+   CHECK(!agx_nir_subsume_dom_ubo_bounds(b.shader, true));
+   CHECK(count_ult_ops(b.shader) == 2);
+   nir_validate_shader(b.shader, "after dom_ubo sign_extend neg");
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_dom_ubo_clear_speculate_non_constant_and_if_use(void)
+{
+   /* (i) Non-load_constant_agx access-bearing load (load_agx) must also have
+    * ACCESS_CAN_SPECULATE cleared under !soft_fault. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, NULL, "dom_ubo_clear_spec_load_agx");
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, root, nir_imm_int(&b, 64u),
+         .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+
+      nir_intrinsic_instr *load_agx_intr = NULL;
+      nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, 200u),
+                              nir_channel(&b, desc, 2)));
+      {
+         nir_def *zero_lo = nir_imm_int(&b, (uint32_t)AGX_ZERO_PAGE_ADDRESS);
+         nir_def *zero_hi = nir_imm_int(&b, (uint32_t)(AGX_ZERO_PAGE_ADDRESS >> 32));
+         nir_def *in_bounds = nir_ult(&b, nir_imm_int(&b, 64u),
+                                      nir_channel(&b, desc, 2));
+         nir_def *lo = nir_bcsel(&b, in_bounds, nir_channel(&b, desc, 0), zero_lo);
+         nir_def *hi = nir_bcsel(&b, in_bounds, nir_channel(&b, desc, 1), zero_hi);
+         nir_def *base = nir_pack_64_2x32_split(&b, lo, hi);
+         nir_def *val = nir_load_agx(
+            &b, 1, 32, base, nir_imm_int(&b, 64u),
+            .format = PIPE_FORMAT_R32_UINT,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_CAN_SPECULATE);
+         load_agx_intr = nir_instr_as_intrinsic(nir_def_instr(val));
+         nir_store_global(&b, val, nir_imm_int64(&b, 0x4000000000ull),
+                          .write_mask = 0x1, .align_mul = 4);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "before dom_ubo load_agx clear_spec");
+      CHECK(agx_nir_subsume_dom_ubo_bounds(b.shader, false));
+      nir_opt_constant_folding(b.shader);
+      nir_opt_copy_prop(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after dom_ubo load_agx clear_spec");
+      CHECK(count_ult_ops(b.shader) == 1);
+      CHECK((nir_intrinsic_access(load_agx_intr) & ACCESS_CAN_SPECULATE) == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* (ii) Comparison feeding a nir_if condition under !soft_fault must fail
+    * closed and not fold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, NULL, "dom_ubo_if_use_nosf");
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, root, nir_imm_int(&b, 64u),
+         .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+
+      nir_intrinsic_instr *inner_load = NULL;
+      nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, 200u),
+                              nir_channel(&b, desc, 2)));
+      {
+         nir_def *inner_cmp = nir_ult(&b, nir_imm_int(&b, 64u),
+                                      nir_channel(&b, desc, 2));
+         nir_push_if(&b, inner_cmp);
+         {
+            nir_def *base = nir_pack_64_2x32_split(
+               &b, nir_channel(&b, desc, 0), nir_channel(&b, desc, 1));
+            nir_def *val = nir_load_constant_agx(
+               &b, 1, 32, base, nir_imm_int(&b, 64u),
+               .format = PIPE_FORMAT_R32_UINT,
+               .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+            inner_load = nir_instr_as_intrinsic(nir_def_instr(val));
+            nir_store_global(&b, val, nir_imm_int64(&b, 0x4000000000ull),
+                             .write_mask = 0x1, .align_mul = 4);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "before dom_ubo if_use nosf");
+      CHECK(!agx_nir_subsume_dom_ubo_bounds(b.shader, false));
+      CHECK(count_ult_ops(b.shader) == 2);
+      CHECK((nir_intrinsic_access(inner_load) & ACCESS_CAN_SPECULATE) != 0);
+      nir_validate_shader(b.shader, "after dom_ubo if_use nosf");
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -316,6 +501,9 @@ main(void)
    test_dom_ubo_inverted_and_direct_guards();
    test_dom_ubo_vector_cond_and_vertex_skip();
    test_dom_ubo_iand_chained_clears_speculate();
+   test_dom_ubo_preamble_partial_overwrite();
+   test_dom_ubo_signed_negative_index_rejected();
+   test_dom_ubo_clear_speculate_non_constant_and_if_use();
 
    glsl_type_singleton_decref();
 
