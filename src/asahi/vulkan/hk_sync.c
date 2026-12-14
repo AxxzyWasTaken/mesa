@@ -1942,7 +1942,7 @@ hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->sync.dep_ta_cdm_img_prior = 0;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
    if (pre && hk_sync_before(pre, cs)) {
       struct hk_sync_dep pdep[HK_SYNC_NUM_SQ];
@@ -1977,7 +1977,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->sync.dep_ta_cdm_img_prior = 0;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
    if (pre && hk_sync_before(pre, cs)) {
       struct hk_sync_dep pdep[HK_SYNC_NUM_SQ];
@@ -2016,7 +2016,7 @@ hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
 
    /* Whole render / fragment half always keeps full HK_SYNC_GFX_IMG. */
    stream_wait_frag(cs, dep);
@@ -2089,7 +2089,7 @@ hk_sync_vertex_mem(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_VTX_MEM, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
    if (dep[HK_SYNC_VDM].cut || dep[HK_SYNC_VDM].prior ||
        dep[HK_SYNC_CDM].cut || dep[HK_SYNC_CDM].prior)
       hk_sync_stream_wait(cs, dep);
@@ -5025,18 +5025,27 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    st->epoch++;
 
    /* What a render stream created now would wait on
-    * (hk_sync_stream_created), raised on the reopened one. A cut at the
-    * stream itself is the work before it, which the stream orders
-    * (stream_wait); no cut lies after it, since it is the latest stream. The
-    * instance's own footprints were recorded when it ended, with this same
-    * stream, so the tile-hazard wait it would compute is on itself. */
+    * (hk_sync_stream_created), raised on the reopened one. An intervening
+    * barrier (for example an unrelated VkImageMemoryBarrier2 targeting an
+    * earlier unwaited pass's attachment) may have advanced req->cut to cs
+    * itself; clamp cut == cs to latest_before(cmd, sq, cs) rather than letting
+    * stream_wait() discard it, so earlier unwaited passes on that subqueue
+    * stay ordered before the merged continuation. The instance's own
+    * footprints were recorded when it ended, with this same stream, so the
+    * tile-hazard wait it would compute is on itself. */
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ], ta[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, cs->sync.kind, dep);
    req_for_kinds_ta(cmd, cs->sync.kind, ta);
+   clamp_dep_before(cmd, cs, dep, true);
+   clamp_dep_before(cmd, cs, ta, true);
    stream_wait_frag(cs, dep);
    hk_sync_stream_wait(cs, ta);
-   if (st->internal_active)
-      hk_sync_stream_wait(cs, st->internal);
+   if (st->internal_active) {
+      struct hk_sync_dep idep[HK_SYNC_NUM_SQ];
+      memcpy(idep, st->internal, sizeof(idep));
+      clamp_dep_before(cmd, cs, idep, true);
+      hk_sync_stream_wait(cs, idep);
+   }
    usc_inval_update_coverage(cs);
    if (cs->sync.usc_inval_elided &&
        (!st->usc_inval_vdm || !usc_inval_waits_covered(cs, st->usc_inval_vdm)))
@@ -5048,11 +5057,13 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (cs->sync.vtx_exec) {
          struct hk_sync_dep img[HK_SYNC_NUM_SQ];
          req_for_mask(cmd, HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG, img);
+         clamp_dep_before(cmd, cs, img, true);
          hk_sync_stream_wait(cs, img);
          cs->sync.vtx_images_epoch = cmd->sync.epoch;
       } else if (cs->sync.vtx_img_unsafe) {
          struct hk_sync_dep img[HK_SYNC_NUM_SQ];
          req_for_mask(cmd, HK_SYNC_GFX_IMG, img);
+         clamp_dep_before(cmd, cs, img, true);
          hk_sync_stream_wait(cs, img);
          cs->sync.vtx_images_epoch = cmd->sync.epoch;
       } else {
@@ -5062,6 +5073,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs->sync.vtx_mem) {
       struct hk_sync_dep mem[HK_SYNC_NUM_SQ];
       req_for_mask(cmd, HK_SYNC_GFX_VTX_MEM, mem);
+      clamp_dep_before(cmd, cs, mem, true);
       if (mem[HK_SYNC_VDM].cut || mem[HK_SYNC_VDM].prior ||
           mem[HK_SYNC_CDM].cut || mem[HK_SYNC_CDM].prior)
          hk_sync_stream_wait(cs, mem);

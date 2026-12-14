@@ -5096,10 +5096,14 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd, const char *what,
     * attachment, or an ownership transfer, changes what the continued
     * instance would load. */
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (transition && image &&
-       hk_pass_merge_layout_proof_supported(chip) &&
-       !hk_m5_image_is_attachment(&m->render, image) &&
-       !hk_m5_image_aliases_attachment(&m->render, image))
+   const bool unrelated_image =
+      image && hk_pass_merge_layout_proof_supported(chip) &&
+      !hk_m5_image_is_attachment(&m->render, image) &&
+      !hk_m5_image_aliases_attachment(&m->render, image);
+   const bool unrelated_local_image =
+      unrelated_image &&
+      !hk_image_va_unknown_or_external(container_of(image, struct hk_image, vk));
+   if (transition && unrelated_image)
       transition = false;
    if (m->render.tilebuffer.nr_samples > 1 && transition) {
       m->valid = false;
@@ -5110,7 +5114,9 @@ hk_m5_pass_merge_classify(struct hk_cmd_buffer *cmd, const char *what,
 
    if (hk_m5_pass_merge_non_local_src(src, dst))
       m->non_local_src = true;
-   if (hk_m5_barrier_makes_att_visible(src, src_access))
+   if (hk_pass_merge_image_barrier_makes_att_available(
+          src, src_access, unrelated_local_image,
+          hk_pass_merge_unified_ext_enabled()))
       m->att_available = true;
 
    switch (hk_m5_pass_merge_dependency(src, dst, dst_access, buffer,
@@ -5486,7 +5492,7 @@ hk_m5_pass_merge_note_push(struct hk_cmd_buffer *cmd,
    _mesa_set_add(cmd->m5_pushed_images, image);
 
    struct hk_cs *cs = cmd->current_cs.gfx;
-   if (unlikely(cs && cs->m5_ordered) &&
+   if (unlikely(cs && cs->m5_ordered_needs_att_split) &&
        hk_m5_image_is_attachment(&cmd->state.gfx.render, image))
       cmd->state.m5_ordered_split = true;
 }
@@ -5529,10 +5535,15 @@ hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd)
 
 
 /* Continue the ended instance's render stream with the instance beginning
- * with info when everything above holds. Returns false, with the candidacy
- * ended, when the instance begins normally instead. */
+ * with info when everything above holds. When `allow_owned_deferred_clear` is
+ * set, pending deferred clears owned solely by `m->cs` (a kept clear-only
+ * empty VDM stream) are consumed by reopening `m->cs` instead of keeping two
+ * separate clear/load passes. Returns false, with the candidacy ended and any
+ * deferred clears left intact, when the instance begins normally instead. */
 static bool
-hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
+hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
+                          const VkRenderingInfo *info,
+                          bool allow_owned_deferred_clear)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_pass_merge_candidate *m = &cmd->pass_merge;
@@ -5547,7 +5558,10 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
     * still the latest, untouched, no stream was created, the open compute
     * stream (if any) did not grow, and no dependency, timestamp or pass
     * bookkeeping changed except through hk_m5_pass_merge_barrier(). */
-   if (cmd->in_meta || cmd->state.deferred_clear_count ||
+   const bool deferred_ok =
+      !cmd->state.deferred_clear_count ||
+      (allow_owned_deferred_clear && hk_deferred_clears_owned_by_vdm(cmd, cs));
+   if (cmd->in_meta || !deferred_ok ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx ||
        (cmd->state.oq_pending_render && cmd->state.oq_pending_render != cs) ||
@@ -5657,6 +5671,13 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
       }
    }
 
+   /* Commit: consume owned deferred clears now that every check passed. */
+   if (cmd->state.deferred_clear_count) {
+      assert(allow_owned_deferred_clear &&
+             hk_deferred_clears_owned_by_vdm(cmd, cs));
+      cmd->state.deferred_clear_count = 0;
+   }
+
    /* Reopen the stream where its draws ended; the terminator is emitted
     * again when the merged instance ends. Until then a continuation stream
     * may follow it, so it takes the partial end-of-tile program back, as a
@@ -5687,6 +5708,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    cs->m5_non_local_src = non_local_src;
    cs->m5_att_available = att_available;
    cs->m5_layout_proof = layout_proof;
+   cs->m5_ordered_needs_att_split =
+      ordered && (att_available || !hk_pass_merge_unified_ext_enabled());
    cmd->state.m5_ordered_split = false;
    cmd->current_cs.gfx = cs;
    if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
@@ -5968,6 +5991,12 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
 }
 
 static bool
+hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
+{
+   return hk_m5_pass_merge_begin_ex(cmd, info, false);
+}
+
+static bool
 hk_suspended_attachment_matches(const VkRenderingAttachmentInfo *info,
                                 const struct hk_attachment *att)
 {
@@ -6085,9 +6114,38 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
 /* Submit-time render packing (hk_render_pack.h): how the command buffer's
  * first render pass instance began and how its last one ended. */
 
+static bool
+hk_render_pack_att_whole_level(const struct hk_image_view *iview,
+                               const VkRect2D *area, uint32_t view_mask,
+                               uint32_t layer_count,
+                               VkImageAspectFlags covered_aspects)
+{
+   if (!iview || !area || view_mask)
+      return false;
+   const struct vk_image *image = iview->vk.image;
+   if (!image || image->image_type != VK_IMAGE_TYPE_2D)
+      return false;
+   if (image->mip_levels != 1 || iview->vk.base_mip_level != 0 ||
+       iview->vk.level_count != 1)
+      return false;
+   if (iview->vk.base_array_layer != 0 || layer_count == 0 ||
+       layer_count != image->array_layers ||
+       iview->vk.layer_count < layer_count)
+      return false;
+   if (!covered_aspects || covered_aspects != image->aspects)
+      return false;
+   const uint32_t level_w = u_minify(image->extent.width, 0);
+   const uint32_t level_h = u_minify(image->extent.height, 0);
+   return area->offset.x == 0 && area->offset.y == 0 &&
+          area->extent.width == level_w && area->extent.height == level_h;
+}
+
 static void
 hk_render_pack_att_from_info(struct hk_render_pack_att *out,
-                             const VkRenderingAttachmentInfo *info)
+                             const VkRenderingAttachmentInfo *info,
+                             const VkRect2D *area, uint32_t view_mask,
+                             uint32_t layer_count,
+                             VkImageAspectFlags covered_aspects)
 {
    memset(out, 0, sizeof(*out));
    if (!info || info->imageView == VK_NULL_HANDLE)
@@ -6108,6 +6166,8 @@ hk_render_pack_att_from_info(struct hk_render_pack_att *out,
    out->flags = vk_get_rendering_attachment_flags(info);
    out->samples = iview->vk.image->samples;
    out->aliasable = hk_m5_attachment_image_aliasable(iview);
+   out->whole_attachment = hk_render_pack_att_whole_level(
+      iview, area, view_mask, layer_count, covered_aspects);
    const VkAttachmentFeedbackLoopInfoEXT *loop = vk_find_struct_const(
       info->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
    out->feedback_loop = loop && loop->feedbackLoopEnable;
@@ -6115,7 +6175,10 @@ hk_render_pack_att_from_info(struct hk_render_pack_att *out,
 
 static void
 hk_render_pack_att_from_render(struct hk_render_pack_att *out,
-                               const struct hk_attachment *att)
+                               const struct hk_attachment *att,
+                               const VkRect2D *area, uint32_t view_mask,
+                               uint32_t layer_count,
+                               VkImageAspectFlags covered_aspects)
 {
    memset(out, 0, sizeof(*out));
    if (!att->iview)
@@ -6132,6 +6195,8 @@ hk_render_pack_att_from_render(struct hk_render_pack_att *out,
    out->flags = att->flags;
    out->samples = att->iview->vk.image->samples;
    out->aliasable = hk_m5_attachment_image_aliasable(att->iview);
+   out->whole_attachment = hk_render_pack_att_whole_level(
+      att->iview, area, view_mask, layer_count, covered_aspects);
 }
 
 static bool
@@ -6205,12 +6270,17 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
    const bool msaa = pass && hk_render_pack_samples(pass) > 1;
    uint8_t dep = HK_M5_MERGE_DEP_LOCAL;
 
+   const bool unified_ext = hk_pass_merge_unified_ext_enabled();
+
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
       *non_local_src |=
          hk_m5_pass_merge_non_local_src(b->srcStageMask, b->dstStageMask);
-      if (hk_m5_barrier_makes_att_visible(b->srcStageMask, b->srcAccessMask))
+      if (hk_m5_barrier_makes_att_visible(b->srcStageMask, b->srcAccessMask)) {
          *att_available = true;
+         if (!pass && e)
+            e->head_att_avail_global = true;
+      }
       const uint8_t d = hk_m5_pass_merge_dependency(b->srcStageMask,
                                                     b->dstStageMask,
                                                     b->dstAccessMask, false,
@@ -6222,8 +6292,11 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
       const bool transfer = b->srcQueueFamilyIndex != b->dstQueueFamilyIndex;
       *non_local_src |=
          hk_m5_pass_merge_non_local_src(b->srcStageMask, b->dstStageMask);
-      if (hk_m5_barrier_makes_att_visible(b->srcStageMask, b->srcAccessMask))
+      if (hk_m5_barrier_makes_att_visible(b->srcStageMask, b->srcAccessMask)) {
          *att_available = true;
+         if (!pass && e)
+            e->head_att_avail_global = true;
+      }
       const uint8_t d = hk_m5_pass_merge_dependency(b->srcStageMask,
                                                     b->dstStageMask,
                                                     b->dstAccessMask, true,
@@ -6244,10 +6317,35 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
          transition && !transfer && hk_pass_merge_layout_proof_supported(chip) &&
          !(image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
          (!undef_alias || !pass || !hk_render_pack_aliases_va(pass, image));
+      const bool local_img =
+         !transfer && hk_pass_merge_layout_proof_supported(chip) &&
+         !hk_image_va_unknown_or_external(container_of(image, struct hk_image, vk));
       *non_local_src |=
          hk_m5_pass_merge_non_local_src(b->srcStageMask, b->dstStageMask);
-      if (hk_m5_barrier_makes_att_visible(b->srcStageMask, b->srcAccessMask))
+      if (pass) {
+         const bool unrelated_local_image =
+            local_img && !hk_render_pack_names_or_aliases(pass, image);
+         if (hk_pass_merge_image_barrier_makes_att_available(
+                b->srcStageMask, b->srcAccessMask, unrelated_local_image,
+                unified_ext))
+            *att_available = true;
+      } else if (hk_m5_barrier_makes_att_visible(b->srcStageMask,
+                                                 b->srcAccessMask)) {
          *att_available = true;
+         if (e) {
+            if (!unified_ext || !local_img) {
+               e->head_att_avail_global = true;
+            } else {
+               uint32_t ignored_mask = 0;
+               bool ignored_undef_ov = false;
+               hk_render_pack_note_image_unique(
+                  e->head_att_avail_images, &e->head_att_avail_count,
+                  ARRAY_SIZE(e->head_att_avail_images),
+                  &e->head_att_avail_global, &ignored_mask, &ignored_undef_ov,
+                  false, image);
+            }
+         }
+      }
       const uint8_t d = hk_m5_pass_merge_dependency(b->srcStageMask,
                                                     b->dstStageMask,
                                                     b->dstAccessMask, false,
@@ -6267,12 +6365,15 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
          /* Remember transitioned images until the head instance's attachments
           * are known (hk_render_pack_begin()): MSAA uses e->transitions[],
           * while UNDEFINED transitions on ALIAS_BIT images are tracked as
-          * exact coalesced GPU VA intervals so large barrier batches never
-          * overflow into false alias refusals. */
+          * exact coalesced GPU VA intervals (plus unique image pointers) so
+          * large barrier batches never overflow into false alias refusals. */
          if (undef_alias) {
             hk_render_pack_note_undef_alias_image(
                &cmd->render_pack_undef_alias_va, &e->head_undef_alias_overflow,
                image);
+            hk_render_pack_note_undef_alias_image_ptr(
+               &cmd->render_pack_undef_alias_images,
+               &e->head_undef_alias_images_overflow, image);
          }
          bool ignored_undef_overflow = false;
          hk_render_pack_note_image_unique(
@@ -6423,11 +6524,21 @@ hk_render_pack_pass_from_render(struct hk_render_pack_pass *p,
 {
    memset(p, 0, sizeof(*p));
    for (unsigned i = 0; i < render->color_att_count; ++i)
-      hk_render_pack_att_from_render(&p->att[i], &render->color_att[i]);
-   hk_render_pack_att_from_render(&p->att[HK_RENDER_PACK_DEPTH],
-                                  &render->depth_att);
-   hk_render_pack_att_from_render(&p->att[HK_RENDER_PACK_STENCIL],
-                                  &render->stencil_att);
+      hk_render_pack_att_from_render(&p->att[i], &render->color_att[i],
+                                     &render->area, render->view_mask,
+                                     render->layer_count,
+                                     VK_IMAGE_ASPECT_COLOR_BIT);
+   const bool same_ds =
+      render->depth_att.iview && render->stencil_att.iview &&
+      render->depth_att.iview->vk.image == render->stencil_att.iview->vk.image;
+   hk_render_pack_att_from_render(
+      &p->att[HK_RENDER_PACK_DEPTH], &render->depth_att, &render->area,
+      render->view_mask, render->layer_count,
+      VK_IMAGE_ASPECT_DEPTH_BIT | (same_ds ? VK_IMAGE_ASPECT_STENCIL_BIT : 0));
+   hk_render_pack_att_from_render(
+      &p->att[HK_RENDER_PACK_STENCIL], &render->stencil_att, &render->area,
+      render->view_mask, render->layer_count,
+      VK_IMAGE_ASPECT_STENCIL_BIT | (same_ds ? VK_IMAGE_ASPECT_DEPTH_BIT : 0));
    p->area = render->area;
    p->layer_count = render->layer_count;
    p->view_mask = render->view_mask;
@@ -6437,7 +6548,7 @@ hk_render_pack_pass_from_render(struct hk_render_pack_pass *p,
 
 /* A render pass instance begins: the first one of the command buffer may be
  * its head, and the tail closes (the instance's end opens it again). */
-static void
+void
 hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
 {
    struct hk_render_pack_edges *e = &cmd->render_pack;
@@ -6462,11 +6573,30 @@ hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    struct hk_render_pack_pass *p = &e->head_pass;
    memset(p, 0, sizeof(*p));
    for (uint32_t i = 0; i < info->colorAttachmentCount; ++i)
-      hk_render_pack_att_from_info(&p->att[i], &info->pColorAttachments[i]);
-   hk_render_pack_att_from_info(&p->att[HK_RENDER_PACK_DEPTH],
-                                info->pDepthAttachment);
-   hk_render_pack_att_from_info(&p->att[HK_RENDER_PACK_STENCIL],
-                                info->pStencilAttachment);
+      hk_render_pack_att_from_info(&p->att[i], &info->pColorAttachments[i],
+                                   &info->renderArea, info->viewMask,
+                                   info->layerCount, VK_IMAGE_ASPECT_COLOR_BIT);
+   const struct vk_image *d_img =
+      (info->pDepthAttachment &&
+       info->pDepthAttachment->imageView != VK_NULL_HANDLE)
+         ? hk_image_view_from_handle(info->pDepthAttachment->imageView)
+              ->vk.image
+         : NULL;
+   const struct vk_image *s_img =
+      (info->pStencilAttachment &&
+       info->pStencilAttachment->imageView != VK_NULL_HANDLE)
+         ? hk_image_view_from_handle(info->pStencilAttachment->imageView)
+              ->vk.image
+         : NULL;
+   const bool same_ds = d_img && s_img && d_img == s_img;
+   hk_render_pack_att_from_info(
+      &p->att[HK_RENDER_PACK_DEPTH], info->pDepthAttachment, &info->renderArea,
+      info->viewMask, info->layerCount,
+      VK_IMAGE_ASPECT_DEPTH_BIT | (same_ds ? VK_IMAGE_ASPECT_STENCIL_BIT : 0));
+   hk_render_pack_att_from_info(
+      &p->att[HK_RENDER_PACK_STENCIL], info->pStencilAttachment,
+      &info->renderArea, info->viewMask, info->layerCount,
+      VK_IMAGE_ASPECT_STENCIL_BIT | (same_ds ? VK_IMAGE_ASPECT_DEPTH_BIT : 0));
    p->area = info->renderArea;
    p->layer_count = info->layerCount;
    p->view_mask = info->viewMask;
@@ -6474,18 +6604,41 @@ hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    p->color_count = info->colorAttachmentCount;
    p->layout_proof = hk_m5_attachments_exclude_descriptors(cmd, info);
 
+   /* Narrow head_att_available once the head pass's attachments are known:
+    * per-image barriers targeting only unrelated non-aliasing local images do
+    * not make a predecessor tail's attachment writes available. */
+   if (hk_pass_merge_unified_ext_enabled() &&
+       e->head_att_available && !e->head_att_avail_global) {
+      bool hits_att = false;
+      for (unsigned k = 0; k < e->head_att_avail_count; ++k) {
+         if (hk_render_pack_names_or_aliases(p, e->head_att_avail_images[k])) {
+            hits_att = true;
+            break;
+         }
+      }
+      if (!hits_att) {
+         e->head_att_available = false;
+         if (e->head_dep == HK_M5_MERGE_DEP_ORDERED)
+            e->head_att_not_visible = true;
+      }
+   }
+
    /* A multisampled instance ends at a transition of an attachment, or at
     * any the head could not take as transparent. An UNDEFINED transition of
-    * an ALIAS_BIT image ends the head if its VA overlaps an attachment. */
+    * an ALIAS_BIT image ends the head if its VA overlaps an attachment
+    * (unless it is solely the head pass's own whole-attachment CLEAR/DONT_CARE
+    * attachment in a non-resuming pass). */
    uint8_t dep = e->head_dep;
    if (dep == HK_M5_MERGE_DEP_END)
       why = barrier_why ? barrier_why : "barrier";
    if (dep != HK_M5_MERGE_DEP_END &&
        (e->head_undef_alias_overflow ||
         cmd->render_pack_undef_alias_va.size > 0)) {
-      if (hk_render_pack_pass_aliases_va_ranges(
+      if (hk_render_pack_pass_aliases_va_ranges_ex(
              p, &cmd->render_pack_undef_alias_va,
-             e->head_undef_alias_overflow)) {
+             &cmd->render_pack_undef_alias_images,
+             e->head_undef_alias_overflow,
+             e->head_undef_alias_images_overflow)) {
          dep = HK_M5_MERGE_DEP_END;
          why = "transition of an image that may alias";
       }
@@ -6620,7 +6773,13 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
 
    const struct hk_cs *tail_cs = hk_render_pack_find_tail_vdm(cmd, NULL, NULL);
    if (!tail_cs) {
-      e->tail_why = e->tail_why ? e->tail_why : "later stream";
+      if (hk_pass_merge_unified_ext_enabled() &&
+          !cmd->state.deferred_clear_count && e->tail_why &&
+          (!strcmp(e->tail_why, "deferred clear") ||
+           !strcmp(e->tail_why, "no draws")))
+         e->tail_why = "later stream";
+      else
+         e->tail_why = e->tail_why ? e->tail_why : "later stream";
       return;
    }
 
@@ -7860,6 +8019,21 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       return;
    }
 
+   /* If every pending deferred clear belongs solely to the kept clear-only
+    * VDM stream open in cmd->pass_merge, try continuing that stream directly
+    * via pass merge before falling back to deferred-clear absorption/flush.
+    * Under VK_KHR_unified_image_layouts (VK_IMAGE_LAYOUT_GENERAL),
+    * hk_take_deferred_clears() otherwise keeps the empty VDM alongside a
+    * second full-screen render pass. */
+   if (hk_pass_merge_unified_ext_enabled() && cmd->pass_merge.valid &&
+       hk_deferred_clears_owned_by_vdm(cmd, cmd->pass_merge.cs) &&
+       hk_m5_pass_merge_begin_ex(cmd, pRenderingInfo, true)) {
+      hk_render_pack_begin(cmd, pRenderingInfo);
+      hk_zclear_begin_rendering(cmd, pRenderingInfo);
+      cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+      return;
+   }
+
    /* Attachments that take a deferred clear as their load-op clear, then
     * the other deferred clears, before the pass (hk_flush_deferred_clears()). */
    VkRenderingInfo info;
@@ -7951,6 +8125,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    const char *rpack_refusal =
       !cs                            ? "no stream"
       : cmd->state.oq_pending_render ? "occlusion query"
+      : (hk_pass_merge_unified_ext_enabled() && cs->stats.cmds == 0)
+                                     ? "no draws"
       : continuable                  ? NULL
                                      : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
    const bool suspend_resumable =
@@ -8253,7 +8429,11 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cs && !list_is_empty(&cmd->control_streams) &&
       list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs;
    const bool cs_deferred = cmd->state.deferred_clear_count != 0;
-   if (continuable && !need_resolve && cs_alive && !cs_deferred &&
+   const bool cs_owns_deferred =
+      hk_pass_merge_unified_ext_enabled() && cs_alive &&
+      hk_deferred_clears_owned_by_vdm(cmd, cs);
+   if (continuable && !need_resolve && cs_alive &&
+       (!cs_deferred || cs_owns_deferred) &&
        cs->end == end_before && !vk_command_buffer_has_error(&cmd->vk)) {
       merge->cs = cs;
       merge->resume_current = resume_current;
