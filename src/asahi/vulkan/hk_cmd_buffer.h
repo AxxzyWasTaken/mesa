@@ -5810,7 +5810,7 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
    if (!count)
       return;
 
-   const uint8_t saved_kind = cmd->sync.kind_override;
+   const uint16_t saved_kind = cmd->sync.kind_override;
    const bool saved_oq_single = cmd->sync.oq_single_render_post_gfx;
    const bool saved_heap_rec = cmd->sync.heap_reset_recording;
    cmd->sync.kind_override = HK_SYNC_STAMP;
@@ -6375,10 +6375,10 @@ void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
  * an ownership transfer ignores: an event wait passes its first scope there
  * when no poll orders the transition after it. */
 bool brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
-                              const VkDependencyInfo *info, uint8_t ax03_src,
-                              uint8_t *dst_kinds);
+                              const VkDependencyInfo *info, uint16_t ax03_src,
+                              uint16_t *dst_kinds);
 void brl_discard_init_record(struct hk_cmd_buffer *cmd,
-                             const VkDependencyInfo *info, uint8_t dst_kinds);
+                             const VkDependencyInfo *info, uint16_t dst_kinds);
 
 /* As hk_cdm_cache_flush(), for a flush an application dependency asks for.
  * With `memory`, the flush also has memory scope on G17P and M5: needed for

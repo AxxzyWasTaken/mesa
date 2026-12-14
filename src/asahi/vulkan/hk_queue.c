@@ -4294,7 +4294,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool any_oq_ends = false;
    bool any_uses_events = false;
    bool has_host_qcopy_candidates = false;
-   uint8_t host_flush_kinds = 0;
+   uint16_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
    size_t est_payload_bytes = 1024;
@@ -10658,7 +10658,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             live_ns += os_time_get_nano() - lt0_ns;
       }
 
-      uint8_t preceding_kinds = 0;
+      uint16_t preceding_kinds = 0;
       struct hk_pack_hazard_state hazard = {0};
       struct hk_pack_footprint cached_fp;
       unsigned cached_fp_idx = UINT32_MAX;
@@ -11498,15 +11498,15 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          first && first->sync.heap_slot
             ? BITFIELD_BIT(first->sync.heap_slot - 1)
             : 0;
-      uint8_t run_vdm_kinds = first ? first->sync.kind : 0;
-      uint8_t run_vdm_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      uint16_t run_vdm_kinds = first ? first->sync.kind : 0;
+      uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS] = {0};
       uint8_t post_heap_slots =
          first_post && first_post->sync.heap_slot
             ? BITFIELD_BIT(first_post->sync.heap_slot - 1)
             : 0;
       bool run_post_heap_only =
          !first_post || hk_render_pack_post_is_heap_reset(first_post);
-      uint8_t run_post_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS] = {0};
       if (first) {
          for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
             if (cmds[i]->sync.req[k][HK_SYNC_VDM].cut == first)
@@ -11656,7 +11656,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dbias = bs->cr.dbias_is_int;
          if (bs->sync.heap_slot)
             used_heap_slots |= BITFIELD_BIT(bs->sync.heap_slot - 1);
-         run_vdm_kinds |= bs->sync.kind;
+         run_vdm_kinds =
+            hk_sync_with_xfer_mem(run_vdm_kinds | bs->sync.kind, true);
          if (!bs_multi) {
             for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
                if (cmds[b]->sync.req[k][HK_SYNC_VDM].cut == bs)
@@ -11892,10 +11893,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       struct hk_render_packet *p = &queue->rpack.packets[r];
       p->cmd.vk.base.device = &dev->vk;
       hk_render_pack_init(&p->cmd, &p->cs, cmds + run->first, run->count);
-      uint8_t preceding = 0;
+      uint16_t preceding = 0;
       unsigned added = 0;
       struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
-      uint8_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
+      uint16_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
       unsigned n_pre = 0, n_post = 0, n_stamps = 0;
       struct agx_timestamp_req overflow_reqs[HK_RENDER_PACK_MAX_STAMPS];
       bool ok = true;
@@ -11931,8 +11932,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.vtx_images = pre->sync.vtx_images;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
             dst->sync.xfer_img_bloom = pre->sync.xfer_img_bloom;
-            const uint8_t pre_carry = hk_sync_stream_carry(&dst->sync,
-                                                           dst->sync.kind);
+            const uint16_t pre_carry = hk_sync_stream_carry(&dst->sync,
+                                                            dst->sync.kind);
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                dst->sync.dep[sq].prior = pre->sync.dep[sq].prior;
                dst->sync.dep[sq].rpack_vdm_img_bloom =
@@ -12193,7 +12194,7 @@ struct hk_pack_cache_entry {
    uint64_t hash;
    uint64_t lru_tick;
    uint32_t n;
-   uint8_t render_kinds;
+   uint16_t render_kinds;
    bool atomics;
    bool has_atomics;
    bool alias_scope;
@@ -12220,12 +12221,12 @@ struct hk_pack_cache {
 };
 
 static uint64_t
-hk_pack_cache_hash(uint32_t n, uint8_t render_kinds, bool atomics,
+hk_pack_cache_hash(uint32_t n, uint16_t render_kinds, bool atomics,
                    bool alias_scope, bool sparse_used, bool frame_anatomy,
                    struct vk_command_buffer *const *cmds, uint64_t *gens_out)
 {
    uint64_t h = 0xcbf29ce484222325ull;
-   const uint64_t meta = ((uint64_t)n << 16) | ((uint64_t)render_kinds << 8) |
+   const uint64_t meta = ((uint64_t)n << 24) | ((uint64_t)render_kinds << 8) |
                          ((uint64_t)sparse_used << 3) |
                          ((uint64_t)atomics << 2) |
                          ((uint64_t)alias_scope << 1) |
@@ -12282,7 +12283,7 @@ hk_pack_cache_fini(struct hk_device *dev, struct hk_queue *queue)
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_lookup(struct hk_queue *queue, uint64_t hash, uint32_t n,
-                     uint8_t render_kinds, bool atomics, bool alias_scope,
+                     uint16_t render_kinds, bool atomics, bool alias_scope,
                      bool sparse_used, bool frame_anatomy,
                      struct vk_command_buffer *const *cmds,
                      const uint64_t *gens)
@@ -12322,7 +12323,7 @@ hk_pack_clone_dynarray(struct util_dynarray *dst,
 
 static struct hk_pack_cache_entry *
 hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
-                    uint64_t hash, uint32_t n, uint8_t render_kinds,
+                    uint64_t hash, uint32_t n, uint16_t render_kinds,
                     bool atomics, bool alias_scope, bool sparse_used,
                     bool frame_anatomy, struct vk_command_buffer *const *cmds,
                     const uint64_t *gens, struct hk_packed_runs *runs)
@@ -12479,7 +12480,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       u_rwlock_rdlock(&dev->host_alias.patch_lock);
 
    const uint32_t n = submit->command_buffer_count;
-   const uint8_t render_kinds = hk_sync_queue_kinds(&queue->sync, HK_SYNC_VDM);
+   const uint16_t render_kinds = hk_sync_queue_kinds(&queue->sync, HK_SYNC_VDM);
    const bool atomics = allow_atomics &&
       hk_pack_atomics_allowed_cached(dev, queue, &done_cache);
    const bool alias_scope = hk_cdm_alias_scope(dev);

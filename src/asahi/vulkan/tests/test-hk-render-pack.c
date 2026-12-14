@@ -897,7 +897,7 @@ test_boundary(void)
    util_dynarray_init(&fcs->render_resources, NULL);
    struct hk_cmd_buffer *fab[] = {fa, fb};
    hk_render_pack_init(fpkt, fcs, fab, 2);
-   uint8_t fprec = 0;
+   uint16_t fprec = 0;
    T("near-full attachment set folds cleanly at submit",
      hk_render_pack_add(fpkt, fcs, fa, fas, true, false, &fprec) &&
         hk_render_pack_add(fpkt, fcs, fb, fbs, false, true, &fprec) &&
@@ -1044,7 +1044,7 @@ pack(struct hk_cmd_buffer **cmds, unsigned count, struct hk_cs **out)
    struct hk_cs *cs = test_alloc(sizeof(*cs));
    util_dynarray_init(&cs->render_resources, NULL);
    hk_render_pack_init(packet, cs, cmds, count);
-   uint8_t preceding = 0;
+   uint16_t preceding = 0;
    for (unsigned m = 0; m < count; ++m)
       hk_render_pack_add(packet, cs, cmds[m], first_cs(cmds[m]), m == 0,
                          m + 1 == count, &preceding);
@@ -1091,7 +1091,7 @@ test_cdm_tail_cuts(void)
    struct hk_cs *render = test_alloc(sizeof(*render));
    util_dynarray_init(&render->render_resources, NULL);
    hk_render_pack_init(packet, render, members, ARRAY_SIZE(members));
-   uint8_t preceding = 0;
+   uint16_t preceding = 0;
    T("fold both members with their CDM tails",
      hk_render_pack_add(packet, render, a, a_render, true, false, &preceding) &&
      hk_render_pack_add(packet, render, b, b_render, false, true, &preceding));
@@ -1536,8 +1536,8 @@ test_pregfx_and_union_elision(void)
     * writes, or VDM->CDM ordering dependencies, while allowing driver
     * pre-graphics on a disjoint heap slot past a pure heap-slot reset. */
    struct hk_render_pack_run_state hoist = {0};
-   uint8_t tail_req[HK_SYNC_NUM_KINDS] = {0};
-   uint8_t post_tail_req[HK_SYNC_NUM_KINDS] = {0};
+   uint16_t tail_req[HK_SYNC_NUM_KINDS] = {0};
+   uint16_t post_tail_req[HK_SYNC_NUM_KINDS] = {0};
    const uint8_t slot1_mask = BITFIELD_BIT(0);
    const uint8_t slot2_mask = BITFIELD_BIT(1);
    T("pure heap-reset post_cs recognized",
@@ -1678,7 +1678,7 @@ test_pregfx_and_union_elision(void)
    struct hk_cs pcs = {0};
    struct hk_cmd_buffer *members[2] = {b, a};
    hk_render_pack_init(&pkt, &pcs, members, 2);
-   uint8_t preceding = 0;
+   uint16_t preceding = 0;
    T("packet add b then a succeeds",
      hk_render_pack_add(&pkt, &pcs, b, bs, true, false, &preceding) &&
         hk_render_pack_add(&pkt, &pcs, a, as, false, true, &preceding));
@@ -1758,7 +1758,7 @@ test_vtx_img_bloom(void)
    struct hk_cs *pcs = test_alloc(sizeof(*pcs));
    struct hk_cmd_buffer *members[] = {m0, m1};
    hk_render_pack_init(packet, pcs, members, 2);
-   uint8_t preceding = 0;
+   uint16_t preceding = 0;
    T("bloom pack add m0",
      hk_render_pack_add(packet, pcs, m0, c0, true, false, &preceding));
    T("bloom pack add m1",
@@ -2312,7 +2312,7 @@ test_shift_ub_and_mask_bounds(void)
    struct hk_cmd_buffer *c = new_cmd();
    struct hk_cs *pre = add_stream(c, true);
    pre->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
-   uint8_t zero_req[HK_SYNC_NUM_KINDS] = {0};
+   uint16_t zero_req[HK_SYNC_NUM_KINDS] = {0};
 
    pre->sync.heap_slot = 33;
    T("pre_cs_refusal: heap_slot=33 refused without shift UB",
@@ -2475,14 +2475,14 @@ test_transactional_add_and_null_guards(void)
    struct hk_cs *pcs = test_alloc(sizeof(*pcs));
    struct hk_cmd_buffer *members[2] = {a, b};
    hk_render_pack_init(pkt, pcs, members, 2);
-   uint8_t preceding = 0;
+   uint16_t preceding = 0;
    T("transactional: first member add succeeds",
      hk_render_pack_add(pkt, pcs, a, as, true, false, &preceding));
 
    const struct hk_cs cs_before = *pcs;
    const uint32_t res_size_before = pcs->render_resources.size;
    const uint32_t rec_size_before = pkt->sync_pass_records.size;
-   const uint8_t preceding_before = preceding;
+   const uint16_t preceding_before = preceding;
    struct hk_sync_dep req_before[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    memcpy(req_before, pkt->sync.req, sizeof(req_before));
 
@@ -2663,7 +2663,7 @@ test_multi_stream_edges(bool exact)
    util_dynarray_init(&pcs->render_resources, NULL);
    struct hk_cmd_buffer *pair[] = {cb0, cb1};
    hk_render_pack_init(pkt, pcs, pair, 2);
-   uint8_t preceding = 0;
+   uint16_t preceding = 0;
    T(ME("tail-edge packet add succeeds and keeps only vdm_tail footprint"),
      hk_render_pack_add(pkt, pcs, cb0, vdm_tail, true, false, &preceding) &&
         hk_render_pack_add(pkt, pcs, cb1, first_cs(cb1), false, true, &preceding) &&
@@ -2825,7 +2825,7 @@ test_multi_stream_edges(bool exact)
       util_dynarray_init(&pcsA->render_resources, NULL);
       struct hk_cmd_buffer *mA[] = {cb_c0, cb_chain};
       hk_render_pack_init(pktA, pcsA, mA, 2);
-      uint8_t precA = 0;
+      uint16_t precA = 0;
       T(ME("chained pktA add succeeds"),
         hk_render_pack_add(pktA, pcsA, cb_c0, c0_t, true, false, &precA) &&
            hk_render_pack_add(pktA, pcsA, cb_chain, ch_h, false, true, &precA) &&
@@ -2843,7 +2843,7 @@ test_multi_stream_edges(bool exact)
       util_dynarray_init(&pcsB->render_resources, NULL);
       struct hk_cmd_buffer *mB[] = {cb_chain, cb_c2};
       hk_render_pack_init(pktB, pcsB, mB, 2);
-      uint8_t precB = 0;
+      uint16_t precB = 0;
       T(ME("chained pktB add succeeds"),
         hk_render_pack_add(pktB, pcsB, cb_chain, ch_t, true, false, &precB) &&
            hk_render_pack_add(pktB, pcsB, cb_c2, c2_h, false, true, &precB) &&

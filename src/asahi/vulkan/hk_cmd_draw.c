@@ -5849,7 +5849,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
          }
       }
       if (render->m5_attachments_reach_memory) {
-         cs->sync.kind |= HK_SYNC_GFX_MEM;
+         cs->sync.kind = hk_sync_with_xfer_mem(cs->sync.kind | HK_SYNC_GFX_MEM,
+                                               cs->type == HK_CS_VDM);
          cs->sync.alias_image_render = false;
       } else if (render->m5_attachments_alias_image) {
          cs->sync.alias_image_render = true;

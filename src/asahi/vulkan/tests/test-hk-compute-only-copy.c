@@ -1290,7 +1290,7 @@ test_zero_init_compressed_transition(enum agx_chip chip)
 
    init_cmd(cmd, pool, dev);
    reset_counters();
-   uint8_t dst_kinds = 0;
+   uint16_t dst_kinds = 0;
    const bool needs_init = brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds);
    if (agx_chip_g17_m5(chip)) {
       /* M5 decodes zeroed compression metadata as zero directly. */
@@ -1324,7 +1324,7 @@ test_zero_init_compressed_transition(enum agx_chip chip)
        * *_sampled_shader_frag_*). */
       VkImageMemoryBarrier2 all = bar;
       all.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-      uint8_t all_src = 0, all_dst = 0;
+      uint16_t all_src = 0, all_dst = 0;
       brl_sync_image_barrier_kinds(&all, hk_sync_image_class(cmd), &all_src,
                                    &all_dst);
       bar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;

@@ -1921,14 +1921,14 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
 
 bool
 brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
-                         const VkDependencyInfo *info, uint8_t ax03_src,
-                         uint8_t *dst_kinds)
+                         const VkDependencyInfo *info, uint16_t ax03_src,
+                         uint16_t *dst_kinds)
 {
    /* A valid dependency inside a render pass instance keeps every layout. */
    if (cmd->sync.in_pass)
       return false;
 
-   uint8_t src_kinds = 0;
+   uint16_t src_kinds = 0;
    bool any = false, ax03 = false;
    *dst_kinds = 0;
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
@@ -1969,7 +1969,7 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
 
 void
 brl_discard_init_record(struct hk_cmd_buffer *cmd,
-                        const VkDependencyInfo *info, uint8_t dst_kinds)
+                        const VkDependencyInfo *info, uint16_t dst_kinds)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
@@ -2152,7 +2152,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * flush and batches up to HK_G18_BATCH_LAUNCHES). Sealed streams,
        * fullcdmbarrier, host-access barriers, and open graphics batches still
        * end the compute stream. */
-      uint8_t src_kinds, dst_kinds;
+      uint16_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                                &src_kinds, &dst_kinds);
       if (cmd->current_cs.cs && cmd->current_cs.cs->pending_indirect.size)
@@ -2169,7 +2169,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * classes so queue->sync.stage_overlap can keep fragment-only
        * dependencies out of the tiling prefix. Other non-native chips keep
        * the conservative HK_SYNC_ALL barrier. */
-      uint8_t init_dst;
+      uint16_t init_dst;
       const bool init =
          brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
       if (agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -2208,7 +2208,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * a boundary only when the destination scope can name it.
     */
    if (cmd->sync.in_pass) {
-      uint8_t src_kinds, dst_kinds;
+      uint16_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                             &src_kinds, &dst_kinds);
       bool used_local_read = false;
@@ -2236,11 +2236,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* Metadata initialization of discarded compressed storage images and
     * ZERO_INITIALIZED_EXT compressed images: its first scope is taken before
     * this dependency is recorded. */
-   uint8_t init_dst;
+   uint16_t init_dst;
    const bool init =
       brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
 
-   uint8_t src_kinds, dst_kinds;
+   uint16_t src_kinds, dst_kinds;
    hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                             &src_kinds, &dst_kinds);
 

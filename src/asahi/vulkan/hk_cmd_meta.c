@@ -10606,7 +10606,7 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
 
-   const uint8_t src_kinds = hk_sync_kinds_src(stage);
+   const uint16_t src_kinds = hk_sync_kinds_src(stage);
    uint64_t addr = hk_buffer_address_rw(buffer, dstOffset);
    if (cmd->state.deferred_clear_count) {
       if (src_kinds & (HK_SYNC_GFX | HK_SYNC_XFER))
