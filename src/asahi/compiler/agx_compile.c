@@ -20712,6 +20712,11 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       agx_hoist_loads(ctx);
       agx_validate(ctx, "agx_hoist_loads");
    }
+   if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble) {
+      if (agx_order_sample_consumers(ctx))
+         agx_validate(ctx, "agx_order_sample_consumers");
+   }
 
    AGX_PASS(ctx, agx3_order_fragment_device_loads);
    AGX_PASS(ctx, agx3_hoist_pixel_independent);

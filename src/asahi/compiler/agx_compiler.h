@@ -1478,6 +1478,7 @@ void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 #define AGX_HOIST_WINDOW 64
 bool agx_hoist_loads(agx_context *ctx);
+bool agx_order_sample_consumers(agx_context *ctx);
 
 /* A refused compile does not report its hoist distance. Only a successful
  * compile with no loads moved proves the unhoisted schedule is redundant.
