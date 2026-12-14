@@ -679,8 +679,8 @@ typedef struct agx_block {
     */
    bool loop_header;
 
-   /* True when live-width load scheduling explicitly bounded in-flight loads
-    * in this block, so agx_hoist_loads() should preserve that order. */
+   /* Set by agx_ilp_schedule() when a block was scheduled with an explicit
+    * live-width or pressure/sample budget so agx_hoist_loads() preserves it. */
    bool no_hoist_loads;
 
    /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
@@ -842,6 +842,12 @@ typedef struct {
    unsigned m5_load_width_budget;
    unsigned m5_load_width_target;
 
+
+   /* Opt-in strict RA-capped bounded texture sample schedule ceiling (in
+    * register halves, e.g. current occupancy tier ceiling minus 4, <= 132)
+    * for confirmed dense, spill-free, non-loop M5 compute sample blocks
+    * (0 disables the trial). */
+   unsigned m5_dense_sample_cap;
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
     * backstop for memory values that other paths create; when set, register
@@ -1552,6 +1558,17 @@ bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+struct agx_sample_overlap_stats {
+   uint32_t nonloop_overlaps;
+   uint32_t nonloop_issue_dist;
+   uint32_t loop_overlaps;
+   uint32_t nonloop_mem_overlaps;
+   bool has_nonloop_multi_sample;
+};
+void agx_measure_sample_overlaps(const agx_context *ctx,
+                                 struct agx_sample_overlap_stats *out);
+bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);

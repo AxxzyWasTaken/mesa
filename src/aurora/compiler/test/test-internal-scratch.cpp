@@ -176,3 +176,54 @@ TEST(M5Scratch, DynamicHalfLoad)
       check_dynamic_half_load(chip);
    glsl_type_singleton_decref();
 }
+
+static void
+check_scalar_byte_scratch(agx_chip chip, bool dynamic_offset)
+{
+   SCOPED_TRACE(chip);
+   SCOPED_TRACE(dynamic_offset);
+   for (bool cprog : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "scalar byte scratch");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->scratch_size = 16;
+      nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off = dynamic_offset ? nir_iand_imm(&b, x, 15)
+                                    : nir_imm_int(&b, 3);
+      nir_def *val = nir_u2u8(&b, nir_iadd_imm(&b, x, 0x2a));
+      nir_store_scratch(&b, val, off, .align_mul = 1);
+      nir_def *read = nir_load_scratch(&b, 1, 8, off, .align_mul = 1);
+      nir_def *addr = nir_iadd(&b, agx_test_load_preamble(&b, 1, 64, 0),
+                               nir_u2u64(&b, nir_ishl_imm(&b, x, 2)));
+      nir_store_global(&b, nir_u2u32(&b, read), addr, .align_mul = 4);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      key.no_preamble = !cprog;
+      key.agx3_native_cprog = cprog;
+      key.reserved_preamble = 4;
+      agx_preprocess_nir_m5_chip(b.shader, key.dev.chip);
+      agx_shader_part part = {};
+      const bool compiled =
+         agx_compile_shader_nir_capture_ex(b.shader, &key, &part, nullptr, nullptr);
+      EXPECT_TRUE(compiled)
+         << "cprog=" << cprog << " dynamic=" << dynamic_offset << " "
+         << agx_last_compile_refusal();
+      if (compiled)
+         EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(M5Scratch, ScalarByteLoadStore)
+{
+   glsl_type_singleton_init_or_ref();
+   for (auto chip :
+        {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G}) {
+      check_scalar_byte_scratch(chip, false);
+      check_scalar_byte_scratch(chip, true);
+   }
+   glsl_type_singleton_decref();
+}

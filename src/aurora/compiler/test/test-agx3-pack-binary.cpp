@@ -10273,7 +10273,7 @@ TEST_F(AGX3PackBinary, FirefoxFloatIfMinifloatsMaterializeToGroundedRegisters)
                      false, NULL);
          agx_stop(b);
 
-         EXPECT_TRUE(agx_lower_agx3_cf_constants(b->shader));
+         const bool lowered = agx_lower_agx3_cf_constants(b->shader);
 
          uint32_t expected;
          memcpy(&expected, &constant, sizeof(expected));
@@ -10284,12 +10284,25 @@ TEST_F(AGX3PackBinary, FirefoxFloatIfMinifloatsMaterializeToGroundedRegisters)
             if (I->op == AGX_OPCODE_IF_FCMP) {
                ++compares;
                EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
-               EXPECT_EQ(I->src[1].type, AGX_INDEX_NORMAL);
                EXPECT_EQ(I->src[0].size, AGX_SIZE_32);
-               EXPECT_EQ(I->src[1].size, AGX_SIZE_32);
+               if (enc == AGX_ISA_ENCODING_AGX3B) {
+                  EXPECT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
+                  EXPECT_EQ(I->src[1].value, agx_minifloat_encode(constant));
+                  EXPECT_FALSE(I->src[1].abs);
+                  EXPECT_FALSE(I->src[1].neg);
+               } else {
+                  EXPECT_EQ(I->src[1].type, AGX_INDEX_NORMAL);
+                  EXPECT_EQ(I->src[1].size, AGX_SIZE_32);
+               }
             }
          }
-         EXPECT_EQ(matching_constant, 1u);
+         if (enc == AGX_ISA_ENCODING_AGX3B) {
+            EXPECT_FALSE(lowered);
+            EXPECT_EQ(matching_constant, 0u);
+         } else {
+            EXPECT_TRUE(lowered);
+            EXPECT_EQ(matching_constant, 1u);
+         }
          EXPECT_EQ(compares, 1u);
 
          agx_ra(b->shader);
@@ -10297,6 +10310,38 @@ TEST_F(AGX3PackBinary, FirefoxFloatIfMinifloatsMaterializeToGroundedRegisters)
          agx_opt_register_cache(b->shader);
          EXPECT_FALSE(pack(b).empty());
       }
+   }
+
+   /* Verify AGX3B folds abs/neg modifiers on non-zero minifloat comparands
+    * directly into the 8-bit minifloat immediate without emitting mov_imm. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem_ctx, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index source = agx_mov_imm(b, 32, 0x40000000);
+      agx_index neg_imm = agx_neg(agx_immediate_f(1.5f));
+      agx_if_fcmp(b, source, neg_imm, 1, AGX_FCOND_LT, false, NULL);
+      agx_stop(b);
+
+      EXPECT_TRUE(agx_lower_agx3_cf_constants(b->shader));
+      unsigned compares = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_IF_FCMP) {
+            ++compares;
+            EXPECT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
+            EXPECT_EQ(I->src[1].value, agx_minifloat_encode(-1.5f));
+            EXPECT_FALSE(I->src[1].abs);
+            EXPECT_FALSE(I->src[1].neg);
+         }
+      }
+      EXPECT_EQ(compares, 1u);
+
+      agx_ra(b->shader);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      EXPECT_FALSE(pack(b).empty());
    }
 }
 
