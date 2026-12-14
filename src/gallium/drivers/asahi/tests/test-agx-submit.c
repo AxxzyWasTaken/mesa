@@ -3219,20 +3219,28 @@ main(int argc, char **argv)
          run_batch(pctx, true, true, false, false, 2);
       pctx->destroy(pctx);
    }
-   /* Exercise grouping on a single kernel queue, then restore the device's
-    * real capabilities for the sibling-anchor and ordered-barrier cases. */
-   uint64_t saved_features = dev->params.features;
-   dev->params.features &= ~(DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
-                             DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL);
-   /* The disjoint-CDM fixture inspects command priors with fragment deferral
-    * off. The following fixtures cover both feature states of that flag. */
-   dev->params.features &= ~(DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
-                             DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS);
+   const uint64_t saved_features = dev->params.features;
+   const uint64_t single_queue =
+      saved_features & ~(DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES |
+                         DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL |
+                         DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+                         DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS);
+
+   /* Stage prefixes take precedence over fragment barriers even when
+    * fragment deferral is off. Exercise the base command and fragment
+    * fallback separately from the formats in run_stage_prefix_checks().
+    */
+   const uint64_t stage_features = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
+                                   DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+                                   DRM_ASAHI_FEATURE_COMPUTE_STAGE_BARRIERS;
+   dev->params.features = single_queue & ~stage_features;
    test_disjoint_cdm_barriers(screen);
    run_coalesced_tests(screen);
+   dev->params.features = single_queue;
    run_clear_absorption_checks(screen);
-   dev->params.features = saved_features;
+   dev->params.features = saved_features & ~stage_features;
    run_fragment_barrier_checks(screen);
+   dev->params.features = saved_features;
    run_refusal_checks(screen);
    run_sibling_checks(screen);
    if (agx_chip_native_agx3(dev->chip)) {

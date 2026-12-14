@@ -62,6 +62,15 @@ struct hk_buffer {
     * HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
    bool sparse_alias_tracked;
    struct hk_sparse_va_table sparse_va_table;
+
+   /* Live non-sparse buffer VA interval tracking on va_bind_mem->buffer_va_binds
+    * for exact ALIAS_BIT image att_bloom (hk_sync.c). List linkage and
+    * va_bind_mem are protected by hk_device::image_va_binds_lock. */
+   struct list_head va_bind_link;
+   uint64_t va_bind_lo;
+   uint64_t va_bind_hi;
+   struct hk_device_memory *va_bind_mem;
+   bool va_bind_tracked;
 };
 
 static inline bool
@@ -79,6 +88,17 @@ hk_buffer_may_alias_qcopy_dst(const struct hk_buffer *buf)
           (buf->raw_addr_wrapper ||
            (buf->qcopy_dst_mem != NULL &&
             p_atomic_read(&buf->qcopy_dst_mem->has_qcopy_dst_binding)));
+}
+
+/* Sparse/capture-replay buffers (buf->va != NULL) may be bound via
+ * vkQueueBindSparse after command-buffer recording, and raw-address wrappers
+ * (VK_KHR_device_address_commands) can reference any device memory backing an
+ * image. Widen transfer xfer_img_bloom to UINT64_MAX so in-CB CDM->VDM image
+ * barriers are never dropped at record time. */
+static inline uint64_t
+hk_buffer_xfer_img_bloom(const struct hk_buffer *buf)
+{
+   return (buf && (buf->va != NULL || buf->raw_addr_wrapper)) ? UINT64_MAX : 0;
 }
 
 static inline uint64_t

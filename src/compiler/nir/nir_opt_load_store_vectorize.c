@@ -1494,7 +1494,9 @@ is_strided_vector(const struct glsl_type *type)
 static bool
 can_vectorize(struct vectorize_ctx *ctx, struct entry *first, struct entry *second)
 {
-   if ((first->access | second->access) & ACCESS_KEEP_SCALAR)
+   if ((first->access | second->access) &
+       (ACCESS_KEEP_SCALAR | ACCESS_ROBUST_PER_ELEMENT |
+        ACCESS_ROBUST_PER_COMPONENT))
       return false;
 
    if (!(get_variable_mode(first) & ctx->options->modes) ||

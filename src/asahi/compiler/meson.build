@@ -43,6 +43,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_loop_accumulators.c',
   'agx_nir_opt_guard_alu.c',
   'agx_nir_opt_merge_nested_early_exits.c',
+  'agx_nir_opt_tail_merge_if.c',
   'agx_nir_opt_narrow_subword_loads.c',
   'agx_nir_opt_guard_chains.c',
   'agx_nir_opt_pack_byte_lut_select.c',
@@ -1009,6 +1010,7 @@ if with_tests
          'test/test-ftz-subgroup-minmax.cpp',
          'test/test-lower-atomics.cpp',
          'test/test-bfdot.cpp',
+         'test/test-mixed-fdot.cpp',
          'test/test-m5-half-widen-once.cpp',
          'test/test-shrink-memory-loads.cpp',
          'test/test-m5-byte-to-float.cpp',
@@ -1404,6 +1406,19 @@ if with_tests
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_opt_tail_merge_if',
+    executable(
+      'agx_nir_opt_tail_merge_if_test',
+      files('test/test-opt-tail-merge-if.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_vtn, idep_mesautil],
       link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],

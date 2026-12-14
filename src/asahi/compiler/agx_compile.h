@@ -388,7 +388,9 @@ struct agx_shader_info {
    uint32_t ra_spill_bytes;
    uint32_t device_loads;
    uint32_t shared_loads;
+   uint32_t pure_load_stream_overlaps;
    bool sampled_cap_dense;
+   bool has_pure_load_block;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed

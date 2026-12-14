@@ -173,6 +173,28 @@ agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
    if (p_atomic_read(&fence->signaled))
       return true;
 
+   /* When about to block in the kernel waiting for an older fence while the
+    * threaded_context driver thread is idle with buffered draws, kick that
+    * batch asynchronously before sleeping so the driver thread can encode
+    * and submit the next frame's work in parallel with the wait instead of
+    * leaving the GPU idle after the waited fence completes. */
+   if (timeout != 0 && threaded_context_has_idle_pending_batch(ctx)) {
+      ret = agx_syncobj_wait_eintr(dev->fd, &fence->syncobj, 1, 0,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      if (ret == 0) {
+         p_atomic_set(&fence->signaled, true);
+         return true;
+      }
+
+      const int err = agx_drm_error(ret);
+      if (err != ETIME) {
+         agx_msg("fence wait failed: %s\n", strerror(err));
+         return false;
+      }
+
+      threaded_context_flush_if_idle(ctx);
+   }
+
    uint64_t drm_timeout =
       (uint64_t)abs_timeout == OS_TIMEOUT_INFINITE ? INT64_MAX : abs_timeout;
 

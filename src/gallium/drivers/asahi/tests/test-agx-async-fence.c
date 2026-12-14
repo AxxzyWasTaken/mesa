@@ -45,6 +45,7 @@ static int info_status, info_errno;
 static unsigned exports, infos, resets, wait_calls, sync_merges;
 static unsigned wait_eintr_remaining;
 static bool wait_errno_etime;
+static void (*wait_blocking_hook)(void);
 static enum pipe_reset_status last_reset;
 static int sync_file = -1;
 
@@ -141,6 +142,8 @@ drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout,
    }
    if (polls_pending && !timeout)
       return -ETIME;
+   if (timeout != 0 && wait_blocking_hook)
+      wait_blocking_hook();
    static int (*next)(int, uint32_t *, unsigned, int64_t, unsigned, uint32_t *);
    if (!next)
       next = dlsym(RTLD_NEXT, "drmSyncobjWait");
@@ -520,6 +523,77 @@ check_fence_populate_null_ctx(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+static struct threaded_context *hook_tc;
+static unsigned hook_seen_blocking_calls;
+static bool hook_saw_empty_next_batch;
+
+static void
+on_blocking_fence_wait(void)
+{
+   hook_seen_blocking_calls++;
+   hook_saw_empty_next_batch =
+      hook_tc && hook_tc->batch_slots[hook_tc->next].num_total_slots == 0;
+}
+
+static void
+check_fence_finish_flushes_idle_tc(struct pipe_screen *screen)
+{
+   /* Non-TC context with non-NULL priv must never be treated as TC. */
+   struct pipe_context *raw =
+      screen->context_create(screen, (void *)(uintptr_t)0x1234, 0);
+   CHECK(raw);
+   CHECK(!threaded_context_has_idle_pending_batch(raw));
+   threaded_context_flush_if_idle(raw);
+   raw->destroy(raw);
+
+   struct pipe_context *pctx =
+      screen->context_create(screen, NULL, PIPE_CONTEXT_PREFER_THREADED);
+   CHECK(pctx);
+   struct threaded_context *tc = threaded_context(pctx);
+   CHECK(!threaded_context_has_idle_pending_batch(pctx));
+
+   struct pipe_fence_handle *f = NULL;
+   pctx->flush(pctx, &f, 0);
+   CHECK(f);
+   CHECK(util_queue_fence_is_signalled(&tc->batch_slots[tc->last].fence));
+
+   /* Buffer a call on the frontend without flushing the TC batch. */
+   pctx->set_sample_mask(pctx, 0xf);
+   CHECK(tc->batch_slots[tc->next].num_total_slots > 0);
+   CHECK(threaded_context_has_idle_pending_batch(pctx));
+
+   /* Non-blocking timeout=0 poll must not kick the pending TC batch. */
+   wait_errno_etime = true;
+   CHECK(!agx_fence_finish(screen, pctx, f, 0));
+   wait_errno_etime = false;
+   CHECK(tc->batch_slots[tc->next].num_total_slots > 0);
+
+   /* Already-signaled fence must return early without kicking the TC batch. */
+   polls_pending = false;
+   CHECK(agx_fence_finish(screen, pctx, f, OS_TIMEOUT_INFINITE));
+   CHECK(tc->batch_slots[tc->next].num_total_slots > 0);
+
+   /* Blocking wait on an unsignaled fence must kick the idle TC batch before
+    * entering the blocking kernel wait. */
+   p_atomic_set(&f->signaled, false);
+   polls_pending = true;
+   hook_tc = tc;
+   hook_seen_blocking_calls = 0;
+   hook_saw_empty_next_batch = false;
+   wait_blocking_hook = on_blocking_fence_wait;
+
+   CHECK(agx_fence_finish(screen, pctx, f, OS_TIMEOUT_INFINITE));
+   wait_blocking_hook = NULL;
+   hook_tc = NULL;
+   polls_pending = false;
+
+   CHECK(hook_seen_blocking_calls == 1);
+   CHECK(hook_saw_empty_next_batch);
+
+   screen->fence_reference(screen, &f, NULL);
+   pctx->destroy(pctx);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -620,6 +694,7 @@ main(int argc, char **argv)
    check_fence_server_sync_value(screen);
    check_fence_server_sync_export_reset(screen);
    check_fence_populate_null_ctx(screen);
+   check_fence_finish_flushes_idle_tc(screen);
 
    screen->destroy(screen);
    driDestroyOptionInfo(&info);

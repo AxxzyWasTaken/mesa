@@ -230,6 +230,14 @@ struct hk_shader_info {
     * dep_ta (hk_sync.h). */
    bool reads_external_memory;
 
+   /* The shader may read a uniform buffer (VK_ACCESS_2_UNIFORM_READ_BIT),
+    * including preamble-promoted UBO loads and inline uniform blocks. False
+    * only when positively proven before hk_lower_nir_ex() that the shader
+    * reads no UBO (push constants, VBOs, and sysvals do not require
+    * UNIFORM_READ_BIT). Used on G17P and M5 to gate HK_SYNC_GFX_VTX_UBO on
+    * dep_ta (hk_sync.h). */
+   bool reads_ubo;
+
    /* The shader samples, loads, stores or queries texel contents of an image
     * (any non-buffer texture instruction or image access, bindless included).
     * On G17P a render whose pre-rasterization shaders read no image does not
@@ -642,6 +650,44 @@ struct hk_compute_opt_variant {
    struct hk_shader shader;
 };
 
+/* Heap-owned (never pAllocator-owned) indirection held by recorded command
+ * buffer lazy-twin patch sites so a shader destroyed while an unsubmitted CB
+ * is still alive never causes a use-after-free. */
+struct hk_lazy_twin_ref {
+   simple_mtx_t lock;
+   struct hk_api_shader *shader;
+   uint32_t refcnt;
+};
+
+static inline struct hk_lazy_twin_ref *
+hk_lazy_twin_ref_create(struct hk_api_shader *shader)
+{
+   struct hk_lazy_twin_ref *ref = malloc(sizeof(*ref));
+   if (!ref)
+      return NULL;
+   simple_mtx_init(&ref->lock, mtx_plain);
+   ref->shader = shader;
+   p_atomic_set(&ref->refcnt, 1);
+   return ref;
+}
+
+static inline struct hk_lazy_twin_ref *
+hk_lazy_twin_ref_ref(struct hk_lazy_twin_ref *ref)
+{
+   if (ref)
+      p_atomic_inc(&ref->refcnt);
+   return ref;
+}
+
+static inline void
+hk_lazy_twin_ref_unref(struct hk_lazy_twin_ref *ref)
+{
+   if (ref && p_atomic_dec_zero(&ref->refcnt)) {
+      simple_mtx_destroy(&ref->lock);
+      free(ref);
+   }
+}
+
 struct hk_api_shader {
    struct vk_shader vk;
 
@@ -710,6 +756,14 @@ struct hk_api_shader {
    /* Equivalent to min_lod_emulated_mask != 0: compiled with scoped image-view
     * minLod emulation for at least one class. */
    bool min_lod_emulating;
+
+   /* True when lazy border/minLod deferral stayed active despite a layout
+    * permitting late sampled-descriptor updates (UPDATE_AFTER_BIND,
+    * UPDATE_UNUSED_WHILE_PENDING, or non-push descriptor buffers). Draws and
+    * dispatches record CB patch sites patched before submission if emulation
+    * activates later. */
+   bool late_desc_lazy_twin;
+   struct hk_lazy_twin_ref *lazy_twin_ref;
 
    /* In-memory only: set on a freshly compiled emulation twin produced during
     * pipeline-cache deserialization so hk_CreateGraphicsPipelines() prelinks
@@ -812,6 +866,19 @@ hk_api_shader_needs_min_lod_twin_for_mask(const struct hk_api_shader *obj,
 struct hk_api_shader *hk_min_lod_twin(struct hk_device *dev,
                                       struct hk_api_shader *obj);
 
+/* Whether late-descriptor layouts may still compile lazy border/minLod twins
+ * and patch already-recorded command buffers on activation. */
+bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
+                                     mesa_shader_stage stage,
+                                     uint32_t next_stage_mask);
+
+/* Resolve the currently required border / minLod / sparse-BDA twin for `obj`
+ * (or the full border + all-candidate-minLod twin when `force_full` is true).
+ * Returns `obj` if no promotion is needed, or NULL on OOM. */
+struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
+                                                struct hk_api_shader *obj,
+                                                bool force_full);
+
 /* The sparse-buffer-guarded twin of an M5 shader with a sparse_bda source,
  * built on first use once a sparse-residency buffer exists. Thread-safe; NULL
  * if it cannot be built. */
@@ -845,6 +912,7 @@ bool hk_fs_sample_variant_ready(const struct hk_api_shader *obj, unsigned idx);
 void hk_shader_binary_cache_finish(struct hk_device *dev);
 bool hk_shader_ensure_link_ht_locked(struct hk_shader *shader);
 bool hk_shader_reads_external_memory(nir_shader *nir);
+bool hk_shader_reads_ubo(nir_shader *nir);
 
 static inline unsigned
 hk_api_num_variants(const struct hk_api_shader *obj)

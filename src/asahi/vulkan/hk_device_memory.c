@@ -12,6 +12,7 @@
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
+#include "hk_sync.h"
 
 #include "asahi/lib/agx_bo.h"
 #include "util/simple_mtx.h"
@@ -749,6 +750,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       close(fd_info->fd);
    }
 
+   list_inithead(&mem->image_va_binds);
+   list_inithead(&mem->buffer_va_binds);
    if (dedicated_info)
       mem->dedicated_buffer = dedicated_info->buffer;
 
@@ -847,6 +850,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (mem->sparse_direct_bind_counted ||
        p_atomic_read(&dev->sparse_alias.bo_entries_live))
       hk_sparse_alias_memory_free(dev, mem);
+   hk_sync_note_memory_free(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 

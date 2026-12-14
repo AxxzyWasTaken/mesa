@@ -679,6 +679,10 @@ typedef struct agx_block {
     */
    bool loop_header;
 
+   /* True when live-width load scheduling explicitly bounded in-flight loads
+    * in this block, so agx_hoist_loads() should preserve that order. */
+   bool no_hoist_loads;
+
    /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
     * names the first CNDEND after a loop backedge, before any enclosing-scope
     * CNDENDs that happen to share the block. */
@@ -822,8 +826,21 @@ typedef struct {
    /* Run agx_hoist_loads on this M5 vertex, fragment, or compute program with
     * this instruction-window cap (0 disables M5 load hoisting). */
    unsigned m5_hoist_window;
+   /* Optional per-block RA register-demand cap (in half-registers) for
+    * agx_hoist_loads(). 0 disables capping; AGX_HOIST_RA_CAP_TIER preserves
+    * the pre-hoist occupancy tier and hardware register budget;
+    * AGX_HOIST_RA_CAP_TIER_SAFE reserves 4 halves of RA headroom below it. */
+#define AGX_HOIST_RA_CAP_TIER      (~0u)
+#define AGX_HOIST_RA_CAP_TIER_SAFE (~1u)
+   unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
+
+   /* Opt-in live-width load scheduling budget in register halves (e.g. 16, 24,
+    * or 32) for pure, non-coherent load blocks (0 disables live-width trials),
+    * paired with the target occupancy register cap when seeking the next tier. */
+   unsigned m5_load_width_budget;
+   unsigned m5_load_width_target;
 
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -1535,6 +1552,7 @@ bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
