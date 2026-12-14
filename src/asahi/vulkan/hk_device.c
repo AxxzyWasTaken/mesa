@@ -1259,6 +1259,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->host_qcopy_enabled &&
       (debug_get_bool_option("HK_HOST_QCOPY_STATS", false) ||
        (dev->dev.debug & AGX_DBG_PERF) != 0);
+   dev->lead_ts_detach_enabled =
+      debug_get_bool_option("HK_LEAD_TS_DETACH", true);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);

@@ -3425,6 +3425,75 @@ test_tier2_alias_opt_att_render_pack(void)
                                    NULL) != NULL);
 }
 
+static void
+test_render_pack_drop_lead_ts(void)
+{
+   struct hk_cmd_buffer *c0 = split(40);
+   struct hk_cmd_buffer *c1 = split(40);
+   struct hk_cs *v0 = first_cs(c0);
+   struct hk_cs *v1 = first_cs(c1);
+
+   const struct agx_timestamp_req q0 = {
+      .handle = 11,
+      .addr = UINT64_C(0x40000),
+      .offset_B = 8,
+   };
+   const uint16_t lead_mask =
+      HK_SYNC_ALL | HK_SYNC_STAMP | HK_SYNC_QRESET;
+   v0->timestamp.vtx_end = q0;
+   v0->sync.dep[HK_SYNC_VDM].prior = lead_mask;
+   v0->sync.dep[HK_SYNC_CDM].prior = lead_mask;
+   v0->sync.dep_ta[HK_SYNC_VDM].prior = lead_mask;
+   v0->sync.dep_ta[HK_SYNC_CDM].prior = lead_mask;
+   v0->sync.lead_ts_defer = true;
+   v0->sync.lead_ts_prior[HK_SYNC_VDM] = lead_mask;
+   v0->sync.lead_ts_prior[HK_SYNC_CDM] = lead_mask;
+   v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_VDM] = 0;
+   v0->sync.lead_ts_saved_dep_ta_prior[HK_SYNC_CDM] = 0;
+
+   struct hk_render_pack_run_state run;
+   hk_render_pack_run_start(&run, c0, v0);
+   T("deferred lead_ts LOAD head remains eligible for cross-CB render packing",
+     !hk_render_pack_member_refusal_for(c0, true) &&
+     !hk_render_pack_member_refusal(c1) &&
+     !hk_render_pack_boundary(&run, c0, c1, v1, v0));
+
+   /* drop_lead_ts=true clears vtx_end and restores clean dep_ta while keeping
+    * lead_mask on dep (fragment half). */
+   struct hk_cmd_buffer *members[] = {c0, c1};
+   struct hk_cmd_buffer pkt = {0};
+   struct hk_cs pcs = {0};
+   util_dynarray_init(&pkt.sync_pass_records, NULL);
+   util_dynarray_init(&pcs.render_resources, NULL);
+   hk_render_pack_init(&pkt, &pcs, members, 2);
+   uint16_t prec = 0;
+   T("hk_render_pack_add_ex(drop_lead_ts=true) strips vtx_end and restores dep_ta",
+     hk_render_pack_add_ex(&pkt, &pcs, c0, v0, true, false, &prec, true) &&
+     hk_render_pack_add_ex(&pkt, &pcs, c1, v1, false, true, &prec, false) &&
+     !pcs.timestamp.vtx_end.handle &&
+     pcs.sync.dep_ta[HK_SYNC_VDM].prior == 0 &&
+     pcs.sync.dep_ta[HK_SYNC_CDM].prior == 0 &&
+     (pcs.sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
+
+   /* drop_lead_ts=false preserves legacy vtx_end and dep_ta folding. */
+   struct hk_cmd_buffer pkt_keep = {0};
+   struct hk_cs pcs_keep = {0};
+   util_dynarray_init(&pkt_keep.sync_pass_records, NULL);
+   util_dynarray_init(&pcs_keep.render_resources, NULL);
+   hk_render_pack_init(&pkt_keep, &pcs_keep, members, 2);
+   prec = 0;
+   T("hk_render_pack_add_ex(drop_lead_ts=false) keeps vtx_end and folded dep_ta",
+     hk_render_pack_add_ex(&pkt_keep, &pcs_keep, c0, v0, true, false, &prec, false) &&
+     hk_render_pack_add_ex(&pkt_keep, &pcs_keep, c1, v1, false, true, &prec, false) &&
+     pcs_keep.timestamp.vtx_end.handle == q0.handle &&
+     (pcs_keep.sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
+
+   util_dynarray_fini(&pkt.sync_pass_records);
+   util_dynarray_fini(&pcs.render_resources);
+   util_dynarray_fini(&pkt_keep.sync_pass_records);
+   util_dynarray_fini(&pcs_keep.render_resources);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3487,6 +3556,7 @@ main(int argc, char **argv)
       test_slice_record_allocation_failure();
       test_multi_stream_edges(false);
       test_multi_stream_edges(true);
+      test_render_pack_drop_lead_ts();
    }
 
    ralloc_free(test_context);

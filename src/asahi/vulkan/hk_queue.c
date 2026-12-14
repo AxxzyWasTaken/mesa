@@ -4813,7 +4813,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       !stripped_qcopy &&
       queue->sync.exact_prior && !queue->sync.serialize && !dev->dev.is_virtio &&
       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL) &&
-      recorded_sq_count[HK_SYNC_CDM] >= 2 &&
+      recorded_sq_count[HK_SYNC_CDM] >= (dev->lead_ts_detach_enabled ? 1u : 2u) &&
+      resolved_count >= 2 &&
       command_count <= max_commands_per_submit(dev) &&
       resolved_count <= 128;
    const bool need_resolved =
@@ -5203,6 +5204,11 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool tail_raised = false;
    if (may_refuse)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
+   struct hk_sync_cdm_pre_state absorb_pre_cdm;
+   const bool capture_absorb_pre_cdm =
+      resolve && can_absorb_bare_cdm && dev->lead_ts_detach_enabled;
+   if (capture_absorb_pre_cdm)
+      hk_sync_capture_cdm_pre_state(&queue->sync, &absorb_pre_cdm);
    memcpy(queue->sync.wait_floor, wait_floor, sizeof(wait_floor));
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
@@ -5222,10 +5228,12 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
          &tail_raised);
    }
    if (sync_ok && resolve && can_absorb_bare_cdm) {
-      absorbed_cdm = hk_sync_absorb_bare_stamp_carriers(
+      absorbed_cdm = hk_sync_absorb_bare_stamp_carriers_ex(
          &queue->sync, cmds, submit->command_buffer_count, prepend_cdm, uts_cs,
          ts_carrier, prior_base, &sq_count[HK_SYNC_CDM],
-         queue->sync_resolved.data, resolved_count, absorbed_mask, absorbed_ts);
+         queue->sync_resolved.data, resolved_count, absorbed_mask, absorbed_ts,
+         dev->lead_ts_detach_enabled,
+         capture_absorb_pre_cdm ? &absorb_pre_cdm : NULL);
       if (absorbed_cdm) {
          emitted_command_count -= absorbed_cdm;
          if (unlikely(anatomy))
@@ -5723,6 +5731,14 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             if (ts_carrier && cs == uts_cs) {
                cmd.legacy.ts_vtx.start.handle = 0;
                cmd.legacy.ts_vtx.start.offset = 0;
+            }
+            if (absorbed_cdm && absorbed_ts[cur_stream_idx].handle) {
+               assert(!cmd.legacy.ts_frag.end.handle);
+               cmd.legacy.ts_frag.end.handle = absorbed_ts[cur_stream_idx].handle;
+               cmd.legacy.ts_frag.end.offset = absorbed_ts[cur_stream_idx].offset_B;
+               hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
+                                        absorbed_ts[cur_stream_idx].handle,
+                                        absorbed_ts[cur_stream_idx].offset_B);
             }
             hk_query_stamps_note_cs(dev, queue, queue->drm.timeline_value, cs);
 
@@ -11358,6 +11374,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
 struct hk_render_packet {
    struct hk_cmd_buffer cmd;
    struct hk_cs cs;
+   struct hk_cs lead_stamp_cs;
    struct hk_cs pre_cs[HK_RENDER_PACK_MAX_PRE];
    struct hk_cs post_cs[HK_HEAP_SLOTS];
    struct hk_cs stamp_cs[HK_RENDER_PACK_MAX_STAMPS];
@@ -11367,6 +11384,7 @@ struct hk_render_pack_run {
    unsigned first, count, real_count;
    unsigned overflow_stamps;
    bool ends_pass;
+   bool detach_lead_ts;
    bool first_multi;
    bool last_multi;
    /* First member already donated its head edge to the immediately preceding
@@ -11501,6 +11519,28 @@ hk_render_pack_note_boundary(struct hk_device *dev,
                          e->next_why);
 }
 
+static bool
+hk_render_pack_overflow_stamps_ok(const struct hk_device *dev)
+{
+   return agx_chip_native_or_m5(dev->dev.chip) &&
+          agx_chip_has_record(dev->dev.chip,
+                              AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+          !dev->dev.is_virtio &&
+          (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
+}
+
+static bool
+hk_render_pack_force_overflow_lead(const struct hk_device *dev,
+                                   const struct hk_queue *queue,
+                                   const struct hk_cs *cs,
+                                   bool overflow_stamps_ok)
+{
+   return dev->lead_ts_detach_enabled && overflow_stamps_ok &&
+          !queue->sync.serialize && queue->sync.exact_prior &&
+          cs->sync.lead_ts_defer &&
+          cs->stats.cmds >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
+}
+
 /* Packs runs of the submission's command buffers into render packets and
  * writes every command buffer's tail for this submission: a link to the next
  * member, or the terminate record a command buffer was recorded with. The
@@ -11601,16 +11641,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       struct hk_render_pack_run_state state;
       if (first)
          hk_render_pack_run_start(&state, cmds[i], first);
+      unsigned total_draws = first ? first->stats.cmds : 0;
       unsigned stamps = first ? hk_render_pack_stamp_slots(first) : 0;
       /* An overflow stamp rides on queue->ts_carrier_bo, a compute command
        * that holds only a barrier (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND).
        * Elsewhere the run stops at a member whose stamp has no slot. */
-      const bool overflow_stamps_ok =
-         agx_chip_native_or_m5(dev->dev.chip) &&
-         agx_chip_has_record(dev->dev.chip,
-                             AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
-         !dev->dev.is_virtio &&
-         (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
+      const bool overflow_stamps_ok = hk_render_pack_overflow_stamps_ok(dev);
       if (unlikely(dev->frame_anatomy))
          cmds[i]->render_pack.next_why = NULL;
       if (!first && i + 1 < n)
@@ -11691,10 +11727,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          unsigned next_stamps = stamps;
          if (!why && bs_stamps) {
             if (bs_stamps & 1u) {
+               const bool force_overflow_lead =
+                  hk_render_pack_force_overflow_lead(dev, queue, bs,
+                                                     overflow_stamps_ok);
                /* Vertex-end precedes fragment-end: only bind onto p->cs when
                 * neither vtx_end nor end has been claimed by an earlier
                 * member and no stamp has overflowed yet. */
-               if (!(next_stamps & 3u) && !run.overflow_stamps)
+               if (!force_overflow_lead && !(next_stamps & 3u) &&
+                   !run.overflow_stamps)
                   next_stamps |= 1u;
                else
                   extra_stamps++;
@@ -11756,6 +11796,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             }
          }
          resources += bs->render_resources.size;
+         total_draws += bs->stats.cmds;
          hk_render_pack_run_join(&state, cmds[prev], cmds[b], bs);
          stamps = next_stamps;
          run.overflow_stamps += extra_stamps;
@@ -11769,6 +11810,13 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       }
 
       if (run.real_count >= 2) {
+         run.detach_lead_ts =
+            dev->lead_ts_detach_enabled && overflow_stamps_ok &&
+            !queue->sync.serialize && queue->sync.exact_prior &&
+            !run.first_multi && first->sync.lead_ts_defer &&
+            first->timestamp.vtx_end.handle && !first->oq_stamp[1].handle &&
+            !first->timestamp.start.handle &&
+            total_draws >= HK_SYNC_LEAD_TS_DETACH_DRAWS;
          runs[run_count++] = run;
          if (run.last_multi) {
             i = run.first + run.count - 1;
@@ -11870,7 +11918,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    if (run_count) {
       bool need_ts_carrier = false;
       for (unsigned r = 0; r < run_count; ++r) {
-         if (runs[r].overflow_stamps) {
+         if (runs[r].overflow_stamps || runs[r].detach_lead_ts) {
             need_ts_carrier = true;
             break;
          }
@@ -11972,6 +12020,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       uint16_t carried_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {0};
       unsigned n_pre = 0, n_post = 0, n_stamps = 0;
       struct agx_timestamp_req overflow_reqs[HK_RENDER_PACK_MAX_STAMPS];
+      struct agx_timestamp_req lead_req = {0};
+      uint16_t lead_prior[HK_SYNC_NUM_SQ] = {0};
+      bool detached_lead = false;
       bool ok = true;
       for (unsigned m = 0; ok && m < run->count; ++m) {
          const struct hk_cmd_buffer *source = cmds[run->first + m];
@@ -12070,19 +12121,35 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          const struct agx_timestamp_req saved_vtx_end = p->cs.timestamp.vtx_end;
          const struct agx_timestamp_req saved_end = p->cs.timestamp.end;
          bool overflow_vtx = false, overflow_end = false;
-         if (item->timestamp.vtx_end.handle &&
-             (saved_vtx_end.handle || saved_end.handle || n_stamps)) {
-            assert(n_stamps < HK_RENDER_PACK_MAX_STAMPS);
-            overflow_reqs[n_stamps++] = item->timestamp.vtx_end;
-            overflow_vtx = true;
+         bool drop_lead_ts = false;
+         if (added == 0 && run->detach_lead_ts && item->timestamp.vtx_end.handle) {
+            lead_req = item->timestamp.vtx_end;
+            lead_prior[HK_SYNC_VDM] = item->sync.lead_ts_prior[HK_SYNC_VDM];
+            lead_prior[HK_SYNC_CDM] = item->sync.lead_ts_prior[HK_SYNC_CDM];
+            detached_lead = true;
+            drop_lead_ts = true;
+         } else if (item->timestamp.vtx_end.handle) {
+            const bool force_overflow_lead =
+               added > 0 && hk_render_pack_force_overflow_lead(
+                               dev, queue, item,
+                               hk_render_pack_overflow_stamps_ok(dev));
+            if (force_overflow_lead || saved_vtx_end.handle || detached_lead ||
+                saved_end.handle || n_stamps) {
+               assert(n_stamps < HK_RENDER_PACK_MAX_STAMPS);
+               overflow_reqs[n_stamps++] = item->timestamp.vtx_end;
+               overflow_vtx = true;
+               if (dev->lead_ts_detach_enabled && item->sync.lead_ts_defer)
+                  drop_lead_ts = true;
+            }
          }
          if (item->timestamp.end.handle && (saved_end.handle || n_stamps)) {
             assert(n_stamps < HK_RENDER_PACK_MAX_STAMPS);
             overflow_reqs[n_stamps++] = item->timestamp.end;
             overflow_end = true;
          }
-         ok = hk_render_pack_add(&p->cmd, &p->cs, source, item, added == 0,
-                                 added + 1 == run->real_count, &preceding);
+         ok = hk_render_pack_add_ex(&p->cmd, &p->cs, source, item, added == 0,
+                                    added + 1 == run->real_count, &preceding,
+                                    drop_lead_ts);
          if (overflow_vtx)
             p->cs.timestamp.vtx_end = saved_vtx_end;
          if (overflow_end)
@@ -12124,7 +12191,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       p->cs.uploaded_scissor = run->scissor->uploaded_scissor;
       p->cs.uploaded_zbias = run->zbias->uploaded_zbias;
       hk_render_pack_finish(&p->cmd, &p->cs);
-      if (n_pre || n_post || n_stamps) {
+      if (n_pre || n_post || n_stamps || run->detach_lead_ts) {
          list_inithead(&p->cmd.control_streams);
          uint32_t seq = 0;
          for (unsigned j = 0; j < n_pre; ++j) {
@@ -12134,6 +12201,31 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                p->cmd.sync.last[k][HK_SYNC_CDM] = &p->pre_cs[j];
             p->cmd.sync.last_any[HK_SYNC_CDM] = &p->pre_cs[j];
          }
+         if (run->detach_lead_ts) {
+            assert(queue->ts_carrier_bo);
+            assert(detached_lead && lead_req.handle);
+            const size_t carrier_len =
+               AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE;
+            void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
+            struct hk_cs *lcs = &p->lead_stamp_cs;
+            memset(lcs, 0, sizeof(*lcs));
+            lcs->type = HK_CS_CDM;
+            lcs->cmd = &p->cmd;
+            lcs->addr = queue->ts_carrier_bo->va->addr;
+            lcs->start = carrier_cpu;
+            lcs->current = (uint8_t *)carrier_cpu + carrier_len;
+            lcs->end = lcs->current;
+            lcs->timestamp.end = lead_req;
+            lcs->sync.seq = ++seq;
+            lcs->sync.kind = HK_SYNC_STAMP;
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+               lcs->sync.dep[sq].prior = lead_prior[sq];
+               lcs->sync.dep_ta[sq].prior = lead_prior[sq];
+            }
+            list_addtail(&lcs->node, &p->cmd.control_streams);
+            p->cmd.sync.last[util_logbase2(HK_SYNC_STAMP)][HK_SYNC_CDM] = lcs;
+            p->cmd.sync.last_any[HK_SYNC_CDM] = lcs;
+         }
          p->cs.sync.seq = ++seq;
          if (n_pre || n_post)
             p->cs.sync.heap_slot = 0;
@@ -12141,6 +12233,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             p->cs.sync.dep[HK_SYNC_CDM].cut = &p->pre_cs[n_pre - 1];
             p->cs.sync.dep_ta[HK_SYNC_CDM].cut = &p->pre_cs[n_pre - 1];
          }
+         if (run->detach_lead_ts)
+            p->cs.sync.dep[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
          list_addtail(&p->cs.node, &p->cmd.control_streams);
          for (unsigned j = 0; j < n_post; ++j) {
             p->post_cs[j].sync.seq = ++seq;
@@ -12175,11 +12269,24 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                if (j > 0) {
                   scs->sync.dep[HK_SYNC_CDM].cut = &p->stamp_cs[j - 1];
                   scs->sync.dep_ta[HK_SYNC_CDM].cut = &p->stamp_cs[j - 1];
+               } else if (run->detach_lead_ts) {
+                  scs->sync.dep[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
+                  scs->sync.dep_ta[HK_SYNC_CDM].cut = &p->lead_stamp_cs;
                }
                list_addtail(&scs->node, &p->cmd.control_streams);
                u_foreach_bit(k, scs->sync.kind)
                   p->cmd.sync.last[k][HK_SYNC_CDM] = scs;
                p->cmd.sync.last_any[HK_SYNC_CDM] = scs;
+            }
+         }
+         if (run->detach_lead_ts) {
+            for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+               if (p->cmd.sync.req[k][HK_SYNC_VDM].cut == &p->cs &&
+                   (!p->cmd.sync.req[k][HK_SYNC_CDM].cut ||
+                    p->cmd.sync.req[k][HK_SYNC_CDM].cut->sync.seq <
+                       p->lead_stamp_cs.sync.seq)) {
+                  p->cmd.sync.req[k][HK_SYNC_CDM].cut = &p->lead_stamp_cs;
+               }
             }
          }
       }
@@ -12255,6 +12362,111 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    *effective = *submit;
    effective->command_buffers = commands;
    effective->command_buffer_count = out;
+   return true;
+}
+
+void
+hk_queue_lead_ts_detach_free(struct hk_queue *queue)
+{
+   for (unsigned i = 0; i < queue->lead_ts_detach.wrappers_cap; ++i)
+      util_dynarray_fini(&queue->lead_ts_detach.wrappers[i].sync_pass_records);
+   free(queue->lead_ts_detach.wrappers);
+   queue->lead_ts_detach.wrappers = NULL;
+   queue->lead_ts_detach.wrappers_cap = 0;
+   util_dynarray_fini(&queue->lead_ts_detach.commands);
+   util_dynarray_fini(&queue->lead_ts_detach.cs_buf);
+}
+
+static bool
+hk_queue_lead_ts_detach_ensure_wrappers(struct hk_queue *queue, unsigned count)
+{
+   if (count <= queue->lead_ts_detach.wrappers_cap)
+      return true;
+
+   unsigned cap = MAX2(queue->lead_ts_detach.wrappers_cap * 2, 4);
+   cap = MAX2(cap, count);
+   struct hk_cmd_buffer *wrappers = calloc(cap, sizeof(*wrappers));
+   if (!wrappers)
+      return false;
+
+   for (unsigned i = 0; i < queue->lead_ts_detach.wrappers_cap; ++i)
+      util_dynarray_fini(&queue->lead_ts_detach.wrappers[i].sync_pass_records);
+   free(queue->lead_ts_detach.wrappers);
+   queue->lead_ts_detach.wrappers = wrappers;
+   queue->lead_ts_detach.wrappers_cap = cap;
+   return true;
+}
+
+bool
+hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
+                         const struct vk_queue_submit *submit,
+                         struct vk_queue_submit *effective)
+{
+   if (!dev || !queue || !submit || !effective || !submit->command_buffer_count ||
+       !dev->lead_ts_detach_enabled || submit->buffer_bind_count ||
+       submit->image_bind_count || submit->image_opaque_bind_count ||
+       queue->sync.serialize || !queue->sync.exact_prior || dev->dev.is_virtio ||
+       !agx_chip_native_or_m5(dev->dev.chip) ||
+       !agx_chip_has_record(dev->dev.chip,
+                            AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) ||
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
+      return false;
+
+   const unsigned n = submit->command_buffer_count;
+   struct hk_cmd_buffer *const *cmds =
+      (struct hk_cmd_buffer *const *)submit->command_buffers;
+
+   unsigned detach_count = 0;
+   unsigned total_cs = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      if (hk_sync_find_deferred_lead_ts(cmds[i], HK_SYNC_LEAD_TS_DETACH_DRAWS)) {
+         detach_count++;
+         total_cs += list_length(&cmds[i]->control_streams) + 1;
+      }
+   }
+   if (!detach_count)
+      return false;
+
+   if (hk_queue_ensure_ts_carrier(dev, queue) != VK_SUCCESS)
+      return false;
+
+   struct vk_command_buffer **commands = hk_queue_pack_scratch(
+      &queue->lead_ts_detach.commands, n, sizeof(*commands));
+   struct hk_cs *cs_buf = hk_queue_pack_scratch(&queue->lead_ts_detach.cs_buf,
+                                                total_cs, sizeof(*cs_buf));
+   if (!commands || !cs_buf ||
+       !hk_queue_lead_ts_detach_ensure_wrappers(queue, detach_count))
+      return false;
+
+   const size_t carrier_len =
+      AGX3_CDM_BARRIER_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE;
+   void *carrier_cpu = agx_bo_map(queue->ts_carrier_bo);
+   const uint64_t carrier_addr = queue->ts_carrier_bo->va->addr;
+
+   unsigned w_idx = 0;
+   unsigned cs_off = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      const struct hk_cs *target =
+         hk_sync_find_deferred_lead_ts(cmds[i], HK_SYNC_LEAD_TS_DETACH_DRAWS);
+      if (!target) {
+         commands[i] = submit->command_buffers[i];
+         continue;
+      }
+      struct hk_cmd_buffer *w = &queue->lead_ts_detach.wrappers[w_idx++];
+      unsigned built = 0;
+      if (!hk_sync_build_lead_ts_detached_cb(w, cs_buf + cs_off, cmds[i],
+                                             target, carrier_addr, carrier_cpu,
+                                             carrier_len, &built))
+         return false;
+      cs_off += built;
+      commands[i] = &w->vk;
+   }
+   assert(w_idx == detach_count);
+   assert(cs_off == total_cs);
+
+   *effective = *submit;
+   effective->command_buffers = commands;
+   effective->command_buffer_count = n;
    return true;
 }
 
@@ -12663,6 +12875,12 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    struct vk_queue_submit *original = submit;
    if (hk_render_pack_runs(dev, queue, submit, &rendered))
       submit = &rendered;
+
+   /* Detach deferred graphics-scoped leading timestamps on remaining unpacked
+    * heavy renders without mutating recorded command buffers. */
+   struct vk_queue_submit detached;
+   if (hk_lead_ts_detach_submit(dev, queue, submit, &detached))
+      submit = &detached;
 
    /* Fast-path single-CB and sparse-bind submits before taking the alias
     * patch rwlock or calling into submit packing (which carries stack buffers
@@ -13486,6 +13704,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->submit_payload);
    hk_queue_pack_free_packets(queue);
    hk_queue_rpack_free_packets(queue);
+   hk_queue_lead_ts_detach_free(queue);
    util_dynarray_fini(&queue->rpack.commands);
    util_dynarray_fini(&queue->rpack.runs);
    util_dynarray_fini(&queue->rpack.targets);
