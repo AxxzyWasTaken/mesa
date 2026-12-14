@@ -966,6 +966,7 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_batch_writes_storage(b, &res[0], 0);
    b->incoherent_writes = true;
    struct agx_batch *reader = agx_get_batch(ctx);
+   agx_batch_reads(reader, &res[0]);
    agx_batch_reads(reader, &res[1]);
    agx_memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
    CHECK(agx_batch_is_queued(b));
@@ -973,18 +974,30 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_batch_queue_or_submit(ctx, reader, NULL, &r);
    agx_flush_shader_readers(ctx);
    b = agx_get_compute_batch(ctx);
+   b->initialized = true;
+   agx_batch_writes_storage(b, &res[0], 0);
+   agx_batch_writes_storage(b, &res[1], 0);
    agx_batch_queue_or_submit(ctx, b, &c, NULL);
    hold_submitted = true;
    agx_submit_pending(ctx);
    CHECK(log->render_cdm_barriers[0] == 1 && log->ta_cdm[0] == none);
    CHECK(log->compute_vdm_barriers[1] == 1);
    CHECK(log->compute_cdm_barriers[1] == 1);
+   /* Disjoint unanchored render does not stall on tracked SHADER_BUFFER barrier. */
    b = agx_get_batch(ctx);
    ctx->batch = NULL;
    agx_batch_submit(ctx, b, NULL, &r);
-   CHECK(log[1].render_cdm_barriers[0] == 0 &&
-         log[1].render_vdm_barriers[0] == 0);
+   CHECK(log[1].render_cdm_barriers[0] == none &&
+         log[1].render_vdm_barriers[0] == none);
    CHECK(log[1].ta_cdm[0] == none && log[1].ta_vdm[0] == none);
+   /* Untracked MAPPED_BUFFER barrier still forces an unanchored render wait. */
+   agx_memory_barrier(pctx, PIPE_BARRIER_MAPPED_BUFFER);
+   b = agx_get_batch(ctx);
+   ctx->batch = NULL;
+   agx_batch_submit(ctx, b, NULL, &r);
+   CHECK(log[2].render_cdm_barriers[0] == 0 &&
+         log[2].render_vdm_barriers[0] == 0);
+   CHECK(log[2].ta_cdm[0] == none && log[2].ta_vdm[0] == none);
    hold_submitted = false;
    agx_sync_all(ctx, "unanchored barrier");
 
@@ -997,18 +1010,27 @@ run_unanchored_checks(struct pipe_screen *screen)
    CHECK(agx_batch_is_active(reader));
    agx_flush_shader_readers(ctx);
    CHECK(agx_batch_is_queued(reader));
+   /* Disjoint post-barrier image store does not stall on reader of res[1]. */
    b = agx_get_compute_batch(ctx);
    b->initialized = true;
    agx_batch_writes_storage(b, &res[0], 0);
    b->incoherent_writes = true;
    agx_batch_queue_or_submit(ctx, b, &c, NULL);
+   /* Conflicting post-barrier image store to res[1] still orders after reader. */
+   struct agx_batch *war = agx_get_compute_batch(ctx);
+   war->initialized = true;
+   agx_batch_writes_storage(war, &res[1], 0);
+   war->incoherent_writes = true;
+   agx_batch_queue_or_submit(ctx, war, &c, NULL);
    agx_submit_pending(ctx);
-   CHECK(log->computes == 2 && log->compute_cdm_barriers[1] == 1);
+   CHECK(log->computes == 3);
+   CHECK(log->compute_cdm_barriers[1] == none);
+   CHECK(log->compute_cdm_barriers[2] == 1);
    agx_sync_all(ctx, "deferred image barrier");
 
-   /* Disjoint batches recorded before a shader barrier must not serialize on
-    * each other when flushed after the barrier, while a post-barrier batch
-    * still orders after all of them. */
+   /* Disjoint batches recorded before a tracked shader barrier must not
+    * serialize on each other or stall a disjoint post-barrier batch, while a
+    * conflicting post-barrier batch orders after the conflicting producer. */
    coalesced_calls = 0;
    struct pipe_framebuffer_state saved_fb = ctx->framebuffer;
    ctx->framebuffer.width = 64;
@@ -1030,15 +1052,21 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_batch_writes_storage(post, &res[2], 0);
    post->incoherent_writes = true;
    agx_batch_queue_or_submit(ctx, post, &c, NULL);
+   struct agx_batch *post_dep = agx_get_compute_batch(ctx);
+   post_dep->initialized = true;
+   agx_batch_reads(post_dep, &res[1]);
+   agx_batch_queue_or_submit(ctx, post_dep, &c, NULL);
    agx_submit_pending(ctx);
-   CHECK(coalesced_calls == 1 && log->computes == 3);
+   CHECK(coalesced_calls == 1 && log->computes == 4);
    CHECK(log->compute_cdm_barriers[0] == none);
    CHECK(log->compute_cdm_barriers[1] == none);
-   CHECK(log->compute_cdm_barriers[2] == 2);
+   CHECK(log->compute_cdm_barriers[2] == none);
+   CHECK(log->compute_cdm_barriers[3] == 2);
    agx_sync_all(ctx, "pre-barrier disjoint flush");
 
-   /* An active pre-barrier batch that receives new work after the barrier
-    * inherits the new barrier state and waits on earlier pre-barrier work. */
+   /* Untracked barrier domains (e.g. MAPPED_BUFFER) still enforce global
+    * ordering across disjoint batches recorded before and after the barrier,
+    * including an active pre-barrier batch that receives post-barrier work. */
    coalesced_calls = 0;
    ctx->framebuffer.width = 64;
    ctx->batch = NULL;
@@ -1051,7 +1079,7 @@ run_unanchored_checks(struct pipe_screen *screen)
    pre1->initialized = true;
    CHECK(pre1 != pre0);
    agx_batch_writes(pre1, &res[1], 0);
-   agx_memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE);
+   agx_memory_barrier(pctx, PIPE_BARRIER_MAPPED_BUFFER);
    agx_batch_reads(pre1, &res[2]);
    agx_batch_queue_or_submit(ctx, pre0, &c, NULL);
    agx_batch_queue_or_submit(ctx, pre1, &c, NULL);
