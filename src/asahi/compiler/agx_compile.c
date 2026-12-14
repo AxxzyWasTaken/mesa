@@ -18040,7 +18040,7 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
       agx_index a = add ? agx_immediate_f(1.0f) : P->src[0];
       agx_index b = add ? P->src[0] : P->src[1];
       agx_index c = add ? P->src[1] : (P->op == AGX_OPCODE_FFMA ? P->src[2] : agx_null());
-      if (P->op == AGX_OPCODE_FFMA &&
+      if ((P->op == AGX_OPCODE_FFMA || (is_agx3b && P->op == AGX_OPCODE_FMUL)) &&
           (b.type == AGX_INDEX_UNIFORM ||
            (is_agx3b && b.type == AGX_INDEX_IMMEDIATE)) &&
           a.type == AGX_INDEX_NORMAL) {
@@ -18048,10 +18048,29 @@ agx3_fuse_vertex_output_alu(agx_context *ctx)
          a = b;
          b = t;
       }
-      if (!agx3_vertex_alu_operand(a, fma, is_agx3b && fma) ||
-          !agx3_vertex_alu_operand(b, false, false) ||
-          (fma && !agx3_vertex_alu_operand(c, false, false)))
-         continue;
+      if (add) {
+         if (b.type == AGX_INDEX_IMMEDIATE && c.type == AGX_INDEX_NORMAL) {
+            agx_index t = b;
+            b = c;
+            c = t;
+         }
+         agx_index b_chk = b;
+         agx_index c_chk = c;
+         if (b_chk.type == AGX_INDEX_NORMAL)
+            b_chk.neg = false;
+         if (c_chk.type == AGX_INDEX_NORMAL)
+            c_chk.neg = false;
+         if (!agx3_vertex_alu_operand(b_chk, false, false) ||
+             !agx3_vertex_alu_operand(c_chk, false, true))
+            continue;
+      } else {
+         const bool allow_u0 = fma || is_agx3b;
+         const bool allow_i0 = is_agx3b;
+         if (!agx3_vertex_alu_operand(a, allow_u0, allow_i0) ||
+             !agx3_vertex_alu_operand(b, false, false) ||
+             (fma && !agx3_vertex_alu_operand(c, false, false)))
+            continue;
+      }
 
       agx_builder bld = agx_init_builder(ctx, agx_before_instr(I));
       if (fma)

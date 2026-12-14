@@ -1085,42 +1085,49 @@ agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
 }
 
 bool
-agx3_alu_fadd_stage(enum agx_isa_encoding enc, uint16_t staging_dest,
-                    uint8_t staging_slot, const uint16_t src[2],
-                    const enum agx3_alu_hint hints[2], uint16_t wait_mask,
-                    uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+agx3_alu_fadd_stage_ex(enum agx_isa_encoding enc, uint16_t staging_dest,
+                       uint8_t staging_slot, const uint16_t src[2],
+                       const bool neg[2], bool imm1,
+                       const enum agx3_alu_hint hints[2], uint16_t wait_mask,
+                       uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    if (enc != AGX_ISA_ENCODING_AGX3B || !src || !hints || !out || !len ||
        (staging_dest & 1) || staging_dest >= 256 || staging_slot < 1 ||
        staging_slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
       return false;
 
-   for (unsigned i = 0; i < 2; ++i) {
-      if ((src[i] & 1) || src[i] >= 256 ||
-          (unsigned)hints[i] > AGX3_ALU_HINT_CACHE)
+   if ((src[0] & 1) || src[0] >= 256 ||
+       (unsigned)hints[0] > AGX3_ALU_HINT_CACHE)
+      return false;
+   if (imm1) {
+      if (src[1] > UINT8_MAX || (neg && neg[1]))
          return false;
+   } else if ((src[1] & 1) || src[1] >= 256 ||
+              (unsigned)hints[1] > AGX3_ALU_HINT_CACHE) {
+      return false;
    }
 
-   /* Exact native destination routing:
-    *
-    *   09 01 3c 09 40 c0   stage[0] = r4 + r0, slot1, wait6
-    *   19 03 3c 05 40 00   stage[2] = r2 + r1, slot1
-    *
-    * f9=5 changes the destination from a GPR (f2) to staging (f5), while
-    * f12 names the shared coordinate transaction.  Source operands and
-    * dependency waits retain the ordinary f32add fields. */
    const struct agx3_field_kv base[] = {
-      {9, 5}, {10, 2}, {25, 2}, {26, 2}, {42, 2}, {43, 2},
+      {9, 5}, {10, 2}, {25, imm1 ? 1 : 2}, {26, 2}, {42, 2}, {43, 2},
    };
-   struct agx3_field_kv fields[16] = {
+   struct agx3_field_kv fields[20] = {
       {5, staging_dest}, {12, staging_slot}, {13, 0},
-      {35, src[0]}, {18, src[1]},
+      {35, src[0]},
       {44, hints[0] == AGX3_ALU_HINT_CACHE},
       {46, hints[0] == AGX3_ALU_HINT_DISCARD},
-      {27, hints[1] == AGX3_ALU_HINT_CACHE},
-      {29, hints[1] == AGX3_ALU_HINT_DISCARD},
    };
-   unsigned n = 9;
+   unsigned n = 6;
+   if (neg && neg[0])
+      fields[n++] = (struct agx3_field_kv){48, 1};
+   if (imm1) {
+      fields[n++] = (struct agx3_field_kv){17, src[1]};
+   } else {
+      fields[n++] = (struct agx3_field_kv){18, src[1]};
+      fields[n++] = (struct agx3_field_kv){27, hints[1] == AGX3_ALU_HINT_CACHE};
+      fields[n++] = (struct agx3_field_kv){29, hints[1] == AGX3_ALU_HINT_DISCARD};
+      if (neg && neg[1])
+         fields[n++] = (struct agx3_field_kv){31, 1};
+   }
    for (unsigned slot = 0; slot < 6; ++slot) {
       if (wait_mask & (1u << slot))
          fields[n++] = (struct agx3_field_kv){(uint16_t)(52 + slot), 1};
@@ -1132,6 +1139,16 @@ agx3_alu_fadd_stage(enum agx_isa_encoding enc, uint16_t staging_dest,
    }
 
    return false;
+}
+
+bool
+agx3_alu_fadd_stage(enum agx_isa_encoding enc, uint16_t staging_dest,
+                    uint8_t staging_slot, const uint16_t src[2],
+                    const enum agx3_alu_hint hints[2], uint16_t wait_mask,
+                    uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   return agx3_alu_fadd_stage_ex(enc, staging_dest, staging_slot, src, NULL,
+                                 false, hints, wait_mask, out, len);
 }
 
 bool
