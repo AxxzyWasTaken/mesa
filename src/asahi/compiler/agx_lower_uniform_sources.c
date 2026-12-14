@@ -1726,7 +1726,7 @@ agx_lower_uniform_sources(agx_context *ctx)
             (I->dest[0].size == AGX_SIZE_16 ||
              I->dest[0].size == AGX_SIZE_32) &&
             agx_channels(I->dest[0]) == 1 && !native_minmax && s < 2 &&
-            I->src[s].type == AGX_INDEX_UNIFORM && I->src[s].value < 256 &&
+            I->src[s].type == AGX_INDEX_UNIFORM && I->src[s].value < 512 &&
             (I->src[s].size == AGX_SIZE_16 ||
              (I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1))) &&
             !I->src[s].abs && !I->src[s].neg &&
@@ -1785,7 +1785,7 @@ agx_lower_uniform_sources(agx_context *ctx)
             (I->dest[0].size == AGX_SIZE_16 ||
              I->dest[0].size == AGX_SIZE_32) &&
             agx_channels(I->dest[0]) == 1 && !native_minmax && s >= 2 &&
-            I->src[s].type == AGX_INDEX_UNIFORM && I->src[s].value < 256 &&
+            I->src[s].type == AGX_INDEX_UNIFORM && I->src[s].value < 512 &&
             !I->src[s].memory && !I->src[s].abs && !I->src[s].neg &&
             I->src[s].size == I->dest[0].size &&
             (I->src[s].size == AGX_SIZE_16 || !(I->src[s].value & 1)) &&

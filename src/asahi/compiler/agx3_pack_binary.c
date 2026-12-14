@@ -21314,7 +21314,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                (c0_uni != c1_uni && (c0_uni ? c1_imm : c0_imm) &&
                 (c0_uni ? c1 : c0).value == 0 &&
                 agx3_plain_immediate(c0_uni ? c1 : c0) &&
-                agx3_plain_uniform(c0_uni ? c0 : c1)) ||
+                agx3_plain_uniform_wide(c0_uni ? c0 : c1)) ||
                (c1_uni && !c0_uni && !c0_imm && agx3_plain_uniform_wide(c1) &&
                 agx3_src_is_register(c0) && !c0.neg);
             if (!(c0_imm && c1_imm) && uniform_ok &&
@@ -21398,9 +21398,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   !tv.kill && !fv.kill && !tv.memory && !fv.memory &&
                   (!tv_imm || agx3_plain_immediate(tv)) &&
                   (!fv_imm || agx3_plain_immediate(fv)) &&
-                  (!tv_uni || (agx3_plain_uniform(tv) &&
+                  (!tv_uni || (agx3_plain_uniform_wide(tv) &&
                                tv.size == I->dest[0].size)) &&
-                  (!fv_uni || (agx3_plain_uniform(fv) &&
+                  (!fv_uni || (agx3_plain_uniform_wide(fv) &&
                                fv.size == I->dest[0].size)) &&
                   !(cmp0.cache && cmp0.discard) &&
                   !(cmp1.cache && cmp1.discard) &&

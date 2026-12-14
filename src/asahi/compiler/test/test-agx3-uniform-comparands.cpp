@@ -182,11 +182,11 @@ TEST_F(AGX3UniformComparands, FloatSelectKeepsWitnessedUniformAndCopiesIntegerSe
 }
 
 /* A uniform against an immediate zero in fcmpsel with register alternatives
- * is the constant-program flag form (f42 = 3); its slot-0 field holds half
- * indices below 256 only. */
+ * is the constant-program flag form (f42 = 3); its slot-0 field (f36) holds
+ * 9-bit half indices 0..511. */
 TEST_F(AGX3UniformComparands, FloatSelectUniformFlagRange)
 {
-   for (unsigned value : {40u, 300u}) {
+   for (unsigned value : {40u, 300u, 511u}) {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
       agx_index t = agx_temp(b->shader, AGX_SIZE_32);
       agx_index f = agx_temp(b->shader, AGX_SIZE_32);
@@ -195,7 +195,7 @@ TEST_F(AGX3UniformComparands, FloatSelectUniformFlagRange)
                                       agx_immediate(0), t, f, AGX_FCOND_EQ);
       agx_unit_test(b, sel->dest[0]);
       agx_lower_uniform_sources(b->shader);
-      EXPECT_EQ(uniform_copies(b->shader), value < 256 ? 0u : 1u) << value;
+      EXPECT_EQ(uniform_copies(b->shader), value < 512 ? 0u : 1u) << value;
    }
 }
 
@@ -1002,8 +1002,9 @@ TEST_F(AGX3UniformComparands, FragmentChecksAssignedSlotForEachUse)
    for (unsigned i = 0; i < 8; ++i)
       x = agx_fadd(b, x, hot);
 
-   /* The probe at 254 succeeds. The shared constant lands at 256, legal
-    * for a register comparison but neither select arm nor an integer test.
+   /* The probe at 254 succeeds. The shared constant lands at 256, legal for
+    * both fcmpsel comparison and select arms (9-bit f53/f70/f87), but not an
+    * integer test or tied min/max.
     */
    agx_instr *sel = agx_fcmpsel_to(b, agx_temp(ctx, AGX_SIZE_32),
                                    x, c, c, c, AGX_FCOND_LT);
@@ -1015,8 +1016,10 @@ TEST_F(AGX3UniformComparands, FragmentChecksAssignedSlotForEachUse)
    agx_opt_promote_constants(ctx);
    EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(sel->src[1].value, 256u);
-   EXPECT_EQ(sel->src[2].type, AGX_INDEX_NORMAL);
-   EXPECT_EQ(sel->src[3].type, AGX_INDEX_NORMAL);
+   EXPECT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(sel->src[2].value, 256u);
+   EXPECT_EQ(sel->src[3].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(sel->src[3].value, 256u);
    EXPECT_EQ(isel->src[2].type, AGX_INDEX_NORMAL);
    EXPECT_EQ(branch->src[1].type, AGX_INDEX_NORMAL);
    EXPECT_TRUE(agx_fcmpsel_is_tied_minmax(min));

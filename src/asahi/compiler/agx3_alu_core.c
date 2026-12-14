@@ -2779,7 +2779,8 @@ agx3_alu_fcmp_select(enum agx_isa_encoding enc, const struct agx3_fsel_desc *in,
    /* A 32-bit source is a register pair and must start on an even half; a
     * 16-bit source is a single half and may sit on an odd one.  Pinning both
     * to even is what refused every mediump comparator that reached here. */
-   if (d.cmp0 >= 256 || (!cmp0_16 && (d.cmp0 & 1)))
+   if ((d.cmp0_uniform ? d.cmp0 >= 512 : d.cmp0 >= 256) ||
+       (!cmp0_16 && (d.cmp0 & 1)))
       return false;
    /* A uniform half index is bounded by its field: the composer refuses an
     * over-wide f53 (the corpus witnesses up to 382). */
@@ -2790,7 +2791,8 @@ agx3_alu_fcmp_select(enum agx_isa_encoding enc, const struct agx3_fsel_desc *in,
       return false;
    if (d.cmp1_is_immediate && d.cmp1 > 0xff)
       return false;
-   if (d.sel0 >= 256 || d.sel1 >= 256)
+   if ((d.sel0_kind == AGX3_FSEL_SEL_UNIFORM ? d.sel0 >= 512 : d.sel0 >= 256) ||
+       (d.sel1_kind == AGX3_FSEL_SEL_UNIFORM ? d.sel1 >= 512 : d.sel1 >= 256))
       return false;
    if (d.sel0_kind != AGX3_FSEL_SEL_IMMEDIATE && !d.sel_16 && (d.sel0 & 1))
       return false;

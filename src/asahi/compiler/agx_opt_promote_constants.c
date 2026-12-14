@@ -418,9 +418,26 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
        */
       switch (I->op) {
       case AGX_OPCODE_FCMPSEL:
-         if (s >= 2 || I->src[1 - s].type != AGX_INDEX_NORMAL ||
-             I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN)
+         if (I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN ||
+             I->saturate)
             return false;
+         if (s < 2) {
+            const agx_index other = I->src[1 - s];
+            const bool reg_other = other.type == AGX_INDEX_NORMAL;
+            const bool zero_other =
+               other.type == AGX_INDEX_IMMEDIATE && other.value == 0 &&
+               !other.abs && !other.neg;
+            const bool imm_sel_nz =
+               (I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value != 0) ||
+               (I->src[3].type == AGX_INDEX_IMMEDIATE && I->src[3].value != 0);
+            if ((!reg_other && !zero_other) || imm_sel_nz)
+               return false;
+         } else {
+            if (I->nr_dests != 1 || size != I->dest[0].size ||
+                (I->src[0].type == AGX_INDEX_IMMEDIATE &&
+                 I->src[1].type == AGX_INDEX_IMMEDIATE))
+               return false;
+         }
          break;
       case AGX_OPCODE_TEXTURE_SAMPLE:
       case AGX_OPCODE_TEXTURE_LOAD:
