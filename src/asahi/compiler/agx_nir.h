@@ -72,6 +72,8 @@ bool agx_nir_opt_popcount_idiom(struct nir_shader *shader);
 bool agx_nir_fold_pixel_coord(struct nir_shader *shader);
 bool agx_nir_fold_extract16_bfe(struct nir_shader *shader);
 bool agx_nir_opt_half_bitfield_extract(struct nir_shader *shader);
+bool agx_nir_opt_bypass_packed_byte_extract(struct nir_shader *shader);
+bool agx_nir_opt_narrow_signed_half(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);
 bool agx_nir_lower_lea(struct nir_shader *shader);
@@ -97,6 +99,7 @@ bool agx_nir_opt_flatten_short_circuit_uniform_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_loop_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
+bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
 bool agx_nir_fuse_algebraic_late(struct nir_shader *shader);
 bool agx_nir_fuse_doubled_add(struct nir_shader *shader);
 bool agx_nir_fold_byte_to_float(struct nir_shader *shader);
@@ -142,6 +145,7 @@ bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops_for_encoding(struct nir_shader *shader,
                                               enum agx_isa_encoding encoding);
+bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
