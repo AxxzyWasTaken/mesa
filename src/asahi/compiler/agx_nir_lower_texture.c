@@ -1820,8 +1820,6 @@ lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
       return false;
 
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
-   if (dim == GLSL_SAMPLER_DIM_BUF)
-      return false;
 
    b->cursor = nir_before_instr(&intr->instr);
    const nir_atomic_op atomic_op = nir_intrinsic_atomic_op(intr);
