@@ -974,6 +974,7 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_batch_queue_or_submit(ctx, reader, NULL, &r);
    agx_flush_shader_readers(ctx);
    b = agx_get_compute_batch(ctx);
+   b->initialized = true;
    agx_batch_writes_storage(b, &res[0], 0);
    agx_batch_writes_storage(b, &res[1], 0);
    agx_batch_queue_or_submit(ctx, b, &c, NULL);
@@ -982,12 +983,21 @@ run_unanchored_checks(struct pipe_screen *screen)
    CHECK(log->render_cdm_barriers[0] == 1 && log->ta_cdm[0] == none);
    CHECK(log->compute_vdm_barriers[1] == 1);
    CHECK(log->compute_cdm_barriers[1] == 1);
+   /* Disjoint unanchored render does not stall on tracked SHADER_BUFFER barrier. */
    b = agx_get_batch(ctx);
    ctx->batch = NULL;
    agx_batch_submit(ctx, b, NULL, &r);
-   CHECK(log[1].render_cdm_barriers[0] == 0 &&
-         log[1].render_vdm_barriers[0] == 0);
+   CHECK(log[1].render_cdm_barriers[0] == none &&
+         log[1].render_vdm_barriers[0] == none);
    CHECK(log[1].ta_cdm[0] == none && log[1].ta_vdm[0] == none);
+   /* Untracked MAPPED_BUFFER barrier still forces an unanchored render wait. */
+   agx_memory_barrier(pctx, PIPE_BARRIER_MAPPED_BUFFER);
+   b = agx_get_batch(ctx);
+   ctx->batch = NULL;
+   agx_batch_submit(ctx, b, NULL, &r);
+   CHECK(log[2].render_cdm_barriers[0] == 0 &&
+         log[2].render_vdm_barriers[0] == 0);
+   CHECK(log[2].ta_cdm[0] == none && log[2].ta_vdm[0] == none);
    hold_submitted = false;
    agx_sync_all(ctx, "unanchored barrier");
 
