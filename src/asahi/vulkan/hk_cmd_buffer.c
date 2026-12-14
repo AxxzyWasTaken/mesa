@@ -1426,7 +1426,8 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
           !hk_sync_merge_delays(cmd, last, cs)) {
 
          hk_sync_merge(cmd, last, cs);
-         hk_cs_merge_cdm(last, cs);
+         if (!hk_cs_merge_cdm(last, cs))
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          last->cdm_barrier_split |= cs->cdm_barrier_split;
          list_del(&cs->node);
          hk_cs_recycle_for_cmd(cmd, cs);

@@ -1363,9 +1363,10 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
       hk_flush_oq_merges(cmd);
 
+   const bool stamps = pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
+
    hk_cmd_split_compute_before_query_access(cmd, pool->handle);
 
-   const bool stamps = pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
    cmd->sync.kind_override = stamps ? HK_SYNC_QRESET : HK_SYNC_ALL;
    cmd->state.query_reset_recording = true;
    struct hk_cs *cs = stamps ? hk_query_reset_cs(cmd) : hk_query_command_cs(cmd);
@@ -1422,8 +1423,16 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 
    const uint64_t offset_B = hk_query_offset(pool, query);
    assert(!pool->handle || offset_B <= UINT32_MAX);
+   void *pool_map = hk_query_pool_map(pool);
+   const bool host_mappable =
+      pool->bo != NULL && pool->handle != 0 && pool_map != NULL &&
+      pool->query_stride >= sizeof(uint64_t) &&
+      offset_B <= pool->bo->size - sizeof(uint64_t) &&
+      (((uintptr_t)pool_map | offset_B) & (alignof(uint64_t) - 1u)) == 0;
    const struct agx_timestamp_req req = {
       .addr = hk_query_report_addr(dev, pool, query),
+      .pool_bo = host_mappable ? pool->bo : NULL,
+      .pool_map = host_mappable ? pool_map : NULL,
       .handle = pool->handle,
       .offset_B = (uint32_t)offset_B,
    };
@@ -1775,7 +1784,9 @@ hk_query_is_available(struct hk_device *dev, struct hk_query_pool *pool,
       const struct hk_query_report *report =
          hk_query_report_map(dev, pool, query);
 
-      return report->value != LIBAGX_QUERY_UNAVAILABLE;
+      return report &&
+             __atomic_load_n(&report->value, __ATOMIC_ACQUIRE) !=
+                LIBAGX_QUERY_UNAVAILABLE;
    }
 }
 
@@ -2754,7 +2765,7 @@ hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
       uint64_t *slots =
          (uint64_t *)(pool_map + hk_query_offset(r->pool, r->first_query));
       for (uint32_t q = 0; q < r->query_count; ++q)
-         __atomic_store_n(&slots[q], LIBAGX_QUERY_UNAVAILABLE, __ATOMIC_RELAXED);
+         __atomic_store_n(&slots[q], LIBAGX_QUERY_UNAVAILABLE, __ATOMIC_RELEASE);
    }
    __atomic_thread_fence(__ATOMIC_RELEASE);
 }
@@ -2767,8 +2778,9 @@ hk_query_stamps_note_cs(struct hk_device *dev, struct hk_queue *queue,
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS))
       return;
 
+   const unsigned alias_count = hk_cs_end_alias_count(cs);
    bool any_stamps = cs->timestamp.start.handle || cs->timestamp.end.handle ||
-                     cs->timestamp.vtx_end.handle;
+                     cs->timestamp.vtx_end.handle || alias_count > 0;
    if (!any_stamps && cs->type == HK_CS_VDM) {
       for (unsigned i = 0; i < ARRAY_SIZE(cs->oq_stamp); ++i) {
          if (cs->oq_stamp[i].handle) {
@@ -2795,6 +2807,11 @@ hk_query_stamps_note_cs(struct hk_device *dev, struct hk_queue *queue,
       hk_query_stamps_note_one_locked(dev, queue, point,
                                       cs->timestamp.vtx_end.handle,
                                       cs->timestamp.vtx_end.offset_B);
+      for (unsigned i = 0; i < alias_count; ++i) {
+         const struct agx_timestamp_req *a = hk_cs_end_alias_get(cs, i);
+         hk_query_stamps_note_one_locked(dev, queue, point, a->handle,
+                                         a->offset_B);
+      }
       if (cs->type == HK_CS_VDM) {
          for (unsigned i = 0; i < ARRAY_SIZE(cs->oq_stamp); ++i) {
             hk_query_stamps_note_one_locked(dev, queue, point,
@@ -2910,6 +2927,9 @@ hk_oq_submission_done(struct hk_device *dev, struct hk_query_pool *pool,
 static bool
 hk_queues_idle(struct hk_device *dev)
 {
+   if (dev->host_qcopy_enabled && p_atomic_read(&dev->host_qcopy_inflight) > 0)
+      return false;
+
    vk_foreach_queue(vk_queue, &dev->vk) {
       struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
 
@@ -3090,7 +3110,14 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
             status = VK_NOT_READY;
          continue;
       }
-      if (!hk_query_write_cpu_result(dst, src ? &src[0].value : zeros,
+      uint64_t report_vals[ARRAY_SIZE(zeros)];
+      const uint64_t *report_ptr = zeros;
+      if (src) {
+         for (uint32_t r = 0; r < reports; ++r)
+            report_vals[r] = __atomic_load_n(&src[r].value, __ATOMIC_ACQUIRE);
+         report_ptr = report_vals;
+      }
+      if (!hk_query_write_cpu_result(dst, report_ptr,
                                      reports, available, flags))
          status = VK_NOT_READY;
    }

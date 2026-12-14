@@ -1405,6 +1405,152 @@ hk_render_pack_is_empty_fixup(const struct hk_cmd_buffer *cmd,
 }
 
 bool
+hk_render_pack_is_timestamp_only_cb(const struct hk_cmd_buffer *cmd,
+                                    unsigned *stamp_count_out)
+{
+   if (stamp_count_out)
+      *stamp_count_out = 0;
+
+   if (!cmd || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       list_is_empty(&cmd->control_streams) || cmd->state.uses_events ||
+       cmd->uses_heap || cmd->sync.pending_start_ts.handle ||
+       cmd->sync.lead_ts.handle || cmd->sync.has_unordered_start_ts ||
+       cmd->sync.has_gpu_query_reset || cmd->sync.stamp_copy_count ||
+       cmd->sync.host_flush_kinds || cmd->state.deferred_clear_count ||
+       cmd->sync_pass_records.size != 0 || cmd->oq_ends.size != 0 ||
+       cmd->render_pack.empty_resume || cmd->render_pack.empty_suspend ||
+       cmd->render_pack.head || cmd->render_pack.tail ||
+       !cmd->render_pack.head_open ||
+       cmd->render_pack.head_dep >= HK_M5_MERGE_DEP_END)
+      return false;
+
+   unsigned stamps = 0;
+   list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+      if (!hk_cs_is_bare_cdm_stamp_carrier_allow_aliases(cs) ||
+          cs->timestamp.vtx_end.handle || cs->unordered_start_ts ||
+          cs->g17p_timestamp_query || cs->oq_pending_count ||
+          cs->oq_stamps.size || cs->calls_stream || cs->alias_sites ||
+          cs->sparse_sites || cs->sync.brl_transition ||
+          cs->sync.heap_reset_only)
+         return false;
+      for (unsigned i = 0; i < ARRAY_SIZE(cs->oq_stamp); ++i) {
+         if (cs->oq_stamp[i].handle)
+            return false;
+      }
+      stamps += 1u + hk_cs_end_alias_count(cs);
+   }
+
+   if (!stamps)
+      return false;
+   if (stamp_count_out)
+      *stamp_count_out = stamps;
+   return true;
+}
+
+static unsigned
+render_pack_pass_samples(const struct hk_render_pack_pass *pass)
+{
+   unsigned samples = 1;
+   for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s)
+      samples = MAX2(samples, pass->att[s].samples);
+   return samples;
+}
+
+bool
+hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
+                                const struct hk_render_pack_pass *next_pass,
+                                struct hk_render_pack_run_state *state)
+{
+   if (!tcmd || !next_pass || !state ||
+       !hk_render_pack_is_timestamp_only_cb(tcmd, NULL))
+      return false;
+
+   const struct hk_render_pack_edges *et = &tcmd->render_pack;
+   if (et->head_dep >= HK_M5_MERGE_DEP_END)
+      return false;
+
+   if (hk_render_pack_pass_aliases_va_ranges(
+          next_pass, &tcmd->render_pack_undef_alias_va,
+          et->head_undef_alias_overflow))
+      return false;
+
+   if (render_pack_pass_samples(next_pass) > 1) {
+      if (et->head_msaa_end || et->transitions_overflow)
+         return false;
+      for (unsigned i = 0; i < et->transition_count; ++i) {
+         if (hk_render_pack_pass_aliases_image(next_pass, et->transitions[i]))
+            return false;
+      }
+   }
+
+   state->non_local_src |= et->head_non_local_src;
+   state->att_available |= et->head_att_available;
+   if (et->head_dep == HK_M5_MERGE_DEP_ORDERED) {
+      state->ordered = true;
+      if (!et->head_att_not_visible)
+         state->att_visible = true;
+   }
+   if (state->ordered && state->att_available)
+      state->att_visible = true;
+   return true;
+}
+
+void
+hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                         const struct hk_cmd_buffer *source,
+                         uint16_t *preceding_kinds)
+{
+   if (!packet || !cs || !source || !preceding_kinds)
+      return;
+
+   cs->sync.kind |= HK_SYNC_STAMP;
+
+   /* Preserve every prior subqueue dependency the absorbed timestamp carriers
+    * waited on so the merged render's fragment completion latches no earlier
+    * than any absorbed timestamp's first synchronization scope. */
+   list_for_each_entry(const struct hk_cs, tcs, &source->control_streams, node) {
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         hk_sync_dep_merge_prior(&cs->sync.dep[sq], tcs->sync.dep[sq].prior,
+                                 tcs->sync.dep[sq].rpack_vdm_img_bloom);
+      }
+   }
+
+   const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
+   const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
+   const uint16_t ta_carry =
+      cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0);
+   packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         const struct hk_sync_dep *req = &source->sync.req[k][sq];
+         hk_sync_dep_merge_prior(&packet->sync.req[k][sq], req->prior,
+                                 req->rpack_vdm_img_bloom);
+         if (req->cut || (sq == HK_SYNC_VDM && (req->prior & *preceding_kinds)))
+            packet->sync.req[k][HK_SYNC_VDM].cut = cs;
+         if (carry & BITFIELD_BIT(k))
+            hk_sync_dep_merge_prior(&cs->sync.dep[sq], req->prior,
+                                    req->rpack_vdm_img_bloom);
+         if (ta_carry & BITFIELD_BIT(k)) {
+            if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
+               if (sq == HK_SYNC_VDM)
+                  cs->sync.dep_ta_img_prior |= req->prior;
+               else if (source->sync.cdm_img_bloom == UINT64_MAX ||
+                        (source->sync.cdm_img_bloom & cs->sync.vtx_img_bloom))
+                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
+                                          req->rpack_vdm_img_bloom);
+               else
+                  cs->sync.dep_ta_cdm_img_prior |= req->prior;
+            } else {
+               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
+                                       req->rpack_vdm_img_bloom);
+            }
+         }
+      }
+   }
+   *preceding_kinds |= HK_SYNC_STAMP;
+}
+
+bool
 hk_render_pack_fixup_matches(const struct hk_render_pack_pass *fixup,
                              const struct hk_render_pack_pass *other)
 {
@@ -1477,11 +1623,14 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    struct util_dynarray resources = cs->render_resources;
    util_dynarray_clear(&resources);
+   struct util_dynarray end_aliases = cs->timestamp_end_aliases;
+   util_dynarray_clear(&end_aliases);
 
    const struct hk_cs *first = NULL;
    if (members) {
       for (unsigned m = 0; m < count; ++m) {
-         if (!members[m] || list_is_empty(&members[m]->control_streams))
+         if (!members[m] || list_is_empty(&members[m]->control_streams) ||
+             hk_render_pack_is_timestamp_only_cb(members[m], NULL))
             continue;
          first = hk_render_pack_find_tail_vdm(members[m], NULL, NULL);
          if (!first)
@@ -1493,6 +1642,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    if (!first) {
       memset(cs, 0, sizeof(*cs));
       cs->render_resources = resources;
+      cs->timestamp_end_aliases = end_aliases;
       list_inithead(&cs->node);
       cs->cmd = packet;
       hk_sync_reset(packet);
@@ -1510,7 +1660,8 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    uint64_t att_bloom = 0;
    uint64_t vtx_img_bloom = 0;
    for (unsigned m = 0; m < count; ++m) {
-      if (!members[m] || list_is_empty(&members[m]->control_streams))
+      if (!members[m] || list_is_empty(&members[m]->control_streams) ||
+          hk_render_pack_is_timestamp_only_cb(members[m], NULL))
          continue;
       const struct hk_cs *item =
          m == 0 ? hk_render_pack_find_tail_vdm(members[m], NULL, NULL)
@@ -1536,6 +1687,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * the stream is the first member's, which the packet only reads. */
    memcpy(cs, first, sizeof(*cs));
    cs->render_resources = resources;
+   cs->timestamp_end_aliases = end_aliases;
    /* hk_render_pack_add() gives the render each member's vertex-end and
     * fragment-end stamps, the first member's included. Copied here too, the
     * first member's stamps would already hold their slots when it is added,
@@ -1543,6 +1695,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * hk_render_pack_runs() never counted. */
    cs->timestamp.vtx_end = (struct agx_timestamp_req){0};
    cs->timestamp.end = (struct agx_timestamp_req){0};
+   cs->timestamp.end_alias_inline_count = 0;
    if (elided_diff) {
       if (first->render_pack_elided) {
          cs->cr.bg.main = first->render_pack_full_bg_main;
