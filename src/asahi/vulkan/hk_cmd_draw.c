@@ -5799,7 +5799,7 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
             has_alias_bit = true;
-         } else if (image->tiling == VK_IMAGE_TILING_LINEAR ||
+         } else if (image->tiling != VK_IMAGE_TILING_OPTIMAL ||
                     (image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
             render->m5_attachments_reach_memory = true;
          }
@@ -7188,7 +7188,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
             has_alias_bit = true;
-         } else if (image->tiling == VK_IMAGE_TILING_LINEAR ||
+         } else if (image->tiling != VK_IMAGE_TILING_OPTIMAL ||
                     (image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
             render->m5_attachments_reach_memory = true;
          }

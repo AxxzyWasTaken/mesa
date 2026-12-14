@@ -1234,17 +1234,18 @@ hk_sync_note_buffer_bind(struct hk_device *dev, struct hk_device_memory *mem,
  * VkImage may validly follow it, all of which are already ordered by
  * HK_SYNC_GFX / HK_SYNC_GFX_FRAG / HK_SYNC_GFX_IMG without HK_SYNC_GFX_MEM.
  *
- * Linear, sparse, unbound, and external/imported/exported ALIAS_BIT
- * attachments still reach memory (HK_SYNC_GFX_MEM). When
- * HK_GFX_MEM_ALIAS_SPLIT=0, legacy behavior is restored where any buffer
- * binding on an ALIAS_BIT optimal image's memory forces HK_SYNC_GFX_MEM. */
+ * Non-optimal (linear and DRM-format-modifier), sparse, unbound, and
+ * external/imported/exported ALIAS_BIT attachments still reach memory
+ * (HK_SYNC_GFX_MEM). When HK_GFX_MEM_ALIAS_SPLIT=0, legacy behavior is
+ * restored where any buffer binding on an ALIAS_BIT optimal image's memory
+ * forces HK_SYNC_GFX_MEM. */
 bool
 hk_image_attachment_reaches_memory(const struct hk_image *image,
                                    bool *alias_image_out)
 {
    if (image->swapchain_memory)
       return false;
-   if (image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
+   if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                                   VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
@@ -1279,7 +1280,7 @@ hk_image_att_bloom(const struct vk_image *image)
 
    const struct hk_image *hk_img = container_of(image, struct hk_image, vk);
    const VkImageCreateFlags unsafe_flags =
-      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    if (hk_img->plane_count == 0 ||
@@ -1287,31 +1288,10 @@ hk_image_att_bloom(const struct vk_image *image)
        hk_img->swapchain_memory || hk_img->ax03 ||
        image->external_handle_types ||
        (image->create_flags & unsafe_flags) ||
-       image->tiling == VK_IMAGE_TILING_LINEAR)
+       image->tiling != VK_IMAGE_TILING_OPTIMAL)
       return UINT64_MAX;
 
    uint64_t bloom = 0;
-   if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
-      if (!hk_gfx_mem_alias_split_enabled())
-         return UINT64_MAX;
-      /* All optimal ALIAS_BIT images in the same private VkDeviceMemory hash
-       * to that memory object's base address so any potentially overlapping
-       * pair collides while disjoint memory objects stay separate. */
-      for (uint8_t p = 0; p < hk_img->plane_count; ++p) {
-         const struct hk_device_memory *mem = hk_img->planes[p].mem;
-         if (!mem || !mem->bo || !mem->bo->va || mem->alias_import ||
-             mem->alias_fd || mem->host_alias_tracked ||
-             mem->vk.export_handle_types != 0 ||
-             mem->vk.import_handle_type != 0)
-            return UINT64_MAX;
-         const uint64_t mem_addr = hk_device_memory_addr(mem);
-         if (!mem_addr)
-            return UINT64_MAX;
-         bloom |= hk_sync_image_bloom(mem_addr);
-      }
-      return bloom;
-   }
-
    for (uint8_t p = 0; p < hk_img->plane_count; ++p) {
       if (!hk_img->planes[p].addr)
          return UINT64_MAX;
