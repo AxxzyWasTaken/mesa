@@ -3043,6 +3043,342 @@ test_slice_record_allocation_failure(void)
    util_dynarray_fini(&src->sync_pass_records);
 }
 
+static void
+init_zls_ds(struct hk_cs *cs, bool z_load, bool z_store, bool s_load,
+            bool s_store, uint8_t elide_aspects, uint8_t elide_store)
+{
+   cs->cr.depth = (struct hk_render_depth_state){
+      .dimensions = 0x081f0c8f,
+      .buffer = UINT64_C(0x3000000),
+      .meta = UINT64_C(0x3800000),
+      .stride = 0x1000,
+      .meta_stride = 0x100,
+   };
+   cs->cr.stencil = (struct hk_render_stencil_state){
+      .buffer = UINT64_C(0x4000000),
+      .meta = UINT64_C(0x4800000),
+      .stride = 0x800,
+      .meta_stride = 0x80,
+   };
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = z_load;
+      cfg.z_store = z_store;
+      cfg.z_load_tiling = z_load ? AGX_ZLS_TILING_TWIDDLED : 0;
+      cfg.z_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+      cfg.z_load_compress = z_load;
+      cfg.z_store_compress = true;
+      cfg.z_format = AGX_ZLS_FORMAT_32F;
+      cfg.s_load = s_load;
+      cfg.s_store = s_store;
+      cfg.s_load_tiling = s_load ? AGX_ZLS_TILING_TWIDDLED : 0;
+      cfg.s_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+      cfg.s_load_compress = s_load;
+      cfg.s_store_compress = true;
+   }
+   cs->render_pack_zls_elided_aspects = 0;
+   cs->render_pack_zls_elided_store = 0;
+
+   if (elide_aspects) {
+      cs->render_pack_full_zls_control = cs->cr.zls_control;
+      cs->render_pack_full_depth = cs->cr.depth;
+      cs->render_pack_full_stencil = cs->cr.stencil;
+      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, ctrl);
+      if (elide_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+         memset(&cs->cr.depth, 0, sizeof(cs->cr.depth));
+         ctrl.z_load = ctrl.z_store = false;
+         ctrl.z_load_compress = ctrl.z_store_compress = false;
+         ctrl.z_load_tiling = ctrl.z_store_tiling = 0;
+         ctrl.z_format = 0;
+         ctrl.z_resolve = false;
+      }
+      if (elide_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+         memset(&cs->cr.stencil, 0, sizeof(cs->cr.stencil));
+         ctrl.s_load = ctrl.s_store = false;
+         ctrl.s_load_compress = ctrl.s_store_compress = false;
+         ctrl.s_load_tiling = ctrl.s_store_tiling = 0;
+         ctrl.s_resolve = false;
+      }
+      agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg = ctrl;
+      }
+      cs->render_pack_zls_elided_aspects = elide_aspects;
+   }
+
+   if (elide_store) {
+      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, ctrl);
+      if (elide_store & VK_IMAGE_ASPECT_DEPTH_BIT)
+         ctrl.z_store = false;
+      if (elide_store & VK_IMAGE_ASPECT_STENCIL_BIT)
+         ctrl.s_store = false;
+      agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg = ctrl;
+      }
+      cs->render_pack_zls_elided_store = elide_store;
+   }
+}
+
+static void
+test_zls_full_elision_save_restore(void)
+{
+   /* 1. 3-CB pack: CB0 (D:LS, S elided) + CB1 (D:LS, S:L-) + CB2 (D:LS, S elided)
+    *    -> packs into 1 pass with D:LS, S:L- and restored stencil descriptor. */
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3), *c2 = split(4);
+      struct hk_cs *s0 = first_cs(c0), *s1 = first_cs(c1), *s2 = first_cs(c2);
+      init_zls_ds(s0, true, true, true, true, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+      init_zls_ds(s1, true, true, true, true, 0, VK_IMAGE_ASPECT_STENCIL_BIT);
+      init_zls_ds(s2, true, true, true, true, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, c0, s0);
+      T("zls full elision: CB0(S elided) -> CB1(S:L-) compatible",
+        !hk_render_pack_boundary(&run, c0, c1, s1, s0));
+      hk_render_pack_run_join(&run, c0, c1, s1);
+      T("zls full elision: CB1(S:L-) -> CB2(S elided) compatible",
+        !hk_render_pack_boundary(&run, c1, c2, s2, s0));
+
+      struct hk_cmd_buffer pkt = {0};
+      struct hk_cs pcs = {0};
+      struct hk_cmd_buffer *members[3] = {c0, c1, c2};
+      hk_render_pack_init(&pkt, &pcs, members, 3);
+      uint16_t preceding = 0;
+      T("zls full elision: 3-CB add (S elided + S:L- + S elided) succeeds",
+        hk_render_pack_add(&pkt, &pcs, c0, s0, true, false, &preceding) &&
+           hk_render_pack_add(&pkt, &pcs, c1, s1, false, false, &preceding) &&
+           hk_render_pack_add(&pkt, &pcs, c2, s2, false, true, &preceding));
+      hk_render_pack_finish(&pkt, &pcs);
+
+      agx_unpack(NULL, &pcs.cr.zls_control, ZLS_CONTROL, zout);
+      T("zls full elision: D:LS S:L- restored with full stencil descriptor",
+        zout.z_load && zout.z_store && zout.s_load && !zout.s_store &&
+           zout.s_load_tiling == AGX_ZLS_TILING_TWIDDLED &&
+           zout.s_load_compress &&
+           pcs.cr.stencil.buffer == UINT64_C(0x4000000) &&
+           pcs.cr.stencil.meta == UINT64_C(0x4800000) &&
+           pcs.cr.stencil.stride == 0x800 &&
+           pcs.cr.stencil.meta_stride == 0x80 &&
+           pcs.render_pack_zls_elided_aspects == 0);
+      util_dynarray_fini(&pcs.render_resources);
+      util_dynarray_fini(&pkt.sync_pass_records);
+   }
+
+   /* 2. 3-CB pack: CB0 (D:LS, S:L-) + CB1 (D:LS, S:LS) + CB2 (D:LS, S elided)
+    *    -> packs into 1 pass with D:LS, S:LS. */
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3), *c2 = split(4);
+      struct hk_cs *s0 = first_cs(c0), *s1 = first_cs(c1), *s2 = first_cs(c2);
+      init_zls_ds(s0, true, true, true, true, 0, VK_IMAGE_ASPECT_STENCIL_BIT);
+      init_zls_ds(s1, true, true, true, true, 0, 0);
+      init_zls_ds(s2, true, true, true, true, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, c0, s0);
+      T("zls full elision: CB0(S:L-) -> CB1(S:LS) compatible",
+        !hk_render_pack_boundary(&run, c0, c1, s1, s0));
+      hk_render_pack_run_join(&run, c0, c1, s1);
+      T("zls full elision: CB1(S:LS) -> CB2(S elided) compatible",
+        !hk_render_pack_boundary(&run, c1, c2, s2, s0));
+
+      struct hk_cmd_buffer pkt = {0};
+      struct hk_cs pcs = {0};
+      struct hk_cmd_buffer *members[3] = {c0, c1, c2};
+      hk_render_pack_init(&pkt, &pcs, members, 3);
+      uint16_t preceding = 0;
+      T("zls full elision: 3-CB add (S:L- + S:LS + S elided) succeeds",
+        hk_render_pack_add(&pkt, &pcs, c0, s0, true, false, &preceding) &&
+           hk_render_pack_add(&pkt, &pcs, c1, s1, false, false, &preceding) &&
+           hk_render_pack_add(&pkt, &pcs, c2, s2, false, true, &preceding));
+      hk_render_pack_finish(&pkt, &pcs);
+
+      agx_unpack(NULL, &pcs.cr.zls_control, ZLS_CONTROL, zout);
+      T("zls full elision: D:LS S:LS preserved when any member writes stencil",
+        zout.z_load && zout.z_store && zout.s_load && zout.s_store &&
+           zout.s_store_tiling == AGX_ZLS_TILING_TWIDDLED &&
+           zout.s_store_compress &&
+           pcs.cr.stencil.buffer == UINT64_C(0x4000000) &&
+           pcs.render_pack_zls_elided_aspects == 0);
+      util_dynarray_fini(&pcs.render_resources);
+      util_dynarray_fini(&pkt.sync_pass_records);
+   }
+
+   /* 2b. 3-CB pack: CB0 (D:LS, S elided) + CB1 (D:LS, S:LS) + CB2 (D:LS, S elided)
+    *     -> restores first's stencil and unions CB1's s_store -> D:LS, S:LS. */
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3), *c2 = split(4);
+      struct hk_cs *s0 = first_cs(c0), *s1 = first_cs(c1), *s2 = first_cs(c2);
+      init_zls_ds(s0, true, true, true, true, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+      init_zls_ds(s1, true, true, true, true, 0, 0);
+      init_zls_ds(s2, true, true, true, true, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+
+      struct hk_cmd_buffer pkt = {0};
+      struct hk_cs pcs = {0};
+      struct hk_cmd_buffer *members[3] = {c0, c1, c2};
+      hk_render_pack_init(&pkt, &pcs, members, 3);
+      uint16_t preceding = 0;
+      T("zls full elision: 3-CB add (S elided + S:LS + S elided) succeeds",
+        hk_render_pack_add(&pkt, &pcs, c0, s0, true, false, &preceding) &&
+           hk_render_pack_add(&pkt, &pcs, c1, s1, false, false, &preceding) &&
+           hk_render_pack_add(&pkt, &pcs, c2, s2, false, true, &preceding));
+      hk_render_pack_finish(&pkt, &pcs);
+
+      agx_unpack(NULL, &pcs.cr.zls_control, ZLS_CONTROL, zout);
+      T("zls full elision: first elided + middle writes stencil -> D:LS S:LS",
+        zout.z_load && zout.z_store && zout.s_load && zout.s_store &&
+           pcs.cr.stencil.buffer == UINT64_C(0x4000000) &&
+           pcs.render_pack_zls_elided_aspects == 0);
+      util_dynarray_fini(&pcs.render_resources);
+      util_dynarray_fini(&pkt.sync_pass_records);
+   }
+
+   /* 3. 2-CB pack where BOTH elide stencil -> stencil stays elided. */
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3);
+      struct hk_cs *s0 = first_cs(c0), *s1 = first_cs(c1);
+      init_zls_ds(s0, true, true, true, true, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+      init_zls_ds(s1, true, true, true, true, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, c0, s0);
+      T("zls full elision: both elide stencil compatible",
+        !hk_render_pack_boundary(&run, c0, c1, s1, s0));
+
+      struct hk_cmd_buffer pkt = {0};
+      struct hk_cs pcs = {0};
+      struct hk_cmd_buffer *members[2] = {c0, c1};
+      hk_render_pack_init(&pkt, &pcs, members, 2);
+      uint16_t preceding = 0;
+      T("zls full elision: 2-CB both elide stencil add succeeds",
+        hk_render_pack_add(&pkt, &pcs, c0, s0, true, false, &preceding) &&
+           hk_render_pack_add(&pkt, &pcs, c1, s1, false, true, &preceding));
+      hk_render_pack_finish(&pkt, &pcs);
+
+      agx_unpack(NULL, &pcs.cr.zls_control, ZLS_CONTROL, zout);
+      T("zls full elision: stencil remains elided when every member elides it",
+        zout.z_load && zout.z_store && !zout.s_load && !zout.s_store &&
+           pcs.cr.stencil.buffer == 0 && pcs.cr.stencil.meta == 0 &&
+           pcs.cr.stencil.stride == 0 &&
+           pcs.render_pack_zls_elided_aspects == VK_IMAGE_ASPECT_STENCIL_BIT);
+      util_dynarray_fini(&pcs.render_resources);
+      util_dynarray_fini(&pkt.sync_pass_records);
+   }
+
+   /* Negative control: mismatched saved stencil buffer is rejected even when
+    * one side elided stencil. */
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3);
+      struct hk_cs *s0 = first_cs(c0), *s1 = first_cs(c1);
+      init_zls_ds(s0, true, true, true, true, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+      init_zls_ds(s1, true, true, true, true, 0, VK_IMAGE_ASPECT_STENCIL_BIT);
+      s0->render_pack_full_stencil.buffer = UINT64_C(0x5000000);
+      T("zls full elision: mismatched full stencil buffer rejected",
+        hk_render_pack_streams_match(s0, s1) != NULL);
+   }
+
+   /* Negative control: CB1 has LOAD_OP_NONE/STORE_OP_NONE (elided, so saved
+    * full z_load/s_load == 0) + CB2 has LOAD_OP_LOAD -> MUST NOT merge, or the
+    * merged tile pass would skip loading prior memory for CB2. */
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3);
+      struct hk_cs *s0 = first_cs(c0), *s1 = first_cs(c1);
+      init_zls_ds(s0, false, false, true, true, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
+      init_zls_ds(s1, true, false, true, true, 0, 0);
+      c0->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].load_op =
+         VK_ATTACHMENT_LOAD_OP_NONE;
+      c0->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      c1->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].load_op =
+         VK_ATTACHMENT_LOAD_OP_LOAD;
+      c1->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, c0, s0);
+      const char *match_why = hk_render_pack_streams_match(s0, s1);
+      const char *bnd_why = hk_render_pack_boundary(&run, c0, c1, s1, s0);
+      T("zls full elision: depth NONE/NONE (elided) + LOAD MUST NOT merge",
+        match_why && !strcmp(match_why, "depth/stencil control") &&
+           bnd_why && !strcmp(bnd_why, "depth/stencil control"));
+   }
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3);
+      struct hk_cs *s0 = first_cs(c0), *s1 = first_cs(c1);
+      init_zls_ds(s0, true, true, false, false, VK_IMAGE_ASPECT_STENCIL_BIT, 0);
+      init_zls_ds(s1, true, true, true, false, 0, 0);
+      c0->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL] =
+         c0->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH];
+      c1->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL] =
+         c1->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH];
+      c0->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL].load_op =
+         VK_ATTACHMENT_LOAD_OP_NONE;
+      c0->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      c1->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL].load_op =
+         VK_ATTACHMENT_LOAD_OP_LOAD;
+      c1->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, c0, s0);
+      const char *match_why = hk_render_pack_streams_match(s0, s1);
+      const char *bnd_why = hk_render_pack_boundary(&run, c0, c1, s1, s0);
+      T("zls full elision: stencil NONE/NONE (elided) + LOAD MUST NOT merge",
+        match_why && !strcmp(match_why, "depth/stencil control") &&
+           bnd_why && !strcmp(bnd_why, "depth/stencil control"));
+   }
+
+   /* Interaction with depth_covered (#2218): CB0 elided depth (originally
+    * LOAD/STORE) + CB1 elided z_load via fullscreen depth_covered -> packs
+    * cleanly and restores CB0's depth descriptor with z_load=true. */
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3);
+      struct hk_cs *s0 = first_cs(c0), *s1 = first_cs(c1);
+      init_zls_ds(s0, true, true, true, true, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
+      init_zls_ds(s1, false, true, true, true, 0, 0);
+      s1->render_pack_zls_elided_load = VK_IMAGE_ASPECT_DEPTH_BIT;
+      T("zls full elision: depth elided (LOAD) + depth_covered elided z_load packs",
+        hk_render_pack_streams_match(s0, s1) == NULL);
+   }
+
+   /* 4. 2-CB cross-CB render pack with inline robust-index pre-graphics CDM
+    *    (uses_heap == false, zero post_gfx stream) succeeds cleanly. */
+   {
+      struct hk_cmd_buffer *c0 = split(2), *c1 = split(3);
+      struct hk_cs *v0 = first_cs(c0), *v1 = first_cs(c1);
+      struct hk_cs *pre0 = test_alloc(sizeof(*pre0));
+      struct hk_cs *pre1 = test_alloc(sizeof(*pre1));
+      pre0->type = pre1->type = HK_CS_CDM;
+      pre0->cmd = c0;
+      pre1->cmd = c1;
+      pre0->stats.cmds = pre1->stats.cmds = 1;
+      pre0->stats.calls = pre1->stats.calls = 0;
+      pre0->sync.kind = pre1->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      pre0->sync.heap_slot = pre1->sync.heap_slot = 0;
+      list_add(&pre0->node, &c0->control_streams);
+      list_add(&pre1->node, &c1->control_streams);
+      v0->sync.dep[HK_SYNC_CDM].cut = pre0;
+      v1->sync.dep[HK_SYNC_CDM].cut = pre1;
+
+      const struct hk_cs *m0_pre = NULL, *m0_post = NULL;
+      const struct hk_cs *m1_pre = NULL, *m1_post = NULL;
+      T("inline robust-index CBs admit without heap or post_gfx",
+        !c0->uses_heap && !c1->uses_heap &&
+           hk_render_pack_member_streams(c0, true, &m0_pre, &m0_post) == v0 &&
+           m0_pre == pre0 && m0_post == NULL &&
+           hk_render_pack_member_streams(c1, false, &m1_pre, &m1_post) == v1 &&
+           m1_pre == pre1 && m1_post == NULL);
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, c0, v0);
+      uint16_t tail_req[HK_SYNC_NUM_KINDS] = {0};
+      uint16_t post_tail_req[HK_SYNC_NUM_KINDS] = {0};
+      T("inline robust-index 2-CB boundary and pre_cs hoist succeed",
+        !hk_render_pack_boundary(&run, c0, c1, v1, v0) &&
+           !hk_render_pack_pre_cs_refusal(&run, pre1, 0, 0, true,
+                                          v0->sync.kind, tail_req,
+                                          post_tail_req));
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3094,6 +3430,7 @@ main(int argc, char **argv)
       test_fold(false);
       test_fold(true);
       test_pregfx_and_union_elision();
+      test_zls_full_elision_save_restore();
       test_packed_heap_slots();
       test_vtx_img_bloom();
       test_color_and_attachment_bounds();

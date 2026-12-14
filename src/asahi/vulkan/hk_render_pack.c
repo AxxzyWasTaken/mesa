@@ -140,33 +140,87 @@ bg_eot_resources_equal(const struct hk_bg_eot *a, const struct hk_bg_eot *b)
           a->rsrc_spec == b->rsrc_spec;
 }
 
+static struct agx_zls_control_packed
+effective_zls_control(const struct hk_cs *cs)
+{
+   if (!cs->render_pack_zls_elided_aspects)
+      return cs->cr.zls_control;
+
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, cur);
+   agx_unpack(NULL, &cs->render_pack_full_zls_control, ZLS_CONTROL, full);
+   if (cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      cur.z_load = full.z_load;
+      cur.z_store = full.z_store;
+      cur.z_load_compress = full.z_load_compress;
+      cur.z_store_compress = full.z_store_compress;
+      cur.z_load_tiling = full.z_load_tiling;
+      cur.z_store_tiling = full.z_store_tiling;
+      cur.z_format = full.z_format;
+      cur.z_resolve = full.z_resolve;
+   }
+   if (cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+      cur.s_load = full.s_load;
+      cur.s_store = full.s_store;
+      cur.s_load_compress = full.s_load_compress;
+      cur.s_store_compress = full.s_store_compress;
+      cur.s_load_tiling = full.s_load_tiling;
+      cur.s_store_tiling = full.s_store_tiling;
+      cur.s_resolve = full.s_resolve;
+   }
+   struct agx_zls_control_packed out;
+   agx_pack(&out, ZLS_CONTROL, cfg) {
+      cfg = cur;
+   }
+   return out;
+}
+
+static const struct hk_render_depth_state *
+effective_depth(const struct hk_cs *cs)
+{
+   return (cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+             ? &cs->render_pack_full_depth
+             : &cs->cr.depth;
+}
+
+static const struct hk_render_stencil_state *
+effective_stencil(const struct hk_cs *cs)
+{
+   return (cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+             ? &cs->render_pack_full_stencil
+             : &cs->cr.stencil;
+}
+
 /* Whether the background object's depth and stencil (the attachments' clear
- * values) never reach `r`'s tiles: every depth or stencil buffer it has is
+ * values) never reach `cs`'s tiles: every depth or stencil buffer it has is
  * loaded instead. vkd3d-proton passes a clear value with every attachment,
  * loaded or not, so two command buffers continuing one pass may carry
  * different ones. */
 static bool
-background_object_unused(const struct hk_render_registers *r)
+background_object_unused(const struct hk_cs *cs)
 {
-   agx_unpack(NULL, &r->zls_control, ZLS_CONTROL, zls);
-   return (!r->depth.buffer || zls.z_load) &&
-          (!r->stencil.buffer || zls.s_load);
+   const struct agx_zls_control_packed zls_packed = effective_zls_control(cs);
+   agx_unpack(NULL, &zls_packed, ZLS_CONTROL, zls);
+   return (!effective_depth(cs)->buffer || zls.z_load) &&
+          (!effective_stencil(cs)->buffer || zls.s_load);
 }
 
 /* Whether `b`'s ZLS control is compatible with continuing `a`'s: `a` may clear
  * depth/stencil (z_load/s_load == 0) while `b` loads what `a` left in the
- * tiles, and either stream may have dropped a dead z_store/s_store that
- * hk_render_pack_add() unions back. Every other ZLS bit (formats, tiling,
- * compression, resolve) must match. */
+ * tiles, either stream may have elided an untouched depth/stencil plane whose
+ * full descriptor was saved before hk_g17p_zls_elide(), and either stream may
+ * have dropped a dead z_store/s_store that hk_render_pack_add() unions back.
+ * Every other ZLS bit (formats, tiling, compression, resolve) must match. */
 static bool
 zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b)
 {
-   if (!memcmp(&a->cr.zls_control, &b->cr.zls_control,
-               sizeof(a->cr.zls_control)))
+   const struct agx_zls_control_packed ctrl_a = effective_zls_control(a);
+   const struct agx_zls_control_packed ctrl_b = effective_zls_control(b);
+
+   if (!memcmp(&ctrl_a, &ctrl_b, sizeof(ctrl_a)))
       return true;
 
-   agx_unpack(NULL, &a->cr.zls_control, ZLS_CONTROL, za);
-   agx_unpack(NULL, &b->cr.zls_control, ZLS_CONTROL, zb);
+   agx_unpack(NULL, &ctrl_a, ZLS_CONTROL, za);
+   agx_unpack(NULL, &ctrl_b, ZLS_CONTROL, zb);
    if (za.z_load && !zb.z_load) {
       if (!(b->render_pack_zls_elided_load & VK_IMAGE_ASPECT_DEPTH_BIT))
          return false;
@@ -178,11 +232,19 @@ zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b)
       return false;
 
    if (!za.z_load && zb.z_load) {
+      /* An aspect elided by hk_g17p_zls_elide() with z_load == 0 may come from
+       * LOAD_OP_NONE (or DONT_CARE), which did not clear or overwrite memory.
+       * Refuse to merge with a later member that loads depth so the tile pass
+       * cannot skip the prior DRAM load. */
+      if (a->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+         return false;
       za.z_load = true;
       za.z_load_tiling = zb.z_load_tiling;
       za.z_load_compress = zb.z_load_compress;
    }
    if (!za.s_load && zb.s_load) {
+      if (a->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+         return false;
       za.s_load = true;
       za.s_load_tiling = zb.s_load_tiling;
       za.s_load_compress = zb.s_load_compress;
@@ -237,7 +299,7 @@ registers_differ(const struct hk_cs *cs_a, const struct hk_cs *cs_b,
       return "dimensions";
    if ((a->isp_bgobjdepth != b->isp_bgobjdepth ||
         a->isp_bgobjvals != b->isp_bgobjvals) &&
-       !background_object_unused(b))
+       !background_object_unused(cs_b))
       return "background object";
    if (!zls_control_compatible(cs_a, cs_b) ||
        memcmp(&a->zls_control_partial, &b->zls_control_partial,
@@ -253,14 +315,16 @@ registers_differ(const struct hk_cs *cs_a, const struct hk_cs *cs_b,
        a->dbias_is_int != b->dbias_is_int)
       return "depth bias format";
 
-   if (a->depth.dimensions != b->depth.dimensions ||
-       a->depth.buffer != b->depth.buffer || a->depth.meta != b->depth.meta ||
-       a->depth.stride != b->depth.stride ||
-       a->depth.meta_stride != b->depth.meta_stride ||
-       a->stencil.buffer != b->stencil.buffer ||
-       a->stencil.meta != b->stencil.meta ||
-       a->stencil.stride != b->stencil.stride ||
-       a->stencil.meta_stride != b->stencil.meta_stride)
+   const struct hk_render_depth_state *da = effective_depth(cs_a);
+   const struct hk_render_depth_state *db = effective_depth(cs_b);
+   const struct hk_render_stencil_state *sa = effective_stencil(cs_a);
+   const struct hk_render_stencil_state *sb = effective_stencil(cs_b);
+
+   if (da->dimensions != db->dimensions || da->buffer != db->buffer ||
+       da->meta != db->meta || da->stride != db->stride ||
+       da->meta_stride != db->meta_stride || sa->buffer != sb->buffer ||
+       sa->meta != sb->meta || sa->stride != sb->stride ||
+       sa->meta_stride != sb->meta_stride)
       return "depth/stencil buffers";
 
    /* The merged packet runs `a`'s main background program (which may clear
@@ -1401,6 +1465,8 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 
    uint16_t kinds = 0;
    uint8_t heap_slots = 0;
+   uint8_t zls_elided_all = first->render_pack_zls_elided_aspects;
+   uint8_t zls_elided_any = first->render_pack_zls_elided_aspects;
    bool vtx_images = false;
    bool elided_diff = false;
    bool vtx_img_unsafe = false;
@@ -1421,10 +1487,13 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       vtx_images |= item->sync.vtx_images;
       if (item->render_pack_elided != first->render_pack_elided)
          elided_diff = true;
+      zls_elided_all &= item->render_pack_zls_elided_aspects;
+      zls_elided_any |= item->render_pack_zls_elided_aspects;
       vtx_img_unsafe |= item->sync.vtx_img_unsafe;
       att_bloom |= item->sync.att_bloom;
       vtx_img_bloom |= item->sync.vtx_img_bloom;
    }
+   const uint8_t zls_restore = zls_elided_any & ~zls_elided_all;
 
    /* The packet keeps its own resource list across submissions; the rest of
     * the stream is the first member's, which the packet only reads. */
@@ -1443,6 +1512,44 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          cs->cr.eot.partial = first->render_pack_full_eot_partial;
       }
       cs->render_pack_elided = 0;
+   }
+   if (zls_restore) {
+      const uint8_t first_restore =
+         first->render_pack_zls_elided_aspects & zls_restore;
+      if (first_restore) {
+         agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, cur);
+         agx_unpack(NULL, &first->render_pack_full_zls_control, ZLS_CONTROL,
+                    full);
+         /* Preserve first's load/clear and layout/compression semantics for any
+          * aspect another member touched; start z_store/s_store false because
+          * first never wrote an elided aspect and hk_render_pack_add() unions
+          * stores across non-elided members. */
+         if (first_restore & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            cs->cr.depth = first->render_pack_full_depth;
+            cur.z_load = full.z_load;
+            cur.z_store = false;
+            cur.z_load_compress = full.z_load_compress;
+            cur.z_store_compress = full.z_store_compress;
+            cur.z_load_tiling = full.z_load_tiling;
+            cur.z_store_tiling = full.z_store_tiling;
+            cur.z_format = full.z_format;
+            cur.z_resolve = full.z_resolve;
+         }
+         if (first_restore & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            cs->cr.stencil = first->render_pack_full_stencil;
+            cur.s_load = full.s_load;
+            cur.s_store = false;
+            cur.s_load_compress = full.s_load_compress;
+            cur.s_store_compress = full.s_store_compress;
+            cur.s_load_tiling = full.s_load_tiling;
+            cur.s_store_tiling = full.s_store_tiling;
+            cur.s_resolve = full.s_resolve;
+         }
+         agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg = cur;
+         }
+      }
+      cs->render_pack_zls_elided_aspects = zls_elided_all;
    }
 
    list_inithead(&cs->node);

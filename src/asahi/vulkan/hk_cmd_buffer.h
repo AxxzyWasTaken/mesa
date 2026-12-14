@@ -1076,6 +1076,17 @@ struct hk_g17p_bg_eot_cache_entry *
 hk_g17p_bg_eot_cache_get(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                          bool incomplete_render_area);
 
+struct hk_render_depth_state {
+   uint32_t dimensions;
+   uint64_t buffer, meta;
+   uint32_t stride, meta_stride;
+};
+
+struct hk_render_stencil_state {
+   uint64_t buffer, meta;
+   uint32_t stride, meta_stride;
+};
+
 struct hk_render_registers {
    uint32_t width, height, layers;
    uint32_t zls_width, zls_height;
@@ -1089,16 +1100,8 @@ struct hk_render_registers {
    bool whole_attachments;
    enum u_tristate dbias_is_int;
 
-   struct {
-      uint32_t dimensions;
-      uint64_t buffer, meta;
-      uint32_t stride, meta_stride;
-   } depth;
-
-   struct {
-      uint64_t buffer, meta;
-      uint32_t stride, meta_stride;
-   } stencil;
+   struct hk_render_depth_state depth;
+   struct hk_render_stencil_state stencil;
 
    struct {
       struct hk_bg_eot main;
@@ -2507,6 +2510,10 @@ struct hk_cs {
     * keep an earlier member's load when packing a later covered member. */
    uint8_t render_pack_zls_elided_load;
 
+   /* Depth/stencil aspects whose plane hk_g17p_zls_elide() dropped from
+    * cr.{zls_control,depth,stencil}; guards render_pack_full_zls_* below. */
+   uint8_t render_pack_zls_elided_aspects;
+
    /* CDM stream: set if a meta or non-pre/post-graphics internal helper
     * dispatch ran in this stream. */
    bool render_pack_compute_internal;
@@ -2828,6 +2835,13 @@ struct hk_cs {
    struct hk_bg_eot render_pack_full_bg_main;
    struct hk_bg_eot render_pack_full_eot_main;
    struct hk_bg_eot render_pack_full_eot_partial;
+
+   /* Full (unelided) ZLS control and depth/stencil descriptors saved before
+    * hk_g17p_zls_elide() zeroes untouched planes; guarded by
+    * render_pack_zls_elided_aspects above. */
+   struct agx_zls_control_packed render_pack_full_zls_control;
+   struct hk_render_depth_state render_pack_full_depth;
+   struct hk_render_stencil_state render_pack_full_stencil;
 
    /* Native AGX3 inline occlusion availability records; guarded by
     * oq_pending_count above. */
@@ -4988,6 +5002,8 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
                  "hk_cs sections must stay ordered: common, graphics, tail, dynarrays");
    static_assert(offsetof(struct hk_cs, render_pack_has_full_programs) <
                     offsetof(struct hk_cs, tib) &&
+                 offsetof(struct hk_cs, render_pack_zls_elided_aspects) <
+                    offsetof(struct hk_cs, tib) &&
                  offsetof(struct hk_cs, m5_ppp_emitted_valid) <
                     offsetof(struct hk_cs, tib) &&
                  offsetof(struct hk_cs, agx3_vdm_vs_emitted_valid) <
@@ -6624,6 +6640,11 @@ bool hk_needs_index_robustness(struct hk_cmd_buffer *cmd,
 bool hk_robust_index_rewrite_admitted(const struct hk_device *dev,
                                       struct agx_draw draw,
                                       enum agx_primitive topology);
+
+bool hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
+                                     const struct agx_draw *draw,
+                                     enum agx_primitive topology,
+                                     uint32_t *alloc_B);
 
 struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
 

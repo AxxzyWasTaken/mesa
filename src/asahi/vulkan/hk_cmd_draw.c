@@ -4021,6 +4021,11 @@ hk_g17p_zls_elide(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
          found = true;
       if (!found || cs->type != HK_CS_VDM)
          continue;
+      if (!cs->render_pack_zls_elided_aspects) {
+         cs->render_pack_full_zls_control = cs->cr.zls_control;
+         cs->render_pack_full_depth = cs->cr.depth;
+         cs->render_pack_full_stencil = cs->cr.stencil;
+      }
       agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, control);
       /* An absent attachment must also have zero layer strides. */
       if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
@@ -4041,6 +4046,7 @@ hk_g17p_zls_elide(struct hk_cmd_buffer *cmd, VkImageAspectFlags aspects)
       agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
          cfg = control;
       }
+      cs->render_pack_zls_elided_aspects |= (uint8_t)aspects;
    }
 }
 
@@ -5631,6 +5637,7 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    cs->render_pack_has_full_programs = false;
    cs->render_pack_zls_elided_store = 0;
    cs->render_pack_zls_elided_load = 0;
+   cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
    cs->m5_continued_pass = true;
    cs->m5_ordered = ordered;
@@ -5982,6 +5989,7 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    cs->render_pack_has_full_programs = false;
    cs->render_pack_zls_elided_store = 0;
    cs->render_pack_zls_elided_load = 0;
+   cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
    cmd->current_cs.gfx = cs;
 
@@ -19262,15 +19270,14 @@ hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
 #define HK_ROBUST_INDEX_INLINE_MAX_B        4096u
 #define HK_ROBUST_INDEX_INLINE_CB_BUDGET_B (64u * 1024u)
 
-static bool
+bool
 hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                 const struct agx_draw *draw,
                                 enum agx_primitive topology,
                                 uint32_t *alloc_B)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if ((!agx_chip_g17_m5(dev->dev.chip) && dev->dev.chip != AGX_CHIP_G18G) ||
-       cmd->uses_heap ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->uses_heap ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
        (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq) ||
        draw->index_buffer_range_B > HK_ROBUST_INDEX_INLINE_MAX_B)
@@ -20238,8 +20245,11 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* Batch repairs on both native AGX3 and HAL300 helper dispatch paths.
-    * Other paths keep a launch per draw. */
+   /* On all AGX3 helper dispatch paths (native AGX3 hk_dispatch_precomp_g17p(),
+    * M5 hk_dispatch_precomp_m5(), and G18G hk_dispatch_precomp()): pre-graphics
+    * batching launches up to 64 repairs in one libagx_draw_robust_index_jobs
+    * dispatch and small bindings use per-command-buffer inline scratch instead
+    * of leasing the geometry heap. AGX2 keeps a launch per draw. */
    if (!agx_chip_agx3_path(dev->dev.chip))
       return false;
 
