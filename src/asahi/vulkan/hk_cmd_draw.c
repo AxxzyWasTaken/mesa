@@ -19275,7 +19275,7 @@ hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
  * zero-padded shadow copy lazily from the command buffer pool so the draw
  * never leases the geometry heap, sets cmd->uses_heap, or schedules a
  * post-graphics heap reset. HK_ROBUST_IDX_UNSHATTER=0 restores the legacy
- * M5/G18G-only 4 KiB / 64 KiB limits for A/B comparison. */
+ * 4 KiB / 64 KiB limits for A/B comparison. */
 #define HK_ROBUST_INDEX_INLINE_LEGACY_MAX_B       4096u
 #define HK_ROBUST_INDEX_INLINE_LEGACY_CB_BUDGET_B (64u * 1024u)
 
@@ -19290,10 +19290,6 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool unshatter = hk_robust_idx_unshatter_enabled();
-   const bool chip_ok =
-      unshatter ? agx_chip_agx3_path(dev->dev.chip)
-                : (agx_chip_g17_m5(dev->dev.chip) ||
-                   dev->dev.chip == AGX_CHIP_G18G);
    const uint32_t max_B =
       unshatter ? HK_ROBUST_INDEX_INLINE_MAX_B
                 : HK_ROBUST_INDEX_INLINE_LEGACY_MAX_B;
@@ -19301,7 +19297,7 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
       unshatter ? HK_ROBUST_INDEX_INLINE_CB_BUDGET_B
                 : HK_ROBUST_INDEX_INLINE_LEGACY_CB_BUDGET_B;
 
-   if (!chip_ok ||
+   if (!agx_chip_agx3_path(dev->dev.chip) ||
        cmd->uses_heap ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
        (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq) ||
