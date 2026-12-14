@@ -56,6 +56,8 @@ struct vk_image;
 struct list_head;
 struct hk_cs;
 struct hk_device;
+struct hk_device_memory;
+struct hk_image;
 struct hk_queue;
 
 /* Which class of Vulkan pipeline stages a stream's work belongs to. Streams
@@ -977,6 +979,13 @@ uint16_t hk_sync_take_host_flush(struct hk_cmd_buffer *cmd);
  * complete before any later stream of the destination kinds starts. */
 void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
                      uint16_t dst_kinds);
+bool hk_gfx_mem_alias_split_enabled(void);
+void hk_gfx_mem_alias_split_set_for_test(int value);
+void hk_sync_note_buffer_bind(struct hk_device *dev,
+                              struct hk_device_memory *mem,
+                              VkBufferUsageFlags2 usage);
+bool hk_image_attachment_reaches_memory(const struct hk_image *image,
+                                        bool *alias_image_out);
 uint64_t hk_image_att_bloom(const struct vk_image *image);
 void hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
                                    const VkDependencyInfo *info,

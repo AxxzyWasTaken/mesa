@@ -4692,6 +4692,10 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_load_back_face_agx:
       return agx_get_sr_to(b, dst, AGX_SR_BACKFACING);
 
+   case nir_intrinsic_load_frag_shading_rate:
+      /* Shaders compiled without preprocessing also shade at 1x1. */
+      return agx_mov_imm_to(b, dst, 0);
+
    case nir_intrinsic_load_samples_log2_agx:
       return agx_get_sr_to(b, dst, AGX_SR_SAMPLES_LOG2);
 
@@ -12566,18 +12570,27 @@ agx_lower_sincos(nir_shader *shader, unsigned native)
 }
 
 static bool
-agx_lower_front_face(struct nir_builder *b, nir_intrinsic_instr *intr,
-                     UNUSED void *data)
+agx_lower_frag_sysvals(nir_builder *b, nir_intrinsic_instr *intr,
+                       UNUSED void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_load_front_face)
-      return false;
-
-   nir_def *def = &intr->def;
-   assert(def->bit_size == 1);
-
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def_rewrite_uses(def, nir_inot(b, nir_load_back_face_agx(b, 1)));
-   return true;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_front_face:
+      assert(intr->def.bit_size == 1);
+      nir_def_replace(&intr->def, nir_inot(b, nir_load_back_face_agx(b, 1)));
+      return true;
+
+   case nir_intrinsic_load_frag_shading_rate:
+      /* AGX does not expose variable rate shading. A 1x1 fragment has no
+       * shading rate bits set, so fold away any paths for coarser rates.
+       */
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
+
+   default:
+      return false;
+   }
 }
 
 /* Lanes of an AGX3 (AGX3B or AGX3C) SIMD group mostly agree on a rare guard,
@@ -22178,8 +22191,12 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
             NIR_PASS(_, nir, agx_lower_sincos, 0);
       }
    }
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_lower_front_face,
-            nir_metadata_control_flow, NULL);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_lower_frag_sysvals,
+               nir_metadata_control_flow, NULL);
+   }
+
    if (!post_lower) {
       if (g18g)
          NIR_PASS(_, nir, agx_nir_lower_g18_subgroups);
@@ -24050,6 +24067,7 @@ agx3_post_dma_select_block_ok(nir_block *block, unsigned *count)
          case nir_intrinsic_load_view_index:
          case nir_intrinsic_load_layer_id:
          case nir_intrinsic_load_frag_coord:
+         case nir_intrinsic_load_frag_shading_rate:
          case nir_intrinsic_load_pixel_coord:
          case nir_intrinsic_load_frag_coord_xy:
          case nir_intrinsic_load_frag_coord_z:

@@ -5103,28 +5103,6 @@ hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
    }
 }
 
-/* Whether an optimal image's backing memory may also be accessed through a
- * buffer, linear mapping, sparse binding, or external/imported handle. */
-static bool
-hk_image_mem_may_alias_buffer(const struct hk_image *image)
-{
-   if (image->swapchain_memory)
-      return false;
-   if (image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
-       (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
-      return true;
-   if (!(image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
-      return false;
-   for (unsigned p = 0; p < image->plane_count; ++p) {
-      const struct hk_device_memory *mem = image->planes[p].mem;
-      if (!mem || mem->alias_import || mem->alias_fd ||
-          mem->vk.export_handle_types != 0 ||
-          p_atomic_read(&mem->has_buffer_binding))
-         return true;
-   }
-   return false;
-}
-
 /* Whether two images can share physical storage (same image, external/sparse
  * memory, unbound, or overlapping per-plane GPU VA ranges). */
 static bool
@@ -5821,14 +5799,15 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
             has_alias_bit = true;
-         } else if (image->tiling == VK_IMAGE_TILING_LINEAR ||
+         } else if (image->tiling != VK_IMAGE_TILING_OPTIMAL ||
                     (image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
             render->m5_attachments_reach_memory = true;
          }
       }
       if (unlikely(has_alias_bit)) {
+         const bool split = hk_gfx_mem_alias_split_enabled();
          uint32_t alias_gen = 0;
-         if (!cmd->sync.has_alias_image_render) {
+         if (!split && !cmd->sync.has_alias_image_render) {
             alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
          }
@@ -5842,10 +5821,9 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
                container_of(image, struct hk_image, vk);
             if (!hk_img->swapchain_memory &&
                 (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
-               if (hk_image_mem_may_alias_buffer(hk_img))
+               if (hk_image_attachment_reaches_memory(
+                      hk_img, &render->m5_attachments_alias_image))
                   render->m5_attachments_reach_memory = true;
-               else
-                  render->m5_attachments_alias_image = true;
             }
          }
          if (render->m5_attachments_alias_image &&
@@ -5856,8 +5834,7 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
          }
       }
       if (render->m5_attachments_reach_memory) {
-         cs->sync.kind = hk_sync_with_xfer_mem(cs->sync.kind | HK_SYNC_GFX_MEM,
-                                               cs->type == HK_CS_VDM);
+         hk_sync_note_memory_write(cmd, cs);
          cs->sync.alias_image_render = false;
       } else if (render->m5_attachments_alias_image) {
          cs->sync.alias_image_render = true;
@@ -7211,14 +7188,15 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
             has_alias_bit = true;
-         } else if (image->tiling == VK_IMAGE_TILING_LINEAR ||
+         } else if (image->tiling != VK_IMAGE_TILING_OPTIMAL ||
                     (image->create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
             render->m5_attachments_reach_memory = true;
          }
       }
       if (unlikely(has_alias_bit)) {
+         const bool split = hk_gfx_mem_alias_split_enabled();
          uint32_t alias_gen = 0;
-         if (!cmd->sync.has_alias_image_render) {
+         if (!split && !cmd->sync.has_alias_image_render) {
             alias_gen = p_atomic_read(&dev->buffer_alias_mem_gen);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
          }
@@ -7230,10 +7208,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                container_of(image, struct hk_image, vk);
             if (!hk_img->swapchain_memory &&
                 (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
-               if (hk_image_mem_may_alias_buffer(hk_img))
+               if (hk_image_attachment_reaches_memory(
+                      hk_img, &render->m5_attachments_alias_image))
                   render->m5_attachments_reach_memory = true;
-               else
-                  render->m5_attachments_alias_image = true;
             }
          }
          if (render->m5_attachments_alias_image &&

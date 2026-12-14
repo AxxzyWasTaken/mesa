@@ -70,9 +70,10 @@ TEST_F(G17PMSAAEpilog, SharedEdgeTriangleMerging)
          break;
       case Primitive: {
          nir_def *cf = nir_load_coefficients_agx(
-            &b, nir_imm_int(&b, 0), .interp_mode = INTERP_MODE_FLAT,
+            &b, nir_imm_int(&b, 0),
             .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_ID,
-                             .num_slots = 1});
+                             .num_slots = 1},
+            .interp_mode = INTERP_MODE_FLAT);
          x = nir_u2f32(&b, nir_channel(&b, cf, 2));
          break;
       }

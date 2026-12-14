@@ -171,8 +171,7 @@ agx_upload_vbos(struct agx_batch *batch)
          if (vb.buffer_offset >= total_B)
             continue;
 
-         agx_batch_reads(batch, rsrc);
-         agx_batch_note_vtx_read(batch, rsrc);
+         agx_batch_reads_stage(batch, rsrc, MESA_SHADER_VERTEX);
 
          buffers[vbo] = agx_map_gpu(rsrc) + vb.buffer_offset;
          buf_sizes[vbo] =
@@ -480,7 +479,7 @@ agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
                                            clamped_size);
             batch->incoherent_writes = true;
             if (pre_frag)
-               batch->vtx_needs_render_barrier = true;
+               agx_batch_require_vtx_barriers(batch);
          } else {
             agx_batch_reads_range(batch, rsrc, sb->buffer_offset, clamped_size);
             if (pre_frag)

@@ -8287,9 +8287,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       struct agx_resource *rsrc = tex->rsrc;
-      agx_batch_reads(batch, tex->rsrc);
-      if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE)
-         agx_batch_note_vtx_read(batch, rsrc);
+      agx_batch_reads_stage(batch, rsrc, stage);
 
       /* Admit only resources covered by the native-backed stored path. */
       if (dev->chip == AGX_CHIP_G18G && rsrc->base.b.nr_samples > 1 &&
@@ -8385,24 +8383,16 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       struct pipe_image_view *view = &ctx->stage[stage].images[i];
-      agx_batch_track_image(batch, view);
-      if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
-         if (((view->shader_access | view->access) & PIPE_IMAGE_ACCESS_WRITE) ||
-             (cs->so->info.image_pbe_mask & BITFIELD64_BIT(i)))
-            batch->vtx_needs_render_barrier = true;
-         else
-            agx_batch_note_vtx_read(batch, agx_resource(view->resource));
-      }
-      if (agx_chip_native_or_g18g(dev->chip) &&
-          view->resource->target == PIPE_BUFFER)
-         batch->stage_uniforms[stage].image_buffer_size[i] =
-            agx_texture_buffer_size_el(view->format, view->u.buf.size);
-
       /* A store to another binding does not consume this image's PBE.
        * Shader/API access flags can conservatively include writes even for
        * a size query; use the actual descriptor consumers recorded by NIR. */
       const bool needs_pbe =
          cs->so->info.image_pbe_mask & BITFIELD64_BIT(i);
+      agx_batch_track_image(batch, stage, view, needs_pbe);
+      if (agx_chip_native_or_g18g(dev->chip) &&
+          view->resource->target == PIPE_BUFFER)
+         batch->stage_uniforms[stage].image_buffer_size[i] =
+            agx_texture_buffer_size_el(view->format, view->u.buf.size);
 
       if (cs->so->info.image_address_mask & BITFIELD64_BIT(i)) {
          uint32_t metadata[10];
@@ -17313,8 +17303,7 @@ agx_index_buffer_rsrc_ptr(struct agx_batch *batch,
    assert(!info->has_user_indices && "cannot use user pointers with indirect");
 
    struct agx_resource *rsrc = agx_resource(info->index.resource);
-   agx_batch_reads(batch, rsrc);
-   agx_batch_note_vtx_read(batch, rsrc);
+   agx_batch_reads_stage(batch, rsrc, MESA_SHADER_VERTEX);
 
    *extent =
       ALIGN_POT(rsrc->layout.size_B - rsrc->layout.level_offsets_B[0], 4);
@@ -17685,8 +17674,7 @@ agx_indirect_buffer_ptr(struct agx_batch *batch,
    assert(indirect->buffer && "drawauto already handled");
 
    struct agx_resource *rsrc = agx_resource(indirect->buffer);
-   agx_batch_reads(batch, rsrc);
-   agx_batch_note_vtx_read(batch, rsrc);
+   agx_batch_reads_stage(batch, rsrc, MESA_SHADER_VERTEX);
    return agx_map_gpu(rsrc) + indirect->offset;
 }
 
@@ -20041,8 +20029,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
 
       if (clean) {
          struct agx_resource *indirect_rsrc = agx_resource(indirect->buffer);
-         agx_batch_reads(clean, indirect_rsrc);
-         agx_batch_note_vtx_read(clean, indirect_rsrc);
+         agx_batch_reads_stage(clean, indirect_rsrc, MESA_SHADER_VERTEX);
          indirect_rsrc_base = agx_map_gpu(indirect_rsrc);
          if (info->index_size)
             ib_base = agx_index_buffer_rsrc_ptr(clean, info, &ib_size);
@@ -20852,6 +20839,17 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ctx->stages_compiling = 0;
    }
 
+   if (unlikely(ctx->pending_shader_readers)) {
+      for (unsigned stage = MESA_SHADER_VERTEX; stage <= MESA_SHADER_FRAGMENT;
+           ++stage) {
+         if (ctx->stage[stage].shader &&
+             ctx->stage[stage].shader->info.writes_memory) {
+            agx_flush_shader_readers(ctx);
+            break;
+         }
+      }
+   }
+
    if (num_draws > 1) {
       agx_draw_multi(pctx, info, drawid_offset, indirect, draws, num_draws);
       return;
@@ -21137,13 +21135,13 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    batch->repeat.valid = false;
    batch->g17g_small_budget |= g17g_budget && g17g_small;
 
-   if (indirect || ctx->cond_query ||
+   if (indirect || ctx->cond_query || info->mode == MESA_PRIM_PATCHES ||
        ctx->stage[MESA_SHADER_GEOMETRY].shader ||
        ctx->stage[MESA_SHADER_TESS_EVAL].shader || ctx->in_tess ||
        ctx->streamout.num_targets ||
        (ctx->stage[MESA_SHADER_VERTEX].shader &&
         ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory))
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
 
    if (indirect || info->mode == MESA_PRIM_PATCHES ||
        ctx->stage[MESA_SHADER_GEOMETRY].shader ||
@@ -21257,7 +21255,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
 
    if (ctx->gs) {
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
       batch->prims_unknown = true;
       batch->uniforms.geometry_params =
          agx_batch_geometry_params(batch, ib, ib_extent, info, draws, indirect);
@@ -21322,7 +21320,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (ctx->gs || ctx->in_tess || ctx->streamout.num_targets ||
        ctx->cond_query ||
        (ctx->vs && ctx->vs->so && ctx->vs->so->info.writes_memory))
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
 
    if (IS_DIRTY(VS) || IS_DIRTY(FS) || ctx->gs || IS_DIRTY(VERTEX) ||
        IS_DIRTY(BLEND_COLOR) || IS_DIRTY(QUERY) || IS_DIRTY(POLY_STIPPLE) ||
@@ -21719,6 +21717,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
 
       struct agx_resource *buffer = agx_resource(*res);
       agx_batch_writes_storage(batch, buffer, 0);
+      batch->barrier_untracked = true;
       batch->incoherent_writes = true;
    }
 
@@ -22113,6 +22112,13 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       return;
    }
 
+   struct agx_uncompiled_shader *uncompiled =
+      ctx->stage[MESA_SHADER_COMPUTE].shader;
+   agx_shader_wait_ready(uncompiled);
+   if (unlikely(ctx->pending_shader_readers) &&
+       (uncompiled->info.writes_memory || ctx->global_buffers.size))
+      agx_flush_shader_readers(ctx);
+
    struct agx_batch *batch = agx_get_compute_batch(ctx);
    if (unlikely(!batch))
       return;
@@ -22151,10 +22157,6 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
 
    agx_batch_init_state(batch);
-
-   struct agx_uncompiled_shader *uncompiled =
-      ctx->stage[MESA_SHADER_COMPUTE].shader;
-   agx_shader_wait_ready(uncompiled);
 
    union asahi_shader_key key = {
       .cs.custom_borders =

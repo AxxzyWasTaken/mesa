@@ -871,12 +871,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
 
       if (mem) {
          VK_FROM_HANDLE(hk_device, dev, device);
-         if (!p_atomic_read(&mem->has_buffer_binding)) {
-            p_atomic_set(&mem->has_buffer_binding, true);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            if (p_atomic_read(&mem->has_image_binding))
-               p_atomic_inc(&dev->buffer_alias_mem_gen);
-         }
+         hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
 
          if (dev->host_qcopy_enabled) {
             if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
