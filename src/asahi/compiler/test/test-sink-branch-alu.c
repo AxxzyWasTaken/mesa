@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "agx_compile.h"
 #include "agx_nir.h"
 
 #define CHECK(x)                                                               \
@@ -207,6 +208,155 @@ shared_leaf(void)
    ralloc_free(b.shader);
 }
 
+static nir_def *
+emit_implicit_tex(nir_builder *b, nir_texop op, nir_def *coord, nir_def *bias)
+{
+   unsigned num_srcs = bias ? 2 : 1;
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, num_srcs);
+   tex->op = op;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   if (bias)
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_bias, bias);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+enum deriv_branch_kind {
+   DERIV_DDX_NESTED,
+   DERIV_DDY_SIBLING,
+   DERIV_TEX_NESTED,
+   DERIV_TXB_SIBLING,
+};
+
+static void
+reject_derivative_branches(enum deriv_branch_kind kind)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &options, "reject_deriv");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *y = chain(&b, x, 10);
+   nir_def *uv = nir_vec2(&b, y, x);
+
+   nir_if *outer = nir_push_if(&b, nir_load_front_face(&b, 1));
+   if (kind == DERIV_DDX_NESTED || kind == DERIV_TEX_NESTED) {
+      nir_if *inner = nir_push_if(&b, nir_imm_true(&b));
+      if (kind == DERIV_DDX_NESTED)
+         nir_ddx(&b, y);
+      else
+         emit_implicit_tex(&b, nir_texop_tex, uv, NULL);
+      nir_pop_if(&b, inner);
+      nir_push_else(&b, outer);
+      nir_fneg(&b, y);
+   } else if (kind == DERIV_DDY_SIBLING) {
+      nir_ddy(&b, y);
+      nir_push_else(&b, outer);
+      nir_fneg(&b, y);
+   } else {
+      emit_implicit_tex(&b, nir_texop_txb, uv, nir_imm_float(&b, 1.0f));
+      nir_push_else(&b, outer);
+      nir_fneg(&b, y);
+   }
+   nir_pop_if(&b, outer);
+
+   run(&b, false);
+   CHECK(nir_def_block(y) == nir_start_block(b.impl));
+   ralloc_free(b.shader);
+}
+
+/* Even when a fragment shader has an explicit derivative inside control flow
+ * (causing agx_has_derivative_in_control_flow() to suppress generic
+ * nir_move_alu), agx_preprocess_nir() must still run
+ * agx_nir_opt_sink_branch_alu() to sink unrelated branch ALU trees while
+ * keeping derivative operands in the dominating block.
+ */
+static void
+preprocess_fragment_with_derivative_in_cf(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "preprocess_deriv_cf");
+   nir_def *p0 = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *p1 = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *fc = nir_channel(&b, nir_load_frag_coord(&b), 0);
+
+   /* Non-derivative expensive chain (uses frcp so algebraic opts keep
+    * >= MIN_CLONE_OPS instructions) consumed by mutually exclusive arms. */
+   nir_def *sinkable = p0;
+   for (unsigned i = 0; i < 12; i++)
+      sinkable = nir_frcp(&b, nir_fadd_imm(&b, sinkable, (float)(i + 1)));
+
+   /* Derivative operand must stay in the dominating start block. */
+   nir_def *deriv_in = nir_frcp(&b, nir_fadd_imm(&b, fc, 3.0f));
+
+   nir_if *outer = nir_push_if(&b, nir_load_front_face(&b, 1));
+   nir_def *d = nir_ddx(&b, deriv_in);
+   /* Keep the if non-flattenable for nir_opt_peephole_select. */
+   nir_def *left = nir_fadd(&b, sinkable, d);
+   for (unsigned i = 0; i < 8; i++)
+      left = nir_fsin(&b, nir_fadd_imm(&b, left, (float)(i + 1)));
+   nir_push_else(&b, outer);
+   nir_def *right = nir_fmul(&b, sinkable, p1);
+   for (unsigned i = 0; i < 8; i++)
+      right = nir_fcos(&b, nir_fadd_imm(&b, right, (float)(i + 1)));
+   nir_pop_if(&b, outer);
+   nir_def *res = nir_if_phi(&b, left, right);
+   nir_store_output(&b, res, nir_imm_int(&b, 0),
+                    .io_semantics.location = FRAG_RESULT_DATA0,
+                    .io_semantics.num_slots = 1);
+
+   agx_preprocess_nir(b.shader);
+   nir_validate_shader(b.shader, "after agx_preprocess_nir");
+   nir_metadata_require(b.impl, nir_metadata_dominance);
+
+   /* Find the surviving if and verify the ddx operand stays in the start block
+    * while the unrelated frcp chain was sunk into the arms (no frcp of p0
+    * remains in start block, and both arms contain frcp ops). */
+   nir_block *start = nir_start_block(b.impl);
+   unsigned start_frcps = 0, then_frcps = 0, else_frcps = 0;
+   nir_foreach_instr(instr, start) {
+      if (instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == nir_op_frcp)
+         start_frcps++;
+   }
+
+   nir_if *found_if = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+      if (node->type == nir_cf_node_if) {
+         found_if = nir_cf_node_as_if(node);
+         break;
+      }
+   }
+   CHECK(found_if != NULL);
+
+   bool checked_ddx = false;
+   nir_foreach_block_in_cf_node(blk, &found_if->cf_node) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_ddx) {
+            nir_def *src = nir_instr_as_intrinsic(instr)->src[0].ssa;
+            CHECK(nir_def_block(src) == start);
+            checked_ddx = true;
+         } else if (instr->type == nir_instr_type_alu &&
+                    nir_instr_as_alu(instr)->op == nir_op_frcp) {
+            if (nir_block_dominates(nir_if_first_then_block(found_if), blk))
+               then_frcps++;
+            else if (nir_block_dominates(nir_if_first_else_block(found_if), blk))
+               else_frcps++;
+         }
+      }
+   }
+   CHECK(checked_ddx);
+   /* Only the 1 derivative operand frcp stays in the start block; the 12-op
+    * unrelated chain was sunk into both arms. */
+   CHECK(start_frcps == 1);
+   CHECK(then_frcps == 12);
+   CHECK(else_frcps == 12);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -220,6 +370,9 @@ main(void)
    shared_leaf();
    for (enum reject why = DERIVATIVE; why <= ESCAPE; why++)
       reject(why);
+   for (enum deriv_branch_kind k = DERIV_DDX_NESTED; k <= DERIV_TXB_SIBLING; k++)
+      reject_derivative_branches(k);
+   preprocess_fragment_with_derivative_in_cf();
    glsl_type_singleton_decref();
    return 0;
 }

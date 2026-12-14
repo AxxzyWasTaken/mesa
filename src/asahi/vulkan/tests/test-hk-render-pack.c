@@ -8,6 +8,7 @@
 #include "util/ralloc.h"
 #include "util/set.h"
 #include "util/u_math.h"
+#include "asahi/genxml/agx3_cmdstream.h"
 #include "asahi/lib/agx_vdm_stream_link_core.h"
 #include "asahi/lib/agx_vdm_stream_terminate_core.h"
 #include "hk_cmd_buffer.h"
@@ -4132,6 +4133,231 @@ test_render_pack_drop_lead_ts(void)
    util_dynarray_fini(&pcs_keep.render_resources);
 }
 
+static void
+init_rpack_pre_cdm(struct hk_cs *cs, struct hk_cmd_buffer *owner,
+                   uint8_t *buf, size_t launch_bytes, uint8_t fill_byte,
+                   uint32_t bar_word, const uint8_t term[4],
+                   bool robust_only, bool visible_completion, uint8_t heap_slot,
+                   uint16_t precomp_prog, uint64_t threads)
+{
+   memset(cs, 0, sizeof(*cs));
+   cs->type = HK_CS_CDM;
+   cs->cmd = owner;
+   cs->stream_owner = owner;
+   cs->robust_index_only = robust_only;
+   cs->stats.cmds = 1;
+   cs->stats.calls = 0;
+   cs->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   cs->sync.heap_slot = heap_slot;
+   cs->sync.robust_index_pre_gfx = robust_only;
+   cs->m5_max_workgroup_threads = 32;
+   memset(buf, fill_byte, launch_bytes);
+   memcpy(buf + launch_bytes, &bar_word, 4);
+   memcpy(buf + launch_bytes + 4, term, 4);
+   cs->start = buf;
+   cs->current = buf + launch_bytes + 8;
+   cs->end = buf + launch_bytes + 8;
+   cs->strong_flush_end = buf + launch_bytes + 4;
+   cs->memory_flush_end = visible_completion ? cs->strong_flush_end : NULL;
+   cs->visible_completion = visible_completion;
+   cs->anatomy_precomp[0].program = precomp_prog;
+   cs->anatomy_precomp[0].dispatches = 1;
+   cs->anatomy_precomp[0].threads = threads;
+}
+
+static void
+test_robust_index_pre_cs_coalesce(void)
+{
+   unsetenv("HK_ROBUST_IDX_BATCH");
+   hk_robust_idx_batch_reset_cache();
+
+   uint8_t term[AGX3_CDM_STREAM_TERMINATE_SIZE];
+   if (!agx3_cdm_stream_terminate_pack(chip, term))
+      return;
+
+   struct hk_device dev = {0};
+   dev.dev.chip = chip;
+   const bool m5 = agx_chip_g17_m5(chip);
+   if (m5)
+      dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_VISIBLE_COMPLETION;
+   const uint32_t strong_bar = 0xdeadbeefu;
+
+   /* 1. Three consecutive inline robust-index pre_cs streams coalesce into 1
+    *    CDM stream, eliding the 2 intermediate 4-byte barriers on overlap-
+    *    capable chips, merging anatomy_precomp & priors, and remapping cuts. */
+   {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs render = {0};
+      struct hk_cs pre[3];
+      struct hk_cs post = {0};
+      uint8_t b0[128], b1[128], b2[128];
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 20, 0x11, strong_bar, term, true,
+                         m5, 0, 82, 64);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 24, 0x22, strong_bar, term, true,
+                         m5, 0, 82, 288);
+      init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x33, strong_bar, term, true,
+                         m5, 0, 82, 128);
+      pre[0].sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+      pre[1].sync.dep[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+      pre[2].sync.dep[HK_SYNC_VDM].prior = HK_SYNC_XFER;
+
+      render.type = HK_CS_VDM;
+      render.cmd = pkt;
+      render.sync.kind = HK_SYNC_GFX;
+      render.sync.dep[HK_SYNC_CDM].cut = &pre[2];
+      render.sync.dep_ta[HK_SYNC_CDM].cut = &pre[2];
+      post.type = HK_CS_CDM;
+      post.cmd = pkt;
+      post.sync.heap_reset_only = true;
+      hk_render_pack_bind_post_cuts(&post, &render, pre, 3);
+
+      list_inithead(&pkt->control_streams);
+      for (unsigned i = 0; i < 3; ++i) {
+         pre[i].sync.seq = i + 1;
+         list_addtail(&pre[i].node, &pkt->control_streams);
+      }
+      render.sync.seq = 4;
+      list_addtail(&render.node, &pkt->control_streams);
+      post.sync.seq = 5;
+      list_addtail(&post.node, &pkt->control_streams);
+      pkt->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM] = &pre[2];
+      pkt->sync.last_any[HK_SYNC_CDM] = &pre[2];
+      pkt->sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM].cut = &pre[1];
+
+      struct hk_rpack_pre_group groups[4];
+      unsigned ng = 0;
+      const size_t plan_B = hk_render_pack_pre_cs_plan(
+         &dev, pre, 3, term, sizeof(term), false, 0, groups, &ng);
+      const bool elides = agx_chip_elide_app_dispatch_barrier(chip);
+      const size_t expected_written =
+         (elides ? (20 + 24 + 16 + 4 + 4) : (24 + 28 + 20 + 4));
+      T("3 inline pre_cs plan 1 coalesced group with exact size",
+        ng == 1 && groups[0].first == 0 && groups[0].count == 3 &&
+        groups[0].bytes == expected_written && plan_B >= expected_written);
+
+      uint8_t out_buf[4096];
+      assert(plan_B <= sizeof(out_buf));
+      memset(out_buf, 0xaa, sizeof(out_buf));
+      const unsigned new_n = hk_render_pack_pre_cs_coalesce(
+         &dev, pkt, &render, pre, 3, &post, 1, groups, ng, out_buf,
+         UINT64_C(0x50000000), term, sizeof(term));
+      T("3 inline pre_cs coalesce to 1 CDM stream", new_n == 1);
+      T("coalesced pre_cs updates addr, stats, and merged anatomy_precomp",
+        pre[0].addr == UINT64_C(0x50000000) && pre[0].stats.cmds == 3 &&
+        pre[0].anatomy_precomp[0].program == 82 &&
+        pre[0].anatomy_precomp[0].dispatches == 3 &&
+        pre[0].anatomy_precomp[0].threads == 64 + 288 + 128 &&
+        pre[0].sync.robust_index_pre_gfx &&
+        pre[0].sync.dep[HK_SYNC_VDM].prior == (HK_SYNC_GFX | HK_SYNC_XFER) &&
+        pre[0].sync.dep[HK_SYNC_CDM].prior == HK_SYNC_COMPUTE);
+      T("coalesced bytes end with strong barrier + terminate and elide mid barriers",
+        memcmp(out_buf + expected_written - 8, &strong_bar, 4) == 0 &&
+        memcmp(out_buf + expected_written - 4, term, 4) == 0 &&
+        out_buf[0] == 0x11 &&
+        (elides ? (out_buf[20] == 0x22 && out_buf[44] == 0x33)
+                : (out_buf[24] == 0x22 && out_buf[52] == 0x33)));
+      T("render, post, packet last/req cuts and seqs remap cleanly",
+        render.sync.dep[HK_SYNC_CDM].cut == &pre[0] &&
+        render.sync.dep_ta[HK_SYNC_CDM].cut == &pre[0] &&
+        post.sync.dep[HK_SYNC_CDM].cut == &pre[0] &&
+        pkt->sync.last[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM] == &pre[0] &&
+        pkt->sync.last_any[HK_SYNC_CDM] == &pre[0] &&
+        pkt->sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_CDM].cut == &pre[0] &&
+        list_length(&pkt->control_streams) == 3 &&
+        pre[0].sync.seq == 1 && render.sync.seq == 2 && post.sync.seq == 3);
+   }
+
+   /* 2. Mixed array [non-robust, robust0, robust1, non-robust]: only middle 2
+    *    coalesce (4 -> 3) and external/trailing cuts remap cleanly. */
+   {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs render = {0};
+      struct hk_cs pre[4];
+      uint8_t b0[128], b1[128], b2[128], b3[128];
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x01, strong_bar, term, false,
+                         m5, 0, 10, 32);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 20, 0x02, strong_bar, term, true,
+                         m5, 0, 82, 32);
+      init_rpack_pre_cdm(&pre[2], pkt, b2, 24, 0x03, strong_bar, term, true,
+                         m5, 0, 82, 64);
+      init_rpack_pre_cdm(&pre[3], pkt, b3, 16, 0x04, strong_bar, term, false,
+                         m5, 0, 11, 32);
+      pre[1].sync.dep[HK_SYNC_CDM].cut = &pre[0];
+      pre[2].sync.dep[HK_SYNC_CDM].cut = &pre[1]; /* internal cut -> keep barrier! */
+      pre[3].sync.dep[HK_SYNC_CDM].cut = &pre[2];
+      render.type = HK_CS_VDM;
+      render.sync.dep[HK_SYNC_CDM].cut = &pre[3];
+      render.sync.dep_ta[HK_SYNC_CDM].cut = &pre[3];
+      list_inithead(&pkt->control_streams);
+      for (unsigned i = 0; i < 4; ++i)
+         list_addtail(&pre[i].node, &pkt->control_streams);
+      list_addtail(&render.node, &pkt->control_streams);
+
+      struct hk_rpack_pre_group groups[4];
+      unsigned ng = 0;
+      const size_t plan_B = hk_render_pack_pre_cs_plan(
+         &dev, pre, 4, term, sizeof(term), false, 0, groups, &ng);
+      /* Because pre[2] has an internal cut on pre[1], its 4-byte strong
+       * barrier between pre[1] and pre[2] MUST be kept (24 + 28 + 4 = 56). */
+      T("internal cut preserves intermediate strong barrier in coalesced group",
+        ng == 1 && groups[0].first == 1 && groups[0].count == 2 &&
+        groups[0].bytes == 24 + 28 + 4 && plan_B >= 56);
+
+      uint8_t out_buf[4096];
+      assert(plan_B <= sizeof(out_buf));
+      const unsigned new_n = hk_render_pack_pre_cs_coalesce(
+         &dev, pkt, &render, pre, 4, NULL, 0, groups, ng, out_buf,
+         UINT64_C(0x60000000), term, sizeof(term));
+      T("mixed array compacts 4 -> 3 with exact cut remapping",
+        new_n == 3 &&
+        pre[1].sync.dep[HK_SYNC_CDM].cut == &pre[0] &&
+        pre[2].sync.dep[HK_SYNC_CDM].cut == &pre[1] &&
+        render.sync.dep[HK_SYNC_CDM].cut == &pre[2] &&
+        list_length(&pkt->control_streams) == 4 &&
+        memcmp(out_buf + 20, &strong_bar, 4) == 0);
+   }
+
+   /* 3. Heap slots: same heap_slot coalesces while keeping intermediate strong
+    *    barrier; disjoint heap_slots stay separate; HK_ROBUST_IDX_BATCH=0
+    *    disables coalescing cleanly. */
+   {
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs pre[3];
+      uint8_t b0[128], b1[128], b2[128];
+      init_rpack_pre_cdm(&pre[0], pkt, b0, 16, 0x41, strong_bar, term, true,
+                         m5, 1, 82, 32);
+      init_rpack_pre_cdm(&pre[1], pkt, b1, 16, 0x42, strong_bar, term, true,
+                         m5, 1, 82, 32);
+      init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x43, strong_bar, term, true,
+                         m5, 2, 82, 32);
+      struct hk_rpack_pre_group groups[4];
+      unsigned ng = 0;
+      hk_render_pack_pre_cs_plan(&dev, pre, 3, term, sizeof(term), false, 0,
+                                 groups, &ng);
+      T("same heap_slot coalesces (keeping barrier), different slot splits",
+        ng == 1 && groups[0].first == 0 && groups[0].count == 2 &&
+        groups[0].bytes == 20 + 20 + 4);
+
+      /* Unpatched alias site blocks coalescing; patched + alias_scope allows. */
+      pre[0].alias_sites = 1;
+      T("unpatched alias_sites rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), false));
+      pkt->alias_patched = 1;
+      T("patched alias_sites with alias_scope admits pre_cs coalescing",
+        hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                sizeof(term), true));
+
+      setenv("HK_ROBUST_IDX_BATCH", "0", 1);
+      hk_robust_idx_batch_reset_cache();
+      T("HK_ROBUST_IDX_BATCH=0 disables pre_cs coalescing",
+        hk_render_pack_pre_cs_plan(&dev, pre, 3, term, sizeof(term), true, 0,
+                                   groups, &ng) == 0 && ng == 0);
+      unsetenv("HK_ROBUST_IDX_BATCH");
+      hk_robust_idx_batch_reset_cache();
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4197,6 +4423,7 @@ main(int argc, char **argv)
       test_multi_stream_edges(true);
       test_render_pack_drop_lead_ts();
       test_robust_index_unshatter_pack();
+      test_robust_index_pre_cs_coalesce();
       test_timestamp_only_cb_pack();
    test_empty_bridge_cb_pack();
    }

@@ -233,6 +233,56 @@ TEST_F(PreamblePriority, FragmentRespectsMaxGeneralUniformCapOnAGX3B)
    ralloc_free(b.shader);
 }
 
+TEST_F(PreamblePriority, SaturatedAGX3BPreambleReservesForHotLoopConstants)
+{
+   /* Saturated AGX3B fragment shader with 12 distinct hot loop float constants
+    * reserves 24 halves below the 500-half fragment promotion ceiling (<= 476). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "frag_res");
+      nir_def *acc = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      for (unsigned i = 0; i < 252; ++i)
+         acc = nir_fadd(&b, acc, ubo_load(&b, 1, 4 * i));
+
+      nir_push_loop(&b);
+      for (unsigned i = 0; i < 12; ++i)
+         acc = nir_ffma(&b, acc, nir_imm_float(&b, 1.375f + 0.125f * i),
+                        nir_imm_float(&b, 0.25f));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+      consume(&b, acc);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      EXPECT_GT(sizes[0], 400u);
+      EXPECT_LE(sizes[0], 476u);
+      ralloc_free(b.shader);
+   }
+
+   /* Saturated AGX3B compute shader with 12 distinct hot loop float constants
+    * reserves 24 halves below 512 (<= 488). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options, "cs_res");
+      nir_def *acc = nir_u2f32(&b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0));
+      for (unsigned i = 0; i < 252; ++i)
+         acc = nir_fadd(&b, acc, ubo_load(&b, 1, 4 * i));
+
+      nir_push_loop(&b);
+      for (unsigned i = 0; i < 12; ++i)
+         acc = nir_fadd(&b, acc, nir_imm_float(&b, 2.375f + 0.125f * i));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+      nir_store_global(&b, acc, nir_imm_int64(&b, 0x1000), .write_mask = 1);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, &flatten));
+      EXPECT_GT(sizes[0], 400u);
+      EXPECT_LE(sizes[0], 488u);
+      ralloc_free(b.shader);
+   }
+}
+
 static unsigned
 main_const_agx_loads(nir_shader *s, unsigned comps)
 {
