@@ -7343,7 +7343,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                 ? UINT64_MAX : cs->pack_static_work + work;
       cs->pack_dispatches++;
    }
-   if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy)) {
+   if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy) &&
+       !cmd->m5_rt_capture) {
+      struct hk_device *fa_dev = hk_cmd_buffer_device(cmd);
       hk_frame_anatomy_note_fs(cs, selected);
       const uint64_t threads = agx_is_indirect(grid) ? 0 :
          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
@@ -7355,6 +7357,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                  DIV_ROUND_UP(grid.count[2], local_size.z);
       hk_frame_anatomy_note_grid(cs, selected, threads, wgs,
                                  agx_is_indirect(grid));
+      hk_frame_anatomy_note_m5_rt(
+         cs, desc->root.cs.trace_rays_addr != 0,
+         selected->b.info.uses_ray_traversal && fa_dev->m5_rt.enabled,
+         cmd->state.anatomy_as_mode);
    }
    cs->stats.calls++;
    if (cmd->in_meta)

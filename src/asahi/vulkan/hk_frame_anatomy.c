@@ -941,6 +941,20 @@ hk_frame_anatomy_note_m5_fragment(struct hk_cs *cs)
 }
 
 void
+hk_frame_anatomy_note_m5_rt(struct hk_cs *cs, bool is_trace_rays,
+                            bool uses_m5_rq, uint8_t as_mode)
+{
+   if (is_trace_rays)
+      cs->anatomy_m5_rt_trace_rays++;
+   else if (uses_m5_rq)
+      cs->anatomy_m5_rt_inline_rq++;
+   if (as_mode & HK_FA_AS_MODE_BUILD)
+      cs->anatomy_m5_as_build++;
+   if (as_mode & HK_FA_AS_MODE_UPDATE)
+      cs->anatomy_m5_as_update++;
+}
+
+void
 hk_frame_anatomy_note_vs(struct hk_cs *cs, const struct hk_shader *vs)
 {
    if (!vs)
@@ -959,6 +973,10 @@ void
 hk_frame_anatomy_note_precomp(struct hk_cs *cs, unsigned program,
                               struct agx_grid grid)
 {
+   if (cs->cmd && cs->cmd->state.anatomy_as_mode)
+      hk_frame_anatomy_note_m5_rt(cs, false, false,
+                                  cs->cmd->state.anatomy_as_mode);
+
    const uint64_t threads =
       agx_is_indirect(grid)
          ? UINT64_MAX
@@ -979,6 +997,83 @@ hk_frame_anatomy_note_precomp(struct hk_cs *cs, unsigned program,
    cs->anatomy_precomp_other++;
 }
 
+size_t
+hk_frame_anatomy_format_compute(char *buf, size_t cap,
+                                struct hk_frame_anatomy *fa, uint64_t seq,
+                                unsigned cmdbuf_index, unsigned command_index,
+                                const struct hk_cs *cs, bool has_helper,
+                                unsigned end_copies)
+{
+   size_t len = 0;
+#define HK_FA_FMT(...)                                                         \
+   do {                                                                        \
+      if (len < cap) {                                                         \
+         int _n = snprintf(buf + len, cap - len, __VA_ARGS__);                 \
+         if (_n > 0)                                                           \
+            len += MIN2((size_t)_n, cap - len - 1);                            \
+      }                                                                        \
+   } while (0)
+
+   HK_FA_FMT("C s=%" PRIu64 " cb=%u i=%u dispatches=%u api=%u flushes=%u "
+             "merged=%u imm=%u rq=%u m5_rq=%u matrix=%u scratch=%c",
+             seq, cmdbuf_index, command_index, cs->stats.cmds,
+             cs->stats.calls, cs->stats.flushes, cs->stats.merged,
+             (unsigned)util_dynarray_num_elements(&cs->imm_writes,
+                                                  struct libagx_imm_write),
+             (cs->gen1_native_rq || cs->m5_native_rq) ? 1 : 0,
+             cs->m5_native_rq ? 1 : 0,
+             cs->m5_matrix_ops ? 1 : 0, has_helper ? 'c' : '-');
+   if (cs->anatomy_m5_rt_trace_rays)
+      HK_FA_FMT(" m5_rt_trace_rays=%u", cs->anatomy_m5_rt_trace_rays);
+   if (cs->anatomy_m5_rt_inline_rq)
+      HK_FA_FMT(" m5_rt_inline_rq=%u", cs->anatomy_m5_rt_inline_rq);
+   if (cs->anatomy_m5_as_build)
+      HK_FA_FMT(" m5_as_build=%u", cs->anatomy_m5_as_build);
+   if (cs->anatomy_m5_as_update)
+      HK_FA_FMT(" m5_as_update=%u", cs->anatomy_m5_as_update);
+   /* Compute programs, as for fragment programs in render records. */
+   for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
+      const struct hk_shader *prog = cs->anatomy_fs[i].fs;
+      const struct agx2_stats *st = &prog->b.info.stats;
+      const uint32_t hash = prog->code_size
+         ? _mesa_hash_data(prog->code_ptr, prog->code_size) : 0;
+      if (fa)
+         hk_fa_dump_fs(fa, hash, prog, "cs");
+      HK_FA_FMT(" cs=%08x:d%u:i%u:g%u:t%u:sp%u:sc%u:n%" PRIu64 ":w%" PRIu64
+                ":x%u", hash,
+                cs->anatomy_fs[i].draws, st->instrs, st->gprs, st->threads,
+                st->spills + st->fills, st->scratch,
+                cs->anatomy_fs[i].threads, cs->anatomy_fs[i].groups,
+                cs->anatomy_fs[i].indirect);
+   }
+   if (cs->anatomy_fs_other)
+      HK_FA_FMT(" cs_other=%u", cs->anatomy_fs_other);
+   if (end_copies)
+      HK_FA_FMT(" ec=%u", end_copies);
+   if (cs->anatomy_api_barriers)
+      HK_FA_FMT(" apibar=%u:%" PRIx64 ":%" PRIx64 ":%" PRIx64 ":%" PRIx64,
+                cs->anatomy_api_barriers, cs->anatomy_api_src,
+                cs->anatomy_api_dst, cs->anatomy_api_src_access,
+                cs->anatomy_api_dst_access);
+   if (cs->anatomy_api_barriers)
+      HK_FA_FMT(" apibar_n=m%u:b%u:i%u", cs->anatomy_api_mem,
+                cs->anatomy_api_buf, cs->anatomy_api_img);
+   for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_precomp[i].dispatches;
+        ++i) {
+      if (cs->anatomy_precomp[i].threads == UINT64_MAX)
+         HK_FA_FMT(" pre=%u:d%u:indirect", cs->anatomy_precomp[i].program,
+                   cs->anatomy_precomp[i].dispatches);
+      else
+         HK_FA_FMT(" pre=%u:d%u:t%" PRIu64, cs->anatomy_precomp[i].program,
+                   cs->anatomy_precomp[i].dispatches,
+                   cs->anatomy_precomp[i].threads);
+   }
+   if (cs->anatomy_precomp_other)
+      HK_FA_FMT(" pre_other=%u", cs->anatomy_precomp_other);
+#undef HK_FA_FMT
+   return len;
+}
+
 void
 hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
                          struct hk_device *dev, const struct hk_cs *cs,
@@ -997,53 +1092,9 @@ hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
       hk_fa_note_query(rec, 1, &c->ts.end);
    }
 
-   size_t len = 0;
-   HK_FA_APPEND("C s=%" PRIu64 " cb=%u i=%u dispatches=%u api=%u flushes=%u "
-                "merged=%u imm=%u rq=%u matrix=%u scratch=%c",
-                s->seq, cmdbuf_index, command_index, cs->stats.cmds,
-                cs->stats.calls, cs->stats.flushes, cs->stats.merged,
-                (unsigned)util_dynarray_num_elements(&cs->imm_writes,
-                                                     struct libagx_imm_write),
-                cs->gen1_native_rq ? 1 : 0,
-                cs->m5_matrix_ops ? 1 : 0, c->helper.data ? 'c' : '-');
-   /* Compute programs, as for fragment programs in render records. */
-   for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_fs[i].fs; ++i) {
-      const struct hk_shader *prog = cs->anatomy_fs[i].fs;
-      const struct agx2_stats *st = &prog->b.info.stats;
-      const uint32_t hash = prog->code_size
-         ? _mesa_hash_data(prog->code_ptr, prog->code_size) : 0;
-      hk_fa_dump_fs(fa, hash, prog, "cs");
-      HK_FA_APPEND(" cs=%08x:d%u:i%u:g%u:t%u:sp%u:sc%u:n%" PRIu64 ":w%" PRIu64
-                   ":x%u", hash,
-                   cs->anatomy_fs[i].draws, st->instrs, st->gprs, st->threads,
-                   st->spills + st->fills, st->scratch,
-                   cs->anatomy_fs[i].threads, cs->anatomy_fs[i].groups,
-                   cs->anatomy_fs[i].indirect);
-   }
-   if (cs->anatomy_fs_other)
-      HK_FA_APPEND(" cs_other=%u", cs->anatomy_fs_other);
-   if (rec->end_copies)
-      HK_FA_APPEND(" ec=%u", rec->end_copies);
-   if (cs->anatomy_api_barriers)
-      HK_FA_APPEND(" apibar=%u:%" PRIx64 ":%" PRIx64 ":%" PRIx64 ":%" PRIx64,
-                   cs->anatomy_api_barriers, cs->anatomy_api_src,
-                   cs->anatomy_api_dst, cs->anatomy_api_src_access,
-                   cs->anatomy_api_dst_access);
-   if (cs->anatomy_api_barriers)
-      HK_FA_APPEND(" apibar_n=m%u:b%u:i%u", cs->anatomy_api_mem,
-                   cs->anatomy_api_buf, cs->anatomy_api_img);
-   for (unsigned i = 0; i < HK_FA_FS_MAX && cs->anatomy_precomp[i].dispatches;
-        ++i) {
-      if (cs->anatomy_precomp[i].threads == UINT64_MAX)
-         HK_FA_APPEND(" pre=%u:d%u:indirect", cs->anatomy_precomp[i].program,
-                      cs->anatomy_precomp[i].dispatches);
-      else
-         HK_FA_APPEND(" pre=%u:d%u:t%" PRIu64, cs->anatomy_precomp[i].program,
-                      cs->anatomy_precomp[i].dispatches,
-                      cs->anatomy_precomp[i].threads);
-   }
-   if (cs->anatomy_precomp_other)
-      HK_FA_APPEND(" pre_other=%u", cs->anatomy_precomp_other);
+   hk_frame_anatomy_format_compute(rec->text, sizeof(rec->text), fa, s->seq,
+                                   cmdbuf_index, command_index, cs,
+                                   c->helper.data != 0, rec->end_copies);
 }
 
 /* The command struct a record's header introduces, if the payload holds it. */

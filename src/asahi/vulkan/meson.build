@@ -2740,4 +2740,12 @@ if with_tests
     link_with : [libasahi_compiler, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 60, suite : ['asahi'])
+  test('hk_frame_anatomy', executable('hk_frame_anatomy_test',
+    files('tests/test-hk-frame-anatomy.c', 'hk_frame_anatomy.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps],
+    link_with : [libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
 endif
