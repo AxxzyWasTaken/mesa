@@ -92,6 +92,8 @@ struct hk_g17p_storage_queue_clock {
 
 struct hk_g17p_storage_sync_signal {
    const struct vk_sync *sync;
+   struct hk_queue *owner_queue;
+   uint64_t owner_submit_id;
    uint64_t signal_value; /* 0 for binary semaphore, >0 for timeline */
    bool is_timeline;
    struct util_dynarray clocks; /* struct hk_g17p_storage_queue_clock */
@@ -172,7 +174,9 @@ struct hk_g17p_storage_submit_ctx {
    struct util_dynarray used_slots;     /* uint32_t indices into queue->slots */
    struct util_dynarray inflight_slots; /* struct hk_g17p_storage_inflight */
    struct util_dynarray prepped_dirty;  /* struct hk_g17p_storage_dirty_entry */
+   struct util_dynarray saved_observed; /* struct hk_g17p_storage_queue_clock */
    uint64_t stamp_submit_id;
+   bool has_saved_observed;
    bool active;
 };
 

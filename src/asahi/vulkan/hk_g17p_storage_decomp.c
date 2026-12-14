@@ -143,6 +143,51 @@ entry_refresh_producer(struct hk_g17p_storage_dirty_entry *dst,
    }
 }
 
+static unsigned
+dirty_entry_subtract_2d(const struct hk_g17p_storage_dirty_entry *e,
+                        const struct hk_g17p_storage_dirty_entry *range,
+                        struct hk_g17p_storage_dirty_entry pieces[4])
+{
+   /* Exact 2D rectangle difference e \ range into up to 4 disjoint rects. */
+   const uint32_t em0 = e->base_mip, em1 = em0 + e->mip_count;
+   const uint32_t el0 = e->base_layer, el1 = el0 + e->layer_count;
+   const uint32_t rm0 = range->base_mip, rm1 = rm0 + range->mip_count;
+   const uint32_t rl0 = range->base_layer, rl1 = rl0 + range->layer_count;
+   const uint32_t im0 = MAX2(em0, rm0);
+   const uint32_t im1 = MIN2(em1, rm1);
+
+   unsigned n_pieces = 0;
+   if (em0 < im0) {
+      pieces[n_pieces] = *e;
+      pieces[n_pieces].base_mip = (uint16_t)em0;
+      pieces[n_pieces].mip_count = (uint16_t)(im0 - em0);
+      n_pieces++;
+   }
+   if (im1 < em1) {
+      pieces[n_pieces] = *e;
+      pieces[n_pieces].base_mip = (uint16_t)im1;
+      pieces[n_pieces].mip_count = (uint16_t)(em1 - im1);
+      n_pieces++;
+   }
+   if (el0 < rl0) {
+      pieces[n_pieces] = *e;
+      pieces[n_pieces].base_mip = (uint16_t)im0;
+      pieces[n_pieces].mip_count = (uint16_t)(im1 - im0);
+      pieces[n_pieces].base_layer = (uint16_t)el0;
+      pieces[n_pieces].layer_count = (uint16_t)(MIN2(el1, rl0) - el0);
+      n_pieces++;
+   }
+   if (rl1 < el1) {
+      pieces[n_pieces] = *e;
+      pieces[n_pieces].base_mip = (uint16_t)im0;
+      pieces[n_pieces].mip_count = (uint16_t)(im1 - im0);
+      pieces[n_pieces].base_layer = (uint16_t)MAX2(el0, rl1);
+      pieces[n_pieces].layer_count = (uint16_t)(el1 - MAX2(el0, rl1));
+      n_pieces++;
+   }
+   return n_pieces;
+}
+
 static void
 dynarray_subtract_range(struct util_dynarray *arr,
                         const struct hk_g17p_storage_dirty_entry *range,
@@ -169,44 +214,8 @@ dynarray_subtract_range(struct util_dynarray *arr,
       if (entry_covers(range, &e))
          continue;
 
-      /* Exact 2D rectangle difference e \ range into up to 4 disjoint rects. */
-      const uint32_t em0 = e.base_mip, em1 = em0 + e.mip_count;
-      const uint32_t el0 = e.base_layer, el1 = el0 + e.layer_count;
-      const uint32_t rm0 = range->base_mip, rm1 = rm0 + range->mip_count;
-      const uint32_t rl0 = range->base_layer, rl1 = rl0 + range->layer_count;
-      const uint32_t im0 = MAX2(em0, rm0);
-      const uint32_t im1 = MIN2(em1, rm1);
-
       struct hk_g17p_storage_dirty_entry pieces[4];
-      unsigned n_pieces = 0;
-      if (em0 < im0) {
-         pieces[n_pieces] = e;
-         pieces[n_pieces].base_mip = (uint16_t)em0;
-         pieces[n_pieces].mip_count = (uint16_t)(im0 - em0);
-         n_pieces++;
-      }
-      if (im1 < em1) {
-         pieces[n_pieces] = e;
-         pieces[n_pieces].base_mip = (uint16_t)im1;
-         pieces[n_pieces].mip_count = (uint16_t)(em1 - im1);
-         n_pieces++;
-      }
-      if (el0 < rl0) {
-         pieces[n_pieces] = e;
-         pieces[n_pieces].base_mip = (uint16_t)im0;
-         pieces[n_pieces].mip_count = (uint16_t)(im1 - im0);
-         pieces[n_pieces].base_layer = (uint16_t)el0;
-         pieces[n_pieces].layer_count = (uint16_t)(MIN2(el1, rl0) - el0);
-         n_pieces++;
-      }
-      if (rl1 < el1) {
-         pieces[n_pieces] = e;
-         pieces[n_pieces].base_mip = (uint16_t)im0;
-         pieces[n_pieces].mip_count = (uint16_t)(im1 - im0);
-         pieces[n_pieces].base_layer = (uint16_t)MAX2(el0, rl1);
-         pieces[n_pieces].layer_count = (uint16_t)(el1 - MAX2(el0, rl1));
-         n_pieces++;
-      }
+      const unsigned n_pieces = dirty_entry_subtract_2d(&e, range, pieces);
       if (n_pieces > 0) {
          items[out++] = pieces[0];
          for (unsigned p = 1; p < n_pieces; ++p) {
@@ -1727,6 +1736,16 @@ hk_g17p_storage_dep_needs_buf_alias_flush(const struct hk_cmd_buffer *cmd,
          }
       }
    }
+   if (!has_buf_alias) {
+      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+         const struct hk_image *img = cmd->state.deferred_clear[i].image;
+         if (img && img->g17p_storage_decomp &&
+             hk_g17p_storage_image_may_alias_buffer(img)) {
+            has_buf_alias = true;
+            break;
+         }
+      }
+   }
    if (!has_buf_alias)
       return false;
 
@@ -1754,6 +1773,16 @@ hk_g17p_storage_dep_needs_buf_alias_flush(const struct hk_cmd_buffer *cmd,
                             struct hk_g17p_storage_dirty_entry, e) {
          if (e->image && entry_has_buf_alias(e) && e->va_lo < e->va_hi &&
              e->va_lo < b_hi && b_lo < e->va_hi)
+            return true;
+      }
+      for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
+         const struct hk_image *img = cmd->state.deferred_clear[k].image;
+         if (!img || !img->g17p_storage_decomp ||
+             !hk_g17p_storage_image_may_alias_buffer(img))
+            continue;
+         uint64_t va_lo = 0, va_hi = 0;
+         hk_image_va_range(img, &va_lo, &va_hi);
+         if (va_lo < va_hi && va_lo < b_hi && b_lo < va_hi)
             return true;
       }
    }
@@ -2064,19 +2093,8 @@ static bool
 cmd_has_g17p_storage_deferred_clear(const struct hk_cmd_buffer *cmd)
 {
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
-      const struct hk_deferred_clear *dc = &cmd->state.deferred_clear[i];
-      const struct hk_image *img = dc->image;
-      if (!img || !img->g17p_storage_decomp)
-         continue;
-      const bool view_created =
-         __atomic_load_n(&img->g17p_storage_view_created, __ATOMIC_ACQUIRE) !=
-         0;
-      const bool demoted =
-         __atomic_load_n(&img->g17p_storage_demoted, __ATOMIC_ACQUIRE) != 0;
-      if (!view_created || !demoted ||
-          !image_range_meta_uncomp(img, dc->base_mip_level, 1) ||
-          cmd_dirty_overlaps(&cmd->g17p_storage, img, dc->base_mip_level, 1,
-                             dc->base_array_layer, 1))
+      const struct hk_image *img = cmd->state.deferred_clear[i].image;
+      if (img && img->g17p_storage_decomp)
          return true;
    }
    return false;
@@ -2472,6 +2490,8 @@ hk_g17p_storage_dev_note_signals(struct hk_g17p_storage_dev_state *dev_st,
          if (existing->sync == sync && existing->is_timeline == is_timeline &&
              (!is_timeline || existing->signal_value == val)) {
             dst = existing;
+            dst->owner_queue = queue;
+            dst->owner_submit_id = submit_id;
             util_dynarray_clear(&dst->clocks);
             break;
          }
@@ -2481,6 +2501,8 @@ hk_g17p_storage_dev_note_signals(struct hk_g17p_storage_dev_state *dev_st,
             &dev_st->sync_signals, struct hk_g17p_storage_sync_signal,
             ((struct hk_g17p_storage_sync_signal){
                .sync = sync,
+               .owner_queue = queue,
+               .owner_submit_id = submit_id,
                .signal_value = val,
                .is_timeline = is_timeline,
                .clocks = UTIL_DYNARRAY_INIT,
@@ -2519,6 +2541,118 @@ queue_observed_covers_producer(const struct hk_queue *queue,
       if (e->producer_point != UINT64_MAX && obs->point >= e->producer_point)
          return true;
       if (e->producer_submit_id != 0 && obs->submit_id >= e->producer_submit_id)
+         return true;
+   }
+   return false;
+}
+
+static void
+dynarray_subtract_superseded(struct hk_device *dev, struct util_dynarray *arr,
+                             const struct hk_queue *queue,
+                             const struct hk_g17p_storage_dirty_entry *range,
+                             bool include_same_queue)
+{
+   if (arr->size == 0)
+      return;
+
+   struct hk_g17p_storage_dirty_entry *items = arr->data;
+   const size_t count =
+      util_dynarray_num_elements(arr, struct hk_g17p_storage_dirty_entry);
+   size_t out = 0;
+   struct util_dynarray extras = UTIL_DYNARRAY_INIT;
+
+   for (size_t i = 0; i < count; ++i) {
+      const struct hk_g17p_storage_dirty_entry e = items[i];
+      if (e.image != range->image || !entry_overlaps(&e, range)) {
+         items[out++] = e;
+         continue;
+      }
+      const bool same_queue = e.producer_queue == queue;
+      const bool superseded =
+         same_queue
+            ? include_same_queue
+            : (entry_producer_retired(dev, &e) ||
+               queue_observed_covers_producer(queue, &e));
+      if (!superseded) {
+         items[out++] = e;
+         continue;
+      }
+      if (entry_covers(range, &e))
+         continue;
+
+      struct hk_g17p_storage_dirty_entry pieces[4];
+      const unsigned n_pieces = dirty_entry_subtract_2d(&e, range, pieces);
+      if (n_pieces > 0) {
+         items[out++] = pieces[0];
+         for (unsigned p = 1; p < n_pieces; ++p) {
+            util_dynarray_append_typed(&extras,
+                                       struct hk_g17p_storage_dirty_entry,
+                                       pieces[p]);
+         }
+      }
+   }
+
+   arr->size = out * sizeof(struct hk_g17p_storage_dirty_entry);
+   if (extras.size != 0) {
+      util_dynarray_foreach(&extras, struct hk_g17p_storage_dirty_entry, ep)
+         util_dynarray_append_typed(arr, struct hk_g17p_storage_dirty_entry, *ep);
+      util_dynarray_fini(&extras);
+   }
+}
+
+static void
+dev_supersede_overlapping(struct hk_device *dev,
+                          struct hk_g17p_storage_dev_state *dev_st,
+                          const struct hk_queue *queue,
+                          const struct hk_g17p_storage_dirty_entry *tagged,
+                          bool target_is_dirty)
+{
+   dynarray_subtract_superseded(dev, &dev_st->dirty, queue, tagged,
+                                !target_is_dirty);
+   dynarray_subtract_superseded(dev, &dev_st->dormant, queue, tagged,
+                                target_is_dirty);
+   if (!target_is_dirty && tagged->image &&
+       !dev_dirty_contains_image(dev_st, tagged->image))
+      p_atomic_set(&tagged->image->g17p_storage_dev_dirty, 0);
+}
+
+static bool
+entry_has_live_foreign_overlap_slice(
+   struct hk_device *dev, const struct hk_g17p_storage_dirty_entry *items,
+   size_t start, size_t end, const struct hk_queue *queue,
+   const struct hk_g17p_storage_dirty_entry *e)
+{
+   for (size_t j = start; j < end; ++j) {
+      const struct hk_g17p_storage_dirty_entry *other = &items[j];
+      if (other->image != e->image || other->producer_queue == queue ||
+          !entry_overlaps(other, e))
+         continue;
+      if (!entry_producer_retired(dev, other) &&
+          !queue_observed_covers_producer(queue, other))
+         return true;
+   }
+   return false;
+}
+
+static bool
+entry_blocked_by_foreign(struct hk_device *dev,
+                         const struct hk_g17p_storage_dirty_entry *cur_items,
+                         size_t cur_out, size_t cur_idx, size_t cur_count,
+                         const struct util_dynarray *other_arr,
+                         const struct hk_queue *queue,
+                         const struct hk_g17p_storage_dirty_entry *e)
+{
+   if (entry_has_live_foreign_overlap_slice(dev, cur_items, 0, cur_out, queue,
+                                            e) ||
+       entry_has_live_foreign_overlap_slice(dev, cur_items, cur_idx + 1,
+                                            cur_count, queue, e))
+      return true;
+   if (other_arr && other_arr->size != 0) {
+      const struct hk_g17p_storage_dirty_entry *other_items = other_arr->data;
+      const size_t other_count = util_dynarray_num_elements(
+         other_arr, struct hk_g17p_storage_dirty_entry);
+      if (entry_has_live_foreign_overlap_slice(dev, other_items, 0, other_count,
+                                               queue, e))
          return true;
    }
    return false;
@@ -2653,11 +2787,15 @@ hk_g17p_storage_dev_apply_cmd_state_full(
          const bool need_for_uncomp =
             has_uncomp_writes &&
             entry_overlaps_any(&e, &cmd_st->uncomp_writes);
-         const bool flush_entry =
+         const bool want_flush =
             (same_queue || can_prep_foreign) &&
             (cmd_st->uses_storage_shader ||
              (cmd_st->writes_buffer_mem && entry_has_buf_alias(&e)) ||
              need_for_uncomp);
+         const bool flush_entry =
+            want_flush &&
+            !entry_blocked_by_foreign(dev, items, out, i, count,
+                                      &dev_st->dormant, queue, &e);
          if (flush_entry) {
             if (prep_out)
                dynarray_add_entry(prep_out, &e);
@@ -2699,7 +2837,9 @@ hk_g17p_storage_dev_apply_cmd_state_full(
             has_uncomp_writes &&
             entry_overlaps_any(&e, &cmd_st->uncomp_writes);
          if ((same_queue || can_prep_foreign) &&
-             (need_for_buf || need_for_uncomp)) {
+             (need_for_buf || need_for_uncomp) &&
+             !entry_blocked_by_foreign(dev, items, out, i, count, &dev_st->dirty,
+                                       queue, &e)) {
             if (prep_out)
                dynarray_add_entry(prep_out, &e);
             if (e.image) {
@@ -2729,7 +2869,8 @@ hk_g17p_storage_dev_apply_cmd_state_full(
       util_dynarray_foreach(&cmd_st->uncomp_writes,
                             struct hk_g17p_storage_dirty_entry, uw) {
          if (!uw->image ||
-             image_range_meta_uncomp(uw->image, uw->base_mip, uw->mip_count) ||
+             image_range_meta_uncomp_safe(uw->image, uw->base_mip,
+                                          uw->mip_count) ||
              prep_covers_entry(prep_out, uw))
             continue;
          struct hk_g17p_storage_dirty_entry reset_e = *uw;
@@ -2830,6 +2971,7 @@ hk_g17p_storage_dev_apply_cmd_state_full(
       tagged.producer_point = pending_point;
       tagged.producer_submit_id = submit_id;
       tagged.covered_by_intra_cb = false;
+      dev_supersede_overlapping(dev, dev_st, queue, &tagged, true);
       dynarray_add_entry(&dev_st->dirty, &tagged);
       if (d->image) {
          image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count);
@@ -2873,11 +3015,13 @@ hk_g17p_storage_dev_apply_cmd_state_full(
             image_range_meta_uncomp_safe(d->image, d->base_mip, d->mip_count);
          if (!skip_reset) {
             image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count);
+            dev_supersede_overlapping(dev, dev_st, queue, &tagged, true);
             dynarray_add_entry(&dev_st->dirty, &tagged);
             p_atomic_set(&d->image->g17p_storage_dev_dirty, 1);
          }
       } else {
          image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count);
+         dev_supersede_overlapping(dev, dev_st, queue, &tagged, false);
          dynarray_add_entry(&dev_st->dormant, &tagged);
       }
    }
@@ -2896,10 +3040,11 @@ hk_g17p_storage_dev_apply_cmd_state_ex(
                                             cmd_st, prep_out, NULL);
 }
 
-void
-hk_g17p_storage_dev_drain_queue_dirty_ex(
-   struct hk_g17p_storage_dev_state *dev_st, struct hk_queue *queue,
-   bool buf_alias_only, struct util_dynarray *post_prep_out)
+static void
+dev_drain_queue_dirty_dev(struct hk_device *dev,
+                          struct hk_g17p_storage_dev_state *dev_st,
+                          struct hk_queue *queue, bool buf_alias_only,
+                          struct util_dynarray *post_prep_out)
 {
    if (dev_st->dirty.size != 0) {
       struct hk_g17p_storage_dirty_entry *items = dev_st->dirty.data;
@@ -2912,7 +3057,9 @@ hk_g17p_storage_dev_drain_queue_dirty_ex(
          const struct hk_g17p_storage_dirty_entry e = items[i];
          const bool match =
             e.producer_queue == queue &&
-            (!buf_alias_only || entry_has_buf_alias(&e));
+            (!buf_alias_only || entry_has_buf_alias(&e)) &&
+            !entry_blocked_by_foreign(dev, items, out, i, count,
+                                      &dev_st->dormant, queue, &e);
          if (match) {
             if (post_prep_out)
                dynarray_add_entry(post_prep_out, &e);
@@ -2950,7 +3097,9 @@ hk_g17p_storage_dev_drain_queue_dirty_ex(
 
       for (size_t i = 0; i < count; ++i) {
          const struct hk_g17p_storage_dirty_entry e = items[i];
-         if (e.producer_queue == queue && entry_has_buf_alias(&e)) {
+         if (e.producer_queue == queue && entry_has_buf_alias(&e) &&
+             !entry_blocked_by_foreign(dev, items, out, i, count,
+                                       &dev_st->dirty, queue, &e)) {
             if (post_prep_out)
                dynarray_add_entry(post_prep_out, &e);
             if (e.image) {
@@ -2977,6 +3126,14 @@ hk_g17p_storage_dev_drain_queue_dirty_ex(
          dev_sync_dormant_count(dev_st);
       }
    }
+}
+
+void
+hk_g17p_storage_dev_drain_queue_dirty_ex(
+   struct hk_g17p_storage_dev_state *dev_st, struct hk_queue *queue,
+   bool buf_alias_only, struct util_dynarray *post_prep_out)
+{
+   dev_drain_queue_dirty_dev(NULL, dev_st, queue, buf_alias_only, post_prep_out);
 }
 
 void
@@ -3046,6 +3203,8 @@ hk_g17p_storage_queue_finish(struct hk_device *dev, struct hk_queue *queue)
             &st->sync_signals, struct hk_g17p_storage_sync_signal);
          size_t sout = 0;
          for (size_t i = 0; i < scount; ++i) {
+            if (sigs[i].owner_queue == queue)
+               sigs[i].owner_queue = NULL;
             struct hk_g17p_storage_queue_clock *clks = sigs[i].clocks.data;
             const size_t ccount = util_dynarray_num_elements(
                &sigs[i].clocks, struct hk_g17p_storage_queue_clock);
@@ -3263,7 +3422,8 @@ cmd_has_g17p_storage_state(const struct hk_g17p_storage_cmd_state *st,
       util_dynarray_foreach(&st->uncomp_writes,
                             struct hk_g17p_storage_dirty_entry, uw) {
          if (uw->image &&
-             !image_range_meta_uncomp(uw->image, uw->base_mip, uw->mip_count))
+             !image_range_meta_uncomp_safe(uw->image, uw->base_mip,
+                                           uw->mip_count))
             return true;
       }
    }
@@ -3507,6 +3667,15 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
    simple_mtx_lock(&dev_st->lock);
    const uint64_t submit_id = ++dev_st->next_submit_id;
    const bool multi_queue = p_atomic_read(&dev_st->created_queue_count) > 1;
+   if (submit->wait_count > 0 && dev_st->sync_signals.size != 0) {
+      ctx->saved_observed = UTIL_DYNARRAY_INIT;
+      util_dynarray_foreach(&queue->g17p_storage.observed,
+                            struct hk_g17p_storage_queue_clock, clk) {
+         util_dynarray_append_typed(&ctx->saved_observed,
+                                    struct hk_g17p_storage_queue_clock, *clk);
+      }
+      ctx->has_saved_observed = true;
+   }
    hk_g17p_storage_dev_observe_waits(dev_st, queue, submit);
    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmd =
@@ -3568,6 +3737,7 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
                tagged.covered_by_intra_cb = false;
                image_clear_uncomp_mips(tagged.image, tagged.base_mip,
                                        tagged.mip_count);
+               dev_supersede_overlapping(dev, dev_st, queue, &tagged, true);
                dynarray_add_entry(&dev_st->dirty, &tagged);
                p_atomic_set(&tagged.image->g17p_storage_dev_dirty, 1);
                promoted_unmatched = true;
@@ -3593,8 +3763,8 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
       const bool drain_all_queue =
          has_external_signal || (multi_queue && submit->signal_count > 0);
       util_dynarray_clear(&cb_prep);
-      hk_g17p_storage_dev_drain_queue_dirty_ex(
-         dev_st, queue, !drain_all_queue /* buf_alias_only */, &cb_prep);
+      dev_drain_queue_dirty_dev(
+         dev, dev_st, queue, !drain_all_queue /* buf_alias_only */, &cb_prep);
       append_prep_splice(dev, dev_st, queue, ctx, &all_items, &splices,
                          &cb_prep, submit->command_buffer_count);
    }
@@ -3806,10 +3976,10 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
    return VK_SUCCESS;
 }
 
-void
-hk_g17p_storage_stamp_submit_points(struct hk_g17p_storage_dev_state *dev_st,
-                                    struct hk_queue *queue, uint64_t submit_id,
-                                    uint64_t assigned_point)
+static void
+dev_stamp_submit_points(struct hk_g17p_storage_dev_state *dev_st,
+                        struct hk_queue *queue, uint64_t submit_id,
+                        uint64_t assigned_point, bool failed)
 {
    if (!submit_id || !dev_st)
       return;
@@ -3832,6 +4002,11 @@ hk_g17p_storage_stamp_submit_points(struct hk_g17p_storage_dev_state *dev_st,
          &dev_st->sync_signals, struct hk_g17p_storage_sync_signal);
       size_t sout = 0;
       for (size_t i = 0; i < scount; ++i) {
+         if (failed && sigs[i].owner_queue == queue &&
+             sigs[i].owner_submit_id == submit_id) {
+            util_dynarray_fini(&sigs[i].clocks);
+            continue;
+         }
          struct hk_g17p_storage_queue_clock *clks = sigs[i].clocks.data;
          const size_t ccount = util_dynarray_num_elements(
             &sigs[i].clocks, struct hk_g17p_storage_queue_clock);
@@ -3839,7 +4014,7 @@ hk_g17p_storage_stamp_submit_points(struct hk_g17p_storage_dev_state *dev_st,
          for (size_t k = 0; k < ccount; ++k) {
             if (clks[k].queue == queue && clks[k].submit_id == submit_id &&
                 clks[k].point == UINT64_MAX) {
-               if (assigned_point == 0)
+               if (failed || assigned_point == 0)
                   continue;
                clks[k].point = assigned_point;
             }
@@ -3862,22 +4037,51 @@ hk_g17p_storage_stamp_submit_points(struct hk_g17p_storage_dev_state *dev_st,
 }
 
 void
+hk_g17p_storage_stamp_submit_points(struct hk_g17p_storage_dev_state *dev_st,
+                                    struct hk_queue *queue, uint64_t submit_id,
+                                    uint64_t assigned_point)
+{
+   dev_stamp_submit_points(dev_st, queue, submit_id, assigned_point,
+                           assigned_point == 0);
+}
+
+static void
+restore_saved_observed(struct hk_queue *queue,
+                       const struct hk_g17p_storage_submit_ctx *ctx)
+{
+   util_dynarray_clear(&queue->g17p_storage.observed);
+   util_dynarray_foreach(&ctx->saved_observed,
+                         struct hk_g17p_storage_queue_clock, clk) {
+      util_dynarray_append_typed(&queue->g17p_storage.observed,
+                                 struct hk_g17p_storage_queue_clock, *clk);
+   }
+}
+
+void
 hk_g17p_storage_submit_retire(struct hk_device *dev, struct hk_queue *queue,
                               struct hk_g17p_storage_submit_ctx *ctx,
                               VkResult submit_result, uint64_t final_timeline)
 {
-   const uint64_t assigned_point =
-      submit_result == VK_SUCCESS ? final_timeline : 0;
+   const bool failed = submit_result != VK_SUCCESS;
+   const uint64_t assigned_point = failed ? 0 : final_timeline;
    struct hk_g17p_storage_dev_state *dev_st = &dev->g17p_storage_decomp;
 
    if (!ctx->active) {
-      if (ctx->stamp_submit_id && dev_st->initialized) {
+      if (dev_st->initialized &&
+          (ctx->stamp_submit_id != 0 || (failed && ctx->has_saved_observed))) {
          simple_mtx_lock(&dev_st->lock);
-         hk_g17p_storage_stamp_submit_points(dev_st, queue,
-                                             ctx->stamp_submit_id,
-                                             assigned_point);
+         if (ctx->stamp_submit_id != 0) {
+            dev_stamp_submit_points(dev_st, queue, ctx->stamp_submit_id,
+                                    assigned_point, failed);
+            ctx->stamp_submit_id = 0;
+         }
+         if (failed && ctx->has_saved_observed)
+            restore_saved_observed(queue, ctx);
          simple_mtx_unlock(&dev_st->lock);
-         ctx->stamp_submit_id = 0;
+      }
+      if (ctx->has_saved_observed) {
+         util_dynarray_fini(&ctx->saved_observed);
+         ctx->has_saved_observed = false;
       }
       return;
    }
@@ -3892,11 +4096,16 @@ hk_g17p_storage_submit_retire(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (dev_st->initialized &&
-       (ctx->inflight_slots.size != 0 || ctx->stamp_submit_id != 0)) {
+       (ctx->inflight_slots.size != 0 || ctx->stamp_submit_id != 0 ||
+        (failed && ctx->has_saved_observed))) {
       simple_mtx_lock(&dev_st->lock);
-      hk_g17p_storage_stamp_submit_points(dev_st, queue, ctx->stamp_submit_id,
-                                          assigned_point);
-      ctx->stamp_submit_id = 0;
+      if (ctx->stamp_submit_id != 0) {
+         dev_stamp_submit_points(dev_st, queue, ctx->stamp_submit_id,
+                                 assigned_point, failed);
+         ctx->stamp_submit_id = 0;
+      }
+      if (failed && ctx->has_saved_observed)
+         restore_saved_observed(queue, ctx);
 
       if (ctx->inflight_slots.size != 0) {
          struct hk_g17p_storage_inflight *items = dev_st->inflight.data;
@@ -3970,5 +4179,9 @@ hk_g17p_storage_submit_retire(struct hk_device *dev, struct hk_queue *queue,
    util_dynarray_fini(&ctx->used_slots);
    util_dynarray_fini(&ctx->inflight_slots);
    util_dynarray_fini(&ctx->prepped_dirty);
+   if (ctx->has_saved_observed) {
+      util_dynarray_fini(&ctx->saved_observed);
+      ctx->has_saved_observed = false;
+   }
    ctx->active = false;
 }
