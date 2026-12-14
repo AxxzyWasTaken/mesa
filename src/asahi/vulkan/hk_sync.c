@@ -1958,7 +1958,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->sync.dep_ta_cdm_img_prior = 0;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
    if (pre && hk_sync_before(pre, cs)) {
       struct hk_sync_dep pdep[HK_SYNC_NUM_SQ];
@@ -2056,7 +2056,7 @@ hk_sync_vertex_mem(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_VTX_MEM, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
    if (dep[HK_SYNC_VDM].cut || dep[HK_SYNC_VDM].prior ||
        dep[HK_SYNC_CDM].cut || dep[HK_SYNC_CDM].prior)
       hk_sync_stream_wait(cs, dep);
@@ -4990,6 +4990,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (cs->sync.vtx_exec) {
          struct hk_sync_dep img[HK_SYNC_NUM_SQ];
          req_for_mask(cmd, HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG, img);
+         clamp_dep_before(cmd, cs, img, true);
          hk_sync_stream_wait(cs, img);
          cs->sync.vtx_images_epoch = cmd->sync.epoch;
       } else if (cs->sync.vtx_img_unsafe) {
@@ -5005,6 +5006,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs->sync.vtx_mem) {
       struct hk_sync_dep mem[HK_SYNC_NUM_SQ];
       req_for_mask(cmd, HK_SYNC_GFX_VTX_MEM, mem);
+      clamp_dep_before(cmd, cs, mem, true);
       if (mem[HK_SYNC_VDM].cut || mem[HK_SYNC_VDM].prior ||
           mem[HK_SYNC_CDM].cut || mem[HK_SYNC_CDM].prior)
          hk_sync_stream_wait(cs, mem);

@@ -6575,6 +6575,107 @@ test_pass_merge_unrelated_barrier_vdm_wait(void)
         cs1->sync.dep[HK_SYNC_VDM].cut == NULL &&
            cs1->sync.dep_ta[HK_SYNC_VDM].cut == NULL);
    }
+
+   /* 5. vtx_exec (post-merge hk_sync_vertex_exec and pre-existing vtx_exec
+    * across hk_sync_merge_rendering): self-cut cut == cs1 must clamp to cs0. */
+   for (unsigned pre_existing = 0; pre_existing < 2; ++pre_existing) {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *cs0 = add(cmd, false);
+      cs0->sync.att_bloom = bloom_a;
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *cs1 = add(cmd, false);
+      cs1->sync.att_bloom = bloom_b;
+      if (pre_existing)
+         hk_sync_vertex_exec(cmd, cs1);
+      hk_sync_end_rendering(cmd, false);
+
+      VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = hk_image_to_handle(&img_a),
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+      T("pass-merge unrelated barrier vtx_exec: req[GFX_IMG][VDM].cut == cs1",
+        cmd->sync.req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM].cut == cs1);
+
+      hk_sync_merge_rendering(cmd, cs1);
+      if (!pre_existing)
+         hk_sync_vertex_exec(cmd, cs1);
+      hk_sync_end_rendering(cmd, false);
+      T("pass-merge unrelated barrier vtx_exec: merged cs1 clamps dep & dep_ta to cs0",
+        cs1->sync.dep[HK_SYNC_VDM].cut == cs0 &&
+           cs1->sync.dep_ta[HK_SYNC_VDM].cut == cs0);
+
+      struct hk_queue *q = new_queue(true);
+      T("pass-merge unrelated barrier vtx_exec: submit resolves", submit(q, cmd));
+      T("pass-merge unrelated barrier vtx_exec: merged cs1 waits on cs0 in frag & TA",
+        cs1->sync.resolved.barrier[HK_SYNC_VDM] == cs0->sync.resolved.index &&
+           cs1->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              cs0->sync.resolved.index);
+   }
+
+   /* 6. vtx_mem (post-merge hk_sync_vertex_mem and pre-existing vtx_mem
+    * across hk_sync_merge_rendering): self-cut cut == cs1 must clamp to cs0. */
+   hk_ta_gfx_mem_gate_set_for_test(1);
+   for (unsigned pre_existing = 0; pre_existing < 2; ++pre_existing) {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *cs0 = add(cmd, false);
+      cs0->sync.att_bloom = bloom_a;
+      hk_sync_end_rendering(cmd, false);
+
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *cs1 = add(cmd, false);
+      cs1->sync.att_bloom = bloom_b;
+      if (pre_existing)
+         hk_sync_vertex_mem(cmd, cs1);
+      hk_sync_end_rendering(cmd, false);
+
+      VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+      T("pass-merge unrelated barrier vtx_mem: req[GFX_VTX_MEM][VDM].cut == cs1",
+        cmd->sync.req[util_logbase2(HK_SYNC_GFX_VTX_MEM)][HK_SYNC_VDM].cut == cs1);
+
+      hk_sync_merge_rendering(cmd, cs1);
+      if (!pre_existing)
+         hk_sync_vertex_mem(cmd, cs1);
+      hk_sync_end_rendering(cmd, false);
+      T("pass-merge unrelated barrier vtx_mem: merged cs1 clamps dep & dep_ta to cs0",
+        cs1->sync.dep[HK_SYNC_VDM].cut == cs0 &&
+           cs1->sync.dep_ta[HK_SYNC_VDM].cut == cs0);
+
+      struct hk_queue *q = new_queue(true);
+      T("pass-merge unrelated barrier vtx_mem: submit resolves", submit(q, cmd));
+      T("pass-merge unrelated barrier vtx_mem: merged cs1 waits on cs0 in frag & TA",
+        cs1->sync.resolved.barrier[HK_SYNC_VDM] == cs0->sync.resolved.index &&
+           cs1->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+              cs0->sync.resolved.index);
+   }
+   hk_ta_gfx_mem_gate_set_for_test(-1);
 }
 
 static void
