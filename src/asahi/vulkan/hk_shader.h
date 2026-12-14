@@ -650,6 +650,44 @@ struct hk_compute_opt_variant {
    struct hk_shader shader;
 };
 
+/* Heap-owned (never pAllocator-owned) indirection held by recorded command
+ * buffer lazy-twin patch sites so a shader destroyed while an unsubmitted CB
+ * is still alive never causes a use-after-free. */
+struct hk_lazy_twin_ref {
+   simple_mtx_t lock;
+   struct hk_api_shader *shader;
+   uint32_t refcnt;
+};
+
+static inline struct hk_lazy_twin_ref *
+hk_lazy_twin_ref_create(struct hk_api_shader *shader)
+{
+   struct hk_lazy_twin_ref *ref = malloc(sizeof(*ref));
+   if (!ref)
+      return NULL;
+   simple_mtx_init(&ref->lock, mtx_plain);
+   ref->shader = shader;
+   p_atomic_set(&ref->refcnt, 1);
+   return ref;
+}
+
+static inline struct hk_lazy_twin_ref *
+hk_lazy_twin_ref_ref(struct hk_lazy_twin_ref *ref)
+{
+   if (ref)
+      p_atomic_inc(&ref->refcnt);
+   return ref;
+}
+
+static inline void
+hk_lazy_twin_ref_unref(struct hk_lazy_twin_ref *ref)
+{
+   if (ref && p_atomic_dec_zero(&ref->refcnt)) {
+      simple_mtx_destroy(&ref->lock);
+      free(ref);
+   }
+}
+
 struct hk_api_shader {
    struct vk_shader vk;
 
@@ -718,6 +756,14 @@ struct hk_api_shader {
    /* Equivalent to min_lod_emulated_mask != 0: compiled with scoped image-view
     * minLod emulation for at least one class. */
    bool min_lod_emulating;
+
+   /* True when lazy border/minLod deferral stayed active despite a layout
+    * permitting late sampled-descriptor updates (UPDATE_AFTER_BIND,
+    * UPDATE_UNUSED_WHILE_PENDING, or non-push descriptor buffers). Draws and
+    * dispatches record CB patch sites patched before submission if emulation
+    * activates later. */
+   bool late_desc_lazy_twin;
+   struct hk_lazy_twin_ref *lazy_twin_ref;
 
    /* In-memory only: set on a freshly compiled emulation twin produced during
     * pipeline-cache deserialization so hk_CreateGraphicsPipelines() prelinks
@@ -819,6 +865,19 @@ hk_api_shader_needs_min_lod_twin_for_mask(const struct hk_api_shader *obj,
  * Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_min_lod_twin(struct hk_device *dev,
                                       struct hk_api_shader *obj);
+
+/* Whether late-descriptor layouts may still compile lazy border/minLod twins
+ * and patch already-recorded command buffers on activation. */
+bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
+                                     mesa_shader_stage stage,
+                                     uint32_t next_stage_mask);
+
+/* Resolve the currently required border / minLod / sparse-BDA twin for `obj`
+ * (or the full border + all-candidate-minLod twin when `force_full` is true).
+ * Returns `obj` if no promotion is needed, or NULL on OOM. */
+struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
+                                                struct hk_api_shader *obj,
+                                                bool force_full);
 
 /* The sparse-buffer-guarded twin of an M5 shader with a sparse_bda source,
  * built on first use once a sparse-residency buffer exists. Thread-safe; NULL
