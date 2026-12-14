@@ -212,6 +212,25 @@ hk_m5_barrier_makes_att_visible(VkPipelineStageFlags2 src_stages,
    return (src_stages & att_stages) != 0 && (src_access & att_access) != 0;
 }
 
+/* Whether a single VkImageMemoryBarrier2 (without queue-family ownership
+ * transfer) can make an open render pass's attachment writes available. Under
+ * Vulkan's memory dependency model, an image memory barrier's availability
+ * scope is restricted to the named image subresource range: when the image is
+ * proven neither an attachment of the open pass nor aliasing any attachment
+ * (including non-external local VA), it orders execution without making the
+ * open pass's attachment writes available. Global memory barriers, buffer
+ * barriers, and ownership transfers pass unrelated_local_image = false. */
+static inline bool
+hk_pass_merge_image_barrier_makes_att_available(VkPipelineStageFlags2 src_stages,
+                                                VkAccessFlags2 src_access,
+                                                bool unrelated_local_image,
+                                                bool unified_ext_enabled)
+{
+   if (!hk_m5_barrier_makes_att_visible(src_stages, src_access))
+      return false;
+   return !(unrelated_local_image && unified_ext_enabled);
+}
+
 /* Whether intra-CB render-pass continuation may merge a pass whose active
  * attachments are a strict subset of the preceding pass's tile-resident
  * attachments (keeping inactive resident attachments untouched in tile memory
@@ -240,6 +259,23 @@ hk_pass_merge_layout_excludes_descriptors(VkImageLayout layout)
    default:
       return false;
    }
+}
+
+/* A later LOAD cannot prove that the producer dropped its store. Only
+ * accept the attachment-only aspect of a split depth/stencil layout.
+ */
+static inline bool
+hk_pass_merge_depth_excludes_descriptors(VkImageLayout layout)
+{
+   return hk_pass_merge_layout_excludes_descriptors(layout) ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+}
+
+static inline bool
+hk_pass_merge_stencil_excludes_descriptors(VkImageLayout layout)
+{
+   return hk_pass_merge_layout_excludes_descriptors(layout) ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
 }
 
 #define HK_PASS_MERGE_MAX_COLOR 8u
@@ -465,10 +501,10 @@ hk_pass_merge_resident_excludes_descriptors(
    if (!hk_pass_merge_layout_proof_supported(chip))
       return false;
    if (prev->depth.iview &&
-       !hk_pass_merge_layout_excludes_descriptors(prev->depth.layout))
+       !hk_pass_merge_depth_excludes_descriptors(prev->depth.layout))
       return false;
    if (prev->stencil.iview &&
-       !hk_pass_merge_layout_excludes_descriptors(prev->stencil.layout))
+       !hk_pass_merge_stencil_excludes_descriptors(prev->stencil.layout))
       return false;
    for (uint32_t i = 0; i < prev->color_count; ++i) {
       if (prev->color[i].iview &&

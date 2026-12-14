@@ -3,6 +3,7 @@
 #include <tuple>
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_debug.h"
 
 class InternalScratch
     : public testing::TestWithParam<std::tuple<agx_chip, unsigned>> {
@@ -113,3 +114,65 @@ INSTANTIATE_TEST_SUITE_P(
    testing::Combine(testing::Values(AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S,
                                     AGX_CHIP_G18G),
                     testing::Values(16u, 64u, 256u, 512u)));
+
+/* An indirect read may choose either half of a word, including the final
+ * half of the private frame. Give all eight halves different values. */
+static void
+check_dynamic_half_load(agx_chip chip)
+{
+   SCOPED_TRACE(chip);
+   for (bool cprog : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "indexed half");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->scratch_size = 16;
+      nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *offset = nir_iand_imm(&b, x, 14);
+      for (int i = 0; i < 4; ++i)
+         nir_store_scratch(&b, nir_imm_int(&b, 0x12345675 + i * 0x10001),
+                           nir_imm_int(&b, 4 * i), .align_mul = 4);
+      nir_def *read = nir_load_scratch(&b, 1, 16, offset, .align_mul = 2);
+      nir_def *addr = nir_iadd(&b, agx_test_load_preamble(&b, 1, 64, 0),
+                               nir_u2u64(&b, nir_ishl_imm(&b, x, 2)));
+      nir_store_global(&b, nir_u2u32(&b, read), addr, .align_mul = 4);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      key.no_preamble = !cprog;
+      key.agx3_native_cprog = cprog;
+      key.reserved_preamble = 4;
+      agx_preprocess_nir_m5_chip(b.shader, key.dev.chip);
+      agx_shader_part part = {};
+      nir_shader *optimized = nullptr;
+      const bool compiled = agx_compile_shader_nir_capture_ex(
+         b.shader, &key, &part, nullptr, &optimized);
+      EXPECT_TRUE(compiled)
+         << "cprog=" << cprog << " " << agx_last_compile_refusal();
+      if (compiled) {
+         EXPECT_GT(part.info.main_size, 0u);
+         /* Post-opt NIR is available only without a preamble. */
+         if (!cprog) {
+            EXPECT_NE(optimized, nullptr);
+            if (optimized) {
+               for (unsigned i = 0; i < 4; ++i) {
+                  check_result(optimized, 4 * i, 0, 0x5675 + i);
+                  check_result(optimized, 4 * i + 2, 0, 0x1234 + i);
+               }
+            }
+         }
+      }
+      free(part.binary);
+      ralloc_free(optimized);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(M5Scratch, DynamicHalfLoad)
+{
+   glsl_type_singleton_init_or_ref();
+   for (auto chip :
+        {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G})
+      check_dynamic_half_load(chip);
+   glsl_type_singleton_decref();
+}

@@ -594,6 +594,8 @@ lower_sample_mask_kill_only(nir_builder *b, nir_intrinsic_instr *intr,
    b->cursor = nir_before_instr(&intr->instr);
    nir_src_rewrite(&intr->src[1],
                    nir_imm_intN_t(b, 0, intr->src[1].ssa->bit_size));
+   nir_intrinsic_set_flags(intr, nir_intrinsic_flags(intr) &
+                                    ~AGX_SAMPLE_MASK_FORCE_TESTS);
    return true;
 }
 
@@ -964,6 +966,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
             .alpha.dst_factor = blend.alpha_dst_factor,
             .alpha.func = blend.alpha_func,
 
+            .dst_term_first = key->blend_dst_first,
             .colormask = key->blend.rt[i].colormask,
          };
       }

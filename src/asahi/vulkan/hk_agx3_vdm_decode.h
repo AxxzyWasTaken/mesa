@@ -49,13 +49,22 @@ extern "C" {
  * AGX3 and classic move to 59 / 45 when GEN1 mesh shaders read mesh_launch
  * from rodata at (agx3_root_uniform - 4) and enable mesh uniform DMA. AGX3,
  * classic and AGX2 move to 60 / 46 / 42 when twin sources carry the line
- * stipple mode and vertex shaders may carry a software vertex source. */
-#define HK_AGX3_SHADER_BINARY_VERSION 60u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 46u
+ * stipple mode and vertex shaders may carry a software vertex source.
+ * AGX3 and classic move to 61 / 47 for independent Layer defaults.
+ * AGX3, classic and AGX2 move to 62 / 48 / 43 when shaders carry per-class
+ * image-view minLod candidate and emulated masks.
+ * AGX3, classic and AGX2 move to 63 / 49 / 44 when hk_shader_info carries
+ * reads_external_memory, to 64 / 50 / 45 when hk_shader_info tracks
+ * reads_texel_buffers separately from reads_images, and to 65 / 51 / 46 when
+ * folded passthrough geometry shaders carry variant_flags4 bit 64. */
+#define HK_AGX3_SHADER_BINARY_VERSION 65u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 51u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
- * root prefix, and the line stipple mode of twin sources. */
-#define HK_AGX2_SHADER_BINARY_VERSION 42u
+ * root prefix, the line stipple mode of twin sources, per-class minLod
+ * masks, reads_external_memory, reads_texel_buffers, and folded passthrough
+ * geometry shader markers. */
+#define HK_AGX2_SHADER_BINARY_VERSION 46u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

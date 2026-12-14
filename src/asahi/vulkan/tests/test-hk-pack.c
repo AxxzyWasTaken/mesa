@@ -151,7 +151,7 @@ pack(struct hk_cmd_buffer **cmds, unsigned count, struct hk_cs **out)
    for (unsigned m = 0; m < count; ++m)
       cs->sync.kind |= list_first_entry(&cmds[m]->control_streams,
                                         struct hk_cs, node)->sync.kind;
-   uint8_t preceding = 0;
+   uint16_t preceding = 0;
    for (unsigned m = 0; m < count; ++m) {
       const struct hk_cs *item =
          list_first_entry(&cmds[m]->control_streams, struct hk_cs, node);
@@ -301,7 +301,7 @@ plan_queue(const struct hk_queue *q, struct hk_cmd_buffer **cmds, unsigned n,
 /* As hk_pack_runs() plans a submission to a legacy queue that ran `ever` on
  * its render subqueue. */
 static void
-plan_on(struct hk_cmd_buffer **cmds, unsigned n, uint8_t ever, bool atomics,
+plan_on(struct hk_cmd_buffer **cmds, unsigned n, uint16_t ever, bool atomics,
         struct hk_pack_run *runs, unsigned *count)
 {
    struct hk_queue *q = new_queue(false);
@@ -1088,7 +1088,7 @@ rnd(unsigned n)
 
 struct scb {
    bool render;
-   uint8_t kind, pre_s, pre_d, post_s, post_d;
+   uint16_t kind, pre_s, pre_d, post_s, post_d;
 };
 
 static const uint8_t SRC[] = {0, 0, HK_SYNC_GFX, HK_SYNC_COMPUTE, HK_SYNC_XFER,
@@ -1289,7 +1289,7 @@ wait_hist(const struct hk_cs *cs, unsigned sq, uint64_t base, bool exact)
 static const uint8_t RKIND[] = {0, 0, HK_SYNC_XFER, HK_SYNC_COMPUTE};
 
 static struct hk_cmd_buffer *
-build_kind(const struct scb *d, uint8_t render_kind)
+build_kind(const struct scb *d, uint16_t render_kind)
 {
    struct hk_cmd_buffer *c = new_cmd();
    if (d->pre_s)
@@ -1423,6 +1423,10 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    (void)cmd;
    abort();
 }
+
+/* The depth value tracking counts here; nothing reads the counters. */
+uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+bool hk_zclear_stats_enabled;
 
 /* No robust-index repairs are queued here. */
 void
@@ -1661,6 +1665,14 @@ test_span_pool_policy(void)
            HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_ioto_span_cache_max(&g17p_virtio) == HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_vdm_span_cache_max(&g17p_virtio) == HK_CMD_POOL_BO_MAX);
+   T("MAIN/USC span sub-allocation enabled on AGX2; ROOT requires cached slabs",
+     hk_cmd_bo_can_suballoc_span(&g13g, HK_CMD_BO_MAIN) &&
+        hk_cmd_bo_can_suballoc_span(&g13g, HK_CMD_BO_USC) &&
+        !hk_cmd_bo_can_suballoc_span(&g13g, HK_CMD_BO_ROOT) &&
+        hk_cmd_bo_can_suballoc_span(&g17p, HK_CMD_BO_MAIN) &&
+        hk_cmd_bo_can_suballoc_span(&g17p, HK_CMD_BO_USC) &&
+        hk_cmd_bo_can_suballoc_span(&g17p, HK_CMD_BO_ROOT) ==
+           hk_g17p_cached_cmd_memory(&g17p));
 }
 
 void
@@ -2246,7 +2258,7 @@ test_pack_relocate_sync(bool exact)
    hk_pack_init_packet(&scratch.cmd, &scratch.cs, &dev, buf, 0x1000,
                        sizeof(buf), true);
    scratch.cs.sync.kind = HK_SYNC_COMPUTE;
-   uint8_t preceding = 0;
+   uint16_t preceding = 0;
    hk_pack_fold_member(&scratch.cmd, &scratch.cs, m0, first_cs(m0), false,
                        &preceding);
    hk_pack_fold_member(&scratch.cmd, &scratch.cs, m1, m1_cs, true, &preceding);
@@ -2936,7 +2948,7 @@ test_empty_cb_bridging(void)
       pcs->sync.kind = first_cs(c0)->sync.kind | first_cs(c1)->sync.kind;
       list_addtail(&pcs->node, &packet->control_streams);
 
-      uint8_t preceding = 0;
+      uint16_t preceding = 0;
       hk_pack_fold_member(packet, pcs, c0, first_cs(c0), false, &preceding);
       hk_pack_fold_empty_member(packet, pcs, b_cs_gfx, &preceding);
       hk_pack_fold_member(packet, pcs, c1, first_cs(c1), true, &preceding);

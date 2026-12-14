@@ -75,7 +75,6 @@ int
 main(void)
 {
    struct hk_physical_device pdev = {0};
-   pdev.dev.chip = AGX_CHIP_G17P;
    struct vk_features features = {0};
 
    struct vk_graphics_pipeline_state st_wr, st_ro, st_off, st_always, st_bounds,
@@ -152,81 +151,91 @@ main(void)
    /* Non-discarding FS (standalone and monolithic VS+FS / MS+FS): all depth
     * state variants and static A2C (with color outputs and no FBL) must share
     * one cache key. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G18G,
+   };
    const VkShaderStageFlags stage_sets[] = {
       VK_SHADER_STAGE_FRAGMENT_BIT,
       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
       VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT,
    };
-   for (unsigned i = 0; i < ARRAY_SIZE(stage_sets); i++) {
-      const VkShaderStageFlags stages = stage_sets[i];
-      blake3_hash h_wr, h_ro, h_off, h_always, h_bounds, h_dyn, h_msaa, h_a2c;
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_wr, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_wr);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_ro, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_ro);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_off, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_off);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_always, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_always);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_bounds, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_bounds);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_dyn, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_dyn);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_msaa_noa2c, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_msaa);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_a2c, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_a2c);
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); c++) {
+      pdev.dev.chip = chips[c];
+      for (unsigned i = 0; i < ARRAY_SIZE(stage_sets); i++) {
+         const VkShaderStageFlags stages = stage_sets[i];
+         blake3_hash h_wr, h_ro, h_off, h_always, h_bounds, h_dyn, h_msaa, h_a2c;
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_wr, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_wr);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_ro, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_ro);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_off, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_off);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_always, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_always);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_bounds, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_bounds);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_dyn, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_dyn);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_msaa_noa2c, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_msaa);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_a2c, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_a2c);
 
-      CHECK(hash_eq(h_wr, h_ro));
-      CHECK(hash_eq(h_wr, h_off));
-      CHECK(hash_eq(h_wr, h_always));
-      CHECK(hash_eq(h_wr, h_bounds));
-      CHECK(hash_eq(h_wr, h_dyn));
-      CHECK(hash_eq(h_msaa, h_a2c));
+         CHECK(hash_eq(h_wr, h_ro));
+         CHECK(hash_eq(h_wr, h_off));
+         CHECK(hash_eq(h_wr, h_always));
+         CHECK(hash_eq(h_wr, h_bounds));
+         CHECK(hash_eq(h_wr, h_dyn));
+         CHECK(hash_eq(h_msaa, h_a2c));
 
-      /* Depth-only (no color attachments): A2C still changes
-       * discard_color_outputs, so the keys must stay distinct. */
-      blake3_hash h_nc0, h_nc1;
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_nocolor_noa2c, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_nc0);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_nocolor_a2c, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_nc1);
-      CHECK(!hash_eq(h_nc0, h_nc1));
+         /* Depth-only (no color attachments): A2C still changes
+          * discard_color_outputs, so the keys must stay distinct. */
+         blake3_hash h_nc0, h_nc1;
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_nocolor_noa2c, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_nc0);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_nocolor_a2c, &features, stages,
+            VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_nc1);
+         CHECK(!hash_eq(h_nc0, h_nc1));
 
-      /* Depth/stencil feedback loop forces uses_discard at compile time, so
-       * A2C stays in the key. */
-      blake3_hash h_fbl0, h_fbl1;
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_fbl_noa2c, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_fbl0);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_fbl_a2c, &features, stages,
-         VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_fbl1);
-      CHECK(!hash_eq(h_fbl0, h_fbl1));
+         /* Depth/stencil feedback loop forces uses_discard at compile time, so
+          * native AGX3 static A2C stays in the key. */
+         if (agx_chip_native_agx3(chips[c])) {
+            blake3_hash h_fbl0, h_fbl1;
+            hk_device_shader_ops.hash_state_with_hints(
+               &pdev.vk, &st_fbl_noa2c, &features, stages,
+               VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_fbl0);
+            hk_device_shader_ops.hash_state_with_hints(
+               &pdev.vk, &st_fbl_a2c, &features, stages,
+               VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT, h_fbl1);
+            CHECK(!hash_eq(h_fbl0, h_fbl1));
+         }
 
-      /* Discarding FS (hints == 0): depth-write, read-only depth, and dynamic
-       * depth must remain distinct so hk_fold_tests_zs, read_only_early_reject,
-       * and static_tests_variant are preserved. */
-      blake3_hash d_wr, d_ro, d_dyn;
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_wr, &features, stages, 0, d_wr);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_ro, &features, stages, 0, d_ro);
-      hk_device_shader_ops.hash_state_with_hints(
-         &pdev.vk, &st_dyn, &features, stages, 0, d_dyn);
-      CHECK(!hash_eq(d_wr, d_ro));
-      CHECK(!hash_eq(d_wr, d_dyn));
-      CHECK(!hash_eq(d_ro, d_dyn));
+         /* Discarding FS (hints == 0): depth-write, read-only depth, and dynamic
+          * depth must remain distinct so hk_fold_tests_zs, read_only_early_reject,
+          * and static_tests_variant are preserved. */
+         blake3_hash d_wr, d_ro, d_dyn;
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_wr, &features, stages, 0, d_wr);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_ro, &features, stages, 0, d_ro);
+         hk_device_shader_ops.hash_state_with_hints(
+            &pdev.vk, &st_dyn, &features, stages, 0, d_dyn);
+         CHECK(!hash_eq(d_wr, d_ro));
+         CHECK(!hash_eq(d_wr, d_dyn));
+         CHECK(!hash_eq(d_ro, d_dyn));
+      }
    }
 
    return 0;

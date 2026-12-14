@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "agx_tilebuffer.h"
+#include "hk_compute_pair.h"
 #include "hk_device.h"
 #include "hk_image.h"
 #include "hk_private.h"
@@ -219,12 +220,18 @@ main(void)
    /* Background programs skip spilled attachment clears on every AGX3 path
     * (including G18G), so hk_begin_rendering() must emit draw-based clears
     * for spilled attachments on those exact same chips. */
-   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
       assert(hk_chip_clears_spilled_attachments_by_draw(elide_chips[i]));
+      assert(hk_chip_prune_fragmentless_varyings(elide_chips[i]));
+   }
    assert(hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G18G));
+   assert(hk_chip_prune_fragmentless_varyings(AGX_CHIP_G18G));
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G13G));
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G14X));
    assert(!hk_chip_clears_spilled_attachments_by_draw(AGX_CHIP_G15P));
+   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G13G));
+   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G14X));
+   assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G15P));
 
    /* Native AGX3 (Gen9: G15/G16/G17P), G17G (M5), and G18G (M6) derive
     * border color swizzling from the VkImageView without requiring a sampler
@@ -707,6 +714,23 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_off); ++i)
       assert(!agx_chip_has_patch_list_restart(patch_restart_off[i]));
 
+   /* sparseResidency2Samples / sparseResidency4Samples are qualified on native
+    * AGX3 (G15/G16/G17P) and stay off on AGX2 and HAL300 chips until
+    * qualified on their hardware. */
+   static const enum agx_chip sparse_msaa_on[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(sparse_msaa_on); ++i)
+      assert(agx_chip_has_sparse_residency_msaa(sparse_msaa_on[i]));
+
+   static const enum agx_chip sparse_msaa_off[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(sparse_msaa_off); ++i)
+      assert(!agx_chip_has_sparse_residency_msaa(sparse_msaa_off[i]));
+
    /* stippledBresenhamLines and extendedDynamicState3LineStippleEnable are
     * enabled on native AGX3 (G15/G16/G17P), M5 (G17G/S/C/D), G18G (M6), and
     * G13G (M1); other AGX2 parts stay off until qualified on their hardware. */
@@ -746,6 +770,35 @@ main(void)
       assert(agx_chip_has_storage_input_output_16(elide_chips[i]));
    assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G13G));
    assert(agx_chip_has_storage_input_output_16(AGX_CHIP_G18G));
+
+   /* Standalone compute alternates and queue-level compute pair fusion are
+    * enabled on AGX2, native AGX3, M5, and G18G. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
+      assert(hk_compute_alt_chip(elide_chips[i]));
+      assert(hk_compute_pair_fusion_chip(elide_chips[i]));
+   }
+   assert(hk_compute_alt_chip(AGX_CHIP_G13G));
+   assert(hk_compute_pair_fusion_chip(AGX_CHIP_G13G));
+   assert(hk_compute_alt_chip(AGX_CHIP_G18G));
+   assert(hk_compute_pair_fusion_chip(AGX_CHIP_G18G));
+
+   /* Graphics uniform DMA is enabled on every AGX3 path chip (native AGX3, M5,
+    * and G18G) and off on AGX2; graphics trimmed root uploads apply on both
+    * AGX2 and AGX3 path chips. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
+      assert(hk_chip_gfx_uniform_dma(elide_chips[i]));
+      assert(hk_chip_gfx_trimmed_root(elide_chips[i]));
+      assert(hk_chip_raw_vbo_fetch(elide_chips[i]));
+   }
+   assert(hk_chip_gfx_uniform_dma(AGX_CHIP_G18G));
+   assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G18G));
+   assert(hk_chip_raw_vbo_fetch(AGX_CHIP_G18G));
+   assert(!hk_chip_gfx_uniform_dma(AGX_CHIP_G13G));
+   assert(!hk_chip_gfx_uniform_dma(AGX_CHIP_G14X));
+   assert(!hk_chip_raw_vbo_fetch(AGX_CHIP_G13G));
+   assert(!hk_chip_raw_vbo_fetch(AGX_CHIP_G14X));
+   assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G13G));
+   assert(hk_chip_gfx_trimmed_root(AGX_CHIP_G14X));
 
    puts("native feature defaults: ok");
    return 0;

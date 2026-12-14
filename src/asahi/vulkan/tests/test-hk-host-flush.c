@@ -117,7 +117,7 @@ dep(const VkMemoryBarrier2 *b, uint32_t count)
 static struct hk_cs *
 pipeline_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 {
-   uint8_t src, dst;
+   uint16_t src, dst;
    hk_sync_dependency_kinds(info, false, &src, &dst);
    hk_sync_barrier(cmd, src, dst);
    return hk_sync_host_flush(cmd, info);
@@ -125,7 +125,7 @@ pipeline_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 
 struct flush {
    bool ok;
-   uint8_t kinds;
+   uint16_t kinds;
    uint16_t barrier[HK_SYNC_NUM_SQ];
    uint64_t prior[HK_SYNC_NUM_SQ];
    uint64_t cdm_after;
@@ -214,6 +214,10 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* The depth value tracking counts here; nothing reads the counters. */
+uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+bool hk_zclear_stats_enabled;
+
 /* No robust-index repairs are queued here. */
 void
 hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
@@ -301,7 +305,7 @@ test_kinds(void)
       VkPipelineStageFlags2 src, dst;
       VkAccessFlags2 src_access, dst_access;
       bool host;
-      uint8_t kinds;
+      uint16_t kinds;
    } cases[] = {
       /* An empty or host-only first scope follows no device write. */
       {"NONE -> HOST_READ", VK_PIPELINE_STAGE_2_NONE, HOST, 0, H_R, true, 0},
@@ -352,7 +356,7 @@ test_kinds(void)
    {
       const VkMemoryBarrier2 b = mem(HOST, H_W, CS, S_R);
       const VkDependencyInfo info = dep(&b, 1);
-      uint8_t src, dst;
+      uint16_t src, dst;
       hk_sync_dependency_kinds(&info, false, &src, &dst);
       T("HOST_WRITE -> SHADER_READ: no device source", src == 0);
    }

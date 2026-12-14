@@ -2483,36 +2483,8 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
    vk_free2(&instance->alloc, pAllocator, wsi_wl_surface);
 }
 
-static bool
-wsi_wl_swapchain_modifier_supported(const struct wsi_wl_swapchain *chain,
-                                    uint64_t modifier)
-{
-   for (uint32_t i = 0; i < chain->base.image_info.modifier_prop_count; i++) {
-      if (chain->base.image_info.modifier_props[i].drmFormatModifier == modifier)
-         return true;
-   }
-
-   return false;
-}
-
-static bool
-wsi_wl_format_has_supported_modifier(const struct wsi_wl_swapchain *chain,
-                                     struct wsi_wl_format *f)
-{
-   uint32_t num_mods = u_vector_length(&f->modifiers);
-   const uint64_t *mods = u_vector_tail(&f->modifiers);
-
-   for (uint32_t i = 0; i < num_mods; i++) {
-      if (wsi_wl_swapchain_modifier_supported(chain, mods[i]))
-         return true;
-   }
-
-   return false;
-}
-
 static struct wsi_wl_format *
 pick_format_from_surface_dmabuf_feedback(struct wsi_wl_surface *wsi_wl_surface,
-                                         const struct wsi_wl_swapchain *chain,
                                          VkFormat vk_format)
 {
    struct wsi_wl_format *f = NULL;
@@ -2524,17 +2496,48 @@ pick_format_from_surface_dmabuf_feedback(struct wsi_wl_surface *wsi_wl_surface,
    util_dynarray_foreach(&wsi_wl_surface->dmabuf_feedback.tranches,
                          struct dmabuf_feedback_tranche, tranche) {
       f = find_format(&tranche->formats, vk_format);
-      if (!f)
-         continue;
-      if (chain && chain->base.image_info.modifier_prop_count > 0 &&
-          !wsi_wl_format_has_supported_modifier(chain, f)) {
-         f = NULL;
-         continue;
-      }
-      break;
+      if (f)
+         break;
    }
 
    return f;
+}
+
+static uint32_t
+wsi_wl_collect_dmabuf_modifiers(const struct dmabuf_feedback *feedback,
+                                struct u_vector *display_formats,
+                                VkFormat vk_format,
+                                uint32_t *num_drm_modifiers_list,
+                                const uint64_t **drm_modifiers_list,
+                                bool *linear_scanout_fallback_out)
+{
+   uint32_t num_lists = 0;
+   bool linear_scanout_fallback = false;
+
+   if (feedback && feedback->main_device != 0) {
+      util_dynarray_foreach(&feedback->tranches,
+                            struct dmabuf_feedback_tranche, tranche) {
+         struct wsi_wl_format *f = find_format(&tranche->formats, vk_format);
+         if (f && u_vector_length(&f->modifiers) > 0) {
+            if (num_lists == 0 &&
+                (tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT))
+               linear_scanout_fallback = true;
+            num_drm_modifiers_list[num_lists] = u_vector_length(&f->modifiers);
+            drm_modifiers_list[num_lists] = u_vector_tail(&f->modifiers);
+            num_lists++;
+         }
+      }
+   }
+
+   struct wsi_wl_format *display_f = find_format(display_formats, vk_format);
+   if (display_f && u_vector_length(&display_f->modifiers) > 0) {
+      num_drm_modifiers_list[num_lists] = u_vector_length(&display_f->modifiers);
+      drm_modifiers_list[num_lists] = u_vector_tail(&display_f->modifiers);
+      num_lists++;
+   }
+
+   *linear_scanout_fallback_out = linear_scanout_fallback;
+   return num_lists;
 }
 
 static void
@@ -2655,38 +2658,12 @@ sets_of_modifiers_are_the_same(uint32_t num_drm_modifiers_A, const uint64_t *mod
    return true;
 }
 
-static bool
-sets_of_supported_modifiers_are_the_same(const struct wsi_wl_swapchain *chain,
-                                         uint32_t num_candidates,
-                                         const uint64_t *candidates)
-{
-   uint32_t supported_count = 0;
-
-   for (uint32_t i = 0; i < num_candidates; i++) {
-      if (!wsi_wl_swapchain_modifier_supported(chain, candidates[i]))
-         continue;
-      supported_count++;
-      bool mod_found = false;
-      for (uint32_t j = 0; j < chain->num_drm_modifiers; j++) {
-         if (candidates[i] == chain->drm_modifiers[j]) {
-            mod_found = true;
-            break;
-         }
-      }
-      if (!mod_found)
-         return false;
-   }
-
-   return supported_count == chain->num_drm_modifiers;
-}
-
 static void
 surface_dmabuf_feedback_done(void *data,
                              struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback)
 {
    struct wsi_wl_surface *wsi_wl_surface = data;
    struct wsi_wl_swapchain *chain = wsi_wl_surface->chain;
-   struct wsi_wl_format *f;
 
    dmabuf_feedback_fini(&wsi_wl_surface->dmabuf_feedback);
    wsi_wl_surface->dmabuf_feedback = wsi_wl_surface->pending_dmabuf_feedback;
@@ -2700,33 +2677,70 @@ surface_dmabuf_feedback_done(void *data,
     * compare the most recent parameters that we used to allocate with the ones
     * from the feedback we just received.
     *
-    * The allocation parameters are: the format, its set of modifiers and the
-    * tranche flags. On WSI we are not using the tranche flags for anything, so
-    * we disconsider this. As we can't switch to another format (it is selected
-    * by the client), we just need to compare the set of modifiers.
-    *
-    * Walk tranches in preference order, skipping any tranche whose modifiers
-    * are all unsupported for this swapchain's format/usage (matching the
-    * fallback performed by wsi_configure_native_image()), and compare the
-    * supported modifier set against the one we allocated with.
+    * Walk tranches in preference order using the same selection and
+    * linear_scanout_fallback rules as wsi_wl_surface_create_swapchain() /
+    * wsi_configure_native_image(), and compare the resulting supported
+    * modifier set against the one we allocated with.
     */
-   f = pick_format_from_surface_dmabuf_feedback(wsi_wl_surface, chain, chain->vk_format);
    if (chain->base.image_info.modifier_prop_count > 0) {
-      if (!f) {
-         struct wsi_wl_format *display_f =
-            find_format(&wsi_wl_surface->display->formats, chain->vk_format);
-         if (display_f && wsi_wl_format_has_supported_modifier(chain, display_f))
-            f = display_f;
+      uint32_t stack_num_mods[8];
+      const uint64_t *stack_mods[8];
+      uint32_t *num_drm_modifiers_list = stack_num_mods;
+      const uint64_t **drm_modifiers_list = stack_mods;
+      uint32_t max_lists = 1;
+      if (wsi_wl_surface->dmabuf_feedback.main_device != 0) {
+         max_lists += util_dynarray_num_elements(&wsi_wl_surface->dmabuf_feedback.tranches,
+                                                 struct dmabuf_feedback_tranche);
       }
-      if (f && !sets_of_supported_modifiers_are_the_same(chain,
-                                                         u_vector_length(&f->modifiers),
-                                                         u_vector_tail(&f->modifiers)))
+      if (max_lists > ARRAY_SIZE(stack_num_mods)) {
+         num_drm_modifiers_list = malloc(sizeof(*num_drm_modifiers_list) * max_lists);
+         drm_modifiers_list = malloc(sizeof(*drm_modifiers_list) * max_lists);
+         if (!num_drm_modifiers_list || !drm_modifiers_list) {
+            free(num_drm_modifiers_list);
+            free(drm_modifiers_list);
+            return;
+         }
+      }
+
+      bool linear_scanout_fallback = false;
+      uint32_t num_lists =
+         wsi_wl_collect_dmabuf_modifiers(&wsi_wl_surface->dmabuf_feedback,
+                                         &wsi_wl_surface->display->formats,
+                                         chain->vk_format,
+                                         num_drm_modifiers_list,
+                                         drm_modifiers_list,
+                                         &linear_scanout_fallback);
+
+      struct wsi_drm_image_params drm_image_params = {
+         .num_modifier_lists = num_lists,
+         .num_modifiers = num_drm_modifiers_list,
+         .modifiers = drm_modifiers_list,
+         .linear_scanout_fallback = linear_scanout_fallback,
+      };
+      uint32_t num_candidates = 0;
+      const uint64_t *candidates = NULL;
+      if (wsi_drm_select_modifier_list(&drm_image_params,
+                                       &chain->base.image_info,
+                                       &num_candidates, &candidates) &&
+          !wsi_drm_supported_modifiers_match(&chain->base.image_info,
+                                             num_candidates, candidates,
+                                             chain->num_drm_modifiers,
+                                             chain->drm_modifiers)) {
          wsi_wl_surface->chain->suboptimal = true;
-   } else if (f && !sets_of_modifiers_are_the_same(u_vector_length(&f->modifiers),
-                                                   u_vector_tail(&f->modifiers),
-                                                   chain->num_drm_modifiers,
-                                                   chain->drm_modifiers)) {
-      wsi_wl_surface->chain->suboptimal = true;
+      }
+
+      if (num_drm_modifiers_list != stack_num_mods) {
+         free(num_drm_modifiers_list);
+         free(drm_modifiers_list);
+      }
+   } else {
+      struct wsi_wl_format *f =
+         pick_format_from_surface_dmabuf_feedback(wsi_wl_surface, chain->vk_format);
+      if (f && !sets_of_modifiers_are_the_same(u_vector_length(&f->modifiers),
+                                               u_vector_tail(&f->modifiers),
+                                               chain->num_drm_modifiers,
+                                               chain->drm_modifiers))
+         wsi_wl_surface->chain->suboptimal = true;
    }
 }
 
@@ -4225,9 +4239,10 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
        */
       if (wsi_wl_surface->display->wl_dmabuf && wsi_device->supports_modifiers) {
          uint32_t max_lists = 1;
-         if (wsi_wl_surface->wl_dmabuf_feedback &&
-             wsi_wl_surface->dmabuf_feedback.main_device != 0) {
-            max_lists += util_dynarray_num_elements(&wsi_wl_surface->dmabuf_feedback.tranches,
+         const struct dmabuf_feedback *feedback =
+            wsi_wl_surface->wl_dmabuf_feedback ? &wsi_wl_surface->dmabuf_feedback : NULL;
+         if (feedback && feedback->main_device != 0) {
+            max_lists += util_dynarray_num_elements(&feedback->tranches,
                                                     struct dmabuf_feedback_tranche);
          }
 
@@ -4244,28 +4259,14 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
             goto fail;
          }
 
-         uint32_t num_lists = 0;
-         if (wsi_wl_surface->wl_dmabuf_feedback &&
-             wsi_wl_surface->dmabuf_feedback.main_device != 0) {
-            util_dynarray_foreach(&wsi_wl_surface->dmabuf_feedback.tranches,
-                                  struct dmabuf_feedback_tranche, tranche) {
-               struct wsi_wl_format *f =
-                  find_format(&tranche->formats, pCreateInfo->imageFormat);
-               if (f && u_vector_length(&f->modifiers) > 0) {
-                  num_drm_modifiers_list[num_lists] = u_vector_length(&f->modifiers);
-                  drm_modifiers_list[num_lists] = u_vector_tail(&f->modifiers);
-                  num_lists++;
-               }
-            }
-         }
-         struct wsi_wl_format *display_f =
-            find_format(&chain->wsi_wl_surface->display->formats,
-                        pCreateInfo->imageFormat);
-         if (display_f && u_vector_length(&display_f->modifiers) > 0) {
-            num_drm_modifiers_list[num_lists] = u_vector_length(&display_f->modifiers);
-            drm_modifiers_list[num_lists] = u_vector_tail(&display_f->modifiers);
-            num_lists++;
-         }
+         bool linear_scanout_fallback = false;
+         uint32_t num_lists =
+            wsi_wl_collect_dmabuf_modifiers(feedback,
+                                            &chain->wsi_wl_surface->display->formats,
+                                            pCreateInfo->imageFormat,
+                                            num_drm_modifiers_list,
+                                            drm_modifiers_list,
+                                            &linear_scanout_fallback);
 
          if (num_lists > 0) {
             num_drm_modifiers = num_drm_modifiers_list[0];
@@ -4273,6 +4274,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
             drm_image_params.num_modifier_lists = num_lists;
             drm_image_params.num_modifiers = num_drm_modifiers_list;
             drm_image_params.modifiers = drm_modifiers_list;
+            drm_image_params.linear_scanout_fallback = linear_scanout_fallback;
          }
       }
       buffer_type = WSI_WL_BUFFER_NATIVE;

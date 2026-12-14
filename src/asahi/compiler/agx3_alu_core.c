@@ -6659,9 +6659,14 @@ agx3_alu_fcmp_select32_gpu1(const struct agx3_fsel32_gpu1_desc *d,
        agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_fseli32, 0, base, 12,
                         fields, n, out, len))
       return true;
-   /* The uniform witnesses use the compact endpoints (6 to 10 bytes):
-    * take the shortest that holds the fields. */
-   if (uniforms) {
+   /* Use the shortest endpoint that holds the fields for uniforms and
+    * ordered clamps with a repeated minifloat. The latter replace a
+    * compact register min/max, often sharing one load across channels.
+    */
+   const bool clamp = fself && imm[1] && imm[3] && !imm[2] &&
+                      src[0] == src[2] && src[1] == src[3] &&
+                      (d->condition == 1 || d->condition == 2);
+   if (uniforms || clamp) {
       uint8_t best[AGX3_ALU_MAX_LENGTH], best_len = 0;
       for (unsigned ep = 0; ep < 8; ++ep) {
          uint8_t bytes[AGX3_ALU_MAX_LENGTH], size;

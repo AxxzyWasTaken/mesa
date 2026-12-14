@@ -684,6 +684,17 @@ agx3_falu_fma_two_imm_half(enum agx_isa_encoding enc, uint16_t dest,
                        false, runtime, out, len);
 }
 
+bool
+agx3_falu_fma_two_imm_m5(uint16_t dest, uint16_t src,
+                         uint8_t multiplier, uint8_t addend,
+                         bool src_abs, bool saturate,
+                         const struct agx3_falu_runtime *runtime,
+                         uint8_t out[AGX3_FALU_MOD_MAX_LENGTH], uint8_t *len)
+{
+   return fma_two_imm(AGX_ISA_ENCODING_AGX3C, dest, src, multiplier, addend,
+                       false, false, src_abs, saturate, runtime, out, len);
+}
+
 /* G17G narrows a full-input FMA directly through f32fma's result width f10.
  * A forced device-half store proves this form, distinct from f16fma's half
  * arithmetic and operand widths. Keep its single F32 rounding to F16. */

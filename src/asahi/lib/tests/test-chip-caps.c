@@ -35,7 +35,9 @@ static const unsigned all_caps =
    AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |
    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_VARYING_OUTPUT_128 |
    AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_CDM_BATCHED_INDIRECT |
-   AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE;
+   AGX_CAP_CDM_PURE_SSBO_WEAK | AGX_CAP_VDM_USC_INVAL_ELIDE |
+   AGX_CAP_ZCLEAR_DEPTH_LOAD | AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC |
+   AGX_CAP_ZLS_DEPTH_ONLY;
 
 /* Each chip of AGX_CHIPS has exactly one row, and the rows are in its
  * order. */
@@ -107,7 +109,8 @@ test_m5_shared_caps(void)
 {
    const unsigned expected_m5 =
       AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |
-      AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128;
+      AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128 |
+      AGX_CAP_ZLS_DEPTH_ONLY;
    const enum agx_chip m5[] = {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
                                AGX_CHIP_G17D};
 
@@ -144,7 +147,7 @@ test_sparse_binding(void)
       const bool expected =
          c == AGX_CHIP_G13G || c == AGX_CHIP_G13X || c == AGX_CHIP_G14G ||
          c == AGX_CHIP_G14X || c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-         c == AGX_CHIP_G16G ||
+         c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
          c == AGX_CHIP_G17P || c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
          c == AGX_CHIP_G17C || c == AGX_CHIP_G17D || c == AGX_CHIP_G18G;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_SPARSE_BINDING) == expected, c);
@@ -189,9 +192,9 @@ test_pbe_queued_buffer_copy(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_PBE_QUEUED_BUFFER_COPY) ==
-                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17C || c == AGX_CHIP_G17G ||
-                     c == AGX_CHIP_G17S || c == AGX_CHIP_G18G),
+                    (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P || c == AGX_CHIP_G17C ||
+                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S || c == AGX_CHIP_G18G),
                  c);
    }
 }
@@ -205,11 +208,13 @@ test_gen9_interchange(void)
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_INTERCHANGE) ==
                     (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                     c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P),
                  c);
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_GEN9_2D_COMPRESSION) ==
                     (c == AGX_CHIP_G15G || c == AGX_CHIP_G15S ||
-                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                     c == AGX_CHIP_G15C || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P),
                  c);
    }
 }
@@ -223,8 +228,8 @@ test_varying_output_128(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       const bool expected =
-         c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-         c == AGX_CHIP_G17P ||
+         c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+         c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
          c == AGX_CHIP_G17G || c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
          c == AGX_CHIP_G17D || c == AGX_CHIP_G18G;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VARYING_OUTPUT_128) == expected, c);
@@ -244,40 +249,39 @@ test_cdm_batched_indirect(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_BATCHED_INDIRECT) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
                  c);
    }
 }
 
-/* AGX_CAP_CDM_PURE_SSBO_WEAK is enabled on G15S, G16G, G17P, G17G, and G17S
- * where pure compute-stream SSBO dependencies have been hardware-qualified
- * under the weak 0x60000160 ordering record; other chips stay off until
- * verified. */
+/* The weak 0x60000160 ordering record for pure compute-stream SSBO
+ * dependencies is enabled on G15S, G16G, G17P, G17G, G17S and G17C. */
 static void
 test_cdm_pure_ssbo_weak(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_PURE_SSBO_WEAK) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
-                     c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
-                     c == AGX_CHIP_G17S),
+                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G15C ||
+                     c == AGX_CHIP_G16G || c == AGX_CHIP_G17P ||
+                     c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
+                     c == AGX_CHIP_G17C),
                  c);
    }
 }
 
-/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G17G, G17S, and G17C where
- * render-start USC cache invalidate elision across clean ordered renders has
- * been hardware-qualified; other M5 chips stay unconditionally invalidated
- * until verified. */
+/* AGX_CAP_VDM_USC_INVAL_ELIDE is enabled on G17P, G17G, G17S, and G17C where
+ * render-start USC cache invalidate elision across clean ordered renders is
+ * qualified; other chips stay unconditionally invalidated until verified. */
 static void
 test_vdm_usc_inval_elide(void)
 {
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VDM_USC_INVAL_ELIDE) ==
-                    (c == AGX_CHIP_G17G || c == AGX_CHIP_G17S ||
-                     c == AGX_CHIP_G17C),
+                    (c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C),
                  c);
    }
 }
@@ -300,6 +304,48 @@ test_shared_int64_atomics(void)
    }
 }
 
+/* AGX_CAP_ZCLEAR_DEPTH_LOAD is enabled on G17C where tracked uniform-clear
+ * depth-load elision has been hardware-qualified; other chips stay off until
+ * verified. */
+static void
+test_zclear_depth_load(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_ZCLEAR_DEPTH_LOAD) ==
+                    (c == AGX_CHIP_G17S || c == AGX_CHIP_G17C),
+                 c);
+   }
+}
+
+/* AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC is enabled on G16G and G17P; other chips
+ * stay off until hardware-verified. */
+static void
+test_fragment_shader_barycentric(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC) ==
+                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                 c);
+   }
+}
+
+/* AGX_CAP_ZLS_DEPTH_ONLY is enabled on G17P and the M5 parts (G17G, G17S,
+ * G17C, G17D); G15/G16 kernel validators reject ZLS_CONTROL bit 0. */
+static void
+test_zls_depth_only(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_ZLS_DEPTH_ONLY) ==
+                    (c == AGX_CHIP_G17P || c == AGX_CHIP_G17G ||
+                     c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
+                     c == AGX_CHIP_G17D),
+                 c);
+   }
+}
+
 int
 main(void)
 {
@@ -315,7 +361,10 @@ main(void)
    test_varying_output_128();
    test_cdm_batched_indirect();
    test_cdm_pure_ssbo_weak();
+   test_zclear_depth_load();
    test_vdm_usc_inval_elide();
+   test_fragment_shader_barycentric();
+   test_zls_depth_only();
    test_shared_int64_atomics();
 
    if (failures) {

@@ -82,16 +82,51 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
    return out;
 }
 
+enum hk_vs_cover_shape {
+   HK_VS_COVER_TRI3 = 0,        /* 3-vertex triangle (list / strip / fan) */
+   HK_VS_COVER_QUAD4_STRIP = 1, /* 4-vertex quad (triangle strip) */
+   HK_VS_COVER_QUAD4_FAN = 2,   /* 4-vertex quad (triangle fan) */
+   HK_VS_COVER_QUAD6_LIST = 3,  /* 6-vertex quad (triangle list) */
+};
+
+enum hk_vs_cover_mask {
+   HK_VS_COVER_TRI3_BIT = BITFIELD_BIT(HK_VS_COVER_TRI3),
+   HK_VS_COVER_QUAD4_STRIP_BIT = BITFIELD_BIT(HK_VS_COVER_QUAD4_STRIP),
+   HK_VS_COVER_QUAD4_FAN_BIT = BITFIELD_BIT(HK_VS_COVER_QUAD4_FAN),
+   HK_VS_COVER_QUAD6_LIST_BIT = BITFIELD_BIT(HK_VS_COVER_QUAD6_LIST),
+   HK_VS_COVER_SHAPES_MASK = 0x0f,
+   /* gl_Position is algebraically independent of firstVertex / firstInstance
+    * for non-indexed draws. */
+   HK_VS_COVER_INDEP_FIRST_VERTEX_BIT = BITFIELD_BIT(4),
+   HK_VS_COVER_INDEP_FIRST_INSTANCE_BIT = BITFIELD_BIT(5),
+   /* Clip-space z falls in [-w, 0) for at least one vertex, requiring either
+    * VK_EXT_depth_clip_control (negativeOneToOne) or depthClampEnable. */
+   HK_VS_COVER_Z_NEG_ONE_OR_CLAMP_BIT = BITFIELD_BIT(6),
+   /* gl_Position is jointly algebraically independent of both firstVertex and
+    * firstInstance simultaneously (no cross-term). */
+   HK_VS_COVER_INDEP_BOTH_BIT = BITFIELD_BIT(7),
+};
+
+enum hk_vs_cover_winding {
+   HK_VS_COVER_WINDING_MIXED = 0,
+   HK_VS_COVER_WINDING_CW = 1,  /* clip-space signed area > 0 */
+   HK_VS_COVER_WINDING_CCW = 2, /* clip-space signed area < 0 */
+};
+
+struct hk_vs_cover_info {
+   uint8_t mask;    /* enum hk_vs_cover_mask */
+   uint8_t winding; /* 2 bits per hk_vs_cover_shape: enum hk_vs_cover_winding */
+};
+
 struct hk_shader_info {
    union {
       struct {
          uint32_t attribs_read;
          BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
          bool use_prolog;
-         /* G17P: the shader places the three vertices of a draw that starts
-          * at vertex 0 and instance 0 by the vertex index alone, on a
-          * triangle covering the whole clip-space square in front of the
-          * viewer (hk_vs_covers_clip_square()). */
+         /* G17P/M5: the shader places the vertices of a direct draw on a
+          * triangle or convex quad covering the whole clip-space square in
+          * front of the viewer (hk_vs_analyze_coverage()). */
          bool covers_clip_square;
          /* Per-pipeline vertex input robustness (enum agx_robustness_level).
           * Valid only when has_vertex_robustness is true; shader objects leave
@@ -106,7 +141,12 @@ struct hk_shader_info {
           * contiguous firstInstance can then coalesce into one instanced draw
           * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
          bool instance_index_only;
-         uint8_t _pad[3];
+         /* Detailed clip-space coverage shapes, independence flags and
+          * per-shape clip-space winding (struct hk_vs_cover_info). Packed into
+          * the trailing padding bytes to preserve hk_shader_info layout. */
+         uint8_t covers_clip_mask;
+         uint8_t covers_clip_winding;
+         uint8_t _pad;
       } vs;
 
       struct {
@@ -180,12 +220,29 @@ struct hk_shader_info {
    /* External API memory writes (stores, atomics, transform feedback). */
    bool writes_external_memory;
 
+   /* The shader may read external memory covered by SHADER_READ /
+    * SHADER_STORAGE_READ / SHADER_SAMPLED_READ (SSBOs, BDA/global memory,
+    * images, texel buffers, ray queries, or any external write/atomic).
+    * False only when positively proven before hk_lower_nir_ex() that the
+    * shader reads only VBO/IBO/UBO/push-constant/sysval data (which require
+    * VERTEX_ATTRIBUTE_READ / INDEX_READ / UNIFORM_READ / INDIRECT_COMMAND_READ
+    * / MEMORY_READ). Used on G17P and M5 to gate HK_SYNC_GFX_VTX_MEM on
+    * dep_ta (hk_sync.h). */
+   bool reads_external_memory;
+
    /* The shader samples, loads, stores or queries texel contents of an image
-    * (any texture instruction or image access, bindless included). On G17P
-    * a render whose pre-rasterization shaders read no image does not order
-    * its vertex half after image-only barriers (hk_sync.h, HK_SYNC_GFX_IMG).
+    * (any non-buffer texture instruction or image access, bindless included).
+    * On G17P a render whose pre-rasterization shaders read no image does not
+    * order its vertex half after image-only barriers (hk_sync.h,
+    * HK_SYNC_GFX_IMG). Texel buffers (GLSL_SAMPLER_DIM_BUF, VkBufferView) are
+    * tracked separately in reads_texel_buffers.
     */
    bool reads_images;
+
+   /* The shader reads or accesses texel buffers (GLSL_SAMPLER_DIM_BUF,
+    * VkBufferView). Buffer barriers synchronize these; CDM texture-cache
+    * tracking still inspects this flag alongside reads_images. */
+   bool reads_texel_buffers;
 
    /* The shader may write or atomically modify image texel data (PBE stores or
     * image atomics). Read-only texture/image loads leave this false. */
@@ -286,6 +343,7 @@ struct hk_local_read_shader_meta {
    bool writes_memory;
    bool writes_external_memory;
    bool reads_images;
+   bool reads_texel_buffers;
    bool writes_images;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
@@ -606,6 +664,12 @@ struct hk_api_shader {
    /* Is this an internal passthrough geometry shader? */
    bool is_passthrough;
 
+   /* Is this an application 1:1 passthrough layer/viewport-routing geometry
+    * shader whose outputs were folded directly into its linked vertex shader?
+    * Binding it leaves gfx->shaders[MESA_SHADER_GEOMETRY] NULL so draws run
+    * natively through the vertex/rasterizer path without compute pre-passes. */
+   bool folded_passthrough_gs;
+
    /* Native sample-count variants: three slots on G17P, four on M5. */
    uint8_t g17p_sample_variants;
 
@@ -627,14 +691,24 @@ struct hk_api_shader {
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
 
-   /* Non-NULL for a shader compiled without image-view minLod emulation
-    * because the device had created no view with minLod > baseMipLevel: what
-    * its emulating twin compiles from, and the twin once built
+   /* Non-NULL for a shader that still has at least one un-emulated candidate
+    * (dim, type) class in min_lod_candidate_mask & ~min_lod_emulated_mask:
+    * what its emulating twin compiles from, and the twin once built
     * (hk_min_lod_twin). */
    struct hk_border_source *min_lod_source;
 
-   /* Compiled with image-view minLod emulation that a device without a
-    * non-zero minLod view would have left out (serialized; refused there). */
+   /* Bitmask of HK_MIN_LOD_CLASS_BIT(dim, type) classes present in this shader
+    * when lazy minLod deferral applies (0 when no non-buffer clampable tex ops
+    * exist or when eager lowering ran). */
+   uint32_t min_lod_candidate_mask;
+
+   /* Subset of min_lod_candidate_mask already lowered into this binary
+    * (serialized; refused on a device whose min_lod_emulation_mask does not
+    * contain every bit here). */
+   uint32_t min_lod_emulated_mask;
+
+   /* Equivalent to min_lod_emulated_mask != 0: compiled with scoped image-view
+    * minLod emulation for at least one class. */
    bool min_lod_emulating;
 
    /* In-memory only: set on a freshly compiled emulation twin produced during
@@ -717,8 +791,24 @@ nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
 struct hk_api_shader *hk_border_twin(struct hk_device *dev,
                                      struct hk_api_shader *obj);
 
+static inline bool
+hk_api_shader_needs_min_lod_twin_for_mask(const struct hk_api_shader *obj,
+                                          uint32_t dev_min_lod_mask)
+{
+   if (!obj || !obj->min_lod_source)
+      return false;
+   const uint32_t unemulated =
+      obj->min_lod_candidate_mask & ~obj->min_lod_emulated_mask;
+   return (dev_min_lod_mask & unemulated) != 0;
+}
+
+#define hk_api_shader_needs_min_lod_twin(pdev, obj) \
+   hk_api_shader_needs_min_lod_twin_for_mask(       \
+      (obj), hk_physical_device_min_lod_mask(pdev))
+
 /* The image-view-minLod-emulating twin of a shader with a min_lod source,
- * built on first use. Thread-safe; NULL if it cannot be built. */
+ * built on first use (and refreshed if new active classes appear).
+ * Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_min_lod_twin(struct hk_device *dev,
                                       struct hk_api_shader *obj);
 
@@ -754,6 +844,7 @@ bool hk_fs_sample_variant_ready(const struct hk_api_shader *obj, unsigned idx);
 
 void hk_shader_binary_cache_finish(struct hk_device *dev);
 bool hk_shader_ensure_link_ht_locked(struct hk_shader *shader);
+bool hk_shader_reads_external_memory(nir_shader *nir);
 
 static inline unsigned
 hk_api_num_variants(const struct hk_api_shader *obj)
@@ -875,6 +966,8 @@ hk_main_mesh_variant(struct hk_api_shader *obj)
     AGX_USC_REGISTERS_LENGTH + AGX_USC_SHADER_LENGTH + AGX_USC_SHARED_LENGTH + \
     AGX_USC_SAMPLER_LENGTH + (AGX_USC_UNIFORM_LENGTH * 9))
 
+#include "hk_g16_host_use.h"
+
 struct hk_linked_shader {
    struct agx_linked_shader b;
 
@@ -936,6 +1029,9 @@ struct hk_linked_shader {
    bool partial_mrt_opaque_eligible;
    bool m5_cf_general_varyings_ok;
    uint8_t partial_mrt_written_mask;
+
+   /* See struct hk_g16_host_prog; n_out == 0 when unused. */
+   struct hk_g16_host_prog g16_host;
 
    /* An inline-blend fragment program that forms its own constant program
     * (hk_g17p_inline_epilog_part()) has its own uniform layout: this shader
@@ -1270,6 +1366,16 @@ hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
 }
 
+/* Complete graphics pipelines without a fragment shader cannot consume user
+ * varyings (VAR0..VAR31) and can fix an empty interpolation contract so UVS
+ * outputs stay on immediate-index UVSW: every AGX3 path chip (native AGX3,
+ * M5, and G18G). */
+static inline bool
+hk_chip_prune_fragmentless_varyings(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
 static inline enum agx_robustness_level
 hk_vertex_robustness_from_vk(VkPipelineRobustnessBufferBehaviorEXT behavior)
 {
@@ -1516,10 +1622,42 @@ VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
                                struct hk_shader *shader, bool absent,
                                bool cache_candidate);
 
+bool hk_shader_reads_images(const nir_shader *nir);
+bool hk_shader_reads_texel_buffers(const nir_shader *nir);
+
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;
+bool hk_shader_writes_images(const nir_shader *nir);
+
 bool hk_sampler_deref_known_no_custom_border(
    const nir_deref_instr *deref,
    const struct hk_descriptor_set_layout *const *hk_layouts,
    struct vk_descriptor_set_layout *const *vk_layouts,
    uint32_t set_layout_count);
+
+/* Graphics stages whose launch-time uniform ranges publish uniform DMA spans
+ * (hk_g17p_graphics_uniform_ranges()): every AGX3 path chip (native AGX3, M5,
+ * and G18G). */
+static inline bool
+hk_chip_gfx_uniform_dma(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Chips whose hardware VS and FS trim root descriptor uploads to the highest
+ * accessed byte floored at offsetof(push) (hk_shader_root_descriptor_size()). */
+static inline bool
+hk_chip_gfx_trimmed_root(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip) ||
+          agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
+}
+
+/* Chips whose vertex attribute fetch lowers to raw device loads with native
+ * format unpack/normflt conversions (agx_nir_lower_vbo_raw /
+ * agx_nir_vs_prolog_raw): every AGX3 path chip (native AGX3, M5, and G18G). */
+static inline bool
+hk_chip_raw_vbo_fetch(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}

@@ -1146,6 +1146,469 @@ test_g17p_per_raygen_specialization(void)
         "cache hit, single-raygen, legacy G13G control)");
 }
 
+static void
+inspect_g18g_global_stack(nir_shader *nir)
+{
+   unsigned scratch_ops = 0, global_ops = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scratch ||
+                intr->intrinsic == nir_intrinsic_store_scratch)
+               scratch_ops++;
+            else if (intr->intrinsic == nir_intrinsic_load_global ||
+                     intr->intrinsic == nir_intrinsic_store_global)
+               global_ops++;
+         }
+      }
+   }
+   CHECK(nir->scratch_size == 0);
+   CHECK(scratch_ops == 0);
+   CHECK(global_ops > 0);
+}
+
+static void
+test_g18g_rt_global_stack(const VkPipelineShaderStageCreateInfo *stages,
+                          unsigned stage_count,
+                          const VkRayTracingShaderGroupCreateInfoKHR *groups,
+                          unsigned group_count)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const bool saved_m5_as = dev.m5_native_as;
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.m5_native_as = true;
+
+   /* Small-stack G18G RT pipeline stays on compute TPS scratch and still
+    * reserves at least HK_RAY_HIT_ATTRIBS_SIZE at the closest-hit level. */
+   VkRayTracingShaderGroupCreateInfoKHR small_groups[3] = {
+      groups[0], groups[1], groups[2],
+   };
+   small_groups[1].anyHitShader = VK_SHADER_UNUSED_KHR;
+   VkRayTracingPipelineCreateInfoKHR ci = info(0);
+   ci.stageCount = 3;
+   ci.pStages = stages;
+   ci.groupCount = 3;
+   ci.pGroups = small_groups;
+   ci.maxPipelineRayRecursionDepth = 1;
+   VkPipeline p = VK_NULL_HANDLE;
+   CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+   CHECK(rt(p)->stack_sizes.closest_hit >= HK_RAY_HIT_ATTRIBS_SIZE);
+   CHECK(rt(p)->global_stack_stride == 0);
+   destroy(p);
+
+   /* Deep continuation/callable stack above HK_G18G_RT_TPS_STACK_LIMIT moves
+    * off compute TPS scratch into the per-thread global RT stack buffer. */
+   ci.stageCount = stage_count;
+   ci.pStages = stages;
+   ci.groupCount = group_count;
+   ci.pGroups = groups;
+   ci.maxPipelineRayRecursionDepth = 31;
+   inspect_nir = inspect_g18g_global_stack;
+   CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+   inspect_nir = NULL;
+   CHECK(rt(p)->global_stack_stride > HK_G18G_RT_TPS_STACK_LIMIT);
+   CHECK((rt(p)->global_stack_stride & 15u) == 0);
+   destroy(p);
+
+   dev.dev.chip = saved_chip;
+   dev.m5_native_as = saved_m5_as;
+   puts("PASS: G18G RT callee attribute reservation and global stack lowering");
+}
+
+static void
+test_g18g_rt_stack_replay_materialize(void)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const uint64_t saved_shader_base = dev.dev.shader_base;
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.dev.shader_base = UINT64_C(0x100000000);
+
+   struct hk_rt_stack_replay replay = {
+      .stack_bytes = 256u * 35296u,
+      .orig_root_va = UINT64_C(0x180001000),
+      .range_count = 1,
+      .root_range_mask = 1u,
+      .shader_va = UINT64_C(0x100010000),
+      .shader_binary_size = 512,
+      .scratch_size = 0,
+      .nr_gprs = 64,
+      .compiler_d_valid = true,
+      .compiler_d = 64,
+      .threadgroup_memory_size_B = 0,
+      .usc_clusters = 1,
+      .uses_resource_info_query = false,
+      .direct = {
+         .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+         .size = {32, 1, 1},
+         .local_size = {32, 1, 1},
+         .dimensions = 1,
+      },
+      .word0_and = UINT32_C(0xfff1ffff),
+      .word0_or = 0,
+   };
+   replay.root.root_desc_addr = replay.orig_root_va;
+   replay.root.sets[0] = UINT64_C(0x220000000);
+   replay.root.cs.trace_rays_addr = UINT64_C(0x230000000);
+   replay.root.cs.group_count_addr = UINT64_C(0x240000000);
+   replay.root.cs.rt_stack_addr = 0;
+   replay.root.push[0] = 0x5a;
+   replay.ranges[0] = (struct agx3_ioto_uniform_range){
+      .start_halfs = 0,
+      .size_halfs = 32,
+      .address = replay.orig_root_va,
+   };
+
+   struct hk_root_descriptor_table root_a = {0}, root_b = {0};
+   uint8_t ioto_a[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE] = {0};
+   uint8_t ioto_b[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE] = {0};
+   uint8_t stream_a[64] = {0}, stream_b[64] = {0};
+   size_t ioto_len_a = 0, ioto_len_b = 0;
+   size_t stream_len_a = 0, stream_len_b = 0;
+
+   const uint64_t stack_va_a = UINT64_C(0x400000000);
+   const uint64_t stack_va_b = UINT64_C(0x500000000);
+   const uint64_t root_va_a = UINT64_C(0x200010000);
+   const uint64_t root_va_b = UINT64_C(0x300020000);
+   const uint64_t ioto_va_a = UINT64_C(0x100020000);
+   const uint64_t ioto_va_b = UINT64_C(0x100024000);
+
+   CHECK(hk_g18_materialize_rt_stack_launch(
+      &dev, &replay, stack_va_a, (uint8_t *)&root_a, root_va_a,
+      ioto_a, ioto_va_a, sizeof(ioto_a), &ioto_len_a,
+      stream_a, sizeof(stream_a), &stream_len_a));
+   CHECK(hk_g18_materialize_rt_stack_launch(
+      &dev, &replay, stack_va_b, (uint8_t *)&root_b, root_va_b,
+      ioto_b, ioto_va_b, sizeof(ioto_b), &ioto_len_b,
+      stream_b, sizeof(stream_b), &stream_len_b));
+
+   CHECK(ioto_len_a > 0 && ioto_len_b > 0);
+   CHECK(stream_len_a ==
+         AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE + AGX3_CDM_STREAM_TERMINATE_SIZE);
+   CHECK(stream_len_b == stream_len_a);
+   CHECK(root_a.root_desc_addr == root_va_a);
+   CHECK(root_b.root_desc_addr == root_va_b);
+   CHECK(root_a.cs.rt_stack_addr == stack_va_a);
+   CHECK(root_b.cs.rt_stack_addr == stack_va_b);
+   CHECK(root_a.sets[0] == replay.root.sets[0]);
+   CHECK(root_b.sets[0] == replay.root.sets[0]);
+   CHECK(root_a.cs.trace_rays_addr == replay.root.cs.trace_rays_addr);
+   CHECK(root_b.cs.trace_rays_addr == replay.root.cs.trace_rays_addr);
+   CHECK(root_a.push[0] == 0x5a && root_b.push[0] == 0x5a);
+   CHECK(memcmp(ioto_a, ioto_b, MIN2(ioto_len_a, ioto_len_b)) != 0 ||
+         ioto_len_a != ioto_len_b);
+   CHECK(memcmp(stream_a, stream_b, stream_len_a) != 0);
+
+   /* Fail closed on zero stack address or out-of-window Ioto address. */
+   CHECK(!hk_g18_materialize_rt_stack_launch(
+      &dev, &replay, 0, (uint8_t *)&root_a, root_va_a,
+      ioto_a, ioto_va_a, sizeof(ioto_a), &ioto_len_a,
+      stream_a, sizeof(stream_a), &stream_len_a));
+   CHECK(!hk_g18_materialize_rt_stack_launch(
+      &dev, &replay, stack_va_a, (uint8_t *)&root_a, root_va_a,
+      ioto_a, UINT64_C(0x900000000), sizeof(ioto_a), &ioto_len_a,
+      stream_a, sizeof(stream_a), &stream_len_a));
+
+   dev.dev.chip = saved_chip;
+   dev.dev.shader_base = saved_shader_base;
+   puts("PASS: G18G RT simultaneous-use stack launch materialization");
+}
+
+static void
+test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
+                          unsigned rec_stage_count,
+                          const VkRayTracingShaderGroupCreateInfoKHR *rec_groups,
+                          unsigned rec_group_count)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   const bool saved_m5_as = dev.m5_native_as;
+   const struct hk_m5_rt saved_m5_rt = dev.m5_rt;
+   const struct vk_features saved_features = dev.vk.enabled_features;
+   struct vk_pipeline_cache *const saved_mem_cache = dev.vk.mem_cache;
+   const uint32_t saved_sparse_bda = p_atomic_read(&pdev.sparse_bda_residency);
+   uint8_t saved_uuid[VK_UUID_SIZE];
+   memcpy(saved_uuid, pdev.vk.properties.shaderBinaryUUID, sizeof(saved_uuid));
+
+   dev.dev.chip = AGX_CHIP_G17C;
+   dev.m5_native_as = true;
+   memset(&dev.m5_rt, 0, sizeof(dev.m5_rt));
+   dev.m5_rt.enabled = true;
+   dev.m5_rt.layout = (struct hk_m5_rt_layout){
+      .cliques = HK_M5_RT_SHIPPED_CLIQUES,
+      .depth = 232,
+      .levels = 1,
+      .user_B = 0,
+      .driver_B = HK_M5_RT_S10_STRIDE_B,
+   };
+   dev.m5_rt.scs_layout = hk_m5_rt_pack_layout(&dev.m5_rt.layout);
+   uint32_t total_B = 0;
+   CHECK(hk_m5_rt_layout_ends(dev.m5_rt.scs_layout, &dev.m5_rt.stacks_end,
+                              &dev.m5_rt.driver_end, &total_B));
+   dev.m5_rt.user_start = dev.m5_rt.driver_end + dev.m5_rt.layout.cliques * 256u;
+   p_atomic_set(&pdev.sparse_bda_residency, 0);
+
+   struct vk_pipeline_cache *pc = vk_pipeline_cache_create(
+      &dev.vk,
+      &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                              .skip_disk_cache = true},
+      NULL);
+   CHECK(pc);
+   VkPipelineCache pch = vk_pipeline_cache_to_handle(pc);
+
+   /* 1. Multi-raygen M5 pipeline: explicit VkPipelineCache cold miss -> hit at
+    * both inlined (depth 1) and continuation (depth 4) depths. */
+   VkPipelineShaderStageCreateInfo multi_stages[4] = {
+      rec_stages[0], rec_stages[0], rec_stages[1], rec_stages[2],
+   };
+   VkRayTracingShaderGroupCreateInfoKHR multi_groups[4] = {
+      group, group, rec_groups[1], rec_groups[2],
+   };
+   multi_groups[0].generalShader = 0;
+   multi_groups[1].generalShader = 1;
+   multi_groups[2].closestHitShader = 2;
+   multi_groups[2].anyHitShader = VK_SHADER_UNUSED_KHR;
+   multi_groups[3].generalShader = 3;
+
+   const uint32_t depths[2] = {1, 4};
+   for (unsigned d = 0; d < 2; ++d) {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(multi_stages);
+      ci.pStages = multi_stages;
+      ci.groupCount = ARRAY_SIZE(multi_groups);
+      ci.pGroups = multi_groups;
+      ci.maxPipelineRayRecursionDepth = depths[d];
+
+      VkPipeline p = VK_NULL_HANDLE;
+      unsigned b = backends, r = restored;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 2 && restored == r);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      const uint32_t h0 = rt(p)->kernels[0].raygen_handle_index;
+      const uint32_t h1 = rt(p)->kernels[1].raygen_handle_index;
+      const uint32_t stack_size = rt(p)->stack_size;
+      const struct hk_rt_stack_sizes stack_sizes = rt(p)->stack_sizes;
+      CHECK(h0 == rt(p)->groups[0].handle.index &&
+            h1 == rt(p)->groups[1].handle.index && h0 != h1);
+      destroy(p);
+
+      ci.flags = FAIL;
+      unsigned t = translations;
+      b = backends;
+      r = restored;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      CHECK(translations == t && backends == b && restored == r + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index == h0 &&
+            rt(p)->kernels[1].raygen_handle_index == h1);
+      CHECK(rt(p)->stack_size == stack_size &&
+            !memcmp(&rt(p)->stack_sizes, &stack_sizes, sizeof(stack_sizes)));
+      destroy(p);
+   }
+
+   /* 2. M5 cache-key invalidation across every M5 RT knob, feature, residency
+    * flag, and shaderBinaryUUID. */
+   {
+      VkRayTracingPipelineCreateInfoKHR ci = info(FAIL);
+      ci.stageCount = ARRAY_SIZE(multi_stages);
+      ci.pStages = multi_stages;
+      ci.groupCount = ARRAY_SIZE(multi_groups);
+      ci.pGroups = multi_groups;
+      ci.maxPipelineRayRecursionDepth = 1;
+      check_hit(pch, ci);
+
+      dev.m5_rt.enabled = false;
+      check_refusal(pch, ci);
+      dev.m5_rt.enabled = true;
+      check_hit(pch, ci);
+
+      const uint64_t orig_scs = dev.m5_rt.scs_layout;
+      dev.m5_rt.scs_layout ^= UINT64_C(1) << 24;
+      check_refusal(pch, ci);
+      dev.m5_rt.scs_layout = orig_scs;
+      check_hit(pch, ci);
+
+      dev.m5_rt.stacks_end += 64u;
+      check_refusal(pch, ci);
+      dev.m5_rt.stacks_end -= 64u;
+      check_hit(pch, ci);
+
+      dev.vk.enabled_features.rayTracingPositionFetch = true;
+      check_refusal(pch, ci);
+      dev.vk.enabled_features.rayTracingPositionFetch = false;
+      check_hit(pch, ci);
+
+      dev.vk.enabled_features.rayTracingInvocationReorder = true;
+      check_refusal(pch, ci);
+      dev.vk.enabled_features.rayTracingInvocationReorder = false;
+      check_hit(pch, ci);
+
+      dev.vk.enabled_features.sparseResidencyBuffer = true;
+      check_refusal(pch, ci);
+      dev.vk.enabled_features.sparseResidencyBuffer = false;
+      check_hit(pch, ci);
+
+      dev.vk.enabled_features.nullDescriptor = true;
+      check_refusal(pch, ci);
+      dev.vk.enabled_features.nullDescriptor = false;
+      check_hit(pch, ci);
+
+      p_atomic_set(&pdev.sparse_bda_residency, 1);
+      check_refusal(pch, ci);
+      p_atomic_set(&pdev.sparse_bda_residency, 0);
+      check_hit(pch, ci);
+
+      pdev.vk.properties.shaderBinaryUUID[0] ^= 0xff;
+      check_refusal(pch, ci);
+      pdev.vk.properties.shaderBinaryUUID[0] ^= 0xff;
+      check_hit(pch, ci);
+
+      VkPipelineCreateFlags2CreateInfoKHR capture = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+         .flags = FAIL |
+                  VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR,
+      };
+      VkRayTracingPipelineCreateInfoKHR ir = ci;
+      ir.flags = 0;
+      ir.pNext = &capture;
+      check_refusal(pch, ir);
+   }
+
+   /* 3. Device mem_cache (VK_NULL_HANDLE pipelineCache) hits on M5 while the
+    * pipeline holds a weak-cache reference. */
+   {
+      dev.vk.mem_cache = vk_pipeline_cache_create(
+         &dev.vk,
+         &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                                 .skip_disk_cache = true,
+                                                 .weak_ref = true},
+         NULL);
+      CHECK(dev.vk.mem_cache);
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      VkPipeline p = VK_NULL_HANDLE;
+      unsigned b = backends;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 1 && rt(p)->kernel_count == 1);
+      check_hit(VK_NULL_HANDLE, info(FAIL));
+      destroy(p);
+      check_refusal(VK_NULL_HANDLE, info(FAIL));
+      vk_pipeline_cache_destroy(dev.vk.mem_cache, NULL);
+      dev.vk.mem_cache = NULL;
+   }
+
+   /* 4. M5 library handle recording, cached library reuse, linked executable
+    * hit/miss, and pipeline-level robustness invalidation on library-only
+    * executables (stageCount == 0). */
+   {
+      VkPipeline l1 = VK_NULL_HANDLE, l2 = VK_NULL_HANDLE, l3 = VK_NULL_HANDLE;
+      VkPipeline e = VK_NULL_HANDLE;
+      VkRayTracingPipelineCreateInfoKHR lci = info(LIB);
+      CHECK(create(pch, &lci, &l1) == VK_SUCCESS);
+      lci = info(FAIL | LIB);
+      unsigned t = translations;
+      CHECK(create(pch, &lci, &l2) == VK_SUCCESS && translations == t);
+      CHECK(rt(l2)->groups[0].handle.index == rt(l1)->groups[0].handle.index);
+
+      VkPipelineLibraryCreateInfoKHR link = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+         .libraryCount = 1,
+         .pLibraries = &l1,
+      };
+      VkRayTracingPipelineCreateInfoKHR eci = info(0);
+      eci.stageCount = eci.groupCount = 0;
+      eci.pLibraryInfo = &link;
+      unsigned b = backends;
+      CHECK(create(pch, &eci, &e) == VK_SUCCESS && backends == b + 1);
+      CHECK(rt(e)->groups[0].handle.index == rt(l1)->groups[0].handle.index);
+      destroy(e);
+
+      link.pLibraries = &l2;
+      eci.flags = FAIL;
+      check_hit(pch, eci);
+
+      /* Pipeline-level robustness must perturb library-only executable keys. */
+      VkPipelineRobustnessCreateInfoEXT rob = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT,
+         .storageBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+         .uniformBuffers =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+         .vertexInputs =
+            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+         .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+      };
+      eci.pNext = &rob;
+      check_refusal(pch, eci);
+      eci.pNext = NULL;
+      check_hit(pch, eci);
+
+      lci = info(LIB);
+      CHECK(create(VK_NULL_HANDLE, &lci, &l3) == VK_SUCCESS);
+      CHECK(rt(l3)->groups[0].handle.index != rt(l1)->groups[0].handle.index);
+      link.pLibraries = &l3;
+      check_refusal(pch, eci);
+
+      destroy(l1);
+      destroy(l2);
+      destroy(l3);
+   }
+
+   /* 5. G18G (M5 AS format, single megakernel + global_stack_stride) caches
+    * and restores global_stack_stride across a warm cache hit. */
+   {
+      dev.dev.chip = AGX_CHIP_G18G;
+      dev.m5_native_as = true;
+      dev.m5_rt.enabled = false;
+      VkRayTracingPipelineCreateInfoKHR gci = info(0);
+      gci.stageCount = rec_stage_count;
+      gci.pStages = rec_stages;
+      gci.groupCount = rec_group_count;
+      gci.pGroups = rec_groups;
+      gci.maxPipelineRayRecursionDepth = 31;
+
+      VkPipeline p = VK_NULL_HANDLE;
+      unsigned b = backends;
+      CHECK(create(pch, &gci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 1 && rt(p)->shader != NULL &&
+            rt(p)->kernel_count == 0);
+      const uint32_t stride = rt(p)->global_stack_stride;
+      CHECK(stride > HK_G18G_RT_TPS_STACK_LIMIT);
+      destroy(p);
+
+      gci.flags = FAIL;
+      unsigned t = translations, r = restored;
+      b = backends;
+      CHECK(create(pch, &gci, &p) == VK_SUCCESS);
+      CHECK(translations == t && backends == b && restored == r + 1);
+      CHECK(rt(p)->shader != NULL && rt(p)->global_stack_stride == stride);
+      destroy(p);
+   }
+
+   /* 6. Legacy G13G retains caching disabled even with a populated cache. */
+   {
+      dev.dev.chip = AGX_CHIP_G13G;
+      dev.m5_native_as = false;
+      dev.m5_rt.enabled = false;
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      VkPipeline p = VK_NULL_HANDLE;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      destroy(p);
+      check_refusal(pch, info(FAIL));
+   }
+
+   vk_pipeline_cache_destroy(pc, NULL);
+   dev.dev.chip = saved_chip;
+   dev.m5_native_as = saved_m5_as;
+   dev.m5_rt = saved_m5_rt;
+   dev.vk.enabled_features = saved_features;
+   dev.vk.mem_cache = saved_mem_cache;
+   p_atomic_set(&pdev.sparse_bda_residency, saved_sparse_bda);
+   memcpy(pdev.vk.properties.shaderBinaryUUID, saved_uuid, sizeof(saved_uuid));
+   puts("PASS: M5 (G17C) and G18G RT pipeline caching, library handles, "
+        "and cache-key invalidation");
+}
+
 int
 main(void)
 {
@@ -1683,6 +2146,11 @@ main(void)
            "heights 1, 2, 4 and 5");
       test_shared_stage_call_sites();
       test_g17p_per_raygen_specialization();
+      test_g18g_rt_global_stack(stages, ARRAY_SIZE(stages), groups,
+                                ARRAY_SIZE(groups));
+      test_g18g_rt_stack_replay_materialize();
+      test_m5_rt_pipeline_cache(stages, ARRAY_SIZE(stages), groups,
+                                ARRAY_SIZE(groups));
 
       for (unsigned i = 0; i < ARRAY_SIZE(mods); ++i)
          vk_common_DestroyShaderModule(device, mods[i], NULL);

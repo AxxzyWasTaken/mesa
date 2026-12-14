@@ -327,7 +327,8 @@ ail_get_twiddled_block_B(const struct ail_layout *layout, unsigned level,
 
    unsigned tile_idx = y_tile + (x_el / tile_size.width_el);
    uint64_t tile_offset_el = (uint64_t)tile_idx * tile_area_el;
-   uint64_t tile_offset_B = tile_offset_el * ail_get_blocksize_B(layout);
+   uint64_t tile_offset_B =
+      tile_offset_el * ail_get_blocksize_B(layout) * layout->sample_count_sa;
 
    return ail_get_layer_level_B(layout, z_px, level) + tile_offset_B;
 }
@@ -349,10 +350,11 @@ ail_get_tiled_element_B(const struct ail_layout *layout, unsigned level,
    const unsigned in_tile =
       ail_space_bits(MOD_POT(x_el, tile.width_el)) |
       (ail_space_bits(MOD_POT(y_el, tile.height_el)) << 1);
+   assert(layout->sample_count_sa == 1 || in_tile == 0);
 
    return ail_get_layer_level_B(layout, z_px, level) +
           ((uint64_t)tile_idx * tile.width_el * tile.height_el + in_tile) *
-             ail_get_blocksize_B(layout);
+             ail_get_blocksize_B(layout) * layout->sample_count_sa;
 }
 
 /* The samples one compression metadata entry covers. */

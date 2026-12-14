@@ -109,6 +109,13 @@ shader_info_valid(const struct agx_compiled_shader *binary)
           ARRAY_SIZE(binary->b.info.varyings.fs.bindings))
       return false;
 
+   if (binary->b.info.has_preamble &&
+       (binary->b.info.preamble_offset > binary->b.info.binary_size ||
+        binary->b.info.preamble_size >
+           binary->b.info.binary_size - binary->b.info.preamble_offset ||
+        binary->b.info.agx3_preamble_inputs.count > AGX3_CPROG_INPUT_HALVES))
+      return false;
+
    return true;
 }
 

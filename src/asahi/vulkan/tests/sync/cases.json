@@ -13,6 +13,22 @@
       "description": "Two queues render partial areas of different array layers of one image at once."
     },
     {
+      "name": "layer-shared-secondary",
+      "tier": "strict",
+      "executable": "borealis-sync",
+      "args": ["--iterations", "300", "layer-shared-secondary"],
+      "timeout": 240,
+      "description": "Two queues execute shared secondary draws into separate layers and check both layers."
+    },
+    {
+      "name": "same-image-ordered-halves",
+      "tier": "strict",
+      "executable": "borealis-sync",
+      "args": ["--iterations", "300", "same-image-ordered-halves"],
+      "timeout": 240,
+      "description": "Queue 1 waits for queue 0 to finish the left halves before rendering the right halves of the same cells."
+    },
+    {
       "name": "feedback-loop-outside-area",
       "tier": "strict",
       "executable": "borealis-sync",

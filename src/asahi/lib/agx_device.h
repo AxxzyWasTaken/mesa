@@ -101,6 +101,11 @@ struct agx_aurora_v2_state;
 #define BARRIER_RENDER  (1 << DRM_ASAHI_SUBQUEUE_RENDER)
 #define BARRIER_COMPUTE (1 << DRM_ASAHI_SUBQUEUE_COMPUTE)
 
+/* bo_bind failed after applying a prefix of the array. errno describes
+ * the failed ioctl, but the caller cannot retry the batch as a whole.
+ */
+#define AGX_BO_BIND_PARTIAL 1
+
 struct agx_submit_virt {
    uint32_t extres_count;
    struct asahi_ccmd_submit_res *extres;
@@ -145,6 +150,11 @@ typedef struct {
 
 int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                 size_t size_B, uint64_t offset_B, uint32_t flags);
+int agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
+                           struct agx_va *va, uint64_t addr, size_t size_B,
+                           uint64_t offset_B, uint32_t flags, bool is_ro);
+int agx_va_bind_zero_guard(struct agx_device *dev, struct agx_va *va,
+                           bool with_ro);
 
 int agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo,
                         uint32_t *handle);
@@ -321,6 +331,10 @@ struct agx_device {
       uint32_t next_unadvised;
    } bo_cache;
 
+   /* Optional frontend-wide counter of live (published, non-imported) BO
+    * bytes, shared by logical devices for VK_EXT_memory_budget accounting. */
+   p_atomic_uint64_t *live_bo_size_counter;
+
    struct agxdecode_ctx *agxdecode;
 
    /* Prepacked USC Sampler word to bind the txf sampler, used for
@@ -330,6 +344,9 @@ struct agx_device {
 
    /* Simplified device selection */
    enum agx_chip chip;
+
+   /* Cached per-ioctl VM_BIND cap once an oversized bind hits EINVAL. */
+   uint32_t vm_bind_limit;
 
    struct {
       uint64_t num;
@@ -578,6 +595,15 @@ agx_has_soft_fault(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_SOFT_FAULTS) &&
           !(dev->debug & AGX_DBG_NOSOFT);
+}
+
+static inline bool
+agx_va_needs_zero_guard(const struct agx_device *dev, const struct agx_va *va)
+{
+   return dev && va && !agx_has_soft_fault(dev) && dev->zero_bo &&
+          dev->guard_size > 0 && dev->zero_bo->size >= dev->guard_size &&
+          dev->ops.bo_bind && !(va->flags & AGX_VA_USC) &&
+          va->size_B > dev->guard_size;
 }
 
 /* The kernel refuses render commands on this device (for example G14 on GPU

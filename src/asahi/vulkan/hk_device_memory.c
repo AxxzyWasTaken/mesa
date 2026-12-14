@@ -14,6 +14,7 @@
 #include "hk_physical_device.h"
 
 #include "asahi/lib/agx_bo.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
 
@@ -211,7 +212,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    }
 
    uint32_t type_bits = 0;
-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
+   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -514,7 +515,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
    uint64_t used = p_atomic_read(heap->used);
-   if (used > heap->allocation_limit || aligned_size > heap->allocation_limit - used)
+   uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
+   if (used > limit || aligned_size > limit - used)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
@@ -605,6 +607,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
+
+      /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
+       * from dev->live_bo_size_counter so that counter isolates driver-internal
+       * BOs without double-counting or self-import subtraction races. */
+      flags |= AGX_BO_UNCOUNTED;
 
       /* Capture/replay memory is never cached (agx_bo_create_at()). */
       const bool capture_replay =
@@ -717,7 +724,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       hk_set_memory_priority(dev, mem, priority_info->priority);
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
-   if (heap_used > heap->allocation_limit) {
+   if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");
@@ -737,6 +744,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       close(fd_info->fd);
    }
 
+   simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -809,6 +817,10 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
+   if (dev->host_qcopy_enabled && mem->copy_map &&
+       p_atomic_read(&mem->has_qcopy_dst_binding) &&
+       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+      hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
    if (mem->map_owned)
       agx_bo_unmap_owned(mem->bo, mem->map, mem->map_size);
    if (mem->copy_map)
@@ -824,9 +836,13 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    hk_host_import_untrack(dev, mem);
    if (mem->alias_fd)
       hk_device_alias_put(dev, 1);
+   if (mem->sparse_direct_bind_counted ||
+       p_atomic_read(&dev->sparse_alias.bo_entries_live))
+      hk_sparse_alias_memory_free(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
+   simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
 
@@ -1035,4 +1051,71 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
    VK_FROM_HANDLE(hk_device_memory, memory, pInfo->memory);
 
    return hk_device_memory_addr(memory);
+}
+
+/* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:
+ * a shader can write them from now on (struct hk_memory_shader_reach).
+ * other_address: the binding has a GPU address of its own. */
+void
+hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
+                              uint64_t hi, bool other_address)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   simple_mtx_lock(&r->lock);
+   if (other_address)
+      r->other_address = true;
+   if (!r->all && lo < hi) {
+      /* The kept ranges neither overlap nor touch, so the ones the new range
+       * takes in are found in one pass. */
+      unsigned kept = 0;
+      for (unsigned i = 0; i < r->count; ++i) {
+         if (r->ranges[i].lo <= hi && lo <= r->ranges[i].hi) {
+            lo = MIN2(lo, r->ranges[i].lo);
+            hi = MAX2(hi, r->ranges[i].hi);
+         } else {
+            r->ranges[kept++] = r->ranges[i];
+         }
+      }
+      if (kept == HK_MEMORY_SHADER_RANGES) {
+         r->all = true;
+      } else {
+         r->ranges[kept].lo = lo;
+         r->ranges[kept].hi = hi;
+         kept++;
+      }
+      r->count = kept;
+   }
+   simple_mtx_unlock(&r->lock);
+}
+
+/* Whether the writes command buffers record by GPU address are all the GPU
+ * writes bytes [lo, hi) of the memory's BO can get: false when the bytes are
+ * mapped at a second address or outside this device, and, with `shaders`,
+ * when a shader whose bindings are not known could write them. Only what is
+ * bound when this is asked counts, so it is asked when the work is
+ * submitted. */
+bool
+hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
+                                     uint64_t lo, uint64_t hi, bool shaders)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
+       mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_import || mem->host_alias_tracked ||
+       mem->alias_fd)
+      return false;
+
+   bool recorded = true;
+   simple_mtx_lock(&r->lock);
+   if (r->other_address) {
+      recorded = false;
+   } else if (shaders) {
+      recorded = !r->all;
+      for (unsigned i = 0; i < r->count && recorded; ++i)
+         recorded = !(r->ranges[i].lo < hi && lo < r->ranges[i].hi);
+   }
+   simple_mtx_unlock(&r->lock);
+   return recorded;
 }

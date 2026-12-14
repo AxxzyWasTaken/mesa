@@ -18,9 +18,12 @@
 
 struct agx_aurora_v2_queue {
    bool active;
+   bool ordinals_desynced;
    uint32_t queue_id;
    uint32_t ring_bytes;
    uint32_t prod_bytes;
+   uint64_t submitted_renders;
+   uint64_t submitted_computes;
    uint8_t *ring; /* ring_bytes of command packets */
    const struct drm_aurora_queue_progress *progress;
    simple_mtx_t lock;
@@ -64,6 +67,16 @@ agx_uses_fragment_attachments(const struct agx_device *dev)
            (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS));
 }
 
+/* Only Aurora devices with multiple render pairs can skip a later render. */
+static inline bool
+agx_aurora_render_prior(const struct agx_device *dev)
+{
+   const uint64_t required = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+                             DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
+   return dev->aurora_v2 &&
+          (dev->aurora_v2->info.feat_compat & required) == required;
+}
+
 extern const agx_device_ops_t agx_aurora_v2_ops;
 
 bool agx_aurora_v2_open_device(struct agx_device *dev);
@@ -71,6 +84,10 @@ void agx_aurora_v2_close_device(struct agx_device *dev);
 bool agx_aurora_v2_vm_failed(struct agx_device *dev, int32_t *error);
 const int32_t *agx_aurora_v2_vm_status_word(struct agx_device *dev);
 bool agx_aurora_v2_compute_ray_query(const struct agx_device *dev);
+bool agx_aurora_v2_has_progress_timeline(const struct agx_device *dev);
+bool agx_aurora_v2_queue_completed_timeline(struct agx_device *dev,
+                                            uint32_t queue_id,
+                                            uint64_t *done_out);
 int agx_aurora_v2_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
                              bool read_only, uint32_t *handle);
 int agx_aurora_v2_bo_set_resident(struct agx_device *dev, uint32_t handle,

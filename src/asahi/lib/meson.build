@@ -186,7 +186,7 @@ libasahi_lib = static_library(
   'asahi_lib',
   [libasahi_lib_files, libagx_shaders, agx_pack, sha1_h],
   include_directories : libasahi_lib_includes,
-  c_args : [
+  c_args : [borealis_lto_args,
     no_override_init_args,
     '-Wno-c2x-extensions',
   ],

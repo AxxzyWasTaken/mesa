@@ -1181,6 +1181,24 @@ struct libagx_g17p_mesh_skip_job {
 static_assert(sizeof(struct libagx_g17p_mesh_skip_job) == 56,
               "G17P mesh skip job host/device ABI");
 
+/* Batched indirect geometry-shader setup job (libagx_gs_setup_indirect_batch). */
+struct libagx_gs_setup_indirect_job {
+   uint64_t index_buffer;
+   uint64_t draw;
+   uint64_t vp;
+   uint64_t p;
+   uint64_t heap;
+   uint64_t vs_outputs;
+   uint32_t index_size_B;
+   uint32_t index_buffer_range_el;
+   uint32_t prim;
+   int32_t is_prefix_summing;
+   uint32_t max_indices;
+   uint32_t shape;
+};
+static_assert(sizeof(struct libagx_gs_setup_indirect_job) == 72,
+              "GS indirect setup job host/device ABI");
+
 static inline void
 libagx_g17p_patch_mesh_skip_one(CONST struct libagx_g17p_mesh_skip_job *job)
 {
@@ -1966,6 +1984,8 @@ libagx_vdm_patch_indirect_count_impl(
 }
 
 #ifndef __OPENCL_VERSION__
+#include "util/u_tristate.h"
+
 /*
  * Runtime invariant check for VDM stream-truncation recording sites:
  * every recorded draw must remain in the same graphics control stream (`cs`)
@@ -1986,5 +2006,38 @@ libagx_vdm_draw_site_valid(const void *cs_before, const void *cs_after,
    const uintptr_t before = (uintptr_t)cur_before;
    const uintptr_t after = (uintptr_t)cur_after;
    return after >= before && (after - before) >= 8u;
+}
+
+/*
+ * Whether an indirect fast path that skips hk_flush_gfx_state() may admit
+ * draws with depthBiasEnable: the active graphics control stream must already
+ * exist and have locked its render-pass dbias_is_int bit to this draw's
+ * representation, so no draw can split the stream or leave dbias_is_int unset.
+ */
+static inline bool
+libagx_vdm_dbias_locked(const void *cs, enum u_tristate cs_dbias_is_int,
+                        bool depth_bias_enable, bool dbias_is_int)
+{
+   if (!depth_bias_enable)
+      return true;
+
+   return cs != NULL && cs_dbias_is_int == u_tristate_make(dbias_is_int);
+}
+
+/*
+ * Whether hk_draw_indirect_count_vdm_truncate() can record draw 0 (which runs
+ * hk_flush_gfx_state()) onto `existing_cs` without triggering a mid-command
+ * dbias_is_int control-stream split.
+ */
+static inline bool
+libagx_vdm_truncate_dbias_compatible(const void *existing_cs,
+                                     enum u_tristate existing_dbias_is_int,
+                                     bool depth_bias_enable, bool dbias_is_int)
+{
+   if (!depth_bias_enable || existing_cs == NULL)
+      return true;
+
+   return existing_dbias_is_int == U_TRISTATE_UNSET ||
+          existing_dbias_is_int == u_tristate_make(dbias_is_int);
 }
 #endif

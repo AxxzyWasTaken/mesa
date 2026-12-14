@@ -1082,7 +1082,7 @@ agx3_g17p_fragment_blend_constant_base(enum agx_chip chip,
                                         unsigned occupied_halfs,
                                         uint16_t *base)
 {
-   if (!agx_chip_native_or_m5(chip) || !base || occupied_halfs > 512 - 8)
+   if (!agx_chip_agx3_path(chip) || !base || occupied_halfs > 512 - 8)
       return false;
 
    const unsigned start = ALIGN_POT(MAX2(occupied_halfs, 8), 2);
@@ -1090,6 +1090,20 @@ agx3_g17p_fragment_blend_constant_base(enum agx_chip chip,
       return false;
 
    *base = (uint16_t)start;
+   return true;
+}
+
+bool
+agx3_g17p_fragment_spill_base(enum agx_chip chip, unsigned occupied_halfs,
+                              uint16_t *base)
+{
+   uint16_t start;
+   if (!base ||
+       !agx3_g17p_fragment_blend_constant_base(chip, occupied_halfs, &start) ||
+       ALIGN_POT(start, 4) > 512 - 12)
+      return false;
+
+   *base = ALIGN_POT(start, 4);
    return true;
 }
 

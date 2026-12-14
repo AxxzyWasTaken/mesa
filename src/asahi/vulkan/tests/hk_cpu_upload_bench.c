@@ -19,6 +19,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_physical_device.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
@@ -1015,8 +1016,8 @@ reuse_correctness(struct fixture *f)
       CHECK(hk_root_upload_needs_growth(desc->uploaded_root_size,
                                         hk_gfx_root_descriptor_size(cmd)));
    }
-   /* Native AGX3B (including M3 G15G/G15S) and AGX2 (M1/M2) trim graphics
-    * root uploads too; G18G keeps full graphics root uploads. */
+   /* Native AGX3B (including M3 G15G/G15S), M5, G18G, and AGX2 (M1/M2) all
+    * trim graphics root uploads. */
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = gfx_small_B;
    f->fs_api->variants[0].root_descriptor_size = gfx_small_B;
    f->dev.dev.chip = AGX_CHIP_G15G;
@@ -1033,7 +1034,7 @@ reuse_correctness(struct fixture *f)
    CHECK(desc->uploaded_root_size == gfx_small_B);
    f->dev.dev.chip = AGX_CHIP_G18G;
    CHECK(hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS));
-   CHECK(desc->uploaded_root_size == sizeof(desc->root));
+   CHECK(desc->uploaded_root_size == gfx_small_B);
 
    f->dev.dev.chip = AGX_CHIP_G17P;
    f->vs_api->variants[HK_VS_VARIANT_HW].root_descriptor_size = 0;
@@ -1061,7 +1062,7 @@ reuse_correctness(struct fixture *f)
     * GPU generations, not only native AGX3. */
    const enum agx_chip retain_chips[] = {
       AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G,
-      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(retain_chips); ++i) {
       f->dev.dev.chip = retain_chips[i];
@@ -1095,7 +1096,7 @@ reuse_correctness(struct fixture *f)
 
    const enum agx_chip upload_reuse_chips[] = {
       AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
-      AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(upload_reuse_chips); ++i) {
       f->dev.dev.chip = upload_reuse_chips[i];
@@ -1143,24 +1144,6 @@ reuse_correctness(struct fixture *f)
       f->vs.constant_data_id = 1;
    }
 
-   /* G18G keeps uncached upload allocations. */
-   const enum agx_chip non_reuse_chips[] = {AGX_CHIP_G18G};
-   for (unsigned i = 0; i < ARRAY_SIZE(non_reuse_chips); ++i) {
-      f->dev.dev.chip = non_reuse_chips[i];
-      reset(f);
-      hk_cmd_upload_draw_params(cmd, 7, 3);
-      const uint64_t prev_params = cmd->state.gfx.draw_params;
-      hk_cmd_upload_draw_params(cmd, 7, 3);
-      CHECK(cmd->state.gfx.draw_params != prev_params);
-      hk_cmd_upload_draw_id(cmd, 1234);
-      const uint64_t prev_id = cmd->state.gfx.draw_id_ptr;
-      hk_cmd_upload_draw_id(cmd, 1234);
-      CHECK(cmd->state.gfx.draw_id_ptr != prev_id);
-      const uint64_t prev_data =
-         hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX);
-      CHECK(hk_cmd_upload_constants(cmd, &f->vs, MESA_SHADER_VERTEX) !=
-            prev_data);
-   }
    f->dev.dev.chip = AGX_CHIP_G17P;
 
    reset(f);
@@ -2910,8 +2893,10 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->root = cmd->state.gfx.root;
          fast->sync_epoch = cmd->sync.epoch;
          fast->min_lod_free_stages = BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+         fast->min_lod_unemulated_mask =
+            HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
          fast->valid = true;
-         CHECK(!p_atomic_read(&f->pdev.min_lod_emulation));
+         CHECK(!p_atomic_read(&f->pdev.min_lod_emulation_mask));
 
          /* Emulation not yet needed: the cached draw still records. */
          const uint32_t calls_armed = cs.stats.calls;
@@ -2919,18 +2904,30 @@ direct_draw_fast_path_correctness(struct fixture *f)
          CHECK(cs.stats.calls == calls_armed + 1);
          CHECK(fast->valid);
 
-         /* The device needs emulation now: the cached draw declines and the
-          * general path records the draw, which drops the cached draw or
-          * re-arms it over the stages it bound. Without the guard the cached
-          * draw records and stays armed over the minLod-free stage. */
-         p_atomic_set(&f->pdev.min_lod_emulation, 1);
+         /* Unrelated class (Cube): the cached draw still records. */
+         p_atomic_set(
+            &f->pdev.min_lod_emulation_mask,
+            HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_CUBE, HK_MIN_LOD_TYPE_FLOAT));
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(cs.stats.calls == calls_armed + 2);
+         CHECK(fast->valid);
+
+         /* The device needs emulation for 2D float now: the cached draw
+          * declines and the general path records the draw, which drops the
+          * cached draw or re-arms it over the stages it bound. Without the
+          * guard the cached draw records and stays armed over the minLod-free
+          * stage. */
+         p_atomic_set(
+            &f->pdev.min_lod_emulation_mask,
+            HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT));
          hk_CmdDraw(cb, 6, 1, 0, 0);
          CHECK(!fast->valid || fast->min_lod_free_stages !=
                                   BITFIELD_BIT(MESA_SHADER_FRAGMENT));
          cmd->vk.record_result = VK_SUCCESS;
 
-         p_atomic_set(&f->pdev.min_lod_emulation, 0);
+         p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
          fast->min_lod_free_stages = 0;
+         fast->min_lod_unemulated_mask = 0;
       }
 
       /* 3. Static depth_bias.enable and non-ordered cs.m5_continued_pass hit

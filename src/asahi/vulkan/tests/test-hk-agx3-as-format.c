@@ -590,9 +590,8 @@ check_m5_direct_refit_batches(void)
    for (unsigned mode = 0; mode < ARRAY_SIZE(direct); ++mode)
       direct[mode].order = grouped[mode];
 
-   uint32_t bottom = N - 1;
-   assert(hk_m5_partition_updates(states, order, N, &bottom, direct) == 2);
-   assert(bottom == 1 && order[0] == 8 && order[1] == 9);
+   assert(hk_m5_partition_updates(states, order, N, direct) == 2);
+   assert(order[0] == 8 && order[1] == 9);
    assert(direct[HK_M5_DIRECT_REFIT_F32].count == 2);
    assert(grouped[HK_M5_DIRECT_REFIT_F32][0] == 0);
    assert(grouped[HK_M5_DIRECT_REFIT_F32][1] == 1);
@@ -610,11 +609,42 @@ check_m5_direct_refit_batches(void)
       order[i] = i;
    for (unsigned mode = 0; mode < ARRAY_SIZE(direct); ++mode)
       direct[mode].count = 0;
-   bottom = N - 1;
-   assert(hk_m5_partition_updates(states, order, N, &bottom, direct) == 3);
-   assert(bottom == 2 && order[0] == 0 && order[1] == 8 && order[2] == 9);
+   /* TLAS and BLAS envelopes now share one array, in input order. */
+   order[8] = 9;
+   order[9] = 8;
+   assert(hk_m5_partition_updates(states, order, N, direct) == 3);
+   assert(order[0] == 0 && order[1] == 9 && order[2] == 8);
    assert(direct[HK_M5_DIRECT_REFIT_F32].count == 1 &&
           grouped[HK_M5_DIRECT_REFIT_F32][0] == 1);
+}
+
+static void
+check_m5_plan_schedule(void)
+{
+   /* A short build in a mixed batch must not inherit the larger one's
+    * indirect dispatches. Retained plans always use binary classification. */
+   assert(hk_m5_schedule_plan(32, true, false).count == 1);
+   const struct hk_m5_plan_schedule small = hk_m5_schedule_plan(512, false, false);
+   assert(small.count == 3 && small.phase[2] == HK_M5_PLAN_DRAIN);
+   const struct hk_m5_plan_schedule saved = hk_m5_schedule_plan(4097, false, true);
+   assert(saved.count == 5 && saved.phase[2] == HK_M5_PLAN_CLASSIFY &&
+          saved.phase[3] == HK_M5_PLAN_EMIT && saved.phase[4] == HK_M5_PLAN_FINISH);
+
+   const uint32_t leaves[] = {513, 4096, 4097, 32769, 262145, 2097153, UINT32_MAX};
+   const unsigned waves[] = {1, 1, 2, 3, 4, 5, 5};
+   for (unsigned i = 0; i < ARRAY_SIZE(leaves); i++) {
+      const struct hk_m5_plan_schedule s =
+         hk_m5_schedule_plan(leaves[i], false, false);
+      assert(s.count == 3 + 2 * waves[i]);
+      assert(s.phase[0] == HK_M5_PLAN_INIT && s.phase[1] == HK_M5_PLAN_LINK);
+      assert(s.phase[2] == HK_M5_PLAN_PREFIX);
+      for (unsigned w = 0; w < waves[i]; w++) {
+         assert(s.phase[3 + 2 * w] == HK_M5_PLAN_EXPAND);
+         assert(s.phase[4 + 2 * w] == (w + 1 == waves[i]
+                                         ? HK_M5_PLAN_DRAIN
+                                         : HK_M5_PLAN_ADVANCE));
+      }
+   }
 }
 
 int
@@ -622,11 +652,13 @@ main(void)
 {
    check_m5_retained_arrivals();
    check_m5_direct_refit_batches();
+   check_m5_plan_schedule();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
       const enum hk_agx3_as_format format = hk_agx3_as_format_for_chip(chip);
       const bool is_m5 = chip == AGX_CHIP_G17G || chip == AGX_CHIP_G17S ||
-                         chip == AGX_CHIP_G17C || chip == AGX_CHIP_G17D;
+                         chip == AGX_CHIP_G17C || chip == AGX_CHIP_G17D ||
+                         chip == AGX_CHIP_G18G;
       assert(format == (is_m5 ? HK_AGX3_AS_FORMAT_M5 : HK_AGX3_AS_FORMAT_GEN1));
       m5 += is_m5;
       gen1 += !is_m5;
@@ -658,7 +690,7 @@ main(void)
       own = is_m5 ? hk_m5_agx3_refit_spirv(&own_B) : hk_gen1_agx3_refit_spirv(&own_B);
       assert(refit && own == refit && own_B == size_B);
    }
-   assert(m5 == 4 && gen1 == AGX_CHIP_UNKNOWN - 4);
+   assert(m5 == 5 && gen1 == AGX_CHIP_UNKNOWN - 5);
 
    /* The two formats share no program, and the GEN1 triangle pair variant
     * keeps its workgroup shape. */

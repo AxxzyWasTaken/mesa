@@ -259,15 +259,19 @@ hk_descriptor_stride_align_for_layout(
                                             alignment))
       return false;
 
-   /* In a descriptor buffer, element i of a mutable binding sits at i times
-    * the largest descriptor size of its types (VK_EXT_descriptor_buffer),
+   /* In a non-push descriptor buffer, element i of a mutable binding sits at i
+    * times the largest descriptor size of its types (VK_EXT_descriptor_buffer),
     * with no padding to their largest alignment. The alignment the hardware
     * needs, the 32-byte PBE record of storage images and texel buffers,
-    * belongs to types of the largest size, so every element keeps it.
+    * belongs to types of the largest size, so every element keeps it. A push
+    * layout's memory is the driver's own and keeps the packed aligned stride
+    * from hk_descriptor_stride_align_for_type().
     */
-   if ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
-       type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT && type_list != NULL &&
-       type_list->descriptorTypeCount > 0) {
+   const bool descriptor_buffer =
+      (flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+      !(flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+   if (descriptor_buffer && type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+       type_list != NULL && type_list->descriptorTypeCount > 0) {
       uint32_t max_stride = 0;
       for (unsigned i = 0; i < type_list->descriptorTypeCount; i++) {
          uint32_t desc_stride = 0, desc_align = 0;
@@ -283,8 +287,7 @@ hk_descriptor_stride_align_for_layout(
       *stride = max_stride;
    }
 
-   if ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
-       !(flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR))
+   if (descriptor_buffer)
       *stride = hk_descriptor_buffer_stride(*stride);
 
    return true;
@@ -312,6 +315,11 @@ hk_descriptor_set_layout_destroy(struct vk_device *vk_dev,
    struct hk_descriptor_set_layout *layout =
       vk_to_hk_descriptor_set_layout(vk_layout);
 
+   if (layout->embedded_samplers_bo) {
+      struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+      agx_bo_unreference(&dev->dev, layout->embedded_samplers_bo);
+      layout->embedded_samplers_bo = NULL;
+   }
    vk_free(&vk_dev->alloc, layout->embedded_samplers);
    vk_descriptor_set_layout_destroy(vk_dev, vk_layout);
 }
@@ -356,6 +364,23 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
             (uint8_t *)layout->embedded_samplers + binding->offset +
                (size_t)i * binding->stride);
       }
+   }
+
+   if (dev->dev.ops.bo_alloc != NULL) {
+      const size_t bo_size = align64(size, AIL_PAGESIZE);
+      struct agx_bo *bo = agx_bo_create(
+         &dev->dev, bo_size, HK_MIN_UBO_ALIGNMENT,
+         AGX_BO_READONLY | AGX_BO_WRITEBACK, "Embedded immutable samplers");
+      if (!bo)
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      void *map = agx_bo_map(bo);
+      if (!map) {
+         agx_bo_unreference(&dev->dev, bo);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      memcpy(map, layout->embedded_samplers, size);
+      agx_bo_assert_range(bo, 0, size);
+      layout->embedded_samplers_bo = bo;
    }
    return VK_SUCCESS;
 }

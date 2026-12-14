@@ -111,6 +111,21 @@ hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
+                                     struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+bool
+hk_robust_idx_batch_enabled(void)
+{
+   return true;
+}
+
+void
 hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
@@ -151,6 +166,10 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    (void)cmd;
    abort();
 }
+
+/* The depth value tracking counts here; nothing reads the counters. */
+uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+bool hk_zclear_stats_enabled;
 
 /* No robust-index repairs are queued here. */
 void

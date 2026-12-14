@@ -16,6 +16,12 @@
  *      a barrier on its layer.  Different subresources are distinct memory
  *      locations, so no dependency is needed between the queues.
  *
+ *   layer-shared-secondary (strict)
+ *      The same disjoint layers and ordering, but both primaries execute
+ *      the same simultaneous-use secondary for each left half.  The
+ *      secondary inherits the attachment and only reads shared state.
+ *      Inline draws keep the right halves distinct between layers.
+ *
  *   feedback-loop-outside-area (strict)
  *      One queue uploads a per-iteration pattern.  A graphics queue waits
  *      for it and renders into the left half of every 32x32 cell in the
@@ -24,6 +30,11 @@
  *      barrier orders each render pass instance after the previous one.
  *      The result must hold the inverted right half on the left and the
  *      untouched upload on the right.
+ *
+ *   same-image-ordered-halves (strict)
+ *      Both queues render to one subresource.  Queue 1 waits on queue 0's
+ *      timeline signal before touching the right halves.  The dependency
+ *      covers both loads and stores, so the left halves must survive.
  *
  *   same-image-disjoint-tiles (compat)
  *      Two queues render texel-disjoint halves of every cell of one image
@@ -620,14 +631,14 @@ destroy_fill(struct ctx *c, struct fill *f)
    vkDestroyPipelineLayout(c->dev, f->layout, NULL);
 }
 
-/* Renders one solid rectangle as its own render pass instance. */
 static void
-fill_rect(VkCommandBuffer cmd, const struct fill *f, VkImageView view,
-          VkImageLayout layout, VkRect2D area, uint32_t colour)
+begin_rect(VkCommandBuffer cmd, VkImageView view, VkImageLayout layout,
+           VkRect2D area, VkRenderingFlags flags)
 {
    vkCmdBeginRendering(
       cmd, &(VkRenderingInfo){
               .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+              .flags = flags,
               .renderArea = area,
               .layerCount = 1,
               .colorAttachmentCount = 1,
@@ -640,12 +651,26 @@ fill_rect(VkCommandBuffer cmd, const struct fill *f, VkImageView view,
                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                  },
            });
+}
+
+static void
+draw_rect(VkCommandBuffer cmd, const struct fill *f, VkRect2D area,
+          uint32_t colour)
+{
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, f->pipeline);
    vkCmdSetViewport(cmd, 0, 1, &(VkViewport){0, 0, W, H, 0, 1});
    vkCmdSetScissor(cmd, 0, 1, &area);
    vkCmdPushConstants(cmd, f->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4,
                       &colour);
    vkCmdDraw(cmd, 3, 1, 0, 0);
+}
+
+static void
+fill_rect(VkCommandBuffer cmd, const struct fill *f, VkImageView view,
+          VkImageLayout layout, VkRect2D area, uint32_t colour)
+{
+   begin_rect(cmd, view, layout, area, 0);
+   draw_rect(cmd, f, area, colour);
    vkCmdEndRendering(cmd);
 }
 
@@ -661,11 +686,29 @@ check_pixels(struct ctx *c, unsigned iteration, unsigned layer,
              uint32_t (*expected)(void *, unsigned, unsigned), void *data)
 {
    unsigned bad = 0;
+   unsigned min_x = W, min_y = H, max_x = 0, max_y = 0;
+   uint32_t first = 0;
+   bool same_value = true;
    for (unsigned y = 0; y < H; ++y) {
       for (unsigned x = 0; x < W; ++x) {
          const uint32_t want = expected(data, x, y);
          const uint32_t got = pixels[y * W + x];
-         if (got != want && bad++ < 8) {
+         if (got == want)
+            continue;
+
+         if (!bad)
+            first = got;
+         same_value &= got == first;
+         if (x < min_x)
+            min_x = x;
+         if (x > max_x)
+            max_x = x;
+         if (y < min_y)
+            min_y = y;
+         if (y > max_y)
+            max_y = y;
+
+         if (bad++ < 8) {
             fprintf(stderr,
                     "%s: iteration %u layer %u (%u, %u): %08x, expected "
                     "%08x\n",
@@ -676,6 +719,11 @@ check_pixels(struct ctx *c, unsigned iteration, unsigned layer,
    if (bad) {
       fprintf(stderr, "%s: iteration %u layer %u: %u of %u pixels wrong\n",
               c->name, iteration, layer, bad, W * H);
+      fprintf(stderr,
+              "%s: iteration %u layer %u: mismatch bounds (%u, %u) to "
+              "(%u, %u) inclusive, %s readback values\n",
+              c->name, iteration, layer, min_x, min_y, max_x, max_y,
+              same_value ? "identical" : "mixed");
    }
    return bad;
 }
@@ -703,8 +751,47 @@ layer_colours(unsigned layer, unsigned variant)
    return variant ? (struct halves){b, a} : (struct halves){a, b};
 }
 
+/* No image or view is baked into the secondary. Both primaries supply
+ * their own attachment with the same format and sample count.
+ */
+static VkCommandBuffer
+record_shared_draw(struct ctx *c, const struct fill *fill, VkFormat format,
+                   VkRect2D area, uint32_t colour)
+{
+   VkCommandBuffer cmd;
+   CHECK(vkAllocateCommandBuffers(
+      c->dev,
+      &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = c->pool[0],
+         .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+         .commandBufferCount = 1,
+      },
+      &cmd));
+   const VkCommandBufferInheritanceRenderingInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &format,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkCommandBufferInheritanceInfo inheritance = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &rendering,
+   };
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
+               VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      .pInheritanceInfo = &inheritance,
+   };
+   CHECK(vkBeginCommandBuffer(cmd, &begin));
+   draw_rect(cmd, fill, area, colour);
+   CHECK(vkEndCommandBuffer(cmd));
+   return cmd;
+}
+
 static int
-run_layer_disjoint_queues(struct ctx *c)
+run_disjoint_layers(struct ctx *c, bool shared)
 {
    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
    struct image img = create_image(c, format, LAYERS,
@@ -715,6 +802,22 @@ run_layer_disjoint_queues(struct ctx *c)
       host_buffer(c, (VkDeviceSize)LAYERS * W * H * sizeof(uint32_t),
                   VK_BUFFER_USAGE_TRANSFER_DST_BIT);
    struct fill fill = create_fill(c, format, 0);
+
+   /* Each recorded variant needs one immutable draw per left scissor.
+    * Both queues belong to the same family and can use pool 0's buffers.
+    */
+   VkCommandBuffer left[2][H / CELL][W / CELL];
+   if (shared) {
+      for (unsigned v = 0; v < 2; ++v) {
+         const uint32_t colour = layer_colours(0, v).left;
+         for (unsigned y = 0; y < H; y += CELL) {
+            for (unsigned x = 0; x < W; x += CELL) {
+               left[v][y / CELL][x / CELL] = record_shared_draw(
+                  c, &fill, format, half_cell(x, y, 0), colour);
+            }
+         }
+      }
+   }
 
    /* Queue q renders layer q, both halves of every cell, as separate render
     * pass instances with disjoint render areas, each ordered after the last.
@@ -730,9 +833,17 @@ run_layer_disjoint_queues(struct ctx *c)
                for (unsigned half = 0; half < 2; ++half) {
                   if (x || y || half)
                      between_passes(cmd, img.image, q, attachment, 0, 0);
-                  fill_rect(cmd, &fill, img.view[q], attachment,
-                            half_cell(x, y, half),
-                            half ? colours.right : colours.left);
+                  VkRect2D area = half_cell(x, y, half);
+                  if (shared && !half) {
+                     const VkRenderingFlags flags =
+                        VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+                     begin_rect(cmd, img.view[q], attachment, area, flags);
+                     vkCmdExecuteCommands(cmd, 1, &left[v][y / CELL][x / CELL]);
+                     vkCmdEndRendering(cmd);
+                  } else {
+                     fill_rect(cmd, &fill, img.view[q], attachment, area,
+                               half ? colours.right : colours.left);
+                  }
                }
             }
          }
@@ -815,6 +926,8 @@ run_layer_disjoint_queues(struct ctx *c)
          continue;
       for (unsigned layer = 0; layer < LAYERS; ++layer) {
          struct halves colours = layer_colours(layer, v);
+         if (shared)
+            colours.left = layer_colours(0, v).left;
          failed += check_pixels(c, n, layer, out.map + layer * W * H,
                                 expected_halves, &colours);
       }
@@ -829,6 +942,18 @@ run_layer_disjoint_queues(struct ctx *c)
    destroy_host_buffer(c, &out);
    destroy_image(c, &img);
    return failed ? 1 : 0;
+}
+
+static int
+run_layer_disjoint_queues(struct ctx *c)
+{
+   return run_disjoint_layers(c, false);
+}
+
+static int
+run_layer_shared_secondary(struct ctx *c)
+{
+   return run_disjoint_layers(c, true);
 }
 
 static uint32_t
@@ -1101,7 +1226,7 @@ run_feedback_loop_outside_area(struct ctx *c)
 }
 
 static int
-run_same_image_disjoint_tiles(struct ctx *c)
+run_same_image_halves(struct ctx *c, bool ordered)
 {
    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
    const VkImageLayout feedback =
@@ -1117,8 +1242,8 @@ run_same_image_disjoint_tiles(struct ctx *c)
    struct fill fill = create_fill(
       c, format, VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
 
-   /* Queue q renders half q of every cell of the one image, ordering its
-    * own render pass instances; nothing orders the two queues.
+   /* Queue q renders half q of every cell.  Both cases use the same
+    * barriers between render passes on each queue.
     */
    VkCommandBuffer work[2][2];
    for (unsigned q = 0; q < 2; ++q) {
@@ -1192,6 +1317,13 @@ run_same_image_disjoint_tiles(struct ctx *c)
             .signal_value = n,
          };
       }
+      if (ordered) {
+         /* Queue 0 already waits for the clear.  Chain queue 1 after its
+          * stores, keeping the two submitting threads concurrent.
+          */
+         s[1].wait[0] = done[0];
+         s[1].wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      }
       submit_concurrently(s);
 
       CHECK(submit(&(struct submission){
@@ -1223,6 +1355,18 @@ run_same_image_disjoint_tiles(struct ctx *c)
    return failed ? 1 : 0;
 }
 
+static int
+run_same_image_ordered_halves(struct ctx *c)
+{
+   return run_same_image_halves(c, true);
+}
+
+static int
+run_same_image_disjoint_tiles(struct ctx *c)
+{
+   return run_same_image_halves(c, false);
+}
+
 enum queue_need {
    /* Two queues of one graphics family. */
    TWO_GRAPHICS_QUEUES,
@@ -1242,8 +1386,12 @@ struct test_case {
 static const struct test_case cases[] = {
    {"layer-disjoint-queues", "strict", TWO_GRAPHICS_QUEUES, false,
     run_layer_disjoint_queues, 200},
+   {"layer-shared-secondary", "strict", TWO_GRAPHICS_QUEUES, false,
+    run_layer_shared_secondary, 200},
    {"feedback-loop-outside-area", "strict", GRAPHICS_AND_COPY_QUEUE, true,
     run_feedback_loop_outside_area, 200},
+   {"same-image-ordered-halves", "strict", TWO_GRAPHICS_QUEUES, true,
+    run_same_image_ordered_halves, 200},
    {"same-image-disjoint-tiles", "compat", TWO_GRAPHICS_QUEUES, true,
     run_same_image_disjoint_tiles, 200},
 };

@@ -30,6 +30,15 @@ agx3c_key(void)
    return key;
 }
 
+static struct agx_shader_key
+g18g_key(void)
+{
+   struct agx_shader_key key = agx3c_key();
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   return key;
+}
+
 static nir_def *
 make_load_global(nir_builder *b, unsigned comps, unsigned bits, nir_def *addr,
                  unsigned align_mul, gl_access_qualifier access)
@@ -1248,6 +1257,175 @@ TEST(GuardChains, FloatThreshFaddBiasUnwrapSkippedUnderFtz)
     * !(fadd(x, bias) < 0.0) is true while !(x < -bias) is false; the outer
     * guard must keep the fadd results rather than unwrapping them. */
    EXPECT_EQ(count_alu_op_in_block(entry, nir_op_fadd), 3u);
+   ralloc_free(b.shader);
+}
+
+TEST(GuardUniformBlend, MovesOnlyPrivateArithmetic)
+{
+   enum scenario { NORMAL, DIVERGENT, EARLY_USE, CHEAP_ARM, SHARED };
+   for (auto mode : {NORMAL, DIVERGENT, EARLY_USE, CHEAP_ARM, SHARED}) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "uniform blend");
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *data = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *cond = nir_ine_imm(&b, mode == DIVERGENT ? data : u, 0);
+      nir_def *base = nir_fadd(&b, data, u);
+      nir_def *v[4];
+      for (unsigned j = 0; j < 4; ++j) {
+         nir_def *a = base, *d = base;
+         for (unsigned i = 0; i < 4; ++i) {
+            a = nir_ffma(&b, a, u, data);
+            if (mode != CHEAP_ARM)
+               d = nir_fmul(&b, d, u);
+         }
+         v[j] = nir_bcsel(&b, cond, a, d);
+         if (mode == EARLY_USE && j == 0)
+            nir_fmul(&b, v[j], u);
+         if (mode == SHARED && j == 0)
+            nir_fadd(&b, d, u);
+      }
+      nir_def *rgba = nir_vec4(&b, v[0], v[1], v[2], v[3]);
+      make_store_global(&b, rgba, nir_load_preamble(&b, 1, 64, .base = 4), 4);
+      EXPECT_EQ(agx_nir_guard_uniform_blend(b.shader), mode == NORMAL);
+      nir_validate_shader(b.shader, "uniform blend");
+      nir_block *entry = nir_start_block(b.impl);
+      if (mode == NORMAL) {
+         nir_if *branch = nir_block_get_following_if(entry);
+         ASSERT_NE(branch, nullptr);
+         EXPECT_EQ(branch->condition.ssa, cond);
+         EXPECT_EQ(nir_def_instr(base)->block, entry);
+         nir_block *left = nir_if_first_then_block(branch);
+         nir_block *right = nir_if_first_else_block(branch);
+         EXPECT_EQ(count_alu_op_in_block(left, nir_op_ffma), 16u);
+         EXPECT_EQ(count_alu_op_in_block(right, nir_op_fmul), 16u);
+         nir_foreach_instr(instr, left)
+            EXPECT_EQ(nir_instr_as_alu(instr)->fp_math_ctrl, nir_fp_exact);
+         for (unsigned j = 0; j < 4; j++) {
+            nir_def *val = nir_def_as_alu(rgba)->src[j].src.ssa;
+            EXPECT_EQ(nir_def_instr(val)->type, nir_instr_type_phi);
+         }
+      } else {
+         EXPECT_EQ(count_alu_op_in_block(entry, nir_op_bcsel), 4u);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardUniformBlend, NestedSharedChannels)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "nested channels");
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *v = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *outer = nir_ine_imm(&b, u, 0);
+   nir_def *inner = nir_ine_imm(&b, v, 0);
+
+   /* Independent use of the inner predicate outside the effect. */
+   nir_def *base = nir_bcsel(&b, inner, x, u);
+   base = nir_fadd(&b, base, x);
+   nir_def *weight[3], *result[6];
+   for (unsigned j = 0; j < 3; ++j) {
+      nir_def *a = x, *d = x;
+      for (unsigned i = 0; i < 6; ++i) {
+         a = nir_ffma(&b, a, u, x);
+         d = nir_fmul(&b, d, v);
+      }
+      weight[j] = nir_bcsel(&b, inner, a, d);
+   }
+   for (unsigned j = 0; j < 3; ++j)
+      weight[j] = nir_ffloor(&b, weight[j]);
+   for (unsigned j = 0; j < 6; ++j) {
+      nir_def *channel = nir_fmul(&b, base, weight[j % 3]);
+      result[j] = nir_bcsel(&b, outer, x, channel);
+   }
+   for (unsigned j = 0; j < 6; ++j)
+      base = nir_fadd(&b, base, result[j]);
+   make_store_global(&b, base, nir_load_preamble(&b, 1, 64, .base = 4), 4);
+
+   ASSERT_TRUE(agx_nir_guard_uniform_blend(b.shader));
+   nir_validate_shader(b.shader, "outer branch");
+   ASSERT_TRUE(agx_nir_guard_uniform_blend(b.shader));
+   nir_validate_shader(b.shader, "inner branch");
+   EXPECT_FALSE(agx_nir_guard_uniform_blend(b.shader));
+   nir_block *entry = nir_start_block(b.impl);
+   EXPECT_EQ(count_alu_op_in_block(entry, nir_op_bcsel), 1u);
+   nir_if *a = nir_block_get_following_if(entry);
+   ASSERT_NE(a, nullptr);
+   EXPECT_EQ(a->condition.ssa, outer);
+   nir_if *d = nir_block_get_following_if(nir_if_first_else_block(a));
+   ASSERT_NE(d, nullptr);
+   EXPECT_EQ(d->condition.ssa, inner);
+   EXPECT_EQ(count_alu_op_in_block(nir_if_first_then_block(d), nir_op_ffma), 18u);
+   EXPECT_EQ(count_alu_op_in_block(nir_if_first_else_block(d), nir_op_fmul), 18u);
+   EXPECT_EQ(count_alu_op_in_block(nir_if_last_else_block(a), nir_op_ffloor), 3u);
+   ralloc_free(b.shader);
+}
+
+TEST(GuardUniformBlend, PrivateTransferFunction)
+{
+   for (bool shared : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "transfer function");
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *cond = nir_ine_imm(&b, u, 0);
+      nir_def *frag = nir_load_frag_coord(&b);
+      nir_def *rgb[3];
+      for (unsigned j = 0; j < 3; ++j) {
+         nir_def *x = nir_channel(&b, frag, j);
+         nir_def *log = nir_flog2(&b, x);
+         nir_def *y = nir_fexp2(&b, nir_fmul(&b, log, u));
+         rgb[j] = nir_bcsel(&b, cond, y, shared ? log : x);
+      }
+      make_store_global(&b, nir_vec3(&b, rgb[0], rgb[1], rgb[2]),
+                        nir_load_preamble(&b, 1, 64, .base = 4), 4);
+      EXPECT_EQ(agx_nir_guard_uniform_blend(b.shader), !shared);
+      nir_validate_shader(b.shader, "transfer function");
+      if (!shared) {
+         nir_if *branch = nir_block_get_following_if(nir_start_block(b.impl));
+         ASSERT_NE(branch, nullptr);
+         nir_block *then_block = nir_if_first_then_block(branch);
+         EXPECT_EQ(count_alu_op_in_block(then_block, nir_op_flog2), 3u);
+         EXPECT_EQ(count_alu_op_in_block(then_block, nir_op_fexp2), 3u);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardUniformBlend, G18GCompilesGuardedFragment)
+{
+   /* Verify G18G (emit_agx3d=true) runs agx_nir_guard_uniform_blend on
+    * fragment shaders during full compilation, introducing structured control
+    * flow around the private transfer-function arm. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g uniform blend");
+   b.shader->info.internal = false;
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, u, 0);
+   nir_def *frag = nir_load_frag_coord(&b);
+   nir_def *rgb[3];
+   for (unsigned j = 0; j < 3; ++j) {
+      nir_def *x = nir_channel(&b, frag, j);
+      nir_def *log = nir_flog2(&b, x);
+      nir_def *y = nir_fexp2(&b, nir_fmul(&b, log, u));
+      rgb[j] = nir_bcsel(&b, cond, y, x);
+   }
+   make_store_global(&b, nir_vec3(&b, rgb[0], rgb[1], rgb[2]),
+                     nir_load_preamble(&b, 1, 64, .base = 4), 4);
+   agx_preprocess_nir_m5(b.shader);
+
+   struct agx_shader_key key = g18g_key();
+   key.no_preamble = true;
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_NE(nir_block_get_following_if(nir_start_block(b.impl)), nullptr);
+   free(part.binary);
    ralloc_free(b.shader);
 }
 

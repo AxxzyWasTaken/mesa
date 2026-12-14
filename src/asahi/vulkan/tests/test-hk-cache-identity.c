@@ -3,6 +3,7 @@
  */
 #undef NDEBUG
 #include "hk_physical_device.h"
+#include "asahi/lib/agx_device_aurora.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,12 +115,30 @@ main(void)
    unsetenv("BRL_PERFTEST");
    unsetenv("BRL_FRAME_ANATOMY");
    unsetenv("BRL_FRAME_ANATOMY_DUMP");
+   unsetenv("BRL_PRELINK");
+   unsetenv("BRL_PRELINK_EXTRA");
    const uint64_t env_base = hk_codegen_env_hash();
 
    setenv("AURORA_MESA_DEBUG", "nocompress", 1);
    CHECK(hk_codegen_env_hash() != env_base);
    unsetenv("AURORA_MESA_DEBUG");
    CHECK(hk_codegen_env_hash() == env_base);
+
+   /* Replay and draw must agree on the cache identity. Only the exact
+    * prelink option is runtime-only, including in combination with a
+    * code-generating option.
+    */
+   setenv("BRL_PRELINK", "fragment,unusedr8", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   setenv("BRL_PRELINK_EXTRA", "1", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("BRL_PRELINK_EXTRA");
+   setenv("BRL_PERFTEST", "noborder", 1);
+   const uint64_t with_prelink = hk_codegen_env_hash();
+   CHECK(with_prelink != env_base);
+   unsetenv("BRL_PRELINK");
+   CHECK(hk_codegen_env_hash() == with_prelink);
+   unsetenv("BRL_PERFTEST");
 
    setenv("BRL_PERFTEST", "noborder", 1);
    CHECK(hk_codegen_env_hash() != env_base);
@@ -134,6 +153,29 @@ main(void)
    CHECK(hk_codegen_env_hash() != env_base);
    unsetenv("BRL_FRAME_ANATOMY_DUMP");
    CHECK(hk_codegen_env_hash() == env_base);
+
+   /* M5 (G17C) cache identity tracks compute resources and drm/aurora
+    * COMPUTE_RAY_QUERY (hk_m5_rt_supported) without perturbing the opaque
+    * image layout UUID. */
+   struct agx_device m5 = {.chip = AGX_CHIP_G17C};
+   m5.params.gpu_generation = 17;
+   m5.params.gpu_variant = 'C';
+   m5.params.features = DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
+   const struct id m5_rt_id = identity(&m5);
+   struct agx_device m5_no_rt = m5;
+   m5_no_rt.params.features = 0;
+   CHECK(both_differ(m5_rt_id, identity(&m5_no_rt)));
+   CHECK(layout_same(&m5, &m5_no_rt));
+
+   struct agx_aurora_v2_state aurora_rt = {
+      .info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY,
+   };
+   struct agx_aurora_v2_state aurora_no_rt = {0};
+   struct agx_device m5_aurora_on = m5, m5_aurora_off = m5;
+   m5_aurora_on.aurora_v2 = &aurora_rt;
+   m5_aurora_off.aurora_v2 = &aurora_no_rt;
+   CHECK(both_differ(identity(&m5_aurora_on), identity(&m5_aurora_off)));
+   CHECK(layout_same(&m5_aurora_on, &m5_aurora_off));
 
    printf("hk_cache_identity: OK\n");
    return 0;

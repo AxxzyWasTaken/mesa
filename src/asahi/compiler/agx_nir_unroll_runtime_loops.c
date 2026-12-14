@@ -2943,7 +2943,7 @@ cf_node_has_jump(nir_cf_node *node)
  * the preheader (capped at 16 dwords); unconditional body loads after a single
  * top exit hoist into a non-speculative `if (!init_exit)` guard before it. */
 bool
-agx_nir_hoist_readonly_loop_loads(nir_shader *shader)
+agx_nir_hoist_readonly_loop_loads_ex(nir_shader *shader, bool checked_offsets)
 {
    bool any = false;
 
@@ -2984,7 +2984,9 @@ agx_nir_hoist_readonly_loop_loads(nir_shader *shader)
                        intr->intrinsic != nir_intrinsic_load_global_constant) ||
                       (nir_intrinsic_access(intr) &
                        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
-                        ACCESS_BUFFER_BINDING_AGX)))
+                        ACCESS_BUFFER_BINDING_AGX)) ||
+                      (checked_offsets &&
+                       !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)))
                      continue;
                   if (!is_loop_invariant_pure(intr->src[0].ssa, loop, 10))
                      continue;
@@ -3074,7 +3076,9 @@ agx_nir_hoist_readonly_loop_loads(nir_shader *shader)
                     intr->intrinsic != nir_intrinsic_load_global_constant) ||
                    (nir_intrinsic_access(intr) &
                     (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
-                     ACCESS_BUFFER_BINDING_AGX)))
+                     ACCESS_BUFFER_BINDING_AGX)) ||
+                   (checked_offsets &&
+                    !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)))
                   continue;
                if (!is_loop_invariant_pure(intr->src[0].ssa, loop, 10))
                   continue;
@@ -3215,6 +3219,12 @@ agx_nir_hoist_readonly_loop_loads(nir_shader *shader)
    }
 
    return any;
+}
+
+bool
+agx_nir_hoist_readonly_loop_loads(nir_shader *shader)
+{
+   return agx_nir_hoist_readonly_loop_loads_ex(shader, false);
 }
 
 static unsigned

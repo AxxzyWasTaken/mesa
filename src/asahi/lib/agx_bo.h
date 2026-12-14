@@ -51,9 +51,14 @@ enum agx_bo_flags {
     * BO is never cached. Implies AGX_BO_NO_CACHE. */
    AGX_BO_HOST_PTR = 1 << 8,
 
+   /* Caller accounts this BO externally (e.g., VkDeviceMemory); exclude it
+    * from dev->live_bo_size_counter. Stripped before BO-cache lookup and
+    * allocation so cache reuse between counted and uncounted BOs stays intact. */
+   AGX_BO_UNCOUNTED = 1 << 9,
+
    /* Private USC shader heap. Keep recycled code chunks separate from
     * transient command allocations that also carry EXEC. */
-   AGX_BO_SHADER_HEAP = 1 << 9,
+   AGX_BO_SHADER_HEAP = 1 << 10,
 };
 
 enum agx_va_flags {
@@ -82,6 +87,15 @@ struct agx_va {
    enum agx_va_flags flags;
    uint64_t addr;
    uint64_t size_B;
+
+   /* True once the trailing dev->guard_size bytes have dev->zero_bo mapped
+    * read-only so branchless bounded vector loads on !soft_fault targets can
+    * safely overread up to 16 bytes past the end of a BO/buffer without
+    * faulting. Closing a BO's GEM handle does not unbind dev->zero_bo, so
+    * agx_va_free() must unbind these ranges before returning the VA to the
+    * VMA heap. */
+   bool guard_bound;
+   bool ro_guard_bound;
 };
 
 struct agx_ptr {
@@ -119,6 +133,9 @@ struct agx_bo {
 
    /* True once mmap_offset holds the kernel's immutable GEM mmap offset. */
    bool has_mmap_offset;
+
+   /* True while this BO's size is accounted in dev->live_bo_size_counter. */
+   bool live_counted;
 
    /* Creation attributes */
    enum agx_bo_flags flags;
