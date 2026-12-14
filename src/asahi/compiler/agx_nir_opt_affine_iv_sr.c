@@ -297,34 +297,48 @@ materialize_scalar_in_preheader(nir_builder *b, nir_scalar s, nir_loop *loop,
    return nir_channel(b, d, s.comp);
 }
 
-/* Whether a 32-bit float scalar is statically proven finite and strictly
- * positive within a safe reciprocal range [1e-18, 1e18]. */
+/* Positive FP32 multiplication is monotone. Bound each intermediate in
+ * evaluation order, including products composed from separate tap factors.
+ */
+struct scale_range {
+   float lo, hi;
+};
+
 static bool
-scalar_is_proven_positive_f32(nir_scalar s, unsigned depth)
+scale_product(struct scale_range a, struct scale_range b, struct scale_range *out)
 {
-   if (depth == 0 || !s.def || s.def->bit_size != 32)
+   *out = (struct scale_range){a.lo * b.lo, a.hi * b.hi};
+   return out->lo >= 1e-18f && out->hi <= 1e18f;
+}
+
+static bool
+positive_scale_range(nir_scalar s, unsigned depth, struct scale_range *out)
+{
+   if (!depth || !s.def || s.def->bit_size != 32)
       return false;
    s = nir_scalar_chase_movs(s);
    if (nir_scalar_is_const(s)) {
       float v = nir_scalar_as_float(s);
-      return isfinite(v) && v >= 1e-18f && v <= 1e18f;
+      *out = (struct scale_range){v, v};
+      return v >= 1e-18f && v <= 1e18f;
    }
    if (!nir_scalar_is_alu(s))
       return false;
-   nir_alu_instr *alu = nir_def_as_alu(s.def);
-   if (alu->op == nir_op_bcsel) {
-      nir_scalar t = nir_scalar_chase_alu_src(s, 1);
-      nir_scalar f = nir_scalar_chase_alu_src(s, 2);
-      return scalar_is_proven_positive_f32(t, depth - 1) &&
-             scalar_is_proven_positive_f32(f, depth - 1);
-   }
-   if (alu->op == nir_op_fmul) {
-      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
-      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      return scalar_is_proven_positive_f32(a, depth - 1) &&
-             scalar_is_proven_positive_f32(b, depth - 1);
-   }
-   return false;
+
+   nir_op op = nir_def_as_alu(s.def)->op;
+   if (op != nir_op_bcsel && op != nir_op_fmul)
+      return false;
+
+   unsigned first = op == nir_op_bcsel ? 1 : 0;
+   struct scale_range a, b;
+   if (!positive_scale_range(nir_scalar_chase_alu_src(s, first), depth - 1, &a) ||
+       !positive_scale_range(nir_scalar_chase_alu_src(s, first + 1), depth - 1, &b))
+      return false;
+   if (op == nir_op_fmul)
+      return scale_product(a, b, out);
+
+   *out = (struct scale_range){MIN2(a.lo, b.lo), MAX2(a.hi, b.hi)};
+   return true;
 }
 
 static bool
@@ -480,6 +494,43 @@ derived_iv_fits_occupancy(unsigned loop_peak, unsigned derived_added_halves)
    return post_demand <= occ_max;
 }
 
+/* Follow a false comparison through the common combined exit predicates.
+ * Only a break from this loop on every path to the latch prevents a wrapped
+ * remainder from becoming live on a later iteration.
+ */
+static bool
+countdown_exits(nir_def *def, bool value, nir_loop *loop, nir_block *latch,
+                unsigned depth)
+{
+   if (!depth)
+      return false;
+
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use)) {
+         nir_if *nif = nir_src_use_if(use);
+         if (nif->cf_node.parent != &loop->cf_node)
+            continue;
+         nir_block *exit = value ? nir_if_first_then_block(nif)
+                                 : nir_if_first_else_block(nif);
+         nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+         if (nir_block_dominates(before, latch) && nir_block_ends_in_break(exit))
+            return true;
+         continue;
+      }
+
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components == 1 &&
+          (alu->op == nir_op_inot || alu->op == (value ? nir_op_ior : nir_op_iand)) &&
+          countdown_exits(&alu->def, value ^ (alu->op == nir_op_inot), loop,
+                          latch, depth - 1))
+         return true;
+   }
+   return false;
+}
+
 /* Convert simple ascending power-of-two step loop counters:
  *   i = phi(pre: 0u, latch: i_next)
  *   i_next = i + K              (K = 2^p <= 128)
@@ -584,11 +635,38 @@ try_countdown_loop_counter(nir_builder *b, nir_phi_instr *phi, nir_loop *loop,
    if (nir_scalar_is_const(bound_s) && nir_scalar_as_uint(bound_s) <= 255u)
       return false;
 
+   if (!countdown_exits(&cmp_alu->def, false, loop, latch_pred, 8))
+      return false;
+
+   /* Above the last reachable multiple of K the ascending test never
+    * fails, even when a different exit eventually terminates the loop.
+    */
+   bool may_wrap = false;
+   if (step > 1 && !inc_alu->no_unsigned_wrap) {
+      struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+      uint32_t upper = nir_unsigned_upper_bound(b->shader, ranges, bound_s);
+      _mesa_hash_table_destroy(ranges, NULL);
+      may_wrap = upper > UINT32_MAX - (step - 1);
+   }
+
    struct hash_table *clone_map = _mesa_pointer_hash_table_create(NULL);
    b->cursor = nir_after_block_before_jump(pre);
    nir_def *bound_pre =
       materialize_scalar_in_preheader(b, bound_s, loop, clone_map);
    _mesa_hash_table_destroy(clone_map, NULL);
+
+   if (may_wrap) {
+      /* Compare against the first reachable stopping value, rounding a
+       * zero bound up to K (one iteration). Overflow rounds to zero, so
+       * map that case to 1. Subtracting K preserves the nonzero residue
+       * modulo K forever, exactly like the original always-true test.
+       * All extra work is loop invariant.
+       */
+      nir_def *one = nir_imm_int(b, 1);
+      nir_def *n = nir_umax(b, bound_pre, one);
+      nir_def *rounded = nir_iand_imm(b, nir_iadd_imm(b, n, step - 1), -step);
+      bound_pre = nir_umax(b, rounded, one);
+   }
 
    nir_phi_instr *rem_phi = nir_phi_instr_create(b->shader);
    nir_def_init(&rem_phi->instr, &rem_phi->def, 1, 32);
@@ -601,7 +679,8 @@ try_countdown_loop_counter(nir_builder *b, nir_phi_instr *phi, nir_loop *loop,
    nir_instr_insert(nir_before_block(header), &rem_phi->instr);
 
    b->cursor = nir_before_instr(&cmp_alu->instr);
-   nir_def *new_cmp = nir_ult(b, nir_imm_int(b, step), &rem_phi->def);
+   nir_def *new_cmp = may_wrap ? nir_ine_imm(b, &rem_phi->def, step)
+                               : nir_ult(b, nir_imm_int(b, step), &rem_phi->def);
    nir_def_rewrite_uses(&cmp_alu->def, new_cmp);
 
    nir_instr_remove(&cmp_alu->instr);
@@ -988,6 +1067,33 @@ match_iv_latch(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
    return true;
 }
 
+/* Inverting a rounded affine transform can lose bits. Only relaxed
+ * floating-point arithmetic can consume a reconstructed exit value.
+ */
+static bool
+can_use_recovered_iv(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return alu->fp_math_ctrl == nir_fp_fast_math &&
+          (alu->op == nir_op_fadd || alu->op == nir_op_fmul ||
+           alu->op == nir_op_ffma);
+}
+
+static bool
+can_use_recovered_exit(nir_instr *instr)
+{
+   /* Versioning inserts a join phi in front of the original consumers. */
+   if (instr->type != nir_instr_type_phi)
+      return can_use_recovered_iv(instr);
+   nir_foreach_use_including_if(use, &nir_instr_as_phi(instr)->def) {
+      if (nir_src_is_if(use) || !can_use_recovered_iv(nir_src_use_instr(use)))
+         return false;
+   }
+   return true;
+}
+
 static bool
 analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
                      nir_block *header, struct hash_table *inv_cache,
@@ -1012,6 +1118,8 @@ analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
          continue;
 
       if (!block_inside_loop(ui->block, loop)) {
+         if (!can_use_recovered_exit(ui))
+            c->has_unhandled_in_loop_use = true;
          c->has_post_loop_use = true;
          continue;
       }
@@ -1207,10 +1315,14 @@ analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
    c->scale_proven_pos = !c->is_z_bias && c->common_sig.n_scales > 0;
    bool all_scales_uniform = !c->is_z_bias && c->common_sig.n_scales > 0;
    if (!c->is_z_bias) {
+      struct scale_range product = {1, 1};
       for (unsigned i = 0; i < c->common_sig.n_scales; ++i) {
          if (scalar_is_nonpositive_or_nonfinite_const(c->common_sig.scales[i]))
             return false;
-         if (!scalar_is_proven_positive_f32(c->common_sig.scales[i], 8))
+         struct scale_range factor;
+         if (c->scale_proven_pos &&
+             (!positive_scale_range(c->common_sig.scales[i], 8, &factor) ||
+              !scale_product(product, factor, &product)))
             c->scale_proven_pos = false;
          if (!scalar_is_uniform_f32(c->common_sig.scales[i]))
             all_scales_uniform = false;
@@ -1663,7 +1775,9 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
 
       /* Recover original divergent step `dz = du * inv_scale` at `succ` when
        * `dz` is no longer needed inside `loop`, killing `dz` across the loop. */
-      if (can_recover_step_after_loop(c->dz.def, loop, pre, succ, version_if,
+      if ((c->is_z_bias || c->scale_proven_pos ||
+           (version_if && c->scale_uniform_guardable)) &&
+          can_recover_step_after_loop(c->dz.def, loop, pre, succ, version_if,
                                       after_if)) {
          if (!c->is_z_bias && !inv_scale_def) {
             b->cursor = nir_after_block_before_jump(pre);

@@ -173,6 +173,85 @@ TEST(AffineIvSr, FullReplacementPositiveConstScaleWithBoundsAndExitUse)
 
 /* Z-bias folding: bias - (z + k*dz) -> z_b + k*(-dz) with zero extra phis and
  * bias no longer referenced inside the loop. */
+TEST(AffineIvSr, UnsafeScaleProductCannotJustifyAnInverse)
+{
+   for (float factor : {1e-18f, 1e18f}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "scale_product");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *init = nir_imm_float(&b, 1.0f);
+      nir_def *step = nir_imm_float(&b, 0.125f);
+      nir_def *k = nir_imm_float(&b, factor);
+      nir_def *scale = nir_fmul(&b, nir_fmul(&b, k, k), k);
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, pre, init);
+      nir_def *iv = &phi->def;
+      nir_def *next = nir_fadd(&b, iv, step);
+      nir_def *a = nir_fmul(&b, iv, scale);
+      nir_def *bval = nir_fmul(&b, nir_fadd(&b, iv, step), scale);
+      nir_store_global(&b, nir_vec2(&b, a, bval), ptr, .align_mul = 8);
+      nir_push_if(&b, nir_flt(&b, a, init));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &phi->instr);
+      nir_pop_loop(&b, loop);
+      nir_store_global(&b, nir_fadd(&b, iv, step), ptr, .align_mul = 4);
+
+      agx_nir_opt_affine_iv_sr(b.shader);
+      nir_validate_shader(b.shader, "unsafe product after strength reduction");
+      nir_foreach_block(block, b.impl) {
+         if (block->cf_node.parent != &b.impl->cf_node)
+            continue;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu)
+               EXPECT_NE(nir_instr_as_alu(instr)->op, nir_op_frcp);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AffineIvSr, PreserveExactZBiasExit)
+{
+   for (bool in_break : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "exact_z_exit");
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *init = nir_imm_float(&b, 1.0f);
+      nir_def *step = nir_imm_float(&b, 2.0f);
+      nir_def *bias = nir_imm_float(&b, 33554432.0f);
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, pre, init);
+      nir_def *z = &phi->def;
+      nir_def *tap = nir_fadd(&b, bias, nir_fneg(&b, z));
+      nir_store_global(&b, tap, ptr, .align_mul = 4);
+      nir_intrinsic_instr *store = nullptr;
+      nir_push_if(&b, nir_flt(&b, nir_imm_float(&b, 0.0f), tap));
+      if (in_break)
+         store = nir_store_global(&b, z, ptr, .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_def *next = nir_fadd(&b, z, step);
+      nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &phi->instr);
+      nir_pop_loop(&b, loop);
+      if (!in_break)
+         store = nir_store_global(&b, z, ptr, .align_mul = 4);
+
+      agx_nir_opt_affine_iv_sr(b.shader);
+      nir_validate_shader(b.shader, "exact exit after strength reduction");
+      EXPECT_EQ(store->src[0].ssa, z);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(AffineIvSr, ZBiasFoldingStandaloneFourTaps)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -214,7 +293,7 @@ TEST(AffineIvSr, ZBiasFoldingStandaloneFourTaps)
    nir_pop_loop(&b, loop);
 
    /* Post-loop use of z recovers via bias - z_b. */
-   nir_store_global(&b, z, ptr, .align_mul = 4);
+   nir_store_global(&b, nir_fadd(&b, z, dz), ptr, .align_mul = 4);
 
    clean_nir(b.shader);
 
@@ -607,7 +686,7 @@ TEST(AffineIvSr, CountdownLoopCounterEliminatesUniformBound)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "countdown");
-   nir_def *u_max = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *u_max = nir_iand_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0xffff);
    nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 2);
 
    nir_def *zero = nir_imm_int(&b, 0);
@@ -673,8 +752,8 @@ TEST(AffineIvSr, CountdownLoopCounterEliminatesUniformBound)
    }
    ralloc_free(b.shader);
 
-   /* Negative cases: non-power-of-two step (3), non-zero init (4), inline bound (64). */
-   for (unsigned mode = 0; mode < 3; ++mode) {
+   /* Also cover an unbounded N with a direct break (mode 4). */
+   for (unsigned mode = 0; mode < 5; ++mode) {
       nir_builder nb = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "cd_reject");
       nir_def *n_max = mode == 2 ? nir_imm_int(&nb, 64)
@@ -692,7 +771,11 @@ TEST(AffineIvSr, CountdownLoopCounterEliminatesUniformBound)
 
       nir_store_global(&nb, nir_imm_int(&nb, 1), nptr, .align_mul = 4);
       nir_def *inext = nir_iadd_imm(&nb, &p->def, mode == 0 ? 3 : 4);
-      nir_push_if(&nb, nir_inot(&nb, nir_ult(&nb, inext, n_max)));
+      nir_def *limit = mode == 3 ? nir_imm_int(&nb, 257) : n_max;
+      nir_def *test = nir_ult(&nb, inext, limit);
+      if (mode == 3)
+         test = nir_ior(&nb, test, nir_ine_imm(&nb, n_max, 0));
+      nir_push_if(&nb, nir_inot(&nb, test));
       nir_jump(&nb, nir_jump_break);
       nir_pop_if(&nb, NULL);
 
@@ -701,7 +784,12 @@ TEST(AffineIvSr, CountdownLoopCounterEliminatesUniformBound)
       nir_pop_loop(&nb, nloop);
 
       clean_nir(nb.shader);
-      EXPECT_FALSE(agx_nir_opt_affine_iv_sr(nb.shader)) << "mode=" << mode;
+      EXPECT_EQ(agx_nir_opt_affine_iv_sr(nb.shader), mode == 4) << "mode=" << mode;
+      if (mode == 4) {
+         EXPECT_EQ(count_loop_alu(nloop, nir_op_ine), 1u);
+         EXPECT_EQ(count_loop_alu(nloop, nir_op_isub), 1u);
+         nir_validate_shader(nb.shader, "wrapping countdown");
+      }
       ralloc_free(nb.shader);
    }
 }
