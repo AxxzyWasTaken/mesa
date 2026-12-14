@@ -27,6 +27,7 @@
 #include "util/driconf.h"
 #include "util/hash_table.h"
 #include "util/u_inlines.h"
+#include "util/u_sampler.h"
 #include "util/xmlconfig.h"
 #include "agx_public.h"
 #include "agx_state.h"
@@ -69,7 +70,7 @@ build_ubo_ssbo_cs(void)
 }
 
 static nir_shader *
-build_ubo_fs(void)
+build_ubo_fs(bool fetch)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "g15_fs_preamble");
@@ -83,6 +84,25 @@ build_ubo_fs(void)
                               nir_imm_int(&b, 16), .align_mul = 16,
                               .range_base = 0, .range = 64);
    nir_def *color = nir_fadd(&b, nir_fmul(&b, u0, u1), u0);
+   /* Keep the same non-inline literal live in the main program with and
+    * without asynchronous staging. */
+   nir_def *pixel = nir_load_frag_coord(&b);
+   nir_def *value = nir_channel(&b, pixel, 0);
+   if (fetch) {
+      b.shader->info.num_textures = 1;
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      nir_def *xy = nir_channels(&b, pixel, 3);
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_f2i32(&b, xy));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      value = &tex->def;
+   }
+   color = nir_fadd(&b, color, nir_fmul_imm(&b, value, 0.1234567f));
    nir_store_output(&b, color, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
                     .io_semantics.location = FRAG_RESULT_DATA0);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
@@ -437,7 +457,7 @@ main(void)
    };
    struct pipe_shader_state fs_templ = {
       .type = PIPE_SHADER_IR_NIR,
-      .ir.nir = build_ubo_fs(),
+      .ir.nir = build_ubo_fs(false),
    };
    void *vs_cso = pctx->create_vs_state(pctx, &vs_templ);
    void *fs_cso = pctx->create_fs_state(pctx, &fs_templ);
@@ -490,6 +510,8 @@ main(void)
    struct agx_compiled_shader *fs = fentry->data;
    CHECK(fs && !fs->failed);
    CHECK(fs->b.info.has_preamble == expect_spill);
+   CHECK(fs->b.info.agx3_staging_known && !fs->b.info.agx3_staging_halfs);
+   CHECK(!fs->b.info.rodata.size_16);
    CHECK((fs->inline_blend_nir != NULL) == expect_spill);
 
    check_hal200_fs_ti_resources(dev, gfx_batch, vdm_start,
@@ -549,6 +571,39 @@ main(void)
    }
 
    pctx->bind_blend_state(pctx, blend_cso);
+
+   /* A fetch stages coordinates in the main shader. Only firmware that
+    * launches the UBO preamble can also take the promoted multiplier. */
+   struct pipe_resource tex_templ = rt_templ;
+   tex_templ.bind = PIPE_BIND_SAMPLER_VIEW;
+   struct pipe_resource *tex = screen->resource_create(screen, &tex_templ);
+   CHECK(tex);
+   struct pipe_sampler_view view_templ;
+   u_sampler_view_default_template(&view_templ, tex, tex->format);
+   struct pipe_sampler_view *view =
+      pctx->create_sampler_view(pctx, tex, &view_templ);
+   CHECK(view);
+   pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+   struct pipe_shader_state fetch_templ = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = build_ubo_fs(true),
+   };
+   void *fetch_cso = pctx->create_fs_state(pctx, &fetch_templ);
+   CHECK(fetch_cso);
+   pctx->bind_fs_state(pctx, fetch_cso);
+   const unsigned fetch_draws = gfx_batch->draws;
+   pctx->draw_vbo(pctx, &dinfo, 0, NULL, &dsc, 1);
+   CHECK(gfx_batch->draws == fetch_draws + 1);
+   CHECK(ctx->skipped_no_program == refused_before);
+   const struct agx_shader_info *info_fs = &ctx->fs->b.info;
+   CHECK(info_fs->has_preamble == expect_spill);
+   CHECK(info_fs->agx3_staging_known && info_fs->agx3_staging_halfs);
+   CHECK((info_fs->rodata.size_16 != 0) == expect_spill);
+   pctx->bind_fs_state(pctx, fs_cso);
+   pctx->delete_fs_state(pctx, fetch_cso);
+   pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+   pipe_sampler_view_reference(&view, NULL);
+   pipe_resource_reference(&tex, NULL);
 
    /* Verify an FS constant program importing > 48 uniform dwords into TPS
     * inputs is not dropped due to an under-sized Ioto program allocation. */

@@ -409,6 +409,30 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
    if (agx3b_avoids_half_float_uniform_in_loop(ctx, I, size, block_in_loop))
       return false;
 
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       ctx->stage == MESA_SHADER_FRAGMENT && uniform >= 256) {
+      /* Check the assigned slot as well as the probe. Only the register
+       * comparison can use fsel's wide second comparand (after swapping if
+       * needed). Leave tied min/max operands together. Texture heaps and
+       * state stores require low uniforms even when probing a candidate.
+       */
+      switch (I->op) {
+      case AGX_OPCODE_FCMPSEL:
+         if (s >= 2 || I->src[1 - s].type != AGX_INDEX_NORMAL ||
+             I->fcond == AGX_FCOND_LTN || I->fcond == AGX_FCOND_GTN)
+            return false;
+         break;
+      case AGX_OPCODE_TEXTURE_SAMPLE:
+      case AGX_OPCODE_TEXTURE_LOAD:
+      case AGX_OPCODE_IMAGE_LOAD:
+      case AGX_OPCODE_TEX_STATE_STORE:
+      case AGX_OPCODE_SAMPLER_STATE_STORE:
+         return false;
+      default:
+         break;
+      }
+   }
+
    if (agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s, uniform, size))
       return true;
 
@@ -714,10 +738,14 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
    /* Set of SSA indices that map to immediate values */
    BITSET_WORD *is_immediate = BITSET_RZALLOC(memctx, ctx->alloc);
 
+   /* AGX3B image writes can address a four-half-aligned PBE heap across
+    * the full file. Reserve its pointer and eight blend halves for a
+    * spilling epilog, independently of the low uniform DMA limit.
+    */
    const unsigned max_uniforms =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             ctx->stage == MESA_SHADER_FRAGMENT
-         ? AGX3_FRAGMENT_UNIFORM_END
+         ? AGX_NUM_UNIFORMS - 4 - 8
          : AGX_NUM_UNIFORMS;
 
    /* Probe uniform acceptance where the first promoted constant will land:

@@ -3053,6 +3053,16 @@ agx_g17p_fs_cprog_qualified(const struct agx_shader_info *info)
            info->agx3_preamble_tps_inputs);
 }
 
+/* A preamble can absorb every memory access. Only the final main program's
+ * staging footprint proves that direct literal ranges can accompany it.
+ */
+static bool
+agx_g17p_fs_rodata_qualified(const struct agx_shader_info *info)
+{
+   return agx_g17p_fs_cprog_qualified(info) && info->agx3_staging_known &&
+          info->agx3_staging_halfs != 0;
+}
+
 /* hk_g17p_compile_vs_cprog() + hk_agx3_g17p_vertex_program_info(): native
  * AGX3B vertex constant program launch contract (G15* with spill launch,
  * G16G, G17P). */
@@ -3254,9 +3264,8 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
        * program (the byte-exact fs-flat-colour compiler ratchet covers that
        * sequence). A promoted literal instead requires an Ioto direct-uniform
        * range before a fragment with no asynchronous staging; that unwitnessed
-       * combination retires without shading on hardware. Keep ordinary UBO
-       * uniforms and proven compute/vertex promotion, but materialize fragment
-       * literals through the native immediate path. */
+       * combination retires without shading on hardware. Only the staged
+       * AGX3B constant-program attempt below may promote fragment literals. */
       .promote_constants =
          !(agx_chip_native_or_m5(dev->chip) &&
            stage == MESA_SHADER_FRAGMENT),
@@ -3431,11 +3440,22 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
-   if (try_fs_cprog || try_vs_cprog || try_cs_cprog) {
+
+   /* Lowered texture operations need not appear in the resource counts.
+    * Qualify promoted fragments after packing and retry the original CProg
+    * if the main lacks staging or the promoted variant fails to compile.
+    */
+   const bool promote_fs =
+      try_fs_cprog && key.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const unsigned attempts =
+      promote_fs ? 2 : (try_fs_cprog || try_vs_cprog || try_cs_cprog);
+   for (unsigned i = 0; i < attempts && !cprog_done; ++i) {
       nir_shader *attempt = nir_shader_clone(NULL, nir);
       struct agx_shader_key ckey = key;
       ckey.no_preamble = false;
       ckey.g17p_native_uniforms = true;
+      if (promote_fs && i == 0)
+         ckey.promote_constants = true;
       if (try_vs_cprog || try_cs_cprog)
          ckey.agx3_native_cprog = true;
       if (try_vs_cprog) {
@@ -3465,6 +3485,9 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
          /* The same fragment variant may later link with a spilling epilog.
           * Fall back now if the heap pointer and blend constants won't fit. */
          if (try_fs_cprog && agx_chip_native_agx3(dev->chip)) {
+            if (compiled->b.info.rodata.size_16)
+               qualified &= agx_g17p_fs_rodata_qualified(&compiled->b.info);
+
             uint16_t base;
             qualified &= agx3_g17p_fragment_spill_base(
                dev->chip, agx_g17p_fragment_uniform_end(&compiled->b.info), &base);
@@ -6634,7 +6657,8 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
          m->preamble_scratch_size < m->agx3_preamble_inputs.storage_bytes)))
       return false;
    if (m->rodata.size_16 != a->rodata.size_16 ||
-       (m->rodata.size_16 && (m->rodata.base_uniform & 1)))
+       (m->rodata.size_16 && ((m->rodata.base_uniform & 1) ||
+                              !agx_g17p_fs_rodata_qualified(m))))
       return false;
 
    /* A program that spills where the main does not runs slower than the
