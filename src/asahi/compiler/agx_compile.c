@@ -26278,13 +26278,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    /* Trial-selected live-width load scheduling for M5 compute shaders with
     * pure, non-coherent load blocks: compare the final post-hoist, post-RA,
-    * post-pack schedule at 32 and 16 halves in flight, keeping a candidate
+    * post-pack schedule at 32, 24, and 16 halves in flight, keeping a candidate
     * strictly when occupancy improves (or spills drop) with zero new spills,
     * zero extra waits/drains, zero extra loads, and zero lost independent
     * load-stream overlaps. */
    if (m5_compute && !agx3b_main && !g18g_main && out->has_pure_load_block &&
        out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
-      static const unsigned width_budgets[] = {32u, 16u};
+      static const unsigned width_budgets[] = {32u, 24u, 16u};
       for (unsigned step = 0; step < 2; ++step) {
          const unsigned cur_gprs = out->nr_gprs;
          const unsigned cur_threads =

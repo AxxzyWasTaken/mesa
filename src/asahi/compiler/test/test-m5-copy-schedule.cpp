@@ -4551,7 +4551,7 @@ max_device_loads_in_flight_real(agx_context *ctx, agx_block *block,
  * preserves the live-width schedule. */
 TEST(M5CopySchedule, LiveWidthMixedWidthsAndFinalVecPostponement)
 {
-   for (unsigned budget : {16u, 32u}) {
+   for (unsigned budget : {16u, 24u, 32u}) {
       copy_shader s;
       copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
       agx_builder *b = s.b;
@@ -4811,7 +4811,7 @@ TEST(M5CopySchedule, LiveWidthOffset60Vs64ByteStreamBoundary)
  * budget=0 leaves the default scheduler untouched. */
 TEST(M5CopySchedule, LiveWidthUnrelatedStreamsOverlapAndOptInDefault)
 {
-   for (unsigned budget : {0u, 16u, 32u}) {
+   for (unsigned budget : {0u, 16u, 24u, 32u}) {
       copy_shader s;
       copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
       agx_builder *b = s.b;
