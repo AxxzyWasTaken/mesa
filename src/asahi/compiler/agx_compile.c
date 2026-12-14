@@ -17418,40 +17418,107 @@ agx3_registers_overlap(agx_index a, agx_index b)
           b.value < a.value + agx_index_size_16(a);
 }
 
+static bool
+agx3_fill_sched_wide_enabled(void)
+{
+   const char *env = getenv("AGX_FILL_SCHED_WIDE");
+   return !(env && strcmp(env, "0") == 0);
+}
+
+static bool
+agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J,
+                                  bool wide)
+{
+   switch (J->op) {
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+      break;
+   case AGX_OPCODE_HFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_MOV:
+   case AGX_OPCODE_MOV_IMM:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_CONVERT:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_ROUNDEVEN:
+      if (!wide)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   const struct agx_opcode_info info = agx_opcodes_info[J->op];
+   if (!info.can_eliminate || !info.can_reorder ||
+       info.schedule_class != AGX_SCHEDULE_CLASS_NONE)
+      return false;
+
+   /* Never cross r0l (half 0, exec-mask nesting counter), vector/memory ops,
+    * or AGX3 texture-coordinate staging ops. */
+   if (J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
+       J->dest[0].memory || J->dest[0].value == 0 ||
+       agx_channels(J->dest[0]) != 1 || J->agx3_tex_coord_stage ||
+       J->agx3_tex_coord_component || J->agx3_tex_coord_start)
+      return false;
+
+   if (agx3_registers_overlap(I->dest[0], J->dest[0]))
+      return false;
+
+   agx_foreach_src(J, s) {
+      if (J->src[s].memory)
+         return false;
+      if (J->src[s].type != AGX_INDEX_REGISTER &&
+          J->src[s].type != AGX_INDEX_UNIFORM &&
+          J->src[s].type != AGX_INDEX_IMMEDIATE &&
+          J->src[s].type != AGX_INDEX_NULL)
+         return false;
+      if (agx3_registers_overlap(I->dest[0], J->src[s]))
+         return false;
+   }
+
+   return true;
+}
+
 /* Spilling leaves each fill directly before its consumer. Give the
- * thread-private read some independent FP work to overlap, after register
- * assignment so the longer live range cannot itself cause another spill.
- * Preserve the order of every memory operation. Only cross scalar ALU,
- * checking even partial register overlaps before the last-use pass.
+ * thread-private read some independent scalar ALU work to overlap, after
+ * register assignment so the longer live range cannot itself cause another
+ * spill. Preserve the order of every memory, side-effect, and exec-mask
+ * operation, checking even partial half-register overlaps before the last-use
+ * pass.
  */
 void
 agx3_schedule_static_fills(agx_context *ctx)
 {
+   const bool wide = agx3_fill_sched_wide_enabled();
+   const unsigned max_window = wide ? 16 : 8;
+
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
          if (I->op != AGX_OPCODE_STACK_LOAD || I->nr_srcs != 1 ||
              I->src[0].type != AGX_INDEX_IMMEDIATE || I->nr_dests != 1 ||
              I->dest[0].type != AGX_INDEX_REGISTER || I->dest[0].memory ||
+             I->dest[0].value == 0 || agx_channels(I->dest[0]) != 1 ||
              I->mask != 1)
             continue;
 
          agx_instr *first = I;
-         for (unsigned i = 0; i < 8; ++i) {
+         for (unsigned i = 0; i < max_window; ++i) {
             if (first->link.prev == &block->instructions)
                break;
             agx_instr *J = list_entry(first->link.prev, agx_instr, link);
-            if ((J->op != AGX_OPCODE_FFMA && J->op != AGX_OPCODE_FADD &&
-                 J->op != AGX_OPCODE_FMUL) ||
-                J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
-                J->dest[0].memory || agx_channels(J->dest[0]) != 1 ||
-                J->agx3_tex_coord_stage || J->agx3_tex_coord_component ||
-                J->agx3_tex_coord_start ||
-                agx3_registers_overlap(I->dest[0], J->dest[0]))
-               break;
-            bool conflict = false;
-            agx_foreach_src(J, s)
-               conflict |= agx3_registers_overlap(I->dest[0], J->src[s]);
-            if (conflict)
+            if (!agx3_can_hoist_static_fill_across(I, J, wide))
                break;
             first = J;
          }
