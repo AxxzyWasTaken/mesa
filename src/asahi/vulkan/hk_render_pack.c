@@ -627,7 +627,11 @@ hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
       return false;
 
    const struct hk_cs *post = NULL;
-   return hk_render_pack_find_vdm(cmd, NULL, &post) == cs &&
+   const struct hk_cs *tail =
+      hk_robust_idx_unshatter_enabled()
+         ? hk_render_pack_find_tail_vdm(cmd, &post, NULL)
+         : hk_render_pack_find_vdm(cmd, NULL, &post);
+   return tail == cs &&
           cs->sync.heap_slot != 0 &&
           hk_render_pack_post_is_heap_reset(post) &&
           post->sync.heap_slot == cs->sync.heap_slot;
@@ -1211,7 +1215,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
 
    if (cmd->state.uses_events)
       return "events";
-   if (cmd->uses_heap)
+   const bool unshatter = hk_robust_idx_unshatter_enabled();
+   if (cmd->sync.heap_pass || (!unshatter && cmd->uses_heap))
       return "geometry heap";
    if (cmd->sync.pending_start_ts.handle || cmd->sync.has_unordered_start_ts)
       return "start stamp";
@@ -1230,6 +1235,10 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
        * it cannot be sliced off after the tail VDM (tail must be at the end). */
       if (!multi)
          return whole_why;
+      if (cmd->uses_heap && cs->sync.heap_slot == 0)
+         return "geometry heap";
+      if (cs->sync.heap_slot && !post)
+         return "missing heap reset";
       if (post) {
          const char *why = hk_render_pack_aux_cdm_refusal(post, true, false);
          if (why)
@@ -1268,6 +1277,34 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
       cs = hk_render_pack_find_head_vdm(cmd, &pre, &multi);
       if (!cs || !multi)
          return whole_why;
+      if (cmd->uses_heap && cs->sync.heap_slot == 0)
+         return "geometry heap";
+      if (cs->sync.heap_slot) {
+         /* A head-edge VDM on a ring heap slot leaves its post-graphics heap
+          * reset at the start of the suffix slice (ordered right after the
+          * packed render). Require that matching pure reset immediately after
+          * cs so the slot is never leaked or reset out of order. */
+         if (cs->node.next == &cmd->control_streams)
+            return "missing heap reset";
+         const struct hk_cs *next_cs =
+            list_entry(cs->node.next, const struct hk_cs, node);
+         if (!hk_render_pack_post_is_heap_reset(next_cs) ||
+             next_cs->sync.heap_slot != cs->sync.heap_slot)
+            return "missing heap reset";
+         const char *post_why =
+            hk_render_pack_aux_cdm_refusal(next_cs, true, false);
+         if (post_why)
+            return post_why;
+         if ((next_cs->sync.dep[HK_SYNC_VDM].cut &&
+              next_cs->sync.dep[HK_SYNC_VDM].cut != cs) ||
+             (next_cs->sync.dep_ta[HK_SYNC_VDM].cut &&
+              next_cs->sync.dep_ta[HK_SYNC_VDM].cut != cs) ||
+             (next_cs->sync.dep[HK_SYNC_CDM].cut &&
+              next_cs->sync.dep[HK_SYNC_CDM].cut != pre) ||
+             (next_cs->sync.dep_ta[HK_SYNC_CDM].cut &&
+              next_cs->sync.dep_ta[HK_SYNC_CDM].cut != pre))
+            return "post in-buffer dependency";
+      }
       if (pre) {
          const char *why = hk_render_pack_aux_cdm_refusal(pre, false, false);
          if (why)
