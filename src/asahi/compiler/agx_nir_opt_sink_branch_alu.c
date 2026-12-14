@@ -23,6 +23,25 @@ struct cone {
    unsigned count, extra_count, extra_halves, root_halves;
 };
 
+/* An empty else arm paired with a non-empty then arm can be elided by
+ * agx_opt_empty_else; sinking into it populates the else branch and adds
+ * extra control-flow and drain boundaries.
+ */
+static bool
+is_empty_else_arm(nir_block *b)
+{
+   if (!b || !b->cf_node.parent || b->cf_node.parent->type != nir_cf_node_if)
+      return false;
+   nir_if *nif = nir_cf_node_as_if(b->cf_node.parent);
+   if (b != nir_if_first_else_block(nif) ||
+       !exec_list_is_singular(&nif->else_list) ||
+       !exec_list_is_empty(&b->instr_list))
+      return false;
+   nir_block *then_blk = nir_if_first_then_block(nif);
+   return !exec_list_is_singular(&nif->then_list) ||
+          !exec_list_is_empty(&then_blk->instr_list);
+}
+
 /* A use in a nested loop needs the value at its outermost new preheader.
  * Never leave the defining loop either. This also handles sibling loops.
  */
@@ -59,7 +78,9 @@ destination(nir_block *from, nir_src *use)
          to = nir_loop_predecessor_block(nir_cf_node_as_loop(n));
    }
 
-   return to != from && nir_block_dominates(from, to) ? to : NULL;
+   if (to == from || !nir_block_dominates(from, to) || is_empty_else_arm(to))
+      return NULL;
+   return to;
 }
 
 static bool

@@ -25,8 +25,17 @@ agx_occupancy_for_register_count(unsigned halfregs)
       unsigned max = occupancies[i].max_registers;
       assert((i == 0 || max > occupancies[i - 1].max_registers) && "ascending");
 
-      if (halfregs <= max)
-         return occupancies[i];
+      if (halfregs <= max) {
+         /* Read both fields in this C translation unit rather than returning
+          * occupancies[i] by aggregate copy: under cross-language C/C++ LTO,
+          * GCC 16 SRA can graft a C++ FIELD_DECL onto the C CONSTRUCTOR array
+          * and cause dom2 ranger to fold .max_threads to 0.
+          */
+         return (struct agx_occupancy){
+            .max_registers = max,
+            .max_threads = occupancies[i].max_threads,
+         };
+      }
    }
 
    UNREACHABLE("Register count must be less than the maximum");

@@ -74,6 +74,11 @@ struct hk_device_memory {
     * binding has been counted in its BO's direct_bind_count. */
    bool sparse_direct_bind_counted;
 
+   /* Dedicated buffer handle from VkMemoryDedicatedAllocateInfo, if any.
+    * Per VUID-vkBindBufferMemory-memory-01508, no other buffer or image may
+    * be bound to this memory object. */
+   VkBuffer dedicated_buffer;
+
    /* Atomic flags tracking whether an image or buffer has ever been bound to
     * this memory object. has_buffer_binding covers all direct buffer bindings
     * (including TRANSFER_DST-only clear buffers) for sparse VA-alias tracking;
@@ -89,6 +94,17 @@ struct hk_device_memory {
     * when hk_device::host_qcopy_enabled is true. */
    bool has_gpu_readable_binding;
    bool has_qcopy_dst_binding;
+
+   /* Live non-disjoint optimal images and non-sparse buffers bound to this
+    * memory object, linked via hk_image::va_bind_link and
+    * hk_buffer::va_bind_link and guarded by hk_device::image_va_binds_lock.
+    * has_image_va_binds / has_buffer_va_binds are set atomically on first
+    * tracked bind so untracked memory objects skip the lock in hk_FreeMemory(). */
+   struct list_head image_va_binds;
+   struct list_head buffer_va_binds;
+   bool has_image_va_binds;
+   bool has_buffer_va_binds;
+   bool image_va_binds_all_aliased;
 
    struct hk_memory_shader_reach shader_reach;
 };

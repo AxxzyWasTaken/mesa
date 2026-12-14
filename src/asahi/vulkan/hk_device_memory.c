@@ -12,6 +12,7 @@
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
+#include "hk_sync.h"
 
 #include "asahi/lib/agx_bo.h"
 #include "util/simple_mtx.h"
@@ -440,6 +441,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkMemoryOpaqueCaptureAddressAllocateInfo *capture_info = NULL;
    const VkImportMemoryHostPointerInfoEXT *host_info = NULL;
    const VkMemoryPriorityAllocateInfoEXT *priority_info = NULL;
+   const VkMemoryDedicatedAllocateInfo *dedicated_info = NULL;
    bool wsi_alloc = false;
 
    if (unlikely(pAllocateInfo->pNext != NULL)) {
@@ -464,6 +466,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT:
             if (!priority_info)
                priority_info = ext;
+            break;
+         case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+            if (!dedicated_info)
+               dedicated_info = ext;
             break;
          case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
             wsi_alloc = true;
@@ -744,6 +750,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       close(fd_info->fd);
    }
 
+   list_inithead(&mem->image_va_binds);
+   list_inithead(&mem->buffer_va_binds);
+   if (dedicated_info)
+      mem->dedicated_buffer = dedicated_info->buffer;
+
    simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 
@@ -839,6 +850,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (mem->sparse_direct_bind_counted ||
        p_atomic_read(&dev->sparse_alias.bo_entries_live))
       hk_sparse_alias_memory_free(dev, mem);
+   hk_sync_note_memory_free(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 

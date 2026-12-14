@@ -10,6 +10,7 @@
 #include "util/macros.h"
 #include "util/u_debug.h"
 #include "agx_compiler.h"
+#include "agx_nir.h"
 #include "util/bitset.h"
 #include "util/set.h"
 #include "util/u_dynarray.h"
@@ -1380,13 +1381,27 @@ agx_nir_export_select_flags_as_halves(nir_shader *nir, bool branches)
  * program stays under its branch, as it was.
  */
 static nir_intrinsic_instr *
-speculative_descriptor(const nir_intrinsic_instr *load, unsigned *end)
+speculative_descriptor(const nir_intrinsic_instr *load, unsigned *start_out,
+                       unsigned *end_out)
 {
    if ((load->intrinsic != nir_intrinsic_load_agx &&
         load->intrinsic != nir_intrinsic_load_constant_agx) ||
        !(nir_intrinsic_access(load) & ACCESS_CAN_REORDER) ||
+       (nir_intrinsic_access(load) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) ||
        !nir_src_is_const(load->src[1]) || load->def.bit_size != 32 ||
        nir_intrinsic_format(load) != PIPE_FORMAT_R32_UINT)
+      return NULL;
+
+   const unsigned field = nir_intrinsic_base(load);
+   if (field & (AGX_NIR_MEMORY_PACKED_COUNT_MASK | AGX_NIR_MEMORY_UNPACK_W8_WORD))
+      return NULL;
+
+   const bool byte_idx = (field & AGX_NIR_MEMORY_INDEX_BYTES) != 0;
+   const unsigned shift =
+      field & ~(AGX_NIR_MEMORY_INDEX_BYTES | AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                AGX_NIR_MEMORY_UNPACK_W8_WORD | AGX_NIR_MEMORY_BYTE_OFFSET_MASK);
+   if (byte_idx ? shift != 0u : shift > 3u)
       return NULL;
 
    nir_alu_instr *pack = nir_def_as_alu_or_null(load->src[0].ssa);
@@ -1401,16 +1416,97 @@ speculative_descriptor(const nir_intrinsic_instr *load, unsigned *end)
        !(nir_intrinsic_access(desc) & ACCESS_BUFFER_DESCRIPTOR_AGX))
       return NULL;
 
-   uint64_t index = nir_src_as_uint(load->src[1]);
-   uint64_t bytes = (index * 4 << nir_intrinsic_base(load)) +
-                    load->def.num_components * 4;
-   *end = bytes;
-   return bytes <= AGX_ZERO_PAGE_SIZE ? desc : NULL;
+   int64_t index;
+   if (nir_intrinsic_sign_extend(load)) {
+      index = nir_src_as_int(load->src[1]);
+      if (index < -(1 << 20) || index > (1 << 20))
+         return NULL;
+   } else {
+      const uint64_t uindex = nir_src_as_uint(load->src[1]);
+      if (uindex > (1u << 20))
+         return NULL;
+      index = (int64_t)uindex;
+   }
+
+   const int64_t byte_off =
+      (int16_t)(field >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+   const unsigned scale = byte_idx ? 0u : (2u + shift);
+   const int64_t start_B = (index * (INT64_C(1) << scale)) + byte_off;
+   const uint64_t size_B = (uint64_t)load->def.num_components * 4u;
+   if (start_B < 0 || (uint64_t)start_B + size_B > AGX_ZERO_PAGE_SIZE)
+      return NULL;
+
+   *start_out = (unsigned)start_B;
+   *end_out = (unsigned)((uint64_t)start_B + size_B);
+   return desc;
+}
+
+static bool
+def_references_desc_bound(const nir_def *def, const nir_intrinsic_instr *desc,
+                          unsigned depth)
+{
+   if (depth > 3)
+      return false;
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+   for (unsigned i = 0; i < nsrcs; ++i) {
+      const nir_def *src = alu->src[i].src.ssa;
+      if (src == &desc->def && alu->src[i].swizzle[0] == 2)
+         return true;
+      if (def_references_desc_bound(src, desc, depth + 1))
+         return true;
+   }
+   return false;
+}
+
+static bool
+def_feeds_bounds_check(const nir_def *def, const nir_intrinsic_instr *desc,
+                       unsigned depth)
+{
+   if (depth > 4)
+      return false;
+
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type == nir_instr_type_phi) {
+         if (def_feeds_bounds_check(&nir_instr_as_phi(instr)->def, desc,
+                                    depth + 1))
+            return true;
+         continue;
+      }
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_bounds_agx || alu->op == nir_op_bounds_lt_agx)
+         return true;
+      if (alu->op == nir_op_bcsel &&
+          def_references_desc_bound(alu->src[0].src.ssa, desc, 0))
+         return true;
+      if (alu->op == nir_op_mov || alu->op == nir_op_vec2 ||
+          alu->op == nir_op_vec3 || alu->op == nir_op_vec4 ||
+          alu->op == nir_op_ushr || alu->op == nir_op_iand ||
+          alu->op == nir_op_u2u8 || alu->op == nir_op_u2u16 ||
+          alu->op == nir_op_i2i8 || alu->op == nir_op_i2i16 ||
+          alu->op == nir_op_unpack_32_2x16_split_x ||
+          alu->op == nir_op_unpack_32_2x16_split_y) {
+         if (def_feeds_bounds_check(&alu->def, desc, depth + 1))
+            return true;
+      }
+   }
+   return false;
 }
 
 struct speculative_load_state {
    unsigned free_halves;
    struct set *promoted;
+   bool soft_fault;
 };
 
 /* A load that moves takes its pointer with it, so one that then finds no slot
@@ -1422,9 +1518,10 @@ allow_speculative_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 {
    struct speculative_load_state *state = data;
    const unsigned halves = load->def.num_components * 2;
-   unsigned end;
+   unsigned start, end;
+   nir_intrinsic_instr *desc = speculative_descriptor(load, &start, &end);
    if (load->instr.block->cf_node.parent->type == nir_cf_node_function ||
-       !speculative_descriptor(load, &end) ||
+       !desc || (!state->soft_fault && def_feeds_bounds_check(&load->def, desc, 0)) ||
        (nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE) ||
        halves > state->free_halves)
       return false;
@@ -1437,7 +1534,7 @@ allow_speculative_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 }
 
 static bool
-has_speculative_load_candidate(const nir_shader *nir)
+has_speculative_load_candidate(const nir_shader *nir, bool soft_fault)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -1447,9 +1544,11 @@ has_speculative_load_candidate(const nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            unsigned end;
-            if (speculative_descriptor(intr, &end) &&
-                !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+            unsigned start, end;
+            nir_intrinsic_instr *desc =
+               speculative_descriptor(intr, &start, &end);
+            if (desc && !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
+                (soft_fault || !def_feeds_bounds_check(&intr->def, desc, 0)))
                return true;
          }
       }
@@ -1496,15 +1595,26 @@ disallow_speculative_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 static bool
 guard_speculative_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 {
-   unsigned end;
-   nir_intrinsic_instr *desc = speculative_descriptor(load, &end);
+   const bool soft_fault = *(const bool *)data;
+   unsigned start, end;
+   nir_intrinsic_instr *desc = speculative_descriptor(load, &start, &end);
    if (!desc || !(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE))
       return false;
+   if (!soft_fault && def_feeds_bounds_check(&load->def, desc, 0))
+      return false;
 
+   /* On soft-fault targets, widened robust buffer loads can be partially
+    * in-bounds (start < bound < end) with per-word bounds_agx zeroing OOB
+    * tail lanes while soft-fault absorbs any unmapped tail bytes. Guarding on
+    * bound > start preserves every strictly in-bounds word while still
+    * redirecting null descriptors (bound == 0) and wholly OOB reads to
+    * AGX_ZERO_PAGE_ADDRESS. */
    b->cursor = nir_before_instr(&load->instr);
    nir_def *bound = nir_channel(b, &desc->def, 2);
+   nir_def *in_bounds =
+      soft_fault ? nir_ugt_imm(b, bound, start) : nir_uge_imm(b, bound, end);
    nir_src_rewrite(&load->src[0],
-                   nir_bcsel(b, nir_uge_imm(b, bound, end), load->src[0].ssa,
+                   nir_bcsel(b, in_bounds, load->src[0].ssa,
                              nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS)));
    return true;
 }
@@ -1836,7 +1946,7 @@ agx3b_promoted_constant_reserve(nir_shader *nir)
 
 bool
 agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
-                            bool agx3c, bool agx3d,
+                            bool agx3c, bool agx3d, bool soft_fault,
                             unsigned max_general_uniforms,
                             const nir_opt_peephole_select_options *flatten)
 {
@@ -1919,11 +2029,12 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
    if ((nir->info.stage == MESA_SHADER_FRAGMENT ||
         nir->info.stage == MESA_SHADER_COMPUTE ||
         nir->info.stage == MESA_SHADER_VERTEX) &&
-       has_speculative_load_candidate(nir)) {
+       has_speculative_load_candidate(nir, soft_fault)) {
       promoted_speculative = _mesa_pointer_set_create(NULL);
       struct speculative_load_state spec_state = {
          .free_halves = free_preamble_halves(nir, &options, sizes),
          .promoted = promoted_speculative,
+         .soft_fault = soft_fault,
       };
       NIR_PASS(speculative, nir, nir_shader_intrinsics_pass,
                allow_speculative_load, nir_metadata_all, &spec_state);
@@ -1938,7 +2049,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       if (progress) {
          nir_function_intrinsics_pass(nir_shader_get_preamble(nir),
                                       guard_speculative_load,
-                                      nir_metadata_control_flow, NULL);
+                                      nir_metadata_control_flow, &soft_fault);
       }
    }
    _mesa_set_destroy(promoted_speculative, NULL);
@@ -1971,7 +2082,7 @@ agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
                         bool agx3c, bool agx3d,
                         const nir_opt_peephole_select_options *flatten)
 {
-   return agx_nir_opt_preamble_capped(nir, sizes, g17p, agx3c, agx3d, 0,
+   return agx_nir_opt_preamble_capped(nir, sizes, g17p, agx3c, agx3d, false, 0,
                                       flatten);
 }
 
@@ -1980,7 +2091,7 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
                      bool agx3c,
                      const nir_opt_peephole_select_options *flatten)
 {
-   return agx_nir_opt_preamble_capped(nir, sizes, g17p, agx3c, false, 0,
+   return agx_nir_opt_preamble_capped(nir, sizes, g17p, agx3c, false, false, 0,
                                       flatten);
 }
 
