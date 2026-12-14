@@ -1763,3 +1763,264 @@ TEST_F(Agx3bComputeOccupancySchedule,
       EXPECT_LE(sched_ctx->max_reg, base_ctx->max_reg);
    }
 }
+
+/* Non-loop AGX3B compute blocks with 2-3 independent device loads overlap
+ * fetches strictly inside the shader's current occupancy step (agx3_cs_step_ra_cap),
+ * while near-file-limit shaders (~186+ halves) stay in pressure order. */
+TEST_F(Agx3bComputeOccupancySchedule, Agx3bComputeNonLoopSubpeakSmallLoads)
+{
+   auto run_case = [&](unsigned extra_held_32, int *peak_out) -> unsigned {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, 64);
+      agx_context *ctx = b->shader;
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < extra_held_32; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_instr *ld = agx_device_load_to(b, v, base, agx_immediate(i * 8),
+                                            AGX_FORMAT_I32, 0x3, 0, false);
+         ld->memory_can_reorder = true;
+         agx_instr *sp = agx_split(b, 2, v);
+         sp->dest[0] = agx_temp(ctx, AGX_SIZE_32);
+         sp->dest[1] = agx_temp(ctx, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, sp->dest[0]);
+         acc = agx_fadd(b, acc, sp->dest[1]);
+      }
+      for (agx_index h : held)
+         acc = agx_fadd(b, acc, h);
+      agx_unit_test(b, acc);
+
+      agx_validate(ctx, "before");
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after");
+      *peak_out = block_peak_halves(ctx, entry);
+
+      unsigned loads_before_fadd = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loads_before_fadd++;
+      }
+      return loads_before_fadd;
+   };
+
+   /* Positive control: 3 non-loop loads overlap inside the 104-half tier. */
+   int peak_lo = 0;
+   EXPECT_GE(run_case(16, &peak_lo), 2u);
+   EXPECT_LE(peak_lo, 104);
+   EXPECT_EQ(agx_occupancy_for_register_count(peak_lo).max_threads, 1024u);
+
+   /* Negative control: near AGX3B's 192-half file ceiling refuses growth. */
+   int peak_hi = 0;
+   EXPECT_EQ(run_case(92, &peak_hi), 1u);
+}
+
+/* AGX3B compute blocks with 2-3 texture fetches (0 device loads) overlap
+ * textures inside agx3_cs_step_ra_cap without crossing an occupancy step. */
+TEST_F(Agx3bComputeOccupancySchedule, Agx3bComputeSmallSampleCountOverlaps)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+
+   b->cursor = agx_after_block(entry);
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 16; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 3; ++i) {
+      agx_index texel = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, texel, coords, agx_immediate(0), agx_immediate(0),
+                          agx_immediate(i), agx_zero(), agx_null(), AGX_DIM_2D,
+                          AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, sp->dest[0]);
+      acc = agx_fadd(b, acc, sp->dest[1]);
+      acc = agx_fadd(b, acc, sp->dest[2]);
+      acc = agx_fadd(b, acc, sp->dest[3]);
+   }
+   for (agx_index h : held)
+      acc = agx_fadd(b, acc, h);
+   agx_unit_test(b, acc);
+
+   agx_validate(ctx, "before");
+   const int before = block_peak_halves(ctx, entry);
+   ASSERT_LE(before, 64);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after");
+
+   unsigned tex_before_fadd = 0;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         break;
+      if (I->op == AGX_OPCODE_TEXTURE_LOAD)
+         tex_before_fadd++;
+   }
+   EXPECT_GE(tex_before_fadd, 2u);
+   const int after = block_peak_halves(ctx, entry);
+   EXPECT_LE(after, 104);
+   EXPECT_EQ(agx_occupancy_for_register_count(after).max_threads, 1024u);
+}
+
+/* When a high-pressure AGX3B compute loop forces dyn_growth == 0, a sub-peak
+ * multi-sample block still overlaps textures via the bounded {6, 4, 3, 2}
+ * sample fallback ladder strictly inside agx3_cs_step_ra_cap. */
+TEST_F(Agx3bComputeOccupancySchedule, Agx3bComputeSampleFallbackLadderSubPeak)
+{
+   agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *hot = agx_test_block(ctx);
+   hot->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, hot);
+   agx_block_add_successor(hot, hot);
+   agx_block_add_successor(hot, exit);
+
+   /* Pre-loop sub-peak block with 6 texture loads (each vec4 = 8 halves). */
+   b->cursor = agx_after_block(entry);
+   agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+   agx_instr *cc = agx_collect_to(b, coords, 2);
+   cc->src[0] = cx;
+   cc->src[1] = cy;
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index texel = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, texel, coords, agx_immediate(0), agx_immediate(0),
+                          agx_immediate(i), agx_zero(), agx_null(), AGX_DIM_2D,
+                          AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+      agx_instr *sp = agx_split(b, 4, texel);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      acc = agx_fadd(b, acc, sp->dest[0]);
+      acc = agx_fadd(b, acc, sp->dest[1]);
+      acc = agx_fadd(b, acc, sp->dest[2]);
+      acc = agx_fadd(b, acc, sp->dest[3]);
+   }
+
+   /* High-pressure loop pushing program_peak > 176 (so dyn_growth == 0 against
+    * AGX3B's 192-half file), while entry stays well below agx3_cs_step_ra_cap
+    * (184 halves). */
+   b->cursor = agx_after_block(hot);
+   std::vector<agx_index> vals;
+   for (unsigned i = 0; i < 88; ++i)
+      vals.push_back(agx_fadd(b, acc, agx_mov_imm(b, 32, 0x3f800000u + i)));
+   agx_index loop_acc = acc;
+   for (agx_index v : vals)
+      loop_acc = agx_fadd(b, loop_acc, v);
+   agx_unit_test(b, loop_acc);
+
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, loop_acc);
+
+   agx_validate(ctx, "before");
+   ASSERT_GT(block_peak_halves(ctx, hot), 176);
+   ASSERT_LT(block_peak_halves(ctx, entry), 64);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after");
+
+   unsigned tex_before_fadd = 0;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         break;
+      if (I->op == AGX_OPCODE_TEXTURE_LOAD)
+         tex_before_fadd++;
+   }
+   EXPECT_GE(tex_before_fadd, 2u);
+   EXPECT_LE(block_peak_halves(ctx, entry), 184);
+}
+
+/* Straight-line AGX3B vertex blocks with >= 8 independent device loads overlap
+ * fetches strictly inside the shader's current occupancy step (never crossing
+ * a tier or AGX_ILP_AGX3B_MAX_HALVES = 184). */
+TEST_F(Agx3bComputeOccupancySchedule, Agx3bFlatVertexOverlapsWithinOccupancyStep)
+{
+   auto run_vertex = [&](unsigned extra_held_32, int *peak_out) -> unsigned {
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      ctx->key = &key;
+      ctx->out = rzalloc(mem, agx_shader_info);
+      ctx->stage = MESA_SHADER_VERTEX;
+      ctx->nir = rzalloc(mem, nir_shader);
+      ctx->nir->info.stage = MESA_SHADER_VERTEX;
+
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < extra_held_32; ++i)
+         held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_instr *ld = agx_device_load_to(b, v, base, agx_immediate(i * 8),
+                                            AGX_FORMAT_I32, 0x3, 0, false);
+         ld->memory_can_reorder = true;
+         agx_instr *sp = agx_split(b, 2, v);
+         sp->dest[0] = agx_temp(ctx, AGX_SIZE_32);
+         sp->dest[1] = agx_temp(ctx, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, sp->dest[0]);
+         acc = agx_fadd(b, acc, sp->dest[1]);
+      }
+      for (agx_index h : held)
+         acc = agx_fadd(b, acc, h);
+      agx_unit_test(b, acc);
+
+      agx_validate(ctx, "before");
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after");
+      *peak_out = block_peak_halves(ctx, entry);
+
+      unsigned loads_before_fadd = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loads_before_fadd++;
+      }
+      return loads_before_fadd;
+   };
+
+   /* Positive control: straight-line vertex with 8 loads batches inside 104h. */
+   int peak_lo = 0;
+   EXPECT_GE(run_vertex(24, &peak_lo), 2u);
+   EXPECT_LE(peak_lo, 104);
+   EXPECT_EQ(agx_occupancy_for_register_count(peak_lo).max_threads, 1024u);
+
+   /* Negative control: near AGX3B's 184/192-half ceiling refuses batching. */
+   int peak_hi = 0;
+   EXPECT_EQ(run_vertex(90, &peak_hi), 1u);
+}

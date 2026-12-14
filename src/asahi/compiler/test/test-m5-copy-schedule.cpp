@@ -3004,14 +3004,26 @@ vertex_loop_shader_init(copy_shader *s, bool loop)
 }
 
 /* AGX3B vertex loops batch in-flight device loads and interleave independent
- * SFU/ALU chains (RSQRT, RCP) while keeping straight-line vertex blocks in
- * tight pressure order and staying inside the 48-half register granule. */
+ * SFU/ALU chains (RSQRT, RCP), short straight-line vertex blocks (< 8 loads)
+ * keep tight pressure order, and long straight-line vertex blocks (>= 8 loads)
+ * overlap loads/SFUs via flat_vertex while staying inside the 48-half register
+ * granule. */
 TEST(M5CopySchedule, Agx3bVertexLoopDeviceLoadsBatchAndInterleaveSfu)
 {
-   for (bool loop : {false, true}) {
-      SCOPED_TRACE(loop);
+   struct {
+      bool loop;
+      unsigned pairs;
+      bool expect_batch;
+   } cases[] = {
+      {false, 3, false},
+      {false, 4, true},
+      {true, 4, true},
+   };
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.loop);
+      SCOPED_TRACE(c.pairs);
       copy_shader s;
-      vertex_loop_shader_init(&s, loop);
+      vertex_loop_shader_init(&s, c.loop);
       agx_builder *b = s.b;
 
       agx_block *entry = agx_start_block(b->shader);
@@ -3021,7 +3033,7 @@ TEST(M5CopySchedule, Agx3bVertexLoopDeviceLoadsBatchAndInterleaveSfu)
 
       b->cursor = agx_after_block(s.body);
       agx_index acc[2] = {agx_mov_imm(b, 32, 0), agx_mov_imm(b, 32, 0)};
-      for (unsigned i = 0; i < 4; ++i) {
+      for (unsigned i = 0; i < c.pairs; ++i) {
          agx_index v0 = agx_temp(b->shader, AGX_SIZE_32);
          agx_index v1 = agx_temp(b->shader, AGX_SIZE_32);
          agx_device_load_to(b, v0, address, agx_immediate(i * 8),
@@ -3047,11 +3059,11 @@ TEST(M5CopySchedule, Agx3bVertexLoopDeviceLoadsBatchAndInterleaveSfu)
          rsqrts_before_first_ffma += I->op == AGX_OPCODE_RSQRT;
       }
 
-      if (loop) {
+      if (c.expect_batch) {
          EXPECT_GE(in_flight, 4u);
          EXPECT_LE(in_flight, 8u);
          EXPECT_GE(rsqrts_before_first_ffma, 2u);
-         EXPECT_LE(block_peak_halves(b->shader, s.body), 40u);
+         EXPECT_LE(block_peak_halves(b->shader, s.body), c.loop ? 40u : 44u);
       } else {
          EXPECT_EQ(in_flight, 2u);
          EXPECT_EQ(rsqrts_before_first_ffma, 1u);
