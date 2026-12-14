@@ -2,12 +2,9 @@
  * SPDX-License-Identifier: MIT
  *
  * Convert a common binary BVH into independent native-node encoding jobs.
- * Collapse up to three binary levels into each wide inner node; stop early
- * at subtrees containing at most eight leaf records. Each such subtree
- * becomes one leaf cluster. Preserve the common builder's spatial partition
- * and order.
- * A global atomic allocator compacts jobs/child regions; it never changes
- * traversal order. The five phases are separated by dispatch barriers.
+ * Static builds expand the largest boxes into eight-way nodes, stopping at
+ * subtrees that fit one leaf cluster. Updatable builds retain the original
+ * three-level collapse and binary node mapping for refit.
  */
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -249,6 +246,265 @@ count_leaves(uint start)
    return count;
 }
 
+uint
+child_slots(bool leaf, uint count)
+{
+   if (!leaf)
+      return count;
+   if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+      return 2u * count;
+   if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      return (count * HK_AGX3_M5_AABB_RECORD_B + 63u) / 64u;
+   return count + HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+}
+
+/* The job array doubles as a breadth-first queue. Only the source index
+ * and root slot are live until a job is expanded. Fused plans keep both in
+ * shared memory. In the drain, successive waves exchange jobs through the
+ * buffer within one workgroup, so use coherent accesses and a buffer fence. */
+#ifndef HK_M5_PLAN_FUSED
+layout(buffer_reference, buffer_reference_align = 8, scalar)
+coherent buffer queued_job_ref
+{
+   hk_agx3_leaf_job value;
+};
+#endif
+
+void
+enqueue(uint j, uint id, uint slot)
+{
+#ifdef HK_M5_PLAN_FUSED
+   s_job[j] = id;
+   s_root_slot[j] = slot;
+#else
+   queued_job_ref job = queued_job_ref(INDEX(hk_agx3_leaf_job, args.jobs, j));
+   job.value.triangle_offsets[0] = id;
+   job.value.root_slot = slot;
+#endif
+}
+
+uint
+cluster_size(uint id)
+{
+#ifdef HK_M5_PLAN_FUSED
+   return s_leaf_count[id];
+#else
+   return DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)).leaf_count;
+#endif
+}
+
+uvec2
+child_indices(uint id)
+{
+#ifdef HK_M5_PLAN_FUSED
+   uvec2 pair = uvec2(s_child0[id], s_child1[id]);
+   return mix(pair, uvec2(~0u), equal(pair, uvec2(HK_M5_FUSED_NO_CHILD)));
+#else
+   uvec2 pair = children(id);
+   return uvec2(source_index(pair.x), source_index(pair.y));
+#endif
+}
+
+float
+expansion_area(uint id)
+{
+   /* Never split a cluster that already fits a native leaf. */
+   if (cluster_size(id) <= 8u)
+      return -1.0;
+   REF(vk_ir_node) node =
+      REF(vk_ir_node)(OFFSET(args.intermediate_bvh, source_offset(id)));
+   vec3 d = max(DEREF(node).aabb.max - DEREF(node).aabb.min, vec3(0.0));
+   return d.x * (d.y + d.z) + d.y * d.z;
+}
+
+void
+greedy_expand_job(uint j)
+{
+#ifdef HK_M5_PLAN_FUSED
+   uint id = s_job[j];
+   REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, j);
+#else
+   queued_job_ref job = queued_job_ref(INDEX(hk_agx3_leaf_job, args.jobs, j));
+   uint id = job.value.triangle_offsets[0];
+#endif
+   uint lc = cluster_size(id);
+   bool leaf = lc <= 8u;
+   uint selected[8];
+   uint count = 0u;
+   uint steps = 0u;
+   if (leaf) {
+      /* Emit records in binary order. A paired subtree is one record. */
+      uint stack[9], sp = 1u;
+      stack[0] = id;
+      while (sp != 0u) {
+         if (++steps > args.node_bound) {
+            fail(HK_AGX3_PLAN_CYCLE);
+            return;
+         }
+         uint cur = stack[--sp];
+         bool record = cur < args.leaf_bound;
+#ifdef HK_AGX3_PLAN_PAIRS
+         record = record || is_pair(cur);
+#endif
+         if (record) {
+            if (count == 8u) {
+               fail(HK_AGX3_PLAN_SHAPE);
+               return;
+            }
+            selected[count++] = cur;
+         } else {
+            uvec2 pair = child_indices(cur);
+            for (int c = 1; c >= 0; --c) {
+               if (pair[c] == ~0u)
+                  continue;
+               if (sp == 9u) {
+                  fail(HK_AGX3_PLAN_SHAPE);
+                  return;
+               }
+               stack[sp++] = pair[c];
+            }
+         }
+      }
+      if (count == 0u || count != lc) {
+         fail(HK_AGX3_PLAN_SHAPE);
+         return;
+      }
+   } else {
+      /* Expand the largest remaining box, preserving sibling order. */
+      float area[8];
+      selected[0] = id;
+      area[0] = expansion_area(id);
+      count = 1u;
+      while (count < 8u) {
+         if (++steps > args.node_bound) {
+            fail(HK_AGX3_PLAN_CYCLE);
+            return;
+         }
+         uint best = 0u;
+         for (uint k = 1u; k < count; ++k)
+            if (area[k] > area[best])
+               best = k;
+         if (area[best] < 0.0)
+            break;
+         uvec2 pair = child_indices(selected[best]);
+         if (pair.x == ~0u)
+            pair = uvec2(pair.y, ~0u);
+         if (pair.x == ~0u) {
+            fail(HK_AGX3_PLAN_SHAPE);
+            return;
+         }
+         selected[best] = pair.x;
+         area[best] = expansion_area(pair.x);
+         if (pair.y != ~0u) {
+            for (uint k = count; k > best + 1u; --k) {
+               selected[k] = selected[k - 1u];
+               area[k] = area[k - 1u];
+            }
+            selected[best + 1u] = pair.y;
+            area[best + 1u] = expansion_area(pair.y);
+            ++count;
+         }
+      }
+   }
+
+   uint slots = child_slots(leaf, count);
+#ifdef HK_M5_PLAN_FUSED
+   uint first = atomicAdd(s_next_slot, slots);
+#else
+   uint first = atomicAdd(DEREF(args.state).next_slot, slots);
+#endif
+   if (slots > args.slot_bound || first > args.slot_bound - slots) {
+      fail(HK_AGX3_PLAN_ALLOCATION);
+      return;
+   }
+   if (!leaf) {
+#ifdef HK_M5_PLAN_FUSED
+      uint start = atomicAdd(s_job_count, count);
+#else
+      uint start = atomicAdd(DEREF(args.state).job_count, count);
+#endif
+      if (count > args.node_bound || start > args.node_bound - count) {
+         fail(HK_AGX3_PLAN_ALLOCATION);
+         return;
+      }
+      for (uint c = 0u; c < count; ++c)
+         enqueue(start + c, selected[c], first + c);
+   }
+   DEREF(job).intermediate_bvh = args.intermediate_bvh;
+   DEREF(job).output_bvh = args.output_bvh;
+   DEREF(job).child_slot = first;
+   DEREF(job).child_count = count;
+   DEREF(job).node_kind =
+      leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                 ? HK_AGX3_NODE_INSTANCES
+                 : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+                      ? HK_AGX3_NODE_AABBS : HK_AGX3_NODE_LEAF)
+           : HK_AGX3_NODE_INNER;
+   for (uint c = 0u; c < count; ++c) {
+      uint offset = source_offset(selected[c]);
+#ifdef HK_AGX3_PLAN_PAIRS
+      if (leaf && selected[c] >= args.leaf_bound)
+         offset |= HK_AGX3_LEAF_PAIR_OFFSET;
+#endif
+      DEREF(job).triangle_offsets[c] = offset;
+   }
+   for (uint c = count; c < 8u; ++c)
+      DEREF(job).triangle_offsets[c] = 0u;
+}
+
+shared uint wave_head, wave_tail;
+
+/* Only lane zero publishes the next wave. In particular no invocation can
+ * exit on an error while its peers are still approaching a barrier. */
+void
+drain_waves(uint tid)
+{
+   barrier();
+   /* The first three frontiers fit in one 64-thread group (1, 8, 64).
+    * In the prefix dispatch publish the fourth for parallel expansion.
+    * The fused planner and final drain always run to completion. */
+   uint waves = 0u;
+   while (wave_head < wave_tail) {
+#ifndef HK_M5_PLAN_FUSED
+      if (args.phase == 9u && waves == 3u)
+         break;
+      ++waves;
+#endif
+      for (uint j = wave_head + tid; j < wave_tail; j += gl_WorkGroupSize.x)
+         greedy_expand_job(j);
+#ifndef HK_M5_PLAN_FUSED
+      memoryBarrierBuffer();
+#endif
+      barrier();
+      if (tid == 0u) {
+         wave_head = wave_tail;
+#ifdef HK_M5_PLAN_FUSED
+         if (s_error[4] == 0u)
+            wave_tail = s_job_count;
+         if (wave_head < wave_tail)
+            ++s_depth;
+#else
+         if (atomicAdd(DEREF(args.state).error, 0u) == 0u)
+            wave_tail = atomicAdd(DEREF(args.state).job_count, 0u);
+         if (wave_head < wave_tail)
+            DEREF(args.state).depth += 1u;
+#endif
+      }
+      barrier();
+   }
+}
+
+/* Expansion and encoding reuse the same indirect dispatch scratch. */
+void
+write_dispatch(uint jobs, uint group_size)
+{
+   uint64_t dispatch = uint64_t(args.state) + uint64_t(HK_AGX3_PLAN_ENCODE_DISPATCH);
+   DEREF(REF(uint32_t)(dispatch)) =
+      (jobs + group_size - 1u) / group_size;
+   DEREF(REF(uint32_t)(dispatch + 4ul)) = 1u;
+   DEREF(REF(uint32_t)(dispatch + 8ul)) = 1u;
+}
+
 void
 initialize(uint id)
 {
@@ -290,6 +546,15 @@ initialize(uint id)
           uint64_t(args.slot_bound) * 64ul + 184ul > (1ul << 48) - args.output_bvh ||
           args.slot_bound < 5)
          state.error |= HK_AGX3_PLAN_INDEX;
+      /* The retained-plan counters are unused for static builds. Borrow
+       * them for the half-open frontier [head, tail) until finish(). */
+      if ((args.build_flags & 1u) == 0u) {
+         if (state.error == 0u) {
+            enqueue(0u, root_index(), 0u);
+            state.job_count = 1u;
+            state.depth = 1u;
+         }
+      }
       DEREF(args.state) = state;
    }
 }
@@ -432,14 +697,7 @@ emit(uint id)
       fail(HK_AGX3_PLAN_SHAPE);
       return;
    }
-   /* Instances take two slots each; triangles one record slot each plus one
-    * quantized block per four; 48-byte bounding-box records are packed
-    * contiguously (native record class 4) and rounded up to whole slots. */
-   uint slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
-                           ? 2u * count
-                           : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
-                                ? (count * HK_AGX3_M5_AABB_RECORD_B + 63u) / 64u
-                                : count + HK_AGX3_M5_QTB_BLOCK_COUNT(count)) : count;
+   uint slots = child_slots(leaf, count);
    uint first = atomicAdd(DEREF(args.state).next_slot, slots);
    if (slots > args.slot_bound || first > args.slot_bound - slots) {
       fail(HK_AGX3_PLAN_ALLOCATION);
@@ -469,31 +727,21 @@ emit(uint id)
    }
 }
 
-/* The node encoding dispatch (VkDispatchIndirectCommand): whole workgroups
- * of HK_AGX3_NODE_JOBS_PER_GROUP jobs. */
-void
-write_encode_dispatch(uint jobs)
-{
-   uint64_t dispatch = uint64_t(args.state) + uint64_t(HK_AGX3_PLAN_ENCODE_DISPATCH);
-   DEREF(REF(uint32_t)(dispatch)) =
-      (jobs + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) / HK_AGX3_NODE_JOBS_PER_GROUP;
-   DEREF(REF(uint32_t)(dispatch + 4ul)) = 1u;
-   DEREF(REF(uint32_t)(dispatch + 8ul)) = 1u;
-}
-
 void
 finish(uint id)
 {
    if (id != 0)
       return;
    hk_agx3_envelope_job job;
-   uint error = DEREF(args.state).error;
-   uint jobs = DEREF(args.state).job_count;
+   /* The drain's other lanes can update all three counters. Read them
+    * atomically after the last rendezvous, as in drain_waves(). */
+   uint error = atomicAdd(DEREF(args.state).error, 0u);
+   uint jobs = atomicAdd(DEREF(args.state).job_count, 0u);
    uint root = error == 0 ? root_index() : 0;
    job.bounds =
       REF(vk_ir_node)(OFFSET(args.intermediate_bvh, source_offset(root)));
    job.output_bvh = args.output_bvh;
-   job.end_slot = DEREF(args.state).next_slot;
+   job.end_slot = atomicAdd(DEREF(args.state).next_slot, 0u);
    job.primitive_count =
       error == 0 ? DEREF(args.header).active_leaf_count : 0;
    job.node_count = jobs;
@@ -508,7 +756,9 @@ finish(uint id)
    DEREF(args.envelope) = job;
    if (error != 0)
       DEREF(args.state).job_count = 0;
-   write_encode_dispatch(error == 0 ? jobs : 0u);
+   DEREF(args.state).saved_offsets = 0u;
+   DEREF(args.state).saved_positions = 0u;
+   write_dispatch(error == 0 ? jobs : 0u, HK_AGX3_NODE_JOBS_PER_GROUP);
 }
 
 /* A single active common leaf collapses to the same one-job native cluster
@@ -569,7 +819,7 @@ plan_single_leaf()
    envelope.leaf_bound = 1;
    DEREF(args.envelope) = envelope;
    DEREF(args.state) = state;
-   write_encode_dispatch(state.job_count);
+   write_dispatch(state.job_count, HK_AGX3_NODE_JOBS_PER_GROUP);
 }
 
 #ifdef HK_M5_PLAN_FUSED
@@ -759,11 +1009,7 @@ emit_fused(uint id)
       fail(HK_AGX3_PLAN_SHAPE);
       return;
    }
-   uint slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
-                           ? 2u * count
-                           : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
-                                ? (count * HK_AGX3_M5_AABB_RECORD_B + 63u) / 64u
-                                : count + HK_AGX3_M5_QTB_BLOCK_COUNT(count)) : count;
+   uint slots = child_slots(leaf, count);
    uint first = atomicAdd(s_next_slot, slots);
    if (slots > args.slot_bound || first > args.slot_bound - slots) {
       fail(HK_AGX3_PLAN_ALLOCATION);
@@ -848,7 +1094,7 @@ finish_fused(uint tid, uint err)
    job.geometry_type = args.geometry_type;
    job.leaf_bound = args.leaf_bound;
    DEREF(args.envelope) = job;
-   write_encode_dispatch(jobs);
+   write_dispatch(jobs, HK_AGX3_NODE_JOBS_PER_GROUP);
 }
 
 void
@@ -880,6 +1126,23 @@ main()
    barrier();
 
    err |= s_error[2];
+   if ((args.build_flags & 1u) == 0u) {
+      error_phase = 4u;
+      if (tid == 0u) {
+         wave_head = 0u;
+         wave_tail = 0u;
+         if (err == 0u) {
+            enqueue(0u, root_index(), 0u);
+            s_job_count = 1u;
+            wave_tail = 1u;
+            s_depth = 1u;
+         }
+      }
+      drain_waves(tid);
+      finish_fused(tid, err | s_error[4]);
+      return;
+   }
+
    error_phase = 3u;
    if (err == 0u) {
       for (uint id = tid; id < args.node_bound;
@@ -915,17 +1178,52 @@ main()
       initialize(id);
       return;
    }
-   if (args.phase == 4) {
-      finish(id);
+   if (args.phase < 4u || args.phase == 6u) {
+      if (DEREF(args.state).error != 0)
+         return;
+      if (args.phase == 1u)
+         link_and_count(args.leaf_bound + id);
+      if (args.phase == 2u)
+         classify(id);
+      if (args.phase == 3u)
+         emit(id);
+      if (args.phase == 6u) {
+         uint j = DEREF(args.state).saved_offsets + id;
+         if (j < DEREF(args.state).saved_positions)
+            greedy_expand_job(j);
+      }
       return;
    }
-   if (DEREF(args.state).error != 0)
-      return;
-   if (args.phase == 1)
-      link_and_count(id);
-   if (args.phase == 2)
-      classify(id);
-   if (args.phase == 3)
-      emit(id);
+
+   /* Both the prefix and the final drain start at the end of the last
+    * published wave. On entry from LINK, only the root is queued and its
+    * depth is already counted. After EXPAND, advance here without issuing
+    * a separate one-thread dispatch. */
+   if (args.phase >= 7u) {
+      if (id == 0u) {
+         uint head = DEREF(args.state).saved_positions;
+         uint tail = DEREF(args.state).error == 0u
+                        ? DEREF(args.state).job_count : head;
+         if (head != 0u && head < tail)
+            DEREF(args.state).depth += 1u;
+         wave_head = head;
+         wave_tail = tail;
+      }
+      if (args.phase != 7u)
+         drain_waves(gl_LocalInvocationID.x);
+      if (args.phase != 8u) {
+         if (id == 0u) {
+            DEREF(args.state).saved_offsets = wave_head;
+            DEREF(args.state).saved_positions = wave_tail;
+            write_dispatch(wave_tail - wave_head, gl_WorkGroupSize.x);
+         }
+         return;
+      }
+   }
+
+   /* The drain is a single workgroup. Its last wave already issued a
+    * buffer memory barrier and rendezvous, so lane zero sees all jobs.
+    * An empty drain reads only state published by the preceding dispatch. */
+   finish(id);
 }
 #endif
