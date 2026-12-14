@@ -907,37 +907,48 @@ agx3_m5_canonicalize_float_uniform_neg(agx_context *ctx, agx_instr *I)
    return I;
 }
 
-/* Native M5 bounded-buffer code uses uniform compare/select operands.
- * Query the encoder's full32 contract before retaining any of them. */
+/* Native M5 code uses uniform compare/select operands: aligned 32-bit
+ * right comparands for 32-bit or 16-bit results (with 32-bit comparands and
+ * register/imm8 selects of the result width), and aligned 32-bit uniform
+ * select arms for 32-bit results. Query the encoder before retaining any. */
 static bool
 m5_native_isel_uniform(const agx_context *ctx, const agx_instr *I)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        ctx->is_preamble || I->op != AGX_OPCODE_ICMPSEL || I->saturate ||
-       I->invert_cond || I->nr_dests != 1 ||
-       I->nr_srcs != 4 || I->dest[0].size != AGX_SIZE_32 ||
+       I->invert_cond || I->nr_dests != 1 || I->nr_srcs != 4 ||
+       (I->dest[0].size != AGX_SIZE_32 && I->dest[0].size != AGX_SIZE_16) ||
        agx_channels(I->dest[0]) != 1 || I->src[0].type != AGX_INDEX_NORMAL)
       return false;
+   const bool dest_16 = I->dest[0].size == AGX_SIZE_16;
    bool uniform = false;
    for (unsigned i = 0; i < 4; ++i) {
       const agx_index x = I->src[i];
       uniform |= x.type == AGX_INDEX_UNIFORM;
       if (x.memory || x.abs || x.neg || agx_channels(x) != 1 ||
-          (x.type != AGX_INDEX_IMMEDIATE && x.size != AGX_SIZE_32) ||
           (x.type != AGX_INDEX_NORMAL && x.type != AGX_INDEX_UNIFORM &&
            x.type != AGX_INDEX_IMMEDIATE))
+         return false;
+      if (x.type != AGX_INDEX_IMMEDIATE) {
+         enum agx_size want = (i < 2) ? AGX_SIZE_32 : I->dest[0].size;
+         if (x.size != want)
+            return false;
+      }
+      if (dest_16 && i >= 2 && x.type == AGX_INDEX_UNIFORM)
          return false;
    }
    if (!uniform)
       return false;
    struct agx3_isel_desc d = {
-      .dest = 0, .cmp0 = 0,
+      .dest = dest_16 ? 1 : 0, .dest_16 = dest_16, .cmp0 = 0,
       .cmp1 = I->src[1].type == AGX_INDEX_NORMAL ? 0 : I->src[1].value,
       .cmp1_immediate = I->src[1].type == AGX_INDEX_IMMEDIATE,
       .cmp1_uniform = I->src[1].type == AGX_INDEX_UNIFORM,
-      .cond = I->icond == AGX_ICOND_UEQ ? AGX3_ISEL_ICOND_EQ :
-                                       (enum agx3_isel_icond)I->icond,
+      .cond = (I->icond == AGX_ICOND_UEQ || I->icond == AGX_ICOND_SEQ)
+                 ? AGX3_ISEL_ICOND_EQ
+                 : (enum agx3_isel_icond)I->icond,
       .explicit_hints = true,
+      .wait_mask = dest_16 ? 0xff : 0,
    };
    enum agx3_isel_operand *kind[2] = {&d.true_kind, &d.false_kind};
    uint16_t *value[2] = {&d.sel_true, &d.sel_false};
@@ -946,7 +957,7 @@ m5_native_isel_uniform(const agx_context *ctx, const agx_instr *I)
       *kind[i] = x.type == AGX_INDEX_UNIFORM ? AGX3_ISEL_UNIFORM :
                  x.type == AGX_INDEX_IMMEDIATE ? AGX3_ISEL_IMMEDIATE :
                                                 AGX3_ISEL_REGISTER;
-      *value[i] = x.type == AGX_INDEX_NORMAL ? 0 : x.value;
+      *value[i] = x.type == AGX_INDEX_NORMAL ? (dest_16 ? 1 : 0) : x.value;
    }
    uint8_t bytes[AGX3_ISEL_MAX_LENGTH], length;
    return agx3_isel_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length);
@@ -1327,17 +1338,12 @@ agx3_zext_select(agx_index x, const agx_index *widened, unsigned nr_widened,
 }
 
 /*
- * On M5 (AGX3C), every native uniform ISEL form writes a 32-bit result, so a
- * comparison producing a 16-bit boolean (an ICMP, or an ICMPSEL selecting
- * halves) copied its uniform comparand into a GPR at each use. AGX3B encodes
- * 16-bit results with a 32-bit uniform comparand natively and skips this
- * widening to avoid inflating register pressure. When the 32-bit select of the
- * same comparison reads that uniform in place, compute it instead and take
- * its low half. Its alternatives are 8-bit immediates or 16-bit results
- * widened here, so its upper half is zero and its lower half is exactly the
- * 16-bit result; they are the same register, so allocation coalesces the
- * split and no copy remains. `widened` maps those results to the 32-bit
- * values, for comparisons selecting them.
+ * Keep a native half-width select when AGX3C can read its 32-bit uniform
+ * comparand directly. AGX3B handles narrow selects separately. Otherwise,
+ * try a 32-bit select and take its low half to avoid a uniform copy.
+ * Immediates and previously widened alternatives are zero-extended, so
+ * the low half is exact and the split can coalesce during allocation.
+ * The widened map lets later comparisons reuse those 32-bit values.
  */
 static agx_instr *
 agx3_widen_uniform_compare(agx_context *ctx, agx_instr *I, agx_index *widened,
@@ -1363,6 +1369,32 @@ agx3_widen_uniform_compare(agx_context *ctx, agx_instr *I, agx_index *widened,
       src[2] = src[3];
       src[3] = t;
    }
+
+   /* Try the original width first. Select arms keep their width, while
+    * both compared values must still be full-width. Keep the original
+    * source order available for the widening fallback. */
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+      agx_index narrow_src[4];
+      memcpy(narrow_src, src, sizeof(narrow_src));
+      agx_instr narrow = *I;
+      narrow.op = AGX_OPCODE_ICMPSEL;
+      narrow.nr_srcs = 4;
+      narrow.invert_cond = false;
+      narrow.src = narrow_src;
+      m5_canonicalize_isel_uniform_cmp(ctx, &narrow);
+      if (m5_native_isel_uniform(ctx, &narrow)) {
+         if (!icmp)
+            return I;
+
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *select = agx_icmpsel_to(
+            &b, I->dest[0], narrow_src[0], narrow_src[1], narrow_src[2],
+            narrow_src[3], narrow.icond);
+         agx_remove_instruction(I);
+         return select;
+      }
+   }
+
    for (unsigned i = 2; i < 4; ++i) {
       if (!agx3_zext_select(src[i], widened, nr_widened, &src[i]))
          return I;
