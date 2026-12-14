@@ -3561,6 +3561,56 @@ hk_park_ray_query_vars(nir_shader *nir, bool park)
    nir_progress(true, impl, nir_metadata_all);
 }
 
+static void
+hk_rt_clamp_temp_array_derefs(nir_shader *nir)
+{
+   struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (deref->deref_type != nir_deref_type_array)
+               continue;
+            if (!(deref->modes & (nir_var_function_temp |
+                                  nir_var_shader_call_data_in)))
+               continue;
+            if (nir_src_is_const(deref->arr.index))
+               continue;
+            nir_variable *var = hk_deref_base_var(deref);
+            if (!var || var->data.ray_query || var->data.hit_object)
+               continue;
+            nir_deref_instr *parent = nir_deref_instr_parent(deref);
+            if (!parent ||
+                (!glsl_type_is_array_or_matrix(parent->type) &&
+                 !glsl_type_is_vector(parent->type)))
+               continue;
+            unsigned len = glsl_get_length(parent->type);
+            if (len == 0)
+               continue;
+            nir_def *idx = deref->arr.index.ssa;
+            if (idx->bit_size <= 32 &&
+                nir_unsigned_upper_bound(nir, range_ht,
+                                         nir_get_scalar(idx, 0)) < len)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def *clamped =
+               nir_umin(&b, idx, nir_imm_intN_t(&b, len - 1, idx->bit_size));
+            nir_src_rewrite(&deref->arr.index, clamped);
+            progress = true;
+         }
+      }
+      if (progress)
+         nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
+   _mesa_hash_table_destroy(range_ht, NULL);
+}
+
 static VkResult
 hk_compile_ray_tracing_stages(
    struct hk_device *dev, struct hk_ray_tracing_pipeline *pipeline,
@@ -3664,6 +3714,12 @@ hk_compile_ray_tracing_stages(
                nir_var_function_temp | nir_var_shader_call_data_in |
                   nir_var_ray_hit_attrib,
                glsl_get_natural_size_align_bytes);
+
+      if ((agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C ||
+           hk_gen1_rt_chip(&dev->dev)) &&
+          debug_get_bool_option("HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)) {
+         hk_rt_clamp_temp_array_derefs(nir);
+      }
 
       NIR_PASS(_, nir, hk_lower_ray_tracing_derefs);
 
@@ -4358,6 +4414,10 @@ hk_compile_rt_kernel(
       if (!indirect) {
          NIR_PASS(_, b->shader, nir_lower_scratch_to_var);
          hk_rt_optimize_nir(b->shader);
+      } else if (!compiler.continuation &&
+                 debug_get_bool_option("HK_M5_RT_PARTIAL_SCRATCH_PROMO", true)) {
+         if (hk_nir_promote_disjoint_scratch(b->shader))
+            hk_rt_optimize_nir(b->shader);
       }
    }
 

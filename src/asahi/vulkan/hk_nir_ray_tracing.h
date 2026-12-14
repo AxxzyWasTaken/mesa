@@ -140,4 +140,9 @@ bool hk_nir_lower_m5_ray_queries_ex(struct nir_shader *shader,
                                     const struct hk_m5_rt_hw_config *hw,
                                     bool short_stack);
 
+/* Promote aligned static-offset scratch words proven disjoint from every
+ * dynamic, unaligned, or sub-word scratch access to function_temp SSA vars
+ * (hk_nir_rt_scratch.c). */
+bool hk_nir_promote_disjoint_scratch(struct nir_shader *shader);
+
 #endif /* HK_NIR_RAY_TRACING_H */
