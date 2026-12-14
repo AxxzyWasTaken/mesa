@@ -114,10 +114,17 @@ hk_device_memory_promote_alias_fd(struct hk_device *dev,
 {
    if (!dev || !mem || !mem->alias_fd || !dev->host_alias.dynamic)
       return;
-   if (p_atomic_read(&mem->alias_fd_global))
+   if (__atomic_load_n(&mem->alias_fd_global, __ATOMIC_ACQUIRE))
       return;
-   if (p_atomic_cmpxchg(&mem->alias_fd_global, 0, 1) == 0)
-      hk_device_alias_get(dev, 1, HK_ALIAS_CAUSE_FD);
+   bool first = false;
+   simple_mtx_lock(&dev->host_alias.lock);
+   if (!__atomic_load_n(&mem->alias_fd_global, __ATOMIC_RELAXED)) {
+      first = hk_device_alias_add(dev, 1);
+      __atomic_store_n(&mem->alias_fd_global, 1, __ATOMIC_RELEASE);
+   }
+   simple_mtx_unlock(&dev->host_alias.lock);
+   if (first)
+      hk_device_alias_began(dev, HK_ALIAS_CAUSE_FD);
 }
 
 /* The device address of the start of the memory object */

@@ -3251,7 +3251,8 @@ test_g17p_scoped_alias_fd(void)
    assert(p_atomic_read(&f.dev.alias_live) == 0);
 
    /* (c) CB touching an alias_fd buffer gets memory-scoped flush even on a
-    *     pure SSBO barrier, and hk_pack_run_member declines to pack it. */
+    *     pure SSBO barrier, and sets touches_alias_fd (pack opt-out verified
+    *     in test-hk-pack.c). */
    agx3_reset_cs_with_weak_barrier(&f);
    util_dynarray_clear(&f.cmd.alias_sites);
    f.cs.alias_sites = 0;

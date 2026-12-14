@@ -245,7 +245,7 @@ struct hk_device {
        * (HK_SCOPED_ALIAS_FD, default on when host_alias.dynamic is active). */
       bool scoped_fd;
       /* Live fd/dma-buf imports not promoted globally at alloc time. Updated
-       * under host_alias.lock; read atomically by descriptor-buffer bind. */
+       * and read under host_alias.lock. */
       uint32_t scoped_fd_live;
       /* True while scoped_fd_live > 0 coexists with any live host import
        * (imports.count > 0), holding one ref in alias_live. Protected by lock. */
