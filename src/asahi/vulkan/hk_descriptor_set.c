@@ -336,6 +336,21 @@ hk_descriptor_type_is_image(VkDescriptorType type)
 }
 
 static inline void
+hk_descriptor_set_merge_vs_img_alias(bool *dst_used, uint64_t *dst_gen,
+                                     bool *dst_unsafe, bool src_used,
+                                     uint64_t src_gen)
+{
+   if (!src_used)
+      return;
+   if (!__atomic_load_n(dst_used, __ATOMIC_RELAXED)) {
+      __atomic_store_n(dst_gen, src_gen, __ATOMIC_RELAXED);
+      __atomic_store_n(dst_used, true, __ATOMIC_RELEASE);
+   } else if (__atomic_load_n(dst_gen, __ATOMIC_RELAXED) != src_gen) {
+      __atomic_store_n(dst_unsafe, true, __ATOMIC_RELAXED);
+   }
+}
+
+static inline void
 hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
                                 const struct vk_image *vk_img)
 {
@@ -345,12 +360,32 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
       return;
    const struct hk_image *image = container_of(vk_img, struct hk_image, vk);
    const VkImageCreateFlags unsafe_flags =
-      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    if ((vk_img->create_flags & unsafe_flags) || vk_img->external_handle_types ||
-       vk_img->tiling == VK_IMAGE_TILING_LINEAR || image->swapchain_memory ||
-       image->plane_count == 0 ||
+       vk_img->tiling != VK_IMAGE_TILING_OPTIMAL || image->swapchain_memory ||
+       image->ax03 || image->plane_count == 0 ||
        image->plane_count > ARRAY_SIZE(image->planes)) {
+      __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      return;
+   }
+   const bool is_alias = (vk_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
+   uint64_t alias_gen = 0;
+   if (is_alias) {
+      const struct hk_device *dev =
+         vk_img->base.device
+            ? container_of(vk_img->base.device, struct hk_device, vk)
+            : NULL;
+      if (!dev || image->disjoint ||
+          (image->plane_count > 1 && !hk_split_depth_stencil(vk_img->format)) ||
+          !image->va_bind_tracked) {
+         __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+         return;
+      }
+      alias_gen = __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+   }
+   if (__atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
       __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
       return;
    }
@@ -361,6 +396,12 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
          return;
       }
       bloom |= hk_sync_image_bloom(image->planes[p].addr);
+   }
+   if (is_alias) {
+      hk_descriptor_set_merge_vs_img_alias(&set->vs_img_used_alias,
+                                           &set->vs_img_alias_gen,
+                                           &set->vs_img_unsafe, true,
+                                           alias_gen);
    }
    if (bloom)
       __atomic_fetch_or(&set->vs_img_bloom, bloom, __ATOMIC_RELAXED);
@@ -1588,6 +1629,14 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                uint64_t b = __atomic_load_n(&src->vs_img_bloom, __ATOMIC_RELAXED);
                if (b)
                   __atomic_fetch_or(&dst->vs_img_bloom, b, __ATOMIC_RELAXED);
+               if (__atomic_load_n(&src->vs_img_used_alias, __ATOMIC_ACQUIRE)) {
+                  const uint64_t src_gen =
+                     __atomic_load_n(&src->vs_img_alias_gen, __ATOMIC_RELAXED);
+                  hk_descriptor_set_merge_vs_img_alias(&dst->vs_img_used_alias,
+                                                       &dst->vs_img_alias_gen,
+                                                       &dst->vs_img_unsafe,
+                                                       true, src_gen);
+               }
             }
          }
 
@@ -1757,6 +1806,8 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
              sizeof(push_set->layout_hash)) != 0;
    if (hash_changed) {
       push_set->vs_img_bloom = 0;
+      push_set->vs_img_alias_gen = 0;
+      push_set->vs_img_used_alias = false;
       push_set->vs_img_unsafe = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
@@ -1787,6 +1838,8 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .size = sizeof(push_set->data),
       .mapped_ptr = push_set->data,
       .vs_img_bloom = push_set->vs_img_bloom,
+      .vs_img_alias_gen = push_set->vs_img_alias_gen,
+      .vs_img_used_alias = push_set->vs_img_used_alias,
       .vs_img_unsafe = push_set->vs_img_unsafe,
    };
    return true;
@@ -1934,6 +1987,14 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 
    push_set->vs_img_bloom |= set.vs_img_bloom;
    push_set->vs_img_unsafe |= set.vs_img_unsafe;
+   if (set.vs_img_used_alias) {
+      if (!push_set->vs_img_used_alias) {
+         push_set->vs_img_used_alias = true;
+         push_set->vs_img_alias_gen = set.vs_img_alias_gen;
+      } else if (push_set->vs_img_alias_gen != set.vs_img_alias_gen) {
+         push_set->vs_img_unsafe = true;
+      }
+   }
    return true;
 }
 
@@ -2581,6 +2642,14 @@ hk_push_descriptor_set_update_template(
       push_set->data_dirty = true;
    push_set->vs_img_bloom |= tmp_set.vs_img_bloom;
    push_set->vs_img_unsafe |= tmp_set.vs_img_unsafe;
+   if (tmp_set.vs_img_used_alias) {
+      if (!push_set->vs_img_used_alias) {
+         push_set->vs_img_used_alias = true;
+         push_set->vs_img_alias_gen = tmp_set.vs_img_alias_gen;
+      } else if (push_set->vs_img_alias_gen != tmp_set.vs_img_alias_gen) {
+         push_set->vs_img_unsafe = true;
+      }
+   }
    return true;
 }
 

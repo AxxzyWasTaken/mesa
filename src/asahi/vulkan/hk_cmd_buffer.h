@@ -6849,11 +6849,21 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
 
    uint64_t draw_bloom = 0;
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
       if (desc->push_active & BITFIELD_BIT(s)) {
          if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {
             hk_sync_vertex_images(cmd, cs);
             return;
+         }
+         if (desc->push[s]->vs_img_used_alias) {
+            if (!dev ||
+                desc->push[s]->vs_img_alias_gen !=
+                   __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE)) {
+               hk_sync_vertex_images(cmd, cs);
+               return;
+            }
+            hk_sync_note_alias_att_bloom(cmd, desc->push[s]->vs_img_alias_gen);
          }
          draw_bloom |= desc->push[s]->vs_img_bloom;
       } else if (desc->sets[s]) {
@@ -6862,6 +6872,17 @@ hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
              __atomic_load_n(&set->vs_img_unsafe, __ATOMIC_RELAXED)) {
             hk_sync_vertex_images(cmd, cs);
             return;
+         }
+         if (__atomic_load_n(&set->vs_img_used_alias, __ATOMIC_ACQUIRE)) {
+            const uint64_t set_gen =
+               __atomic_load_n(&set->vs_img_alias_gen, __ATOMIC_RELAXED);
+            if (!dev ||
+                set_gen !=
+                   __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_ACQUIRE)) {
+               hk_sync_vertex_images(cmd, cs);
+               return;
+            }
+            hk_sync_note_alias_att_bloom(cmd, set_gen);
          }
          draw_bloom |= __atomic_load_n(&set->vs_img_bloom, __ATOMIC_RELAXED);
       }

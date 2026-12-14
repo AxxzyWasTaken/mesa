@@ -9981,10 +9981,10 @@ hk_xfer_begin_image_with_src(struct hk_cmd_buffer *cmd, VkImage _dst,
    VK_FROM_HANDLE(hk_image, dst, _dst);
    uint64_t lo, hi;
    hk_image_va_range(dst, &lo, &hi);
-   uint64_t bloom = hk_image_att_bloom(&dst->vk);
+   uint64_t bloom = hk_image_att_bloom_cmd(cmd, &dst->vk);
    if (_src != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_image, src, _src);
-      bloom |= hk_image_att_bloom(&src->vk);
+      bloom |= hk_image_att_bloom_cmd(cmd, &src->vk);
    }
    hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false, bloom);
 }
@@ -10497,7 +10497,7 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
    hk_xfer_begin_buffer(cmd, pCopyImageToBufferInfo->dstBuffer, 0, UINT64_MAX);
-   cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom(&src_image->vk);
+   cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom_cmd(cmd, &src_image->vk);
    hk_xfer_copyimagetobuffer2(commandBuffer, pCopyImageToBufferInfo);
    hk_sync_xfer_end(cmd);
    if (qcap.active && pCopyImageToBufferInfo->regionCount > 0) {

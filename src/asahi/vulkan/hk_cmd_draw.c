@@ -5800,7 +5800,7 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
          const struct vk_image *image = res_iview->vk.image;
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
-         render->att_bloom |= hk_image_att_bloom(image);
+         render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
          if (hk_img->swapchain_memory)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {
@@ -7218,7 +7218,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             continue;
          const struct hk_image *hk_img =
             container_of(image, struct hk_image, vk);
-         render->att_bloom |= hk_image_att_bloom(image);
+         render->att_bloom |= hk_image_att_bloom_cmd(cmd, image);
          if (hk_img->swapchain_memory)
             continue;
          if (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) {

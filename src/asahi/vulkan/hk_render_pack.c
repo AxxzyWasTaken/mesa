@@ -1536,6 +1536,8 @@ render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
       (cs->sync.vtx_mem ? HK_SYNC_GFX_VTX_MEM : 0);
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
+   if (source->sync.used_alias_att_bloom)
+      hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
@@ -2042,6 +2044,8 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
+   if (source->sync.used_alias_att_bloom)
+      hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
                               item->sync.dep[sq].rpack_vdm_img_bloom);
@@ -2256,6 +2260,8 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->sync.epoch = source->sync.epoch;
    slice->sync.has_alias_image_render = source->sync.has_alias_image_render;
    slice->sync.buffer_alias_mem_gen = source->sync.buffer_alias_mem_gen;
+   slice->sync.used_alias_att_bloom = source->sync.used_alias_att_bloom;
+   slice->sync.alias_att_bloom_gen = source->sync.alias_att_bloom_gen;
    if (carry_tail_req || carry_in_slice_req)
       slice->sync.cdm_img_bloom = source->sync.cdm_img_bloom;
    list_inithead(&slice->control_streams);

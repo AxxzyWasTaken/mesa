@@ -180,6 +180,17 @@ struct hk_device {
     * HK_SYNC_GFX_MEM. */
    uint32_t buffer_alias_mem_gen;
 
+   /* Protects per-memory live image VA interval lists (hk_device_memory::
+    * image_va_binds) across hk_BindImageMemory2(), hk_DestroyImage(), and
+    * hk_FreeMemory(). */
+   simple_mtx_t image_va_binds_lock;
+   /* Monotonic atomic counter incremented whenever a tracked image transitions
+    * has_va_alias 0 -> 1 (overlapping bind or untracked image bind on a
+    * memory with tracked images) or a tracked ALIAS_BIT image is destroyed.
+    * Checked at submit time so CBs that relied on exact ALIAS_BIT image blooms
+    * conservatively degrade to UINT64_MAX on late aliasing. */
+   uint64_t image_va_alias_gen;
+
    /* Monotonic counter incremented atomically whenever a GPU-readable buffer
     * or an image aliases an hk_device_memory that also backs a
     * TRANSFER_DST-only buffer. Checked by host-CPU async query copy so late

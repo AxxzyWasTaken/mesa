@@ -32,6 +32,7 @@
 #include "hk_g17p_meta_copy_core.h"
 #include "hk_image_layout_core.h"
 #include "hk_physical_device.h"
+#include "hk_sync.h"
 
 #include "vk_format.h"
 
@@ -2062,6 +2063,7 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
       hk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,
                             pAllocator);
    }
+   hk_sync_note_image_destroy(dev, image);
    hk_ax03_image_finish(dev, image);
 
    vk_image_finish(&image->vk);
@@ -2580,6 +2582,8 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
                                 "image plane %u exceeds bound memory", plane);
          }
       }
+
+      hk_sync_note_image_bind(dev, image, mem);
 
       /* A plane with a GPU address of its own can be written through that
        * alternate address (regardless of image usage), and a storage image

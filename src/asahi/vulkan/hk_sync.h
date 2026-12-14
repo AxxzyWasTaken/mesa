@@ -764,6 +764,14 @@ struct hk_sync_state {
    bool has_alias_image_render;
    uint32_t buffer_alias_mem_gen;
 
+   /* Snapshot of hk_device::image_va_alias_gen taken before the first
+    * non-overlapping ALIAS_BIT image got an exact att_bloom / vtx_img_bloom
+    * in this command buffer. If image_va_alias_gen advances before submit,
+    * submit-time resolution degrades all bloom narrowing in this CB to
+    * UINT64_MAX. */
+   bool used_alias_att_bloom;
+   uint64_t alias_att_bloom_gen;
+
    /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
     * overwritten via a full struct assignment before its count advances, and
     * every reader stays below *_count. */
@@ -1054,9 +1062,18 @@ void hk_ta_gfx_mem_gate_set_for_test(int value);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
                               struct hk_device_memory *mem,
                               VkBufferUsageFlags2 usage);
+void hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
+                             struct hk_device_memory *mem);
+void hk_sync_note_image_destroy(struct hk_device *dev, struct hk_image *image);
+void hk_sync_note_memory_free(struct hk_device *dev,
+                              struct hk_device_memory *mem);
 bool hk_image_attachment_reaches_memory(const struct hk_image *image,
                                         bool *alias_image_out);
 uint64_t hk_image_att_bloom(const struct vk_image *image);
+uint64_t hk_image_att_bloom_cmd(struct hk_cmd_buffer *cmd,
+                                const struct vk_image *image);
+void hk_sync_note_alias_att_bloom(struct hk_cmd_buffer *cmd,
+                                  uint64_t alias_gen);
 void hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
                                    const VkDependencyInfo *info,
                                    bool image_class);
