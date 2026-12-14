@@ -7268,6 +7268,13 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * own shaders, which run inside a meta operation or a transfer, keep the
     * default. */
    const bool app = !cmd->in_meta && !cmd->sync.xfer_depth;
+   if (!cmd->in_meta && hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled) {
+      if (unlikely(s->info.writes_external_memory))
+         cmd->g17p_storage.writes_buffer_mem = true;
+      if (unlikely(hk_shader_uses_storage_images(s) ||
+                   s->b.info.uses_ray_traversal))
+         hk_g17p_storage_flush_dirty_compute(cmd);
+   }
    if (app)
       cmd->zclear.shader_depth++;
    dispatch_grid_shader_impl(cmd, s, grid, in_threads);
@@ -7704,6 +7711,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          fast->has_loops = s->b.info.has_loops;
          fast->max_static_work = hk_pack_max_static_work(dev);
          fast->uses_global_atomics = s->b.info.uses_global_atomics;
+         fast->uses_storage_images =
+            hk_shader_uses_storage_images(s) || s->b.info.uses_ray_traversal;
+         fast->writes_external_memory = s->info.writes_external_memory;
 
          /* Precompute workgroup coalescing parameters for grid-varying fast
           * dispatches. */
@@ -8581,6 +8591,14 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
 
    if (unlikely(!fast->valid || (baseGroupX | baseGroupY | baseGroupZ) != 0 ||
                 cmd->in_meta || cmd->copy_pending.batch.count ||
+                (fast->uses_storage_images &&
+                 (cmd->g17p_storage.dirty.size != 0 ||
+                  cmd->g17p_storage.dormant_untracked ||
+                  (cmd->g17p_storage.dormant_dirty.size != 0 &&
+                   __atomic_load_n(&hk_cmd_buffer_device(cmd)
+                                       ->g17p_storage_decomp.storage_view_gen,
+                                   __ATOMIC_ACQUIRE) !=
+                      cmd->g17p_storage.checked_view_gen))) ||
                 cmd->state.conditional.active ||
                 cmd->state.deferred_clear_count != 0 ||
                 cmd->state.pending_z_store.cs != NULL ||
@@ -8836,6 +8854,12 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
 
    const uint64_t threads =
       (uint64_t)global_size[0] * global_size[1] * global_size[2];
+   if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled) {
+      if (unlikely(fast->uses_storage_images))
+         cmd->g17p_storage.uses_storage_shader = true;
+      if (unlikely(fast->writes_external_memory))
+         cmd->g17p_storage.writes_buffer_mem = true;
+   }
    cs->uses_global_atomics |= fast->uses_global_atomics;
    cs->sib_threads = threads > UINT64_MAX - cs->sib_threads
                         ? UINT64_MAX : cs->sib_threads + threads;

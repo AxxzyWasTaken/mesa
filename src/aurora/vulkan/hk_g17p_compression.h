@@ -426,6 +426,74 @@ hk_g17p_compression_eligible(enum agx_chip chip, unsigned plane,
    return hk_hal200_compression_eligible(chip, 0, plane, info);
 }
 
+/* Gen9/G17P lazy-decompressed colour render-target + storage compression:
+ * admits single-sample 2D / 2D-array (and cube-compatible) 1-8 byte colour
+ * images carrying BOTH COLOR_ATTACHMENT_BIT and STORAGE_BIT. Render passes
+ * and sampled views keep compressed PBE / texture descriptors; storage views
+ * pack uncompressed PBE + ro_storage texture descriptors and lazily decompress
+ * compressed tiles in place (libagx_agx3_decompress) only when transitioned to
+ * storage usage or before a storage-image shader runs.
+ *
+ * Kept separate from hk_hal200_compression_eligible() so the pure non-storage
+ * policy contract stays untouched and HK_G17P_STORAGE_RT_COMPRESS=0 cleanly
+ * disables admission for A/B comparison. */
+static inline bool
+hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
+                                        const VkImageCreateInfo *info)
+{
+   if (!agx_chip_native_agx3(chip) || plane != 0 || !info)
+      return false;
+
+   for (const void *next = info->pNext; next;) {
+      VkStructureType type;
+      const void *following;
+      memcpy(&type, next, sizeof(type));
+      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
+             sizeof(following));
+      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+         VkExternalMemoryImageCreateInfo external;
+         memcpy(&external, next, sizeof(external));
+         if (external.handleTypes)
+            return false;
+      }
+      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA ||
+          type == VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR)
+         return false;
+      next = following;
+   }
+
+   if (!hk_g17p_compression_color_format(info->format))
+      return false;
+
+   /* Exclude VK_IMAGE_CREATE_ALIAS_BIT on Gen9: an aliased storage-RT image
+    * can be overwritten via an uncompressed storage PBE after a no-init
+    * VkMemoryBarrier2 without an UNDEFINED transition, leaving stale aliased
+    * compression metadata behind. */
+   const VkImageCreateFlags allowed_flags =
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+   const VkImageUsageFlags required_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+   const VkImageUsageFlags allowed_usage =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+
+   if ((info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+       (info->extent.width != info->extent.height || info->arrayLayers % 6))
+      return false;
+
+   return info->imageType == VK_IMAGE_TYPE_2D && info->extent.depth == 1 &&
+          info->arrayLayers >= 1 && info->mipLevels >= 1 &&
+          info->samples == VK_SAMPLE_COUNT_1_BIT &&
+          info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+          !(info->flags & ~allowed_flags) &&
+          (info->usage & required_usage) == required_usage &&
+          !(info->usage & ~allowed_usage) &&
+          info->extent.width >= 16 && info->extent.height >= 16;
+}
+
 /* Whether an AGX3 chip shares single-level colour images compressed through
  * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (native AGX3B/Gen9 or M5/Gen10). */
 static inline bool

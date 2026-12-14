@@ -132,6 +132,31 @@ struct hk_image {
    bool ax03;
    struct agx_bo *ax03_shadow;
 
+   /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE image: render
+    * passes and sampled reads stay compressed; storage descriptors pack
+    * uncompressed and decompress lazily on barrier/storage-shader use. */
+   bool g17p_storage_decomp;
+   /* Atomic count of live entries for this image in dev_st->mem_binds. */
+   uint32_t g17p_storage_mem_bind_count;
+   uint32_t g17p_storage_dev_dirty;
+   /* 0 = no app STORAGE_BIT VkImageView created yet (zero-overhead dormant);
+    * 1 = first STORAGE_BIT view registering (promoting dormant entries);
+    * 2 = STORAGE_BIT view registered. Monotonic latch. */
+   uint32_t g17p_storage_view_created;
+   /* Atomic 0/1: set on compressed write or dormant UNDEFINED transition;
+    * paired via SEQ_CST Dekker store-load with g17p_storage_view_created. */
+   uint32_t g17p_storage_ever_compressed;
+   /* Atomic count of real decompresses on this image; once >= threshold,
+    * g17p_storage_demoted latches to 1 so future writes use uncompressed EOT /
+    * fills and leave tile_uncompressed metadata intact. */
+   uint32_t g17p_storage_decompress_count;
+   uint32_t g17p_storage_demoted;
+   /* Atomic bitmask of mip levels (0..31) whose metadata across all array
+    * layers is guaranteed tile_uncompressed and not re-compressed since. */
+   uint32_t g17p_storage_uncomp_mips;
+   /* Atomic 0/1: another live image overlapped this image's BO range. */
+   uint32_t g17p_storage_has_va_alias;
+
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;
 

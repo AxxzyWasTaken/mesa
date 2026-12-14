@@ -1148,6 +1148,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->lazy_twin_patch_lock, mtx_plain);
    hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */
+   hk_g17p_storage_decomp_device_init(dev, pdev->dev.chip);
    dev->host_alias.trace = hk_va_tagged_caches(pdev->dev.chip) &&
       (pdev->dev.debug & AGX_DBG_HKTRACE);
    /* A device whose dependencies always take memory scope has none to
@@ -1566,6 +1567,7 @@ fail_dev:
 fail_fd:
    close(dev->dev.fd);
 fail_init:
+   hk_g17p_storage_decomp_device_finish(dev);
    hk_sparse_alias_fini(&dev->sparse_alias);
    vk_device_finish(&dev->vk);
 fail_alloc:
@@ -1713,6 +1715,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
+   hk_g17p_storage_decomp_device_finish(dev);
    hk_sparse_alias_fini(&dev->sparse_alias);
    hk_host_imports_fini(&dev->host_alias.imports);
    simple_mtx_destroy(&dev->host_alias.lock);

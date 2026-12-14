@@ -256,6 +256,11 @@ struct hk_shader_info {
     * image atomics). Read-only texture/image loads leave this false. */
    bool writes_images;
 
+   /* The shader reads or accesses a storage image descriptor (imageLoad /
+    * imageStore / imageAtomic / memory-lowered coherent image op, excluding
+    * sampled textures, input attachments, and pure size/sample queries). */
+   bool reads_storage_images;
+
    /* The bounded G17P graphics/compute path lowers one Gen9 combined
     * image/sampler to native texture/sampler state 0. Command recording joins
     * the bound descriptor set and native sampler heap into those CProg slots.
@@ -353,6 +358,7 @@ struct hk_local_read_shader_meta {
    bool reads_images;
    bool reads_texel_buffers;
    bool writes_images;
+   bool reads_storage_images;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
    bool agx3_txf_texture_valid;
@@ -506,6 +512,12 @@ static inline uint64_t
 hk_shader_code_va(const struct hk_shader *s)
 {
    return s->bo->va->addr + s->bo_offset;
+}
+
+static inline bool
+hk_shader_uses_storage_images(const struct hk_shader *s)
+{
+   return s && (s->info.writes_images || s->info.reads_storage_images);
 }
 
 enum hk_vs_variant {

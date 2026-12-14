@@ -1045,6 +1045,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->oq_segments);
    util_dynarray_fini(&cmd->oq_merges);
    util_dynarray_fini(&cmd->oq_merged_available);
+   hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -1084,6 +1085,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_g17p_storage_cmd_init(&cmd->g17p_storage);
    list_inithead(&cmd->alias_link);
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
@@ -1192,6 +1194,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->heap_slot = 0;
    cmd->robust_index_inline_used_B = 0;
    hk_sync_reset(cmd);
+   hk_g17p_storage_cmd_reset(&cmd->g17p_storage);
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
@@ -1981,6 +1984,7 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           g18_merge_ok &&
           !last->cdm_barrier_split &&
+          !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           (!dev->host_qcopy_enabled ||
            hk_cs_has_only_host_qcopies(last) ==
@@ -2647,13 +2651,61 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
    uint16_t src_kinds = 0;
    bool any = false, ax03 = false;
    *dst_kinds = 0;
+   util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
+   cmd->g17p_storage.barrier_buf_alias_flush = false;
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
       bool acquire;
-      if (hk_ax03_barrier_acquires(cmd, bar))
+      if (hk_ax03_barrier_acquires(cmd, bar)) {
          acquire = ax03 = true;
-      else if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
-         continue;
+      } else {
+         VK_FROM_HANDLE(hk_image, image, bar->image);
+         if (image && image->g17p_storage_decomp) {
+            const enum hk_g17p_storage_barrier_op op =
+               hk_g17p_storage_classify_barrier(
+                  &cmd->g17p_storage, image, bar,
+                  cmd->vk.pool->queue_family_index, &acquire);
+            if (op == HK_G17P_STORAGE_BAR_NONE) {
+               if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+                   bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                  hk_g17p_storage_cmd_note_skipped_undef(
+                     cmd, image, &bar->subresourceRange);
+               }
+               continue;
+            }
+            if (cmd->g17p_storage.barrier_ops.size <
+                info->imageMemoryBarrierCount) {
+               uint8_t *buf = util_dynarray_grow(
+                  &cmd->g17p_storage.barrier_ops, uint8_t,
+                  info->imageMemoryBarrierCount -
+                     cmd->g17p_storage.barrier_ops.size);
+               if (buf)
+                  memset(buf, HK_G17P_STORAGE_BAR_NONE,
+                         info->imageMemoryBarrierCount);
+            }
+            if (i < cmd->g17p_storage.barrier_ops.size)
+               ((uint8_t *)cmd->g17p_storage.barrier_ops.data)[i] = (uint8_t)op;
+
+            VkImageMemoryBarrier2 b = *bar;
+            /* In-place metadata reset / decompression rewrites tile/metadata
+             * state for the whole subresource: order every later command after
+             * it (even readers outside the barrier's narrow dstStageMask), and
+             * if a decompress barrier carried srcStageMask == NONE (relying on
+             * an earlier barrier chain), order it after all prior work. */
+            b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            if (op == HK_G17P_STORAGE_BAR_DECOMPRESS &&
+                b.srcStageMask == VK_PIPELINE_STAGE_2_NONE)
+               b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+            brl_sync_transition_kinds(info, &b, hk_sync_image_class(cmd),
+                                      acquire, cmd->vk.runtime_rp_barrier,
+                                      &src_kinds, dst_kinds);
+            any = true;
+            continue;
+         }
+         if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
+            continue;
+      }
 
       /* An image in ZERO_INITIALIZED_EXT already reads as zero, so the
        * application does not know this transition writes it, and the
@@ -2671,8 +2723,17 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
       any = true;
    }
 
-   if (!any)
+   if (hk_g17p_storage_dep_needs_buf_alias_flush(cmd, info)) {
+      cmd->g17p_storage.barrier_buf_alias_flush = true;
+      src_kinds |= HK_SYNC_ALL;
+      *dst_kinds |= HK_SYNC_ALL;
+      any = true;
+   }
+
+   if (!any) {
+      util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
       return false;
+   }
    if (ax03)
       src_kinds |= ax03_src;
 
@@ -2694,6 +2755,9 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
    hk_cmd_buffer_end_compute(cmd);
    brl_sync_transition_begin(cmd);
 
+   const uint8_t *cached_ops = cmd->g17p_storage.barrier_ops.data;
+   const size_t cached_op_count = cmd->g17p_storage.barrier_ops.size;
+
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *bar = &info->pImageMemoryBarriers[i];
       bool acquire;
@@ -2705,10 +2769,23 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
          continue;
       }
 
+      VK_FROM_HANDLE(hk_image, image, bar->image);
+      if (image && image->g17p_storage_decomp) {
+         const enum hk_g17p_storage_barrier_op op =
+            i < cached_op_count
+               ? (enum hk_g17p_storage_barrier_op)cached_ops[i]
+               : HK_G17P_STORAGE_BAR_NONE;
+         if (op != HK_G17P_STORAGE_BAR_NONE) {
+            hk_g17p_storage_emit_image_range(
+               cmd, image, &bar->subresourceRange,
+               op == HK_G17P_STORAGE_BAR_RESET, AGX_BARRIER_ALL);
+         }
+         continue;
+      }
+
       if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
          continue;
 
-      VK_FROM_HANDLE(hk_image, image, bar->image);
       if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
          hk_init_zero_compressed_image(cmd, image, &bar->subresourceRange);
       } else {
@@ -2717,6 +2794,11 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
                         &bar->subresourceRange, true);
       }
    }
+
+   if (cmd->g17p_storage.barrier_buf_alias_flush)
+      hk_g17p_storage_flush_buf_alias_dirty(cmd, info);
+   util_dynarray_clear(&cmd->g17p_storage.barrier_ops);
+   cmd->g17p_storage.barrier_buf_alias_flush = false;
 
    /* The clears are device writes that the second scope reads, as an
     * application transfer-to-shader dependency would order them. */
@@ -2892,6 +2974,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * dependencies out of the tiling prefix. Other non-native chips keep
        * the conservative HK_SYNC_ALL barrier. */
       uint16_t init_dst;
+      hk_g17p_storage_cmd_note_barrier(cmd, pDependencyInfo);
       const bool init =
          brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);
       if (agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -2965,6 +3048,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* Metadata initialization of discarded compressed storage images and
     * ZERO_INITIALIZED_EXT compressed images: its first scope is taken before
     * this dependency is recorded. */
+   hk_g17p_storage_cmd_note_barrier(cmd, pDependencyInfo);
    uint16_t init_dst;
    const bool init =
       brl_discard_init_prepare(cmd, pDependencyInfo, 0, &init_dst);

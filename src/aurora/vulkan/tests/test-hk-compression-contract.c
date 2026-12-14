@@ -15,6 +15,7 @@
 #include "vk_alloc.h"
 #include "hk_g17p_compression.h"
 #include "hk_g17p_decompress.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_native_descriptor.h"
@@ -845,7 +846,11 @@ check_m5_r11_mipmapped_layered_storage(struct hk_physical_device *pdev)
          };
          VkImage image = VK_NULL_HANDLE;
          assert(hk_CreateImage(device, &other, NULL, &image) == VK_SUCCESS);
-         assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+         const bool expect_g17p_storage_rt =
+            !nocompress && hk_g17p_storage_rt_compress_enabled() &&
+            hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &other);
+         assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+                expect_g17p_storage_rt);
          hk_DestroyImage(device, image, NULL);
       }
 
@@ -1041,7 +1046,11 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
 
    neg.format = VK_FORMAT_R16G16B16A16_SFLOAT;
    assert(hk_CreateImage(device, &neg, NULL, &image) == VK_SUCCESS);
-   assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+   const bool expect_g17p_storage_rt =
+      hk_g17p_storage_rt_compress_enabled() &&
+      hk_g17p_storage_rt_compression_eligible(dev->dev.chip, 0, &neg);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed ==
+          expect_g17p_storage_rt);
    hk_DestroyImage(device, image, NULL);
    neg.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 

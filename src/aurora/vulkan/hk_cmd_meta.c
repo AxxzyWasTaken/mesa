@@ -3205,6 +3205,11 @@ hk_g17p_block_mip_region(struct hk_cmd_buffer *cmd, struct hk_image *src,
                                 hk_image_base_address(dst, 0),
                                 dst->planes[0].layout.size_B);
    }
+   if (dst->g17p_storage_decomp) {
+      hk_g17p_storage_cmd_mark_dirty(cmd, dst, region->dstSubresource.mipLevel,
+                                     1, region->dstSubresource.baseArrayLayer,
+                                     1);
+   }
 }
 
 /*
@@ -3462,6 +3467,8 @@ hk_g17p_block_upload_supported(struct hk_device *dev,
 {
    if (!hk_g17p_block_mip_supported(dev->dev.chip) || info->regionCount == 0 ||
        !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout) ||
+       (image->g17p_storage_decomp &&
+        p_atomic_read(&image->g17p_storage_demoted)) ||
        image->plane_count != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        vk_format_is_depth_or_stencil(image->vk.format) ||
@@ -3660,6 +3667,10 @@ hk_g17p_block_upload(struct hk_cmd_buffer *cmd, struct hk_buffer *buffer,
          hk_meta_record_compute_attachment(cmd,
                                            hk_image_base_address(image, 0),
                                            image->planes[0].layout.size_B);
+         if (image->g17p_storage_decomp) {
+            hk_g17p_storage_cmd_mark_dirty(cmd, image, sub->mipLevel, 1,
+                                           sub->baseArrayLayer + l, 1);
+         }
       }
    }
 }
@@ -3694,7 +3705,9 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       /* An exact 2x level that stays compressed takes the compressed PBE,
        * where the PBE compresses it; the raw writes below leave it
        * uncompressed. */
-      if (exact_2x2 && metadata && hk_g17p_block_mip_supported(dev->dev.chip)) {
+      if (exact_2x2 && metadata && hk_g17p_block_mip_supported(dev->dev.chip) &&
+          !(dst->g17p_storage_decomp &&
+            p_atomic_read(&dst->g17p_storage_demoted))) {
          hk_g17p_block_mip_region(cmd, src, dst, info, region);
          continue;
       }
@@ -3844,6 +3857,12 @@ hk_compressed_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
          hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
                                    hk_image_base_address(dst, 0),
                                    dst->planes[0].layout.size_B);
+      }
+      if (dst->g17p_storage_decomp && metadata &&
+          region->dstOffsets[0].x == 0 && region->dstOffsets[0].y == 0 &&
+          width == u_minify(dst->vk.extent.width, dst_level) &&
+          height == u_minify(dst->vk.extent.height, dst_level)) {
+         hk_g17p_storage_cmd_mark_clean(cmd, dst, dst_level, 1, dst_layer, 1);
       }
    }
 }
@@ -8759,6 +8778,8 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
        src->vk.extent.depth != dst->vk.extent.depth ||
        (src->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
        (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+       (dst->g17p_storage_decomp &&
+        p_atomic_read(&dst->g17p_storage_demoted)) ||
        !hk_g17p_transfer_src_layout_supported(info->srcImageLayout) ||
        !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout))
       return false;
@@ -9170,6 +9191,16 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       }
    }
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   if (dst->g17p_storage_decomp) {
+      for (uint32_t r = 0; r < info->regionCount; ++r) {
+         const VkImageCopy2 *region = &info->pRegions[r];
+         const uint32_t layers = vk_image_subresource_layer_count(
+            &dst->vk, &region->dstSubresource);
+         hk_g17p_storage_cmd_mark_dirty(
+            cmd, dst, region->dstSubresource.mipLevel, 1,
+            region->dstSubresource.baseArrayLayer, layers);
+      }
+   }
    return true;
 }
 
@@ -10337,6 +10368,8 @@ hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (dev->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
 
    if (cmd->state.deferred_clear_count) {
       VK_FROM_HANDLE(hk_buffer, src, info->srcBuffer);
@@ -10395,6 +10428,9 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
 
    if (!info->regionCount)
       return;
+
+   if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
 
    {
       VK_FROM_HANDLE(hk_buffer, src_buf, info->srcBuffer);
@@ -10521,6 +10557,8 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_copy_pending_drain(cmd);
+   if (dev->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
 
    VK_FROM_HANDLE(hk_buffer, dst_buf, pCopyImageToBufferInfo->dstBuffer);
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageToBufferInfo->srcImage);
@@ -10581,6 +10619,8 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
 
    if (cmd->state.deferred_clear_count) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
@@ -10615,6 +10655,8 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
 
    if (cmd->state.deferred_clear_count) {
       VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
@@ -10647,6 +10689,8 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_copy_pending_drain(cmd);
+   if (hk_cmd_buffer_device(cmd)->g17p_storage_decomp.enabled)
+      cmd->g17p_storage.writes_buffer_mem = true;
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
 
