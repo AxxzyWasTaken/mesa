@@ -122,6 +122,50 @@ check_linked(void)
    return ok;
 }
 
+/* Count vector extents before scalarization and check the final group
+ * boundaries with one word left for Layer and with no space left. */
+static bool
+check_full_interface(unsigned tail, bool explicit_layer)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "full");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *vec = nir_imm_vec4(&b, 0, 0, 0, 1);
+   nir_store_output(&b, vec, zero, .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_POS,
+                                     .num_slots = 1});
+   for (unsigned i = 0; i < 31; ++i) {
+      nir_store_output(&b, vec, zero, .write_mask = i == 30 ? BITFIELD_MASK(tail) : 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = VARYING_SLOT_VAR0 + i,
+                                        .num_slots = 1});
+   }
+   b.shader->info.outputs_written =
+      VARYING_BIT_POS | BITFIELD64_RANGE(VARYING_SLOT_VAR0, 31);
+   if (explicit_layer) {
+      nir_store_output(&b, nir_imm_int(&b, 1), zero, .write_mask = 1,
+                       .src_type = nir_type_int32,
+                       .io_semantics = {.location = VARYING_SLOT_LAYER,
+                                        .num_slots = 1});
+      b.shader->info.outputs_written |= VARYING_BIT_LAYER;
+   }
+
+   const unsigned words = agx_nir_user_words(b.shader);
+   bool ok = words == 120 + tail + explicit_layer;
+   if (words < 124)
+      agx_nir_lower_default_layer(b.shader);
+   struct agx_unlinked_uvs_layout layout = {0};
+   agx_nir_lower_uvs(b.shader, &layout, true, false, -1);
+   struct agx_varyings_vs linked;
+   agx_assign_uvs(&linked, &layout, VARYING_BIT_VAR(1), VARYING_BIT_VAR(2));
+   ok &= layout.user_size == 124 && layout.group_offs[UVS_PSIZ] == 128;
+   ok &= layout.size == 128 + (tail == 3);
+   ok &= !!linked.slots[VARYING_SLOT_LAYER] == (tail == 3);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -137,6 +181,11 @@ main(void)
    }
    if (!check_linked()) {
       fprintf(stderr, "linked layout: FAIL\n");
+      ok = false;
+   }
+   if (!check_full_interface(3, false) || !check_full_interface(3, true) ||
+       !check_full_interface(4, false)) {
+      fprintf(stderr, "full vertex interface: FAIL\n");
       ok = false;
    }
    glsl_type_singleton_decref();

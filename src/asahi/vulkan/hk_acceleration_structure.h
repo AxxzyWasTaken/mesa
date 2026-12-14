@@ -20,9 +20,15 @@ bool hk_gen1_publish_buffer_as_addresses(struct hk_device *dev,
 uint64_t hk_gen1_upload_as_table(struct hk_cmd_buffer *cmd);
 uint64_t hk_gen1_as_metadata_addr(struct hk_cmd_buffer *cmd,
                                   struct vk_acceleration_structure *as);
+/* Only disabled vertex tables yield a successful zero address. On failure
+ * the command buffer has an error and the caller must stop recording.
+ */
+bool hk_vertex_table_entry(struct hk_cmd_buffer *cmd,
+                           struct vk_acceleration_structure *as, uint64_t *address);
 struct hk_agx3_plan_args;
 
 void hk_gen1_rq_finish(struct hk_device *dev);
+void hk_host_as_device_finish(struct hk_device *dev);
 VkResult hk_device_init_accel_struct_state(struct hk_device *device);
 void hk_device_finish_accel_struct_state(struct hk_device *device);
 void hk_m5_as_buffer_bound(struct hk_device *dev, struct vk_buffer *buffer);

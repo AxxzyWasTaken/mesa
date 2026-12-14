@@ -95,6 +95,9 @@ struct agx_linked_shader {
     * epilog / monolithic fragment shader. */
    uint8_t color_rts_written;
 
+   /* Every linked fragment part permits shared-edge MSAA shading. */
+   bool msaa_tri_merge_safe;
+
    /* Coefficient register bindings */
    struct agx_varyings_fs cf;
 
@@ -161,6 +164,11 @@ struct agx_velem_key {
     * it a byte at a time (agx_nir_lower_vbo()).
     */
    bool unaligned : 1;
+
+   /* Optional Vulkan vertex input binding index for sharing dynamic stride
+    * loads across attributes of the same binding (agx_nir_lower_vbo()). */
+   bool has_binding : 1;
+   uint8_t binding : 5;
 };
 
 struct agx_vs_prolog_key {
@@ -209,6 +217,9 @@ struct agx_fs_prolog_key {
 
    /* Need to lower desktop OpenGL polygon stipple */
    bool polygon_stipple;
+
+   /* Need to lower Vulkan stippled Bresenham lines */
+   bool line_stipple;
 
    /* If we discard, whether we need to run Z/S tests */
    bool run_zs_tests;
@@ -374,6 +385,17 @@ struct agx_fs_epilog_link_info {
 };
 static_assert(sizeof(struct agx_fs_epilog_link_info) == 8, "packed");
 
+/* Keep the API sample-rate and Z/S contracts even when unrolling or
+ * splitting the shader removed them from the compiled main. */
+static inline bool
+agx_hal200_msaa_tri_merge_disable(unsigned samples,
+                                 const struct agx_linked_shader *linked,
+                                 const struct agx_fs_epilog_link_info *link)
+{
+   return samples > 1 && (!linked->msaa_tri_merge_safe || link->sample_shading ||
+                          link->write_z || link->write_s);
+}
+
 enum agx_epilog_clear_fill {
    AGX_EPILOG_CLEAR_FILL_NONE = 0,
    AGX_EPILOG_CLEAR_FILL_ZERO = 1,         /* (0, 0, 0, 0) */
@@ -472,6 +494,9 @@ struct agx_fs_epilog_key {
     * is written and the draw can keep OPAQUE/PUNCH_THROUGH HSR without relying
     * on the ISP background shader surviving covered tiles or partial renders. */
    uint16_t clear_fill_rt;
+
+   /* Emit the blend destination term first (nir_lower_blend_rt::dst_term_first). */
+   bool blend_dst_first;
 
    /* Render targets whose tile value must be stored back unchanged (colour
     * write disabled while raster coverage still makes the tile nonempty).

@@ -43,6 +43,7 @@ struct hk_heap_usage {
    dev_t render_dev;
    unsigned refcount;
    uint64_t used[3];
+   p_atomic_uint64_t internal[3];
    p_atomic_uint64_t cached[3];
 };
 
@@ -50,9 +51,25 @@ struct hk_memory_heap {
    uint64_t size, allocation_limit;
    /* Point into the physical device's hk_heap_usage. */
    uint64_t *used;
+   p_atomic_uint64_t *internal;
    p_atomic_uint64_t *cached;
    VkMemoryHeapFlags flags;
 };
+
+static inline uint64_t
+hk_heap_internal(const struct hk_memory_heap *heap)
+{
+   return heap->internal ? p_atomic_read(&heap->internal->value) : 0;
+}
+
+/* The legacy app limit can be smaller than the advertised heap. Only the
+ * physical heap capacity is shared with driver allocations.
+ */
+static inline uint64_t
+hk_heap_app_limit(const struct hk_memory_heap *heap, uint64_t internal)
+{
+   return MIN2(heap->allocation_limit, heap->size - MIN2(heap->size, internal));
+}
 
 struct hk_physical_device {
    struct vk_physical_device vk;
@@ -75,6 +92,12 @@ struct hk_physical_device {
    uint64_t sysmem;
    float sysmem_heap_percent;
 
+   struct {
+      simple_mtx_t lock;
+      int64_t when_ns;
+      uint64_t available;
+   } budget_sample;
+
    struct hk_queue_family queue_families[3];
    uint8_t queue_family_count;
 
@@ -89,6 +112,10 @@ struct hk_physical_device {
 
    simple_mtx_t debug_compile_lock;
 
+   /* Lazily initialized NIR library for software FP64 lowering. */
+   struct nir_shader *float64_shader;
+   simple_mtx_t float64_lock;
+
    /* Whether any [SU]SCALED format has sampled-image (or input-attachment)
     * features. Only then can a valid application descriptor carry a nonzero
     * hk_sampled_image_descriptor_sw::scaled_conversion kind. */
@@ -98,15 +125,26 @@ struct hk_physical_device {
    /* Set once a device of this GPU creates a sampler whose border colour G17P
     * shaders must emulate (hk_CreateSampler). Shaders compiled before then
     * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); the shader cache key carries it. Per physical device
-    * because the cache key is computed from it (hk_hash_graphics_state). */
+    * (hk_border_twin); hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
+    * demotions while shaders without border-eligible sampling stay cached. */
    uint32_t border_emulation;
 
-   /* Set once a device of this GPU creates an image view with a non-zero
-    * relative minLod (hk_image_view_init). Shaders compiled before then leave
-    * image-view minLod emulation out and are replaced by emulating twins when
-    * bound (hk_min_lod_twin); the shader cache key carries it. */
-   uint32_t min_lod_emulation;
+   /* Set once a device of this GPU creates an RGBA4 UNORM image view
+    * (hk_image_view_init) or a G17P CLAMP_TO_BORDER FLOAT_OPAQUE_BLACK
+    * sampler (hk_CreateSampler). Native AGX3 only enables custom-border
+    * emulation for FLOAT_OPAQUE_BLACK when both exist. */
+   uint32_t has_rgba4_image;
+   uint32_t has_rgba4_border_sampler;
+
+   /* Bitmask of HK_MIN_LOD_CLASS_BIT(dim, type) classes for which a device of
+    * this GPU has created an image view with a non-zero relative minLod
+    * (hk_image_view_init). Shaders compiled before a matching class bit is set
+    * leave emulation for that class out and switch to an emulating twin when
+    * bound (hk_min_lod_twin); hk_deserialize_api_shader_impl() eagerly
+    * promotes deferred-twin entries for active matching classes and refuses
+    * demotions while shaders without matching sampling stay cached. */
+   uint32_t min_lod_emulation_mask;
 
    /* Set once a device of this GPU creates a sparse-residency buffer
     * (hk_CreateBuffer). M5 shaders compiled before then leave sparse-buffer
@@ -144,12 +182,24 @@ void hk_cache_identity(const uint8_t build_sha[32],
                        uint64_t env_hash, uint8_t uuid[VK_UUID_SIZE],
                        uint64_t *disk_cache_id);
 
+static inline uint32_t
+hk_physical_device_min_lod_mask(const struct hk_physical_device *pdev)
+{
+   return __atomic_load_n(&pdev->min_lod_emulation_mask, __ATOMIC_ACQUIRE);
+}
+
 void hk_border_emulation_recall(struct hk_physical_device *pdev);
 void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
+struct hk_instance;
+bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
+                                     enum agx_chip chip);
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
+
+void hk_init_memory_types(struct hk_physical_device *pdev,
+                          uint32_t sysmem_heap_idx);
 
 uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit);
 

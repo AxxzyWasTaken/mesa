@@ -24,6 +24,7 @@
 #include "hk_physical_device.h"
 #include "hk_queue.h"
 #include "util/u_atomic.h"
+#include "vk_cmd_enqueue_entrypoints.h"
 
 /* Wrapped libdrm syncobj entrypoints for unit-testing hk_cmd_pending pooling. */
 static uint32_t next_fake_syncobj = 100;
@@ -139,6 +140,7 @@ init_mock_pool(struct hk_cmd_pool *pool, struct hk_device *dev)
    memset(pool, 0, sizeof(*pool));
    pool->vk.base.device = &dev->vk;
    pool->vk.alloc = test_allocator;
+   list_inithead(&pool->dirty_cmds);
    for (unsigned t = 0; t < HK_CMD_BO_TYPE_COUNT; ++t) {
       list_inithead(&pool->free_bos[t]);
       for (unsigned b = 0; b < HK_CMD_SPAN_BUCKET_COUNT; ++b)
@@ -220,6 +222,175 @@ test_cmd_pool_lifo_and_caps(void)
 
    free(bo_a);
    free(bo_b);
+   finish_mock_device(&dev);
+}
+
+static void
+test_cmd_pool_multipool_sharing_and_bounds(void)
+{
+   /* Few-pool workloads keep full lock-free per-pool caps. */
+   for (uint32_t n = 1; n <= HK_CMD_POOL_SCALE_THRESHOLD; ++n) {
+      assert(hk_cmd_pool_scaled_max(HK_G17P_CMD_POOL_MAIN_BO_MAX, n) ==
+             HK_G17P_CMD_POOL_MAIN_BO_MAX);
+      assert(hk_cmd_pool_scaled_max(HK_CMD_POOL_BO_MAX, n) ==
+             HK_CMD_POOL_BO_MAX);
+   }
+
+   /* BO and span caps share the same curve, including on virtio (32). */
+   assert(hk_cmd_pool_scaled_max(256, 5) == 204);
+   assert(hk_cmd_pool_scaled_max(32, 5) == 25);
+   assert(hk_cmd_pool_scaled_max(256, 8) == 128);
+   assert(hk_cmd_pool_scaled_max(256, 32) == 32);
+   assert(hk_cmd_pool_scaled_max(32, 128) == 1);
+   assert(hk_cmd_pool_scaled_max(32, 129) == 0);
+   assert(hk_cmd_pool_scaled_max(256, 1024) == 1);
+   assert(hk_cmd_pool_scaled_max(256, 1025) == 0);
+
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   hk_device_init_cmd_bos(&dev);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) ==
+          HK_CMD_DEVICE_MAIN_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) ==
+          HK_CMD_DEVICE_ROOT_BO_MAX);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) ==
+          HK_CMD_DEVICE_USC_BO_MAX);
+
+   struct hk_cmd_pool pool_a, pool_b;
+   init_mock_pool(&pool_a, &dev);
+   init_mock_pool(&pool_b, &dev);
+   dev.num_cmd_pools = 1;
+
+   /* Pool A caches 4 BOs while num_cmd_pools <= threshold. */
+   struct agx_bo backings[16];
+   struct list_head bos;
+   list_inithead(&bos);
+   for (unsigned i = 0; i < 4; ++i) {
+      backings[i] = (struct agx_bo){ .refcnt = 2 };
+      struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+      assert(bo);
+      bo->bo = &backings[i];
+      list_addtail(&bo->link, &bos);
+   }
+   hk_cmd_pool_free_bo_list(&pool_a, HK_CMD_BO_MAIN, &bos);
+   assert(pool_a.num_free_bos[HK_CMD_BO_MAIN] == 4);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+
+   /* When pool count grows high, freeing on Pool A trims its local cache and
+    * moves all idle standalone BOs into the shared device cache. */
+   dev.num_cmd_pools = 1025;
+   backings[4] = (struct agx_bo){ .refcnt = 2 };
+   struct hk_cmd_bo *bo_extra = calloc(1, sizeof(*bo_extra));
+   assert(bo_extra);
+   bo_extra->bo = &backings[4];
+   list_addtail(&bo_extra->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_a, HK_CMD_BO_MAIN, &bos);
+   assert(pool_a.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+
+   /* Pool B reuses the hottest warm BO directly from the shared device cache. */
+   struct hk_cmd_bo *reused = NULL;
+   assert(hk_cmd_pool_alloc_bo(&pool_b, HK_CMD_BO_MAIN, &reused) == VK_SUCCESS);
+   assert(reused == bo_extra);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 4);
+   struct hk_cmd_bo *second = NULL;
+   assert(hk_cmd_pool_alloc_bo(&pool_b, HK_CMD_BO_MAIN, &second) == VK_SUCCESS);
+   assert(second->bo == &backings[3]);
+   list_addtail(&second->link, &bos);
+   list_addtail(&reused->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(pool_b.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+
+   /* CreateCommandPool / DestroyCommandPool track num_cmd_pools and drain
+    * dev->cmd_bos when the last live pool is destroyed (and TrimCommandPool
+    * drains it immediately). */
+   dev.num_cmd_pools = 0;
+   VkCommandPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+   };
+   VkCommandPool cp1 = VK_NULL_HANDLE, cp2 = VK_NULL_HANDLE;
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp1) == VK_SUCCESS);
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp2) == VK_SUCCESS);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 2);
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp1, NULL);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 1);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 5);
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp2, NULL);
+   assert(p_atomic_read(&dev.num_cmd_pools) == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   for (unsigned i = 0; i < 5; ++i)
+      assert(backings[i].refcnt == 1);
+
+   /* vkTrimCommandPool drains the shared device cache as well as the pool. */
+   assert(hk_CreateCommandPool(hk_device_to_handle(&dev), &pool_ci, NULL,
+                               &cp1) == VK_SUCCESS);
+   dev.num_cmd_pools = 1025;
+   backings[5] = (struct agx_bo){ .refcnt = 2 };
+   struct hk_cmd_bo *bo_trim = calloc(1, sizeof(*bo_trim));
+   assert(bo_trim);
+   bo_trim->bo = &backings[5];
+   list_addtail(&bo_trim->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev), cp1, 0) == VK_SUCCESS);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev), cp1,
+                              VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) ==
+          VK_SUCCESS);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(backings[5].refcnt == 1);
+
+   backings[6] = (struct agx_bo){ .refcnt = 2 };
+   bo_trim = calloc(1, sizeof(*bo_trim));
+   assert(bo_trim);
+   bo_trim->bo = &backings[6];
+   list_addtail(&bo_trim->link, &bos);
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_MAIN, &bos);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   hk_TrimCommandPool(hk_device_to_handle(&dev), cp1, 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_MAIN] == 0);
+   assert(backings[6].refcnt == 1);
+   dev.num_cmd_pools = 1;
+   hk_DestroyCommandPool(hk_device_to_handle(&dev), cp1, NULL);
+
+   /* Pushing past the device-wide USC cap destroys the overflow BOs. */
+   dev.num_cmd_pools = 1025;
+   const unsigned usc_total = HK_CMD_DEVICE_USC_BO_MAX + 5;
+   struct agx_bo *usc_backings = calloc(usc_total, sizeof(*usc_backings));
+   assert(usc_backings);
+   for (unsigned i = 0; i < usc_total; ++i) {
+      usc_backings[i].refcnt = 2;
+      struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+      assert(bo);
+      bo->bo = &usc_backings[i];
+      list_addtail(&bo->link, &bos);
+   }
+   hk_cmd_pool_free_bo_list(&pool_b, HK_CMD_BO_USC, &bos);
+   assert(pool_b.num_free_bos[HK_CMD_BO_USC] == 0);
+   assert(dev.cmd_bos.num_free_bos[HK_CMD_BO_USC] == HK_CMD_DEVICE_USC_BO_MAX);
+   /* When admission is limited, evict the five oldest BOs. */
+   for (unsigned i = 0; i < usc_total; ++i)
+      assert(usc_backings[i].refcnt == (i < 5 ? 1 : 2));
+
+   /* Device teardown destroys every remaining cached BO. */
+   hk_device_finish_cmd_bos(&dev);
+   for (unsigned i = 0; i < usc_total; ++i)
+      assert(usc_backings[i].refcnt == 1);
+   free(usc_backings);
+   finish_mock_device(&dev);
+
+   /* Virtio keeps the device-wide BO cache disabled. */
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, true);
+   hk_device_init_cmd_bos(&dev);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_MAIN) == 0);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_ROOT) == 0);
+   assert(hk_cmd_device_bo_cache_max(&dev.dev, HK_CMD_BO_USC) == 0);
+   hk_device_finish_cmd_bos(&dev);
    finish_mock_device(&dev);
 }
 
@@ -508,12 +679,16 @@ test_reset_command_pool_and_pristine_skip(void)
    assert(pristine->g17p_pristine);
 
    /* 2. Seed recorded primary buffer with 12 control streams + push set +
-    * dirty state, and mark secondary buffer as RECORDING. */
+    * dirty state, and begin secondary buffer so both sit on pool.dirty_cmds. */
    uint8_t root_buf[4096];
    struct agx_ptr root = { .gpu = 0x200000, .cpu = root_buf };
    uint32_t dummy = 0x12345678;
 
-   recorded->g17p_pristine = false;
+   VkCommandBufferBeginInfo begin_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(recorded),
+                                &begin_info) == VK_SUCCESS);
    recorded->used_gfx = true;
    recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    recorded->geom_index_count = 42;
@@ -530,9 +705,22 @@ test_reset_command_pool_and_pristine_skip(void)
    assert(push != NULL);
    recorded->state.gfx.descriptors.push[0] = push;
 
-   secondary->g17p_pristine = false;
-   secondary->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
-   secondary->render_pack.head_epoch = 0x9abc;
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT sec_cond = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_TRUE,
+   };
+   VkCommandBufferInheritanceInfo sec_inh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &sec_cond,
+   };
+   VkCommandBufferBeginInfo sec_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+      .pInheritanceInfo = &sec_inh_info,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(secondary),
+                                &sec_begin) == VK_SUCCESS);
+   assert(list_length(&pool.dirty_cmds) == 2);
 
    /* 3. hk_ResetCommandPool(dev, pool, 0): skips pristine, resets recorded &
     * secondary, recycles all 12 control streams and push set into pool. */
@@ -552,7 +740,8 @@ test_reset_command_pool_and_pristine_skip(void)
 
    assert(secondary->g17p_pristine);
    assert(secondary->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
-   assert(secondary->render_pack.head_epoch == 0);
+   assert(secondary->usage_flags == 0);
+   assert(!secondary->state.conditional.inherited);
    assert(!list_is_empty(
       &pool.vk.free_command_buffers[VK_COMMAND_BUFFER_LEVEL_PRIMARY]));
 
@@ -569,7 +758,8 @@ test_reset_command_pool_and_pristine_skip(void)
    /* 5. Re-record recorded buffer with 4 recycled streams, then reset with
     * VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT: resets buffers AND releases
     * all cached CS, push sets, and recycled free command buffers. */
-   recorded->g17p_pristine = false;
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(recorded),
+                                &begin_info) == VK_SUCCESS);
    recorded->used_gfx = true;
    recorded->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
    for (unsigned i = 0; i < 4; ++i) {
@@ -678,7 +868,8 @@ test_cmd_pending_pooling(void)
 }
 
 static bool
-image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
+image_plane_compresses(enum agx_chip chip, const VkImageCreateInfo *info,
+                       unsigned plane)
 {
    struct hk_instance inst;
    struct hk_physical_device pdev;
@@ -689,10 +880,17 @@ image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
    VkResult res = hk_CreateImage(hk_device_to_handle(&dev), info, NULL, &handle);
    assert(res == VK_SUCCESS);
    VK_FROM_HANDLE(hk_image, img, handle);
-   const bool compressed = img->planes[0].layout.compressed;
+   assert(plane < img->plane_count);
+   const bool compressed = img->planes[plane].layout.compressed;
    hk_DestroyImage(hk_device_to_handle(&dev), handle, NULL);
    finish_mock_device(&dev);
    return compressed;
+}
+
+static bool
+image_compresses(enum agx_chip chip, const VkImageCreateInfo *info)
+{
+   return image_plane_compresses(chip, info, 0);
 }
 
 static void
@@ -753,7 +951,38 @@ test_compression_admission(void)
       VkImageCreateInfo rgba8 = r8;
       rgba8.format = VK_FORMAT_R8G8B8A8_UNORM;
       assert(!image_compresses(all_gens[g], &rgba8));
+
+      /* Disjoint images (multi-plane YCbCr planes and single-plane images
+       * aliasing a plane via ALIAS_BIT | DISJOINT_BIT) stay plain across all
+       * generations so both images agree on an uncompressed layout. */
+      VkImageCreateInfo r8_disjoint = r8;
+      r8_disjoint.flags |=
+         VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT;
+      assert(!image_compresses(all_gens[g], &r8_disjoint));
    }
+
+   /* 3. Multi-plane 4:2:2 YCbCr chroma plane uses vertical denominator scale
+    * [1] (= 1), not horizontal [0] (= 2): a 64x16 4:2:2 image has a 32x16
+    * chroma plane (>= 16x16 minimum for compression), while 64x14 has a 32x14
+    * chroma plane and stays uncompressed. */
+   VkImageCreateInfo ycbcr422_16 = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_G8_B8R8_2PLANE_422_UNORM,
+      .extent = { 64, 16, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   assert(image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_16, 0));
+   assert(image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_16, 1));
+
+   VkImageCreateInfo ycbcr422_14 = ycbcr422_16;
+   ycbcr422_14.extent.height = 14;
+   assert(!image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_14, 0));
+   assert(!image_plane_compresses(AGX_CHIP_G14G, &ycbcr422_14, 1));
 
    /* 3. M5 storage compression admits newly enabled 4-byte non-atomic formats,
     * TRANSIENT_ATTACHMENT_BIT, and mutable class-exhaustive formats without a
@@ -1240,9 +1469,319 @@ test_partial_reset_and_cs_create_poisoning(void)
           !vdm->fragment_attachments.complete);
    assert(vdm->render_resources.data == rr_data &&
           vdm->render_resources.size == 0);
+
+   /* A recycled payload can match the first draw byte for byte. */
+   memset(vdm->m5_render_resources_last, 0, sizeof(vdm->m5_render_resources_last));
+   assert(vdm->m5_render_resources_last_size == 0);
+   assert(!hk_m5_repeated_draw_resources(vdm, false, 0, 0, 0));
+   assert(hk_m5_repeated_draw_resources(vdm, false, 0, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 0, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 0, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 0));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.imageblock_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.threadgroup_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   vdm->tile_resources.multisample_bytes++;
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   assert(hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+
+   /* Exercise both directions of a draw/mesh switch with identical prefixes. */
+   struct drm_asahi_render_program_v2 mesh[3] = {0};
+   memcpy(mesh, vdm->m5_render_resources_last, vdm->m5_render_resources_last_size);
+   assert(!hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   assert(hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   mesh[2].threads++;
+   assert(!hk_m5_update_render_resource_key(vdm, mesh, sizeof(mesh)));
+   assert(!hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
+   assert(hk_m5_repeated_draw_resources(vdm, true, 16, 32, 64));
    hk_cs_destroy(vdm);
 
    hk_cmd_buffer_ops.destroy(vk_cmd);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
+static unsigned secondary_replay_calls;
+static bool secondary_replay_cond_active[4];
+static uint64_t secondary_replay_cond_addr[4];
+static float secondary_replay_line_width[4];
+
+static VKAPI_ATTR void VKAPI_CALL
+mock_replay_cmd_set_line_width(VkCommandBuffer commandBuffer, float lineWidth)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   assert(secondary_replay_calls < ARRAY_SIZE(secondary_replay_cond_active));
+   secondary_replay_cond_active[secondary_replay_calls] =
+      cmd->state.conditional.active;
+   secondary_replay_cond_addr[secondary_replay_calls] =
+      cmd->state.conditional.address;
+   secondary_replay_line_width[secondary_replay_calls] = lineWidth;
+   secondary_replay_calls++;
+}
+
+static void
+test_secondary_cmd_buffer_lifecycle(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
+   dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_primary = NULL;
+   struct vk_command_buffer *vk_sec_inh = NULL;
+   struct vk_command_buffer *vk_sec_noinh = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_primary) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec_inh) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec_noinh) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *primary =
+      container_of(vk_primary, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec_inh =
+      container_of(vk_sec_inh, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec_noinh =
+      container_of(vk_sec_noinh, struct hk_cmd_buffer, vk);
+
+   /* Secondary with RENDER_PASS_CONTINUE_BIT + dynamic rendering inheritance +
+    * conditional rendering inheritance must NOT materialize gfx/BO/stream state. */
+   VkFormat color_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_TRUE,
+   };
+   VkCommandBufferInheritanceRenderingInfo render_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+      .pNext = &cond_inh,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+      .depthAttachmentFormat = VK_FORMAT_D32_SFLOAT,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   VkCommandBufferInheritanceInfo inh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &render_inh,
+   };
+   VkCommandBufferBeginInfo begin_inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
+               VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      .pInheritanceInfo = &inh_info,
+   };
+
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec_inh),
+                                &begin_inh) == VK_SUCCESS);
+   assert(!sec_inh->g17p_pristine);
+   assert(sec_inh->usage_flags == begin_inh.flags);
+   assert(sec_inh->state.conditional.inherited);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+   assert(list_is_empty(&sec_inh->uploader.usc.bos));
+   assert(list_is_empty(&sec_inh->uploader.root.bos));
+   assert(list_is_empty(&sec_inh->vdm_allocations));
+   assert(sec_inh->current_cs.gfx == NULL);
+
+   vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec_inh), 2.5f);
+   assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(sec_inh)) == VK_SUCCESS);
+   assert(sec_inh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+   assert(sec_inh->state.conditional.inherited);
+
+   /* Second secondary without conditional inheritance. */
+   VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_noinh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT,
+      .conditionalRenderingEnable = VK_FALSE,
+   };
+   VkCommandBufferInheritanceRenderingInfo render_noinh = render_inh;
+   render_noinh.pNext = &cond_noinh;
+   VkCommandBufferInheritanceInfo noinh_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &render_noinh,
+   };
+   VkCommandBufferBeginInfo begin_noinh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+      .pInheritanceInfo = &noinh_info,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec_noinh),
+                                &begin_noinh) == VK_SUCCESS);
+   assert(!sec_noinh->state.conditional.inherited);
+   assert(!sec_noinh->used_gfx);
+   vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec_noinh), 4.0f);
+   assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(sec_noinh)) == VK_SUCCESS);
+
+   /* Execute both into primary with active conditional rendering. */
+   VkCommandBufferBeginInfo primary_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(primary),
+                                &primary_begin) == VK_SUCCESS);
+   primary->state.conditional.active = true;
+   primary->state.conditional.address = 0xdeadbeef00ULL;
+   primary->state.conditional.inverted = false;
+
+   secondary_replay_calls = 0;
+   VkCommandBuffer secs[2] = {
+      hk_cmd_buffer_to_handle(sec_inh),
+      hk_cmd_buffer_to_handle(sec_noinh),
+   };
+   hk_CmdExecuteCommands(hk_cmd_buffer_to_handle(primary), 2, secs);
+   assert(secondary_replay_calls == 2);
+   assert(secondary_replay_cond_active[0]);
+   assert(secondary_replay_cond_addr[0] == 0xdeadbeef00ULL);
+   assert(secondary_replay_line_width[0] == 2.5f);
+   assert(!secondary_replay_cond_active[1]);
+   assert(secondary_replay_line_width[1] == 4.0f);
+   assert(primary->state.conditional.active);
+   assert(primary->state.conditional.address == 0xdeadbeef00ULL);
+
+   /* Reset secondary via ops.reset and verify pristine + cleared state. */
+   hk_cmd_buffer_ops.reset(&sec_inh->vk, 0);
+   assert(sec_inh->g17p_pristine);
+   assert(sec_inh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(sec_inh->usage_flags == 0);
+   assert(!sec_inh->state.conditional.inherited);
+   assert(!sec_inh->used_gfx && !sec_inh->used_cs && !sec_inh->used_rt);
+   assert(list_is_empty(&sec_inh->control_streams));
+   assert(list_is_empty(&sec_inh->uploader.main.bos));
+
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&pool), 0) == VK_SUCCESS);
+   assert(sec_noinh->g17p_pristine);
+   assert(sec_noinh->vk.state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL);
+   assert(sec_noinh->usage_flags == 0);
+
+   hk_cmd_buffer_ops.destroy(vk_sec_noinh);
+   hk_cmd_buffer_ops.destroy(vk_sec_inh);
+   hk_cmd_buffer_ops.destroy(vk_primary);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
+static void
+test_dirty_cmds_pool_reset_and_destroy(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_pristine[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                      &vk_pristine[i]) == VK_SUCCESS);
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      p->render_pack.head_epoch = 0x7000 + i;
+      assert(!list_is_linked(&p->dirty_link));
+   }
+
+   struct vk_command_buffer *vk_dirty_keep = NULL;
+   struct vk_command_buffer *vk_dirty_destroy = NULL;
+   struct vk_command_buffer *vk_sec = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_dirty_keep) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_dirty_destroy) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *dirty_keep =
+      container_of(vk_dirty_keep, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *dirty_destroy =
+      container_of(vk_dirty_destroy, struct hk_cmd_buffer, vk);
+   struct hk_cmd_buffer *sec = container_of(vk_sec, struct hk_cmd_buffer, vk);
+
+   linear_ctx *orig_sec_ctx = sec->vk.cmd_queue.ctx;
+   assert(orig_sec_ctx != NULL);
+
+   VkCommandBufferBeginInfo begin_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(dirty_keep),
+                                &begin_info) == VK_SUCCESS);
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(dirty_destroy),
+                                &begin_info) == VK_SUCCESS);
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(sec),
+                                &begin_info) == VK_SUCCESS);
+   assert(list_length(&pool.dirty_cmds) == 3);
+
+   /* Populate launch and combined sampler valid bitmasks on dirty_keep. */
+   dirty_keep->used_gfx = true;
+   dirty_keep->g17p_gfx_caches_used = true;
+   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 0, 3, true);
+   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 1, 29, true);
+   hk_g17p_combined_sampler_set_valid(&dirty_keep->state.gfx, 17, true);
+   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 0, 3));
+   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 1, 29));
+   assert(hk_g17p_combined_sampler_valid(&dirty_keep->state.gfx, 17));
+
+   /* Enqueue enough commands to overflow secondary's 64 KiB linear buffer. */
+   for (unsigned i = 0; i < 2000; ++i)
+      vk_cmd_enqueue_CmdSetLineWidth(hk_cmd_buffer_to_handle(sec), (float)i);
+
+   /* Destroying a dirty CB unlinks it from pool.dirty_cmds cleanly. */
+   hk_cmd_buffer_ops.destroy(vk_dirty_destroy);
+   assert(list_length(&pool.dirty_cmds) == 2);
+
+   /* hk_ResetCommandPool(..., 0) resets only dirty CBs, preserves pristine
+    * sentinels, clears bitmasks, and reuses secondary linear_ctx in place. */
+   assert(hk_ResetCommandPool(hk_device_to_handle(&dev),
+                              hk_cmd_pool_to_handle(&pool), 0) == VK_SUCCESS);
+   assert(list_is_empty(&pool.dirty_cmds));
+   assert(!list_is_linked(&dirty_keep->dirty_link));
+   assert(!list_is_linked(&sec->dirty_link));
+   assert(dirty_keep->g17p_pristine);
+   assert(dirty_keep->state.gfx.g17p_launch_valid_mask[0] == 0);
+   assert(dirty_keep->state.gfx.g17p_launch_valid_mask[1] == 0);
+   assert(dirty_keep->state.gfx.g17p_combined_sampler_valid_mask == 0);
+   assert(sec->g17p_pristine);
+   assert(sec->vk.cmd_queue.ctx == orig_sec_ctx);
+   assert(list_is_empty(&sec->vk.cmd_queue.cmds));
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      assert(p->render_pack.head_epoch == 0x7000 + i);
+   }
+
+   /* RELEASE_RESOURCES_BIT still resets pristine CBs as well. */
+   assert(hk_ResetCommandPool(
+             hk_device_to_handle(&dev), hk_cmd_pool_to_handle(&pool),
+             VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+   assert(list_is_empty(&pool.dirty_cmds));
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i) {
+      struct hk_cmd_buffer *p =
+         container_of(vk_pristine[i], struct hk_cmd_buffer, vk);
+      assert(p->render_pack.head_epoch == 0);
+      assert(p->g17p_pristine);
+   }
+
+   hk_cmd_buffer_ops.destroy(vk_sec);
+   hk_cmd_buffer_ops.destroy(vk_dirty_keep);
+   for (unsigned i = 0; i < ARRAY_SIZE(vk_pristine); ++i)
+      hk_cmd_buffer_ops.destroy(vk_pristine[i]);
    vk_object_base_finish(&pool.vk.base);
    finish_mock_device(&dev);
 }
@@ -1251,10 +1790,13 @@ int
 main(void)
 {
    test_cmd_pool_lifo_and_caps();
+   test_cmd_pool_multipool_sharing_and_bounds();
    test_hk_cs_warm_dynarrays();
    test_cmd_buffer_pristine_and_release_bos();
    test_partial_reset_and_cs_create_poisoning();
    test_reset_command_pool_and_pristine_skip();
+   test_secondary_cmd_buffer_lifecycle();
+   test_dirty_cmds_pool_reset_and_destroy();
    test_cmd_pending_pooling();
    test_compression_admission();
    printf("hk_cmdpool_submit_comp: all tests passed (sizeof(struct hk_cs)=%zu)\n",

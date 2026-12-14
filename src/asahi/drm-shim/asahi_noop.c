@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 
 #include "asahi_g15s_stream_gate.h"
+#include "aurora_noop.h"
 #include "asahi_m5_submit_gate.h"
 #include "asahi_g17p_stream_validator.h"
 #include "util/macros.h"
@@ -939,6 +940,8 @@ merge_stream_stats(const struct asahi_g17p_stream_stats *stats)
    stream_totals.incremental_fs_ppp_updates += stats->incremental_fs_ppp_updates;
    stream_totals.incremental_cull_ppp_updates +=
       stats->incremental_cull_ppp_updates;
+   stream_totals.incremental_viewport_ppp_updates +=
+      stats->incremental_viewport_ppp_updates;
    stream_totals.no_varying_fs |= stats->no_varying_fs;
 }
 
@@ -949,10 +952,11 @@ check_bind_tail_counts(void)
    if (!spec || !spec[0])
       return;
 
-   unsigned exp_full = 0, exp_elided = 0, exp_fs_ppp = 0, exp_cull_ppp = 0;
-   const int parsed = sscanf(spec, "%u,%u,%u,%u", &exp_full, &exp_elided,
-                             &exp_fs_ppp, &exp_cull_ppp);
-   if (parsed != 3 && parsed != 4) {
+   unsigned exp_full = 0, exp_elided = 0, exp_fs_ppp = 0, exp_cull_ppp = 0,
+            exp_vp_ppp = 0;
+   const int parsed = sscanf(spec, "%u,%u,%u,%u,%u", &exp_full, &exp_elided,
+                             &exp_fs_ppp, &exp_cull_ppp, &exp_vp_ppp);
+   if (parsed < 3 || parsed > 5) {
       fprintf(stderr, "shim: invalid ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=%s\n",
               spec);
       _Exit(EXIT_FAILURE);
@@ -962,9 +966,20 @@ check_bind_tail_counts(void)
       stream_totals.state_updates - stream_totals.elided_bind_tails;
    if (full != exp_full || stream_totals.elided_bind_tails != exp_elided ||
        stream_totals.incremental_fs_ppp_updates != exp_fs_ppp ||
-       (parsed == 4 &&
-        stream_totals.incremental_cull_ppp_updates != exp_cull_ppp)) {
-      if (parsed == 4) {
+       (parsed >= 4 &&
+        stream_totals.incremental_cull_ppp_updates != exp_cull_ppp) ||
+       (parsed == 5 &&
+        stream_totals.incremental_viewport_ppp_updates != exp_vp_ppp)) {
+      if (parsed == 5) {
+         fprintf(stderr,
+                 "shim: G17P bind-tail counts mismatch: got full=%u elided=%u "
+                 "fs_ppp=%u cull_ppp=%u vp_ppp=%u, expected %u,%u,%u,%u,%u\n",
+                 full, stream_totals.elided_bind_tails,
+                 stream_totals.incremental_fs_ppp_updates,
+                 stream_totals.incremental_cull_ppp_updates,
+                 stream_totals.incremental_viewport_ppp_updates, exp_full,
+                 exp_elided, exp_fs_ppp, exp_cull_ppp, exp_vp_ppp);
+      } else if (parsed == 4) {
          fprintf(stderr,
                  "shim: G17P bind-tail counts mismatch: got full=%u elided=%u "
                  "fs_ppp=%u cull_ppp=%u, expected %u,%u,%u,%u\n",
@@ -985,10 +1000,11 @@ check_bind_tail_counts(void)
 
    fprintf(stderr,
            "shim: G17P bind-tail counts matched: full=%u elided=%u fs_ppp=%u "
-           "cull_ppp=%u\n",
+           "cull_ppp=%u vp_ppp=%u\n",
            full, stream_totals.elided_bind_tails,
            stream_totals.incremental_fs_ppp_updates,
-           stream_totals.incremental_cull_ppp_updates);
+           stream_totals.incremental_cull_ppp_updates,
+           stream_totals.incremental_viewport_ppp_updates);
 }
 
 static void __attribute__((destructor))
@@ -1257,7 +1273,8 @@ dump_submit_file(void)
    /* Order-independent over the selected variables. */
    uint64_t env_sum = 0;
    for (char **e = environ; e && *e; ++e) {
-      if (strncmp(*e, "ASAHI_", 6) && strncmp(*e, "HK_", 3) &&
+      if (strncmp(*e, "AURORA_", 7) && strncmp(*e, "BRL_", 4) &&
+          strncmp(*e, "ASAHI_", 6) && strncmp(*e, "HK_", 3) &&
           strncmp(*e, "AGX_", 4) && strncmp(*e, "MESA_", 5) &&
           strncmp(*e, "BENCH_", 6))
          continue;
@@ -2447,6 +2464,7 @@ drm_shim_driver_init(void)
    shim_device.driver_name = "asahi";
    shim_device.driver_ioctls = driver_ioctls;
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
+   aurora_shim_init();
 
    /* libdrm tells the bus from this link; without it drmGetDevices2() skips
     * the node, and Vulkan and the Gallium loader find no device. */

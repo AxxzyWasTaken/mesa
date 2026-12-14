@@ -171,14 +171,19 @@ __wrap_agx_bo_import(struct agx_device *dev, int fd)
    return bo;
 }
 
+/* Last alignment requested from agx_bo_import_host_ptr(). */
+static unsigned last_host_import_align;
+
 struct agx_bo *
 __wrap_agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
-                              enum agx_host_ptr_access access)
+                              unsigned align, enum agx_host_ptr_access access)
 {
+   last_host_import_align = align;
    enum agx_bo_flags flags = AGX_BO_HOST_PTR | AGX_BO_WRITEBACK | AGX_BO_NO_CACHE;
    if (access == AGX_HOST_PTR_READ_ONLY)
       flags |= AGX_BO_READONLY;
-   struct agx_bo *bo = mock_bo_alloc(dev, size, AIL_PAGESIZE, flags, NULL);
+   struct agx_bo *bo =
+      mock_bo_alloc(dev, size, MAX2(align, AIL_PAGESIZE), flags, NULL);
    if (bo) {
       bo->_map = ptr;
       bo->_map_size = size;
@@ -770,6 +775,19 @@ main(void)
    assert(bo_calls == before);
    pdev->mem_heaps[0].allocation_limit = 8 * 1024 * MIB;
 
+   /* With a full-size app limit, live driver BOs consume heap capacity.
+    * Reject before allocating a BO, including when usage exceeds size.
+    */
+   pdev->mem_heaps[0].internal = &heap_usage.internal[0];
+   heap_usage.used[0] = 8 * 1024 * MIB - 2 * MIB;
+   p_atomic_set(&heap_usage.internal[0].value, MIB);
+   assert(alloc(dev, 2 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   heap_usage.used[0] = 0;
+   p_atomic_set(&heap_usage.internal[0].value, 9 * 1024 * MIB);
+   assert(alloc(dev, MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == before);
+   p_atomic_set(&heap_usage.internal[0].value, 0);
+
    /* Missing/unlimited cgroups keep normal allocation behavior. */
    limited = false;
    passing = 4;
@@ -1009,6 +1027,19 @@ main(void)
    assert(hk_AllocateMemory(hk_device_to_handle(dev), &import_alloc, &allocator,
                             &memory) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
    assert(!pinned && fcntl(import_info.fd, F_GETFD) != -1);
+
+   /* The requested 1 MiB fits, but the actual imported BO does not.
+    * Roll back its charge and leave the fd with the caller.
+    */
+   import_size = 4 * MIB;
+   before = bo_calls;
+   p_atomic_set(&heap_usage.internal[0].value, pdev->mem_heaps[0].size - 2 * MIB);
+   assert(hk_AllocateMemory(hk_device_to_handle(dev), &import_alloc, &allocator,
+                            &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == before + 1 && !pinned && !host_live);
+   assert(!heap_usage.used[0] && fcntl(import_info.fd, F_GETFD) != -1);
+   p_atomic_set(&heap_usage.internal[0].value, 0);
+
    for (unsigned i = 0; i < 2; ++i) {
       import_size = i ? 4 * MIB : MIB;
       const int fd = import_info.fd;
@@ -1114,6 +1145,22 @@ main(void)
    assert(dev->va_alias_resources == 0);
    hk_FreeMemory(hk_device_to_handle(dev), hm1, &allocator);
    hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
+   assert(dev->va_alias_resources == 0 && dev->alias_live == 0 &&
+          !pinned && !host_live);
+
+   /* Host-pointer imports align their GPU VA to 64 KiB even when the VMA heap
+    * has a 16 KiB-aligned boundary available (D3D12 heap alignment promise). */
+   struct agx_va *va_spacer =
+      agx_va_alloc(&dev->dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   assert(va_spacer != NULL);
+   last_host_import_align = 0;
+   passing = 16;
+   assert(alloc_host(dev, priv_a, host_sz, &hm0) == VK_SUCCESS);
+   assert(last_host_import_align == 64 * 1024);
+   assert((hk_device_memory_addr(hk_device_memory_from_handle(hm0)) &
+           (64 * 1024 - 1)) == 0);
+   hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
+   agx_va_free(&dev->dev, va_spacer, false);
    assert(dev->va_alias_resources == 0 && dev->alias_live == 0 &&
           !pinned && !host_live);
 

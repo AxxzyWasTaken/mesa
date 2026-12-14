@@ -247,6 +247,14 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
 
    agx_resource_setup(dev, rsc);
 
+   /* An import can never move to another BO, so binding it as a writable
+    * shader image must not need the reallocation in agx_decompress(). That
+    * would leave the dma-buf behind. An uncompressed layout can be written as
+    * is, so mark it writeable up front, as the Vulkan driver marks every
+    * uncompressed image.
+    */
+   rsc->layout.writeable_image = !rsc->layout.compressed;
+
    if (rsc->layout.tiling == AIL_TILING_LINEAR) {
       rsc->layout.linear_stride_B = whandle->stride;
       rsc->layout.level_offsets_B[0] = whandle->offset;
@@ -948,11 +956,18 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
 }
 
 void
-agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image)
+agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
+                      const struct pipe_image_view *image, bool needs_pbe)
 {
    struct agx_resource *rsrc = agx_resource(image->resource);
 
-   if (image->shader_access & PIPE_IMAGE_ACCESS_WRITE) {
+   const bool write =
+      needs_pbe || (image->shader_access & PIPE_IMAGE_ACCESS_WRITE);
+   if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE &&
+       (write || (image->access & PIPE_IMAGE_ACCESS_WRITE)))
+      agx_batch_require_vtx_barriers(batch);
+
+   if (write) {
       batch->incoherent_writes = true;
 
       if (rsrc->base.b.target == PIPE_BUFFER) {
@@ -962,7 +977,7 @@ agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image)
          agx_batch_writes_storage(batch, rsrc, image->u.tex.level);
       }
    } else {
-      agx_batch_reads(batch, rsrc);
+      agx_batch_reads_stage(batch, rsrc, stage);
    }
 }
 
@@ -1102,7 +1117,7 @@ agx_replace_buffer_storage(struct pipe_context *pctx,
                            struct pipe_resource *pdst,
                            struct pipe_resource *psrc,
                            unsigned minimum_num_rebinds,
-                           uint32_t rebind_mask, uint32_t delete_buffer_id)
+                           uint64_t rebind_mask, uint32_t delete_buffer_id)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
@@ -1869,7 +1884,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
       agx_resource(pctx->screen->resource_create(pctx->screen, templ));
 
    if (!new_res) {
-      mesa_loge("asahi: no memory to reallocate a resource");
+      mesa_loge("aurora: no memory to reallocate a resource");
       return false;
    }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
@@ -2148,11 +2163,10 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
 
    /* Neither AGX3 generation publishes the ISP's depth/stencil dimensions the
     * way AGX2 does, and the two do not agree with each other either, so take
-    * the packing from the shared witness rather than the AGX2 struct. The
-    * Gallium path had been publishing G17P's 15-bit pair on G17G, which the
-    * kernel's M5 depth admission refused as soon as a render actually carried
-    * a depth attachment. */
-   if (dev->chip == AGX_CHIP_G18G || dev->chip == AGX_CHIP_G17P || agx_chip_g17_m5(dev->chip)) {
+    * the packing from the shared witness rather than the AGX2 struct. Every
+    * AGX3 path (native AGX3 including G15/G16/G17P, HAL300 M5, and G18G)
+    * shares agx_zls_pixels(), matching Honeykrisp. */
+   if (agx_chip_agx3_path(dev->chip)) {
       c->isp_zls_pixels =
          agx_zls_pixels(dev->chip, c->width_px, c->height_px, c->depth.base,
                         c->depth.comp_base, c->stencil.base,
@@ -2254,14 +2268,21 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
       c->fragment_helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   /* ASAHI_MESA_DEBUG=stats times every render (agx_batch_print_stats()). */
-   if (batch->timestamps.size > 0 ||
-       ((agx_device(batch->ctx->base.screen)->debug & AGX_DBG_STATS) &&
-        batch->ctx->timestamps)) {
+   /* ASAHI_MESA_DEBUG=stats times every render (agx_batch_print_stats()). Once
+    * a context uses PIPE_QUERY_TIMESTAMP, record frag_end on every render so a
+    * glQueryCounter(GL_TIMESTAMP) issued after glFlush() can still fold the
+    * flushed batch's GPU completion time. */
+   const bool stats = (dev->debug & AGX_DBG_STATS) && batch->ctx->timestamps;
+   if ((batch->timestamps.size > 0 && batch->ctx->timestamps) || stats) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
       c->ts_vtx.start.offset = agx_timestamp_offset(batch, vtx_start);
       c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
+      batch->has_vdm_end_ts = true;
+   } else if (batch->ctx->uses_timestamp_queries && batch->ctx->timestamps) {
+      c->ts_frag.end.handle = batch->ctx->timestamp_handle;
+      c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
+      batch->has_vdm_end_ts = true;
    }
 }
 
@@ -2303,8 +2324,24 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
       simple_mtx_lock(&screen->flush_seqid_lock);
 
       uint64_t val = p_atomic_read(&screen->flush_wait_seqid);
-      if (val < ctx->flush_last_seqid)
-         p_atomic_set(&screen->flush_wait_seqid, ctx->flush_last_seqid);
+      uint64_t prev_gen = p_atomic_read(&screen->flush_pub_gen);
+      uint64_t new_gen = prev_gen;
+      bool published = false;
+
+      if (ctx->flush_last_seqid != ctx->flush_my_seqid ||
+          val < ctx->flush_last_seqid) {
+         if (val < ctx->flush_last_seqid)
+            p_atomic_set(&screen->flush_wait_seqid, ctx->flush_last_seqid);
+         /* Advance flush_pub_gen even when flush_last_seqid <= val: a
+          * context that reserved an older seqid and submitted late can
+          * still chain its fence onto the timeline at val, so other
+          * contexts must not treat an earlier retirement of val as
+          * covering this publication.
+          */
+         new_gen = prev_gen + 1;
+         p_atomic_set(&screen->flush_pub_gen, new_gen);
+         published = true;
+      }
 
       /* Note: it's possible for the max() logic above to be "wrong" due
        * to a race in agx_batch_submit causing out-of-order timeline point
@@ -2316,25 +2353,33 @@ agx_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
       simple_mtx_unlock(&screen->flush_seqid_lock);
 
       /* Optimization: Avoid serializing against our own queue by
-       * recording the last seen foreign seqid when flushing, and our own
-       * flush seqid. If we then try to sync against our own seqid, we'll
-       * instead sync against the last possible foreign one. This is *not*
-       * the `val` we got above, because another context might flush with a
-       * seqid between `val` and `flush_last_seqid` (which would not update
-       * `flush_wait_seqid` per the logic above). This is somewhat
-       * conservative: it means that if *any* foreign context flushes, then
-       * on next flush of this context we will start waiting for *all*
-       * prior submits on *all* contexts (even if unflushed) at that point,
-       * including any local submissions prior to the latest one. That's
-       * probably fine, it creates a one-time "wait for the second-previous
-       * batch" wait on this queue but that still allows for at least
-       * the previous batch to pipeline on the GPU and it's one-time
-       * until another foreign flush happens. Phew.
+       * recording the last seen foreign (seqid, pub_gen) when flushing,
+       * and our own (flush_my_seqid, flush_my_gen). If we then try to
+       * sync against our own (seqid, pub_gen) with no intervening foreign
+       * publication, we'll instead sync against the last possible foreign
+       * one. This is *not* just the `val` we got above, because another
+       * context might flush with a seqid between `val` and
+       * `flush_last_seqid` (which would not update `flush_wait_seqid` per
+       * the logic above). This is somewhat conservative: it means that if
+       * *any* foreign context flushes, then on next flush of this context
+       * we will start waiting for *all* prior submits on *all* contexts
+       * (even if unflushed) at that point, including any local submissions
+       * prior to the latest one. That's probably fine, it creates a
+       * one-time "wait for the second-previous batch" wait on this queue
+       * but that still allows for at least the previous batch to pipeline
+       * on the GPU and it's one-time until another foreign flush happens.
+       * Phew.
        */
-      if (val && val != ctx->flush_my_seqid)
-         ctx->flush_other_seqid = ctx->flush_last_seqid - 1;
+      if (published) {
+         if (val &&
+             (val != ctx->flush_my_seqid || prev_gen != ctx->flush_my_gen)) {
+            ctx->flush_other_seqid = MAX2(val, ctx->flush_last_seqid - 1);
+            ctx->flush_other_gen = prev_gen;
+         }
 
-      ctx->flush_my_seqid = ctx->flush_last_seqid;
+         ctx->flush_my_seqid = ctx->flush_last_seqid;
+         ctx->flush_my_gen = new_gen;
+      }
    }
 
    /* At this point all pending work has been submitted. Since jobs are
@@ -2418,9 +2463,8 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       cmdbuf->helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   const bool stats = (agx_device(ctx->base.screen)->debug & AGX_DBG_STATS) &&
-                      ctx->timestamps;
-   if (batch->timestamps.size > 0 || stats) {
+   const bool stats = (dev->debug & AGX_DBG_STATS) && ctx->timestamps;
+   if ((batch->timestamps.size > 0 && ctx->timestamps) || stats) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
       cmdbuf->ts.start.offset = agx_timestamp_offset(batch, comp_start);
@@ -2428,6 +2472,11 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
        * batches observe the real completion timestamp even without
        * AGX_DBG_STATS (agx_batch_submit/retire reads ts->comp_end). */
       cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
+      batch->has_cdm_end_ts = true;
+   } else if (ctx->uses_timestamp_queries && ctx->timestamps) {
+      cmdbuf->ts.end.handle = ctx->timestamp_handle;
+      cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
+      batch->has_cdm_end_ts = true;
    }
 }
 
@@ -2844,7 +2893,8 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_scratch_fini(&ctx->scratch_fs);
    agx_scratch_fini(&ctx->scratch_cs);
 
-   agx_destroy_command_queue(dev, ctx->queue_id);
+   if (ctx->queue_id != UINT32_MAX)
+      agx_destroy_command_queue(dev, ctx->queue_id);
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i) {
       if (ctx->sib.id[i] != UINT32_MAX)
          agx_destroy_command_queue(dev, ctx->sib.id[i]);
@@ -3027,7 +3077,16 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    util_dynarray_init(&ctx->global_buffers, ctx);
    util_dynarray_init(&ctx->pending.batches, ctx);
 
-   pctx->stream_uploader = u_upload_create_default(pctx);
+   /* PIPE_RESOURCE_FLAG_DRV_PRIV marks upload memory: each range is written
+    * by whoever allocates it, before it is used, and never again. That lets
+    * agx_fs_inline_uniforms compile in values from a constant buffer bound
+    * there. u_threaded_context's uploaders are clones and keep the flag.
+    */
+   pctx->stream_uploader = u_upload_create(
+      pctx, 1024 * 1024,
+      PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
+         PIPE_BIND_CONSTANT_BUFFER,
+      PIPE_USAGE_STREAM, PIPE_RESOURCE_FLAG_DRV_PRIV);
    if (!pctx->stream_uploader) {
       ralloc_free(ctx);
       return NULL;
@@ -3058,25 +3117,33 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    else if (flags & (PIPE_CONTEXT_HIGH_PRIORITY | PIPE_CONTEXT_REALTIME_PRIORITY))
       priority = DRM_ASAHI_PRIORITY_HIGH;
 
-   ctx->queue_id = agx_create_async_command_queue(agx_device(screen), priority,
-                                                  &ctx->async_submit);
-
-   /* HIGH requires backend support and CAP_SYS_NICE or DRM master;
-    * otherwise fall back to MEDIUM.
+   /* Kernel queues come from a device-wide pool shared by every client, and
+    * many contexts never submit (share-group roots, probes). Create the
+    * queue at the first submission (agx_batch_submit), as Borealis does.
+    * HIGH needs backend support and CAP_SYS_NICE or DRM master, which only
+    * creating a queue tells; settle it now so the reported priority is the
+    * one the context gets, falling back to MEDIUM. The debug shared queue
+    * keeps its creator's priority, so it is created here too.
     */
-   if (ctx->queue_id == UINT32_MAX && priority == DRM_ASAHI_PRIORITY_HIGH) {
-      priority = DRM_ASAHI_PRIORITY_MEDIUM;
+   ctx->queue_id = UINT32_MAX;
+   if (priority == DRM_ASAHI_PRIORITY_HIGH ||
+       (agx_device(screen)->debug & AGX_DBG_1QUEUE)) {
       ctx->queue_id = agx_create_async_command_queue(
          agx_device(screen), priority, &ctx->async_submit);
-   }
-   if (ctx->queue_id == UINT32_MAX) {
-      if (ctx->timestamps) {
-         dev->ops.bo_unbind_object(dev, ctx->timestamp_handle);
-         agx_bo_unreference(dev, ctx->timestamps);
+      if (ctx->queue_id == UINT32_MAX && priority == DRM_ASAHI_PRIORITY_HIGH) {
+         priority = DRM_ASAHI_PRIORITY_MEDIUM;
+         ctx->queue_id = agx_create_async_command_queue(
+            agx_device(screen), priority, &ctx->async_submit);
       }
-      u_upload_destroy(pctx->stream_uploader);
-      ralloc_free(ctx);
-      return NULL;
+      if (ctx->queue_id == UINT32_MAX) {
+         if (ctx->timestamps) {
+            dev->ops.bo_unbind_object(dev, ctx->timestamp_handle);
+            agx_bo_unreference(dev, ctx->timestamps);
+         }
+         u_upload_destroy(pctx->stream_uploader);
+         ralloc_free(ctx);
+         return NULL;
+      }
    }
    if (agx_device(screen)->debug & AGX_DBG_1QUEUE)
       priority = agx_device(screen)->queue_priority;
@@ -3090,8 +3157,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* Sibling kernel queues are created on first use (agx_batch.c). Without
     * the private cumulative anchor that keeps completion ordered across
-    * them, the context keeps to its own queue. A kernel that overlaps
-    * independent compute on the context's own queue needs the anchor alone. */
+    * them, the context keeps to its own queue. Sibling 0 is the context's
+    * own queue: UINT32_MAX until the first submission creates it, unless
+    * created above. */
    ctx->sib.id[0] = ctx->queue_id;
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i)
       ctx->sib.id[i] = UINT32_MAX;
@@ -3489,6 +3557,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->compute = true;
    caps->int64 = true;
    caps->sample_shading = true;
+   caps->fs_sample_variables = true;
    caps->start_instance = true;
    caps->draw_parameters = true;
    caps->multi_draw_indirect = true;
@@ -3879,7 +3948,7 @@ agx_set_max_shader_compiler_threads(struct pipe_screen *pscreen,
 
    if (util_queue_is_initialized(&screen->shader_compiler_queue))
       util_queue_adjust_num_threads(&screen->shader_compiler_queue,
-                                    max_threads, false);
+                                    max_threads);
 }
 
 static bool
@@ -3983,11 +4052,14 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    /* Forward no16 flag from driconf. This must happen after opening the device,
     * since agx_open_device sets debug.
+    * LEGACY-ASAHI(2027-02-28): accept asahi_* driconf names alongside aurora_*.
     */
-   if (driQueryOptionb(config->options, "asahi_no_fp16"))
+   if (driQueryOptionb(config->options, "aurora_no_fp16") ||
+       driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
 
-   if (driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
+   if (driQueryOptionb(config->options, "aurora_hide_apple_renderer") ||
+       driQueryOptionb(config->options, "asahi_hide_apple_renderer")) {
       const struct agx_device *dev = &agx_screen->dev;
       snprintf(agx_screen->renderer_name, sizeof(agx_screen->renderer_name),
                "AGX G%u%c %02X", dev->params.gpu_generation,
@@ -4044,16 +4116,19 @@ agx_screen_create(int fd, struct renderonly *ro,
       agx_is_parallel_shader_compilation_finished;
    screen->get_cl_cts_version = agx_get_cl_cts_version;
 
-   /* G17G iterates no varying with a register coefficient index: have
-    * nir_lower_io_passes lower dynamically indexed fragment inputs. */
-   static nir_shader_compiler_options g17g_nir_options;
-   g17g_nir_options = agx_nir_options;
-   g17g_nir_options.support_indirect_inputs &=
-      ~BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   const enum agx_isa_encoding encoding =
+      agx_chip_isa_encoding(agx_screen->dev.chip);
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
-      screen->nir_options[i] = agx_chip_g17_m5(agx_screen->dev.chip)
-                                  ? &g17g_nir_options
-                                  : &agx_nir_options;
+      screen->nir_options[i] = agx_get_nir_options(encoding, i);
+
+   /* G17G iterates no varying with a register coefficient index. Have
+    * nir_lower_io_passes lower dynamically indexed fragment inputs. */
+   if (agx_chip_g17_m5(agx_screen->dev.chip)) {
+      agx_screen->fs_options = *screen->nir_options[MESA_SHADER_FRAGMENT];
+      agx_screen->fs_options.support_indirect_inputs &=
+         ~BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+      screen->nir_options[MESA_SHADER_FRAGMENT] = &agx_screen->fs_options;
+   }
 
    screen->resource_create = u_transfer_helper_resource_create;
    screen->resource_destroy = u_transfer_helper_resource_destroy;

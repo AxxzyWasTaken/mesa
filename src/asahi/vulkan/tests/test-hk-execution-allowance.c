@@ -238,6 +238,26 @@ check_as_contracts(void)
          .chip = AGX_CHIP_G17P,
          .params = {.chip_id = g17p_chip_ids[i]},
       };
+      /* Resource-list traversal must not advertise the legacy command
+       * suffix or add an AS-build flag on its own. */
+      const uint64_t resources[] = {
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+         DRM_ASAHI_FEATURE_COMPUTE_RESOURCES,
+         DRM_ASAHI_FEATURE_RENDER_RESOURCES,
+         DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2,
+         DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES,
+      };
+      for (unsigned mask = 0; mask < (1u << ARRAY_SIZE(resources)); ++mask) {
+         dev.params.features = 0;
+         for (unsigned j = 0; j < ARRAY_SIZE(resources); ++j)
+            if (mask & (1u << j))
+               dev.params.features |= resources[j];
+         const bool full = mask == (1u << ARRAY_SIZE(resources)) - 1;
+         assert(hk_g17p_rt_enabled(&dev) == full);
+         assert(hk_gen1_as_enabled(&dev) == full);
+         assert(hk_as_build_flags(dev.chip, dev.params.features, true) == 0);
+      }
+
       /* Exercise every combination: AS construction cannot imply traversal,
        * and bounded execution alone cannot select the extended-prior ABI. */
       for (unsigned bits = 0; bits < 8; ++bits) {
@@ -400,6 +420,33 @@ check_merge_g18_compute_resources(void)
           empty.g18_compute_resources.local_size[2] == 1);
 }
 
+static void
+check_merge_g18_render_resources(void)
+{
+   struct drm_asahi_g18_render_resources a = {0};
+   struct drm_asahi_g18_render_resources b = {0};
+   hk_g18_note_render_stage_resources(&a, false, 64, 528, 8);
+   hk_g18_note_render_stage_resources(&a, true, 40, 0, 4);
+   hk_g18_note_render_stage_resources(&b, false, 80, 256, 12);
+   hk_g18_note_render_stage_resources(&b, true, 56, 1024, 6);
+   a.tile_registers_16[0] = 24;
+   b.tile_registers_16[0] = 32;
+   b.tile_staging_16[0] = 8;
+
+   hk_g18_merge_render_resources(&a, &b);
+   assert(a.version == 1 && a.flags == 3u);
+   assert(a.vertex_registers_16 == 80 && a.vertex_scratch_bytes == 528 &&
+          a.vertex_staging_16 == 12);
+   assert(a.fragment_registers_16 == 56 && a.fragment_scratch_bytes == 1024 &&
+          a.fragment_staging_16 == 6);
+   assert(a.tile_registers_16[0] == 32 && a.tile_staging_16[0] == 8);
+
+   struct drm_asahi_g18_render_resources empty = {0};
+   hk_g18_merge_render_resources(&empty, &a);
+   assert(empty.version == 1 && empty.vertex_scratch_bytes == 528 &&
+          empty.fragment_scratch_bytes == 1024);
+}
+
 int main(void)
 {
    check_as_contracts();
@@ -408,8 +455,8 @@ int main(void)
       assert(hk_shader_binary_version(chip) ==
              (chip == AGX_CHIP_G17P || chip == AGX_CHIP_G17G ||
               chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17C ||
-              chip == AGX_CHIP_G17D ? 58 :
-              chip <= AGX_CHIP_G15P ? 41 : 44));
+              chip == AGX_CHIP_G17D ? 62 :
+              chip <= AGX_CHIP_G15P ? 43 : 48));
    assert(hk_as_build_flags(AGX_CHIP_G17P, 0, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_RENDER_RAY_QUERY, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD, false) == 0);
@@ -437,5 +484,6 @@ int main(void)
    check_merge_memory_scope();
    check_merge_alias_sites();
    check_merge_g18_compute_resources();
+   check_merge_g18_render_resources();
    return 0;
 }

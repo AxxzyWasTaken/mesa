@@ -10,6 +10,7 @@
 #include "agx_nir_texture.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
+#include "util/u_dynarray.h"
 
 static bool
 tex_needs_min_lod(const nir_tex_instr *tex)
@@ -27,19 +28,74 @@ tex_needs_min_lod(const nir_tex_instr *tex)
    return true;
 }
 
-bool
-hk_nir_needs_image_view_min_lod(const nir_shader *nir)
+uint32_t
+hk_nir_tex_min_lod_class_mask(const nir_tex_instr *tex)
 {
+   if (!tex_needs_min_lod(tex))
+      return 0;
+
+   enum hk_min_lod_dim dim;
+   switch (tex->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      dim = tex->is_array ? HK_MIN_LOD_DIM_1D_ARRAY : HK_MIN_LOD_DIM_1D;
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_RECT:
+   case GLSL_SAMPLER_DIM_EXTERNAL:
+   case GLSL_SAMPLER_DIM_SUBPASS:
+      dim = tex->is_array ? HK_MIN_LOD_DIM_2D_ARRAY : HK_MIN_LOD_DIM_2D;
+      break;
+   case GLSL_SAMPLER_DIM_3D:
+      dim = HK_MIN_LOD_DIM_3D;
+      break;
+   case GLSL_SAMPLER_DIM_CUBE:
+      dim = tex->is_array ? HK_MIN_LOD_DIM_CUBE_ARRAY : HK_MIN_LOD_DIM_CUBE;
+      break;
+   case GLSL_SAMPLER_DIM_MS:
+   case GLSL_SAMPLER_DIM_SUBPASS_MS:
+      dim = HK_MIN_LOD_DIM_MS;
+      break;
+   default:
+      return HK_MIN_LOD_ALL_MASK;
+   }
+
+   if (tex->is_shadow)
+      return HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_SHADOW);
+
+   switch (nir_alu_type_get_base_type(tex->dest_type)) {
+   case nir_type_float:
+      return HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_FLOAT);
+   case nir_type_int:
+   case nir_type_uint:
+      return HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_INT);
+   default:
+      return HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_FLOAT) |
+             HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_INT) |
+             HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_SHADOW);
+   }
+}
+
+uint32_t
+hk_nir_min_lod_candidate_mask(const nir_shader *nir)
+{
+   uint32_t mask = 0;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex &&
-                tex_needs_min_lod(nir_instr_as_tex(instr)))
-               return true;
+            if (instr->type == nir_instr_type_tex)
+               mask |= hk_nir_tex_min_lod_class_mask(nir_instr_as_tex(instr));
          }
       }
    }
-   return false;
+
+   return mask;
+}
+
+bool
+hk_nir_needs_image_view_min_lod(const nir_shader *nir)
+{
+   return hk_nir_min_lod_candidate_mask(nir) != 0;
 }
 
 static nir_def *
@@ -86,23 +142,70 @@ load_min_lod_post_desc(nir_builder *b, nir_tex_instr *tex, bool int_coords,
    }
 }
 
+struct min_lod_cache_entry {
+   nir_def *key;
+   bool int_coords;
+   nir_block *block;
+   nir_def *min_lod;
+};
+
+static nir_def *
+min_lod_cache_key(const nir_tex_instr *tex, unsigned descriptor_generation)
+{
+   if (descriptor_generation) {
+      int handle = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+      return handle >= 0 ? tex->src[handle].src.ssa : NULL;
+   }
+
+   if (nir_tex_instr_src_index(tex, nir_tex_src_plane) >= 0)
+      return NULL;
+
+   int deref = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   return deref >= 0 ? tex->src[deref].src.ssa : NULL;
+}
+
 static bool
 lower_min_lod_with(nir_builder *b, nir_tex_instr *tex,
-                   unsigned descriptor_generation)
+                   unsigned descriptor_generation, uint32_t class_mask,
+                   struct util_dynarray *cache)
 {
-   if (!tex_needs_min_lod(tex))
+   if ((hk_nir_tex_min_lod_class_mask(tex) & class_mask) == 0)
       return false;
 
    bool int_coords = tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms ||
                      tex->op == nir_texop_tg4;
 
+   nir_def *key = min_lod_cache_key(tex, descriptor_generation);
+   nir_def *min_lod = NULL;
+   if (key && cache) {
+      util_dynarray_foreach(cache, struct min_lod_cache_entry, e) {
+         if (e->key == key && e->int_coords == int_coords &&
+             nir_block_dominates(e->block, tex->instr.block)) {
+            min_lod = e->min_lod;
+            break;
+         }
+      }
+   }
+
    b->cursor = nir_before_instr(&tex->instr);
-   nir_def *min_lod = descriptor_generation
-                         ? load_min_lod_post_desc(b, tex, int_coords,
-                                                  descriptor_generation)
-                         : query_min_lod(b, tex, int_coords);
-   if (!min_lod)
-      return false;
+   if (!min_lod) {
+      min_lod = descriptor_generation
+                   ? load_min_lod_post_desc(b, tex, int_coords,
+                                            descriptor_generation)
+                   : query_min_lod(b, tex, int_coords);
+      if (!min_lod)
+         return false;
+
+      if (key && cache) {
+         struct min_lod_cache_entry entry = {
+            .key = key,
+            .int_coords = int_coords,
+            .block = tex->instr.block,
+            .min_lod = min_lod,
+         };
+         util_dynarray_append(cache, entry);
+      }
+   }
    nir_def *other_min_lod = nir_steal_tex_src(tex, nir_tex_src_min_lod);
 
    if (int_coords) {
@@ -150,28 +253,61 @@ lower_min_lod_with(nir_builder *b, nir_tex_instr *tex,
 }
 
 static bool
-lower_min_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
+lower_min_lod_shader(nir_shader *nir, unsigned descriptor_generation,
+                     uint32_t class_mask)
 {
-   return lower_min_lod_with(b, tex, 0);
+   if (!class_mask)
+      return false;
+
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+
+      nir_builder b = nir_builder_create(impl);
+      struct util_dynarray cache = UTIL_DYNARRAY_INIT;
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               impl_progress |= lower_min_lod_with(
+                  &b, nir_instr_as_tex(instr), descriptor_generation,
+                  class_mask, &cache);
+            }
+         }
+      }
+
+      util_dynarray_fini(&cache);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
 }
 
-static bool
-lower_min_lod_post_desc_cb(nir_builder *b, nir_tex_instr *tex, void *data)
+bool
+hk_nir_lower_image_view_min_lod_masked(nir_shader *nir, uint32_t class_mask)
 {
-   const unsigned *gen = data;
-   return lower_min_lod_with(b, tex, *gen);
+   return lower_min_lod_shader(nir, 0, class_mask);
 }
 
 bool
 hk_nir_lower_image_view_min_lod(nir_shader *nir)
 {
-   return nir_shader_tex_pass(nir, lower_min_lod, nir_metadata_none, NULL);
+   return lower_min_lod_shader(nir, 0, HK_MIN_LOD_ALL_MASK);
+}
+
+bool
+hk_nir_lower_image_view_min_lod_post_desc_masked(nir_shader *nir,
+                                                 unsigned descriptor_generation,
+                                                 uint32_t class_mask)
+{
+   return lower_min_lod_shader(nir, descriptor_generation, class_mask);
 }
 
 bool
 hk_nir_lower_image_view_min_lod_post_desc(nir_shader *nir,
                                           unsigned descriptor_generation)
 {
-   return nir_shader_tex_pass(nir, lower_min_lod_post_desc_cb,
-                              nir_metadata_none, &descriptor_generation);
+   return lower_min_lod_shader(nir, descriptor_generation, HK_MIN_LOD_ALL_MASK);
 }

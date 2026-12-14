@@ -38,10 +38,31 @@ layout(local_size_x = HK_AGX3_PLAN_FUSED_GROUP_SIZE) in;
 #else
 layout(local_size_x = 64) in;
 #endif
+#ifdef HK_AGX3_PLAN_BATCHED
+layout(push_constant) uniform CONSTS
+{
+   hk_agx3_plan_batch_args batch;
+};
+hk_agx3_plan_args args;
+
+/* Load this workgroup's build and return its workgroup index in that build. */
+uint
+load_batched_task()
+{
+   uint wg, wg_count;
+   uint task = hk_agx3_batch_find_task(batch.group_ends, batch.count,
+                                       batch.base_group + gl_WorkGroupID.x,
+                                       wg, wg_count);
+   args = DEREF(INDEX(hk_agx3_plan_args, batch.tasks, task));
+   args.phase = batch.phase;
+   return wg;
+}
+#else
 layout(push_constant) uniform CONSTS
 {
    hk_agx3_plan_args args;
 };
+#endif
 
 #ifdef HK_AGX3_PLAN_FUSED
 /* Single-workgroup shared scratch for small builds (node_bound <=
@@ -978,7 +999,11 @@ finish(uint id)
 void
 main()
 {
+#ifdef HK_AGX3_PLAN_BATCHED
+   uint id = load_batched_task() * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+#else
    uint id = gl_GlobalInvocationID.x;
+#endif
    internal_count = DEREF(args.header).ir_internal_node_count;
    if (args.phase == 0) {
       initialize(id);

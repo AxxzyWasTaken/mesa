@@ -3,10 +3,10 @@
   "hardware_execution": false,
   "mesa_execution": false,
   "toolchain": {
-    "metal": "Apple metal version 32023.921 (metalfe-32023.921.6)",
-    "metal_nt": "AIR-NT 32023.921",
-    "metal_toolchain": "27.1.266.1",
-    "host_os": "macOS 27.0 (26A428)"
+    "metal": "Apple metal version 32023.922 (metalfe-32023.922.4)",
+    "metal_nt": "AIR-NT 32023.922",
+    "metal_toolchain": "27.2.47.0",
+    "host_os": "macOS 26.6.2 (25G83)"
   },
   "texts": {
     "oracle.blend-add.fragment.g17g.bin": {
@@ -3692,6 +3692,230 @@
       },
       "size": 132,
       "sha256": "00914d7a1879e1427aa833f3578065ed2a64ec6042e3c7905fb27bac9c179aad"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_bfloat.g17g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_bfloat",
+      "stage": "compute",
+      "arch": "applegpu_g17g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 324,
+      "sha256": "50c9d7ca04914b7695ac2c43546e269284a1ef3bc63c7b6b5058d2b4c6d8b972"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_bfloat.g18g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_bfloat",
+      "stage": "compute",
+      "arch": "applegpu_g18g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 308,
+      "sha256": "87a63fef7663ac5783fabf263fce0d25a1f69f9932031421be6b1cced3a44311"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_float.g17g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_float",
+      "stage": "compute",
+      "arch": "applegpu_g17g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 588,
+      "sha256": "a10c08a765578cf95633e36c0dffc6f899491021af2f82bb5538238ec9bc8c6c"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_float.g18g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_float",
+      "stage": "compute",
+      "arch": "applegpu_g18g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 484,
+      "sha256": "929ec3e4c7c5304bce2063687676310ddca032719965cb3b1fb0cc198dd3d44d"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half.g17g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half",
+      "stage": "compute",
+      "arch": "applegpu_g17g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 584,
+      "sha256": "7ce981256a30f0c185881fb354d3fad6451110667eee9fb51f8b697490f2c67a"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half.g18g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half",
+      "stage": "compute",
+      "arch": "applegpu_g18g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 484,
+      "sha256": "36f627837745922ae7cf0278059daf45d8e350a00d99e8a9eceb27805325afcd"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_chain.g17g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_chain",
+      "stage": "compute",
+      "arch": "applegpu_g17g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 418,
+      "sha256": "05758090597abe1de9ac9a629804f9e57f6bd022fecb4bdd884fda14a6e33a4e"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_chain.g18g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_chain",
+      "stage": "compute",
+      "arch": "applegpu_g18g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 390,
+      "sha256": "19d3a830fedf278b9ebf33dc9e716541f1e2272d03f72cc65763e1cd4fbfc945"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_f32acc.g17g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_f32acc",
+      "stage": "compute",
+      "arch": "applegpu_g17g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 588,
+      "sha256": "ef64463a26a51736d56517557f299443dbfcafb534a66d0689e73defee5b655b"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_f32acc.g18g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_f32acc",
+      "stage": "compute",
+      "arch": "applegpu_g18g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 484,
+      "sha256": "7dffb9ed2eab7a320d3aa8827ad6120b1179d8a412eba1687f770bc32803e1ce"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_mul.g17g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_mul",
+      "stage": "compute",
+      "arch": "applegpu_g17g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 404,
+      "sha256": "94f7caeba2ffaf61ba0ddcf85fe9510fc1877a6de9f5b3d2d15e1998081f7849"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_mul.g18g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_mul",
+      "stage": "compute",
+      "arch": "applegpu_g18g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 376,
+      "sha256": "e9dbb1ecf0dfcb1c2d0076eb4910401e52407361e27976461dd4b96db9d35324"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_noload.g17g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_noload",
+      "stage": "compute",
+      "arch": "applegpu_g17g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 324,
+      "sha256": "78524fcfa70fc486606bc228fd0d34370342dfe1a09484d036048b06caa27802"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_noload.g18g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_noload",
+      "stage": "compute",
+      "arch": "applegpu_g18g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 298,
+      "sha256": "56053f5c6701ab92c0493ca3959442716b2808273e279e7696ace1f47dcd0b08"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_single.g17g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_single",
+      "stage": "compute",
+      "arch": "applegpu_g17g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 416,
+      "sha256": "4ed1eaa47a1d23ed1ab61818fab2b9d560424c80c03243810d982779ec5ce293"
+    },
+    "probe.m6-simdgroup-matrix-reference.m6_sgm_half_single.g18g.bin": {
+      "corpus": "probe",
+      "source": "../g17g/m6-simdgroup-matrix-reference.metal",
+      "config": "../g17g/m6-simdgroup-matrix-reference.mtlp-json",
+      "function": "m6_sgm_half_single",
+      "stage": "compute",
+      "arch": "applegpu_g18g",
+      "symbols": {
+        "_agc.main.constant_program": 0,
+        "_agc.main": 64
+      },
+      "size": 390,
+      "sha256": "364e7a3167534e14ed05b4f1ba6f5efb14347b9c05e80dbda1b4c770d46d8723"
     }
   }
 }

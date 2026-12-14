@@ -22,6 +22,17 @@ same_register_value(agx_index a, agx_index b)
           a.abs == b.abs && a.neg == b.neg;
 }
 
+/* A plain 2D sample reads the first four halves of either XY or XY+ref.
+ * Keep the full reservation until the last user. The resource lowerer
+ * tracks each read's own width through completion. A comparison (or a 3D
+ * sample) still needs an exact match on the third component.
+ */
+static bool
+publication_covers(agx_index available, agx_index required)
+{
+   return agx_is_null(required) || same_register_value(available, required);
+}
+
 static bool
 overlaps_register(agx_index a, agx_index b)
 {
@@ -101,14 +112,18 @@ m5_preserves_staging(const agx_instr *I)
 /* The M5 packer can retain an ordinary XY publication without allocating a
  * separate publication slot or extending any GPR live range. Only match
  * samples that stage just XY, or XY and the same packed explicit level.
+ * A comparison also publishes XY at the same base, with its reference
+ * at base + 4. It can supply XY but must always stage its own reference.
  * Immediate LOD and offsets are encoded in SMP itself. */
 static bool
-m5_xy_sample(const agx_instr *I)
+m5_xy_sample(const agx_instr *I, bool producer)
 {
    const bool split = I->agx3_split_coords;
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_2D &&
           I->nr_srcs == (split ? 8 : 6) && !agx_texture_resource(I) &&
-          !I->agx3_tex_coords_staged && !I->shadow && !I->sparse &&
+          !I->agx3_tex_coords_staged && !I->sparse &&
+          (!I->shadow || (producer && I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+                          !I->offset && I->gather == AGX_GATHER_NONE)) &&
           !I->query_lod && (!I->offset || I->offset_xyz) &&
           I->src[0].type == AGX_INDEX_REGISTER &&
           I->src[0].size == AGX_SIZE_32 &&
@@ -193,7 +208,7 @@ agx3_m5_next_fetch_xy(const agx_block *block, const agx_instr *fetch,
          continue;
       }
       if (allow_samples && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if (m5_xy_sample(I) && ++intervening_tex < 4)
+         if (m5_xy_sample(I, false) && ++intervening_tex < 4)
             continue;
          return NULL;
       }
@@ -206,7 +221,7 @@ const agx_instr *
 agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
                        bool allow_interleaved)
 {
-   if (!m5_xy_sample(sample))
+   if (!m5_xy_sample(sample, true))
       return NULL;
 
    const agx_index x = agx3_tex_coord(sample, 0);
@@ -230,7 +245,7 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
 
       I = list_entry(I->link.next, agx_instr, link);
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if (!m5_xy_sample(I))
+         if (!m5_xy_sample(I, false))
             return NULL;
          if (I->lod_mode == sample->lod_mode && I->offset == sample->offset &&
              I->offset_xyz == sample->offset_xyz &&
@@ -339,7 +354,7 @@ agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
              * non-matching gradient sample overwrites the cached bank. */
             return NULL;
          }
-         if (allow_interleaved && m5_xy_sample(I) && ++intervening_tex < 4)
+         if (allow_interleaved && m5_xy_sample(I, false) && ++intervening_tex < 4)
             continue;
          return NULL;
       }
@@ -408,7 +423,7 @@ agx3_lower_texture_publications(agx_context *ctx)
             unsigned match = count;
             for (unsigned j = 0; j < count; ++j) {
                if (same_register_value(available[j].coordinates, I->src[0]) &&
-                   same_register_value(available[j].reference, reference)) {
+                   publication_covers(available[j].reference, reference)) {
                   match = j;
                   break;
                }
@@ -829,7 +844,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
             for (unsigned j = 0; j < count; ++j) {
                if (same_register_value(available[j].x, x) &&
                    same_register_value(available[j].y, y) &&
-                   same_register_value(available[j].reference, reference)) {
+                   publication_covers(available[j].reference, reference)) {
                   match = j;
                   break;
                }

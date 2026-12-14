@@ -308,7 +308,7 @@ def run_parallel(case, cases, bindir, timeout, iteration):
         status = "HARNESS_ERROR"
     elif "FAIL" in statuses:
         status = "FAIL"
-    elif statuses == {"SKIP"}:
+    elif "SKIP" in statuses:
         status = "SKIP"
     else:
         status = "PASS"
@@ -405,17 +405,30 @@ def execute_suite(
     return results, exit_code_for_results(results)
 
 
+class OutputError(Exception):
+    """A JSON record could not be written to the result stream."""
+
+    def __init__(self, event, error):
+        super().__init__(str(error))
+        self.event = event
+
+
 def _json_emitter(stream):
     def emit(record):
-        json.dump(record, stream, sort_keys=True, separators=(",", ":"))
-        stream.write("\n")
-        stream.flush()
+        try:
+            json.dump(record, stream, sort_keys=True, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+        except OSError as error:
+            # Do not try to send a harness_error record to the failed stream.
+            _discard_pending_output(stream)
+            raise OutputError(record["event"], error) from error
 
     return emit
 
 
-def _silence_broken_pipe(stream):
-    """Keep interpreter shutdown from retrying a failed stdout flush."""
+def _discard_pending_output(stream):
+    """Prevent close or interpreter shutdown from retrying a failed flush."""
     try:
         descriptor = stream.fileno()
         null_descriptor = os.open(os.devnull, os.O_WRONLY)
@@ -458,6 +471,17 @@ def _parse_args(argv):
 
 def main(argv=None):
     args = _parse_args(argv)
+    try:
+        return _run(args)
+    except OutputError as error:
+        # Allow listing cases through a short reader such as head.
+        if error.event == "case_info" and isinstance(error.__cause__, BrokenPipeError):
+            return 0
+        print("cannot write JSON results: {}".format(error), file=sys.stderr)
+        return 2
+
+
+def _run(args):
     output = None
     close_output = False
     try:
@@ -508,10 +532,6 @@ def main(argv=None):
             }
         )
         return result_code
-    except BrokenPipeError:
-        if output is not None:
-            _silence_broken_pipe(output)
-        return 0
     except (HarnessError, OSError) as error:
         record = {"event": "harness_error", "message": str(error)}
         if output is None:

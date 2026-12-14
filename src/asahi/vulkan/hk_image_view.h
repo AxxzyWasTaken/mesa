@@ -30,6 +30,9 @@ struct hk_image_view {
     * not scaled) and whether it is USCALED with a normalized filter form. */
    uint16_t g17p_scaled_conversion;
    bool g17p_uscaled_normalized;
+   /* Whether the logical view format uses the hardware R4G4B4A4 channel layout
+    * (affected by the RGBA4 FLOAT_OPAQUE_BLACK border swizzle quirk). */
+   bool is_rgba4;
    /* Precomputed Gen9 custom-border swizzle word (bit 31 set when valid). */
    uint32_t border_swizzle_word;
    struct {
@@ -61,6 +64,11 @@ bool hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
                            uint32_t mip_level, uint32_t base_layer,
                            struct hk_native_pbe_descriptor *out);
 
+uint32_t hk_image_view_min_lod_class_mask(VkImageViewType view_type,
+                                          VkFormat format,
+                                          VkImageAspectFlags aspects,
+                                          uint32_t samples);
+
 static inline uint32_t
 hk_compute_border_swizzle_word(const VkComponentMapping *swizzle)
 {
@@ -69,7 +77,8 @@ hk_compute_border_swizzle_word(const VkComponentMapping *swizzle)
    uint32_t word = BITFIELD_BIT(31);
 
    for (unsigned c = 0; c < 4; ++c) {
-      const unsigned code = s[c] == VK_COMPONENT_SWIZZLE_ZERO ? 4
+      const unsigned code = s[c] == VK_COMPONENT_SWIZZLE_IDENTITY ? c
+                            : s[c] == VK_COMPONENT_SWIZZLE_ZERO ? 4
                             : s[c] == VK_COMPONENT_SWIZZLE_ONE ? 5
                             : s[c] - VK_COMPONENT_SWIZZLE_R;
       word |= code << (3 * c);

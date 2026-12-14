@@ -290,6 +290,7 @@ hk_agx3_g17p_shared_graphics_desc(
       .constant_program = desc->constant_program,
       .cprog_inputs = desc->cprog_inputs,
       .usc_clusters = desc->usc_clusters,
+      .threadgroup_memory_size_B = desc->threadgroup_memory_size_B,
    };
 }
 
@@ -570,6 +571,23 @@ hk_agx3_g17g_basic_graphics_program_generate(
       hk_agx3_g17p_shared_graphics_desc(desc);
    struct agx3_g17p_graphics_program shared;
    if (!agx3_g17g_graphics_program_generate(chip, &shared_desc, &shared))
+      return false;
+   memcpy(program->bytes, shared.bytes, shared.length);
+   program->length = shared.length;
+   return true;
+}
+
+bool
+hk_agx3_g18g_graphics_program_generate_tps(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct hk_agx3_g17p_graphics_program *program)
+{
+   if (!desc || !program)
+      return false;
+   const struct agx3_g17p_graphics_program_desc shared_desc =
+      hk_agx3_g17p_shared_graphics_desc(desc);
+   struct agx3_g17p_graphics_program shared;
+   if (!agx3_g18g_graphics_program_generate_tps(&shared_desc, &shared))
       return false;
    memcpy(program->bytes, shared.bytes, shared.length);
    program->length = shared.length;

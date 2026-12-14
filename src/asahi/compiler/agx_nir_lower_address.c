@@ -22,6 +22,7 @@ struct lower_address_options {
    bool byte_offsets;
    bool checked_offsets;
    bool full_u32_range;
+   bool fold_record_offsets;
    nir_shader *shader;
    struct hash_table *ranges;
 };
@@ -39,13 +40,14 @@ struct lower_address_options {
  */
 static bool
 scale_is_exact(const struct lower_address_options *options, nir_scalar value,
-               nir_scalar x, unsigned amount, bool sign_extend)
+               nir_scalar x, unsigned amount, bool sign_extend,
+               bool access_in_bounds)
 {
    if (amount == 0)
       return true;
 
    nir_alu_instr *alu = nir_def_as_alu(value.def);
-   if (!options->checked_offsets &&
+   if ((!options->checked_offsets || access_in_bounds) &&
        (sign_extend ? alu->no_signed_wrap : alu->no_unsigned_wrap))
       return true;
 
@@ -65,9 +67,11 @@ scale_is_exact(const struct lower_address_options *options, nir_scalar value,
 static void
 take_scaled(nir_builder *b, const struct lower_address_options *options,
             nir_scalar value, nir_scalar x, unsigned amount, bool sign_extend,
-            bool allow_byte_index, nir_scalar *offset, uint8_t *shift)
+            bool allow_byte_index, bool access_in_bounds, nir_scalar *offset,
+            uint8_t *shift)
 {
-   if (scale_is_exact(options, value, x, amount, sign_extend)) {
+   if (scale_is_exact(options, value, x, amount, sign_extend,
+                      access_in_bounds)) {
       *offset = x;
       *shift = amount;
    } else if (allow_byte_index && !sign_extend) {
@@ -87,7 +91,7 @@ take_scaled(nir_builder *b, const struct lower_address_options *options,
 static void
 peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
                 nir_scalar *offset, uint8_t *shift, unsigned max_shift,
-                bool sign_extend, bool allow_byte_index)
+                bool sign_extend, bool allow_byte_index, bool access_in_bounds)
 {
    nir_scalar value = nir_scalar_chase_movs(*offset);
    if (!nir_scalar_is_alu(value))
@@ -100,7 +104,7 @@ peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
           nir_scalar_as_uint(amount) <= max_shift)
          take_scaled(b, options, value, nir_scalar_chase_alu_src(value, 0),
                      nir_scalar_as_uint(amount), sign_extend, allow_byte_index,
-                     offset, shift);
+                     access_in_bounds, offset, shift);
       return;
    }
 
@@ -119,7 +123,8 @@ peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
       const unsigned amount = util_logbase2(raw);
       if (amount <= max_shift)
          take_scaled(b, options, value, nir_scalar_chase_alu_src(value, 1 - i),
-                     amount, sign_extend, allow_byte_index, offset, shift);
+                     amount, sign_extend, allow_byte_index, access_in_bounds,
+                     offset, shift);
       return;
    }
 }
@@ -145,7 +150,8 @@ strip_zero_shift(nir_scalar value)
 static bool
 peel_u2u64_index(nir_builder *b, const struct lower_address_options *options,
                  nir_scalar wide, nir_scalar *narrow, uint8_t *shift,
-                 unsigned max_shift, bool allow_byte_index)
+                 unsigned max_shift, bool allow_byte_index,
+                 bool access_in_bounds)
 {
    wide = strip_zero_shift(wide);
    if (!nir_scalar_is_alu(wide) || nir_scalar_alu_op(wide) != nir_op_u2u64)
@@ -156,7 +162,7 @@ peel_u2u64_index(nir_builder *b, const struct lower_address_options *options,
       return false;
 
    peel_scaled_u32(b, options, narrow, shift, max_shift, false,
-                   allow_byte_index);
+                   allow_byte_index, access_in_bounds);
    return true;
 }
 
@@ -737,7 +743,11 @@ u32_add_no_wrap(const struct lower_address_options *options,
    if (uc == 0)
       return true;
 
-   if (!options->checked_offsets &&
+   const bool checked =
+      options->checked_offsets &&
+      !(nir_intrinsic_access(access) & ACCESS_IN_BOUNDS);
+
+   if (!checked &&
        nir_def_as_alu(add_scalar.def)->no_unsigned_wrap)
       return true;
 
@@ -759,7 +769,7 @@ u32_add_no_wrap(const struct lower_address_options *options,
    if (tz >= 32u || (tz > 0 && uc < (1u << tz)))
       return true;
 
-   if (options->checked_offsets)
+   if (checked)
       return false;
 
    /* Walk enclosing loops looking for a top-tested exit guard that bounds
@@ -856,9 +866,10 @@ u32_add_no_wrap(const struct lower_address_options *options,
  */
 static bool
 s32_add_no_wrap(const struct lower_address_options *options,
-                nir_scalar add_scalar, nir_scalar rest, int64_t c)
+                nir_scalar add_scalar, nir_scalar rest, int64_t c,
+                bool access_in_bounds)
 {
-   if (!options->checked_offsets &&
+   if ((!options->checked_offsets || access_in_bounds) &&
        nir_def_as_alu(add_scalar.def)->no_signed_wrap)
       return true;
 
@@ -937,6 +948,10 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
    if (offset.def->bit_size != 32 || !nir_scalar_is_alu(offset))
       return;
 
+   const bool access_in_bounds =
+      (nir_intrinsic_access(access) & ACCESS_IN_BOUNDS) != 0;
+   const bool checked = options->checked_offsets && !access_in_bounds;
+
    if (nir_scalar_alu_op(offset) == nir_op_iadd ||
        nir_scalar_alu_op(offset) == nir_op_uadd_sat ||
        nir_scalar_alu_op(offset) == nir_op_ior) {
@@ -964,11 +979,10 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
                 !u32_add_no_wrap(options, access, offset, rest, (uint32_t)c))
                return;
          } else if (sign_extend) {
-            if (!s32_add_no_wrap(options, offset, rest, c))
+            if (!s32_add_no_wrap(options, offset, rest, c, access_in_bounds))
                return;
          } else if (c < 0 ||
-                    ((!options->checked_offsets ? !is_amul_sum(rest, 0)
-                                                : true) &&
+                    ((!checked ? !is_amul_sum(rest, 0) : true) &&
                      !u32_add_no_wrap(options, access, offset, rest,
                                       (uint32_t)c))) {
             return;
@@ -983,7 +997,7 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
    /* amul(i + c, stride) or amul(i, stride) */
    nir_scalar index = offset;
    uint64_t stride = 0;
-   if (!options->checked_offsets && nir_scalar_is_alu(offset) &&
+   if (!checked && nir_scalar_is_alu(offset) &&
        nir_scalar_alu_op(offset) == nir_op_amul) {
       for (unsigned i = 0; i < 2; ++i) {
          nir_scalar d = nir_scalar_chase_alu_src(offset, i);
@@ -1128,6 +1142,8 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    const struct lower_address_options *options = data;
    const bool byte_indices = options->byte_indices;
+   const bool access_in_bounds =
+      (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) != 0;
    b->cursor = nir_before_instr(&intr->instr);
 
    unsigned bitsize = intr->intrinsic == nir_intrinsic_store_global
@@ -1184,10 +1200,11 @@ match_base:
             uint8_t extra_shift = 0;
             if (op != nir_op_ulea_agx ||
                 !peel_u2u64_index(b, options, offset, &offset, &extra_shift,
-                                  max_shift - shift, allow_byte))
+                                  max_shift - shift, allow_byte,
+                                  access_in_bounds))
                peel_scaled_u32(b, options, &offset, &extra_shift,
                                max_shift - shift, op == nir_op_ilea_agx,
-                               allow_byte);
+                               allow_byte, access_in_bounds);
 
             unsigned total_shift = shift + extra_shift;
             /* Only an unpeeled offset is the value the access extends. */
@@ -1219,7 +1236,8 @@ match_base:
             uint8_t shift = 0;
             const bool allow_byte = byte_indices && !shift_must_match;
             if (!peel_u2u64_index(b, options, nir_scalar_chase_alu_src(base, i),
-                                  &narrow, &shift, max_shift, allow_byte))
+                                  &narrow, &shift, max_shift, allow_byte,
+                                  access_in_bounds))
                continue;
             if (options->byte_offsets && !shift_must_match && !allow_byte &&
                 shift == 0) {
@@ -1436,10 +1454,63 @@ matched:
  * exact rules for imul and ishl (scale_is_exact) still take the index itself
  * wherever its range proves the product cannot wrap.
  */
+/* Return true only if every transitive consumer of `def` is the address
+ * operand of a global memory intrinsic tagged ACCESS_IN_BOUNDS (never a
+ * bounds check, conditional, or non-in-bounds robust access). */
+static bool
+amul_only_feeds_in_bounds(const nir_def *def, unsigned depth)
+{
+   if (list_is_empty(&def->uses))
+      return false;
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_global_atomic:
+         case nir_intrinsic_global_atomic_swap:
+            if (src != nir_get_io_offset_src(intr) ||
+                !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+               return false;
+            break;
+         default:
+            return false;
+         }
+         continue;
+      }
+      if (use->type != nir_instr_type_alu || depth == 0)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      switch (alu->op) {
+      case nir_op_mov:
+      case nir_op_iadd:
+      case nir_op_isub:
+      case nir_op_amul:
+      case nir_op_u2u64:
+      case nir_op_i2i64:
+      case nir_op_ulea_agx:
+      case nir_op_ilea_agx:
+         if (!amul_only_feeds_in_bounds(&alu->def, depth - 1))
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
 static bool
 amul_to_imul(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
    if (alu->op != nir_op_amul || alu->def.bit_size != 32)
+      return false;
+   if (amul_only_feeds_in_bounds(&alu->def, 6))
       return false;
 
    alu->op = nir_op_imul;
@@ -1505,6 +1576,89 @@ agx_nir_lower_address(nir_shader *nir, bool byte_indices, bool byte_offsets,
                                    checked_offsets, false);
 }
 
+/* Split a 32-bit record offset into (index << shift) + member. */
+static bool
+record_offset(nir_scalar s, nir_scalar *index, unsigned *shift, uint32_t *member)
+{
+   *member = 0;
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
+      unsigned k = nir_scalar_is_const(nir_scalar_chase_alu_src(s, 0)) ? 0 : 1;
+      nir_scalar c = nir_scalar_chase_alu_src(s, k);
+      if (!nir_scalar_is_const(c))
+         return false;
+      *member = nir_scalar_as_uint(c);
+      s = nir_scalar_chase_alu_src(s, 1 - k);
+   }
+
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ishl)
+      return false;
+   nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+   if (!nir_scalar_is_const(sh))
+      return false;
+   *shift = nir_scalar_as_uint(sh) & 31;
+   *index = nir_scalar_chase_alu_src(s, 0);
+   return index->def->bit_size == 32;
+}
+
+/* Software bounds checks can leave two copies of record address math:
+ * one in bytes for the comparison and one in words for the device load.
+ * Reuse the byte expression, preserving both the predicate and zero arm.
+ * Modulo equality alone is insufficient: hardware scales after extension,
+ * so the word offset must also fit the byte index without wrap.
+ */
+static bool
+reuse_checked_bytes(nir_builder *b, nir_intrinsic_instr *intr, nir_scalar off,
+                    const struct lower_address_options *options)
+{
+   /* Split reads may keep a byte displacement on the instruction and
+    * shift the selected word explicitly. In that case the same displacement
+    * must survive on the zero arm after moving it into the index. */
+   uint32_t displacement = 0;
+   uint32_t base = nir_intrinsic_base(intr);
+   if (base) {
+      if ((base & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK) != AGX_NIR_MEMORY_INDEX_BYTES ||
+          !nir_scalar_is_alu(off) || nir_scalar_alu_op(off) != nir_op_ishl)
+         return false;
+      nir_scalar sh = nir_scalar_chase_alu_src(off, 1);
+      int16_t delta = (int16_t)(base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+      if (delta < 0 || !nir_scalar_is_const(sh) || nir_scalar_as_uint(sh) != 2)
+         return false;
+      displacement = delta;
+      off = nir_scalar_chase_alu_src(off, 0);
+   }
+
+   if (!nir_scalar_is_alu(off) || nir_scalar_alu_op(off) != nir_op_bcsel ||
+       !list_is_singular(&off.def->uses))
+      return false;
+
+   nir_scalar cond = nir_scalar_chase_alu_src(off, 0);
+   nir_scalar words = nir_scalar_chase_alu_src(off, 1);
+   nir_scalar zero = nir_scalar_chase_alu_src(off, 2);
+   if (!nir_scalar_is_const(zero) || nir_scalar_as_uint(zero) != 0 ||
+       !nir_scalar_is_alu(cond) || nir_scalar_alu_op(cond) != nir_op_ult)
+      return false;
+
+   nir_scalar bytes = nir_scalar_chase_alu_src(cond, 0);
+   nir_scalar x, y;
+   unsigned sx, sy;
+   uint32_t cx, cy;
+   if (bytes.def->bit_size != 32 ||
+       !record_offset(words, &x, &sx, &cx) ||
+       !record_offset(bytes, &y, &sy, &cy) ||
+       !nir_scalar_equal(x, y) || sy != sx + 2 || cy != (cx << 2) + displacement ||
+       nir_unsigned_upper_bound(options->shader, options->ranges, words) >
+          ((UINT32_MAX - displacement) >> 2))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = nir_bcsel(b, nir_channel(b, cond.def, cond.comp),
+                               nir_channel(b, bytes.def, bytes.comp),
+                               nir_imm_int(b, displacement));
+   nir_src_rewrite(&intr->src[1], offset);
+   nir_intrinsic_set_base(intr, AGX_NIR_MEMORY_INDEX_BYTES);
+   return true;
+}
+
 static bool
 fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
                            void *data)
@@ -1535,6 +1689,42 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
    uint32_t new_flags = flags;
    nir_scalar off = nir_scalar_resolved(off_src->ssa, 0);
    bool changed = false;
+
+   if (options->fold_record_offsets &&
+       intr->intrinsic == nir_intrinsic_load_agx &&
+       nir_intrinsic_format(intr) == PIPE_FORMAT_R32_UINT &&
+       options->shader->info.stage == MESA_SHADER_COMPUTE &&
+       reuse_checked_bytes(b, intr, off, options))
+      return true;
+
+   /* Bounded descriptor indices often use a 128-byte stride. A shift by
+    * 5..8 takes two shifted adds. Let the load supply the last four bits
+    * of scale, but only if moving them past zero extension cannot turn
+    * a wrapping byte offset into an out-of-range access.
+    */
+   if (options->fold_record_offsets &&
+       options->shader->info.stage == MESA_SHADER_FRAGMENT &&
+       intr->intrinsic == nir_intrinsic_load_constant_agx &&
+       flags == AGX_NIR_MEMORY_INDEX_BYTES && format_shift == 2 &&
+       nir_scalar_is_alu(off) && nir_scalar_alu_op(off) == nir_op_ishl &&
+       list_is_singular(&off.def->uses)) {
+      nir_scalar index = nir_scalar_chase_alu_src(off, 0);
+      nir_scalar shift = nir_scalar_chase_alu_src(off, 1);
+      if (nir_scalar_is_const(shift)) {
+         unsigned amount = nir_scalar_as_uint(shift) & 31;
+         if (amount >= 5 && amount <= 8 &&
+             nir_unsigned_upper_bound(options->shader, options->ranges, index) <=
+                (UINT32_MAX >> amount)) {
+            b->cursor = nir_before_instr(&intr->instr);
+            nir_def *scaled =
+               nir_ishl_imm(b, nir_mov_scalar(b, index), amount - 4);
+            nir_src_rewrite(off_src, scaled);
+            const unsigned disp = mem_base & AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
+            nir_intrinsic_set_base(intr, disp | (4 - format_shift));
+            return true;
+         }
+      }
+   }
 
    if (!bytes && scale > 0 && scale < 32 && nir_scalar_is_alu(off) &&
        nir_scalar_alu_op(off) == nir_op_ushr) {
@@ -1636,9 +1826,11 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
-agx_nir_fold_agx_byte_offsets(nir_shader *nir, bool checked_offsets)
+agx_nir_fold_agx_byte_offsets(nir_shader *nir, bool checked_offsets,
+                              bool fold_record_offsets)
 {
    struct lower_address_options options = {
+      .fold_record_offsets = fold_record_offsets,
       .byte_indices = true,
       .byte_offsets = true,
       .checked_offsets = checked_offsets,

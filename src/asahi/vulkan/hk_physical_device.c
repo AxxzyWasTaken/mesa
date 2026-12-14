@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_gpu_waits.h"
+#include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_physical_device.h"
 
 #include "asahi/compiler/agx_compile.h"
@@ -13,11 +14,13 @@
 #include "asahi/lib/agx_chip_caps.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_nir_lower_vbo.h"
+#include "asahi/lib/agx_va_runtime_hole.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
 #include "util/u_process.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "git_sha1.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
@@ -214,7 +217,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
       .KHR_format_feature_flags2 = true,
-      .KHR_fragment_shader_barycentric = false,
+      .KHR_fragment_shader_barycentric =
+         agx_chip_has_cap(dev->chip, AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC) &&
+         debug_get_bool_option("AURORA_ENABLE_BARYCENTRIC", true),
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
       .KHR_image_format_list = true,
@@ -254,6 +259,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_atomic_int64 = false,
       .KHR_shader_clock = false,
+      .KHR_shader_constant_data = true,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
       .KHR_shader_float_controls = true,
@@ -279,7 +285,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_swapchain_mutable_format = true,
 #endif
       .KHR_synchronization2 = true,
-      .KHR_unified_image_layouts = native_agx3,
+      .KHR_unified_image_layouts = agx_chip_has_unified_image_layouts(dev->chip),
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_variable_pointers = true,
       .KHR_vertex_attribute_divisor = true,
@@ -296,22 +302,20 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_border_color_swizzle = true,
       .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps = true,
-      .EXT_conditional_rendering = native_agx3,
+      .EXT_conditional_rendering = agx_chip_has_conditional_rendering(dev->chip),
       .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
       .EXT_depth_clamp_control = true,
       /* Lowered in NIR (agx_nir_lower_clip_m1_1) via the shared root table on
-       * AGX2, native AGX3, and AGX3C/HAL300 (M5: G17G/G17S/G17C); other HAL300
-       * encodings such as AGX3D (G18G) stay off until qualified. */
+       * AGX2, native AGX3, M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_depth_clip_control = agx_chip_has_depth_clip_control(dev->chip),
       .EXT_depth_clip_enable = true,
-      /* Descriptor buffers use AGX_CAP_DESCRIPTOR_BUFFER (agx_chip_caps.h):
-       * AGX2, native AGX3, and M5 are qualified; G18G still uses AGX2-biased
-       * sampler indices and record-time compute image lowering. */
-      .EXT_descriptor_buffer =
-         agx_chip_has_cap(dev->chip, AGX_CAP_DESCRIPTOR_BUFFER),
+      /* Descriptor buffers use AGX_CAP_DESCRIPTOR_BUFFER (agx_chip_caps.h);
+       * G18G additionally requires DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for
+       * spilling graphics shaders (agx_has_descriptor_buffer). */
+      .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = false,
@@ -323,7 +327,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_external_memory_dma_buf = true,
       .EXT_external_memory_host = agx_has_host_import(dev),
       .EXT_fragment_shader_interlock =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip),
+         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip) ||
+         dev->chip == AGX_CHIP_G18G,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -334,14 +339,15 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
       .EXT_image_sliced_view_of_3d = true,
-      .EXT_image_view_min_lod = instance->drirc.misc.image_view_min_lod,
+      .EXT_image_view_min_lod =
+         hk_image_view_min_lod_supported(instance, dev->chip),
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
       .EXT_legacy_vertex_attributes = true,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
-      .EXT_memory_budget = native_agx3,
+      .EXT_memory_budget = agx_chip_has_memory_budget(dev->chip),
       .EXT_memory_priority = agx_has_residency_control(dev),
       .EXT_multi_draw = true,
       .EXT_mutable_descriptor_type = true,
@@ -365,9 +371,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_robustness2 = true,
-      /* The G18G kernel admission only accepts standard MSAA sample
-       * positions; custom sample locations are rejected with ENOTSUPP. */
-      .EXT_sample_locations = dev->chip != AGX_CHIP_G18G,
+      /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
+       * kernels that refuse non-default sample positions stay gated off. */
+      .EXT_sample_locations = hk_dev_has_sample_locations(dev),
       .EXT_sampler_filter_minmax = false,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -380,6 +386,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_stencil_export = true,
       .EXT_shader_subgroup_ballot = true,
+      .EXT_shader_subgroup_partitioned = true,
       .EXT_shader_subgroup_vote = true,
       .EXT_shader_uniform_buffer_unsized_array = true,
       .EXT_shader_viewport_index_layer = true,
@@ -388,9 +395,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_swapchain_maintenance1 = true,
 #endif
       .EXT_texel_buffer_alignment = true,
-      /* Hardware ASTC HDR decode is supported across AGX2, native AGX3, and
-       * AGX3C/HAL300 (M5: G17G/G17S/G17C). Other HAL300 encodings such as
-       * AGX3D (G18G) stay off until qualified on their hardware. */
+      /* Hardware ASTC HDR decode is supported across AGX2, native AGX3,
+       * M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_texture_compression_astc_hdr = agx_chip_has_astc_hdr(dev->chip),
       .EXT_tooling_info = true,
       .EXT_transform_feedback = true,
@@ -399,8 +405,13 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_mesh_shader = false,
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = true,
-      .EXT_ycbcr_2plane_444_formats = false,
-      .EXT_ycbcr_image_arrays = false,
+      /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
+       * views reuse the existing multi-plane descriptor, is_array lowering,
+       * and 10/12-bit plane UNORM range restoration paths (native AGX3, M5,
+       * G18G, and hardware-verified G13G); other AGX2 parts stay off until
+       * qualified on their hardware. */
+      .EXT_ycbcr_2plane_444_formats = agx_chip_has_ycbcr_2plane_444(dev->chip),
+      .EXT_ycbcr_image_arrays = agx_chip_has_ycbcr_image_arrays(dev->chip),
       .EXT_zero_initialize_device_memory = true,
       .GOOGLE_decorate_string = true,
 #ifdef HK_USE_WSI_PLATFORM
@@ -408,6 +419,7 @@ hk_get_device_extensions(const struct agx_device *dev,
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
+      .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
    };
 }
@@ -466,8 +478,13 @@ hk_get_device_features(
       .shaderTessellationAndGeometryPointSize = true,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
-      /* TODO: hitting the vertex shader timeout in CTS, but should work */
-      .shaderStorageImageMultisample = false,
+      /* Multisampled storage images use the native multisampled texture for
+       * reads and a linear 2D buffer PBE with Gen9 tile-geometry sideband for
+       * writes on native AGX3 (G15/G16/G17P). AGX2 keeps its existing gate
+       * (vertex shader CTS timeout) and HAL300 chips (M5, G18G) stay off until
+       * qualified on their hardware. */
+      .shaderStorageImageMultisample =
+         agx_chip_has_storage_image_multisample(dev->chip),
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = true,
       .shaderUniformBufferArrayDynamicIndexing = true,
@@ -476,20 +493,23 @@ hk_get_device_features(
       .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = true,
       .shaderCullDistance = true,
-      .shaderFloat64 = false,
+      .shaderFloat64 = true,
       .shaderInt64 = true,
       .shaderInt16 = true,
-      .shaderResourceResidency = sparse,
+      /* G18G lacks AGX3D sparse texture_load encoding (shaderResourceResidency)
+       * and a grounded memory-scoped CDM alias flush (sparseResidencyAliased);
+       * keep both off on G18G until grounded while exposing sparseBinding,
+       * sparseResidencyBuffer, and 2D/3D sparse image residency. */
+      .shaderResourceResidency = sparse && dev->chip != AGX_CHIP_G18G,
       .shaderResourceMinLod = true,
       .sparseBinding = sparse,
 
-      /* We probably could advertise multisampled sparse but we don't have a use
-       * case yet and it isn't trivial.
-       */
-      .sparseResidency2Samples = false,
-      .sparseResidency4Samples = false,
+      .sparseResidency2Samples =
+         sparse && agx_chip_has_sparse_residency_msaa(dev->chip),
+      .sparseResidency4Samples =
+         sparse && agx_chip_has_sparse_residency_msaa(dev->chip),
       .sparseResidency8Samples = false,
-      .sparseResidencyAliased = sparse,
+      .sparseResidencyAliased = sparse && dev->chip != AGX_CHIP_G18G,
       .sparseResidencyImage2D = sparse,
       .sparseResidencyBuffer = sparse,
 
@@ -497,7 +517,8 @@ hk_get_device_features(
        * as for 2D arrays (nonstandard, one-slice block shape). */
       .sparseResidencyImage3D =
          agx_chip_has_cap(dev->chip, AGX_CAP_SPARSE_RESIDENCY_3D),
-      .variableMultisampleRate = false,
+      .variableMultisampleRate =
+         agx_chip_has_variable_multisample_rate(dev->chip),
       .inheritedQueries = true,
 
       /* Vulkan 1.1 */
@@ -506,9 +527,9 @@ hk_get_device_features(
       .storagePushConstant16 = true,
       /* Interpolation uses 32-bit UVS slots; hk_nir_widen_16bit_varyings()
        * and hk_widen_integer_io() perform matching type-correct widening on
-       * outputs and narrowing on inputs across AGX2, native AGX3, and M5. */
-      .storageInputOutput16 =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip),
+       * outputs and narrowing on inputs across AGX2, native AGX3, M5, and
+       * G18G. */
+      .storageInputOutput16 = agx_chip_has_storage_input_output_16(dev->chip),
       .multiview = true,
       /* ViewIndex is lowered into the layer output of the last
        * pre-rasterization stage and the draw is duplicated per view, so
@@ -527,13 +548,18 @@ hk_get_device_features(
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
       .shaderBufferInt64Atomics = false,
-      .shaderSharedInt64Atomics = false,
+      /* Vulkan 1.2 allows shaderSharedInt64Atomics independently of
+       * shaderBufferInt64Atomics; keep VK_KHR_shader_atomic_int64 off because
+       * the extension requires shaderBufferInt64Atomics. */
+      .shaderSharedInt64Atomics = agx_chip_has_shared_int64_atomics(dev->chip),
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
-      .cooperativeMatrixRobustBufferAccess = false,
+      .cooperativeMatrixRobustBufferAccess =
+         supported_extensions->KHR_cooperative_matrix &&
+         agx_chip_has_cooperative_matrix_robust_buffer_access(dev->chip),
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
-      .shaderBFloat16DotProduct = false,
+      .shaderBFloat16DotProduct = supported_extensions->KHR_shader_bfloat16,
 
       /* VK_EXT_shader_float8 */
       .shaderFloat8 = supported_extensions->EXT_shader_float8,
@@ -589,16 +615,17 @@ hk_get_device_features(
        * extensions above.  Host-side builds stay off: they are unimplemented
        * and a conformant application therefore never reaches them. */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
-      /* Capture/replay and host builds exist only for the native GEN1
-       * format; the software format (M1-M4) has neither. */
+      /* Capture/replay exists for native GEN1 and M5 structures; host builds
+       * remain GEN1-only, and the software format (M1-M4) has neither. */
       .accelerationStructureCaptureReplay =
-         hk_gen1_as_enabled(dev) &&
+         (hk_gen1_as_enabled(dev) ||
+          hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) &&
             supported_extensions->KHR_acceleration_structure,
       .accelerationStructureIndirectBuild =
-         !agx_chip_g17_m5(dev->chip) &&
-            supported_extensions->KHR_acceleration_structure,
+         supported_extensions->KHR_acceleration_structure,
       .accelerationStructureHostCommands =
-         hk_gen1_as_enabled(dev) &&
+         (hk_gen1_as_enabled(dev) ||
+          hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) &&
             supported_extensions->KHR_acceleration_structure,
       .descriptorBindingAccelerationStructureUpdateAfterBind =
          supported_extensions->KHR_acceleration_structure,
@@ -633,7 +660,8 @@ hk_get_device_features(
       .bufferDeviceAddressMultiDevice = false,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
-      .vulkanMemoryModelAvailabilityVisibilityChains = false,
+      .vulkanMemoryModelAvailabilityVisibilityChains =
+         agx_chip_has_vmm_avail_vis_chains(dev->chip),
       .shaderOutputViewportIndex = true,
       .shaderOutputLayer = true,
       .subgroupBroadcastDynamicId = true,
@@ -664,7 +692,8 @@ hk_get_device_features(
       .dynamicRenderingLocalRead = true,
 
       /* VK_KHR_fragment_shader_barycentric */
-      .fragmentShaderBarycentric = false,
+      .fragmentShaderBarycentric =
+         supported_extensions->KHR_fragment_shader_barycentric,
 
       /* VK_KHR_global_priority */
       .globalPriorityQuery = true,
@@ -677,7 +706,7 @@ hk_get_device_features(
       .bresenhamLines = true,
       .smoothLines = false,
       .stippledRectangularLines = false,
-      .stippledBresenhamLines = false,
+      .stippledBresenhamLines = agx_chip_has_line_stipple(dev->chip),
       .stippledSmoothLines = false,
 
       /* VK_KHR_maintenance5 */
@@ -740,6 +769,7 @@ hk_get_device_features(
       /* VK_KHR_shader_subgroup_rotate */
       .shaderSubgroupRotate = true,
       .shaderSubgroupRotateClustered = true,
+      .shaderSubgroupPartitioned = true,
 
       /* VK_KHR_unified_image_layouts
        *
@@ -778,7 +808,8 @@ hk_get_device_features(
 
       /* VK_EXT_border_color_swizzle */
       .borderColorSwizzle = true,
-      .borderColorSwizzleFromImage = false,
+      .borderColorSwizzleFromImage =
+         agx_chip_has_border_color_swizzle_from_image(dev->chip),
 
       /* VK_EXT_buffer_device_address */
       .bufferDeviceAddressCaptureReplayEXT = true,
@@ -808,7 +839,7 @@ hk_get_device_features(
       /* VK_EXT_depth_bias_control */
       .depthBiasControl = true,
       .leastRepresentableValueForceUnormRepresentation = true,
-      .floatRepresentation = false,
+      .floatRepresentation = true,
       .depthBiasExact = true,
 
       /* VK_EXT_depth_clamp_control */
@@ -859,10 +890,11 @@ hk_get_device_features(
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
       .extendedDynamicState3DepthClipEnable = true,
       .extendedDynamicState3SampleLocationsEnable = true,
-      .extendedDynamicState3ColorBlendAdvanced = false,
+      .extendedDynamicState3ColorBlendAdvanced =
+         supported_extensions->EXT_blend_operation_advanced,
       .extendedDynamicState3ProvokingVertexMode = true,
       .extendedDynamicState3LineRasterizationMode = true,
-      .extendedDynamicState3LineStippleEnable = false,
+      .extendedDynamicState3LineStippleEnable = agx_chip_has_line_stipple(dev->chip),
       .extendedDynamicState3DepthClipNegativeOneToOne =
          supported_extensions->EXT_depth_clip_control,
       .extendedDynamicState3ViewportWScalingEnable = false,
@@ -895,7 +927,7 @@ hk_get_device_features(
 #endif
 
       /* VK_EXT_image_view_min_lod */
-      .minLod = instance->drirc.misc.image_view_min_lod,
+      .minLod = hk_image_view_min_lod_supported(instance, dev->chip),
 
       /* VK_EXT_legacy_vertex_attributes */
       .legacyVertexAttributes = true,
@@ -941,7 +973,8 @@ hk_get_device_features(
 
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
-      .primitiveTopologyPatchListRestart = false,
+      .primitiveTopologyPatchListRestart =
+         agx_chip_has_patch_list_restart(dev->chip),
 
       /* VK_EXT_primitives_generated_query: counted in the pre-graphics
        * helpers (assembled, tessellated or geometry-shader primitives per
@@ -969,26 +1002,56 @@ hk_get_device_features(
       .shaderBufferFloat64AtomicAdd = false,
       .shaderSharedFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderSharedFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      .shaderSharedFloat64Atomics = false,
-      .shaderSharedFloat64AtomicAdd = false,
+      /* 64-bit float shared atomics reuse the shaderSharedInt64Atomics
+       * lowering: add/min/max become compare-exchange loops around
+       * software FP64 math. */
+      .shaderSharedFloat64Atomics =
+         supported_extensions->EXT_shader_atomic_float &&
+         agx_chip_has_shared_float64_atomics(dev->chip),
+      .shaderSharedFloat64AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float &&
+         agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      .sparseImageFloat32Atomics = false,
-      .sparseImageFloat32AtomicAdd = false,
+      /* Sparse R32_SFLOAT image atomics are qualified on native AGX3, M5,
+       * G13G (M1), and G18G (M6); other AGX2 parts stay off until verified on
+       * hardware. */
+      .sparseImageFloat32Atomics =
+         supported_extensions->EXT_shader_atomic_float && sparse &&
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
+      .sparseImageFloat32AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float && sparse &&
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
       /* VK_EXT_shader_atomic_float2 */
-      .shaderBufferFloat16Atomics = false,
-      .shaderBufferFloat16AtomicAdd = false,
-      .shaderBufferFloat16AtomicMinMax = false,
+      .shaderBufferFloat16Atomics =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderBufferFloat16AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderBufferFloat16AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderBufferFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderBufferFloat64AtomicMinMax = false,
-      .shaderSharedFloat16Atomics = false,
-      .shaderSharedFloat16AtomicAdd = false,
-      .shaderSharedFloat16AtomicMinMax = false,
+      .shaderSharedFloat16Atomics =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderSharedFloat16AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderSharedFloat16AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
-      .shaderSharedFloat64AtomicMinMax = false,
+      .shaderSharedFloat64AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
-      .sparseImageFloat32AtomicMinMax = false,
+      .sparseImageFloat32AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 && sparse &&
+         agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
       /* VK_EXT_shader_image_atomic_int64 */
       .shaderImageInt64Atomics = false,
@@ -1023,10 +1086,11 @@ hk_get_device_features(
       .vertexInputDynamicState = true,
 
       /* VK_EXT_ycbcr_2plane_444_formats */
-      .ycbcr2plane444Formats = false,
+      .ycbcr2plane444Formats =
+         supported_extensions->EXT_ycbcr_2plane_444_formats,
 
       /* VK_EXT_ycbcr_image_arrays */
-      .ycbcrImageArrays = false,
+      .ycbcrImageArrays = supported_extensions->EXT_ycbcr_image_arrays,
 
       /* VK_EXT_zero_initialize_device_memory */
       .zeroInitializeDeviceMemory = true,
@@ -1036,6 +1100,9 @@ hk_get_device_features(
 
       /* VK_EXT_blend_operation_advanced */
       .advancedBlendCoherentOperations = true,
+
+      /* VK_KHR_shader_constant_data */
+      .shaderConstantData = true,
 
 #ifdef HK_USE_WSI_PLATFORM
       /* VK_EXT_present_timing */
@@ -1163,6 +1230,41 @@ hk_supported_shader_stages(const struct vk_features *features)
    return stages;
 }
 
+/* VK_EXT_image_view_min_lod is emulated, at the cost of every texture
+ * operation of a shader that has the emulation. Native AGX3, M5, and G18G
+ * keep it out of every shader until the process creates a view that needs it
+ * (hk_lazy_min_lod_enabled()), so they always offer the extension. AGX2
+ * compiles it in up front where sampled descriptors can change after
+ * recording, so there it stays behind the hk_image_view_min_lod option. */
+bool
+hk_image_view_min_lod_supported(const struct hk_instance *instance,
+                                enum agx_chip chip)
+{
+   return instance->drirc.misc.image_view_min_lod ||
+          agx_chip_agx3_path(chip);
+}
+
+static uint64_t
+hk_sparse_address_space_size(const struct agx_device *dev)
+{
+   /* Sparse buffers come out of main_heap, never extra_heap: report what is
+    * free there after the fixed reservations and the capture/replay heap
+    * (which the physical device no longer reserves on its own open, so
+    * subtract its worst-case reservation here for devices that enable it).
+    * M5's SPTM scratch-fill budget caps each device lower still
+    * (hk_reserve_sparse_scratch()).
+    */
+   const uint64_t replay =
+      (!dev->is_virtio && !dev->replay_heap_initialized)
+         ? agx_capture_replay_heap_size(dev->main_heap_size)
+         : 0;
+   uint64_t size =
+      dev->main_heap.free_size > replay ? dev->main_heap.free_size - replay : 0;
+   if (agx_chip_g17_m5(dev->chip))
+      size = MIN2(size, HK_M5_SPARSE_ADDR_SPACE_SIZE);
+   return size;
+}
+
 static void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
@@ -1177,9 +1279,12 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
       agx_chip_agx3_path(dev->chip);
-   /* G17P: what agx_nir_lower_gen1_mesh accepts and the CTS runs there
-    * (misc.maximize_invocations_256); no larger mesh workgroup was run. */
-   const uint32_t mesh_threads = agx_chip_gen1_mesh(dev->chip) ? 256 : 1024;
+   /* Gen1 mesh on G15G, G15S, G15C, G16G and G17P is qualified up to 1024
+    * invocations per workgroup. */
+   const uint32_t mesh_threads =
+      (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P &&
+       dev->chip != AGX_CHIP_G15G && dev->chip != AGX_CHIP_G15S &&
+       dev->chip != AGX_CHIP_G15C && dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1188,12 +1293,11 @@ hk_get_device_properties(const struct agx_device *dev,
 
    /* Integer colour attachments and sampled multisample images use the same
     * native tile store/reload and texel-fetch paths as other colour formats.
-    * Storage-image multisampling is an independent capability: keep its
-    * G17P/G18G restriction until that image descriptor path is qualified.
+    * Multisampled storage images use the Gen9/Gen10 sideband path on native
+    * AGX3 (G15/G16/G17P), G17G (M5), and G18G (M6), and AGX2 keeps its
+    * existing counts.
     */
-   const VkSampleCountFlagBits storage_sample_counts =
-      agx_chip_native_or_g18g(dev->chip) ? VK_SAMPLE_COUNT_1_BIT
-                                         : sample_counts;
+   const VkSampleCountFlagBits storage_sample_counts = sample_counts;
 
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
@@ -1270,12 +1374,17 @@ hk_get_device_properties(const struct agx_device *dev,
             ? UINT32_MAX
             : (INT32_MAX & ~15u),
       .maxPushConstantsSize = HK_MAX_PUSH_SIZE,
-      .maxMemoryAllocationCount = 4096,
+      /* Neither the Asahi DRM kernel driver nor Borealis enforces a fixed
+       * count limit on live BOs or VM mappings: GEM handles come from Linux
+       * DRM's per-file IDR, VM bindings live in drm_gpuvm, submissions use
+       * VM_BIND without a per-submit BO list, and userspace indexes BOs in a
+       * growable util_sparse_array. Allocations are bounded only by available
+       * memory and GPU VA space, matching radv/anv/tu/panvk.
+       */
+      .maxMemoryAllocationCount = UINT32_MAX,
       .maxSamplerAllocationCount = 1 << 20,
       .bufferImageGranularity = 0x400,
-      .sparseAddressSpaceSize = agx_chip_g17_m5(dev->chip)
-                                   ? HK_M5_SPARSE_ADDR_SPACE_SIZE
-                                   : HK_SPARSE_ADDR_SPACE_SIZE,
+      .sparseAddressSpaceSize = hk_sparse_address_space_size(dev),
       /* The classic AGX2 root upload has one USC uniform record, limited
        * to 64 halfwords, so it keeps upstream's eight-set limit. The native
        * root loader (hk_agx3_g17p_root_range()) takes all sixteen sets and
@@ -1315,7 +1424,8 @@ hk_get_device_properties(const struct agx_device *dev,
        * can launch, since the launch is exactly a compute dispatch. */
       .shaderGroupHandleSize = HK_RAY_TRACING_GROUP_HANDLE_SIZE,
       .maxRayRecursionDepth =
-         (hk_gen1_rt_chip(dev) || hk_m5_rt_supported(dev)) ?
+         (hk_gen1_rt_chip(dev) ||
+          hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) ?
             HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
       .shaderGroupBaseAlignment = 64,
@@ -1502,7 +1612,8 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
          VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
-         VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR,
+         VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR |
+         VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV,
       .subgroupQuadOperationsInAllStages = true,
       .meshAndTaskShaderDerivatives =
          (agx_chip_gen1_mesh(dev->chip) || agx_chip_g17_m5(dev->chip)) &&
@@ -1534,13 +1645,24 @@ hk_get_device_properties(const struct agx_device *dev,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
       .shaderSignedZeroInfNanPreserveFloat32 = true,
-      .shaderSignedZeroInfNanPreserveFloat64 = false,
+      /* FP64 runs in software (hk_nir_lower_softfloat64). float64.glsl works
+       * on the bit patterns and handles signed zeros, infinities and NaNs as
+       * IEEE 754 does. */
+      .shaderSignedZeroInfNanPreserveFloat64 = true,
       .shaderDenormPreserveFloat16 = true,
       /* agx_nir_lower_denorm_preserve() computes flushed cases exactly. */
       .shaderDenormPreserveFloat32 =
          agx_chip_has_fp32_denorm_preserve(dev->chip),
+      /* float64.glsl keeps FP64 subnormal operands and results, but FP64
+       * sqrt and inversesqrt go through nir_lower_doubles' lower_sqrt_rsq(),
+       * which only gives the right root for normal inputs. Flushing a
+       * subnormal input to zero is allowed without denorm preserve. */
       .shaderDenormPreserveFloat64 = false,
-      .shaderDenormFlushToZeroFloat16 = false,
+      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep
+       * unverified AGX2 targets off until qualified on their hardware. */
+      .shaderDenormFlushToZeroFloat16 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
@@ -1550,9 +1672,19 @@ hk_get_device_properties(const struct agx_device *dev,
        * VK_KHR_shader_fma is gated separately.
        */
       .shaderRoundingModeRTEFloat32 = true,
-      .shaderRoundingModeRTEFloat64 = false,
-      .shaderRoundingModeRTZFloat16 = false,
-      .shaderRoundingModeRTZFloat32 = false,
+      /* float64.glsl rounds FP64 add, multiply and conversions to nearest
+       * even. */
+      .shaderRoundingModeRTEFloat64 = true,
+      /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
+       * unverified AGX2 targets off until qualified on their hardware. */
+      .shaderRoundingModeRTZFloat16 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
+      /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
+       * unverified AGX2 targets off until qualified on their hardware. */
+      .shaderRoundingModeRTZFloat32 =
+         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
+         dev->chip == AGX_CHIP_G13G,
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,
@@ -1618,7 +1750,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxBufferSize = HK_MAX_BUFFER_SIZE,
 
       /* Vulkan 1.4 properties */
-      .dynamicRenderingLocalReadDepthStencilAttachments = false,
+      .dynamicRenderingLocalReadDepthStencilAttachments =
+         agx_chip_has_local_read_depth_stencil(dev->chip),
       .dynamicRenderingLocalReadMultisampledAttachments = true,
 
       /* VK_KHR_push_descriptor */
@@ -1631,12 +1764,12 @@ hk_get_device_properties(const struct agx_device *dev,
        * a descriptor pool hands out, so every size is the binding stride of
        * that type, and set offsets keep the 64-byte inline-uniform and
        * 32-byte storage PBE record alignment pool sets have. Push descriptors
-       * keep their own command-buffer storage; the push buffer the
-       * application then binds is never read. Embedded samplers and samplers
-       * share the device sampler heap.
+       * keep their own command-buffer storage and do not require a bound push
+       * descriptor buffer. Embedded samplers and samplers share the device
+       * sampler heap.
        */
       .combinedImageSamplerDescriptorSingleArray = true,
-      .bufferlessPushDescriptors = false,
+      .bufferlessPushDescriptors = true,
       .allowSamplerImageViewPostSubmitCreation = false,
       .descriptorBufferOffsetAlignment = HK_MIN_UBO_ALIGNMENT,
       .maxDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
@@ -1725,7 +1858,8 @@ hk_get_device_properties(const struct agx_device *dev,
 
       /* VK_KHR_maintenance7 */
       .robustFragmentShadingRateAttachmentAccess = false,
-      .separateDepthStencilAttachmentAccess = false, /* TODO */
+      .separateDepthStencilAttachmentAccess =
+         agx_chip_has_separate_ds_attachment_access(dev->chip),
       .maxDescriptorSetTotalUniformBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS / 2,
       .maxDescriptorSetTotalStorageBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS / 2,
       .maxDescriptorSetTotalBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS,
@@ -1736,8 +1870,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
          HK_MAX_DYNAMIC_BUFFERS,
 
-      /* VK_KHR_maintenance9 */
-      .image2DViewOf3DSparse = false,
+      /* VK_KHR_maintenance9: sparse 3D images use page-aligned 2D slices with
+       * per-layer sparse page tables (ail_make_miptree()), so 2D and 2D array
+       * views address each Z slice directly whenever 3D sparse residency is
+       * supported. */
+      .image2DViewOf3DSparse =
+         features->sparseBinding && features->sparseResidencyImage3D,
       .defaultVertexAttributeValue =
          VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ONE_KHR,
 
@@ -1792,7 +1930,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      .variableSampleLocations = false,
+      /* Qualified on native AGX3, M5, G13G (AGX2), and G18G kernels
+       * advertising DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS; other AGX2 parts
+       * stay off until qualified on hardware. */
+      .variableSampleLocations = hk_dev_has_variable_sample_locations(dev),
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = hk_shader_binary_version(dev->chip),
@@ -1845,18 +1986,30 @@ hk_get_device_properties(const struct agx_device *dev,
       .activeComputeUnitCount = agx_get_num_cores(dev),
    };
 
-   /* Strict residency on M5 relies on soft faults; see
-    * hk_sparse_buffer_unmapped(). */
-   if (agx_chip_g17_m5(dev->chip))
-      properties->sparseResidencyNonResidentStrict = agx_has_soft_fault(dev);
+   /* Strict residency on G17P and M5 relies on soft faults; see
+    * hk_sparse_buffer_unmapped(). On an older kernel without soft faults,
+    * G17P falls back to the driconf override (vkd3d-proton). */
+   if (agx_chip_g17p_or_m5(dev->chip))
+      properties->sparseResidencyNonResidentStrict =
+         agx_has_soft_fault(dev) ||
+         (dev->chip == AGX_CHIP_G17P &&
+          instance->drirc.misc.sparse_strict_residency);
 
-   /* G17P and G15S map unbound pages to a zeroed fill page, so they read zero,
+   /* G15S maps unbound pages to a zeroed fill page, so they read zero,
     * but the page is writable: a store or copy into an unbound page is read
     * back afterwards, which strict residency forbids. Report it only where the
     * driconf asks (vkd3d-proton, for tiled resources tier 2). */
-   if (dev->chip == AGX_CHIP_G17P || dev->chip == AGX_CHIP_G15S)
+   if (dev->chip == AGX_CHIP_G15S)
       properties->sparseResidencyNonResidentStrict =
          instance->drirc.misc.sparse_strict_residency;
+
+   /* G15G, G15C, G16G, and G18G map unbound pages to a writable fill page, so
+    * stores or copies into unbound pages can be read back and do not satisfy
+    * Vulkan sparseResidencyNonResidentStrict. Keep the property false
+    * regardless of drirc overrides until unbound writes are discarded. */
+   if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G15C ||
+       dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G18G)
+      properties->sparseResidencyNonResidentStrict = false;
 
    /* G13 and G14 back the writable alias of an unbound page with the shared
     * fill page, as G17P does: a store or copy into an unbound page is read
@@ -1952,22 +2105,32 @@ hk_codegen_env_hash(void)
    const char *list[512];
    unsigned n = 0;
    for (char **e = environ; e && *e && n < ARRAY_SIZE(list); ++e) {
-      if (strncmp(*e, "AGX_", 4) && strncmp(*e, "HK_", 3) &&
+      if (strncmp(*e, "AGX_", 4) && strncmp(*e, "AURORA_", 7) &&
+          strncmp(*e, "BRL_", 4) && strncmp(*e, "HK_", 3) &&
           strncmp(*e, "ASAHI_", 6))
          continue;
       const char *eq = strchr(*e, '=');
       const size_t name_len = eq ? (size_t)(eq - *e) : strlen(*e);
+      /* Offline prelinking only requests additional normal link keys. */
+      if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
+         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);
          for (size_t o = 0; o + l <= name_len && !skip; ++o)
             skip = !strncmp(*e + o, runtime_only[i], l);
       }
-      /* HK_PERFTEST includes code-generation choices such as noborder.
-       * HK_FRAME_ANATOMY_DUMP writes NIR only for shaders it compiles, so a
-       * warm cache would leave the dump empty. */
-      if (!skip || (name_len == strlen("HK_PERFTEST") &&
-                    !strncmp(*e, "HK_PERFTEST", name_len)) ||
+      /* BRL_PERFTEST / HK_PERFTEST include code-generation choices such as
+       * noborder. BRL_FRAME_ANATOMY_DUMP / HK_FRAME_ANATOMY_DUMP write NIR
+       * only for shaders they compile, so a warm cache would leave the dump
+       * empty. */
+      if (!skip ||
+          (name_len == strlen("BRL_PERFTEST") &&
+           !strncmp(*e, "BRL_PERFTEST", name_len)) ||
+          (name_len == strlen("HK_PERFTEST") &&
+           !strncmp(*e, "HK_PERFTEST", name_len)) ||
+          (name_len == strlen("BRL_FRAME_ANATOMY_DUMP") &&
+           !strncmp(*e, "BRL_FRAME_ANATOMY_DUMP", name_len)) ||
           (name_len == strlen("HK_FRAME_ANATOMY_DUMP") &&
            !strncmp(*e, "HK_FRAME_ANATOMY_DUMP", name_len)))
          list[n++] = *e;
@@ -1998,7 +2161,7 @@ hk_border_emulation_key(struct hk_physical_device *pdev, cache_key key)
 #ifdef ENABLE_SHADER_CACHE
    if (!pdev->vk.disk_cache)
       return false;
-   static const char tag[] = "hk border emulation";
+   static const char tag[] = "hk border emulation v2";
    const char *process = util_get_process_name();
    struct mesa_blake3 ctx;
    blake3_hash hash;
@@ -2046,7 +2209,7 @@ hk_min_lod_emulation_key(struct hk_physical_device *pdev, cache_key key)
 #ifdef ENABLE_SHADER_CACHE
    if (!pdev->vk.disk_cache)
       return false;
-   static const char tag[] = "hk min_lod emulation";
+   static const char tag[] = "hk min_lod emulation v2";
    const char *process = util_get_process_name();
    struct mesa_blake3 ctx;
    blake3_hash hash;
@@ -2071,8 +2234,14 @@ hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
    if (!hk_min_lod_emulation_key(pdev, key))
       return;
    void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
-      p_atomic_set(&pdev->min_lod_emulation, 1);
+   if (seen && size == sizeof(uint32_t)) {
+      uint32_t mask = 0;
+      memcpy(&mask, seen, sizeof(mask));
+      mask &= HK_MIN_LOD_ALL_MASK;
+      if (mask)
+         __atomic_fetch_or(&pdev->min_lod_emulation_mask, mask,
+                           __ATOMIC_RELEASE);
+   }
    free(seen);
 #endif
 }
@@ -2081,10 +2250,13 @@ void
 hk_min_lod_emulation_remember(struct hk_physical_device *pdev)
 {
 #ifdef ENABLE_SHADER_CACHE
-   static const uint8_t seen = 1;
    cache_key key;
-   if (hk_min_lod_emulation_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+   if (hk_min_lod_emulation_key(pdev, key)) {
+      const uint32_t mask =
+         hk_physical_device_min_lod_mask(pdev) & HK_MIN_LOD_ALL_MASK;
+      if (mask)
+         disk_cache_put(pdev->vk.disk_cache, key, &mask, sizeof(mask), NULL);
+   }
 #endif
 }
 
@@ -2285,6 +2457,12 @@ hk_heap_usage_put(struct hk_heap_usage *usage)
 }
 
 static uint64_t
+hk_memory_heap_allocated(const struct hk_memory_heap *heap)
+{
+   return p_atomic_read(heap->used) + hk_heap_internal(heap);
+}
+
+static uint64_t
 hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
 {
    assert(pdev->sysmem);
@@ -2292,12 +2470,42 @@ hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
    uint64_t total_used = 0;
    for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
       const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
-      uint64_t used = p_atomic_read(heap->used) +
-                         p_atomic_read(&heap->cached->value);
+      uint64_t used = hk_memory_heap_allocated(heap) +
+                      p_atomic_read(&heap->cached->value);
       total_used += used;
    }
 
    return total_used < pdev->sysmem ? pdev->sysmem - total_used : 0;
+}
+
+void
+hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
+{
+   const struct hk_instance *instance = hk_physical_device_instance(pdev);
+
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
+
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
+
+   if (instance->drirc.misc.device_local_only_memory_type) {
+      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+         .heapIndex = sysmem_heap_idx,
+      };
+   }
+
+   assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 }
 
 VkResult
@@ -2398,8 +2606,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    if (hk_g17p_rt_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
-      supported_extensions.KHR_ray_query =
-         (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RAY_QUERY) != 0;
+      supported_extensions.KHR_ray_query = true;
       supported_extensions.KHR_ray_tracing_pipeline = true;
       supported_extensions.EXT_pipeline_library_group_handles = true;
       supported_extensions.EXT_ray_tracing_invocation_reorder = true;
@@ -2407,17 +2614,23 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_ray_tracing_position_fetch = true;
    }
 
-   /* M5 structures have a software query lowering in every shader stage.
-    * With the compute traversal resources, trace-rays kernels can also lower
-    * their scene traversal through the M5 query path. */
+   /* M5-format structures (G17G/S/C/D and G18G) have a software query
+    * lowering in every shader stage; when compute traversal resources are
+    * present, compute queries and trace-rays kernels also use the hardware
+    * intersector. */
    if (hk_agx3_as_format_for_chip(pdev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
       supported_extensions.KHR_ray_query = true;
       supported_extensions.KHR_ray_tracing_pipeline =
-         hk_m5_rt_supported(&pdev->dev);
+         pdev->dev.chip == AGX_CHIP_G18G || hk_m5_rt_supported(&pdev->dev);
       supported_extensions.KHR_ray_tracing_maintenance1 =
          supported_extensions.KHR_ray_tracing_pipeline;
+      if (pdev->dev.chip == AGX_CHIP_G18G) {
+         supported_extensions.KHR_ray_tracing_position_fetch = true;
+         supported_extensions.EXT_pipeline_library_group_handles = true;
+         supported_extensions.EXT_ray_tracing_invocation_reorder = true;
+      }
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */
@@ -2436,11 +2649,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * matrix inputs widen losslessly to FP16 on the hardware matrix paths. */
    supported_extensions.EXT_shader_float8 = true;
 
-   /* Most of VK_NV_cooperative_matrix2 (flexible dimensions, tensor
-    * addressing, block loads, per-element operations, reductions) is lowered
-    * for the M5 only, so an AGX3B part that enables the 8x8
-    * VK_KHR_cooperative_matrix does not advertise it. */
-   supported_extensions.NV_cooperative_matrix2 = m5_cmat;
+   /* VK_NV_cooperative_matrix2 (workgroup scope, flexible dimensions, tensor
+    * addressing, block loads, per-element operations, reductions, conversions)
+    * is lowered on M5 (AGX3C) and G18G (AGX3D tiled16); AGX3B stays off until
+    * hardware-verified. */
+   supported_extensions.NV_cooperative_matrix2 =
+      m5_cmat || pdev->dev.chip == AGX_CHIP_G18G;
 
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
@@ -2529,8 +2743,13 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    hk_physical_device_init_pipeline_cache(pdev);
 
-   const char *hk_sysmem = os_get_option("HK_SYSMEM");
-   if (hk_sysmem) {
+   /* Prefer BRL_SYSMEM; fall back to legacy HK_SYSMEM when unset
+    * (LEGACY-ASAHI(2027-02-28)). Explicit empty BRL_SYSMEM suppresses an
+    * inherited HK_SYSMEM without zeroing pdev->sysmem. */
+   const char *hk_sysmem = os_get_option("BRL_SYSMEM");
+   if (hk_sysmem == NULL)
+      hk_sysmem = os_get_option("HK_SYSMEM");
+   if (hk_sysmem && *hk_sysmem) {
       uint64_t sysmem = strtoll(hk_sysmem, NULL, 10);
       if (sysmem != LLONG_MIN && sysmem != LLONG_MAX) {
          pdev->sysmem = sysmem;
@@ -2556,27 +2775,13 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       .size = sysmem_size_B,
       .allocation_limit = allocation_limit,
       .used = &pdev->heap_usage->used[sysmem_heap_idx],
+      .internal = &pdev->heap_usage->internal[sysmem_heap_idx],
       .cached = &pdev->heap_usage->cached[sysmem_heap_idx],
       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
    };
 
-   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-      .heapIndex = sysmem_heap_idx,
-   };
-
-   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-      .heapIndex = sysmem_heap_idx,
-   };
-
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
-   assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
+   hk_init_memory_types(pdev, sysmem_heap_idx);
 
    VkQueueFlags queue_flags =
       VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
@@ -2701,7 +2906,9 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    if (agx_compute_only(&pdev->dev))
       pdev->wsi_device.queue_supports_blit = 0;
 
+   simple_mtx_init(&pdev->budget_sample.lock, mtx_plain);
    simple_mtx_init(&pdev->debug_compile_lock, mtx_plain);
+   simple_mtx_init(&pdev->float64_lock, mtx_plain);
    *pdev_out = &pdev->vk;
 
    return VK_SUCCESS;
@@ -2733,12 +2940,45 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
    if (pdev->master_fd >= 0)
       close(pdev->master_fd);
 
+   simple_mtx_destroy(&pdev->budget_sample.lock);
    simple_mtx_destroy(&pdev->debug_compile_lock);
+   if (pdev->float64_shader)
+      ralloc_free(pdev->float64_shader);
+   simple_mtx_destroy(&pdev->float64_lock);
    hk_heap_usage_put(pdev->heap_usage);
    hk_physical_device_free_disk_cache(pdev);
    agx_close_device(&pdev->dev);
    vk_physical_device_finish(&pdev->vk);
    vk_free(&pdev->vk.instance->alloc, pdev);
+}
+
+/* Only coalesce OS estimates for VK_EXT_memory_budget. Keep allocation
+ * checks live and never reuse estimates near the memory reserve. Date a
+ * sample from before the read, so a slow read cannot extend its lifetime.
+ */
+static bool
+hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
+                    uint64_t *available)
+{
+   /* Bound staleness to half a millisecond, well below a frame even at
+    * 120 Hz. Allow a full extra reserve of headroom on the reuse path.
+    */
+   const int64_t lifetime_ns = 500 * 1000;
+   simple_mtx_lock(&pdev->budget_sample.lock);
+   const int64_t now = os_time_get_nano();
+   const int64_t then = pdev->budget_sample.when_ns;
+   bool ok = true;
+   if (then > 0 && now >= then && now - then < lifetime_ns &&
+       pdev->budget_sample.available / 2 > reserve) {
+      *available = pdev->budget_sample.available;
+   } else {
+      ok = os_get_available_system_memory(available);
+      pdev->budget_sample.when_ns = ok ? now : 0;
+      if (ok)
+         pdev->budget_sample.available = *available;
+   }
+   simple_mtx_unlock(&pdev->budget_sample.lock);
+   return ok;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2771,7 +3011,9 @@ hk_GetPhysicalDeviceMemoryProperties2(
 
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
-            uint64_t allocated = p_atomic_read(heap->used);
+            /* Sample internal bytes once for both usage and the limit. */
+            uint64_t internal = hk_heap_internal(heap);
+            uint64_t allocated = p_atomic_read(heap->used) + internal;
             uint64_t cached = p_atomic_read(&heap->cached->value);
             uint64_t used = allocated + cached;
 
@@ -2782,11 +3024,10 @@ hk_GetPhysicalDeviceMemoryProperties2(
              *    for each memory heap. A heap’s usage is an estimate of how
              *    much memory the process is currently using in that heap."
              *
-             * Idle BOs in the BO cache are reclaimable, and an allocation
-             * that reuses one must still raise the reported usage, so they
-             * only lower the budget below.
-             *
-             * TODO: Include internal allocations?
+             * Include live driver-internal BOs (command pools, slabs, shader
+             * code heaps, geometry heaps, descriptor tables) alongside
+             * VkDeviceMemory allocations. Idle BOs in the BO cache remain
+             * reclaimable and only lower the budget below.
              */
             p->heapUsage[i] = allocated;
 
@@ -2807,8 +3048,8 @@ hk_GetPhysicalDeviceMemoryProperties2(
                 * cached BOs once they make up any shortfall below it. */
                uint64_t available;
                budget = 0;
-               if (os_get_available_system_memory(&available)) {
-                  uint64_t reserve = hk_memory_reserve();
+               const uint64_t reserve = hk_memory_reserve();
+               if (hk_budget_available(pdev, reserve, &available)) {
                   uint64_t shortfall = reserve - MIN2(reserve, available);
                   budget = vk_physical_device_heap_budget(
                      available - MIN2(available, reserve), percent,
@@ -2819,9 +3060,12 @@ hk_GetPhysicalDeviceMemoryProperties2(
             /* The budget includes what the application already holds, also
              * on a failed query and when rounding down to MiB would drop
              * below it. Every advertised heap needs a positive budget, even
-             * when it is empty. */
-            budget = MAX2(budget, allocated);
-            p->heapBudget[i] = MAX2(1, MIN2(budget, heap->allocation_limit));
+             * when it is empty. Include internal bytes on both sides of
+             * the headroom calculation.
+             */
+            uint64_t limit = hk_heap_app_limit(heap, internal) + internal;
+            budget = MAX2(MIN2(budget, limit), allocated);
+            p->heapBudget[i] = MAX2(1, MIN2(budget, heap->size));
          }
 
          /* From the Vulkan 1.3.278 spec:
@@ -2941,12 +3185,17 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
          };
       }
       /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only; AGX3B offers just the 8x8 matmad, so cap it at 8 even
-       * if a kernel were to report the feature there. */
+       * AGX3C (M5) only. AGX3B and AGX3D (G18G) build 16x16 floating-point
+       * products from four 8x8 tiles of their 8x8 matmad (agx_nir_lower_cmat);
+       * integer products remain GEMM16-only. */
+      const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
+      const bool gemm16 =
+         (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
+         mm_enc == AGX_ISA_ENCODING_AGX3C;
       unsigned max_size =
-         ((pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-          agx_chip_isa_encoding(pdev->dev.chip) == AGX_ISA_ENCODING_AGX3C) ? 16 : 8;
-      if (max_size == 16) {
+         gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ||
+         mm_enc == AGX_ISA_ENCODING_AGX3D ? 16 : 8;
+      if (gemm16) {
          const struct {
             VkComponentTypeKHR a, b, c;
             VkBool32 sat;
@@ -3012,12 +3261,14 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
                continue;
             /* An 8x8 accumulator of the 16-bit input type takes half the
              * registers of an f32 one. AGX2 uses simd_matrix_fmadd16, while
-             * AGX3B and M5 (AGX3C) use native f16matmad8x8 (with 16x16 f16
-             * accumulators on M5 widened through fGeMM16x16x16 and rounded). */
+             * AGX3B, M5 (AGX3C), and G18G (AGX3D) use native f16matmad8x8
+             * (with 16x16 f16 accumulators on M5 widened through fGeMM16x16x16
+             * and rounded). */
             const enum agx_isa_encoding enc = agx_chip_isa_encoding(pdev->dev.chip);
             const bool f16_accum = enc == AGX_ISA_ENCODING_AGX2 ||
                                    enc == AGX_ISA_ENCODING_AGX3B ||
-                                   enc == AGX_ISA_ENCODING_AGX3C;
+                                   enc == AGX_ISA_ENCODING_AGX3C ||
+                                   enc == AGX_ISA_ENCODING_AGX3D;
             unsigned modes = (types[i] == VK_COMPONENT_TYPE_BFLOAT16_KHR || f16_accum) ? 2 : 1;
             for (unsigned accum = 0; accum < modes; ++accum) {
                vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
@@ -3065,8 +3316,12 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixFlexibleDimensionsPropertiesNV,
                           out, pProperties, pPropertyCount);
+   const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
+   const bool gemm16 =
+      (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
+      mm_enc == AGX_ISA_ENCODING_AGX3C;
    if (!pdev->vk.supported_features.cooperativeMatrixFlexibleDimensions ||
-       !(pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX))
+       (!gemm16 && mm_enc != AGX_ISA_ENCODING_AGX3D))
       return vk_outarray_status(&out);
 
    const bool bf16 = pdev->vk.supported_features.shaderBFloat16CooperativeMatrix;
@@ -3096,6 +3351,9 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_TRUE},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
+      if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
+         continue;
       if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                     configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
          continue;
@@ -3126,7 +3384,10 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       };
       for (unsigned w = 0; w < ARRAY_SIZE(wg_shapes); ++w) {
          for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
-            if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
+            if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
+         continue;
+      if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
                           configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
                continue;
             if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||

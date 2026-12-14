@@ -245,7 +245,7 @@ hk_ResetEvent(VkDevice device, VkEvent _event)
  */
 static void
 hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                     uint8_t src_kinds, const struct hk_event *event)
+                     uint16_t src_kinds, const struct hk_event *event)
 {
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
@@ -264,14 +264,14 @@ hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 static void
 hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
-               uint8_t src_kinds, bool set)
+               uint16_t src_kinds, bool set)
 {
    /* An earlier timestamp write is in a non-empty first scope: the host may
     * read its query once it sees the event. */
    if (src_kinds)
       hk_sync_flush_stamp_copies(cmd);
-   const uint8_t host_kinds = hk_sync_take_host_flush(cmd);
-   uint8_t scope = hk_sync_stamp_scope(src_kinds) | host_kinds;
+   const uint16_t host_kinds = hk_sync_take_host_flush(cmd);
+   uint16_t scope = hk_sync_stamp_scope(src_kinds) | host_kinds;
    /* A stamped event may have been set by a retirement timestamp on an
     * earlier stream; include HK_SYNC_STAMP even for an empty source scope so
     * a subsequent reset orders after that retirement publication. */
@@ -282,6 +282,8 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
 
    cmd->sync.kind_override = HK_SYNC_ALL;
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   if (cs && unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
    if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
@@ -333,6 +335,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    if (unlikely(pDependencyInfo->pNext)) {
       VkDependencyInfo lowered;
@@ -346,13 +349,14 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    }
 
    hk_flush_deferred_clears(cmd);
+   hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
    cmd->state.uses_events = true;
    perf_debug(cmd, "Set event");
 
    assert(pDependencyInfo->sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-   uint8_t src_kinds, dst_kinds;
+   uint16_t src_kinds, dst_kinds;
    hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                             &src_kinds, &dst_kinds);
 
@@ -363,6 +367,8 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
     * map it there, the stream's last record is a patch site instead. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
+   if (cs && unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
    if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
@@ -378,7 +384,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    /* A host access in this dependency is made available before the status
     * the host polls is written (hk_event_write()). */
-   if (hk_cdm_memory_scope_form(dev))
+   if (hk_cdm_host_flush_needed(dev))
       hk_sync_defer_host_flush(cmd, pDependencyInfo);
 
    if (event->ts_handle) {
@@ -399,7 +405,9 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                   VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    hk_flush_deferred_clears(cmd);
+   hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
 
    cmd->state.uses_events = true;
@@ -451,6 +459,10 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
+   hk_sync_invalidate_usc_anchor(cmd);
+   if (cmd->current_cs.gfx)
+      hk_sync_restore_usc_inval(cmd, cmd->current_cs.gfx);
 
    /* Range barriers are folded per event; every other dependency is used as
     * given. */
@@ -484,6 +496,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    hk_flush_deferred_clears(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    cmd->state.uses_events = true;
+   hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_COMPUTE);
    perf_debug(cmd, "Wait events");
 
    /* An event the host sets (hk_cmd_alias_scope()). */
@@ -495,7 +508,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       VK_FROM_HANDLE(hk_event, event, pEvents[i]);
       assert(pDependencyInfos[i].sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
 
-      uint8_t src_kinds, dst_kinds;
+      uint16_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(&pDependencyInfos[i], hk_sync_image_class(cmd),
                                &src_kinds, &dst_kinds);
 
@@ -505,7 +518,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
        * destination stages. The wait itself is a compute stream that polls
        * the status word on G17P, so a host-side vkSetEvent is honoured;
        * ordering behind the set's source scope then carries through it. */
-      uint8_t wait_scope = src_kinds;
+      uint16_t wait_scope = src_kinds;
       if (event->ts_handle)
          wait_scope |= HK_SYNC_STAMP;
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
@@ -542,12 +555,15 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
        * the polls recorded so far, so the legacy route below, whose image
        * barriers come in a pipeline barrier after the last wait, stays
        * ordered after every event it waits for. Without a poll it follows
-       * the wait's first scope as the stage history has it now. A host
+       * the wait's first scope as the stage history has it now; an AX03
+       * acquire, whose own source stages the ownership transfer drops, gets
+       * that scope passed in so its decode waits for the set's work. A host
        * operation there needs no GPU wait: the host sets the event before it
        * submits the wait (VUID-vkSetEvent-event-09543). */
-      uint8_t init_dst;
-      const bool init =
-         brl_discard_init_prepare(cmd, &pDependencyInfos[i], &init_dst);
+      uint16_t init_dst;
+      const bool init = brl_discard_init_prepare(
+         cmd, &pDependencyInfos[i],
+         hk_event_wait_polls(dev) ? 0 : src_kinds, &init_dst);
 
       /* AGX2 has no polling wait; this boundary is an ordering dependency
        * like a pipeline barrier. Carry it to the next CDM launch (or to the
@@ -558,7 +574,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
          cmd->state.cs.cdm_barrier_pending = true;
          cmd->state.cs.cdm_barrier_full_needed = true;
       }
-      hk_sync_barrier(cmd, src_kinds, dst_kinds);
+      hk_sync_pipeline_barrier_info(cmd, &pDependencyInfos[i],
+                                    hk_sync_image_class(cmd));
       if (init)
          brl_discard_init_record(cmd, &pDependencyInfos[i], init_dst);
    }
@@ -585,6 +602,7 @@ hk_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
                  const VkImageMemoryBarrier *pImageMemoryBarriers)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
 
    cmd->state.brl_legacy_event_wait = true;
    vk_common_CmdWaitEvents(commandBuffer, eventCount, pEvents, srcStageMask,

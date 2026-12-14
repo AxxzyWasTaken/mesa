@@ -117,6 +117,12 @@
  *    more than one, f114 splat (5) or RGB-and-one (2), the cube texture
  *    type f72 4, and a one-component write other than kick 19's 2D integer
  *    one.
+ *  - the fGeMM16x16x16 / 16x8x16 / 8x16x16 forms, whose AGX3C input-type
+ *    fields f10/f21 the agx3d table dropped and which no witness shows.
+ *    The 8x8 matmads are witnessed (probe m6-simdgroup-matrix-reference:
+ *    f16matmad8x8 and f32matmad8x8 with half, float, half->float and
+ *    bfloat->float inputs) and keep their G17G field vector, so they take
+ *    the generic path like iGeMM16x16x16.
  *
  * Not modelled: Apple's G18G vertex programs add a bit_andc/iself32/bit_and/
  * bit_or epilogue on float varyings that G17G does not. Its purpose is not
@@ -309,6 +315,22 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
    }
    if (is_control_flow(mnemonic)) {
       *why = "control flow (branch relocation is not grounded for G18G)";
+      return false;
+   }
+   /* The AGX3D fGeMM forms dropped the AGX3C input-type fields f10/f21 and
+    * no witness shows them (Metal 4 tensor ops do not compile offline), so
+    * no grounded re-encoding exists: refuse rather than let the strict
+    * compose drop the precision. The matmads keep their full field set,
+    * input types f26/f43 included, and Apple's G18G compiler emits them with
+    * the G17G field vector (probe m6-simdgroup-matrix-reference: every
+    * f16matmad8x8 and f32matmad8x8 pair, half, float, half->float and
+    * bfloat->float, differs only in the scoreboard wait slot it chose; the
+    * no-load and chained forms are byte-identical), so they transcode
+    * through the generic path, as does iGeMM16x16x16. */
+   if (mnemonic == AGX3_MN_fGeMM16x16x16 || mnemonic == AGX3_MN_fGeMM16x8x16 ||
+       mnemonic == AGX3_MN_fGeMM8x16x16) {
+      *why = "float 16x16 GEMM whose AGX3C input-type fields have no grounded "
+             "G18G encoding";
       return false;
    }
    /* Native G18 PACK_SMPIR takes a 32-bit multisample index. The G17
@@ -1048,4 +1070,158 @@ agx3d_ioto_find_ldimm_u32(const uint8_t *code, size_t len, uint32_t want,
    if (matches == 1 && out_offset)
       *out_offset = found_off;
    return matches;
+}
+
+bool
+agx3d_ioto_ranges_patch_eligible(const uint64_t *addrs,
+                                 const uint16_t *size_halfs,
+                                 size_t range_count)
+{
+   if (range_count > AGX3D_IOTO_PATCH_MAX_RANGES)
+      return false;
+   if (range_count && (!addrs || !size_halfs))
+      return false;
+   for (size_t r = 0; r < range_count; ++r) {
+      if (size_halfs[r] == 0 || (size_halfs[r] & 1u) != 0)
+         return false;
+      const uint32_t lo = (uint32_t)addrs[r];
+      const uint32_t bytes = (uint32_t)size_halfs[r] * 2u;
+      if (lo <= 0xffffu || bytes > UINT32_MAX - lo)
+         return false;
+   }
+   return true;
+}
+
+bool
+agx3d_ioto_build_range_patch(const uint8_t *code, size_t len,
+                             const uint64_t *addrs,
+                             const uint16_t *size_halfs,
+                             size_t range_count,
+                             struct agx3d_ioto_range_patch *out)
+{
+   if (!out || !agx3d_ioto_ranges_patch_eligible(addrs, size_halfs, range_count))
+      return false;
+   if (!code && len)
+      return false;
+
+   struct agx3d_ioto_range_patch plan = {0};
+   plan.range_count = (uint8_t)range_count;
+
+   for (size_t r = 0; r < range_count; ++r) {
+      const uint32_t want = (uint32_t)addrs[r];
+      uint16_t off = 0;
+      const int matches = agx3d_ioto_find_ldimm_u32(code, len, want, &off);
+
+      int found_base = -1;
+      unsigned base_hits = 0;
+      for (size_t p = 0; p < r; ++p) {
+         if (!plan.has_lo[p])
+            continue;
+         if (addrs[r] >= addrs[p] &&
+             addrs[r] - addrs[p] <= (uint64_t)INT16_MAX) {
+            found_base = (int)p;
+            base_hits++;
+         }
+      }
+
+      size_t owner = r;
+      if (matches == 1) {
+         bool aliased = false;
+         for (size_t p = 0; p < r; ++p) {
+            if (plan.has_lo[p] && plan.lo_off[p] == off) {
+               if (addrs[r] != addrs[p])
+                  return false;
+               plan.has_lo[r] = 0;
+               plan.base_range[r] = (uint8_t)p;
+               plan.base_delta[r] = 0;
+               owner = p;
+               aliased = true;
+               break;
+            }
+         }
+         if (!aliased) {
+            /* If an earlier materialized base could already cover addrs[r]
+             * within INT16_MAX, reject: either a round rollover evicted that
+             * base or off matched an unrelated ldimm (such as a shader VA). */
+            if (base_hits != 0)
+               return false;
+            plan.has_lo[r] = 1;
+            plan.lo_off[r] = off;
+            owner = r;
+         }
+      } else if (matches == 0) {
+         if (base_hits != 1)
+            return false;
+         plan.has_lo[r] = 0;
+         plan.base_range[r] = (uint8_t)found_base;
+         plan.base_delta[r] = (uint16_t)(addrs[r] - addrs[found_base]);
+         owner = (size_t)found_base;
+      } else {
+         return false;
+      }
+
+      /* Verify every later 16-byte chunk of range r stays bound to `owner`:
+       * - stays within INT16_MAX of addrs[owner],
+       * - does not cross any other earlier materialized base p in
+       *   (addrs[owner], last_chunk_addr], which cache_lookup() would pick
+       *   instead of `owner`,
+       * - does not materialize its own ldimm (e.g. after a round rollover). */
+      const uint32_t dwords = size_halfs[r] / 2u;
+      if (dwords > 4u) {
+         const uint32_t last_dw = ((dwords - 1u) / 4u) * 4u;
+         const uint64_t owner_addr = addrs[owner];
+         const uint64_t last_chunk_addr = addrs[r] + (uint64_t)last_dw * 4u;
+         if (last_chunk_addr - owner_addr > (uint64_t)INT16_MAX)
+            return false;
+         for (size_t p = 0; p < r; ++p) {
+            if (!plan.has_lo[p] || p == owner)
+               continue;
+            if (addrs[p] > owner_addr && addrs[p] <= last_chunk_addr)
+               return false;
+         }
+         for (uint32_t dw = 4; dw < dwords; dw += 4) {
+            if (agx3d_ioto_find_ldimm_u32(code, len, want + dw * 4u, NULL) != 0)
+               return false;
+         }
+      }
+   }
+
+   *out = plan;
+   return true;
+}
+
+bool
+agx3d_ioto_ranges_match_patch(const struct agx3d_ioto_range_patch *patch,
+                              const uint64_t *addrs, size_t range_count)
+{
+   if (!patch || patch->range_count != range_count ||
+       range_count > AGX3D_IOTO_PATCH_MAX_RANGES)
+      return false;
+   if (range_count && !addrs)
+      return false;
+
+   for (size_t r = 0; r < range_count; ++r) {
+      if (patch->has_lo[r])
+         continue;
+      const uint8_t base = patch->base_range[r];
+      if (base >= r || !patch->has_lo[base])
+         return false;
+      if (addrs[r] < addrs[base] ||
+          addrs[r] - addrs[base] != (uint64_t)patch->base_delta[r])
+         return false;
+   }
+   return true;
+}
+
+void
+agx3d_ioto_apply_range_patch(uint8_t *dst,
+                             const struct agx3d_ioto_range_patch *patch,
+                             const uint64_t *addrs)
+{
+   for (size_t r = 0; r < patch->range_count; ++r) {
+      if (!patch->has_lo[r])
+         continue;
+      const uint32_t lo = (uint32_t)addrs[r];
+      memcpy(dst + patch->lo_off[r], &lo, sizeof(lo));
+   }
 }

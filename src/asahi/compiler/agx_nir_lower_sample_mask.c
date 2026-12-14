@@ -116,7 +116,8 @@ final_coverage_update(nir_builder *b, nir_def *killed, bool uniform_tests)
    }
 
    nir_push_if(b, nir_ine_imm(b, testing, 0));
-   nir_sample_mask_agx(b, all_samples, live);
+   nir_intrinsic_instr *sm = nir_sample_mask_agx(b, all_samples, live);
+   nir_intrinsic_set_flags(sm, AGX_SAMPLE_MASK_FORCE_TESTS);
    nir_push_else(b, NULL);
    nir_sample_mask_agx(b, killed, nir_imm_intN_t(b, 0, 16));
    nir_pop_if(b, NULL);
@@ -1252,7 +1253,7 @@ bool
 agx_nir_lower_sample_mask_one_update(nir_shader *shader)
 {
    assert(!shader->info.fs.early_fragment_tests);
-   return lower_sample_mask_deferred(shader, false, false, NULL, true, true);
+   return lower_sample_mask_deferred(shader, true, false, NULL, true, true);
 }
 
 /* M5: the same, with M5's uniformly selected final update. */
@@ -1275,7 +1276,7 @@ agx_nir_lower_sample_mask_deferred(nir_shader *shader)
 bool
 agx_nir_lower_sample_mask_deferred_g17p(nir_shader *shader, bool *a2c_in_main)
 {
-   return lower_sample_mask_deferred(shader, false, true, a2c_in_main, false,
+   return lower_sample_mask_deferred(shader, true, true, a2c_in_main, false,
                                      false);
 }
 
@@ -1461,11 +1462,31 @@ struct g17p_tile_sample_state {
    unsigned samples;
    nir_def *coverage;
    nir_block *block;
-   /* msaa163: G18G reads the coverage as the 16-bit active-sample word (W16
-    * SR39); the agx3c encoder G18G compiles through has no load_sample_mask
-    * form. */
+   /* G18G also intersects dynamic non-coverage masks with live SR39. */
    bool g18;
 };
+
+static bool
+g18_mask_uses_active_samples(nir_def *def)
+{
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(def);
+   if (intr && (intr->intrinsic == nir_intrinsic_load_active_samples_agx ||
+                intr->intrinsic == nir_intrinsic_load_sample_mask))
+      return true;
+
+   nir_alu_instr *alu = nir_def_as_alu_or_null(def);
+   if (!alu)
+      return false;
+
+   if (alu->op == nir_op_u2u16)
+      return g18_mask_uses_active_samples(alu->src[0].src.ssa);
+
+   if (alu->op == nir_op_iand)
+      return g18_mask_uses_active_samples(alu->src[0].src.ssa) ||
+             g18_mask_uses_active_samples(alu->src[1].src.ssa);
+
+   return false;
+}
 
 static bool
 lower_g17p_tile_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -1503,10 +1524,25 @@ lower_g17p_tile_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
-   /* Already a live expression: the per-sample lowerings have ANDed the mask
-    * with an active-sample register, which is the register form. */
-   if (!nir_src_is_const(intr->src[src]))
-      return false;
+   /* Already a live expression: per-sample lowerings have ANDed the mask
+    * with an active-sample register, which is the register form. On G18G, a
+    * dynamic mask that was not derived from live hardware coverage (such as an
+    * exported gl_SampleMask in an alpha-to-coverage epilog) must still be
+    * intersected with SR39 so tile ops do not write samples killed by
+    * coverage updates. */
+   if (!nir_src_is_const(intr->src[src])) {
+      if (!state->g18 || g18_mask_uses_active_samples(intr->src[src].ssa))
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      if (!state->coverage || state->block != intr->instr.block) {
+         state->coverage = nir_u2u16(b, nir_load_sample_mask(b));
+         state->block = intr->instr.block;
+      }
+      nir_src_rewrite(&intr->src[src],
+                      nir_iand(b, state->coverage, intr->src[src].ssa));
+      return true;
+   }
 
    const unsigned mask = nir_src_as_uint(intr->src[src]);
    if (mask == 0) {
@@ -1532,10 +1568,9 @@ lower_g17p_tile_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    /* active_samples_agx is a loop system value: NIR may CSE it across
     * depth/stencil writes. At this point we need the hardware's *current*
     * coverage, including the tests for this particular unrolled sample.
-    * load_sample_mask is ordered and lowers to the same G17P SR39 read. */
+    * load_sample_mask is ordered and lowers to the same G17P/G18G SR39 read. */
    if (!state->coverage || state->block != intr->instr.block) {
-      state->coverage = state->g18 ? nir_load_active_samples_agx(b)
-                                   : nir_u2u16(b, nir_load_sample_mask(b));
+      state->coverage = nir_u2u16(b, nir_load_sample_mask(b));
       state->block = intr->instr.block;
    }
    nir_def *coverage = state->coverage;

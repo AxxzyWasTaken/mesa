@@ -1,0 +1,242 @@
+/* SPDX-License-Identifier: MIT */
+
+/* Exercise the render blitter under drm-shim. Inspect the writer both at
+ * draw time and after u_blitter has restored the caller's framebuffer.
+ */
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include "pipe/p_context.h"
+#include "pipe/p_screen.h"
+#include "util/driconf.h"
+#include "util/u_inlines.h"
+#include "util/xmlconfig.h"
+#include "agx_public.h"
+#include "agx_state.h"
+
+#define CHECK(expr)                                                            \
+   do {                                                                        \
+      if (!(expr)) {                                                           \
+         fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr);            \
+         exit(1);                                                              \
+      }                                                                        \
+   } while (0)
+
+static pipe_draw_func draw;
+static enum { NORMAL, STENCIL_LOAD, PRIOR_DRAW, PRIOR_CLEAR } setup;
+static unsigned draw_count;
+
+static void
+observe_draw(struct pipe_context *pipe, const struct pipe_draw_info *info,
+             unsigned drawid, const struct pipe_draw_indirect_info *indirect,
+             const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
+{
+   if (setup == PRIOR_CLEAR)
+      pipe->clear(pipe, PIPE_CLEAR_DEPTH, 0, 0, NULL, NULL, 0.5, 0);
+   if (setup == PRIOR_DRAW)
+      draw(pipe, info, drawid, indirect, draws, num_draws);
+
+   draw(pipe, info, drawid, indirect, draws, num_draws);
+   draw_count++;
+
+   struct agx_batch *batch = agx_context(pipe)->batch;
+   CHECK(batch && !batch->native_rejected && !batch->draws_refused);
+   if (batch->key.zsbuf.texture)
+      CHECK(batch->load == PIPE_CLEAR_DEPTH);
+
+   /* Depth-only Z24S8 normally doesn't access the separate S8 plane at all.
+    * Also exercise the case where a stencil load is already requested.
+    */
+   if (setup == STENCIL_LOAD)
+      batch->load |= PIPE_CLEAR_STENCIL;
+}
+
+static void
+check_blit(struct pipe_context *pipe, const struct pipe_blit_info *info,
+           unsigned load)
+{
+   struct agx_resource *dst = agx_resource(info->dst.resource);
+   draw_count = 0;
+   pipe->blit(pipe, info);
+   CHECK(draw_count >= (unsigned)info->dst.box.depth);
+
+   struct agx_batch *batch = agx_writer_get(agx_context(pipe), dst->bo->handle);
+   CHECK(batch && agx_batch_is_active(batch));
+   if (info->dst.resource->nr_samples <= 1)
+      CHECK(batch->draws == (setup == PRIOR_DRAW ? 2 : 1));
+   CHECK(batch->load == load);
+   CHECK(batch->clear == (setup == PRIOR_CLEAR ? PIPE_CLEAR_DEPTH : 0));
+   if (info->mask & PIPE_MASK_Z) {
+      CHECK(batch->resolve == PIPE_CLEAR_DEPTH);
+      CHECK(batch->key.zsbuf.first_layer ==
+            info->dst.box.z + info->dst.box.depth - 1);
+      CHECK(batch->key.zsbuf.last_layer == batch->key.zsbuf.first_layer);
+   } else {
+      CHECK(batch->resolve & PIPE_CLEAR_COLOR0);
+   }
+
+   pipe->flush(pipe, NULL, 0);
+   setup = NORMAL;
+}
+
+static void
+check_format(struct pipe_context *pipe, enum pipe_format format, unsigned level,
+             unsigned layers, unsigned samples)
+{
+   const bool depth = util_format_is_depth_or_stencil(format);
+   struct pipe_resource templ = {
+      .target = layers > 1 ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D,
+      .width0 = 128,
+      .height0 = 64,
+      .depth0 = 1,
+      .format = format,
+      .last_level = level,
+      .array_size = layers,
+      .nr_samples = samples,
+      .nr_storage_samples = samples,
+      .bind = PIPE_BIND_SAMPLER_VIEW |
+              (depth ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET),
+   };
+   struct pipe_screen *screen = pipe->screen;
+   struct pipe_resource *dst = screen->resource_create(screen, &templ);
+   /* AGX2 normally copies Z32 to Z32 in compute. A packed source forces
+    * the same depth-only render path without changing the destination.
+    */
+   if (format == PIPE_FORMAT_Z32_FLOAT && samples == 1 &&
+       agx_chip_command_stream_generation(agx_device(screen)->chip) ==
+          AGX_CS_GENERATION_AGX2)
+      templ.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   struct pipe_resource *src = screen->resource_create(screen, &templ);
+   CHECK(src && dst);
+   agx_resource_set_valid(agx_resource(src), level);
+   agx_resource_set_valid(agx_resource(dst), level);
+
+   const struct pipe_box box = {
+      .width = 128 >> level,
+      .height = 64 >> level,
+      .depth = 1,
+   };
+   const struct pipe_blit_info full = {
+      .src = {.resource = src,
+              .format = src->format,
+              .level = level,
+              .box = box},
+      .dst = {.resource = dst, .format = format, .level = level, .box = box},
+      /* RGB covers RGBX but keeps the AGX2 compute blitter out of the test. */
+      .mask = depth ? PIPE_MASK_Z : PIPE_MASK_RGB,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   };
+   struct pipe_blit_info blit = full;
+   check_blit(pipe, &full, samples > 1 ? PIPE_CLEAR_DEPTH : 0);
+
+   if (samples == 1) {
+      /* GL enables conditional rendering on blits even without a query. */
+      blit.render_condition_enable = true;
+      check_blit(pipe, &blit, 0);
+
+      /* Invert an empty query so the conditional draw actually executes. */
+      struct pipe_query *query =
+         pipe->create_query(pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+      CHECK(query && pipe->begin_query(pipe, query) &&
+            pipe->end_query(pipe, query));
+      pipe->render_condition(pipe, query, true, PIPE_RENDER_COND_WAIT);
+      check_blit(pipe, &blit, depth ? PIPE_CLEAR_DEPTH : PIPE_CLEAR_COLOR0);
+      pipe->render_condition(pipe, NULL, false, PIPE_RENDER_COND_WAIT);
+      pipe->destroy_query(pipe, query);
+      blit = full;
+   }
+
+   if (!depth) {
+      blit.mask = PIPE_MASK_R;
+      check_blit(pipe, &blit, PIPE_CLEAR_COLOR0);
+      blit = full;
+      blit.alpha_blend = true;
+      check_blit(pipe, &blit, PIPE_CLEAR_COLOR0);
+   } else if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+      CHECK(agx_resource(dst)->separate_stencil);
+      setup = STENCIL_LOAD;
+      check_blit(pipe, &full, PIPE_CLEAR_STENCIL);
+   } else if (layers > 1) {
+      blit.dst.box.z = 1;
+      check_blit(pipe, &blit, 0);
+      blit = full;
+      blit.src.box.depth = blit.dst.box.depth = layers;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+   } else if (samples == 1) {
+      blit.dst.box.width--;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      blit = full;
+      blit.dst.box.y++;
+      blit.dst.box.height--;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      blit = full;
+      blit.scissor_enable = true;
+      blit.scissor = (struct pipe_scissor_state){0, 0, 32, 16};
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      blit = full;
+      blit.num_window_rectangles = 1;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      blit = full;
+      blit.sample0_only = true;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      /* Gallium permits negative dimensions on the source only. */
+      blit = full;
+      blit.src.box.x = box.width;
+      blit.src.box.width = -box.width;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      blit = full;
+      blit.src.box.y = box.height;
+      blit.src.box.height = -box.height;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      /* A malformed negative destination extent must never count as full. */
+      blit = full;
+      blit.dst.box.width = -box.width;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      blit = full;
+      blit.dst.box.height = -box.height;
+      check_blit(pipe, &blit, PIPE_CLEAR_DEPTH);
+      setup = PRIOR_DRAW;
+      check_blit(pipe, &full, PIPE_CLEAR_DEPTH);
+      setup = PRIOR_CLEAR;
+      check_blit(pipe, &full, PIPE_CLEAR_DEPTH);
+   }
+
+   pipe_resource_reference(&src, NULL);
+   pipe_resource_reference(&dst, NULL);
+}
+
+int
+main(void)
+{
+   int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+   CHECK(fd >= 0);
+   static const driOptionDescription options[] = {
+#include "driinfo_asahi.h"
+   };
+   driOptionCache info, cache;
+   driParseOptionInfo(&info, options, ARRAY_SIZE(options));
+   struct pipe_screen_config config = {.options = &cache,
+                                       .options_info = &info};
+   struct pipe_screen *screen = agx_screen_create(fd, NULL, &config);
+   CHECK(screen);
+   struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+   CHECK(pipe);
+   draw = pipe->draw_vbo;
+   pipe->draw_vbo = observe_draw;
+
+   check_format(pipe, PIPE_FORMAT_Z32_FLOAT, 0, 1, 1);
+   check_format(pipe, PIPE_FORMAT_Z32_FLOAT, 1, 1, 1);
+   check_format(pipe, PIPE_FORMAT_Z32_FLOAT, 0, 2, 1);
+   check_format(pipe, PIPE_FORMAT_Z32_FLOAT, 0, 1, 4);
+   check_format(pipe, PIPE_FORMAT_Z24_UNORM_S8_UINT, 0, 1, 1);
+   check_format(pipe, PIPE_FORMAT_R8G8B8X8_UNORM, 0, 1, 1);
+
+   pipe->draw_vbo = draw;
+   pipe->destroy(pipe);
+   screen->destroy(screen);
+   driDestroyOptionInfo(&info);
+   close(fd);
+   return 0;
+}

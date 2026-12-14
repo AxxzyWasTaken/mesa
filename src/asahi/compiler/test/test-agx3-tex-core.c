@@ -4679,13 +4679,40 @@ test_sparse_residency(void)
    bad.mask = 3;
    CHECK(!agx3_tex_encode_sample(enc, &bad, bytes, &length));
 
-   /* Negative: no sparse multisample read is witnessed. */
-   struct agx3_tex_fetch_desc bad_ms = {
-      .dest = 0, .coord = 0, .width = AGX3_TEX_W32, .mask = 15,
-      .slot = 1, .wait_mask = 1, .coord_kill = true, .final = true,
-      .multisample = true, .sparse = true,
+   /* Sparse multisample fetches compose on AGX3B (f120 + f142 in ep4) for
+    * both 2D-MS and 2D-MS-array staged forms, and stay fail-closed on AGX3C. */
+   const struct agx3_tex_fetch_desc ms_cases[] = {
+      {
+         .dest = 10, .coord = 0, .width = AGX3_TEX_W32, .mask = 15,
+         .slot = 1, .wait_mask = 1, .coord_kill = true, .final = false,
+         .texture_kind = AGX3_TEX_OPERAND_UNIFORM, .texture_value = 24,
+         .sampler_value = 1, .multisample = true, .staged_sample = true,
+      },
+      {
+         .dest = 10, .coord = 0, .width = AGX3_TEX_W32, .mask = 15,
+         .slot = 1, .wait_mask = 1, .coord_kill = true, .final = false,
+         .texture_kind = AGX3_TEX_OPERAND_UNIFORM, .texture_value = 24,
+         .sampler_value = 1, .array = true, .multisample = true,
+         .staged_sample = true,
+      },
    };
-   CHECK(!agx3_tex_encode_fetch(enc, &bad_ms, bytes, &length));
+   for (unsigned i = 0; i < sizeof(ms_cases) / sizeof(ms_cases[0]); ++i) {
+      struct agx3_tex_fetch_desc ms_dense = ms_cases[i];
+      struct agx3_tex_fetch_desc ms_sparse = ms_cases[i];
+      ms_sparse.sparse = true;
+      uint8_t dense_bytes[AGX3_TEX_MAX_LENGTH], sparse_bytes[AGX3_TEX_MAX_LENGTH];
+      uint8_t dense_len = 0, sparse_len = 0;
+      CHECK(agx3_tex_encode_fetch(enc, &ms_dense, dense_bytes, &dense_len));
+      CHECK(agx3_tex_encode_fetch(enc, &ms_sparse, sparse_bytes, &sparse_len));
+      CHECK(dense_len == 20 && sparse_len == 20);
+      dense_bytes[10] ^= 0x02; /* f142 */
+      dense_bytes[17] ^= 0x40; /* f120 */
+      CHECK(memcmp(dense_bytes, sparse_bytes, 20) == 0);
+
+      ms_sparse.sampler_value = 0;
+      CHECK(!agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &ms_sparse,
+                                   sparse_bytes, &sparse_len));
+   }
 
    return 0;
 }

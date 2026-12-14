@@ -459,29 +459,91 @@ TEST(U8x4Hsum, Pack324x8SharedZeroCopy)
    ralloc_free(b.shader);
 }
 
-TEST(U8x4Hsum, Pack324x8G18GFallbackCompiles)
+TEST(U8x4Hsum, Pack324x8G18GZeroCopyAndFallbackCompile)
 {
-   nir_builder b = make_compute_shader("pack_32_4x8_g18g_fallback");
-   b.shader->info.shared_size = 64;
-   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
-   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
-   nir_def *soff = nir_u2u16(&b, idx);
-
-   nir_def *v = nir_load_shared(&b, 4, 8, soff, .base = 0, .align_mul = 4);
-   nir_def *packed = nir_pack_32_4x8(&b, v);
-   nir_store_agx(&b, packed, out, idx, .format = PIPE_FORMAT_R32_UINT);
-
    struct agx_shader_key key = {};
    key.dev.chip = AGX_CHIP_G18G;
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    key.dev.emit_agx3d = true;
    key.no_preamble = true;
-   agx_preprocess_nir(b.shader);
-   struct agx_shader_part part = {};
-   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
-   EXPECT_EQ(part.info.scratch_size, 0u);
-   free(part.binary);
-   ralloc_free(b.shader);
+
+   /* Shared-memory pack_32_4x8 and swizzled fallback compile cleanly on G18G. */
+   {
+      nir_builder b = make_compute_shader("pack_32_4x8_g18g_shared");
+      b.shader->info.shared_size = 64;
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *soff = nir_u2u16(&b, idx);
+
+      nir_def *v = nir_load_shared(&b, 4, 8, soff, .base = 0, .align_mul = 4);
+      nir_def *packed = nir_pack_32_4x8(&b, v);
+      nir_store_agx(&b, packed, out, idx, .format = PIPE_FORMAT_R32_UINT);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = make_compute_shader("pack_32_4x8_g18g_fallback_swizzle");
+      b.shader->info.shared_size = 64;
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *soff = nir_u2u16(&b, idx);
+      nir_def *v = nir_load_shared(&b, 4, 8, soff, .base = 0, .align_mul = 4);
+      unsigned rev[4] = {3, 2, 1, 0};
+      nir_def *packed = nir_pack_32_4x8(&b, nir_swizzle(&b, v, rev, 4));
+      nir_store_agx(&b, packed, out, idx, .format = PIPE_FORMAT_R32_UINT);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Device-memory u8x4/u8x3 horizontal sums compile via agx_nir_opt_u8x4_hsum()
+    * / agx_nir_fold_w8_byte_sum() + zero-copy load_agx on G18G, shrinking
+    * below an unfolded 2-channel scalar sum of the same byte count. */
+   {
+      auto compile_sum = [&](unsigned chans_per_word, unsigned words) -> unsigned {
+         nir_builder b = make_compute_shader("u8x4_hsum_g18g_device");
+         nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 8);
+         nir_def *acc = nir_load_preamble(&b, 1, 32, .base = 10);
+
+         nir_def *s = acc;
+         for (unsigned w = 0; w < words; ++w) {
+            nir_def *ld = nir_load_agx(&b, 4, 8, base,
+                                       nir_iadd_imm(&b, idx, w * 4),
+                                       .format = PIPE_FORMAT_R8_UINT);
+            for (unsigned c = 0; c < chans_per_word; ++c)
+               s = nir_iadd(&b, s, nir_u2u32(&b, nir_channel(&b, ld, c)));
+         }
+         nir_store_agx(&b, s, out, idx, .format = PIPE_FORMAT_R32_UINT);
+
+         agx_preprocess_nir(b.shader);
+         struct agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         unsigned size = part.info.binary_size;
+         free(part.binary);
+         ralloc_free(b.shader);
+         return size;
+      };
+
+      unsigned swar_16b_size = compile_sum(4, 4);
+      unsigned swar_12b_size = compile_sum(3, 4);
+      unsigned scalar_16b_size = compile_sum(2, 8);
+      unsigned scalar_12b_size = compile_sum(2, 6);
+      EXPECT_LT(swar_16b_size, scalar_16b_size);
+      EXPECT_LT(swar_12b_size, scalar_12b_size);
+   }
 }
 
 TEST(U8x4Hsum, CmatInt8PackUsesPack324x8)
@@ -531,7 +593,7 @@ TEST(U8x4Hsum, CmatInt8PackUsesPack324x8)
    nir_def *elem = nir_cmat_extract(&b, 32, &dc->def, nir_imm_int(&b, 0));
    nir_store_agx(&b, elem, out, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
 
-   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false));
+   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false, true, false));
    nir_validate_shader(b.shader, "after agx_nir_lower_cmat int8");
    EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 4u);
    ralloc_free(b.shader);

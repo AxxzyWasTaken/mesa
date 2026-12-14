@@ -14,6 +14,7 @@
 #include "hk_physical_device.h"
 
 #include "asahi/lib/agx_bo.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "vk_common_entrypoints.h"
 
@@ -211,7 +212,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
    }
 
    uint32_t type_bits = 0;
-   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
+   for (unsigned t = 0; t < pdev->mem_type_count; t++) {
       const unsigned flags =
          hk_memory_type_flags(&pdev->mem_types[t], handleType);
       if (!(flags & ~bo->flags))
@@ -295,23 +296,24 @@ hk_host_import_tracks_alias(const struct hk_device *dev)
    return !agx_chip_g17_m5(dev->dev.chip) || dev->host_alias.dynamic;
 }
 
-/* The class of the mappings over [pointer, pointer + size) in
- * /proc/self/maps (hk_host_maps_classify_fd()); HK_HOST_MAP_OTHER when the
- * file cannot be read. */
-static enum hk_host_map_class
-hk_host_maps_classify_self(const void *pointer, uint64_t size)
+/* Inspect the mappings over [pointer, pointer + size) in /proc/self/maps
+ * (hk_host_maps_inspect_fd()); falls back to HK_HOST_MAP_OTHER when the file
+ * cannot be read. */
+static void
+hk_host_maps_inspect_self(const void *pointer, uint64_t size,
+                          struct hk_host_map_info *out)
 {
+   memset(out, 0, sizeof(*out));
+   out->cls = HK_HOST_MAP_OTHER;
    const uintptr_t start = (uintptr_t)pointer;
    if (size == 0 || size > UINTPTR_MAX - start)
-      return HK_HOST_MAP_OTHER;
+      return;
 
    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
    if (fd < 0)
-      return HK_HOST_MAP_OTHER;
-   const enum hk_host_map_class cls =
-      hk_host_maps_classify_fd(fd, start, start + (uintptr_t)size);
+      return;
+   hk_host_maps_inspect_fd(fd, start, start + (uintptr_t)size, out);
    close(fd);
-   return cls;
 }
 
 /* Enter a host import into the device's set so va_alias_resources (and
@@ -319,24 +321,29 @@ hk_host_maps_classify_self(const void *pointer, uint64_t size)
  * another GPU virtual address (hk_host_import_aliases()). A
  * GPU-writable import of pages that are all private anonymous memory of this
  * process (/proc/self/maps), and that no other live import overlaps, has its
- * pages at no other GPU address. A read-only one needs only private mappings:
- * the GPU writes none of its pages through it, and writes them through
- * another address only through a writable import of a shared mapping, which
- * aliases itself, or of the same pages, which overlaps it. An import whose
- * maps cannot be read aliases. The mappings are read before the kernel pins
- * the pages (before_pin) and again now, and the worse of the two counts, so
- * an application that replaces the mapping meanwhile is not taken at its
- * word. What the maps cannot show: pages a private mapping holds that are
- * pinned already, see hk_host_alias.h on mremap.
+ * pages at no other GPU address. Likewise, a Linux memfd (/memfd:...,
+ * major == 0, inode != 0) import whose sorted, non-self-overlapping backing
+ * extents (dev_major, dev_minor, inode, [file_start, file_end)) match before
+ * and after kernel pinning and overlap no other live import of this device has
+ * its pages at no other GPU address within this device. A read-only one needs
+ * only private mappings: the GPU writes none of its pages through it, and
+ * writes them through another address only through a writable import of a
+ * shared mapping, which aliases itself (or overlaps by memfd extent), or of
+ * the same pages, which overlaps it. An import whose maps cannot be read
+ * aliases. The mappings are read before the kernel pins the pages (before_pin)
+ * and again now, and the worse of the two counts (and memfd extents must match
+ * identically across the pin), so an application that replaces the mapping
+ * meanwhile is not taken at its word. What the maps cannot show: pages a
+ * private mapping holds that are pinned already, see hk_host_alias.h on mremap.
  *
- * Costs two reads of /proc/self/maps up to the lines that cover the range.
- * The imports that began to alias count in va_alias_resources (and
+ * Costs two reads of /proc/self/maps (O(log N) via PROCMAP_QUERY when
+ * available). The imports that began to alias count in va_alias_resources (and
  * alias_live via hk_device_alias_add() with host_alias.dynamic) before the
  * import is returned. */
 static VkResult
 hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
                      const void *pointer, uint64_t size,
-                     enum hk_host_map_class before_pin)
+                     const struct hk_host_map_info *before_pin)
 {
    if (!hk_host_import_tracks_alias(dev)) {
       /* Under the per-device rule nothing is tracked; say the import
@@ -350,16 +357,25 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    const uintptr_t start = (uintptr_t)pointer;
    const uintptr_t end =
       size <= UINTPTR_MAX - start ? start + (uintptr_t)size : UINTPTR_MAX;
-   const enum hk_host_map_class cls =
-      MAX2(before_pin, hk_host_maps_classify_self(pointer, size));
+   struct hk_host_map_info after_pin;
+   hk_host_maps_inspect_self(pointer, size, &after_pin);
 
+   const enum hk_host_map_class cls = MAX2(before_pin->cls, after_pin.cls);
    const bool gpu_writes = !(mem->bo->flags & AGX_BO_READONLY);
+   const bool memfd_ok = before_pin->memfd_tracked && after_pin.memfd_tracked &&
+                         hk_host_map_extents_equal(before_pin, &after_pin);
+   const bool ro_file_ok =
+      !gpu_writes && before_pin->ro_file_safe && after_pin.ro_file_safe;
    const struct hk_host_import import = {
       .start = start,
       .end = end,
       .owner = mem,
       .gpu_writes = gpu_writes,
-      .maps_alias = hk_host_import_maps_alias(gpu_writes, cls),
+      .maps_alias = (memfd_ok || ro_file_ok)
+                       ? false
+                       : hk_host_import_maps_alias(gpu_writes, cls),
+      .extents = memfd_ok ? after_pin.extents : NULL,
+      .extent_count = memfd_ok ? after_pin.extent_count : 0,
    };
 
    /* The counts change with the set, under its lock, so a free of an
@@ -373,6 +389,8 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
       first = hk_device_alias_add(dev, (uint32_t)began);
    }
    simple_mtx_unlock(&dev->host_alias.lock);
+   const uint32_t ext_count = import.extent_count;
+   hk_host_map_info_fini(&after_pin);
    if (began < 0)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -382,8 +400,8 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
 
    if (dev->host_alias.trace)
       fprintf(stderr, "M5_HOST_ALIAS import %p+%#" PRIx64 " writes=%u maps=%u "
-              "began=%d live=%u\n", pointer, size, gpu_writes, (unsigned)cls,
-              began, p_atomic_read(&dev->alias_live));
+              "ext=%u began=%d live=%u\n", pointer, size, gpu_writes,
+              (unsigned)cls, ext_count, began, p_atomic_read(&dev->alias_live));
    return VK_SUCCESS;
 }
 
@@ -458,7 +476,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkMemoryType *type = &pdev->mem_types[pAllocateInfo->memoryTypeIndex];
    /* The mappings over a host import before its pages are pinned
     * (hk_host_import_track()). */
-   enum hk_host_map_class host_maps_before_pin = HK_HOST_MAP_OTHER;
+   struct hk_host_map_info host_maps_before_pin = {
+      .cls = HK_HOST_MAP_OTHER,
+   };
 
    VkExternalMemoryHandleTypeFlagBits handle_types = 0;
    if (export_info != NULL)
@@ -495,7 +515,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const uint64_t aligned_size =
       align64(MAX2(pAllocateInfo->allocationSize, 1), alignment);
    uint64_t used = p_atomic_read(heap->used);
-   if (used > heap->allocation_limit || aligned_size > heap->allocation_limit - used)
+   uint64_t limit = hk_heap_app_limit(heap, hk_heap_internal(heap));
+   if (used > limit || aligned_size > limit - used)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
@@ -554,10 +575,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          : instance->drirc.misc.host_memory_read_only ? AGX_HOST_PTR_ANY
                                                        : AGX_HOST_PTR_WRITABLE;
       if (hk_host_import_tracks_alias(dev))
-         host_maps_before_pin = hk_host_maps_classify_self(
-            host_info->pHostPointer, pAllocateInfo->allocationSize);
+         hk_host_maps_inspect_self(host_info->pHostPointer, aligned_size,
+                                   &host_maps_before_pin);
+      /* D3D12 promises 64 KiB alignment for heap addresses, including heaps
+       * opened over host memory, and this costs only virtual address space. */
       mem->bo = agx_bo_import_host_ptr(&dev->dev, host_info->pHostPointer,
-                                       pAllocateInfo->allocationSize, access);
+                                       pAllocateInfo->allocationSize,
+                                       64 * 1024, access);
       if (mem->bo == NULL) {
          const int err = errno;
          result = vk_errorf(dev,
@@ -583,6 +607,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
+
+      /* App VkDeviceMemory allocations are tracked in heap->used; exclude them
+       * from dev->live_bo_size_counter so that counter isolates driver-internal
+       * BOs without double-counting or self-import subtraction races. */
+      flags |= AGX_BO_UNCOUNTED;
 
       /* Capture/replay memory is never cached (agx_bo_create_at()). */
       const bool capture_replay =
@@ -664,7 +693,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    if (host_info && host_info->handleType) {
       result = hk_host_import_track(dev, mem, host_info->pHostPointer,
-                                    mem->bo->size, host_maps_before_pin);
+                                    mem->bo->size, &host_maps_before_pin);
+      hk_host_map_info_fini(&host_maps_before_pin);
       if (result != VK_SUCCESS) {
          agx_bo_unreference(&dev->dev, mem->bo);
          mem->bo = NULL;
@@ -694,7 +724,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       hk_set_memory_priority(dev, mem, priority_info->priority);
 
    uint64_t heap_used = p_atomic_add_return(heap->used, mem->bo->size);
-   if (heap_used > heap->allocation_limit) {
+   if (heap_used > hk_heap_app_limit(heap, hk_heap_internal(heap))) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");
@@ -714,11 +744,13 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       close(fd_info->fd);
    }
 
+   simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
 
 fail_alloc:
+   hk_host_map_info_fini(&host_maps_before_pin);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
    return result;
 }
@@ -785,6 +817,10 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
+   if (dev->host_qcopy_enabled && mem->copy_map &&
+       p_atomic_read(&mem->has_qcopy_dst_binding) &&
+       unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+      hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
    if (mem->map_owned)
       agx_bo_unmap_owned(mem->bo, mem->map, mem->map_size);
    if (mem->copy_map)
@@ -800,9 +836,13 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    hk_host_import_untrack(dev, mem);
    if (mem->alias_fd)
       hk_device_alias_put(dev, 1);
+   if (mem->sparse_direct_bind_counted ||
+       p_atomic_read(&dev->sparse_alias.bo_entries_live))
+      hk_sparse_alias_memory_free(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);
 
+   simple_mtx_destroy(&mem->shader_reach.lock);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
 
@@ -1011,4 +1051,71 @@ hk_GetDeviceMemoryOpaqueCaptureAddress(
    VK_FROM_HANDLE(hk_device_memory, memory, pInfo->memory);
 
    return hk_device_memory_addr(memory);
+}
+
+/* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:
+ * a shader can write them from now on (struct hk_memory_shader_reach).
+ * other_address: the binding has a GPU address of its own. */
+void
+hk_device_memory_note_binding(struct hk_device_memory *mem, uint64_t lo,
+                              uint64_t hi, bool other_address)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   simple_mtx_lock(&r->lock);
+   if (other_address)
+      r->other_address = true;
+   if (!r->all && lo < hi) {
+      /* The kept ranges neither overlap nor touch, so the ones the new range
+       * takes in are found in one pass. */
+      unsigned kept = 0;
+      for (unsigned i = 0; i < r->count; ++i) {
+         if (r->ranges[i].lo <= hi && lo <= r->ranges[i].hi) {
+            lo = MIN2(lo, r->ranges[i].lo);
+            hi = MAX2(hi, r->ranges[i].hi);
+         } else {
+            r->ranges[kept++] = r->ranges[i];
+         }
+      }
+      if (kept == HK_MEMORY_SHADER_RANGES) {
+         r->all = true;
+      } else {
+         r->ranges[kept].lo = lo;
+         r->ranges[kept].hi = hi;
+         kept++;
+      }
+      r->count = kept;
+   }
+   simple_mtx_unlock(&r->lock);
+}
+
+/* Whether the writes command buffers record by GPU address are all the GPU
+ * writes bytes [lo, hi) of the memory's BO can get: false when the bytes are
+ * mapped at a second address or outside this device, and, with `shaders`,
+ * when a shader whose bindings are not known could write them. Only what is
+ * bound when this is asked counts, so it is asked when the work is
+ * submitted. */
+bool
+hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
+                                     uint64_t lo, uint64_t hi, bool shaders)
+{
+   struct hk_memory_shader_reach *r = &mem->shader_reach;
+
+   if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
+       mem->vk.import_handle_type || mem->vk.export_handle_types ||
+       mem->vk.host_ptr || mem->alias_import || mem->host_alias_tracked ||
+       mem->alias_fd)
+      return false;
+
+   bool recorded = true;
+   simple_mtx_lock(&r->lock);
+   if (r->other_address) {
+      recorded = false;
+   } else if (shaders) {
+      recorded = !r->all;
+      for (unsigned i = 0; i < r->count && recorded; ++i)
+         recorded = !(r->ranges[i].lo < hi && lo < r->ranges[i].hi);
+   }
+   simple_mtx_unlock(&r->lock);
+   return recorded;
 }

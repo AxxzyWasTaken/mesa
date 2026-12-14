@@ -9,6 +9,7 @@
 #pragma once
 
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_range_analysis.h"
 
 #define MAX_TERMS 8
 
@@ -60,6 +61,250 @@ agx_lin_binding_base(nir_def *base)
        desc->intrinsic != nir_intrinsic_load_global)
       return false;
    return (nir_intrinsic_access(desc) & ACCESS_BUFFER_BINDING_AGX) != 0;
+}
+
+/* A 64-bit BDA root pointer (preamble, push constant, root descriptor table
+ * load, or packed 2x32 uniform address). Unlike agx_lin_binding_base(), a BDA
+ * pointer carries no binding-size upper bound, so callers MUST separately
+ * prove zero 32-bit offset wraparound before merging or folding offsets. */
+static inline bool
+agx_lin_bda_base(nir_def *base)
+{
+   nir_scalar s = nir_scalar_resolved(base, 0);
+   if (base->bit_size != 64 || base->num_components != 1 ||
+       nir_scalar_is_const(s))
+      return false;
+
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(s.def);
+   if (intr) {
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_uniform:
+      case nir_intrinsic_load_input:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   if (nir_scalar_is_alu(s)) {
+      nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_pack_64_2x32 || op == nir_op_pack_64_2x32_split)
+         return true;
+   }
+   return false;
+}
+
+/* Largest power-of-two alignment 2^k (up to 2^31) guaranteed for 32-bit
+ * scalar s in Z / 2^32 Z, or 1 if unaligned. */
+static inline uint32_t
+agx_lin_scalar_pow2_align(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return 1;
+   if (nir_scalar_is_const(s)) {
+      uint32_t c = (uint32_t)nir_scalar_as_uint(s);
+      return c == 0 ? (1u << 31) : (c & (~c + 1u));
+   }
+   if (!depth || !nir_scalar_is_alu(s))
+      return 1;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_amul:
+   case nir_op_imul: {
+      uint32_t a0 =
+         agx_lin_scalar_pow2_align(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t a1 =
+         agx_lin_scalar_pow2_align(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      uint64_t prod = (uint64_t)a0 * (uint64_t)a1;
+      return prod >= (1ull << 31) ? (1u << 31) : (uint32_t)prod;
+   }
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return 1;
+      unsigned k = nir_scalar_as_uint(sh) & 31;
+      uint32_t a0 =
+         agx_lin_scalar_pow2_align(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint64_t shifted = (uint64_t)a0 << k;
+      return shifted >= (1ull << 31) ? (1u << 31) : (uint32_t)shifted;
+   }
+   case nir_op_iand: {
+      uint32_t a0 =
+         agx_lin_scalar_pow2_align(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t a1 =
+         agx_lin_scalar_pow2_align(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      return MAX2(a0, a1);
+   }
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ior: {
+      uint32_t a0 =
+         agx_lin_scalar_pow2_align(nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t a1 =
+         agx_lin_scalar_pow2_align(nir_scalar_chase_alu_src(s, 1), depth - 1);
+      return MIN2(a0, a1);
+   }
+   default:
+      return 1;
+   }
+}
+
+/* Decompose additive 32-bit expression s (mod 2^32) into multiples of power-of-
+ * two align plus an unsigned remainder bounded above by *rem_ub.
+ * Since every multiple of align in Z / 2^32 Z is <= 2^32 - align, if the
+ * accumulated remainder bound satisfies *rem_ub + span < align, then
+ * (uint64_t)(uint32_t)(s) + span <= UINT32_MAX holds unconditionally for all
+ * runtime inputs (zero carry across bit log2(align), hence zero 32-bit wrap). */
+static inline bool
+agx_lin_split_aligned_and_rem_ub(nir_shader *shader, struct hash_table *ranges,
+                                 nir_scalar s, uint32_t align, unsigned depth,
+                                 uint64_t *rem_ub)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(s)) {
+      uint32_t c = (uint32_t)nir_scalar_as_uint(s);
+      *rem_ub += c & (align - 1);
+      return true;
+   }
+
+   if (agx_lin_scalar_pow2_align(s, 8) >= align)
+      return true;
+
+   if (depth > 0 && nir_scalar_is_alu(s)) {
+      nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_iadd) {
+         return agx_lin_split_aligned_and_rem_ub(
+                   shader, ranges, nir_scalar_chase_alu_src(s, 0), align,
+                   depth - 1, rem_ub) &&
+                agx_lin_split_aligned_and_rem_ub(
+                   shader, ranges, nir_scalar_chase_alu_src(s, 1), align,
+                   depth - 1, rem_ub);
+      }
+      if (op == nir_op_ior) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+         if (agx_lin_scalar_pow2_align(s0, 8) >= align) {
+            uint32_t ub1 = nir_unsigned_upper_bound(shader, ranges, s1);
+            if (ub1 < align) {
+               *rem_ub += ub1;
+               return true;
+            }
+         }
+         if (agx_lin_scalar_pow2_align(s1, 8) >= align) {
+            uint32_t ub0 = nir_unsigned_upper_bound(shader, ranges, s0);
+            if (ub0 < align) {
+               *rem_ub += ub0;
+               return true;
+            }
+         }
+      }
+      if (op == nir_op_amul || op == nir_op_imul) {
+         for (unsigned i = 0; i < 2; ++i) {
+            nir_scalar sc = nir_scalar_chase_alu_src(s, i);
+            nir_scalar idx = nir_scalar_chase_alu_src(s, 1 - i);
+            if (!nir_scalar_is_const(sc))
+               continue;
+            uint64_t stride = nir_scalar_as_uint(sc);
+            if (stride == 0)
+               return true;
+            uint32_t idx_ub = nir_unsigned_upper_bound(shader, ranges, idx);
+            uint64_t prod = (uint64_t)idx_ub * stride;
+            if (prod < align) {
+               *rem_ub += prod;
+               return true;
+            }
+            uint32_t s_align = (uint32_t)(stride & (~stride + 1ull));
+            if (depth > 1 && s_align >= 2 && align >= s_align &&
+                (align % s_align) == 0 && nir_scalar_is_alu(idx) &&
+                nir_scalar_alu_op(idx) == nir_op_iadd) {
+               uint32_t sub_align = align / s_align;
+               if (sub_align == 1)
+                  return true;
+               uint64_t sub_rem = 0;
+               if (agx_lin_split_aligned_and_rem_ub(shader, ranges, idx,
+                                                    sub_align, depth - 1,
+                                                    &sub_rem) &&
+                   sub_rem <= UINT32_MAX / stride) {
+                  uint64_t scaled = sub_rem * stride;
+                  if (scaled < align) {
+                     *rem_ub += scaled;
+                     return true;
+                  }
+               }
+            }
+            return false;
+         }
+      }
+   }
+
+   uint32_t ub = nir_unsigned_upper_bound(shader, ranges, s);
+   if (ub < align) {
+      *rem_ub += ub;
+      return true;
+   }
+   return false;
+}
+
+static inline uint64_t
+agx_lin_scalar_u64_ub(nir_shader *shader, struct hash_table *ranges,
+                      nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s);
+   uint64_t ub = nir_unsigned_upper_bound(shader, ranges, s);
+   if (ub < UINT32_MAX || !depth || !nir_scalar_is_alu(s))
+      return ub;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_amul || op == nir_op_imul) {
+      uint64_t a = agx_lin_scalar_u64_ub(
+         shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint64_t b = agx_lin_scalar_u64_ub(
+         shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+      if (a == 0 || b == 0)
+         return 0;
+      if (a <= UINT32_MAX / b)
+         return a * b;
+   } else if (op == nir_op_iadd) {
+      uint64_t a = agx_lin_scalar_u64_ub(
+         shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint64_t b = agx_lin_scalar_u64_ub(
+         shader, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+      if (a <= UINT32_MAX - b)
+         return a + b;
+   }
+   return UINT32_MAX;
+}
+
+/* Prove unconditionally that (uint64_t)(uint32_t)(off_min) + span <= UINT32_MAX
+ * for every possible runtime value of off_min (even on speculative lanes,
+ * full 4 GiB bindings, and raw 64-bit BDA pointers). */
+static inline bool
+agx_lin_u32_offset_cannot_wrap(nir_shader *shader, struct hash_table *ranges,
+                               nir_scalar off_min, uint64_t span)
+{
+   uint64_t ub = agx_lin_scalar_u64_ub(shader, ranges, off_min, 8);
+   if (span <= UINT32_MAX && ub <= UINT32_MAX - span)
+      return true;
+
+   for (uint32_t align = 4; align <= 65536; align <<= 1) {
+      if (span >= align)
+         continue;
+      uint64_t rem_ub = 0;
+      if (agx_lin_split_aligned_and_rem_ub(shader, ranges, off_min, align, 8,
+                                           &rem_ub) &&
+          rem_ub + span < align)
+         return true;
+   }
+   return false;
 }
 
 static inline bool

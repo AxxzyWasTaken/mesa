@@ -432,11 +432,25 @@ struct agx_uncompiled_shader {
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
 
-      /* Static fullscreen-triangle coverage analysis for vertex shaders:
-       * 0 = none, 1 = CCW in NDC, 2 = CW in NDC. */
+      /* Static fullscreen-triangle and fullscreen-quad coverage analysis for
+       * inputless vertex shaders:
+       * bitmask: 0 = none, 1 = CCW in NDC, 2 = CW in NDC, 3 = mixed. */
       uint8_t fullscreen_tri_winding;
       bool fullscreen_tri_z_in_01;
       bool fullscreen_tri_z_in_m11;
+      uint8_t fullscreen_strip4_winding;
+      bool fullscreen_strip4_z_in_01;
+      bool fullscreen_strip4_z_in_m11;
+      uint8_t fullscreen_fan4_winding;
+      bool fullscreen_fan4_z_in_01;
+      bool fullscreen_fan4_z_in_m11;
+      uint8_t fullscreen_quad6_winding;
+      bool fullscreen_quad6_z_in_01;
+      bool fullscreen_quad6_z_in_m11;
+
+      /* Compact position evaluator for VBO-backed single-block vertex shaders
+       * used to prove fullscreen quad coverage at draw time. */
+      struct agx_fsq_pos_prog *fsq_pos;
 
       /* Fragment shader static opaque overwrite analysis: entry i holds the
        * 4-bit RGBA channel mask unconditionally written to colour attachment i
@@ -465,11 +479,25 @@ struct agx_uncompiled_shader {
       /* Number of bindful textures, images used */
       unsigned nr_bindful_textures, nr_bindful_images;
 
+      /* The shader may load from constant buffer 0 */
+      bool reads_cb0;
+
       /* Texture-table records per image: a texture and a PBE descriptor,
        * plus on G17P the software tail Honeykrisp's storage descriptor
        * carries (see AGX_G17P_IMAGE_ATOMIC_SW_OFFSET).
        */
       uint8_t image_records;
+
+      /* Uniforms of a fragment shader worth compiling in (from
+       * nir_find_inlinable_uniforms), as dword offsets into constant buffer 0.
+       */
+      uint8_t nr_inlinable_uniforms;
+      uint16_t inlinable_uniform_dw_offsets[MAX_INLINABLE_UNIFORMS];
+
+      /* Fragment variants compiled with inlined uniforms, capped so that
+       * uniforms that change every frame do not compile every frame.
+       */
+      uint8_t inlined_variants;
 
    } info;
 
@@ -638,6 +666,8 @@ struct agx_batch {
    struct pipe_framebuffer_state key;
    uint64_t seqnum;
    uint64_t submit_seq;
+   uint64_t waited_flush_seqid;
+   uint64_t waited_flush_gen;
    uint32_t syncobj;
    /* A GL fence that took the private output of this exact submission. */
    struct pipe_fence_handle *exported_fence;
@@ -660,6 +690,7 @@ struct agx_batch {
    bool g17p_have_latched_vs;
    const struct agx_compiled_shader *g17p_latched_vs_shader;
    uint32_t g17p_latched_vs_word0;
+   uint32_t g17p_latched_vs_pipeline_template;
    uint32_t g17p_latched_vs_outputs[2];
 
    /* Batch-local upload of the stage texture and sampler table addresses. */
@@ -729,6 +760,11 @@ struct agx_batch {
    /* M5 left this batch's compute part out of the submission (it had no
     * dispatch), so the GPU wrote no compute timestamps. */
    bool compute_dropped;
+
+   /* HAL300 (M5/G18G) left this batch's render part out of the submission
+    * (all draws were refused, leaving only compute work), so the GPU wrote
+    * no render timestamps. */
+   bool render_dropped;
 
    /* Draws the G17G profile refused. A batch whose render carries none of its
     * draws has nothing valid to rasterize: its VDM stream never received
@@ -820,6 +856,8 @@ struct agx_batch {
    /* Per-batch subqueue and barrier-tracking state retained while submitted. */
    bool submitted_has_vdm;
    bool submitted_has_cdm;
+   bool has_vdm_end_ts;
+   bool has_cdm_end_ts;
    bool barrier_untracked;
 
    /* If true, this batch contains a shader with a potentially incoherent write
@@ -853,12 +891,9 @@ struct agx_batch {
     * incoherent, so later independent work need not wait for it. */
    bool storage_only;
 
-   /* If true, this render batch's tiling/vertex work reads or writes a BO with
-    * an in-flight GPU writer (or uses a pre-fragment stage that writes memory),
-    * so tiling must wait for prior renders instead of deferring the barrier to
-    * the fragment stage via DRM_ASAHI_RENDER_FRAGMENT_BARRIERS.
-    */
+   /* Which subqueue dependencies must reach tiling as well as fragment. */
    bool vtx_needs_render_barrier;
+   bool vtx_needs_compute_barrier;
 
    struct agx_pool pool, pipeline_pool;
    struct util_dynarray g17p_vdm_aliases;
@@ -890,7 +925,8 @@ struct agx_batch {
    /* Scissor and depth-bias descriptors, uploaded at GPU time */
    struct util_dynarray scissor, depth_bias;
 
-   /* Arrays of GPU pointers that should be written with the batch timestamps */
+   /* Entries referencing query BOs that should be written with the batch
+    * timestamps on retirement (struct agx_batch_timestamp). */
    struct util_dynarray timestamps;
 
    /* Actual pointer in a uniform */
@@ -977,17 +1013,22 @@ struct agx_vertex_elements {
 
 struct asahi_fs_shader_key {
    enum pipe_format rt_formats[PIPE_MAX_COLOR_BUFS];
+
+   /* Values of the uniforms nir_find_inlinable_uniforms picked, valid if
+    * inline_uniforms is set.
+    */
+   uint32_t inlined_uniforms[MAX_INLINABLE_UNIFORMS];
    uint8_t nr_samples;
    bool custom_borders;
    /* G17G: keep colour output g17g_mrt_output - 1 alone, at location 0
     * (agx_g17g_split_mrt). Zero keeps every output. */
    uint8_t g17g_mrt_output;
-   bool padding;
+   bool inline_uniforms;
    /* Samplers among agx_uncompiled_shader::info.lod_bias_samplers whose
     * LOD bias is zero, compiled with that bias as a constant. */
    uint32_t zero_lod_bias;
 };
-static_assert(sizeof(struct asahi_fs_shader_key) == 40, "no holes");
+static_assert(sizeof(struct asahi_fs_shader_key) == 56, "no holes");
 
 struct asahi_cs_shader_key {
    bool custom_borders;
@@ -1107,6 +1148,12 @@ struct asahi_blitter {
    void *saved_cs;
 };
 
+/* Snapshot when the batch leaves the active set. A later barrier must not
+ * serialize two commands already queued on the same side of it. */
+struct agx_barrier_state {
+   uint64_t seqnum, shader_epoch, memory_epoch;
+};
+
 struct agx_pending_batch {
    struct agx_batch *batch;
    struct drm_asahi_cmd_compute compute;
@@ -1114,6 +1161,8 @@ struct agx_pending_batch {
    bool has_compute;
    bool has_render;
    bool untracked;
+   struct agx_barrier_state barriers;
+   uint16_t vdm_end, cdm_end; /* Hardware prefixes through this batch. */
 };
 
 struct agx_oq_heap;
@@ -1198,11 +1247,15 @@ struct agx_context {
        */
       struct {
          uint64_t generation;
+         uint64_t fallback_end_ts;
          uint32_t syncobj;
          bool submitted;
          bool quarantined;
          bool has_cdm;
          bool has_vdm;
+         bool has_cdm_end_ts;
+         bool has_vdm_end_ts;
+         bool has_fallback_end_ts;
       } query_state[AGX_MAX_BATCHES];
    } batches;
 
@@ -1210,6 +1263,7 @@ struct agx_context {
    struct {
       struct util_dynarray batches; /* struct agx_pending_batch */
       unsigned hw_cmds;
+      uint64_t wait_seqid, wait_gen;
    } pending;
 
    /* Queue handle */
@@ -1222,6 +1276,7 @@ struct agx_context {
    uint64_t memory_barrier_epoch;
    /* Epoch of the last barrier ordering all earlier shader memory accesses. */
    uint64_t shader_barrier_epoch;
+   bool pending_shader_readers;
 
    /* Sibling kernel queues (agx_batch_sibling_queue): independent
     * storage-only compute batches go round-robin to id[0] (queue_id) and the
@@ -1249,6 +1304,7 @@ struct agx_context {
    struct agx_batch *batch;
    struct agx_bo *timestamps;
    uint32_t timestamp_handle;
+   bool uses_timestamp_queries;
 
    struct pipe_vertex_buffer vertex_buffers[PIPE_MAX_ATTRIBS];
    uint32_t vb_mask;
@@ -1389,7 +1445,11 @@ struct agx_context {
    uint32_t in_sync_obj;
    uint64_t flush_last_seqid;
    uint64_t flush_my_seqid;
+   uint64_t flush_my_gen;
    uint64_t flush_other_seqid;
+   uint64_t flush_other_gen;
+   uint64_t flush_retired_seqid;
+   uint64_t flush_retired_gen;
 
    struct agx_scratch scratch_vs;
    struct agx_scratch scratch_fs;
@@ -1659,6 +1719,7 @@ struct agx_sampler_view {
 
 struct agx_screen {
    struct pipe_screen pscreen;
+   nir_shader_compiler_options fs_options;
    struct agx_device dev;
    struct disk_cache *disk_cache;
    struct util_queue shader_compiler_queue;
@@ -1678,7 +1739,8 @@ struct agx_screen {
    uint32_t flush_syncobj;
    uint64_t flush_cur_seqid;
    uint64_t flush_wait_seqid;
-   /* Lock to protect flush_wait_seqid updates (reads are just atomic) */
+   uint64_t flush_pub_gen;
+   /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
    /* Lock to protect syncobj usage vs. destruction in context destroy */
@@ -1755,11 +1817,6 @@ struct agx_resource {
     * times multiplied by the resource size.
     */
    size_t shadowed_bytes;
-
-   /* Set once any render batch in this context writes this resource (as a
-    * render target or via fragment shader image/SSBO stores). Used to avoid
-    * overlapping a later batch's vertex stage ahead of a render it reads. */
-   bool render_written;
 
    /* Monotonic generation bumped whenever backing storage or layout changes
     * (e.g., shadowing, decompression/reallocation, or separate stencil update).
@@ -2170,8 +2227,8 @@ void agx_batch_writes_storage(struct agx_batch *batch,
 void agx_batch_writes_storage_range(struct agx_batch *batch,
                                     struct agx_resource *rsrc,
                                     unsigned offset, unsigned size);
-void agx_batch_track_image(struct agx_batch *batch,
-                           struct pipe_image_view *image);
+void agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
+                           const struct pipe_image_view *image, bool needs_pbe);
 
 bool agx_any_batch_uses_resource(struct agx_context *ctx,
                                  struct agx_resource *rsrc);
@@ -2214,8 +2271,15 @@ void agx_batch_drop_alloc_failed(struct agx_context *ctx,
                                  struct agx_batch *batch);
 int agx_cleanup_batches(struct agx_context *ctx);
 
+struct agx_batch_timestamp {
+   uint64_t *cpu;
+   struct agx_bo *bo;
+};
+
 void agx_batch_add_timestamp_query(struct agx_batch *batch,
                                    struct agx_query *q);
+void agx_batch_add_submitted_timestamp_query(struct agx_batch *batch,
+                                             struct agx_query *q);
 void agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q);
 
 void agx_query_increment_cpu(struct agx_context *ctx, struct agx_query *query,
@@ -2311,11 +2375,34 @@ uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
                                       struct agx_bo *bo, uint64_t address);
 
 void agx_batch_init_state(struct agx_batch *batch);
+void agx_flush_shader_readers(struct agx_context *ctx);
+
+static inline void
+agx_batch_require_vtx_barriers(struct agx_batch *batch)
+{
+   batch->vtx_needs_render_barrier = true;
+   batch->vtx_needs_compute_barrier = true;
+}
+
 void agx_batch_note_vtx_read(struct agx_batch *batch,
                              struct agx_resource *rsrc);
+
+/* Resolve an active writer before classifying its final hardware commands. */
+static inline void
+agx_batch_reads_stage(struct agx_batch *batch, struct agx_resource *rsrc,
+                      mesa_shader_stage stage)
+{
+   agx_batch_reads(batch, rsrc);
+   if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE)
+      agx_batch_note_vtx_read(batch, rsrc);
+}
+
 uint8_t agx_nir_analyze_fullscreen_tri(nir_shader *nir,
                                        bool *out_z_in_01,
                                        bool *out_z_in_m11);
+uint8_t agx_nir_analyze_fullscreen_quad(nir_shader *nir, enum mesa_prim mode,
+                                        unsigned count, bool *out_z_in_01,
+                                        bool *out_z_in_m11);
 uint8_t agx_nir_analyze_fs_color_outputs(nir_shader *nir,
                                          bool *out_uses_discard);
 void agx_nir_analyze_fs_color_output_masks(
@@ -2383,7 +2470,7 @@ uint64_t agx_get_query_address(struct agx_batch *batch,
 uint64_t agx_get_occlusion_heap(struct agx_batch *batch);
 
 void agx_finish_batch_queries(struct agx_batch *batch, uint64_t begin_ts,
-                              uint64_t end_ts);
+                              uint64_t end_ts, bool missing_end_ts);
 
 bool agx_render_condition_check_inner(struct agx_context *ctx);
 

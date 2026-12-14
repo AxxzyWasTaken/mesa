@@ -929,18 +929,33 @@ main(void)
    CHECK(agx3_g17p_fragment_blend_constant_base(AGX_CHIP_G17P, 504,
                                                  &blend_base));
    CHECK(blend_base == 504);
+
+   /* Gallium must qualify the main before it knows whether the draw spills. */
+   uint16_t spill_base;
+   CHECK(agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 497, &spill_base));
+   CHECK(spill_base == 500);
+   CHECK(agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 500, &spill_base));
+   CHECK(spill_base == 500);
+   CHECK(!agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 501, &spill_base));
+   CHECK(!agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 504, &spill_base));
+   CHECK(!agx3_g17p_fragment_spill_base(AGX_CHIP_G17P, 512, &spill_base));
+   CHECK(spill_base == 500);
+
    const uint16_t valid_blend_base = blend_base;
    CHECK(!agx3_g17p_fragment_blend_constant_base(AGX_CHIP_G17P, 505,
                                                   &blend_base));
    CHECK(blend_base == valid_blend_base);
-   /* The M5 parts (G17G, G17S, G17C, G17D) take the same placement; a pre-AGX3
-    * chip is refused and leaves the output alone. */
+   /* The M5 parts (G17G, G17S, G17C, G17D) and G18G take the same placement;
+    * a pre-AGX3 chip is refused and leaves the output alone. */
    for (enum agx_chip m5 = AGX_CHIP_G17G; m5 <= AGX_CHIP_G17D;
         m5 = (enum agx_chip)(m5 + 1)) {
       uint16_t m5_base = UINT16_C(0xa5a5);
       CHECK(agx3_g17p_fragment_blend_constant_base(m5, 16, &m5_base));
       CHECK(m5_base == 16);
    }
+   uint16_t g18_base = UINT16_C(0xa5a5);
+   CHECK(agx3_g17p_fragment_blend_constant_base(AGX_CHIP_G18G, 16, &g18_base));
+   CHECK(g18_base == 16);
    CHECK(!agx3_g17p_fragment_blend_constant_base(AGX_CHIP_G13G, 16,
                                                   &blend_base));
    CHECK(blend_base == valid_blend_base);

@@ -99,6 +99,28 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     suite : ['asahi'],
   )
 
+  # A Wayland surface is supported exactly when it has a format to list: the
+  # compositor setups of KWin compositing in software, on the M3 Pro identity
+  # where vkcube crashed on one.
+  if with_platform_wayland
+    test(
+      'hk-g15s-wsi-wayland-formats',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_wsi_wayland_formats,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=g15s',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endif
+
   # HAL200 bind-tail elision / incremental 28B FS PPP update vs non-FS PPP
   # state changes (scissor, viewport, cull mode, depth op, color blend).
   test(
@@ -137,7 +159,7 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
       'ASAHI_MESA_DEBUG=verify',
       'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
       'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
-      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,0,4',
+      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=5,4,0,4,1',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_asahi],
@@ -158,7 +180,7 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
       'ASAHI_MESA_DEBUG=verify',
       'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
       'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
-      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,0,4',
+      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=4,5,0,4,2',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_asahi],
@@ -563,7 +585,8 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
         files('../gallium/drivers/asahi/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_descriptor_buffer_texel,
-      ] + (chip == 'g17s' ? ['m5'] : []),
+        'strict',
+      ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),
@@ -602,8 +625,9 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
   # without checking contents (the pixel oracles need the GPU). The t6041
   # profile has independent queues, so Borealis exposes the two queues the
   # cases need.
-  foreach sync_case : ['layer-disjoint-queues', 'feedback-loop-outside-area',
-                       'same-image-disjoint-tiles']
+  foreach sync_case : ['layer-disjoint-queues', 'layer-shared-secondary',
+                       'feedback-loop-outside-area',
+                       'same-image-ordered-halves', 'same-image-disjoint-tiles']
     test(
       'borealis-sync-' + sync_case,
       prog_python,

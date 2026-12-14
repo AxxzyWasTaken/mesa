@@ -365,7 +365,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
             fd = -1;
          }
       } else if (agx_drm_error(ret) == ETIME) {
-         int merged = sync_merge("asahi-fence", fd, ctx->in_sync_fd);
+         int merged = sync_merge("aurora-fence", fd, ctx->in_sync_fd);
          if (merged >= 0) {
             close(fd);
             fd = merged;
@@ -513,7 +513,7 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
       return;
    }
 
-   ret = sync_accumulate("asahi", &ctx->in_sync_fd, fd);
+   ret = sync_accumulate("aurora", &ctx->in_sync_fd, fd);
    if (ret || ctx->in_sync_fd < 0) {
       /* Keep the previous accumulated fence and consume this dependency on
        * the CPU if the kernel cannot allocate a merged sync file. Dropping it

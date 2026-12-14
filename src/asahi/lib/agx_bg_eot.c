@@ -112,7 +112,7 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
         main_offset != AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE) ||
        main_offset > bin->info.binary_size ||
        bin->info.main_size > bin->info.binary_size - main_offset) {
-      mesa_loge("asahi: G17P %s program geometry is unproven: binary=%u "
+      mesa_loge("aurora: G17P %s program geometry is unproven: binary=%u "
                 "main=%u@%u preamble=%u rodata=%u",
                 bin->info.stage == MESA_SHADER_COMPUTE ? "end-of-tile"
                                                        : "background",
@@ -223,7 +223,7 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
       unsigned descriptor_size = agx_bg_eot_texture_descriptor_size(dev);
 
       if (!descriptor_size) {
-         mesa_loge("asahi: background shader has no proven native descriptor geometry");
+         mesa_loge("aurora: background shader has no proven native descriptor geometry");
          ralloc_free(shader);
          return false;
       }
@@ -282,7 +282,7 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
    }
 
    if (!agx_compile_shader_nir(shader, key, bin)) {
-      mesa_loge("asahi: the %s shader did not compile for this chip",
+      mesa_loge("aurora: the %s shader did not compile for this chip",
                 shader->info.stage == MESA_SHADER_COMPUTE ? "end-of-tile"
                                                           : "background");
       ralloc_free(shader);
@@ -447,13 +447,21 @@ agx_compile_background_shader(const struct agx_device *dev,
     * attachment once with its lane form (agx3_g17p_multi_background_protocol). */
    compiler_key.g18_native_mixed =
       dev->chip == AGX_CHIP_G18G &&
-      agx_g18g_native_mixed_mask(&key->tib) != 0;
-   /* Native464's resident three-target MS background owns a combined
+      (key->mixed_mrt ? agx_g18g_native_mixed_layered_mask(&key->tib) != 0
+                      : agx_g18g_native_mixed_mask(&key->tib) != 0);
+   /* Native464's resident multi-target MS background owns a combined
     * class252 transaction. The packer validates every sample/partition and
     * emits its single acquire, without generic per-store class12 releases.
-    * Preserve the established single-target MS dependency path above. */
-   if (dev->chip == AGX_CHIP_G18G && background_targets == 3 &&
-       util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == 3)
+    * Borealis (key->mixed_mrt) uses the same resident background protocol
+    * for layered 2x/4x MSAA passes within the 48-byte / 96 KiB MSAA tile
+    * budget; Gallium (mixed_mrt=false) stays on the existing non-layered MS
+    * MRT mask. Preserve the established single-target MS dependency path above. */
+   if (dev->chip == AGX_CHIP_G18G && background_targets >= 2 &&
+       ((background_targets <= 3 &&
+         util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets) ||
+        (key->mixed_mrt &&
+         (key->tib.nr_samples == 2 || key->tib.nr_samples == 4) &&
+         !agx_tilebuffer_spills(&key->tib))))
       compiler_key.fs.ignore_tib_dependencies = true;
    /* A reload binds texture/sampler pointers in u0..7. A mixed G18
     * background must place clear values after both pointers. */
@@ -492,7 +500,7 @@ agx_compile_background_shader(const struct agx_device *dev,
          continue;
       }
 
-      if (agx_chip_native_or_m5(dev->chip) && key->op[rt] == AGX_BG_CLEAR &&
+      if (agx_chip_agx3_path(dev->chip) && key->op[rt] == AGX_BG_CLEAR &&
           (key->packed_clear_mask & BITFIELD_BIT(rt)) &&
           agx_m5_packed_clear_rt_ok(&key->tib, rt)) {
          enum pipe_format fmt = key->tib.logical_format[rt];
@@ -516,7 +524,7 @@ agx_compile_background_shader(const struct agx_device *dev,
          continue;
       }
 
-      if (agx_chip_native_or_m5(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
+      if (agx_chip_agx3_path(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
           (key->raw32_load_mask & BITFIELD_BIT(rt)) && !msaa &&
           !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
           (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0) {
@@ -759,7 +767,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             memcpy(text, code.data, code.size);
             size = code.size;
          } else {
-            mesa_loge("asahi: G18G MRT EOT not re-encoded: %s at +0x%x",
+            mesa_loge("aurora: G18G MRT EOT not re-encoded: %s at +0x%x",
                       why ? why : "exceeds buffer", at);
          }
          util_dynarray_fini(&code);
@@ -994,7 +1002,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
           * RGB10A2 and R11G11B10F) in all 39 workloads. Each class has its
           * IMGWBLK selector; only R11G11B10F differs from the G17P selector
           * table, whose W32 raw-word choice (0x35) is f29 = 2. */
-         static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75};
+         static const uint8_t class_selector[] = {0x55, 0x15, 0x35, 0x75, 0x95};
          for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
             if (key->op[rt] == AGX_EOT_STORE) {
                const enum pipe_format format = key->tib.logical_format[rt];
@@ -1117,7 +1125,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
 
    const uint32_t *bin = cache->dev->libagx_programs[program];
    if (!bin) {
-      mesa_loge("asahi: libagx program %u is not built for this chip", program);
+      mesa_loge("aurora: libagx program %u is not built for this chip", program);
       ralloc_free(p);
       return NULL;
    }
@@ -1159,7 +1167,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
             rodata_size > info->binary_size - info->rodata.offset)) ||
           info->preamble_offset || info->preamble_size ||
           info->nr_preamble_gprs) {
-         mesa_loge("asahi: libagx program %u has no G17P launch shape: "
+         mesa_loge("aurora: libagx program %u has no G17P launch shape: "
                    "main %u@%u of %u, preamble %u@%u/%u, rodata %u",
                    program, info->main_size, info->main_offset,
                    info->binary_size, info->preamble_size, info->preamble_offset,

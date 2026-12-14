@@ -1565,7 +1565,7 @@ TEST(LowerAddressCheckedOffsets, ShareNearbyMaskAndLateByteOffsetFold)
                                 .format = PIPE_FORMAT_R32_UINT);
       nir_store_global(&b, v, out, .align_mul = 4);
 
-      bool changed = agx_nir_fold_agx_byte_offsets(b.shader, true);
+      bool changed = agx_nir_fold_agx_byte_offsets(b.shader, true, true);
       nir_validate_shader(b.shader, "late-fold");
       EXPECT_EQ(changed, shift == 6u);
       nir_intrinsic_instr *ld = nir_def_as_intrinsic(v);
@@ -1612,4 +1612,327 @@ TEST(LowerAddressCheckedOffsets, ShareNearbyMaskAndLateByteOffsetFold)
    }
 }
 
+TEST(LowerAddressCheckedOffsets, FragmentRemainingBytes)
+{
+   struct {
+      unsigned shift, end;
+      bool extra_use, fold;
+   } cases[] = {
+      {7, 8, false, true},
+      {7, 151, false, true},
+      {7, 152, false, false}, /* 104 + 152 exceeds the immediate */
+      {7, 0, false, false},   /* 0 <= usub_sat is always true */
+      {6, 8, false, false},   /* 104 can wrap a 64-byte record */
+      {7, 8, true, false},
+   };
+   for (const auto &c : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment record bounds");
+      nir_def *raw = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *size = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *base = nir_ishl_imm(&b, raw, c.shift);
+      nir_def *field = nir_iadd_imm(&b, base, 104);
+      nir_def *rest = nir_usub_sat(&b, size, field);
+      nir_def *first = nir_bounds_agx(&b, raw, nir_imm_int(&b, 4), rest);
+      nir_def *last = nir_bounds_agx(&b, raw, nir_imm_int(&b, c.end), rest);
+      if (c.extra_use)
+         nir_iadd(&b, rest, raw);
+
+      EXPECT_EQ(agx_nir_fold_field_offsets(b.shader), c.fold);
+      nir_validate_shader(b.shader, "fragment record bounds");
+      EXPECT_EQ(nir_def_as_alu(rest)->src[1].src.ssa, c.fold ? base : field);
+      EXPECT_EQ(nir_alu_src_as_uint(nir_def_as_alu(first)->src[1]),
+                c.fold ? 108u : 4u);
+      EXPECT_EQ(nir_alu_src_as_uint(nir_def_as_alu(last)->src[1]),
+                c.fold ? c.end + 104u : c.end);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(LowerAddressCheckedOffsets, FragmentScaledDescriptor)
+{
+   for (unsigned shift : {5u, 7u, 8u}) {
+      for (bool wrap : {false, true}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "scaled descriptor");
+         nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *raw = nir_load_preamble(&b, 1, 32, .base = 4);
+         unsigned max = (UINT32_MAX >> shift) + unsigned(wrap);
+         nir_def *idx = nir_umin(&b, raw, nir_imm_int(&b, max));
+         nir_def *off = nir_ishl_imm(&b, idx, shift);
+         const unsigned disp = 100u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT;
+         nir_def *v = nir_load_constant_agx(
+            &b, 1, 32, base, off, .base = disp | AGX_NIR_MEMORY_INDEX_BYTES,
+            .format = PIPE_FORMAT_R32_UINT);
+
+         EXPECT_FALSE(agx_nir_fold_agx_byte_offsets(b.shader, true, false));
+         EXPECT_EQ(agx_nir_fold_agx_byte_offsets(b.shader, true, true), !wrap);
+         nir_validate_shader(b.shader, "scaled descriptor");
+         nir_intrinsic_instr *ld = nir_def_as_intrinsic(v);
+         EXPECT_EQ(nir_intrinsic_base(ld),
+                   disp | (wrap ? AGX_NIR_MEMORY_INDEX_BYTES : 2u));
+         nir_alu_instr *alu = nir_def_as_alu(ld->src[1].ssa);
+         ASSERT_EQ(alu->op, nir_op_ishl);
+         EXPECT_EQ(nir_alu_src_as_uint(alu->src[1]), wrap ? shift : shift - 4);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 } // namespace
+
+TEST(CheckedRecordAddress, ReuseByteOffsetOnlyWhenExact)
+{
+   enum Case { Bounded, Wrap, WrongField, WrongIndex, NonzeroFallback, Signed };
+   for (Case c : {Bounded, Wrap, WrongField, WrongIndex, NonzeroFallback, Signed}) {
+      SCOPED_TRACE(c);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "checked record address");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *raw = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 6);
+
+      /* With raw == 1 << 25 the unbounded byte expression wraps to 52,
+       * but the original scaled address is 4 GiB + 52. */
+      nir_def *x = c == Wrap ? raw : nir_iand_imm(&b, raw, 0x7ff);
+      nir_def *bytes = nir_iadd_imm(
+         &b, nir_ishl_imm(&b, c == WrongIndex ? limit : x, 7),
+         c == WrongField ? 48 : 52);
+      nir_def *words = nir_iadd(&b, nir_imm_int(&b, 13), nir_ishl_imm(&b, x, 5));
+      nir_def *cond = nir_ult(&b, bytes, limit);
+      nir_def *index = nir_bcsel(&b, cond, words,
+                                 nir_imm_int(&b, c == NonzeroFallback));
+      nir_def *v = nir_load_agx(&b, 1, 32, base, index,
+                                .format = PIPE_FORMAT_R32_UINT,
+                                .sign_extend = c == Signed);
+      nir_store_global(&b, v, base, .align_mul = 4);
+      EXPECT_EQ(agx_nir_fold_agx_byte_offsets(b.shader, true, true), c == Bounded);
+      nir_validate_shader(b.shader, "checked record address");
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(v);
+      EXPECT_EQ(nir_intrinsic_base(load),
+                c == Bounded ? AGX_NIR_MEMORY_INDEX_BYTES : 0u);
+      nir_alu_instr *sel = nir_def_as_alu(load->src[1].ssa);
+      EXPECT_EQ(sel->op, nir_op_bcsel);
+      EXPECT_EQ(sel->src[0].src.ssa, cond);
+      EXPECT_EQ(sel->src[1].src.ssa, c == Bounded ? bytes : words);
+      EXPECT_EQ(nir_src_as_uint(sel->src[2].src), c == NonzeroFallback ? 1u : 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(CheckedRecordAddress, PreserveSplitReadDisplacement)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "split record address");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_iand_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 2047);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *bytes = nir_iadd_imm(&b, nir_ishl_imm(&b, x, 7), 104);
+   nir_def *words = nir_iadd_imm(&b, nir_ishl_imm(&b, x, 5), 24);
+   nir_def *cond = nir_ult(&b, bytes, limit);
+   nir_def *index = nir_bcsel(&b, cond, words, nir_imm_int(&b, 0));
+   nir_def *v = nir_load_agx(
+      &b, 1, 32, base, nir_ishl_imm(&b, index, 2),
+      .base = AGX_NIR_MEMORY_INDEX_BYTES | (8u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+      .format = PIPE_FORMAT_R32_UINT);
+   nir_store_global(&b, v, base, .align_mul = 4);
+   ASSERT_TRUE(agx_nir_fold_agx_byte_offsets(b.shader, true, true));
+   nir_validate_shader(b.shader, "split record address");
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(v);
+   EXPECT_EQ(nir_intrinsic_base(load), AGX_NIR_MEMORY_INDEX_BYTES);
+   nir_alu_instr *sel = nir_def_as_alu(load->src[1].ssa);
+   ASSERT_EQ(sel->op, nir_op_bcsel);
+   EXPECT_EQ(sel->src[0].src.ssa, cond);
+   EXPECT_EQ(sel->src[1].src.ssa, bytes);
+   EXPECT_EQ(nir_src_as_uint(sel->src[2].src), 8u);
+   ralloc_free(b.shader);
+}
+
+TEST(CheckedRecordAddress, G18GNoPreambleSharesFieldBounds)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g record field bounds");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *size = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *px = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+   nir_def *off = nir_ishl_imm(&b, nir_iand_imm(&b, px, 2047), 7);
+
+   nir_def *rem0 = nir_usub_sat(&b, size, off);
+   nir_def *ld0 = nir_load_agx(&b, 1, 32, base, off,
+                               .access = (enum gl_access_qualifier)(
+                                  ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                               .base = AGX_NIR_MEMORY_INDEX_BYTES,
+                               .format = PIPE_FORMAT_R32_UINT);
+   nir_def *v0 = nir_bounds_agx(&b, ld0, nir_imm_int(&b, 4), rem0);
+
+   nir_def *v1 = NULL;
+   nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+   {
+      nir_def *field = nir_iadd_imm(&b, off, 96);
+      nir_def *rem1 = nir_usub_sat(&b, size, field);
+      nir_def *ld1 =
+         nir_load_agx(&b, 1, 32, base, off,
+                      .access = (enum gl_access_qualifier)(
+                         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                      .base = (96u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) |
+                              AGX_NIR_MEMORY_INDEX_BYTES,
+                      .format = PIPE_FORMAT_R32_UINT);
+      v1 = nir_bounds_agx(&b, ld1, nir_imm_int(&b, 4), rem1);
+   }
+   nir_pop_if(&b, nif);
+
+   nir_def *sum = nir_iadd(&b, v0, nir_if_phi(&b, v1, zero));
+   nir_store_local_pixel_agx(&b, sum, nir_imm_intN_t(&b, 0xff, 16),
+                             nir_undef(&b, 2, 16), .base = 0, .write_mask = 1,
+                             .format = PIPE_FORMAT_R32_UINT);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.emit_agx3d = true;
+   key.no_preamble = true;
+   key.checked_offsets = true;
+   key.reserved_preamble = 16;
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.binary_size, 0u);
+
+   unsigned usubs = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_usub_sat)
+            ++usubs;
+      }
+   }
+   EXPECT_EQ(usubs, 1u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+/* Under checked_offsets=true, ACCESS_IN_BOUNDS unlocks nuw/nsw shift peeling,
+ * signed offset folding, and amul fusion per-access while non-in-bounds robust
+ * accesses strictly preserve 32-bit offset wraparound. */
+TEST(CheckedOffsets, AccessInBoundsPeelsNuwShiftWhileRobustPreservesWrap)
+{
+   const uint64_t p_val = 0x100000000ull;
+
+   /* 1. ishl.nuw(x, 2): ACCESS_IN_BOUNDS peels shift; robust preserves wrap. */
+   {
+      const struct access load4 = {32, 1, LOAD};
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "inbounds-nuw-peel");
+      nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *sh = nir_ishl_imm(&b, x, 2);
+      nir_def_as_alu(sh)->no_unsigned_wrap = true;
+      nir_def *addr = nir_iadd(&b, p, nir_u2u64(&b, sh));
+
+      nir_def *v_bda = nir_load_global(
+         &b, 1, 32, addr, .access = (enum gl_access_qualifier)ACCESS_IN_BOUNDS,
+         .align_mul = 4);
+      nir_def *v_rob = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v_bda, v_rob),
+                       nir_load_preamble(&b, 1, 64, .base = 8), .align_mul = 4);
+
+      agx_nir_lower_address_ex(b.shader, true, true, true, true);
+      nir_validate_shader(b.shader, "inbounds-nuw-peel");
+
+      nir_intrinsic_instr *ld_bda = NULL, *ld_rob = NULL;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_agx)
+               continue;
+            if (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)
+               ld_bda = intr;
+            else
+               ld_rob = intr;
+         }
+      }
+      ASSERT_NE(ld_bda, nullptr);
+      ASSERT_NE(ld_rob, nullptr);
+
+      /* BDA load peeled `ishl.nuw(x, 2)` directly into the scaled index `x`. */
+      EXPECT_EQ(ld_bda->src[1].ssa, x);
+      EXPECT_EQ(nir_intrinsic_base(ld_bda) & 3u, 0u);
+      EXPECT_EQ(nir_intrinsic_base(ld_bda) & AGX_NIR_MEMORY_INDEX_BYTES, 0u);
+
+      /* Robust load did NOT trust nuw: evaluating at x = 0x40000001 wraps to p + 4. */
+      b.cursor = nir_before_impl(b.impl);
+      nir_def_rewrite_uses(p, nir_imm_int64(&b, p_val));
+      nir_def_rewrite_uses(x, nir_imm_int(&b, 0x40000001u));
+      nir_opt_constant_folding(b.shader);
+      ASSERT_TRUE(nir_src_is_const(ld_rob->src[0]));
+      ASSERT_TRUE(nir_src_is_const(ld_rob->src[1]));
+      EXPECT_EQ(lowered_address(ld_rob, 0, load4), p_val + 4u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. amul(x, 4) feeding ONLY ACCESS_IN_BOUNDS keeps fused scaled index `x`,
+    *    while amul(x, 4) feeding a robust load is demoted to wrapping imul. */
+   for (bool only_in_bounds : {true, false}) {
+      const struct access load4 = {32, 1, LOAD};
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         only_in_bounds ? "amul-only-inbounds" : "amul-shared-robust");
+      nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *off = nir_amul_imm(&b, x, 4);
+      nir_def *addr = nir_iadd(&b, p, nir_u2u64(&b, off));
+
+      nir_def *v_bda = nir_load_global(
+         &b, 1, 32, addr, .access = (enum gl_access_qualifier)ACCESS_IN_BOUNDS,
+         .align_mul = 4);
+      nir_def *out = v_bda;
+      if (!only_in_bounds) {
+         nir_def *v_rob = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+         out = nir_iadd(&b, out, v_rob);
+      }
+      nir_store_global(&b, out, nir_load_preamble(&b, 1, 64, .base = 8),
+                       .align_mul = 4);
+
+      agx_nir_lower_address_ex(b.shader, true, true, true, true);
+      nir_validate_shader(b.shader, "amul-inbounds-check");
+
+      nir_intrinsic_instr *ld_bda = NULL, *ld_rob = NULL;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_agx)
+               continue;
+            if (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)
+               ld_bda = intr;
+            else
+               ld_rob = intr;
+         }
+      }
+      ASSERT_NE(ld_bda, nullptr);
+      if (only_in_bounds) {
+         EXPECT_EQ(ld_bda->src[1].ssa, x);
+         EXPECT_EQ(nir_intrinsic_base(ld_bda) & AGX_NIR_MEMORY_INDEX_BYTES, 0u);
+      } else {
+         ASSERT_NE(ld_rob, nullptr);
+         b.cursor = nir_before_impl(b.impl);
+         nir_def_rewrite_uses(p, nir_imm_int64(&b, p_val));
+         nir_def_rewrite_uses(x, nir_imm_int(&b, 0x40000001u));
+         nir_opt_constant_folding(b.shader);
+         ASSERT_TRUE(nir_src_is_const(ld_rob->src[0]));
+         ASSERT_TRUE(nir_src_is_const(ld_rob->src[1]));
+         EXPECT_EQ(lowered_address(ld_rob, 0, load4), p_val + 4u);
+      }
+      ralloc_free(b.shader);
+   }
+}

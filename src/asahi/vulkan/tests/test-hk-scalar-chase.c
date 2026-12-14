@@ -229,7 +229,7 @@ root_push_reads(nir_def *(*offset_of)(nir_builder *, uint32_t), uint32_t off)
    nir_validate_shader(b.shader, "root-reads");
 
    uint64_t dynbuf = 0, push = 0;
-   hk_nir_root_reads(b.shader, &dynbuf, &push);
+   hk_nir_root_reads(b.shader, &dynbuf, &push, NULL);
    ralloc_free(b.shader);
    return push;
 }
@@ -248,12 +248,98 @@ packed_offset(nir_builder *b, uint32_t off)
    return nir_pack_64_2x32(b, nir_imm_ivec2(b, off, 0));
 }
 
+static bool
+root_cs_reads_group_count(nir_def *(*offset_of)(nir_builder *, uint32_t),
+                          uint32_t off, unsigned size_B)
+{
+   nir_builder b = make_shader("root-cs-gc");
+   nir_def *addr =
+      nir_iadd(&b, nir_load_root_agx(&b), offset_of(&b, off));
+   nir_def *v = nir_load_global_constant(&b, size_B / 4, 32, addr,
+                                         .align_mul = 4);
+   nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 0),
+                    .align_mul = 4);
+   nir_validate_shader(b.shader, "root-cs-gc");
+
+   uint64_t dynbuf = 0, push = 0;
+   bool cs_reads_group_count = true;
+   hk_nir_root_reads(b.shader, &dynbuf, &push, &cs_reads_group_count);
+   ralloc_free(b.shader);
+   return cs_reads_group_count;
+}
+
 static void
 test_root_reads(void)
 {
    const uint32_t push_B = hk_root_descriptor_offset(push);
+   const uint32_t gc_B = hk_root_descriptor_offset(cs.group_count_addr);
+   const uint32_t bg_B = hk_root_descriptor_offset(cs.base_group);
+   const uint32_t set0_B = hk_root_descriptor_offset(sets);
    CHECK(root_push_reads(widened_sum, push_B + 8) == BITFIELD64_BIT(2));
    CHECK(root_push_reads(packed_offset, push_B + 8) == UINT64_MAX);
+
+   /* Pure compute reads of base_group, set pointers, or push constants must
+    * not mark cs_reads_group_count; reading cs.group_count_addr (directly or
+    * overlapping) or using an opaque root offset must mark it conservatively. */
+   CHECK(!root_cs_reads_group_count(widened_sum, bg_B, 12));
+   CHECK(!root_cs_reads_group_count(widened_sum, set0_B, 8));
+   CHECK(!root_cs_reads_group_count(widened_sum, push_B, 16));
+   CHECK(root_cs_reads_group_count(widened_sum, gc_B, 8));
+   CHECK(root_cs_reads_group_count(widened_sum, gc_B - 4, 8));
+   CHECK(root_cs_reads_group_count(packed_offset, bg_B, 4));
+}
+
+static bool
+eval_check_in_bounds_amul(uint32_t index, uint32_t stride, uint32_t bound)
+{
+   nir_builder b = make_shader("check-in-bounds-wrap");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *offset = nir_amul(&b, nir_imm_int(&b, index),
+                              nir_imm_int(&b, stride));
+   nir_def *v = nir_load_global_bounded(&b, 1, 32, base, offset,
+                                        nir_imm_int(&b, bound), .align_mul = 4);
+   nir_intrinsic_instr *bounded = nir_def_as_intrinsic(v);
+   nir_def *in_bounds = check_in_bounds(&b, bounded);
+   nir_store_global(&b, nir_b2i32(&b, in_bounds),
+                    nir_load_preamble(&b, 1, 64, .base = 8), .align_mul = 4);
+   nir_instr_remove(&bounded->instr);
+   nir_validate_shader(b.shader, "check-in-bounds-wrap setup");
+
+   nir_opt_constant_folding(b.shader);
+   nir_validate_shader(b.shader, "check-in-bounds-wrap folded");
+
+   bool found = false;
+   uint32_t result = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+         if (st->intrinsic != nir_intrinsic_store_global)
+            continue;
+         CHECK(!found);
+         found = true;
+         CHECK(nir_src_is_const(st->src[0]));
+         result = nir_src_as_uint(st->src[0]);
+      }
+   }
+   CHECK(found);
+   ralloc_free(b.shader);
+   return result != 0;
+}
+
+static void
+test_check_in_bounds_wrap(void)
+{
+   /* 0x80000008 * 4 wraps mod 2^32 to byte offset 32, which is in-bounds of
+    * a 4096-byte SSBO for a 4-byte load. */
+   CHECK(eval_check_in_bounds_amul(0x80000008u, 4, 4096));
+   /* 0x800003ff * 4 wraps to 4092 (last valid 4-byte load in 4096 bytes). */
+   CHECK(eval_check_in_bounds_amul(0x800003ffu, 4, 4096));
+   /* 0x80000400 * 4 wraps to 4096 (out-of-bounds). */
+   CHECK(!eval_check_in_bounds_amul(0x80000400u, 4, 4096));
+   /* Bound smaller than load_size must always reject. */
+   CHECK(!eval_check_in_bounds_amul(0u, 4, 2));
 }
 
 int
@@ -263,6 +349,7 @@ main(void)
    test_bounded_descriptor_pack();
    test_pbe_record();
    test_root_reads();
+   test_check_in_bounds_wrap();
    glsl_type_singleton_decref();
    printf("hk_scalar_chase: PASS\n");
    return 0;

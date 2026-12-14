@@ -98,6 +98,9 @@ struct fake_bo {
 };
 
 static uint64_t next_fake_va = 0x8000100000ULL;
+static unsigned bo_create_count;
+static size_t bo_create_bytes;
+static unsigned bo_live_count;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size,
                                     unsigned align, enum agx_bo_flags flags,
@@ -108,6 +111,9 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
 {
    (void)align;
    (void)label;
+   bo_create_count++;
+   bo_create_bytes += size;
+   bo_live_count++;
    struct fake_bo *fb = calloc(1, sizeof(*fb));
    assert(fb);
    fb->storage = calloc(1, size);
@@ -133,6 +139,8 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (!bo)
       return;
    if (--bo->refcnt == 0) {
+      assert(bo_live_count > 0);
+      bo_live_count--;
       struct fake_bo *fb = (struct fake_bo *)bo;
       free(fb->storage);
       free(fb);
@@ -514,6 +522,460 @@ test_root_bo_inline_vs_deferred_bounds(void)
    printf("PASS test_root_bo_inline_vs_deferred_bounds\n");
 }
 
+/* 5. Root BO small-hole deferral: when tail_B < root_size and hole_B <= 256,
+ *    hk_cmd_buffer_upload_root_for_shader() defers cleaning via
+ *    hk_cmd_bo_mark_dirty(root_bo, rel_off, root_size) instead of two inline
+ *    flushes; holes > 256 B keep two inline flushes without widening dirty. */
+static void
+test_root_bo_small_hole_deferred_bounds(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   const size_t full_root = sizeof(struct hk_root_descriptor_table);
+   const size_t dyn_elem = sizeof(f.cmd.state.cs.descriptors.root.dynamic_buffers[0]);
+   assert(dyn_elem == 16);
+
+   /* dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 16 -> hole_B == 256 (deferred). */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 16;
+   f.cmd.state.cs.descriptors.generation = 1;
+   uint64_t r_256 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_256 != 0);
+   struct hk_cmd_bo *root_bo = f.cmd.uploader.root.current_bo;
+   assert(root_bo);
+   const uint32_t off_256 = (uint32_t)(r_256 - root_bo->addr);
+   assert(flush_count == 0);
+   assert(f.cmd.uploader.root.needs_clean);
+   assert(root_bo->dirty_start == off_256 &&
+          root_bo->dirty_end == off_256 + full_root);
+
+   /* dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS -> hole_B == 0 (deferred, coalesces). */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS;
+   f.cmd.state.cs.descriptors.generation = 2;
+   uint64_t r_0 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_0 != 0);
+   assert(f.cmd.uploader.root.current_bo == root_bo);
+   const uint32_t off_0 = (uint32_t)(r_0 - root_bo->addr);
+   assert(flush_count == 0);
+   assert(root_bo->dirty_start == off_256 &&
+          root_bo->dirty_end == off_0 + full_root);
+
+   /* dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17 -> hole_B == 272 > 256
+    * (2 inline flushes, must NOT widen dirty_end). */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17;
+   f.cmd.state.cs.descriptors.generation = 3;
+   uint64_t r_272 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_272 != 0);
+   assert(f.cmd.uploader.root.current_bo == root_bo);
+   assert(flush_count == 2);
+   assert(root_bo->dirty_start == off_256 &&
+          root_bo->dirty_end == off_0 + full_root);
+
+   /* Publish cleans ONLY the deferred [off_256, off_0 + full_root) span once. */
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flush_count == 1);
+   assert(find_flush((const uint8_t *)root_bo->map + off_256,
+                     off_0 + full_root - off_256));
+   assert(root_bo->dirty_start == 0 && root_bo->dirty_end == 0);
+   assert(!f.cmd.uploader.root.needs_clean);
+
+   fixture_fini(&f);
+   printf("PASS test_root_bo_small_hole_deferred_bounds\n");
+}
+
+/* 6. Stack-buffer VDM_STREAM_LINK packing (hk_draw_indirect_count_vdm_truncate)
+ *    + hk_cmd_buffer_mark_stream_linked_gpu(patch_addr) marks the patch site's
+ *    stream_only BO as stream_linked so cache publication flushes its full
+ *    used_size rather than taking the unlinked shortcut. */
+static void
+test_stack_vdm_jump_marks_patch_bo_linked(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   const uint32_t root_sz = hk_cs_root_size(AGX_CHIP_G17P, false);
+   struct agx_ptr s1_ptr = hk_pool_cs_alloc(&f.cmd, root_sz, 1024);
+   assert(s1_ptr.cpu);
+   struct hk_cmd_bo *bo_patch = f.cmd.uploader.streams.current_bo;
+   assert(bo_patch && bo_patch->stream_only && !bo_patch->stream_linked);
+
+   struct hk_cs *cs = hk_cs_create_at(&f.cmd, false, s1_ptr);
+   assert(cs);
+   list_addtail(&cs->node, &f.cmd.control_streams);
+   cs->current = (uint8_t *)cs->start + 512;
+
+   /* Allocate a second non-stream_only target in uploader.main so
+    * hk_cmd_buffer_emit_cs_jump() on a stack buffer cannot mark bo_patch
+    * through either current or raw_target. */
+   struct agx_ptr target = hk_pool_alloc(&f.cmd, 256, 64);
+   assert(target.cpu);
+
+   uint32_t skip_words[2] = {0, 0};
+   void *end = hk_cmd_buffer_emit_cs_jump(&f.cmd, skip_words, target.gpu, true);
+   assert((uint8_t *)end == (uint8_t *)skip_words + sizeof(skip_words));
+   assert(!bo_patch->stream_linked);
+
+   /* Leave the CS unlinked in both cases. Otherwise publication marks its
+    * start BO independently and masks a missing patch-site mark.
+    */
+   assert(!cs->stream_linked);
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(find_flush(cs->start, 512 + HK_CS_SPACE_PADDING));
+   assert(!find_flush(bo_patch->map, root_sz));
+
+   hk_cmd_buffer_mark_stream_linked_gpu(&f.cmd, s1_ptr.gpu + 128);
+   assert(bo_patch->stream_linked);
+
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(find_flush(bo_patch->map, root_sz));
+   assert(!find_flush(cs->start, 512 + HK_CS_SPACE_PADDING));
+
+   fixture_fini(&f);
+   printf("PASS test_stack_vdm_jump_marks_patch_bo_linked\n");
+}
+
+static void
+test_g18g_cached_cmd_memory_and_uploaders(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = AGX_CHIP_G18G;
+
+   assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
+
+   /* Control-stream roots allocate from uploader.streams (stream_only BO). */
+   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, 4096, 1024);
+   assert(s_ptr.cpu != NULL && s_ptr.gpu != 0);
+   struct hk_cmd_bo *s_bo = f.cmd.uploader.streams.current_bo;
+   assert(s_bo && s_bo->stream_only && !s_bo->stream_linked);
+   assert(f.cmd.uploader.main.current_bo == NULL);
+
+   /* Root descriptor tables allocate from CPU-cached uploader.root and reuse
+    * identical uploads without allocating a second root. */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS;
+   f.cmd.state.cs.descriptors.generation = 1;
+   uint64_t r1 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r1 != 0);
+   struct hk_cmd_bo *root_bo = f.cmd.uploader.root.current_bo;
+   assert(root_bo != NULL && f.cmd.uploader.root.cpu_cached);
+   assert(f.cmd.uploader.root.needs_clean);
+   assert(flush_count == 0);
+
+   uint64_t r2 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r2 == r1);
+
+   /* Verify both sides of the 256-byte dynamic_buffers hole boundary on G18G:
+    * dynamic_buffer_end = 48 (256-byte gap) defers; 47 (272-byte gap) and 0
+    * clean head + tail inline without widening [dirty_start, dirty_end). */
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 16;
+   f.cmd.state.cs.descriptors.generation = 2;
+   uint64_t r_256 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_256 != 0 && flush_count == 0);
+   const uint32_t dirty_end_256 = root_bo->dirty_end;
+
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = HK_MAX_DYNAMIC_BUFFERS - 17;
+   f.cmd.state.cs.descriptors.generation = 3;
+   uint64_t r_272 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_272 != 0 && flush_count == 2);
+   assert(root_bo->dirty_end == dirty_end_256);
+
+   reset_flushes();
+   f.cmd.state.cs.descriptors.dynamic_buffer_end = 0;
+   f.cmd.state.cs.descriptors.generation = 4;
+   uint64_t r_0 = hk_cmd_buffer_upload_compute_root(&f.cmd, NULL);
+   assert(r_0 != 0 && flush_count == 2);
+   assert(root_bo->dirty_end == dirty_end_256);
+
+   /* Trimmed compute root with push constants skips the unused union.draw gap:
+    * only [0, cs_end) and [push, head_B) are copied and cleaned, and reuse
+    * compares those two spans without reading the gap. */
+   struct hk_shader push_cs = {0};
+   const size_t cs_end_B =
+      hk_root_descriptor_offset(cs) +
+      sizeof(f.cmd.state.cs.descriptors.root.cs);
+   const size_t push_off_B = hk_root_descriptor_offset(push);
+   push_cs.root_descriptor_size = (uint32_t)(push_off_B + 16);
+   reset_flushes();
+   f.cmd.state.cs.descriptors.root.push[0] = 0x5a;
+   f.cmd.state.cs.descriptors.generation = 5;
+   uint64_t r_push1 = hk_cmd_buffer_upload_compute_root(&f.cmd, &push_cs);
+   assert(r_push1 != 0 && flush_count == 2);
+   assert(root_bo->dirty_end == dirty_end_256);
+   const uint8_t *r_push1_cpu =
+      (const uint8_t *)root_bo->map + (r_push1 - root_bo->addr);
+   assert(find_flush(r_push1_cpu, cs_end_B));
+   assert(find_flush(r_push1_cpu + push_off_B, 16));
+
+   /* Reuse hits when cs + push match, even if unwritten gap differs. */
+   reset_flushes();
+   uint64_t r_push2 = hk_cmd_buffer_upload_compute_root(&f.cmd, &push_cs);
+   assert(r_push2 == r_push1 && flush_count == 0);
+
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1);
+   assert(flush_count >= 1);
+   assert(!f.cmd.uploader.root.needs_clean);
+
+   fixture_fini(&f);
+   printf("PASS test_g18g_cached_cmd_memory_and_uploaders\n");
+}
+
+/* 8. AGX2 (G13/G14) write-combined slab-span sub-allocation (#2647):
+ *    Small recordings share 16 KiB spans from WC slabs (MAIN without
+ *    AGX_BO_WRITEBACK, USC with AGX_BO_LOW_VA only) with zero cache flushes,
+ *    while >16 KiB allocations still take full 128 KiB BOs and HK_CMD_BO_ROOT
+ *    retains AGX_BO_WRITEBACK when slabs are uncached. */
+static void
+test_agx2_wc_cmd_spans_for_chip(enum agx_chip chip)
+{
+   struct fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = chip;
+   f.dev.dev.chip = chip;
+   assert(!hk_g17p_cached_cmd_memory(&f.dev.dev));
+
+   const unsigned live_before = bo_live_count;
+   bo_create_count = 0;
+   bo_create_bytes = 0;
+
+   struct hk_cmd_buffer cmds[16];
+   memset(cmds, 0, sizeof(cmds));
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      cmds[i].vk.base.device = &f.dev.vk;
+      cmds[i].vk.pool = &f.pool.vk;
+      list_inithead(&cmds[i].uploader.main.bos);
+      list_inithead(&cmds[i].uploader.usc.bos);
+      list_inithead(&cmds[i].uploader.root.bos);
+      list_inithead(&cmds[i].vdm_allocations);
+      list_inithead(&cmds[i].control_streams);
+
+      struct agx_ptr pm = hk_pool_alloc(&cmds[i], 512, 16);
+      struct agx_ptr pu = hk_pool_usc_alloc(&cmds[i], 512, 16);
+      assert(pm.cpu && pm.gpu);
+      assert(pu.cpu && pu.gpu);
+
+      struct hk_cmd_bo *mbo = cmds[i].uploader.main.current_bo;
+      struct hk_cmd_bo *ubo = cmds[i].uploader.usc.current_bo;
+      assert(mbo && mbo->span != NULL && mbo->size == HK_CMD_SPAN_SIZE);
+      assert(ubo && ubo->span != NULL && ubo->size == HK_CMD_SPAN_SIZE);
+      assert((mbo->bo->flags & (AGX_BO_WRITEBACK | AGX_BO_LOW_VA)) == 0);
+      assert((ubo->bo->flags & AGX_BO_WRITEBACK) == 0);
+      assert((ubo->bo->flags & AGX_BO_LOW_VA) != 0);
+      assert(!cmds[i].uploader.main.cpu_cached);
+      assert(!cmds[i].uploader.usc.cpu_cached);
+
+      reset_flushes();
+      assert(!hk_cmd_buffer_publish_cached_uploads(&cmds[i]));
+      assert(flush_count == 0 && fence_count == 0);
+   }
+
+   /* 16 MAIN + 16 USC spans pack into 2 slabs per class (128 KiB + 256 KiB):
+    * 4 BOs / 768 KiB total instead of 32 whole 128 KiB BOs (4 MiB). */
+   assert(bo_create_count == 4);
+   assert(bo_create_bytes == 2 * (HK_CMD_BO_SIZE + 2 * HK_CMD_BO_SIZE));
+
+   /* First 8 spans share slab #1 with distinct 16 KiB-aligned GPU addresses. */
+   struct agx_bo *first_main_slab = cmds[0].uploader.main.current_bo->bo;
+   struct agx_bo *first_usc_slab = cmds[0].uploader.usc.current_bo->bo;
+   for (unsigned i = 1; i < 8; ++i) {
+      assert(cmds[i].uploader.main.current_bo->bo == first_main_slab);
+      assert(cmds[i].uploader.usc.current_bo->bo == first_usc_slab);
+      assert((cmds[i].uploader.main.current_bo->addr & (HK_CMD_SPAN_SIZE - 1)) == 0);
+      assert(cmds[i].uploader.main.current_bo->addr !=
+             cmds[i - 1].uploader.main.current_bo->addr);
+   }
+
+   /* Overflowing a 16 KiB span rolls over to a full 128 KiB WC BO. */
+   struct agx_ptr overflow = hk_pool_alloc(&cmds[0], 20000, 16);
+   assert(overflow.cpu && overflow.gpu);
+   struct hk_cmd_bo *ov_bo = cmds[0].uploader.main.current_bo;
+   assert(ov_bo && ov_bo->span == NULL && ov_bo->size == HK_CMD_BO_SIZE);
+   assert((ov_bo->bo->flags & AGX_BO_WRITEBACK) == 0);
+
+   /* Return all recordings to pool and verify zero-alloc span reuse. */
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[i].uploader.main.bos);
+      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[i].uploader.usc.bos);
+   }
+   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f.pool.num_free_spans[HK_CMD_BO_USC][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f.pool.num_free_bos[HK_CMD_BO_MAIN] == 1);
+
+   /* First allocation > 16 KiB on an empty uploader takes a full 128 KiB BO. */
+   struct agx_ptr big = hk_pool_alloc(&f.cmd, 20000, 16);
+   assert(big.cpu && f.cmd.uploader.main.current_bo->span == NULL);
+   assert(f.cmd.uploader.main.current_bo->size == HK_CMD_BO_SIZE);
+
+   /* Recycled spans satisfy new small recordings with zero new BOs. */
+   const unsigned creates_before_reuse = bo_create_count;
+   memset(&cmds[0].uploader, 0, sizeof(cmds[0].uploader));
+   list_inithead(&cmds[0].uploader.main.bos);
+   list_inithead(&cmds[0].uploader.usc.bos);
+   list_inithead(&cmds[0].uploader.root.bos);
+   assert(hk_pool_alloc(&cmds[0], 256, 16).cpu);
+   assert(hk_pool_usc_alloc(&cmds[0], 256, 16).cpu);
+   assert(bo_create_count == creates_before_reuse);
+   assert(cmds[0].uploader.main.current_bo->span != NULL);
+   assert(cmds[0].uploader.usc.current_bo->span != NULL);
+   hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[0].uploader.main.bos);
+   hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[0].uploader.usc.bos);
+
+   /* HK_CMD_BO_ROOT always requires AGX_BO_WRITEBACK and must not sub-allocate
+    * from an uncached HK_CMD_SLAB_MAIN slab. */
+   bool root_cached = false;
+   struct agx_ptr pr = hk_pool_alloc_from_cached(
+      &f.cmd, &f.cmd.uploader.root, 256, 16, HK_CMD_BO_ROOT, &root_cached);
+   assert(pr.cpu && pr.gpu && root_cached);
+   struct hk_cmd_bo *rbo = f.cmd.uploader.root.current_bo;
+   assert(rbo && rbo->span == NULL && rbo->size == HK_CMD_BO_SIZE);
+   assert((rbo->bo->flags & AGX_BO_WRITEBACK) != 0);
+
+   fixture_fini(&f);
+   assert(bo_live_count == live_before);
+}
+
+static void
+test_agx2_wc_cmd_spans(void)
+{
+   test_agx2_wc_cmd_spans_for_chip(AGX_CHIP_G13G);
+   test_agx2_wc_cmd_spans_for_chip(AGX_CHIP_G14G);
+   printf("PASS test_agx2_wc_cmd_spans\n");
+}
+
+/* 9. AGX2 control-stream roots allocate from uploader.streams (64 KiB WC
+ *    stream spans) at 16 KiB each, packing up to four streams per recording
+ *    with zero 128 KiB whole BOs, and link cleanly when a pass outgrows its
+ *    16 KiB root. */
+static void
+test_agx2_stream_spans_for_chip(enum agx_chip chip)
+{
+   struct fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = chip;
+   f.dev.dev.chip = chip;
+
+   assert(hk_cs_root_size(chip, false) == HK_AGX2_CS_ROOT_SIZE);
+   assert(hk_cs_root_size(chip, true) == HK_AGX2_CS_ROOT_SIZE);
+   assert(hk_cs_space_fits(HK_AGX2_CS_ROOT_SIZE, HK_GFX_DRAW_RESERVATION,
+                           AGX_VDM_STREAM_LINK_LENGTH));
+   assert(hk_cs_space_fits(HK_AGX2_CS_ROOT_SIZE, 0x2000,
+                           AGX_CDM_STREAM_LINK_LENGTH));
+
+   const unsigned live_before = bo_live_count;
+   bo_create_count = 0;
+   bo_create_bytes = 0;
+
+   struct hk_cmd_buffer cmds[16];
+   memset(cmds, 0, sizeof(cmds));
+   struct hk_cs *first_vdm = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      cmds[i].vk.base.device = &f.dev.vk;
+      cmds[i].vk.pool = &f.pool.vk;
+      list_inithead(&cmds[i].uploader.main.bos);
+      list_inithead(&cmds[i].uploader.usc.bos);
+      list_inithead(&cmds[i].uploader.root.bos);
+      list_inithead(&cmds[i].vdm_allocations);
+      list_inithead(&cmds[i].control_streams);
+
+      /* Typical small recording: MAIN + USC upload + up to 4 CS roots. */
+      assert(hk_pool_alloc(&cmds[i], 512, 16).cpu);
+      assert(hk_pool_usc_alloc(&cmds[i], 512, 16).cpu);
+
+      struct hk_cmd_bo *mbo = cmds[i].uploader.main.current_bo;
+      struct hk_cmd_bo *ubo = cmds[i].uploader.usc.current_bo;
+      assert(mbo && mbo->span != NULL && mbo->size == HK_CMD_SPAN_SIZE);
+      assert(ubo && ubo->span != NULL && ubo->size == HK_CMD_SPAN_SIZE);
+
+      struct hk_cmd_bo *sbo = NULL;
+      for (unsigned s = 0; s < 4; ++s) {
+         struct hk_cs *cs = hk_cs_create(&cmds[i], (s & 1) != 0);
+         assert(cs != NULL);
+         assert(cs->root_size == HK_AGX2_CS_ROOT_SIZE);
+         assert((cs->addr & 1023) == 0);
+         list_addtail(&cs->node, &cmds[i].control_streams);
+         if (i == 0 && s == 0)
+            first_vdm = cs;
+
+         if (s == 0) {
+            sbo = cmds[i].uploader.streams.current_bo;
+            assert(sbo && sbo != mbo && sbo->span != NULL);
+            assert(sbo->size == HK_CMD_STREAM_SPAN_SIZE);
+            assert(sbo->stream_only && !sbo->stream_linked);
+            assert((sbo->bo->flags & AGX_BO_WRITEBACK) == 0);
+         } else {
+            /* All four 16 KiB roots share the single 64 KiB stream span. */
+            assert(cmds[i].uploader.streams.current_bo == sbo);
+         }
+      }
+      assert(cmds[i].uploader.streams.offset == HK_CMD_STREAM_SPAN_SIZE);
+      /* MAIN span was never evicted or overflowed by CS roots. */
+      assert(cmds[i].uploader.main.current_bo == mbo);
+      assert(cmds[i].uploader.main.offset == 512);
+   }
+
+   /* Zero whole 128 KiB BOs were allocated for any of the 16 recordings:
+    * every MAIN BO on every cmd is a slab span (1 SMALL + 1 STREAM = 2). */
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      unsigned n_small = 0, n_stream = 0;
+      list_for_each_entry(struct hk_cmd_bo, bo, &cmds[i].uploader.main.bos,
+                          link) {
+         assert(bo->span != NULL);
+         if (bo->size == HK_CMD_SPAN_SIZE)
+            n_small++;
+         else if (bo->size == HK_CMD_STREAM_SPAN_SIZE)
+            n_stream++;
+         else
+            assert(!"unexpected BO size");
+      }
+      assert(n_small == 1 && n_stream == 1);
+   }
+
+   /* Outgrowing a 16 KiB AGX2 root links cleanly to a 64 KiB continuation. */
+   assert(first_vdm && !first_vdm->stream_linked);
+   first_vdm->current =
+      (uint8_t *)first_vdm->end - HK_GFX_DRAW_RESERVATION - HK_CS_SPACE_PADDING;
+   hk_ensure_cs_has_space(&cmds[0], first_vdm, HK_GFX_DRAW_RESERVATION);
+   assert(!vk_command_buffer_has_error(&cmds[0].vk));
+   assert(first_vdm->stream_linked);
+   assert((size_t)((uint8_t *)first_vdm->end - (uint8_t *)first_vdm->current) ==
+          65536u);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i) {
+      list_for_each_entry_safe(struct hk_cs, cs, &cmds[i].control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_MAIN, &cmds[i].uploader.main.bos);
+      hk_cmd_pool_free_bo_list(&f.pool, HK_CMD_BO_USC, &cmds[i].uploader.usc.bos);
+   }
+   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+   assert(f.pool.num_free_spans[HK_CMD_BO_MAIN][HK_CMD_SPAN_BUCKET_STREAM] == 16);
+   assert(f.pool.num_free_spans[HK_CMD_BO_USC][HK_CMD_SPAN_BUCKET_SMALL] == 16);
+
+   fixture_fini(&f);
+   assert(bo_live_count == live_before);
+}
+
+static void
+test_agx2_stream_spans(void)
+{
+   test_agx2_stream_spans_for_chip(AGX_CHIP_G13G);
+   test_agx2_stream_spans_for_chip(AGX_CHIP_G14G);
+   printf("PASS test_agx2_stream_spans\n");
+}
+
 int
 main(void)
 {
@@ -521,5 +983,10 @@ main(void)
    test_retired_vdm_span_bounds();
    test_per_bo_stream_linked_isolation();
    test_root_bo_inline_vs_deferred_bounds();
+   test_root_bo_small_hole_deferred_bounds();
+   test_stack_vdm_jump_marks_patch_bo_linked();
+   test_g18g_cached_cmd_memory_and_uploaders();
+   test_agx2_wc_cmd_spans();
+   test_agx2_stream_spans();
    return 0;
 }

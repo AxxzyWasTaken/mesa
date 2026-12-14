@@ -11,7 +11,9 @@
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/lib/agx3_compute_program_core.h"
 #include "asahi/lib/agx_ioto_program_core.h"
+#include "util/bitscan.h"
 #include "util/format/u_format.h"
+#include "util/macros.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -55,6 +57,7 @@ struct hk_agx3_g17p_graphics_program_desc {
    const struct agx3_cprog_inputs *cprog_inputs;
    /* agx3_g17p_graphics_program_desc::usc_clusters */
    unsigned usc_clusters;
+   uint32_t threadgroup_memory_size_B;
 };
 
 #define HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 12288u
@@ -93,6 +96,9 @@ bool hk_agx3_g17g_graphics_program_bound(
    size_t range_count, size_t *size);
 bool hk_agx3_g17g_basic_graphics_program_generate(
    enum agx_chip chip, const struct hk_agx3_g17p_graphics_program_desc *desc,
+   struct hk_agx3_g17p_graphics_program *program);
+bool hk_agx3_g18g_graphics_program_generate_tps(
+   const struct hk_agx3_g17p_graphics_program_desc *desc,
    struct hk_agx3_g17p_graphics_program *program);
 
 bool hk_agx3_g17p_graphics_program_template_generate(
@@ -156,35 +162,43 @@ hk_agx3_g17p_graphics_needs_root(bool shader_uses_root,
    return shader_uses_root || prolog_uses_root || set_count != 0;
 }
 
-/* The descriptor-set pointers a shader reads after its root descriptor: a
- * shader's set_count is its pipeline layout's, so a vertex shader of a
- * pipeline whose fragment shader alone uses a set still names that set. When
- * the compiler recorded every uniform half the shader reads (halfs, valid) and
- * none of the set pointers' halves -- four per set, after the four-half root
- * pointer at root_uniform -- is among them, the shader needs none (0);
- * otherwise it needs all of them (set_count). */
+/* Trim only trailing unused elements. A read of any half keeps the whole
+ * element, and all offsets stay relative to the original table. Unknown or
+ * incomplete usage records keep the entire range. */
+static inline unsigned
+hk_agx3_live_uniform_prefix(const uint64_t *halfs, unsigned words, bool valid,
+                            uint64_t first, unsigned count, unsigned stride)
+{
+   const uint64_t limit = (uint64_t)words * 64u;
+   const uint64_t size = (uint64_t)count * stride;
+   if (!valid || !halfs || !stride || first > limit || size > limit - first)
+      return count;
+
+   for (uint64_t end = first + size; end > first;) {
+      const uint64_t word = (end - 1) / 64;
+      const uint64_t base = word * 64;
+      const uint64_t bits = halfs[word] & BITFIELD64_MASK(end - base);
+      if (bits) {
+         const uint64_t last = base + util_last_bit64(bits) - 1;
+         return last < first ? 0 : (last - first) / stride + 1;
+      }
+      end = base;
+   }
+   return 0;
+}
+
 static inline uint8_t
 hk_agx3_g17p_graphics_live_set_count(const uint64_t *halfs, unsigned words,
                                      bool valid, unsigned root_uniform,
                                      uint8_t set_count)
 {
-   if (!valid || !set_count || !halfs)
-      return set_count;
-   const uint64_t total_bits = (uint64_t)words * 64u;
-   const uint64_t first = (uint64_t)root_uniform + 4u;
-   const uint64_t end = first + 4u * (uint64_t)set_count;
-   if (end > total_bits)
-      return set_count;
-   for (uint64_t h = first; h < end; ++h) {
-      if (halfs[h / 64u] & (UINT64_C(1) << (h % 64u)))
-         return set_count;
-   }
-   return 0;
+   /* Four halves per set pointer after the four-half root pointer. */
+   return hk_agx3_live_uniform_prefix(halfs, words, valid,
+                                      (uint64_t)root_uniform + 4, set_count, 4);
 }
 
-/* Load one root descriptor followed by every descriptor-set pointer named by
- * the shader's pipeline layout. Refused unless the root_size_B bytes uploaded
- * at root_va hold all of them. */
+/* Load the root pointer and the requested prefix of descriptor-set pointers.
+ * Refuse unless the root_size_B bytes uploaded at root_va hold all of them. */
 bool hk_agx3_g17p_root_range(uint16_t start_halfs, uint8_t set_count,
                              uint64_t root_va, uint32_t root_size_B,
                              struct agx3_ioto_uniform_range *range);

@@ -113,6 +113,12 @@ agx_virtio_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->prime_fd = -1;
    bo->va = va;
    bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, handle);
+
+   if (agx_va_needs_zero_guard(dev, bo->va) &&
+       agx_va_bind_zero_guard(dev, bo->va, false)) {
+      agx_bo_free(dev, bo);
+      return NULL;
+   }
    return bo;
 }
 
@@ -198,8 +204,7 @@ agx_virtio_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 {
    bo->_map_size = bo->size;
    bo->_map = vdrm_bo_map(dev->vdrm, bo->handle, bo->size, fixed_addr);
-   if (bo->_map == MAP_FAILED) {
-      bo->_map = NULL;
+   if (!bo->_map) {
       bo->_map_size = 0;
       fprintf(stderr, "mmap failed: result=%p size=0x%llx fd=%i\n", bo->_map,
               (long long)bo->size, dev->fd);

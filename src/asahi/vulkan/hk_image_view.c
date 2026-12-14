@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_image_view.h"
+#include "hk_nir_lower_image_view_min_lod.h"
 #include <math.h>
 #include "util/u_debug.h"
 #include "util/half_float.h"
@@ -255,7 +256,7 @@ hk_image_view_can_raw32_bg(const struct hk_device *dev,
    const struct ail_layout *layout = &image->planes[image_plane].layout;
    const struct hk_3d denom = view_denominator(view);
 
-   return agx_chip_native_or_m5(dev->dev.chip) && !layout->compressed &&
+   return agx_chip_agx3_path(dev->dev.chip) && !layout->compressed &&
           view->vk.image->samples == 1 &&
           format_for_plane(view, view_plane) == PIPE_FORMAT_R11G11B10_FLOAT &&
           denom.x == 1 && denom.y == 1;
@@ -286,7 +287,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       p_format = packed_ycbcr == 8 ? PIPE_FORMAT_R8G8B8A8_UNORM :
                                     PIPE_FORMAT_R16G16B16A16_UNORM;
    const bool padded_rgb =
-      agx_chip_native_or_m5(dev->dev.chip) &&
+      agx_chip_agx3_path(dev->dev.chip) &&
                           hk_padded_image_format(p_format) != p_format;
    if (padded_rgb)
       p_format = hk_padded_image_format(p_format);
@@ -532,12 +533,13 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
    if (!hk_pack_native_texture(agx_chip_descriptor_generation(dev->dev.chip), out, &cfg))
       return false;
 
-   /* Only sampled and storage descriptors answer an application's size
-    * query. Input attachments are fetched as arrays, and the attachment,
+   /* Sampled, storage, and input-attachment descriptors answer size queries
+    * (including level-zero 2D-as-array robust bounds checks). The attachment,
     * eMRT and background descriptors are read by driver code that does not
     * take the level-zero lowering (AGX_NIR_TEXTURE_LEVEL_ZERO_EXTENT). */
    if (agx_chip_texture_descriptor_spare_word(dev->dev.chip) &&
-       (sampled_like || usage == HK_DESC_USAGE_STORAGE)) {
+       (sampled_like || usage == HK_DESC_USAGE_STORAGE ||
+        usage == HK_DESC_USAGE_INPUT)) {
       hk_native_texture_set_level_zero_extent(
          out, u_minify(cfg.width, cfg.first_level),
          u_minify(cfg.height, cfg.first_level));
@@ -570,7 +572,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    unsigned layer = view->vk.base_array_layer;
 
    enum pipe_format p_format = format_for_plane(view, view_plane);
-   if (agx_chip_native_or_m5(dev->dev.chip)) {
+   if (agx_chip_agx3_path(dev->dev.chip)) {
       p_format = hk_padded_image_format(p_format);
       enum pipe_format integer = hk_scaled_texture_format(p_format);
       if (integer != PIPE_FORMAT_NONE)
@@ -636,9 +638,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          layout->tiling != AIL_TILING_LINEAR &&
          cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY;
 
-      /* The packer admits no compressed 3D PBE. A one-layer storage view of a
-       * compressed image instead gets the image's 2D PBE, and its store
-       * record makes layered stores store to it in 2D (hk_native_descriptor.h).
+      /* A one-layer array storage view of a compressed image gets the image's
+       * 2D PBE (with HK_M5_STORE_2D so layered stores store in 2D), which works
+       * across mip chains as well. Multi-layer single-level compressed views
+       * take the Gen10 compressed 3D PBE below (agx_pbe_agx3_core.c).
        */
       const bool store_2d =
          layers_as_3d && store_window_out &&
@@ -809,11 +812,12 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             cfg.stride = (layout->stride_el[0] / 16) * 16 - 4;
             assert(cfg.levels == 1);
          } else {
-            /* The 2D EOT view starts at this layer's surface and metadata.
-             * The array stride is not part of a compressed 2D PBE. */
+            /* A 2D view (EOT or single-face storage) starts at this layer's
+             * surface and metadata; the array stride is not part of a
+             * compressed Gen10 2D PBE. */
             cfg.page_aligned_layers = layout->page_aligned_layers &&
                !(agx_chip_g17_m5(dev->dev.chip) && layout->compressed &&
-                 layers == 1 && usage == HK_DESC_USAGE_BG_EOT);
+                 cfg.dimension == AGX_TEXTURE_DIMENSION_2D);
          }
 
          if (image->vk.samples > 1)
@@ -877,6 +881,22 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             if (store_window_out)
                memset(store_window_out, 0, HK_M5_STORE_WINDOW_SIZE);
             return false;
+         }
+         /* Gen9 and Gen10 multisampled storage views write through a linear
+          * buffer PBE whose width is AGX_TEXTURE_BUFFER_WIDTH rather than the
+          * source image's width. Store the aligned pixel width at
+          * HK_M5_STORE_WINDOW_OFFSET (matching
+          * AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET) and the per-layer sample stride
+          * right after it for formatless layered stores. Multisampled images
+          * do not use M5 store windows, so these words never alias. */
+         if ((generation == 9 ||
+              (generation == 10 &&
+               agx_chip_has_storage_image_multisample(dev->dev.chip))) &&
+             msaa && !eot && store_window_out) {
+            const unsigned blocksize_B = util_format_get_blocksize(p_format);
+            store_window_out[0] = align(u_minify(layout->width_px, level),
+                                        layout->tilesize_el[level].width_el);
+            store_window_out[1] = layout->layer_stride_B / blocksize_B;
          }
       }
    }
@@ -965,6 +985,61 @@ hk_image_view_heap_remove(struct hk_device *dev,
       hk_descriptor_table_remove(dev, &dev->sampled_images, index);
 }
 
+uint32_t
+hk_image_view_min_lod_class_mask(VkImageViewType view_type, VkFormat format,
+                                 VkImageAspectFlags aspects, uint32_t samples)
+{
+   enum hk_min_lod_dim dim;
+   if (samples > 1) {
+      dim = HK_MIN_LOD_DIM_MS;
+   } else {
+      switch (view_type) {
+      case VK_IMAGE_VIEW_TYPE_1D:
+         dim = HK_MIN_LOD_DIM_1D;
+         break;
+      case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+         dim = HK_MIN_LOD_DIM_1D_ARRAY;
+         break;
+      case VK_IMAGE_VIEW_TYPE_2D:
+         dim = HK_MIN_LOD_DIM_2D;
+         break;
+      case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+         dim = HK_MIN_LOD_DIM_2D_ARRAY;
+         break;
+      case VK_IMAGE_VIEW_TYPE_3D:
+         dim = HK_MIN_LOD_DIM_3D;
+         break;
+      case VK_IMAGE_VIEW_TYPE_CUBE:
+         dim = HK_MIN_LOD_DIM_CUBE;
+         break;
+      case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+         dim = HK_MIN_LOD_DIM_CUBE_ARRAY;
+         break;
+      default:
+         return HK_MIN_LOD_ALL_MASK;
+      }
+   }
+
+   uint32_t mask = 0;
+   if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      /* A depth view can be sampled either as a shadow sampler (is_shadow) or
+       * as a regular float sampler (OpImageSample* / OpImageFetch). */
+      mask |= HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_FLOAT) |
+              HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_SHADOW);
+   }
+   if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+      mask |= HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_INT);
+   }
+   if (aspects & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+      if (vk_format_is_int(format))
+         mask |= HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_INT);
+      else
+         mask |= HK_MIN_LOD_CLASS_BIT(dim, HK_MIN_LOD_TYPE_FLOAT);
+   }
+
+   return mask ? mask : HK_MIN_LOD_ALL_MASK;
+}
+
 static VkResult
 hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                    const VkImageViewCreateInfo *pCreateInfo)
@@ -998,9 +1073,15 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       min_lod >= (float)UINT16_MAX ? UINT16_MAX : (uint16_t)min_lod;
    if (unlikely(min_lod > 0.0f)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
-      if (!p_atomic_read(&pdev->min_lod_emulation) &&
-          p_atomic_cmpxchg(&pdev->min_lod_emulation, 0, 1) == 0)
-         hk_min_lod_emulation_remember(pdev);
+      const uint32_t bits = hk_image_view_min_lod_class_mask(
+         view->vk.view_type, view->vk.format, view->vk.aspects,
+         image->vk.samples);
+      if ((hk_physical_device_min_lod_mask(pdev) & bits) != bits) {
+         const uint32_t prev = __atomic_fetch_or(
+            &pdev->min_lod_emulation_mask, bits, __ATOMIC_RELEASE);
+         if ((prev & bits) != bits)
+            hk_min_lod_emulation_remember(pdev);
+      }
    }
 
    {
@@ -1011,6 +1092,17 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
          : util_format_is_pure_sint(integer) ? 1 : 2;
       view->g17p_uscaled_normalized =
          hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE;
+      view->is_rgba4 =
+         ail_pixel_format[logical].channels == AGX_CHANNELS_R4G4B4A4;
+      if (unlikely(view->is_rgba4) && agx_chip_native_agx3(dev->dev.chip)) {
+         struct hk_physical_device *pdev = hk_device_physical(dev);
+         p_atomic_xchg(&pdev->has_rgba4_image, 1);
+         if (p_atomic_read(&pdev->has_rgba4_border_sampler) &&
+             !HK_PERF(dev, NOBORDER) &&
+             !p_atomic_read(&pdev->border_emulation) &&
+             p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
+            hk_border_emulation_remember(pdev);
+      }
    }
    view->border_swizzle_word = hk_compute_border_swizzle_word(&view->vk.swizzle);
 
@@ -1164,7 +1256,7 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                view->planes[p].emrt_pbe_valid = pack_pbe(
                   dev, view, p, HK_DESC_USAGE_EMRT, &view->planes[p].emrt_pbe,
                   &view->planes[p].emrt_atomic_sw, NULL);
-               if (agx_chip_native_or_m5(dev->dev.chip) &&
+               if (agx_chip_agx3_path(dev->dev.chip) &&
                    (view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
                    view->planes[p].emrt_pbe_valid) {
                   const struct ail_layout *layout =

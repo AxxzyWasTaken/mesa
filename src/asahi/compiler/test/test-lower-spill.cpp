@@ -127,6 +127,54 @@ TEST_F(LowerSpill, ScalarFill64)
                           i32, BITFIELD_MASK(2)));
 }
 
+/* A 64-bit component is two 32-bit words, so a 64-bit vec3 or vec4 is split
+ * into vec2 chunks to keep each mask within the 4-word limit.
+ */
+TEST_F(LowerSpill, Vec4Spill64)
+{
+   CASE(
+      {
+         agx_index mvec4 = agx_memory_register(16, AGX_SIZE_64);
+         agx_index vec4 = agx_register(8, AGX_SIZE_64);
+         vec4.channels_m1 = 4 - 1;
+         mvec4.channels_m1 = 4 - 1;
+
+         agx_mov_to(b, mvec4, vec4);
+      },
+      {
+         agx_index lo = agx_register(8, AGX_SIZE_64);
+         agx_index hi = agx_register(8 + (2 * 4), AGX_SIZE_64);
+         lo.channels_m1 = 2 - 1;
+         hi.channels_m1 = 2 - 1;
+
+         agx_stack_store(b, lo, agx_immediate(32), i32, BITFIELD_MASK(4));
+         agx_stack_store(b, hi, agx_immediate(32 + 2 * 8), i32,
+                         BITFIELD_MASK(4));
+      });
+}
+
+TEST_F(LowerSpill, Vec3Fill64)
+{
+   CASE(
+      {
+         agx_index mvec3 = agx_memory_register(16, AGX_SIZE_64);
+         agx_index vec3 = agx_register(8, AGX_SIZE_64);
+         vec3.channels_m1 = 3 - 1;
+         mvec3.channels_m1 = 3 - 1;
+
+         agx_mov_to(b, vec3, mvec3);
+      },
+      {
+         agx_index lo = agx_register(8, AGX_SIZE_64);
+         agx_index hi = agx_register(8 + (2 * 4), AGX_SIZE_64);
+         lo.channels_m1 = 2 - 1;
+
+         agx_stack_load_to(b, lo, agx_immediate(32), i32, BITFIELD_MASK(4));
+         agx_stack_load_to(b, hi, agx_immediate(32 + 2 * 8), i32,
+                           BITFIELD_MASK(2));
+      });
+}
+
 TEST_F(LowerSpill, Vec6Spill)
 {
    CASE(
@@ -540,7 +588,7 @@ TEST(SpillSlots, FullCompileAtomicReturnRespectsTargetCeiling)
 TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
 {
    /* AGX3B returned atomic reserves 16 bytes above align(scratch_size_B, 4).
-    * With spill_base_B = 4080 and max_scratch_B = 4096, zero spill slots
+    * With 4080 bytes of scratch and max_scratch_B = 4096, zero spill slots
     * remain so any spill must fail closed with ra_mem_exhausted. */
    {
       void *mem = ralloc_context(NULL);
@@ -556,7 +604,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->nir = rzalloc(mem, nir_shader);
       b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
-      b->shader->spill_base_B = AGX3_G17P_MAX_SPILL_B - 16u;
+      b->shader->scratch_size_B = AGX3_G17P_MAX_SPILL_B - 16u;
 
       agx_index addr = agx_mov(b, agx_uniform(0, AGX_SIZE_64));
       agx_index val = agx_mov(b, agx_uniform(4, AGX_SIZE_32));
@@ -572,7 +620,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
    }
 
    /* G18G aligns its published TPS frame to 16 bytes: under a 4088-byte limit,
-    * max aligned frame is 4080, so spill_base_B = 4080 leaves 0 spill slots. */
+    * max aligned frame is 4080, so 4080 bytes of scratch leave 0 spill slots. */
    {
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
@@ -588,7 +636,7 @@ TEST(SpillSlots, RaMemBoundReservesAtomicReturnAndG18GAlignment)
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->nir = rzalloc(mem, nir_shader);
       b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
-      b->shader->spill_base_B = 4080u;
+      b->shader->scratch_size_B = 4080u;
 
       build_live_rcp_chain(b, 200);
 
@@ -764,10 +812,48 @@ TEST_F(Agx3SpillConstantPhi, Agx3bFoldsAndAgx2OrPreambleUnchanged)
    EXPECT_EQ(definition(out)->imm, 1u);
 }
 
+TEST_F(Agx3SpillConstantPhi, SameUniformAndGetSrCopiesJoin)
+{
+   /* Identical immutable uniform copies and GET_SR copies fold like literals,
+    * while distinct uniforms/SRs or shaders with uniform stores remain PHIs. */
+   agx_index u0 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index u1 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index u_other = agx_mov(b, agx_uniform(10, AGX_SIZE_32));
+   agx_index sr0 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index sr1 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index sr_other = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_Y);
+   join();
+   agx_index out_u = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_u_diff = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_sr = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index out_sr_diff = agx_temp(b->shader, AGX_SIZE_32);
+   phi(u0, u1, out_u);
+   phi(u0, u_other, out_u_diff);
+   phi(sr0, sr1, out_sr);
+   phi(sr0, sr_other, out_sr_diff);
+
+   /* When uniforms_written is set, uniform PHIs must not fold (only GET_SR). */
+   b->shader->uniforms_written = true;
+   ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
+   EXPECT_EQ(definition(out_u)->op, AGX_OPCODE_PHI);
+   EXPECT_EQ(definition(out_u_diff)->op, AGX_OPCODE_PHI);
+   ASSERT_EQ(definition(out_sr)->op, AGX_OPCODE_GET_SR);
+   EXPECT_EQ(definition(out_sr)->sr, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   EXPECT_EQ(definition(out_sr_diff)->op, AGX_OPCODE_PHI);
+
+   /* Without uniform writes, identical uniform copies fold cleanly. */
+   b->shader->uniforms_written = false;
+   ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
+   ASSERT_EQ(definition(out_u)->op, AGX_OPCODE_MOV);
+   EXPECT_EQ(definition(out_u)->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(definition(out_u)->src[0].value, 8u);
+   EXPECT_EQ(definition(out_u_diff)->op, AGX_OPCODE_PHI);
+}
+
 TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
 {
    /* AGX2 stack_load/stack_store immediate byte offsets are 16-bit (< 64 KiB).
-    * When NIR scratch (spill_base_B) already consumes >= 64 KiB, RA_MEM must
+    * When NIR scratch (scratch_size_B) already consumes >= 64 KiB, RA_MEM must
     * fail closed instead of emitting an out-of-range stack immediate. */
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
@@ -782,7 +868,7 @@ TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
    b->shader->stage = MESA_SHADER_VERTEX;
    b->shader->nir = rzalloc(mem, nir_shader);
    b->shader->nir->info.stage = MESA_SHADER_VERTEX;
-   b->shader->spill_base_B = 0x10000u;
+   b->shader->scratch_size_B = 0x10000u;
 
    build_live_rcp_chain(b, 200);
 
@@ -790,4 +876,174 @@ TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
    EXPECT_TRUE(b->shader->ra_failed);
    EXPECT_TRUE(b->shader->ra_mem_exhausted);
    ralloc_free(mem);
+}
+
+TEST_F(LowerSpill, Agx3bScheduleStaticFillsComputeFragmentVertex)
+{
+   /* Verify agx3_schedule_static_fills hoists independent static STACK_LOADs
+    * above scalar FP ALU while respecting memory, register-overlap, and
+    * tex-coord-stage boundaries, and packs cleanly on AGX3B for CS/FS/VS. */
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      void *lmem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.has_scratch = true;
+
+      agx_builder *b = agx_test_builder(lmem);
+      agx_context *ctx = b->shader;
+      ctx->key = &key;
+      ctx->stage = stage;
+      ctx->scratch_size_B = 16;
+      ctx->max_reg = 15;
+
+      agx_index x = agx_register(6, AGX_SIZE_32);
+      agx_index y = agx_register(8, AGX_SIZE_32);
+      agx_index z = agx_register(10, AGX_SIZE_32);
+      agx_index wx_r = agx_register(0, AGX_SIZE_32);
+
+      auto *store = agx_stack_store(b, y, agx_immediate(4), i32, scalar);
+      auto *add = agx_fadd_to(b, y, y, wx_r);
+      auto *mul = agx_fmul_to(b, z, y, wx_r);
+      auto *load = agx_stack_load_to(b, x, agx_immediate(4), i32, scalar);
+      auto *use = agx_ffma_to(b, y, x, wx_r, y);
+
+      /* A tex-coord-staged ALU must act as a barrier for static fill motion. */
+      auto *tc = agx_fadd_to(b, z, z, wx_r);
+      tc->agx3_tex_coord_stage = true;
+      auto *load_after_tc =
+         agx_stack_load_to(b, x, agx_immediate(8), i32, scalar);
+      agx_fadd_to(b, y, x, y);
+      agx_stop(b);
+
+      agx3_schedule_static_fills(ctx);
+
+      /* First static fill hoists above add+mul right after store. */
+      EXPECT_EQ(store->link.next, &load->link);
+      EXPECT_EQ(load->link.next, &add->link);
+      EXPECT_EQ(add->link.next, &mul->link);
+      EXPECT_EQ(mul->link.next, &use->link);
+      /* Second static fill must NOT cross the tex-coord-staged ALU. */
+      EXPECT_EQ(tc->link.next, &load_after_tc->link);
+
+      /* Verify AGX3B register-cache hints and native binary packing succeed. */
+      tc->agx3_tex_coord_stage = false;
+      agx_opt_register_cache(ctx);
+      util_dynarray binary;
+      util_dynarray_init(&binary, lmem);
+      EXPECT_TRUE(agx3_pack_binary(ctx, &binary));
+      EXPECT_GT(binary.size, 0u);
+
+      ralloc_free(lmem);
+   }
+}
+
+TEST_F(LowerSpill, Agx3bScheduleStaticFillsWideScalarAluWindow)
+{
+   void *lmem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+
+   agx_builder *b = agx_test_builder(lmem);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_COMPUTE;
+   ctx->scratch_size_B = 16;
+   ctx->max_reg = 15;
+
+   agx_index x = agx_register(6, AGX_SIZE_32);
+   agx_index y = agx_register(8, AGX_SIZE_32);
+   agx_index z = agx_register(10, AGX_SIZE_32);
+   agx_index w = agx_register(12, AGX_SIZE_32);
+
+   auto *store = agx_stack_store(b, y, agx_immediate(4), i32, scalar);
+   /* 17th instruction before load: stays above the 16-op hoist window. */
+   auto *op0 = agx_fadd_to(b, y, y, w);
+   /* 16 pure side-effect-free scalar ALU instructions. */
+   auto *op1 = agx_mov_imm_to(b, z, 7);
+   agx_mov_to(b, y, z);
+   agx_iadd_to(b, y, y, w, 0);
+   agx_imad_to(b, z, y, w, z, 0);
+   agx_bitop_to(b, y, y, z, 0x6);
+   agx_bfi_to(b, z, agx_immediate(0), y, z, 0x10);
+   agx_bfeil_to(b, y, y, z, agx_immediate(0), 0x8);
+   agx_extr_to(b, z, y, z, agx_immediate(4), 0x0);
+   agx_asr_to(b, y, z, agx_immediate(2));
+   agx_icmpsel_to(b, z, y, w, y, z, AGX_ICOND_UEQ);
+   agx_fcmpsel_to(b, y, y, w, y, z, AGX_FCOND_LT);
+   agx_convert_to(b, z, agx_immediate(AGX_CONVERT_F_TO_S32), y, AGX_ROUND_RTZ);
+   agx_fadd_to(b, y, y, w);
+   agx_fmul_to(b, z, y, w);
+   agx_ffma_to(b, y, y, z, w);
+   agx_iadd_to(b, z, z, y, 0);
+
+   auto *load = agx_stack_load_to(b, x, agx_immediate(4), i32, scalar);
+   agx_fadd_to(b, y, x, z);
+   agx_stop(b);
+
+   agx3_schedule_static_fills(ctx);
+
+   /* Hoists across all 16 pure scalar ALU ops, stopping after op0. */
+   EXPECT_EQ(store->link.next, &op0->link);
+   EXPECT_EQ(op0->link.next, &load->link);
+   EXPECT_EQ(load->link.next, &op1->link);
+
+   ralloc_free(lmem);
+}
+
+TEST_F(LowerSpill, Agx3bScheduleStaticFillsRefusesHazardsAndSideEffects)
+{
+   void *lmem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+
+   agx_builder *b = agx_test_builder(lmem);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_FRAGMENT;
+   ctx->scratch_size_B = 32;
+   ctx->max_reg = 15;
+
+   agx_index r6_32 = agx_register(6, AGX_SIZE_32);
+   agx_index r6h_16 = agx_register(7, AGX_SIZE_16);
+   agx_index r8_32 = agx_register(8, AGX_SIZE_32);
+   agx_index r10_32 = agx_register(10, AGX_SIZE_32);
+   agx_index r0l = agx_register(0, AGX_SIZE_16);
+
+   /* 1. Partial half-register write hazard (r6h overlaps 32-bit r6). */
+   auto *w_haz = agx_iadd_to(b, r6h_16, r6h_16, agx_immediate(1), 0);
+   auto *l1 = agx_stack_load_to(b, r6_32, agx_immediate(4), i32, scalar);
+
+   /* 2. Partial half-register read hazard (32-bit r6 read overlaps r6h load). */
+   auto *r_haz = agx_mov_to(b, r8_32, r6_32);
+   auto *l2 = agx_stack_load_to(b, r6h_16, agx_immediate(8), i16, scalar);
+
+   /* 3. Exec-mask r0l write must block hoisting. */
+   auto *r0l_wr = agx_mov_imm_to(b, r0l, 0);
+   auto *l3 = agx_stack_load_to(b, r10_32, agx_immediate(12), i32, scalar);
+
+   /* 4. Coverage / derivative side-effect op must block hoisting. */
+   auto *cov = agx_dfdx_to(b, r8_32, r8_32);
+   auto *l4 = agx_stack_load_to(b, r10_32, agx_immediate(16), i32, scalar);
+
+   /* 5. Memory / stack op must block hoisting. */
+   auto *mem = agx_stack_store(b, r8_32, agx_immediate(20), i32, scalar);
+   auto *l5 = agx_stack_load_to(b, r10_32, agx_immediate(20), i32, scalar);
+
+   agx_stop(b);
+
+   agx3_schedule_static_fills(ctx);
+
+   EXPECT_EQ(w_haz->link.next, &l1->link);
+   EXPECT_EQ(r_haz->link.next, &l2->link);
+   EXPECT_EQ(r0l_wr->link.next, &l3->link);
+   EXPECT_EQ(cov->link.next, &l4->link);
+   EXPECT_EQ(mem->link.next, &l5->link);
+
+   ralloc_free(lmem);
 }

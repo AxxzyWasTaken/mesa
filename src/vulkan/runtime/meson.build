@@ -7,6 +7,7 @@
 vulkan_lite_runtime_files = files(
   'rmv/vk_rmv_common.c',
   'rmv/vk_rmv_exporter.c',
+  'vk_app_workarounds.c',
   'vk_blend.c',
   'vk_buffer.c',
   'vk_buffer_view.c',
@@ -25,9 +26,11 @@ vulkan_lite_runtime_files = files(
   'vk_device_memory.c',
   'vk_fence.c',
   'vk_framebuffer.c',
+  'vk_frame_pacer.c',
   'vk_graphics_state.c',
   'vk_image.c',
   'vk_log.c',
+  'vk_memory.c',
   'vk_meta_object_list.c',
   'vk_object.c',
   'vk_physical_device.c',
@@ -71,7 +74,7 @@ vk_common_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'vk_common',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
@@ -83,7 +86,7 @@ vk_cmd_queue = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@',
     '--out-c', '@OUTPUT0@', '--out-h', '@OUTPUT1@',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_cmd_queue_gen_depend_files,
 )
@@ -96,7 +99,7 @@ vk_cmd_enqueue_entrypoints = custom_target(
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@',
     '--prefix', 'vk_cmd_enqueue', '--prefix', 'vk_cmd_enqueue_unless_primary',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
@@ -108,7 +111,7 @@ vk_dispatch_trampolines = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@',
     '--out-c', '@OUTPUT0@', '--out-h', '@OUTPUT1@',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_dispatch_trampolines_gen_depend_files,
 )
@@ -120,7 +123,7 @@ vk_physical_device_features = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@',
     '--out-c', '@OUTPUT0@', '--out-h', '@OUTPUT1@',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_physical_device_features_gen_depend_files,
 )
@@ -132,7 +135,7 @@ vk_physical_device_properties = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@',
     '--out-c', '@OUTPUT0@', '--out-h', '@OUTPUT1@',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_physical_device_properties_gen_depend_files,
 )
@@ -143,7 +146,7 @@ vk_physical_device_spirv_caps = custom_target(
   output : 'vk_physical_device_spirv_caps.c',
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@',
-    '--out-c', '@OUTPUT0@', '--beta', with_vulkan_beta.to_string()
+    '--out-c', '@OUTPUT0@', vulkan_gen_beta_arg,
   ],
   depend_files : vk_physical_device_spirv_caps_gen_depend_files,
 )
@@ -155,7 +158,7 @@ vk_synchronization_helpers = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@',
     '--out-c', '@OUTPUT0@',
-    '--beta', with_vulkan_beta.to_string()
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_synchronization_helpers_gen_depend_files,
 )
@@ -203,7 +206,7 @@ libvulkan_lite_runtime = static_library(
   vulkan_lite_runtime_files,
   include_directories : [inc_include, inc_src],
   dependencies : vulkan_lite_runtime_deps,
-  c_args : [c_msvc_compat_args, soong_compat_c_args, '-DMESA_VK_LOG=@0@'.format(get_option('debug').to_int())],
+  c_args : [borealis_lto_args, c_msvc_compat_args, soong_compat_c_args, '-DMESA_VK_LOG=@0@'.format(get_option('debug').to_int())],
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )
@@ -226,15 +229,8 @@ libvulkan_lite_instance = static_library(
 # - idep_vulkan_runtime_headers
 # - idep_vulkan_runtime
 idep_vulkan_lite_runtime_headers = declare_dependency(
-  sources : [
-    spirv_info_h,
-    vk_cmd_enqueue_entrypoints[0],
-    vk_cmd_queue[1],
-    vk_common_entrypoints[0],
-    vk_physical_device_features[1],
-    vk_physical_device_properties[1],
-  ],
   include_directories : include_directories('.'),
+  dependencies : [vulkan_lite_runtime_header_gen_deps]
 )
 
 # This is likely a bug in the Meson VS backend, as MSVC with ninja works fine.
@@ -300,7 +296,7 @@ libvulkan_runtime = static_library(
   [vulkan_runtime_files],
   include_directories : [inc_include, inc_src],
   dependencies : vulkan_runtime_deps,
-  c_args : [c_msvc_compat_args, soong_compat_c_args],
+  c_args : [borealis_lto_args, c_msvc_compat_args, soong_compat_c_args],
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )
@@ -354,12 +350,39 @@ if with_tests
   )
 endif
 
+if with_tests
+  test(
+    'vk_pipeline_cache_dedup',
+    executable(
+      'vk_pipeline_cache_dedup_test',
+      'tests/vk_pipeline_cache_dedup_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_runtime, libvulkan_instance],
+    ),
+    suite : ['vulkan'],
+    timeout : 30,
+  )
+endif
+
 if with_tests and dep_libdrm.found()
   test(
     'vk_drm_syncobj_pending_wait',
     executable(
       'vk_drm_syncobj_pending_wait_test',
       'tests/vk_drm_syncobj_pending_wait_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    ),
+    suite : ['vulkan', 'drm-syncobj'],
+    timeout : 10,
+  )
+  test(
+    'vk_drm_syncobj_host_seq',
+    executable(
+      'vk_drm_syncobj_host_seq_test',
+      'tests/vk_drm_syncobj_host_seq_test.c',
       include_directories : [inc_include, inc_src],
       dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
       link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
@@ -383,7 +406,15 @@ if with_tests
     timeout : 10,
   )
   vk_queue_wrap_args = ['-Wl,--wrap=thrd_create,--wrap=cnd_signal,--wrap=cnd_wait,--wrap=mtx_lock']
-  with_vk_queue_wrap_tests = host_machine.system() == 'linux' and cc.has_link_argument(vk_queue_wrap_args[0])
+  # LTO resolves the shim's thread calls before the linker applies --wrap,
+  # so the wrapped cases only work in a build without LTO.
+  vk_queue_lto = get_option('b_lto')
+  foreach a : get_option('c_args') + get_option('c_link_args')
+    if a.startswith('-flto')
+      vk_queue_lto = true
+    endif
+  endforeach
+  with_vk_queue_wrap_tests = host_machine.system() == 'linux' and not vk_queue_lto and cc.has_link_argument(vk_queue_wrap_args[0])
   vk_queue_pending_wait_test = executable(
     'vk_queue_pending_wait_test',
     'tests/vk_queue_pending_wait_test.c',

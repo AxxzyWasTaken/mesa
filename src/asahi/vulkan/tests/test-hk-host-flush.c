@@ -117,7 +117,7 @@ dep(const VkMemoryBarrier2 *b, uint32_t count)
 static struct hk_cs *
 pipeline_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 {
-   uint8_t src, dst;
+   uint16_t src, dst;
    hk_sync_dependency_kinds(info, false, &src, &dst);
    hk_sync_barrier(cmd, src, dst);
    return hk_sync_host_flush(cmd, info);
@@ -125,7 +125,7 @@ pipeline_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 
 struct flush {
    bool ok;
-   uint8_t kinds;
+   uint16_t kinds;
    uint16_t barrier[HK_SYNC_NUM_SQ];
    uint64_t prior[HK_SYNC_NUM_SQ];
    uint64_t cdm_after;
@@ -214,6 +214,35 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* The depth value tracking counts here; nothing reads the counters. */
+uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+bool hk_zclear_stats_enabled;
+
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 void
 hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                        uint64_t address, uint64_t size, uint32_t value)
@@ -276,7 +305,7 @@ test_kinds(void)
       VkPipelineStageFlags2 src, dst;
       VkAccessFlags2 src_access, dst_access;
       bool host;
-      uint8_t kinds;
+      uint16_t kinds;
    } cases[] = {
       /* An empty or host-only first scope follows no device write. */
       {"NONE -> HOST_READ", VK_PIPELINE_STAGE_2_NONE, HOST, 0, H_R, true, 0},
@@ -327,7 +356,7 @@ test_kinds(void)
    {
       const VkMemoryBarrier2 b = mem(HOST, H_W, CS, S_R);
       const VkDependencyInfo info = dep(&b, 1);
-      uint8_t src, dst;
+      uint16_t src, dst;
       hk_sync_dependency_kinds(&info, false, &src, &dst);
       T("HOST_WRITE -> SHADER_READ: no device source", src == 0);
    }
@@ -827,6 +856,39 @@ test_flush_lists(void)
    util_dynarray_fini(&p);
 }
 
+/* Host-availability flush gating by chip: G17P and M5 take deferred host
+ * flushes; G16G keeps hk_cdm_memory_scope_form() for intra-stream VA-alias
+ * flushes but must not submit standalone shader-less host-flush streams. */
+static void
+test_chip_gating(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      bool memory_scope;
+      bool host_flush;
+   } cases[] = {
+      {AGX_CHIP_G13G, false, false},
+      {AGX_CHIP_G15S, false, false},
+      {AGX_CHIP_G16G, true, false},
+      {AGX_CHIP_G17A, false, false},
+      {AGX_CHIP_G17P, true, true},
+      {AGX_CHIP_G17G, true, true},
+      {AGX_CHIP_G17S, true, true},
+      {AGX_CHIP_G17C, true, true},
+      {AGX_CHIP_G17D, true, true},
+      {AGX_CHIP_G18G, false, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_device dev = {0};
+      dev.dev.chip = cases[i].chip;
+      T("chip memory-scope form matches",
+        hk_cdm_memory_scope_form(&dev) == cases[i].memory_scope);
+      T("chip host-flush gating matches",
+        hk_cdm_host_flush_needed(&dev) == cases[i].host_flush);
+   }
+}
+
 int
 main(void)
 {
@@ -847,6 +909,7 @@ main(void)
    test_prefix();
    test_flush_stream_storage();
    test_flush_lists();
+   test_chip_gating();
    ralloc_free(ctx);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
