@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
@@ -1781,8 +1782,9 @@ test_local_att_narrowing_and_chaining(void)
    /* 4. Cross-CB render pack tail/head chaining:
     * CB A tail has tiler_dep (local-only) -> tail_att_available == false,
     * tail_att_local_avail_stages != 0.
-    * CB B head has only shadow_dep (unrelated local image) -> narrows
-    * head_vis_chain_src == 0 -> boundary accepts ALIAS_BIT RT.
+    * CB B head has only shadow_dep (unrelated local image) -> resolves edge to
+    * promotes == false (keeping its execution-chain edge) -> boundary accepts
+    * ALIAS_BIT RT.
     * CB C head has global chain_dep (COLOR_OUT[0] -> FS[SHADER_READ]) ->
     * promotes att_available -> boundary refuses "ordered with an aliasable image". */
    struct hk_cmd_buffer cmd_a = {0}, cmd_b = {0}, cmd_c = {0};
@@ -1829,13 +1831,16 @@ test_local_att_narrowing_and_chaining(void)
    hk_render_pack_begin(&cmd_b, &next_rp);
    assert(cmd_b.render_pack.head);
    assert(!cmd_b.render_pack.head_att_available);
-   assert(cmd_b.render_pack.head_vis_chain_src == 0);
+   assert(cmd_b.render_pack.head_chain_count == 1);
+   assert(!cmd_b.render_pack.head_chain[0].promotes);
 
    cmd_c.render_pack.head_open = true;
    hk_render_pack_note_barrier(&cmd_c, &chain_dep);
    hk_render_pack_begin(&cmd_c, &next_rp);
    assert(cmd_c.render_pack.head);
-   assert(cmd_c.render_pack.head_vis_chain_src ==
+   assert(cmd_c.render_pack.head_chain_count == 1);
+   assert(cmd_c.render_pack.head_chain[0].promotes);
+   assert(cmd_c.render_pack.head_chain[0].src ==
           VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
 
    static uint8_t streams_a[256 * 1024], streams_b[256 * 1024],
@@ -1860,6 +1865,417 @@ test_local_att_narrowing_and_chaining(void)
    /* CB A (tiler local barrier) + CB C (global COLOR_OUT->FS chain) -> REFUSED! */
    const char *why_c = hk_render_pack_boundary(&run, &cmd_a, &cmd_c, cs_c, cs_a);
    assert(why_c && !strcmp(why_c, "ordered with an aliasable image"));
+
+   /* 5. Blocker 1 reproducer: 2-CB run where CB A tail sets local-avail and
+    * CB B (no head barrier) merges Render1 -> intra-CB COLOR_OUT[0] ->
+    * FRAGMENT_SHADER[SHADER_READ] -> Render2 into cs_b (m5_ordered=true,
+    * m5_att_available=false). Packing A+B MUST promote att_available and refuse
+    * both ALIAS_BIT and GENERAL-layout passes! */
+   {
+      struct hk_cmd_buffer cmd_b_intra = {0};
+      cmd_b_intra.vk.base.device = &dev.vk;
+      cmd_b_intra.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+      cmd_b_intra.vk.pool = &pool.vk;
+      cmd_b_intra.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      list_inithead(&cmd_b_intra.control_streams);
+      cmd_b_intra.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+      cmd_b_intra.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+      hk_render_pack_reset(&cmd_b_intra.render_pack);
+      static uint8_t streams_bi[256 * 1024];
+      cmd_b_intra.uploader.streams.map = streams_bi;
+      cmd_b_intra.uploader.streams.capacity = sizeof(streams_bi);
+
+      /* Record CB B head with NO head barrier. */
+      cmd_b_intra.render_pack.head_open = true;
+      hk_render_pack_begin(&cmd_b_intra, &next_rp);
+      assert(cmd_b_intra.render_pack.head);
+      assert(cmd_b_intra.render_pack.head_chain_count == 0);
+
+      /* Pass 1 -> intra-CB COLOR_OUT[0] -> FS[SHADER_READ] -> Pass 2 merged
+       * into cs_bi. Inside CB B alone, att_local_avail_stages == 0 so
+       * m5_att_available == false, while m5_chain records the promoting edge. */
+      struct hk_cs *cs_bi = record_render(&cmd_b_intra);
+      cs_bi->tib.nr_samples = 1;
+      cs_bi->cr.width = 3216;
+      cs_bi->cr.height = 2080;
+      cmd_b_intra.pass_merge = (struct hk_pass_merge_candidate){
+         .valid = true,
+         .cs = cs_bi,
+         .resume_current = cs_bi->current,
+         .after_current = cs_bi->current,
+         .end = cs_bi->end,
+         .next_seq = cmd_b_intra.sync.next_seq,
+         .sync_epoch = cmd_b_intra.sync.epoch,
+         .render = cmd.pass_merge.render,
+      };
+      hk_m5_pass_merge_barrier(&cmd_b_intra, &chain_dep);
+      assert(cmd_b_intra.pass_merge.ordered);
+      assert(!cmd_b_intra.pass_merge.att_available);
+      assert(cmd_b_intra.pass_merge.chain.count == 1);
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(&cmd_b_intra), &next_rp);
+      assert(cmd_b_intra.current_cs.gfx == cs_bi);
+      assert(cs_bi->m5_ordered && !cs_bi->m5_att_available);
+      assert(cs_bi->m5_chain.count == 1);
+      cmd_b_intra.sync.in_pass = false;
+      cmd_b_intra.current_cs.gfx = NULL;
+
+      /* A (tail local-avail) + B (intra-CB COLOR_OUT->FS) MUST refuse! */
+      struct hk_render_pack_run_state run_bi;
+      hk_render_pack_run_start(&run_bi, &cmd_a, cs_a);
+      const char *why_bi =
+         hk_render_pack_boundary(&run_bi, &cmd_a, &cmd_b_intra, cs_bi, cs_a);
+      assert(why_bi && !strcmp(why_bi, "ordered with an aliasable image"));
+
+      /* Same refusal for GENERAL layout (non-ALIAS_BIT, layout_proof=false). */
+      cmd_a.render_pack.tail_pass.att[0].aliasable = false;
+      cmd_a.render_pack.tail_pass.att[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      cmd_a.render_pack.tail_pass.layout_proof = false;
+      cmd_b_intra.render_pack.head_pass.att[0].aliasable = false;
+      cmd_b_intra.render_pack.head_pass.att[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      cmd_b_intra.render_pack.head_pass.layout_proof = false;
+      why_bi =
+         hk_render_pack_boundary(&run_bi, &cmd_a, &cmd_b_intra, cs_bi, cs_a);
+      assert(why_bi &&
+             !strcmp(why_bi, "ordered without attachment-only layouts"));
+
+      /* Restore cmd_a to ALIAS_BIT + COLOR_ATTACHMENT_OPTIMAL. */
+      cmd_a.render_pack.tail_pass.att[0].aliasable = true;
+      cmd_a.render_pack.tail_pass.att[0].layout =
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      cmd_a.render_pack.tail_pass.layout_proof = true;
+
+      /* Fail-closed fallback: synthetic m5_ordered=true with empty m5_chain
+       * MUST still promote when prev_local != 0. */
+      cmd_b_intra.render_pack.head_pass.att[0].aliasable = true;
+      cmd_b_intra.render_pack.head_pass.att[0].layout =
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      cmd_b_intra.render_pack.head_pass.layout_proof = true;
+      hk_pass_merge_chain_reset(&cs_bi->m5_chain);
+      why_bi =
+         hk_render_pack_boundary(&run_bi, &cmd_a, &cmd_b_intra, cs_bi, cs_a);
+      assert(why_bi && !strcmp(why_bi, "ordered with an aliasable image"));
+
+      /* Multi-hop head + intra-CB inside CB B:
+       * head COLOR_OUT[0] -> EARLY_Z[0] + intra-CB EARLY_Z[0] -> FS[SHADER_READ]
+       * MUST replay head_chain BEFORE bs->m5_chain and refuse! */
+      const VkMemoryBarrier2 col_to_ez = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = 0,
+      };
+      const VkDependencyInfo col_to_ez_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &col_to_ez,
+      };
+      list_del(&cs_bi->node);
+      hk_sync_reset(&cmd_b_intra);
+      hk_render_pack_reset(&cmd_b_intra.render_pack);
+      cmd_b_intra.render_pack.head_open = true;
+      hk_render_pack_note_barrier(&cmd_b_intra, &col_to_ez_dep);
+      hk_render_pack_begin(&cmd_b_intra, &next_rp);
+      assert(cmd_b_intra.render_pack.head);
+      list_addtail(&cs_bi->node, &cmd_b_intra.control_streams);
+      hk_pass_merge_chain_reset(&cs_bi->m5_chain);
+      hk_pass_merge_chain_add(&cs_bi->m5_chain,
+                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, true);
+      why_bi =
+         hk_render_pack_boundary(&run_bi, &cmd_a, &cmd_b_intra, cs_bi, cs_a);
+      assert(why_bi && !strcmp(why_bi, "ordered with an aliasable image"));
+
+      list_for_each_entry_safe(struct hk_cs, cs, &cmd_b_intra.control_streams,
+                               node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      util_dynarray_fini(&cmd_b_intra.sync_pass_records);
+      util_dynarray_fini(&cmd_b_intra.render_pack_undef_alias_va);
+      util_dynarray_fini(&cmd_b_intra.render_pack_undef_alias_images);
+   }
+
+   /* 6. Blocker 2 reproducers: 3-CB execution-dependency chaining across
+    * srcAccessMask == 0 local_only and unrelated local image barriers in:
+    *   (a) CB B head (COLOR_OUT[0] -> EARLY_Z[0]),
+    *   (b) timestamp-only middle CB (COLOR_OUT[0] -> EARLY_Z[0]),
+    *   (c) CB B head unrelated local image (COLOR_OUT[0] -> COMPUTE_SHADER[0]),
+    *   (d) timestamp-only middle CB unrelated local image (COLOR_OUT[0] -> COMPUTE_SHADER[0]),
+    *   (e) CB B tail (COLOR_OUT[0] -> EARLY_Z[0]),
+    *   (f) CB B intra-CB merged stream (COLOR_OUT[0] -> EARLY_Z[0]),
+    *   (g) CB B tail visibility barrier (COLOR_OUT[0] -> FS[SHADER_READ]) -> CB C (no barrier). */
+   {
+      const VkMemoryBarrier2 col_to_ez = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = 0,
+      };
+      const VkDependencyInfo col_to_ez_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &col_to_ez,
+      };
+      const VkMemoryBarrier2 ez_to_fs = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo ez_to_fs_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &ez_to_fs,
+      };
+      const VkImageMemoryBarrier2 unrelated_to_cs = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = 0,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&shadow_img),
+      };
+      const VkDependencyInfo unrelated_to_cs_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &unrelated_to_cs,
+      };
+      const VkMemoryBarrier2 cs_vs_to_fs = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo cs_vs_to_fs_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &cs_vs_to_fs,
+      };
+
+      struct hk_cmd_buffer mid = {0}, tail_c = {0}, ts_cb = {0};
+      mid.vk.base.device = tail_c.vk.base.device = ts_cb.vk.base.device =
+         &dev.vk;
+      mid.vk.base.type = tail_c.vk.base.type = ts_cb.vk.base.type =
+         VK_OBJECT_TYPE_COMMAND_BUFFER;
+      mid.vk.pool = tail_c.vk.pool = ts_cb.vk.pool = &pool.vk;
+      mid.vk.level = tail_c.vk.level = ts_cb.vk.level =
+         VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      list_inithead(&mid.control_streams);
+      list_inithead(&tail_c.control_streams);
+      list_inithead(&ts_cb.control_streams);
+      mid.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+      mid.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+      tail_c.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+      tail_c.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+      ts_cb.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+      ts_cb.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+      static uint8_t streams_mid[256 * 1024], streams_tc[256 * 1024],
+         streams_ts[64 * 1024];
+      mid.uploader.streams.map = streams_mid;
+      mid.uploader.streams.capacity = sizeof(streams_mid);
+      tail_c.uploader.streams.map = streams_tc;
+      tail_c.uploader.streams.capacity = sizeof(streams_tc);
+      ts_cb.uploader.streams.map = streams_ts;
+      ts_cb.uploader.streams.capacity = sizeof(streams_ts);
+
+      struct hk_cs *cs_mid = record_render(&mid);
+      struct hk_cs *cs_tc = record_render(&tail_c);
+      cs_mid->tib.nr_samples = cs_tc->tib.nr_samples = 1;
+      cs_mid->cr.width = cs_tc->cr.width = 3216;
+      cs_mid->cr.height = cs_tc->cr.height = 2080;
+      /* Detach streams and reset sync so hk_render_pack_begin() sees a clean
+       * head for each sub-case below; destroy cs_mid/cs_tc explicitly at end. */
+      list_del(&cs_mid->node);
+      list_del(&cs_tc->node);
+      hk_sync_reset(&mid);
+      hk_sync_reset(&tail_c);
+
+      /* Bare CDM timestamp carrier for timestamp-only middle CB. */
+      struct hk_cs *cs_ts = hk_cmd_buffer_get_cs(&ts_cb, true /* compute */);
+      assert(cs_ts);
+      cs_ts->timestamp.end.handle = 1;
+      cs_ts->sync.kind = HK_SYNC_STAMP;
+      ts_cb.current_cs.cs = NULL;
+
+      /* (a) 3-CB head COLOR_OUT[0] -> EARLY_Z[0] -> CB C EARLY_Z[0] -> FS[SHADER_READ] */
+      hk_render_pack_reset(&mid.render_pack);
+      mid.render_pack.head_open = true;
+      hk_render_pack_note_barrier(&mid, &col_to_ez_dep);
+      hk_render_pack_begin(&mid, &next_rp);
+      assert(mid.render_pack.head);
+      mid.render_pack.tail = true;
+      mid.render_pack.tail_pass = cmd_a.render_pack.tail_pass;
+      mid.render_pack.terminate = fake_term;
+
+      hk_render_pack_reset(&tail_c.render_pack);
+      tail_c.render_pack.head_open = true;
+      hk_render_pack_note_barrier(&tail_c, &ez_to_fs_dep);
+      hk_render_pack_begin(&tail_c, &next_rp);
+      assert(tail_c.render_pack.head);
+
+      struct hk_render_pack_run_state r;
+      hk_render_pack_run_start(&r, &cmd_a, cs_a);
+      assert(hk_render_pack_boundary(&r, &cmd_a, &mid, cs_mid, cs_a) == NULL);
+      hk_render_pack_run_join(&r, &cmd_a, &mid, cs_mid);
+      assert((r.att_local_avail_stages &
+              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT) != 0);
+      const char *why = hk_render_pack_boundary(&r, &mid, &tail_c, cs_tc, cs_a);
+      assert(why && !strcmp(why, "ordered with an aliasable image"));
+
+      /* (b) Timestamp-only middle CB COLOR_OUT[0] -> EARLY_Z[0] -> CB C EARLY_Z[0] -> FS */
+      hk_render_pack_reset(&ts_cb.render_pack);
+      ts_cb.render_pack.head_open = true;
+      hk_render_pack_note_barrier(&ts_cb, &col_to_ez_dep);
+      assert(hk_render_pack_is_timestamp_only_cb(&ts_cb, NULL));
+
+      hk_render_pack_run_start(&r, &cmd_a, cs_a);
+      hk_render_pack_run_note_tail(&r, &cmd_a);
+      assert(hk_render_pack_ts_cb_compatible(&ts_cb,
+                                             &tail_c.render_pack.head_pass, &r));
+      assert((r.att_local_avail_stages &
+              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT) != 0);
+      why = hk_render_pack_boundary(&r, &cmd_a, &tail_c, cs_tc, cs_a);
+      assert(why && !strcmp(why, "ordered with an aliasable image"));
+
+      /* (c) 3-CB head unrelated local image COLOR_OUT[0] -> COMPUTE[0] ->
+       * CB C (COMPUTE | VERTEX)[0] -> FS[SHADER_READ] */
+      hk_render_pack_reset(&mid.render_pack);
+      mid.render_pack.head_open = true;
+      hk_render_pack_note_barrier(&mid, &unrelated_to_cs_dep);
+      hk_render_pack_begin(&mid, &next_rp);
+      assert(mid.render_pack.head);
+      assert(mid.render_pack.head_chain_count == 1);
+      assert(!mid.render_pack.head_chain[0].promotes);
+      mid.render_pack.tail = true;
+      mid.render_pack.tail_pass = cmd_a.render_pack.tail_pass;
+      mid.render_pack.terminate = fake_term;
+
+      hk_render_pack_reset(&tail_c.render_pack);
+      tail_c.render_pack.head_open = true;
+      hk_render_pack_note_barrier(&tail_c, &cs_vs_to_fs_dep);
+      hk_render_pack_begin(&tail_c, &next_rp);
+
+      hk_render_pack_run_start(&r, &cmd_a, cs_a);
+      assert(hk_render_pack_boundary(&r, &cmd_a, &mid, cs_mid, cs_a) == NULL);
+      hk_render_pack_run_join(&r, &cmd_a, &mid, cs_mid);
+      assert((r.att_local_avail_stages &
+              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0);
+      why = hk_render_pack_boundary(&r, &mid, &tail_c, cs_tc, cs_a);
+      assert(why && !strcmp(why, "ordered with an aliasable image"));
+
+      /* (d) Timestamp-only middle CB unrelated local image COLOR_OUT[0] ->
+       * COMPUTE[0] -> CB C (COMPUTE | VERTEX)[0] -> FS[SHADER_READ] */
+      hk_render_pack_reset(&ts_cb.render_pack);
+      ts_cb.render_pack.head_open = true;
+      hk_render_pack_note_barrier(&ts_cb, &unrelated_to_cs_dep);
+      assert(hk_render_pack_is_timestamp_only_cb(&ts_cb, NULL));
+
+      hk_render_pack_run_start(&r, &cmd_a, cs_a);
+      hk_render_pack_run_note_tail(&r, &cmd_a);
+      assert(hk_render_pack_ts_cb_compatible(&ts_cb,
+                                             &tail_c.render_pack.head_pass, &r));
+      assert(!r.att_available);
+      assert((r.att_local_avail_stages &
+              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0);
+      why = hk_render_pack_boundary(&r, &cmd_a, &tail_c, cs_tc, cs_a);
+      assert(why && !strcmp(why, "ordered with an aliasable image"));
+
+      /* (e) 3-CB Dj tail local bridge: CB B tail COLOR_OUT[0] -> EARLY_Z[0]
+       * (with B.tail_att_local_avail_stages == 0) -> CB C EARLY_Z[0] -> FS */
+      hk_render_pack_reset(&mid.render_pack);
+      mid.render_pack.head_open = true;
+      hk_render_pack_begin(&mid, &next_rp);
+      mid.render_pack.tail_open = true;
+      mid.render_pack.tail_pass = cmd_a.render_pack.tail_pass;
+      hk_render_pack_note_barrier(&mid, &col_to_ez_dep);
+      assert(mid.render_pack.tail_att_local_avail_stages == 0);
+      assert(mid.render_pack.tail_chain.count == 1);
+      mid.render_pack.tail = true;
+      mid.render_pack.terminate = fake_term;
+
+      hk_render_pack_reset(&tail_c.render_pack);
+      tail_c.render_pack.head_open = true;
+      hk_render_pack_note_barrier(&tail_c, &ez_to_fs_dep);
+      hk_render_pack_begin(&tail_c, &next_rp);
+
+      hk_render_pack_run_start(&r, &cmd_a, cs_a);
+      assert(hk_render_pack_boundary(&r, &cmd_a, &mid, cs_mid, cs_a) == NULL);
+      hk_render_pack_run_join(&r, &cmd_a, &mid, cs_mid);
+      why = hk_render_pack_boundary(&r, &mid, &tail_c, cs_tc, cs_a);
+      assert(why && !strcmp(why, "ordered with an aliasable image"));
+
+      /* (f) 3-CB Dj intra-CB local bridge: CB B intra-CB COLOR_OUT[0] ->
+       * EARLY_Z[0] (with cs_mid->m5_att_local_avail_stages == 0) -> CB C
+       * EARLY_Z[0] -> FS[SHADER_READ] */
+      hk_render_pack_reset(&mid.render_pack);
+      mid.render_pack.head_open = true;
+      hk_render_pack_begin(&mid, &next_rp);
+      mid.render_pack.tail = true;
+      mid.render_pack.tail_pass = cmd_a.render_pack.tail_pass;
+      mid.render_pack.terminate = fake_term;
+      hk_pass_merge_chain_reset(&cs_mid->m5_chain);
+      cs_mid->m5_att_local_avail_stages = 0;
+      hk_pass_merge_chain_add(&cs_mid->m5_chain,
+                              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+                              false);
+
+      hk_render_pack_run_start(&r, &cmd_a, cs_a);
+      assert(hk_render_pack_boundary(&r, &cmd_a, &mid, cs_mid, cs_a) == NULL);
+      hk_render_pack_run_join(&r, &cmd_a, &mid, cs_mid);
+      assert((r.att_local_avail_stages &
+              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT) != 0);
+      why = hk_render_pack_boundary(&r, &mid, &tail_c, cs_tc, cs_a);
+      assert(why && !strcmp(why, "ordered with an aliasable image"));
+      hk_pass_merge_chain_reset(&cs_mid->m5_chain);
+
+      /* (g) 3-CB tail vis-chain bridge: CB B tail COLOR_OUT[0] ->
+       * FS[SHADER_READ] -> CB C (no head barrier) MUST promote and refuse! */
+      hk_render_pack_reset(&mid.render_pack);
+      mid.render_pack.head_open = true;
+      hk_render_pack_begin(&mid, &next_rp);
+      mid.render_pack.tail_open = true;
+      mid.render_pack.tail_pass = cmd_a.render_pack.tail_pass;
+      hk_render_pack_note_barrier(&mid, &chain_dep);
+      assert(mid.render_pack.tail_dep == HK_M5_MERGE_DEP_ORDERED);
+      assert(!mid.render_pack.tail_att_available);
+      assert(mid.render_pack.tail_att_not_visible);
+      mid.render_pack.tail = true;
+      mid.render_pack.terminate = fake_term;
+
+      hk_render_pack_reset(&tail_c.render_pack);
+      tail_c.render_pack.head_open = true;
+      hk_render_pack_begin(&tail_c, &next_rp);
+
+      hk_render_pack_run_start(&r, &cmd_a, cs_a);
+      assert(hk_render_pack_boundary(&r, &cmd_a, &mid, cs_mid, cs_a) == NULL);
+      hk_render_pack_run_join(&r, &cmd_a, &mid, cs_mid);
+      why = hk_render_pack_boundary(&r, &mid, &tail_c, cs_tc, cs_a);
+      assert(why && !strcmp(why, "ordered with an aliasable image"));
+
+      hk_cs_destroy(cs_mid);
+      hk_cs_destroy(cs_tc);
+      struct hk_cmd_buffer *extra_cbs[] = {&mid, &tail_c, &ts_cb};
+      for (unsigned i = 0; i < ARRAY_SIZE(extra_cbs); ++i) {
+         list_for_each_entry_safe(struct hk_cs, cs,
+                                  &extra_cbs[i]->control_streams, node) {
+            list_del(&cs->node);
+            hk_cs_destroy(cs);
+         }
+         util_dynarray_fini(&extra_cbs[i]->sync_pass_records);
+         util_dynarray_fini(&extra_cbs[i]->render_pack_undef_alias_va);
+         util_dynarray_fini(&extra_cbs[i]->render_pack_undef_alias_images);
+      }
+   }
 
    struct hk_cmd_buffer *cbs[] = {&cmd, &cmd_a, &cmd_b, &cmd_c};
    for (unsigned i = 0; i < ARRAY_SIZE(cbs); ++i) {
@@ -2424,6 +2840,224 @@ test_disjoint_multi_clear_accumulation(void)
    assert(cmd.state.deferred_clear[0].image == &non_alias_z);
    hk_flush_deferred_clears(&cmd);
    assert(cmd.state.deferred_clear_count == 0);
+
+   /* 8. Blocker 3a: Deferred clear on non-ALIAS_BIT image marked
+    * non_att_visible (e.g. via VkMemoryBarrier2 COLOR_OUT[COL_W] ->
+    * VERTEX_SHADER[SHADER_READ]) followed by a pass binding that image in
+    * COLOR_ATTACHMENT_OPTIMAL (LOAD_OP_LOAD or LOAD_OP_CLEAR) MUST NOT drop
+    * the kept VDM clear before DRAM (an aliasing VkBuffer on the same
+    * VkDeviceMemory may read it in the next pass). */
+   {
+      list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      hk_sync_reset(&cmd);
+
+      struct hk_cs *cs_nv = record_render(&cmd);
+      cs_nv->g17p_pass_ends = true;
+      cs_nv->cr.width = 512;
+      cs_nv->cr.height = 512;
+      cs_nv->tib.nr_samples = 1;
+      cmd.current_cs.gfx = cs_nv;
+      cmd.sync.pass_vdm = cs_nv;
+      cmd.state.gfx.render = (struct hk_rendering_state){
+         .area = {.offset = {0, 0}, .extent = {512, 512}},
+         .layer_count = 1,
+         .color_att_count = 1,
+         .color_att[0] = {
+            .iview = &non_alias_a_view,
+            .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+            .clear = true,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      assert(!hk_optimize_empty_vdm(&cmd));
+      cmd.current_cs.gfx = NULL;
+      assert(cmd.state.deferred_clear_count == 1);
+      assert(cmd.state.deferred_clear[0].vdm_cs == cs_nv);
+
+      const VkMemoryBarrier2 vs_read_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo vs_read_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &vs_read_bar,
+      };
+      assert(!hk_deferred_clear_barrier_flushes(&cmd, &vs_read_dep));
+      assert(hk_deferred_clear_note_barrier(&cmd, &vs_read_dep));
+      assert(cmd.state.deferred_clear[0].non_att_visible);
+
+      /* Next pass binds non_alias_a in COLOR_ATTACHMENT_OPTIMAL with
+       * LOAD_OP_LOAD: hk_take_deferred_clears MUST require fill (keep entry &
+       * vdm_cs in control_streams), and hk_flush_deferred_clears_for_render
+       * commits cs_nv to DRAM before the pass. */
+      VkRenderingAttachmentInfo na_load_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&non_alias_a_view),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      VkRenderingInfo na_load_rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.offset = {0, 0}, .extent = {512, 512}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &na_load_att,
+      };
+      VkRenderingInfo nv_copy;
+      VkRenderingAttachmentInfo nv_col[HK_MAX_RTS], nv_z, nv_s;
+      const VkRenderingInfo *nv_taken = hk_take_deferred_clears(
+         &cmd, &na_load_rp, &nv_copy, nv_col, &nv_z, &nv_s);
+      assert(nv_taken == &nv_copy);
+      assert(nv_taken->pColorAttachments[0].loadOp ==
+             VK_ATTACHMENT_LOAD_OP_CLEAR);
+      /* Entry MUST remain pending (fill=true) and cs_nv MUST NOT be dropped! */
+      assert(cmd.state.deferred_clear_count == 1);
+      assert(cmd.state.deferred_clear[0].vdm_cs == cs_nv);
+      assert(!list_is_empty(&cmd.control_streams));
+      assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) ==
+             cs_nv);
+
+      /* Same with LOAD_OP_CLEAR: MUST NOT overwrite/drop the visible clear! */
+      VkRenderingAttachmentInfo na_clr_att = na_load_att;
+      na_clr_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      VkRenderingInfo na_clr_rp = na_load_rp;
+      na_clr_rp.pColorAttachments = &na_clr_att;
+      assert(hk_take_deferred_clears(&cmd, &na_clr_rp, &nv_copy, nv_col, &nv_z,
+                                     &nv_s) == &na_clr_rp);
+      assert(cmd.state.deferred_clear_count == 1);
+      assert(cmd.state.deferred_clear[0].vdm_cs == cs_nv);
+
+      /* Also verify the clear-only VDM pass-merge gate refuses an exposed
+       * (non_att_visible) clear so hk_CmdBeginRendering() cannot bypass it. */
+      assert(hk_deferred_clears_owned_by_vdm(&cmd, cs_nv));
+      assert(!hk_deferred_clears_owned_by_vdm_unexposed(&cmd, cs_nv));
+
+      hk_flush_deferred_clears_for_render(&cmd, &na_load_rp);
+      assert(cmd.state.deferred_clear_count == 0);
+      assert(!list_is_empty(&cmd.control_streams));
+      assert(list_first_entry(&cmd.control_streams, struct hk_cs, node) ==
+             cs_nv);
+      list_del(&cs_nv->node);
+      hk_cs_destroy(cs_nv);
+      hk_sync_reset(&cmd);
+   }
+
+   /* 9. Blocker 3b: VkBufferMemoryBarrier2 uses exact buffer-to-image VA
+    * overlap (without requiring VK_IMAGE_CREATE_ALIAS_BIT), failing closed on
+    * sparse/unbound buffers, while a non-overlapping buffer on the same
+    * VkDeviceMemory does NOT falsely flush or mark non_att_visible. */
+   {
+      struct hk_cs *cs_buf = record_render(&cmd);
+      cs_buf->g17p_pass_ends = true;
+      cs_buf->cr.width = 512;
+      cs_buf->cr.height = 512;
+      cs_buf->tib.nr_samples = 1;
+      cmd.current_cs.gfx = cs_buf;
+      cmd.sync.pass_vdm = cs_buf;
+      cmd.state.gfx.render = (struct hk_rendering_state){
+         .area = {.offset = {0, 0}, .extent = {512, 512}},
+         .layer_count = 1,
+         .color_att_count = 1,
+         .color_att[0] = {
+            .iview = &non_alias_a_view,
+            .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+            .clear = true,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      assert(!hk_optimize_empty_vdm(&cmd));
+      cmd.current_cs.gfx = NULL;
+      assert(cmd.state.deferred_clear_count == 1);
+
+      /* non_alias_a occupies [0x50000000, 0x51000000). */
+      struct hk_buffer buf_disjoint = {0};
+      buf_disjoint.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      buf_disjoint.vk.device_address = 0x51000000ULL;
+      buf_disjoint.vk.size = 0x100000ULL;
+
+      struct hk_buffer buf_overlap = {0};
+      buf_overlap.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      buf_overlap.vk.device_address = 0x50800000ULL;
+      buf_overlap.vk.size = 0x100000ULL;
+
+      struct hk_buffer buf_unbound = {0};
+      buf_unbound.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+      buf_unbound.vk.device_address = 0;
+      buf_unbound.vk.size = 0x100000ULL;
+
+      /* Non-overlapping buffer on same memory: MUST NOT flush or mark! */
+      VkBufferMemoryBarrier2 b_disj = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&buf_disjoint),
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+      const VkDependencyInfo dep_disj = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &b_disj,
+      };
+      assert(!hk_deferred_clear_barrier_flushes(&cmd, &dep_disj));
+      assert(!hk_deferred_clear_note_barrier(&cmd, &dep_disj));
+      assert(!cmd.state.deferred_clear[0].non_att_visible);
+
+      /* Overlapping buffer on non-ALIAS_BIT image: MUST flush AND mark! */
+      VkBufferMemoryBarrier2 b_ov = b_disj;
+      b_ov.buffer = hk_buffer_to_handle(&buf_overlap);
+      const VkDependencyInfo dep_ov = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &b_ov,
+      };
+      assert(hk_deferred_clear_barrier_flushes(&cmd, &dep_ov));
+      assert(hk_deferred_clear_note_barrier(&cmd, &dep_ov));
+      assert(cmd.state.deferred_clear[0].non_att_visible);
+      cmd.state.deferred_clear[0].non_att_visible = false;
+
+      /* Overlapping buffer WAW barrier (dstAccessMask == 0): doesn't immediate-
+       * flush, DOES mark non_att_visible so next pass commits to DRAM! */
+      VkBufferMemoryBarrier2 b_ov_waw = b_ov;
+      b_ov_waw.dstAccessMask = 0;
+      const VkDependencyInfo dep_ov_waw = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &b_ov_waw,
+      };
+      assert(!hk_deferred_clear_barrier_flushes(&cmd, &dep_ov_waw));
+      assert(hk_deferred_clear_note_barrier(&cmd, &dep_ov_waw));
+      assert(cmd.state.deferred_clear[0].non_att_visible);
+      cmd.state.deferred_clear[0].non_att_visible = false;
+
+      /* Unbound buffer (device_address == 0): MUST fail closed! */
+      VkBufferMemoryBarrier2 b_unk = b_disj;
+      b_unk.buffer = hk_buffer_to_handle(&buf_unbound);
+      const VkDependencyInfo dep_unk = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &b_unk,
+      };
+      assert(hk_deferred_clear_barrier_flushes(&cmd, &dep_unk));
+      assert(hk_deferred_clear_note_barrier(&cmd, &dep_unk));
+
+      cmd.state.deferred_clear_count = 0;
+      list_del(&cs_buf->node);
+      hk_cs_destroy(cs_buf);
+      hk_sync_reset(&cmd);
+   }
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
       list_del(&cs->node);

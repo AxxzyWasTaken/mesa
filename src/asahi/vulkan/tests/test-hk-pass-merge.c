@@ -523,6 +523,78 @@ main(void)
          false, false, false, false, true, false);
       CHECK(att_avail);
       CHECK(local_stages == 0);
+
+      /* 5. ACCELERATION_STRUCTURE_COPY_BIT_KHR is part of ALL_TRANSFER_BIT. */
+      CHECK((hk_pass_merge_stage_after_mask(
+                VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) &
+             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR) != 0);
+      CHECK((hk_pass_merge_stage_after_mask(
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR) &
+             VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) != 0);
+
+      /* 6. hk_pass_merge_chain multi-hop replay, append, and fail-closed
+       * overflow semantics (zero incoming stages stay zero/unpromoted). */
+      struct hk_pass_merge_chain c1 = {0}, c2 = {0};
+      hk_pass_merge_chain_add(
+         &c1, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, false);
+      hk_pass_merge_chain_add(
+         &c2, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, true);
+      hk_pass_merge_chain_append(&c1, &c2);
+
+      att_avail = false;
+      local_stages = 0;
+      hk_pass_merge_chain_replay(&c1, &att_avail, &local_stages);
+      CHECK(!att_avail && local_stages == 0);
+
+      local_stages =
+         hk_pass_merge_stage_after_mask(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+      hk_pass_merge_chain_replay(&c1, &att_avail, &local_stages);
+      CHECK(att_avail);
+      CHECK((local_stages & VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT) != 0);
+
+      /* Overflow without a promoting barrier widens stages to UINT64_MAX on
+       * non-zero input without promoting; adding a promoting barrier after
+       * overflow promotes on any non-zero input (never on zero input). */
+      struct hk_pass_merge_chain cov = {0};
+      const VkPipelineStageFlags2 distinct_dsts[HK_PASS_MERGE_CHAIN_MAX + 2] = {
+         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         VK_PIPELINE_STAGE_2_COPY_BIT,
+         VK_PIPELINE_STAGE_2_BLIT_BIT,
+         VK_PIPELINE_STAGE_2_CLEAR_BIT,
+         VK_PIPELINE_STAGE_2_RESOLVE_BIT,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      };
+      for (unsigned i = 0; i < HK_PASS_MERGE_CHAIN_MAX + 1; ++i) {
+         hk_pass_merge_chain_add(&cov, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                 distinct_dsts[i], false);
+      }
+      CHECK(cov.overflow && !cov.overflow_promotes);
+
+      att_avail = false;
+      local_stages = 0;
+      hk_pass_merge_chain_replay(&cov, &att_avail, &local_stages);
+      CHECK(!att_avail && local_stages == 0);
+
+      local_stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+      hk_pass_merge_chain_replay(&cov, &att_avail, &local_stages);
+      CHECK(!att_avail && local_stages == ~(VkPipelineStageFlags2)0);
+
+      hk_pass_merge_chain_add(&cov, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, true);
+      CHECK(cov.overflow_promotes);
+      att_avail = false;
+      local_stages = 0;
+      hk_pass_merge_chain_replay(&cov, &att_avail, &local_stages);
+      CHECK(!att_avail);
+      local_stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+      hk_pass_merge_chain_replay(&cov, &att_avail, &local_stages);
+      CHECK(att_avail);
    }
 
    printf("hk_pass_merge policy: %u checks passed\n", checks);

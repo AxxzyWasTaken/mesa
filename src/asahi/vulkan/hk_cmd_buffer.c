@@ -9730,6 +9730,49 @@ hk_deferred_clear_layout_att_only(VkImageLayout layout,
    }
 }
 
+/* Exact GPU VA overlap check between a deferred-clear image and a buffer
+ * barrier range. Fails closed on NULL/unknown/external/sparse/separate-VA/
+ * unbound/overflowing addresses without requiring VK_IMAGE_CREATE_ALIAS_BIT
+ * (since a VkBuffer and non-ALIAS_BIT VkImage may share a VkDeviceMemory). */
+static bool
+hk_image_va_overlaps_buffer_barrier(const struct hk_image *image,
+                                    const VkBufferMemoryBarrier2 *b)
+{
+   if (!image || !b || b->buffer == VK_NULL_HANDLE)
+      return true;
+   if (hk_image_va_unknown_or_external(image))
+      return true;
+
+   VK_FROM_HANDLE(hk_buffer, buf, b->buffer);
+   if ((buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+       buf->va != NULL || buf->raw_addr_wrapper || !buf->vk.device_address)
+      return true;
+   if (b->offset > buf->vk.size)
+      return true;
+
+   const uint64_t size =
+      b->size == VK_WHOLE_SIZE ? (buf->vk.size - b->offset) : b->size;
+   if (!size)
+      return false;
+   if (size > buf->vk.size - b->offset)
+      return true;
+
+   const uint64_t blo = buf->vk.device_address + b->offset;
+   if (blo < buf->vk.device_address)
+      return true;
+   const uint64_t bhi = blo + size;
+   if (bhi < blo)
+      return true;
+
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      const uint64_t alo = image->planes[p].addr;
+      const uint64_t ahi = alo + image->planes[p].layout.size_B;
+      if (alo < bhi && blo < ahi)
+         return true;
+   }
+   return false;
+}
+
 /* Mark pending deferred clears whose writes a pipeline barrier made visible
  * or WAW-ordered to non-attachment stages/accesses/layouts (even when the
  * barrier itself did not trigger an immediate flush). A subsequent disjoint
@@ -9770,9 +9813,8 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
           (b->dstStageMask & ~local_att_stages) ||
           (b->dstAccessMask & ~local_att_access)) {
          for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
-            if (cmd->state.deferred_clear[k].image->vk.create_flags &
-                (VK_IMAGE_CREATE_ALIAS_BIT |
-                 VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
+            if (hk_image_va_overlaps_buffer_barrier(
+                   cmd->state.deferred_clear[k].image, b)) {
                cmd->state.deferred_clear[k].non_att_visible = true;
                marked = true;
             }
@@ -9852,11 +9894,17 @@ hk_deferred_clear_barrier_flushes(const struct hk_cmd_buffer *cmd,
          if (info->pMemoryBarriers[i].dstAccessMask & ~local_att_access)
             return true;
       }
-      for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
-         const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-         if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
-             (b->dstAccessMask & ~local_att_access))
-            return true;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          (b->dstAccessMask & ~local_att_access)) {
+         for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
+            if (hk_image_va_overlaps_buffer_barrier(
+                   cmd->state.deferred_clear[k].image, b))
+               return true;
+         }
       }
    }
 
@@ -10353,11 +10401,19 @@ hk_deferred_clear_for(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          e = cand;
    }
 
+   if (!e)
+      return NULL;
+
+   /* If an earlier barrier exposed or WAW-ordered this deferred clear to
+    * non-attachment stages (e.g. a shader reading an aliasing VkBuffer on the
+    * same VkDeviceMemory), keep the clear committed to DRAM before this pass
+    * instead of dropping it or absorbing it with fill=false. */
+   if (e->non_att_visible)
+      use = HK_DEFERRED_CLEAR_LOAD_AND_FILL;
+
    const bool load_overwrite =
       att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
       use == HK_DEFERRED_CLEAR_LOAD;
-   if (!e)
-      return NULL;
 
    const VkFormat expected_fmt =
       (aspect == VK_IMAGE_ASPECT_COLOR_BIT && e->format != VK_FORMAT_UNDEFINED)

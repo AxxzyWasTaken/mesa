@@ -318,13 +318,137 @@ hk_pass_merge_stage_after_mask(VkPipelineStageFlags2 dst)
 
    const VkPipelineStageFlags2 xfer_sub =
       VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-      VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+      VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
    if (dst & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)
       reach |= xfer_sub;
    if (dst & xfer_sub)
       reach |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 
    return reach;
+}
+
+#define HK_PASS_MERGE_CHAIN_MAX 8u
+
+struct hk_pass_merge_chain_edge {
+   VkPipelineStageFlags2 src;
+   VkPipelineStageFlags2 dst_reach;
+};
+
+/* Bounded ordered list of execution-chaining and visibility-promoting barrier
+ * edges recorded in a resolved barrier segment (intra-CB pass-merge or CB
+ * tail). Replaying against an upstream attachment-local availability stage
+ * mask applies Vulkan 1.3 synchronization chaining in recorded order and fails
+ * closed on overflow whenever the incoming mask is non-zero. */
+struct hk_pass_merge_chain {
+   struct hk_pass_merge_chain_edge edges[HK_PASS_MERGE_CHAIN_MAX];
+   uint8_t count;
+   uint8_t promote_mask;
+   bool overflow;
+   bool overflow_promotes;
+};
+
+static inline void
+hk_pass_merge_chain_reset(struct hk_pass_merge_chain *c)
+{
+   if (!c)
+      return;
+   c->count = 0;
+   c->promote_mask = 0;
+   c->overflow = false;
+   c->overflow_promotes = false;
+}
+
+static inline void
+hk_pass_merge_chain_add_edge(struct hk_pass_merge_chain *c,
+                             VkPipelineStageFlags2 src,
+                             VkPipelineStageFlags2 dst_reach, bool promotes)
+{
+   if (!c || !src)
+      return;
+   if (!promotes && !dst_reach)
+      return;
+
+   if (c->overflow) {
+      if (promotes)
+         c->overflow_promotes = true;
+      return;
+   }
+
+   if (c->count > 0) {
+      const uint8_t last = c->count - 1;
+      const bool last_prom = (c->promote_mask & (1u << last)) != 0;
+      if (promotes && last_prom) {
+         c->edges[last].src |= src;
+         return;
+      }
+      if (!promotes && !last_prom && c->edges[last].src == src &&
+          c->edges[last].dst_reach == dst_reach)
+         return;
+   }
+
+   if (c->count < HK_PASS_MERGE_CHAIN_MAX) {
+      const uint8_t idx = c->count++;
+      c->edges[idx] = (struct hk_pass_merge_chain_edge){
+         .src = src,
+         .dst_reach = promotes ? 0 : dst_reach,
+      };
+      if (promotes)
+         c->promote_mask |= (uint8_t)(1u << idx);
+   } else {
+      c->overflow = true;
+      if (promotes)
+         c->overflow_promotes = true;
+   }
+}
+
+static inline void
+hk_pass_merge_chain_add(struct hk_pass_merge_chain *c,
+                        VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
+                        bool promotes)
+{
+   hk_pass_merge_chain_add_edge(
+      c, src, promotes ? 0 : hk_pass_merge_stage_after_mask(dst), promotes);
+}
+
+static inline void
+hk_pass_merge_chain_append(struct hk_pass_merge_chain *dst,
+                           const struct hk_pass_merge_chain *src)
+{
+   if (!dst || !src)
+      return;
+   for (uint8_t i = 0; i < src->count; ++i) {
+      const bool prom = (src->promote_mask & (1u << i)) != 0;
+      hk_pass_merge_chain_add_edge(dst, src->edges[i].src,
+                                   src->edges[i].dst_reach, prom);
+   }
+   if (src->overflow) {
+      dst->overflow = true;
+      dst->overflow_promotes |= src->overflow_promotes;
+   }
+}
+
+static inline void
+hk_pass_merge_chain_replay(const struct hk_pass_merge_chain *c,
+                           bool *att_available, VkPipelineStageFlags2 *stages)
+{
+   if (!c || !stages || !*stages)
+      return;
+   for (uint8_t i = 0; i < c->count; ++i) {
+      if ((*stages & c->edges[i].src) == 0)
+         continue;
+      if (c->promote_mask & (1u << i)) {
+         if (att_available)
+            *att_available = true;
+      } else {
+         *stages |= c->edges[i].dst_reach;
+      }
+   }
+   if (c->overflow && *stages) {
+      *stages = ~(VkPipelineStageFlags2)0;
+      if (c->overflow_promotes && att_available)
+         *att_available = true;
+   }
 }
 
 /* Track attachment write availability across barriers while separating
@@ -337,26 +461,30 @@ hk_pass_merge_stage_after_mask(VkPipelineStageFlags2 dst)
  * barrier's reachable stages, immediately promote att_local_avail_stages into
  * *att_available = true. An unrelated local image barrier that chains only
  * extends the execution chain in *att_local_avail_stages so a later global or
- * related visibility barrier still promotes. */
+ * related visibility barrier still promotes. When `chain` is non-NULL, record
+ * the barrier's chaining edge so cross-CB render packing can replay it against
+ * an earlier command buffer's attachment-local availability stages. */
 static inline void
-hk_pass_merge_note_att_avail(bool *att_available,
-                             VkPipelineStageFlags2 *att_local_avail_stages,
-                             VkPipelineStageFlags2 src_stages,
-                             VkAccessFlags2 src_access,
-                             VkPipelineStageFlags2 dst_stages,
-                             VkAccessFlags2 dst_access, bool buffer,
-                             bool transition, bool unrelated_local_image,
-                             bool external_image, bool unified_ext_enabled,
-                             bool local_att_enabled)
+hk_pass_merge_note_att_avail_chain(
+   bool *att_available, VkPipelineStageFlags2 *att_local_avail_stages,
+   struct hk_pass_merge_chain *chain, VkPipelineStageFlags2 src_stages,
+   VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stages,
+   VkAccessFlags2 dst_access, bool buffer, bool transition,
+   bool unrelated_local_image, bool external_image, bool unified_ext_enabled,
+   bool local_att_enabled)
 {
    const bool unrelated_eff = unrelated_local_image && unified_ext_enabled;
    const bool local_only =
       local_att_enabled && !external_image &&
       hk_pass_merge_barrier_is_att_local_only(dst_stages, dst_access, buffer,
                                               transition);
+   const bool promotes = !local_only && !unrelated_eff;
+
+   if (chain)
+      hk_pass_merge_chain_add(chain, src_stages, dst_stages, promotes);
 
    if (*att_local_avail_stages && (*att_local_avail_stages & src_stages) != 0) {
-      if (!local_only && !unrelated_eff) {
+      if (promotes) {
          *att_available = true;
       } else {
          *att_local_avail_stages |= hk_pass_merge_stage_after_mask(dst_stages);
@@ -371,6 +499,23 @@ hk_pass_merge_note_att_avail(bool *att_available,
          *att_available = true;
       }
    }
+}
+
+static inline void
+hk_pass_merge_note_att_avail(bool *att_available,
+                             VkPipelineStageFlags2 *att_local_avail_stages,
+                             VkPipelineStageFlags2 src_stages,
+                             VkAccessFlags2 src_access,
+                             VkPipelineStageFlags2 dst_stages,
+                             VkAccessFlags2 dst_access, bool buffer,
+                             bool transition, bool unrelated_local_image,
+                             bool external_image, bool unified_ext_enabled,
+                             bool local_att_enabled)
+{
+   hk_pass_merge_note_att_avail_chain(
+      att_available, att_local_avail_stages, NULL, src_stages, src_access,
+      dst_stages, dst_access, buffer, transition, unrelated_local_image,
+      external_image, unified_ext_enabled, local_att_enabled);
 }
 
 /* Whether intra-CB render-pass continuation may merge a pass whose active

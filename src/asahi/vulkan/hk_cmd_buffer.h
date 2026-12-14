@@ -2934,6 +2934,10 @@ struct hk_cs {
    uint32_t restart_index;
    bool restart_index_set;
 
+   /* M5: ordered execution-chaining and visibility-promoting barrier edges
+    * recorded between passes merged into this render stream. */
+   struct hk_pass_merge_chain m5_chain;
+
    /* ---- Section 3: guarded tail payloads, never bulk-zeroed on create ---- */
    /* Fields of the M5 HAL300 graphics core this stream last emitted, and the
     * records they packed to. Guarded by m5_ppp_emitted_valid above. */
@@ -4156,6 +4160,8 @@ struct hk_cmd_buffer {
       /* Attachment-local availability stages reachable by a subsequent
        * barrier's srcStageMask without non-local visibility having occurred. */
       VkPipelineStageFlags2 att_local_avail_stages;
+      /* Ordered execution/visibility chain edges recorded since this pass ended. */
+      struct hk_pass_merge_chain chain;
       /* The render state the instance ended with. */
       struct hk_rendering_state render;
    } pass_merge, suspended_pass;
@@ -5229,6 +5235,19 @@ hk_deferred_clears_owned_by_vdm(const struct hk_cmd_buffer *cmd,
       return false;
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
       if (cmd->state.deferred_clear[i].vdm_cs != cs)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
+hk_deferred_clears_owned_by_vdm_unexposed(const struct hk_cmd_buffer *cmd,
+                                          const struct hk_cs *cs)
+{
+   if (!hk_deferred_clears_owned_by_vdm(cmd, cs))
+      return false;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      if (cmd->state.deferred_clear[i].non_att_visible)
          return false;
    }
    return true;
