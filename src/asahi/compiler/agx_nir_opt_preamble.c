@@ -311,12 +311,88 @@ instr_cost(nir_instr *instr, const void *data)
  * top-level single-use loads when the uniform file fills up. */
 struct preamble_weight_ctx {
    const struct set *branches;
+   const nir_cf_node *top_level_guard;
 };
 
 static bool
 is_branch(const struct set *branches, nir_cf_node *node)
 {
    return branches && node && _mesa_set_search(branches, node);
+}
+
+static unsigned
+count_cf_blocks(struct exec_list *list)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         n++;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n += count_cf_blocks(&nif->then_list);
+         n += count_cf_blocks(&nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         n += count_cf_blocks(&nir_cf_node_as_loop(node)->body);
+      }
+   }
+   return n;
+}
+
+static bool
+cf_list_is_single_empty_block(struct exec_list *list)
+{
+   if (!exec_list_is_singular(list))
+      return false;
+   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(list),
+                                      node);
+   if (node->type != nir_cf_node_block)
+      return false;
+   return exec_list_is_empty(&nir_cf_node_as_block(node)->instr_list);
+}
+
+/* Detect a single top-level compute bounds guard (e.g. `if (gid < dims)`)
+ * wrapping > 80% of main's blocks so it does not incur the /8 cold-branch
+ * penalty and preserves relative priority against speculative inner branches. */
+static const nir_cf_node *
+find_top_level_compute_guard(nir_shader *nir)
+{
+   if (!mesa_shader_stage_is_compute(nir->info.stage))
+      return NULL;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return NULL;
+
+   nir_if *guard = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_loop)
+         return NULL;
+      if (node->type == nir_cf_node_if) {
+         if (guard)
+            return NULL;
+         guard = nir_cf_node_as_if(node);
+      }
+   }
+   if (!guard)
+      return NULL;
+
+   const unsigned total = count_cf_blocks(&impl->body);
+   if (total == 0)
+      return NULL;
+
+   const unsigned then_blocks = count_cf_blocks(&guard->then_list);
+   const unsigned else_blocks = count_cf_blocks(&guard->else_list);
+   const unsigned dominant = MAX2(then_blocks, else_blocks);
+   const unsigned wrapped = then_blocks + else_blocks;
+   const bool one_arm_empty =
+      cf_list_is_single_empty_block(&guard->else_list) ||
+      cf_list_is_single_empty_block(&guard->then_list);
+
+   if (dominant * 5u > total * 4u ||
+       (one_arm_empty && wrapped * 5u > total * 4u))
+      return &guard->cf_node;
+
+   return NULL;
 }
 
 static float
@@ -327,6 +403,8 @@ execution_weight(nir_block *block, const void *data)
    if (!wctx)
       return weight;
    for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
+      if (node == wctx->top_level_guard)
+         continue;
       if (is_branch(wctx->branches, node))
          weight /= 8.0f;
       else if (node->type == nir_cf_node_loop)
@@ -409,6 +487,136 @@ surviving_branches(nir_shader *nir, const nir_opt_preamble_options *options,
    return branches;
 }
 
+static nir_block *
+src_use_block(const nir_src *use)
+{
+   if (nir_src_is_if(use)) {
+      return nir_cf_node_as_block(
+         nir_cf_node_prev(&nir_src_use_if(use)->cf_node));
+   }
+
+   nir_instr *parent = nir_src_use_instr(use);
+   if (parent->type == nir_instr_type_phi) {
+      nir_phi_src *ps = exec_node_data(nir_phi_src, use, src);
+      return ps->pred;
+   }
+   return parent->block;
+}
+
+static const nir_cf_node *
+enclosing_loop(const nir_block *block)
+{
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return n;
+   }
+   return NULL;
+}
+
+static bool
+g17p_is_span_bonus_instr(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_intrinsic) {
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_load_constant_agx:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_global_constant:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   if (instr->type == nir_instr_type_alu) {
+      switch (nir_instr_as_alu(instr)->op) {
+      case nir_op_bounds_agx:
+      case nir_op_pack_64_2x32_split:
+      case nir_op_pack_64_2x32:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   return false;
+}
+
+static float
+g17p_span_and_use_multiplier(const nir_def *def)
+{
+   const nir_block *def_blk = nir_def_block(def);
+   const nir_cf_node *def_loop = enclosing_loop(def_blk);
+   unsigned min_blk = def_blk->index;
+   unsigned max_blk = def_blk->index;
+   unsigned num_uses = 0;
+   const nir_block *seen[4] = {0};
+   unsigned distinct_use_blocks = 0;
+   bool crosses_loop = false;
+
+   nir_foreach_use_including_if(use, def) {
+      num_uses++;
+      const nir_block *ub = src_use_block(use);
+      if (ub->index < min_blk)
+         min_blk = ub->index;
+      if (ub->index > max_blk)
+         max_blk = ub->index;
+      if (enclosing_loop(ub) != def_loop)
+         crosses_loop = true;
+
+      if (distinct_use_blocks < ARRAY_SIZE(seen)) {
+         bool found = false;
+         for (unsigned i = 0; i < distinct_use_blocks; ++i) {
+            if (seen[i] == ub) {
+               found = true;
+               break;
+            }
+         }
+         if (!found)
+            seen[distinct_use_blocks++] = ub;
+      }
+   }
+
+   float mult = 1.0f;
+   if (num_uses >= 2)
+      mult *= 1.0f + 0.5f * (float)MIN2(num_uses - 1, 4u);
+   if (crosses_loop || (max_blk - min_blk >= 4u) || distinct_use_blocks >= 4u)
+      mult *= 2.0f;
+
+   return MIN2(mult, 6.0f);
+}
+
+static bool
+g17p_is_single_use_cheap_uniform_alu(const nir_alu_instr *alu)
+{
+   if (alu->def.bit_size > 32)
+      return false;
+
+   switch (alu->op) {
+   case nir_op_fmul:
+   case nir_op_fadd:
+   case nir_op_bcsel:
+   case nir_op_fneg:
+      break;
+   default:
+      return false;
+   }
+
+   unsigned uses = 0;
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (++uses > 1)
+         return false;
+   }
+   if (uses != 1)
+      return false;
+
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (alu->src[i].src.ssa->divergent)
+         return false;
+   }
+
+   return true;
+}
+
 static float
 def_use_execution_weight(const nir_def *def, const void *data)
 {
@@ -416,20 +624,7 @@ def_use_execution_weight(const nir_def *def, const void *data)
    if (!data)
       return weight;
    nir_foreach_use_including_if(use, def) {
-      nir_block *ub;
-      if (nir_src_is_if(use)) {
-         ub = nir_cf_node_as_block(
-            nir_cf_node_prev(&nir_src_use_if(use)->cf_node));
-      } else {
-         nir_instr *parent = nir_src_use_instr(use);
-         if (parent->type == nir_instr_type_phi) {
-            nir_phi_src *ps = exec_node_data(nir_phi_src, use, src);
-            ub = ps->pred;
-         } else {
-            ub = parent->block;
-         }
-      }
-      float w = execution_weight(ub, data);
+      float w = execution_weight(src_use_block(use), data);
       if (w > weight)
          weight = w;
    }
@@ -447,7 +642,18 @@ instr_cost_g17p(nir_instr *instr, const void *data)
       if (alu->op == nir_op_fabs && alu->def.bit_size <= 32)
          return weight;
    }
-   return instr_cost(instr, data) * weight;
+
+   float base = instr_cost(instr, data);
+   if (def && data) {
+      if (g17p_is_span_bonus_instr(instr)) {
+         base *= g17p_span_and_use_multiplier(def);
+      } else if (instr->type == nir_instr_type_alu &&
+                 g17p_is_single_use_cheap_uniform_alu(nir_instr_as_alu(instr))) {
+         base *= 0.25f;
+      }
+   }
+
+   return base * weight;
 }
 
 /* On AGX3C, native uniform-operand float instructions never fold fabs(u), and
@@ -580,7 +786,8 @@ rewrite_cost_g17p(nir_def *def, const void *data)
    nir_block *block = nir_def_block(def);
    float weight = def_use_execution_weight(def, data);
    if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
-       is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)))
+       is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)) &&
+       nir_cf_node_prev(&block->cf_node) != wctx->top_level_guard)
       weight /= 8.0f;
 
    return rewrite_cost_impl(def, true, true, true) * weight;
@@ -607,7 +814,8 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
    nir_block *block = nir_def_block(def);
    float weight = execution_weight(block, data);
    if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
-       is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)))
+       is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)) &&
+       nir_cf_node_prev(&block->cf_node) != wctx->top_level_guard)
       weight /= 8.0f;
 
    return rewrite_cost_impl(def, true, true, false) * weight;
@@ -1493,6 +1701,8 @@ agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
    struct preamble_weight_ctx weight_ctx = {0};
    if (agx3b) {
       nir_divergence_analysis(nir);
+      nir_metadata_require(nir_shader_get_entrypoint(nir),
+                           nir_metadata_block_index);
       options.avoid_instr_cb = agx3b_avoid_instr;
       /* On AGX3B fragment shaders, agx_opt_promote_constants stops at
        * AGX3_FRAGMENT_UNIFORM_END (252), so halves 480..512 cannot hold
@@ -1504,6 +1714,7 @@ agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
          nir->info.stage == MESA_SHADER_FRAGMENT ? 512 : 504;
       branches = surviving_branches(nir, &options, sizes, flatten);
       weight_ctx.branches = branches;
+      weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
       options.cb_data = &weight_ctx;
    } else if (agx3c) {
       nir_divergence_analysis(nir);
