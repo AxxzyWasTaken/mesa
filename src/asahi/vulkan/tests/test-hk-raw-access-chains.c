@@ -3,9 +3,11 @@
  *
  * Tests VK_NV_raw_access_chains (OpRawAccessChainNV) lowering in Borealis:
  * - RobustnessPerElementNV routes multi-component bounded loads through
- *   lower_load_global_bounded() (single whole-element bounds check + zero-page
- *   address mux, zero per-component bounds_agx) and bounded vector stores
- *   through a single guarded vector store without a partial-tail else ladder.
+ *   lower_load_global_constant_offset_instr() on soft-fault targets (preamble-
+ *   hoistable usub_sat limit + zero-latency device_load + single whole-element
+ *   ult + bcsel, zero zero-page refs) and lower_load_global_bounded() on
+ *   hard-fault targets, and coalesces consecutive bounded vector stores under
+ *   a single span check with a per-element (non-scalarized) else fallback.
  * - RobustnessPerComponentNV preserves exact per-component load bounds and
  *   per-component partial-tail store fallback.
  * - Non-overflowing bounds semantics at exact boundaries, partial tails,
@@ -52,6 +54,8 @@ struct lower_counts {
    unsigned bounds_agx;
    unsigned bounds_lt_agx;
    unsigned usub_sat;
+   unsigned ult;
+   unsigned bcsel_vec;
    unsigned ifs;
    unsigned zero_page_refs;
 };
@@ -94,6 +98,10 @@ count_nir(nir_shader *nir)
                   c.bounds_lt_agx++;
                else if (alu->op == nir_op_usub_sat)
                   c.usub_sat++;
+               else if (alu->op == nir_op_ult)
+                  c.ult++;
+               else if (alu->op == nir_op_bcsel && alu->def.num_components > 1)
+                  c.bcsel_vec++;
             }
          }
       }
@@ -324,6 +332,8 @@ test_per_element_soft_and_hard_fault(void)
                                   nir_address_format_64bit_bounded_global));
       nir_validate_shader(nir, "per-element explicit io");
 
+      struct lower_counts c_before = count_nir(nir);
+
       struct global_load_lowering state = {
          .fold_field = false,
          .soft_fault = soft_fault,
@@ -335,18 +345,29 @@ test_per_element_soft_and_hard_fault(void)
       nir_validate_shader(nir, "per-element bounded load lower");
 
       struct lower_counts c = count_nir(nir);
-      /* Single vector load via zero-page muxing (zero per-component bounds_agx)
-       * and single guarded vector store (zero partial-tail scalar fallbacks). */
+      /* Single vector load (zero per-component bounds_agx) and single guarded
+       * vector store (zero partial-tail scalar fallbacks). Soft-fault emits
+       * post-load ult + vector bcsel with zero-latency device_load and zero
+       * zero-page refs; hard-fault uses lower_load_global_bounded zero-page
+       * muxing. */
       CHECK(c.load_global_bounded == 0);
       CHECK(c.load_global_vec == 1);
       CHECK(c.load_global_scalar == 0);
       CHECK(c.bounds_agx == 0);
       CHECK(c.bounds_lt_agx == 0);
-      CHECK(c.zero_page_refs == 1);
+      CHECK(c.usub_sat - c_before.usub_sat == 1);
+      CHECK(c.ult - c_before.ult == 1);
+      CHECK(c.usub_sat == 2); /* 1 for load + 1 for store */
+      if (soft_fault) {
+         CHECK(c.zero_page_refs == 0);
+         CHECK(c.bcsel_vec == 1);
+      } else {
+         CHECK(c.zero_page_refs > 0);
+         CHECK(c.bcsel_vec == 0);
+      }
       CHECK(c.store_global_vec == 1);
       CHECK(c.store_global_scalar == 0);
       CHECK(c.ifs == 1);
-      CHECK(c.usub_sat == 2); /* 1 for load + 1 for store */
 
       /* Verify AGX2, AGX3B (G17P), and AGX3C (G17S) compile cleanly. */
       CHECK(compile_chip(nir, AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G));
@@ -606,7 +627,8 @@ test_device_robustness_disabled_enforces_raw_access_bounds(void)
       CHECK(c.load_global_scalar == 0);
       CHECK(c.bounds_agx == 0);
       CHECK(c.bounds_lt_agx == 0);
-      CHECK(c.zero_page_refs == 1);
+      CHECK(c.zero_page_refs == 0);
+      CHECK(c.bcsel_vec == 1);
       CHECK(c.store_global_vec == 1);
       CHECK(c.store_global_scalar == 0);
       CHECK(c.ifs == 1);
@@ -657,6 +679,8 @@ test_device_robustness_disabled_enforces_raw_access_bounds(void)
                                                     fmt));
       CHECK(nir_lower_explicit_io(nir, nir_var_mem_ssbo, fmt));
 
+      struct lower_counts c_before = count_nir(nir);
+
       struct global_load_lowering state = {
          .fold_field = false,
          .soft_fault = true,
@@ -672,7 +696,8 @@ test_device_robustness_disabled_enforces_raw_access_bounds(void)
       CHECK(c.load_global_scalar == 1);
       CHECK(c.bounds_lt_agx == 1);
       CHECK(c.load_global_vec == 1);
-      CHECK(c.zero_page_refs == 1);
+      CHECK(c.zero_page_refs == 0);
+      CHECK(c.bcsel_vec - c_before.bcsel_vec == 1);
       CHECK(c.store_global_scalar == 1);
       CHECK(c.store_global_vec == 1);
       CHECK(c.ifs == 2);
@@ -1116,6 +1141,201 @@ test_aliased_decoration_clears_inherited_restrict(void)
    ralloc_free(nir);
 }
 
+static nir_def *
+make_bounded_ssbo_desc(nir_builder *b, unsigned preamble_base)
+{
+   nir_def *lo = nir_load_preamble(b, 1, 32, .base = preamble_base);
+   nir_def *hi = nir_load_preamble(b, 1, 32, .base = preamble_base + 2);
+   nir_def *sz = nir_load_preamble(b, 1, 32, .base = preamble_base + 4);
+   return nir_vec4(b, lo, hi, sz, nir_imm_int(b, 0));
+}
+
+static unsigned
+eval_coalesced_per_element_store_count(unsigned nr_vecs, uint32_t bound)
+{
+   nir_builder b = make_shader("eval-rawac-coalesce-stores");
+   const struct glsl_type *uvec4_t = glsl_vector_type(GLSL_TYPE_UINT, 4);
+   nir_def *desc = nir_vec4(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                            nir_imm_int(&b, bound), nir_imm_int(&b, 0));
+   nir_deref_instr *root =
+      nir_build_deref_cast(&b, desc, nir_var_mem_ssbo, glsl_uint8_t_type(), 1);
+   nir_def *base_off = nir_ishl_imm(
+      &b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0), 6);
+   for (unsigned k = 0; k < nr_vecs; k++) {
+      nir_def *off = k ? nir_iadd_imm(&b, base_off, k * 16u) : base_off;
+      nir_deref_instr *ptr = nir_build_deref_ptr_as_array(&b, root, off);
+      nir_deref_instr *elem =
+         nir_build_deref_cast(&b, &ptr->def, nir_var_mem_ssbo, uvec4_t, 0);
+      nir_def *val = nir_imm_ivec4(&b, k + 1, k + 2, k + 3, k + 4);
+      nir_store_deref_with_access(&b, elem, val, 0xf,
+                                  ACCESS_ROBUST_PER_ELEMENT);
+   }
+
+   CHECK(hk_nir_lower_bounded_ssbo_vector_stores(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      nir_address_format_64bit_bounded_global));
+   nir_validate_shader(b.shader, "eval-rawac-coalesce-stores");
+
+   /* Specialize invocation id to 0 (off0 = 0) and fold control flow. */
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic == nir_intrinsic_load_global_invocation_id) {
+            b.cursor = nir_before_instr(instr);
+            nir_def_replace(&in->def, nir_imm_zero(&b, 3, 32));
+         }
+      }
+   }
+   bool progress;
+   do {
+      progress = false;
+      progress |= nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_dead_cf(b.shader);
+      progress |= nir_opt_dce(b.shader);
+   } while (progress);
+
+   struct lower_counts c = count_nir(b.shader);
+   CHECK(c.store_global_scalar == 0);
+   CHECK(c.ifs == 0);
+   ralloc_free(b.shader);
+   return c.store_global_vec;
+}
+
+static void
+test_per_element_coalesced_vector_stores(void)
+{
+   const struct glsl_type *uvec4_t = glsl_vector_type(GLSL_TYPE_UINT, 4);
+
+   /* 1. Two consecutive ACCESS_ROBUST_PER_ELEMENT vec4 stores coalesce under
+    *    1 outer span check + 1 whole-element (non-scalarized) else fallback. */
+   {
+      nir_builder b = make_shader("rawac-coalesce-2vec4");
+      nir_def *desc = make_bounded_ssbo_desc(&b, 0);
+      nir_deref_instr *root =
+         nir_build_deref_cast(&b, desc, nir_var_mem_ssbo, glsl_uint8_t_type(), 1);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off0 = nir_ishl_imm(&b, tid, 5);
+
+      for (unsigned k = 0; k < 2; k++) {
+         nir_def *off = k ? nir_iadd_imm(&b, off0, k * 16u) : off0;
+         nir_deref_instr *ptr = nir_build_deref_ptr_as_array(&b, root, off);
+         nir_deref_instr *elem =
+            nir_build_deref_cast(&b, &ptr->def, nir_var_mem_ssbo, uvec4_t, 0);
+         nir_def *val = nir_imm_ivec4(&b, k + 1, k + 2, k + 3, k + 4);
+         nir_store_deref_with_access(&b, elem, val, 0xf,
+                                     ACCESS_ROBUST_PER_ELEMENT);
+      }
+
+      CHECK(hk_nir_lower_bounded_ssbo_vector_stores(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+         nir_address_format_64bit_bounded_global));
+      nir_validate_shader(b.shader, "rawac-coalesce-2vec4");
+
+      /* Exactly 1 outer if in function body. */
+      unsigned top_ifs = 0;
+      nir_if *outer = NULL;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if) {
+            top_ifs++;
+            outer = nir_cf_node_as_if(node);
+         }
+      }
+      CHECK(top_ifs == 1);
+      CHECK(outer != NULL);
+
+      /* Fast path (then_list): 2 vec4 stores, 0 scalar stores, 0 nested ifs. */
+      unsigned then_vec = 0, then_scalar = 0, then_ifs = 0;
+      foreach_list_typed(nir_cf_node, node, node, &outer->then_list) {
+         if (node->type == nir_cf_node_if) {
+            then_ifs++;
+         } else if (node->type == nir_cf_node_block) {
+            nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_store_global) {
+                  if (in->num_components == 4)
+                     then_vec++;
+                  else
+                     then_scalar++;
+               }
+            }
+         }
+      }
+      CHECK(then_ifs == 0);
+      CHECK(then_vec == 2);
+      CHECK(then_scalar == 0);
+
+      /* Fallback (else_list): 1 per-element vec4 guard (elem 0), 0 scalar stores. */
+      struct lower_counts c = count_nir(b.shader);
+      CHECK(c.ifs == 2); /* 1 outer + 1 inner per-element guard for elem 0 */
+      CHECK(c.store_global_vec == 3); /* 2 fast-path + 1 else elem 0 */
+      CHECK(c.store_global_scalar == 0);
+
+      CHECK(compile_chip(b.shader, AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G));
+      CHECK(compile_chip(b.shader, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P));
+      CHECK(compile_chip(b.shader, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Boundary exactness for 3 coalesced per-element vec4 stores (48B span):
+    *    partial-element bounds drop the straddling element completely with
+    *    zero scalar tail writes while preserving all fully in-bounds elements. */
+   CHECK(eval_coalesced_per_element_store_count(3, 48) == 3);
+   CHECK(eval_coalesced_per_element_store_count(3, 47) == 2);
+   CHECK(eval_coalesced_per_element_store_count(3, 40) == 2);
+   CHECK(eval_coalesced_per_element_store_count(3, 32) == 2);
+   CHECK(eval_coalesced_per_element_store_count(3, 31) == 1);
+   CHECK(eval_coalesced_per_element_store_count(3, 24) == 1);
+   CHECK(eval_coalesced_per_element_store_count(3, 16) == 1);
+   CHECK(eval_coalesced_per_element_store_count(3, 15) == 0);
+   CHECK(eval_coalesced_per_element_store_count(3, 0) == 0);
+
+   /* 3. Mixed access (ACCESS_ROBUST_PER_ELEMENT + ACCESS_ROBUST_PER_COMPONENT)
+    *    must NOT coalesce across differing robustness semantics. */
+   {
+      nir_builder b = make_shader("rawac-no-coalesce-mixed");
+      nir_def *desc = make_bounded_ssbo_desc(&b, 0);
+      nir_deref_instr *root =
+         nir_build_deref_cast(&b, desc, nir_var_mem_ssbo, glsl_uint8_t_type(), 1);
+      nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off0 = nir_ishl_imm(&b, tid, 5);
+      nir_deref_instr *p0 = nir_build_deref_ptr_as_array(&b, root, off0);
+      nir_deref_instr *e0 =
+         nir_build_deref_cast(&b, &p0->def, nir_var_mem_ssbo, uvec4_t, 0);
+      nir_store_deref_with_access(&b, e0, nir_imm_ivec4(&b, 1, 2, 3, 4), 0xf,
+                                  ACCESS_ROBUST_PER_ELEMENT);
+
+      nir_deref_instr *p1 =
+         nir_build_deref_ptr_as_array(&b, root, nir_iadd_imm(&b, off0, 16u));
+      nir_deref_instr *e1 =
+         nir_build_deref_cast(&b, &p1->def, nir_var_mem_ssbo, uvec4_t, 0);
+      nir_store_deref_with_access(&b, e1, nir_imm_ivec4(&b, 5, 6, 7, 8), 0xf,
+                                  ACCESS_ROBUST_PER_COMPONENT);
+
+      CHECK(hk_nir_lower_bounded_ssbo_vector_stores(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+         nir_address_format_64bit_bounded_global));
+      nir_validate_shader(b.shader, "rawac-no-coalesce-mixed");
+
+      unsigned top_ifs = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if)
+            top_ifs++;
+      }
+      CHECK(top_ifs == 2); /* kept separate */
+
+      struct lower_counts c = count_nir(b.shader);
+      CHECK(c.store_global_vec == 2);
+      CHECK(c.store_global_scalar == 3); /* only from the per-component store */
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1129,6 +1349,7 @@ main(void)
    test_untyped_base_and_invalid_operands_rejected();
    test_select_and_phi_mixed_robustness_prefers_per_component();
    test_aliased_decoration_clears_inherited_restrict();
+   test_per_element_coalesced_vector_stores();
    glsl_type_singleton_decref();
    return 0;
 }

@@ -36,6 +36,37 @@ extern "C" {
  * than 128 and 192. Not derived; the snapshot records no numbers.
  */
 #define AGX_M5_RT_REGISTER_BUDGET 160u
+#define AGX_M5_RT_DEFAULT_REGISTER_BUDGET AGX_M5_RT_REGISTER_BUDGET
+
+/* An M5 RT kernel keeps the 640-thread tier of the default budget when
+ * register-allocator spilling (excluding mandatory NIR scratch below
+ * spill_base_B) costs at most this many spill/fill operations, this many bytes
+ * of allocator spill frame, and fewer than AGX_M5_RT_640_INNER_LOOP_SPILL_OPS
+ * allocator ops inside an innermost loop; otherwise it retries at 176/184
+ * halves (576 threads) and above.
+ */
+#define AGX_M5_RT_640_SPILL_OPS            24u
+#define AGX_M5_RT_640_SCRATCH_B            32u
+#define AGX_M5_RT_640_INNER_LOOP_SPILL_OPS 8u
+
+/* An M5 RT kernel that keeps the default budget also tries these smaller
+ * budgets, in order: 144 halves (704 threads), then 128 halves (832 threads).
+ * It keeps each step that adds threads within the same allocator-only spill
+ * bound, and stops at the first step that does not.
+ */
+#define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u}
+
+struct agx_shader_info;
+bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
+                                 const struct agx_shader_info *current);
+bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
+                                     const struct agx_shader_info *current,
+                                     const struct agx_shader_info *trial);
+bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
+                                  const struct agx_shader_info *trial);
+bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand,
+                                      unsigned target);
 
 /* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
  * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
@@ -774,6 +805,8 @@ typedef struct {
     * NIR-level scratch.
     */
    unsigned spill_base_B;
+   unsigned m5_rt_register_budget;
+   unsigned ra_file_alignment;
 
    /* Beginning of stack allocation used for parallel copy lowering */
    bool has_spill_pcopy_reserved;
@@ -1893,12 +1926,20 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
  */
 #define AGX3_SMP_HANDLE_MAX_HALF 252
 
+/* Maximum general preamble uniform halves on AGX3B fragment shaders.
+ * Reserves the trailing 12 halves (500..512) for the Borealis fragment
+ * epilog tail: a 4-half aligned eMRT spill heap pointer plus 8 halves of
+ * relocated blend constants (ALIGN_POT(base, 4) <= 512 - 12).
+ */
+#define AGX3B_FRAGMENT_PREAMBLE_LIMIT (512u - 12u)
+
 bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserved,
                                                   unsigned exports_end,
                                                   unsigned *allocated_inout);
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
+                                         unsigned max_allocated,
                                          bool load_bases, bool store_bases,
                                          bool branch_flags, bool select_flags,
                                          bool reg_cmp_flags);

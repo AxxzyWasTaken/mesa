@@ -354,6 +354,98 @@ TEST(LicmCutset, RejectsWideCutSetExceedingOutputBudget)
    ralloc_free(b.shader);
 }
 
+/* Direct-body rsqrt whose eight products are too wide to hoist (8 escaping
+ * scalars, +14 net halves): the bare rsqrt alone replaces its live-through
+ * input with its live-through result (net 0 halves), so it leaves the loop
+ * while every product stays inside. */
+static void
+check_bare_sfu_closure(bool input_live_in_loop, bool expect_hoist)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "bare_sfu");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_u2f32(&b, nir_channel(&b, lid, 0));
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_def *pads[36];
+   build_pressure_pads(&b, x, 36, pads);
+
+   nir_def *v[8];
+   for (unsigned k = 0; k < 8; ++k)
+      v[k] = nir_fadd_imm(&b, nir_fmul_imm(&b, x, 0.25f * (k + 2)), 0.5f);
+   nir_def *len2 = nir_fadd_imm(&b, nir_fmul(&b, x, x), 1.0f);
+
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+   nir_phi_instr_add_src(i_phi, pre, zero_i);
+   nir_def *idx = &i_phi->def;
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, pre, zero_f);
+   nir_def *acc = &acc_phi->def;
+
+   nir_push_if(&b, nir_uge_imm(&b, idx, 3));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *idxf = nir_u2f32(&b, idx);
+   nir_def *inv_len = nir_frsq(&b, len2);
+   nir_def *sum = acc;
+   for (unsigned k = 0; k < 8; ++k) {
+      /* Each v[k] also feeds iteration-varying math, so it stays live in the
+       * loop whether or not its normalized product is hoisted. */
+      sum = nir_ffma(&b, nir_fmul(&b, v[k], inv_len), idxf, sum);
+      sum = nir_ffma(&b, v[k], idxf, sum);
+   }
+   if (input_live_in_loop)
+      sum = nir_ffma(&b, len2, idxf, sum);
+   sum = consume_pressure_pads(&b, sum, pads, 36);
+   nir_def *i_next = nir_iadd_imm(&b, idx, 1);
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(i_phi, latch, i_next);
+   nir_phi_instr_add_src(acc_phi, latch, sum);
+   nir_instr_insert(nir_before_block(header), &i_phi->instr);
+   nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, acc, ptr, .align_mul = 4);
+   nir_validate_shader(b.shader, "bare_sfu pre");
+
+   const bool progress = agx_nir_opt_licm(b.shader, 128, false);
+   if (expect_hoist)
+      EXPECT_TRUE(progress);
+   nir_validate_shader(b.shader, "bare_sfu post");
+
+   nir_loop *post_loop = find_first_loop(b.shader);
+   ASSERT_NE(post_loop, nullptr);
+   EXPECT_EQ(count_loop_alu(post_loop, nir_op_frsq), expect_hoist ? 0u : 1u);
+   /* The products themselves never leave the loop. */
+   EXPECT_EQ(count_loop_alu(post_loop, nir_op_fmul), 8u);
+
+   ralloc_free(b.shader);
+}
+
+TEST(LicmCutset, HoistsPressureNeutralBareSfuClosure)
+{
+   check_bare_sfu_closure(false, true);
+}
+
+/* If the rsqrt's input is also read later in the loop, hoisting the bare rsqrt
+ * adds a live-through result without freeing anything (+2 net halves), so the
+ * pressure-neutral fallback must not fire. */
+TEST(LicmCutset, KeepsBareSfuClosureThatAddsLiveHalves)
+{
+   check_bare_sfu_closure(true, false);
+}
+
 /* Direct-body speculatable load_constant_agx chain (VolFogMain Loop4 pattern)
  * hoists out of a high-pressure loop while staying within the occupancy tier. */
 TEST(LicmCutset, HoistsDirectBodySpeculatableConstLoadChain)

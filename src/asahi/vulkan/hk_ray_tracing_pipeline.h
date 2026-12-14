@@ -35,6 +35,7 @@ struct nir_shader;
 struct hk_rt_stage_nir {
    uint32_t ref_cnt;
    struct nir_shader *nir;
+   uint32_t bcsel_exp;
 };
 
 struct hk_ray_tracing_pipeline {

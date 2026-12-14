@@ -123,6 +123,86 @@ main(void)
              nir_imm_int(&b, 0xff), v3(0, 0, 1))),
           cb_base | (0u << 2) | (1u << 4) | (0xffu << 18));
 
+   /* Exhaustive check across all 1024 Vulkan ray-flag combinations:
+    * - FORCE_CALLBACK is set iff NoOpaque, CullOpaque, or SkipTriangles is
+    *   set, and GEOMETRY_OPAQUE (bit 14) is ALWAYS clear when FORCE_CALLBACK
+    *   is set;
+    * - otherwise FORCE_OPAQUE (bit 0) iff Opaque, else GEOMETRY_OPAQUE (bit 14);
+    * - FIRST_HIT (bit 11) is set iff TerminateOnFirstHit and !FORCE_CALLBACK;
+    * - facing cull bits 8..9 set iff back XOR front. */
+   for (uint32_t f = 0; f < 0x400; ++f) {
+      struct hk_m5_rt_flag_bits known = {.ones = f, .zeros = ~f};
+      uint32_t got = fold(hk_m5_rt_control(&b, nir_imm_int(&b, f),
+                                           nir_imm_int(&b, 0xaa), v3(0, 0, 1),
+                                           &known));
+      const bool need_cb = (f & SpvRayFlagsNoOpaqueKHRMask) ||
+                           (f & SpvRayFlagsCullOpaqueKHRMask) ||
+                           (f & SpvRayFlagsSkipTrianglesKHRMask);
+      const bool cb_back = f & SpvRayFlagsCullBackFacingTrianglesKHRMask;
+      const bool cb_front = f & SpvRayFlagsCullFrontFacingTrianglesKHRMask;
+      uint32_t exp = HK_M5_RT_CTRL_COMMIT_OPAQUE | (0u << 2) | (1u << 4) |
+                     (0xaau << 18);
+      if (need_cb)
+         exp |= HK_M5_RT_CTRL_FORCE_CALLBACK;
+      else if (f & SpvRayFlagsOpaqueKHRMask)
+         exp |= HK_M5_RT_CTRL_FORCE_OPAQUE;
+      else
+         exp |= HK_M5_RT_CTRL_GEOMETRY_OPAQUE;
+      if (cb_back && !cb_front)
+         exp |= 1u << HK_M5_RT_CTRL_CULL_SHIFT;
+      else if (cb_front && !cb_back)
+         exp |= 2u << HK_M5_RT_CTRL_CULL_SHIFT;
+      if (!need_cb && (f & SpvRayFlagsTerminateOnFirstHitKHRMask))
+         exp |= HK_M5_RT_CTRL_FIRST_HIT;
+      EXPECT(got, exp);
+
+      /* Also verify enable_first_hit=false clears bit 11. */
+      nir_def *kz = NULL;
+      uint32_t got_nofh = fold(hk_m5_rt_control_with_kz(
+         &b, nir_imm_int(&b, f), nir_imm_int(&b, 0xaa), v3(0, 0, 1), &known,
+         false, false, &kz));
+      EXPECT(got_nofh, exp & ~HK_M5_RT_CTRL_FIRST_HIT);
+   }
+
+   /* Static flag analysis through xor, not, shifts and add. */
+   {
+      nir_builder db =
+         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "flags");
+      nir_def *u = nir_load_global(&db, 1, 32, nir_imm_int64(&db, 0x2000), .align_mul = 4);
+      nir_def *v = nir_load_global(&db, 1, 32, nir_imm_int64(&db, 0x2004), .align_mul = 4);
+      nir_def *dyn_cull = nir_iadd_imm(
+         &db,
+         nir_iand_imm(&db, nir_ushr_imm(&db, v, 4),
+                      SpvRayFlagsCullBackFacingTrianglesKHRMask),
+         SpvRayFlagsCullBackFacingTrianglesKHRMask);
+      nir_def *dyn_facing = nir_ior_imm(
+         &db, nir_ior(&db, nir_iand_imm(&db, u, SpvRayFlagsOpaqueKHRMask), dyn_cull),
+         SpvRayFlagsTerminateOnFirstHitKHRMask);
+      struct hk_m5_rt_flag_bits fb1 =
+         hk_m5_rt_analyze_flags(nir_get_scalar(dyn_facing, 0));
+      EXPECT(fb1.ones, SpvRayFlagsTerminateOnFirstHitKHRMask);
+      EXPECT(fb1.zeros & (SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsCullOpaqueKHRMask |
+                          SpvRayFlagsCullNoOpaqueKHRMask |
+                          SpvRayFlagsSkipTrianglesKHRMask),
+             SpvRayFlagsNoOpaqueKHRMask | SpvRayFlagsCullOpaqueKHRMask |
+                SpvRayFlagsCullNoOpaqueKHRMask | SpvRayFlagsSkipTrianglesKHRMask);
+      EXPECT(hk_m5_rt_no_nonopaque_triangles(nir_get_scalar(dyn_facing, 0)), 0);
+
+      nir_def *dyn_xor = nir_ior_imm(
+         &db,
+         nir_ixor(&db,
+                  nir_iand_imm(&db, nir_ishl_imm(&db, u, 2),
+                               SpvRayFlagsTerminateOnFirstHitKHRMask),
+                  nir_imm_int(&db, SpvRayFlagsTerminateOnFirstHitKHRMask)),
+         SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
+      struct hk_m5_rt_flag_bits fb2 =
+         hk_m5_rt_analyze_flags(nir_get_scalar(dyn_xor, 0));
+      EXPECT(fb2.ones, SpvRayFlagsOpaqueKHRMask | SpvRayFlagsSkipAABBsKHRMask);
+      EXPECT(fb2.zeros & SpvRayFlagsNoOpaqueKHRMask, SpvRayFlagsNoOpaqueKHRMask);
+      EXPECT(hk_m5_rt_no_nonopaque_triangles(nir_get_scalar(dyn_xor, 0)), 1);
+      ralloc_free(db.shader);
+   }
+
    /* Bound encoding rounds up. */
    EXPECT(fold(hk_m5_rt_encode_bound(&b, nir_imm_int(&b, 0x3a800000))), 0x1d40);
    EXPECT(fold(hk_m5_rt_encode_bound(&b, nir_imm_int(&b, 0x3a800001))), 0x1d41);
