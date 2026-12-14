@@ -97,6 +97,7 @@ hk_files = files(
   'hk_nir_opt_compute_kernels.c',
   'hk_nir_lower_m5_ray_queries.c',
   'hk_nir_m5_rt_packet.c',
+  'hk_nir_rt_scratch.c',
   'hk_nir_lower_ray_queries.c',
   'hk_nir_lower_robust_image.c',
   'hk_nir_lower_robust_image.h',
@@ -1102,7 +1103,7 @@ if with_tests
     executable(
       'hk_m5_ray_query_test',
       files('tests/test-hk-m5-ray-query.c', 'hk_nir_lower_m5_ray_queries.c',
-            'hk_nir_m5_rt_packet.c', 'hk_m5_rt.c'),
+            'hk_nir_m5_rt_packet.c', 'hk_nir_rt_scratch.c', 'hk_m5_rt.c'),
       include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
         inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
       dependencies : [hk_deps],
@@ -2771,6 +2772,14 @@ if with_tests
     link_with : [libasahi_compiler, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 60, suite : ['asahi'])
+  test('hk_frame_anatomy', executable('hk_frame_anatomy_test',
+    files('tests/test-hk-frame-anatomy.c', 'hk_frame_anatomy.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps],
+    link_with : [libasahi_lib],
+    link_args : [ld_args_gc_sections]),
+    timeout : 30, suite : ['asahi'])
 
   test('hk_attachment_footprint', executable('hk_attachment_footprint_test',
     files('tests/test-hk-attachment-footprint.c'),

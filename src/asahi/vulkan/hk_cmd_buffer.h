@@ -2989,6 +2989,14 @@ struct hk_cs {
    uint64_t anatomy_api_src, anatomy_api_dst;
    uint64_t anatomy_api_src_access, anatomy_api_dst_access;
 
+   /* Frame anatomy profiler only, M5 RT phase counts: TraceRays launches
+    * (excluding template captures), inline M5 ray-query compute dispatches,
+    * and M5 AS build / update dispatches. */
+   uint32_t anatomy_m5_rt_trace_rays;
+   uint32_t anatomy_m5_rt_inline_rq;
+   uint32_t anatomy_m5_as_build;
+   uint32_t anatomy_m5_as_update;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -3996,6 +4004,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->anatomy_precomp[i].dispatches += b->anatomy_precomp[j].dispatches;
    }
    a->anatomy_precomp_other += b->anatomy_precomp_other;
+   a->anatomy_m5_rt_trace_rays += b->anatomy_m5_rt_trace_rays;
+   a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
+   a->anatomy_m5_as_build += b->anatomy_m5_as_build;
+   a->anatomy_m5_as_update += b->anatomy_m5_as_update;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
 }
@@ -4488,6 +4500,10 @@ struct hk_cmd_buffer {
 
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
+
+      /* Frame anatomy profiler only: HK_FA_AS_MODE_* bitmask of active M5 AS
+       * build/update recording (zero when HK_FRAME_ANATOMY is unset). */
+      uint8_t anatomy_as_mode;
 
       /* Scoped around independent transfer meta dispatches (e.g. tiled uploads)
        * whose consecutive launches may overlap on AGX3 CDM. */

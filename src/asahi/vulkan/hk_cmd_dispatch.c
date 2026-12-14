@@ -3021,10 +3021,14 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (internal && s->info.stage != MESA_SHADER_VERTEX && s->data_size)
       goto refused;
    if (!internal) {
-      cmd->state.cs.descriptors.root.cs.constant_data_addr = s->data_size
-         ? hk_pool_upload(cmd, s->data_ptr, s->data_size, HK_MIN_UBO_ALIGNMENT) : 0;
-      if (s->data_size && !cmd->state.cs.descriptors.root.cs.constant_data_addr)
+      const uint64_t constant_data =
+         hk_cmd_upload_constants(cmd, s, MESA_SHADER_COMPUTE);
+      if (s->data_size && !constant_data)
          return;
+      if (cmd->state.cs.descriptors.root.cs.constant_data_addr != constant_data) {
+         cmd->state.cs.descriptors.root.cs.constant_data_addr = constant_data;
+         hk_root_mark_dirty(&cmd->state.cs.descriptors);
+      }
    }
    const uint64_t root = internal ? cmd->state.gfx.root :
       hk_cmd_buffer_upload_compute_root(cmd, s);
@@ -3200,10 +3204,12 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * The two then run side by side; a barrier recorded after them waits for
     * both. M5 indirect dispatches are single hardware records with the same
     * weak tail and obey the same Vulkan barrier rules, so they can overlap
-    * with adjacent application dispatches too. Ray-tracing pipeline kernels
-    * keep their barrier, and so does a kernel with a large per-thread scratch
-    * frame: it runs slower the more of its threads are in flight, so it stays
-    * alone. Ray-query compute dispatches overlap too: enter_query gives each
+    * with adjacent application dispatches too. A kernel with a large per-thread
+    * scratch frame keeps its barrier: it runs slower the more of its threads are
+    * in flight, so it stays alone (and ray-tracing pipelines with continuation
+    * or large scratch stay isolated through that cap or a global stack, or when
+    * HK_M5_RT_OVERLAP_TRACE_RAYS=0 is set). Ray-query and low-scratch
+    * ray-tracing pipeline dispatches overlap too: enter_query gives each
     * warp a clique of its own, whose query descriptor and s3/s6/s10 headers
     * the warp writes before it launches traversal, and the per-USC
     * traversal context every workgroup writes holds only the device's one
@@ -3216,8 +3222,20 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * and batches a build's indirect launches like an application's, through
     * pending_indirect), M5 indirect launches are single hardware records whose
     * argument buffers are written before the preceding phase barrier,
-    * consistent with M5 indirect application dispatches. Explicit API barriers and ray-tracing pipelines
-    * still force a full CDM barrier. */
+    * consistent with M5 indirect application dispatches. Explicit API barriers
+    * always force a full CDM barrier. */
+   const bool is_trace_rays =
+      cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0;
+   const bool overlap_trace_rays =
+      is_trace_rays && !cs->rt_global_stack_bo &&
+      debug_get_bool_option("HK_M5_RT_OVERLAP_TRACE_RAYS", true);
+   const uint32_t rt_max_scratch =
+      (s->b.info.uses_ray_traversal || is_trace_rays)
+         ? (uint32_t)MAX2(
+              debug_get_num_option("HK_M5_RT_OVERLAP_MAX_SCRATCH",
+                                   HK_M5_OVERLAP_MAX_SCRATCH_B),
+              0)
+         : HK_M5_OVERLAP_MAX_SCRATCH_B;
    const bool overlap_meta =
       cmd->state.meta_overlap && !internal &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
@@ -3225,9 +3243,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool app_dispatch =
       (!cmd->in_meta || cmd->state.as_build_recording ||
        cmd->state.meta_overlap) && !internal &&
-      (cmd->state.meta_overlap ||
-       !cmd->state.cs.descriptors.root.cs.trace_rays_addr) &&
-      desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      (cmd->state.meta_overlap || overlap_trace_rays || !is_trace_rays) &&
+      desc.scratch_size <= rt_max_scratch &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool elide_prev =
       (app_dispatch && cs->app_dispatch_end &&
@@ -7575,7 +7592,9 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                 ? UINT64_MAX : cs->pack_static_work + work;
       cs->pack_dispatches++;
    }
-   if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy)) {
+   if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy) &&
+       !cmd->m5_rt_capture) {
+      struct hk_device *fa_dev = hk_cmd_buffer_device(cmd);
       hk_frame_anatomy_note_fs(cs, selected);
       const uint64_t threads = agx_is_indirect(grid) ? 0 :
          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
@@ -7587,6 +7606,10 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                  DIV_ROUND_UP(grid.count[2], local_size.z);
       hk_frame_anatomy_note_grid(cs, selected, threads, wgs,
                                  agx_is_indirect(grid));
+      hk_frame_anatomy_note_m5_rt(
+         cs, desc->root.cs.trace_rays_addr != 0,
+         selected->b.info.uses_ray_traversal && fa_dev->m5_rt.enabled,
+         cmd->state.anatomy_as_mode);
    }
    cs->stats.calls++;
    if (cmd->in_meta)

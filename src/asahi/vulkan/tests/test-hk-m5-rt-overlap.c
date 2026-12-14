@@ -224,9 +224,21 @@ main(void)
    assert(!f.cs.app_dispatch_end);
    assert(dispatch_delta_B(&f, true, 0, 0) == full);
 
-   /* 3. Ray-tracing pipeline dispatches (trace_rays_addr != 0) stay isolated. */
-   assert(dispatch_delta_B(&f, true, 0, 0x1000) == full);
+   /* 3. Ray-tracing pipeline dispatches (trace_rays_addr != 0) elide weak
+    * barriers by default when no shared rt_global_stack_bo is active, and stay
+    * isolated when HK_M5_RT_OVERLAP_TRACE_RAYS=0 or rt_global_stack_bo is set. */
+   assert(dispatch_delta_B(&f, true, 0, 0x1000) == elided);
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   assert(dispatch_delta_B(&f, true, 0, 0x2000) == elided);
+   setenv("HK_M5_RT_OVERLAP_TRACE_RAYS", "0", 1);
+   assert(dispatch_delta_B(&f, true, 0, 0x3000) == full);
    assert(!f.cs.app_dispatch_end);
+   assert(dispatch_delta_B(&f, true, 0, 0) == full);
+   unsetenv("HK_M5_RT_OVERLAP_TRACE_RAYS");
+   f.cs.rt_global_stack_bo = (struct agx_bo *)1;
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == full);
+   assert(!f.cs.app_dispatch_end);
+   f.cs.rt_global_stack_bo = NULL;
    assert(dispatch_delta_B(&f, true, 0, 0) == full);
 
    /* 4. Large-scratch RT dispatch (> HK_M5_OVERLAP_MAX_SCRATCH_B) stays isolated. */
@@ -264,6 +276,67 @@ main(void)
           indirect_full);
    f.cmd->state.as_build_recording = false;
    f.cmd->in_meta = false;
+
+   /* 7. hk_dispatch_m5_native() reuses per-cmd-buffer constant_data uploads
+    * keyed by constant_data_id, clears constant_data_addr for shaders without
+    * constant data without evicting the cached upload, and uploads anew when
+    * constant_data_id changes. */
+   const uint32_t const_a[16] = {
+      0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+      0x55555555u, 0x66666666u, 0x77777777u, 0x88888888u,
+   };
+   const uint32_t const_b[16] = {
+      0xaaaaaaaau, 0xbbbbbbbbu, 0xccccccccu, 0xddddddddu,
+   };
+   f.shader.data_ptr = const_a;
+   f.shader.data_size = sizeof(const_a);
+   f.shader.constant_data_id = 101;
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == elided);
+   const uint64_t addr_a =
+      f.cmd->state.cs.descriptors.root.cs.constant_data_addr;
+   assert(addr_a != 0);
+   assert((addr_a & (HK_MIN_UBO_ALIGNMENT - 1)) == 0);
+   assert(memcmp((const uint8_t *)f.cmd->uploader.main.map +
+                    (addr_a - f.cmd->uploader.main.base),
+                 const_a, sizeof(const_a)) == 0);
+   const uint32_t main_off_after_a = f.cmd->uploader.main.offset;
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == elided);
+   assert(f.cmd->state.cs.descriptors.root.cs.constant_data_addr == addr_a);
+   assert(f.cmd->uploader.main.offset == main_off_after_a);
+
+   /* Interleaving a shader with no constant data clears root.cs.constant_data_addr
+    * without evicting the cached upload for constant_data_id 101. */
+   f.shader.data_ptr = NULL;
+   f.shader.data_size = 0;
+   f.shader.constant_data_id = 0;
+   assert(dispatch_delta_B(&f, false, 0, 0) == elided);
+   assert(f.cmd->state.cs.descriptors.root.cs.constant_data_addr == 0);
+
+   f.shader.data_ptr = const_a;
+   f.shader.data_size = sizeof(const_a);
+   f.shader.constant_data_id = 101;
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == elided);
+   assert(f.cmd->state.cs.descriptors.root.cs.constant_data_addr == addr_a);
+   assert(f.cmd->uploader.main.offset == main_off_after_a);
+
+   /* A distinct constant_data_id triggers a fresh upload at a distinct address. */
+   f.shader.data_ptr = const_b;
+   f.shader.data_size = sizeof(const_b);
+   f.shader.constant_data_id = 102;
+   assert(dispatch_delta_B(&f, true, 0, 0x4000) == elided);
+   const uint64_t addr_b =
+      f.cmd->state.cs.descriptors.root.cs.constant_data_addr;
+   assert(addr_b != 0 && addr_b != addr_a);
+   assert(memcmp((const uint8_t *)f.cmd->uploader.main.map +
+                    (addr_b - f.cmd->uploader.main.base),
+                 const_b, sizeof(const_b)) == 0);
+   assert(memcmp((const uint8_t *)f.cmd->uploader.main.map +
+                    (addr_a - f.cmd->uploader.main.base),
+                 const_a, sizeof(const_a)) == 0);
+   assert(f.cmd->uploader.main.offset > main_off_after_a);
+   f.shader.data_ptr = NULL;
+   f.shader.data_size = 0;
+   f.shader.constant_data_id = 0;
 
    fixture_fini(&f);
    return 0;

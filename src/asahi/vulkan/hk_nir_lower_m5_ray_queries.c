@@ -43,6 +43,8 @@
 #include "hk_nir_m5_rt_packet.h"
 #include "compiler/spirv/spirv.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
+#include "util/bitset.h"
 #include "util/format/u_formats.h"
 #include "util/hash_table.h"
 
@@ -193,6 +195,10 @@ struct m5_rq_site {
    bool committed_c0_full;
    bool committed_c0_t;
    bool committed_c1;
+   bool flags_analyzed;
+   struct hk_m5_rt_flag_bits flag_bits;
+   bool no_nonopaque_triangles;
+   bool visibility_only;
 };
 
 struct m5_rq_vars {
@@ -234,6 +240,7 @@ struct m5_rq_vars {
    struct m5_rq_site site;
    bool needs_sw;
    bool eager_launch;
+   bool cand_in_scs;
 
    /* Hardware intersector state (non-NULL only when hw != NULL).
     * hw_meta packs: [7:0] cand_idx, [15:8] cand_count, [16] suspended,
@@ -268,7 +275,7 @@ init_hit_vars(void *ctx, nir_shader *shader, unsigned n, const char *base,
 static struct m5_rq_vars *
 create_rq_vars(void *ctx, nir_shader *shader, nir_variable *query, bool use_hw,
                const struct m5_rq_site *site, bool needs_sw, bool eager_launch,
-               bool shared_sw, bool short_stack)
+               bool cand_in_scs, bool shared_sw, bool short_stack)
 {
    struct m5_rq_vars *vars = rzalloc(ctx, struct m5_rq_vars);
    unsigned n = glsl_type_is_array(query->type) ? glsl_get_length(query->type) : 1;
@@ -281,7 +288,8 @@ create_rq_vars(void *ctx, nir_shader *shader, nir_variable *query, bool use_hw,
    vars->site = *site;
    vars->needs_sw = needs_sw;
    vars->eager_launch = eager_launch;
-   bool needs_candidates = site->needs_candidates;
+   vars->cand_in_scs = cand_in_scs;
+   bool needs_candidates = site->needs_candidates && !cand_in_scs;
 
    vars->root = rq_variable_create(ctx, shader, n, u64, name, "_root");
    vars->flags = rq_variable_create(ctx, shader, n, u32, name, "_flags");
@@ -634,11 +642,46 @@ m5_hw_release_owner(nir_builder *b, nir_def *index,
                  0x1);
 }
 
-static void
-terminate_on_first_hit(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
+static inline unsigned
+m5_hw_s10_stride_shift(const struct hk_m5_rt_hw_config *hw)
 {
-   nir_push_if(b, nir_test_mask(b, rq_load(b, index, vars->flags),
-                                SpvRayFlagsTerminateOnFirstHitKHRMask));
+   if (hw && hw->driver_B == 512u)
+      return 9u;
+   if (hw && hw->driver_B == 256u)
+      return 8u;
+   return HK_M5_RT_S10_STRIDE_SHIFT;
+}
+
+static nir_def *m5_scs_load(nir_builder *b, unsigned n, nir_def *addr);
+
+static void
+terminate_on_first_hit(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
+                       const struct m5_rq_site *site,
+                       const struct hk_m5_rt_hw_config *hw)
+{
+   if (site && site->flags_analyzed) {
+      if (site->flag_bits.zeros & SpvRayFlagsTerminateOnFirstHitKHRMask)
+         return;
+      if (site->flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask) {
+         rq_store(b, index, vars->active, nir_imm_false(b));
+         m5_hw_release_owner(b, index, vars);
+         return;
+      }
+   }
+   nir_def *flags;
+   if (hw && !vars->needs_sw) {
+      nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
+      nir_def *s10_warp = nir_iadd_imm(
+         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u),
+                         m5_hw_s10_stride_shift(hw)),
+         hw->stacks_end);
+      nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
+      nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
+      flags = m5_scs_load(b, 1, nir_iadd_imm(b, s10_hdr, HK_M5_RT_S10_FLAGS_B));
+   } else {
+      flags = rq_load(b, index, vars->flags);
+   }
+   nir_push_if(b, nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask));
    {
       rq_store(b, index, vars->active, nir_imm_false(b));
       m5_hw_release_owner(b, index, vars);
@@ -1388,17 +1431,38 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       nir_def *s3_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 6), 0x8000u);
       nir_def *s6_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 3), hw->driver_end);
       nir_def *s10_warp = nir_iadd_imm(
-         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u),
+                         m5_hw_s10_stride_shift(hw)),
          hw->stacks_end);
       nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
       nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
 
       /* Clear s6 and initialize the warp-contiguous s10 header (16 bytes):
-       * {committed_t, status (0, keeping reserved byte +0x07 zero), ray_flags,
-       * tmin}. */
+       * {committed_t, status (0 or VISIBILITY_ONLY, keeping reserved byte +0x07
+       * zero), ray_flags, tmin}. */
+      const uint32_t init_status =
+         site->visibility_only ? HK_M5_RT_S10_VISIBILITY_ONLY : 0u;
       m5_scs_store(b, nir_imm_ivec2(b, 0, 0), s6_base);
-      m5_scs_store(b, nir_vec4(b, tmax_hw, nir_imm_int(b, 0), s10_flags, tmin_hw),
+      m5_scs_store(b, nir_vec4(b, tmax_hw, nir_imm_int(b, init_status),
+                               s10_flags, tmin_hw),
                    s10_hdr);
+
+      /* Fold extra_flags into statically known flag bits (matching s10_flags).
+       * When site->needs_aabb is true, dir_zero may dynamically OR SkipTriangles
+       * into s10_flags, so SkipTriangles is no longer guaranteed clear. */
+      struct hk_m5_rt_flag_bits eff_bits = site->flag_bits;
+      if (extra_flags) {
+         eff_bits.ones |= extra_flags;
+         eff_bits.zeros &= ~extra_flags;
+      }
+      if (site->needs_aabb)
+         eff_bits.zeros &= ~SpvRayFlagsSkipTrianglesKHRMask;
+
+      nir_def *kz = NULL;
+      nir_def *ctrl = hk_m5_rt_control_with_kz(
+         b, s10_flags, cull_mask, dir_hw,
+         site->flags_analyzed ? &eff_bits : NULL, hw->force_callback,
+         !hw->disable_first_hit, &kz);
 
       /* Write s3 q0, q1, q3 before loading root bounds for q2 so bounds and
        * setup temporaries do not overlap with s10 init or packet packing. */
@@ -1406,8 +1470,7 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
                                nir_channel(b, origin, 1), nir_channel(b, dir_hw, 1)),
                    s3_base);
       m5_scs_store(b, nir_vec4(b, nir_channel(b, origin, 2), nir_channel(b, dir_hw, 2),
-                               hk_m5_rt_admit_tmax(b, tmax_hw),
-                               hk_m5_rt_callback_control(b, s10_flags, cull_mask, dir_hw)),
+                               hk_m5_rt_admit_tmax(b, tmax_hw), ctrl),
                    nir_iadd_imm(b, s3_base, 16));
       m5_scs_store(b, nir_imm_ivec4(b, 0, 0, 0, 0), nir_iadd_imm(b, s3_base, 48));
 
@@ -1425,8 +1488,8 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
          .root_max = nir_vec3(b, nir_channel(b, b0, 3), nir_channel(b, b1, 0),
                               nir_channel(b, b1, 1)),
       };
-      m5_scs_store(b, nir_vec4(b, hk_m5_rt_setup(b, &ray), nir_imm_int(b, 0),
-                               tmin_hw, nir_imm_int(b, 0)),
+      m5_scs_store(b, nir_vec4(b, hk_m5_rt_setup_with_kz(b, &ray, kz),
+                               nir_imm_int(b, 0), tmin_hw, nir_imm_int(b, 0)),
                    nir_iadd_imm(b, s3_base, 32));
 
       /* Launch M5 hardware traversal and wait for completion/suspension. */
@@ -1444,9 +1507,14 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
          b, nir_iadd(b, s10_warp_done, nir_ishl_imm(b, s10_lane, 5)),
          HK_M5_RT_S10_COMMITTED_B);
 
+      const bool no_hw_cands =
+         !site->needs_candidates ||
+         (site->no_nonopaque_triangles && !site->needs_aabb);
       nir_def *status =
          m5_scs_load(b, 1, nir_iadd_imm(b, s10_hdr_done, HK_M5_RT_S10_STATUS_B));
-      nir_def *cand_cnt = nir_iand_imm(b, status, HK_M5_RT_S10_CAND_MASK);
+      nir_def *cand_cnt = no_hw_cands
+                             ? nir_imm_int(b, 0)
+                             : nir_iand_imm(b, status, HK_M5_RT_S10_CAND_MASK);
       nir_def *suspended = nir_test_mask(b, status, HK_M5_RT_S10_SUSPENDED);
       nir_def *new_committed = nir_test_mask(b, status, HK_M5_RT_S10_NEW_COMMITTED);
       nir_def *term_first =
@@ -1454,7 +1522,9 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       nir_def *term_opaque = nir_iand(b, new_committed, term_first);
 
       if (vars->needs_sw) {
-         nir_def *overflow = nir_test_mask(b, status, HK_M5_RT_S10_OVERFLOW);
+         nir_def *overflow =
+            no_hw_cands ? nir_imm_false(b)
+                        : nir_test_mask(b, status, HK_M5_RT_S10_OVERFLOW);
          nir_def *need_sw = nir_iand(b, overflow, nir_inot(b, term_opaque));
          nir_push_if(b, need_sw);
          rq_store(b, index, vars->hw_state, nir_imm_int(b, M5_HW_SW));
@@ -1497,7 +1567,7 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
          nir_pop_if(b, NULL);
 
          nir_def *no_cands =
-            site->needs_candidates ? nir_ieq_imm(b, cand_cnt, 0) : nir_imm_true(b);
+            no_hw_cands ? nir_imm_true(b) : nir_ieq_imm(b, cand_cnt, 0);
          nir_def *done = nir_ior(
             b, nir_iand(b, no_cands, nir_inot(b, suspended)), term_opaque);
          nir_push_if(b, done);
@@ -1506,9 +1576,9 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
          }
          nir_push_else(b, NULL);
          {
-            nir_def *meta = site->needs_candidates
-                               ? nir_ishl_imm(b, cand_cnt, M5_HW_META_CNT_SHIFT)
-                               : nir_imm_int(b, 0);
+            nir_def *meta = no_hw_cands
+                               ? nir_imm_int(b, 0)
+                               : nir_ishl_imm(b, cand_cnt, M5_HW_META_CNT_SHIFT);
             meta = nir_bcsel(b, suspended,
                              nir_ior_imm(b, meta, M5_HW_META_SUSPENDED), meta);
             meta = nir_bcsel(b, dir_sub,
@@ -1555,14 +1625,12 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
    nir_def *index = p->index;
    nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
    nir_def *s10_warp = nir_iadd_imm(
-      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u),
+                      m5_hw_s10_stride_shift(hw)),
       hw->stacks_end);
    nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
    nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
    nir_def *tmin = rq_load(b, index, vars->tmin);
-   nir_def *term_first =
-      nir_test_mask(b, rq_load(b, index, vars->flags),
-                    SpvRayFlagsTerminateOnFirstHitKHRMask);
 
    nir_loop *loop = nir_push_loop(b);
    {
@@ -1589,9 +1657,12 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             }
             nir_def *has_cl =
                nir_ine_imm(b, rq_load(b, index, vars->closest.kind), M5_HIT_NONE);
+            const uint32_t base_st =
+               site->visibility_only ? HK_M5_RT_S10_VISIBILITY_ONLY : 0u;
             nir_def *init_st =
-               nir_bcsel(b, has_cl, nir_imm_int(b, HK_M5_RT_S10_COMMITTED),
-                         nir_imm_int(b, 0));
+               nir_bcsel(b, has_cl,
+                         nir_imm_int(b, base_st | HK_M5_RT_S10_COMMITTED),
+                         nir_imm_int(b, base_st));
             nir_def *s3_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 6), 0x8000u);
             m5_scs_store(b, hk_m5_rt_admit_tmax(b, cur_t_hw),
                          nir_iadd_imm(b, s3_base, 0x18));
@@ -1647,13 +1718,34 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             }
             nir_pop_if(b, NULL);
 
-            nir_push_if(b, nir_iand(b, new_committed, term_first));
-            {
-               rq_store(b, index, vars->active, nir_imm_false(b));
-               m5_hw_release_owner(b, index, vars);
-               nir_jump(b, nir_jump_break);
+            if (!(site->flags_analyzed &&
+                  (site->flag_bits.zeros & SpvRayFlagsTerminateOnFirstHitKHRMask))) {
+               nir_push_if(b, new_committed);
+               {
+                  if (site->flags_analyzed &&
+                      (site->flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask)) {
+                     rq_store(b, index, vars->active, nir_imm_false(b));
+                     m5_hw_release_owner(b, index, vars);
+                     nir_jump(b, nir_jump_break);
+                  } else {
+                     nir_def *s10_flags =
+                        vars->needs_sw
+                           ? rq_load(b, index, vars->flags)
+                           : m5_scs_load(b, 1,
+                                         nir_iadd_imm(b, s10_hdr_done,
+                                                      HK_M5_RT_S10_FLAGS_B));
+                     nir_push_if(b, nir_test_mask(b, s10_flags,
+                                                  SpvRayFlagsTerminateOnFirstHitKHRMask));
+                     {
+                        rq_store(b, index, vars->active, nir_imm_false(b));
+                        m5_hw_release_owner(b, index, vars);
+                        nir_jump(b, nir_jump_break);
+                     }
+                     nir_pop_if(b, NULL);
+                  }
+               }
+               nir_pop_if(b, NULL);
             }
-            nir_pop_if(b, NULL);
 
             if (vars->needs_sw) {
                nir_def *new_ovf = nir_test_mask(b, status, HK_M5_RT_S10_OVERFLOW);
@@ -1696,8 +1788,8 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                nir_iadd(b, nir_ishl_imm(b, idx, 10), nir_ishl_imm(b, s10_lane, 5));
             nir_def *c_at = nir_iadd_imm(
                b, nir_iadd(b, s10_warp, c_off), HK_M5_RT_S10_CANDS_B);
-            nir_def *c0 = m5_scs_load(b, 4, c_at);
             if (site->needs_aabb) {
+               nir_def *c0 = m5_scs_load(b, 4, c_at);
                nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, c_at, 16));
                nir_def *cflags = nir_channel(b, c1, 1);
                nir_def *inst = m5_unpack_s10_inst(b, c1);
@@ -1748,13 +1840,25 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
                   nir_pop_if(b, NULL);
                }
                nir_pop_if(b, NULL);
+            } else if (vars->cand_in_scs) {
+               nir_def *t_raw = m5_scs_load(b, 1, c_at);
+               nir_def *t = m5_scale_t_from_hw(b, t_raw, meta);
+               nir_def *in_iv =
+                  nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t));
+               nir_push_if(b, in_iv);
+               {
+                  nir_store_var(b, p->result, nir_imm_true(b), 0x1);
+                  nir_jump(b, nir_jump_break);
+               }
+               nir_pop_if(b, NULL);
             } else {
-               nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, c_at, 16));
+               nir_def *c0 = m5_scs_load(b, 4, c_at);
                nir_def *t = m5_scale_t_from_hw(b, nir_channel(b, c0, 0), meta);
                nir_def *in_iv =
                   nir_iand(b, nir_fge(b, t, tmin), m5_interval_upper(b, p, t));
                nir_push_if(b, in_iv);
                {
+                  nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, c_at, 16));
                   nir_def *cflags = nir_channel(b, c1, 1);
                   nir_def *inst = m5_unpack_s10_inst(b, c1);
                   struct m5_hit_vars *c = &vars->candidate;
@@ -2090,16 +2194,67 @@ lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    }
 }
 
-static void
-lower_rq_confirm_intersection(nir_builder *b, nir_def *index, struct m5_rq_vars *vars)
+static nir_def *
+m5_hw_cand_addr(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
+                const struct hk_m5_rt_hw_config *hw, nir_def **out_meta)
 {
-   copy_hit(b, index, &vars->closest, &vars->candidate);
-   terminate_on_first_hit(b, index, vars);
+   nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
+   nir_def *s10_warp = nir_iadd_imm(
+      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u),
+                      m5_hw_s10_stride_shift(hw)),
+      hw->stacks_end);
+   nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
+   nir_def *meta = rq_load(b, index, vars->hw_meta);
+   if (out_meta)
+      *out_meta = meta;
+   nir_def *slot = nir_iadd_imm(b, nir_iand_imm(b, meta, M5_HW_META_IDX_MASK), -1);
+   nir_def *c_off = nir_iadd(b, nir_ishl_imm(b, slot, 10), nir_ishl_imm(b, s10_lane, 5));
+   return nir_iadd_imm(b, nir_iadd(b, s10_warp, c_off), HK_M5_RT_S10_CANDS_B);
+}
+
+static void
+lower_rq_confirm_intersection(nir_builder *b, nir_def *index,
+                              struct m5_rq_vars *vars,
+                              const struct m5_rq_site *site,
+                              const struct hk_m5_rt_hw_config *hw)
+{
+   if (vars->cand_in_scs) {
+      nir_def *meta = NULL;
+      nir_def *c_at = m5_hw_cand_addr(b, index, vars, hw, &meta);
+      struct m5_hit_vars *cl = &vars->closest;
+      rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
+      rq_store(b, index, cl->opaque, nir_imm_false(b));
+      if (site->committed_c0_full || site->committed_c0_t) {
+         nir_def *c0 = m5_scs_load(b, site->committed_c0_full ? 4 : 1, c_at);
+         nir_def *raw_t = site->committed_c0_full ? nir_channel(b, c0, 0) : c0;
+         rq_store(b, index, cl->t, m5_scale_t_from_hw(b, raw_t, meta));
+         if (site->committed_c0_full) {
+            rq_store(b, index, cl->barycentrics,
+                     nir_vec2(b, nir_channel(b, c0, 1), nir_channel(b, c0, 2)));
+            rq_store(b, index, cl->primitive, nir_channel(b, c0, 3));
+         }
+      }
+      if (site->committed_c1) {
+         nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, c_at, 16));
+         rq_store(b, index, cl->geometry, nir_channel(b, c1, 0));
+         rq_store(b, index, cl->frontface,
+                  nir_test_mask(b, nir_channel(b, c1, 1),
+                                HK_M5_RT_CAND_FRONTFACE));
+         rq_store(b, index, cl->instance, m5_unpack_s10_inst(b, c1));
+         rq_store(b, index, cl->leaf_tag, m5_unpack_s10_leaf_tag(b, c1));
+      }
+   } else {
+      copy_hit(b, index, &vars->closest, &vars->candidate);
+   }
+   terminate_on_first_hit(b, index, vars, site, hw);
 }
 
 static void
 lower_rq_generate_intersection(nir_builder *b, nir_def *index,
-                               nir_intrinsic_instr *instr, struct m5_rq_vars *vars)
+                               nir_intrinsic_instr *instr,
+                               struct m5_rq_vars *vars,
+                               const struct m5_rq_site *site,
+                               const struct hk_m5_rt_hw_config *hw)
 {
    nir_def *t = instr->src[1].ssa;
    nir_push_if(b, nir_iand(b, nir_fge(b, t, rq_load(b, index, vars->tmin)),
@@ -2107,16 +2262,32 @@ lower_rq_generate_intersection(nir_builder *b, nir_def *index,
    {
       copy_hit(b, index, &vars->closest, &vars->candidate);
       rq_store(b, index, vars->closest.t, t);
-      terminate_on_first_hit(b, index, vars);
+      terminate_on_first_hit(b, index, vars, site, hw);
    }
    nir_pop_if(b, NULL);
 }
 
 static nir_def *
+m5_load_hit_instance(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
+                     bool committed, const struct hk_m5_rt_hw_config *hw)
+{
+   if (!committed && vars->cand_in_scs) {
+      nir_def *c_at = m5_hw_cand_addr(b, index, vars, hw, NULL);
+      nir_def *w = m5_scs_load(b, 2, nir_iadd_imm(b, c_at, 24));
+      return nir_pack_64_2x32_split(
+         b, nir_channel(b, w, 0),
+         nir_iand_imm(b, nir_channel(b, w, 1), HK_M5_RT_S10_INST_HI_MASK));
+   }
+   struct m5_hit_vars *hit = committed ? &vars->closest : &vars->candidate;
+   return rq_load(b, index, hit->instance);
+}
+
+static nir_def *
 lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
-              struct m5_rq_vars *vars)
+              struct m5_rq_vars *vars, const struct hk_m5_rt_hw_config *hw)
 {
    bool committed = nir_intrinsic_committed(instr);
+   bool scs_cand = !committed && vars->cand_in_scs;
    struct m5_hit_vars *hit = committed ? &vars->closest : &vars->candidate;
    unsigned column = nir_intrinsic_column(instr);
 
@@ -2130,58 +2301,94 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    case nir_ray_query_value_world_ray_direction:
       return rq_load(b, index, vars->direction);
    case nir_ray_query_value_intersection_type: {
+      if (scs_cand)
+         return nir_imm_int(b, 0); /* triangle candidate */
       nir_def *kind = rq_load(b, index, hit->kind);
       /* Candidates are triangle (0) or AABB (1); committed hits none (0),
        * triangle (1) or generated (2). */
       return committed ? kind : nir_iadd_imm(b, kind, -1);
    }
    case nir_ray_query_value_intersection_t:
+      if (scs_cand) {
+         nir_def *meta = NULL;
+         nir_def *c_at = m5_hw_cand_addr(b, index, vars, hw, &meta);
+         return m5_scale_t_from_hw(b, m5_scs_load(b, 1, c_at), meta);
+      }
       return rq_load(b, index, hit->t);
    case nir_ray_query_value_intersection_primitive_index:
+      if (scs_cand) {
+         nir_def *c_at = m5_hw_cand_addr(b, index, vars, hw, NULL);
+         return m5_scs_load(b, 1, nir_iadd_imm(b, c_at, 12));
+      }
       return rq_load(b, index, hit->primitive);
    case nir_ray_query_value_intersection_geometry_index:
+      if (scs_cand) {
+         nir_def *c_at = m5_hw_cand_addr(b, index, vars, hw, NULL);
+         return m5_scs_load(b, 1, nir_iadd_imm(b, c_at, 16));
+      }
       return rq_load(b, index, hit->geometry);
    case nir_ray_query_value_intersection_barycentrics:
+      if (scs_cand) {
+         nir_def *c_at = m5_hw_cand_addr(b, index, vars, hw, NULL);
+         return m5_scs_load(b, 2, nir_iadd_imm(b, c_at, 4));
+      }
       return rq_load(b, index, hit->barycentrics);
    case nir_ray_query_value_intersection_front_face:
+      if (scs_cand) {
+         nir_def *c_at = m5_hw_cand_addr(b, index, vars, hw, NULL);
+         return nir_test_mask(b, m5_scs_load(b, 1, nir_iadd_imm(b, c_at, 20)),
+                              HK_M5_RT_CAND_FRONTFACE);
+      }
       return rq_load(b, index, hit->frontface);
    case nir_ray_query_value_intersection_candidate_aabb_opaque:
+      if (vars->cand_in_scs)
+         return nir_imm_false(b);
       return nir_iand(b, rq_load(b, index, vars->candidate.opaque),
                       nir_ieq_imm(b, rq_load(b, index, vars->candidate.kind), M5_HIT_AABB));
    case nir_ray_query_value_intersection_instance_address:
-      return rq_load(b, index, hit->instance);
+      return m5_load_hit_instance(b, index, vars, committed, hw);
    case nir_ray_query_value_intersection_instance_custom_index:
-      return nir_iand_imm(b, m5_load_instance(b, rq_load(b, index, hit->instance),
+      return nir_iand_imm(b, m5_load_instance(b, m5_load_hit_instance(b, index, vars, committed, hw),
                                               M5_INST_CUSTOM_B, 1),
                           0xffffff);
    case nir_ray_query_value_intersection_instance_id:
-      return m5_load_instance(b, rq_load(b, index, hit->instance), M5_INST_INDEX_B, 1);
+      return m5_load_instance(b, m5_load_hit_instance(b, index, vars, committed, hw),
+                              M5_INST_INDEX_B, 1);
    case nir_ray_query_value_intersection_instance_sbt_index: {
-      nir_def *instance = rq_load(b, index, hit->instance);
+      nir_def *instance = m5_load_hit_instance(b, index, vars, committed, hw);
       nir_def *entry = m5_transform_entry(b, instance);
       return nir_iand_imm(b, m5_load_instance(b, entry, M5_XFORM_SBT_B, 1), 0xffffff);
    }
    case nir_ray_query_value_intersection_object_ray_origin: {
       nir_def *cols[4];
-      m5_load_wto(b, rq_load(b, index, hit->instance), cols);
+      m5_load_wto(b, m5_load_hit_instance(b, index, vars, committed, hw), cols);
       return m5_transform(b, cols, rq_load(b, index, vars->origin), true);
    }
    case nir_ray_query_value_intersection_object_ray_direction: {
       nir_def *cols[4];
-      m5_load_wto(b, rq_load(b, index, hit->instance), cols);
+      m5_load_wto(b, m5_load_hit_instance(b, index, vars, committed, hw), cols);
       return m5_transform(b, cols, rq_load(b, index, vars->direction), false);
    }
    case nir_ray_query_value_intersection_world_to_object:
-      return m5_wto_column(b, rq_load(b, index, hit->instance), column);
+      return m5_wto_column(b, m5_load_hit_instance(b, index, vars, committed, hw), column);
    case nir_ray_query_value_intersection_object_to_world: {
-      nir_def *instance = rq_load(b, index, hit->instance);
+      nir_def *instance = m5_load_hit_instance(b, index, vars, committed, hw);
       nir_def *entry = m5_transform_entry(b, instance);
       return m5_load_instance(b, nir_bcsel(b, nir_ine_imm(b, instance, 0), entry,
                                            nir_imm_int64(b, 0)),
                               12 * column, 3);
    }
-   case nir_ray_query_value_intersection_triangle_vertex_positions:
-      return m5_load_tri_vertex(b, rq_load(b, index, hit->leaf_tag), column);
+   case nir_ray_query_value_intersection_triangle_vertex_positions: {
+      nir_def *leaf_tag;
+      if (scs_cand) {
+         nir_def *c_at = m5_hw_cand_addr(b, index, vars, hw, NULL);
+         nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, c_at, 16));
+         leaf_tag = m5_unpack_s10_leaf_tag(b, c1);
+      } else {
+         leaf_tag = rq_load(b, index, hit->leaf_tag);
+      }
+      return m5_load_tri_vertex(b, leaf_tag, column);
+   }
    default:
       UNREACHABLE("Invalid nir_ray_query_value");
    }
@@ -2199,6 +2406,9 @@ struct m5_rq_usage {
    bool all_proceeds_ignore_aabb;
    bool all_inits_eager;
    bool all_inits_skip_aabbs;
+   bool all_inits_no_nonopaque;
+   bool flags_analyzed;
+   struct hk_m5_rt_flag_bits flag_bits;
    unsigned num_inits;
 };
 
@@ -2250,7 +2460,298 @@ m5_site_from_usage(const struct m5_rq_usage *u)
     * a farther triangle over the committed one. */
    s.committed_c0_t = u->uses_comm_c0_t || u->uses_comm_c1 || s.needs_candidates;
    s.committed_c1 = u->uses_comm_c1;
+   s.flags_analyzed = u->flags_analyzed;
+   s.flag_bits = u->flag_bits;
+   bool no_no_opaque =
+      (u->num_inits > 0 && u->all_inits_no_nonopaque) ||
+      (u->flags_analyzed &&
+       (u->flag_bits.zeros & SpvRayFlagsNoOpaqueKHRMask) != 0 &&
+       (u->flag_bits.ones & (SpvRayFlagsOpaqueKHRMask |
+                             SpvRayFlagsCullNoOpaqueKHRMask |
+                             SpvRayFlagsSkipTrianglesKHRMask)) != 0);
+   s.no_nonopaque_triangles = !s.needs_candidates || no_no_opaque;
+   s.visibility_only =
+      !s.needs_candidates &&
+      !u->uses_comm_c0_full && !u->uses_comm_c0_t && !u->uses_comm_c1 &&
+      s.flags_analyzed &&
+      (s.flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0 &&
+      s.no_nonopaque_triangles;
    return s;
+}
+
+static bool
+bitset_words_equal(const BITSET_WORD *a, const BITSET_WORD *b, unsigned words)
+{
+   for (unsigned w = 0; w < words; ++w) {
+      if (a[w] != b[w])
+         return false;
+   }
+   return true;
+}
+
+static bool
+bitset_words_intersect(const BITSET_WORD *a, const BITSET_WORD *b, unsigned words)
+{
+   for (unsigned w = 0; w < words; ++w) {
+      if (a[w] & b[w])
+         return true;
+   }
+   return false;
+}
+
+static bool
+bitset_words_any(const BITSET_WORD *a, unsigned words)
+{
+   for (unsigned w = 0; w < words; ++w) {
+      if (a[w])
+         return true;
+   }
+   return false;
+}
+
+/* Split a single scalar ray-query variable that has multiple rq_initialize
+ * sites into one variable per initialization whenever forward reaching
+ * definitions prove every non-init rq_* use is reached by a unique
+ * rq_initialize (and never from function entry). m5_coalesce_disjoint_ray_queries()
+ * immediately records each split variable's narrow usage facts in site_ht and
+ * coalesces the disjoint ranges back onto a single variable. */
+static void
+m5_split_disjoint_ray_query_inits(nir_shader *shader)
+{
+   if (exec_list_length(&shader->functions) != 1)
+      return;
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   if (!impl)
+      return;
+
+   void *mem_ctx = ralloc_context(NULL);
+   unsigned nq = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type))
+         nq++;
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type))
+         nq++;
+   }
+   if (nq == 0) {
+      ralloc_free(mem_ctx);
+      return;
+   }
+
+   nir_variable **qvars = ralloc_array(mem_ctx, nir_variable *, nq);
+   bool *eligible = ralloc_array(mem_ctx, bool, nq);
+   unsigned *init_counts = rzalloc_array(mem_ctx, unsigned, nq);
+   struct hash_table *var_idx_ht = _mesa_pointer_hash_table_create(mem_ctx);
+   unsigned idx = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type)) {
+         qvars[idx] = var;
+         eligible[idx] = true;
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(idx + 1));
+         idx++;
+      }
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type)) {
+         qvars[idx] = var;
+         eligible[idx] = true;
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(idx + 1));
+         idx++;
+      }
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type != nir_deref_type_var)
+               continue;
+            struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+            if (!e)
+               continue;
+            unsigned q = (unsigned)(uintptr_t)e->data - 1u;
+            nir_foreach_use(src, &d->def) {
+               nir_instr *u = nir_src_use_instr(src);
+               if (u->type != nir_instr_type_intrinsic ||
+                   !nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(u)->intrinsic) ||
+                   src != &nir_instr_as_intrinsic(u)->src[0]) {
+                  eligible[q] = false;
+                  break;
+               }
+            }
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_initialize)
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || d->deref_type != nir_deref_type_var)
+               continue;
+            struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+            if (e)
+               init_counts[(unsigned)(uintptr_t)e->data - 1u]++;
+         }
+      }
+   }
+
+   nir_index_blocks(impl);
+   unsigned nb = impl->num_blocks;
+   unsigned entry_idx = nir_start_block(impl)->index;
+   bool any_split = false;
+
+   for (unsigned q = 0; q < nq; ++q) {
+      if (!eligible[q] || init_counts[q] < 2)
+         continue;
+      nir_variable *var = qvars[q];
+      unsigned k_inits = init_counts[q];
+      unsigned words = BITSET_WORDS(k_inits + 1);
+      void *vctx = ralloc_context(mem_ctx);
+
+      struct hash_table *init_ht = _mesa_pointer_hash_table_create(vctx);
+      unsigned next_init = 0;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_rq_initialize)
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && d->deref_type == nir_deref_type_var && d->var == var) {
+               _mesa_hash_table_insert(init_ht, intr,
+                                       (void *)(uintptr_t)(++next_init));
+            }
+         }
+      }
+      assert(next_init == k_inits);
+
+      BITSET_WORD *reach_in = rzalloc_array(vctx, BITSET_WORD, nb * words);
+      BITSET_WORD *reach_out = rzalloc_array(vctx, BITSET_WORD, nb * words);
+      BITSET_WORD *cur = rzalloc_array(vctx, BITSET_WORD, words);
+      BITSET_SET(reach_in + entry_idx * words, 0);
+
+      bool changed;
+      do {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            BITSET_WORD *in = reach_in + block->index * words;
+            if (!bitset_words_any(in, words))
+               continue;
+            __bitset_copy(cur, in, words);
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_rq_initialize)
+                  continue;
+               struct hash_entry *ie = _mesa_hash_table_search(init_ht, intr);
+               if (ie) {
+                  __bitset_zero(cur, words);
+                  BITSET_SET(cur, (unsigned)(uintptr_t)ie->data);
+               }
+            }
+            BITSET_WORD *out = reach_out + block->index * words;
+            if (!bitset_words_equal(out, cur, words)) {
+               __bitset_copy(out, cur, words);
+               for (unsigned s = 0; s < 2; ++s) {
+                  nir_block *succ = block->successors[s];
+                  if (!succ || succ == impl->end_block)
+                     continue;
+                  BITSET_WORD *sin = reach_in + succ->index * words;
+                  for (unsigned w = 0; w < words; ++w) {
+                     BITSET_WORD nw = sin[w] | out[w];
+                     if (nw != sin[w]) {
+                        sin[w] = nw;
+                        changed = true;
+                     }
+                  }
+               }
+            }
+         }
+      } while (changed);
+
+      struct hash_table *owner_ht = _mesa_pointer_hash_table_create(vctx);
+      bool can_split = true;
+      nir_foreach_block(block, impl) {
+         if (!can_split)
+            break;
+         __bitset_copy(cur, reach_in + block->index * words, words);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_is_ray_query(intr->intrinsic))
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || d->deref_type != nir_deref_type_var || d->var != var)
+               continue;
+            if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+               struct hash_entry *ie = _mesa_hash_table_search(init_ht, intr);
+               assert(ie);
+               __bitset_zero(cur, words);
+               BITSET_SET(cur, (unsigned)(uintptr_t)ie->data);
+               _mesa_hash_table_insert(owner_ht, intr, ie->data);
+            } else {
+               if (BITSET_TEST(cur, 0)) {
+                  can_split = false;
+                  break;
+               }
+               unsigned found = 0;
+               unsigned cnt = 0;
+               for (unsigned w = 0; w < words; ++w) {
+                  BITSET_WORD mask = cur[w];
+                  while (mask) {
+                     unsigned bit = ffs(mask) - 1;
+                     found = w * BITSET_WORDBITS + bit;
+                     cnt++;
+                     mask &= mask - 1;
+                  }
+               }
+               if (cnt != 1) {
+                  can_split = false;
+                  break;
+               }
+               _mesa_hash_table_insert(owner_ht, intr, (void *)(uintptr_t)found);
+            }
+         }
+      }
+
+      if (can_split) {
+         nir_variable **split_vars = ralloc_array(vctx, nir_variable *, k_inits);
+         for (unsigned k = 0; k < k_inits; ++k) {
+            split_vars[k] = nir_local_variable_create(
+               impl, glsl_uint64_t_type(), "rt.query.split");
+            split_vars[k]->data.ray_query = true;
+         }
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               struct hash_entry *oe = _mesa_hash_table_search(owner_ht, intr);
+               if (!oe)
+                  continue;
+               unsigned owner = (unsigned)(uintptr_t)oe->data - 1u;
+               b.cursor = nir_before_instr(instr);
+               nir_deref_instr *nd = nir_build_deref_var(&b, split_vars[owner]);
+               nir_src_rewrite(&intr->src[0], &nd->def);
+            }
+         }
+         any_split = true;
+      }
+
+      ralloc_free(vctx);
+   }
+
+   if (any_split) {
+      nir_remove_dead_derefs(shader);
+      nir_remove_dead_variables(shader,
+                                nir_var_shader_temp | nir_var_function_temp,
+                                NULL);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   ralloc_free(mem_ctx);
 }
 
 /* Coalesce scalar ray-query variables whose live ranges do not interfere via
@@ -2264,21 +2765,44 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
    if (!impl)
       return;
 
-   nir_variable *qvars[64];
+   void *mem_ctx = ralloc_context(NULL);
    unsigned n = 0;
    nir_foreach_variable_in_list(var, &shader->variables) {
-      if (var->data.ray_query && !glsl_type_is_array(var->type) && n < 64)
-         qvars[n++] = var;
+      if (var->data.ray_query && !glsl_type_is_array(var->type))
+         n++;
    }
    nir_foreach_variable_in_list(var, &impl->locals) {
-      if (var->data.ray_query && !glsl_type_is_array(var->type) && n < 64)
-         qvars[n++] = var;
+      if (var->data.ray_query && !glsl_type_is_array(var->type))
+         n++;
    }
-   if (n < 2)
+   if (n < 2) {
+      ralloc_free(mem_ctx);
       return;
+   }
+
+   nir_variable **qvars = ralloc_array(mem_ctx, nir_variable *, n);
+   struct hash_table *var_idx_ht = _mesa_pointer_hash_table_create(mem_ctx);
+   unsigned words = BITSET_WORDS(n);
+   BITSET_WORD *eligible = rzalloc_array(mem_ctx, BITSET_WORD, words);
+   unsigned vi = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type)) {
+         qvars[vi] = var;
+         BITSET_SET(eligible, vi);
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(vi + 1));
+         vi++;
+      }
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (var->data.ray_query && !glsl_type_is_array(var->type)) {
+         qvars[vi] = var;
+         BITSET_SET(eligible, vi);
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(vi + 1));
+         vi++;
+      }
+   }
 
    /* Only coalesce variables whose derefs are exclusively direct rq_* ops. */
-   uint64_t eligible = (n == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << n) - 1u);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_deref)
@@ -2286,21 +2810,16 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
          nir_deref_instr *d = nir_instr_as_deref(instr);
          if (d->deref_type != nir_deref_type_var)
             continue;
-         int q = -1;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var) {
-               q = (int)i;
-               break;
-            }
-         }
-         if (q < 0)
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
             continue;
+         unsigned q = (unsigned)(uintptr_t)e->data - 1u;
          nir_foreach_use(src, &d->def) {
             nir_instr *u = nir_src_use_instr(src);
             if (u->type != nir_instr_type_intrinsic ||
                 !nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(u)->intrinsic) ||
                 src != &nir_instr_as_intrinsic(u)->src[0]) {
-               eligible &= ~(UINT64_C(1) << q);
+               BITSET_CLEAR(eligible, q);
                break;
             }
          }
@@ -2309,24 +2828,20 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
 
    nir_index_blocks(impl);
    unsigned nb = impl->num_blocks;
-   uint64_t *live_in = calloc(nb, sizeof(uint64_t));
-   uint64_t *live_out = calloc(nb, sizeof(uint64_t));
-   if (!live_in || !live_out) {
-      free(live_in);
-      free(live_out);
-      return;
-   }
+   BITSET_WORD *live_in = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+   BITSET_WORD *live_out = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+   BITSET_WORD *live = rzalloc_array(mem_ctx, BITSET_WORD, words);
 
    bool changed;
    do {
       changed = false;
       nir_foreach_block_reverse(block, impl) {
-         uint64_t live = 0;
+         __bitset_zero(live, words);
          for (unsigned s = 0; s < 2; ++s) {
             if (block->successors[s] && block->successors[s] != impl->end_block)
-               live |= live_in[block->successors[s]->index];
+               __bitset_or(live, live, live_in + block->successors[s]->index * words, words);
          }
-         live_out[block->index] = live;
+         __bitset_copy(live_out + block->index * words, live, words);
          nir_foreach_instr_reverse(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
@@ -2336,31 +2851,28 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
             nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
             if (!d || d->deref_type != nir_deref_type_var)
                continue;
-            int q = -1;
-            for (unsigned i = 0; i < n; ++i) {
-               if (qvars[i] == d->var) {
-                  q = (int)i;
-                  break;
-               }
-            }
-            if (q < 0 || !(eligible & (UINT64_C(1) << q)))
+            struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+            if (!e)
                continue;
-            uint64_t bit = UINT64_C(1) << q;
+            unsigned q = (unsigned)(uintptr_t)e->data - 1u;
+            if (!BITSET_TEST(eligible, q))
+               continue;
             if (intr->intrinsic == nir_intrinsic_rq_initialize)
-               live &= ~bit;
+               BITSET_CLEAR(live, q);
             else
-               live |= bit;
+               BITSET_SET(live, q);
          }
-         if (live != live_in[block->index]) {
-            live_in[block->index] = live;
+         BITSET_WORD *lin = live_in + block->index * words;
+         if (!bitset_words_equal(live, lin, words)) {
+            __bitset_copy(lin, live, words);
             changed = true;
          }
       }
    } while (changed);
 
-   uint64_t interfere[64] = {0};
+   BITSET_WORD *interfere = rzalloc_array(mem_ctx, BITSET_WORD, n * words);
    nir_foreach_block_reverse(block, impl) {
-      uint64_t live = live_out[block->index];
+      __bitset_copy(live, live_out + block->index * words, words);
       nir_foreach_instr_reverse(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -2370,76 +2882,85 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
          nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
          if (!d || d->deref_type != nir_deref_type_var)
             continue;
-         int q = -1;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var) {
-               q = (int)i;
-               break;
-            }
-         }
-         if (q < 0 || !(eligible & (UINT64_C(1) << q)))
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
             continue;
-         uint64_t bit = UINT64_C(1) << q;
-         if (intr->intrinsic == nir_intrinsic_rq_initialize) {
-            live &= ~bit;
-         } else {
-            live |= bit;
-         }
-         uint64_t others = live & ~bit;
-         interfere[q] |= others;
-         uint64_t tmp = others;
-         while (tmp) {
-            unsigned r = ffsll(tmp) - 1;
-            interfere[r] |= bit;
-            tmp &= tmp - 1;
+         unsigned q = (unsigned)(uintptr_t)e->data - 1u;
+         if (!BITSET_TEST(eligible, q))
+            continue;
+         if (intr->intrinsic == nir_intrinsic_rq_initialize)
+            BITSET_CLEAR(live, q);
+         else
+            BITSET_SET(live, q);
+         BITSET_WORD *iq = interfere + q * words;
+         for (unsigned w = 0; w < words; ++w) {
+            BITSET_WORD others = live[w];
+            if (w == BITSET_BITWORD(q))
+               others &= ~BITSET_BIT(q);
+            iq[w] |= others;
+            while (others) {
+               unsigned bit = ffs(others) - 1;
+               unsigned r = w * BITSET_WORDBITS + bit;
+               BITSET_SET(interfere + r * words, q);
+               others &= others - 1;
+            }
          }
       }
    }
    /* Queries live at entry also mutually interfere. */
-   uint64_t entry_live = live_in[nir_start_block(impl)->index];
+   BITSET_WORD *entry_live = live_in + nir_start_block(impl)->index * words;
    for (unsigned i = 0; i < n; ++i) {
-      if (entry_live & (UINT64_C(1) << i))
-         interfere[i] |= entry_live & ~(UINT64_C(1) << i);
+      if (!BITSET_TEST(entry_live, i))
+         continue;
+      BITSET_WORD *ii = interfere + i * words;
+      for (unsigned w = 0; w < words; ++w) {
+         BITSET_WORD others = entry_live[w];
+         if (w == BITSET_BITWORD(i))
+            others &= ~BITSET_BIT(i);
+         ii[w] |= others;
+      }
    }
 
-   free(live_in);
-   free(live_out);
-
-   nir_variable *rep[64];
-   uint64_t group_mask[64] = {0};
+   nir_variable **rep = ralloc_array(mem_ctx, nir_variable *, n);
+   unsigned *group_leader = ralloc_array(mem_ctx, unsigned, n);
+   BITSET_WORD *group_mask = rzalloc_array(mem_ctx, BITSET_WORD, n * words);
    unsigned ngroups = 0;
    bool merged = false;
    for (unsigned i = 0; i < n; ++i) {
-      if (!(eligible & (UINT64_C(1) << i))) {
+      if (!BITSET_TEST(eligible, i)) {
          rep[i] = qvars[i];
          continue;
       }
       unsigned g = 0;
       for (; g < ngroups; ++g) {
-         if ((group_mask[g] & interfere[i]) == 0)
+         if (!bitset_words_intersect(group_mask + g * words,
+                                     interfere + i * words, words))
             break;
       }
       if (g == ngroups) {
          rep[i] = qvars[i];
-         group_mask[ngroups++] = UINT64_C(1) << i;
+         group_leader[ngroups] = i;
+         BITSET_SET(group_mask + ngroups * words, i);
+         ngroups++;
       } else {
-         unsigned leader = ffsll(group_mask[g]) - 1;
-         rep[i] = qvars[leader];
-         group_mask[g] |= UINT64_C(1) << i;
+         rep[i] = qvars[group_leader[g]];
+         BITSET_SET(group_mask + g * words, i);
          merged = true;
       }
    }
 
-   if (!merged)
+   if (!merged) {
+      ralloc_free(mem_ctx);
       return;
+   }
 
    /* Record each original query variable's narrower usage flags on its
     * rq_initialize / rq_proceed sites before coalescing derefs, so an opaque
     * or shadow query coalesced with a full hit query does not inherit unused
     * committed-hit SCS loads or candidate handling. */
-   struct m5_rq_site *var_sites[64] = {0};
+   struct m5_rq_site **var_sites = rzalloc_array(mem_ctx, struct m5_rq_site *, n);
    for (unsigned i = 0; i < n; ++i) {
-      if (!(eligible & (UINT64_C(1) << i)))
+      if (!BITSET_TEST(eligible, i))
          continue;
       struct m5_rq_usage u = analyze_query_usage(shader, qvars[i]);
       struct m5_rq_site *s = ralloc(site_ht, struct m5_rq_site);
@@ -2452,17 +2973,19 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic != nir_intrinsic_rq_initialize &&
-             intr->intrinsic != nir_intrinsic_rq_proceed)
+             intr->intrinsic != nir_intrinsic_rq_proceed &&
+             intr->intrinsic != nir_intrinsic_rq_confirm_intersection &&
+             intr->intrinsic != nir_intrinsic_rq_generate_intersection)
             continue;
          nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
          if (!d || d->deref_type != nir_deref_type_var)
             continue;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var && var_sites[i]) {
-               _mesa_hash_table_insert(site_ht, intr, var_sites[i]);
-               break;
-            }
-         }
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
+            continue;
+         unsigned i = (unsigned)(uintptr_t)e->data - 1u;
+         if (var_sites[i])
+            _mesa_hash_table_insert(site_ht, intr, var_sites[i]);
       }
    }
 
@@ -2473,16 +2996,17 @@ m5_coalesce_disjoint_ray_queries(nir_shader *shader, struct hash_table *site_ht)
          nir_deref_instr *d = nir_instr_as_deref(instr);
          if (d->deref_type != nir_deref_type_var)
             continue;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var && rep[i] != d->var) {
-               d->var = rep[i];
-               break;
-            }
-         }
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
+            continue;
+         unsigned i = (unsigned)(uintptr_t)e->data - 1u;
+         if (rep[i] != d->var)
+            d->var = rep[i];
       }
    }
    nir_remove_dead_variables(shader, nir_var_shader_temp | nir_var_function_temp,
                              NULL);
+   ralloc_free(mem_ctx);
 }
 
 static bool
@@ -2515,24 +3039,35 @@ m5_ray_queries_may_overlap_hw(nir_shader *shader)
    if (!impl)
       return true;
 
-   nir_variable *qvars[64];
    unsigned n = 0;
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (!var->data.ray_query)
          continue;
-      if (glsl_type_is_array(var->type) || n >= 64)
+      if (glsl_type_is_array(var->type))
          return true;
-      qvars[n++] = var;
+      n++;
    }
    nir_foreach_variable_in_list(var, &impl->locals) {
       if (!var->data.ray_query)
          continue;
-      if (glsl_type_is_array(var->type) || n >= 64)
+      if (glsl_type_is_array(var->type))
          return true;
-      qvars[n++] = var;
+      n++;
    }
    if (n < 2)
       return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   struct hash_table *var_idx_ht = _mesa_pointer_hash_table_create(mem_ctx);
+   unsigned vi = 0;
+   nir_foreach_variable_in_list(var, &shader->variables) {
+      if (var->data.ray_query)
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(++vi));
+   }
+   nir_foreach_variable_in_list(var, &impl->locals) {
+      if (var->data.ray_query)
+         _mesa_hash_table_insert(var_idx_ht, var, (void *)(uintptr_t)(++vi));
+   }
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -2545,32 +3080,31 @@ m5_ray_queries_may_overlap_hw(nir_shader *shader)
             nir_instr *u = nir_src_use_instr(src);
             if (u->type != nir_instr_type_intrinsic ||
                 !nir_intrinsic_is_ray_query(nir_instr_as_intrinsic(u)->intrinsic) ||
-                src != &nir_instr_as_intrinsic(u)->src[0])
+                src != &nir_instr_as_intrinsic(u)->src[0]) {
+               ralloc_free(mem_ctx);
                return true;
+            }
          }
       }
    }
 
    nir_index_blocks(impl);
    unsigned nb = impl->num_blocks;
-   uint64_t *live_in = calloc(nb, sizeof(uint64_t));
-   uint64_t *live_out = calloc(nb, sizeof(uint64_t));
-   if (!live_in || !live_out) {
-      free(live_in);
-      free(live_out);
-      return true;
-   }
+   unsigned words = BITSET_WORDS(n);
+   BITSET_WORD *live_in = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+   BITSET_WORD *live_out = rzalloc_array(mem_ctx, BITSET_WORD, nb * words);
+   BITSET_WORD *live = rzalloc_array(mem_ctx, BITSET_WORD, words);
 
    bool changed;
    do {
       changed = false;
       nir_foreach_block_reverse(block, impl) {
-         uint64_t live = 0;
+         __bitset_zero(live, words);
          for (unsigned si = 0; si < 2; ++si) {
             if (block->successors[si] && block->successors[si] != impl->end_block)
-               live |= live_in[block->successors[si]->index];
+               __bitset_or(live, live, live_in + block->successors[si]->index * words, words);
          }
-         live_out[block->index] = live;
+         __bitset_copy(live_out + block->index * words, live, words);
          nir_foreach_instr_reverse(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
@@ -2580,37 +3114,36 @@ m5_ray_queries_may_overlap_hw(nir_shader *shader)
                continue;
             nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
             if (!d || d->deref_type != nir_deref_type_var) {
-               free(live_in);
-               free(live_out);
+               ralloc_free(mem_ctx);
                return true;
             }
-            int q = -1;
-            for (unsigned i = 0; i < n; ++i) {
-               if (qvars[i] == d->var) {
-                  q = (int)i;
-                  break;
-               }
-            }
-            if (q < 0)
+            struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+            if (!e)
                continue;
-            uint64_t bit = UINT64_C(1) << q;
+            unsigned q = (unsigned)(uintptr_t)e->data - 1u;
             if (intr->intrinsic == nir_intrinsic_rq_initialize)
-               live &= ~bit;
+               BITSET_CLEAR(live, q);
             else
-               live |= bit;
+               BITSET_SET(live, q);
          }
-         if (live != live_in[block->index]) {
-            live_in[block->index] = live;
+         BITSET_WORD *lin = live_in + block->index * words;
+         if (!bitset_words_equal(live, lin, words)) {
+            __bitset_copy(lin, live, words);
             changed = true;
          }
       }
    } while (changed);
 
-   bool overlap = util_bitcount64(live_in[nir_start_block(impl)->index]) > 1;
+   unsigned entry_bits = 0;
+   BITSET_WORD *entry_live = live_in + nir_start_block(impl)->index * words;
+   for (unsigned w = 0; w < words; ++w)
+      entry_bits += util_bitcount(entry_live[w]);
+   bool overlap = entry_bits > 1;
+
    nir_foreach_block_reverse(block, impl) {
       if (overlap)
          break;
-      uint64_t live = live_out[block->index];
+      __bitset_copy(live, live_out + block->index * words, words);
       nir_foreach_instr_reverse(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -2623,29 +3156,29 @@ m5_ray_queries_may_overlap_hw(nir_shader *shader)
             overlap = true;
             break;
          }
-         int q = -1;
-         for (unsigned i = 0; i < n; ++i) {
-            if (qvars[i] == d->var) {
-               q = (int)i;
+         struct hash_entry *e = _mesa_hash_table_search(var_idx_ht, d->var);
+         if (!e)
+            continue;
+         unsigned q = (unsigned)(uintptr_t)e->data - 1u;
+         if (intr->intrinsic == nir_intrinsic_rq_initialize)
+            BITSET_CLEAR(live, q);
+         else
+            BITSET_SET(live, q);
+         for (unsigned w = 0; w < words; ++w) {
+            BITSET_WORD others = live[w];
+            if (w == BITSET_BITWORD(q))
+               others &= ~BITSET_BIT(q);
+            if (others) {
+               overlap = true;
                break;
             }
          }
-         if (q < 0)
-            continue;
-         uint64_t bit = UINT64_C(1) << q;
-         if (intr->intrinsic == nir_intrinsic_rq_initialize)
-            live &= ~bit;
-         else
-            live |= bit;
-         if ((live & ~bit) != 0) {
-            overlap = true;
+         if (overlap)
             break;
-         }
       }
    }
 
-   free(live_in);
-   free(live_out);
+   ralloc_free(mem_ctx);
    return overlap;
 }
 
@@ -2715,11 +3248,288 @@ init_immediately_followed_by_proceed(nir_intrinsic_instr *init, nir_variable *va
    return false;
 }
 
+static bool
+cf_list_is_empty_blocks(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, n, node, list) {
+      if (n->type != nir_cf_node_block)
+         return false;
+      if (!exec_list_is_empty(&nir_cf_node_as_block(n)->instr_list))
+         return false;
+   }
+   return true;
+}
+
+static bool
+m5_block_only_proceed(nir_block *blk, nir_intrinsic_instr *proceed,
+                      nir_alu_instr *not_alu)
+{
+   nir_foreach_instr(instr, blk) {
+      if (instr == &proceed->instr)
+         continue;
+      if (not_alu && instr == &not_alu->instr)
+         continue;
+      if (instr->type == nir_instr_type_deref)
+         continue;
+      return false;
+   }
+   return true;
+}
+
+/* Match `%p = rq_proceed(var)` (optionally negated by `inot`) at the end of
+ * @blk feeding @cond_def as its sole use. No non-deref instructions may follow
+ * the matched proceed/inot in @blk. */
+static bool
+m5_match_tail_proceed(nir_block *blk, nir_def *cond_def,
+                      nir_intrinsic_instr **proceed_out,
+                      nir_alu_instr **not_out, nir_variable **var_out)
+{
+   if (!cond_def || !list_is_singular(&cond_def->uses))
+      return false;
+
+   nir_alu_instr *not_alu = NULL;
+   nir_def *p_def = cond_def;
+   if (nir_def_instr(cond_def)->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond_def));
+      if (alu->op != nir_op_inot || alu->instr.block != blk)
+         return false;
+      not_alu = alu;
+      p_def = alu->src[0].src.ssa;
+      if (!list_is_singular(&p_def->uses))
+         return false;
+   }
+
+   if (nir_def_instr(p_def)->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(p_def));
+   if (intr->intrinsic != nir_intrinsic_rq_proceed || intr->instr.block != blk)
+      return false;
+
+   nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+   if (!d || d->deref_type != nir_deref_type_var || !d->var->data.ray_query ||
+       glsl_type_is_array(d->var->type))
+      return false;
+
+   for (nir_instr *i = nir_instr_next(&intr->instr); i; i = nir_instr_next(i)) {
+      if (not_alu && i == &not_alu->instr)
+         continue;
+      if (i->type == nir_instr_type_deref)
+         continue;
+      return false;
+   }
+
+   *proceed_out = intr;
+   *not_out = not_alu;
+   *var_out = d->var;
+   return true;
+}
+
+/* Match `if (cond) {} else { break }` or `if (!cond) { break } else {}`. */
+static bool
+m5_if_is_break_on_false(nir_if *nif, bool *break_on_true_out)
+{
+   for (unsigned side = 0; side < 2; ++side) {
+      struct exec_list *empty = side ? &nif->else_list : &nif->then_list;
+      struct exec_list *brk = side ? &nif->then_list : &nif->else_list;
+      if (!cf_list_is_empty_blocks(empty) || exec_list_length(brk) != 1)
+         continue;
+      nir_cf_node *bn = exec_node_data(nir_cf_node, exec_list_get_head(brk), node);
+      if (bn->type != nir_cf_node_block)
+         continue;
+      nir_block *bb = nir_cf_node_as_block(bn);
+      if (exec_list_length(&bb->instr_list) != 1)
+         continue;
+      nir_instr *j = nir_block_first_instr(bb);
+      if (j->type == nir_instr_type_jump &&
+          nir_instr_as_jump(j)->type == nir_jump_break) {
+         *break_on_true_out = side != 0;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Match a rotated `do-while` ray-query proceed loop (as emitted by dxil-spirv
+ * for D3D12 DXR 1.1):
+ *
+ *   p0 = rq_proceed(q);
+ *   if (p0) {
+ *      loop {
+ *         BODY
+ *         p1 = rq_proceed(q);
+ *         if (!p1) break;
+ *      }
+ *   }
+ *
+ * Succeeds whether @proceed is the pre-loop `p0` or the latch `p1`, without
+ * altering the rotated fast path (which keeps opaque hits out of the loop). */
+static bool
+m5_match_rotated_outer_if(nir_intrinsic_instr *proceed,
+                          nir_if *outer_if, nir_block *pre,
+                          nir_loop **loop_out,
+                          nir_block **tail_blk_out,
+                          nir_intrinsic_instr **p1_out,
+                          nir_alu_instr **not1_out)
+{
+   nir_intrinsic_instr *p0 = NULL;
+   nir_alu_instr *not0 = NULL;
+   nir_variable *qvar0 = NULL;
+   if (!m5_match_tail_proceed(pre, outer_if->condition.ssa, &p0, &not0, &qvar0))
+      return false;
+
+   /* Even empty arms can export whether proceed entered the loop. Culling
+    * a candidate can change the selected edge of a live merge phi.
+    */
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&outer_if->cf_node));
+   nir_foreach_phi(phi, merge) {
+      if (!nir_def_is_unused(&phi->def))
+         return false;
+   }
+
+   bool invert0 = not0 != NULL;
+   struct exec_list *loop_branch = invert0 ? &outer_if->else_list : &outer_if->then_list;
+   struct exec_list *empty_branch = invert0 ? &outer_if->then_list : &outer_if->else_list;
+   if (!cf_list_is_empty_blocks(empty_branch) || exec_list_length(loop_branch) != 3)
+      return false;
+
+   nir_cf_node *n0 = exec_node_data(nir_cf_node, exec_list_get_head(loop_branch), node);
+   nir_cf_node *n1 = nir_cf_node_next(n0);
+   nir_cf_node *n2 = nir_cf_node_next(n1);
+   if (n0->type != nir_cf_node_block ||
+       n1->type != nir_cf_node_loop ||
+       n2->type != nir_cf_node_block)
+      return false;
+   if (!exec_list_is_empty(&nir_cf_node_as_block(n0)->instr_list) ||
+       !exec_list_is_empty(&nir_cf_node_as_block(n2)->instr_list))
+      return false;
+
+   nir_loop *loop = nir_cf_node_as_loop(n1);
+   if (nir_loop_has_continue_construct(loop) || exec_list_length(&loop->body) < 3)
+      return false;
+
+   nir_cf_node *tail_latch = exec_node_data(nir_cf_node, exec_list_get_tail(&loop->body), node);
+   nir_cf_node *tail_if_n = nir_cf_node_prev(tail_latch);
+   nir_cf_node *tail_blk_n = tail_if_n ? nir_cf_node_prev(tail_if_n) : NULL;
+   if (!tail_blk_n || tail_latch->type != nir_cf_node_block ||
+       tail_if_n->type != nir_cf_node_if ||
+       tail_blk_n->type != nir_cf_node_block)
+      return false;
+   if (!exec_list_is_empty(&nir_cf_node_as_block(tail_latch)->instr_list))
+      return false;
+
+   nir_if *tail_if = nir_cf_node_as_if(tail_if_n);
+   bool break_on_true = false;
+   if (!m5_if_is_break_on_false(tail_if, &break_on_true))
+      return false;
+
+   nir_block *tail_blk = nir_cf_node_as_block(tail_blk_n);
+   nir_intrinsic_instr *p1 = NULL;
+   nir_alu_instr *not1 = NULL;
+   nir_variable *qvar1 = NULL;
+   if (!m5_match_tail_proceed(tail_blk, tail_if->condition.ssa, &p1, &not1, &qvar1))
+      return false;
+   if (qvar1 != qvar0 || (not1 != NULL) != break_on_true)
+      return false;
+   if (proceed != p0 && proceed != p1)
+      return false;
+
+   *loop_out = loop;
+   *tail_blk_out = tail_blk;
+   *p1_out = p1;
+   *not1_out = not1;
+   return true;
+}
+
+static bool
+m5_match_rotated_proceed_loop(nir_intrinsic_instr *proceed,
+                              nir_loop **loop_out,
+                              nir_block **tail_blk_out,
+                              nir_intrinsic_instr **p1_out,
+                              nir_alu_instr **not1_out)
+{
+   nir_block *blk = proceed->instr.block;
+   if (!blk)
+      return false;
+
+   /* Case 1: @proceed is `p0` at the end of the block preceding `if (p0)`. */
+   nir_cf_node *next_n = nir_cf_node_next(&blk->cf_node);
+   if (next_n && next_n->type == nir_cf_node_if &&
+       m5_match_rotated_outer_if(proceed, nir_cf_node_as_if(next_n), blk,
+                                 loop_out, tail_blk_out, p1_out, not1_out))
+      return true;
+
+   /* Case 2: @proceed is `p1` at the tail of `loop->body` inside `if (p0)`. */
+   if (blk->cf_node.parent->type == nir_cf_node_loop) {
+      nir_loop *loop = nir_cf_node_as_loop(blk->cf_node.parent);
+      if (loop->cf_node.parent->type == nir_cf_node_if) {
+         nir_if *outer_if = nir_cf_node_as_if(loop->cf_node.parent);
+         nir_cf_node *prev_n = nir_cf_node_prev(&outer_if->cf_node);
+         if (prev_n && prev_n->type == nir_cf_node_block &&
+             m5_match_rotated_outer_if(proceed, outer_if, nir_cf_node_as_block(prev_n),
+                                       loop_out, tail_blk_out, p1_out, not1_out))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+m5_body_is_triangle_only(nir_block *body_first, nir_if *tri_if, nir_variable *var)
+{
+   nir_def *type_def = NULL;
+   nir_def *cmp_def = NULL;
+   bool cmp_eq_zero = false;
+   nir_foreach_instr(instr, body_first) {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_rq_load &&
+             !nir_intrinsic_committed(intr) &&
+             nir_intrinsic_ray_query_value(intr) == nir_ray_query_value_intersection_type) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && nir_deref_instr_get_variable(d) == var) {
+               type_def = &intr->def;
+               continue;
+            }
+         }
+      }
+      if (instr->type == nir_instr_type_alu && type_def) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if ((alu->op == nir_op_ieq || alu->op == nir_op_ine) &&
+             ((alu->src[0].src.ssa == type_def && nir_src_is_const(alu->src[1].src) &&
+               nir_src_as_uint(alu->src[1].src) == 0) ||
+              (alu->src[1].src.ssa == type_def && nir_src_is_const(alu->src[0].src) &&
+               nir_src_as_uint(alu->src[0].src) == 0))) {
+            cmp_def = &alu->def;
+            cmp_eq_zero = (alu->op == nir_op_ieq);
+            continue;
+         }
+      }
+      if (!instr_is_pure_between_init_and_proceed(instr, var))
+         return false;
+   }
+   if (!cmp_def || tri_if->condition.ssa != cmp_def)
+      return false;
+   struct exec_list *aabb_list = cmp_eq_zero ? &tri_if->else_list : &tri_if->then_list;
+   return cf_list_is_empty_blocks(aabb_list);
+}
+
 /* Return true if a rq_proceed intrinsic sits in an empty `while (proceed) {}`
- * loop whose return value cannot affect any side effect or state. */
+ * (or rotated `if (p0) { do {} while (p1); }`) loop whose return value cannot
+ * affect any side effect or state. */
 static bool
 is_empty_proceed_loop(nir_intrinsic_instr *proceed)
 {
+   nir_loop *rot_loop = NULL;
+   nir_block *rot_tail = NULL;
+   nir_intrinsic_instr *rot_p1 = NULL;
+   nir_alu_instr *rot_not1 = NULL;
+   if (m5_match_rotated_proceed_loop(proceed, &rot_loop, &rot_tail, &rot_p1, &rot_not1)) {
+      if (exec_list_length(&rot_loop->body) == 3 &&
+          m5_block_only_proceed(rot_tail, rot_p1, rot_not1))
+         return true;
+   }
+
    nir_block *blk = proceed->instr.block;
    if (!blk || blk->cf_node.parent->type != nir_cf_node_loop)
       return false;
@@ -2789,24 +3599,29 @@ is_empty_proceed_loop(nir_intrinsic_instr *proceed)
           nir_instr_as_jump(j)->type == nir_jump_break;
 }
 
-static bool
-cf_list_is_empty_blocks(struct exec_list *list)
-{
-   foreach_list_typed(nir_cf_node, n, node, list) {
-      if (n->type != nir_cf_node_block)
-         return false;
-      if (!exec_list_is_empty(&nir_cf_node_as_block(n)->instr_list))
-         return false;
-   }
-   return true;
-}
-
 /* Return true if a rq_proceed loop body has zero observable effect when
  * rq_load(var, candidate, intersection_type) != 0 (i.e. AABB candidate):
- * matches `while (proceed) { if (cand_type == TRIANGLE) { ... } }`. */
+ * matches both `while (proceed) { if (cand_type == TRIANGLE) { ... } }` and
+ * rotated `if (p0) { do { if (cand_type == TRIANGLE) { ... } } while (p1); }`. */
 static bool
 is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
 {
+   nir_loop *rot_loop = NULL;
+   nir_block *rot_tail = NULL;
+   nir_intrinsic_instr *rot_p1 = NULL;
+   nir_alu_instr *rot_not1 = NULL;
+   if (m5_match_rotated_proceed_loop(proceed, &rot_loop, &rot_tail, &rot_p1, &rot_not1)) {
+      if (exec_list_length(&rot_loop->body) == 5 &&
+          m5_block_only_proceed(rot_tail, rot_p1, rot_not1)) {
+         nir_cf_node *b0 = exec_node_data(nir_cf_node, exec_list_get_head(&rot_loop->body), node);
+         nir_cf_node *g0 = nir_cf_node_next(b0);
+         if (b0->type == nir_cf_node_block && g0 && g0->type == nir_cf_node_if &&
+             nir_cf_node_next(g0) == &rot_tail->cf_node &&
+             m5_body_is_triangle_only(nir_cf_node_as_block(b0), nir_cf_node_as_if(g0), var))
+            return true;
+      }
+   }
+
    nir_block *blk = proceed->instr.block;
    if (!blk || blk->cf_node.parent->type != nir_cf_node_loop)
       return false;
@@ -2877,47 +3692,8 @@ is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
          return false;
    }
 
-   /* Verify body_first has only pure ops plus candidate intersection_type load
-    * and comparison against 0 (TRIANGLE). */
-   nir_def *type_def = NULL;
-   nir_def *cmp_def = NULL;
-   bool cmp_eq_zero = false;
-   nir_foreach_instr(instr, nir_cf_node_as_block(body_first)) {
-      if (instr->type == nir_instr_type_intrinsic) {
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_rq_load &&
-             !nir_intrinsic_committed(intr) &&
-             nir_intrinsic_ray_query_value(intr) == nir_ray_query_value_intersection_type) {
-            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
-            if (d && nir_deref_instr_get_variable(d) == var) {
-               type_def = &intr->def;
-               continue;
-            }
-         }
-      }
-      if (instr->type == nir_instr_type_alu && type_def) {
-         nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if ((alu->op == nir_op_ieq || alu->op == nir_op_ine) &&
-             ((alu->src[0].src.ssa == type_def && nir_src_is_const(alu->src[1].src) &&
-               nir_src_as_uint(alu->src[1].src) == 0) ||
-              (alu->src[1].src.ssa == type_def && nir_src_is_const(alu->src[0].src) &&
-               nir_src_as_uint(alu->src[0].src) == 0))) {
-            cmp_def = &alu->def;
-            cmp_eq_zero = (alu->op == nir_op_ieq);
-            continue;
-         }
-      }
-      if (!instr_is_pure_between_init_and_proceed(instr, var))
-         return false;
-   }
-   if (!cmp_def)
-      return false;
-
-   nir_if *tri_if = nir_cf_node_as_if(guard_n);
-   if (tri_if->condition.ssa != cmp_def)
-      return false;
-   struct exec_list *aabb_list = cmp_eq_zero ? &tri_if->else_list : &tri_if->then_list;
-   return cf_list_is_empty_blocks(aabb_list);
+   return m5_body_is_triangle_only(nir_cf_node_as_block(body_first),
+                                   nir_cf_node_as_if(guard_n), var);
 }
 
 static struct m5_rq_usage
@@ -2927,6 +3703,7 @@ analyze_query_usage(nir_shader *shader, nir_variable *var)
       .all_proceeds_ignore_aabb = true,
       .all_inits_eager = true,
       .all_inits_skip_aabbs = true,
+      .all_inits_no_nonopaque = true,
    };
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_block(block, impl) {
@@ -2940,14 +3717,26 @@ analyze_query_usage(nir_shader *shader, nir_variable *var)
             if (nir_deref_instr_get_variable(deref) != var)
                continue;
             switch (intr->intrinsic) {
-            case nir_intrinsic_rq_initialize:
+            case nir_intrinsic_rq_initialize: {
                u.num_inits++;
                if (!init_immediately_followed_by_proceed(intr, var))
                   u.all_inits_eager = false;
+               nir_scalar flag_s = nir_get_scalar(intr->src[2].ssa, 0);
                if (deref->deref_type != nir_deref_type_var ||
-                   !m5_flags_guarantee_skip_aabbs(nir_get_scalar(intr->src[2].ssa, 0), 0))
+                   !m5_flags_guarantee_skip_aabbs(flag_s, 0))
                   u.all_inits_skip_aabbs = false;
+               if (!hk_m5_rt_no_nonopaque_triangles(flag_s))
+                  u.all_inits_no_nonopaque = false;
+               struct hk_m5_rt_flag_bits fb = hk_m5_rt_analyze_flags(flag_s);
+               if (!u.flags_analyzed) {
+                  u.flag_bits = fb;
+                  u.flags_analyzed = true;
+               } else {
+                  u.flag_bits.ones &= fb.ones;
+                  u.flag_bits.zeros &= fb.zeros;
+               }
                break;
+            }
             case nir_intrinsic_rq_confirm_intersection:
                u.uses_confirm = true;
                break;
@@ -3003,8 +3792,10 @@ m5_rq_site_for_instr(struct hash_table *site_ht, nir_intrinsic_instr *intr,
 {
    struct hash_entry *e = _mesa_hash_table_search(site_ht, intr);
    struct m5_rq_site s = e ? *(const struct m5_rq_site *)e->data : vars->site;
-   if (vars->needs_sw)
+   if (vars->needs_sw) {
       s.committed_c0_t = true;
+      s.visibility_only = false;
+   }
    return s;
 }
 
@@ -3083,8 +3874,10 @@ m5_single_proceed_index(nir_shader *shader, nir_variable *var)
 
 static void
 add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
-          bool use_hw, bool hw_overlap, bool short_stack, unsigned *next_qid)
+          const struct hk_m5_rt_hw_config *hw, bool hw_overlap,
+          bool short_stack, unsigned *next_qid)
 {
+   const bool use_hw = hw != NULL;
    struct m5_rq_usage u = analyze_query_usage(shader, var);
    struct m5_rq_site site = m5_site_from_usage(&u);
    /* Hardware queries with no overlapping active traversal intervals have no
@@ -3096,15 +3889,21 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
    bool needs_sw = !use_hw || hw_overlap;
    bool eager_launch =
       use_hw && !needs_sw && u.num_inits > 0 && u.all_inits_eager;
+   bool cand_in_scs =
+      use_hw && !hw->disable_demand_cands && !needs_sw &&
+      site.needs_candidates && !site.needs_aabb &&
+      !glsl_type_is_array(var->type);
    const unsigned n =
       glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
    const bool shared_sw =
       needs_sw && !use_hw && n > 1 && m5_single_proceed_index(shader, var);
-   if (needs_sw)
+   if (needs_sw) {
       site.committed_c0_t = true;
+      site.visibility_only = false;
+   }
    struct m5_rq_vars *vars =
       create_rq_vars(ht, shader, var, use_hw, &site, needs_sw, eager_launch,
-                     shared_sw, short_stack && needs_sw && !use_hw);
+                     cand_in_scs, shared_sw, short_stack && needs_sw && !use_hw);
    vars->qid = ++(*next_qid);
    _mesa_hash_table_insert(ht, var, vars);
 }
@@ -3145,7 +3944,7 @@ m5_hw_emit_sweep(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
     * is not written back to DRAM on SLC eviction. */
    nir_def *s3 = nir_iadd_imm(b, nir_ishl_imm(b, first, 6), 0x8000u);
    nir_def *s10_warp =
-      nir_iadd_imm(b, nir_ishl_imm(b, first, HK_M5_RT_S10_STRIDE_SHIFT),
+      nir_iadd_imm(b, nir_ishl_imm(b, first, m5_hw_s10_stride_shift(hw)),
                    hw->stacks_end);
 
    const struct {
@@ -3178,6 +3977,7 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
                                bool short_stack)
 {
    struct hash_table *site_ht = _mesa_pointer_hash_table_create(NULL);
+   m5_split_disjoint_ray_query_inits(shader);
    m5_coalesce_disjoint_ray_queries(shader, site_ht);
 
    const struct hk_m5_rt_hw_config *eligible_hw =
@@ -3224,7 +4024,7 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
 
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (var->data.ray_query) {
-         add_query(shader, var, ht, use_hw, hw_overlap, short_stack, &next_qid);
+         add_query(shader, var, ht, active_hw, hw_overlap, short_stack, &next_qid);
          progress = true;
       }
    }
@@ -3232,7 +4032,7 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
    nir_foreach_function_impl(impl, shader) {
       nir_foreach_variable_in_list(var, &impl->locals) {
          if (var->data.ray_query) {
-            add_query(shader, var, ht, use_hw, hw_overlap, short_stack, &next_qid);
+            add_query(shader, var, ht, active_hw, hw_overlap, short_stack, &next_qid);
             progress = true;
          }
       }
@@ -3289,14 +4089,18 @@ hk_nir_lower_m5_ray_queries_ex(nir_shader *shader,
                rq_store(&b, index, vars->active, nir_imm_false(&b));
                m5_hw_release_owner(&b, index, vars);
                break;
-            case nir_intrinsic_rq_confirm_intersection:
-               lower_rq_confirm_intersection(&b, index, vars);
+            case nir_intrinsic_rq_confirm_intersection: {
+               struct m5_rq_site site = m5_rq_site_for_instr(site_ht, intr, vars);
+               lower_rq_confirm_intersection(&b, index, vars, &site, active_hw);
                break;
-            case nir_intrinsic_rq_generate_intersection:
-               lower_rq_generate_intersection(&b, index, intr, vars);
+            }
+            case nir_intrinsic_rq_generate_intersection: {
+               struct m5_rq_site site = m5_rq_site_for_instr(site_ht, intr, vars);
+               lower_rq_generate_intersection(&b, index, intr, vars, &site, active_hw);
                break;
+            }
             case nir_intrinsic_rq_load:
-               def = lower_rq_load(&b, index, intr, vars);
+               def = lower_rq_load(&b, index, intr, vars, active_hw);
                break;
             default:
                UNREACHABLE("Unsupported ray query intrinsic");
