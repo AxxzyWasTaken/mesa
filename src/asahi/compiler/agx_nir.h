@@ -94,7 +94,7 @@ bool agx_nir_opt_guard_chains(struct nir_shader *shader);
 bool agx_nir_opt_pack_byte_lut_select(struct nir_shader *shader);
 bool agx_nir_opt_factor_loop_mac(struct nir_shader *shader);
 bool agx_nir_opt_uniform_affine_bcsel(struct nir_shader *shader);
-bool agx_nir_opt_uniform_matmul(struct nir_shader *shader);
+bool agx_nir_opt_uniform_matmul(struct nir_shader *shader, bool preserve_scalar_dma);
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
 bool agx_nir_opt_guard_alu(struct nir_shader *shader);
 bool agx_nir_opt_flatten_short_circuit_uniform_loads(struct nir_shader *shader);
