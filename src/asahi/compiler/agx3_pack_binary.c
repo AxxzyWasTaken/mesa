@@ -8704,6 +8704,26 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
       return (!emission || agx3_append(emission, bytes, len));
    }
 
+   /* AGX3B 32-bit float register against an aligned 32-bit uniform (u0..u510). */
+   if (is_float && enc == AGX_ISA_ENCODING_AGX3B &&
+       agx3_cf_reg32(I->src[0]) && agx_channels(I->src[0]) == 1 &&
+       !I->src[0].kill && !(I->src[0].cache && I->src[0].discard) &&
+       I->src[1].type == AGX_INDEX_UNIFORM &&
+       I->src[1].size == AGX_SIZE_32 && agx_channels(I->src[1]) == 1 &&
+       !(I->src[1].value & 1) && I->src[1].value < 512 &&
+       !I->src[1].abs && !I->src[1].neg && !I->src[1].memory) {
+      enum agx3_cf_fcond cond;
+      bool or_nan;
+      if (!agx3_cf_map_fcond(I->fcond, &cond, &or_nan, invert) ||
+          !agx3_cf_fcmp_reg_uniform32_wait(
+             enc, cond, or_nan, flag_slot, I->src[0].value, I->src[1].value,
+             (struct agx3_cf_source_hints){I->src[0].cache,
+                                           I->src[0].discard},
+             wait_mask, bytes, &len))
+         return false;
+      return (!emission || agx3_append(emission, bytes, len));
+   }
+
    bool ok;
    if (is_float) {
       if (!agx3_cf_reg32(I->src[0]))
