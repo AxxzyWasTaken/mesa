@@ -6681,6 +6681,7 @@ agx_hoist_loads(agx_context *ctx)
    bool *hoist_in_loop = NULL;
    unsigned hoist_nr_blocks = 0;
    signed ra_cap = 0;
+   signed prog_ra_peak = 0;
    if (use_ra_cap) {
       agx_compute_liveness(ctx);
       memctx = ralloc_context(ctx);
@@ -6710,7 +6711,6 @@ agx_hoist_loads(agx_context *ctx)
          }
          if (ctx->m5_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER ||
              ctx->m5_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE) {
-            signed prog_ra_peak = 0;
             agx_foreach_block(ctx, block) {
                prog_ra_peak = MAX2(
                   prog_ra_peak,
@@ -6736,8 +6736,9 @@ agx_hoist_loads(agx_context *ctx)
       if (hoist_in_loop && block->index < hoist_nr_blocks &&
           hoist_in_loop[block->index])
          continue;
-      signed block_eff_cap = 0;
-      if (ra_size16) {
+      /* If the whole program fits, every original block already fits. */
+      signed block_eff_cap = ra_cap;
+      if (ra_size16 && (!prog_ra_peak || prog_ra_peak > ra_cap)) {
          const signed orig_demand =
             ilp_block_ra_demand(ctx, block, ra_size16, memctx);
          block_eff_cap = MAX2(ra_cap, orig_demand);
