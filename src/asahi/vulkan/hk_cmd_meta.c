@@ -8774,13 +8774,18 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 
    /* Graphics-stage PBE imageStore writes to compressed storage images stay in
     * the PBE/compression coherency domain and race with out-of-band raw device
-    * loads. Compressed MSAA images also achieve high hardware compression
-    * ratios where copying the full uncompressed backing store transfers far
-    * more DRAM traffic than the compressed meta path. */
+    * loads. On M5 (G17S), raw CDM device-memory writes to compressed
+    * destinations also bypass the on-chip texture/AIL compression-metadata
+    * cache populated by prior render-pass sampling, causing subsequent texture
+    * reads to decode stale metadata against fresh pixels (0xffffffff / -NaN).
+    * Compressed MSAA images also achieve high hardware compression ratios
+    * where copying the full uncompressed backing store transfers far more DRAM
+    * traffic than the compressed meta path. */
    const VkImageUsageFlags all_usage =
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
+      agx_chip_g17_m5(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
