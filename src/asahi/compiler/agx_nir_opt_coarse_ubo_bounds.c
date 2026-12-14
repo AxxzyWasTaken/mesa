@@ -358,7 +358,7 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
    if (main_instrs_out)
       *main_instrs_out = 0;
 
-   if (nir->info.internal || nir->info.shared_size > 0)
+   if (nir->info.internal)
       return false;
 
    /* G17P g17p_user_output_protocol forbids duplicating static st_vary stores
@@ -414,7 +414,6 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
          if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             switch (intr->intrinsic) {
-            case nir_intrinsic_barrier:
             case nir_intrinsic_store_zs_agx:
                unsafe = true;
                break;

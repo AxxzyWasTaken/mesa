@@ -18,6 +18,7 @@
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
+#include "hk_sync.h"
 #include "util/u_atomic.h"
 
 VkResult
@@ -704,7 +705,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       u_rwlock_wrunlock(&dev->sparse_buffers.lock);
    }
 
-   if (agx_chip_g17p_or_m5(dev->dev.chip) &&
+   if (hk_chip_lazy_sparse_bda(dev->dev.chip) &&
        (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       if (!p_atomic_read(&pdev->sparse_bda_residency) &&
@@ -766,6 +767,8 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       buffer->sparse_map_va = NULL;
    }
    agx_bo_unreference(&dev->dev, buffer->sparse_map);
+
+   hk_sync_note_buffer_destroy(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
@@ -872,6 +875,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       if (mem) {
          VK_FROM_HANDLE(hk_device, dev, device);
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
+         hk_sync_note_buffer_va_bind(dev, buffer, mem,
+                                     pBindInfos[i].memoryOffset);
 
          if (dev->host_qcopy_enabled) {
             if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
@@ -971,6 +976,39 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                if (!capture_replay && !(mem->bo->flags & AGX_BO_READONLY) &&
                    (prop_flags & host_coherent) == host_coherent) {
                   buffer->qcopy_dst_mem = mem;
+               }
+            }
+
+            if ((buffer->vk.usage & VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT_KHR) &&
+                (buffer->vk.size & 3) == 2 &&
+                pBindInfos[i].memoryOffset == 0 &&
+                mem->dedicated_buffer == hk_buffer_to_handle(buffer) &&
+                !(mem->bo->flags & AGX_BO_READONLY) &&
+                !(mem->vk.alloc_flags &
+                  (VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+                   VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) &&
+                mem->bo->size >= buffer->vk.size + 2) {
+               const struct hk_physical_device *pdev_bind =
+                  hk_device_physical(dev_bind);
+               const VkMemoryPropertyFlags prop_flags =
+                  mem->vk.memory_type_index < pdev_bind->mem_type_count
+                     ? pdev_bind->mem_types[mem->vk.memory_type_index]
+                          .propertyFlags
+                     : 0;
+               if (!(prop_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                  if (mem->vk.alloc_flags &
+                      VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) {
+                     buffer->odd_u16_tail_zero = true;
+                  } else {
+                     uint8_t *map = hk_device_memory_copy_map(mem);
+                     if (map) {
+                        uint16_t zero = 0;
+                        memcpy(map + buffer->vk.size, &zero, sizeof(zero));
+                        if (agx_bo_sync_for_device(mem->bo, buffer->vk.size,
+                                                   sizeof(zero)) == 0)
+                           buffer->odd_u16_tail_zero = true;
+                     }
+                  }
                }
             }
          }

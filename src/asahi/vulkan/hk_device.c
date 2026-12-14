@@ -1138,8 +1138,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->may_alias_memory = hk_device_may_alias_memory(dev, instance);
    simple_mtx_init(&dev->host_alias.lock, mtx_plain);
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
+   simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
+   dev->disable_late_desc_lazy_twins =
+      !debug_get_bool_option("HK_LATE_DESC_LAZY_TWINS", true);
+   simple_mtx_init(&dev->lazy_twin_patch_lock, mtx_plain);
    hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */
    dev->host_alias.trace = hk_va_tagged_caches(pdev->dev.chip) &&
@@ -1712,7 +1716,9 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_host_imports_fini(&dev->host_alias.imports);
    simple_mtx_destroy(&dev->host_alias.lock);
    simple_mtx_destroy(&dev->host_alias.cmd_lock);
+   simple_mtx_destroy(&dev->image_va_binds_lock);
    u_rwlock_destroy(&dev->host_alias.patch_lock);
+   simple_mtx_destroy(&dev->lazy_twin_patch_lock);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);
 }

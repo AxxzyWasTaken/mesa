@@ -1726,7 +1726,7 @@ agx_lower_uniform_sources(agx_context *ctx)
             (I->dest[0].size == AGX_SIZE_16 ||
              I->dest[0].size == AGX_SIZE_32) &&
             agx_channels(I->dest[0]) == 1 && !native_minmax && s < 2 &&
-            I->src[s].type == AGX_INDEX_UNIFORM && I->src[s].value < 256 &&
+            I->src[s].type == AGX_INDEX_UNIFORM && I->src[s].value < 512 &&
             (I->src[s].size == AGX_SIZE_16 ||
              (I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1))) &&
             !I->src[s].abs && !I->src[s].neg &&
@@ -1785,7 +1785,7 @@ agx_lower_uniform_sources(agx_context *ctx)
             (I->dest[0].size == AGX_SIZE_16 ||
              I->dest[0].size == AGX_SIZE_32) &&
             agx_channels(I->dest[0]) == 1 && !native_minmax && s >= 2 &&
-            I->src[s].type == AGX_INDEX_UNIFORM && I->src[s].value < 256 &&
+            I->src[s].type == AGX_INDEX_UNIFORM && I->src[s].value < 512 &&
             !I->src[s].memory && !I->src[s].abs && !I->src[s].neg &&
             I->src[s].size == I->dest[0].size &&
             (I->src[s].size == AGX_SIZE_16 || !(I->src[s].value & 1)) &&
@@ -1798,8 +1798,22 @@ agx_lower_uniform_sources(agx_context *ctx)
          const bool copy_g18g_half_export =
             agx_is_g18g(&ctx->key->dev) && I->op == AGX_OPCODE_EXPORT &&
             I->src[s].size == AGX_SIZE_16;
+         /* Register allocation lowers collects to parallel copies (mov1).
+          * Keep already-uniform aligned 32-bit sources directly in the collect
+          * so RA emits one mov1 straight into the destination lane instead of
+          * materializing a temporary GPR copy first. Kept out of
+          * agx_instr_accepts_uniform() so constant promotion does not turn
+          * cheap mov_imm sources of collects into uniform-file moves. */
+         const bool keep_agx3_collect_uniform =
+            agx_isa_is_agx3(ctx->key->dev.encoding) &&
+            I->op == AGX_OPCODE_COLLECT &&
+            I->src[s].type == AGX_INDEX_UNIFORM &&
+            I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1) &&
+            I->src[s].value < 512 && !I->src[s].abs && !I->src[s].neg &&
+            !I->src[s].memory;
          if (I->src[s].type == AGX_INDEX_UNIFORM && !select_uniform_flag &&
              !select_uniform_comparand && !select_uniform_alternative &&
+             !keep_agx3_collect_uniform &&
              (s == first_uniform ||
               copy_minmax || copy_float_uniforms || copy_float_modifier ||
               copy_compare_uniform || copy_tex || copy_g18g_half_export ||

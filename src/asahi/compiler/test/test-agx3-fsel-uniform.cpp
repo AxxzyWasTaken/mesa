@@ -117,3 +117,64 @@ TEST(AGX3FselUniform, RefusedShapes)
    d.cmp0_uniform = true; d.cmp0 = 20;
    EXPECT_EQ(encode(d), "refused");
 }
+
+TEST(AGX3FselUniform, HighBankUniformsUpTo511)
+{
+   /* 32-bit uniform alternatives in the upper bank (256..510) beside both
+    * immediate and high-bank uniform comparators. */
+   for (uint16_t wait : {uint16_t(0), uint16_t(16), uint16_t(32)}) {
+      agx3_fsel_desc d = {};
+      d.dest = 20;
+      d.cmp0 = 10;
+      d.cmp1_uniform = true;
+      d.cmp1 = 392;
+      d.sel0_kind = AGX3_FSEL_SEL_UNIFORM;
+      d.sel0 = 360;
+      d.sel1_kind = AGX3_FSEL_SEL_UNIFORM;
+      d.sel1 = 510;
+      d.condition = 1;
+      d.wait_mask = wait;
+      EXPECT_NE(encode(d), "refused") << "wait=" << wait;
+
+      /* 16-bit odd upper-bank uniform flag + 16-bit odd uniform alternatives. */
+      agx3_fsel_desc d16 = {};
+      d16.dest = 21;
+      d16.dest_16 = true;
+      d16.cmp0_uniform = true;
+      d16.cmp0_16 = true;
+      d16.cmp0 = 301;
+      d16.cmp1_is_immediate = true;
+      d16.cmp1 = 0;
+      d16.sel0_kind = AGX3_FSEL_SEL_UNIFORM;
+      d16.sel0 = 511;
+      d16.sel1_kind = AGX3_FSEL_SEL_UNIFORM;
+      d16.sel1 = 303;
+      d16.sel_16 = true;
+      d16.condition = 0;
+      d16.wait_mask = wait;
+      EXPECT_NE(encode(d16), "refused") << "16-bit wait=" << wait;
+   }
+
+   /* Reject >= 512 and odd 32-bit upper-bank uniforms. */
+   agx3_fsel_desc bad = {};
+   bad.dest = 20;
+   bad.cmp0 = 10;
+   bad.cmp1_is_immediate = true;
+   bad.cmp1 = 0;
+   bad.sel0_kind = AGX3_FSEL_SEL_UNIFORM;
+   bad.sel0 = 512;
+   bad.sel1_kind = AGX3_FSEL_SEL_REGISTER;
+   bad.sel1 = 12;
+   bad.condition = 0;
+   EXPECT_EQ(encode(bad), "refused");
+   bad.sel0 = 361; /* odd 32-bit */
+   EXPECT_EQ(encode(bad), "refused");
+   bad.sel0 = 360;
+   bad.sel1_kind = AGX3_FSEL_SEL_UNIFORM;
+   bad.sel1 = 512;
+   EXPECT_EQ(encode(bad), "refused");
+   bad.sel1 = 360;
+   bad.cmp0_uniform = true;
+   bad.cmp0 = 512;
+   EXPECT_EQ(encode(bad), "refused");
+}

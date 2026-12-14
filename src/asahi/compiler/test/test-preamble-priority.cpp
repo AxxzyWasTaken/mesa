@@ -227,7 +227,8 @@ TEST_F(PreamblePriority, FragmentRespectsMaxGeneralUniformCapOnAGX3B)
 
    unsigned sizes[] = {0, 1000, 1000};
    ASSERT_TRUE(
-      agx_nir_opt_preamble_capped(b.shader, sizes, true, false, false, 480u, &flatten));
+      agx_nir_opt_preamble_capped(b.shader, sizes, true, false, false, false,
+                                  480u, &flatten));
    EXPECT_GT(sizes[0], 0u);
    EXPECT_LE(sizes[0], 480u);
    ralloc_free(b.shader);

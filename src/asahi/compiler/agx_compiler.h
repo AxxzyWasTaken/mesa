@@ -793,11 +793,18 @@ typedef struct {
    /* Run agx_hoist_loads on this M5 vertex, fragment, or compute program with
     * this instruction-window cap (0 disables M5 load hoisting). */
    unsigned m5_hoist_window;
+   /* Optional per-block RA register-demand cap (in half-registers) for
+    * agx_hoist_loads(). 0 disables capping; AGX_HOIST_RA_CAP_TIER preserves
+    * the pre-hoist occupancy tier and hardware register budget;
+    * AGX_HOIST_RA_CAP_TIER_SAFE reserves 4 halves of RA headroom below it. */
+#define AGX_HOIST_RA_CAP_TIER      (~0u)
+#define AGX_HOIST_RA_CAP_TIER_SAFE (~1u)
+   unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
 
-   /* Opt-in live-width load scheduling budget in register halves (e.g. 16 or
-    * 32) for pure, non-coherent load blocks (0 disables live-width trials),
+   /* Opt-in live-width load scheduling budget in register halves (e.g. 16, 24,
+    * or 32) for pure, non-coherent load blocks (0 disables live-width trials),
     * paired with the target occupancy register cap when seeking the next tier. */
    unsigned m5_load_width_budget;
    unsigned m5_load_width_target;
@@ -1446,10 +1453,11 @@ void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
                                        const agx_instr *fetch,
-                                       bool allow_samples);
+                                       bool allow_samples, bool same_op_only);
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
-                                        bool allow_interleaved);
+                                        bool allow_interleaved,
+                                        bool allow_packed_level);
 const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           const agx_instr *sample,
                                           bool allow_interleaved,
@@ -1854,7 +1862,7 @@ bool agx_nir_opt_preamble_ex(nir_shader *s, unsigned *sizes, bool g17p,
                              bool agx3c, bool agx3d,
                              const nir_opt_peephole_select_options *flatten);
 bool agx_nir_opt_preamble_capped(nir_shader *s, unsigned *sizes, bool g17p,
-                                 bool agx3c, bool agx3d,
+                                 bool agx3c, bool agx3d, bool soft_fault,
                                  unsigned max_general_uniforms,
                                  const nir_opt_peephole_select_options *flatten);
 bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);
