@@ -3143,6 +3143,18 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * argument buffers are written before the preceding phase barrier,
     * consistent with M5 indirect application dispatches. Explicit API barriers and ray-tracing pipelines
     * still force a full CDM barrier. */
+   const bool is_trace_rays =
+      cmd->state.cs.descriptors.root.cs.trace_rays_addr != 0;
+   const bool overlap_trace_rays =
+      is_trace_rays && !cs->rt_global_stack_bo &&
+      debug_get_bool_option("HK_M5_RT_OVERLAP_TRACE_RAYS", false);
+   const uint32_t rt_max_scratch =
+      (s->b.info.uses_ray_traversal || is_trace_rays)
+         ? (uint32_t)MAX2(
+              debug_get_num_option("HK_M5_RT_OVERLAP_MAX_SCRATCH",
+                                   HK_M5_OVERLAP_MAX_SCRATCH_B),
+              0)
+         : HK_M5_OVERLAP_MAX_SCRATCH_B;
    const bool overlap_meta =
       cmd->state.meta_overlap && !internal &&
       desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
@@ -3150,9 +3162,8 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool app_dispatch =
       (!cmd->in_meta || cmd->state.as_build_recording ||
        cmd->state.meta_overlap) && !internal &&
-      (cmd->state.meta_overlap ||
-       !cmd->state.cs.descriptors.root.cs.trace_rays_addr) &&
-      desc.scratch_size <= HK_M5_OVERLAP_MAX_SCRATCH_B &&
+      (cmd->state.meta_overlap || overlap_trace_rays || !is_trace_rays) &&
+      desc.scratch_size <= rt_max_scratch &&
       agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
    const bool elide_prev =
       (app_dispatch && cs->app_dispatch_end &&

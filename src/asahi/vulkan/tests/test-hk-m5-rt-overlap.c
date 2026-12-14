@@ -224,8 +224,18 @@ main(void)
    assert(!f.cs.app_dispatch_end);
    assert(dispatch_delta_B(&f, true, 0, 0) == full);
 
-   /* 3. Ray-tracing pipeline dispatches (trace_rays_addr != 0) stay isolated. */
+   /* 3. Ray-tracing pipeline dispatches (trace_rays_addr != 0) stay isolated
+    * by default, and elide weak barriers when HK_M5_RT_OVERLAP_TRACE_RAYS=1
+    * without a shared rt_global_stack_bo. */
    assert(dispatch_delta_B(&f, true, 0, 0x1000) == full);
+   assert(!f.cs.app_dispatch_end);
+   assert(dispatch_delta_B(&f, true, 0, 0) == full);
+   setenv("HK_M5_RT_OVERLAP_TRACE_RAYS", "1", 1);
+   assert(dispatch_delta_B(&f, true, 0, 0x1000) == elided);
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   assert(dispatch_delta_B(&f, true, 0, 0x2000) == elided);
+   unsetenv("HK_M5_RT_OVERLAP_TRACE_RAYS");
+   assert(dispatch_delta_B(&f, true, 0, 0x3000) == full);
    assert(!f.cs.app_dispatch_end);
    assert(dispatch_delta_B(&f, true, 0, 0) == full);
 
