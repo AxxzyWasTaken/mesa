@@ -66,6 +66,11 @@ struct lower_descriptors_ctx {
     * with clamp-to-0/clamp-to-1 and evaluating the sampler compare op against
     * the custom border directly in the shader. */
    bool gen5_shadow_gather_border;
+   /* Hardware soft faults turn unmapped loads into zero, so uniform
+    * EXT_descriptor_buffer buffer descriptors (without
+    * UPDATE_UNUSED_WHILE_PENDING) can carry ACCESS_BUFFER_DESCRIPTOR_AGX for
+    * speculative preamble hoisting guarded by guard_speculative_load(). */
+   bool soft_fault;
    mesa_shader_stage stage;
 };
 
@@ -328,6 +333,83 @@ load_dynamic_buffer_start(nir_builder *b, uint32_t set,
    }
 }
 
+static bool
+is_uniform_desc_index(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return true;
+   if (depth == 0)
+      return false;
+
+   if (nir_scalar_is_intrinsic(s)) {
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(s.def);
+      if (intr->intrinsic == nir_intrinsic_load_push_constant)
+         return is_uniform_desc_index(nir_get_scalar(intr->src[0].ssa, 0),
+                                      depth - 1);
+      if (intr->intrinsic == nir_intrinsic_load_preamble ||
+          intr->intrinsic == nir_intrinsic_load_root_agx)
+         return true;
+      if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+         return (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
+                is_uniform_desc_index(nir_get_scalar(intr->src[0].ssa, 0),
+                                      depth - 1);
+      }
+      if (intr->intrinsic == nir_intrinsic_load_global_constant_offset) {
+         nir_intrinsic_instr *base = nir_src_as_intrinsic(intr->src[0]);
+         if (base && base->intrinsic == nir_intrinsic_load_root_agx)
+            return is_uniform_desc_index(nir_get_scalar(intr->src[1].ssa, 0),
+                                         depth - 1);
+      }
+      return false;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_mov:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_amul:
+   case nir_op_ishl:
+   case nir_op_ushr:
+   case nir_op_ishr:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_u2u32:
+   case nir_op_u2u64:
+   case nir_op_u2u16:
+   case nir_op_i2i32:
+   case nir_op_bcsel:
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract:
+      break;
+   default:
+      return false;
+   }
+
+   const unsigned num_srcs = nir_op_infos[op].num_inputs;
+   for (unsigned i = 0; i < num_srcs; i++) {
+      if (!is_uniform_desc_index(nir_scalar_chase_alu_src(s, i), depth - 1))
+         return false;
+   }
+   return true;
+}
+
 static nir_def *
 load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
                 uint32_t set, uint32_t binding, nir_def *index,
@@ -428,22 +510,43 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
        * valid descriptors where they are dynamically used
        * (VUID-vkCmdDraw-None-08116), and a descriptor updated while the
        * command runs (UPDATE_UNUSED_WHILE_PENDING) may be read half old and
-       * half new, so neither is always valid.
+       * half new, so neither is always valid on hard-fault GPUs.
+       *
+       * On descriptor-generation 9/10 GPUs with agx_has_soft_fault()
+       * (not strictly G17P-only), speculating a constant-offset load
+       * through a uniform EXT_descriptor_buffer descriptor (without
+       * UPDATE_UNUSED_WHILE_PENDING) cannot fault: guard_speculative_load()
+       * redirects bound < end (including null descriptors) to
+       * AGX_ZERO_PAGE_ADDRESS, and soft-fault hardware turns any unmapped VA
+       * from an uninitialized untaken slot into zero without side effects.
        */
-      const bool always_valid =
-         (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
-          ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
-         nir_def_is_const(index) &&
-         (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-          binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) &&
-         !((ctx->set_layouts[set]->vk.flags &
-            VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
-           !(ctx->set_layouts[set]->vk.flags &
-             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)) &&
+      const bool desc_buf_only =
+         (ctx->set_layouts[set]->vk.flags &
+          VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+         !(ctx->set_layouts[set]->vk.flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+      const bool is_std_buf_desc =
+         binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+         binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      const bool is_buf_desc =
+         is_std_buf_desc ||
+         (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+          buffer_binding);
+      const bool static_set_valid =
+         !desc_buf_only && nir_def_is_const(index) && is_std_buf_desc &&
          !(binding_layout->flags &
            (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
+      const bool soft_fault_db_valid =
+         ctx->soft_fault && desc_buf_only && is_buf_desc &&
+         !(binding_layout->flags &
+           VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT) &&
+         is_uniform_desc_index(nir_get_scalar(index, 0), 8);
+      const bool always_valid =
+         (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
+          ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
+         (static_set_valid || soft_fault_db_valid);
 
       nir_def *desc;
       nir_def *set_addr = nir_load_descriptor_set_agx(b, set);
@@ -2642,7 +2745,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool coherent_images_in_memory,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
-                            bool gen5_shadow_gather_border)
+                            bool gen5_shadow_gather_border,
+                            bool soft_fault)
 {
    struct lower_descriptors_ctx ctx = {
       .stage = nir->info.stage,
@@ -2650,6 +2754,7 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
       .m5_store_window = m5_store_window,
       .lower_array_cube_lod_query = lower_array_cube_lod_query,
       .gen5_shadow_gather_border = gen5_shadow_gather_border,
+      .soft_fault = soft_fault,
       .scaled_sampling = scaled_sampling,
       .sampler_has_lod_bias = sampler_has_lod_bias,
       .d3d_nearest_mip = d3d_nearest_mip,
@@ -2743,7 +2848,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
       sparse_soft_unmapped, false, false, sparse_ro_offset, scaled_sampling,
       sampler_has_lod_bias, d3d_nearest_mip, coherent_images_in_memory,
       m5_store_window, lower_array_cube_lod_query,
-      gen5_shadow_gather_border);
+      gen5_shadow_gather_border, false);
 }
 
 /* Insert the storage-buffer guards that hk_nir_lower_descriptors_ex() left

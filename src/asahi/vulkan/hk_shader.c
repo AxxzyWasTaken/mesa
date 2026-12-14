@@ -13121,7 +13121,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             hk_coherent_images_in_memory(&dev->dev),
             agx_chip_g17_m5(dev->dev.chip),
             agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
-            gen5_shadow_gather_border);
+            gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev));
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
