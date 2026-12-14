@@ -36,6 +36,31 @@ extern "C" {
  * than 128 and 192. Not derived; the snapshot records no numbers.
  */
 #define AGX_M5_RT_REGISTER_BUDGET 160u
+#define AGX_M5_RT_DEFAULT_REGISTER_BUDGET AGX_M5_RT_REGISTER_BUDGET
+
+/* An M5 RT kernel keeps the 640-thread tier of the default budget when that
+ * costs at most this many spill plus fill operations and this many bytes of
+ * scratch; otherwise it retries at 176 halves (576 threads) and above.
+ */
+#define AGX_M5_RT_640_SPILL_OPS 24u
+#define AGX_M5_RT_640_SCRATCH_B 32u
+
+/* An M5 RT kernel that keeps the default budget also tries these smaller
+ * budgets, in order: 144 halves (704 threads), then 128 halves (832 threads).
+ * It keeps each step that adds threads within the same few-spill bound
+ * (AGX_M5_RT_640_SPILL_OPS and AGX_M5_RT_640_SCRATCH_B), and stops at the
+ * first step that does not.
+ */
+#define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u}
+
+struct agx2_stats;
+bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
+                                 const struct agx2_stats *current);
+bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
+                                     const struct agx2_stats *current,
+                                     const struct agx2_stats *trial);
+bool agx_m5_rt_step_up_worthwhile(const struct agx2_stats *current,
+                                  const struct agx2_stats *trial);
 
 /* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
  * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
@@ -770,6 +795,7 @@ typedef struct {
     * NIR-level scratch.
     */
    unsigned spill_base_B;
+   unsigned m5_rt_register_budget;
 
    /* Beginning of stack allocation used for parallel copy lowering */
    bool has_spill_pcopy_reserved;

@@ -1151,3 +1151,102 @@ TEST(SampledComputeRegisterCap,
    free(part_dense.binary);
    ralloc_free(nir_dense);
 }
+
+TEST(M5ComputeRegisterRetry, OccupancyTiers)
+{
+   EXPECT_EQ(agx_occupancy_for_register_count(128).max_threads, 832u);
+   EXPECT_EQ(agx_occupancy_for_register_count(144).max_threads, 704u);
+   EXPECT_EQ(agx_occupancy_for_register_count(160).max_threads, 640u);
+   EXPECT_EQ(agx_occupancy_for_register_count(176).max_threads, 576u);
+   EXPECT_EQ(agx_occupancy_for_register_count(192).max_threads, 512u);
+   EXPECT_EQ(agx_occupancy_for_register_count(208).max_threads, 512u);
+}
+
+TEST(M5ComputeRegisterRetry, RtStepUp)
+{
+   static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
+   EXPECT_EQ(agx_occupancy_for_register_count(step_up[0]).max_threads, 704u);
+   EXPECT_EQ(agx_occupancy_for_register_count(step_up[1]).max_threads, 832u);
+
+   agx2_stats base = {};
+   base.gprs = 159;
+
+   agx2_stats trial = {};
+   trial.gprs = 143;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&base, &trial));
+
+   agx2_stats current = {};
+   current.gprs = 143;
+   current.spills = 2;
+   current.fills = 2;
+   current.scratch = 4;
+   trial = current;
+   trial.gprs = 127;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&current, &trial));
+
+   agx2_stats heavy = {};
+   heavy.gprs = 143;
+   heavy.spills = 22;
+   heavy.fills = 17;
+   heavy.scratch = 44;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &heavy));
+
+   agx2_stats edge = {};
+   edge.gprs = 143;
+   edge.spills = AGX_M5_RT_640_SPILL_OPS / 2;
+   edge.fills = AGX_M5_RT_640_SPILL_OPS - edge.spills;
+   edge.scratch = AGX_M5_RT_640_SCRATCH_B;
+   EXPECT_TRUE(agx_m5_rt_step_up_worthwhile(&base, &edge));
+   edge.fills++;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &edge));
+   edge.fills--;
+   edge.scratch++;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &edge));
+
+   trial = {};
+   trial.gprs = 151;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &trial));
+   trial.gprs = 159;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &trial));
+
+   trial.gprs = 0;
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(&base, &trial));
+   EXPECT_FALSE(agx_m5_rt_step_up_worthwhile(NULL, &trial));
+}
+
+TEST(M5ComputeRegisterRetry, TraversalThresholds)
+{
+   agx2_stats current = {};
+   current.gprs = 159;
+   current.spills = 8;
+   current.fills = 8;
+   current.scratch = 16;
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 176, &current));
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 192, &current));
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 208, &current));
+
+   agx2_stats edge = {};
+   edge.gprs = 159;
+   edge.spills = AGX_M5_RT_640_SPILL_OPS / 2;
+   edge.fills = AGX_M5_RT_640_SPILL_OPS - edge.spills;
+   edge.scratch = AGX_M5_RT_640_SCRATCH_B;
+   EXPECT_FALSE(agx_m5_compute_retry_needed(true, 176, &edge));
+   edge.fills++;
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 176, &edge));
+   edge.fills--;
+   edge.scratch++;
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 176, &edge));
+
+   agx2_stats heavy = {};
+   heavy.gprs = 159;
+   heavy.spills = 20;
+   heavy.fills = 42;
+   heavy.scratch = 64;
+   EXPECT_TRUE(agx_m5_compute_retry_needed(true, 176, &heavy));
+   agx2_stats trial = {};
+   trial.gprs = 175;
+   trial.spills = 10;
+   trial.fills = 15;
+   trial.scratch = 32;
+   EXPECT_TRUE(agx_m5_compute_retry_worthwhile(true, 176, &heavy, &trial));
+}

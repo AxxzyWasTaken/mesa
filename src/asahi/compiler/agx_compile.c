@@ -39,6 +39,7 @@
 #include "agx_opcodes.h"
 #include "agx3_pack.h"
 #include "agx3_rt_core.h"
+#include "agx3_rt_m5_core.h"
 #include "agx3_vary_core.h"
 #include "glsl_types.h"
 #include "nir.h"
@@ -20175,6 +20176,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out, unsigned *offset_out,
                          unsigned ra_budget_cut, unsigned sampled_cap_level,
+                         unsigned m5_rt_budget,
                          bool opt_select_shifted_half,
                          bool *did_select_shifted_half,
                          unsigned occupancy_remat_cap,
@@ -20209,6 +20211,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    ctx->nir = nir;
    ctx->ra_budget_cut = ra_budget_cut;
    ctx->sampled_cap_level = sampled_cap_level;
+   ctx->m5_rt_register_budget = m5_rt_budget;
    ctx->is_preamble = impl->function->is_preamble;
    if (!ctx->is_preamble) {
       nir_foreach_function(func, nir) {
@@ -20730,7 +20733,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          *out = initial_out;
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out, 0,
-            next_level, opt_select_shifted_half,
+            next_level, m5_rt_budget, opt_select_shifted_half,
             did_select_shifted_half, occupancy_remat_cap,
             compute_split_remat, sample_sched_mode, m5_hoist_window,
             hoist_max_dist_out);
@@ -20749,7 +20752,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          return agx_compile_function_nir(
             nir, impl, key, binary, out, offset_out,
             ra_budget_cut ? ra_budget_cut * 2 : 16,
-            sampled_cap_level, opt_select_shifted_half,
+            sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
             did_select_shifted_half, 0, compute_split_remat,
             sample_sched_mode, m5_hoist_window, hoist_max_dist_out);
       }
@@ -20771,7 +20774,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       *out = initial_out;
       return agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0,
-         next_level, opt_select_shifted_half,
+         next_level, m5_rt_budget, opt_select_shifted_half,
          did_select_shifted_half, occupancy_remat_cap,
          compute_split_remat, sample_sched_mode, m5_hoist_window,
          hoist_max_dist_out);
@@ -20872,7 +20875,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             *out = initial_out;
             return agx_compile_function_nir(
                nir, impl, key, binary, out, offset_out, 0,
-               next_level, opt_select_shifted_half,
+               next_level, m5_rt_budget, opt_select_shifted_half,
                did_select_shifted_half, occupancy_remat_cap,
                compute_split_remat, sample_sched_mode, m5_hoist_window,
                hoist_max_dist_out);
@@ -25341,6 +25344,156 @@ agx_spill_ops(const struct agx2_stats *stats)
    return stats->spills + stats->fills;
 }
 
+bool
+agx_m5_compute_retry_needed(bool rt, unsigned tier,
+                            const struct agx2_stats *current)
+{
+   if (!current)
+      return rt;
+
+   const unsigned spills = agx_spill_ops(current);
+   if (current->gprs > 0 && (spills > 0 || current->scratch > 0) &&
+       agx_occupancy_for_register_count(tier).max_threads >=
+       agx_occupancy_for_register_count(current->gprs).max_threads)
+      return true;
+
+   if (!rt)
+      return tier != 208 && spills >= 16;
+
+   switch (tier) {
+   case 176:
+      return spills > AGX_M5_RT_640_SPILL_OPS ||
+             current->scratch > AGX_M5_RT_640_SCRATCH_B;
+   case 192:
+   case 208:
+      return spills >= 16 || current->scratch >= 32;
+   default:
+      UNREACHABLE("Invalid M5 register budget");
+   }
+}
+
+bool
+agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
+                                const struct agx2_stats *current,
+                                const struct agx2_stats *trial)
+{
+   if (!current)
+      return rt;
+
+   const unsigned old_spills = agx_spill_ops(current);
+   const unsigned new_spills = agx_spill_ops(trial);
+   if (!rt) {
+      if (current->gprs > 0 && trial->gprs > 0 &&
+          agx_occupancy_for_register_count(trial->gprs).max_threads >=
+          agx_occupancy_for_register_count(current->gprs).max_threads) {
+         return new_spills < old_spills ||
+                (new_spills == old_spills && trial->scratch < current->scratch);
+      }
+      return new_spills <= old_spills / 2 && trial->scratch <= current->scratch;
+   }
+
+   switch (tier) {
+   case 176:
+      if (old_spills < 12 && current->scratch < 16)
+         return !new_spills && !trial->scratch;
+      return (new_spills < old_spills && new_spills <= old_spills / 2) ||
+             (trial->scratch < 8 && trial->scratch < current->scratch &&
+              new_spills <= old_spills);
+   case 192:
+      return old_spills >= 16 && new_spills <= old_spills - 16;
+   case 208:
+      return new_spills < old_spills ||
+             (new_spills == old_spills && trial->scratch < current->scratch);
+   default:
+      UNREACHABLE("Invalid M5 register budget");
+   }
+}
+
+bool
+agx_m5_rt_step_up_worthwhile(const struct agx2_stats *current,
+                             const struct agx2_stats *trial)
+{
+   if (!current || !trial || !current->gprs || !trial->gprs)
+      return false;
+
+   return agx_occupancy_for_register_count(trial->gprs).max_threads >
+             agx_occupancy_for_register_count(current->gprs).max_threads &&
+          agx_spill_ops(trial) <= AGX_M5_RT_640_SPILL_OPS &&
+          trial->scratch <= AGX_M5_RT_640_SCRATCH_B;
+}
+
+static bool
+agx_compile_function_with_rt_budget_retries(
+   nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
+   struct util_dynarray *binary, struct agx_shader_info *out,
+   unsigned *offset_out, bool opt_select_shifted_half,
+   bool *did_select_shifted_half, unsigned hoist_window,
+   unsigned *hoist_max_dist_out, bool retry_rt_budgets, unsigned budget,
+   unsigned *selected_budget_out)
+{
+   const struct agx_shader_info initial_out = *out;
+   const struct agx_shader_key initial_key = *key;
+   const unsigned prefix = binary->size;
+   bool compiled = agx_compile_function_nir(
+      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
+      budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
+      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, hoist_max_dist_out);
+   unsigned selected_budget = budget;
+
+   static const unsigned tiers[] = { 176, 192, 208 };
+   for (unsigned i = 0; retry_rt_budgets && i < ARRAY_SIZE(tiers); ++i) {
+      const unsigned tier = tiers[i];
+      const struct agx2_stats *current = compiled ? &out->stats : NULL;
+      if (!agx_m5_compute_retry_needed(true, tier, current))
+         break;
+
+      struct util_dynarray trial = {0};
+      if (prefix) {
+         void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+         if (!data)
+            break;
+         memcpy(data, binary->data, prefix);
+      }
+      char refusal[AGX_REFUSAL_SIZE];
+      snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+      struct agx_shader_info info = initial_out;
+      struct agx_shader_key trial_key = initial_key;
+      unsigned offset = 0;
+      bool shifted = false;
+      unsigned trial_hoist_dist = 0;
+      bool ok = agx_compile_function_nir(
+         nir, impl, &trial_key, &trial, &info, &offset, 0,
+         AGX_SAMPLED_CAP_DENSE, tier, opt_select_shifted_half, &shifted, 0,
+         false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, &trial_hoist_dist);
+
+      if (ok && agx_m5_compute_retry_worthwhile(true, tier, current,
+                                                &info.stats)) {
+         util_dynarray_fini(binary);
+         *binary = trial;
+         *key = trial_key;
+         *out = info;
+         *offset_out = offset;
+         if (did_select_shifted_half)
+            *did_select_shifted_half = shifted;
+         if (hoist_max_dist_out)
+            *hoist_max_dist_out = trial_hoist_dist;
+         compiled = true;
+         selected_budget = tier;
+      } else {
+         util_dynarray_fini(&trial);
+         char *buf = agx_refusal_buffer(false);
+         if (buf)
+            memcpy(buf, refusal, strlen(refusal) + 1);
+         if (!compiled && did_select_shifted_half)
+            *did_select_shifted_half |= shifted;
+      }
+   }
+
+   if (selected_budget_out)
+      *selected_budget_out = selected_budget;
+   return compiled;
+}
+
 static unsigned
 agx_effective_scratch_B(const struct agx_shader_info *info)
 {
@@ -25551,10 +25704,25 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       (m5_compute || m5_fragment || m5_vertex) && impl->function->is_entrypoint &&
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
 
-   if (!retry_remat && !m5_hoist) {
+   const bool cap_rt =
+      m5_main && nir->info.stage == MESA_SHADER_COMPUTE &&
+      out->uses_ray_traversal;
+   const int64_t rt_budget_opt =
+      cap_rt ? debug_get_num_option("HK_M5_RT_REG_BUDGET", 0) : 0;
+   const unsigned rt_budget =
+      !cap_rt ? 0
+              : (rt_budget_opt > 0
+                    ? CLAMP((unsigned)rt_budget_opt, 64u, AGX3C_NUM_REGS)
+                    : AGX_M5_RT_DEFAULT_REGISTER_BUDGET);
+   const bool retry_rt_budgets =
+      cap_rt && rt_budget_opt <= 0 &&
+      debug_get_bool_option("HK_M5_RT_REG_RETRY", true) &&
+      !(agx_compiler_debug & AGX_DBG_SPILL);
+
+   if (!retry_remat && !m5_hoist && !retry_rt_budgets) {
       return agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
-         opt_select_shifted_half, did_select_shifted_half, 0, false,
+         rt_budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
          AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL);
    }
 
@@ -25565,10 +25733,58 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       AGX_M5_SAMPLE_SCHED_DEFAULT;
    unsigned hoist_window = m5_hoist ? AGX_HOIST_WINDOW : 0;
    unsigned hoist_max_dist = 0;
-   bool compiled = agx_compile_function_nir(
-      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
-      opt_select_shifted_half, did_select_shifted_half, 0, false,
-      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, &hoist_max_dist);
+   unsigned selected_budget = rt_budget;
+   bool compiled = agx_compile_function_with_rt_budget_retries(
+      nir, impl, key, binary, out, offset_out, opt_select_shifted_half,
+      did_select_shifted_half, hoist_window, &hoist_max_dist, retry_rt_budgets,
+      rt_budget, &selected_budget);
+   if (compiled && retry_rt_budgets &&
+       selected_budget == AGX_M5_RT_DEFAULT_REGISTER_BUDGET) {
+      static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
+      for (unsigned i = 0; i < ARRAY_SIZE(step_up); ++i) {
+         if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
+             agx_occupancy_for_register_count(step_up[i]).max_threads) {
+            selected_budget = step_up[i];
+            continue;
+         }
+         struct util_dynarray trial = {0};
+         if (prefix) {
+            void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+            if (!data)
+               break;
+            memcpy(data, binary->data, prefix);
+         }
+         char refusal[AGX_REFUSAL_SIZE];
+         snprintf(refusal, sizeof(refusal), "%s", agx_last_compile_refusal());
+         struct agx_shader_info info = initial_out;
+         struct agx_shader_key trial_key = initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         unsigned trial_hoist_dist = 0;
+         bool ok = agx_compile_function_nir(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, step_up[i], opt_select_shifted_half,
+            &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
+            &trial_hoist_dist);
+         if (ok && agx_m5_rt_step_up_worthwhile(&out->stats, &info.stats)) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            hoist_max_dist = trial_hoist_dist;
+            selected_budget = step_up[i];
+         } else {
+            util_dynarray_fini(&trial);
+            char *buf = agx_refusal_buffer(false);
+            if (buf)
+               memcpy(buf, refusal, strlen(refusal) + 1);
+            break;
+         }
+      }
+   }
    const bool try_unhoisted =
       agx_needs_unhoisted_trial(hoist_window, compiled, hoist_max_dist);
 
@@ -25623,8 +25839,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       bool shifted = false;
       ok = ok && agx_compile_function_nir(
          nir, impl, &trial_key, &trial, &info, &offset, 0,
-         AGX_SAMPLED_CAP_DENSE, opt_select_shifted_half, &shifted, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL);
+         AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
+         &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL);
       bool take_unhoist = ok && !compiled;
       if (ok && compiled) {
          if (check_compute_hoist) {
@@ -25739,8 +25955,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned trial_max_dist = 0;
          ok = ok && agx_compile_function_nir(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
-            AGX_SAMPLED_CAP_DENSE, opt_select_shifted_half, &shifted, 0, false,
-            AGX_M5_SAMPLE_SCHED_DEFAULT, w, &trial_max_dist);
+            AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
+            &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, w,
+            &trial_max_dist);
          bool take_trial = false;
          if (ok) {
             const unsigned cur_threads =
@@ -25868,8 +26085,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool shifted = false;
          ok = ok && agx_compile_function_nir(
             cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
-            AGX_SAMPLED_CAP_TIGHT, opt_select_shifted_half, &shifted, 0, false,
-            selected_sched_mode, hoist_window, NULL);
+            AGX_SAMPLED_CAP_TIGHT, selected_budget, opt_select_shifted_half,
+            &shifted, 0, false, selected_sched_mode, hoist_window, NULL);
 
          /* If a spilling NIR pressure pass reduced spills but spilled down to
           * the full 192-half file instead of staying at the baseline's 184-half
@@ -25893,8 +26110,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             bool cut_shifted = false;
             cut_ok = cut_ok && agx_compile_function_nir(
                cand_nir, cand_impl, &cut_key, &cut_trial, &cut_info,
-               &cut_offset, 8, AGX_SAMPLED_CAP_TIGHT, opt_select_shifted_half,
-               &cut_shifted, 0, false, selected_sched_mode, hoist_window, NULL);
+               &cut_offset, 8, AGX_SAMPLED_CAP_TIGHT, selected_budget,
+               opt_select_shifted_half, &cut_shifted, 0, false,
+               selected_sched_mode, hoist_window, NULL);
             if (cut_ok && cut_info.nr_gprs <= 184) {
                util_dynarray_fini(&trial);
                trial = cut_trial;
@@ -26119,7 +26337,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const bool ok = agx_compile_function_nir(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
-            opt_select_shifted_half, &shifted, target, split_remat,
+            selected_budget, opt_select_shifted_half, &shifted, target,
+            split_remat,
             trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
                                      : selected_sched_mode,
             trial_hoist_window, &trial_hoist_dist);
@@ -27499,6 +27718,7 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
    }
 
    info->local_size = nir->info.shared_size;
+   info->ray_traversal_depth_nonzero = nir->info.ray_queries != 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -27507,17 +27727,18 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                if (intr->intrinsic == nir_intrinsic_cmat_muladd_agx &&
                    intr->def.num_components == 8)
                   info->uses_matrix16 = true;
+               if (intr->intrinsic == nir_intrinsic_intersect_ray_agx &&
+                   nir_src_is_const(intr->src[2]) &&
+                   (nir_src_as_uint(intr->src[2]) &
+                    AGX3_RT_M5_QUERY_HEADER_MASK) ==
+                      AGX3_RT_M5_QUERY_HEADER_INSTANCE)
+                  info->ray_traversal_depth_nonzero = true;
             }
          }
       }
    }
    info->uses_resource_info_query = nir->info.uses_resource_info_query;
    info->uses_ray_traversal = nir->info.ray_queries != 0 || uses_scs;
-   /* NIR ray_queries counts inline intersection_query variables, matching the
-    * G17S next()/committed witness whose ShaderInfo ID32 is nonzero.  Future
-    * one-shot/full traversal lowerings must set uses_ray_traversal without
-    * automatically setting this committed-path property. */
-   info->ray_traversal_depth_nonzero = nir->info.ray_queries != 0;
 
    struct {
       bool candidate;

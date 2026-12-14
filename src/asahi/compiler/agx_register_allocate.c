@@ -4241,7 +4241,11 @@ agx_ra(agx_context *ctx)
     */
    if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
        !ctx->key->is_helper && ctx->out && ctx->out->uses_ray_traversal) {
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+      if (ctx->m5_rt_register_budget) {
+         max_possible_regs = ROUND_DOWN_TO(
+            MIN2(max_possible_regs, ctx->m5_rt_register_budget),
+            ra_file_alignment(ctx));
+      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
          max_possible_regs = MIN2(max_possible_regs, AGX_M5_RT_REGISTER_BUDGET);
       } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
                  ctx->key->has_scratch) {
