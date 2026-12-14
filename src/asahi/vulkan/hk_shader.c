@@ -9010,7 +9010,8 @@ hk_nir_lower_bounded_ssbo_vector_stores(
          unsigned g = 1;
          uint32_t span_B = it[i].count * it[i].elem_B;
          const bool robust_per_element =
-            (it[i].access & ACCESS_ROBUST_PER_ELEMENT) != 0;
+            (it[i].access & ACCESS_ROBUST_PER_ELEMENT) != 0 &&
+            (it[i].access & ACCESS_ROBUST_PER_COMPONENT) == 0;
          if (!robust_per_element && it[i].parsed.valid &&
              !(it[i].access & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
             while (i + g < n && g < 16) {
@@ -9528,7 +9529,8 @@ takes_bounded_check(const nir_intrinsic_instr *intrin,
    if ((intrin->intrinsic == nir_intrinsic_load_global_bounded ||
         intrin->intrinsic == nir_intrinsic_load_global_constant_bounded) &&
        intrin->num_components >= 2 &&
-       (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT))
+       (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
+       !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT))
       return true;
 
    return (intrin->intrinsic == nir_intrinsic_load_global_bounded &&

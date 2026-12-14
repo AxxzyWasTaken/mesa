@@ -270,13 +270,15 @@ static const uint32_t spv_varptr_desc_indexing[] = {
 };
 
 static nir_shader *
-parse_spv(const uint32_t *words, size_t count, nir_address_format ssbo_fmt)
+parse_spv_raw(const uint32_t *words, size_t count, nir_address_format ssbo_fmt)
 {
    struct spirv_capabilities caps = {
       .Shader = true,
       .VariablePointersStorageBuffer = true,
       .RuntimeDescriptorArray = true,
       .StorageBufferArrayNonUniformIndexing = true,
+      .ShaderNonUniform = true,
+      .UntypedPointersKHR = true,
       .RawAccessChainsNV = true,
    };
    struct spirv_to_nir_options opts = {
@@ -289,9 +291,16 @@ parse_spv(const uint32_t *words, size_t count, nir_address_format ssbo_fmt)
       .shared_addr_format = nir_address_format_32bit_offset,
       .min_ssbo_alignment = 16,
       .min_ubo_alignment = 16,
+      .skip_os_break_in_debug_build = true,
    };
-   nir_shader *nir = spirv_to_nir(words, count, NULL, MESA_SHADER_COMPUTE,
-                                  "main", &opts, &agx_nir_options);
+   return spirv_to_nir(words, count, NULL, MESA_SHADER_COMPUTE,
+                       "main", &opts, &agx_nir_options);
+}
+
+static nir_shader *
+parse_spv(const uint32_t *words, size_t count, nir_address_format ssbo_fmt)
+{
+   nir_shader *nir = parse_spv_raw(words, count, ssbo_fmt);
    CHECK(nir != NULL);
    nir_lower_system_values(nir);
    nir_lower_compute_system_values(nir, NULL);
@@ -748,6 +757,365 @@ test_pre_lower_vectorize_does_not_merge_per_element(void)
    ralloc_free(b2.shader);
 }
 
+static void
+test_untyped_base_and_invalid_operands_rejected(void)
+{
+   /* 1. Untyped OpUntypedVariableKHR Base in OpRawAccessChainNV must fail
+    *    cleanly without dereferencing NULL pointed type. */
+   static const uint32_t spv_untyped_base_rawac[] = {
+      0x07230203, 0x00010600, 0x00070000, 0x0000000f, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+      0x00001179, 0x00020011, 0x00001526, 0x0008000a, 0x5f565053, 0x5f52484b, 0x79746e75, 0x5f646570,
+      0x6e696f70, 0x73726574, 0x00000000, 0x0008000a, 0x5f565053, 0x725f564e, 0x615f7761, 0x73656363,
+      0x68635f73, 0x736e6961, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005,
+      0x00000001, 0x6e69616d, 0x00000000, 0x00000002, 0x00060010, 0x00000001, 0x00000011, 0x00000001,
+      0x00000001, 0x00000001, 0x00040047, 0x00000003, 0x00000006, 0x00000004, 0x00030047, 0x00000004,
+      0x00000002, 0x00050048, 0x00000004, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000002,
+      0x00000022, 0x00000000, 0x00040047, 0x00000002, 0x00000021, 0x00000000, 0x00020013, 0x00000005,
+      0x00030021, 0x00000006, 0x00000005, 0x00040015, 0x00000007, 0x00000020, 0x00000000, 0x0003001d,
+      0x00000003, 0x00000007, 0x0003001e, 0x00000004, 0x00000003, 0x00031141, 0x00000008, 0x0000000c,
+      0x00040020, 0x00000009, 0x0000000c, 0x00000007, 0x00051142, 0x00000008, 0x00000002, 0x0000000c,
+      0x00000004, 0x0004002b, 0x00000007, 0x0000000a, 0x00000000, 0x0004002b, 0x00000007, 0x0000000b,
+      0x00000004, 0x00050036, 0x00000005, 0x00000001, 0x00000000, 0x00000006, 0x000200f8, 0x0000000c,
+      0x00081516, 0x00000009, 0x0000000d, 0x00000002, 0x0000000b, 0x0000000a, 0x0000000a, 0x00000002,
+      0x0006003d, 0x00000007, 0x0000000e, 0x0000000d, 0x00000002, 0x00000004, 0x000100fd, 0x00010038,
+   };
+   CHECK(parse_spv_raw(spv_untyped_base_rawac,
+                       ARRAY_SIZE(spv_untyped_base_rawac),
+                       nir_address_format_64bit_bounded_global) == NULL);
+
+   /* 2. Reserved RawAccessChainOperands bit (0x4) must be rejected. */
+   {
+      uint32_t bad[ARRAY_SIZE(spv_per_element_ssbo)];
+      memcpy(bad, spv_per_element_ssbo, sizeof(bad));
+      bool patched = false;
+      for (size_t i = 5; i + 7 < ARRAY_SIZE(bad);) {
+         uint32_t op = bad[i] & 0xffffu;
+         uint32_t wc = bad[i] >> 16;
+         if (op == 5398 && wc == 8) {
+            bad[i + 7] = 0x4u;
+            patched = true;
+            break;
+         }
+         i += wc;
+      }
+      CHECK(patched);
+      CHECK(parse_spv_raw(bad, ARRAY_SIZE(bad),
+                          nir_address_format_64bit_bounded_global) == NULL);
+   }
+
+   /* 3. Float Index and float Offset must be rejected. */
+   static const uint32_t spv_float_index_rawac[] = {
+      0x07230203, 0x00010600, 0x00070000, 0x00000011, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+      0x00001526, 0x0008000a, 0x5f565053, 0x725f564e, 0x615f7761, 0x73656363, 0x68635f73, 0x736e6961,
+      0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005, 0x00000001, 0x6e69616d,
+      0x00000000, 0x00000002, 0x00060010, 0x00000001, 0x00000011, 0x00000001, 0x00000001, 0x00000001,
+      0x00040047, 0x00000003, 0x00000006, 0x00000004, 0x00030047, 0x00000004, 0x00000002, 0x00050048,
+      0x00000004, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000002, 0x00000022, 0x00000000,
+      0x00040047, 0x00000002, 0x00000021, 0x00000000, 0x00020013, 0x00000005, 0x00030021, 0x00000006,
+      0x00000005, 0x00040015, 0x00000007, 0x00000020, 0x00000000, 0x00030016, 0x00000008, 0x00000020,
+      0x0003001d, 0x00000003, 0x00000007, 0x0003001e, 0x00000004, 0x00000003, 0x00040020, 0x00000009,
+      0x0000000c, 0x00000004, 0x00040020, 0x0000000a, 0x0000000c, 0x00000007, 0x0004003b, 0x00000009,
+      0x00000002, 0x0000000c, 0x0004002b, 0x00000007, 0x0000000b, 0x00000000, 0x0004002b, 0x00000007,
+      0x0000000c, 0x00000004, 0x0004002b, 0x00000008, 0x0000000d, 0x3f800000, 0x00050036, 0x00000005,
+      0x00000001, 0x00000000, 0x00000006, 0x000200f8, 0x0000000e, 0x00081516, 0x0000000a, 0x0000000f,
+      0x00000002, 0x0000000c, 0x0000000d, 0x0000000b, 0x00000002, 0x0006003d, 0x00000007, 0x00000010,
+      0x0000000f, 0x00000002, 0x00000004, 0x000100fd, 0x00010038,
+   };
+   CHECK(parse_spv_raw(spv_float_index_rawac,
+                       ARRAY_SIZE(spv_float_index_rawac),
+                       nir_address_format_64bit_bounded_global) == NULL);
+
+   static const uint32_t spv_float_offset_rawac[] = {
+      0x07230203, 0x00010600, 0x00070000, 0x00000011, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+      0x00001526, 0x0008000a, 0x5f565053, 0x725f564e, 0x615f7761, 0x73656363, 0x68635f73, 0x736e6961,
+      0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005, 0x00000001, 0x6e69616d,
+      0x00000000, 0x00000002, 0x00060010, 0x00000001, 0x00000011, 0x00000001, 0x00000001, 0x00000001,
+      0x00040047, 0x00000003, 0x00000006, 0x00000004, 0x00030047, 0x00000004, 0x00000002, 0x00050048,
+      0x00000004, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000002, 0x00000022, 0x00000000,
+      0x00040047, 0x00000002, 0x00000021, 0x00000000, 0x00020013, 0x00000005, 0x00030021, 0x00000006,
+      0x00000005, 0x00040015, 0x00000007, 0x00000020, 0x00000000, 0x00030016, 0x00000008, 0x00000020,
+      0x0003001d, 0x00000003, 0x00000007, 0x0003001e, 0x00000004, 0x00000003, 0x00040020, 0x00000009,
+      0x0000000c, 0x00000004, 0x00040020, 0x0000000a, 0x0000000c, 0x00000007, 0x0004003b, 0x00000009,
+      0x00000002, 0x0000000c, 0x0004002b, 0x00000007, 0x0000000b, 0x00000000, 0x0004002b, 0x00000007,
+      0x0000000c, 0x00000004, 0x0004002b, 0x00000008, 0x0000000d, 0x3f800000, 0x00050036, 0x00000005,
+      0x00000001, 0x00000000, 0x00000006, 0x000200f8, 0x0000000e, 0x00081516, 0x0000000a, 0x0000000f,
+      0x00000002, 0x0000000c, 0x0000000b, 0x0000000d, 0x00000002, 0x0006003d, 0x00000007, 0x00000010,
+      0x0000000f, 0x00000002, 0x00000004, 0x000100fd, 0x00010038,
+   };
+   CHECK(parse_spv_raw(spv_float_offset_rawac,
+                       ARRAY_SIZE(spv_float_offset_rawac),
+                       nir_address_format_64bit_bounded_global) == NULL);
+}
+
+static void
+test_select_and_phi_mixed_robustness_prefers_per_component(void)
+{
+   /* 1. OpSelect combining RobustnessPerElementNV and RobustnessPerComponentNV:
+    *    ACCESS_ROBUST_PER_COMPONENT must supersede ACCESS_ROBUST_PER_ELEMENT,
+    *    and Borealis lowering must emit per-component load/store checks. */
+   static const uint32_t spv_select_mixed_robustness[] = {
+      0x07230203, 0x00010600, 0x00070000, 0x0000001d, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+      0x00001159, 0x00020011, 0x00001526, 0x0008000a, 0x5f565053, 0x725f564e, 0x615f7761, 0x73656363,
+      0x68635f73, 0x736e6961, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000005,
+      0x00000001, 0x6e69616d, 0x00000000, 0x00000002, 0x00000003, 0x00000004, 0x00060010, 0x00000001,
+      0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00040047, 0x00000002, 0x0000000b, 0x0000001c,
+      0x00040047, 0x00000005, 0x00000006, 0x00000004, 0x00030047, 0x00000006, 0x00000002, 0x00050048,
+      0x00000006, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000003, 0x00000022, 0x00000000,
+      0x00040047, 0x00000003, 0x00000021, 0x00000000, 0x00040047, 0x00000004, 0x00000022, 0x00000000,
+      0x00040047, 0x00000004, 0x00000021, 0x00000001, 0x00020013, 0x00000007, 0x00030021, 0x00000008,
+      0x00000007, 0x00020014, 0x00000009, 0x00040015, 0x0000000a, 0x00000020, 0x00000000, 0x00040017,
+      0x0000000b, 0x0000000a, 0x00000003, 0x00040017, 0x0000000c, 0x0000000a, 0x00000004, 0x0003001d,
+      0x00000005, 0x0000000a, 0x0003001e, 0x00000006, 0x00000005, 0x00040020, 0x0000000d, 0x0000000c,
+      0x00000006, 0x00040020, 0x0000000e, 0x0000000c, 0x0000000c, 0x00040020, 0x0000000f, 0x00000001,
+      0x0000000b, 0x0004003b, 0x0000000f, 0x00000002, 0x00000001, 0x0004003b, 0x0000000d, 0x00000003,
+      0x0000000c, 0x0004003b, 0x0000000d, 0x00000004, 0x0000000c, 0x0004002b, 0x0000000a, 0x00000010,
+      0x00000000, 0x0004002b, 0x0000000a, 0x00000011, 0x00000010, 0x00050036, 0x00000007, 0x00000001,
+      0x00000000, 0x00000008, 0x000200f8, 0x00000012, 0x0004003d, 0x0000000b, 0x00000013, 0x00000002,
+      0x00050051, 0x0000000a, 0x00000014, 0x00000013, 0x00000000, 0x000500aa, 0x00000009, 0x00000015,
+      0x00000014, 0x00000010, 0x00081516, 0x0000000e, 0x00000016, 0x00000003, 0x00000011, 0x00000014,
+      0x00000010, 0x00000002, 0x00081516, 0x0000000e, 0x00000017, 0x00000003, 0x00000010, 0x00000010,
+      0x00000014, 0x00000001, 0x000600a9, 0x0000000e, 0x00000018, 0x00000015, 0x00000016, 0x00000017,
+      0x0006003d, 0x0000000c, 0x00000019, 0x00000018, 0x00000002, 0x00000004, 0x00081516, 0x0000000e,
+      0x0000001a, 0x00000004, 0x00000011, 0x00000014, 0x00000010, 0x00000002, 0x00081516, 0x0000000e,
+      0x0000001b, 0x00000004, 0x00000010, 0x00000010, 0x00000014, 0x00000001, 0x000600a9, 0x0000000e,
+      0x0000001c, 0x00000015, 0x0000001a, 0x0000001b, 0x0005003e, 0x0000001c, 0x00000019, 0x00000002,
+      0x00000004, 0x000100fd, 0x00010038,
+   };
+   {
+      nir_shader *nir = parse_spv(spv_select_mixed_robustness,
+                                  ARRAY_SIZE(spv_select_mixed_robustness),
+                                  nir_address_format_64bit_bounded_global);
+      unsigned loads = 0, stores = 0;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_load_deref) {
+                  enum gl_access_qualifier acc = nir_intrinsic_access(in);
+                  CHECK(acc & ACCESS_ROBUST_PER_COMPONENT);
+                  CHECK(!(acc & ACCESS_ROBUST_PER_ELEMENT));
+                  loads++;
+               } else if (in->intrinsic == nir_intrinsic_store_deref) {
+                  enum gl_access_qualifier acc = nir_intrinsic_access(in);
+                  CHECK(acc & ACCESS_ROBUST_PER_COMPONENT);
+                  CHECK(!(acc & ACCESS_ROBUST_PER_ELEMENT));
+                  stores++;
+               }
+            }
+         }
+      }
+      CHECK(loads == 1 && stores == 1);
+
+      CHECK(hk_nir_lower_bounded_ssbo_vector_stores(
+         nir, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+         nir_address_format_64bit_bounded_global));
+      CHECK(nir_lower_explicit_io(nir, nir_var_mem_ssbo,
+                                  nir_address_format_64bit_bounded_global));
+
+      struct global_load_lowering state = {
+         .fold_field = false,
+         .soft_fault = true,
+         .storage_result_select = true,
+      };
+      CHECK(nir_shader_intrinsics_pass(
+         nir, lower_load_global_constant_offset_instr, nir_metadata_none,
+         &state));
+      nir_validate_shader(nir, "select mixed robustness");
+
+      struct lower_counts c = count_nir(nir);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global_vec == 0);
+      CHECK(c.load_global_scalar == 4);
+      CHECK(c.bounds_lt_agx == 4);
+      CHECK(c.zero_page_refs == 0);
+      CHECK(c.store_global_vec == 1);
+      CHECK(c.store_global_scalar == 3);
+      CHECK(c.ifs == 4);
+      ralloc_free(nir);
+   }
+
+   /* 2. OpPhi combining NonUniform RobustnessPerElementNV and
+    *    RobustnessPerComponentNV preserves both NonUniform and PerComponent
+    *    and drops PerElement. */
+   static const uint32_t spv_phi_mixed_robustness[] = {
+      0x07230203, 0x00010600, 0x00070000, 0x0000001e, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+      0x00001159, 0x00020011, 0x000014b5, 0x00020011, 0x00001526, 0x0008000a, 0x5f565053, 0x725f564e,
+      0x615f7761, 0x73656363, 0x68635f73, 0x736e6961, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+      0x0008000f, 0x00000005, 0x00000001, 0x6e69616d, 0x00000000, 0x00000002, 0x00000003, 0x00000004,
+      0x00060010, 0x00000001, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00040047, 0x00000002,
+      0x0000000b, 0x0000001c, 0x00040047, 0x00000005, 0x00000006, 0x00000004, 0x00030047, 0x00000006,
+      0x00000002, 0x00050048, 0x00000006, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000003,
+      0x00000022, 0x00000000, 0x00040047, 0x00000003, 0x00000021, 0x00000000, 0x00040047, 0x00000004,
+      0x00000022, 0x00000000, 0x00040047, 0x00000004, 0x00000021, 0x00000001, 0x00030047, 0x00000007,
+      0x000014b4, 0x00020013, 0x00000008, 0x00030021, 0x00000009, 0x00000008, 0x00020014, 0x0000000a,
+      0x00040015, 0x0000000b, 0x00000020, 0x00000000, 0x00040017, 0x0000000c, 0x0000000b, 0x00000003,
+      0x00040017, 0x0000000d, 0x0000000b, 0x00000004, 0x0003001d, 0x00000005, 0x0000000b, 0x0003001e,
+      0x00000006, 0x00000005, 0x00040020, 0x0000000e, 0x0000000c, 0x00000006, 0x00040020, 0x0000000f,
+      0x0000000c, 0x0000000d, 0x00040020, 0x00000010, 0x00000001, 0x0000000c, 0x0004003b, 0x00000010,
+      0x00000002, 0x00000001, 0x0004003b, 0x0000000e, 0x00000003, 0x0000000c, 0x0004003b, 0x0000000e,
+      0x00000004, 0x0000000c, 0x0004002b, 0x0000000b, 0x00000011, 0x00000000, 0x0004002b, 0x0000000b,
+      0x00000012, 0x00000010, 0x00050036, 0x00000008, 0x00000001, 0x00000000, 0x00000009, 0x000200f8,
+      0x00000013, 0x0004003d, 0x0000000c, 0x00000014, 0x00000002, 0x00050051, 0x0000000b, 0x00000015,
+      0x00000014, 0x00000000, 0x000500aa, 0x0000000a, 0x00000016, 0x00000015, 0x00000011, 0x000300f7,
+      0x00000017, 0x00000000, 0x000400fa, 0x00000016, 0x00000018, 0x00000019, 0x000200f8, 0x00000018,
+      0x00081516, 0x0000000f, 0x00000007, 0x00000003, 0x00000012, 0x00000015, 0x00000011, 0x00000002,
+      0x000200f9, 0x00000017, 0x000200f8, 0x00000019, 0x00081516, 0x0000000f, 0x0000001a, 0x00000003,
+      0x00000011, 0x00000011, 0x00000015, 0x00000001, 0x000200f9, 0x00000017, 0x000200f8, 0x00000017,
+      0x000700f5, 0x0000000f, 0x0000001b, 0x00000007, 0x00000018, 0x0000001a, 0x00000019, 0x0006003d,
+      0x0000000d, 0x0000001c, 0x0000001b, 0x00000002, 0x00000004, 0x00081516, 0x0000000f, 0x0000001d,
+      0x00000004, 0x00000012, 0x00000015, 0x00000011, 0x00000002, 0x0005003e, 0x0000001d, 0x0000001c,
+      0x00000002, 0x00000004, 0x000100fd, 0x00010038,
+   };
+   {
+      nir_shader *nir = parse_spv(spv_phi_mixed_robustness,
+                                  ARRAY_SIZE(spv_phi_mixed_robustness),
+                                  nir_address_format_64bit_bounded_global);
+      bool saw_phi_load = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic != nir_intrinsic_load_deref)
+                  continue;
+               nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+               if (!deref || !nir_deref_mode_is(deref, nir_var_mem_ssbo))
+                  continue;
+               enum gl_access_qualifier acc = nir_intrinsic_access(in);
+               CHECK(acc & ACCESS_ROBUST_PER_COMPONENT);
+               CHECK(!(acc & ACCESS_ROBUST_PER_ELEMENT));
+               CHECK(acc & ACCESS_NON_UNIFORM);
+               saw_phi_load = true;
+            }
+         }
+      }
+      CHECK(saw_phi_load);
+      ralloc_free(nir);
+   }
+
+   /* 3. Defensive downstream guard: even if both ACCESS_ROBUST_PER_ELEMENT and
+    *    ACCESS_ROBUST_PER_COMPONENT appear together in NIR, every Borealis and
+    *    explicit-IO pass must enforce per-component semantics. */
+   {
+      nir_builder b = make_shader("rawac-both-bits-defensive");
+      nir_def *desc = load_descriptor(&b, 0);
+      const struct glsl_type *uvec4_t = glsl_vector_type(GLSL_TYPE_UINT, 4);
+      nir_deref_instr *root =
+         nir_build_deref_cast(&b, desc, nir_var_mem_ssbo, uvec4_t, 0);
+      const enum gl_access_qualifier both =
+         (enum gl_access_qualifier)(ACCESS_ROBUST_PER_ELEMENT |
+                                    ACCESS_ROBUST_PER_COMPONENT);
+      nir_def *val = nir_load_deref_with_access(&b, root, both);
+      nir_store_deref_with_access(&b, root, val, 0xf, both);
+
+      CHECK(hk_nir_lower_bounded_ssbo_vector_stores(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+         nir_address_format_64bit_bounded_global));
+      CHECK(nir_lower_explicit_io(b.shader, nir_var_mem_ssbo,
+                                  nir_address_format_64bit_bounded_global));
+
+      struct global_load_lowering state = {
+         .fold_field = false,
+         .soft_fault = true,
+         .storage_result_select = true,
+      };
+      CHECK(nir_shader_intrinsics_pass(
+         b.shader, lower_load_global_constant_offset_instr, nir_metadata_none,
+         &state));
+      nir_validate_shader(b.shader, "both-bits defensive");
+
+      struct lower_counts c = count_nir(b.shader);
+      CHECK(c.load_global_vec == 0);
+      CHECK(c.load_global_scalar == 4);
+      CHECK(c.bounds_lt_agx == 4);
+      CHECK(c.store_global_vec == 1);
+      CHECK(c.store_global_scalar == 3);
+      CHECK(c.ifs == 4);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Direct takes_bounded_check() check with both bits set on uvec4 load. */
+   {
+      nir_builder b = make_shader("rawac-takes-bounded-both-bits");
+      nir_def *addr = nir_imm_int64(&b, 0x100000000ull);
+      nir_def *off = nir_imm_int(&b, 8);
+      nir_def *bound = nir_imm_int(&b, 16);
+      const enum gl_access_qualifier both =
+         (enum gl_access_qualifier)(ACCESS_ROBUST_PER_ELEMENT |
+                                    ACCESS_ROBUST_PER_COMPONENT);
+      nir_def *v = nir_load_global_bounded(
+         &b, 4, 32, addr, off, bound, .align_mul = 4, .access = both);
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(v);
+      struct global_load_lowering state = {
+         .fold_field = false,
+         .soft_fault = true,
+         .storage_result_select = true,
+      };
+      CHECK(!takes_bounded_check(load, &state));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_aliased_decoration_clears_inherited_restrict(void)
+{
+   static const uint32_t spv_aliased_clears_restrict[] = {
+      0x07230203, 0x00010600, 0x00070000, 0x00000019, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+      0x00001526, 0x0008000a, 0x5f565053, 0x725f564e, 0x615f7761, 0x73656363, 0x68635f73, 0x736e6961,
+      0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000005, 0x00000001, 0x6e69616d,
+      0x00000000, 0x00000002, 0x00000003, 0x00000004, 0x00060010, 0x00000001, 0x00000011, 0x00000001,
+      0x00000001, 0x00000001, 0x00040047, 0x00000002, 0x0000000b, 0x0000001c, 0x00040047, 0x00000005,
+      0x00000006, 0x00000004, 0x00030047, 0x00000006, 0x00000002, 0x00050048, 0x00000006, 0x00000000,
+      0x00000023, 0x00000000, 0x00040047, 0x00000003, 0x00000022, 0x00000000, 0x00040047, 0x00000003,
+      0x00000021, 0x00000000, 0x00040047, 0x00000004, 0x00000022, 0x00000000, 0x00040047, 0x00000004,
+      0x00000021, 0x00000001, 0x00030047, 0x00000007, 0x00000013, 0x00030047, 0x00000008, 0x00000014,
+      0x00020013, 0x00000009, 0x00030021, 0x0000000a, 0x00000009, 0x00040015, 0x0000000b, 0x00000020,
+      0x00000000, 0x00040017, 0x0000000c, 0x0000000b, 0x00000003, 0x0003001d, 0x00000005, 0x0000000b,
+      0x0003001e, 0x00000006, 0x00000005, 0x00040020, 0x0000000d, 0x0000000c, 0x00000006, 0x00040020,
+      0x0000000e, 0x0000000c, 0x0000000b, 0x00040020, 0x0000000f, 0x00000001, 0x0000000c, 0x0004003b,
+      0x0000000f, 0x00000002, 0x00000001, 0x0004003b, 0x0000000d, 0x00000003, 0x0000000c, 0x0004003b,
+      0x0000000d, 0x00000004, 0x0000000c, 0x0004002b, 0x0000000b, 0x00000010, 0x00000000, 0x0004002b,
+      0x0000000b, 0x00000011, 0x00000004, 0x00050036, 0x00000009, 0x00000001, 0x00000000, 0x0000000a,
+      0x000200f8, 0x00000012, 0x0004003d, 0x0000000c, 0x00000013, 0x00000002, 0x00050051, 0x0000000b,
+      0x00000014, 0x00000013, 0x00000000, 0x00081516, 0x0000000e, 0x00000007, 0x00000003, 0x00000011,
+      0x00000014, 0x00000010, 0x00000002, 0x00081516, 0x0000000e, 0x00000008, 0x00000007, 0x00000011,
+      0x00000010, 0x00000010, 0x00000002, 0x0006003d, 0x0000000b, 0x00000015, 0x00000007, 0x00000002,
+      0x00000004, 0x0006003d, 0x0000000b, 0x00000016, 0x00000008, 0x00000002, 0x00000004, 0x00050080,
+      0x0000000b, 0x00000017, 0x00000015, 0x00000016, 0x00081516, 0x0000000e, 0x00000018, 0x00000004,
+      0x00000011, 0x00000014, 0x00000010, 0x00000002, 0x0005003e, 0x00000018, 0x00000017, 0x00000002,
+      0x00000004, 0x000100fd, 0x00010038,
+   };
+   nir_shader *nir = parse_spv(spv_aliased_clears_restrict,
+                               ARRAY_SIZE(spv_aliased_clears_restrict),
+                               nir_address_format_64bit_bounded_global);
+   unsigned seen = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_deref)
+               continue;
+            nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+            if (!deref || !nir_deref_mode_is(deref, nir_var_mem_ssbo))
+               continue;
+            if (seen == 0)
+               CHECK(nir_intrinsic_access(in) & ACCESS_RESTRICT);
+            else if (seen == 1)
+               CHECK(!(nir_intrinsic_access(in) & ACCESS_RESTRICT));
+            seen++;
+         }
+      }
+   }
+   CHECK(seen == 2);
+   ralloc_free(nir);
+}
+
 int
 main(void)
 {
@@ -758,6 +1126,9 @@ main(void)
    test_robustness_disabled_and_null_only();
    test_device_robustness_disabled_enforces_raw_access_bounds();
    test_pre_lower_vectorize_does_not_merge_per_element();
+   test_untyped_base_and_invalid_operands_rejected();
+   test_select_and_phi_mixed_robustness_prefers_per_component();
+   test_aliased_decoration_clears_inherited_restrict();
    glsl_type_singleton_decref();
    return 0;
 }

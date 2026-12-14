@@ -876,7 +876,8 @@ build_explicit_io_load(nir_builder *b, nir_intrinsic_instr *intrin,
       /* TODO: Better handle block_intel. */
       assert(load->num_components == 1 ||
              (nir_intrinsic_has_access(intrin) &&
-              (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT)));
+              (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
+              !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT)));
       const unsigned check_size = load->num_components * (bit_size / 8);
       nir_push_if(b, addr_is_in_bounds(b, addr, addr_format, check_size));
 
@@ -1079,7 +1080,8 @@ build_explicit_io_store(nir_builder *b, nir_intrinsic_instr *intrin,
       /* TODO: Better handle block_intel. */
       assert(store->num_components == 1 ||
              (nir_intrinsic_has_access(intrin) &&
-              (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT)));
+              (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
+              !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT)));
       const unsigned store_size = value->num_components * (value->bit_size / 8);
       nir_push_if(b, addr_is_in_bounds(b, addr, addr_format, store_size));
 
@@ -1560,7 +1562,8 @@ nir_lower_explicit_io_instr(nir_builder *b,
     */
    const bool robust_per_element =
       nir_intrinsic_has_access(intrin) &&
-      (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT);
+      (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
+      !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT);
    bool scalarize = vec_stride > scalar_size ||
                     (addr_format_needs_bounds_check(addr_format) &&
                      !robust_per_element);

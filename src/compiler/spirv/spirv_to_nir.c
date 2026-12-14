@@ -5964,10 +5964,13 @@ vtn_handle_select(struct vtn_builder *b, SpvOp opcode,
          ACCESS_ROBUST_PER_COMPONENT;
       enum gl_access_qualifier access = 0;
       if (obj1_val->value_type == vtn_value_type_pointer)
-         access |= obj1_val->pointer->access & preserve_mask;
+         access = vtn_merge_pointer_access(
+            access, obj1_val->pointer->access & preserve_mask);
       if (obj2_val->value_type == vtn_value_type_pointer)
-         access |= obj2_val->pointer->access & preserve_mask;
-      res->pointer->access |= access;
+         access = vtn_merge_pointer_access(
+            access, obj2_val->pointer->access & preserve_mask);
+      res->pointer->access =
+         vtn_merge_pointer_access(res->pointer->access, access);
    }
 }
 

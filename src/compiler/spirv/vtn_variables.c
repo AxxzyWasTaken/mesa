@@ -64,6 +64,7 @@ ptr_decoration_cb(struct vtn_builder *b, struct vtn_value *val, int member,
 
 struct access_align {
    enum gl_access_qualifier access;
+   enum gl_access_qualifier clear_access;
    uint32_t alignment;
 };
 
@@ -99,11 +100,13 @@ access_align_cb(struct vtn_builder *b, struct vtn_value *val, int member,
       break;
 
    case SpvDecorationRestrict:
-      aa->access |= ACCESS_RESTRICT;
+      if (!(aa->clear_access & ACCESS_RESTRICT))
+         aa->access |= ACCESS_RESTRICT;
       break;
 
    case SpvDecorationAliased:
       aa->access &= ~ACCESS_RESTRICT;
+      aa->clear_access |= ACCESS_RESTRICT;
       break;
 
    default:
@@ -124,14 +127,17 @@ vtn_decorate_pointer(struct vtn_builder *b, struct vtn_value *val,
 
    ptr = vtn_align_pointer(b, ptr, aa.alignment);
 
-   /* If we're adding access flags, make a copy of the pointer.  We could
-    * probably just OR them in without doing so but this prevents us from
-    * leaking them any further than actually specified in the SPIR-V.
+   const enum gl_access_qualifier new_access =
+      (ptr->access & ~aa.clear_access) | aa.access;
+
+   /* If we're modifying access flags, make a copy of the pointer.  We could
+    * probably just mutate it in place without doing so but this prevents us
+    * from leaking them any further than actually specified in the SPIR-V.
     */
-   if (aa.access & ~ptr->access) {
+   if (new_access != ptr->access) {
       struct vtn_pointer *copy = vtn_alloc(b, struct vtn_pointer);
       *copy = *ptr;
-      copy->access |= aa.access;
+      copy->access = new_access;
       return copy;
    }
 
@@ -3020,6 +3026,9 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
 
       struct vtn_value *base_val = vtn_pointer_value(b, w[3]);
       struct vtn_pointer *base = vtn_value_to_pointer(b, base_val);
+      vtn_fail_if(base->type->base_type != vtn_base_type_pointer ||
+                  !base->type->pointed,
+                  "OpRawAccessChainNV Base must be a typed OpTypePointer");
       vtn_fail_if(ptr_type->storage_class != base->type->storage_class,
                   "OpRawAccessChainNV Result Type storage class must match Base");
       vtn_fail_if(ptr_type->storage_class != SpvStorageClassStorageBuffer &&
@@ -3044,14 +3053,24 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       struct vtn_value *offset_val = vtn_untyped_value(b, w[6]);
       nir_def *index = vtn_get_nir_ssa(b, w[5]);
       nir_def *offset = vtn_get_nir_ssa(b, w[6]);
-      vtn_fail_if(index->num_components != 1 || index->bit_size != 32,
+      vtn_fail_if(!index_val->type || !index_val->type->type ||
+                  !glsl_type_is_integer(index_val->type->type) ||
+                  index->num_components != 1 || index->bit_size != 32,
                   "OpRawAccessChainNV Element index must be a 32-bit scalar integer");
-      vtn_fail_if(offset->num_components != 1 || offset->bit_size != 32,
+      vtn_fail_if(!offset_val->type || !offset_val->type->type ||
+                  !glsl_type_is_integer(offset_val->type->type) ||
+                  offset->num_components != 1 || offset->bit_size != 32,
                   "OpRawAccessChainNV Byte offset must be a 32-bit scalar integer");
 
+      const uint32_t raw_operands = count > 7 ? w[7] : 0;
+      const uint32_t valid_operands =
+         SpvRawAccessChainOperandsRobustnessPerComponentNVMask |
+         SpvRawAccessChainOperandsRobustnessPerElementNVMask;
+      vtn_fail_if(raw_operands & ~valid_operands,
+                  "OpRawAccessChainNV has unsupported RawAccessChainOperands 0x%x",
+                  raw_operands);
       const SpvRawAccessChainOperandsMask operands =
-         count > 7 ? (SpvRawAccessChainOperandsMask)w[7]
-                   : SpvRawAccessChainOperandsMaskNone;
+         (SpvRawAccessChainOperandsMask)raw_operands;
       const bool per_component =
          (operands & SpvRawAccessChainOperandsRobustnessPerComponentNVMask) != 0;
       const bool per_element =
@@ -3074,10 +3093,13 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       if (base->mode == vtn_variable_mode_ssbo &&
           b->options->workarounds.force_ssbo_non_uniform)
          access |= ACCESS_NON_UNIFORM;
-      if (per_element)
+      if (per_element) {
+         access &= ~ACCESS_ROBUST_PER_COMPONENT;
          access |= ACCESS_ROBUST_PER_ELEMENT;
-      else if (per_component)
+      } else if (per_component) {
+         access &= ~ACCESS_ROBUST_PER_ELEMENT;
          access |= ACCESS_ROBUST_PER_COMPONENT;
+      }
 
       nir_deref_instr *tail = vtn_pointer_to_deref(b, base);
       const unsigned ptr_bit_size = tail->def.bit_size;
