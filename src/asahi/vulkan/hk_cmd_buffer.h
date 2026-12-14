@@ -4500,6 +4500,9 @@ struct hk_cmd_buffer {
    struct util_dynarray alias_sites;
    uint32_t alias_patched;
    uint32_t alias_registered;
+   /* True if this command buffer deferred a pure-SSBO visibility flush across a
+    * read-only optimal texture dispatch assuming !dev->had_linear_shader_image. */
+   bool linear_img_deferred_ro_tex;
    struct list_head alias_link;
 
    /* Device-monotonic generation set on hk_EndCommandBuffer, bumped if alias
@@ -4576,6 +4579,9 @@ void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
  * otherwise retain the sticky obligation across unrelated SSBO-only dispatches
  * until a strong flush or stream close. Mark `cdm_stream_has_images` only when
  * the dispatch can write PBE/images or meta/RT state (`writes_images`). */
+bool hk_agx3_shader_needs_ssbo_flush_for_cdm(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_linked_shader *linked);
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
@@ -6005,11 +6011,18 @@ void hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_cdm_war_exec_only_enabled(void);
 void hk_cdm_war_exec_only_set_for_test(int value);
 
+/* Whether intra-stream CDM flush narrowing refinements are enabled
+ * (HK_CDM_FLUSH_NARROW, default true). */
+bool hk_cdm_flush_narrow_enabled(void);
+void hk_cdm_flush_narrow_set_for_test(int value);
+
 /* Whether a VkDependencyInfo requires a CDM cache writeback or invalidate
  * (any write access in src, any read/host-write access in dst, QFOT, or
  * metadata init). Pure WAR and execution-only barriers return false. */
 bool hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
                                      const VkDependencyInfo *info);
+bool hk_dependency_needs_cdm_cache_flush(const struct hk_cmd_buffer *cmd,
+                                         const VkDependencyInfo *info);
 
 /* Record a non-native pipeline barrier against the open compute stream.
  * Returns true when the caller must end the open compute stream (non-AGX2

@@ -12595,6 +12595,13 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                hk_device_physical(dev));
    }
 
+   /* Record texel-buffer reads before agx_nir_lower_texture* lowers
+    * GLSL_SAMPLER_DIM_BUF into 2D texture fetches. nir_shader_gather_info()
+    * does not touch nir->info.texture_buffers, and nir_serialize() preserves
+    * it across variant sources. */
+   if (hk_shader_reads_texel_buffers(nir))
+      BITSET_SET(nir->info.texture_buffers, 0);
+
    bool lowered_tex = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       /* hk_nir_lower_robust_image_access() leaves formatless loads to this
@@ -14967,10 +14974,16 @@ hk_shader_reads_images(const nir_shader *nir)
 
 /* Whether a shader may write or atomically modify image texel data (PBE stores
  * or image atomics/texel-address ops). Read-only texture/image loads and
- * size/sample/descriptor queries return false. */
-static bool
+ * size/sample/descriptor queries return false. Image atomics are lowered to
+ * global atomics on raw texel addresses before the callers run, and that
+ * leaves no image intrinsic behind, so the flag the lowering sets counts as
+ * an image write too. */
+bool
 hk_shader_writes_images(const nir_shader *nir)
 {
+   if (nir->info.use_lowered_image_to_global)
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -14985,6 +14998,60 @@ hk_shader_writes_images(const nir_shader *nir)
                 !strcmp(name, "bindless_image_agx"))
                continue;
             return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Whether a shader reads texel data from a buffer view (uniform or storage
+ * texel buffer: GLSL_SAMPLER_DIM_BUF). Unlike optimal 1D/2D/3D/Cube images,
+ * texel buffers legally alias VkBuffer SSBO stores and must flush deferred
+ * pure-SSBO CDM writes before sampling/loading. */
+bool
+hk_shader_reads_texel_buffers(const nir_shader *nir)
+{
+   if (BITSET_TEST(nir->info.texture_buffers, 0))
+      return true;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF &&
+                   tex->op != nir_texop_txs &&
+                   tex->op != nir_texop_query_levels &&
+                   tex->op != nir_texop_texture_samples)
+                  return true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+               if (!strstr(name, "image") || strstr(name, "_size") ||
+                   strstr(name, "_samples") || strstr(name, "descriptor") ||
+                   !strcmp(name, "bindless_image_agx"))
+                  continue;
+               if (intr->intrinsic == nir_intrinsic_image_deref_load ||
+                   intr->intrinsic == nir_intrinsic_image_deref_sparse_load ||
+                   intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+                   intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
+                  if (nir_intrinsic_has_image_dim(intr) &&
+                      nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                     return true;
+                  const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                  if (!d)
+                     return true;
+                  const struct glsl_type *t = glsl_without_array(d->type);
+                  if (!glsl_type_is_image(t) ||
+                      glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_BUF)
+                     return true;
+               } else if (nir_intrinsic_has_image_dim(intr)) {
+                  if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                     return true;
+               } else if (strstr(name, "_load")) {
+                  return true;
+               }
+            }
          }
       }
    }
@@ -15510,6 +15577,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
    const bool reads_images = hk_shader_reads_images(nir);
    const bool writes_images = hk_shader_writes_images(nir);
+   const bool reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
    /* Facts recorded before lowering obscures them. */
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.reads_layer =
@@ -16676,6 +16744,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.reads_external_memory = true;
    shader->info.reads_images = reads_images;
    shader->info.writes_images = writes_images;
+   shader->info.reads_texel_buffers = reads_texel_buffers;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
    shader->b.info.outputs = outputs;
@@ -16894,6 +16963,7 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.writes_external_memory = meta->writes_external_memory;
    s->info.reads_images = meta->reads_images;
    s->info.writes_images = meta->writes_images;
+   s->info.reads_texel_buffers = meta->reads_texel_buffers;
    s->info.set_count = meta->set_count;
    s->info.agx3_uses_root = meta->agx3_uses_root;
    s->info.agx3_root_reads = meta->agx3_root_reads;
@@ -17506,6 +17576,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.writes_external_memory = hk_shader_writes_external_memory(nir);
    meta.reads_images = hk_shader_reads_images(nir);
    meta.writes_images = hk_shader_writes_images(nir);
+   meta.reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
    meta.may_kill = hk_fs_may_kill(nir);
 
    if (agx_chip_native_or_g18g(dev->dev.chip)) {

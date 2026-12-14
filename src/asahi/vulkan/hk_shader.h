@@ -241,6 +241,12 @@ struct hk_shader_info {
     * image atomics). Read-only texture/image loads leave this false. */
    bool writes_images;
 
+   /* The shader reads texel data from a uniform or storage texel buffer
+    * (GLSL_SAMPLER_DIM_BUF). Unlike optimal 1D/2D/3D/Cube images, texel
+    * buffers legally alias VkBuffer SSBO stores and must flush deferred
+    * pure-SSBO CDM writes before sampling/loading. */
+   bool reads_texel_buffers;
+
    /* The bounded G17P graphics/compute path lowers one Gen9 combined
     * image/sampler to native texture/sampler state 0. Command recording joins
     * the bound descriptor set and native sampler heap into those CProg slots.
@@ -337,6 +343,7 @@ struct hk_local_read_shader_meta {
    bool writes_external_memory;
    bool reads_images;
    bool writes_images;
+   bool reads_texel_buffers;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
    bool agx3_txf_texture_valid;
@@ -1610,6 +1617,9 @@ VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;
+bool hk_shader_reads_texel_buffers(const nir_shader *nir);
+bool hk_shader_writes_images(const nir_shader *nir);
+
 bool hk_sampler_deref_known_no_custom_border(
    const nir_deref_instr *deref,
    const struct hk_descriptor_set_layout *const *hk_layouts,
