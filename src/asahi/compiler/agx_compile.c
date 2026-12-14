@@ -8094,13 +8094,32 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
       for (unsigned s = 0; s < 2; ++s) {
          agx_index src = I->src[s], other = I->src[1 - s];
          if (floating) {
-            /* FCMP has a register/zero form, but arbitrary minifloats must
-             * use its register/register form. Preserve IEEE value and source
-             * modifiers while allocating the temporary through normal SSA. */
+            /* AGX3B natively encodes 8-bit minifloat comparands in f18 via
+             * agx3_cf_fcmp_zero_imm() (6 B compact ep 0 / 10 B ep 1 / 14 B
+             * wait-carrying ep 2). Fold any immediate abs/neg onto the
+             * minifloat bits instead of materializing a mov_imm + GPR. Keep
+             * AGX3C materializing non-zero minifloats unchanged. */
             if (src.type != AGX_INDEX_IMMEDIATE || src.value == 0 ||
                 src.value > UINT8_MAX || other.type == AGX_INDEX_IMMEDIATE ||
                 other.size != AGX_SIZE_32 || agx_channels(other) != 1)
                continue;
+            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                !other.abs && !other.memory) {
+               uint8_t mf = (uint8_t)src.value;
+               if (src.abs)
+                  mf &= 0x7fu;
+               if (src.neg)
+                  mf ^= 0x80u;
+               if ((mf & 0x7fu) == 0)
+                  mf = 0;
+               if (mf != src.value || src.abs || src.neg) {
+                  I->src[s].value = mf;
+                  I->src[s].abs = false;
+                  I->src[s].neg = false;
+                  progress = true;
+               }
+               continue;
+            }
             float value = agx_minifloat_decode(src.value);
             if (src.abs)
                value = fabsf(value);
@@ -9579,7 +9598,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * exist; the resulting IF/WHILE/BREAK_IF_FCMP uses the already-grounded
        * register/register compare. Keep zero inline for the distinct compact
        * zero-comparison form. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
           (I->op == AGX_OPCODE_IF_FCMP ||
            I->op == AGX_OPCODE_WHILE_FCMP ||
            I->op == AGX_OPCODE_BREAK_IF_FCMP) &&
