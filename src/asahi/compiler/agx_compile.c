@@ -16012,7 +16012,7 @@ pre_preamble:
       }
 
       NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble_capped, sizes,
-               byte_indices || m5, m5, g18_scans,
+               byte_indices || m5, m5, g18_scans, soft_fault,
                dma_key ? dma_key->max_preamble_uniforms : 0,
                &peephole_select_options);
 

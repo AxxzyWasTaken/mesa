@@ -516,9 +516,10 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
        * (not strictly G17P-only), speculating a constant-offset load
        * through a uniform EXT_descriptor_buffer descriptor (without
        * UPDATE_UNUSED_WHILE_PENDING) cannot fault: guard_speculative_load()
-       * redirects bound < end (including null descriptors) to
+       * redirects bound <= offset (including null descriptors) to
        * AGX_ZERO_PAGE_ADDRESS, and soft-fault hardware turns any unmapped VA
-       * from an uninitialized untaken slot into zero without side effects.
+       * from an uninitialized untaken slot (or OOB tail words of a widened
+       * robust load) into zero without side effects.
        */
       const bool desc_buf_only =
          (ctx->set_layouts[set]->vk.flags &
