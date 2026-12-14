@@ -516,6 +516,9 @@ run_stage_prefix_checks(struct pipe_screen *screen)
          b = agx_get_batch(ctx);
          b->vs_preamble_scratch = 16;
          agx_batch_queue_or_submit(ctx, b, NULL, &r);
+         /* Submit the TPS batch in the first group so the next disjoint render
+          * lands in a second ioctl while TPS is in flight. */
+         agx_submit_pending(ctx);
          b = agx_get_batch(ctx);
          agx_batch_queue_or_submit(ctx, b, NULL, &r);
          /* A later barrier must not retroactively order this render. */
@@ -3028,6 +3031,114 @@ run_clear_absorption_checks(struct pipe_screen *screen)
 
       agx_sync_all(ctx, "clear absorb dim mismatch");
       pipe_resource_reference(&tex_a, NULL);
+      pctx->destroy(pctx);
+   }
+
+   /* 4. Re-clearing an absorbed attachment on a different FBO with a new clear
+    * value V2 must preserve V2 rather than letting absorption overwrite it with
+    * the earlier clear value V1 (including on AGX2 / G18G). */
+   {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+
+      struct pipe_resource *tex_a =
+         create_test_tex2d(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+                           PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+      struct pipe_resource *tex_b =
+         create_test_tex2d(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+                           PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+
+      struct pipe_framebuffer_state fb_a = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_a);
+      union pipe_color_union col_v1 = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xffffffff, 0xff, NULL, &col_v1, 0.25, 0);
+
+      struct pipe_framebuffer_state fb_b = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 2,
+         .cbufs[0] = {.texture = tex_b, .format = tex_b->format},
+         .cbufs[1] = {.texture = tex_a, .format = tex_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b);
+      union pipe_color_union col_v2 = {.f = {0.9f, 0.8f, 0.7f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR1, 0xffffffff, 0xff, NULL, &col_v2, 0.75, 0);
+
+      struct agx_batch *b = agx_writer_get(ctx, agx_resource(tex_a)->bo->handle);
+      CHECK(b && agx_batch_is_active(b));
+      CHECK((b->clear & PIPE_CLEAR_COLOR1) != 0);
+      CHECK(b->clear_color[1].f[0] == col_v2.f[0] &&
+            b->clear_color[1].f[1] == col_v2.f[1] &&
+            b->clear_color[1].f[2] == col_v2.f[2]);
+
+      agx_sync_all(ctx, "clear absorb V1->V2");
+      pipe_resource_reference(&tex_a, NULL);
+      pipe_resource_reference(&tex_b, NULL);
+      pctx->destroy(pctx);
+   }
+
+   /* 5. Uncleared companion attachment rejection: if FBO A binds tex_b without
+    * clearing it (taking over ctx->writers[tex_b] from an earlier writer w0),
+    * FBO B binding only tex_a must refuse absorption so ctx->writers[tex_b] is
+    * never cleared to NULL while w0 is still in flight. */
+   {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+
+      struct pipe_resource *tex_a =
+         create_test_tex2d(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+                           PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+      struct pipe_resource *tex_b =
+         create_test_tex2d(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+                           PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+
+      /* Prior writer w0 on tex_b */
+      struct pipe_framebuffer_state fb_b0 = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_b, .format = tex_b->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b0);
+      union pipe_color_union col0 = {.f = {0.4f, 0.5f, 0.6f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xffffffff, 0xff, NULL, &col0, 1.0, 0);
+
+      /* FBO A binds {tex_a, tex_b} but clears ONLY COLOR0 (tex_a). */
+      struct pipe_framebuffer_state fb_a = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 2,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+         .cbufs[1] = {.texture = tex_b, .format = tex_b->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_a);
+      union pipe_color_union col1 = {.f = {0.2f, 0.3f, 0.4f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xffffffff, 0xff, NULL, &col1, 1.0, 0);
+
+      /* FBO B binds ONLY tex_a: must refuse absorbing FBO A and keep tex_b's writer. */
+      struct pipe_framebuffer_state fb_b = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b);
+      struct agx_batch *b = agx_get_batch(ctx);
+      agx_batch_init_state(b);
+
+      CHECK(b->clear == 0);
+      CHECK(agx_writer_get(ctx, agx_resource(tex_b)->bo->handle) != NULL);
+
+      agx_sync_all(ctx, "clear absorb companion writer");
+      pipe_resource_reference(&tex_a, NULL);
+      pipe_resource_reference(&tex_b, NULL);
       pctx->destroy(pctx);
    }
 }

@@ -14602,8 +14602,9 @@ agx_batch_is_pure_fast_clear(const struct agx_batch *w)
    return !w->cdm.bo && w->vdm.bo && w->initialized && !w->draws && !w->draw &&
           !w->known_prims && !w->prims_unknown && w->clear &&
           w->resolve == w->clear && !w->key.resolve && !w->feedback &&
-          !w->native_rejected && !w->timestamps.size && !w->query_access &&
-          !w->heap && !w->exported_fence && !w->incoherent_writes;
+          !w->native_rejected && !w->draws_refused && !w->timestamps.size &&
+          !w->query_access && !w->heap && !w->exported_fence &&
+          !w->incoherent_writes;
 }
 
 static bool
@@ -14665,11 +14666,28 @@ agx_try_absorb_whole_clear_batch(struct agx_batch *batch, struct agx_batch *w)
       return 0;
 
    if (w->key.width != batch->key.width || w->key.height != batch->key.height ||
+       w->key.viewmask != batch->key.viewmask ||
        util_framebuffer_get_num_layers(&w->key) !=
           util_framebuffer_get_num_layers(&batch->key) ||
        util_framebuffer_get_num_samples(&w->key) !=
           util_framebuffer_get_num_samples(&batch->key))
       return 0;
+
+   /* Refuse absorption if w bound any uncleared attachment or owns any BO in
+    * ctx->writers that batch will not immediately reclaim via agx_batch_writes().
+    * Otherwise discarding w would clear ctx->writers[bo] to NULL and hide a
+    * prior queued/in-flight writer from subsequent CPU syncs. */
+   for (unsigned j = 0; j < w->key.nr_cbufs; ++j) {
+      if (w->key.cbufs[j].texture && !(w->clear & (PIPE_CLEAR_COLOR0 << j)))
+         return 0;
+   }
+   if (w->key.zsbuf.texture && !(w->clear & PIPE_CLEAR_DEPTHSTENCIL))
+      return 0;
+   AGX_BATCH_FOREACH_BO(w, bo) {
+      if (agx_writer_get(ctx, (*bo)->handle) == w &&
+          agx_batch_bo_fb_slots(batch, *bo) == 0)
+         return 0;
+   }
 
    /* Verify every cleared attachment in w maps cleanly to a matching slot in batch. */
    int dst_rt_for_src[PIPE_MAX_COLOR_BUFS];
