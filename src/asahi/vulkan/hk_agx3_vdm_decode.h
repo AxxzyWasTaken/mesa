@@ -54,9 +54,8 @@ extern "C" {
  * AGX3, classic and AGX2 move to 62 / 48 / 43 when shaders carry per-class
  * image-view minLod candidate and emulated masks.
  * AGX3, classic and AGX2 move to 63 / 49 / 44 when hk_shader_info carries
- * reads_external_memory.
- * AGX3, classic and AGX2 move to 64 / 50 / 45 when hk_shader_info carries
- * reads_texel_buffers. */
+ * reads_external_memory, and to 64 / 50 / 45 when hk_shader_info tracks
+ * reads_texel_buffers separately from reads_images. */
 #define HK_AGX3_SHADER_BINARY_VERSION 64u
 #define HK_CLASSIC_SHADER_BINARY_VERSION 50u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,

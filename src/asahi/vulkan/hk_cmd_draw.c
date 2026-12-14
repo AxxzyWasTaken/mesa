@@ -4942,7 +4942,9 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                                                              ? "pre-graphics"
                      : (!allow_pregfx_heap && cmd->current_cs.post_gfx)
                                                              ? "post-graphics"
-                     : cmd->state.oq_pending_render          ? "occlusion query"
+                     : (cmd->state.oq_pending_render &&
+                        (allow_pregfx_heap ||
+                         cmd->state.oq_pending_render != cs)) ? "occlusion query"
                      : (cmd->uses_heap &&
                         (!allow_pregfx_heap || cs->sync.heap_slot == 0))
                                                              ? "heap"
@@ -5486,7 +5488,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
     * bookkeeping changed except through hk_m5_pass_merge_barrier(). */
    if (cmd->in_meta || cmd->state.deferred_clear_count ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
-       cmd->current_cs.post_gfx || cmd->state.oq_pending_render ||
+       cmd->current_cs.post_gfx ||
+       (cmd->state.oq_pending_render && cmd->state.oq_pending_render != cs) ||
        cmd->sync.in_pass ||
        cmd->sync.pending_start_ts.handle)
       why = "state";
@@ -5625,6 +5628,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    cs->m5_layout_proof = layout_proof;
    cmd->state.m5_ordered_split = false;
    cmd->current_cs.gfx = cs;
+   if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
+      cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    *render = *prev;
    render->flags = info->flags;
@@ -5970,6 +5975,8 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    cs->render_pack_zls_elided_aspects = 0;
    cs->g17p_pass_ends = false;
    cmd->current_cs.gfx = cs;
+   if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
+      cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    *render = *prev;
    render->flags = hk_agx3_resumed_render_flags(prev->flags, info->flags);
@@ -6493,6 +6500,7 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
 {
    struct hk_render_pack_edges *e = &cmd->render_pack;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool head_open = e->head_open;
    const bool tail_open = e->tail_open;
    e->head_open = false;
    e->tail_open = false;
@@ -6513,11 +6521,17 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
       if (cmd->state.deferred_clear_count) {
          e->empty_resume = false;
          e->empty_suspend = false;
+      } else if (head_open && cmd->sync.epoch == e->head_epoch &&
+                 !e->empty_resume && !e->empty_suspend) {
+         e->head_open = true;
       }
       return;
    }
    e->empty_resume = false;
    e->empty_suspend = false;
+
+   if (head_open && hk_render_pack_leading_ts_only(cmd))
+      e->head_open = true;
 
    /* Locate head and tail VDM streams independently so multi-stream command
     * buffers can pack their opening pass with a predecessor and/or their
@@ -7809,8 +7823,10 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    const char *refusal = cs ? hk_m5_pass_merge_refusal(cmd, cs) : "no stream";
    const bool continuable = !refusal;
    const char *rpack_refusal =
-      continuable || !cs ? refusal
-                         : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
+      !cs                            ? "no stream"
+      : cmd->state.oq_pending_render ? "occlusion query"
+      : continuable                  ? NULL
+                                     : hk_m5_pass_merge_refusal_ex(cmd, cs, true, true);
    const bool suspend_resumable =
       hk_pass_merge_supported(hk_cmd_buffer_device(cmd)->dev.chip) &&
       (render->flags & VK_RENDERING_SUSPENDING_BIT) && !cmd->in_meta && cs &&
@@ -20474,47 +20490,8 @@ hk_note_attachmentless_draws(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->attachmentless_bounded_draws += draws;
 }
 
-/* An upper bound of the primitives one view of an API draw submits, or
- * UINT64_MAX when recording cannot bound it: an indirect count, or geometry
- * and tessellation stages, whose amplification is not bounded cheaply.
- * Primitive restart only lowers the true count; adjacency topologies (which
- * without a geometry shader rasterize their base primitives) are counted as
- * one primitive per vertex. */
-static inline uint64_t
-hk_draw_primitive_bound(const struct hk_cmd_buffer *cmd,
-                        const struct agx_draw *draw)
-{
-   const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (agx_is_indirect(draw->b) || gfx->shaders[MESA_SHADER_GEOMETRY] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL])
-      return UINT64_MAX;
-
-   const uint64_t n = draw->b.count[0];
-   uint64_t primitives;
-   switch (cmd->vk.dynamic_graphics_state.ia.primitive_topology) {
-   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
-      primitives = n / 2;
-      break;
-   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
-      primitives = n >= 1 ? n - 1 : 0;
-      break;
-   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
-      primitives = n / 3;
-      break;
-   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
-   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
-      primitives = n >= 2 ? n - 2 : 0;
-      break;
-   case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST:
-      return UINT64_MAX;
-   default:
-      primitives = n;
-      break;
-   }
-
-   /* Both factors are below 2^32, so the product fits. */
-   return primitives * draw->b.count[1];
-}
+/* hk_draw_primitive_bound() lives in hk_cmd_buffer.h so both command recording
+ * and unit tests share the exact primitive-bound computation. */
 
 /* Scoped to one API multi-draw. There is no pending repair across API
  * commands, barriers, or render stream changes. */
@@ -20894,74 +20871,8 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
-/* G17P and M5: a draw whose pre-rasterization shaders may read images
- * orders its render's vertex half after the image barriers before it
- * (HK_SYNC_GFX_IMG). Software tessellation, geometry, task and mesh stages
- * are assumed to read.
- *
- * An image barrier's memory dependency covers only its image, but its
- * execution dependency covers all work in its stages, so vertex work that
- * writes memory (stores, atomics, transform feedback) is ordered after it
- * too: a write after an earlier pass's read of another resource may rely on
- * that execution dependency alone. */
-static inline void
-hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
-{
-   struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (!hk_sync_image_class(cmd))
-      return;
-
-   const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   const bool pre_raster_complex =
-      !hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
-      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-      gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
-      gfx->shaders[MESA_SHADER_MESH];
-
-   if (hk_ta_gfx_mem_gate_enabled() &&
-       (pre_raster_complex || hw_vs->info.reads_external_memory) &&
-       (!cs->sync.vtx_mem || cs->sync.vtx_mem_epoch != cmd->sync.epoch))
-      hk_sync_vertex_mem(cmd, cs);
-
-   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch)
-      return;
-
-   if (pre_raster_complex) {
-      hk_sync_vertex_images(cmd, cs);
-      return;
-   }
-
-   if (!hw_vs->info.reads_images)
-      return;
-
-   const struct hk_descriptor_state *desc = &gfx->descriptors;
-   if (desc->buffer_active) {
-      hk_sync_vertex_images(cmd, cs);
-      return;
-   }
-
-   uint64_t draw_bloom = 0;
-   for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
-      if (desc->push_active & BITFIELD_BIT(s)) {
-         if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {
-            hk_sync_vertex_images(cmd, cs);
-            return;
-         }
-         draw_bloom |= desc->push[s]->vs_img_bloom;
-      } else if (desc->sets[s]) {
-         const struct hk_descriptor_set *set = desc->sets[s];
-         if (!set->layout || set->layout->has_uab_vs_images ||
-             __atomic_load_n(&set->vs_img_unsafe, __ATOMIC_RELAXED)) {
-            hk_sync_vertex_images(cmd, cs);
-            return;
-         }
-         draw_bloom |= __atomic_load_n(&set->vs_img_bloom, __ATOMIC_RELAXED);
-      }
-   }
-
-   hk_sync_vertex_images_bloom(cmd, cs, draw_bloom);
-}
+/* hk_note_pre_raster_images() lives in hk_cmd_buffer.h so both command
+ * recording and sync unit tests share the exact pre-raster image sync logic. */
 
 static inline void
 hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
@@ -21214,6 +21125,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !fs_src->info.agx3_combined_sampler_valid &&
       !hw_vs->info.agx3_combined_sampler_valid &&
       !fs_src->info.agx3_gen1_fragment_rq && !hw_vs->info.reads_images &&
+      (hk_ta_img_sync_tight_enabled() || !hw_vs->info.reads_texel_buffers) &&
       fast->last_vs_program != 0 &&
       (is_native_agx3
           ? (gfx->g17p_bind_tail_memo.valid &&
