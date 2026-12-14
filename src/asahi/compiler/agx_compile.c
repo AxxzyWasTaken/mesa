@@ -8026,6 +8026,11 @@ agx_lower_agx3_cf_constants(agx_context *ctx)
       }
       if (I->nr_srcs != 2)
          continue;
+
+      if (!ctx->is_preamble &&
+          agx3b_cf_uniform_minifloat(ctx->key->dev.encoding, I))
+         continue;
+
       /* Constant propagation may leave a constant predicate inside
        * structured control flow. The native integer branch still requires
        * one register comparator; keep the branch's mask-stack semantics.
@@ -9572,8 +9577,12 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->src[0] = source;
       }
 
-      /* A fused control-flow comparison has no native nonzero-minifloat
-       * endpoint on G17P. Chromium's three.js skinning fragment keeps such a
+      if (!ctx->is_preamble &&
+          agx3b_cf_uniform_minifloat(ctx->key->dev.encoding, I))
+         continue;
+
+      /* Materialize remaining nonzero branch constants on G17P.
+       * Chromium's three.js skinning fragment keeps such a
        * threshold around a texture-sampling branch, so it cannot be flattened
        * into an FSEL. Materialize the exact IEEE value while temporaries still
        * exist; the resulting IF/WHILE/BREAK_IF_FCMP uses the already-grounded
