@@ -51,6 +51,14 @@ _Static_assert(offsetof(struct drm_asahi_cmd_compute_with_prior,
 static unsigned tests, failures;
 static void *test_context;
 
+void
+hk_zclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi)
+{
+   (void)cmd;
+   (void)lo;
+   (void)hi;
+}
+
 /* Fixtures need only the recorded synchronization fields, not a Vulkan device.
  * Keep all fixture allocations under one owner, including the overflow case. */
 static void *
@@ -8094,6 +8102,183 @@ test_alias_bit_exact_va_bloom(void)
            dev->image_va_alias_gen == gen_before_sp + 1);
          hk_sync_note_memory_free(dev, &mem_sp);
          hk_sync_note_image_destroy(dev, &img_sp);
+      }
+
+      /* 9. Sparse buffer (buffer->va != NULL) and raw-address wrapper
+       *    (buffer->raw_addr_wrapper) recorded BEFORE vkQueueBindSparse must
+       *    widen xfer_img_bloom to UINT64_MAX so in-CB CDM->VDM barriers are
+       *    preserved at record time and emitted at submit time (both WAW via
+       *    FillBuffer and WAR via CopyBufferToImage with sparse src_buf). */
+      {
+         struct hk_device_memory mem_sp_rec = {0};
+         mem_sp_rec.bo = &bo;
+         mem_sp_rec.vk.size = bo.size;
+         list_inithead(&mem_sp_rec.image_va_binds);
+         list_inithead(&mem_sp_rec.buffer_va_binds);
+
+         struct hk_image img_sp_rec = {0};
+         img_sp_rec.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         img_sp_rec.vk.base.device = &dev->vk;
+         img_sp_rec.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+         img_sp_rec.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         img_sp_rec.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+         img_sp_rec.plane_count = 1;
+         img_sp_rec.planes[0].mem = &mem_sp_rec;
+         img_sp_rec.planes[0].bo_offset_B = 0x0;
+         img_sp_rec.planes[0].layout.size_B = 0x40000;
+         img_sp_rec.planes[0].addr = va.addr;
+         hk_sync_note_image_bind(dev, &img_sp_rec, &mem_sp_rec);
+
+         struct agx_va sp_va = { .addr = 0x200000000ULL, .size_B = 0x40000 };
+         struct hk_buffer sparse_buf = {0};
+         sparse_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         sparse_buf.vk.base.device = &dev->vk;
+         sparse_buf.vk.size = 0x40000;
+         sparse_buf.va = &sp_va;
+
+         struct hk_buffer raw_buf = {0};
+         raw_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         raw_buf.vk.base.device = &dev->vk;
+         raw_buf.vk.size = 0x40000;
+         raw_buf.raw_addr_wrapper = true;
+
+         struct hk_buffer normal_buf = {0};
+         normal_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         normal_buf.vk.base.device = &dev->vk;
+         normal_buf.vk.size = 0x40000;
+
+         T("hk_buffer_xfer_img_bloom widens sparse and raw-addr buffers only",
+           hk_buffer_xfer_img_bloom(&sparse_buf) == UINT64_MAX &&
+           hk_buffer_xfer_img_bloom(&raw_buf) == UINT64_MAX &&
+           hk_buffer_xfer_img_bloom(&normal_buf) == 0);
+
+         /* 9a. Sparse FillBuffer -> ImageMemoryBarrier2 -> Render recorded
+          *     BEFORE hk_sync_note_memory_va_alias_all(), submitted after. */
+         struct hk_cmd_buffer *cb_sp = new_cmd();
+         cb_sp->vk.base.device = &dev->vk;
+         T("sparse pre-bind image starts with exact single-bit att_bloom",
+           img_sp_rec.has_va_alias == 0 &&
+           hk_image_att_bloom_cmd(cb_sp, &img_sp_rec.vk) ==
+              hk_sync_image_bloom(img_sp_rec.planes[0].addr));
+
+         hk_sync_xfer_begin_dst_bloom(cb_sp, sp_va.addr, sp_va.addr + 0x40000,
+                                      true,
+                                      hk_buffer_xfer_img_bloom(&sparse_buf));
+         struct hk_cs *x_sp = add(cb_sp, true);
+         hk_sync_xfer_end(cb_sp);
+
+         const VkImageMemoryBarrier2 ib_sp = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image = hk_image_to_handle(&img_sp_rec),
+         };
+         const VkDependencyInfo dep_sp = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &ib_sp,
+         };
+         hk_sync_pipeline_barrier_info(cb_sp, &dep_sp, true);
+
+         hk_sync_begin_rendering(cb_sp, false);
+         cb_sp->state.gfx.render.att_bloom =
+            hk_image_att_bloom_cmd(cb_sp, &img_sp_rec.vk);
+         struct hk_cs *r_sp = add(cb_sp, false);
+         hk_sync_end_rendering(cb_sp, false);
+
+         T("sparse FillBuffer preserves in-CB CDM->VDM cut before bind",
+           x_sp->sync.xfer_img_bloom == UINT64_MAX &&
+           r_sp->sync.dep[HK_SYNC_CDM].cut == x_sp);
+
+         /* 9b. Raw-address wrapper FillBuffer -> ImageMemoryBarrier2 -> Render
+          *     preserves in-CB CDM->VDM cut even while img has exact bloom. */
+         struct hk_cmd_buffer *cb_raw = new_cmd();
+         cb_raw->vk.base.device = &dev->vk;
+         hk_sync_xfer_begin_dst_bloom(cb_raw, va.addr, va.addr + 0x40000, true,
+                                      hk_buffer_xfer_img_bloom(&raw_buf));
+         struct hk_cs *x_raw = add(cb_raw, true);
+         hk_sync_xfer_end(cb_raw);
+         hk_sync_pipeline_barrier_info(cb_raw, &dep_sp, true);
+         hk_sync_begin_rendering(cb_raw, false);
+         cb_raw->state.gfx.render.att_bloom =
+            hk_image_att_bloom_cmd(cb_raw, &img_sp_rec.vk);
+         struct hk_cs *r_raw = add(cb_raw, false);
+         hk_sync_end_rendering(cb_raw, false);
+
+         T("raw-addr wrapper FillBuffer preserves in-CB CDM->VDM cut",
+           x_raw->sync.xfer_img_bloom == UINT64_MAX &&
+           r_raw->sync.dep[HK_SYNC_CDM].cut == x_raw);
+
+         /* 9c. CopyBufferToImage with sparse src_buf into disjoint dst_img
+          *     preserves WAR CDM->VDM barrier onto img_sp_rec before bind. */
+         struct hk_image img_dst = {0};
+         img_dst.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         img_dst.vk.base.device = &dev->vk;
+         img_dst.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         img_dst.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+         img_dst.plane_count = 1;
+         img_dst.planes[0].addr = va.addr + 0x80000;
+
+         struct hk_cmd_buffer *cb_c2i = new_cmd();
+         cb_c2i->vk.base.device = &dev->vk;
+         hk_sync_xfer_begin_dst_bloom(cb_c2i, img_dst.planes[0].addr,
+                                      img_dst.planes[0].addr + 0x40000, false,
+                                      hk_image_att_bloom_cmd(cb_c2i, &img_dst.vk));
+         cb_c2i->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(&sparse_buf);
+         struct hk_cs *x_c2i = add(cb_c2i, true);
+         hk_sync_xfer_end(cb_c2i);
+
+         const VkImageMemoryBarrier2 ib_war = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image = hk_image_to_handle(&img_sp_rec),
+         };
+         const VkDependencyInfo dep_war = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &ib_war,
+         };
+         hk_sync_pipeline_barrier_info(cb_c2i, &dep_war, true);
+
+         hk_sync_begin_rendering(cb_c2i, false);
+         cb_c2i->state.gfx.render.att_bloom =
+            hk_image_att_bloom_cmd(cb_c2i, &img_sp_rec.vk);
+         struct hk_cs *r_c2i = add(cb_c2i, false);
+         hk_sync_end_rendering(cb_c2i, false);
+
+         T("CopyBufferToImage with sparse src_buf preserves WAR CDM->VDM cut",
+           x_c2i->sync.xfer_img_bloom == UINT64_MAX &&
+           r_c2i->sync.dep[HK_SYNC_CDM].cut == x_c2i);
+
+         /* Now vkQueueBindSparse aliases mem_sp_rec and we submit all three. */
+         hk_sync_note_memory_va_alias_all(dev, &mem_sp_rec);
+
+         struct hk_queue *q_sp = new_queue(true);
+         T("sparse FillBuffer CB submits and emits CDM->VDM barrier",
+           submit(q_sp, cb_sp) &&
+           r_sp->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+         struct hk_queue *q_raw = new_queue(true);
+         T("raw-addr wrapper CB submits and emits CDM->VDM barrier",
+           submit(q_raw, cb_raw) &&
+           r_raw->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+         struct hk_queue *q_c2i = new_queue(true);
+         T("CopyBufferToImage sparse src_buf CB submits and emits CDM->VDM barrier",
+           submit(q_c2i, cb_c2i) &&
+           r_c2i->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+         hk_sync_note_memory_free(dev, &mem_sp_rec);
+         hk_sync_note_image_destroy(dev, &img_sp_rec);
       }
 
       simple_mtx_destroy(&dev->image_va_binds_lock);

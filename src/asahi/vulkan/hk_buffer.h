@@ -84,6 +84,17 @@ hk_buffer_may_alias_qcopy_dst(const struct hk_buffer *buf)
             p_atomic_read(&buf->qcopy_dst_mem->has_qcopy_dst_binding)));
 }
 
+/* Sparse/capture-replay buffers (buf->va != NULL) may be bound via
+ * vkQueueBindSparse after command-buffer recording, and raw-address wrappers
+ * (VK_KHR_device_address_commands) can reference any device memory backing an
+ * image. Widen transfer xfer_img_bloom to UINT64_MAX so in-CB CDM->VDM image
+ * barriers are never dropped at record time. */
+static inline uint64_t
+hk_buffer_xfer_img_bloom(const struct hk_buffer *buf)
+{
+   return (buf && (buf->va != NULL || buf->raw_addr_wrapper)) ? UINT64_MAX : 0;
+}
+
 static inline uint64_t
 hk_buffer_sparse_map_addr(const struct hk_buffer *buffer)
 {

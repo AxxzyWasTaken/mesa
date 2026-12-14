@@ -10011,12 +10011,14 @@ hk_xfer_begin_buffer(struct hk_cmd_buffer *cmd, VkBuffer _buffer,
    const bool device_address =
       (buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
       buffer->va;
+   const uint64_t img_bloom = hk_buffer_xfer_img_bloom(buffer);
    if (lo_B >= hi_B || lo_B >= buffer->vk.size) {
-      hk_sync_xfer_begin_dst(cmd, 0, 0, device_address);
+      hk_sync_xfer_begin_dst_bloom(cmd, 0, 0, device_address, img_bloom);
       return;
    }
-   hk_sync_xfer_begin_dst(cmd, base + lo_B, base + MIN2(hi_B, buffer->vk.size),
-                          device_address);
+   hk_sync_xfer_begin_dst_bloom(cmd, base + lo_B,
+                                base + MIN2(hi_B, buffer->vk.size),
+                                device_address, img_bloom);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -10351,6 +10353,7 @@ hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
       hi = MAX2(hi, info->pRegions[r].dstOffset + info->pRegions[r].size);
    }
    hk_xfer_begin_buffer(cmd, info->dstBuffer, lo, hi);
+   cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
    hk_xfer_copybuffer2(commandBuffer, info);
    hk_sync_xfer_end(cmd);
    if (qcap.active) {
@@ -10465,6 +10468,7 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
    hk_xfer_begin_image(cmd, pCopyBufferToImageInfo->dstImage);
+   cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
    hk_xfer_copybuffertoimage2(commandBuffer, pCopyBufferToImageInfo);
    hk_sync_xfer_end(cmd);
    if (qcap.active && pCopyBufferToImageInfo->regionCount > 0) {
@@ -10710,8 +10714,7 @@ hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
 
    VK_FROM_HANDLE(hk_buffer, buffer, handle);
    buffer->vk.device_address = address;
-   if (dev->host_qcopy_enabled)
-      buffer->raw_addr_wrapper = true;
+   buffer->raw_addr_wrapper = true;
    return handle;
 }
 
