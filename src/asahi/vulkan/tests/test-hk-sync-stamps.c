@@ -1695,7 +1695,7 @@ test_copy_consumers_wait(void)
          struct hk_cmd_buffer *host = new_cmd(chips[c], exact);
          profiled_render(host, 0, 2);
          struct hk_cs *hq = copy_query_results(host);
-         const uint8_t src = hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COPY_BIT);
+         const uint16_t src = hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COPY_BIT);
          hk_sync_barrier(host, src,
                          hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_HOST_BIT));
          struct hk_sync_dep dep[HK_SYNC_NUM_SQ];

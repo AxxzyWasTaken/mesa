@@ -83,14 +83,14 @@ struct hk_pack_member {
     * from completed queue history; 0 when unobserved (at most one per run). */
    uint64_t obs_ns;
    /* Synchronization kinds of the stream. */
-   uint8_t kinds;
+   uint16_t kinds;
    /* Render (VDM) kinds the stream itself waits for, and per stream kind k
     * those the command buffer's tail makes later streams of kind k wait for
     * (req[k][VDM]), both only of kinds that resolve to a render wait before
     * this command buffer (hk_sync_queue_kinds(), hk_sync_cmd_kinds()): other
     * kinds are no wait. */
-   uint8_t render_waits;
-   uint8_t render_tail[HK_SYNC_NUM_KINDS];
+   uint16_t render_waits;
+   uint16_t render_tail[HK_SYNC_NUM_KINDS];
    /* The render subqueue ran work before this command buffer. */
    bool render_ran;
    /* Pure vkCmdResetQueryPool compute stream (only packs with other
@@ -250,14 +250,14 @@ void hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 void hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                          const struct hk_cmd_buffer *source,
                          const struct hk_cs *item, bool last,
-                         uint8_t *preceding_kinds);
+                         uint16_t *preceding_kinds);
 
 /* Records a bridged streamless command buffer `source` (between two real
  * members of a packed run) in the packet's synchronization state: its tail
  * requirements carry out of the packet and into later members of the packet. */
 void hk_pack_fold_empty_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                                const struct hk_cmd_buffer *source,
-                               const uint8_t *preceding_kinds);
+                               const uint16_t *preceding_kinds);
 
 /* The packet's stream is its command buffer's latest of every kind. */
 void hk_pack_finish_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs);

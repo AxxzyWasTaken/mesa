@@ -2497,10 +2497,19 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       plane->mem = mem;
       plane->bo_offset_B = bo_offset_B;
       plane->rem = mem_size_B - bo_offset_B;
+      const bool had_qcopy =
+         dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         if (dev->host_qcopy_enabled &&
+             p_atomic_read(&mem->has_qcopy_dst_binding))
+            p_atomic_inc(&dev->qcopy_alias_gen);
       }
+      if (dev->host_qcopy_enabled &&
+          (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
+          unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+         hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
       if (p_atomic_read(&dev->sparse_alias.active_objects)) {
          hk_sparse_alias_note_direct_bind(dev, mem);
       }

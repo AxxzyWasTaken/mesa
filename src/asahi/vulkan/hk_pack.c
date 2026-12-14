@@ -359,7 +359,7 @@ hk_pack_cacheable_cmd(const struct hk_cmd_buffer *cmd)
 
 static void
 hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
-                 const struct hk_cs *cs, uint8_t render_kinds,
+                 const struct hk_cs *cs, uint16_t render_kinds,
                  size_t terminate_size, bool empty_bridge)
 {
    memset(member, 0, sizeof(*member));
@@ -406,7 +406,7 @@ hk_pack_describe_submit(struct hk_pack_member *members,
    unsigned eligible = 0;
    const enum hk_pack_boundary boundary = hk_pack_boundary(dev);
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);
-   uint8_t render_kinds = hk_sync_queue_kinds(sync, HK_SYNC_VDM);
+   uint16_t render_kinds = hk_sync_queue_kinds(sync, HK_SYNC_VDM);
    for (unsigned i = 0; i < n; ++i) {
       const struct hk_cs *cs =
          cmds[i] ? hk_pack_run_member(dev, cmds[i], terminate, atomics) : NULL;
@@ -425,10 +425,10 @@ hk_pack_describe_submit(struct hk_pack_member *members,
  * for: hk_pack_fold_member() folds a member's tail of each destination class
  * the packet's stream belongs to, as the resolver applies carried
  * requirements (hk_sync_full_kinds()). */
-static uint8_t
-hk_pack_tail(const uint8_t tails[HK_SYNC_NUM_KINDS], uint8_t kinds)
+static uint16_t
+hk_pack_tail(const uint16_t tails[HK_SYNC_NUM_KINDS], uint16_t kinds)
 {
-   uint8_t tail = 0;
+   uint16_t tail = 0;
    u_foreach_bit(k, hk_sync_full_kinds(kinds))
       tail |= tails[k];
    return tail;
@@ -493,7 +493,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
                              : HK_PACK_MAX_DISPATCHES;
    size_t resources = 0;
    uint32_t attachments = 0;
-   uint8_t kinds = 0, waits = 0, tails[HK_SYNC_NUM_KINDS] = {0};
+   uint16_t kinds = 0, waits = 0, tails[HK_SYNC_NUM_KINDS] = {0};
    bool unbounded_loops = false;
    bool run_query_reset = false;
    bool run_intersector = false;
@@ -631,10 +631,13 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    static_assert(offsetof(struct hk_cs, compute_resources) >
                     offsetof(struct hk_cs, tib) &&
                  offsetof(struct hk_cs, query_access_ranges) >
+                    offsetof(struct hk_cs, tib) &&
+                 offsetof(struct hk_cs, qcopy_dst_writes) >
                     offsetof(struct hk_cs, tib),
                  "packet dynarrays must sit past the zeroed CDM prefix");
    util_dynarray_clear(&cs->compute_resources);
    util_dynarray_clear(&cs->query_access_ranges);
+   util_dynarray_clear(&cs->qcopy_dst_writes);
 
    memset(cs, 0, offsetof(struct hk_cs, tib));
 
@@ -658,7 +661,7 @@ void
 hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                     const struct hk_cmd_buffer *source,
                     const struct hk_cs *item, bool last,
-                    uint8_t *preceding_kinds)
+                    uint16_t *preceding_kinds)
 {
    if (!packet || !cs || !source || !item || !preceding_kinds)
       return;
@@ -698,13 +701,20 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          cs->query_access_untracked = true;
       }
    }
+   cs->qcopy_dst_write_untracked |= item->qcopy_dst_write_untracked;
+   if (item->qcopy_dst_writes.size && !cs->qcopy_dst_write_untracked) {
+      util_dynarray_foreach(&item->qcopy_dst_writes,
+                            struct hk_qcopy_dst_write, w) {
+         hk_cs_note_qcopy_dst_write(cs, w->lo, w->hi - w->lo);
+      }
+   }
    *preceding_kinds |= item->sync.kind;
 }
 
 void
 hk_pack_fold_empty_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                           const struct hk_cmd_buffer *source,
-                          const uint8_t *preceding_kinds)
+                          const uint16_t *preceding_kinds)
 {
    if (!packet || !cs || !source || !preceding_kinds)
       return;

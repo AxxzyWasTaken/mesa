@@ -2377,7 +2377,7 @@ struct hk_cs {
    bool agx3_active_context_selector_valid;
    uint32_t agx3_raw_active_context_selector;
    /* Render-start AGX3 VDM barrier word in the mapped control stream BO when
-    * AGX_VDM_BARRIER_CORE_USC_INVAL was emitted on an eligible M5 chip. */
+    * AGX_VDM_BARRIER_CORE_USC_INVAL was emitted on an eligible AGX3 chip. */
    uint32_t *agx3_vdm_barrier_ptr;
    /* G18G: a terminated M5 dispatch owns this stream; no record may follow
     * it, and the submission carries the stream's compute resources. */
@@ -2625,6 +2625,18 @@ struct hk_cs {
    /* A query copy or reset was recorded into this stream. */
    bool query_access;
 
+   /* Host-qcopy metadata: whether any vkCmdCopyQueryPoolResults in this stream
+    * wrote to a GPU-readable or potentially memory-aliased destination buffer,
+    * and the device qcopy_alias_gen snapshot when not. */
+   bool query_copy_dst_gpu_readable;
+   bool query_copy_alias_gen_valid;
+   uint32_t query_copy_alias_gen;
+
+   /* Host-qcopy WAW/RAW tracking: true if this stream recorded a transfer/query
+    * access to a potential host-qcopy destination whose exact VA range could
+    * not be recorded in qcopy_dst_writes. */
+   bool qcopy_dst_write_untracked;
+
    /* Query words in kernel-bound timestamp buffers this stream reads or
     * writes (struct hk_query_access_range, stored in query_access_ranges at
     * the tail): copies, resets, availability stores, acceleration-structure
@@ -2863,10 +2875,128 @@ struct hk_cs {
    struct util_dynarray oq_stamps;
    /* Query words in kernel-bound timestamp buffers this stream accesses. */
    struct util_dynarray query_access_ranges;
+   /* Host-CPU async query copy descriptors (struct hk_host_qcopy_op) recorded
+    * for eligible TIMESTAMP copies into private host-coherent TRANSFER_DST
+    * buffers. */
+   struct util_dynarray host_qcopies;
+   /* Exact VA ranges [lo, hi) (struct hk_qcopy_dst_write) written to private
+    * host-visible coherent buffers (qcopy_dst_mem != NULL) or accessed (read
+    * or written) via raw-address transfer wrappers, used for exact WAW/RAW
+    * hazard checks against in-flight host-CPU async query copies without
+    * failing closed on ordinary VRAM transfers. */
+   struct util_dynarray qcopy_dst_writes;
    /* G17P uncoupled indirect compute launches queued after their helpers. */
    struct util_dynarray pending_indirect;
    struct util_dynarray scissor, depth_bias;
 };
+
+struct hk_qcopy_dst_write {
+   uint64_t lo;
+   uint64_t hi;
+};
+
+#define HK_QCOPY_DST_WRITES_MAX 256u
+
+static inline void
+hk_cs_note_qcopy_dst_write(struct hk_cs *cs, uint64_t addr, uint64_t size)
+{
+   if (!cs || !size || cs->qcopy_dst_write_untracked)
+      return;
+
+   const uint64_t hi = addr + size < addr ? UINT64_MAX : addr + size;
+   if (!cs->qcopy_dst_writes.data)
+      cs->qcopy_dst_writes = UTIL_DYNARRAY_INIT;
+
+   struct hk_qcopy_dst_write *entries = cs->qcopy_dst_writes.data;
+   const unsigned n = util_dynarray_num_elements(
+      &cs->qcopy_dst_writes, struct hk_qcopy_dst_write);
+   uint64_t new_lo = addr;
+   uint64_t new_hi = hi;
+   unsigned dst_idx = 0;
+   bool merged = false;
+   for (unsigned i = 0; i < n; ++i) {
+      if (new_lo <= entries[i].hi && entries[i].lo <= new_hi) {
+         new_lo = MIN2(new_lo, entries[i].lo);
+         new_hi = MAX2(new_hi, entries[i].hi);
+         merged = true;
+      } else {
+         if (dst_idx != i)
+            entries[dst_idx] = entries[i];
+         dst_idx++;
+      }
+   }
+   if (merged) {
+      entries[dst_idx++] =
+         (struct hk_qcopy_dst_write){.lo = new_lo, .hi = new_hi};
+      cs->qcopy_dst_writes.size = dst_idx * sizeof(*entries);
+      return;
+   }
+
+   if (n >= HK_QCOPY_DST_WRITES_MAX) {
+      cs->qcopy_dst_write_untracked = true;
+      util_dynarray_clear(&cs->qcopy_dst_writes);
+      return;
+   }
+
+   struct hk_qcopy_dst_write *slot = util_dynarray_grow(
+      &cs->qcopy_dst_writes, struct hk_qcopy_dst_write, 1);
+   if (!slot) {
+      cs->qcopy_dst_write_untracked = true;
+      util_dynarray_clear(&cs->qcopy_dst_writes);
+      return;
+   }
+   *slot = (struct hk_qcopy_dst_write){.lo = addr, .hi = hi};
+}
+
+/* Descriptor for a single vkCmdCopyQueryPoolResults call eligible for host-CPU
+ * async execution. BOs are referenced only when enqueued on a queue worker at
+ * submit time (never held across command buffer lifetime). */
+struct hk_host_qcopy_op {
+   struct agx_bo *pool_bo;
+   const void *pool_map;
+   uint64_t pool_offset;
+   uint64_t pool_stride;
+   uint32_t pool_handle;
+   uint32_t first_query;
+   uint32_t query_count;
+   VkQueryResultFlags flags;
+   struct agx_bo *dst_bo;
+   void *dst_map;
+   uint64_t dst_stride;
+   uint64_t dst_va;
+   uint64_t dst_size;
+};
+
+/* Whether every command recorded into cs is a host-copyable query copy op,
+ * ignoring device alias generation (used during recording/merging). */
+static inline bool
+hk_cs_has_only_host_qcopies(const struct hk_cs *cs)
+{
+   if (!cs || cs->type != HK_CS_CDM || !cs->query_access ||
+       cs->query_reset_pending || cs->stats.calls != 0 ||
+       cs->stats.cmds == 0 ||
+       cs->stats.query_copy_dispatches != cs->stats.cmds ||
+       cs->timestamp.start.handle || cs->timestamp.end.handle ||
+       cs->timestamp.vtx_end.handle || cs->imm_writes.size ||
+       cs->gen1_native_rq || cs->m5_native_rq || cs->as_build ||
+       cs->uses_global_atomics || cs->g18_dispatch_sealed ||
+       cs->compute_resources.size != 0 || cs->query_copy_dst_gpu_readable ||
+       !cs->query_copy_alias_gen_valid)
+      return false;
+
+   const unsigned n_ops =
+      util_dynarray_num_elements(&cs->host_qcopies, struct hk_host_qcopy_op);
+   return n_ops > 0 && n_ops == cs->stats.cmds;
+}
+
+/* Whether cs is a pure host-CPU query copy stream whose destination buffer
+ * has not been aliased since recording (checked at submit time). */
+static inline bool
+hk_cs_is_pure_host_qcopy(const struct hk_cs *cs, uint32_t current_alias_gen)
+{
+   return hk_cs_has_only_host_qcopies(cs) &&
+          cs->query_copy_alias_gen == current_alias_gen;
+}
 
 /* The size distinguishes the ordinary draw key from a complete mesh tuple.
  * On stream reuse it is zero even if the previous bytes are still present.
@@ -3356,6 +3486,15 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->stats.query_reset_flushes += b->stats.query_reset_flushes;
    a->query_access |= b->query_access;
    a->query_access_untracked |= b->query_access_untracked;
+   a->query_copy_dst_gpu_readable |= b->query_copy_dst_gpu_readable;
+   if (b->query_copy_alias_gen_valid) {
+      if (!a->query_copy_alias_gen_valid) {
+         a->query_copy_alias_gen_valid = true;
+         a->query_copy_alias_gen = b->query_copy_alias_gen;
+      } else if (a->query_copy_alias_gen != b->query_copy_alias_gen) {
+         a->query_copy_dst_gpu_readable = true;
+      }
+   }
    if (b->query_access_ranges.size) {
       if (!a->query_access_ranges.data)
          a->query_access_ranges = UTIL_DYNARRAY_INIT;
@@ -3365,6 +3504,22 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          memcpy(dst, b->query_access_ranges.data, b->query_access_ranges.size);
       else
          a->query_access_untracked = true;
+   }
+   if (b->host_qcopies.size) {
+      if (!a->host_qcopies.data)
+         a->host_qcopies = UTIL_DYNARRAY_INIT;
+      void *dst = util_dynarray_grow_bytes(&a->host_qcopies, 1,
+                                           b->host_qcopies.size);
+      if (dst)
+         memcpy(dst, b->host_qcopies.data, b->host_qcopies.size);
+      else
+         util_dynarray_clear(&a->host_qcopies);
+   }
+   a->qcopy_dst_write_untracked |= b->qcopy_dst_write_untracked;
+   if (b->qcopy_dst_writes.size && !a->qcopy_dst_write_untracked) {
+      util_dynarray_foreach(&b->qcopy_dst_writes, struct hk_qcopy_dst_write, w) {
+         hk_cs_note_qcopy_dst_write(a, w->lo, w->hi - w->lo);
+      }
    }
    assert(!a->query_reset_pending && !b->query_reset_pending);
    assert(!a->robust_index_pending.count && !b->robust_index_pending.count);
@@ -3640,6 +3795,8 @@ struct hk_copy_batch {
    uint64_t dst_lo, dst_hi;
 };
 
+#define HK_COPY_PENDING_QCOPY_WRITES_MAX 16u
+
 /* The copy batch of the vkCmdCopyBuffer2 calls recorded since the last
  * command that may observe them; crossed_barrier is set once a
  * transfer-only barrier was recorded after some of the regions. */
@@ -3647,7 +3804,29 @@ struct hk_copy_pending {
    struct hk_copy_batch batch;
    bool device_address;
    bool crossed_barrier;
+   struct hk_qcopy_dst_write qcopy_dst_writes[HK_COPY_PENDING_QCOPY_WRITES_MAX];
+   uint8_t qcopy_dst_count;
+   bool qcopy_dst_untracked;
 };
+
+struct hk_qcopy_dst_capture {
+   bool active;
+   const struct hk_cs *cdm, *vdm;
+   uint32_t before_seq, stop_seq;
+   uint32_t cdm_cmds, vdm_cmds;
+   size_t imm_size;
+};
+
+struct hk_qcopy_dst_capture
+hk_qcopy_dst_capture_begin(struct hk_cmd_buffer *cmd, bool active);
+void hk_qcopy_dst_capture_note(struct hk_cmd_buffer *cmd,
+                               const struct hk_qcopy_dst_capture *cap,
+                               uint64_t addr, uint64_t size, bool untracked);
+
+struct hk_image;
+bool hk_copy_image_to_buffer_region_size(const struct hk_image *src_image,
+                                         const VkBufferImageCopy2 *region,
+                                         uint64_t *size_out);
 
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
@@ -3733,6 +3912,11 @@ struct hk_cmd_buffer {
    /* How the command buffer begins and ends, for submit-time render packing
     * (hk_render_pack.h). */
    struct hk_render_pack_edges render_pack;
+   /* Exact sorted, coalesced GPU VA intervals (`struct hk_render_pack_va_range`)
+    * of ALIAS_BIT images transitioned from UNDEFINED before the command
+    * buffer's first render pass. Kept outside `render_pack` so
+    * hk_render_pack_reset() never zeroes its owned dynarray buffer. */
+   struct util_dynarray render_pack_undef_alias_va;
 
    /* Per-recording compute group-count cache (384 B) lives outside `state` so
     * empty and graphics-only command buffer resets skip zeroing it. */
@@ -3874,6 +4058,9 @@ struct hk_cmd_buffer {
       struct hk_deferred_clear {
          struct hk_image *image;
          VkImageAspectFlags aspects;
+         uint32_t base_mip_level;
+         uint32_t base_array_layer;
+         VkFormat format;
          VkClearValue value;
          bool from_gfx;
          /* Finalized clear-only VDM stream kept alive when an empty clear
@@ -4746,6 +4933,8 @@ hk_kill_pending_z_store_aspects(struct hk_cmd_buffer *cmd,
    if (!p->aspects)
       p->cs = NULL;
 }
+bool hk_deferred_clear_barrier_flushes(const struct hk_cmd_buffer *cmd,
+                                       const VkDependencyInfo *info);
 void hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
                                     uint64_t size);
 bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
@@ -4841,6 +5030,8 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->imm_write_query_ranges = UTIL_DYNARRAY_INIT;
       cs->oq_stamps = UTIL_DYNARRAY_INIT;
       cs->query_access_ranges = UTIL_DYNARRAY_INIT;
+      cs->host_qcopies = UTIL_DYNARRAY_INIT;
+      cs->qcopy_dst_writes = UTIL_DYNARRAY_INIT;
       cs->pending_indirect = UTIL_DYNARRAY_INIT;
       cs->scissor = UTIL_DYNARRAY_INIT;
       cs->depth_bias = UTIL_DYNARRAY_INIT;
@@ -5472,6 +5663,8 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
+   util_dynarray_fini(&cs->host_qcopies);
+   util_dynarray_fini(&cs->qcopy_dst_writes);
    util_dynarray_fini(&cs->pending_indirect);
    free(cs->rt_stack_replay);
    cs->rt_stack_replay = NULL;
@@ -5516,6 +5709,8 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
+   hk_cs_recycle_dynarray(&cs->host_qcopies);
+   hk_cs_recycle_dynarray(&cs->qcopy_dst_writes);
    hk_cs_recycle_dynarray(&cs->pending_indirect);
    hk_cs_recycle_dynarray(&cs->scissor);
    hk_cs_recycle_dynarray(&cs->depth_bias);
@@ -5631,7 +5826,7 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
    if (!count)
       return;
 
-   const uint8_t saved_kind = cmd->sync.kind_override;
+   const uint16_t saved_kind = cmd->sync.kind_override;
    const bool saved_oq_single = cmd->sync.oq_single_render_post_gfx;
    const bool saved_heap_rec = cmd->sync.heap_reset_recording;
    cmd->sync.kind_override = HK_SYNC_STAMP;
@@ -6196,10 +6391,10 @@ void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
  * an ownership transfer ignores: an event wait passes its first scope there
  * when no poll orders the transition after it. */
 bool brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
-                              const VkDependencyInfo *info, uint8_t ax03_src,
-                              uint8_t *dst_kinds);
+                              const VkDependencyInfo *info, uint16_t ax03_src,
+                              uint16_t *dst_kinds);
 void brl_discard_init_record(struct hk_cmd_buffer *cmd,
-                             const VkDependencyInfo *info, uint8_t dst_kinds);
+                             const VkDependencyInfo *info, uint16_t dst_kinds);
 
 /* As hk_cdm_cache_flush(), for a flush an application dependency asks for.
  * With `memory`, the flush also has memory scope on G17P and M5: needed for

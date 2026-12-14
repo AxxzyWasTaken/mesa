@@ -1122,6 +1122,23 @@ pack_g17p_lod_field(nir_builder *b, nir_def *lod, float minimum, unsigned shift)
    return nir_ishl_imm(b, nir_iand_imm(b, x64, 0xfff), shift);
 }
 
+static nir_def *
+txf_texture_size(nir_builder *b, nir_tex_instr *tex)
+{
+   int src_lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_def *lod_u32 =
+      has_nonzero_lod(tex) ? nir_u2u32(b, tex->src[src_lod].src.ssa) : NULL;
+
+   nir_def *size = nir_get_texture_size(b, tex);
+   if (lod_u32) {
+      nir_tex_instr *txs = nir_def_as_tex(size);
+      int dst_lod = nir_tex_instr_src_index(txs, nir_tex_src_lod);
+      assert(dst_lod >= 0);
+      nir_src_rewrite(&txs->src[dst_lod].src, lod_u32);
+   }
+   return size;
+}
+
 /*
  * NIR indexes into array textures with unclamped floats (integer for txf). AGX
  * requires the index to be a clamped integer. Lower tex_src_coord into
@@ -1171,6 +1188,7 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
    /* Apply txf workaround, see libagx_lower_txf_robustness */
    bool is_txf = ((tex->op == nir_texop_txf) || (tex->op == nir_texop_txf_ms));
    nir_def *g17p_txf_oob = NULL;
+   bool g17p_txf_handled = false;
 
    /* G17P's raw integer fetch is memory-safe but does not return the Vulkan
     * robustness value for every out-of-view coordinate. Without image
@@ -1188,29 +1206,24 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
        nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0 &&
        !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
       /* The size at the fetched level also counts array layers. A constant
-       * zero component lies inside every valid level and layer, so only the
-       * level check below can fail for it; a null descriptor already swizzles
-       * every channel to zero. Skipping those components drops the size query,
-       * which depends on a varying level, from a fetch of texel 0. */
-      if (options->gen10) {
-         nir_def *size = NULL;
-         g17p_txf_oob = nir_imm_false(b);
-         for (unsigned c = 0; c < tex->coord_components; ++c) {
-            if (nir_scalar_is_zero(nir_scalar_resolved(coord, c)))
-               continue;
+       * zero component lies inside every valid level and layer (every valid
+       * Gen9/Gen10 descriptor has extent >= 1 at every valid level, and a null
+       * descriptor already swizzles every channel to zero on both Gen9 and
+       * Gen10), so only the level check below can fail for it when there is no
+       * separate texel offset. Skipping those components drops the size query
+       * and bounds-check boilerplate from fetches of texel 0 or layer 0. */
+      const bool no_offset =
+         nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0;
+      nir_def *size = NULL;
+      g17p_txf_handled = true;
+      for (unsigned c = 0; c < tex->coord_components; ++c) {
+         if (no_offset && nir_scalar_is_zero(nir_scalar_resolved(coord, c)))
+            continue;
 
-            size = size ?: nir_get_texture_size(b, tex);
-            g17p_txf_oob = nir_ior(
-               b, g17p_txf_oob,
-               nir_uge(b, nir_channel(b, coord, c), nir_channel(b, size, c)));
-         }
-      } else {
-         /* Gen9 keeps the whole-vector check: the zero-component skip is
-          * qualified on M5 only. */
-         const unsigned n = tex->coord_components;
-         nir_def *size = nir_trim_vector(b, nir_get_texture_size(b, tex), n);
-         nir_def *checked = nir_trim_vector(b, coord, n);
-         g17p_txf_oob = nir_bany(b, nir_uge(b, checked, size));
+         size = size ?: txf_texture_size(b, tex);
+         nir_def *oob_c =
+            nir_uge(b, nir_channel(b, coord, c), nir_channel(b, size, c));
+         g17p_txf_oob = g17p_txf_oob ? nir_ior(b, g17p_txf_oob, oob_c) : oob_c;
       }
 
       if (has_nonzero_lod(tex)) {
@@ -1221,16 +1234,19 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
          nir_def *lod = nir_u2u32(b, lod_src->ssa);
          nir_def *levels = nir_build_texture_query(
             b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
+         nir_def *oob_lod = nir_uge(b, lod, levels);
          g17p_txf_oob =
-            nir_ior(b, g17p_txf_oob, nir_uge(b, lod, levels));
+            g17p_txf_oob ? nir_ior(b, g17p_txf_oob, oob_lod) : oob_lod;
          nir_src_rewrite(lod_src,
                          nir_bcsel(b, g17p_txf_oob, nir_imm_int(b, 0), lod));
       }
 
-      coord = nir_bcsel(b, g17p_txf_oob,
-                        nir_imm_zero(b, coord->num_components,
-                                     coord->bit_size),
-                        coord);
+      if (g17p_txf_oob) {
+         coord = nir_bcsel(b, g17p_txf_oob,
+                           nir_imm_zero(b, coord->num_components,
+                                        coord->bit_size),
+                           coord);
+      }
    } else if (hw_txf_bounds && tex->op == nir_texop_txf &&
               (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
                tex->sampler_dim == GLSL_SAMPLER_DIM_3D) &&
@@ -1270,7 +1286,7 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
    const bool check_txf_layer =
       tex->is_array && (!native_bounds || robust_texel_fetch);
 
-   if (is_txf && !g17p_txf_oob &&
+   if (is_txf && !g17p_txf_handled && !g17p_txf_oob &&
        (has_nonzero_lod(tex) || check_txf_layer ||
         nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0) &&
        !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
@@ -2948,6 +2964,9 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
     * generates txs for array textures).
     */
    NIR_PASS(progress, s, lower_buffer_format_groups, &options);
+   if (gen9 && robust_texel_fetch && !hw_txf_bounds) {
+      NIR_PASS(progress, s, agx_nir_opt_txf_bounds);
+   }
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_regular_texture,
             nir_metadata_none, (void *)&options);
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_tex_crawl,

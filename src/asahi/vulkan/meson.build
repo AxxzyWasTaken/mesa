@@ -1154,6 +1154,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_fake_minmax', executable('hk_fake_minmax_test',
+    files('tests/test-hk-fake-minmax.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_wrap_test_link_args, '-Wl,--wrap=hk_sampler_heap_add',
+      '-Wl,--wrap=hk_sampler_heap_remove']),
+    timeout : 30, suite : ['asahi'])
   test('hk_descriptor_crawl', executable('hk_descriptor_crawl_test',
     files('tests/test-hk-descriptor-crawl.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
@@ -2374,7 +2382,8 @@ if with_tests
     files('tests/test-hk-query-stamps.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
-    dependencies : [hk_deps], link_with : [libhk]),
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_wrap_test_link_args, '-Wl,--wrap=realloc']),
     timeout : 30, suite : ['asahi'])
   test('hk_query_deferred_clear', executable('hk_query_deferred_clear_test',
     files('tests/test-hk-query-deferred-clear.c'),

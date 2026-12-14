@@ -996,6 +996,20 @@ agx_aurora_v2_prior_render(uint64_t feat_compat, uint32_t renders,
    return (uint64_t)renders + 1;
 }
 
+/* Exact render distance back from the current packet, distinguishing an
+ * earlier-submission prior (renders + 1) from the immediately preceding render
+ * in this submission (1). */
+static uint32_t
+agx_aurora_v2_render_distance_exact(uint32_t renders, uint16_t barrier,
+                                    uint64_t prior)
+{
+   if (barrier == DRM_ASAHI_BARRIER_NONE)
+      return prior != 0 ? renders + 1 : 0;
+   if (barrier == 0)
+      return renders + 1;
+   return barrier <= renders ? renders - barrier + 1 : 1;
+}
+
 /* A render stage's ta_prior_compute / frag_prior_compute (struct
  * drm_aurora_pkt_render) for Borealis's compute barrier: position `barrier` of
  * this submission (0 for earlier submissions' computes, DRM_ASAHI_BARRIER_NONE
@@ -1013,6 +1027,7 @@ agx_aurora_v2_prior_compute(uint64_t feat_compat, uint32_t computes,
       return barrier <= computes ? (uint64_t)computes - barrier + 1 : 1;
    return (uint64_t)computes + 1;
 }
+
 static int
 agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                      struct agx_submit_virt *virt)
@@ -1267,23 +1282,24 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_cdm = rp.prior_cdm;
          }
 
-         bool has_frag_render =
-            (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE) || (prior_vdm != 0);
+         const uint32_t frag_render_exact =
+            agx_aurora_v2_render_distance_exact(renders, hdr.vdm_barrier,
+                                                prior_vdm);
+         bool has_frag_render = frag_render_exact != 0;
          const uint64_t frag_compute = agx_aurora_v2_prior_compute(
             st->info.feat_compat, computes, hdr.cdm_barrier, prior_cdm);
-         bool has_ta_render =
-            has_frag_render &&
-            (st->info.hal_generation >= 300 ||
-             !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
+         uint32_t ta_render_exact =
+            !(r.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) ? frag_render_exact
+                                                            : 0;
          uint64_t ta_compute = frag_compute;
 
          if (r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
             if (hdr.size >= sizeof(struct drm_asahi_cmd_render_staged)) {
                struct drm_asahi_cmd_render_staged rs;
                memcpy(&rs, ptr, sizeof(rs));
-               has_ta_render =
-                  (rs.stage_prefixes.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
-                  (rs.stage_prefixes.ta_prior_vdm != 0);
+               ta_render_exact = agx_aurora_v2_render_distance_exact(
+                  renders, rs.stage_prefixes.ta_vdm_barrier,
+                  rs.stage_prefixes.ta_prior_vdm);
                ta_compute = agx_aurora_v2_prior_compute(
                   st->info.feat_compat, computes,
                   rs.stage_prefixes.ta_cdm_barrier,
@@ -1292,9 +1308,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                        sizeof(struct drm_asahi_cmd_render_with_stage_prefixes)) {
                struct drm_asahi_cmd_render_with_stage_prefixes rs;
                memcpy(&rs, ptr, sizeof(rs));
-               has_ta_render =
-                  (rs.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
-                  (rs.ta_prior_vdm != 0);
+               ta_render_exact = agx_aurora_v2_render_distance_exact(
+                  renders, rs.ta_vdm_barrier, rs.ta_prior_vdm);
                ta_compute = agx_aurora_v2_prior_compute(
                   st->info.feat_compat, computes, rs.ta_cdm_barrier,
                   rs.ta_prior_cdm);
@@ -1310,7 +1325,12 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          }
 
          pkt.body.frag_prior_render = has_frag_render;
-         pkt.body.ta_prior_render = has_ta_render;
+         pkt.body.ta_prior_render =
+            ((st->info.feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR) &&
+             ta_render_exact > 1 && frag_render_exact > 0 &&
+             ta_render_exact > frag_render_exact)
+               ? ta_render_exact
+               : (ta_render_exact != 0);
          pkt.body.frag_prior_compute = frag_compute;
          pkt.body.ta_prior_compute = ta_compute;
 

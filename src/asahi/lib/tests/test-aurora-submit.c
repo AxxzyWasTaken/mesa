@@ -2128,6 +2128,133 @@ test_progress_timeline_and_large_ring(void)
    teardown_device_and_queue(&dev);
 }
 
+static void
+test_split_ta_render_prior(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   const uint32_t hals[2] = { 200, 300 };
+
+   for (unsigned hi = 0; hi < 2; ++hi) {
+      for (unsigned with_exact = 0; with_exact < 2; ++with_exact) {
+         setup_device_and_queue(&dev, &progress, ring_buf, &m);
+         dev.aurora_v2->info.hal_generation = hals[hi];
+         if (with_exact)
+            dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_EXACT_RENDER_PRIOR;
+
+         memset(&cs, 0, sizeof(cs));
+         /* Render 0: baseline render in this submit. */
+         struct drm_asahi_cmd_render r0 = {
+            .vdm_ctrl_stream_base = 0x20000,
+            .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+         };
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r0, sizeof(r0));
+
+         /* Render 1: FRAGMENT_BARRIERS -> ta_prior_render=0, frag_prior_render=1. */
+         struct drm_asahi_cmd_render r1 = {
+            .vdm_ctrl_stream_base = 0x20100,
+            .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+            .flags = DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+         };
+         size_t off1 = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r1, sizeof(r1));
+         struct drm_asahi_cmd_header hdr;
+         memcpy(&hdr, cs.buf + off1, sizeof(hdr));
+         hdr.vdm_barrier = 1;
+         memcpy(cs.buf + off1, &hdr, sizeof(hdr));
+
+         /* Render 2: STAGE_PREFIXES (staged) where TA waits on earlier-submit prior
+          * (distance renders+1=3) while FRAG waits on render 2 (distance 1). */
+         struct drm_asahi_cmd_render_staged r2 = {
+            .render.legacy.legacy = {
+               .vdm_ctrl_stream_base = 0x20200,
+               .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+               .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+            },
+            .stage_prefixes = {
+               .ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+               .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+               .ta_prior_vdm = 1,
+            },
+         };
+         size_t off2 = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r2, sizeof(r2));
+         memcpy(&hdr, cs.buf + off2, sizeof(hdr));
+         hdr.vdm_barrier = 2;
+         memcpy(cs.buf + off2, &hdr, sizeof(hdr));
+
+         /* Render 3: STAGE_PREFIXES (staged) where TA waits on local render 1 (distance 3)
+          * while FRAG waits on local render 3 (distance 1). */
+         struct drm_asahi_cmd_render_staged r3 = {
+            .render.legacy.legacy = {
+               .vdm_ctrl_stream_base = 0x20300,
+               .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+               .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+            },
+            .stage_prefixes = {
+               .ta_vdm_barrier = 1,
+               .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            },
+         };
+         size_t off3 = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r3, sizeof(r3));
+         memcpy(&hdr, cs.buf + off3, sizeof(hdr));
+         hdr.vdm_barrier = 3;
+         memcpy(cs.buf + off3, &hdr, sizeof(hdr));
+
+         /* Render 4: STAGE_PREFIXES (non-staged layout) where TA waits on render 2
+          * (distance 3) while FRAG waits on render 4 (distance 1). */
+         struct drm_asahi_cmd_render_with_stage_prefixes r4 = {
+            .legacy.legacy = {
+               .vdm_ctrl_stream_base = 0x20400,
+               .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+               .flags = DRM_ASAHI_RENDER_STAGE_PREFIXES,
+            },
+            .ta_vdm_barrier = 2,
+            .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         };
+         size_t off4 = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r4, sizeof(r4));
+         memcpy(&hdr, cs.buf + off4, sizeof(hdr));
+         hdr.vdm_barrier = 4;
+         memcpy(cs.buf + off4, &hdr, sizeof(hdr));
+
+         /* Render 5: no flags, vdm_barrier=1 -> ta_render_exact == frag_render_exact == 5;
+          * stays boolean 1 (only strictly narrower TA > FRAG emits > 1). */
+         struct drm_asahi_cmd_render r5 = {
+            .vdm_ctrl_stream_base = 0x20500,
+            .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+         };
+         size_t off5 = cs.size;
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r5, sizeof(r5));
+         memcpy(&hdr, cs.buf + off5, sizeof(hdr));
+         hdr.vdm_barrier = 1;
+         memcpy(cs.buf + off5, &hdr, sizeof(hdr));
+
+         assert(submit_stream(&dev, &cs) == 0 && m.executed_count == 6);
+         uint32_t off = 0;
+         const uint64_t want_ta[2][6] = {
+            { 0, 0, 1, 1, 1, 1 },
+            { 0, 0, 3, 3, 3, 1 },
+         };
+         const uint64_t want_frag[6] = { 0, 1, 1, 1, 1, 1 };
+         for (unsigned n = 0; n < 6; ++n) {
+            struct drm_aurora_pkt_hdr phdr;
+            struct drm_aurora_pkt_render pr;
+            memcpy(&phdr, ring_buf + off, sizeof(phdr));
+            memcpy(&pr, ring_buf + off + sizeof(phdr), sizeof(pr));
+            assert(pr.ta_prior_render == want_ta[with_exact][n]);
+            assert(pr.frag_prior_render == want_frag[n]);
+            off += phdr.size_bytes;
+         }
+         teardown_device_and_queue(&dev);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -2162,6 +2289,7 @@ main(void)
    test_render_attachments();
    test_ray_queries();
    test_render_prior();
+   test_split_ta_render_prior();
    test_kick_no_query_access_flag();
    test_exact_compute_prior();
    test_progress_timeline_and_large_ring();

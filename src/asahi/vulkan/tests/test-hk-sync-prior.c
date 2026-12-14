@@ -852,7 +852,7 @@ test_xfer_write_order(void)
    hk_sync_end_rendering(cmd, false);
 
    /* Dependencies the application records into graphics stages. */
-   const uint8_t gfx_dsts[] = {HK_SYNC_GFX, HK_SYNC_GFX_FRAG,
+   const uint16_t gfx_dsts[] = {HK_SYNC_GFX, HK_SYNC_GFX_FRAG,
                                HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG, HK_SYNC_ALL};
    for (unsigned i = 0; i < ARRAY_SIZE(gfx_dsts); ++i) {
       cmd = new_cmd();
@@ -2447,7 +2447,7 @@ test_image_barrier_vertex_class(void)
       .memoryBarrierCount = 1,
       .pMemoryBarriers = &memory,
    };
-   uint8_t src, dst;
+   uint16_t src, dst;
    hk_sync_dependency_kinds(&image_dep, true, &src, &dst);
    T("image barrier names the fragment and image classes",
      src == HK_SYNC_GFX && dst == (HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG));
@@ -2743,12 +2743,12 @@ static struct hk_cs *
 transition(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
            const VkImageMemoryBarrier2 *bar, bool acquire, bool render_pass)
 {
-   uint8_t src = 0, dst = 0;
+   uint16_t src = 0, dst = 0;
    brl_sync_transition_kinds(info, bar, true, acquire, render_pass, &src,
                              &dst);
    brl_sync_transition_prepare(cmd, src);
 
-   uint8_t all_src, all_dst;
+   uint16_t all_src, all_dst;
    hk_sync_dependency_kinds(info, true, &all_src, &all_dst);
    hk_sync_barrier(cmd, all_src, all_dst);
 
@@ -2785,7 +2785,7 @@ test_discard_transition(void)
    /* An automatic render-pass transition (the common runtime's
     * runtime_rp_barrier): the image barrier names no source stage, the
     * VK_SUBPASS_EXTERNAL dependency comes as a memory barrier. */
-   uint8_t src = 0, dst = 0;
+   uint16_t src = 0, dst = 0;
    brl_sync_transition_kinds(&subpass, &to_input, true, false, false, &src,
                              &dst);
    T("automatic transition: the image barrier alone names no source",
@@ -3104,7 +3104,7 @@ test_discard_transition_carry(void)
                .memoryBarrierCount = 1,
                .pMemoryBarriers = tails[t],
             };
-            uint8_t src, dst;
+            uint16_t src, dst;
             hk_sync_dependency_kinds(&tail, true, &src, &dst);
             hk_sync_barrier(a, src, dst);
 
@@ -3598,8 +3598,8 @@ test_direct_single_footprints(void)
 static void
 test_draw_indirect_scope(void)
 {
-   const uint8_t src = hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-   const uint8_t dst = hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+   const uint16_t src = hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+   const uint16_t dst = hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
                                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
    T("DRAW_INDIRECT names graphics and compute work",
      (dst & HK_SYNC_GFX) && (dst & HK_SYNC_COMPUTE));
@@ -4028,7 +4028,7 @@ test_compute_self_cut(void)
           * is never named by an application barrier: c2 stays open across a
           * compute barrier when no earlier HK_SYNC_ALL compute stream sits
           * behind it. */
-         const uint8_t non_app[] = {HK_SYNC_STAMP, HK_SYNC_QRESET};
+         const uint16_t non_app[] = {HK_SYNC_STAMP, HK_SYNC_QRESET};
          for (unsigned k = 0; k < ARRAY_SIZE(non_app); ++k) {
             struct hk_cmd_buffer *cmd = timestamp_cmd(chips[i], exact);
             cmd->sync.kind_override = non_app[k];
@@ -4236,7 +4236,7 @@ test_m5_as_update_barrier(void)
    struct hk_cs *grid = add(cmd, true);
 
    const VkDependencyInfo *dep = hk_m5_update_barrier_info();
-   uint8_t src, dst;
+   uint16_t src, dst;
    hk_sync_dependency_kinds(dep, false, &src, &dst);
    T("M5 refit grid publication is a compute-only memory dependency",
      src == HK_SYNC_COMPUTE && dst == HK_SYNC_COMPUTE &&
@@ -4300,12 +4300,12 @@ test_usc_inval_elision(void)
       .pMemoryBarriers = &frag_mb,
    };
 
-   /* 1. G17G, G17S, and G17C with load_hazard_frag: ordered consecutive clean
-    * renders elide render-start USC invalidate once the anchor covers the same
-    * prior waits. */
+   /* 1. G17P, G17G, G17S, and G17C with load_hazard_frag: ordered consecutive
+    * clean renders elide render-start USC invalidate once the anchor covers
+    * the same prior waits. */
    {
       const enum agx_chip enabled[] = {
-         AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
+         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
       for (unsigned i = 0; i < ARRAY_SIZE(enabled); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(enabled[i]);
          uint32_t b1 = 0, b2 = 0, b3 = 0;
@@ -4328,10 +4328,10 @@ test_usc_inval_elision(void)
       }
    }
 
-   /* 2. Chips without AGX_CAP_VDM_USC_INVAL_ELIDE and !load_hazard_frag never
-    * elide. */
+   /* 2. Chips without AGX_CAP_VDM_USC_INVAL_ELIDE and M5 !load_hazard_frag
+    * never elide. */
    {
-      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G17P};
+      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G16G};
       for (unsigned i = 0; i < ARRAY_SIZE(blocked); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(blocked[i]);
          uint32_t b1 = 0, b2 = 0;
@@ -4349,7 +4349,7 @@ test_usc_inval_elision(void)
       add_vdm_with_barrier(cmd, &b1);
       hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
       struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
-      T("missing load_hazard_frag never elides USC inval",
+      T("missing load_hazard_frag never elides USC inval on M5",
         b2 == word_inval && !r2->sync.usc_inval_elided);
    }
 
@@ -4826,6 +4826,405 @@ test_usc_inval_elision(void)
         f->sync.dep_ta[HK_SYNC_VDM].cut == e &&
         bf == word_plain && f->sync.usc_inval_elided);
    }
+
+   /* 18. G17P (T6041 26B123 / T6040 25G83) with load_hazard_frag == false and
+    * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 == true: positive elision on
+    * back-to-back clean ordered renders, and negative refusal when
+    * RENDER_STAGE_PREFIXES_V2 is absent or HK_SYNC_GFX_MEM, brl_transition,
+    * or vtx_images is set. */
+   {
+      /* 18a. Positive elision with load_hazard_frag == false. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->load_hazard_frag = false;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+      uint32_t b1 = 0, b2 = 0, b3 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
+
+      T("G17P !load_hazard_frag anchor r1 keeps USC inval",
+        b1 == word_inval && !r1->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r1);
+      T("G17P !load_hazard_frag ordered r2 elides USC inval",
+        b2 == word_plain && r2->sync.usc_inval_elided &&
+        cmd->sync.has_usc_inval_elided);
+      T("G17P !load_hazard_frag ordered r3 elides USC inval",
+        b3 == word_plain && r3->sync.usc_inval_elided);
+   }
+   {
+      /* 18b. Negative: missing RENDER_STAGE_PREFIXES_V2 refuses on G17P. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = false;
+      uint32_t b1 = 0, b2 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+
+      T("G17P missing RENDER_STAGE_PREFIXES_V2 never elides USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided &&
+        !cmd->sync.has_usc_inval_elided);
+   }
+   {
+      /* 18c. Negative: HK_SYNC_GFX_MEM refuses elision and restores on G17P. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->load_hazard_frag = false;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+      uint32_t b1 = 0, b2 = 0, b3 = 0, b4 = 0;
+
+      const VkMemoryBarrier2 all_gfx_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+      };
+      const VkDependencyInfo all_gfx_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &all_gfx_mb,
+      };
+
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      hk_sync_note_memory_write(cmd, r1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("G17P HK_SYNC_GFX_MEM with frag-only wait refuses elision and anchor",
+        b2 == word_inval && !r2->sync.usc_inval_elided &&
+        !cmd->sync.usc_inval_vdm);
+
+      hk_sync_pipeline_barrier_info(cmd, &all_gfx_dep, true);
+      struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
+      T("G17P full TA wait after HK_SYNC_GFX_MEM re-anchors cleanly",
+        b3 == word_inval && !r3->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r3);
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r4 = add_vdm_with_barrier(cmd, &b4);
+      T("G17P r4 elides before retroactive HK_SYNC_GFX_MEM",
+        b4 == word_plain && r4->sync.usc_inval_elided);
+      hk_sync_note_memory_write(cmd, r4);
+      T("G17P retroactive HK_SYNC_GFX_MEM restores USC inval",
+        b4 == word_inval && !r4->sync.usc_inval_elided &&
+        !cmd->sync.usc_inval_vdm);
+   }
+   {
+      /* 18d. Negative: brl_transition refuses elision on G17P. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->load_hazard_frag = false;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+      uint32_t b1 = 0, bbrl = 0, b2 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      brl_sync_transition_prepare(cmd, HK_SYNC_GFX);
+      brl_sync_transition_begin(cmd);
+      struct hk_cs *tbrl = add_vdm_with_barrier(cmd, &bbrl);
+      brl_sync_transition_end(cmd, HK_SYNC_GFX_FRAG);
+      T("G17P brl_transition render refuses elision",
+        bbrl == word_inval && !tbrl->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r1);
+
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("G17P render inheriting brl_transition XFER prior keeps USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+   {
+      /* 18e. Negative: vtx_images refuses/restores elision on G17P. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->load_hazard_frag = false;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+      uint32_t b1 = 0, b2 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("G17P r2 elides before vtx_images",
+        b2 == word_plain && r2->sync.usc_inval_elided);
+
+      hk_sync_vertex_images_bloom(cmd, r2, 1u);
+      T("G17P vtx_images restores USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+}
+
+/* Use the same resolver and strip mask as the all-host queue bypass. */
+static void
+submit_host_copy(struct hk_queue *q, struct hk_cmd_buffer *cmd)
+{
+   const bool strip = true;
+   bool raised = false;
+   uint32_t cdm = 1;
+   const uint64_t base = q->sync.submitted[HK_SYNC_CDM];
+   T("reserve host copy scratch", hk_sync_prepare_host_qcopies(q, 1, cdm));
+   T("resolve all-host copy",
+     hk_sync_resolve_host_qcopies(q, &cmd, 1, false, false, 0, &cdm, 1, &strip,
+                                  1, &raised));
+   T("host copy consumes no GPU ordinal",
+     !cdm && q->sync.submitted[HK_SYNC_CDM] == base);
+   util_dynarray_fini(&q->sync_resolved);
+   util_dynarray_fini(&q->qcopy_remap);
+}
+
+static void
+test_host_copy_tails(void)
+{
+   struct hk_image image = {0};
+   image.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   image.plane_count = 1;
+   image.planes[0].addr = 0x20000000;
+   const uint64_t bloom = hk_image_att_bloom(&image.vk);
+   const VkImageMemoryBarrier2 barrier = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+      .image = hk_image_to_handle(&image),
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &barrier,
+   };
+
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *producer = new_cmd();
+   add(producer, true);
+   q->drm.timeline_value = 1;
+   T("submit compute image writer", submit(q, producer));
+
+   struct hk_cmd_buffer *copy = new_cmd();
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   hk_sync_src_dep(copy, HK_SYNC_QUERY_SCOPE, NULL, dep);
+   copy->sync.kind_override = HK_SYNC_ALL;
+   hk_sync_apply_dep(copy, add(copy, true), dep);
+   hk_sync_pipeline_barrier_info(copy, &info, true);
+   submit_host_copy(q, copy);
+   T("host copy preserves compute image barrier and bloom",
+     q->sync.tail[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_CDM] == 1 &&
+     q->sync.tail_cdm_img_bloom == bloom && bloom && bloom != UINT64_MAX);
+   T("retirement still names the actual GPU command",
+     q->sync.retired_count == 1 && q->sync.retired[0].ord[HK_SYNC_CDM] == 1);
+
+   struct hk_cmd_buffer *reader = new_cmd();
+   struct hk_cs *render = add(reader, false);
+   hk_sync_vertex_images_bloom(reader, render, bloom);
+   T("matching vertex read waits for the compute image writer",
+     submit(q, reader) && render->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+   /* Isolate the XFER carry: no direct graphics source on the copy. */
+   q = new_queue(true);
+   producer = new_cmd();
+   add(producer, false);
+   hk_sync_barrier(producer, HK_SYNC_GFX, HK_SYNC_XFER);
+   const unsigned xfer = util_logbase2(HK_SYNC_XFER);
+   const unsigned compute = util_logbase2(HK_SYNC_COMPUTE);
+   T("GFX raises only the transfer tail",
+     submit(q, producer) && q->sync.tail[xfer][HK_SYNC_VDM] == 1 &&
+     !q->sync.last_absolute[xfer][HK_SYNC_VDM] &&
+     !q->sync.tail[compute][HK_SYNC_VDM]);
+
+   copy = new_cmd();
+   copy->sync.kind_override = HK_SYNC_XFER;
+   struct hk_cs *transfer = add(copy, true);
+   hk_sync_barrier(copy, HK_SYNC_XFER, HK_SYNC_COMPUTE);
+   T("transfer barrier cuts at the copy",
+     copy->sync.req[compute][HK_SYNC_CDM].cut == transfer);
+   submit_host_copy(q, copy);
+   T("removed transfer forwards the VDM carry",
+     q->sync.tail[compute][HK_SYNC_VDM] == 1 &&
+     !q->sync.tail[compute][HK_SYNC_CDM]);
+   reader = new_cmd();
+   struct hk_cs *dispatch = add(reader, true);
+   T("later compute waits for the original render",
+     submit(q, reader) && dispatch->sync.resolved.prior[HK_SYNC_VDM] == 1);
+}
+
+static void
+test_xfer_mem_vdm_provenance(void)
+{
+   /* 1. Pure COPY -> VERTEX across command buffers after an unrelated
+    * memory-writing graphics render and a CDM copy: vertex tiling waits on
+    * the CDM copy only, not the graphics render. */
+   for (unsigned exact = 0; exact < 2; ++exact) {
+      struct hk_queue *q = new_queue(exact != 0);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17C, exact != 0);
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17C, exact != 0);
+
+      struct hk_cs *r1 = add(cb1, false);
+      hk_sync_note_memory_write(cb1, r1);
+      cb1->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *c1 = add(cb1, true);
+      cb1->sync.kind_override = 0;
+      hk_sync_barrier(cb1, HK_SYNC_XFER, HK_SYNC_GFX);
+
+      struct hk_cs *r2 = add(cb2, false);
+
+      T("gfx memory-write render does not carry HK_SYNC_XFER_MEM",
+        r1->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
+        !(r1->sync.kind & HK_SYNC_XFER_MEM));
+      T("cdm xfer stream does not carry HK_SYNC_XFER_MEM",
+        !(c1->sync.kind & HK_SYNC_XFER_MEM));
+      T("pure COPY->VERTEX narrows VDM prior to HK_SYNC_XFER_MEM",
+        cb1->sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM].prior ==
+           HK_SYNC_XFER_MEM);
+
+      struct hk_cmd_buffer *pair[] = {cb1, cb2};
+      T("pure COPY->VERTEX multi-CB submit resolves",
+        hk_sync_resolve_submit(q, pair, 2, false, false, 0, NULL));
+      T("pure COPY->VERTEX skips unrelated GFX_MEM render on VDM",
+        waits_on_nothing(r2, HK_SYNC_VDM));
+      T("pure COPY->VERTEX waits on CDM copy in both halves",
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+   }
+
+   /* 2. Cross-submit: image barrier on R1, then unrelated GFX_MEM render R2 +
+    * CDM copy + pure COPY -> VERTEX barrier. Next submit's image-reading
+    * vertex render R3 waits on R1 (not R2) on VDM TA and on CDM copy. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17C, true);
+
+      add(cb1, false); /* R1: ordinal 1 */
+      hk_sync_barrier(cb1, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+      struct hk_cs *r2 = add(cb1, false); /* R2: ordinal 2 */
+      hk_sync_note_memory_write(cb1, r2);
+      cb1->sync.kind_override = HK_SYNC_XFER;
+      add(cb1, true); /* C1: ordinal 1 */
+      cb1->sync.kind_override = 0;
+      hk_sync_barrier(cb1, HK_SYNC_XFER, HK_SYNC_GFX);
+
+      struct hk_cs *r3 = add(cb2, false);
+      r3->sync.vtx_images = true;
+      r3->sync.vtx_img_unsafe = true;
+
+      T("cross-submit cb1 resolves", submit(q, cb1));
+      T("cross-submit cb2 resolves", submit(q, cb2));
+      T("image-reading vertex render waits on R1 (not R2) in TA and frag",
+        r3->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r3->sync.resolved.prior_ta[HK_SYNC_VDM] == 1 &&
+        r3->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r3->sync.resolved.prior[HK_SYNC_VDM] == 1);
+      T("image-reading vertex render waits on CDM copy C1",
+        r3->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r3->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+   }
+
+   /* 3. Attachment-only VDM transfer render + pure COPY -> VERTEX: tiling
+    * still skips it while fragment waits on it. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17C, true);
+
+      cb1->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x1 = add(cb1, false);
+      cb1->sync.kind_override = 0;
+      hk_sync_barrier(cb1, HK_SYNC_XFER, HK_SYNC_GFX);
+
+      struct hk_cs *r1 = add(cb2, false);
+
+      T("attachment-only VDM transfer render lacks HK_SYNC_XFER_MEM",
+        x1->sync.kind == HK_SYNC_XFER);
+      struct hk_cmd_buffer *pair[] = {cb1, cb2};
+      T("attachment-only VDM transfer submit resolves",
+        hk_sync_resolve_submit(q, pair, 2, false, false, 0, NULL));
+      T("tiling skips attachment-only VDM transfer render, frag waits on it",
+        r1->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0 &&
+        r1->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+   }
+
+   /* 4. Memory-writing VDM transfer render + pure COPY -> VERTEX across CBs
+    * and across submits: tiling MUST wait on it via HK_SYNC_XFER_MEM. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cb3 = timestamp_cmd(AGX_CHIP_G17C, true);
+
+      cb1->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x1 = add(cb1, false);
+      cb1->sync.kind_override = 0;
+      hk_sync_note_memory_write(cb1, x1);
+
+      hk_sync_barrier(cb2, HK_SYNC_XFER, HK_SYNC_GFX);
+      struct hk_cs *r1 = add(cb2, false);
+
+      hk_sync_barrier(cb3, HK_SYNC_XFER, HK_SYNC_GFX);
+      struct hk_cs *r2 = add(cb3, false);
+
+      T("memory-writing VDM transfer render carries HK_SYNC_XFER_MEM",
+        (x1->sync.kind & (HK_SYNC_XFER | HK_SYNC_GFX_MEM | HK_SYNC_XFER_MEM)) ==
+           (HK_SYNC_XFER | HK_SYNC_GFX_MEM | HK_SYNC_XFER_MEM));
+      struct hk_cmd_buffer *pair[] = {cb1, cb2};
+      T("memory-writing VDM transfer same-submit resolves",
+        hk_sync_resolve_submit(q, pair, 2, false, false, 0, NULL));
+      T("same-submit COPY->VERTEX waits on memory-writing VDM transfer in TA",
+        r1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+      T("memory-writing VDM transfer cross-submit resolves", submit(q, cb3));
+      T("cross-submit COPY->VERTEX waits on memory-writing VDM transfer in TA",
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* 5. Submit-time alias_mem_stale upgrade on an attachment-only VDM transfer
+    * render promotes it to HK_SYNC_XFER_MEM so later COPY -> VERTEX waits on
+    * it in TA. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb1 = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cmd_buffer *cb2 = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_device *dev1 = hk_cmd_buffer_device(cb1);
+      dev1->buffer_alias_mem_gen = 1;
+      cb1->sync.has_alias_image_render = true;
+      cb1->sync.buffer_alias_mem_gen = 1;
+
+      cb1->state.gfx.render.m5_attachments_alias_image = true;
+      cb1->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x1 = add(cb1, false);
+      cb1->sync.kind_override = 0;
+      cb1->state.gfx.render.m5_attachments_alias_image = false;
+
+      hk_sync_barrier(cb2, HK_SYNC_XFER, HK_SYNC_GFX);
+      struct hk_cs *r1 = add(cb2, false);
+
+      dev1->buffer_alias_mem_gen = 2;
+      struct hk_cmd_buffer *pair[] = {cb1, cb2};
+      T("stale-alias VDM transfer submit resolves",
+        hk_sync_resolve_submit(q, pair, 2, false, false, 0, NULL));
+      T("stale-alias VDM transfer promoted to HK_SYNC_XFER_MEM",
+        (x1->sync.kind & HK_SYNC_XFER_MEM) != 0);
+      T("stale-alias VDM transfer waited by later COPY->VERTEX TA",
+        r1->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+   }
+
+   /* 6. Same-CB chained GFX -> XFER -> VERTEX after a memory-writing graphics
+    * render still waits on the graphics render in TA. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb = timestamp_cmd(AGX_CHIP_G17C, true);
+      struct hk_cs *r1 = add(cb, false);
+      hk_sync_note_memory_write(cb, r1);
+      hk_sync_barrier(cb, HK_SYNC_GFX, HK_SYNC_XFER);
+      hk_sync_barrier(cb, HK_SYNC_XFER, HK_SYNC_GFX);
+      struct hk_cs *r2 = add(cb, false);
+
+      T("same-CB GFX->XFER->VERTEX resolves", submit(q, cb));
+      T("same-CB GFX->XFER->VERTEX waits on GFX_MEM render in TA",
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1);
+   }
 }
 
 int
@@ -4836,6 +5235,7 @@ main(void)
    if (!test_context)
       return EXIT_FAILURE;
    test_submit_stream_count();
+   test_host_copy_tails();
    test_retired_history();
    test_precise_tile_evictions();
    test_direct_single_footprints();
@@ -5348,7 +5748,7 @@ main(void)
          .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
          .dstStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
       };
-      uint8_t image_src = 0, image_dst = 0;
+      uint16_t image_src = 0, image_dst = 0;
       brl_sync_image_barrier_kinds(&image_top, true, &image_src, &image_dst);
       T("top-of-pipe image barrier keeps compute and transfer classes",
         !(image_dst & HK_SYNC_GFX) &&
@@ -6431,6 +6831,7 @@ main(void)
       }
    }
    test_usc_inval_elision();
+   test_xfer_mem_vdm_provenance();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

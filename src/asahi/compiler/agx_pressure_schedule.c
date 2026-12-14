@@ -5663,8 +5663,12 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    bool progress = false;
    const bool agx3_compute_trial_elig =
       ilp_m5_compute(ctx) ||
-      ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       (ctx->stage == MESA_SHADER_COMPUTE ||
+        ctx->stage == MESA_SHADER_FRAGMENT ||
+        ctx->stage == MESA_SHADER_VERTEX) &&
+       !ctx->is_preamble) ||
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
    const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
 
@@ -6106,7 +6110,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       ctx->occupancy_remat_cap && !ctx->is_preamble &&
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
       (ctx->stage == MESA_SHADER_FRAGMENT ||
-       (ctx->stage == MESA_SHADER_COMPUTE &&
+       ((ctx->stage == MESA_SHADER_COMPUTE ||
+         ctx->stage == MESA_SHADER_VERTEX) &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
    const bool trial_extended_remat = compute_split_trial || occupancy_trial;
    const bool m5_compute_remat =
@@ -6259,7 +6264,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
             struct cb_cand {
                unsigned v;
                unsigned nr_use_blks;
-               agx_block *use_blks[4];
+               agx_block *use_blks[8];
             };
             struct util_dynarray cands = UTIL_DYNARRAY_INIT;
             bool committed_this_target = false;

@@ -4924,13 +4924,18 @@ hk_m5_pass_merge_refusal_ex(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
                                            samples,
                                            render->tilebuffer.sample_size_B);
 
-   /* The instance is one ordinary render stream with draws, with no
-    * pre/post-graphics streams, heap use or start timestamps attached. An end
-    * timestamp stays on the merged stream and latches when the merged pass
-    * finishes, which still satisfies Vulkan's after-all-prior-commands rule. */
+   /* The instance is one ordinary render stream with draws (or, for intra-CB
+    * pass merge, a kept clear-only render stream with process_empty_tiles),
+    * with no pre/post-graphics streams, heap use or start timestamps attached.
+    * An end timestamp stays on the merged stream and latches when the merged
+    * pass finishes, which still satisfies Vulkan's after-all-prior-commands
+    * rule. */
+   const bool empty_clear_pass =
+      !allow_pregfx_heap && cs->stats.cmds == 0 && cs->cr.process_empty_tiles;
    const char *why = !hk_pass_merge_supported(dev->dev.chip) ? "chip"
                      : cmd->in_meta                          ? "meta"
-                     : cs->stats.cmds == 0                   ? "no draws"
+                     : (cs->stats.cmds == 0 && !empty_clear_pass)
+                                                             ? "no draws"
                      : cmd->sync.pass_vdm != cs              ? "split pass"
                      : (!allow_pregfx_heap && cmd->current_cs.pre_gfx)
                                                              ? "pre-graphics"
@@ -5851,7 +5856,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
          }
       }
       if (render->m5_attachments_reach_memory) {
-         cs->sync.kind |= HK_SYNC_GFX_MEM;
+         cs->sync.kind = hk_sync_with_xfer_mem(cs->sync.kind | HK_SYNC_GFX_MEM,
+                                               cs->type == HK_CS_VDM);
          cs->sync.alias_image_render = false;
       } else if (render->m5_attachments_alias_image) {
          cs->sync.alias_image_render = true;
@@ -6199,12 +6205,20 @@ hk_render_pack_classify(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info,
          }
       } else if (transparent) {
          /* Remember transitioned images until the head instance's attachments
-          * are known (hk_render_pack_begin()): needed for MSAA and for
-          * UNDEFINED transitions on ALIAS_BIT images. */
+          * are known (hk_render_pack_begin()): MSAA uses e->transitions[],
+          * while UNDEFINED transitions on ALIAS_BIT images are tracked as
+          * exact coalesced GPU VA intervals so large barrier batches never
+          * overflow into false alias refusals. */
+         if (undef_alias) {
+            hk_render_pack_note_undef_alias_image(
+               &cmd->render_pack_undef_alias_va, &e->head_undef_alias_overflow,
+               image);
+         }
+         bool ignored_undef_overflow = false;
          hk_render_pack_note_image_unique(
             e->transitions, &e->transition_count, ARRAY_SIZE(e->transitions),
             &e->transitions_overflow, &e->head_undef_alias_mask,
-            &e->head_undef_alias_overflow, undef_alias, image);
+            &ignored_undef_overflow, false, image);
       }
    }
    return dep;
@@ -6391,13 +6405,11 @@ hk_render_pack_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    if (dep == HK_M5_MERGE_DEP_END)
       why = barrier_why ? barrier_why : "barrier";
    if (dep != HK_M5_MERGE_DEP_END &&
-       (e->head_undef_alias_overflow || e->head_undef_alias_mask)) {
-      bool aliased = e->head_undef_alias_overflow;
-      for (unsigned t = 0; !aliased && t < e->transition_count; ++t) {
-         if (e->head_undef_alias_mask & BITFIELD_BIT(t))
-            aliased |= hk_render_pack_aliases_va(p, e->transitions[t]);
-      }
-      if (aliased) {
+       (e->head_undef_alias_overflow ||
+        cmd->render_pack_undef_alias_va.size > 0)) {
+      if (hk_render_pack_pass_aliases_va_ranges(
+             p, &cmd->render_pack_undef_alias_va,
+             e->head_undef_alias_overflow)) {
          dep = HK_M5_MERGE_DEP_END;
          why = "transition of an image that may alias";
       }

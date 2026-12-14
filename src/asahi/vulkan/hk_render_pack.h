@@ -330,8 +330,8 @@ bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
 const char *hk_render_pack_pre_cs_refusal(
    const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
    unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
-   uint8_t run_vdm_kinds, const uint8_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
-   const uint8_t run_post_tail_req[HK_SYNC_NUM_KINDS]);
+   uint16_t run_vdm_kinds, const uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
+   const uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS]);
 
 /* `b` (stream `bs`) joins `run` after `a`, its boundary accepted. */
 void hk_render_pack_run_join(struct hk_render_pack_run_state *run,
@@ -493,7 +493,7 @@ void hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 bool hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                         const struct hk_cmd_buffer *source,
                         const struct hk_cs *item, bool first, bool last,
-                        uint8_t *preceding_kinds);
+                        uint16_t *preceding_kinds);
 
 /* The exact CDM cut for a hoisted pre stream, including carried tail cuts.
  * A cut on a post stream prevents hoisting. */
@@ -518,13 +518,37 @@ void hk_render_pack_bind_post_cuts(struct hk_cs *post, struct hk_cs *render,
 /* The packet's stream is its command buffer's latest of every kind it is. */
 void hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs);
 
+/* Half-open GPU VA interval [lo, hi) (lo < hi) of an ALIAS_BIT image
+ * transitioned from UNDEFINED before the command buffer's head render pass. */
+struct hk_render_pack_va_range {
+   uint64_t lo;
+   uint64_t hi;
+};
+
 /* Exact per-plane GPU VA overlap check between two images (covering every
  * plane's full layout.size_B including compression metadata). Fails closed
  * (returns true) on NULL, identity, sparse, AX03 shadow, external/imported/
  * exported backing, zero planes, unbound planes, or address overflow. */
 struct hk_image;
+bool hk_image_va_unknown_or_external(const struct hk_image *image);
 bool hk_images_va_overlap_exact(const struct hk_image *a,
                                 const struct hk_image *b);
+
+/* Record all GPU VA plane intervals of an UNDEFINED-transitioned ALIAS_BIT
+ * image into a sorted, disjoint, coalesced dynarray of
+ * `struct hk_render_pack_va_range`. Fails closed by setting `*overflow = true`
+ * if `image` has unknown/external/sparse/unbound/wrapping VA or on OOM. */
+void hk_render_pack_note_undef_alias_image(struct util_dynarray *ranges,
+                                           bool *overflow,
+                                           const struct vk_image *image);
+
+/* Whether any attachment (or resolve attachment) of `pass` may alias any of
+ * the recorded `undef_alias` VA ranges. Fails closed when `overflow` is set or
+ * when any attachment has unknown/external/sparse/unbound/wrapping VA while
+ * at least one range is recorded. */
+bool hk_render_pack_pass_aliases_va_ranges(
+   const struct hk_render_pack_pass *pass, const struct util_dynarray *ranges,
+   bool overflow);
 
 /* Whether `image` may alias any attachment (or resolve attachment) of `pass`
  * via overlapping GPU VA ranges. Fails closed when VA-aware alias checking is

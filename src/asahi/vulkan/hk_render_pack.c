@@ -637,8 +637,8 @@ const char *
 hk_render_pack_pre_cs_refusal(
    const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
    unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
-   uint8_t run_vdm_kinds, const uint8_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
-   const uint8_t run_post_tail_req[HK_SYNC_NUM_KINDS])
+   uint16_t run_vdm_kinds, const uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
+   const uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS])
 {
    if (!bs_pre)
       return NULL;
@@ -653,7 +653,7 @@ hk_render_pack_pre_cs_refusal(
    if (run_post > 0) {
       if (bs_pre->stats.calls != 0)
          return "api compute after post-graphics";
-      const uint8_t post_kinds = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      const uint16_t post_kinds = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
       if (!post_heap_only || bs_pre->sync.kind != post_kinds)
          return "pre-graphics after post-graphics";
       if (bs_pre->sync.heap_slot &&
@@ -663,7 +663,7 @@ hk_render_pack_pre_cs_refusal(
       if ((bs_pre->sync.dep[HK_SYNC_CDM].prior & post_kinds) ||
           (bs_pre->sync.dep_ta[HK_SYNC_CDM].prior & post_kinds))
          return "pre-graphics after post-graphics";
-      const uint8_t pre_full = hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind);
+      const uint16_t pre_full = hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind);
       u_foreach_bit(k, pre_full) {
          if (run_post_tail_req[k] & post_kinds)
             return "pre-graphics after post-graphics";
@@ -679,7 +679,7 @@ hk_render_pack_pre_cs_refusal(
        * ordered an earlier render before pre-rasterization work. */
       if (state->writes_memory)
          return "pre-graphics after memory write";
-      const uint8_t non_att_vdm = run_vdm_kinds & ~HK_SYNC_GFX;
+      const uint16_t non_att_vdm = run_vdm_kinds & ~HK_SYNC_GFX;
       if ((bs_pre->sync.dep[HK_SYNC_VDM].prior & non_att_vdm) ||
           (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & non_att_vdm))
          return "pre-graphics depends on render";
@@ -700,7 +700,7 @@ hk_render_pack_pre_cs_refusal(
        (bs_pre->sync.dep_ta[HK_SYNC_VDM].prior & run_vdm_kinds))
       return "api compute depends on render";
 
-   const uint8_t pre_full = hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind);
+   const uint16_t pre_full = hk_sync_stream_carry(&bs_pre->sync, bs_pre->sync.kind);
    u_foreach_bit(k, pre_full) {
       if (run_vdm_tail_req[k] & run_vdm_kinds)
          return "api compute ordered after render";
@@ -877,13 +877,13 @@ hk_render_pack_aux_cdm_refusal(const struct hk_cs *cs, bool is_post,
    } else if (cs->stats.calls != 0) {
       if (!is_first && cs->render_pack_compute_internal)
          return "api compute internal";
-      const uint8_t allowed =
+      const uint16_t allowed =
          HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM |
          (is_first ? HK_SYNC_XFER : 0);
       if (!cs->sync.kind || (cs->sync.kind & ~allowed))
          return "aux sync kind";
    } else if (is_first && cs->stats.cmds) {
-      const uint8_t allowed =
+      const uint16_t allowed =
          HK_SYNC_XFER | HK_SYNC_COMPUTE | HK_SYNC_GFX | HK_SYNC_GFX_MEM;
       if (!cs->sync.kind || (cs->sync.kind & ~allowed))
          return "aux sync kind";
@@ -1463,7 +1463,8 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       return;
    }
 
-   uint8_t kinds = 0, heap_slots = 0;
+   uint16_t kinds = 0;
+   uint8_t heap_slots = 0;
    uint8_t zls_elided_all = first->render_pack_zls_elided_aspects;
    uint8_t zls_elided_any = first->render_pack_zls_elided_aspects;
    bool vtx_images = false;
@@ -1558,7 +1559,7 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->stream_owner = first->cmd;
    memset(&cs->sync, 0, sizeof(cs->sync));
    cs->sync.seq = 1;
-   cs->sync.kind = kinds;
+   cs->sync.kind = hk_sync_with_xfer_mem(kinds, true);
    cs->sync.packed_heap_slots = heap_slots;
    /* Whether a carried requirement reaches the vertex half depends on every
     * member, a later one included: a member's tail requirement on images
@@ -1653,7 +1654,7 @@ add_anatomy(struct hk_cs *cs, const struct hk_cs *item)
 bool
 hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                    const struct hk_cmd_buffer *source, const struct hk_cs *item,
-                   bool first, bool last, uint8_t *preceding_kinds)
+                   bool first, bool last, uint16_t *preceding_kinds)
 {
    if (!packet || !cs || !source || !item || !preceding_kinds)
       return false;
@@ -1782,9 +1783,9 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       first && !single_vdm_cb && item->node.prev != &source->control_streams;
    const bool has_suffix =
       last && !single_vdm_cb && item->node.next != &source->control_streams;
-   const uint8_t carry = hk_sync_full_kinds(cs->sync.kind);
+   const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
    const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
-   const uint8_t ta_carry =
+   const uint16_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0);
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
@@ -1877,8 +1878,8 @@ hk_render_pack_pre_cdm_cut(const struct hk_cmd_buffer *packet,
       return NULL;
 
    struct hk_cs *cut = NULL;
-   const uint8_t prior = pre->sync.dep[HK_SYNC_CDM].prior |
-                         pre->sync.dep_ta[HK_SYNC_CDM].prior;
+   const uint16_t prior = pre->sync.dep[HK_SYNC_CDM].prior |
+                          pre->sync.dep_ta[HK_SYNC_CDM].prior;
    u_foreach_bit(k, prior)
       cut = later_cdm_cut(cut, last[k]);
    u_foreach_bit(k, hk_sync_stream_carry(&pre->sync, pre->sync.kind))
@@ -2110,7 +2111,7 @@ hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs)
    packet->sync.last_any[HK_SYNC_VDM] = cs;
 }
 
-static bool
+bool
 hk_image_va_unknown_or_external(const struct hk_image *image)
 {
    if (!image || image->ax03 || image->plane_count == 0 ||
@@ -2127,6 +2128,130 @@ hk_image_va_unknown_or_external(const struct hk_image *image)
       if (!plane->addr || !plane->layout.size_B)
          return true;
       if (plane->addr + plane->layout.size_B < plane->addr)
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_render_pack_va_ranges_insert(struct util_dynarray *ranges, bool *overflow,
+                                uint64_t lo, uint64_t hi)
+{
+   struct hk_render_pack_va_range *r = ranges->data;
+   const unsigned n =
+      util_dynarray_num_elements(ranges, struct hk_render_pack_va_range);
+
+   /* First index whose interval ends at or after `lo` (touching or overlapping). */
+   unsigned l = 0, h = n;
+   while (l < h) {
+      const unsigned m = l + (h - l) / 2;
+      if (r[m].hi < lo)
+         l = m + 1;
+      else
+         h = m;
+   }
+   const unsigned first = l;
+
+   /* Coalesce every interval that overlaps or touches `[lo, hi)`. Merging
+    * adjacent intervals `[a, b)` and `[b, c)` into `[a, c)` is exact for all
+    * non-empty query intervals `[qlo, qhi)`. */
+   unsigned last = first;
+   while (last < n && r[last].lo <= hi) {
+      lo = MIN2(lo, r[last].lo);
+      hi = MAX2(hi, r[last].hi);
+      last++;
+   }
+
+   const unsigned merged = last - first;
+   if (merged == 0) {
+      if (!util_dynarray_grow(ranges, struct hk_render_pack_va_range, 1)) {
+         *overflow = true;
+         return;
+      }
+      r = ranges->data;
+      if (first < n)
+         memmove(&r[first + 1], &r[first], (n - first) * sizeof(*r));
+      r[first] = (struct hk_render_pack_va_range){.lo = lo, .hi = hi};
+   } else {
+      r[first] = (struct hk_render_pack_va_range){.lo = lo, .hi = hi};
+      if (merged > 1) {
+         if (last < n)
+            memmove(&r[first + 1], &r[last], (n - last) * sizeof(*r));
+         ranges->size -= (merged - 1) * sizeof(*r);
+      }
+   }
+}
+
+void
+hk_render_pack_note_undef_alias_image(struct util_dynarray *ranges,
+                                      bool *overflow,
+                                      const struct vk_image *image)
+{
+   if (!ranges || !overflow || *overflow)
+      return;
+   if (!image) {
+      *overflow = true;
+      return;
+   }
+
+   const struct hk_image *img = container_of(image, struct hk_image, vk);
+   if (hk_image_va_unknown_or_external(img)) {
+      *overflow = true;
+      return;
+   }
+
+   for (unsigned p = 0; p < img->plane_count && !*overflow; ++p) {
+      const uint64_t lo = img->planes[p].addr;
+      const uint64_t hi = lo + img->planes[p].layout.size_B;
+      hk_render_pack_va_ranges_insert(ranges, overflow, lo, hi);
+   }
+}
+
+static bool
+hk_image_overlaps_va_ranges(const struct vk_image *vk_img,
+                            const struct hk_render_pack_va_range *r, unsigned n)
+{
+   const struct hk_image *img = container_of(vk_img, struct hk_image, vk);
+   if (hk_image_va_unknown_or_external(img))
+      return true;
+
+   for (unsigned p = 0; p < img->plane_count; ++p) {
+      const uint64_t alo = img->planes[p].addr;
+      const uint64_t ahi = alo + img->planes[p].layout.size_B;
+      unsigned l = 0, h = n;
+      while (l < h) {
+         const unsigned m = l + (h - l) / 2;
+         if (r[m].hi <= alo)
+            l = m + 1;
+         else
+            h = m;
+      }
+      if (l < n && r[l].lo < ahi)
+         return true;
+   }
+   return false;
+}
+
+bool
+hk_render_pack_pass_aliases_va_ranges(const struct hk_render_pack_pass *pass,
+                                      const struct util_dynarray *ranges,
+                                      bool overflow)
+{
+   if (!pass || overflow || !ranges)
+      return true;
+
+   const unsigned n =
+      util_dynarray_num_elements(ranges, struct hk_render_pack_va_range);
+   if (n == 0)
+      return false;
+
+   const struct hk_render_pack_va_range *r = ranges->data;
+   for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
+      if (pass->att[s].image &&
+          hk_image_overlaps_va_ranges(pass->att[s].image, r, n))
+         return true;
+      if (pass->att[s].resolve_image &&
+          hk_image_overlaps_va_ranges(pass->att[s].resolve_image, r, n))
          return true;
    }
    return false;
