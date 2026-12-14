@@ -4963,8 +4963,7 @@ hk_render_marks_g17p_storage_dirty(const struct hk_rendering_state *render)
          continue;
       const struct hk_image *img =
          container_of(att->iview->vk.image, struct hk_image, vk);
-      if (img->g17p_storage_decomp &&
-          p_atomic_read(&img->g17p_storage_view_created) != 0)
+      if (img->g17p_storage_decomp)
          return true;
    }
    return false;

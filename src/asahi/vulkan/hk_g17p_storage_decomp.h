@@ -38,6 +38,7 @@ struct hk_g17p_storage_dirty_entry {
    uint16_t layer_count;
    bool reset_only;
    bool covered_by_intra_cb;
+   bool skip_restore;
 };
 
 struct hk_g17p_storage_intra_cb_entry {
