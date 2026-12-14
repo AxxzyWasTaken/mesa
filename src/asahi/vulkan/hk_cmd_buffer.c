@@ -656,6 +656,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    } else {
       cmd->state.cs.cdm_barrier_pending = false;
       cmd->state.cs.cdm_barrier_full_needed = false;
+      cmd->state.cs.cdm_barrier_war_only = false;
       cmd->state.cs.cdm_stream_has_images = false;
    }
    if (cmd->used_gfx) {
@@ -819,6 +820,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
 
    hk_flush_deferred_clears(cmd);
    cmd->state.cs.cdm_barrier_full_needed = true;
+   cmd->state.cs.cdm_barrier_war_only = false;
    cmd->state.cs.cdm_stream_has_images = true;
    cmd->g17p_cs_cache.valid = false;
    cmd->g17p_cs_fast.valid = false;
@@ -1615,6 +1617,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_compute(cmd);
    cmd->state.cs.cdm_barrier_pending = false;
    cmd->state.cs.cdm_barrier_full_needed = false;
+   cmd->state.cs.cdm_barrier_war_only = false;
    cmd->state.cs.cdm_stream_has_images = false;
 
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
@@ -1735,12 +1738,40 @@ hk_g17p_defer_xfer_barrier_disabled(void)
    return v != 0;
 }
 
-static bool
+static int hk_cdm_war_exec_only_cache = -1;
+
+bool
+hk_cdm_war_exec_only_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_cdm_war_exec_only_cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_CDM_WAR_EXEC_ONLY", true) ? 1 : 0;
+      p_atomic_set(&hk_cdm_war_exec_only_cache, v);
+   }
+   return v != 0;
+}
+
+void
+hk_cdm_war_exec_only_set_for_test(int value)
+{
+   p_atomic_set(&hk_cdm_war_exec_only_cache, value);
+}
+
+bool
 hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
                                 const VkDependencyInfo *info)
 {
+   if (!info || info->pNext != NULL)
+      return true;
+   if ((info->memoryBarrierCount && !info->pMemoryBarriers) ||
+       (info->bufferMemoryBarrierCount && !info->pBufferMemoryBarriers) ||
+       (info->imageMemoryBarrierCount && !info->pImageMemoryBarriers))
+      return true;
+
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (b->pNext != NULL)
+         return true;
       if (vk_filter_src_access_flags2(
              vk_expand_src_stage_flags2(b->srcStageMask), b->srcAccessMask) ||
           vk_filter_dst_access_flags2(
@@ -1750,7 +1781,10 @@ hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
          return true;
       if (vk_filter_src_access_flags2(
              vk_expand_src_stage_flags2(b->srcStageMask), b->srcAccessMask) ||
@@ -1762,7 +1796,10 @@ hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       bool acquire = false;
-      if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
           brl_barrier_needs_metadata_init(cmd, b, &acquire))
          return true;
       if (vk_filter_src_access_flags2(
@@ -2257,6 +2294,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    }
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool no_cache_flush =
+      hk_cdm_war_exec_only_enabled() &&
+      !HK_PERF(dev, FULLCDMBARRIER) &&
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
       !hk_dependency_needs_cache_flush(cmd, pDependencyInfo);
    const bool gfx_open = cmd->current_cs.gfx ||
@@ -8455,6 +8494,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
 
    cmd->state.cs.cdm_barrier_full_needed = true;
+   cmd->state.cs.cdm_barrier_war_only = false;
    cmd->state.cs.cdm_stream_has_images = true;
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
                                agx_usc_addr(&dev->dev, t.gpu), grid,
