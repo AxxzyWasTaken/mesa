@@ -2647,6 +2647,10 @@ struct hk_cs {
     * timestamp reset elision for this control stream. */
    bool ts_qreset_overflow;
 
+   /* Set if hk_sync_host_flush() absorbed a GPU->HOST visibility flush into
+    * this control stream, disqualifying host-side stream stripping/elision. */
+   bool has_host_flush;
+
    /* Query words in kernel-bound timestamp buffers this stream reads or
     * writes (struct hk_query_access_range, stored in query_access_ranges at
     * the tail): copies, resets, availability stores, acceleration-structure
@@ -3095,7 +3099,7 @@ static inline bool
 hk_cs_has_only_host_qcopies(const struct hk_cs *cs)
 {
    if (!cs || cs->type != HK_CS_CDM || !cs->query_access ||
-       cs->query_reset_pending || cs->stats.calls != 0 ||
+       cs->query_reset_pending || cs->has_host_flush || cs->stats.calls != 0 ||
        cs->stats.cmds == 0 ||
        cs->stats.query_copy_dispatches != cs->stats.cmds ||
        cs->timestamp.start.handle || cs->timestamp.end.handle ||
@@ -3649,6 +3653,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          util_dynarray_clear(&a->host_qcopies);
    }
    a->ts_qreset_overflow |= b->ts_qreset_overflow;
+   a->has_host_flush |= b->has_host_flush;
    if (b->ts_qresets.size) {
       if (!a->ts_qresets.data)
          a->ts_qresets = UTIL_DYNARRAY_INIT;

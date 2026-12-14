@@ -2821,6 +2821,7 @@ hk_cs_is_pure_ts_qreset_common(const struct hk_cs *cs, unsigned expected_count)
    if (!cs || cs->type != HK_CS_CDM || cs->sync.kind != HK_SYNC_QRESET ||
        !cs->query_access || cs->query_access_untracked ||
        cs->query_reset_pending || cs->ts_qreset_overflow ||
+       cs->has_host_flush ||
        cs->stats.calls != 0 || cs->stats.cmds == 0 ||
        cs->stats.query_reset_dispatches != cs->stats.cmds ||
        cs->stats.query_reset_dispatches != expected_count ||

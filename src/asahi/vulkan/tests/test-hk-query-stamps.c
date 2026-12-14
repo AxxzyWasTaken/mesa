@@ -3965,6 +3965,191 @@ check_host_qreset_stream_and_index(void)
       free(big_slots);
    }
 
+   /* 9. Single-CB GPU->HOST visibility flush after disjoint ts_qreset:
+    *    dispatch (cs0) -> write_ts(Q0) -> reset(Q1) (cs1, open) ->
+    *    barrier(COMPUTE_WRITE -> HOST_READ).
+    *    hk_sync_host_flush() MUST NOT absorb the flush into elision-eligible
+    *    cs1; it must defer to cmd->sync.host_flush_kinds so stripping cs1
+    *    never drops the GPU->HOST flush. Also verify belt-and-suspenders
+    *    cs->has_host_flush rejection in hk_cs_is_pure_ts_qreset(). */
+   {
+      struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
+      T("alloc single-CB host_flush cb", cb != NULL);
+      cb->vk.base.device = &env.dev.vk;
+      list_inithead(&cb->control_streams);
+
+      struct hk_cs cs0, cs1;
+      init_cdm_cs(&cs0);
+      cs0.cmd = cb;
+      cs0.sync.kind = HK_SYNC_COMPUTE;
+      cs0.sync.seq = ++cb->sync.next_seq;
+      cs0.stats.cmds = 1;
+      cs0.timestamp.end.handle = ts_pool.handle;
+      cs0.timestamp.end.offset_B = 0; /* Q0 */
+      cb->sync.last[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] = &cs0;
+      cb->sync.last_any[HK_SYNC_CDM] = &cs0;
+      list_addtail(&cs0.node, &cb->control_streams);
+
+      init_stream_ts_qreset_cs(&cs1, cb, &ts_pool, 1, 1); /* disjoint Q1 */
+      cs1.sync.seq = ++cb->sync.next_seq;
+      cb->sync.last[util_logbase2(HK_SYNC_QRESET)][HK_SYNC_CDM] = &cs1;
+      cb->sync.last_any[HK_SYNC_CDM] = &cs1;
+      list_addtail(&cs1.node, &cb->control_streams);
+      cb->current_cs.cs = &cs1;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+
+      struct hk_cs *absorbed = hk_sync_host_flush(cb, &dep);
+      T("single-CB host flush not absorbed into ts_qreset stream",
+        absorbed == NULL);
+      T("single-CB host flush deferred in host_flush_kinds",
+        (cb->sync.host_flush_kinds & HK_SYNC_COMPUTE) != 0);
+      T("cs1 remains unflagged for has_host_flush", !cs1.has_host_flush);
+
+      /* Disjoint Q1 reset stream is still strippable while host_flush_kinds
+       * guarantees the GPU->HOST flush executes at submit end. */
+      bool mask[2] = {false, false};
+      unsigned reset_cnt = 0;
+      T("disjoint cs1 strippable with deferred host flush preserved",
+        hk_host_qreset_select_streams(&cb, 1, mask, 2, &reset_cnt, NULL) == 1 &&
+           !mask[0] && mask[1] && reset_cnt == 1);
+
+      /* Belt-and-suspenders: if a stream carries has_host_flush, never treat
+       * it as a pure ts_qreset stream or strip it. */
+      cs1.has_host_flush = true;
+      T("has_host_flush disqualifies hk_cs_is_pure_ts_qreset",
+        !hk_cs_is_pure_ts_qreset(&cs1));
+      T("has_host_flush blocks hk_host_qreset_select_streams",
+        hk_host_qreset_select_streams(&cb, 1, mask, 2, &reset_cnt, NULL) == 0 &&
+           !mask[1]);
+
+      util_dynarray_fini(&cs1.ts_qresets);
+      util_dynarray_fini(&cs1.query_access_ranges);
+      free(cb);
+   }
+
+   /* 10. Cross-CB GPU->HOST visibility flush after pure ts_qreset:
+    *     CB1 = [reset(Q0), barrier(COMPUTE_WRITE -> HOST_READ)].
+    *     hk_sync_host_flush() must defer into CB1->sync.host_flush_kinds so
+    *     hk_cmd_is_pure_ts_qreset(CB1) returns false and the whole-CB
+    *     empty-submit fast path never elides the host flush. */
+   {
+      struct hk_cmd_buffer *cb1 = calloc(1, sizeof(*cb1));
+      T("alloc cross-CB host_flush cb1", cb1 != NULL);
+      cb1->vk.base.device = &env.dev.vk;
+      list_inithead(&cb1->control_streams);
+
+      struct hk_cs cs_r;
+      init_stream_ts_qreset_cs(&cs_r, cb1, &ts_pool, 0, 1);
+      cs_r.sync.seq = ++cb1->sync.next_seq;
+      cb1->sync.last[util_logbase2(HK_SYNC_QRESET)][HK_SYNC_CDM] = &cs_r;
+      cb1->sync.last_any[HK_SYNC_CDM] = &cs_r;
+      list_addtail(&cs_r.node, &cb1->control_streams);
+      cb1->current_cs.cs = &cs_r;
+
+      T("cross-CB pure reset before host barrier",
+        hk_cmd_is_pure_ts_qreset(cb1));
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+
+      struct hk_cs *absorbed = hk_sync_host_flush(cb1, &dep);
+      T("cross-CB host flush not absorbed into sole ts_qreset stream",
+        absorbed == NULL);
+      T("cross-CB host flush recorded in host_flush_kinds",
+        (cb1->sync.host_flush_kinds & HK_SYNC_COMPUTE) != 0);
+      T("cross-CB with deferred host flush is NOT pure ts_qreset",
+        !hk_cmd_is_pure_ts_qreset(cb1));
+
+      /* Belt-and-suspenders: even if host_flush_kinds were 0, has_host_flush
+       * on the sole stream blocks hk_cmd_is_pure_ts_qreset(). */
+      cb1->sync.host_flush_kinds = 0;
+      cs_r.has_host_flush = true;
+      T("cross-CB sole stream with has_host_flush is NOT pure ts_qreset",
+        !hk_cmd_is_pure_ts_qreset(cb1));
+
+      util_dynarray_fini(&cs_r.ts_qresets);
+      util_dynarray_fini(&cs_r.query_access_ranges);
+      free(cb1);
+   }
+
+   /* 11. Host flush must also refuse absorption into an open host_qcopy
+    *     stream, and has_host_flush must disqualify hk_cs_is_pure_host_qcopy(). */
+   {
+      struct hk_cmd_buffer *cb = calloc(1, sizeof(*cb));
+      T("alloc host_qcopy host_flush cb", cb != NULL);
+      cb->vk.base.device = &env.dev.vk;
+      list_inithead(&cb->control_streams);
+
+      struct hk_cs cs_hq;
+      init_cdm_cs(&cs_hq);
+      cs_hq.cmd = cb;
+      cs_hq.sync.kind = HK_SYNC_XFER;
+      cs_hq.sync.seq = ++cb->sync.next_seq;
+      cs_hq.query_access = true;
+      cs_hq.stats.cmds = 1;
+      cs_hq.stats.query_copy_dispatches = 1;
+      cs_hq.query_copy_alias_gen_valid = true;
+      cs_hq.query_copy_alias_gen = 7;
+      cs_hq.host_qcopies = UTIL_DYNARRAY_INIT;
+      struct hk_host_qcopy_op op = {
+         .pool_handle = ts_pool.handle,
+         .pool_offset = 0,
+         .pool_stride = 8,
+         .query_count = 1,
+      };
+      util_dynarray_append(&cs_hq.host_qcopies, op);
+      list_addtail(&cs_hq.node, &cb->control_streams);
+      cb->current_cs.cs = &cs_hq;
+
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+
+      struct hk_cs *absorbed = hk_sync_host_flush(cb, &dep);
+      T("host flush not absorbed into host_qcopy stream", absorbed == NULL);
+      T("host flush deferred when open stream has host_qcopies",
+        (cb->sync.host_flush_kinds & HK_SYNC_COMPUTE) != 0);
+      T("pure host_qcopy before has_host_flush",
+        hk_cs_is_pure_host_qcopy(&cs_hq, 7));
+      cs_hq.has_host_flush = true;
+      T("has_host_flush disqualifies hk_cs_is_pure_host_qcopy",
+        !hk_cs_is_pure_host_qcopy(&cs_hq, 7));
+
+      util_dynarray_fini(&cs_hq.host_qcopies);
+      free(cb);
+   }
+
    hk_gpu_waits_finish(&env.dev);
    hk_query_stamps_finish(&env.dev);
    query_test_env_fini(&env);

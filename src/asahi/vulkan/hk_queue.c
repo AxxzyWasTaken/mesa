@@ -5612,6 +5612,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                      qreset_ops = qreset_ops_heap;
                      ok = qreset_ops != NULL;
                   }
+                  if (!ok && unlikely(dev->host_qreset_stats))
+                     p_atomic_inc(&dev->host_qreset_counters.fb_unavailable);
                   if (ok) {
                      unsigned out = 0;
                      unsigned sidx = 0;
@@ -5898,6 +5900,7 @@ check_ts_aliases:
             if (fb_reasons)
                memset(fb_reasons, 0, stream_count);
             if (stripped_qreset) {
+               memset(strip_mask, 0, stream_count * sizeof(*strip_mask));
                memcpy(combined_strip_mask, qreset_mask,
                       stream_count * sizeof(*combined_strip_mask));
             }
@@ -6106,6 +6109,7 @@ check_ts_aliases:
          goto check_ts_aliases;
       }
       if (stripped_qreset) {
+         memset(strip_mask, 0, stream_count * sizeof(*strip_mask));
          memcpy(combined_strip_mask, qreset_mask,
                 stream_count * sizeof(*combined_strip_mask));
       }
@@ -6199,6 +6203,7 @@ check_ts_aliases:
             goto check_ts_aliases;
          }
          if (stripped_qreset) {
+            memset(strip_mask, 0, stream_count * sizeof(*strip_mask));
             memcpy(combined_strip_mask, qreset_mask,
                    stream_count * sizeof(*combined_strip_mask));
          }
@@ -6744,7 +6749,7 @@ check_ts_aliases:
    unsigned sib_target = 0;
    const bool sib_remap = queue->sib.count > 1 && queue->sib.used;
    bool sib_earlier = false;
-   if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_qcopy &&
+   if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_total &&
        !absorbed_cdm && !unlikely(anatomy) && !extra_bo_count &&
        !wait_floor[HK_SYNC_VDM] && !wait_floor[HK_SYNC_CDM] &&
        !hk_sibling_packed_atomic_busy(dev, queue, done_cache) &&
@@ -14138,6 +14143,7 @@ hk_pack_cache_store(struct hk_device *dev, struct hk_queue *queue,
                             &runs->packets[p].cs);
       util_dynarray_init(&packets[p].cs.compute_resources, NULL);
       util_dynarray_init(&packets[p].cs.query_access_ranges, NULL);
+      util_dynarray_init(&packets[p].cs.ts_qresets, NULL);
       util_dynarray_init(&packets[p].cs.qcopy_dst_writes, NULL);
       util_dynarray_init(&packets[p].cs.timestamp_end_aliases, NULL);
       if (!hk_pack_clone_dynarray(&packets[p].cs.compute_resources,
