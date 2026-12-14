@@ -13,6 +13,8 @@
 #include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/set.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device_memory.h"
 #include "hk_image.h"
@@ -22,6 +24,25 @@ static_assert(HK_RENDER_PACK_COLORS == HK_MAX_RTS,
 static_assert(AGX_VDM_STREAM_TERMINATE_CORE_LENGTH <=
                  AGX_VDM_STREAM_LINK_CORE_LENGTH,
               "a stream link covers the terminate record it replaces");
+
+static int hk_pass_merge_unified_ext_cache = -1;
+
+bool
+hk_pass_merge_unified_ext_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_pass_merge_unified_ext_cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_PASS_MERGE_UNIFIED_EXT", true) ? 1 : 0;
+      p_atomic_set(&hk_pass_merge_unified_ext_cache, v);
+   }
+   return v != 0;
+}
+
+void
+hk_pass_merge_unified_ext_set_for_test(int value)
+{
+   p_atomic_set(&hk_pass_merge_unified_ext_cache, value);
+}
 
 const char *
 hk_render_pack_continues(const struct hk_render_pack_pass *a,
@@ -1175,6 +1196,33 @@ hk_render_pack_cut_has_kind(const struct hk_cs *cut)
    return !cut || cut->sync.kind != 0;
 }
 
+static bool
+hk_render_pack_deferred_clear_blocks_edge(const struct hk_cmd_buffer *cmd,
+                                          const struct hk_cs *cs,
+                                          bool is_tail_edge)
+{
+   if (!cmd->state.deferred_clear_count)
+      return false;
+   if (!hk_pass_merge_unified_ext_enabled())
+      return true;
+   /* Any deferred clear still pending on a tail edge has not been emitted
+    * before the tail render stream and would run after (or modify) it. */
+   if (is_tail_edge || !cmd->render_pack.head)
+      return true;
+   /* On a multi-stream head edge, pending deferred clears belong strictly to
+    * the suffix after `cs` (BeginRendering already flushed any earlier clears
+    * before `cs` began). Allow the head edge when no pending clear owns `cs`
+    * or targets/aliases any attachment of `head_pass`. */
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      const struct hk_deferred_clear *dc = &cmd->state.deferred_clear[i];
+      if (dc->vdm_cs == cs || !dc->image ||
+          hk_render_pack_pass_aliases_image(&cmd->render_pack.head_pass,
+                                            &dc->image->vk))
+         return true;
+   }
+   return false;
+}
+
 static const char *
 hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
                                     bool is_tail_edge,
@@ -1222,8 +1270,6 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
       return "start stamp";
    if (cmd->sync.has_gpu_query_reset)
       return "query reset";
-   if (cmd->state.deferred_clear_count)
-      return "deferred clear";
 
    const struct hk_cs *pre = NULL, *cs = NULL, *post = NULL;
    bool multi = false;
@@ -1239,6 +1285,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
          return "geometry heap";
       if (cs->sync.heap_slot && !post)
          return "missing heap reset";
+      if (hk_render_pack_deferred_clear_blocks_edge(cmd, cs, true))
+         return "deferred clear";
       if (post) {
          const char *why = hk_render_pack_aux_cdm_refusal(post, true, false);
          if (why)
@@ -1305,6 +1353,8 @@ hk_render_pack_edge_refusal_streams(const struct hk_cmd_buffer *cmd,
               next_cs->sync.dep_ta[HK_SYNC_CDM].cut != pre))
             return "post in-buffer dependency";
       }
+      if (hk_render_pack_deferred_clear_blocks_edge(cmd, cs, false))
+         return "deferred clear";
       if (pre) {
          const char *why = hk_render_pack_aux_cdm_refusal(pre, false, false);
          if (why)
@@ -2397,6 +2447,36 @@ hk_render_pack_note_undef_alias_image(struct util_dynarray *ranges,
    }
 }
 
+void
+hk_render_pack_note_undef_alias_image_ptr(struct util_dynarray *images,
+                                          bool *overflow,
+                                          const struct vk_image *image)
+{
+   if (!images || !overflow || *overflow)
+      return;
+   if (!image) {
+      *overflow = true;
+      return;
+   }
+
+   const unsigned n =
+      util_dynarray_num_elements(images, const struct vk_image *);
+   const struct vk_image *const *arr = images->data;
+   if (n > 0 && arr[n - 1] == image)
+      return;
+   for (unsigned i = 0; i < n; ++i) {
+      if (arr[i] == image)
+         return;
+   }
+   const struct vk_image **slot =
+      util_dynarray_grow(images, const struct vk_image *, 1);
+   if (!slot) {
+      *overflow = true;
+      return;
+   }
+   *slot = image;
+}
+
 static bool
 hk_image_overlaps_va_ranges(const struct vk_image *vk_img,
                             const struct hk_render_pack_va_range *r, unsigned n)
@@ -2423,9 +2503,10 @@ hk_image_overlaps_va_ranges(const struct vk_image *vk_img,
 }
 
 bool
-hk_render_pack_pass_aliases_va_ranges(const struct hk_render_pack_pass *pass,
-                                      const struct util_dynarray *ranges,
-                                      bool overflow)
+hk_render_pack_pass_aliases_va_ranges_ex(
+   const struct hk_render_pack_pass *pass, const struct util_dynarray *ranges,
+   const struct util_dynarray *undef_images, bool overflow,
+   bool images_overflow)
 {
    if (!pass || overflow || !ranges)
       return true;
@@ -2435,16 +2516,70 @@ hk_render_pack_pass_aliases_va_ranges(const struct hk_render_pack_pass *pass,
    if (n == 0)
       return false;
 
+   /* Resuming dynamic rendering ignores loadOp and continues the suspended
+    * pass's tile contents, so every attachment must stay strictly disjoint
+    * from UNDEFINED ALIAS_BIT transitions. */
+   const bool allow_self_undef =
+      hk_pass_merge_unified_ext_enabled() &&
+      !(pass->flags & VK_RENDERING_RESUMING_BIT) && undef_images &&
+      !images_overflow;
+   const unsigned n_imgs =
+      allow_self_undef
+         ? util_dynarray_num_elements(undef_images, const struct vk_image *)
+         : 0;
+   const struct vk_image *const *imgs = allow_self_undef ? undef_images->data
+                                                         : NULL;
    const struct hk_render_pack_va_range *r = ranges->data;
+
    for (unsigned s = 0; s < HK_RENDER_PACK_SLOTS; ++s) {
-      if (pass->att[s].image &&
-          hk_image_overlaps_va_ranges(pass->att[s].image, r, n))
-         return true;
       if (pass->att[s].resolve_image &&
           hk_image_overlaps_va_ranges(pass->att[s].resolve_image, r, n))
          return true;
+      const struct vk_image *att_vk = pass->att[s].image;
+      if (!att_vk || !hk_image_overlaps_va_ranges(att_vk, r, n))
+         continue;
+
+      /* Only a whole-attachment CLEAR or DONT_CARE slot (strictly excluding
+       * LOAD_OP_LOAD and LOAD_OP_NONE) may tolerate an UNDEFINED transition,
+       * and ONLY when every overlapping transitioned ALIAS_BIT image is that
+       * exact attachment image itself (zero overlapping foreign aliases). */
+      const bool slot_overwrites =
+         allow_self_undef && pass->att[s].whole_attachment &&
+         (pass->att[s].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+          pass->att[s].load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+      if (!slot_overwrites)
+         return true;
+
+      const struct hk_image *att_img = container_of(att_vk, struct hk_image, vk);
+      if (hk_image_va_unknown_or_external(att_img))
+         return true;
+
+      bool found_self = false;
+      for (unsigned i = 0; i < n_imgs; ++i) {
+         const struct vk_image *t = imgs[i];
+         if (!t)
+            return true;
+         if (t == att_vk) {
+            found_self = true;
+            continue;
+         }
+         if (hk_images_va_overlap_exact(att_img,
+                                        container_of(t, struct hk_image, vk)))
+            return true;
+      }
+      if (!found_self)
+         return true;
    }
    return false;
+}
+
+bool
+hk_render_pack_pass_aliases_va_ranges(const struct hk_render_pack_pass *pass,
+                                      const struct util_dynarray *ranges,
+                                      bool overflow)
+{
+   return hk_render_pack_pass_aliases_va_ranges_ex(pass, ranges, NULL, overflow,
+                                                   true);
 }
 
 bool
