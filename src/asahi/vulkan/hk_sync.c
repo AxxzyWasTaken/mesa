@@ -7060,6 +7060,7 @@ hk_sync_build_lead_ts_detached_cb(
          after_target = true;
       } else if (after_target && carrier &&
                  (dst->g17p_timestamp_query || dst->query_access ||
+                  dst->timestamp.end.handle || dst->timestamp.start.handle ||
                   (dst->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_STAMP) ||
                   (dst->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)))) {
          dst->sync.dep[HK_SYNC_CDM].cut =
@@ -7208,6 +7209,13 @@ hk_sync_absorb_bare_stamp_carriers_ex(
                                   prior_base[HK_SYNC_VDM],
                                   map[dep_off].vdm);
             }
+            if (cs->type == HK_CS_CDM && map[old_cdm].vdm &&
+                (cs->timestamp.end.handle || cs->timestamp.start.handle)) {
+               sync_raise_vdm_dep(&sync->barrier[HK_SYNC_VDM],
+                                  &sync->prior[HK_SYNC_VDM],
+                                  prior_base[HK_SYNC_VDM],
+                                  map[old_cdm].vdm);
+            }
             sync_remap_cdm_ref_strip(&sync->barrier[HK_SYNC_CDM],
                                      &sync->prior[HK_SYNC_CDM],
                                      prior_base[HK_SYNC_CDM], map, old_cdm);
@@ -7287,7 +7295,7 @@ hk_sync_absorb_bare_stamp_carriers_ex(
 
          if (prev_kind == ABSORB_PREV_VDM &&
              hk_cs_is_bare_cdm_stamp_carrier(cs) &&
-             cs_vdm_abs <= prev_vdm_abs &&
+             cs_vdm_abs > 0 && cs_vdm_abs <= prev_vdm_abs &&
              cs_cdm_abs <= prev_cdm_abs &&
              !sync_same_ts_req(prev_start, cs->timestamp.end) &&
              !sync_same_ts_req(prev_vtx_end, cs->timestamp.end)) {
