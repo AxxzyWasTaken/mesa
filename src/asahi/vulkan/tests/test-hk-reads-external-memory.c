@@ -572,17 +572,35 @@ check_chip(enum agx_chip chip)
    struct fixture f;
    fixture_init(&f, chip);
 
-   /* 1. Pure fullscreen VS (no descriptors) -> reads_external_memory == false. */
+   /* 1. Pure fullscreen VS (no descriptors) -> reads_external_memory == false
+    *    and reads_ubo == false. */
    {
       struct hk_api_shader *vs =
          compile_vs_via_ops(&f, build_fullscreen_vs(), NULL);
       CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_ubo);
+      hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+   }
+
+   /* 1b. Push-constant-only VS -> reads_external_memory == false and
+    *     reads_ubo == false (push constants do not need UNIFORM_READ). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "push const vs");
+      b.shader->info.internal = false;
+      nir_def *pc = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0),
+                                           .base = 0, .range = 16);
+      emit_pos_out(&b, pc);
+      struct hk_api_shader *vs = compile_vs_via_ops(&f, b.shader, NULL);
+      CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_ubo);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
    }
 
    /* 2. VBO + UBO + push-constant VS -> reads_external_memory == false,
-    *    both standalone and after serialize/deserialize round-trip, and when
-    *    compiled in a 2-stage graphics pipeline with a fragment shader. */
+    *    reads_ubo == true, both standalone and after serialize/deserialize
+    *    round-trip, and when compiled in a 2-stage graphics pipeline with a
+    *    fragment shader. */
    {
       const VkDescriptorType ubo_types[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
       struct hk_descriptor_set_layout *ubo_layout =
@@ -590,9 +608,11 @@ check_chip(enum agx_chip chip)
       struct hk_api_shader *vs =
          compile_vs_via_ops(&f, build_vbo_ubo_push_vs(), ubo_layout);
       CHECK(!vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(vs->variants[HK_VS_VARIANT_HW].info.reads_ubo);
 
       struct hk_api_shader *copy = round_trip(&f, vs);
       CHECK(!copy->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(copy->variants[HK_VS_VARIANT_HW].info.reads_ubo);
       hk_api_shader_destroy(&f.dev->vk, &copy->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
 
@@ -634,6 +654,7 @@ check_chip(enum agx_chip chip)
       struct hk_api_shader *pipe_fs =
          container_of(vk_shaders[1], struct hk_api_shader, vk);
       CHECK(!pipe_vs->variants[HK_VS_VARIANT_HW].info.reads_external_memory);
+      CHECK(pipe_vs->variants[HK_VS_VARIANT_HW].info.reads_ubo);
       CHECK(hk_only_variant(pipe_fs)->info.reads_external_memory);
       hk_api_shader_destroy(&f.dev->vk, &pipe_vs->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &pipe_fs->vk, &f.dev->vk.alloc);

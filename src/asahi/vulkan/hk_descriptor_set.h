@@ -143,6 +143,12 @@ struct hk_storage_backing {
    uint32_t handle;
 };
 
+/* Packed atomic state for vertex-visible ALIAS_BIT image generation tracking:
+ * 0 = no ALIAS_BIT image recorded; UINT64_MAX = mixed/unsafe; otherwise
+ * (alias_gen + 1) for alias_gen in [0, UINT64_MAX - 2]. */
+#define HK_VS_IMG_ALIAS_NONE   0ULL
+#define HK_VS_IMG_ALIAS_UNSAFE UINT64_MAX
+
 struct hk_descriptor_set {
    struct vk_object_base base;
 
@@ -162,9 +168,12 @@ struct hk_descriptor_set {
 
    /* Exact-image bloom filter for vertex-visible image descriptors written
     * into this set (monotonic OR of hk_sync_image_bloom(plane->addr)).
+    * vs_img_alias_state atomically packs (used, image_va_alias_gen) using
+    * HK_VS_IMG_ALIAS_NONE / (gen + 1) / HK_VS_IMG_ALIAS_UNSAFE.
     * vs_img_unsafe is set if any such descriptor is a texel buffer or an
     * image that may alias, is linear/external/sparse, or uses swapchain memory. */
    uint64_t vs_img_bloom;
+   uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
@@ -203,6 +212,7 @@ struct hk_push_descriptor_set {
    /* True whenever push_set->data or layout size changed since last upload. */
    bool data_dirty;
    uint64_t vs_img_bloom;
+   uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };

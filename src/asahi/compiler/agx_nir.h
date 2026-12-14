@@ -89,6 +89,7 @@ bool agx_nir_opt_sink_branch_alu(struct nir_shader *shader);
 bool agx_nir_opt_sink_conditional_loads(struct nir_shader *shader);
 bool agx_nir_dce_unused_scs_loads(struct nir_shader *shader);
 bool agx_nir_opt_merge_nested_early_exits(struct nir_shader *shader);
+bool agx_nir_opt_tail_merge_if(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains(struct nir_shader *shader);
 bool agx_nir_opt_pack_byte_lut_select(struct nir_shader *shader);
@@ -185,6 +186,7 @@ bool agx_nir_opt_coarse_ubo_bounds_ex(struct nir_shader *s,
                                       bool allow_preamble_flag,
                                       uint16_t max_preamble_uniforms,
                                       unsigned *main_instrs_out);
+bool agx_nir_opt_ubo_granule_zero_page(struct nir_shader *s);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_subsume_dom_ubo_bounds(struct nir_shader *s, bool soft_fault);

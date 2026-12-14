@@ -51,6 +51,7 @@
 
 #include "vulkan/vulkan_core.h"
 
+struct hk_buffer;
 struct hk_cmd_buffer;
 struct vk_image;
 struct list_head;
@@ -145,9 +146,23 @@ enum hk_sync_kind {
     * memory (hk_sync_vertex_mem()). VBO/IBO/UBO/indirect/execution-only
     * barriers keep unconditional HK_SYNC_GFX. */
    HK_SYNC_GFX_VTX_MEM = 1 << 9,
+
+   /* Destination scopes only, never a stream's kind: pre-rasterization vertex
+    * attribute or index buffer reads (VERTEX_ATTRIBUTE_READ / INDEX_READ on
+    * VERTEX_INPUT / VERTEX_ATTRIBUTE_INPUT / INDEX_INPUT / ALL_GRAPHICS).
+    * A render's vertex half joins this class only once it records an indexed
+    * draw, a vertex shader with attribs_read != 0, or a complex/software
+    * pre-raster stage (hk_sync_vertex_vb()). */
+   HK_SYNC_GFX_VTX_VB = 1 << 10,
+
+   /* Destination scopes only, never a stream's kind: pre-rasterization uniform
+    * buffer reads (UNIFORM_READ). A render's vertex half joins this class only
+    * once it draws with a pre-rasterization shader that may read a UBO
+    * (hk_sync_vertex_ubo()). */
+   HK_SYNC_GFX_VTX_UBO = 1 << 11,
 };
 
-#define HK_SYNC_NUM_KINDS 10
+#define HK_SYNC_NUM_KINDS 12
 
 static inline uint16_t
 hk_sync_with_xfer_mem(uint16_t kind, bool is_vdm)
@@ -188,7 +203,9 @@ hk_sync_full_kinds(uint16_t kinds)
    if (kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET))
       kinds |= HK_SYNC_ALL;
    return kinds & HK_SYNC_GFX
-             ? kinds | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG | HK_SYNC_GFX_VTX_MEM
+             ? kinds | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG |
+                  HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
+                  HK_SYNC_GFX_VTX_UBO
              : kinds;
 }
 
@@ -463,13 +480,19 @@ struct hk_sync_stream {
     * barriers that may protect a write-after-read hazard. */
    bool vtx_exec;
    /* For a render: it draws with a pre-rasterization stage that may read or
-    * write external memory (SSBO/BDA/texel-buffer/image/XFB/SW stage), so its
-    * vertex half joins HK_SYNC_GFX_VTX_MEM as of vtx_mem_epoch. */
+    * write external memory (SSBO/BDA/texel-buffer/image/XFB/SW stage), vertex
+    * or index buffers (attribs_read != 0 or indexed draw), or UBOs
+    * (reads_ubo), so its vertex half joins the corresponding HK_SYNC_GFX_VTX_*
+    * classes as of their recorded epochs. */
    bool vtx_mem;
+   bool vtx_vb;
+   bool vtx_ubo;
    uint16_t dep_ta_img_prior;
    uint16_t dep_ta_cdm_img_prior;
    uint32_t vtx_images_epoch;
    uint32_t vtx_mem_epoch;
+   uint32_t vtx_vb_epoch;
+   uint32_t vtx_ubo_epoch;
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
    uint64_t xfer_img_bloom;
@@ -537,6 +560,14 @@ struct hk_sync_stream {
  * Keeps 0-draw clears and small/fullscreen passes on vtx_end without adding a
  * VDM->CDM->VDM hop. */
 #define HK_SYNC_LEAD_TS_DETACH_DRAWS 32u
+
+static inline uint16_t
+hk_sync_stream_vtx_gates(const struct hk_sync_stream *stream)
+{
+   return (stream->vtx_mem ? HK_SYNC_GFX_VTX_MEM : 0) |
+          (stream->vtx_vb ? HK_SYNC_GFX_VTX_VB : 0) |
+          (stream->vtx_ubo ? HK_SYNC_GFX_VTX_UBO : 0);
+}
 
 static inline uint16_t
 hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
@@ -763,6 +794,14 @@ struct hk_sync_state {
     * HK_SYNC_GFX_MEM. */
    bool has_alias_image_render;
    uint32_t buffer_alias_mem_gen;
+
+   /* Snapshot of hk_device::image_va_alias_gen taken before the first
+    * non-overlapping ALIAS_BIT image got an exact att_bloom / vtx_img_bloom
+    * in this command buffer. If image_va_alias_gen advances before submit,
+    * submit-time resolution degrades all bloom narrowing in this CB to
+    * UINT64_MAX. */
+   bool used_alias_att_bloom;
+   uint64_t alias_att_bloom_gen;
 
    /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
     * overwritten via a full struct assignment before its count advances, and
@@ -1054,9 +1093,26 @@ void hk_ta_gfx_mem_gate_set_for_test(int value);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
                               struct hk_device_memory *mem,
                               VkBufferUsageFlags2 usage);
+void hk_sync_note_buffer_va_bind(struct hk_device *dev,
+                                 struct hk_buffer *buffer,
+                                 struct hk_device_memory *mem,
+                                 uint64_t offset);
+void hk_sync_note_buffer_destroy(struct hk_device *dev,
+                                 struct hk_buffer *buffer);
+void hk_sync_note_memory_va_alias_all(struct hk_device *dev,
+                                      struct hk_device_memory *mem);
+void hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
+                             struct hk_device_memory *mem);
+void hk_sync_note_image_destroy(struct hk_device *dev, struct hk_image *image);
+void hk_sync_note_memory_free(struct hk_device *dev,
+                              struct hk_device_memory *mem);
 bool hk_image_attachment_reaches_memory(const struct hk_image *image,
                                         bool *alias_image_out);
 uint64_t hk_image_att_bloom(const struct vk_image *image);
+uint64_t hk_image_att_bloom_cmd(struct hk_cmd_buffer *cmd,
+                                const struct vk_image *image);
+void hk_sync_note_alias_att_bloom(struct hk_cmd_buffer *cmd,
+                                  uint64_t alias_gen);
 void hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
                                    const VkDependencyInfo *info,
                                    bool image_class);
@@ -1084,8 +1140,11 @@ void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 bool hk_ta_img_sync_tight_enabled(void);
 void hk_sync_set_ta_img_sync_tight_for_test(int val);
 /* The render stream draws with a pre-rasterization stage that may read or
- * write external memory: its vertex half joins HK_SYNC_GFX_VTX_MEM. */
+ * write external memory, read vertex/index buffers, or read UBOs: its vertex
+ * half joins the corresponding HK_SYNC_GFX_VTX_* class. */
 void hk_sync_vertex_mem(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_vertex_vb(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_vertex_ubo(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);

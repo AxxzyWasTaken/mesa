@@ -1784,7 +1784,10 @@ static inline void
 hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
                          bool is_image)
 {
-   if (!dev->host_qcopy_enabled || !mem)
+   if (!mem)
+      return;
+   hk_sync_note_memory_va_alias_all(dev, mem);
+   if (!dev->host_qcopy_enabled)
       return;
    const bool had_qcopy = p_atomic_read(&mem->has_qcopy_dst_binding);
    if (is_image) {
@@ -13524,6 +13527,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                 sizeof(tmp_post_tail_req));
          const char *why = NULL;
          if (skipped_ts_cbs) {
+            hk_render_pack_run_note_tail(&tmp_state, cmds[prev]);
             for (unsigned t = next; t < b && !why; ++t) {
                if (!hk_render_pack_ts_cb_compatible(
                       cmds[t], &cmds[b]->render_pack.head_pass, &tmp_state)) {
@@ -13983,6 +13987,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.vtx_images = pre->sync.vtx_images;
             dst->sync.vtx_exec = pre->sync.vtx_exec;
             dst->sync.vtx_mem = pre->sync.vtx_mem;
+            dst->sync.vtx_vb = pre->sync.vtx_vb;
+            dst->sync.vtx_ubo = pre->sync.vtx_ubo;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
             dst->sync.robust_index_pre_gfx = pre->sync.robust_index_pre_gfx;
             dst->sync.pre_gfx_no_img_sync = pre->sync.pre_gfx_no_img_sync;

@@ -8801,13 +8801,18 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 
    /* Graphics-stage PBE imageStore writes to compressed storage images stay in
     * the PBE/compression coherency domain and race with out-of-band raw device
-    * loads. Compressed MSAA images also achieve high hardware compression
-    * ratios where copying the full uncompressed backing store transfers far
-    * more DRAM traffic than the compressed meta path. */
+    * loads. On M5 (G17S), raw CDM device-memory writes to compressed
+    * destinations also bypass the on-chip texture/AIL compression-metadata
+    * cache populated by prior render-pass sampling, causing subsequent texture
+    * reads to decode stale metadata against fresh pixels (0xffffffff / -NaN).
+    * Compressed MSAA images also achieve high hardware compression ratios
+    * where copying the full uncompressed backing store transfers far more DRAM
+    * traffic than the compressed meta path. */
    const VkImageUsageFlags all_usage =
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
+      agx_chip_g17_m5(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
@@ -10018,10 +10023,10 @@ hk_xfer_begin_image_with_src(struct hk_cmd_buffer *cmd, VkImage _dst,
    VK_FROM_HANDLE(hk_image, dst, _dst);
    uint64_t lo, hi;
    hk_image_va_range(dst, &lo, &hi);
-   uint64_t bloom = hk_image_att_bloom(&dst->vk);
+   uint64_t bloom = hk_image_att_bloom_cmd(cmd, &dst->vk);
    if (_src != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_image, src, _src);
-      bloom |= hk_image_att_bloom(&src->vk);
+      bloom |= hk_image_att_bloom_cmd(cmd, &src->vk);
    }
    hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false, bloom);
 }
@@ -10042,12 +10047,14 @@ hk_xfer_begin_buffer(struct hk_cmd_buffer *cmd, VkBuffer _buffer,
    const bool device_address =
       (buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) ||
       buffer->va;
+   const uint64_t img_bloom = hk_buffer_xfer_img_bloom(buffer);
    if (lo_B >= hi_B || lo_B >= buffer->vk.size) {
-      hk_sync_xfer_begin_dst(cmd, 0, 0, device_address);
+      hk_sync_xfer_begin_dst_bloom(cmd, 0, 0, device_address, img_bloom);
       return;
    }
-   hk_sync_xfer_begin_dst(cmd, base + lo_B, base + MIN2(hi_B, buffer->vk.size),
-                          device_address);
+   hk_sync_xfer_begin_dst_bloom(cmd, base + lo_B,
+                                base + MIN2(hi_B, buffer->vk.size),
+                                device_address, img_bloom);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -10384,6 +10391,7 @@ hk_copy_buffer_now(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
       hi = MAX2(hi, info->pRegions[r].dstOffset + info->pRegions[r].size);
    }
    hk_xfer_begin_buffer(cmd, info->dstBuffer, lo, hi);
+   cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
    hk_xfer_copybuffer2(commandBuffer, info);
    hk_sync_xfer_end(cmd);
    if (qcap.active) {
@@ -10501,6 +10509,7 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
    hk_xfer_begin_image(cmd, pCopyBufferToImageInfo->dstImage);
+   cmd->sync.xfer_dst.img_bloom |= hk_buffer_xfer_img_bloom(src_buf);
    hk_xfer_copybuffertoimage2(commandBuffer, pCopyBufferToImageInfo);
    hk_sync_xfer_end(cmd);
    if (qcap.active && pCopyBufferToImageInfo->regionCount > 0) {
@@ -10541,7 +10550,7 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    /* Transfer stage: the streams recorded here belong to the transfer
     * class for every recorded dependency. */
    hk_xfer_begin_buffer(cmd, pCopyImageToBufferInfo->dstBuffer, 0, UINT64_MAX);
-   cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom(&src_image->vk);
+   cmd->sync.xfer_dst.img_bloom |= hk_image_att_bloom_cmd(cmd, &src_image->vk);
    hk_xfer_copyimagetobuffer2(commandBuffer, pCopyImageToBufferInfo);
    hk_sync_xfer_end(cmd);
    if (qcap.active && pCopyImageToBufferInfo->regionCount > 0) {
@@ -10754,8 +10763,7 @@ hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
 
    VK_FROM_HANDLE(hk_buffer, buffer, handle);
    buffer->vk.device_address = address;
-   if (dev->host_qcopy_enabled)
-      buffer->raw_addr_wrapper = true;
+   buffer->raw_addr_wrapper = true;
    return handle;
 }
 

@@ -80,8 +80,8 @@ enum agx_chip_cap {
    /* Clean render passes ordered after an earlier clean render in the same
     * command buffer (with no intervening compute, memory-write, host-source
     * barrier, or event) may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their
-    * initial VDM barrier word (hk_sync_stream_created()). Qualified on G17P,
-    * G17G, G17S, and G17C; G17D keeps unconditional USC invalidates until
+    * initial VDM barrier word (hk_sync_stream_created()). Qualified on G16G,
+    * G17P, G17G, G17S, and G17C; G17D keeps unconditional USC invalidates until
     * verified on hardware. */
    AGX_CAP_VDM_USC_INVAL_ELIDE = 1u << 11,
 
@@ -161,7 +161,7 @@ enum agx_chip_cap {
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
         AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK |            \
-        AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC,                                   \
+        AGX_CAP_VDM_USC_INVAL_ELIDE | AGX_CAP_FRAGMENT_SHADER_BARYCENTRIC,     \
      __VA_ARGS__)                                                              \
    X(G16S, 0, __VA_ARGS__)                                                     \
    X(G16C, 0, __VA_ARGS__)                                                     \

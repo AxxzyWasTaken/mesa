@@ -137,6 +137,72 @@ agx3_stage_fma(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
                     wait_mask, out, len);
 }
 
+bool
+agx3_stage_mul(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
+               const uint16_t src[2], enum agx3_stage_fma_source source0,
+               const bool live[2], const bool discard[2], uint16_t wait_mask,
+               uint8_t out[16], uint8_t *len)
+{
+   if (source0 == AGX3_STAGE_FMA_REGISTER) {
+      const uint16_t s3[3] = {src[0], src[1], 0};
+      const bool l3[3] = {live[0], live[1], false};
+      const bool d3[3] = {discard[0], discard[1], false};
+      return stage_alu(enc, false, dest, slot, s3, AGX3_STAGE_FMA_REGISTER,
+                       l3, d3, wait_mask, out, len);
+   }
+   if (enc != AGX_ISA_ENCODING_AGX3B || !src || !live || !discard ||
+       !out || !len || dest >= 256 || (dest & 1) || slot < 1 || slot > 6 ||
+       wait_mask > 0x3f || (unsigned)source0 > AGX3_STAGE_FMA_IMMEDIATE ||
+       live[0] || discard[0] || (live[1] && discard[1]) ||
+       src[1] >= 256 || (src[1] & 1))
+      return false;
+
+   if (source0 == AGX3_STAGE_FMA_IMMEDIATE) {
+      if (src[0] > UINT8_MAX)
+         return false;
+      const struct agx3_field_kv base[] = {
+         KV(9, 5), KV(10, 2), KV(25, 1), KV(26, 2), KV(42, 2), KV(43, 2),
+         KV(60, 2), KV(74, 2),
+      };
+      struct agx3_field_kv fields[16] = {
+         KV(5, dest), KV(12, slot), KV(17, src[0]), KV(35, src[1]),
+         KV(44, live[1]), KV(46, discard[1]),
+      };
+      unsigned n = 6;
+      for (unsigned s = 0; s < 6; ++s)
+         if (wait_mask & (1u << s))
+            fields[n++] = (struct agx3_field_kv)KV(80 + s, 1);
+      for (unsigned ep = 0; ep <= 3; ++ep) {
+         if (agx3_bind_compose(enc, AGX3_MN_f32mul, ep, base, 8, fields, n,
+                               out, len))
+            return true;
+      }
+      return false;
+   }
+
+   /* Uniform * register on AGX3B. */
+   if (src[0] >= 256 || (src[0] & 1))
+      return false;
+   const struct agx3_field_kv base[] = {
+      KV(9, 5), KV(10, 2), KV(25, 2), KV(26, 2), KV(42, 3), KV(43, 2),
+      KV(60, 2), KV(74, 2),
+   };
+   struct agx3_field_kv fields[16] = {
+      KV(5, dest), KV(12, slot), KV(36, src[0]), KV(18, src[1]),
+      KV(27, live[1]), KV(29, discard[1]),
+   };
+   unsigned n = 6;
+   for (unsigned s = 0; s < 6; ++s)
+      if (wait_mask & (1u << s))
+         fields[n++] = (struct agx3_field_kv)KV(80 + s, 1);
+   for (unsigned ep = 0; ep <= 3; ++ep) {
+      if (agx3_bind_compose(enc, AGX3_MN_f32mul, ep, base, 8, fields, n,
+                            out, len))
+         return true;
+   }
+   return false;
+}
+
 static bool
 b_only(enum agx_isa_encoding enc)
 {

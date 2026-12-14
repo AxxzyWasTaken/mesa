@@ -927,6 +927,94 @@ test_declines_and_guardrails(void)
    printf("PASS test_declines_and_guardrails\n");
 }
 
+static void
+test_descbuf_noop_does_not_split_m5_pass_merge(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, true);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+
+   /* Simulate an open M5 ordered continuation requiring an attachment split on
+    * graphics descriptor set changes without layout proof. */
+   cmd->current_cs.gfx = &f.cs;
+   f.cs.m5_ordered_needs_att_split = true;
+   f.cs.m5_layout_proof = false;
+
+   const uint32_t buf_idx = 0;
+   VkDeviceSize off_a = 0x100;
+   VkDeviceSize off_b = 0x200;
+   VkSetDescriptorBufferOffsetsInfoEXT oi = {
+      .sType = VK_STRUCTURE_TYPE_SET_DESCRIPTOR_BUFFER_OFFSETS_INFO_EXT,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .layout = vk_pipeline_layout_to_handle(&f.pl),
+      .firstSet = 0,
+      .setCount = 1,
+      .pBufferIndices = &buf_idx,
+      .pOffsets = &off_a,
+   };
+
+   /* 1. Changing graphics descriptor-buffer offset MUST trigger split. */
+   cmd->state.m5_ordered_split = false;
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &oi);
+   CHECK(cmd->state.m5_ordered_split);
+
+   /* 2. Rebinding identical descriptor-buffer offset (no-op) must NOT split. */
+   cmd->state.m5_ordered_split = false;
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &oi);
+   CHECK(!cmd->state.m5_ordered_split);
+
+   /* 3. Changing to a different offset MUST trigger split. */
+   oi.pOffsets = &off_b;
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &oi);
+   CHECK(cmd->state.m5_ordered_split);
+
+   /* 4. Compute-only descriptor-buffer offset change must NOT split gfx merge. */
+   cmd->state.m5_ordered_split = false;
+   VkSetDescriptorBufferOffsetsInfoEXT cs_oi = oi;
+   cs_oi.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+   cs_oi.pOffsets = &off_a;
+   hk_CmdSetDescriptorBufferOffsets2EXT(hk_cmd_buffer_to_handle(cmd), &cs_oi);
+   CHECK(!cmd->state.m5_ordered_split);
+
+   /* 5. Embedded immutable samplers: initial bind triggers split, identical
+    *    rebind does NOT split, switching to a new BO triggers split. */
+   uint8_t emb_bytes[64] = {0};
+   struct agx_va emb_va1 = {.addr = UINT64_C(0x9e100000), .size_B = 4096};
+   struct agx_bo emb_bo1 = {.dev = &f.dev.dev, .va = &emb_va1, .size = 4096, .refcnt = 1};
+   struct agx_va emb_va2 = {.addr = UINT64_C(0x9e200000), .size_B = 4096};
+   struct agx_bo emb_bo2 = {.dev = &f.dev.dev, .va = &emb_va2, .size = 4096, .refcnt = 1};
+   f.dsl1.non_variable_descriptor_buffer_size = 64;
+   f.dsl1.embedded_samplers = emb_bytes;
+   f.dsl1.embedded_samplers_bo = &emb_bo1;
+
+   const VkBindDescriptorBufferEmbeddedSamplersInfoEXT emb_info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS_INFO_EXT,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .layout = vk_pipeline_layout_to_handle(&f.pl),
+      .set = 1,
+   };
+
+   cmd->state.m5_ordered_split = false;
+   hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
+                                                  &emb_info);
+   CHECK(cmd->state.m5_ordered_split);
+
+   cmd->state.m5_ordered_split = false;
+   hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
+                                                  &emb_info);
+   CHECK(!cmd->state.m5_ordered_split);
+
+   f.dsl1.embedded_samplers_bo = &emb_bo2;
+   hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
+                                                  &emb_info);
+   CHECK(cmd->state.m5_ordered_split);
+
+   f.dsl1.embedded_samplers = NULL;
+   f.dsl1.embedded_samplers_bo = NULL;
+   fixture_fini(&f);
+   printf("PASS test_descbuf_noop_does_not_split_m5_pass_merge\n");
+}
+
 int
 main(void)
 {
@@ -934,5 +1022,6 @@ main(void)
    test_fs_only_sets_rebind_and_zero_root_upload();
    test_preamble_vs_descbuf_and_full_obj_rebind();
    test_declines_and_guardrails();
+   test_descbuf_noop_does_not_split_m5_pass_merge();
    return 0;
 }
