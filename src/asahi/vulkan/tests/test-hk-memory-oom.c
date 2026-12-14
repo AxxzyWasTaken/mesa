@@ -2,9 +2,11 @@
  * SPDX-License-Identifier: MIT
  */
 #undef NDEBUG
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
@@ -1200,9 +1202,11 @@ main(void)
    hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
    assert(dev->va_alias_resources == 0 && !pinned && !host_live);
 
-   /* G17P with host_alias.dynamic: fd imports count unconditionally. */
+   /* G17P with host_alias.dynamic + HK_SCOPED_ALIAS_FD=0 (scoped_fd=false):
+    * fd imports promote alias_live unconditionally. */
    dev->dev.chip = AGX_CHIP_G17P;
    dev->host_alias.dynamic = true;
+   dev->host_alias.scoped_fd = false;
    dev->may_alias_memory = false;
    import_info.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
    assert(import_info.fd >= 0);
@@ -1215,6 +1219,154 @@ main(void)
    hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    assert(dev->va_alias_resources == 0 && dev->alias_live == 0 &&
           !hk_cdm_alias_scope(dev));
+
+   /* G17P with host_alias.dynamic + scoped_fd=true (default):
+    * (a) Non-BDA fd/dma-buf import stays scoped (alias_live == 0,
+    *     scoped_fd_live == 1) while va_alias_resources still counts it. */
+   dev->host_alias.scoped_fd = true;
+   import_info.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   assert(import_info.fd >= 0);
+   passing = 16;
+   assert(hk_AllocateMemory(hk_device_to_handle(dev), &import_alloc, &allocator,
+                            &memory) == VK_SUCCESS);
+   {
+      VK_FROM_HANDLE(hk_device_memory, fd_mem, memory);
+      assert(fd_mem->alias_fd && fd_mem->alias_fd_scoped &&
+             !p_atomic_read(&fd_mem->alias_fd_global));
+      assert(dev->va_alias_resources == 1 && dev->alias_live == 0 &&
+             dev->host_alias.scoped_fd_live == 1 && !hk_cdm_alias_scope(dev));
+
+      /* (b) Binding a normal SSBO keeps alias_live == 0 and marks buf->alias_fd. */
+      struct hk_buffer normal_buf = {0};
+      vk_object_base_init(&dev->vk, &normal_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+      normal_buf.vk.size = 4096;
+      normal_buf.vk.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      const VkBindBufferMemoryInfo bind_normal = {
+         .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+         .buffer = hk_buffer_to_handle(&normal_buf),
+         .memory = memory,
+      };
+      assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 1, &bind_normal) ==
+             VK_SUCCESS);
+      assert(normal_buf.alias_fd && normal_buf.alias_fd_mem == fd_mem);
+      assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev));
+
+      /* (c) Writing normal_buf into a non-UAB descriptor set sets has_alias_fd
+       *     without promoting device-wide; writing into a UAB set promotes! */
+      uint8_t desc_storage[64] = {0};
+      struct {
+         struct hk_descriptor_set_layout base;
+         struct hk_descriptor_set_binding_layout b0;
+      } layout_non_uab = {0}, layout_uab = {0};
+      layout_non_uab.base.binding_count = 1;
+      layout_non_uab.base.binding[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      layout_non_uab.base.binding[0].array_size = 1;
+      layout_non_uab.base.binding[0].stride = sizeof(struct hk_buffer_address);
+      layout_uab = layout_non_uab;
+      layout_uab.base.has_update_after_bind = true;
+
+      struct hk_descriptor_set set_non_uab = {0}, set_uab = {0};
+      vk_object_base_init(&dev->vk, &set_non_uab.base,
+                          VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      set_non_uab.layout = &layout_non_uab.base;
+      set_non_uab.mapped_ptr = desc_storage;
+      set_non_uab.size = sizeof(desc_storage);
+
+      vk_object_base_init(&dev->vk, &set_uab.base,
+                          VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      set_uab.layout = &layout_uab.base;
+      set_uab.mapped_ptr = desc_storage;
+      set_uab.size = sizeof(desc_storage);
+
+      const VkDescriptorBufferInfo buf_info = {
+         .buffer = hk_buffer_to_handle(&normal_buf),
+         .offset = 0,
+         .range = 4096,
+      };
+      VkWriteDescriptorSet write = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&set_non_uab),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &buf_info,
+      };
+      hk_UpdateDescriptorSets(hk_device_to_handle(dev), 1, &write, 0, NULL);
+      assert(set_non_uab.has_alias_fd);
+      assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev));
+
+      write.dstSet = hk_descriptor_set_to_handle(&set_uab);
+      hk_UpdateDescriptorSets(hk_device_to_handle(dev), 1, &write, 0, NULL);
+      assert(set_uab.has_alias_fd);
+      assert(dev->alias_live == 1 && hk_cdm_alias_scope(dev));
+
+      vk_object_base_finish(&set_uab.base);
+      vk_object_base_finish(&set_non_uab.base);
+      vk_object_base_finish(&normal_buf.vk.base);
+   }
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   assert(dev->va_alias_resources == 0 && dev->alias_live == 0 &&
+          dev->host_alias.scoped_fd_live == 0 && !hk_cdm_alias_scope(dev));
+
+   /* (d) BDA fd/dma-buf allocation promotes device-wide immediately. */
+   {
+      VkMemoryAllocateFlagsInfo bda_flags = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+         .pNext = &import_info,
+      };
+      VkMemoryAllocateInfo bda_alloc = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &bda_flags,
+         .allocationSize = MIB,
+      };
+      import_info.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+      assert(import_info.fd >= 0);
+      passing = 16;
+      assert(hk_AllocateMemory(hk_device_to_handle(dev), &bda_alloc, &allocator,
+                               &memory) == VK_SUCCESS);
+      assert(dev->alias_live == 1 && dev->host_alias.scoped_fd_live == 0 &&
+             hk_cdm_alias_scope(dev));
+      hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+      assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev));
+   }
+
+   /* (e) Coexistence with a host-pointer import promotes in both orders and
+    *     drops cleanly when either side is freed. */
+   {
+      VkDeviceMemory fd_mem_h = VK_NULL_HANDLE;
+      passing = 32;
+      assert(alloc_host(dev, priv_a, host_sz, &hm0) == VK_SUCCESS);
+      assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev));
+
+      import_info.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+      assert(import_info.fd >= 0);
+      assert(hk_AllocateMemory(hk_device_to_handle(dev), &import_alloc,
+                               &allocator, &fd_mem_h) == VK_SUCCESS);
+      assert(dev->host_alias.scoped_fd_live == 1 &&
+             dev->host_alias.fd_host_promoted && dev->alias_live == 1 &&
+             hk_cdm_alias_scope(dev));
+
+      hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
+      assert(dev->host_alias.scoped_fd_live == 1 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
+             !hk_cdm_alias_scope(dev));
+
+      assert(alloc_host(dev, priv_a, host_sz, &hm0) == VK_SUCCESS);
+      assert(dev->host_alias.fd_host_promoted && dev->alias_live == 1 &&
+             hk_cdm_alias_scope(dev));
+
+      hk_FreeMemory(hk_device_to_handle(dev), fd_mem_h, &allocator);
+      assert(dev->host_alias.scoped_fd_live == 0 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
+             !hk_cdm_alias_scope(dev));
+
+      hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
+      assert(dev->alias_live == 0 && dev->va_alias_resources == 0);
+   }
+   dev->host_alias.scoped_fd = false;
    dev->host_alias.dynamic = false;
 
    munmap(shared_a, host_sz);

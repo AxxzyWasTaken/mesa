@@ -4482,6 +4482,10 @@ struct hk_cmd_buffer {
        * device stage as their source (hk_CmdWaitEvents2()). */
       bool alias_host_wait;
 
+      /* This recording bound or accessed a buffer/image backed by an fd or
+       * dma-buf import (scoped HK_ALIAS_CAUSE_FD). */
+      bool touches_alias_fd;
+
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
 
@@ -4815,6 +4819,27 @@ struct hk_sparse_site {
    uint32_t *word;
    uint32_t value;
 };
+
+static inline void
+hk_cmd_note_alias_fd(struct hk_cmd_buffer *cmd)
+{
+   cmd->state.touches_alias_fd = true;
+}
+
+#define hk_cmd_note_alias_fd_buffer(cmd, buf)                                  \
+   do {                                                                        \
+      if (unlikely((buf) && (buf)->alias_fd))                                  \
+         hk_cmd_note_alias_fd(cmd);                                            \
+   } while (0)
+
+#define hk_cmd_note_alias_fd_image(cmd, img)                                   \
+   do {                                                                        \
+      if (unlikely((img) && (img)->alias_fd))                                  \
+         hk_cmd_note_alias_fd(cmd);                                            \
+   } while (0)
+
+void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
+                              const VkDependencyInfo *dep);
 
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command

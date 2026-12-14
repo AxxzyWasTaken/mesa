@@ -941,7 +941,8 @@ hk_cmd_alias_scope(struct hk_cmd_buffer *cmd)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    return hk_cdm_alias_scope(dev) ||
-          (dev->host_alias.dynamic && cmd->state.alias_host_wait);
+          (dev->host_alias.dynamic &&
+           (cmd->state.alias_host_wait || cmd->state.touches_alias_fd));
 }
 
 void
@@ -9125,6 +9126,7 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_copy_pending_drain(cmd);
    hk_cmd_split_query_access_cs(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
+   hk_cmd_note_alias_fd_buffer(cmd, buffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    uint64_t sparse_map_addr;

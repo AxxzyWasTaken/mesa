@@ -207,6 +207,7 @@ test_rejections(void)
    } while (0)
 
    REJECT("events", c->state.uses_events, true);
+   REJECT("touches alias_fd", c->state.touches_alias_fd, true);
    REJECT("pending start stamp", c->sync.pending_start_ts.handle, 7);
    REJECT("start stamp", s->timestamp.start.handle, 7);
    REJECT("end stamp", s->timestamp.end.handle, 7);
