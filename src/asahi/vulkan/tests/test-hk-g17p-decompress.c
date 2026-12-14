@@ -389,6 +389,156 @@ main(void)
    assert(!hk_g17p_decompress_pack_mode(AGX_CHANNELS_R9G9B9E5, &bad_mode));
    assert(hk_g17p_decompress_image_type_supported(VK_IMAGE_TYPE_2D));
    assert(!hk_g17p_decompress_image_type_supported(VK_IMAGE_TYPE_3D));
+   assert(hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_2D, 4, 0));
+   assert(hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_2D, 4, 3));
+   assert(!hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_2D, 4, 4));
+   assert(hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_3D, 1, 0));
+   assert(!hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_3D, 1, 1));
+   assert(!hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_3D, 2, 0));
+   assert(!hk_g17p_decompress_image_level_supported(VK_IMAGE_TYPE_3D, 2, 1));
+
+   /* HK_3D_RT_COMPRESS env override parsing. */
+   assert(hk_3d_rt_compress_parse_opt(NULL));
+   assert(hk_3d_rt_compress_parse_opt(""));
+   assert(hk_3d_rt_compress_parse_opt("1"));
+   assert(hk_3d_rt_compress_parse_opt("true"));
+   assert(hk_3d_rt_compress_parse_opt("yes"));
+   assert(!hk_3d_rt_compress_parse_opt("0"));
+   assert(!hk_3d_rt_compress_parse_opt("false"));
+   assert(!hk_3d_rt_compress_parse_opt("FALSE"));
+   assert(!hk_3d_rt_compress_parse_opt("no"));
+   assert(!hk_3d_rt_compress_parse_opt("off"));
+   assert(!hk_3d_rt_compress_parse_opt("Off"));
+
+   /* Single-level 64x64x64 RGBA16F 3D color RT on G17P: AIL lays out each Z
+    * slice identically to a 2D array layer (page-aligned 32 KiB slices + 128 B
+    * per-slice metadata), so both 3D sampled views and 2D/2D_ARRAY slice views
+    * (and slice-level decompression) pack cleanly while STORAGE_BIT stays
+    * excluded from the direct Gen9 policy. */
+   {
+      const VkImageCreateInfo vol_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+                  VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT |
+                  VK_IMAGE_CREATE_ALIAS_BIT,
+         .imageType = VK_IMAGE_TYPE_3D,
+         .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .extent = {64, 64, 64},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      assert(hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_ci));
+
+      VkImageCreateInfo vol_storage = vol_ci;
+      vol_storage.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+      assert(!hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_storage));
+
+      VkImageCreateInfo vol_mip = vol_ci;
+      vol_mip.mipLevels = 2;
+      assert(!hk_hal200_compression_eligible(AGX_CHIP_G17P, 0, 0, &vol_mip));
+
+      struct ail_layout vol = {
+         .policy = ail_layout_policy_for_descriptor_generation(
+            agx_chip_descriptor_generation(AGX_CHIP_G17P)),
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .mipmapped_z = true,
+         .format = PIPE_FORMAT_R16G16B16A16_FLOAT,
+         .width_px = 64,
+         .height_px = 64,
+         .depth_px = 64,
+         .levels = 1,
+         .sample_count_sa = 1,
+         .renderable = true,
+      };
+      ail_make_miptree(&vol);
+
+      struct ail_layout arr = vol;
+      memset(arr.level_offsets_B, 0, sizeof(arr.level_offsets_B));
+      memset(arr.level_offsets_compressed_B, 0,
+             sizeof(arr.level_offsets_compressed_B));
+      arr.mipmapped_z = false;
+      ail_make_miptree(&arr);
+
+      assert(vol.page_aligned_layers);
+      assert(vol.layer_stride_B == 32768);
+      assert(vol.compression_layer_stride_B == 128);
+      assert(vol.metadata_offset_B == 64ull * 32768ull);
+      assert(vol.size_B == 64ull * (32768ull + 128ull));
+      assert(vol.layer_stride_B == arr.layer_stride_B);
+      assert(vol.metadata_offset_B == arr.metadata_offset_B);
+      assert(vol.compression_layer_stride_B == arr.compression_layer_stride_B);
+      assert(vol.size_B == arr.size_B);
+      assert(vol.page_aligned_layers == arr.page_aligned_layers);
+      assert(ail_is_level_logically_compressed(&vol, 0));
+
+      const uint64_t base = 0x1000000ull;
+      const unsigned gen9 = agx_chip_descriptor_generation(AGX_CHIP_G17P);
+      const enum agx_channels ch = ail_pixel_format[vol.format].channels;
+
+      /* Full 3D compressed texture descriptor + single-slice 2D and
+       * multi-slice 2D_ARRAY decompress/view descriptors. */
+      const struct {
+         enum agx_texture_dimension dim;
+         unsigned slice;
+         unsigned count;
+      } slice_views[] = {
+         {AGX_TEXTURE_DIMENSION_3D, 0, 64},
+         {AGX_TEXTURE_DIMENSION_2D, 17, 1},
+         {AGX_TEXTURE_DIMENSION_2D_ARRAY, 8, 16},
+      };
+      for (unsigned v = 0; v < ARRAY_SIZE(slice_views); ++v) {
+         const uint64_t slice_addr =
+            base + ail_get_layer_offset_B(&vol, slice_views[v].slice);
+         const uint64_t slice_meta =
+            base + vol.metadata_offset_B +
+            (uint64_t)slice_views[v].slice * vol.compression_layer_stride_B;
+
+         struct AGX_TEXTURE tex = texture_header();
+         tex.dimension = slice_views[v].dim;
+         tex.layout = AGX_LAYOUT_GPU;
+         tex.channels = ch;
+         hk_agx3_decompress_texture_format(gen9, ch, &tex);
+         tex.address = slice_addr;
+         tex.width = vol.width_px;
+         tex.height = vol.height_px;
+         tex.depth = slice_views[v].count;
+         tex.compressed = true;
+         tex.extended = true;
+         tex.acceleration_buffer = slice_meta;
+         tex.page_aligned_layers = vol.page_aligned_layers;
+         struct hk_native_texture_descriptor packed_tex;
+         assert(hk_pack_native_texture(gen9, &packed_tex, &tex));
+
+         struct AGX_PBE pbe = pbe_header();
+         pbe.dimension = slice_views[v].dim;
+         pbe.layout = AGX_LAYOUT_GPU;
+         pbe.channels = ch;
+         pbe.type = AGX_TEXTURE_TYPE_FLOAT;
+         pbe.swizzle_r = AGX_CHANNEL_R;
+         pbe.swizzle_g = AGX_CHANNEL_G;
+         pbe.swizzle_b = AGX_CHANNEL_B;
+         pbe.swizzle_a = AGX_CHANNEL_A;
+         pbe.buffer = slice_addr;
+         pbe.width = vol.width_px;
+         pbe.height = vol.height_px;
+         pbe.layers = slice_views[v].count;
+         pbe.levels = 1;
+         pbe.level = 0;
+         pbe.page_aligned_layers = vol.page_aligned_layers;
+         pbe.compressed = true;
+         pbe.extended = true;
+         pbe.acceleration_buffer = slice_meta;
+         struct hk_native_pbe_descriptor packed_pbe;
+         assert(hk_pack_native_pbe(gen9, &packed_pbe, &pbe));
+      }
+   }
 
    /* Verify Gen9 compressed AIL layout + PBE descriptor emission for the key
     * Gen9 targets (rgba8, rgba16f, rgba32f 1x 2D/array, d32f via R32_UINT

@@ -6655,8 +6655,13 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct ail_layout *layout = (struct ail_layout *)layout_in;
-   if (!layout || !hk_g17p_decompress_image_type_supported(image_type) ||
-       !ail_is_level_logically_compressed(layout, level))
+   if (!layout ||
+       !hk_g17p_decompress_image_level_supported(image_type, layout->levels,
+                                                 level) ||
+       (image_type == VK_IMAGE_TYPE_3D && layout->levels != 1) ||
+       !ail_is_level_logically_compressed(layout, level) ||
+       layer_count == 0 || layer >= layout->depth_px ||
+       layer_count > layout->depth_px - layer)
       return false;
 
    if (!base)

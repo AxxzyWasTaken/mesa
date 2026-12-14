@@ -847,6 +847,59 @@ TEST_F(SpillRepeatPair, LoopExitPenaltyProtectsHotLoopValues)
    EXPECT_GE(exit_fills, 1u);
 }
 
+TEST_F(SpillRepeatPair, RepeatsTwoHopPureAluInSpillingLoop)
+{
+   /* Inside an actively spilling loop (!remat_only), a 2-hop pure ALU chain
+    * v = ffma(fmul(fadd(s, u10), u11), u12, u13) rooted in a closer live leaf
+    * s in W is evicted and recomputed instead of spilling a further
+    * non-repeatable value to thread-private storage. */
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+
+   agx_block *entry = b->cursor.block;
+   agx_block *hdr = agx_test_block(b->shader);
+   agx_block *exit_blk = agx_test_block(b->shader);
+   hdr->loop_header = true;
+   agx_block_add_successor(entry, hdr);
+   agx_block_add_successor(hdr, hdr);
+   agx_block_add_successor(hdr, exit_blk);
+
+   b->cursor = agx_after_block(hdr);
+   agx_index s = leaf(0);
+   agx_index k_val = agx_fadd(b, s, u(10));
+   agx_index j_val = agx_fmul(b, k_val, u(11));
+   agx_index v = agx_ffma(b, j_val, u(12), u(13));
+   agx_unit_test(b, v);
+
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+   agx_index far_leaf = leaf(8);
+
+   /* Pressure peak: s(2) + v(2) + q[0..3](8) + far_leaf(2) + peak[0..1](4) =
+    * 18 halves > 16 halves available, requiring one eviction. */
+   agx_index peak[2] = { leaf(30), leaf(31) };
+   agx_unit_test(b, peak[0]);
+   agx_unit_test(b, peak[1]);
+
+   /* s is strictly closer than v so s remains in W; far_leaf is strictly
+    * further than v so without 2-hop loop repeat far_leaf would spill. */
+   agx_unit_test(b, s);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, v);
+   agx_unit_test(b, far_leaf);
+   agx_unit_test(b, s);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_GE(n.fmul, 2u);
+   EXPECT_GE(n.ffma, 2u);
+}
+
 
 TEST_F(SpillRepeatPair, RepeatsBfiAndIcmpOnAgx3)
 {

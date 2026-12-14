@@ -391,6 +391,31 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
    return true;
 }
 
+/* Parse HK_3D_RT_COMPRESS env override: enabled by default; "0", "false",
+ * "no", or "off" (ASCII case-insensitive) disables 3D color-attachment
+ * compression for A/B testing. */
+static inline bool
+hk_3d_rt_compress_parse_opt(const char *val)
+{
+   if (!val || !val[0])
+      return true;
+
+   char lower[8];
+   size_t n = 0;
+   while (val[n] && n < sizeof(lower) - 1) {
+      char c = val[n];
+      if (c >= 'A' && c <= 'Z')
+         c = (char)(c - 'A' + 'a');
+      lower[n++] = c;
+   }
+   if (val[n])
+      return true;
+   lower[n] = '\0';
+
+   return strcmp(lower, "0") != 0 && strcmp(lower, "false") != 0 &&
+          strcmp(lower, "no") != 0 && strcmp(lower, "off") != 0;
+}
+
 /* HAL200 compression policy without a specific chip id: admits all
  * architectural HAL200 shapes uniformly across G16G and G17P (M4, A18 Pro,
  * M4 Pro, and M4 Max). */
