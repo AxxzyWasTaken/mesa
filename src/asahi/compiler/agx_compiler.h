@@ -648,6 +648,10 @@ typedef struct agx_block {
     */
    bool loop_header;
 
+   /* Set by agx_ilp_schedule() when a block was scheduled with an explicit
+    * pressure/sample budget so agx_hoist_loads() does not undo its schedule. */
+   bool no_hoist_loads;
+
    /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
     * names the first CNDEND after a loop backedge, before any enclosing-scope
     * CNDENDs that happen to share the block. */
@@ -789,8 +793,16 @@ typedef struct {
    /* Run agx_hoist_loads on this M5 vertex, fragment, or compute program with
     * this instruction-window cap (0 disables M5 load hoisting). */
    unsigned m5_hoist_window;
+   /* Optional per-block RA register-demand cap (in half-registers) for
+    * agx_hoist_loads() (0 disables capping). */
+   unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
+
+   /* Opt-in strict RA-capped bounded texture sample schedule ceiling (in
+    * register halves, e.g. current occupancy tier ceiling minus 4) for
+    * spill-free dense sampled compute non-loop blocks (0 disables the trial). */
+   unsigned m5_dense_sample_cap;
 
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -1503,6 +1515,17 @@ bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+struct agx_sample_overlap_stats {
+   uint32_t nonloop_overlaps;
+   uint32_t nonloop_issue_dist;
+   uint32_t loop_overlaps;
+   uint32_t nonloop_mem_overlaps;
+   bool has_nonloop_multi_sample;
+};
+void agx_measure_sample_overlaps(const agx_context *ctx,
+                                 struct agx_sample_overlap_stats *out);
+bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
