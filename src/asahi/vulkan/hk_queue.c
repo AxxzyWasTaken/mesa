@@ -13282,10 +13282,12 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                run.ends_pass = true;
                break;
             }
-         } else if (dev->ts_alias_pack_enabled) {
+         } else {
             unsigned ts_end = next;
-            while (ts_end < n && ts_end - next < 4 &&
-                   hk_render_pack_is_timestamp_only_cb(cmds[ts_end], NULL))
+            while (ts_end < n && ts_end - next < 8 &&
+                   (hk_render_pack_is_empty_bridge(cmds[ts_end]) ||
+                    (dev->ts_alias_pack_enabled &&
+                     hk_render_pack_is_timestamp_only_cb(cmds[ts_end], NULL))))
                ts_end++;
             if (ts_end > next && ts_end < n) {
                b = ts_end;
@@ -13697,6 +13699,19 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       bool ok = true;
       for (unsigned m = 0; ok && m < run->count; ++m) {
          const struct hk_cmd_buffer *source = cmds[run->first + m];
+         if (hk_render_pack_is_empty_bridge(source)) {
+            hk_render_pack_add_empty_bridge(&p->cmd, &p->cs, source,
+                                            &preceding);
+            if (n_pre || n_post) {
+               hk_render_pack_add_cdm_tail(&p->cmd, source, NULL, NULL, NULL,
+                                           NULL, last_cdm);
+            }
+            for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+               for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+                  carried_req[k][sq] |= source->sync.req[k][sq].prior;
+            }
+            continue;
+         }
          if (list_is_empty(&source->control_streams))
             continue;
          if (hk_render_pack_is_timestamp_only_cb(source, NULL)) {

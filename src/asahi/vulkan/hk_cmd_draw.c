@@ -6493,6 +6493,7 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
 {
    struct hk_render_pack_edges *e = &cmd->render_pack;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool head_open = e->head_open;
    const bool tail_open = e->tail_open;
    e->head_open = false;
    e->tail_open = false;
@@ -6513,11 +6514,17 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
       if (cmd->state.deferred_clear_count) {
          e->empty_resume = false;
          e->empty_suspend = false;
+      } else if (head_open && cmd->sync.epoch == e->head_epoch &&
+                 !e->empty_resume && !e->empty_suspend) {
+         e->head_open = true;
       }
       return;
    }
    e->empty_resume = false;
    e->empty_suspend = false;
+
+   if (head_open && hk_render_pack_leading_ts_only(cmd))
+      e->head_open = true;
 
    /* Locate head and tail VDM streams independently so multi-stream command
     * buffers can pack their opening pass with a predecessor and/or their

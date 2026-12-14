@@ -1405,6 +1405,33 @@ hk_render_pack_is_empty_fixup(const struct hk_cmd_buffer *cmd,
 }
 
 bool
+hk_render_pack_is_empty_bridge(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       !list_is_empty(&cmd->control_streams) || cmd->state.uses_events ||
+       cmd->uses_heap || cmd->sync.pending_start_ts.handle ||
+       cmd->sync.lead_ts.handle || cmd->sync.has_unordered_start_ts ||
+       cmd->sync.has_gpu_query_reset || cmd->sync.stamp_copy_count ||
+       cmd->state.deferred_clear_count ||
+       cmd->sync_pass_records.size != 0 || cmd->oq_ends.size != 0 ||
+       cmd->render_pack.empty_resume || cmd->render_pack.empty_suspend ||
+       cmd->render_pack.head || cmd->render_pack.tail ||
+       !cmd->render_pack.head_open ||
+       cmd->sync.epoch != cmd->render_pack.head_epoch ||
+       cmd->render_pack.head_dep >= HK_M5_MERGE_DEP_END)
+      return false;
+
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         if (cmd->sync.req[k][sq].cut)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+bool
 hk_render_pack_is_timestamp_only_cb(const struct hk_cmd_buffer *cmd,
                                     unsigned *stamp_count_out)
 {
@@ -1462,7 +1489,8 @@ hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
                                 struct hk_render_pack_run_state *state)
 {
    if (!tcmd || !next_pass || !state ||
-       !hk_render_pack_is_timestamp_only_cb(tcmd, NULL))
+       (!hk_render_pack_is_empty_bridge(tcmd) &&
+        !hk_render_pack_is_timestamp_only_cb(tcmd, NULL)))
       return false;
 
    const struct hk_render_pack_edges *et = &tcmd->render_pack;
@@ -1495,26 +1523,11 @@ hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
    return true;
 }
 
-void
-hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
-                         const struct hk_cmd_buffer *source,
-                         uint16_t *preceding_kinds)
+static void
+render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                             const struct hk_cmd_buffer *source,
+                             const uint16_t *preceding_kinds)
 {
-   if (!packet || !cs || !source || !preceding_kinds)
-      return;
-
-   cs->sync.kind |= HK_SYNC_STAMP;
-
-   /* Preserve every prior subqueue dependency the absorbed timestamp carriers
-    * waited on so the merged render's fragment completion latches no earlier
-    * than any absorbed timestamp's first synchronization scope. */
-   list_for_each_entry(const struct hk_cs, tcs, &source->control_streams, node) {
-      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-         hk_sync_dep_merge_prior(&cs->sync.dep[sq], tcs->sync.dep[sq].prior,
-                                 tcs->sync.dep[sq].rpack_vdm_img_bloom);
-      }
-   }
-
    const uint16_t carry = hk_sync_full_kinds(cs->sync.kind);
    const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
@@ -1547,6 +1560,41 @@ hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          }
       }
    }
+}
+
+void
+hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                                const struct hk_cmd_buffer *source,
+                                uint16_t *preceding_kinds)
+{
+   if (!packet || !cs || !source || !preceding_kinds)
+      return;
+
+   packet->sync.host_flush_kinds |= source->sync.host_flush_kinds;
+   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
+}
+
+void
+hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                         const struct hk_cmd_buffer *source,
+                         uint16_t *preceding_kinds)
+{
+   if (!packet || !cs || !source || !preceding_kinds)
+      return;
+
+   cs->sync.kind |= HK_SYNC_STAMP;
+
+   /* Preserve every prior subqueue dependency the absorbed timestamp carriers
+    * waited on so the merged render's fragment completion latches no earlier
+    * than any absorbed timestamp's first synchronization scope. */
+   list_for_each_entry(const struct hk_cs, tcs, &source->control_streams, node) {
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         hk_sync_dep_merge_prior(&cs->sync.dep[sq], tcs->sync.dep[sq].prior,
+                                 tcs->sync.dep[sq].rpack_vdm_img_bloom);
+      }
+   }
+
+   render_pack_fold_bridge_reqs(packet, cs, source, preceding_kinds);
    *preceding_kinds |= HK_SYNC_STAMP;
 }
 
