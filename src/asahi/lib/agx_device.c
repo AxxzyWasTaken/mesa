@@ -238,7 +238,7 @@ agx_device_vm_failed(struct agx_device *dev)
 
 static int
 agx_drm_bo_bind_batch(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
-                      uint32_t count)
+                      uint32_t count, bool quiet_einval, bool *vm_failed_out)
 {
    struct drm_asahi_vm_bind vm_bind = {
       .num_binds = count,
@@ -250,6 +250,19 @@ agx_drm_bo_bind_batch(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
    /* Before the trace, whose logging may change errno. */
    const int saved_errno = errno;
+   int32_t vm_error = 0;
+   bool vm_failed = false;
+
+   if (ret) {
+      vm_failed = agx_drm_vm_status(dev, &vm_error) && vm_error != 0;
+      if (vm_failed_out)
+         *vm_failed_out = vm_failed;
+      if (quiet_einval && saved_errno == EINVAL && !vm_failed) {
+         errno = saved_errno;
+         return ret;
+      }
+   }
+
    for (uint32_t i = 0; i < count; ++i) {
       agx_bo_trace(dev, "%c addr=%#" PRIx64 " range=%#" PRIx64 " handle=%u "
                    "offset=%#" PRIx64 " flags=%#x ret=%d",
@@ -269,8 +282,7 @@ agx_drm_bo_bind_batch(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                  (unsigned long long)ops[i].offset, ops[i].handle,
                  ops[i].flags);
       }
-      int32_t vm_error = 0;
-      if (agx_drm_vm_status(dev, &vm_error) && vm_error != 0) {
+      if (vm_failed) {
          fprintf(stderr, "; VM %u carries sticky error %d (%s) -- every later "
                          "map is refused, so this bind is a consequence of an "
                          "earlier submission failure, not of this address",
@@ -289,14 +301,28 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
 {
    /* Match MAX_BINDS in the kernel's g16/params.rs. */
    const uint32_t limit = 4096;
-   if (dev->chip != AGX_CHIP_G16G || count <= limit)
-      return agx_drm_bo_bind_batch(dev, ops, count);
+   uint32_t cap = p_atomic_read_relaxed(&dev->vm_bind_limit);
+
+   if (!cap) {
+      bool vm_failed = false;
+      int ret = agx_drm_bo_bind_batch(dev, ops, count, count > limit,
+                                      &vm_failed);
+      if (!ret || count <= limit || errno != EINVAL || vm_failed)
+         return ret;
+      cap = limit;
+   }
+
+   if (count <= cap)
+      return agx_drm_bo_bind_batch(dev, ops, count, false, NULL);
 
    for (uint32_t first = 0; first < count;) {
-      const uint32_t n = MIN2(count - first, limit);
-      int ret = agx_drm_bo_bind_batch(dev, ops + first, n);
+      const uint32_t n = MIN2(count - first, cap);
+      int ret = agx_drm_bo_bind_batch(dev, ops + first, n, false, NULL);
       if (ret)
          return first ? AGX_BO_BIND_PARTIAL : ret;
+
+      if (!first)
+         p_atomic_set(&dev->vm_bind_limit, cap);
 
       first += n;
    }

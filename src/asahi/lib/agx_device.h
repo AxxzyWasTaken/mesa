@@ -333,6 +333,9 @@ struct agx_device {
    /* Simplified device selection */
    enum agx_chip chip;
 
+   /* Cached per-ioctl VM_BIND cap once an oversized bind hits EINVAL. */
+   uint32_t vm_bind_limit;
+
    struct {
       uint64_t num;
       uint64_t den;
