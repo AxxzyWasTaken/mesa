@@ -594,8 +594,11 @@ split_coords_candidate(const agx_instr *I)
        I->src[0].abs || I->src[0].neg || I->src[0].size != AGX_SIZE_32)
       return false;
 
-   if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
-      return I->dim == AGX_DIM_2D && agx_channels(I->src[0]) == 2;
+   if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+      return (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+              I->dim == AGX_DIM_3D) &&
+             agx_channels(I->src[0]) == (I->dim == AGX_DIM_2D ? 2 : 3);
+   }
 
    return I->op == AGX_OPCODE_TEXTURE_LOAD && !I->offset && !I->shadow &&
           I->gather == AGX_GATHER_NONE &&

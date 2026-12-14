@@ -412,6 +412,19 @@ wsi_drm_configure_image(const struct wsi_swapchain *chain,
                         const struct wsi_drm_image_params *params,
                         struct wsi_image_info *info);
 
+bool
+wsi_drm_select_modifier_list(const struct wsi_drm_image_params *params,
+                             const struct wsi_image_info *info,
+                             uint32_t *num_modifiers_out,
+                             const uint64_t **modifiers_out);
+
+bool
+wsi_drm_supported_modifiers_match(const struct wsi_image_info *info,
+                                  uint32_t num_candidates,
+                                  const uint64_t *candidates,
+                                  uint32_t current_num_modifiers,
+                                  const uint64_t *current_modifiers);
+
 VkResult
 wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
                          const VkSwapchainCreateInfoKHR *pCreateInfo,
