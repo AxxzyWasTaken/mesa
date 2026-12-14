@@ -22356,9 +22356,12 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       NIR_PASS(_, nir, nir_opt_move, move_pre);
 
       /* Split expensive expressions shared by mutually exclusive paths
-       * after ordinary sinking has found their common dominator.
+       * after ordinary sinking has found their common dominator. Keep this
+       * enabled even when agx_has_derivative_in_control_flow() suppresses
+       * generic nir_move_alu, because agx_nir_opt_sink_branch_alu() guards
+       * implicit-derivative texture and quad/subgroup uses per consumer.
        */
-      if (!post_lower && (move_all & nir_move_alu))
+      if (!post_lower)
          NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu);
    }
    /* Local-memory offsets are narrowed before the key-dependent optimizer so
