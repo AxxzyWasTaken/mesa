@@ -1972,6 +1972,15 @@ check_bind_cached(const char *cached_env, const char *uncached_env,
       };
       assert(agx_aurora_v2_ops.bo_bind(&dev, ops, ARRAY_SIZE(ops)) == 0);
       assert(m.bind_calls == 1 && m.bind_count == 3);
+      unsigned exec = AGX_BO_EXEC | AGX_BO_LOW_VA;
+      unsigned shader = exec | AGX_BO_SHADER_HEAP;
+      bool code_default =
+         !cached_env && !(uncached_env && !strcmp(uncached_env, "1"));
+      assert(agx_aurora_cache_mapping(dev.aurora_v2, shader) ==
+             (expect_cached || code_default));
+      assert(agx_aurora_cache_mapping(dev.aurora_v2, exec) == expect_cached);
+      assert(!agx_aurora_cache_mapping(dev.aurora_v2, shader | AGX_BO_SHAREABLE));
+      assert(!agx_aurora_cache_mapping(dev.aurora_v2, shader | AGX_BO_SHARED));
       const uint32_t cached = expect_cached ? DRM_AURORA_VM_PROT_CACHED : 0;
       assert(m.bind_ops[0].op == DRM_AURORA_VM_BIND_OP_MAP);
       assert(m.bind_ops[0].prot ==

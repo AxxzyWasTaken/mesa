@@ -92,7 +92,9 @@ agx_aurora_v2_open_device(struct agx_device *dev)
     * Use the same memory attribute for initial and later bindings. */
    const char *u = getenv("AURORA_GPU_UNCACHED");
    const char *c = getenv("AURORA_GPU_CACHED");
-   st->gpu_cached = c && !strcmp(c, "1") && (!u || strcmp(u, "1"));
+   const bool uncached = u && !strcmp(u, "1");
+   st->gpu_cached = !uncached && c && !strcmp(c, "1");
+   st->code_cached = !uncached && !c;
 
    dev->aurora_v2 = st;
    return true;
@@ -319,7 +321,7 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       return NULL;
    }
 
-   const bool gpu_cached = dev->aurora_v2->gpu_cached;
+   const bool gpu_cached = agx_aurora_cache_mapping(dev->aurora_v2, flags);
 
    struct drm_aurora_gem_create gc = {
       .size = size,
@@ -327,7 +329,7 @@ agx_aurora_v2_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       .bind_va = va->addr,
       .bind_prot = DRM_AURORA_VM_PROT_READ |
                    ((flags & AGX_BO_READONLY) ? 0 : DRM_AURORA_VM_PROT_WRITE) |
-                   ((gpu_cached && !(flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)))
+                   (gpu_cached
                        ? DRM_AURORA_VM_PROT_CACHED
                        : 0),
    };
