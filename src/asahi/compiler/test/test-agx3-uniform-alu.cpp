@@ -641,6 +641,323 @@ TEST(AGX3FetchBanks, SplitSampleCoordinatesReplaceCollects)
    ralloc_free(mem);
 }
 
+static std::vector<uint8_t>
+split_test_pack_sample3(enum agx_dim dim, int split_x, unsigned y, unsigned z,
+                        int reference, int reg_lod = -1,
+                        enum agx_lod_mode lod_mode = AGX_LOD_MODE_LOD_MIN,
+                        bool discard = false,
+                        enum agx_isa_encoding encoding = AGX_ISA_ENCODING_AGX3C,
+                        mesa_shader_stage stage = MESA_SHADER_COMPUTE,
+                        bool gather_reg_offset = false)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = encoding;
+   key.dev.chip = encoding == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                     : AGX_CHIP_G16G;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = stage;
+   b->shader->max_reg = 127;
+   agx_index coords = agx_register(20, AGX_SIZE_32);
+   coords.channels_m1 = 2;
+   coords.discard = discard;
+   agx_index dest = agx_register(0, AGX_SIZE_32);
+   dest.channels_m1 = 3;
+   agx_index lod = agx_immediate(0);
+   if (lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN) {
+      lod = agx_register(2 * reg_lod, AGX_SIZE_32);
+      lod.discard = discard;
+   } else if (lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN) {
+      lod = agx_register(2 * reg_lod, AGX_SIZE_32);
+      lod.channels_m1 = (dim == AGX_DIM_3D ? 6 : 4);
+      lod.discard = discard;
+   } else if (reg_lod >= 0) {
+      lod = agx_register(2 * reg_lod, AGX_SIZE_16);
+      lod.discard = discard;
+   }
+   const bool shadow = reference >= 0;
+   agx_index src5 = agx_null();
+   if (gather_reg_offset) {
+      src5 = agx_register(2 * 30, AGX_SIZE_32);
+      src5.discard = discard;
+   } else if (shadow) {
+      src5 = agx_register(2 * reference, AGX_SIZE_32);
+      src5.discard = discard;
+   }
+   agx_instr *I = agx_texture_sample_to(
+      b, dest, coords, lod, agx_immediate(0), agx_immediate(0),
+      agx_immediate(0), src5, dim, lod_mode,
+      gather_reg_offset ? 15 : (shadow ? 1 : 15), gather_reg_offset, shadow,
+      false, gather_reg_offset ? AGX_GATHER_R : AGX_GATHER_NONE, false);
+   if (split_x >= 0) {
+      split_test_registers(b, I, 2 * split_x, 2 * y, 2 * z);
+      agx_foreach_instr_global(b->shader, split) {
+         if (split->agx3_split_coords) {
+            split->src[0].discard = split->src[6].discard =
+               split->src[7].discard = discard;
+         }
+      }
+   }
+   agx_stop(b);
+   util_dynarray binary;
+   util_dynarray_init(&binary, mem);
+   std::vector<uint8_t> out;
+   if (agx3_pack_binary(b->shader, &binary)) {
+      const uint8_t *data = static_cast<const uint8_t *>(binary.data);
+      out.assign(data, data + binary.size);
+   }
+   util_dynarray_fini(&binary);
+   ralloc_free(mem);
+   return out;
+}
+
+TEST(AGX3FetchBanks, SplitSample3DAnd2DArrayStageLikeVector)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      for (enum agx_dim dim : {AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+         SCOPED_TRACE(dim);
+         /* Plain immediate-LOD and register-LOD forms. */
+         for (int reg_lod : {-1, 25}) {
+            SCOPED_TRACE(reg_lod);
+            const std::vector<uint8_t> vector = split_test_pack_sample3(
+               dim, -1, 0, 0, -1, reg_lod, AGX_LOD_MODE_LOD_MIN, true, enc);
+            ASSERT_FALSE(vector.empty());
+            EXPECT_EQ(split_test_pack_sample3(dim, 10, 11, 12, -1, reg_lod,
+                                              AGX_LOD_MODE_LOD_MIN, true, enc),
+                      vector);
+            const std::vector<uint8_t> scattered = split_test_pack_sample3(
+               dim, 21, 9, 15, -1, reg_lod, AGX_LOD_MODE_LOD_MIN, true, enc);
+            ASSERT_FALSE(scattered.empty());
+            EXPECT_EQ(scattered.size(), vector.size());
+            EXPECT_NE(scattered, vector);
+
+            /* Third coordinate (layer / z) stays in the seven-bit GPR bank on
+             * both encodings; x and y may sit above 128 on AGX3C only. */
+            EXPECT_TRUE(split_test_pack_sample3(dim, 21, 9, 64, -1, reg_lod,
+                                                AGX_LOD_MODE_LOD_MIN, false,
+                                                enc)
+                           .empty());
+            const std::vector<uint8_t> high_xy = split_test_pack_sample3(
+               dim, 100, 75, 15, -1, reg_lod, AGX_LOD_MODE_LOD_MIN, true, enc);
+            EXPECT_EQ(high_xy.empty(), enc == AGX_ISA_ENCODING_AGX3B);
+
+            /* Overlap between a split coordinate and register LOD refuses. */
+            if (reg_lod >= 0) {
+               EXPECT_TRUE(split_test_pack_sample3(
+                              dim, 21, 9, reg_lod, -1, reg_lod,
+                              AGX_LOD_MODE_LOD_MIN, true, enc)
+                              .empty());
+            }
+         }
+      }
+
+      /* 2D-array shadow comparison (immediate LOD 0) and fragment bias_min /
+       * grad_min forms. */
+      const std::vector<uint8_t> shadow_vec = split_test_pack_sample3(
+         AGX_DIM_2D_ARRAY, -1, 0, 0, 30, -1, AGX_LOD_MODE_LOD_MIN, true, enc);
+      ASSERT_FALSE(shadow_vec.empty());
+      EXPECT_EQ(split_test_pack_sample3(AGX_DIM_2D_ARRAY, 10, 11, 12, 30, -1,
+                                        AGX_LOD_MODE_LOD_MIN, true, enc),
+                shadow_vec);
+      EXPECT_FALSE(split_test_pack_sample3(AGX_DIM_2D_ARRAY, 21, 9, 15, 30, -1,
+                                           AGX_LOD_MODE_LOD_MIN, true, enc)
+                      .empty());
+      EXPECT_TRUE(split_test_pack_sample3(AGX_DIM_2D_ARRAY, 21, 9, 30, 30, -1,
+                                          AGX_LOD_MODE_LOD_MIN, true, enc)
+                     .empty());
+
+      const std::vector<uint8_t> bias_min_vec = split_test_pack_sample3(
+         AGX_DIM_2D_ARRAY, -1, 0, 0, -1, 25, AGX_LOD_MODE_AUTO_LOD_BIAS_MIN,
+         true, enc, MESA_SHADER_FRAGMENT);
+      ASSERT_FALSE(bias_min_vec.empty());
+      EXPECT_FALSE(split_test_pack_sample3(
+                      AGX_DIM_2D_ARRAY, 21, 9, 15, -1, 25,
+                      AGX_LOD_MODE_AUTO_LOD_BIAS_MIN, true, enc,
+                      MESA_SHADER_FRAGMENT)
+                      .empty());
+
+      const std::vector<uint8_t> grad_min_vec = split_test_pack_sample3(
+         AGX_DIM_2D_ARRAY, -1, 0, 0, -1, 25, AGX_LOD_MODE_LOD_GRAD_MIN, true,
+         enc, MESA_SHADER_FRAGMENT);
+      ASSERT_FALSE(grad_min_vec.empty());
+      EXPECT_EQ(split_test_pack_sample3(AGX_DIM_2D_ARRAY, 10, 11, 12, -1, 25,
+                                        AGX_LOD_MODE_LOD_GRAD_MIN, true, enc,
+                                        MESA_SHADER_FRAGMENT),
+                grad_min_vec);
+      EXPECT_FALSE(split_test_pack_sample3(AGX_DIM_2D_ARRAY, 21, 9, 15, -1, 25,
+                                           AGX_LOD_MODE_LOD_GRAD_MIN, true, enc,
+                                           MESA_SHADER_FRAGMENT)
+                      .empty());
+   }
+
+   /* AGX3B 2D-array gather with register offset packs layer after x and y. */
+   const std::vector<uint8_t> gather_vec = split_test_pack_sample3(
+      AGX_DIM_2D_ARRAY, -1, 0, 0, -1, -1, AGX_LOD_MODE_AUTO_LOD, true,
+      AGX_ISA_ENCODING_AGX3B, MESA_SHADER_FRAGMENT, true);
+   ASSERT_FALSE(gather_vec.empty());
+   EXPECT_EQ(split_test_pack_sample3(AGX_DIM_2D_ARRAY, 10, 11, 12, -1, -1,
+                                     AGX_LOD_MODE_AUTO_LOD, true,
+                                     AGX_ISA_ENCODING_AGX3B,
+                                     MESA_SHADER_FRAGMENT, true),
+             gather_vec);
+   EXPECT_FALSE(split_test_pack_sample3(AGX_DIM_2D_ARRAY, 21, 9, 15, -1, -1,
+                                        AGX_LOD_MODE_AUTO_LOD, true,
+                                        AGX_ISA_ENCODING_AGX3B,
+                                        MESA_SHADER_FRAGMENT, true)
+                   .empty());
+}
+
+/* When x/y shares a register with z or a 2D-array layer, only the final read
+ * in staging order may discard it: c2 when staged after x/y, and x/y when c2
+ * is staged before x/y (combined_array_lod). */
+TEST(AGX3FetchBanks, SplitSample3DAnd2DArraySharedRegisterDiscardsOnce)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+      const unsigned max_slot = m5 ? 8 : 6;
+
+      /* Case 1: 3D plain (c2 staged AFTER x and y), x == z == r21 (half 42). */
+      {
+         const std::vector<uint8_t> bin = split_test_pack_sample3(
+            AGX_DIM_3D, 21, 9, 21, -1, -1, AGX_LOD_MODE_LOD_MIN, true, enc);
+         ASSERT_FALSE(bin.empty());
+         bool found = false;
+         for (unsigned slot = 1; slot <= max_slot && !found; ++slot) {
+            for (unsigned bank = 0; bank < 64 && !found; bank += 8) {
+               uint8_t x[AGX3_TEX_MAX_LENGTH], y[AGX3_TEX_MAX_LENGTH],
+                  z[AGX3_TEX_MAX_LENGTH];
+               uint8_t xl = 0, yl = 0, zl = 0;
+               const bool ok =
+                  (m5 ? agx3_tex_stage_copy_scalar_m5(bank, 42, slot, 0, true,
+                                                      false, x, &xl)
+                      : agx3_tex_stage_copy_hints(enc, bank, 42, slot, 0, false,
+                                                  false, x, &xl)) &&
+                  (m5 ? agx3_tex_stage_copy_scalar_m5(bank + 2, 18, slot, 0,
+                                                      false, true, y, &yl)
+                      : agx3_tex_stage_copy_hints(enc, bank + 2, 18, slot, 0,
+                                                  false, true, y, &yl)) &&
+                  agx3_tex_stage_copy_hints(enc, bank + 4, 42, slot, 0, false,
+                                            true, z, &zl);
+               if (!ok)
+                  continue;
+               for (size_t i = 0; i + xl + yl + zl <= bin.size(); ++i) {
+                  found |= std::memcmp(bin.data() + i, x, xl) == 0 &&
+                           std::memcmp(bin.data() + i + xl, y, yl) == 0 &&
+                           std::memcmp(bin.data() + i + xl + yl, z, zl) == 0;
+               }
+            }
+         }
+         EXPECT_TRUE(found);
+      }
+
+      /* Case 2: 2D-array register LOD (c2 staged BEFORE x and y),
+       * x == layer == r21 (half 42), lod == r25 (half 50). */
+      {
+         const std::vector<uint8_t> bin = split_test_pack_sample3(
+            AGX_DIM_2D_ARRAY, 21, 9, 21, -1, 25, AGX_LOD_MODE_LOD_MIN, true,
+            enc);
+         ASSERT_FALSE(bin.empty());
+         bool found = false;
+         for (unsigned slot = 1; slot <= max_slot && !found; ++slot) {
+            for (unsigned bank = 0; bank < 64 && !found; bank += 8) {
+               uint8_t lay[AGX3_TEX_MAX_LENGTH], x[AGX3_TEX_MAX_LENGTH],
+                  y[AGX3_TEX_MAX_LENGTH];
+               uint8_t ll = 0, xl = 0, yl = 0;
+               const bool ok =
+                  agx3_tex_stage_array_lod_at(enc, bank, 42, 50, slot, 0,
+                                              m5 ? true : false, false, false,
+                                              true, lay, &ll) &&
+                  (m5 ? agx3_tex_stage_copy_scalar_m5(bank, 42, slot, 0, false,
+                                                      true, x, &xl)
+                      : agx3_tex_stage_copy_hints(enc, bank, 42, slot, 0, false,
+                                                  true, x, &xl)) &&
+                  (m5 ? agx3_tex_stage_copy_scalar_m5(bank + 2, 18, slot, 0,
+                                                      false, true, y, &yl)
+                      : agx3_tex_stage_copy_hints(enc, bank + 2, 18, slot, 0,
+                                                  false, true, y, &yl));
+               if (!ok)
+                  continue;
+               for (size_t i = 0; i + ll + xl + yl <= bin.size(); ++i) {
+                  found |= std::memcmp(bin.data() + i, lay, ll) == 0 &&
+                           std::memcmp(bin.data() + i + ll, x, xl) == 0 &&
+                           std::memcmp(bin.data() + i + ll + xl, y, yl) == 0;
+               }
+            }
+         }
+         EXPECT_TRUE(found);
+      }
+   }
+}
+
+TEST(AGX3FetchBanks, SplitSample3DAnd2DArrayReplaceCollects)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = enc;
+      key.dev.chip = enc == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                   : AGX_CHIP_G16G;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7),
+                z = agx_mov_imm(b, 32, 1);
+      agx_index ref = agx_mov_imm(b, 32, 9);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *collect = agx_collect_to(b, coords, 3);
+      collect->src[0] = x;
+      collect->src[1] = y;
+      collect->src[2] = z;
+
+      /* 2D-array shadow, 3D plain, and a 2D-array shadow whose layer aliases
+       * its comparison reference (must stay a vector). */
+      agx_texture_sample_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), coords, agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_immediate(0), ref,
+         AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD, 1, false, true, false,
+         AGX_GATHER_NONE, false);
+      agx_texture_sample_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), coords, agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_immediate(0), agx_null(),
+         AGX_DIM_3D, AGX_LOD_MODE_AUTO_LOD, 15, false, false, false,
+         AGX_GATHER_NONE, false);
+      agx_texture_sample_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), coords, agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_immediate(0), z,
+         AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD, 1, false, true, false,
+         AGX_GATHER_NONE, false);
+
+      EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
+      unsigned split = 0, vector = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op != AGX_OPCODE_TEXTURE_SAMPLE)
+            continue;
+         if (!I->agx3_split_coords) {
+            EXPECT_EQ(I->nr_srcs, 6);
+            EXPECT_EQ(I->src[0].value, coords.value);
+            EXPECT_EQ(I->src[5].value, z.value);
+            ++vector;
+            continue;
+         }
+         ASSERT_EQ(I->nr_srcs, 8);
+         EXPECT_EQ(I->src[0].value, x.value);
+         EXPECT_EQ(I->src[6].value, y.value);
+         EXPECT_EQ(I->src[7].value, z.value);
+         ++split;
+      }
+      EXPECT_EQ(split, 2u);
+      EXPECT_EQ(vector, 1u);
+      ralloc_free(mem);
+   }
+}
+
 /* The M5 3D publication stages its coordinates with the wide scalar COPY, so
  * it reads them where they live instead of from fresh copies. */
 TEST(AGX3FetchBanks, ScalarPublicationReadsCoordinatesInPlace)
