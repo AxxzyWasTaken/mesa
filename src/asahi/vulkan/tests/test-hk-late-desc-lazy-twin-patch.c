@@ -165,14 +165,14 @@ create_late_sampler_layout(struct hk_physical_device *pdev,
 }
 
 static nir_shader *
-build_sampled_2d_compute_shader(void)
+build_sampled_2d_compute_shader_wg(uint16_t wg_x, uint16_t wg_y, uint16_t wg_z)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "late desc lazy twin cs");
    b.shader->info.internal = false;
-   b.shader->info.workgroup_size[0] = 32;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size[0] = wg_x;
+   b.shader->info.workgroup_size[1] = wg_y;
+   b.shader->info.workgroup_size[2] = wg_z;
 
    nir_variable *tex = nir_variable_create(
       b.shader, nir_var_uniform,
@@ -203,6 +203,12 @@ build_sampled_2d_compute_shader(void)
       &b, addr, nir_var_mem_global, glsl_uint_type(), 0, 4, 0);
    nir_store_deref(&b, dst, nir_f2u32(&b, nir_channel(&b, &txl->def, 0)), 1);
    return b.shader;
+}
+
+static nir_shader *
+build_sampled_2d_compute_shader(void)
+{
+   return build_sampled_2d_compute_shader_wg(32, 1, 1);
 }
 
 static nir_shader *
@@ -1261,6 +1267,292 @@ test_g17p_fast_direct_set_rebind(void)
    free(f);
 }
 
+static void
+decode_cdm_direct_grid_local(enum agx_chip chip, const uint8_t *rec,
+                             uint32_t global_out[3], uint32_t local_out[3])
+{
+   const size_t global_off = agx_chip_is_agx2(chip)
+                                ? (chip == AGX_CHIP_G14X ? 12u : 8u)
+                                : 16u;
+   const size_t local_off = global_off + 12u;
+   for (unsigned i = 0; i < 3; ++i) {
+      uint32_t g, l;
+      memcpy(&g, rec + global_off + i * 4u, 4);
+      memcpy(&l, rec + local_off + i * 4u, 4);
+      global_out[i] = util_le32_to_cpu(g);
+      local_out[i] = util_le32_to_cpu(l);
+   }
+}
+
+static void
+test_compute_workgroup_split_mismatch(enum agx_chip chip)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   /* Case A: original fast shader launches with workgroup-split launch_size
+    * (16x16x1 for API 16x32x1), while the compiled emulation twin is unsplit
+    * (launch_size == {0,0,0}) and must launch with full 16x32x1. */
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *cs_split = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_sampled_2d_compute_shader_wg(16, 32, 1), 1, layouts);
+   CHECK(cs_split->late_desc_lazy_twin);
+   struct hk_shader *orig_split = hk_only_variant(cs_split);
+   CHECK(orig_split->b.info.workgroup_size[0] == 16 &&
+         orig_split->b.info.workgroup_size[1] == 32 &&
+         orig_split->b.info.workgroup_size[2] == 1);
+   if (agx_chip_native_or_m5(chip)) {
+      CHECK(orig_split->b.info.launch_size[0] == 16 &&
+            orig_split->b.info.launch_size[1] == 16 &&
+            orig_split->b.info.launch_size[2] == 1);
+   } else {
+      orig_split->b.info.launch_size[0] = 16;
+      orig_split->b.info.launch_size[1] = 16;
+      orig_split->b.info.launch_size[2] = 1;
+   }
+
+   f->cmd.state.cs.shader = cs_split;
+   f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+   f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+
+   /* Two dispatches so G17P exercises both hk_dispatch_g17p_native() and the
+    * steady-state fast direct dispatch path. */
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 3, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 2);
+
+   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   for (unsigned i = 0; i < 2; ++i) {
+      CHECK(sites[i].comp.split_local);
+      CHECK(sites[i].comp.local_size[0] == 16 &&
+            sites[i].comp.local_size[1] == 32 &&
+            sites[i].comp.local_size[2] == 1);
+      uint32_t g[3], l[3];
+      decode_cdm_direct_grid_local(chip, sites[i].record, g, l);
+      CHECK(g[0] == (i == 0 ? 32u : 48u) && g[1] == 32u && g[2] == 1u);
+      CHECK(l[0] == 16u && l[1] == 16u && l[2] == 1u);
+   }
+
+   /* Flip border_emulation, resolve the twin, and disqualify workgroup
+    * splitting on it before submit-time patching. */
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   struct hk_api_shader *twin_unsplit =
+      hk_resolve_emulation_twin(&f->dev, cs_split, false);
+   CHECK(twin_unsplit != NULL && twin_unsplit != cs_split);
+   struct hk_shader *twin_unsplit_s = hk_only_variant(twin_unsplit);
+   twin_unsplit_s->b.info.launch_size[0] = 0;
+   twin_unsplit_s->b.info.launch_size[1] = 0;
+   twin_unsplit_s->b.info.launch_size[2] = 0;
+
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+
+   for (unsigned i = 0; i < 2; ++i) {
+      uint32_t g[3], l[3];
+      decode_cdm_direct_grid_local(chip, sites[i].record, g, l);
+      CHECK(g[0] == (i == 0 ? 32u : 48u) && g[1] == 32u && g[2] == 1u);
+      CHECK(l[0] == 16u && l[1] == 32u && l[2] == 1u);
+   }
+
+   /* Case B (reverse): original fast shader is unsplit (launch_size == {0}),
+    * while the emulating twin has launch_size == {16, 16, 1}. Patching must
+    * switch the CDM local_size to the twin's split launch_size. */
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   f->cs.lazy_twin_sites = 0;
+   f->cs.current = f->cs.start;
+   f->cmd.current_cs.cs = &f->cs;
+   f->cmd.g17p_cs_fast.valid = false;
+   f->cmd.g17p_cs_cache.valid = false;
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+   struct hk_api_shader *cs_unsplit = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_sampled_2d_compute_shader_wg(16, 32, 1), 1, layouts);
+   CHECK(cs_unsplit->late_desc_lazy_twin);
+   struct hk_shader *orig_unsplit = hk_only_variant(cs_unsplit);
+   orig_unsplit->b.info.launch_size[0] = 0;
+   orig_unsplit->b.info.launch_size[1] = 0;
+   orig_unsplit->b.info.launch_size[2] = 0;
+
+   f->cmd.state.cs.shader = cs_unsplit;
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 3, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 2);
+
+   sites = f->cmd.lazy_twin_sites.data;
+   for (unsigned i = 0; i < 2; ++i) {
+      CHECK(!sites[i].comp.split_local);
+      uint32_t g[3], l[3];
+      decode_cdm_direct_grid_local(chip, sites[i].record, g, l);
+      CHECK(g[0] == (i == 0 ? 32u : 48u) && g[1] == 32u && g[2] == 1u);
+      CHECK(l[0] == 16u && l[1] == 32u && l[2] == 1u);
+   }
+
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   struct hk_api_shader *twin_split =
+      hk_resolve_emulation_twin(&f->dev, cs_unsplit, false);
+   CHECK(twin_split != NULL && twin_split != cs_unsplit);
+   struct hk_shader *twin_split_s = hk_only_variant(twin_split);
+   twin_split_s->b.info.launch_size[0] = 16;
+   twin_split_s->b.info.launch_size[1] = 16;
+   twin_split_s->b.info.launch_size[2] = 1;
+
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+
+   for (unsigned i = 0; i < 2; ++i) {
+      uint32_t g[3], l[3];
+      decode_cdm_direct_grid_local(chip, sites[i].record, g, l);
+      CHECK(g[0] == (i == 0 ? 32u : 48u) && g[1] == 32u && g[2] == 1u);
+      CHECK(l[0] == 16u && l[1] == 16u && l[2] == 1u);
+   }
+
+   hk_api_shader_destroy(&f->dev.vk, &cs_split->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &cs_unsplit->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_unsignaled_external_wait_patching(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17P);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *cs_api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE, build_sampled_2d_compute_shader(), 1,
+      layouts);
+   CHECK(cs_api->late_desc_lazy_twin);
+
+   struct hk_queue q = {0};
+   struct hk_queue q_other = {0};
+   list_inithead(&f->dev.vk.queues);
+   list_addtail(&q.vk.link, &f->dev.vk.queues);
+   list_addtail(&q_other.vk.link, &f->dev.vk.queues);
+
+   f->cmd.state.cs.shader = cs_api;
+   f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+   f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+   f->cmd.usage_flags = 0;
+   f->cmd.state.alias_host_wait = false;
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
+   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
+                                    struct hk_lazy_twin_site) == 1);
+
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   struct vk_queue_submit submit_plain = {
+      .command_buffer_count = 1,
+      .command_buffers = &cmd_vk,
+   };
+   bool has_host = true, has_ext = true;
+   CHECK(!hk_submit_has_external_wait(&f->dev, &submit_plain));
+   CHECK(!hk_submit_forces_full_lazy_twins(&f->dev, &q, &submit_plain,
+                                           &has_host, &has_ext));
+   CHECK(!has_host && !has_ext);
+
+   /* 1. Direct submit with an unsignaled timeline semaphore wait must set
+    *    submit_has_external_wait = true and force full lazy-twin patching. */
+   struct vk_sync_type tl_type = {
+      .size = sizeof(struct vk_sync),
+      .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_CPU_WAIT,
+   };
+   struct vk_sync unsignaled_tl = {
+      .type = &tl_type,
+      .flags = VK_SYNC_IS_TIMELINE,
+   };
+   struct vk_sync_wait tl_wait = {
+      .sync = &unsignaled_tl,
+      .wait_value = 1,
+   };
+   struct vk_queue_submit submit_wait = {
+      .wait_count = 1,
+      .waits = &tl_wait,
+      .command_buffer_count = 1,
+      .command_buffers = &cmd_vk,
+   };
+   CHECK(hk_submit_has_external_wait(&f->dev, &submit_wait));
+   const bool force_direct = hk_submit_forces_full_lazy_twins(
+      &f->dev, &q, &submit_wait, &has_host, &has_ext);
+   CHECK(force_direct && !has_host && has_ext);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, force_direct) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_min_lod_mask) ==
+         f->cmd.lazy_twin_min_lod_mask);
+
+   /* 2. Subsequent submit on the same or another queue while q's external-wait
+    *    timeline point is still unsignaled must also force full patching. */
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   f->cs.lazy_twin_sites = 0;
+   f->cs.current = f->cs.start;
+   f->cmd.current_cs.cs = &f->cs;
+   f->cmd.g17p_cs_fast.valid = false;
+   f->cmd.g17p_cs_cache.valid = false;
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
+
+   p_atomic_set(&q.drm.signalled_value, 4);
+   p_atomic_set(&q.drm.pending_external_wait_point, 7);
+   CHECK(hk_device_has_pending_external_wait(&f->dev, &q));
+   CHECK(hk_device_has_pending_external_wait(&f->dev, &q_other));
+   const bool force_cross = hk_submit_forces_full_lazy_twins(
+      &f->dev, &q_other, &submit_plain, &has_host, &has_ext);
+   CHECK(force_cross && !has_host && !has_ext);
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, force_cross) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
+   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_min_lod_mask) ==
+         f->cmd.lazy_twin_min_lod_mask);
+
+   /* Once q's pending external-wait timeline point retires, the pending point
+    * clears atomically and subsequent submits stop forcing full patching. */
+   hk_queue_note_signalled(&q, 7);
+   CHECK(!hk_device_has_pending_external_wait(&f->dev, &q_other));
+   CHECK(!hk_device_has_pending_external_wait(&f->dev, &q));
+   CHECK(p_atomic_read(&q.drm.pending_external_wait_point) == 0);
+   CHECK(!hk_submit_forces_full_lazy_twins(&f->dev, &q_other, &submit_plain,
+                                           &has_host, &has_ext));
+
+   /* Empty wait-only external wait point also forces full patching across
+    * queues until cleared. */
+   p_atomic_set(&q.drm.pending_empty_external_wait_point, 2);
+   CHECK(hk_device_has_pending_external_wait(&f->dev, &q));
+   CHECK(hk_device_has_pending_external_wait(&f->dev, &q_other));
+   CHECK(hk_submit_forces_full_lazy_twins(&f->dev, &q_other, &submit_plain,
+                                          &has_host, &has_ext));
+   p_atomic_set(&q.drm.pending_empty_external_wait_point, 0);
+   CHECK(!hk_device_has_pending_external_wait(&f->dev, &q_other));
+
+   list_inithead(&f->dev.vk.queues);
+   hk_api_shader_destroy(&f->dev.vk, &cs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -1275,6 +1567,10 @@ main(void)
    test_agx3_no_helper_scratch(AGX_CHIP_G17S);
    test_edge_cases_g17p();
    test_g17p_fast_direct_set_rebind();
+   test_compute_workgroup_split_mismatch(AGX_CHIP_G14G);
+   test_compute_workgroup_split_mismatch(AGX_CHIP_G17P);
+   test_compute_workgroup_split_mismatch(AGX_CHIP_G17S);
+   test_unsignaled_external_wait_patching();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

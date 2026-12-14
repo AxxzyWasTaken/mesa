@@ -15111,18 +15111,28 @@ hk_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit)
    return NULL;
 }
 
-static bool
-hk_single_queue_has_pending_host_wait(struct hk_device *dev,
-                                      struct hk_queue *queue)
+static inline void
+hk_atomic_max_u64(uint64_t *dst, uint64_t val)
 {
-   const uint64_t pt = p_atomic_read(&queue->drm.pending_host_wait_point);
+   uint64_t cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
+   while (val > cur &&
+          !__atomic_compare_exchange_n(dst, &cur, val, true, __ATOMIC_RELEASE,
+                                       __ATOMIC_RELAXED))
+      ;
+}
+
+static bool
+hk_single_queue_timeline_point_pending(struct hk_device *dev,
+                                       struct hk_queue *queue,
+                                       uint64_t *point_field)
+{
+   const uint64_t pt = p_atomic_read(point_field);
    if (likely(!pt))
       return false;
    if (pt <= p_atomic_read(&queue->drm.signalled_value)) {
       uint64_t expected = pt;
-      if (__atomic_compare_exchange_n(&queue->drm.pending_host_wait_point,
-                                      &expected, 0, false, __ATOMIC_ACQ_REL,
-                                      __ATOMIC_RELAXED))
+      if (__atomic_compare_exchange_n(point_field, &expected, 0, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
          return false;
       return expected != 0;
    }
@@ -15132,12 +15142,46 @@ hk_single_queue_has_pending_host_wait(struct hk_device *dev,
       hk_queue_note_signalled(queue, done);
       if (done >= pt) {
          uint64_t expected = pt;
-         if (__atomic_compare_exchange_n(&queue->drm.pending_host_wait_point,
-                                         &expected, 0, false, __ATOMIC_ACQ_REL,
-                                         __ATOMIC_RELAXED))
+         if (__atomic_compare_exchange_n(point_field, &expected, 0, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             return false;
          return expected != 0;
       }
+   }
+   return true;
+}
+
+static bool
+hk_single_queue_has_pending_host_wait(struct hk_device *dev,
+                                      struct hk_queue *queue)
+{
+   return hk_single_queue_timeline_point_pending(
+      dev, queue, &queue->drm.pending_host_wait_point);
+}
+
+static bool
+hk_single_queue_has_pending_external_wait_atomic(struct hk_device *dev,
+                                                 struct hk_queue *queue)
+{
+   if (hk_single_queue_timeline_point_pending(
+          dev, queue, &queue->drm.pending_external_wait_point))
+      return true;
+
+   const uint64_t ept =
+      p_atomic_read(&queue->drm.pending_empty_external_wait_point);
+   if (likely(!ept))
+      return false;
+   uint64_t done = 0;
+   if (queue->drm.empty_wait_syncobj &&
+       drmSyncobjQuery(dev->dev.fd, &queue->drm.empty_wait_syncobj, &done,
+                       1) == 0 &&
+       done >= ept) {
+      uint64_t expected = ept;
+      if (__atomic_compare_exchange_n(
+             &queue->drm.pending_empty_external_wait_point, &expected, 0, false,
+             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+         return false;
+      return expected != 0;
    }
    return true;
 }
@@ -15155,6 +15199,59 @@ hk_queue_has_pending_host_wait(struct hk_device *dev, struct hk_queue *queue)
       }
    }
    return false;
+}
+
+bool
+hk_device_has_pending_external_wait(struct hk_device *dev,
+                                    struct hk_queue *queue)
+{
+   if (queue && hk_single_queue_has_pending_external_wait_atomic(dev, queue))
+      return true;
+   if (dev->vk.queues.next) {
+      list_for_each_entry(struct vk_queue, vk_q, &dev->vk.queues, link) {
+         struct hk_queue *other = container_of(vk_q, struct hk_queue, vk);
+         if (other != queue &&
+             hk_single_queue_has_pending_external_wait_atomic(dev, other))
+            return true;
+      }
+   }
+   return false;
+}
+
+bool
+hk_submit_has_external_wait(struct hk_device *dev,
+                            const struct vk_queue_submit *submit)
+{
+   return submit && submit->wait_count > 0 &&
+          !hk_submit_waits_host_or_gpu_internal(dev, submit);
+}
+
+bool
+hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
+                                 const struct vk_queue_submit *submit,
+                                 bool *submit_has_host_wait_out,
+                                 bool *submit_has_external_wait_out)
+{
+   bool submit_has_host_wait = false;
+   if (submit) {
+      for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+         const struct hk_cmd_buffer *cmd =
+            (const struct hk_cmd_buffer *)submit->command_buffers[i];
+         if (unlikely(cmd->state.alias_host_wait)) {
+            submit_has_host_wait = true;
+            break;
+         }
+      }
+   }
+   const bool submit_has_external_wait =
+      hk_submit_has_external_wait(dev, submit);
+   if (submit_has_host_wait_out)
+      *submit_has_host_wait_out = submit_has_host_wait;
+   if (submit_has_external_wait_out)
+      *submit_has_external_wait_out = submit_has_external_wait;
+   return submit_has_host_wait || submit_has_external_wait ||
+          hk_queue_has_pending_host_wait(dev, queue) ||
+          hk_device_has_pending_external_wait(dev, queue);
 }
 
 static VkResult
@@ -15199,20 +15296,15 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * image view existed on a late-descriptor layout carry the fast twin at
     * their patch sites; switch those sites to the emulating twin before the
     * streams are packed or submitted. If this submit carries a host-set
-    * VkEvent wait or an earlier host-set VkEvent wait is still pending on this
-    * queue, force full emulation so a sampler/view created before vkSetEvent()
-    * cannot execute against an unpatched CB queued behind it. */
+    * VkEvent wait or an unsignalled timeline/external wait, or an earlier
+    * host/external wait is still pending on any device queue, force full
+    * emulation so a sampler/view created before vkSetEvent() or
+    * vkSignalSemaphore() cannot execute against an unpatched CB queued behind
+    * it. */
    bool submit_has_host_wait = false;
-   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
-      const struct hk_cmd_buffer *cmd =
-         (const struct hk_cmd_buffer *)submit->command_buffers[i];
-      if (unlikely(cmd->state.alias_host_wait)) {
-         submit_has_host_wait = true;
-         break;
-      }
-   }
-   const bool force_full_lazy_twins =
-      submit_has_host_wait || hk_queue_has_pending_host_wait(dev, queue);
+   bool submit_has_external_wait = false;
+   const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins(
+      dev, queue, submit, &submit_has_host_wait, &submit_has_external_wait);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
@@ -15239,11 +15331,17 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
    else if (result == VK_SUCCESS) {
-      if (unlikely(submit_has_host_wait && queue->drm.timeline_value > 0) &&
-          queue->drm.timeline_value >
-             p_atomic_read(&queue->drm.pending_host_wait_point))
-         p_atomic_set(&queue->drm.pending_host_wait_point,
-                      queue->drm.timeline_value);
+      if (unlikely(submit_has_host_wait && queue->drm.timeline_value > 0))
+         hk_atomic_max_u64(&queue->drm.pending_host_wait_point,
+                           queue->drm.timeline_value);
+      if (unlikely(submit_has_external_wait)) {
+         if (queue->drm.timeline_value > prev_timeline)
+            hk_atomic_max_u64(&queue->drm.pending_external_wait_point,
+                              queue->drm.timeline_value);
+         if (queue->drm.empty_wait_external_point > 0)
+            hk_atomic_max_u64(&queue->drm.pending_empty_external_wait_point,
+                              queue->drm.empty_wait_external_point);
+      }
       if (has_compute && queue->drm.timeline_value > prev_timeline)
          hk_compute_kick_note(dev, queue);
    }

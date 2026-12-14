@@ -3221,8 +3221,20 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .comp = {
             .texture_pointers = texture_pointers,
             .global_size = {grid.count[0], grid.count[1], grid.count[2]},
-            .local_size = {local_size.x, local_size.y, local_size.z},
+            .local_size = {
+               cmd->state.cs.lazy_unsplit_local[0]
+                  ? cmd->state.cs.lazy_unsplit_local[0]
+                  : local_size.x,
+               cmd->state.cs.lazy_unsplit_local[0]
+                  ? cmd->state.cs.lazy_unsplit_local[1]
+                  : local_size.y,
+               cmd->state.cs.lazy_unsplit_local[0]
+                  ? cmd->state.cs.lazy_unsplit_local[2]
+                  : local_size.z,
+            },
             .coalesced_local = cmd->state.cs.lazy_coalesced_local,
+            .split_local = cmd->state.cs.lazy_split_local,
+            .in_threads = cmd->state.cs.lazy_in_threads,
          },
       };
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -3936,8 +3948,20 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .comp = {
             .texture_pointers = texture_pointers,
             .global_size = {grid.count[0], grid.count[1], grid.count[2]},
-            .local_size = {local_size.x, local_size.y, local_size.z},
+            .local_size = {
+               cmd->state.cs.lazy_unsplit_local[0]
+                  ? cmd->state.cs.lazy_unsplit_local[0]
+                  : local_size.x,
+               cmd->state.cs.lazy_unsplit_local[0]
+                  ? cmd->state.cs.lazy_unsplit_local[1]
+                  : local_size.y,
+               cmd->state.cs.lazy_unsplit_local[0]
+                  ? cmd->state.cs.lazy_unsplit_local[2]
+                  : local_size.z,
+            },
             .coalesced_local = cmd->state.cs.lazy_coalesced_local,
+            .split_local = cmd->state.cs.lazy_split_local,
+            .in_threads = cmd->state.cs.lazy_in_threads,
             .g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev),
          },
       };
@@ -7312,11 +7336,14 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * launch of a shader whose builtins do not depend on the hardware
     * workgroup uses its smaller hardware workgroup
     * (agx_nir_lower_workgroup_split). */
+   const struct agx_workgroup unsplit_local = local_size;
    bool coalesced_local = false;
+   bool split_local = false;
    if (!agx_is_indirect(grid) && !in_threads && selected->b.info.launch_size[0]) {
       local_size = agx_workgroup(selected->b.info.launch_size[0],
                                  selected->b.info.launch_size[1],
                                  selected->b.info.launch_size[2]);
+      split_local = true;
    } else if (!agx_is_indirect(grid) && !in_threads &&
               hk_chip_coalesces_workgroups(hk_cmd_buffer_device(cmd)->dev.chip) &&
               (selected->info.agx3_root_reads & HK_ROOT_PROVEN_WG_COALESCE_SAFE) &&
@@ -7370,24 +7397,47 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          coalesced_local = true;
       }
    }
+   cmd->state.cs.lazy_unsplit_local[0] = unsplit_local.x;
+   cmd->state.cs.lazy_unsplit_local[1] = unsplit_local.y;
+   cmd->state.cs.lazy_unsplit_local[2] = unsplit_local.z;
    cmd->state.cs.lazy_coalesced_local = coalesced_local;
+   cmd->state.cs.lazy_split_local = split_local;
+   cmd->state.cs.lazy_in_threads = in_threads;
 
    if (cs->g18_dispatch_sealed) {
       cs = hk_cmd_buffer_get_cs(cmd, true);
-      if (!cs)
+      if (!cs) {
+         cmd->state.cs.lazy_unsplit_local[0] = 0;
+         cmd->state.cs.lazy_unsplit_local[1] = 0;
+         cmd->state.cs.lazy_unsplit_local[2] = 0;
+         cmd->state.cs.lazy_coalesced_local = false;
+         cmd->state.cs.lazy_split_local = false;
+         cmd->state.cs.lazy_in_threads = false;
          return;
+      }
    }
    /* A single-kick trace (hk_trace_rays_single_kick()) launches whichever
     * of its kernels the GPU selects from the one stream that names them all,
     * so every kernel's resource profile must land in that stream. Take each
     * captured kernel as driving the intersector: a split then comes before
     * the first kernel, never between two. */
+   const uint32_t m5_window_threads =
+      unlikely(late_lazy) ? MAX2(agx_workgroup_threads(local_size),
+                                 agx_workgroup_threads(unsplit_local))
+                          : agx_workgroup_threads(local_size);
    cs = hk_cmd_buffer_m5_window_cs(cmd, &cmd->current_cs.cs, cs,
                                    selected->b.info.uses_ray_traversal ||
                                       cmd->m5_rt_capture,
-                                   agx_workgroup_threads(local_size));
-   if (!cs)
+                                   m5_window_threads);
+   if (!cs) {
+      cmd->state.cs.lazy_unsplit_local[0] = 0;
+      cmd->state.cs.lazy_unsplit_local[1] = 0;
+      cmd->state.cs.lazy_unsplit_local[2] = 0;
+      cmd->state.cs.lazy_coalesced_local = false;
+      cmd->state.cs.lazy_split_local = false;
+      cmd->state.cs.lazy_in_threads = false;
       return;
+   }
    uint8_t saved_im2col_push[sizeof(struct hk_im2col_push)];
    if (has_im2col_push) {
       memcpy(saved_im2col_push, desc->root.push + im2col_push_off, sizeof(saved_im2col_push));
@@ -7396,7 +7446,12 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
    cs->last_agx2_cdm_launch = NULL;
    hk_dispatch_with_local_size(cmd, cs, selected, grid, local_size);
+   cmd->state.cs.lazy_unsplit_local[0] = 0;
+   cmd->state.cs.lazy_unsplit_local[1] = 0;
+   cmd->state.cs.lazy_unsplit_local[2] = 0;
    cmd->state.cs.lazy_coalesced_local = false;
+   cmd->state.cs.lazy_split_local = false;
+   cmd->state.cs.lazy_in_threads = false;
    if (unlikely(late_lazy && selected == s && cs->last_agx2_cdm_launch &&
                 agx_chip_is_agx2(hk_cmd_buffer_device(cmd)->dev.chip))) {
       struct hk_lazy_twin_site site = {
@@ -7412,8 +7467,11 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          .root_size = desc->uploaded_root_size,
          .comp = {
             .global_size = {grid.count[0], grid.count[1], grid.count[2]},
-            .local_size = {local_size.x, local_size.y, local_size.z},
+            .local_size = {unsplit_local.x, unsplit_local.y, unsplit_local.z},
             .cdm_mode = (uint8_t)grid.mode,
+            .coalesced_local = coalesced_local,
+            .split_local = split_local,
+            .in_threads = in_threads,
          },
       };
       hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
@@ -8674,13 +8732,16 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                                    ? dev->rodata.indexed_heap_pointers
                                    : 0,
             .global_size = {global_size[0], global_size[1], global_size[2]},
-            .local_size = {local_size[0], local_size[1], local_size[2]},
+            .local_size = {fast->api_local[0], fast->api_local[1],
+                           fast->api_local[2]},
             .push_cpu = fast->last_push_cpu,
             .push_min_B = fast->last_push_cpu ? fast->push_min_B : 0,
             .push_size_B = fast->last_push_cpu ? fast->push_size_B : 0,
             .coalesced_local = local_size[0] != fast->launch_local[0] ||
                                local_size[1] != fast->launch_local[1] ||
                                local_size[2] != fast->launch_local[2],
+            .split_local = fast->s->b.info.launch_size[0] != 0,
+            .in_threads = false,
             .g15_hal200_launch = true,
          },
       };
@@ -9047,6 +9108,28 @@ hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    hk_dispatch_indirect(cmd, addr, sparse_map_addr);
 }
 
+static inline void
+hk_lazy_twin_compute_local_size(const struct hk_lazy_twin_site *site,
+                                const struct hk_shader *s, bool indirect,
+                                uint32_t out[3])
+{
+   if (!indirect && !site->comp.in_threads && s->b.info.launch_size[0]) {
+      out[0] = s->b.info.launch_size[0];
+      out[1] = s->b.info.launch_size[1];
+      out[2] = s->b.info.launch_size[2];
+   } else if (!indirect &&
+              (site->comp.coalesced_local || site->comp.split_local) &&
+              s->b.info.workgroup_size[0]) {
+      out[0] = s->b.info.workgroup_size[0];
+      out[1] = s->b.info.workgroup_size[1];
+      out[2] = s->b.info.workgroup_size[2];
+   } else {
+      out[0] = site->comp.local_size[0];
+      out[1] = site->comp.local_size[1];
+      out[2] = site->comp.local_size[2];
+   }
+}
+
 bool
 hk_patch_compute_lazy_twin_site(struct hk_device *dev,
                                 struct hk_lazy_twin_patch_alloc *alloc,
@@ -9098,13 +9181,10 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
             .count = {site->comp.global_size[0], site->comp.global_size[1],
                       site->comp.global_size[2]},
          };
+         uint32_t local_size[3];
+         hk_lazy_twin_compute_local_size(site, s, false, local_size);
          struct agx_workgroup wg =
-            s->b.info.launch_size[0]
-               ? agx_workgroup(s->b.info.launch_size[0],
-                               s->b.info.launch_size[1],
-                               s->b.info.launch_size[2])
-               : agx_workgroup(site->comp.local_size[0], site->comp.local_size[1],
-                               site->comp.local_size[2]);
+            agx_workgroup(local_size[0], local_size[1], local_size[2]);
          uint32_t words[10] = {0};
          uint32_t *end =
             agx_cdm_launch(words, dev->dev.chip, grid, wg, launch, usc);
@@ -9197,22 +9277,8 @@ hk_patch_compute_lazy_twin_site(struct hk_device *dev,
          return false;
    }
 
-   uint32_t local_size[3] = {
-      site->comp.local_size[0],
-      site->comp.local_size[1],
-      site->comp.local_size[2],
-   };
-   if (!indirect) {
-      if (s->b.info.launch_size[0]) {
-         local_size[0] = s->b.info.launch_size[0];
-         local_size[1] = s->b.info.launch_size[1];
-         local_size[2] = s->b.info.launch_size[2];
-      } else if (site->comp.coalesced_local) {
-         local_size[0] = s->b.info.workgroup_size[0];
-         local_size[1] = s->b.info.workgroup_size[1];
-         local_size[2] = s->b.info.workgroup_size[2];
-      }
-   }
+   uint32_t local_size[3];
+   hk_lazy_twin_compute_local_size(site, s, indirect, local_size);
 
    struct agx3_compute_program launch;
    if (m5) {

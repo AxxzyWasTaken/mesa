@@ -2180,9 +2180,12 @@ struct hk_compute_state {
     * samplers (including bindless), so Vulkan 1.0 SHADER_READ/WRITE barriers
     * keep the default word. */
    bool cdm_stream_has_images;
-   /* True if dispatch_grid_shader_impl() reshaped local_size via workgroup
-    * coalescing/splitting for the current dispatch. */
+   /* Unsplit workgroup size and reshaping flags for the active dispatch in
+    * dispatch_grid_shader_impl(), consumed by lazy-twin site recording. */
+   uint16_t lazy_unsplit_local[3];
    bool lazy_coalesced_local;
+   bool lazy_split_local;
+   bool lazy_in_threads;
 };
 
 /*
@@ -4700,6 +4703,8 @@ struct hk_lazy_twin_site {
          uint16_t push_size_B;
          uint8_t cdm_mode;
          bool coalesced_local;
+         bool split_local;
+         bool in_threads;
          bool g15_hal200_launch;
          bool ordering_memory_scope;
       } comp;
