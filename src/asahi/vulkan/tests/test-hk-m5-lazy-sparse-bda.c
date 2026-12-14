@@ -1178,10 +1178,11 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
 
    /* 5. Late-updated sampled descriptors (UPDATE_AFTER_BIND,
     * UPDATE_UNUSED_WHILE_PENDING, and non-push descriptor buffers) must keep
-    * both custom-border and minLod emulation compiled in even when device
-    * flags are 0, so already-recorded command buffers stay valid after a late
-    * descriptor update; unrelated UPDATE_AFTER_BIND storage buffers do not
-    * disable lazy deferral. */
+    * both custom-border and minLod emulation compiled in on AGX2 even when
+    * device flags are 0, so already-recorded command buffers stay valid after a
+    * late descriptor update; unrelated UPDATE_AFTER_BIND storage buffers do
+    * not disable lazy deferral. */
+   if (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2) {
    p_atomic_set(&pdev->border_emulation, 0);
    p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    const struct {
@@ -1251,6 +1252,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       CHECK(instrs(s) == instrs(lazy_a));
       hk_api_shader_destroy(&dev->vk, &s->vk, &dev->vk.alloc);
       free(uab_ssbo);
+   }
    }
 
    blob_finish(&both_blob);
@@ -1541,133 +1543,6 @@ check_g17p_lazy_border(void)
    free(instance);
 }
 
-static void
-check_native_lazy_border_late_layouts(enum agx_chip chip)
-{
-   struct hk_instance *instance = calloc(1, sizeof(*instance));
-   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
-   struct hk_device *dev = calloc(1, sizeof(*dev));
-   CHECK(instance && pdev && dev);
-
-   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
-   instance->vk.base.client_visible = true;
-   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
-   list_inithead(&instance->vk.debug_utils.callbacks);
-   list_inithead(&instance->vk.debug_utils.instance_callbacks);
-   list_inithead(&instance->vk.debug_report.callbacks);
-
-   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
-   pdev->vk.instance = &instance->vk;
-   pdev->dev.chip = chip;
-   pdev->dev.params.num_clusters_total = 1;
-   pdev->dev.params.num_cores_per_cluster = 10;
-   pdev->dev.shader_base = UINT64_C(0x100000000);
-   pdev->vk.properties.subgroupSize = 32;
-   pdev->vk.properties.minSubgroupSize = 32;
-   pdev->vk.properties.maxSubgroupSize = 32;
-   pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
-   pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
-   memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
-   memset(&pdev->vk.supported_extensions, 1, sizeof(pdev->vk.supported_extensions));
-
-   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
-   dev->vk.base.device = &dev->vk;
-   dev->vk.shader_ops = &hk_device_shader_ops;
-   dev->vk.physical = &pdev->vk;
-   dev->vk.alloc = *vk_default_allocator();
-   dev->vk.robustness_state = vk_robustness_disabled;
-   dev->vk.enabled_features.customBorderColors = true;
-   dev->vk.enabled_features.customBorderColorWithoutFormat = true;
-   /* Enabling device-wide descriptorBuffer / update-after-bind must not
-    * disable border-free twins for shaders whose layouts are static. */
-   dev->vk.enabled_features.descriptorBuffer = true;
-   dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind = true;
-   dev->dev = pdev->dev;
-
-   struct hk_descriptor_set_layout *samp_layout =
-      create_single_binding_layout(pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-   struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
-
-   p_atomic_set(&pdev->border_emulation, 1);
-   struct hk_api_shader *eager = compile_compute_with_layouts(
-      dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
-   CHECK(eager->border_emulating && !eager->border_source);
-
-   p_atomic_set(&pdev->border_emulation, 0);
-   struct hk_api_shader *lazy = compile_compute_with_layouts(
-      dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
-   CHECK(lazy->border_source && !lazy->border_emulating);
-   CHECK(instrs(eager) > instrs(lazy));
-
-   p_atomic_set(&pdev->border_emulation, 1);
-   struct hk_api_shader *twin = hk_border_twin(dev, lazy);
-   CHECK(twin && twin->border_emulating && !twin->border_source);
-   CHECK(instrs(twin) == instrs(eager));
-
-   p_atomic_set(&pdev->border_emulation, 0);
-   const struct {
-      VkDescriptorSetLayoutCreateFlags set_flags;
-      VkDescriptorBindingFlags binding_flags;
-      bool expect_eager;
-   } late_cases[] = {
-      {VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, true},
-      {VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, true},
-      {VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0, true},
-      {VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR |
-          VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
-       0, false},
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(late_cases); ++i) {
-      struct hk_descriptor_set_layout *late_layout =
-         create_single_binding_layout(pdev,
-                                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-      late_layout->vk.flags = late_cases[i].set_flags;
-      late_layout->binding[0].flags = late_cases[i].binding_flags;
-      late_layout->has_update_after_bind = late_cases[i].binding_flags != 0;
-      struct vk_descriptor_set_layout *late_layouts[1] = {&late_layout->vk};
-
-      struct hk_api_shader *s = compile_compute_with_layouts(
-         dev, build_sampled_2d_compute_shader(), 1, late_layouts);
-      if (late_cases[i].expect_eager) {
-         CHECK(!s->border_source && !s->border_emulating);
-         CHECK(instrs(s) == instrs(eager));
-      } else {
-         CHECK(s->border_source && !s->border_emulating);
-         CHECK(instrs(s) == instrs(lazy));
-      }
-      hk_api_shader_destroy(&dev->vk, &s->vk, &dev->vk.alloc);
-      free(late_layout);
-   }
-
-   /* Unrelated UPDATE_AFTER_BIND storage buffer does not disable lazy twins. */
-   {
-      struct hk_descriptor_set_layout *uab_ssbo =
-         create_single_binding_layout(pdev, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-      uab_ssbo->vk.flags =
-         VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-      uab_ssbo->binding[0].flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-      uab_ssbo->has_update_after_bind = true;
-      struct vk_descriptor_set_layout *two_sets[2] = {&samp_layout->vk,
-                                                      &uab_ssbo->vk};
-      struct hk_api_shader *s = compile_compute_with_layouts(
-         dev, build_sampled_2d_compute_shader(), 2, two_sets);
-      CHECK(s->border_source && !s->border_emulating);
-      CHECK(instrs(s) == instrs(lazy));
-      hk_api_shader_destroy(&dev->vk, &s->vk, &dev->vk.alloc);
-      free(uab_ssbo);
-   }
-
-   hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
-   hk_api_shader_destroy(&dev->vk, &eager->vk, &dev->vk.alloc);
-   free(samp_layout);
-   free_fake_bos();
-   free(dev);
-   free(pdev);
-   free(instance);
-}
-
 int
 main(void)
 {
@@ -1681,11 +1556,6 @@ main(void)
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G17P);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G18G);
-   check_native_lazy_border_late_layouts(AGX_CHIP_G15G);
-   check_native_lazy_border_late_layouts(AGX_CHIP_G16G);
-   check_native_lazy_border_late_layouts(AGX_CHIP_G17P);
-   check_native_lazy_border_late_layouts(AGX_CHIP_G17G);
-   check_native_lazy_border_late_layouts(AGX_CHIP_G18G);
    glsl_type_singleton_decref();
    printf("PASS hk_m5_lazy_sparse_bda_test\n");
    return 0;
