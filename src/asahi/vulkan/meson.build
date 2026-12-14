@@ -159,7 +159,7 @@ hk_files = files(
 
 hk_drirc = custom_target(
   'hk_drirc',
-  input  : [files('hk_drirc_gen.py'), drirc_gen, '00-hk-defaults.conf'],
+  input  : [files('hk_drirc_gen.py'), drirc_gen, '00-borealis-defaults.conf'],
   output : ['hk_drirc.c', 'hk_drirc.h'],
   command : [
     prog_python, '@INPUT0@',
@@ -1501,18 +1501,18 @@ if with_tests
 endif
 
 libvulkan_asahi = shared_library(
-  'vulkan_asahi',
+  'vulkan_aurora',
   link_whole : [libhk],
   link_args: [ld_args_build_id, borealis_lto_link],
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
 
-icd_file_name = libname_prefix + 'vulkan_asahi.' + libname_suffix
+icd_file_name = libname_prefix + 'vulkan_aurora.' + libname_suffix
 
 asahi_icd = custom_target(
   input : [vk_icd_gen, vk_api_xml],
-  output : 'asahi_icd.' + vulkan_manifest_suffix,
+  output : 'aurora_icd.' + vulkan_manifest_suffix,
   command : [
     prog_python, '@INPUT0@',
     '--api-version', '1.4', '--xml', '@INPUT1@',
@@ -1527,7 +1527,7 @@ asahi_icd = custom_target(
   install : true,
 )
 
-_dev_icdname = 'asahi_devenv_icd.@0@.json'.format(host_machine.cpu())
+_dev_icdname = 'aurora_devenv_icd.@0@.json'.format(host_machine.cpu())
 _dev_icd = custom_target(
   input : [vk_icd_gen, vk_api_xml],
   output : _dev_icdname,

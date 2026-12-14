@@ -92,7 +92,7 @@ jobs:
           import sys
 
           stage = Path(sys.argv[1])
-          manifest, = stage.rglob("asahi_icd*.json")
+          manifest, = stage.rglob("aurora_icd*.json")
           data = json.loads(manifest.read_text())
           library = stage / data["ICD"]["library_path"].lstrip("/")
           if not library.is_file():
