@@ -18,6 +18,7 @@
 #include "agx_pack.h"
 #include "agx_usc.h"
 #include "agx_uvs.h"
+#include "agx_vdm_mesh_core.h"
 #include "agx_vdm_state_update_core.h"
 
 #include "hk_device.h"
@@ -1345,6 +1346,19 @@ static inline bool
 hk_g17p_native_cprog_qualified(const struct agx_shader_info *info)
 {
    return agx3_native_cprog_qualified(info);
+}
+
+/* The VDM mesh state template for a mesh shader's constant program: its
+ * thread-invariant frame holds the TPS inputs and any spills above them.
+ * Compile-time admission and draw-time state both use this. */
+static inline bool
+hk_g17p_mesh_cprog_template(const struct agx_shader_info *info,
+                            uint32_t *raw_mesh_template)
+{
+   return agx_vdm_mesh_ti_template(
+      MAX2((uint32_t)info->agx3_preamble_inputs.storage_bytes,
+           info->preamble_scratch_size),
+      raw_mesh_template);
 }
 
 /* Whether a compiled compute shader's constant program (preamble) satisfies

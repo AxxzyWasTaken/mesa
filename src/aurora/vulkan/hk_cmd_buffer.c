@@ -6598,19 +6598,20 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct agx_ioto_g17p_imageblock imageblock = {0};
    const uint32_t tg_mem = object ? 0 : s->b.info.local_size;
+   const bool use_cprog = !object && s->b.info.has_preamble;
 
    const struct hk_g17p_gfx_loader *l = cached->loader;
    unsigned shapes = 0;
    if (!l || cached->loader_linked != linked ||
        !hk_g17p_gfx_loader_matches(l, s, &imageblock, ranges, range_count,
-                                   false, tg_mem) ||
+                                   use_cprog, tg_mem) ||
        !hk_g17p_patch_plan_fits(&l->plan, ranges)) {
       l = NULL;
       for (struct hk_g17p_gfx_loader *it =
               p_atomic_read(&linked->g17p_gfx_loaders);
            it; it = it->next) {
          if (!hk_g17p_gfx_loader_matches(it, s, &imageblock, ranges,
-                                         range_count, false, tg_mem))
+                                         range_count, use_cprog, tg_mem))
             continue;
          if (hk_g17p_patch_plan_fits(&it->plan, ranges)) {
             l = it;
@@ -6621,7 +6622,7 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    }
 
    if (!l) {
-      const struct hk_agx3_g17p_graphics_program_desc desc = {
+      struct hk_agx3_g17p_graphics_program_desc desc = {
          .usc_clusters = dev->dev.params.num_clusters_total,
          .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
          .uniform_ranges = ranges,
@@ -6634,6 +6635,27 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          .compiler_d = linked->b.g17p_compiler_d,
          .threadgroup_memory_size_B = tg_mem,
       };
+      if (use_cprog) {
+         if (!s->bo || !s->bo->va || s->code_size != s->b.info.binary_size ||
+             !hk_agx3_g17p_constant_program_from_binary(
+                s->code_ptr, s->code_size, s->b.info.preamble_offset,
+                s->b.info.preamble_size, hk_shader_code_va(s),
+                s->b.info.binary_size, &desc.constant_program)) {
+            mesa_loge_once("G17P mesh constant-program extent refused");
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return 0;
+         }
+         desc.constant_program.request_prelude =
+            s->b.info.agx3_preamble_uniform_inputs;
+         if (s->b.info.agx3_preamble_tps_inputs) {
+            if (s->b.info.preamble_scratch_size <
+                s->b.info.agx3_preamble_inputs.storage_bytes) {
+               vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+               return 0;
+            }
+            desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
+         }
+      }
       struct hk_g17p_gfx_loader *created = hk_g17p_gfx_loader_create(
          dev, s, &desc, shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES);
       if (!created)
@@ -6658,7 +6680,7 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    cmd->used_gfx = true;
    cmd->g17p_gfx_caches_used = true;
    hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
-   if (s->b.info.rodata.size_16 != 0)
+   if (s->b.info.rodata.size_16 != 0 || use_cprog)
       hk_cmd_buffer_retain_bo(cmd, s->bo);
    return published;
 }
