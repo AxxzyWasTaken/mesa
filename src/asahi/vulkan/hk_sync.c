@@ -122,7 +122,7 @@ hk_sync_reset(struct hk_cmd_buffer *cmd)
 
 #define TILE_BUCKETS 256
 #define TILE_INDEX_NONE UINT32_MAX
-#define HK_SYNC_RECENT_LIVE_SMALL 16u
+#define HK_SYNC_RECENT_LIVE_SMALL 8u
 
 /* Buckets only narrow candidates. The full predicate still checks image,
  * level, layers, preservation and tile overlap after hash collisions. */
@@ -132,6 +132,17 @@ tile_bucket(const struct hk_sync_footprint *fp)
    const uintptr_t image = (uintptr_t)fp->image;
    return ((image >> 4) ^ (image >> 12) ^ (fp->level * 0x9e3779b9u)) &
           (TILE_BUCKETS - 1);
+}
+
+/* 2-bit bloom signature derived purely from tile_bucket(fp) (i.e. image +
+ * mip level). Since footprints_share_tile() requires identical image and
+ * level, any conflicting live entry guarantees (bloom & mask) == mask. */
+static inline uint64_t
+tile_bloom_mask(const struct hk_sync_footprint *fp)
+{
+   const unsigned b = tile_bucket(fp);
+   return (UINT64_C(1) << (b & 63u)) |
+          (UINT64_C(1) << (((b >> 2) ^ (b << 3)) & 63u));
 }
 
 struct recent_tile_index {
@@ -6144,7 +6155,7 @@ static uint8_t
 recent_conflict(const struct hk_sync_queue *q, const struct hk_sync_footprint *fp,
                 uint64_t completed, const struct recent_tile_index *index,
                 const uint16_t *live_recent, unsigned live_recent_count,
-                uint8_t *frag_only)
+                uint64_t live_recent_bloom, uint8_t *frag_only)
 {
    *frag_only = 0;
    if (!recent_may_run(q, completed))
@@ -6159,6 +6170,11 @@ recent_conflict(const struct hk_sync_queue *q, const struct hk_sync_footprint *f
       ? q->evicted_preserve : q->evicted;
    if (evicted > completed)
       return BITFIELD_MASK(HK_SYNC_NUM_SQ);
+   if (index || live_recent) {
+      const uint64_t mask = tile_bloom_mask(fp);
+      if ((live_recent_bloom & mask) != mask)
+         return 0;
+   }
    uint8_t engines = 0, whole = 0;
    if (index) {
       for (uint16_t i = index->head[tile_bucket(fp)]; i != UINT16_MAX;
@@ -6197,6 +6213,103 @@ recent_conflict(const struct hk_sync_queue *q, const struct hk_sync_footprint *f
    }
    *frag_only = engines & ~whole;
    return engines | whole;
+}
+
+static void
+recent_build_live_accel(const struct hk_sync_queue *q, uint64_t completed,
+                        struct recent_tile_index *recent_index,
+                        uint16_t live_recent[HK_SYNC_RECENT_LIVE_SMALL],
+                        unsigned *live_recent_count_out,
+                        uint64_t *live_recent_bloom_out,
+                        bool *recent_has_index_out, bool *recent_has_live_out)
+{
+   unsigned live_recent_count = 0;
+   uint64_t live_recent_bloom = 0;
+   bool recent_has_index = false;
+   bool recent_has_live = false;
+   const uint32_t n = MIN2(q->recent_count, HK_SYNC_RECENT_FOOTPRINTS);
+   if (!q->recent_non_monotonic) {
+      /* Normal submissions record monotonic timeline points, so all live
+       * entries sit in a contiguous suffix ending at recent_next - 1. For
+       * small live sets (e.g. depth-2 pipelining), scan those indices
+       * directly (gated by a 64-bit bloom) and avoid zeroing/populating the
+       * 1 KiB hash table. */
+      for (uint32_t k = 0; k < n; ++k) {
+         const uint32_t idx =
+            (q->recent_next + HK_SYNC_RECENT_FOOTPRINTS - 1 - k) %
+            HK_SYNC_RECENT_FOOTPRINTS;
+         if (q->recent[idx].point <= completed)
+            break;
+         live_recent_bloom |= tile_bloom_mask(&q->recent[idx].fp);
+         if (!recent_has_index) {
+            if (live_recent_count < HK_SYNC_RECENT_LIVE_SMALL) {
+               live_recent[live_recent_count++] = (uint16_t)idx;
+               continue;
+            }
+            memset(recent_index, 0xff, sizeof(*recent_index));
+            for (unsigned j = 0; j < live_recent_count; ++j) {
+               const uint16_t prev = live_recent[j];
+               const unsigned b = tile_bucket(&q->recent[prev].fp);
+               recent_index->next[prev] = recent_index->head[b];
+               recent_index->head[b] = prev;
+            }
+            recent_has_index = true;
+         }
+         const unsigned bucket = tile_bucket(&q->recent[idx].fp);
+         recent_index->next[idx] = recent_index->head[bucket];
+         recent_index->head[bucket] = (uint16_t)idx;
+      }
+      if (!recent_has_index)
+         recent_has_live = true;
+   } else {
+      memset(recent_index, 0xff, sizeof(*recent_index));
+      for (uint32_t i = 0; i < n; ++i) {
+         if (q->recent[i].point <= completed)
+            continue;
+         live_recent_bloom |= tile_bloom_mask(&q->recent[i].fp);
+         const unsigned bucket = tile_bucket(&q->recent[i].fp);
+         recent_index->next[i] = recent_index->head[bucket];
+         recent_index->head[bucket] = (uint16_t)i;
+      }
+      recent_has_index = true;
+   }
+   *live_recent_count_out = live_recent_count;
+   *live_recent_bloom_out = live_recent_bloom;
+   *recent_has_index_out = recent_has_index;
+   *recent_has_live_out = recent_has_live;
+}
+
+bool
+hk_sync_test_recent_conflict_parity(const struct hk_sync_queue *q,
+                                    const struct hk_sync_footprint *fp,
+                                    uint64_t completed, uint8_t *engines_out,
+                                    uint8_t *frag_only_out)
+{
+   struct recent_tile_index recent_index;
+   uint16_t live_recent[HK_SYNC_RECENT_LIVE_SMALL];
+   unsigned live_recent_count = 0;
+   uint64_t live_recent_bloom = 0;
+   bool recent_has_index = false;
+   bool recent_has_live = false;
+   if (recent_may_run(q, completed)) {
+      recent_build_live_accel(q, completed, &recent_index, live_recent,
+                              &live_recent_count, &live_recent_bloom,
+                              &recent_has_index, &recent_has_live);
+   }
+
+   uint8_t fast_frag = 0, ref_frag = 0;
+   const uint8_t fast_eng = recent_conflict(
+      q, fp, completed, recent_has_index ? &recent_index : NULL,
+      recent_has_live ? live_recent : NULL, live_recent_count,
+      live_recent_bloom, &fast_frag);
+   const uint8_t ref_eng =
+      recent_conflict(q, fp, completed, NULL, NULL, 0, 0, &ref_frag);
+
+   if (engines_out)
+      *engines_out = fast_eng;
+   if (frag_only_out)
+      *frag_only_out = fast_frag;
+   return fast_eng == ref_eng && fast_frag == ref_frag;
 }
 
 static void
@@ -6765,55 +6878,16 @@ resolve_submit_general(struct hk_queue *queue,
    uint32_t submitted_head[TILE_BUCKETS];
    uint16_t live_recent[HK_SYNC_RECENT_LIVE_SMALL];
    unsigned live_recent_count = 0;
+   uint64_t live_recent_bloom = 0;
    bool recent_has_index = false;
    bool recent_has_live = false;
    if (indexed_submitted)
       memset(submitted_head, 0xff, sizeof(submitted_head));
    if (indexed && recent_may_run(&queue->sync, completed)) {
-      const struct hk_sync_queue *q = &queue->sync;
-      const uint32_t n = MIN2(q->recent_count, HK_SYNC_RECENT_FOOTPRINTS);
-      if (!q->recent_non_monotonic) {
-         /* Normal submissions record monotonic timeline points, so all live
-          * entries sit in a contiguous suffix ending at recent_next - 1. For
-          * small live sets (e.g. depth-2 pipelining), scan those indices
-          * directly and avoid zeroing/populating the 1 KiB hash table. */
-         for (uint32_t k = 0; k < n; ++k) {
-            const uint32_t idx =
-               (q->recent_next + HK_SYNC_RECENT_FOOTPRINTS - 1 - k) %
-               HK_SYNC_RECENT_FOOTPRINTS;
-            if (q->recent[idx].point <= completed)
-               break;
-            if (!recent_has_index) {
-               if (live_recent_count < HK_SYNC_RECENT_LIVE_SMALL) {
-                  live_recent[live_recent_count++] = (uint16_t)idx;
-                  continue;
-               }
-               memset(&recent_index, 0xff, sizeof(recent_index));
-               for (unsigned j = 0; j < live_recent_count; ++j) {
-                  const uint16_t prev = live_recent[j];
-                  const unsigned b = tile_bucket(&q->recent[prev].fp);
-                  recent_index.next[prev] = recent_index.head[b];
-                  recent_index.head[b] = prev;
-               }
-               recent_has_index = true;
-            }
-            const unsigned bucket = tile_bucket(&q->recent[idx].fp);
-            recent_index.next[idx] = recent_index.head[bucket];
-            recent_index.head[bucket] = (uint16_t)idx;
-         }
-         if (!recent_has_index)
-            recent_has_live = true;
-      } else {
-         memset(&recent_index, 0xff, sizeof(recent_index));
-         for (uint32_t i = 0; i < n; ++i) {
-            if (q->recent[i].point <= completed)
-               continue;
-            const unsigned bucket = tile_bucket(&q->recent[i].fp);
-            recent_index.next[i] = recent_index.head[bucket];
-            recent_index.head[bucket] = (uint16_t)i;
-         }
-         recent_has_index = true;
-      }
+      recent_build_live_accel(&queue->sync, completed, &recent_index,
+                              live_recent, &live_recent_count,
+                              &live_recent_bloom, &recent_has_index,
+                              &recent_has_live);
    }
 
    struct submit_state ss;
@@ -7150,7 +7224,7 @@ resolve_submit_general(struct hk_queue *queue,
             recent_conflict(&queue->sync, &rec->fp, completed,
                             recent_has_index ? &recent_index : NULL,
                             recent_has_live ? live_recent : NULL,
-                            live_recent_count, &recent_frag);
+                            live_recent_count, live_recent_bloom, &recent_frag);
          struct hk_sync_resolved *r = submit_sync(&ss, rec->first);
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             const bool earlier = recent & BITFIELD_BIT(sq);

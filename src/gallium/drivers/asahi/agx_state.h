@@ -663,6 +663,7 @@ struct agx_g17p_graphics_template;
 
 struct agx_barrier_state {
    uint64_t seqnum, shader_epoch, memory_epoch;
+   uint64_t global_shader_epoch, global_memory_epoch;
 };
 
 struct agx_batch {
@@ -1279,6 +1280,8 @@ struct agx_context {
    uint64_t memory_barrier_epoch;
    /* Epoch of the last barrier ordering all earlier shader memory accesses. */
    uint64_t shader_barrier_epoch;
+   uint64_t global_shader_barrier_epoch;
+   uint64_t global_memory_barrier_epoch;
    bool pending_shader_readers;
 
    /* Sibling kernel queues (agx_batch_sibling_queue): independent

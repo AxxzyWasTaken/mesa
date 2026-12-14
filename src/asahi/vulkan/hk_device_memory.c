@@ -441,6 +441,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkMemoryOpaqueCaptureAddressAllocateInfo *capture_info = NULL;
    const VkImportMemoryHostPointerInfoEXT *host_info = NULL;
    const VkMemoryPriorityAllocateInfoEXT *priority_info = NULL;
+   const VkMemoryDedicatedAllocateInfo *dedicated_info = NULL;
    bool wsi_alloc = false;
 
    if (unlikely(pAllocateInfo->pNext != NULL)) {
@@ -465,6 +466,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT:
             if (!priority_info)
                priority_info = ext;
+            break;
+         case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+            if (!dedicated_info)
+               dedicated_info = ext;
             break;
          case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
             wsi_alloc = true;
@@ -747,6 +752,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    list_inithead(&mem->image_va_binds);
    list_inithead(&mem->buffer_va_binds);
+   if (dedicated_info)
+      mem->dedicated_buffer = dedicated_info->buffer;
+
    simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 

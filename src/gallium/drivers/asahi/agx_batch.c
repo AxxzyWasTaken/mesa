@@ -455,6 +455,8 @@ agx_barrier_state(const struct agx_context *ctx)
       .seqnum = ctx->batches.barrier_seqnum,
       .shader_epoch = ctx->shader_barrier_epoch,
       .memory_epoch = ctx->memory_barrier_epoch,
+      .global_shader_epoch = ctx->global_shader_barrier_epoch,
+      .global_memory_epoch = ctx->global_memory_barrier_epoch,
    };
 }
 
@@ -464,6 +466,7 @@ agx_batch_effective_barriers(const struct agx_context *ctx,
 {
    struct agx_barrier_state state = batch->work_barriers;
    state.memory_epoch = ctx->memory_barrier_epoch;
+   state.global_memory_epoch = ctx->global_memory_barrier_epoch;
    return state;
 }
 
@@ -1550,8 +1553,9 @@ static bool
 agx_batch_ordered(const struct agx_batch *prev, struct agx_barrier_state state)
 {
    return prev->seqnum <= state.seqnum ||
-          prev->barrier_epoch < state.shader_epoch ||
-          (prev->incoherent_writes && prev->barrier_epoch < state.memory_epoch);
+          prev->barrier_epoch < state.global_shader_epoch ||
+          (prev->incoherent_writes &&
+           prev->barrier_epoch < state.global_memory_epoch);
 }
 
 /* On M5 (AGX3C), TA(B) must not overlap 3D(A) whenever render B depends on
@@ -4096,7 +4100,7 @@ agx_can_queue_batch(const struct agx_device *dev, const struct agx_batch *batch,
 /* Keep short clear and post-processing runs together, but feed geometry
  * promptly and let completed batches retire before the frame ends. */
 #define AGX_COALESCE_MAX_DRAWS 16
-#define AGX_COALESCE_MAX_CMDS  8
+#define AGX_COALESCE_MAX_CMDS  24
 
 void
 agx_batch_queue_or_submit(struct agx_context *ctx, struct agx_batch *batch,
@@ -4356,9 +4360,29 @@ agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
          ctx->pending_shader_readers = true;
    }
 
+   /* Tracked BO barriers (SSBO, image, texture, FBO, VBO, IBO, UBO, indirect)
+    * are already ordered per-BO by agx_batch_conflicts() for RAW/WAR/WAW
+    * hazards. Only bump the global barrier sequence/epochs when untracked
+    * domains, sibling contexts, or global buffers are active so disjoint
+    * passes do not stall behind unrelated pre-barrier work. */
+   const unsigned tracked_flags =
+      PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_VERTEX_BUFFER |
+      PIPE_BARRIER_INDEX_BUFFER | PIPE_BARRIER_CONSTANT_BUFFER |
+      PIPE_BARRIER_INDIRECT_BUFFER | PIPE_BARRIER_TEXTURE |
+      PIPE_BARRIER_IMAGE | PIPE_BARRIER_FRAMEBUFFER |
+      PIPE_BARRIER_UPDATE_BUFFER | PIPE_BARRIER_UPDATE_TEXTURE;
+   const bool untracked_flags = (flags & ~tracked_flags) != 0;
+   const bool global_order =
+      untracked_flags || ctx->sib.anchored || ctx->global_buffers.size > 0;
+
    /* Preserve the epoch even if the very next dispatch starts the anchor. */
    ctx->memory_barrier_epoch++;
    if (shader)
       ctx->shader_barrier_epoch = ctx->memory_barrier_epoch;
-   ctx->batches.barrier_seqnum = ctx->batches.seqnum;
+   if (global_order) {
+      ctx->global_memory_barrier_epoch = ctx->memory_barrier_epoch;
+      if (shader)
+         ctx->global_shader_barrier_epoch = ctx->memory_barrier_epoch;
+      ctx->batches.barrier_seqnum = ctx->batches.seqnum;
+   }
 }
