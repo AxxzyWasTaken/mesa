@@ -527,10 +527,9 @@ test_budget_admission(struct hk_device *dev)
    fake_total = 8 * gib;
    heap->size = hk_resolve_uma_sysmem_heap(fake_total,
                                            OS_GPU_HEAP_SIZE_HEURISTIC, true,
-                                           5007 * MIB, 3738 * MIB,
-                                           &pdev->sysmem_heap_percent);
+                                           5007 * MIB, 3738 * MIB);
    heap->allocation_limit = heap->size;
-   const float pct = 0.9f * pdev->sysmem_heap_percent;
+   const float pct = 0.9f;
    uint64_t reserve = gib;
 
    /* 1 GiB free, no reusable BO: a 16 MiB request is refused, so the budget
@@ -544,7 +543,7 @@ test_budget_admission(struct hk_device *dev)
    assert(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    check_budget(dev, "8 GiB RAM, at the reserve", 1);
 
-   /* Free memory above the reserve counts, scaled like the heap. */
+   /* Free memory above the reserve counts at 90%, bounded by the heap. */
    fake_available = reserve + 64 * MIB;
    check_budget(dev, "8 GiB RAM, 64 MiB above the reserve",
                 vk_physical_device_heap_budget(64 * MIB, pct, heap->size, 0));
@@ -593,7 +592,7 @@ test_budget_admission(struct hk_device *dev)
    fake_total = 128 * gib;
    heap->size = hk_resolve_uma_sysmem_heap(fake_total,
                                            OS_GPU_HEAP_SIZE_HEURISTIC, false,
-                                           0, 0, &pdev->sysmem_heap_percent);
+                                           0, 0);
    heap->allocation_limit = heap->size / 2;
    reserve = fake_total / 50;
    fake_available = 2 * gib;
