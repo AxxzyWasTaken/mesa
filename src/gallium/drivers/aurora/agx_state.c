@@ -6958,6 +6958,140 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
    return linked;
 }
 
+static void
+agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
+                                 const BITSET_WORD *component_mask,
+                                 struct agx_velem_key *attribs)
+{
+   const struct agx_vertex_elements *ve = ctx->attributes;
+   if (!ve || ve->num_attribs < 2)
+      return;
+
+   const unsigned count = MIN2(ve->num_attribs, (unsigned)AGX_MAX_ATTRIBS);
+   const unsigned max_vbs = ARRAY_SIZE(ctx->vertex_buffers);
+
+   struct {
+      struct pipe_resource *rsrc;
+      uint64_t eff_off;
+      uint64_t gpu_base;
+      uint16_t stride;
+      uint32_t divisor;
+      uint8_t elem_B;
+      bool instanced;
+      bool eligible;
+   } info[AGX_MAX_ATTRIBS];
+   memset(info, 0, sizeof(info));
+
+   for (unsigned i = 0; i < count; ++i) {
+      if (!BITSET_TEST_RANGE(component_mask, i * 4, i * 4 + 3))
+         continue;
+      if (attribs[i].unaligned || attribs[i].stride < 4 ||
+          (attribs[i].stride & 3u) != 0)
+         continue;
+
+      unsigned buf = ve->buffers[i];
+      if (buf >= max_vbs || !(ctx->vb_mask & BITFIELD_BIT(buf)))
+         continue;
+
+      const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[buf];
+      if (vb->is_user_buffer || !vb->buffer.resource)
+         continue;
+
+      struct agx_resource *rsrc = agx_resource(vb->buffer.resource);
+      if (!rsrc->bo || !rsrc->bo->va)
+         continue;
+
+      /* Match agx_resource_buffer_bytes() / agx_upload_vbos() bounds checks so
+       * every eligible attribute is guaranteed to have a valid GPU address in
+       * the shared backing buffer.
+       */
+      const uint64_t va_addr = rsrc->bo->va->addr;
+      const uint64_t va_limit = UINT64_C(1) << 48;
+      if (!va_addr || va_addr >= va_limit)
+         continue;
+
+      uint64_t limit_B = MIN2((uint64_t)rsrc->layout.size_B, rsrc->bo->va->size_B);
+      limit_B = MIN2(limit_B, (uint64_t)rsrc->bo->size);
+      limit_B = MIN2(limit_B, va_limit - va_addr);
+      if (limit_B <= rsrc->layout.level_offsets_B[0])
+         continue;
+
+      const uint64_t total_B = limit_B - rsrc->layout.level_offsets_B[0];
+      if ((uint64_t)vb->buffer_offset >= total_B)
+         continue;
+
+      const uint64_t buf_size =
+         MIN2(total_B - (uint64_t)vb->buffer_offset, (uint64_t)UINT32_MAX);
+      const unsigned elem_B = util_format_get_blocksize(attribs[i].format);
+      if (!elem_B || elem_B > 16 || (uint64_t)ve->src_offsets[i] > buf_size ||
+          elem_B > buf_size - (uint64_t)ve->src_offsets[i])
+         continue;
+
+      info[i].rsrc = vb->buffer.resource;
+      info[i].eff_off = (uint64_t)vb->buffer_offset + ve->src_offsets[i];
+      info[i].gpu_base = agx_map_gpu(rsrc);
+      info[i].stride = attribs[i].stride;
+      info[i].divisor = attribs[i].divisor;
+      info[i].elem_B = (uint8_t)elem_B;
+      info[i].instanced = attribs[i].instanced;
+      info[i].eligible = true;
+   }
+
+   bool assigned[AGX_MAX_ATTRIBS] = {false};
+   for (;;) {
+      /* Pick the unassigned eligible attribute with the lowest eff_off so
+       * clustering within one vertex stride is deterministic and canonical.
+       */
+      int seed = -1;
+      for (unsigned i = 0; i < count; ++i) {
+         if (!info[i].eligible || assigned[i])
+            continue;
+         if (seed < 0 || info[i].eff_off < info[seed].eff_off ||
+             (info[i].eff_off == info[seed].eff_off && (int)i < seed))
+            seed = (int)i;
+      }
+      if (seed < 0)
+         break;
+
+      assigned[seed] = true;
+      const uint64_t base_off = info[seed].eff_off;
+      if (((info[seed].gpu_base + base_off) & 3u) != 0 ||
+          info[seed].elem_B > info[seed].stride)
+         continue;
+
+      unsigned members[AGX_MAX_ATTRIBS];
+      unsigned n_members = 0;
+      members[n_members++] = (unsigned)seed;
+      unsigned min_slot = (unsigned)seed;
+
+      for (unsigned j = 0; j < count; ++j) {
+         if (!info[j].eligible || assigned[j])
+            continue;
+         if (info[j].rsrc != info[seed].rsrc ||
+             info[j].stride != info[seed].stride ||
+             info[j].divisor != info[seed].divisor ||
+             info[j].instanced != info[seed].instanced)
+            continue;
+         if (info[j].eff_off >= base_off &&
+             info[j].eff_off - base_off + info[j].elem_B <= info[seed].stride) {
+            assigned[j] = true;
+            members[n_members++] = j;
+            min_slot = MIN2(min_slot, j);
+         }
+      }
+
+      if (n_members >= 2 && min_slot < 32) {
+         for (unsigned m = 0; m < n_members; ++m) {
+            unsigned slot = members[m];
+            attribs[slot].has_binding = true;
+            attribs[slot].binding = (uint8_t)min_slot;
+            attribs[slot].has_offset = true;
+            attribs[slot].offset = (uint16_t)(info[slot].eff_off - base_off);
+         }
+      }
+   }
+}
+
 static bool
 agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
 {
@@ -7035,6 +7169,10 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
 
    memcpy(link_key.prolog.vs.attribs, &ctx->attributes->key,
           sizeof(link_key.prolog.vs.attribs));
+   if (agx_chip_native_or_m5(dev->chip)) {
+      agx_populate_velem_coalesce_keys(ctx, link_key.prolog.vs.component_mask,
+                                       link_key.prolog.vs.attribs);
+   }
 
    void *old = ctx->linked.vs;
 

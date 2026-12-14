@@ -10,7 +10,9 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
 #include "util/bitset.h"
+#include <stdlib.h>
 #include "util/u_math.h"
+#include "agx_abi.h"
 #include "agx_linker.h"
 #include "shader_enums.h"
 
@@ -699,6 +701,393 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+struct vbo_coalesce_item {
+   nir_intrinsic_instr *intr;
+   unsigned index;
+   uint16_t offset;
+   uint8_t size_B;
+   uint8_t format;
+   uint8_t binding;
+   uint16_t stride;
+   uint32_t divisor;
+   bool instanced;
+};
+
+static bool
+vbo_attrib_coalesce_eligible(const struct agx_velem_key *a, uint8_t *size_out)
+{
+   if (!a->has_binding || !a->has_offset || a->unaligned ||
+       a->stride < 4 || (a->stride & 3u) != 0)
+      return false;
+
+   enum pipe_format fmt = a->format;
+   if (agx_vbo_internal_format(fmt) == PIPE_FORMAT_NONE ||
+       agx_vbo_format_is_raw_64bit(fmt))
+      return false;
+
+   const struct util_format_description *desc = util_format_description(fmt);
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+      return false;
+
+   int chan = util_format_get_first_non_void_channel(fmt);
+   if (chan < 0)
+      return false;
+
+   if (desc->channel[chan].type == UTIL_FORMAT_TYPE_FIXED)
+      return false;
+   if (desc->channel[chan].normalized && desc->channel[chan].size == 32)
+      return false;
+
+   unsigned size_B = util_format_get_blocksize(fmt);
+   if (size_B == 0 || size_B > 16 || (uint32_t)a->offset + size_B > a->stride)
+      return false;
+
+   /* Require either 4-byte alignment or containment within a single 32-bit word
+    * so unpacking never crosses a 32-bit word boundary at a sub-word offset.
+    */
+   if ((a->offset & 3u) != 0 &&
+       (a->offset / 4u) != ((a->offset + size_B - 1u) / 4u))
+      return false;
+
+   *size_out = (uint8_t)size_B;
+   return true;
+}
+
+static int
+vbo_item_cmp(const void *a_, const void *b_)
+{
+   const struct vbo_coalesce_item *a = a_;
+   const struct vbo_coalesce_item *b = b_;
+   if (a->binding != b->binding)
+      return (int)a->binding - (int)b->binding;
+   if (a->stride != b->stride)
+      return (int)a->stride - (int)b->stride;
+   if (a->instanced != b->instanced)
+      return (int)a->instanced - (int)b->instanced;
+   if (a->divisor != b->divisor)
+      return a->divisor < b->divisor ? -1 : 1;
+   if (a->offset != b->offset)
+      return (int)a->offset - (int)b->offset;
+   return (int)a->index - (int)b->index;
+}
+
+static nir_def *
+unpack_coalesced_attrib(nir_builder *b, nir_intrinsic_instr *intr,
+                        enum pipe_format fmt, uint32_t rel_off, uint8_t size_B,
+                        nir_def *chunk_vec)
+{
+   const struct util_format_description *desc = util_format_description(fmt);
+   int chan = util_format_get_first_non_void_channel(fmt);
+   const bool is_int = util_format_is_pure_integer(fmt);
+   const bool is_signed = util_format_is_pure_sint(fmt);
+   const unsigned w0 = rel_off / 4u;
+   const unsigned sub = rel_off & 3u;
+
+   assert(nir_intrinsic_component(intr) + intr->def.num_components <= 4);
+
+   /* Direct 32-bit array formats need zero bit unpacking. */
+   if (sub == 0 && desc->is_array && desc->channel[chan].size == 32 &&
+       !desc->channel[chan].normalized) {
+      nir_def *mem_chans[4] = {NULL};
+      for (unsigned c = 0; c < desc->nr_channels; ++c)
+         mem_chans[c] = nir_channel(b, chunk_vec, w0 + c);
+      nir_def *mem = nir_vec(b, mem_chans, desc->nr_channels);
+      unsigned dest_size = intr->def.bit_size;
+      if (is_int) {
+         mem = is_signed ? nir_i2iN(b, mem, dest_size)
+                         : nir_u2uN(b, mem, dest_size);
+      } else if (desc->channel[chan].type == UTIL_FORMAT_TYPE_UNSIGNED) {
+         mem = nir_u2fN(b, mem, dest_size);
+      } else if (desc->channel[chan].type == UTIL_FORMAT_TYPE_SIGNED) {
+         mem = nir_i2fN(b, mem, dest_size);
+      } else {
+         mem = nir_f2fN(b, mem, dest_size);
+      }
+      nir_def *out_chans[4] = {NULL};
+      for (unsigned i = 0; i < intr->def.num_components; ++i) {
+         unsigned c = nir_intrinsic_component(intr) + i;
+         out_chans[i] = apply_swizzle_channel(b, mem, desc->swizzle[c], is_int);
+      }
+      return nir_vec(b, out_chans, intr->def.num_components);
+   }
+
+   nir_def *raw;
+   if (sub == 0) {
+      unsigned n_w = DIV_ROUND_UP(size_B, 4u);
+      nir_def *w[4] = {NULL};
+      for (unsigned i = 0; i < n_w; ++i)
+         w[i] = nir_channel(b, chunk_vec, w0 + i);
+      raw = nir_vec(b, w, n_w);
+   } else {
+      raw = nir_ushr_imm(b, nir_channel(b, chunk_vec, w0), 8u * sub);
+   }
+
+   nir_def *rgba = nir_format_unpack_rgba(b, raw, fmt);
+   rgba = is_int ? (is_signed ? nir_i2iN(b, rgba, intr->def.bit_size)
+                              : nir_u2uN(b, rgba, intr->def.bit_size))
+                 : nir_f2fN(b, rgba, intr->def.bit_size);
+   unsigned comps[4] = {0};
+   for (unsigned i = 0; i < intr->def.num_components; ++i)
+      comps[i] = nir_intrinsic_component(intr) + i;
+   return nir_swizzle(b, rgba, comps, intr->def.num_components);
+}
+
+static bool
+coalesce_interleaved_vbos_in_block(nir_builder *b, nir_block *block,
+                                   const struct ctx *ctx)
+{
+   if (!ctx->native_raw || ctx->dynamic_strides ||
+       ctx->rs.level > AGX_ROBUSTNESS_GL)
+      return false;
+
+   struct vbo_coalesce_item items[AGX_MAX_ATTRIBS * 4];
+   unsigned count = 0;
+
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_input)
+         continue;
+      if (intr->def.bit_size != 16 && intr->def.bit_size != 32)
+         continue;
+      nir_src *offset_src = nir_get_io_offset_src(intr);
+      if (!nir_src_is_const(*offset_src))
+         continue;
+      unsigned index = nir_intrinsic_base(intr) + nir_src_as_uint(*offset_src);
+      if (index >= AGX_MAX_ATTRIBS || count >= ARRAY_SIZE(items))
+         continue;
+
+      const struct agx_velem_key *a = &ctx->attribs[index];
+      uint8_t size_B = 0;
+      if (!vbo_attrib_coalesce_eligible(a, &size_B))
+         continue;
+
+      items[count++] = (struct vbo_coalesce_item){
+         .intr = intr,
+         .index = index,
+         .offset = a->offset,
+         .size_B = size_B,
+         .format = a->format,
+         .binding = a->binding,
+         .stride = a->stride,
+         .divisor = a->divisor,
+         .instanced = a->instanced,
+      };
+   }
+
+   if (count < 2)
+      return false;
+
+   qsort(items, count, sizeof(items[0]), vbo_item_cmp);
+
+   bool progress = false;
+   unsigned g_start = 0;
+   while (g_start < count) {
+      unsigned g_end = g_start + 1;
+      while (g_end < count &&
+             items[g_end].binding == items[g_start].binding &&
+             items[g_end].stride == items[g_start].stride &&
+             items[g_end].instanced == items[g_start].instanced &&
+             items[g_end].divisor == items[g_start].divisor)
+         g_end++;
+
+      if (g_end - g_start < 2) {
+         g_start = g_end;
+         continue;
+      }
+
+      /* Plan 32-bit-aligned chunks up to 16 bytes (one R32_UINTx4 load) first
+       * so we know the exact group anchor and max-end attribute.
+       */
+      struct {
+         unsigned start_idx;
+         unsigned end_idx;
+         uint32_t off;
+         uint32_t end_B;
+      } chunks[AGX_MAX_ATTRIBS];
+      unsigned num_chunks = 0;
+
+      unsigned c_start = g_start;
+      while (c_start < g_end && num_chunks < ARRAY_SIZE(chunks)) {
+         if ((items[c_start].offset & 3u) != 0) {
+            c_start++;
+            continue;
+         }
+
+         const uint32_t chunk_off = items[c_start].offset;
+         uint32_t max_end = chunk_off + items[c_start].size_B;
+         unsigned best_end_idx = c_start;
+         uint32_t best_chunk_end = 0;
+         uint32_t seen_mask = 1u << items[c_start].index;
+
+         if ((max_end & 3u) == 0)
+            best_chunk_end = max_end;
+
+         unsigned j = c_start + 1;
+         while (j < g_end) {
+            uint32_t cand_end =
+               MAX2(max_end, (uint32_t)items[j].offset + items[j].size_B);
+            if (cand_end - chunk_off > 16u)
+               break;
+            max_end = cand_end;
+            seen_mask |= 1u << items[j].index;
+            if ((max_end & 3u) == 0 && util_bitcount(seen_mask) >= 2) {
+               best_end_idx = j;
+               best_chunk_end = max_end;
+            }
+            j++;
+         }
+
+         if (best_chunk_end == 0 || best_end_idx == c_start) {
+            c_start++;
+            continue;
+         }
+
+         chunks[num_chunks].start_idx = c_start;
+         chunks[num_chunks].end_idx = best_end_idx;
+         chunks[num_chunks].off = chunk_off;
+         chunks[num_chunks].end_B = best_chunk_end;
+         num_chunks++;
+         c_start = best_end_idx + 1;
+      }
+
+      if (num_chunks == 0) {
+         g_start = g_end;
+         continue;
+      }
+
+      /* Find the attribute across all committed chunks with the largest
+       * (offset + size_B) for exact GL robustness clamping and base validation.
+       */
+      unsigned anchor_item = chunks[0].start_idx;
+      unsigned max_end_item = chunks[0].start_idx;
+      uint32_t group_max_end =
+         items[max_end_item].offset + items[max_end_item].size_B;
+      for (unsigned ci = 0; ci < num_chunks; ++ci) {
+         for (unsigned k = chunks[ci].start_idx; k <= chunks[ci].end_idx; ++k) {
+            uint32_t end_k = items[k].offset + items[k].size_B;
+            if (end_k > group_max_end) {
+               group_max_end = end_k;
+               max_end_item = k;
+            }
+         }
+      }
+
+      const uint16_t stride = items[g_start].stride;
+      const uint32_t stride_words = stride / 4u;
+      const uint32_t group_base_off = chunks[0].off;
+
+      /* Place shared base/index/clamp at the top of the block so they strictly
+       * dominate every participating load_input regardless of slot order.
+       */
+      b->cursor = nir_before_block_after_phis(block);
+
+      nir_def *group_base =
+         nir_load_vbo_base_agx(b, nir_imm_int(b, items[anchor_item].index));
+      nir_def *group_el;
+      if (items[g_start].instanced) {
+         if (items[g_start].divisor > 0) {
+            nir_def *instance_id = nir_load_instance_id(b);
+            group_el = items[g_start].divisor > 1
+                          ? g17p_udiv_imm(b, instance_id,
+                                          items[g_start].divisor)
+                          : instance_id;
+         } else {
+            group_el = nir_imm_int(b, 0);
+         }
+         group_el = nir_iadd(b, group_el, nir_load_base_instance(b));
+         BITSET_SET(b->shader->info.system_values_read,
+                    SYSTEM_VALUE_BASE_INSTANCE);
+      } else {
+         group_el = nir_load_vertex_id(b);
+      }
+
+      /* Caller invariant for coalescing: all attributes sharing a binding key
+       * reside in the same contiguous backing buffer with identical stride, so
+       * when in-bounds attrib_base[k] == group_base + (offset[k] - group_base_off)
+       * and attrib_clamp[max_end_item] is the tightest valid vertex index
+       * across the entire group. Verify hi_base == group_base + delta to catch
+       * undersized buffers where max_end_item clamped to AGX_ZERO_PAGE_ADDRESS
+       * (or any base mismatch), and fall back to AGX_ZERO_PAGE_ADDRESS with
+       * vertex 0: every chunk ends at <= stride <= 65532 < AGX_ZERO_PAGE_SIZE,
+       * so every chunk read stays strictly inside the 64 KiB zero page.
+       */
+      if (ctx->rs.level >= AGX_ROBUSTNESS_GL) {
+         STATIC_ASSERT(UINT16_MAX < AGX_ZERO_PAGE_SIZE);
+         nir_def *max_idx = nir_load_attrib_clamp_agx(
+            b, nir_imm_int(b, items[max_end_item].index));
+         nir_def *oob = nir_ult(b, max_idx, group_el);
+         if (items[max_end_item].index != items[anchor_item].index) {
+            nir_def *hi_base = nir_load_vbo_base_agx(
+               b, nir_imm_int(b, items[max_end_item].index));
+            uint64_t delta = items[max_end_item].offset - group_base_off;
+            nir_def *aligned_ok =
+               nir_ieq(b, hi_base, nir_iadd_imm(b, group_base, delta));
+            group_base = nir_bcsel(b, aligned_ok, group_base,
+                                   nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+            oob = nir_ior(b, oob, nir_inot(b, aligned_ok));
+         }
+         group_el = nir_bcsel(b, oob, nir_imm_int(b, 0), group_el);
+      }
+
+      nir_def *group_word_idx = NULL;
+
+      for (unsigned ci = 0; ci < num_chunks; ++ci) {
+         const unsigned n_words = (chunks[ci].end_B - chunks[ci].off) / 4u;
+         assert(n_words >= 1 && n_words <= 4);
+
+         /* Emit each chunk load immediately before its earliest participating
+          * load_input so it dominates every consumer in the chunk.
+          */
+         nir_intrinsic_instr *first_intr = items[chunks[ci].start_idx].intr;
+         for (unsigned k = chunks[ci].start_idx + 1; k <= chunks[ci].end_idx;
+              ++k) {
+            if (items[k].intr->instr.index < first_intr->instr.index)
+               first_intr = items[k].intr;
+         }
+
+         uint32_t rel_words = (chunks[ci].off - group_base_off) / 4u;
+         nir_def *offset_el;
+         unsigned shift = 0;
+         if (num_chunks == 1 && rel_words == 0 &&
+             (stride_words == 2u || stride_words == 4u)) {
+            shift = util_logbase2(stride_words);
+            offset_el = group_el;
+         } else {
+            if (!group_word_idx) {
+               b->cursor = nir_after_def(group_el);
+               group_word_idx = nir_imul_imm(b, group_el, stride_words);
+            }
+            b->cursor = nir_before_instr(&first_intr->instr);
+            offset_el = rel_words ? nir_iadd_imm(b, group_word_idx, rel_words)
+                                  : group_word_idx;
+         }
+
+         b->cursor = nir_before_instr(&first_intr->instr);
+         nir_def *loaded = nir_load_constant_agx(
+            b, n_words, 32, group_base, offset_el,
+            .format = PIPE_FORMAT_R32_UINT, .base = shift);
+
+         for (unsigned k = chunks[ci].start_idx; k <= chunks[ci].end_idx; ++k) {
+            b->cursor = nir_before_instr(&items[k].intr->instr);
+            nir_def *val = unpack_coalesced_attrib(
+               b, items[k].intr, items[k].format,
+               items[k].offset - chunks[ci].off, items[k].size_B, loaded);
+            nir_def_rewrite_uses(&items[k].intr->def, val);
+            nir_instr_remove(&items[k].intr->instr);
+         }
+
+         progress = true;
+      }
+
+      g_start = g_end;
+   }
+
+   return progress;
+}
+
 static bool
 lower_vbo(nir_shader *shader, const struct agx_velem_key *attribs,
           struct agx_robustness robustness, bool dynamic_strides, bool native_raw)
@@ -719,8 +1108,26 @@ lower_vbo(nir_shader *shader, const struct agx_velem_key *attribs,
       .native_raw = native_raw,
    };
 
-   return nir_shader_intrinsics_pass(shader, pass, nir_metadata_control_flow,
-                                     &ctx);
+   bool progress = false;
+   if (ctx.native_raw && !ctx.dynamic_strides &&
+       ctx.rs.level <= AGX_ROBUSTNESS_GL) {
+      nir_foreach_function_impl(impl, shader) {
+         nir_metadata_require(impl, nir_metadata_instr_index);
+         nir_builder b = nir_builder_create(impl);
+         bool impl_progress = false;
+         nir_foreach_block(block, impl) {
+            impl_progress |= coalesce_interleaved_vbos_in_block(&b, block, &ctx);
+         }
+         if (impl_progress) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            progress = true;
+         }
+      }
+   }
+
+   progress |= nir_shader_intrinsics_pass(shader, pass, nir_metadata_control_flow,
+                                          &ctx);
+   return progress;
 }
 
 bool
