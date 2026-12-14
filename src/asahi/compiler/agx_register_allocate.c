@@ -180,6 +180,10 @@ struct ra_ctx {
    /* SSA values read by G17P's 192-half f32log2 operand domain. */
    BITSET_WORD *log2_gpr;
 
+   /* SSA values defined by an in-flight asynchronous texture/memory load in
+    * the current block that have not yet been waited on by a consumer. */
+   BITSET_WORD *pending_async;
+
    /* SSA coordinates that must stay above CEM's fixed scratch register bank
     * or a fully occupied MRT store bank. */
    BITSET_WORD *high_gpr;
@@ -939,6 +943,14 @@ insert_copy(struct ra_ctx *rctx, struct util_dynarray *copies, unsigned new_reg,
  * assign_regs_by_copying() can free by relocating whole values.  Returns false
  * when no such region exists, which the caller retries with the half-victim
  * restriction lifted before it gives up. */
+static inline bool
+agx_op_is_async_load(enum agx_opcode op)
+{
+   return op == AGX_OPCODE_TEXTURE_SAMPLE || op == AGX_OPCODE_TEXTURE_LOAD ||
+          op == AGX_OPCODE_IMAGE_LOAD || op == AGX_OPCODE_DEVICE_LOAD ||
+          op == AGX_OPCODE_STACK_LOAD;
+}
+
 static bool
 find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
                         unsigned limit, bool avoid_half_copies,
@@ -987,6 +999,12 @@ find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
                   break;
                }
                moves += width / agx_size_align_16(rctx->sizes[ssa]);
+               /* Avoid evicting a still-in-flight async load/texture result:
+                * emitting a relocation copy reads the destination register and
+                * stalls the hardware scoreboard before the next async op can
+                * issue, serializing independent texture/memory fetches. */
+               if (rctx->pending_async && BITSET_TEST(rctx->pending_async, ssa))
+                  moves += 1024u;
             }
             reg += width;
          }
@@ -1000,7 +1018,7 @@ find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
        * Otherwise a cheap wider victim can leave all free halves trapped
        * in the reserved prefix and the result's partially occupied block,
        * with no movable region large enough to relocate that victim. */
-      if (best != ~0u)
+      if (best != ~0u && best_moves < 1024u)
          break;
    }
 
@@ -1733,15 +1751,13 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
       return best_reg;
 
    /* Still conflicted in a hot loop: allow at most 2 extra aligned steps
-    * (up to 4 halves for scalars) strictly inside the Dynamic Caching
-    * headroom tier (96 or 128 halves). G17P Dynamic Caching has no hard
-    * 64-half occupancy cliff, so loop bank-conflict avoidance is free to use
-    * the 96-half tier without forcing artificial packing at 64 halves. */
+    * (up to 4 halves for scalars) strictly inside the active AGX3B occupancy
+    * tier (preserving the 96-half Dynamic Caching tier below 104h, then
+    * exact agx_occupancy_for_register_count() ceilings across 104/112/128/
+    * 136/144/160/184 halves) so bank tie-breaking can never cross a cliff. */
    const unsigned cur_hwm = MAX2(*rctx->count[RA_GPR], first_reg + count);
    const unsigned dyn_tier_cap =
-      cur_hwm <= 96u  ? MIN2(96u, rctx->g17p_tier_cap) :
-      cur_hwm <= 128u ? MIN2(128u, rctx->g17p_tier_cap) :
-                        rctx->g17p_tier_cap;
+      agx3b_occupancy_tier_cap(cur_hwm, rctx->g17p_tier_cap);
    const unsigned step_room = 2u * MAX2(align, 2u);
    const unsigned tier_limit =
       MIN2(limit, MIN2(dyn_tier_cap, cur_hwm + step_room));
@@ -2146,34 +2162,145 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       }
    }
    assert(our_source < collect->nr_srcs);
+
+   if (rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) {
+      agx_foreach_ssa_src(collect, s) {
+         if (!BITSET_TEST(rctx->visited, collect->src[s].value))
+            continue;
+         unsigned base = affinity_base_of_collect(rctx, collect, s);
+         if (base >= rctx->bound[cls])
+            continue;
+         unsigned reg = base + our_source * align;
+         if (reg < minimum || reg + count > limit || reg % align)
+            continue;
+         if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
+            *out = reg;
+            return true;
+         }
+      }
+      unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+      unsigned offset = our_source * align;
+      for (unsigned base = 0; base + collect->nr_srcs * align <= limit;
+           base += collect_align) {
+         if (base + offset >= minimum &&
+             !BITSET_TEST_COUNT(rctx->used_regs[cls], base,
+                                collect->nr_srcs * align)) {
+            *out = base + offset;
+            return true;
+         }
+      }
+      if (collect_align > align) {
+         for (unsigned reg = offset; reg + collect_align <= limit;
+              reg += collect_align) {
+            if (reg >= minimum && reg + count <= limit &&
+                !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
+               *out = reg;
+               return true;
+            }
+         }
+      }
+      return false;
+   }
+
+   /* Real COLLECT instructions are linked into a basic block and carry exact
+    * .kill flags from liveness; pseudo-collects from collect_split_hints are
+    * unlinked (link.next == NULL). For a real collect, a source that stays
+    * live past the collect (!kill) remains occupied in used_regs when the
+    * collect is allocated, so the collect can never coalesce onto its slot.
+    * Do not let such a live-across source (e.g. a shared shadow array layer
+    * across a PCF cascade) anchor its killed coordinate siblings onto an
+    * uncoalescable base. */
+   const bool real_collect = collect->link.next != NULL;
+   const bool our_killed = real_collect && collect->src[our_source].kill;
+
+   const unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+   if (!collect_align)
+      return false;
+   const unsigned collect_span = collect->nr_srcs * align;
+   const unsigned collect_min =
+      real_collect ? dest_minimum(rctx, collect, 0) : 0;
+   const unsigned collect_lim =
+      real_collect ? MIN2(dest_limit(rctx, collect, 0), rctx->bound[cls])
+                   : MIN2(limit, rctx->bound[cls]);
+   /* Cap affinity placement to the current GPR occupancy bucket ceiling so
+    * searching for a wide aligned collect hole never jumps into a higher
+    * occupancy tier when lower registers are tight; fall back to find_regs()
+    * instead. */
+   const unsigned occ_cap =
+      cls == RA_GPR
+         ? agx_occupancy_for_register_count(
+              MIN2(*rctx->count[RA_GPR], (unsigned)AGX_NUM_REGS))
+              .max_registers
+         : rctx->bound[cls];
+   const unsigned scan_lim = MIN2(collect_lim, occ_cap);
+   const unsigned fallback_lim = MIN2(limit, occ_cap);
+
    agx_foreach_ssa_src(collect, s) {
       if (!BITSET_TEST(rctx->visited, collect->src[s].value))
          continue;
+      if (our_killed && !collect->src[s].kill)
+         continue;
       unsigned base = affinity_base_of_collect(rctx, collect, s);
-      if (base >= rctx->bound[cls])
+      if (base == ~0u || base < collect_min ||
+          base + collect_align > collect_lim ||
+          (real_collect && (base % collect_align) != 0))
+         continue;
+      /* Reject a base whose collect footprint is already blocked by a
+       * live-across sibling source of the same collect. */
+      bool blocked_by_live_sibling = false;
+      if (our_killed) {
+         agx_foreach_ssa_src(collect, t) {
+            if (collect->src[t].kill ||
+                !BITSET_TEST(rctx->visited, collect->src[t].value))
+               continue;
+            unsigned treg = rctx->ssa_to_reg[collect->src[t].value];
+            unsigned tcnt = rctx->ncomps[collect->src[t].value];
+            if (treg < base + collect_align && base < treg + tcnt) {
+               blocked_by_live_sibling = true;
+               break;
+            }
+         }
+      }
+      if (blocked_by_live_sibling)
          continue;
       unsigned reg = base + our_source * align;
-      if (reg < minimum || reg + count > limit || reg % align)
+      if (reg < minimum || reg + count > fallback_lim || reg % align)
          continue;
       if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
          *out = reg;
          return true;
       }
    }
-   unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+
+   const unsigned base_start = ALIGN_POT(collect_min, collect_align);
    unsigned offset = our_source * align;
-   for (unsigned base = 0; base + collect->nr_srcs * align <= limit;
-        base += collect_align) {
-      if (base + offset >= minimum &&
-          !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect->nr_srcs * align)) {
+   /* First search for a base where the collect's full aligned allocation
+    * footprint (collect_align, e.g. 8 halves for a 3-channel f32 tuple) is
+    * free inside both our limits, the collect's own bank limits, and the
+    * current occupancy bucket. */
+   for (unsigned base = base_start;
+        base + collect_align <= scan_lim; base += collect_align) {
+      if (base + offset >= minimum && base + offset + count <= fallback_lim &&
+          !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_align)) {
          *out = base + offset;
          return true;
       }
    }
+   if (collect_span < collect_align) {
+      for (unsigned base = base_start;
+           base + collect_span <= scan_lim; base += collect_align) {
+         if (base + offset >= minimum &&
+             base + offset + count <= fallback_lim &&
+             !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_span)) {
+            *out = base + offset;
+            return true;
+         }
+      }
+   }
    if (collect_align > align) {
-      for (unsigned reg = offset; reg + collect_align <= limit;
+      for (unsigned reg = offset; reg + collect_align <= fallback_lim;
            reg += collect_align) {
-         if (reg >= minimum &&
+         if (reg >= minimum && reg + count <= fallback_lim &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
             *out = reg;
             return true;
@@ -3048,6 +3175,10 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       memset(used_regs_mem, 0,
              BITSET_WORDS(rctx->bound[RA_MEM]) * sizeof(BITSET_WORD));
    }
+   if (rctx->pending_async) {
+      memset(rctx->pending_async, 0,
+             BITSET_WORDS(rctx->shader->alloc) * sizeof(BITSET_WORD));
+   }
    uint16_t *ssa_to_reg = rctx->ssa_to_reg;
 
    agx_block *block = rctx->block;
@@ -3177,6 +3308,13 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          continue;
       }
 
+      if (rctx->pending_async && I->op != AGX_OPCODE_PHI &&
+          I->op != AGX_OPCODE_SPLIT && I->op != AGX_OPCODE_COLLECT) {
+         agx_foreach_ssa_src(I, s) {
+            BITSET_CLEAR(rctx->pending_async, I->src[s].value);
+         }
+      }
+
       if (I->agx3_cube_scalar_coords && I->nr_dests == 1 &&
           I->dest[0].type == AGX_INDEX_NORMAL) {
          unsigned released[3], nr_released = 0;
@@ -3209,6 +3347,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                if (!already)
                   kill_source(rctx, I, src);
             }
+            if (rctx->pending_async && agx_op_is_async_load(I->op))
+               BITSET_SET(rctx->pending_async, I->dest[0].value);
             agx_set_sources(rctx, I);
             agx_set_dests(rctx, I);
             continue;
@@ -3404,6 +3544,22 @@ agx_ra_assign_local(struct ra_ctx *rctx)
             continue;
 
          assign_regs(rctx, I->dest[d], pick_regs(rctx, I, d));
+      }
+
+      if (rctx->pending_async) {
+         if (agx_op_is_async_load(I->op)) {
+            agx_foreach_ssa_dest(I, d) {
+               if (!I->dest[d].memory)
+                  BITSET_SET(rctx->pending_async, I->dest[d].value);
+            }
+         } else if (I->op == AGX_OPCODE_SPLIT && I->nr_srcs >= 1 &&
+                    I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+                    BITSET_TEST(rctx->pending_async, I->src[0].value)) {
+            agx_foreach_ssa_dest(I, d) {
+               if (!I->dest[d].memory)
+                  BITSET_SET(rctx->pending_async, I->dest[d].value);
+            }
+         }
       }
 
       /* The M5 query entry writes its result register even when nothing reads
@@ -4095,19 +4251,33 @@ agx_ra_mem_bound(agx_context *ctx)
  * sized for stays the same. A flat headroom past the boundary changed it and
  * miscompiled programs near the top of the AGX3C file.
  */
+/* Exact AGX3B occupancy-step ceiling for register demand or high-water mark
+ * `regs` halves: preserve the 96-half Dynamic Caching tier below 104h, then
+ * match every AGX3B occupancy boundary in agx_occupancy_for_register_count()
+ * (104/112/128/136/144/160/184) clamped to `max_regs`. */
+unsigned
+agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs)
+{
+   unsigned step_ceil;
+   if (regs <= 96u) {
+      step_ceil = 96u;
+   } else {
+      step_ceil =
+         agx_occupancy_for_register_count(MIN2(regs, (unsigned)AGX3B_NUM_REGS))
+            .max_registers;
+   }
+   return MIN2(step_ceil, max_regs);
+}
+
 static unsigned
 post_spill_licm_demand(const agx_context *ctx, unsigned effective_demand,
                        unsigned max_possible_regs, unsigned licm_file)
 {
    unsigned cap = MIN2(max_possible_regs, licm_file);
-   /* Preserve AGX3B Dynamic Caching tier boundaries (96 / 128 halves) just
-    * like the scheduler and g17p_tier_cap below. */
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-      if (effective_demand <= 96u)
-         cap = MIN2(cap, 96u);
-      else if (effective_demand <= 128u)
-         cap = MIN2(cap, 128u);
-   }
+   /* Preserve every AGX3B occupancy tier boundary (96/104/112/128/136/144/
+    * 160/184 halves) just like the scheduler and g17p_tier_cap below. */
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
+      cap = agx3b_occupancy_tier_cap(effective_demand, cap);
    return cap;
 }
 
@@ -4551,7 +4721,8 @@ agx_ra(agx_context *ctx)
           * agx3_split_texture_coordinates()). */
          if ((!I->agx3_cube_scalar_coords && !I->agx3_split_coords) ||
              I->nr_srcs != 8 ||
-             (I->agx3_split_coords && I->op != AGX_OPCODE_TEXTURE_LOAD))
+             (I->agx3_split_coords && I->op != AGX_OPCODE_TEXTURE_LOAD &&
+              I->op != AGX_OPCODE_IMAGE_LOAD))
             continue;
          if (!ctx->collect_split_hints.data)
             util_dynarray_init(&ctx->collect_split_hints, ctx);
@@ -4586,7 +4757,7 @@ agx_ra(agx_context *ctx)
       ALIGN_POT((size_t)alloc * sizeof(uint16_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
-      9u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
+      10u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
    uint64_t ra_stack_slab[16384 / sizeof(uint64_t)];
    uint8_t *ra_slab = ra_slab_bytes <= sizeof(ra_stack_slab)
                          ? (uint8_t *)ra_stack_slab
@@ -4618,6 +4789,7 @@ agx_ra(agx_context *ctx)
    BITSET_WORD *tex_low128 = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *early_scalar_export = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *effectful_use = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *pending_async = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
 #undef RA_SLAB_TAKE
 
    for (unsigned i = 0; i < alloc; ++i) {
@@ -5339,12 +5511,8 @@ agx_ra(agx_context *ctx)
    struct g17p_coread_entry *g17p_coread =
       g17p_build_coread_table(ctx, ncomps, classes, &g17p_has_loop);
    unsigned g17p_tier_cap = max_regs;
-   if (g17p_coread) {
-      if (demand <= 96)
-         g17p_tier_cap = MIN2(96u, max_regs);
-      else if (demand <= 128)
-         g17p_tier_cap = MIN2(128u, max_regs);
-   }
+   if (g17p_coread)
+      g17p_tier_cap = agx3b_occupancy_tier_cap(demand, max_regs);
 
    /* Assign registers in dominance-order. This coincides with source-order due
     * to a NIR invariant, so we do not need special handling for this.
@@ -5433,6 +5601,7 @@ agx_ra(agx_context *ctx)
          .texture_gpr = texture_gpr,
          .g18g_sample_coord_gpr = g18g_sample_coord_gpr,
          .log2_gpr = log2_gpr,
+         .pending_async = pending_async,
          .high_gpr = high_gpr,
          .tex_low128 = tex_low128,
          .g17p_coread = g17p_coread,

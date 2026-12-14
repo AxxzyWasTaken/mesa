@@ -136,6 +136,11 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
     * compile only when the kernel reports the bound their slot pool needs. */
    const bool mesh_spill = dev->params.max_mesh_workgroups != 0;
    _mesa_blake3_update(&blake3_ctx, &mesh_spill, sizeof(mesh_spill));
+   /* M5 compute ray queries and RT pipelines select the hardware intersector
+    * from hk_m5_rt_supported(), which on drm/aurora also checks
+    * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (not carried in params.features). */
+   const bool m5_rt = hk_m5_rt_supported(dev);
+   _mesa_blake3_update(&blake3_ctx, &m5_rt, sizeof(m5_rt));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);

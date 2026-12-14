@@ -245,13 +245,13 @@ struct coalesced_record {
    unsigned computes;
    unsigned att_sets;
    unsigned att_clears;
-   uint16_t render_vdm_barriers[16];
-   uint16_t render_cdm_barriers[16];
-   uint64_t render_flags[16];
-   uint16_t ta_vdm[16], ta_cdm[16];
+   uint16_t render_vdm_barriers[32];
+   uint16_t render_cdm_barriers[32];
+   uint64_t render_flags[32];
+   uint16_t ta_vdm[32], ta_cdm[32];
    uint64_t anchor;
-   uint16_t compute_vdm_barriers[16];
-   uint16_t compute_cdm_barriers[16];
+   uint16_t compute_vdm_barriers[32];
+   uint16_t compute_cdm_barriers[32];
 };
 
 static struct coalesced_record coalesced_log[16];
@@ -516,6 +516,9 @@ run_stage_prefix_checks(struct pipe_screen *screen)
          b = agx_get_batch(ctx);
          b->vs_preamble_scratch = 16;
          agx_batch_queue_or_submit(ctx, b, NULL, &r);
+         /* Submit the TPS batch in the first group so the next disjoint render
+          * lands in a second ioctl while TPS is in flight. */
+         agx_submit_pending(ctx);
          b = agx_get_batch(ctx);
          agx_batch_queue_or_submit(ctx, b, NULL, &r);
          /* A later barrier must not retroactively order this render. */
@@ -568,17 +571,17 @@ check_coalescing_limits(struct agx_context *ctx)
    struct drm_asahi_cmd_render r = {0};
    coalesced_calls = 0;
 
-   /* Six batches, seven hardware commands including a mixed prepass. */
-   for (unsigned i = 0; i < 6; ++i) {
+   /* Twenty-two batches, twenty-three hardware commands including a mixed prepass. */
+   for (unsigned i = 0; i < 22; ++i) {
       struct agx_batch *b = agx_get_batch(ctx);
       b->draws = 1;
       agx_batch_queue_or_submit(ctx, b, i == 0 ? &c : NULL, &r);
       CHECK(!coalesced_calls);
    }
-   CHECK(ctx->pending.hw_cmds == 7);
+   CHECK(ctx->pending.hw_cmds == 23);
    agx_batch_queue_or_submit(ctx, agx_get_compute_batch(ctx), &c, NULL);
    CHECK(coalesced_calls == 1 && !ctx->pending.hw_cmds);
-   CHECK(coalesced_log[0].renders == 6 && coalesced_log[0].computes == 2);
+   CHECK(coalesced_log[0].renders == 22 && coalesced_log[0].computes == 2);
 
    struct agx_batch *b = agx_get_batch(ctx);
    b->draws = 15;
@@ -966,6 +969,7 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_batch_writes_storage(b, &res[0], 0);
    b->incoherent_writes = true;
    struct agx_batch *reader = agx_get_batch(ctx);
+   agx_batch_reads(reader, &res[0]);
    agx_batch_reads(reader, &res[1]);
    agx_memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
    CHECK(agx_batch_is_queued(b));
@@ -973,18 +977,30 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_batch_queue_or_submit(ctx, reader, NULL, &r);
    agx_flush_shader_readers(ctx);
    b = agx_get_compute_batch(ctx);
+   b->initialized = true;
+   agx_batch_writes_storage(b, &res[0], 0);
+   agx_batch_writes_storage(b, &res[1], 0);
    agx_batch_queue_or_submit(ctx, b, &c, NULL);
    hold_submitted = true;
    agx_submit_pending(ctx);
    CHECK(log->render_cdm_barriers[0] == 1 && log->ta_cdm[0] == none);
    CHECK(log->compute_vdm_barriers[1] == 1);
    CHECK(log->compute_cdm_barriers[1] == 1);
+   /* Disjoint unanchored render does not stall on tracked SHADER_BUFFER barrier. */
    b = agx_get_batch(ctx);
    ctx->batch = NULL;
    agx_batch_submit(ctx, b, NULL, &r);
-   CHECK(log[1].render_cdm_barriers[0] == 0 &&
-         log[1].render_vdm_barriers[0] == 0);
+   CHECK(log[1].render_cdm_barriers[0] == none &&
+         log[1].render_vdm_barriers[0] == none);
    CHECK(log[1].ta_cdm[0] == none && log[1].ta_vdm[0] == none);
+   /* Untracked MAPPED_BUFFER barrier still forces an unanchored render wait. */
+   agx_memory_barrier(pctx, PIPE_BARRIER_MAPPED_BUFFER);
+   b = agx_get_batch(ctx);
+   ctx->batch = NULL;
+   agx_batch_submit(ctx, b, NULL, &r);
+   CHECK(log[2].render_cdm_barriers[0] == 0 &&
+         log[2].render_vdm_barriers[0] == 0);
+   CHECK(log[2].ta_cdm[0] == none && log[2].ta_vdm[0] == none);
    hold_submitted = false;
    agx_sync_all(ctx, "unanchored barrier");
 
@@ -997,18 +1013,27 @@ run_unanchored_checks(struct pipe_screen *screen)
    CHECK(agx_batch_is_active(reader));
    agx_flush_shader_readers(ctx);
    CHECK(agx_batch_is_queued(reader));
+   /* Disjoint post-barrier image store does not stall on reader of res[1]. */
    b = agx_get_compute_batch(ctx);
    b->initialized = true;
    agx_batch_writes_storage(b, &res[0], 0);
    b->incoherent_writes = true;
    agx_batch_queue_or_submit(ctx, b, &c, NULL);
+   /* Conflicting post-barrier image store to res[1] still orders after reader. */
+   struct agx_batch *war = agx_get_compute_batch(ctx);
+   war->initialized = true;
+   agx_batch_writes_storage(war, &res[1], 0);
+   war->incoherent_writes = true;
+   agx_batch_queue_or_submit(ctx, war, &c, NULL);
    agx_submit_pending(ctx);
-   CHECK(log->computes == 2 && log->compute_cdm_barriers[1] == 1);
+   CHECK(log->computes == 3);
+   CHECK(log->compute_cdm_barriers[1] == none);
+   CHECK(log->compute_cdm_barriers[2] == 1);
    agx_sync_all(ctx, "deferred image barrier");
 
-   /* Disjoint batches recorded before a shader barrier must not serialize on
-    * each other when flushed after the barrier, while a post-barrier batch
-    * still orders after all of them. */
+   /* Disjoint batches recorded before a tracked shader barrier must not
+    * serialize on each other or stall a disjoint post-barrier batch, while a
+    * conflicting post-barrier batch orders after the conflicting producer. */
    coalesced_calls = 0;
    struct pipe_framebuffer_state saved_fb = ctx->framebuffer;
    ctx->framebuffer.width = 64;
@@ -1030,15 +1055,21 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_batch_writes_storage(post, &res[2], 0);
    post->incoherent_writes = true;
    agx_batch_queue_or_submit(ctx, post, &c, NULL);
+   struct agx_batch *post_dep = agx_get_compute_batch(ctx);
+   post_dep->initialized = true;
+   agx_batch_reads(post_dep, &res[1]);
+   agx_batch_queue_or_submit(ctx, post_dep, &c, NULL);
    agx_submit_pending(ctx);
-   CHECK(coalesced_calls == 1 && log->computes == 3);
+   CHECK(coalesced_calls == 1 && log->computes == 4);
    CHECK(log->compute_cdm_barriers[0] == none);
    CHECK(log->compute_cdm_barriers[1] == none);
-   CHECK(log->compute_cdm_barriers[2] == 2);
+   CHECK(log->compute_cdm_barriers[2] == none);
+   CHECK(log->compute_cdm_barriers[3] == 2);
    agx_sync_all(ctx, "pre-barrier disjoint flush");
 
-   /* An active pre-barrier batch that receives new work after the barrier
-    * inherits the new barrier state and waits on earlier pre-barrier work. */
+   /* Untracked barrier domains (e.g. MAPPED_BUFFER) still enforce global
+    * ordering across disjoint batches recorded before and after the barrier,
+    * including an active pre-barrier batch that receives post-barrier work. */
    coalesced_calls = 0;
    ctx->framebuffer.width = 64;
    ctx->batch = NULL;
@@ -1051,7 +1082,7 @@ run_unanchored_checks(struct pipe_screen *screen)
    pre1->initialized = true;
    CHECK(pre1 != pre0);
    agx_batch_writes(pre1, &res[1], 0);
-   agx_memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE);
+   agx_memory_barrier(pctx, PIPE_BARRIER_MAPPED_BUFFER);
    agx_batch_reads(pre1, &res[2]);
    agx_batch_queue_or_submit(ctx, pre0, &c, NULL);
    agx_batch_queue_or_submit(ctx, pre1, &c, NULL);
@@ -2849,6 +2880,297 @@ run_g18_compute_resources(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+
+static struct pipe_resource *
+create_test_tex2d(struct pipe_screen *screen, enum pipe_format fmt, unsigned w,
+                  unsigned h, unsigned bind)
+{
+   struct pipe_resource tmpl = {
+      .target = PIPE_TEXTURE_2D,
+      .format = fmt,
+      .width0 = w,
+      .height0 = h,
+      .depth0 = 1,
+      .array_size = 1,
+      .last_level = 1,
+      .bind = bind,
+   };
+   struct pipe_resource *r = screen->resource_create(screen, &tmpl);
+   CHECK(r);
+   return r;
+}
+
+static void
+run_clear_absorption_checks(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   if (agx_chip_g17_m5(dev->chip))
+      return;
+
+   dev->ops.submit = inspect_coalesced_submit;
+   dev->params.max_commands_per_submission = 64;
+
+   /* 1. Whole-batch absorption across distinct FBO keys (RT remap + depth). */
+   {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+      coalesced_calls = 0;
+
+      struct pipe_resource *tex_a = create_test_tex2d(
+         screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+         PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+      struct pipe_resource *tex_b = create_test_tex2d(
+         screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+         PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+      struct pipe_resource *depth_a = create_test_tex2d(
+         screen, PIPE_FORMAT_Z32_FLOAT, 32, 32,
+         PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW);
+
+      struct pipe_framebuffer_state fb_a = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+         .zsbuf = {.texture = depth_a, .format = depth_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_a);
+      union pipe_color_union col = {.f = {0.25f, 0.5f, 0.75f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH, 0xffffffff, 0xff,
+                  NULL, &col, 0.25, 0);
+
+      struct agx_batch *w = agx_writer_get(ctx, agx_resource(tex_a)->bo->handle);
+      CHECK(w && agx_batch_is_active(w));
+      CHECK(w->clear == (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH));
+
+      /* Switch to FBO B: tex_a remapped to RT1, depth_a kept, tex_b added at RT0. */
+      struct pipe_framebuffer_state fb_b = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 2,
+         .cbufs[0] = {.texture = tex_b, .format = tex_b->format},
+         .cbufs[1] = {.texture = tex_a, .format = tex_a->format},
+         .zsbuf = {.texture = depth_a, .format = depth_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b);
+      struct agx_batch *b = agx_get_batch(ctx);
+      agx_batch_init_state(b);
+
+      CHECK(!agx_batch_is_active(w));
+      CHECK(b->clear == (PIPE_CLEAR_COLOR1 | PIPE_CLEAR_DEPTH));
+      CHECK(b->resolve == (PIPE_CLEAR_COLOR1 | PIPE_CLEAR_DEPTH));
+      CHECK(!(b->load & PIPE_CLEAR_COLOR1));
+      CHECK(b->clear_depth == 0.25);
+      CHECK(b->clear_color[1].f[0] == 0.25f && b->clear_color[1].f[1] == 0.5f &&
+            b->clear_color[1].f[2] == 0.75f && b->clear_color[1].f[3] == 1.0f);
+      CHECK(b->uploaded_clear_color[1] != 0);
+      CHECK(agx_writer_get(ctx, agx_resource(tex_a)->bo->handle) == b);
+      CHECK(agx_writer_get(ctx, agx_resource(depth_a)->bo->handle) == b);
+      CHECK(coalesced_calls == 0);
+
+      agx_sync_all(ctx, "clear absorb positive");
+      pipe_resource_reference(&tex_a, NULL);
+      pipe_resource_reference(&tex_b, NULL);
+      pipe_resource_reference(&depth_a, NULL);
+      pctx->destroy(pctx);
+   }
+
+   /* 2. Partial coverage must NOT leave w half-absorbed. */
+   {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+      coalesced_calls = 0;
+
+      struct pipe_resource *tex_a = create_test_tex2d(
+         screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+         PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+      struct pipe_resource *tex_b = create_test_tex2d(
+         screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+         PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+
+      struct pipe_framebuffer_state fb_a = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 2,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+         .cbufs[1] = {.texture = tex_b, .format = tex_b->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_a);
+      union pipe_color_union col = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1, 0xffffffff, 0xff,
+                  NULL, &col, 1.0, 0);
+
+      struct agx_batch *w = agx_writer_get(ctx, agx_resource(tex_a)->bo->handle);
+      CHECK(w && agx_batch_is_active(w));
+
+      /* FBO B only binds tex_a, missing cleared tex_b -> cannot absorb w. */
+      struct pipe_framebuffer_state fb_b = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b);
+      struct agx_batch *b = agx_get_batch(ctx);
+      agx_batch_init_state(b);
+
+      CHECK(b->clear == 0);
+      CHECK(b->load & PIPE_CLEAR_COLOR0);
+      CHECK(!agx_batch_is_active(w)); /* flushed normally by agx_batch_writes */
+
+      agx_sync_all(ctx, "clear absorb partial reject");
+      pipe_resource_reference(&tex_a, NULL);
+      pipe_resource_reference(&tex_b, NULL);
+      pctx->destroy(pctx);
+   }
+
+   /* 3. Dimension mismatch (mip 0 vs mip 1) must NOT absorb. */
+   {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+
+      struct pipe_resource *tex_a = create_test_tex2d(
+         screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+         PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+
+      struct pipe_framebuffer_state fb_a = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format, .level = 0},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_a);
+      union pipe_color_union col = {.f = {0.4f, 0.5f, 0.6f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xffffffff, 0xff, NULL, &col, 1.0, 0);
+
+      struct pipe_framebuffer_state fb_b = {
+         .width = 16,
+         .height = 16,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format, .level = 1},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b);
+      struct agx_batch *b = agx_get_batch(ctx);
+      agx_batch_init_state(b);
+
+      CHECK(b->clear == 0);
+
+      agx_sync_all(ctx, "clear absorb dim mismatch");
+      pipe_resource_reference(&tex_a, NULL);
+      pctx->destroy(pctx);
+   }
+
+   /* 4. Re-clearing an absorbed attachment on a different FBO with a new clear
+    * value V2 must preserve V2 rather than letting absorption overwrite it with
+    * the earlier clear value V1 (including on AGX2 / G18G). */
+   {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+
+      struct pipe_resource *tex_a =
+         create_test_tex2d(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+                           PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+      struct pipe_resource *tex_b =
+         create_test_tex2d(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+                           PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+
+      struct pipe_framebuffer_state fb_a = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_a);
+      union pipe_color_union col_v1 = {.f = {0.1f, 0.2f, 0.3f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xffffffff, 0xff, NULL, &col_v1, 0.25, 0);
+
+      struct pipe_framebuffer_state fb_b = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 2,
+         .cbufs[0] = {.texture = tex_b, .format = tex_b->format},
+         .cbufs[1] = {.texture = tex_a, .format = tex_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b);
+      union pipe_color_union col_v2 = {.f = {0.9f, 0.8f, 0.7f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR1, 0xffffffff, 0xff, NULL, &col_v2, 0.75, 0);
+
+      struct agx_batch *b = agx_writer_get(ctx, agx_resource(tex_a)->bo->handle);
+      CHECK(b && agx_batch_is_active(b));
+      CHECK((b->clear & PIPE_CLEAR_COLOR1) != 0);
+      CHECK(b->clear_color[1].f[0] == col_v2.f[0] &&
+            b->clear_color[1].f[1] == col_v2.f[1] &&
+            b->clear_color[1].f[2] == col_v2.f[2]);
+
+      agx_sync_all(ctx, "clear absorb V1->V2");
+      pipe_resource_reference(&tex_a, NULL);
+      pipe_resource_reference(&tex_b, NULL);
+      pctx->destroy(pctx);
+   }
+
+   /* 5. Uncleared companion attachment rejection: if FBO A binds tex_b without
+    * clearing it (taking over ctx->writers[tex_b] from an earlier writer w0),
+    * FBO B binding only tex_a must refuse absorption so ctx->writers[tex_b] is
+    * never cleared to NULL while w0 is still in flight. */
+   {
+      struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+      CHECK(pctx);
+      struct agx_context *ctx = agx_context(pctx);
+
+      struct pipe_resource *tex_a =
+         create_test_tex2d(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+                           PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+      struct pipe_resource *tex_b =
+         create_test_tex2d(screen, PIPE_FORMAT_R8G8B8A8_UNORM, 32, 32,
+                           PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW);
+
+      /* Prior writer w0 on tex_b */
+      struct pipe_framebuffer_state fb_b0 = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_b, .format = tex_b->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b0);
+      union pipe_color_union col0 = {.f = {0.4f, 0.5f, 0.6f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xffffffff, 0xff, NULL, &col0, 1.0, 0);
+
+      /* FBO A binds {tex_a, tex_b} but clears ONLY COLOR0 (tex_a). */
+      struct pipe_framebuffer_state fb_a = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 2,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+         .cbufs[1] = {.texture = tex_b, .format = tex_b->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_a);
+      union pipe_color_union col1 = {.f = {0.2f, 0.3f, 0.4f, 1.0f}};
+      pctx->clear(pctx, PIPE_CLEAR_COLOR0, 0xffffffff, 0xff, NULL, &col1, 1.0, 0);
+
+      /* FBO B binds ONLY tex_a: must refuse absorbing FBO A and keep tex_b's writer. */
+      struct pipe_framebuffer_state fb_b = {
+         .width = 32,
+         .height = 32,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = tex_a, .format = tex_a->format},
+      };
+      pctx->set_framebuffer_state(pctx, &fb_b);
+      struct agx_batch *b = agx_get_batch(ctx);
+      agx_batch_init_state(b);
+
+      CHECK(b->clear == 0);
+      CHECK(agx_writer_get(ctx, agx_resource(tex_b)->bo->handle) != NULL);
+
+      agx_sync_all(ctx, "clear absorb companion writer");
+      pipe_resource_reference(&tex_a, NULL);
+      pipe_resource_reference(&tex_b, NULL);
+      pctx->destroy(pctx);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2908,6 +3230,7 @@ main(int argc, char **argv)
                              DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS);
    test_disjoint_cdm_barriers(screen);
    run_coalesced_tests(screen);
+   run_clear_absorption_checks(screen);
    dev->params.features = saved_features;
    run_fragment_barrier_checks(screen);
    run_refusal_checks(screen);

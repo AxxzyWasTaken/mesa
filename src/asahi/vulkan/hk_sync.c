@@ -1157,6 +1157,25 @@ hk_robust_idx_unshatter_reset_cache(void)
    p_atomic_set(&hk_robust_idx_unshatter_cached, -1);
 }
 
+static int hk_robust_idx_batch_cached = -1;
+
+bool
+hk_robust_idx_batch_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_robust_idx_batch_cached);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_ROBUST_IDX_BATCH", true) ? 1 : 0;
+      p_atomic_set(&hk_robust_idx_batch_cached, v);
+   }
+   return v != 0;
+}
+
+void
+hk_robust_idx_batch_reset_cache(void)
+{
+   p_atomic_set(&hk_robust_idx_batch_cached, -1);
+}
+
 void
 hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -1923,7 +1942,7 @@ hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->sync.dep_ta_cdm_img_prior = 0;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
    if (pre && hk_sync_before(pre, cs)) {
       struct hk_sync_dep pdep[HK_SYNC_NUM_SQ];
@@ -1958,7 +1977,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->sync.dep_ta_cdm_img_prior = 0;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
    if (pre && hk_sync_before(pre, cs)) {
       struct hk_sync_dep pdep[HK_SYNC_NUM_SQ];
@@ -1997,7 +2016,7 @@ hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_IMG, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
 
    /* Whole render / fragment half always keeps full HK_SYNC_GFX_IMG. */
    stream_wait_frag(cs, dep);
@@ -2056,7 +2075,7 @@ hk_sync_vertex_mem(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_mask(cmd, HK_SYNC_GFX_VTX_MEM, dep);
-   clamp_dep_before(cmd, cs, dep, false);
+   clamp_dep_before(cmd, cs, dep, true);
    if (dep[HK_SYNC_VDM].cut || dep[HK_SYNC_VDM].prior ||
        dep[HK_SYNC_CDM].cut || dep[HK_SYNC_CDM].prior)
       hk_sync_stream_wait(cs, dep);
@@ -2140,6 +2159,23 @@ hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    note_last(cmd, cs);
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, cs->sync.kind, dep);
+   hk_sync_stream_wait(cs, dep);
+   cmd->sync.epoch++;
+}
+
+void
+hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
+                                     struct hk_cs *cs)
+{
+   if (!cs || !cs->sync.robust_index_pre_gfx)
+      return;
+   cs->sync.robust_index_pre_gfx = false;
+   uint16_t mask = HK_SYNC_GFX_IMG;
+   if (!cs->sync.depth_only_pre_gfx)
+      mask |= HK_SYNC_GFX_FRAG;
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   req_for_mask(cmd, mask, dep);
+   clamp_dep_before(cmd, cs, dep, true);
    hk_sync_stream_wait(cs, dep);
    cmd->sync.epoch++;
 }
@@ -2256,9 +2292,14 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          (cmd->state.gfx.render.depth_att.iview ||
           cmd->state.gfx.render.stencil_att.iview) &&
          !pre_gfx_writes_mem;
-      /* A depth-only pass has no color attachment work in pre_gfx.
-       * Keep fragment-only dependencies on the render itself so draw
-       * preparation can run while the preceding fragment work finishes. */
+      cs->sync.robust_index_pre_gfx =
+         hk_robust_idx_batch_enabled() &&
+         cmd->state.robust_index_recording &&
+         st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
+      /* A depth-only pass or a pure robust-index repair stream has no color
+       * attachment work in pre_gfx. Keep fragment-only dependencies on the
+       * render itself so draw preparation can run while the preceding fragment
+       * work finishes. */
       uint16_t classes = stream_carry(cs);
       if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
           !non_vs_needs_img &&
@@ -2266,6 +2307,8 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          cs->sync.pre_gfx_no_img_sync = tight;
          classes &= ~HK_SYNC_GFX_IMG;
       }
+      if (cs->sync.robust_index_pre_gfx)
+         classes &= ~HK_SYNC_GFX_IMG;
       req_for_kinds_ta(cmd, cs->sync.kind, dep);
       u_foreach_bit(k, classes) {
          const bool merge_pass =
@@ -3477,6 +3520,8 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
     * wait for what the other work writes (a WAIT copy polls availability). */
    into->sync.heap_reset_only &= from->sync.heap_reset_only;
    into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
+   into->sync.robust_index_pre_gfx &= from->sync.robust_index_pre_gfx;
+   into->robust_index_only &= from->robust_index_only;
    into->sync.pre_gfx_no_img_sync &= from->sync.pre_gfx_no_img_sync;
    if (from->sync.heap_slot) {
       assert(!into->sync.heap_slot ||
@@ -4958,18 +5003,27 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    st->epoch++;
 
    /* What a render stream created now would wait on
-    * (hk_sync_stream_created), raised on the reopened one. A cut at the
-    * stream itself is the work before it, which the stream orders
-    * (stream_wait); no cut lies after it, since it is the latest stream. The
-    * instance's own footprints were recorded when it ended, with this same
-    * stream, so the tile-hazard wait it would compute is on itself. */
+    * (hk_sync_stream_created), raised on the reopened one. An intervening
+    * barrier (for example an unrelated VkImageMemoryBarrier2 targeting an
+    * earlier unwaited pass's attachment) may have advanced req->cut to cs
+    * itself; clamp cut == cs to latest_before(cmd, sq, cs) rather than letting
+    * stream_wait() discard it, so earlier unwaited passes on that subqueue
+    * stay ordered before the merged continuation. The instance's own
+    * footprints were recorded when it ended, with this same stream, so the
+    * tile-hazard wait it would compute is on itself. */
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ], ta[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, cs->sync.kind, dep);
    req_for_kinds_ta(cmd, cs->sync.kind, ta);
+   clamp_dep_before(cmd, cs, dep, true);
+   clamp_dep_before(cmd, cs, ta, true);
    stream_wait_frag(cs, dep);
    hk_sync_stream_wait(cs, ta);
-   if (st->internal_active)
-      hk_sync_stream_wait(cs, st->internal);
+   if (st->internal_active) {
+      struct hk_sync_dep idep[HK_SYNC_NUM_SQ];
+      memcpy(idep, st->internal, sizeof(idep));
+      clamp_dep_before(cmd, cs, idep, true);
+      hk_sync_stream_wait(cs, idep);
+   }
    usc_inval_update_coverage(cs);
    if (cs->sync.usc_inval_elided &&
        (!st->usc_inval_vdm || !usc_inval_waits_covered(cs, st->usc_inval_vdm)))
@@ -4981,11 +5035,13 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (cs->sync.vtx_exec) {
          struct hk_sync_dep img[HK_SYNC_NUM_SQ];
          req_for_mask(cmd, HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG, img);
+         clamp_dep_before(cmd, cs, img, true);
          hk_sync_stream_wait(cs, img);
          cs->sync.vtx_images_epoch = cmd->sync.epoch;
       } else if (cs->sync.vtx_img_unsafe) {
          struct hk_sync_dep img[HK_SYNC_NUM_SQ];
          req_for_mask(cmd, HK_SYNC_GFX_IMG, img);
+         clamp_dep_before(cmd, cs, img, true);
          hk_sync_stream_wait(cs, img);
          cs->sync.vtx_images_epoch = cmd->sync.epoch;
       } else {
@@ -4995,6 +5051,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs->sync.vtx_mem) {
       struct hk_sync_dep mem[HK_SYNC_NUM_SQ];
       req_for_mask(cmd, HK_SYNC_GFX_VTX_MEM, mem);
+      clamp_dep_before(cmd, cs, mem, true);
       if (mem[HK_SYNC_VDM].cut || mem[HK_SYNC_VDM].prior ||
           mem[HK_SYNC_CDM].cut || mem[HK_SYNC_CDM].prior)
          hk_sync_stream_wait(cs, mem);

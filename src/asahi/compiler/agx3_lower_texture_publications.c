@@ -594,13 +594,17 @@ split_coords_candidate(const agx_instr *I)
        I->src[0].abs || I->src[0].neg || I->src[0].size != AGX_SIZE_32)
       return false;
 
-   if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
-      return I->dim == AGX_DIM_2D && agx_channels(I->src[0]) == 2;
+   if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+      return (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+              I->dim == AGX_DIM_3D) &&
+             agx_channels(I->src[0]) == (I->dim == AGX_DIM_2D ? 2 : 3);
+   }
 
-   return I->op == AGX_OPCODE_TEXTURE_LOAD && !I->offset && !I->shadow &&
-          I->gather == AGX_GATHER_NONE &&
+   return (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD) &&
+          !I->offset && !I->shadow && I->gather == AGX_GATHER_NONE &&
           (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_MS ||
-           I->dim == AGX_DIM_2D_ARRAY) &&
+           I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_3D) &&
           agx_channels(I->src[0]) == (I->dim == AGX_DIM_2D ? 2 : 3) &&
           agx_is_null(I->src[5]);
 }
@@ -691,7 +695,8 @@ agx3_split_texture_coordinates(agx_context *ctx)
        * sample does not: filter taps pair each coordinate with several
        * others (a PCF footprint reads x0 with y0 and y1, x1 with both), so a
        * pair hint per tap only constrains where the coordinates may live. */
-      if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
+      if (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+          I->op == AGX_OPCODE_IMAGE_LOAD) {
          if (!ctx->collect_split_hints.data)
             util_dynarray_init(&ctx->collect_split_hints, ctx);
          agx_instr *hint = agx_alloc_instr(&b, AGX_OPCODE_COLLECT, 1, n);

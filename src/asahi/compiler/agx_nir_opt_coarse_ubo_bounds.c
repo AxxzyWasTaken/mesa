@@ -48,11 +48,16 @@
  * 2-source phis) so the backend's exit-block export invariant is preserved.
  */
 
-#define COARSE_UBO_MAX_GROUPS      4u
-#define COARSE_UBO_MIN_PER_GROUP   4u
-#define COARSE_UBO_MIN_TOTAL       16u
-#define COARSE_UBO_MAX_MAIN_INSTRS 2048u
-#define COARSE_UBO_MIN_DENSITY_DIV 16u
+#define COARSE_UBO_MAX_GROUPS              4u
+#define COARSE_UBO_MIN_PER_GROUP           4u
+#define COARSE_UBO_MIN_TOTAL               16u
+#define COARSE_UBO_OVERFLOW_MIN_PREAMBLE   400u
+#define COARSE_UBO_OVERFLOW_MIN_TOTAL      24u
+#define COARSE_UBO_MAX_MAIN_INSTRS         2048u
+#define COARSE_UBO_MAX_OVERFLOW_MAIN_INSTRS 6144u
+#define COARSE_UBO_MIN_DENSITY_DIV         16u
+#define COARSE_UBO_OVERFLOW_DENSITY_DIV    64u
+#define COARSE_UBO_FRAGMENT_PREAMBLE_LIMIT 496u
 
 enum coarse_size_kind {
    COARSE_SIZE_PREAMBLE,
@@ -215,7 +220,7 @@ instr_has_side_effects_for_export_reorder(nir_instr *instr)
 
 static bool
 can_emit_in_preamble(nir_shader *nir, nir_function_impl *pre,
-                     uint16_t *preamble_size,
+                     uint16_t *preamble_size, uint16_t max_preamble_uniforms,
                      struct coarse_group *const *selected,
                      unsigned num_selected, unsigned *flag_base_out)
 {
@@ -227,9 +232,16 @@ can_emit_in_preamble(nir_shader *nir, nir_function_impl *pre,
       return false;
 
    const unsigned flag_base = ALIGN_POT(*preamble_size, 2);
-   const unsigned pre_limit =
-      nir->info.stage == MESA_SHADER_FRAGMENT ? AGX3_FRAGMENT_UNIFORM_END
-                                              : 480u;
+   /* On AGX3B/AGX3C, fragment shaders can use general uniforms up to 500
+    * halves (reserving the final 12 halves for spill heap + blend constants);
+    * cap the 2-half coarse-bounds flag at 496 halves, and also respect any
+    * tighter driver-supplied max_preamble_uniforms cap. */
+   unsigned pre_limit =
+      nir->info.stage == MESA_SHADER_FRAGMENT
+         ? COARSE_UBO_FRAGMENT_PREAMBLE_LIMIT
+         : 480u;
+   if (max_preamble_uniforms)
+      pre_limit = MIN2(pre_limit, max_preamble_uniforms);
    if (flag_base + 2 > pre_limit)
       return false;
 
@@ -340,6 +352,7 @@ emit_coarse_condition(nir_builder *b, struct coarse_group *const *selected,
 bool
 agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
                                  bool allow_preamble_flag,
+                                 uint16_t max_preamble_uniforms,
                                  unsigned *main_instrs_out)
 {
    if (main_instrs_out)
@@ -365,6 +378,12 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
    struct util_dynarray groups;
    util_dynarray_init(&groups, mem_ctx);
 
+   const bool preamble_overflow =
+      preamble_size && *preamble_size >= COARSE_UBO_OVERFLOW_MIN_PREAMBLE;
+   const unsigned max_main_instrs = preamble_overflow
+                                       ? COARSE_UBO_MAX_OVERFLOW_MAIN_INSTRS
+                                       : COARSE_UBO_MAX_MAIN_INSTRS;
+
    nir_block *last_block = nir_impl_last_block(impl);
    unsigned instr_count = 0;
    bool seen_export_in_last = false;
@@ -372,7 +391,7 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (++instr_count > COARSE_UBO_MAX_MAIN_INSTRS) {
+         if (++instr_count > max_main_instrs) {
             unsafe = true;
             break;
          }
@@ -493,8 +512,15 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
       total_checks += n;
    }
 
-   if (total_checks < COARSE_UBO_MIN_TOTAL ||
-       total_checks * COARSE_UBO_MIN_DENSITY_DIV < instr_count) {
+   const bool over_base_cap = instr_count > COARSE_UBO_MAX_MAIN_INSTRS;
+   const unsigned min_total_checks =
+      over_base_cap ? COARSE_UBO_OVERFLOW_MIN_TOTAL : COARSE_UBO_MIN_TOTAL;
+   const unsigned density_div =
+      over_base_cap ? COARSE_UBO_OVERFLOW_DENSITY_DIV
+                    : COARSE_UBO_MIN_DENSITY_DIV;
+
+   if (total_checks < min_total_checks ||
+       total_checks * density_div < instr_count) {
       ralloc_free(mem_ctx);
       nir_foreach_function_impl(other, nir)
          nir_no_progress(other);
@@ -542,8 +568,8 @@ agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
    nir_def *cond = NULL;
 
    if (allow_preamble_flag &&
-       can_emit_in_preamble(nir, pre, preamble_size, selected, num_selected,
-                            &flag_base)) {
+       can_emit_in_preamble(nir, pre, preamble_size, max_preamble_uniforms,
+                            selected, num_selected, &flag_base)) {
       nir_builder pb = nir_builder_at(nir_after_block(nir_impl_last_block(pre)));
       nir_def *pre_ok = emit_coarse_condition(&pb, selected, num_selected);
       nir_store_preamble(&pb, nir_b2i32(&pb, pre_ok), .base = flag_base,
@@ -645,5 +671,5 @@ agx_nir_opt_coarse_ubo_bounds(nir_shader *nir, uint16_t *preamble_size,
                               bool allow_preamble_flag)
 {
    return agx_nir_opt_coarse_ubo_bounds_ex(nir, preamble_size,
-                                           allow_preamble_flag, NULL);
+                                           allow_preamble_flag, 0, NULL);
 }
