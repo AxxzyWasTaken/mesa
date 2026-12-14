@@ -180,6 +180,10 @@ struct ra_ctx {
    /* SSA values read by G17P's 192-half f32log2 operand domain. */
    BITSET_WORD *log2_gpr;
 
+   /* SSA values defined by an in-flight asynchronous texture/memory load in
+    * the current block that have not yet been waited on by a consumer. */
+   BITSET_WORD *pending_async;
+
    /* SSA coordinates that must stay above CEM's fixed scratch register bank
     * or a fully occupied MRT store bank. */
    BITSET_WORD *high_gpr;
@@ -939,6 +943,14 @@ insert_copy(struct ra_ctx *rctx, struct util_dynarray *copies, unsigned new_reg,
  * assign_regs_by_copying() can free by relocating whole values.  Returns false
  * when no such region exists, which the caller retries with the half-victim
  * restriction lifted before it gives up. */
+static inline bool
+agx_op_is_async_load(enum agx_opcode op)
+{
+   return op == AGX_OPCODE_TEXTURE_SAMPLE || op == AGX_OPCODE_TEXTURE_LOAD ||
+          op == AGX_OPCODE_IMAGE_LOAD || op == AGX_OPCODE_DEVICE_LOAD ||
+          op == AGX_OPCODE_STACK_LOAD;
+}
+
 static bool
 find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
                         unsigned limit, bool avoid_half_copies,
@@ -987,6 +999,12 @@ find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
                   break;
                }
                moves += width / agx_size_align_16(rctx->sizes[ssa]);
+               /* Avoid evicting a still-in-flight async load/texture result:
+                * emitting a relocation copy reads the destination register and
+                * stalls the hardware scoreboard before the next async op can
+                * issue, serializing independent texture/memory fetches. */
+               if (rctx->pending_async && BITSET_TEST(rctx->pending_async, ssa))
+                  moves += 1024u;
             }
             reg += width;
          }
@@ -1000,7 +1018,7 @@ find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
        * Otherwise a cheap wider victim can leave all free halves trapped
        * in the reserved prefix and the result's partially occupied block,
        * with no movable region large enough to relocate that victim. */
-      if (best != ~0u)
+      if (best != ~0u && best_moves < 1024u)
          break;
    }
 
@@ -3048,6 +3066,10 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       memset(used_regs_mem, 0,
              BITSET_WORDS(rctx->bound[RA_MEM]) * sizeof(BITSET_WORD));
    }
+   if (rctx->pending_async) {
+      memset(rctx->pending_async, 0,
+             BITSET_WORDS(rctx->shader->alloc) * sizeof(BITSET_WORD));
+   }
    uint16_t *ssa_to_reg = rctx->ssa_to_reg;
 
    agx_block *block = rctx->block;
@@ -3177,6 +3199,13 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          continue;
       }
 
+      if (rctx->pending_async && I->op != AGX_OPCODE_PHI &&
+          I->op != AGX_OPCODE_SPLIT && I->op != AGX_OPCODE_COLLECT) {
+         agx_foreach_ssa_src(I, s) {
+            BITSET_CLEAR(rctx->pending_async, I->src[s].value);
+         }
+      }
+
       if (I->agx3_cube_scalar_coords && I->nr_dests == 1 &&
           I->dest[0].type == AGX_INDEX_NORMAL) {
          unsigned released[3], nr_released = 0;
@@ -3209,6 +3238,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                if (!already)
                   kill_source(rctx, I, src);
             }
+            if (rctx->pending_async && agx_op_is_async_load(I->op))
+               BITSET_SET(rctx->pending_async, I->dest[0].value);
             agx_set_sources(rctx, I);
             agx_set_dests(rctx, I);
             continue;
@@ -3404,6 +3435,22 @@ agx_ra_assign_local(struct ra_ctx *rctx)
             continue;
 
          assign_regs(rctx, I->dest[d], pick_regs(rctx, I, d));
+      }
+
+      if (rctx->pending_async) {
+         if (agx_op_is_async_load(I->op)) {
+            agx_foreach_ssa_dest(I, d) {
+               if (!I->dest[d].memory)
+                  BITSET_SET(rctx->pending_async, I->dest[d].value);
+            }
+         } else if (I->op == AGX_OPCODE_SPLIT && I->nr_srcs >= 1 &&
+                    I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+                    BITSET_TEST(rctx->pending_async, I->src[0].value)) {
+            agx_foreach_ssa_dest(I, d) {
+               if (!I->dest[d].memory)
+                  BITSET_SET(rctx->pending_async, I->dest[d].value);
+            }
+         }
       }
 
       /* The M5 query entry writes its result register even when nothing reads
@@ -4586,7 +4633,7 @@ agx_ra(agx_context *ctx)
       ALIGN_POT((size_t)alloc * sizeof(uint16_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
-      9u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
+      10u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
    uint64_t ra_stack_slab[16384 / sizeof(uint64_t)];
    uint8_t *ra_slab = ra_slab_bytes <= sizeof(ra_stack_slab)
                          ? (uint8_t *)ra_stack_slab
@@ -4618,6 +4665,7 @@ agx_ra(agx_context *ctx)
    BITSET_WORD *tex_low128 = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *early_scalar_export = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
    BITSET_WORD *effectful_use = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
+   BITSET_WORD *pending_async = RA_SLAB_TAKE(BITSET_WORD, alloc_words);
 #undef RA_SLAB_TAKE
 
    for (unsigned i = 0; i < alloc; ++i) {
@@ -5433,6 +5481,7 @@ agx_ra(agx_context *ctx)
          .texture_gpr = texture_gpr,
          .g18g_sample_coord_gpr = g18g_sample_coord_gpr,
          .log2_gpr = log2_gpr,
+         .pending_async = pending_async,
          .high_gpr = high_gpr,
          .tex_low128 = tex_low128,
          .g17p_coread = g17p_coread,
