@@ -83,6 +83,15 @@ bool agx3_cf_fcmp_reg_wait(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
                            bool or_nan, unsigned slot, uint16_t src0,
                            uint16_t src1, uint16_t wait_mask,
                            uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
+
+bool agx3_cf_fcmp_reg_uniform32_wait(enum agx_isa_encoding enc,
+                                     enum agx3_cf_fcond cond, bool or_nan,
+                                     unsigned slot, uint16_t src0,
+                                     uint16_t uniform,
+                                     struct agx3_cf_source_hints hint,
+                                     uint16_t wait_mask,
+                                     uint8_t out[AGX3_CF_MAX_LENGTH],
+                                     uint8_t *len);
 bool agx3_cf_fcmp_reg_neg_wait(enum agx_isa_encoding enc,
                                enum agx3_cf_fcond cond, bool or_nan,
                                unsigned slot, const uint16_t src[2],
@@ -141,6 +150,14 @@ agx3_cf_icmp_imm16_runtime_g18g(enum agx_isa_encoding enc,
 bool agx3_cf_fcmp_reg(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
                       bool or_nan, unsigned slot, uint16_t src0, uint16_t src1,
                       uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
+
+/* AGX3B comparison of a 32-bit float register against an aligned 32-bit
+ * uniform (u0..u510 even), retaining src0 lifetime hints. */
+bool agx3_cf_fcmp_reg_uniform32(enum agx_isa_encoding enc,
+                                enum agx3_cf_fcond cond, bool or_nan,
+                                unsigned slot, uint16_t src0, uint16_t uniform,
+                                struct agx3_cf_source_hints hint,
+                                uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
 
 /* G17P comparison of two half-float registers with their actual lifetimes. */
 bool agx3_cf_fcmp_reg16(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,

@@ -20804,7 +20804,6 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       agx_validate(ctx, "agx_hoist_loads");
    }
    if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        out->has_pure_load_block) {
       out->pure_load_stream_overlaps = agx_count_pure_load_stream_overlaps(ctx);
    }
@@ -27286,6 +27285,125 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                      info.stats.instrs <= out->stats.instrs + air_slack &&
                      info.stats.native <= out->stats.native + native_slack;
                   take = tier_win && no_new_spills && no_extra_waits &&
+                         no_extra_loads && streams_ok && size_ok;
+               }
+
+               if (take) {
+                  util_dynarray_fini(binary);
+                  *binary = trial;
+                  *key = trial_key;
+                  *out = info;
+                  *offset_out = offset;
+                  if (did_select_shifted_half)
+                     *did_select_shifted_half = shifted;
+                  improved = true;
+                  break;
+               }
+
+               util_dynarray_fini(&trial);
+               char *buf = agx_refusal_buffer(false);
+               if (buf)
+                  memcpy(buf, refusal, strlen(refusal) + 1);
+            }
+         }
+
+         if (!improved)
+            break;
+      }
+   }
+
+   /* Trial-selected live-width load scheduling for M5 compute shaders with
+    * pure, non-coherent load blocks: compare the final post-hoist, post-RA,
+    * post-pack schedule at 32, 24, and 16 halves in flight, keeping a candidate
+    * strictly when occupancy improves (or spills drop) with zero new spills,
+    * zero extra waits/drains, zero extra loads, and zero lost independent
+    * load-stream overlaps. */
+   if (m5_compute && !agx3b_main && !g18g_main && out->has_pure_load_block &&
+       out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
+      static const unsigned width_budgets[] = {32u, 24u, 16u};
+      for (unsigned step = 0; step < 2; ++step) {
+         const unsigned cur_gprs = out->nr_gprs;
+         const unsigned cur_threads =
+            agx_occupancy_for_register_count(cur_gprs).max_threads;
+         const unsigned cur_spills = agx_spill_ops(&out->stats);
+         const unsigned cur_scratch = agx_effective_scratch_B(out);
+         if (cur_threads >= max_threads && cur_spills == 0)
+            break;
+
+         unsigned next_target = 0;
+         if (cur_threads < max_threads && cur_spills == 0 && cur_scratch == 0) {
+            const unsigned next =
+               agx_max_registers_for_occupancy(cur_threads + 1);
+            if (cur_gprs > next && cur_gprs - next <= 24u)
+               next_target = next;
+         }
+
+         const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
+         const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+         bool improved = false;
+
+         for (unsigned mode = 0; mode < 3 && !improved; ++mode) {
+            const unsigned target = mode == 0 ? 0u : next_target;
+            const bool split_remat = mode == 2;
+            if (mode > 0 &&
+                (!target || (!out->sampled_cap_dense && step == 0)))
+               continue;
+
+            for (unsigned bi = 0; bi < ARRAY_SIZE(width_budgets); ++bi) {
+               const unsigned wb = width_budgets[bi];
+               struct util_dynarray trial = {0};
+               if (prefix) {
+                  void *data = util_dynarray_grow_bytes(&trial, prefix, 1);
+                  if (!data)
+                     break;
+                  memcpy(data, binary->data, prefix);
+               }
+               char refusal[AGX_REFUSAL_SIZE];
+               snprintf(refusal, sizeof(refusal), "%s",
+                        agx_last_compile_refusal());
+               struct agx_shader_info info = initial_out;
+               struct agx_shader_key trial_key = initial_key;
+               unsigned offset = 0;
+               bool shifted = false;
+               const unsigned sampled_cap =
+                  (target && target > 136u) ? AGX_SAMPLED_CAP_OFF
+                                            : AGX_SAMPLED_CAP_DENSE;
+               const bool ok = agx_compile_function_nir(
+                  nir, impl, &trial_key, &trial, &info, &offset, 0,
+                  sampled_cap, selected_budget, opt_select_shifted_half,
+                  &shifted, target, split_remat, selected_sched_mode,
+                  hoist_window, selected_hoist_ra_cap, wb, next_target, NULL,
+                  NULL);
+
+               bool take = false;
+               if (ok && info.nr_gprs > 0) {
+                  const unsigned cand_threads =
+                     agx_occupancy_for_register_count(info.nr_gprs).max_threads;
+                  const unsigned cand_spills = agx_spill_ops(&info.stats);
+                  const unsigned cand_scratch = agx_effective_scratch_B(&info);
+                  const bool tier_or_spill_win =
+                     cand_threads > cur_threads ||
+                     (cand_threads == cur_threads && cand_spills < cur_spills);
+                  const bool no_new_spills =
+                     cand_spills <= cur_spills &&
+                     info.stats.spills <= out->stats.spills &&
+                     info.stats.fills <= out->stats.fills &&
+                     cand_scratch <= cur_scratch &&
+                     (cur_spills > 0 || (cand_spills == 0 && cand_scratch == 0));
+                  const bool no_extra_waits =
+                     info.stats.carriers <= out->stats.carriers &&
+                     info.stats.cf_drains <= out->stats.cf_drains &&
+                     info.stats.loop_cf_drains <= out->stats.loop_cf_drains;
+                  const bool no_extra_loads =
+                     info.device_loads <= out->device_loads &&
+                     info.shared_loads <= out->shared_loads;
+                  const bool streams_ok =
+                     info.pure_load_stream_overlaps >=
+                     out->pure_load_stream_overlaps;
+                  const bool size_ok =
+                     info.stats.instrs <= out->stats.instrs + air_slack &&
+                     info.stats.native <= out->stats.native + native_slack;
+                  take = tier_or_spill_win && no_new_spills && no_extra_waits &&
                          no_extra_loads && streams_ok && size_ok;
                }
 
