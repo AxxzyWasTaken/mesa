@@ -260,8 +260,6 @@ def_is_loop_inv_hoistable(nir_def *def, nir_loop *loop, nir_block *pre,
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       switch (intr->intrinsic) {
       case nir_intrinsic_load_preamble:
-      case nir_intrinsic_load_push_constant:
-      case nir_intrinsic_load_uniform:
       case nir_intrinsic_load_sysval_agx:
       case nir_intrinsic_load_num_workgroups:
       case nir_intrinsic_load_workgroup_id:
@@ -270,6 +268,19 @@ def_is_loop_inv_hoistable(nir_def *def, nir_loop *loop, nir_block *pre,
       case nir_intrinsic_load_subgroup_invocation:
       case nir_intrinsic_load_subgroup_id:
          ok = true;
+         break;
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_uniform:
+         /* Static-offset push-constant/uniform loads are safe anywhere in the
+          * loop; dynamic-offset loads require either unconditional execution
+          * in `header` (dominating all iterations) or ACCESS_CAN_SPECULATE so
+          * we never speculate an out-of-bounds offset from a conditional block. */
+         ok = (nir_src_is_const(intr->src[0]) || instr->block == header ||
+               (nir_intrinsic_has_access(intr) &&
+                (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))) &&
+              nir_intrinsic_can_reorder(intr) &&
+              !(nir_intrinsic_access(intr) &
+                (ACCESS_COHERENT | ACCESS_VOLATILE));
          break;
       case nir_intrinsic_load_ubo:
       case nir_intrinsic_load_global_constant:
@@ -332,6 +343,29 @@ scalar_is_finite_const_f32(nir_scalar s)
    return isfinite(v) && fabsf(v) <= 1e18f;
 }
 
+static bool
+scalar_is_guardable_add_f32(nir_scalar s)
+{
+   if (!s.def)
+      return true;
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return scalar_is_finite_const_f32(s);
+   return scalar_is_uniform_f32(s);
+}
+
+static nir_scalar
+remap_scalar(nir_scalar s, struct hash_table *remap)
+{
+   if (!s.def)
+      return s;
+   s = nir_scalar_chase_movs(s);
+   struct hash_entry *he = _mesa_hash_table_search(remap, s.def);
+   if (he)
+      s.def = he->data;
+   return s;
+}
+
 static nir_def *
 materialize_in_preheader(nir_builder *b, nir_def *def, nir_loop *loop,
                          struct hash_table *clone_map)
@@ -373,32 +407,57 @@ materialize_scalar_in_preheader(nir_builder *b, nir_scalar s, nir_loop *loop,
    return nir_channel(b, d, s.comp);
 }
 
-/* Whether a 32-bit float scalar is statically proven finite and strictly
- * positive within a safe reciprocal range [1e-18, 1e18]. */
+/* Compute conservative finite strictly-positive bounds [min_out, max_out] in
+ * double for a 32-bit float scalar through constants, bcsel, and fmul.
+ * Every leaf constant and intermediate product must stay strictly positive
+ * and finite so no FP32 sub-expression can underflow to 0.0f or overflow to
+ * +Inf at runtime; the caller enforces the final [1e-18, 1e18] range on the
+ * combined scale product across all factors. */
 static bool
-scalar_is_proven_positive_f32(nir_scalar s, unsigned depth)
+scalar_positive_f32_bounds(nir_scalar s, unsigned depth,
+                           double *min_out, double *max_out)
 {
    if (depth == 0 || !s.def || s.def->bit_size != 32)
       return false;
    s = nir_scalar_chase_movs(s);
    if (nir_scalar_is_const(s)) {
       float v = nir_scalar_as_float(s);
-      return isfinite(v) && v >= 1e-18f && v <= 1e18f;
+      if (!isfinite(v) || v < 1e-18f || v > 1e18f)
+         return false;
+      double dv = (double)v;
+      *min_out = dv;
+      *max_out = dv;
+      return true;
    }
    if (!nir_scalar_is_alu(s))
       return false;
    nir_alu_instr *alu = nir_def_as_alu(s.def);
    if (alu->op == nir_op_bcsel) {
+      double t_min, t_max, f_min, f_max;
       nir_scalar t = nir_scalar_chase_alu_src(s, 1);
       nir_scalar f = nir_scalar_chase_alu_src(s, 2);
-      return scalar_is_proven_positive_f32(t, depth - 1) &&
-             scalar_is_proven_positive_f32(f, depth - 1);
+      if (!scalar_positive_f32_bounds(t, depth - 1, &t_min, &t_max) ||
+          !scalar_positive_f32_bounds(f, depth - 1, &f_min, &f_max))
+         return false;
+      *min_out = MIN2(t_min, f_min);
+      *max_out = MAX2(t_max, f_max);
+      return true;
    }
    if (alu->op == nir_op_fmul) {
+      double a_min, a_max, b_min, b_max;
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      return scalar_is_proven_positive_f32(a, depth - 1) &&
-             scalar_is_proven_positive_f32(b, depth - 1);
+      if (!scalar_positive_f32_bounds(a, depth - 1, &a_min, &a_max) ||
+          !scalar_positive_f32_bounds(b, depth - 1, &b_min, &b_max))
+         return false;
+      double p_min = a_min * b_min;
+      double p_max = a_max * b_max;
+      if (!isfinite(p_min) || !isfinite(p_max) ||
+          p_min < 1e-30 || p_max > 1e30)
+         return false;
+      *min_out = p_min;
+      *max_out = p_max;
+      return true;
    }
    return false;
 }
@@ -588,6 +647,54 @@ cf_node_enclosing_loop(const nir_cf_node *node)
    return NULL;
 }
 
+static uint32_t
+scalar_u32_upper_bound(nir_scalar s, unsigned depth)
+{
+   if (depth == 0 || !s.def || s.def->bit_size != 32)
+      return UINT32_MAX;
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return (uint32_t)nir_scalar_as_uint(s);
+   if (!nir_scalar_is_alu(s))
+      return UINT32_MAX;
+   nir_alu_instr *alu = nir_def_as_alu(s.def);
+   switch (alu->op) {
+   case nir_op_umin:
+   case nir_op_iand: {
+      uint32_t a = scalar_u32_upper_bound(nir_scalar_chase_alu_src(s, 0),
+                                          depth - 1);
+      uint32_t b = scalar_u32_upper_bound(nir_scalar_chase_alu_src(s, 1),
+                                          depth - 1);
+      return MIN2(a, b);
+   }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (nir_scalar_is_const(sh)) {
+         uint32_t shift = (uint32_t)nir_scalar_as_uint(sh) & 31u;
+         uint32_t a = scalar_u32_upper_bound(nir_scalar_chase_alu_src(s, 0),
+                                             depth - 1);
+         return a >> shift;
+      }
+      return UINT32_MAX;
+   }
+   case nir_op_u2u32: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      if (src.def && src.def->bit_size < 32)
+         return (1u << src.def->bit_size) - 1u;
+      return UINT32_MAX;
+   }
+   case nir_op_bcsel: {
+      uint32_t t = scalar_u32_upper_bound(nir_scalar_chase_alu_src(s, 1),
+                                          depth - 1);
+      uint32_t f = scalar_u32_upper_bound(nir_scalar_chase_alu_src(s, 2),
+                                          depth - 1);
+      return MAX2(t, f);
+   }
+   default:
+      return UINT32_MAX;
+   }
+}
+
 /* Convert simple ascending power-of-two step loop counters:
  *   i = phi(pre: 0u, latch: i_next)
  *   i_next = i + K              (K = 2^p <= 128)
@@ -744,6 +851,12 @@ try_countdown_loop_counter(nir_builder *b, nir_phi_instr *phi, nir_loop *loop,
       return false;
    /* Already inline immediate on AGX3: countdown wouldn't eliminate a uniform/reg. */
    if (nir_scalar_is_const(bound_s) && nir_scalar_as_uint(bound_s) <= 255u)
+      return false;
+   /* For stride K >= 2, an original loop with N > UINT32_MAX - (K - 1) wraps
+    * uint32 `i_next` past 0 and never terminates, whereas countdown terminates.
+    * Only rewrite when K == 1 or N is statically proven <= UINT32_MAX - (K - 1). */
+   if (step > 1u &&
+       scalar_u32_upper_bound(bound_s, 8) > UINT32_MAX - (step - 1u))
       return false;
 
    struct hash_table *clone_map = _mesa_pointer_hash_table_create(NULL);
@@ -1375,40 +1488,74 @@ analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
                   c->common_sig.post_add.def != NULL;
 
    /* Validate scale factors: never transform zero, negative, or non-finite
-    * constant scales. */
+    * constant scales. Accumulate conservative [prod_min, prod_max] bounds in
+    * double across all scale factors so combined products stay strictly within
+    * [1e-18, 1e18] and cannot underflow to 0.0f or overflow to +Inf. */
    c->scale_proven_pos = !c->is_z_bias && c->common_sig.n_scales > 0;
    bool all_scales_uniform = !c->is_z_bias && c->common_sig.n_scales > 0;
    if (!c->is_z_bias) {
+      double prod_min = 1.0;
+      double prod_max = 1.0;
       for (unsigned i = 0; i < c->common_sig.n_scales; ++i) {
          if (scalar_is_nonpositive_or_nonfinite_const(c->common_sig.scales[i]))
             return false;
-         if (!scalar_is_proven_positive_f32(c->common_sig.scales[i], 8))
-            c->scale_proven_pos = false;
+         if (c->scale_proven_pos) {
+            double s_min = 0.0, s_max = 0.0;
+            if (scalar_positive_f32_bounds(c->common_sig.scales[i], 8,
+                                           &s_min, &s_max)) {
+               prod_min *= s_min;
+               prod_max *= s_max;
+               if (!isfinite(prod_min) || !isfinite(prod_max) ||
+                   prod_min < 1e-30 || prod_max > 1e30)
+                  c->scale_proven_pos = false;
+            } else {
+               c->scale_proven_pos = false;
+            }
+         }
          if (!scalar_is_uniform_f32(c->common_sig.scales[i]))
             all_scales_uniform = false;
       }
+      if (c->scale_proven_pos &&
+          (!isfinite(prod_min) || !isfinite(prod_max) ||
+           prod_min < 1e-18 || prod_max > 1e18))
+         c->scale_proven_pos = false;
    }
 
    for (unsigned i = 0; i < c->n_taps; ++i)
       c->total_tap_ops += c->taps[i].ops;
 
-   /* Uniform-guarded full replacement is eligible whenever full replacement is
-    * blocked solely by unproven runtime-uniform scales (and any non-constant
-    * pre_add/post_add is also uniform so it can be finite-guarded in @preamble). */
-   bool adds_guardable =
+   /* Uniform-guarded full replacement is eligible whenever full replacement
+    * with bounds/exit uses is blocked solely by unproven runtime-uniform
+    * scales and/or non-constant runtime-uniform pre_add/post_add operands
+    * (so all runtime operands can be finite-range-guarded in @preamble). */
+   bool adds_finite_const =
       (!c->common_sig.pre_add.def ||
-       scalar_is_finite_const_f32(c->common_sig.pre_add) ||
-       scalar_is_uniform_f32(c->common_sig.pre_add)) &&
+       scalar_is_finite_const_f32(c->common_sig.pre_add)) &&
       (!c->common_sig.post_add.def ||
-       scalar_is_finite_const_f32(c->common_sig.post_add) ||
-       scalar_is_uniform_f32(c->common_sig.post_add));
+       scalar_is_finite_const_f32(c->common_sig.post_add));
+   bool adds_guardable =
+      scalar_is_guardable_add_f32(c->common_sig.pre_add) &&
+      scalar_is_guardable_add_f32(c->common_sig.post_add);
+   bool needs_scale_guard = !c->is_z_bias && !c->scale_proven_pos;
+   bool needs_add_guard = !adds_finite_const;
+   bool scale_ok_or_guardable = !needs_scale_guard || all_scales_uniform;
    c->scale_uniform_guardable =
-      !c->is_z_bias && !c->scale_proven_pos && all_scales_uniform &&
+      (needs_scale_guard || needs_add_guard) && scale_ok_or_guardable &&
       adds_guardable && !c->has_unhandled_in_loop_use &&
       !c->has_unhandled_latch_use && (c->n_bounds > 0 || c->has_post_loop_use) &&
-      (c->total_tap_ops >= 2 || (c->total_tap_ops >= 1 && !c->has_post_loop_use));
+      (c->is_z_bias || c->total_tap_ops >= 2 ||
+       (c->total_tap_ops >= 1 && !c->has_post_loop_use));
 
    return true;
+}
+
+static bool
+candidate_adds_finite_const(const struct iv_candidate *c)
+{
+   return (!c->common_sig.pre_add.def ||
+           scalar_is_finite_const_f32(c->common_sig.pre_add)) &&
+          (!c->common_sig.post_add.def ||
+           scalar_is_finite_const_f32(c->common_sig.post_add));
 }
 
 static bool
@@ -1416,11 +1563,48 @@ candidate_can_full_replace_uncond(const struct iv_candidate *c)
 {
    if (c->has_unhandled_in_loop_use || c->has_unhandled_latch_use)
       return false;
-   if (!(c->is_z_bias || c->scale_proven_pos ||
-         (c->n_bounds == 0 && !c->has_post_loop_use)))
-      return false;
+   if (c->n_bounds > 0 || c->has_post_loop_use) {
+      if (!(c->is_z_bias || c->scale_proven_pos))
+         return false;
+      if (!candidate_adds_finite_const(c))
+         return false;
+   }
    return c->is_z_bias || c->total_tap_ops >= 2 ||
           (c->total_tap_ops >= 1 && !c->has_post_loop_use);
+}
+
+/* Return +1 if the candidate's affine scale is statically exact +1.0f,
+ * -1 if exact -1.0f (including Z-bias negation), or 0 otherwise.
+ * Only exact +-1.0f scales allow bit-exact post-loop/break-exit step (`dz`)
+ * recovery without rounding, underflow, or overflow. */
+static int
+candidate_exact_unit_scale_sign(const struct iv_candidate *c)
+{
+   if (c->is_z_bias)
+      return -1;
+   if (c->common_sig.n_scales == 0)
+      return 0;
+
+   float fprod = 1.0f;
+   double dprod = 1.0;
+   for (unsigned i = 0; i < c->common_sig.n_scales; ++i) {
+      nir_scalar s = nir_scalar_chase_movs(c->common_sig.scales[i]);
+      if (!nir_scalar_is_const(s) || s.def->bit_size != 32)
+         return 0;
+      float v = nir_scalar_as_float(s);
+      if (!isfinite(v) || v == 0.0f)
+         return 0;
+      fprod *= v;
+      dprod *= (double)v;
+      if (!isfinite(fprod) || fprod == 0.0f)
+         return 0;
+   }
+
+   if (fprod == 1.0f && dprod == 1.0)
+      return 1;
+   if (fprod == -1.0f && dprod == -1.0)
+      return -1;
+   return 0;
 }
 
 /* Check whether a divergent step `dz` (used to form `du = dz * scale`) can be
@@ -1552,6 +1736,7 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
 
    /* u_init = bias - init  (for Z-bias)
     *        = scale * (init + pre_add) + post_add  (for general affine) */
+   const int unit_scale_sign = candidate_exact_unit_scale_sign(c);
    nir_def *u_init;
    nir_def *du_def;
    if (c->is_z_bias) {
@@ -1562,7 +1747,12 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
          pre_add_def ? nir_fadd(b, c->init_def, pre_add_def) : c->init_def;
       u_init = post_add_def ? nir_ffma(b, base_init, scale_def, post_add_def)
                             : nir_fmul(b, base_init, scale_def);
-      du_def = nir_fmul(b, dz_def, scale_def);
+      if (unit_scale_sign == 1)
+         du_def = dz_def;
+      else if (unit_scale_sign == -1)
+         du_def = nir_fneg(b, dz_def);
+      else
+         du_def = nir_fmul(b, dz_def, scale_def);
    }
 
    /* Precompute scaled offsets for any TAP_OFFSET_GENERAL / TAP_OFFSET_SCALED
@@ -1748,27 +1938,36 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
                 nir_src_use_instr(su)->block == c->bounds[i].flt->instr.block) {
                nir_alu_instr *ualu = nir_instr_as_alu(nir_src_use_instr(su));
                nir_def *other = NULL;
+               unsigned other_swiz = 0;
                if (ualu->op == nir_op_iand && ualu->def.num_components == 1 &&
                    ualu->def.bit_size == 1) {
-                  if (ualu->src[0].src.ssa == &c->bounds[i].flt->def)
+                  if (ualu->src[0].src.ssa == &c->bounds[i].flt->def) {
                      other = ualu->src[1].src.ssa;
-                  else if (ualu->src[1].src.ssa == &c->bounds[i].flt->def)
+                     other_swiz = ualu->src[1].swizzle[0];
+                  } else if (ualu->src[1].src.ssa == &c->bounds[i].flt->def) {
                      other = ualu->src[0].src.ssa;
+                     other_swiz = ualu->src[0].swizzle[0];
+                  }
                } else if (ualu->op == nir_op_bcsel &&
                           ualu->def.num_components == 1 &&
                           ualu->def.bit_size == 1 &&
                           nir_src_is_const(ualu->src[2].src) &&
                           !nir_src_comp_as_bool(ualu->src[2].src,
                                                 ualu->src[2].swizzle[0])) {
-                  if (ualu->src[0].src.ssa == &c->bounds[i].flt->def)
+                  if (ualu->src[0].src.ssa == &c->bounds[i].flt->def) {
                      other = ualu->src[1].src.ssa;
-                  else if (ualu->src[1].src.ssa == &c->bounds[i].flt->def)
+                     other_swiz = ualu->src[1].swizzle[0];
+                  } else if (ualu->src[1].src.ssa == &c->bounds[i].flt->def) {
                      other = ualu->src[0].src.ssa;
+                     other_swiz = ualu->src[0].swizzle[0];
+                  }
                }
-               if (other && other != &c->bounds[i].flt->def) {
+               if (other && other != &c->bounds[i].flt->def &&
+                   other->bit_size == 1) {
                   b->cursor = nir_before_instr(&ualu->instr);
+                  nir_def *other_ch = nir_channel(b, other, other_swiz);
                   nir_def *chained =
-                     nir_iand(b, lt_hi, nir_iand(b, gt_lo, other));
+                     nir_iand(b, lt_hi, nir_iand(b, gt_lo, other_ch));
                   nir_def_rewrite_uses(&ualu->def, chained);
                   nir_instr_remove(&ualu->instr);
                   linearized = true;
@@ -1863,23 +2062,17 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
       }
       loop_local_dce(loop);
 
-      /* Recover original divergent step `dz = du * inv_scale` at loop exit(s)
-       * when `dz` is no longer needed in the loop body, killing `dz` across
-       * the loop. Only safe when `scale` is invertible (Z-bias, statically
-       * proven positive, or this candidate's scale is dynamically guarded by
-       * `version_if`). */
+      /* Recover original divergent step `dz` at loop exit(s) ONLY when the
+       * scale is exact -1.0f (Z-bias or constant -1.0f), where `fneg(du)` is
+       * bit-exact with zero underflow/overflow/rounding (for exact +1.0f,
+       * `du_def` is already `dz_def` directly). For any other scale, keep `dz`
+       * live outside the loop rather than emitting `du * frcp(scale)`. */
       bool step_has_post_use = false;
       bool step_has_break_use = false;
-      if ((c->is_z_bias || c->scale_proven_pos ||
-           (version_if != NULL && c->scale_uniform_guardable)) &&
+      if (unit_scale_sign == -1 &&
           can_recover_step_after_loop(c->dz.def, loop, pre, header, succ,
                                       version_if, after_if, &step_has_post_use,
                                       &step_has_break_use)) {
-         if (!c->is_z_bias && !inv_scale_def) {
-            b->cursor = nir_after_block_before_jump(pre);
-            inv_scale_def = nir_frcp(b, scale_def);
-         }
-
          if (step_has_break_use) {
             struct hash_table *dz_break_map =
                _mesa_pointer_hash_table_create(NULL);
@@ -1897,8 +2090,7 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
                   dz_rec = he->data;
                } else {
                   b->cursor = nir_after_phis(ui->block);
-                  dz_rec = c->is_z_bias ? nir_fneg(b, du_def)
-                                        : nir_fmul(b, du_def, inv_scale_def);
+                  dz_rec = nir_fneg(b, du_def);
                   _mesa_hash_table_insert(dz_break_map, ui->block, dz_rec);
                }
                nir_src_rewrite(u, dz_rec);
@@ -1908,8 +2100,7 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
 
          if (step_has_post_use) {
             b->cursor = nir_after_phis(succ);
-            nir_def *dz_rec = c->is_z_bias ? nir_fneg(b, du_def)
-                                           : nir_fmul(b, du_def, inv_scale_def);
+            nir_def *dz_rec = nir_fneg(b, du_def);
             if (version_if) {
                nir_block *then_end = nir_if_last_then_block(version_if);
                nir_block *else_end = nir_if_last_else_block(version_if);
@@ -2013,13 +2204,20 @@ loop_eligible_for_uniform_versioning(nir_loop *loop, nir_block *succ)
    return true;
 }
 
+struct guarded_fast_iv {
+   nir_def *fast_phi_def;
+   struct affine_sig sig;
+};
+
 static nir_if *
 version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
                              nir_loop *loop, nir_block *pre, nir_block *succ,
                              const struct iv_candidate *cands, unsigned n_cands)
 {
-   /* 1. Emit one combined preamble-hoistable uniform guard before `loop`. */
+   /* 1. Emit one combined preamble-hoistable uniform guard before `loop` and
+    *    record the exact candidate indices whose scales/adds were guarded. */
    struct hash_table *clone_map = _mesa_pointer_hash_table_create(NULL);
+   struct util_dynarray guarded_cands = UTIL_DYNARRAY_INIT;
    uint32_t saved_fp = b->fp_math_ctrl;
    b->cursor = nir_after_block_before_jump(pre);
 
@@ -2029,39 +2227,47 @@ version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
          continue;
       const struct affine_sig *sig = &cands[ci].common_sig;
 
-      b->fp_math_ctrl = nir_fp_fast_math;
-      nir_def *scale_def =
-         materialize_scalar_in_preheader(b, sig->scales[0], loop, clone_map);
-      for (unsigned i = 1; i < sig->n_scales; ++i) {
-         nir_def *si =
-            materialize_scalar_in_preheader(b, sig->scales[i], loop, clone_map);
-         scale_def = nir_fmul(b, scale_def, si);
-      }
-
       /* Strictly preserve Inf/NaN so 0, negative, Inf, NaN, and subnormal/huge
-       * scales all take the untouched fallback loop. */
+       * scales/adds all take the untouched fallback loop. */
       b->fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
-      nir_def *ok = nir_iand(b, nir_fge_imm(b, scale_def, 1e-18f),
-                             nir_fle_imm(b, scale_def, 1e18f));
+      nir_def *ok = NULL;
+      if (!cands[ci].is_z_bias && !cands[ci].scale_proven_pos) {
+         nir_def *scale_def =
+            materialize_scalar_in_preheader(b, sig->scales[0], loop, clone_map);
+         for (unsigned i = 1; i < sig->n_scales; ++i) {
+            nir_def *si =
+               materialize_scalar_in_preheader(b, sig->scales[i], loop, clone_map);
+            scale_def = nir_fmul(b, scale_def, si);
+         }
+         ok = nir_iand(b, nir_fge_imm(b, scale_def, 1e-18f),
+                       nir_fle_imm(b, scale_def, 1e18f));
+      }
 
       if (sig->pre_add.def && !scalar_is_finite_const_f32(sig->pre_add)) {
          nir_def *pa =
             materialize_scalar_in_preheader(b, sig->pre_add, loop, clone_map);
-         ok = nir_iand(b, ok, nir_fle_imm(b, nir_fabs(b, pa), 1e18f));
+         nir_def *pa_ok = nir_fle_imm(b, nir_fabs(b, pa), 1e18f);
+         ok = ok ? nir_iand(b, ok, pa_ok) : pa_ok;
       }
       if (sig->post_add.def && !scalar_is_finite_const_f32(sig->post_add)) {
          nir_def *pa =
             materialize_scalar_in_preheader(b, sig->post_add, loop, clone_map);
-         ok = nir_iand(b, ok, nir_fle_imm(b, nir_fabs(b, pa), 1e18f));
+         nir_def *pa_ok = nir_fle_imm(b, nir_fabs(b, pa), 1e18f);
+         ok = ok ? nir_iand(b, ok, pa_ok) : pa_ok;
       }
+      if (!ok)
+         continue;
 
       all_scales_ok = all_scales_ok ? nir_iand(b, all_scales_ok, ok) : ok;
+      util_dynarray_append(&guarded_cands, ci);
    }
    b->fp_math_ctrl = saved_fp;
    _mesa_hash_table_destroy(clone_map, NULL);
 
-   if (!all_scales_ok)
+   if (!all_scales_ok) {
+      util_dynarray_fini(&guarded_cands);
       return NULL;
+   }
 
    /* 2. Collect all defs inside `loop` (and exit phis in `succ`) that escape
     *    past the loop + `succ`'s exit phis. */
@@ -2154,11 +2360,33 @@ version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
       }
    }
 
+   /* Map every Step-1 guarded phi and its signature into `fast_loop` before
+    * destroying `remap` so Step 5 can ONLY apply guarded full-replacement to
+    * phis whose exact scales/adds were guarded in Step 1. */
+   struct util_dynarray guarded_fast_ivs = UTIL_DYNARRAY_INIT;
+   util_dynarray_foreach(&guarded_cands, unsigned, ci_ptr) {
+      const struct iv_candidate *orig = &cands[*ci_ptr];
+      struct hash_entry *he = _mesa_hash_table_search(remap, &orig->phi->def);
+      if (!he)
+         continue;
+      struct guarded_fast_iv g = {
+         .fast_phi_def = he->data,
+         .sig = orig->common_sig,
+      };
+      g.sig.pre_add = remap_scalar(g.sig.pre_add, remap);
+      g.sig.post_add = remap_scalar(g.sig.post_add, remap);
+      for (unsigned i = 0; i < g.sig.n_scales; ++i)
+         g.sig.scales[i] = remap_scalar(g.sig.scales[i], remap);
+      util_dynarray_append(&guarded_fast_ivs, g);
+   }
+   util_dynarray_fini(&guarded_cands);
+
    util_dynarray_fini(&escaping);
    _mesa_hash_table_destroy(remap, NULL);
 
-   /* 5. Recompute divergence & dominance, then full-replace the guarded IVs
-    *    inside `fast_loop` (leaving `else`'s original loop untouched!). */
+   /* 5. Recompute divergence & dominance, then full-replace only the IVs
+    *    guarded in Step 1 (or unconditionally full-replaceable) inside
+    *    `fast_loop`, leaving `else`'s original loop untouched. */
    nir_divergence_analysis(b->shader);
    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance |
                                  nir_metadata_divergence);
@@ -2186,13 +2414,23 @@ version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
       if (!analyze_iv_candidate(*pp, fast_loop, fast_pre, fast_header,
                                 fast_succ, fast_inv, &fc))
          continue;
-      if (fc.scale_uniform_guardable || candidate_can_full_replace_uncond(&fc)) {
+      bool phi_guarded = false;
+      util_dynarray_foreach(&guarded_fast_ivs, struct guarded_fast_iv, g) {
+         if (g->fast_phi_def == &(*pp)->def &&
+             sig_equal(&fc.common_sig, &g->sig)) {
+            phi_guarded = true;
+            break;
+         }
+      }
+      if ((phi_guarded && fc.scale_uniform_guardable) ||
+          candidate_can_full_replace_uncond(&fc)) {
          apply_iv_transform(b, &fc, fast_loop, fast_pre, fast_header, fast_succ,
                             true, nif, after_if);
       }
    }
 
    loop_local_dce(fast_loop);
+   util_dynarray_fini(&guarded_fast_ivs);
    util_dynarray_fini(&fast_phis);
    _mesa_hash_table_destroy(fast_inv, NULL);
 
