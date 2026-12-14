@@ -4653,6 +4653,96 @@ hk_uses_blend_constant(const struct vk_color_blend_state *cb)
    return false;
 }
 
+/* Upper bound on rasterized output primitives emitted per input primitive by a
+ * geometry shader, or UINT64_MAX if unbounded (multistream or unknown mode).
+ * poly_nir_lower_gs() already folds gs.invocations into gsi->max_indices. */
+static inline uint64_t
+hk_gs_max_output_primitives(const struct poly_gs_info *gsi)
+{
+   if (!gsi || gsi->multistream)
+      return UINT64_MAX;
+
+   const uint64_t idx = gsi->max_indices;
+   switch (gsi->mode) {
+   case MESA_PRIM_POINTS:
+      return idx;
+   case MESA_PRIM_LINES:
+      return idx / 2;
+   case MESA_PRIM_LINE_STRIP:
+      return idx >= 1 ? idx - 1 : 0;
+   case MESA_PRIM_TRIANGLES:
+      return idx / 3;
+   case MESA_PRIM_TRIANGLE_STRIP:
+      return idx >= 2 ? idx - 2 : 0;
+   default:
+      return UINT64_MAX;
+   }
+}
+
+/* An upper bound of the primitives one view of an API draw submits, or
+ * UINT64_MAX when recording cannot bound it: an indirect count, tessellation
+ * stages, multistream GS, or overflowing GS output amplification.
+ * Primitive restart only lowers the true count; adjacency topologies without a
+ * geometry shader rasterize their base primitives and are conservatively
+ * counted as one primitive per vertex. */
+static inline uint64_t
+hk_draw_primitive_bound(const struct hk_cmd_buffer *cmd,
+                        const struct agx_draw *draw)
+{
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (agx_is_indirect(draw->b) || gfx->shaders[MESA_SHADER_TESS_EVAL])
+      return UINT64_MAX;
+
+   const struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   const uint64_t n = draw->b.count[0];
+   uint64_t primitives;
+   switch (cmd->vk.dynamic_graphics_state.ia.primitive_topology) {
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+      primitives = n / 2;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      primitives = n >= 1 ? n - 1 : 0;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+      primitives = n / 3;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+      primitives = n >= 2 ? n - 2 : 0;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+      primitives = gs ? n / 4 : n;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+      primitives = gs ? (n >= 3 ? n - 3 : 0) : n;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+      primitives = gs ? n / 6 : n;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+      primitives = gs ? (n >= 6 ? (n - 4) / 2 : 0) : n;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST:
+      return UINT64_MAX;
+   default:
+      primitives = n;
+      break;
+   }
+
+   /* Both factors are below 2^32, so the product fits. */
+   const uint64_t input_prims = primitives * draw->b.count[1];
+   if (!gs)
+      return input_prims;
+
+   const uint64_t max_out =
+      hk_gs_max_output_primitives(&gs->variants[HK_GS_VARIANT_COUNT].info.gs);
+   if (max_out == UINT64_MAX)
+      return UINT64_MAX;
+   if (max_out > 0 && input_prims > UINT64_MAX / max_out)
+      return UINT64_MAX;
+   return input_prims * max_out;
+}
+
 static inline bool
 hk_cmd_uses_blend_constant(const struct hk_cmd_buffer *cmd)
 {

@@ -20083,47 +20083,8 @@ hk_note_attachmentless_draws(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->attachmentless_bounded_draws += draws;
 }
 
-/* An upper bound of the primitives one view of an API draw submits, or
- * UINT64_MAX when recording cannot bound it: an indirect count, or geometry
- * and tessellation stages, whose amplification is not bounded cheaply.
- * Primitive restart only lowers the true count; adjacency topologies (which
- * without a geometry shader rasterize their base primitives) are counted as
- * one primitive per vertex. */
-static inline uint64_t
-hk_draw_primitive_bound(const struct hk_cmd_buffer *cmd,
-                        const struct agx_draw *draw)
-{
-   const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (agx_is_indirect(draw->b) || gfx->shaders[MESA_SHADER_GEOMETRY] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL])
-      return UINT64_MAX;
-
-   const uint64_t n = draw->b.count[0];
-   uint64_t primitives;
-   switch (cmd->vk.dynamic_graphics_state.ia.primitive_topology) {
-   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
-      primitives = n / 2;
-      break;
-   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
-      primitives = n >= 1 ? n - 1 : 0;
-      break;
-   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
-      primitives = n / 3;
-      break;
-   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
-   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
-      primitives = n >= 2 ? n - 2 : 0;
-      break;
-   case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST:
-      return UINT64_MAX;
-   default:
-      primitives = n;
-      break;
-   }
-
-   /* Both factors are below 2^32, so the product fits. */
-   return primitives * draw->b.count[1];
-}
+/* hk_draw_primitive_bound() lives in hk_cmd_buffer.h so both command recording
+ * and unit tests share the exact primitive-bound computation. */
 
 /* Scoped to one API multi-draw. There is no pending repair across API
  * commands, barriers, or render stream changes. */
