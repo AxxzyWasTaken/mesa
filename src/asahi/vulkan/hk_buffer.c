@@ -18,6 +18,7 @@
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
+#include "hk_sync.h"
 #include "util/u_atomic.h"
 
 VkResult
@@ -704,7 +705,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       u_rwlock_wrunlock(&dev->sparse_buffers.lock);
    }
 
-   if (agx_chip_g17p_or_m5(dev->dev.chip) &&
+   if (hk_chip_lazy_sparse_bda(dev->dev.chip) &&
        (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       if (!p_atomic_read(&pdev->sparse_bda_residency) &&
@@ -766,6 +767,8 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       buffer->sparse_map_va = NULL;
    }
    agx_bo_unreference(&dev->dev, buffer->sparse_map);
+
+   hk_sync_note_buffer_destroy(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
@@ -872,6 +875,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       if (mem) {
          VK_FROM_HANDLE(hk_device, dev, device);
          hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
+         hk_sync_note_buffer_va_bind(dev, buffer, mem,
+                                     pBindInfos[i].memoryOffset);
 
          if (mem->alias_fd) {
             buffer->alias_fd = true;

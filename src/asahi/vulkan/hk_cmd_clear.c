@@ -362,7 +362,8 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
     * class for every recorded dependency. */
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
-   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false, hk_image_att_bloom(&image->vk));
+   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
+                                hk_image_att_bloom_cmd(cmd, &image->vk));
    hk_xfer_clearcolorimage(commandBuffer, _image, imageLayout, pColor, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
 }
@@ -389,7 +390,8 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
     * class for every recorded dependency. */
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
-   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false, hk_image_att_bloom(&image->vk));
+   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false,
+                                hk_image_att_bloom_cmd(cmd, &image->vk));
    hk_xfer_cleardepthstencilimage(commandBuffer, _image, imageLayout, pDepthStencil, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
 }
