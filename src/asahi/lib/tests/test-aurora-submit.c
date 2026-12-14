@@ -1289,6 +1289,18 @@ test_render_resources(void)
    assert(!rr.has_resources && rr.size == base);
    assert(off == dev.aurora_v2->queues[0].prod_bytes);
 
+   /* Split the second program across the end of the ring. */
+   const uint32_t offset = base + sizeof(struct drm_aurora_sub_hdr);
+   const uint32_t start = TEST_RING_BYTES - offset - sizeof(progs[0]) - 8;
+   dev.aurora_v2->queues[0].prod_bytes = progress.ring_cons = start;
+   cs.size = 0;
+   stream_push(&cs, DRM_ASAHI_SET_RENDER_RESOURCES, progs, sizeof(progs));
+   stream_render(&cs, 0);
+   assert(submit_stream(&dev, &cs) == 0);
+   struct drm_aurora_render_program wrapped[3];
+   mock_ring_copy(&m, start + offset, wrapped, sizeof(wrapped));
+   assert(!memcmp(wrapped, progs, sizeof(progs)));
+
    teardown_device_and_queue(&dev);
 }
 
