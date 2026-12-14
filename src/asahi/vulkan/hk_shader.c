@@ -18,6 +18,7 @@
 #include "hk_frame_anatomy.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_nir_lower_gs.h"
+#include "hk_nir_fold_passthrough_gs.h"
 #include "hk_nir_vertex_preamble.h"
 #include "hk_nir_root_size.h"
 #include "hk_nir_lower_tes_rq.h"
@@ -1340,6 +1341,31 @@ hk_lazy_border_min_lod_supported(enum agx_chip chip)
           agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
 }
 
+static bool
+hk_fold_passthrough_gs_enabled(void)
+{
+   static int enabled = -1;
+   int v = p_atomic_read_relaxed(&enabled);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_FOLD_PASSTHROUGH_GS", true) ? 1 : 0;
+      p_atomic_set(&enabled, v);
+   }
+   return v != 0;
+}
+
+static bool
+hk_fold_passthrough_gs_static_first_provoking_tri_list(
+   const struct vk_graphics_pipeline_state *state)
+{
+   return state != NULL && state->rs != NULL &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
+          state->rs->provoking_vertex ==
+             VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
+          state->ia != NULL &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
+          state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+}
+
 static void
 hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
                                   const struct vk_graphics_pipeline_state *state,
@@ -1388,6 +1414,22 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
                   VK_SHADER_STAGE_GEOMETRY_BIT))) {
       const bool is_multiview = state->mv->view_mask != 0;
       _mesa_blake3_update(&blake3_ctx, &is_multiview, sizeof(is_multiview));
+   }
+
+   /* Folding a 1:1 passthrough GS depends on the HK_FOLD_PASSTHROUGH_GS toggle
+    * and, when reading in[0] from a non-uniform per-vertex varying on
+    * triangles, on static FIRST_VERTEX provoking-vertex mode combined with
+    * static VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST. */
+   if (state &&
+       (stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)) ==
+          (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)) {
+      const bool fold_passthrough_gs = hk_fold_passthrough_gs_enabled();
+      _mesa_blake3_update(&blake3_ctx, &fold_passthrough_gs,
+                          sizeof(fold_passthrough_gs));
+      const bool static_first_provoking_tri_list =
+         hk_fold_passthrough_gs_static_first_provoking_tri_list(state);
+      _mesa_blake3_update(&blake3_ctx, &static_first_provoking_tri_list,
+                          sizeof(static_first_provoking_tri_list));
    }
 
    /* Every AGX3-path chip removes user varyings and omits the default layer
@@ -12618,6 +12660,13 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                hk_device_physical(dev));
    }
 
+   /* Record texel-buffer reads before agx_nir_lower_texture* lowers
+    * GLSL_SAMPLER_DIM_BUF into 2D texture fetches. nir_shader_gather_info()
+    * does not touch nir->info.texture_buffers, and nir_serialize() preserves
+    * it across variant sources. */
+   if (hk_shader_reads_texel_buffers(nir))
+      BITSET_SET(nir->info.texture_buffers, 0);
+
    bool lowered_tex = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       /* hk_nir_lower_robust_image_access() leaves formatless loads to this
@@ -15036,6 +15085,9 @@ hk_shader_reads_images(const nir_shader *nir)
 bool
 hk_shader_reads_texel_buffers(const nir_shader *nir)
 {
+   if (BITSET_TEST(nir->info.texture_buffers, 0))
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -15060,10 +15112,16 @@ hk_shader_reads_texel_buffers(const nir_shader *nir)
 
 /* Whether a shader may write or atomically modify image texel data (PBE stores
  * or image atomics/texel-address ops). Read-only texture/image loads and
- * size/sample/descriptor queries return false. */
-static bool
+ * size/sample/descriptor queries return false. Image atomics are lowered to
+ * global atomics on raw texel addresses before the callers run, and that
+ * leaves no image intrinsic behind, so the flag the lowering sets counts as
+ * an image write too. */
+bool
 hk_shader_writes_images(const nir_shader *nir)
 {
+   if (nir->info.use_lowered_image_to_global)
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -21934,6 +21992,25 @@ hk_compile_tensor_op(struct hk_device *dev,
 }
 
 static VkResult
+hk_create_folded_passthrough_gs(struct hk_device *dev,
+                                const struct vk_features *features,
+                                const VkAllocationCallbacks *pAllocator,
+                                struct vk_shader **shader_out)
+{
+   const size_t size = hk_api_shader_size(MESA_SHADER_GEOMETRY, 0);
+   struct hk_api_shader *obj =
+      vk_shader_zalloc(&dev->vk, &hk_shader_ops, MESA_SHADER_GEOMETRY,
+                       pAllocator, size);
+   if (!obj)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   obj->folded_passthrough_gs = true;
+   obj->clip_m1_1 = hk_clip_m1_1(dev, hk_make_feature_key(features));
+   *shader_out = &obj->vk;
+   return VK_SUCCESS;
+}
+
+static VkResult
 hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
                    const struct vk_graphics_pipeline_state *state,
@@ -22210,6 +22287,84 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                   hk_fs_mesh_builtin_per_primitive, nir_metadata_control_flow,
                   NULL);
 
+      shaders[i] = nir;
+   }
+
+   VkShaderStageFlags next_stage_masks[shader_count];
+   for (uint32_t i = 0; i < shader_count; i++)
+      next_stage_masks[i] = infos[i].next_stage_mask;
+
+   /* Fold 1:1 passthrough layer/viewport-routing geometry shaders directly into
+    * their linked vertex shader before 16-bit output widening and varying
+    * optimization, so the pipeline executes natively without GS compute
+    * pre-passes or scratch buffers. */
+   uint32_t folded_gs_idx = UINT32_MAX;
+   if (hk_fold_passthrough_gs_enabled() &&
+       !(state && state->mv && state->mv->view_mask != 0)) {
+      uint32_t vs_idx = UINT32_MAX, gs_idx = UINT32_MAX, fs_idx = UINT32_MAX;
+      bool disqualifying_stage = false;
+      for (uint32_t i = 0; i < shader_count; i++) {
+         switch (infos[i].stage) {
+         case MESA_SHADER_VERTEX:
+            if (vs_idx != UINT32_MAX)
+               disqualifying_stage = true;
+            vs_idx = i;
+            break;
+         case MESA_SHADER_GEOMETRY:
+            if (gs_idx != UINT32_MAX)
+               disqualifying_stage = true;
+            gs_idx = i;
+            break;
+         case MESA_SHADER_FRAGMENT:
+            fs_idx = i;
+            break;
+         case MESA_SHADER_TESS_CTRL:
+         case MESA_SHADER_TESS_EVAL:
+         case MESA_SHADER_TASK:
+         case MESA_SHADER_MESH:
+            disqualifying_stage = true;
+            break;
+         default:
+            break;
+         }
+      }
+
+      if (!disqualifying_stage && vs_idx != UINT32_MAX &&
+          gs_idx != UINT32_MAX &&
+          (infos[vs_idx].flags & VK_SHADER_CREATE_LINK_STAGE_BIT_EXT) &&
+          (infos[gs_idx].flags & VK_SHADER_CREATE_LINK_STAGE_BIT_EXT) &&
+          infos[vs_idx].next_stage_mask == VK_SHADER_STAGE_GEOMETRY_BIT &&
+          (infos[gs_idx].next_stage_mask & ~VK_SHADER_STAGE_FRAGMENT_BIT) == 0 &&
+          !deferred_min_lod[gs_idx] && !deferred_sparse_bda[gs_idx]) {
+         const bool static_first_provoking_tri_list =
+            hk_fold_passthrough_gs_static_first_provoking_tri_list(state);
+
+         if (hk_nir_try_fold_passthrough_layer_gs(
+                shaders[vs_idx], shaders[gs_idx],
+                static_first_provoking_tri_list)) {
+            folded_gs_idx = gs_idx;
+            next_stage_masks[vs_idx] = infos[gs_idx].next_stage_mask;
+            can_post_lower[vs_idx] = false;
+            if (fs_idx != UINT32_MAX &&
+                shaders[fs_idx]->info.prev_stage == MESA_SHADER_GEOMETRY)
+               shaders[fs_idx]->info.prev_stage = MESA_SHADER_VERTEX;
+
+            const uint64_t cover_excluded =
+               VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+               VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1 |
+               VARYING_BIT_CLIP_VERTEX | VARYING_BIT_LAYER |
+               VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK;
+            if (shaders[vs_idx]->info.outputs_written & cover_excluded)
+               vs_covers[vs_idx] = (struct hk_vs_cover_info){0};
+         }
+      }
+   }
+
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (i == folded_gs_idx)
+         continue;
+
+      nir_shader *nir = shaders[i];
       if (agx_chip_has_storage_input_output_16(dev->dev.chip)) {
          enum hk_nir_widen_16bit_varyings_mode mode = 0;
 
@@ -22230,7 +22385,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             /* Poly interfaces are raw words in memory. Only the final
              * pre-raster interface needs numeric widening for G17P's 32-bit
              * UVS/interpolation path. */
-            if (!(info->next_stage_mask & poly_stages))
+            if (!(next_stage_masks[i] & poly_stages))
                mode = HK_NIR_WIDEN_16BIT_OUTPUTS;
          }
 
@@ -22248,8 +22403,13 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       if (agx_chip_has_storage_input_output_16(dev->dev.chip))
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_widen_integer_io,
                   nir_metadata_control_flow, NULL);
+   }
 
-      shaders[i] = nir;
+   nir_shader *active_shaders[shader_count];
+   uint32_t active_count = 0;
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (i != folded_gs_idx)
+         active_shaders[active_count++] = shaders[i];
    }
 
    /* A complete raster pipeline without a fragment shader cannot consume
@@ -22262,9 +22422,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     *
     * Do not apply this to pipeline libraries: their pre-raster shader can be
     * linked with a fragment library later. */
-   if (hk_chip_prune_fragmentless_varyings(dev->dev.chip) && shader_count > 0 &&
+   if (hk_chip_prune_fragmentless_varyings(dev->dev.chip) && active_count > 0 &&
        hk_pipeline_has_no_fragment_shader(state)) {
-      nir_shader *last = shaders[shader_count - 1];
+      nir_shader *last = active_shaders[active_count - 1];
       if (last->info.stage <= MESA_SHADER_GEOMETRY)
          NIR_PASS(_, last, nir_remove_outputs, MESA_SHADER_FRAGMENT,
                   BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32), 0);
@@ -22282,9 +22442,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
     * nothing reads. Layer, viewport, primitive ID, clip and cull
     * words stay: they are not in VAR0..VAR31. A shader that reads its
     * outputs back is left alone (the lowering refuses those regardless). */
-   if (agx_chip_g17_m5(dev->dev.chip) && shader_count > 0 &&
+   if (agx_chip_g17_m5(dev->dev.chip) && active_count > 0 &&
        hk_pipeline_has_no_fragment_shader(state)) {
-      nir_shader *last = shaders[shader_count - 1];
+      nir_shader *last = active_shaders[active_count - 1];
       if (last->info.stage == MESA_SHADER_MESH) {
          nir_shader_gather_info(last, nir_shader_get_entrypoint(last));
          if (!last->info.outputs_read)
@@ -22311,9 +22471,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
    }
 
-   if (!any_lr)
-      nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
-                            nir_opts, NULL, NULL);
+   if (!any_lr && active_count > 0)
+      nir_opt_varyings_bulk(active_shaders, active_count, true, UINT32_MAX,
+                            UINT32_MAX, nir_opts, NULL, NULL);
 
    /* A fragment shader compiled together with its mesh shader reads the
     * per-primitive records with that mesh shader's record layout. */
@@ -22334,9 +22494,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    /* Only a complete pipeline known to have no fragment shader can fix an
     * empty interpolation contract. A pre-raster library or shader object
     * must retain draw-time UVS indices for its eventual fragment consumer. */
-   if (hk_chip_prune_fragmentless_varyings(dev->dev.chip) && shader_count > 0 &&
+   if (hk_chip_prune_fragmentless_varyings(dev->dev.chip) && active_count > 0 &&
        hk_pipeline_has_no_fragment_shader(state)) {
-      nir_shader *last = shaders[shader_count - 1];
+      nir_shader *last = active_shaders[active_count - 1];
       if (last->info.stage <= MESA_SHADER_GEOMETRY) {
          last->info.known_interpolation_qualifiers = true;
          last->info.linear_varyings = 0;
@@ -22380,42 +22540,52 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       !hk_pipeline_has_no_fragment_shader(state);
 
    for (uint32_t i = 0; i < shader_count; i++) {
-      const bool full_interface =
-         independent_layer && !has_fragment &&
-         infos[i].stage == MESA_SHADER_VERTEX &&
-         !(shaders[i]->info.outputs_written & VARYING_BIT_LAYER) &&
-         4 * util_bitcount64(shaders[i]->info.outputs_written) >=
-            agx_chip_max_vgt_output_components(dev->dev.chip) - 4 &&
-         agx_nir_user_words(shaders[i]) ==
-            agx_chip_max_vgt_output_components(dev->dev.chip) - 4;
-      const bool no_default_layer =
-         full_interface ||
-         (!fs_reads_layer && infos[i].stage == MESA_SHADER_VERTEX &&
-          infos[i].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT);
-      const bool no_grid_record =
-         m5_no_grid_record && (infos[i].stage == MESA_SHADER_TASK ||
-                               infos[i].stage == MESA_SHADER_MESH);
-      const bool independent_layer_fs =
-         independent_layer && shader_count == 1 && fs_reads_layer &&
-         infos[i].stage == MESA_SHADER_FRAGMENT;
-      VkResult result =
-         hk_compile_shader_impl(dev, &infos[i], state, features, pAllocator,
-                                NULL, NULL, no_default_layer,
-                                mesh_default_layer &&
-                                   infos[i].stage == MESA_SHADER_MESH,
-                                independent_layer_fs, &vs_covers[i],
-                                &vs_reads_external_memory[i],
-                                no_grid_record, false,
-                                bs_cands[i].tiled_nir ? &bs_cands[i] : NULL,
-                                s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
-                                co_cands[i].opt_nir ? &co_cands[i] : NULL,
-                                lr_nirs[i], &lr_infos[i], has_ias[i],
-                                deferred_min_lod[i], min_lod_candidate_mask[i],
-                                min_lod_emulated_mask[i],
-                                deferred_sparse_bda[i], sparse_bda_lowered[i],
-                                HK_TWIN_BORDER, false, &pack_loop_bounds[i],
-                                can_post_lower[i],
-                                (struct hk_api_shader **)&shaders_out[i]);
+      VkResult result;
+      if (i == folded_gs_idx) {
+         ralloc_free(infos[i].nir);
+         infos[i].nir = NULL;
+         result = hk_create_folded_passthrough_gs(dev, features, pAllocator,
+                                                  &shaders_out[i]);
+      } else {
+         struct vk_shader_compile_info stage_info = infos[i];
+         stage_info.next_stage_mask = next_stage_masks[i];
+         const bool full_interface =
+            independent_layer && !has_fragment &&
+            stage_info.stage == MESA_SHADER_VERTEX &&
+            !(shaders[i]->info.outputs_written & VARYING_BIT_LAYER) &&
+            4 * util_bitcount64(shaders[i]->info.outputs_written) >=
+               agx_chip_max_vgt_output_components(dev->dev.chip) - 4 &&
+            agx_nir_user_words(shaders[i]) ==
+               agx_chip_max_vgt_output_components(dev->dev.chip) - 4;
+         const bool no_default_layer =
+            full_interface ||
+            (!fs_reads_layer && stage_info.stage == MESA_SHADER_VERTEX &&
+             stage_info.next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT);
+         const bool no_grid_record =
+            m5_no_grid_record && (stage_info.stage == MESA_SHADER_TASK ||
+                                  stage_info.stage == MESA_SHADER_MESH);
+         const bool independent_layer_fs =
+            independent_layer && shader_count == 1 && fs_reads_layer &&
+            stage_info.stage == MESA_SHADER_FRAGMENT;
+         result =
+            hk_compile_shader_impl(dev, &stage_info, state, features, pAllocator,
+                                   NULL, NULL, no_default_layer,
+                                   mesh_default_layer &&
+                                      stage_info.stage == MESA_SHADER_MESH,
+                                   independent_layer_fs, &vs_covers[i],
+                                   &vs_reads_external_memory[i],
+                                   no_grid_record, false,
+                                   bs_cands[i].tiled_nir ? &bs_cands[i] : NULL,
+                                   s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,
+                                   co_cands[i].opt_nir ? &co_cands[i] : NULL,
+                                   lr_nirs[i], &lr_infos[i], has_ias[i],
+                                   deferred_min_lod[i], min_lod_candidate_mask[i],
+                                   min_lod_emulated_mask[i],
+                                   deferred_sparse_bda[i], sparse_bda_lowered[i],
+                                   HK_TWIN_BORDER, false, &pack_loop_bounds[i],
+                                   can_post_lower[i],
+                                   (struct hk_api_shader **)&shaders_out[i]);
+      }
       if (bs_cands[i].tiled_nir) {
          ralloc_free(bs_cands[i].tiled_nir);
          bs_cands[i].tiled_nir = NULL;
@@ -22570,10 +22740,11 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       struct hk_api_shader *fs = api[MESA_SHADER_FRAGMENT];
 
       /* A pipeline runs the vertex shader as its hardware program unless
-       * tessellation or geometry follow; a shader object may be drawn
-       * either way. */
+       * tessellation or an unfolded geometry shader follow; a shader object
+       * may be drawn either way. */
+      const bool has_real_gs = gs && !gs->folded_passthrough_gs;
       if (vs) {
-         const bool pre_raster_after_vs = tes || gs;
+         const bool pre_raster_after_vs = tes || has_real_gs;
          hk_prelink_vertex(dev, vs, fs, state, !state || !pre_raster_after_vs,
                            !state || pre_raster_after_vs);
       }
@@ -22583,9 +22754,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       } else if (fs && state) {
          const struct hk_shader *hw_vs = NULL;
          if (vs && !api[MESA_SHADER_TASK] && !api[MESA_SHADER_MESH]) {
-            hw_vs = gs    ? &gs->variants[HK_GS_VARIANT_RAST]
-                    : tes ? &tes->variants[HK_VS_VARIANT_HW]
-                          : &vs->variants[HK_VS_VARIANT_HW];
+            hw_vs = has_real_gs ? &gs->variants[HK_GS_VARIANT_RAST]
+                    : tes       ? &tes->variants[HK_VS_VARIANT_HW]
+                                : &vs->variants[HK_VS_VARIANT_HW];
          }
          hk_prelink_pipeline_fragment(dev, hw_vs, fs, state);
       }
@@ -23369,7 +23540,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    const bool has_sparse_bda_source = (variant_flags4 & 8) != 0;
    const bool sparse_bda_guarded = (variant_flags4 & 16) != 0;
    const bool has_sw_vs_source = (variant_flags4 & 32) != 0;
-   const bool late_desc_lazy_twin = (variant_flags4 & 64) != 0;
+   const bool folded_passthrough_gs = (variant_flags4 & 64) != 0;
+   const bool late_desc_lazy_twin = (variant_flags4 & 128) != 0;
    uint32_t min_lod_candidate_mask = 0;
    uint32_t min_lod_emulated_mask = 0;
    if (has_min_lod_source || min_lod_emulating) {
@@ -23378,6 +23550,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    }
    /* Graphics, compute, task and mesh stages. */
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
+       (folded_passthrough_gs && stage != MESA_SHADER_GEOMETRY) ||
        (has_sw_vs_source &&
         stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_TESS_EVAL) ||
        (late_desc_lazy_twin &&
@@ -23485,6 +23658,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    if (obj == NULL)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   obj->folded_passthrough_gs = folded_passthrough_gs;
    obj->g17p_sample_variants = sample_variant_count;
    obj->border_emulating = border_emulating;
    obj->min_lod_candidate_mask = min_lod_candidate_mask;
@@ -23973,10 +24147,12 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       }
    }
 
-   VkResult result = hk_shader_prepare_device_for_stage(dev, stage);
-   if (result != VK_SUCCESS) {
-      hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-      return result;
+   if (!obj->folded_passthrough_gs) {
+      VkResult result = hk_shader_prepare_device_for_stage(dev, stage);
+      if (result != VK_SUCCESS) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return result;
+      }
    }
 
    *shader_out = &obj->vk;
@@ -24113,6 +24289,7 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    }
 
    obj->is_passthrough = src_obj->is_passthrough;
+   obj->folded_passthrough_gs = src_obj->folded_passthrough_gs;
    obj->g17p_sample_variants = src_obj->g17p_sample_variants;
    obj->any_variant_combined_sampler =
       p_atomic_read_relaxed(&src_obj->any_variant_combined_sampler);
@@ -24610,7 +24787,8 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
                              (obj->sparse_bda_source ? 8 : 0) |
                              (obj->sparse_bda_guarded ? 16 : 0) |
                              (obj->sw_vs_source ? 32 : 0) |
-                             (obj->late_desc_lazy_twin ? 64 : 0));
+                             (obj->folded_passthrough_gs ? 64 : 0) |
+                             (obj->late_desc_lazy_twin ? 128 : 0));
    if (obj->min_lod_source || obj->min_lod_emulating) {
       blob_write_uint32(blob, obj->min_lod_candidate_mask);
       blob_write_uint32(blob, obj->min_lod_emulated_mask);
@@ -25258,17 +25436,18 @@ hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
                                        &all_state, NULL, 0, NULL) != VK_SUCCESS)
       return;
 
+   const bool has_real_gs = gs && !gs->folded_passthrough_gs;
    if (prelink_vs) {
-      const bool pre_raster_after_vs = tes || gs;
+      const bool pre_raster_after_vs = tes || has_real_gs;
       hk_prelink_vertex(dev, vs, fs, &state, !pre_raster_after_vs,
                         pre_raster_after_vs);
    }
    if (prelink_fs) {
       const struct hk_shader *hw_vs = NULL;
       if (vs && !vk_task && !vk_mesh) {
-         hw_vs = gs    ? &gs->variants[HK_GS_VARIANT_RAST]
-                 : tes ? &tes->variants[HK_VS_VARIANT_HW]
-                       : &vs->variants[HK_VS_VARIANT_HW];
+         hw_vs = has_real_gs ? &gs->variants[HK_GS_VARIANT_RAST]
+                 : tes       ? &tes->variants[HK_VS_VARIANT_HW]
+                             : &vs->variants[HK_VS_VARIANT_HW];
       }
       hk_prelink_pipeline_fragment(dev, hw_vs, fs, &state);
    }
