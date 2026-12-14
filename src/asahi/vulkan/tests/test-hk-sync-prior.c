@@ -4302,12 +4302,13 @@ test_usc_inval_elision(void)
       .pMemoryBarriers = &frag_mb,
    };
 
-   /* 1. G17P, G17G, G17S, and G17C with load_hazard_frag: ordered consecutive
-    * clean renders elide render-start USC invalidate once the anchor covers
-    * the same prior waits. */
+   /* 1. G16G, G17P, G17G, G17S, and G17C with load_hazard_frag: ordered
+    * consecutive clean renders elide render-start USC invalidate once the
+    * anchor covers the same prior waits. */
    {
       const enum agx_chip enabled[] = {
-         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
+         AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
+         AGX_CHIP_G17C};
       for (unsigned i = 0; i < ARRAY_SIZE(enabled); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(enabled[i]);
          uint32_t b1 = 0, b2 = 0, b3 = 0;
@@ -4333,7 +4334,7 @@ test_usc_inval_elision(void)
    /* 2. Chips without AGX_CAP_VDM_USC_INVAL_ELIDE and M5 !load_hazard_frag
     * never elide. */
    {
-      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G16G};
+      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G15S};
       for (unsigned i = 0; i < ARRAY_SIZE(blocked); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(blocked[i]);
          uint32_t b1 = 0, b2 = 0;
@@ -4956,6 +4957,136 @@ test_usc_inval_elision(void)
 
       hk_sync_vertex_images_bloom(cmd, r2, 1u);
       T("G17P vtx_images restores USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+
+   /* 19. G16G (M4) with load_hazard_frag == false and
+    * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 == true: positive elision on
+    * back-to-back clean ordered renders, and negative refusal when
+    * RENDER_STAGE_PREFIXES_V2 is absent or HK_SYNC_GFX_MEM, brl_transition,
+    * or vtx_images is set. */
+   {
+      /* 19a. Positive elision with load_hazard_frag == false. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G16G, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->load_hazard_frag = false;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+      uint32_t b1 = 0, b2 = 0, b3 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
+
+      T("G16G !load_hazard_frag anchor r1 keeps USC inval",
+        b1 == word_inval && !r1->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r1);
+      T("G16G !load_hazard_frag ordered r2 elides USC inval",
+        b2 == word_plain && r2->sync.usc_inval_elided &&
+        cmd->sync.has_usc_inval_elided);
+      T("G16G !load_hazard_frag ordered r3 elides USC inval",
+        b3 == word_plain && r3->sync.usc_inval_elided);
+   }
+   {
+      /* 19b. Negative: missing RENDER_STAGE_PREFIXES_V2 refuses on G16G. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G16G, true);
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = false;
+      uint32_t b1 = 0, b2 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+
+      T("G16G missing RENDER_STAGE_PREFIXES_V2 never elides USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided &&
+        !cmd->sync.has_usc_inval_elided);
+   }
+   {
+      /* 19c. Negative: HK_SYNC_GFX_MEM refuses elision and restores on G16G. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G16G, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->load_hazard_frag = false;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+      uint32_t b1 = 0, b2 = 0, b3 = 0, b4 = 0;
+
+      const VkMemoryBarrier2 all_gfx_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+      };
+      const VkDependencyInfo all_gfx_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &all_gfx_mb,
+      };
+
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      hk_sync_note_memory_write(cmd, r1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("G16G HK_SYNC_GFX_MEM with frag-only wait refuses elision and anchor",
+        b2 == word_inval && !r2->sync.usc_inval_elided &&
+        !cmd->sync.usc_inval_vdm);
+
+      hk_sync_pipeline_barrier_info(cmd, &all_gfx_dep, true);
+      struct hk_cs *r3 = add_vdm_with_barrier(cmd, &b3);
+      T("G16G full TA wait after HK_SYNC_GFX_MEM re-anchors cleanly",
+        b3 == word_inval && !r3->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r3);
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r4 = add_vdm_with_barrier(cmd, &b4);
+      T("G16G r4 elides before retroactive HK_SYNC_GFX_MEM",
+        b4 == word_plain && r4->sync.usc_inval_elided);
+      hk_sync_note_memory_write(cmd, r4);
+      T("G16G retroactive HK_SYNC_GFX_MEM restores USC inval",
+        b4 == word_inval && !r4->sync.usc_inval_elided &&
+        !cmd->sync.usc_inval_vdm);
+   }
+   {
+      /* 19d. Negative: brl_transition refuses elision on G16G. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G16G, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->load_hazard_frag = false;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+      uint32_t b1 = 0, bbrl = 0, b2 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+      brl_sync_transition_prepare(cmd, HK_SYNC_GFX);
+      brl_sync_transition_begin(cmd);
+      struct hk_cs *tbrl = add_vdm_with_barrier(cmd, &bbrl);
+      brl_sync_transition_end(cmd, HK_SYNC_GFX_FRAG);
+      T("G16G brl_transition render refuses elision",
+        bbrl == word_inval && !tbrl->sync.usc_inval_elided &&
+        cmd->sync.usc_inval_vdm == r1);
+
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("G16G render inheriting brl_transition XFER prior keeps USC inval",
+        b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+   {
+      /* 19e. Negative: vtx_images refuses/restores elision on G16G. */
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G16G, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      dev->load_hazard_frag = false;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+      uint32_t b1 = 0, b2 = 0;
+
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      add_vdm_with_barrier(cmd, &b1);
+      hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+      struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+      T("G16G r2 elides before vtx_images",
+        b2 == word_plain && r2->sync.usc_inval_elided);
+
+      hk_sync_vertex_images_bloom(cmd, r2, 1u);
+      T("G16G vtx_images restores USC inval",
         b2 == word_inval && !r2->sync.usc_inval_elided);
    }
 }

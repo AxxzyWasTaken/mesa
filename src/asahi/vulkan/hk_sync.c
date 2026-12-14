@@ -1138,6 +1138,18 @@ hk_g17p_vdm_usc_elide_enabled(void)
    return v != 0;
 }
 
+static bool
+hk_g16g_vdm_usc_elide_enabled(void)
+{
+   static int enabled = -1;
+   int v = p_atomic_read_relaxed(&enabled);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_G16G_VDM_USC_ELIDE", true) ? 1 : 0;
+      p_atomic_set(&enabled, v);
+   }
+   return v != 0;
+}
+
 static int hk_robust_idx_unshatter_cached = -1;
 
 bool
@@ -2518,7 +2530,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Render-start USC cache invalidate elision on chips advertising
-    * AGX_CAP_VDM_USC_INVAL_ELIDE (G17P, G17G, G17S, G17C):
+    * AGX_CAP_VDM_USC_INVAL_ELIDE (G16G, G17P, G17G, G17S, G17C):
     *
     * When an earlier plain-graphics clean render in this same command buffer
     * already ran a render-start USC cache invalidate (st->usc_inval_vdm), no
@@ -2528,11 +2540,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * stale data from recycled or externally modified memory and bit 3 of the
     * initial VDM barrier word can be cleared in place.
     *
-    * TA-order and OOM partial-render soundness on G17P without
+    * TA-order and OOM partial-render soundness on G16G/G17P without
     * load_hazard_frag (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS /
-    * fragment_busy == false, e.g. T6041 26B123 and T6040 25G83):
-    * 1. TA ordering: G17 kernels advertising
-    *    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 on G17P always preserve
+    * fragment_busy == false, e.g. G16G / T6041 26B123 / T6040 25G83):
+    * 1. TA ordering: G16/G17 kernels advertising
+    *    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 on G16G/G17P always preserve
     *    tiling-prefix order across physical render pairs via
     *    tiling_prefix(wait_through[0]) (and refuse direct staged renders when
     *    a sibling pair holds prefix work), independently of fragment_busy.
@@ -2563,8 +2575,8 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * Restricting anchors and elision to plain HK_SYNC_GFX non-BRL renders
     * guarantees identical submit-time TA carry kinds; pure attachment-only
     * XFER/BRL renders keep their own invalidate without disturbing an existing
-    * plain-GFX anchor. HK_G17P_VDM_USC_ELIDE=0 disables elision on G17P for
-    * A/B measurement. */
+    * plain-GFX anchor. HK_G17P_VDM_USC_ELIDE=0 / HK_G16G_VDM_USC_ELIDE=0
+    * disable elision on G17P / G16G for A/B measurement. */
    if (!compute) {
       usc_inval_update_coverage(cs);
       const bool non_sim =
@@ -2589,8 +2601,9 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          dev &&
          (dev->dev.params.features &
           DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-         (dev->dev.chip == AGX_CHIP_G17P ? hk_g17p_vdm_usc_elide_enabled()
-                                         : dev->load_hazard_frag);
+         (dev->dev.chip == AGX_CHIP_G17P   ? hk_g17p_vdm_usc_elide_enabled()
+          : dev->dev.chip == AGX_CHIP_G16G ? hk_g16g_vdm_usc_elide_enabled()
+                                           : dev->load_hazard_frag);
       const bool can_elide =
          clean_render && dev &&
          agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
