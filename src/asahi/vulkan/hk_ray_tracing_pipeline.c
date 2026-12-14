@@ -4782,6 +4782,26 @@ hk_rt_validate_create_info(struct hk_device *dev,
    return VK_SUCCESS;
 }
 
+static uint32_t
+hk_rt_device_feature_bits(const struct hk_device *dev)
+{
+   const struct vk_features *f = &dev->vk.enabled_features;
+   return (f->rayTracingPositionFetch ? BITFIELD_BIT(0) : 0) |
+          (f->rayTracingInvocationReorder ? BITFIELD_BIT(1) : 0) |
+          (f->sparseResidencyBuffer ? BITFIELD_BIT(2) : 0) |
+          (f->customBorderColors ? BITFIELD_BIT(3) : 0) |
+          (f->descriptorBindingSampledImageUpdateAfterBind ? BITFIELD_BIT(4) : 0) |
+          (f->descriptorBindingStorageImageUpdateAfterBind ? BITFIELD_BIT(5) : 0) |
+          (f->robustBufferAccess ? BITFIELD_BIT(6) : 0) |
+          (f->robustBufferAccess2 ? BITFIELD_BIT(7) : 0) |
+          (f->pipelineRobustness ? BITFIELD_BIT(8) : 0) |
+          (hk_rt_features_enabled(f) ? BITFIELD_BIT(9) : 0) |
+          (f->nullDescriptor ? BITFIELD_BIT(10) : 0) |
+          (f->depthClipControl ? BITFIELD_BIT(11) : 0) |
+          (f->minLod ? BITFIELD_BIT(12) : 0) |
+          (f->cooperativeMatrixRobustBufferAccess ? BITFIELD_BIT(13) : 0);
+}
+
 static void
 hk_rt_pipeline_key(struct hk_device *dev,
                    const VkRayTracingPipelineCreateInfoKHR *info,
@@ -4796,6 +4816,37 @@ hk_rt_pipeline_key(struct hk_device *dev,
    _mesa_blake3_update(&hash, &semantic, sizeof(semantic));
    _mesa_blake3_update(&hash, &info->maxPipelineRayRecursionDepth,
                        sizeof(uint32_t));
+   const uint32_t dev_features = hk_rt_device_feature_bits(dev);
+   _mesa_blake3_update(&hash, &dev_features, sizeof(dev_features));
+   const bool m5_hw_rq = dev->m5_rt.enabled && dev->m5_as_table_va &&
+                         dev->m5_rt.as_table_uniform;
+   const uint32_t rt_mode =
+      (dev->m5_native_as ? BITFIELD_BIT(0) : 0) |
+      (dev->m5_rt.enabled ? BITFIELD_BIT(1) : 0) |
+      (m5_hw_rq ? BITFIELD_BIT(2) : 0) |
+      ((dev->gen1_native_rq && dev->gen1_rq_instances) ? BITFIELD_BIT(3) : 0);
+   _mesa_blake3_update(&hash, &rt_mode, sizeof(rt_mode));
+   if (dev->m5_rt.enabled) {
+      const uint64_t m5_layout[] = {
+         dev->m5_rt.scs_layout,
+         dev->m5_rt.stacks_end,
+         dev->m5_rt.driver_end,
+         dev->m5_rt.user_start,
+      };
+      _mesa_blake3_update(&hash, m5_layout, sizeof(m5_layout));
+   }
+   struct vk_pipeline_robustness_state pipeline_rs;
+   vk_pipeline_robustness_state_fill(&dev->vk.robustness_state, &pipeline_rs,
+                                     info->pNext, NULL);
+   const uint32_t robustness[] = {
+      pipeline_rs.storage_buffers,
+      pipeline_rs.uniform_buffers,
+      pipeline_rs.vertex_inputs,
+      pipeline_rs.images,
+      pipeline_rs.null_uniform_buffer_descriptor,
+      pipeline_rs.null_storage_buffer_descriptor,
+   };
+   _mesa_blake3_update(&hash, robustness, sizeof(robustness));
    VK_FROM_HANDLE(vk_pipeline_layout, layout, info->layout);
    if (layout) {
       _mesa_blake3_update(&hash, &layout->set_count, sizeof(layout->set_count));
@@ -4914,12 +4965,12 @@ hk_rt_binary_serialize(struct hk_device *dev,
    return !blob->out_of_memory;
 }
 
-/* RT pipelines use the pipeline cache on G17P, where they are tested, and on
- * an opted-in G16G, which compiles them the same way. */
+/* RT pipelines use the pipeline cache on every device with native Borealis RT
+ * binary support (GEN1 RT chips and M5-format AS chips). */
 static bool
 hk_rt_cache_supported(const struct hk_device *dev)
 {
-   return hk_gen1_rt_chip(&dev->dev);
+   return hk_rt_binaries_native(dev);
 }
 
 static struct vk_pipeline_cache *
@@ -4943,16 +4994,23 @@ hk_rt_cache_key(struct hk_device *dev, const uint8_t *binary_key,
                 const VkRayTracingPipelineCreateInfoKHR *info,
                 uint8_t key[BLAKE3_OUT_LEN])
 {
-   static const char tag[] = "hk ray tracing pipeline cache 1";
+   static const char tag[] = "hk ray tracing pipeline cache 2";
    struct mesa_blake3 hash;
    _mesa_blake3_init(&hash);
    _mesa_blake3_update(&hash, tag, sizeof(tag));
    _mesa_blake3_update(&hash, dev->vk.physical->properties.shaderBinaryUUID,
                        VK_UUID_SIZE);
    _mesa_blake3_update(&hash, binary_key, BLAKE3_OUT_LEN);
-   if (!(vk_rt_pipeline_create_flags(info) &
-         VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
-       info->pLibraryInfo) {
+   const bool is_library =
+      (vk_rt_pipeline_create_flags(info) &
+       VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+   if (!is_library && agx_chip_g17p_or_m5(dev->dev.chip)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      const uint32_t sparse_bda =
+         p_atomic_read(&pdev->sparse_bda_residency) != 0;
+      _mesa_blake3_update(&hash, &sparse_bda, sizeof(sparse_bda));
+   }
+   if (!is_library && info->pLibraryInfo) {
       for (uint32_t l = 0; l < info->pLibraryInfo->libraryCount; ++l) {
          VK_FROM_HANDLE(hk_ray_tracing_pipeline, lib,
                         info->pLibraryInfo->pLibraries[l]);

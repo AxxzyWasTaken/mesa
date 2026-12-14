@@ -299,6 +299,62 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
    return pipe_shader_from_nir(ctx, b->shader);
 }
 
+/* These formats use the linear sampler and native float conversions. Never
+ * feed them to the UNORM8 byte averages, including the precompiled tail.
+ */
+static const enum pipe_format filtered_mip_formats[] = {
+   PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R16_FLOAT,
+   PIPE_FORMAT_R16G16_FLOAT,    PIPE_FORMAT_R16G16B16A16_FLOAT,
+   PIPE_FORMAT_R8G8B8A8_SNORM,
+};
+
+static int
+agx_filtered_mip_slot(enum pipe_format format)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(filtered_mip_formats); ++i) {
+      if (filtered_mip_formats[i] == format)
+         return i;
+   }
+
+   return -1;
+}
+
+/* util_gen_mipmap() requests all four colour channels even for R, RG and
+ * RGB. Only accept an unconditional, full-level reduction in the same image.
+ */
+static bool
+agx_filtered_mip_blit(const struct pipe_blit_info *info)
+{
+   const struct pipe_resource *tex = info->src.resource;
+   if (tex != info->dst.resource || tex->target != PIPE_TEXTURE_2D ||
+       info->src.format != info->dst.format ||
+       info->src.format != tex->format ||
+       agx_filtered_mip_slot(tex->format) < 0 ||
+       info->src.level >= tex->last_level ||
+       info->dst.level >= AIL_MAX_MIP_LEVELS ||
+       info->dst.level != info->src.level + 1 ||
+       info->filter != PIPE_TEX_FILTER_LINEAR || info->mask != PIPE_MASK_RGBA ||
+       info->scissor_enable || info->alpha_blend ||
+       info->render_condition_enable || info->num_window_rectangles ||
+       info->window_rectangle_include || info->sample0_only ||
+       info->dst_sample || info->swizzle_enable)
+      return false;
+
+   const struct pipe_box *src = &info->src.box, *dst = &info->dst.box;
+   return !src->x && !src->y && !src->z && src->depth == 1 && !dst->x &&
+          !dst->y && !dst->z && dst->depth == 1 &&
+          src->width == u_minify(tex->width0, info->src.level) &&
+          src->height == u_minify(tex->height0, info->src.level) &&
+          dst->width == u_minify(tex->width0, info->dst.level) &&
+          dst->height == u_minify(tex->height0, info->dst.level);
+}
+
+static bool
+agx_generate_mipmap_sampled(struct pipe_context *pctx,
+                            struct agx_resource *rsrc, enum pipe_format format,
+                            unsigned base_level, unsigned last_level,
+                            unsigned first_layer, unsigned last_layer);
+
 static bool
 asahi_compute_blit_supported(enum agx_chip chip,
                              const struct pipe_blit_info *info)
@@ -988,6 +1044,12 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       }
    }
 
+   if (agx_filtered_mip_blit(info) &&
+       agx_generate_mipmap_sampled(pipe, agx_resource(info->src.resource),
+                                   info->src.format, info->src.level,
+                                   info->dst.level, 0, 0))
+      return;
+
    agx_blit_render(pipe, info);
 }
 
@@ -1577,6 +1639,8 @@ struct agx_g17p_mip_params {
    uint32_t axis_lo, axis_hi;
    uint32_t width;
    uint32_t height;
+   /* Integer strides for byte averages, f32 source/destination ratios for
+    * linear sampling. */
    uint32_t scale_x;
    uint32_t scale_y;
    uint32_t tiles_per_row;
@@ -1616,8 +1680,19 @@ agx_nir_compact_bits_8(nir_builder *b, nir_def *v)
    return nir_iand_imm(b, nir_ior(b, v, nir_ushr_imm(b, v, 2)), 0x0f);
 }
 
+/* AGX3D does not encode the packed-float conversion in compute. Its
+ * uncompressed, single-layer Gen10 levels admit typed pixel stores instead.
+ */
+static bool
+agx_mip_image_store(enum agx_chip chip, enum pipe_format format)
+{
+   return format != PIPE_FORMAT_NONE &&
+          agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3D;
+}
+
 static void *
-agx_g17p_mip_compute_shader(struct pipe_context *pctx, unsigned key)
+agx_g17p_mip_compute_shader(struct pipe_context *pctx, unsigned key,
+                            enum pipe_format filtered_format)
 {
    const bool odd = key & AGX_G17P_MIP_ODD;
    const bool exact_2x2 = key & AGX_G17P_MIP_EXACT_2X2;
@@ -1636,7 +1711,10 @@ agx_g17p_mip_compute_shader(struct pipe_context *pctx, unsigned key)
    b->shader->info.num_ubos = 1;
    b->shader->info.num_textures = 1;
    BITSET_SET(b->shader->info.textures_used, 0);
-   BITSET_SET(b->shader->info.textures_used_by_txf, 0);
+   if (filtered_format)
+      BITSET_SET(b->shader->info.samplers_used, 0);
+   else
+      BITSET_SET(b->shader->info.textures_used_by_txf, 0);
 
    /* Lay the 16x16 invocations of a workgroup out in Morton order, matching
     * both one 16x16 compression metadata tile and the GPU-tiled texel layout:
@@ -1663,7 +1741,22 @@ agx_g17p_mip_compute_shader(struct pipe_context *pctx, unsigned key)
       y_if->control = nir_selection_control_dont_flatten;
    }
 
-   {
+   nir_def *packed = NULL;
+   if (filtered_format) {
+      /* Sample at the mapped destination centre as in a GL_LINEAR blit.
+       * In unnormalized coordinates this is exactly (2x+1, 2y+1) for
+       * even reductions. Odd axes span the whole level, including 3 -> 1
+       * (the middle texel), and a unit axis stays at its centre.
+       */
+      nir_def *scale =
+         nir_vec2(b, mip_param(b, scale_x), mip_param(b, scale_y));
+      nir_def *center = nir_fadd_imm(b, nir_u2f32(b, nir_vec2(b, x, y)), 0.5f);
+      packed =
+         nir_tex(b, nir_fmul(b, center, scale), .lod = nir_imm_float(b, 0.0),
+                 .texture_index = 0, .sampler_index = 0,
+                 .backend_flags = AGX_TEXTURE_FLAG_NO_CLAMP,
+                 .dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+   } else {
       nir_def *x0, *y0, *x1, *y1;
       nir_def *weights[4] = {NULL};
 
@@ -1723,7 +1816,6 @@ agx_g17p_mip_compute_shader(struct pipe_context *pctx, unsigned key)
                     .backend_flags = AGX_TEXTURE_FLAG_NO_CLAMP);
       }
 
-      nir_def *packed = NULL;
       for (unsigned c = 0; c < 4; ++c) {
          nir_def *out;
          if (exact_2x2) {
@@ -1759,7 +1851,17 @@ agx_g17p_mip_compute_shader(struct pipe_context *pctx, unsigned key)
          nir_def *byte = nir_ishl_imm(b, out, 8 * c);
          packed = packed ? nir_ior(b, packed, byte) : byte;
       }
+   }
 
+   if (agx_mip_image_store(agx_device(pctx->screen)->chip, filtered_format)) {
+      b->shader->info.num_images = 1;
+      BITSET_SET(b->shader->info.images_used, 0);
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_image_store(b, zero, nir_vec4(b, x, y, zero, zero), zero, packed,
+                      zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                      .format = filtered_format, .src_type = nir_type_float32,
+                      .access = ACCESS_NON_READABLE | ACCESS_IN_BOUNDS);
+   } else {
       nir_def *element;
       if (tile_64x64) {
          /* A 16x16 workgroup is already Morton-ordered in index (bits 0..7);
@@ -1796,10 +1898,24 @@ agx_g17p_mip_compute_shader(struct pipe_context *pctx, unsigned key)
             morton);
       }
 
-      nir_store_global(b, packed,
-                       nir_iadd(b, mip_param64(b, dst),
-                                nir_u2u64(b, nir_imul_imm(b, element, 4))),
-                       .align_mul = 4);
+      nir_def *dst = mip_param64(b, dst);
+      if (filtered_format == PIPE_FORMAT_R11G11B10_FLOAT ||
+          filtered_format == PIPE_FORMAT_R8G8B8A8_SNORM) {
+         /* Native packed-float or signed normalized conversion to one word. */
+         nir_store_agx(
+            b, packed, dst, element,
+            .format = ail_pixel_format[filtered_format].renderable,
+            .base = filtered_format == PIPE_FORMAT_R8G8B8A8_SNORM ? 2 : 0);
+      } else {
+         unsigned bytes = 4;
+         if (filtered_format) {
+            bytes = util_format_get_blocksize(filtered_format);
+            packed = nir_f2f16(b, nir_trim_vector(b, packed, bytes / 2));
+         }
+         nir_def *offset = nir_u2u64(b, nir_imul_imm(b, element, bytes));
+         nir_store_global(b, packed, nir_iadd(b, dst, offset),
+                          .align_mul = bytes);
+      }
    }
 
    if (!aligned_16) {
@@ -1919,6 +2035,7 @@ agx_g17p_compressed_mip_chain_allowed(const struct agx_device *dev,
 struct agx_g17p_mip_level_plan {
    struct agx_g17p_mip_params params;
    unsigned key;
+   void *cs;
    uint32_t src_w, src_h;
    uint32_t groups_x, groups_y;
 };
@@ -2077,6 +2194,48 @@ agx_g17p_plan_mip_level(const struct agx_resource *rsrc, unsigned level,
    return true;
 }
 
+bool
+agx_sampled_mip_supported(const struct agx_device *dev,
+                          const struct agx_resource *rsrc,
+                          enum pipe_format format, unsigned base_level,
+                          unsigned last_level, unsigned first_layer,
+                          unsigned last_layer)
+{
+   if (!dev || !rsrc)
+      return false;
+
+   const struct pipe_resource *prsc = &rsrc->base.b;
+   const struct ail_layout *layout = &rsrc->layout;
+
+   if (prsc->width0 > UINT16_MAX + 1u || prsc->height0 > UINT16_MAX + 1u ||
+       prsc->target != PIPE_TEXTURE_2D || prsc->nr_samples > 1 ||
+       layout->sample_count_sa != 1 || layout->tiling != AIL_TILING_GPU ||
+       layout->format != format || first_layer != 0 || last_layer != 0 ||
+       base_level >= last_level || last_level > prsc->last_level ||
+       last_level >= layout->levels || last_level >= AIL_MAX_MIP_LEVELS ||
+       last_level - base_level > PIPE_MAX_TEXTURE_LEVELS)
+      return false;
+
+   /* Only the Gen9 GPU layout has a metadata writer. Pixel-granular
+    * image stores cannot update a compressed tile. */
+   if (layout->compressed && (!agx_chip_gen9_color_compression(dev->chip) ||
+                              layout->policy == AIL_LAYOUT_POLICY_M5))
+      return false;
+
+   if (agx_agx3_mipmap_format_supported(format))
+      return layout->compressed || agx_chip_descriptor_generation(dev->chip) ==
+                                      AGX_DESCRIPTOR_GENERATION_10;
+
+   return agx_filtered_mip_slot(format) >= 0 && agx_chip_agx3_path(dev->chip) &&
+          (!agx_mip_image_store(dev->chip, format) ||
+           agx_g18_compute_resources(dev)) &&
+          prsc->format == format && prsc->depth0 == 1 &&
+          prsc->array_size == 1 && prsc->nr_storage_samples <= 1 &&
+          !layout->sparse_residency && prsc->width0 && prsc->height0 &&
+          layout->width_px == prsc->width0 &&
+          layout->height_px == prsc->height0;
+}
+
 static bool
 agx_generate_mipmap_sampled(struct pipe_context *pctx,
                             struct agx_resource *rsrc,
@@ -2089,34 +2248,24 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
    const struct pipe_resource *prsc = &rsrc->base.b;
    const struct ail_layout *layout = &rsrc->layout;
 
-   /* The shader samples the source and stores Morton-ordered texels directly.
-    * Only the Gen9 compressed layout has a metadata writer here. Gen10 plain
-    * tiles need no metadata and use the same address calculation.
-    */
-   const bool supported_layout =
-      layout->compressed ? agx_chip_gen9_color_compression(dev->chip) &&
-                           layout->policy != AIL_LAYOUT_POLICY_M5
-                         : agx_chip_descriptor_generation(dev->chip) ==
-                              AGX_DESCRIPTOR_GENERATION_10;
-   if (!supported_layout || prsc->width0 > UINT16_MAX + 1u ||
-       prsc->height0 > UINT16_MAX + 1u ||
-       prsc->target != PIPE_TEXTURE_2D || prsc->nr_samples > 1 ||
-       layout->sample_count_sa != 1 || layout->tiling != AIL_TILING_GPU ||
-       layout->format != format || !agx_agx3_mipmap_format_supported(format) ||
-       first_layer != 0 || last_layer != 0 || base_level >= last_level ||
-       last_level > prsc->last_level || last_level >= layout->levels ||
-       last_level - base_level > PIPE_MAX_TEXTURE_LEVELS)
+   if (!agx_sampled_mip_supported(dev, rsrc, format, base_level, last_level,
+                                  first_layer, last_layer))
       return false;
 
-   /* Large levels amortize a render pass and benefit from the PBE storing
+   const int slot = agx_filtered_mip_slot(format);
+   const bool filtered = slot >= 0;
+   const bool image_store = filtered && agx_mip_image_store(dev->chip, format);
+
+   /* Large UNORM8 levels amortize a render pass and benefit from storing
     * compressed tiles for the next level. On HAL200/AGX3B, exact 2x2
     * compressed levels use the compressed compute block-mip path instead,
     * keeping all levels compressed in one compute batch without render-pass
     * or cross-queue handoff overhead. */
    const unsigned first_src = base_level;
    const bool block_mip_supported =
-      layout->compressed && hk_g17p_block_mip_supported(dev->chip);
-   while ((prsc->bind & PIPE_BIND_RENDER_TARGET) && base_level < last_level) {
+      !filtered && layout->compressed && hk_g17p_block_mip_supported(dev->chip);
+   while (!filtered && (prsc->bind & PIPE_BIND_RENDER_TARGET) &&
+          base_level < last_level) {
       const unsigned w = u_minify(prsc->width0, base_level);
       const unsigned h = u_minify(prsc->height0, base_level);
       if ((w | h) & 1 ||
@@ -2147,8 +2296,8 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
       }
    }
 
-   if (block_last > base_level) {
-      if (!ctx->compute_blitter.g17p_block_mip_cs) {
+   if (filtered || block_last > base_level) {
+      if (!filtered && !ctx->compute_blitter.g17p_block_mip_cs) {
          ctx->compute_blitter.g17p_block_mip_cs =
             agx_g17p_block_mip_compute_shader(pctx);
          if (!ctx->compute_blitter.g17p_block_mip_cs)
@@ -2175,7 +2324,7 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
 
    const unsigned sampled_start = block_last + 1;
 
-   /* Level sampled_start - 1 may hold compressed tiles and is decoded through
+   /* For UNORM8, level sampled_start - 1 may be compressed. Decode it via
     * the sampled compute shader into raw GPU-tiled level sampled_start. Every
     * subsequent level reads that uncompressed level and can run directly via
     * precompiled libagx_mipmap_unorm8x4{,_2level,_odd} (plus one contiguous
@@ -2183,7 +2332,7 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
     * uncompressed), avoiding per-level sampler-view and launch_grid overhead. */
    uint64_t meta_start = 0, meta_end = 0;
    const bool precompiled_tail =
-      sampled_start < last_level &&
+      !filtered && sampled_start < last_level &&
       agx_g17p_can_precompiled_tail(dev, ctx, rsrc, sampled_start + 1,
                                     last_level, &meta_start, &meta_end);
    const unsigned sampled_last =
@@ -2197,12 +2346,25 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
       if (!agx_g17p_plan_mip_level(rsrc, level, plan))
          return false;
 
-      if (!ctx->compute_blitter.g17p_mip_cs[plan->key]) {
-         ctx->compute_blitter.g17p_mip_cs[plan->key] =
-            agx_g17p_mip_compute_shader(pctx, plan->key);
-         if (!ctx->compute_blitter.g17p_mip_cs[plan->key])
-            return false;
+      unsigned index = plan->key;
+      if (filtered) {
+         /* No Q8 axis table or specialized UNORM8 addressing variants. */
+         plan->key &= AGX_G17P_MIP_METADATA;
+         index = 32 + 2 * slot + !!plan->key;
+         plan->params.scale_x = fui((float)plan->src_w / plan->params.width);
+         plan->params.scale_y = fui((float)plan->src_h / plan->params.height);
       }
+
+      static_assert(ARRAY_SIZE(ctx->compute_blitter.g17p_mip_cs) ==
+                       32 + 2 * ARRAY_SIZE(filtered_mip_formats),
+                    "mip shader count");
+      void **cs = &ctx->compute_blitter.g17p_mip_cs[index];
+      if (!*cs)
+         *cs = agx_g17p_mip_compute_shader(
+            pctx, plan->key, filtered ? format : PIPE_FORMAT_NONE);
+      if (!*cs)
+         return false;
+      plan->cs = *cs;
    }
 
    if (base_level > first_src) {
@@ -2215,6 +2377,7 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
 
    asahi_compute_save(ctx);
 
+   bool complete = false;
    /* glGenerateMipmap runs no application compute shader. */
    struct agx_query *cs_invocations =
       ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS];
@@ -2228,9 +2391,11 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
       agx_batch_writes(batch, rsrc, level);
 
    void *bound_cs = NULL;
-   if (block_last > base_level) {
+   if (filtered || block_last > base_level)
       pctx->bind_sampler_states(pctx, MESA_SHADER_COMPUTE, 0, 1,
                                 &ctx->compute_blitter.g17p_block_mip_sampler);
+
+   if (block_last > base_level) {
       pctx->bind_compute_state(pctx, ctx->compute_blitter.g17p_block_mip_cs);
       bound_cs = ctx->compute_blitter.g17p_block_mip_cs;
 
@@ -2254,6 +2419,8 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
          templ.u.tex.last_layer = 0;
          struct pipe_sampler_view *view =
             pctx->create_sampler_view(pctx, &rsrc->base.b, &templ);
+         if (unlikely(!view))
+            goto out;
          pctx->set_sampler_views(pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &view);
          pctx->sampler_view_release(pctx, view);
 
@@ -2316,11 +2483,11 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
       };
       pctx->set_constant_buffer(pctx, MESA_SHADER_COMPUTE, 0, &cb);
 
-      /* An integer view of the same channel class reads the source's raw
-       * bytes and keeps its compression (ail_is_view_compatible()). */
+      /* The linear sampler needs the original view. Only the UNORM8
+       * byte averages use an integer view of the same compression class. */
       struct pipe_sampler_view templ;
-      u_sampler_view_default_template(&templ, &rsrc->base.b,
-                                      PIPE_FORMAT_R8G8B8A8_UINT);
+      u_sampler_view_default_template(
+         &templ, &rsrc->base.b, filtered ? format : PIPE_FORMAT_R8G8B8A8_UINT);
       templ.target = PIPE_TEXTURE_2D;
       templ.u.tex.first_level = level - 1;
       templ.u.tex.last_level = level - 1;
@@ -2328,10 +2495,25 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
       templ.u.tex.last_layer = 0;
       struct pipe_sampler_view *view =
          pctx->create_sampler_view(pctx, &rsrc->base.b, &templ);
+      if (unlikely(!view))
+         goto out;
       pctx->set_sampler_views(pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &view);
       pctx->sampler_view_release(pctx, view);
 
-      void *cs = ctx->compute_blitter.g17p_mip_cs[plan->key];
+      if (image_store) {
+         struct pipe_image_view image = {
+            .resource = &rsrc->base.b,
+            .access =
+               PIPE_IMAGE_ACCESS_WRITE | PIPE_IMAGE_ACCESS_DRIVER_INTERNAL,
+            .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+            .format = format,
+            .u.tex.level = level,
+            .u.tex.single_layer_view = true,
+         };
+         pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &image);
+      }
+
+      void *cs = plan->cs;
       if (cs != bound_cs) {
          pctx->bind_compute_state(pctx, cs);
          bound_cs = cs;
@@ -2376,10 +2558,11 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
                                       last_level, 0, 0, has_2level);
    }
 
+   complete = true;
 out:
    ctx->pipeline_statistics[PIPE_STAT_QUERY_CS_INVOCATIONS] = cs_invocations;
    asahi_compute_restore(ctx);
-   return true;
+   return complete;
 }
 
 static void

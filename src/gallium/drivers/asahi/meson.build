@@ -889,6 +889,20 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  foreach chip : ['g15s', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'asahi-' + chip + '-gallium-filtered-mipmap',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_g17p_blit_test],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip, 'AGX_TEST_FILTERED_MIPMAP=1',
+        'ASAHI_SHIM_G18_COMPUTE_RESOURCES=1', 'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   test(
     'asahi-g17s-gallium-mipmap',
     prog_python,

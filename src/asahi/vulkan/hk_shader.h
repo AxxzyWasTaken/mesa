@@ -664,6 +664,12 @@ struct hk_api_shader {
    /* Is this an internal passthrough geometry shader? */
    bool is_passthrough;
 
+   /* Is this an application 1:1 passthrough layer/viewport-routing geometry
+    * shader whose outputs were folded directly into its linked vertex shader?
+    * Binding it leaves gfx->shaders[MESA_SHADER_GEOMETRY] NULL so draws run
+    * natively through the vertex/rasterizer path without compute pre-passes. */
+   bool folded_passthrough_gs;
+
    /* Native sample-count variants: three slots on G17P, four on M5. */
    uint8_t g17p_sample_variants;
 
@@ -1489,7 +1495,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool coherent_images_in_memory,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
-                            bool gen5_shadow_gather_border);
+                            bool gen5_shadow_gather_border,
+                            bool soft_fault);
 
 /* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
  * binding. Code that relies on a handle staying inside its binding checks
@@ -1621,6 +1628,8 @@ bool hk_shader_reads_texel_buffers(const nir_shader *nir);
 
 struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;
+bool hk_shader_writes_images(const nir_shader *nir);
+
 bool hk_sampler_deref_known_no_custom_border(
    const nir_deref_instr *deref,
    const struct hk_descriptor_set_layout *const *hk_layouts,

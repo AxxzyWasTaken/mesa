@@ -86,6 +86,8 @@ hk_files = files(
   'hk_nir_lower_gs.c',
   'hk_nir_lower_tes_rq.c',
   'hk_nir_lower_gs.h',
+  'hk_nir_fold_passthrough_gs.c',
+  'hk_nir_fold_passthrough_gs.h',
   'hk_nir_vertex_preamble.c',
   'hk_nir_vertex_preamble.h',
   'hk_nir_root_size.c',
@@ -1171,6 +1173,14 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_fold_passthrough_gs', executable('hk_fold_passthrough_gs_test',
+    files('tests/test-hk-fold-passthrough-gs.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_fake_minmax', executable('hk_fake_minmax_test',
     files('tests/test-hk-fake-minmax.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
@@ -1624,6 +1634,12 @@ if with_tests and ld_args_gc_sections.length() > 0
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
   test('hk_index_robustness', executable('hk_index_robustness_test',
     files('tests/test-hk-index-robustness.c'),
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections]), suite : ['asahi'])
+  test('hk_submit_fastpath', executable('hk_submit_fastpath_test',
+    files('tests/test-hk-submit-fastpath.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk],

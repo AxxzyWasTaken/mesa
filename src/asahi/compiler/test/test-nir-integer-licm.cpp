@@ -1184,3 +1184,87 @@ TEST(NirIntegerLICM, Agx3bAggressiveSinkPastLoopsSinksSysvalAndTxlInMidHighBand)
    nir_validate_shader(b.shader, "agx3b-agg-loop-sink post");
    ralloc_free(b.shader);
 }
+
+TEST(NirSampleSetup, AGX3BComputeHoistsSampleSetupInCompile)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b sample setup");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.num_textures = 1;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_def *take = nir_ine_imm(&b, id, 0);
+   nir_def *table = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *k = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *off = nir_load_preamble(&b, 1, 32, .base = 6);
+
+   nir_push_if(&b, take);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *scale = nir_load_constant_agx(
+      &b, 4, 32, table, nir_imm_int(&b, 8),
+      .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+      .base = 2, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *factor = nir_fmul(&b, nir_channel(&b, scale, 2), k);
+   nir_def *lo = nir_load_constant_agx(&b, 1, 32, table, off, .base = 2,
+                                       .format = PIPE_FORMAT_R32_UINT);
+   nir_def *handle = nir_pack_64_2x32_split(&b, lo, nir_imm_int(&b, 0));
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (int i = 0; i < 4; ++i) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_backend1, nir_vec2(&b, factor, nir_imm_float(&b, i)));
+      tex->src[1] = nir_tex_src_for_ssa(
+         nir_tex_src_lod, nir_imm_float16(&b, 0.0f));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, handle);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, table);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      acc = nir_fadd(&b, acc, nir_channel(&b, &tex->def, 0));
+   }
+   nir_push_if(&b, nir_fneu_imm(&b, acc, 0.0f));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_pop_loop(&b, loop);
+   nir_store_global(&b, acc, out_ptr, .write_mask = 1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 16;
+   key.no_preamble = true;
+
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+
+   /* Verify the loop header no longer contains the 4-component scale load_constant_agx
+    * (hoisted into the loop preheader by agx_nir_opt_sample_setup on AGX3B). */
+   unsigned header_vec4_const_loads = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_loop *l = nir_get_loop_from_first_loop_block(block);
+      if (!l)
+         continue;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_constant_agx &&
+             intr->def.num_components == 4)
+            header_vec4_const_loads++;
+      }
+   }
+   EXPECT_EQ(header_vec4_const_loads, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}

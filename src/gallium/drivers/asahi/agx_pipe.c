@@ -1821,6 +1821,12 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
    unsigned slowclear = buffers & ~fastclear;
 
+   /* Initialize the batch before writing new clear values on all chips so
+    * whole-batch clear absorption inside agx_batch_init_state() runs before
+    * the caller's new clear values are stored (never overwriting V2 with V1). */
+   if (fastclear)
+      agx_batch_init_state(batch);
+
    assert(scissor_state == NULL &&
           "we don't support pipe_caps.clear_scissored");
 

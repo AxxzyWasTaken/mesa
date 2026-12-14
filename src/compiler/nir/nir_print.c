@@ -916,6 +916,7 @@ print_access(enum gl_access_qualifier access, print_state *state, const char *se
       { ACCESS_BUFFER_AGX, "buffer-agx" },
       { ACCESS_BUFFER_DESCRIPTOR_AGX, "buffer-descriptor-agx" },
       { ACCESS_BUFFER_BINDING_AGX, "buffer-binding-agx" },
+      { ACCESS_UBO_GRANULE_64_AGX, "ubo-granule-64-agx" },
    };
 
    bool first = true;

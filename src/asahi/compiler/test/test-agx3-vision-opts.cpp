@@ -4888,6 +4888,95 @@ TEST(AGX3VisionOpts, MergeWordLoadsG18gVertexComputeOccupancyGuard)
    }
 }
 
+TEST(AGX3VisionOpts, MergeWordLoadsAgx3bFragmentOccupancyGuard)
+{
+   /* 1. Below 96 halves demand, AGX3B fragment merges 4 consecutive word loads
+    * into a single vec4 load. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_mov_imm(b, 32, 3);
+      auto load_word = [&](int32_t off) {
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *I = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                           1, 2, false);
+         I->memory_byte_offset = off;
+         return dst;
+      };
+
+      agx_index l0 = load_word(0);
+      agx_index l1 = load_word(4);
+      agx_index l2 = load_word(8);
+      agx_index l3 = load_word(12);
+      agx_index sum = agx_iadd(b, agx_iadd(b, l0, l1, 0),
+                               agx_iadd(b, l2, l3, 0), 0);
+      agx_unit_test(b, sum);
+
+      EXPECT_TRUE(agx3_merge_m5_word_loads(b->shader));
+      unsigned loads = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            loads++;
+            EXPECT_EQ(I->mask, 0xfu);
+         }
+      }
+      EXPECT_EQ(loads, 1u);
+      agx_validate(b->shader, "agx3b fs word load merge");
+      ralloc_free(mem);
+   }
+
+   /* 2. At the 104-half occupancy cliff, AGX3B fragment word-load merging must
+    * not push register demand past the baseline ceiling. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_mov_imm(b, 32, 3);
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < 48; ++i)
+         held.push_back(agx_mov_imm(b, 32, 100 + i));
+
+      auto load_word = [&](int32_t off) {
+         agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *I = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                           1, 2, false);
+         I->memory_byte_offset = off;
+         return dst;
+      };
+
+      agx_index acc = load_word(0);
+      acc = agx_iadd(b, acc, load_word(4), 0);
+      acc = agx_iadd(b, acc, load_word(8), 0);
+      acc = agx_iadd(b, acc, load_word(12), 0);
+      for (agx_index h : held)
+         acc = agx_iadd(b, acc, h, 0);
+      agx_unit_test(b, acc);
+
+      agx_compute_liveness(b->shader);
+      const unsigned before_demand =
+         agx_calc_register_demand(b->shader, false);
+      ASSERT_GE(before_demand, 100u);
+      ASSERT_LE(before_demand, 104u);
+
+      agx3_merge_m5_word_loads(b->shader);
+      agx_validate(b->shader, "agx3b fs word load occ guard");
+      agx_compute_liveness(b->shader);
+      EXPECT_LE(agx_calc_register_demand(b->shader, false), before_demand);
+      ralloc_free(mem);
+   }
+}
+
 TEST(AGX3VisionOpts, BinaryTailChunksSkippedLocallyWithoutDontFlatten)
 {
    nir_shader *shader =
@@ -5913,4 +6002,684 @@ TEST(AGX3VisionOpts, UnrollAndJamRejectsUnreachableOuterPreheader)
    EXPECT_FALSE(agx_nir_unroll_and_jam(b.shader, 8, &widest));
    nir_validate_shader(b.shader, "after jam-unreach-pre");
    ralloc_free(b.shader);
+}
+
+TEST(AGX3VisionOpts, Agx3bDeviceStoreUniformBaseFold)
+{
+   unsigned instrs_by_mode[4] = {};
+
+   for (int mode = 0; mode < 4; ++mode) {
+      /* mode 0: 4-half-aligned low uniform store base (u4:u5)
+       * mode 1: 4-half-aligned high uniform store base (u256:u257)
+       * mode 2: 2-half-unaligned uniform store base (u6:u7, must copy to GPR)
+       * mode 3: coherent store with aligned uniform base (must stay in GPR)
+       */
+      nir_builder b = make_compute_shader("agx3b-store-uniform-base");
+      b.shader->info.internal = false;
+      int out_base_u = (mode == 1) ? 256 : (mode == 2) ? 6 : 4;
+      nir_def *in_base = nir_pack_64_2x32_split(
+         &b, nir_load_preamble(&b, 1, 32, .base = 0),
+         nir_load_preamble(&b, 1, 32, .base = 2));
+      nir_def *out_base = nir_pack_64_2x32_split(
+         &b, nir_load_preamble(&b, 1, 32, .base = out_base_u),
+         nir_load_preamble(&b, 1, 32, .base = out_base_u + 2));
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *val = nir_load_agx(
+         &b, 1, 32, in_base, idx,
+         .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                         ACCESS_CAN_REORDER),
+         .format = PIPE_FORMAT_R32_UINT);
+      gl_access_qualifier st_acc =
+         (mode == 3) ? ACCESS_COHERENT : (gl_access_qualifier)0;
+      nir_store_agx(&b, nir_iadd_imm(&b, val, 1), out_base, idx,
+                    .access = st_acc, .format = PIPE_FORMAT_R32_UINT);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G17P;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.has_scratch = true;
+      key.no_preamble = true;
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.main_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      instrs_by_mode[mode] = part.info.stats.instrs;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Both aligned low (u4:u5) and aligned high (u256:u257) bases fold into
+    * STDEV directly, emitting fewer instructions than unaligned (u6:u7) or
+    * coherent stores that must materialize the 64-bit base in GPRs. */
+   EXPECT_EQ(instrs_by_mode[0], instrs_by_mode[1]);
+   EXPECT_LT(instrs_by_mode[0], instrs_by_mode[2]);
+   EXPECT_LT(instrs_by_mode[0], instrs_by_mode[3]);
+}
+
+TEST(AGX3VisionOpts, Agx3bScalarW8StorePeelsU2u8Mask)
+{
+   /* Verify scalar W8 store peels the redundant u2u8 0xff mask on AGX3B:
+    * mode 0: store_agx(R8_UINT, u2u8(x)) peels the 0xff mask.
+    * mode 1: store_agx(R8_UINT, u2u8(iand(x, 0x7f))) keeps the explicit 0x7f mask.
+    * mode 2: store_agx(R16_UINT, u2u16(u2u8(x))) cannot peel the 0xff mask
+    *         because a W16 store writes all 16 bits. */
+   unsigned alu_cnt[3] = {0, 0, 0};
+   for (int mode = 0; mode < 3; ++mode) {
+      nir_builder b = make_compute_shader("w8_store_peel");
+      b.shader->info.internal = false;
+      nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *val32 = nir_load_preamble(&b, 1, 32, .base = 6);
+      if (mode == 1)
+         val32 = nir_iand_imm(&b, val32, 0x7f);
+      nir_def *val8 = nir_u2u8(&b, val32);
+      if (mode == 2)
+         nir_store_agx(&b, nir_u2u16(&b, val8), out_base, idx,
+                       .format = PIPE_FORMAT_R16_UINT);
+      else
+         nir_store_agx(&b, val8, out_base, idx, .format = PIPE_FORMAT_R8_UINT);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G17P;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.no_preamble = true;
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      alu_cnt[mode] = part.info.stats.alu;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+   EXPECT_LT(alu_cnt[0], alu_cnt[1]);
+   EXPECT_LT(alu_cnt[0], alu_cnt[2]);
+}
+
+TEST(AGX3VisionOpts, Pack64StoreLoadForward)
+{
+   for (int match = 0; match < 2; ++match) {
+      nir_builder b = make_compute_shader("wave4_test");
+      nir_def *lo0 = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *hi0 = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *lo1 = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *hi1 = nir_load_preamble(&b, 1, 32, .base = match ? 2 : 4);
+      nir_def *base0 = nir_pack_64_2x32_split(&b, lo0, hi0);
+      nir_def *base1 = nir_pack_64_2x32_split(&b, lo1, hi1);
+      nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *val = nir_u2u8(&b, nir_load_preamble(&b, 1, 32, .base = 10));
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 12);
+
+      nir_store_agx(&b, val, base0, idx, .format = PIPE_FORMAT_R8_UINT);
+      nir_def *reloaded = nir_load_agx(&b, 1, 8, base1, idx,
+                                       .format = PIPE_FORMAT_R8_UINT);
+      nir_store_agx(&b, reloaded, out, idx, .format = PIPE_FORMAT_R8_UINT);
+
+      bool changed = agx_nir_opt_forward_merge_loads(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "pack64 store load forward");
+
+      if (match) {
+         EXPECT_TRUE(changed);
+         EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_load_agx), 0u);
+      } else {
+         EXPECT_FALSE(changed);
+         EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_load_agx), 1u);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3VisionOpts, PackNarrowMuxTreeAndFoldIsub)
+{
+   for (int mode = 0; mode < 3; ++mode) {
+      /* mode 0: contiguous layout (all 16 leaves loaded in preheader)
+       * mode 1: strided layout (leaves 0,4,8,12 loaded in dominating block)
+       * mode 2: unbounded index (no mask) -> must reject safely
+       */
+      nir_builder b = make_compute_shader("pack_mux_tree");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *center = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *cond = nir_ine_imm(&b, center, 0);
+
+      nir_def *leaves[16] = {};
+      if (mode == 1) {
+         for (unsigned i = 0; i < 16; i += 4) {
+            leaves[i] = nir_load_agx(&b, 1, 8, base, nir_imm_int(&b, i),
+                                     .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                     .format = PIPE_FORMAT_R8_UINT);
+         }
+      }
+
+      nir_if *guard_if = nir_push_if(&b, cond);
+      for (unsigned i = 0; i < 16; ++i) {
+         if (!leaves[i]) {
+            leaves[i] = nir_load_agx(&b, 1, 8, base, nir_imm_int(&b, i),
+                                     .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                     .format = PIPE_FORMAT_R8_UINT);
+         }
+      }
+
+      nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *iv_var = nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, iv_var, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *iv = nir_load_var(&b, iv_var);
+      nir_if *brk = nir_push_if(&b, nir_ige_imm(&b, iv, 24));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, brk);
+
+      nir_def *idx = (mode == 2) ? iv : nir_iand_imm(&b, iv, 15);
+      /* Build 15-bcsel balanced tree over leaves[0..15] */
+      auto build_tree = [&](auto &&self, unsigned lo, unsigned hi) -> nir_def * {
+         if (hi - lo == 1)
+            return leaves[lo];
+         unsigned mid = (lo + hi) / 2;
+         nir_def *l = self(self, lo, mid);
+         nir_def *r = self(self, mid, hi);
+         return nir_bcsel(&b, nir_ilt_imm(&b, idx, (int32_t)mid), l, r);
+      };
+      nir_def *picked = build_tree(build_tree, 0, 16);
+      nir_def *diff = nir_iadd(&b, center, nir_ineg(&b, nir_u2u32(&b, picked)));
+      nir_store_var(&b, acc_var, nir_iadd(&b, nir_load_var(&b, acc_var), diff), 1);
+      nir_store_var(&b, iv_var, nir_iadd_imm(&b, iv, 1), 1);
+      nir_pop_loop(&b, loop);
+
+      nir_store_agx(&b, nir_load_var(&b, acc_var), out_base, nir_imm_int(&b, 0),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, guard_if);
+
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "before pack_mux");
+
+      bool progress = agx_nir_opt_pack_narrow_mux_tree(b.shader);
+      nir_validate_shader(b.shader, "after pack_mux");
+      nir_opt_dce(b.shader);
+
+      unsigned ubfe_cnt = 0, isub_cnt = 0, bcsel8_cnt = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_ubitfield_extract)
+               ubfe_cnt++;
+            else if (alu->op == nir_op_isub)
+               isub_cnt++;
+            else if (alu->op == nir_op_bcsel && alu->def.bit_size == 8)
+               bcsel8_cnt++;
+         }
+      }
+
+      EXPECT_TRUE(progress);
+      EXPECT_EQ(isub_cnt, 1u);
+      if (mode == 2) {
+         EXPECT_EQ(ubfe_cnt, 0u);
+         EXPECT_EQ(bcsel8_cnt, 15u);
+      } else {
+         EXPECT_EQ(ubfe_cnt, 1u);
+         EXPECT_EQ(bcsel8_cnt, 0u);
+      }
+
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3VisionOpts, PackNarrowMuxTreePreheaderPhis)
+{
+   /* Verify that when an if/else immediately preceding the loop produces
+    * multiple 8-bit nir_phi_instr nodes in the loop preheader feeding a narrow
+    * mux tree, packing inserts u2u32/imadshl_agx after all trailing phis so
+    * phis remain contiguous at the top of the preheader. */
+   nir_builder b = make_compute_shader("pack_mux_preheader_phis");
+   nir_def *base0 = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *base1 = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *sel = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *cond = nir_ine_imm(&b, sel, 0);
+
+   nir_variable *leaf_vars[16];
+   for (unsigned i = 0; i < 16; ++i)
+      leaf_vars[i] = nir_local_variable_create(b.impl, glsl_uint8_t_type(), "leaf");
+
+   nir_if *nif = nir_push_if(&b, cond);
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_def *v = nir_load_agx(&b, 1, 8, base0, nir_imm_int(&b, i),
+                                .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                .format = PIPE_FORMAT_R8_UINT);
+      nir_store_var(&b, leaf_vars[i], v, 1);
+   }
+   nir_push_else(&b, nif);
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_def *v = nir_load_agx(&b, 1, 8, base1, nir_imm_int(&b, i),
+                                .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                                .format = PIPE_FORMAT_R8_UINT);
+      nir_store_var(&b, leaf_vars[i], v, 1);
+   }
+   nir_pop_if(&b, nif);
+
+   /* Preheader block immediately after if/else now holds 16 8-bit phis. */
+   nir_def *leaves[16];
+   for (unsigned i = 0; i < 16; ++i)
+      leaves[i] = nir_load_var(&b, leaf_vars[i]);
+
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_variable *iv_var = nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, iv_var, nir_imm_int(&b, 0), 1);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *iv = nir_load_var(&b, iv_var);
+   nir_if *brk = nir_push_if(&b, nir_ige_imm(&b, iv, 24));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, brk);
+
+   nir_def *idx = nir_iand_imm(&b, iv, 15);
+   auto build_tree = [&](auto &&self, unsigned lo, unsigned hi) -> nir_def * {
+      if (hi - lo == 1)
+         return leaves[lo];
+      unsigned mid = (lo + hi) / 2;
+      nir_def *l = self(self, lo, mid);
+      nir_def *r = self(self, mid, hi);
+      return nir_bcsel(&b, nir_ilt_imm(&b, idx, (int32_t)mid), l, r);
+   };
+   nir_def *picked = build_tree(build_tree, 0, 16);
+   nir_store_var(&b, acc_var,
+                 nir_iadd(&b, nir_load_var(&b, acc_var), nir_u2u32(&b, picked)), 1);
+   nir_store_var(&b, iv_var, nir_iadd_imm(&b, iv, 1), 1);
+   nir_pop_loop(&b, loop);
+
+   nir_store_agx(&b, nir_load_var(&b, acc_var), out_base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "before pack_mux preheader phis");
+
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   unsigned pre_phis_before = 0;
+   nir_foreach_instr(instr, pre) {
+      if (instr->type == nir_instr_type_phi)
+         pre_phis_before++;
+   }
+   ASSERT_GE(pre_phis_before, 2u);
+
+   bool progress = agx_nir_opt_pack_narrow_mux_tree(b.shader);
+   nir_validate_shader(b.shader, "after pack_mux preheader phis");
+   EXPECT_TRUE(progress);
+
+   bool seen_non_phi = false;
+   unsigned pre_phis_after = 0;
+   nir_foreach_instr(instr, pre) {
+      if (instr->type == nir_instr_type_phi) {
+         EXPECT_FALSE(seen_non_phi);
+         pre_phis_after++;
+      } else {
+         seen_non_phi = true;
+      }
+   }
+   EXPECT_EQ(pre_phis_after, pre_phis_before);
+
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3VisionOpts, PackNarrowMuxTreePreNegateAndMaskPeel)
+{
+   /* Verify the exact 8-bit complement identity across all byte pairs. */
+   for (int c = 0; c < 256; ++c) {
+      for (int bval = 0; bval < 256; ++bval) {
+         int inv_b = (~bval) & 0xff;
+         int inv_c = 255 - c;
+         ASSERT_EQ(inv_b - inv_c, c - bval);
+      }
+   }
+
+   for (int neg_is_true = 0; neg_is_true < 2; ++neg_is_true) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "pack_mux_prenegate");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *inv_cond = nir_ilt_imm(&b, gid, 4);
+
+      nir_def *c8 = nir_load_agx(&b, 1, 8, base, nir_imm_int(&b, 99),
+                                 .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE),
+                                 .base = 0, .format = PIPE_FORMAT_R8_UINT,
+                                 .sign_extend = false);
+      nir_def *c32 = nir_u2u32(&b, c8);
+
+      nir_def *v[8];
+      for (unsigned i = 0; i < 8; i += 2) {
+         v[i] = nir_load_agx(&b, 1, 8, base, nir_iadd_imm(&b, gid, i),
+                             .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE),
+                             .base = 0, .format = PIPE_FORMAT_R8_UINT,
+                             .sign_extend = false);
+      }
+
+      nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_int_type(), "acc");
+      nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_if(&b, nir_ilt_imm(&b, gid, 1000));
+      for (unsigned i = 1; i < 8; i += 2) {
+         v[i] = nir_load_agx(&b, 1, 8, base, nir_iadd_imm(&b, gid, i),
+                             .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE),
+                             .base = 0, .format = PIPE_FORMAT_R8_UINT,
+                             .sign_extend = false);
+      }
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, i_var);
+         nir_push_if(&b, nir_ige_imm(&b, i, 24));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *idx = nir_iand_imm(&b, i, 7);
+         nir_def *s01 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 1), v[0], v[1]);
+         nir_def *s23 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 3), v[2], v[3]);
+         nir_def *s45 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 5), v[4], v[5]);
+         nir_def *s67 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 7), v[6], v[7]);
+         nir_def *s03 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 2), s01, s23);
+         nir_def *s47 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 6), s45, s67);
+         nir_def *mux = nir_bcsel(&b, nir_ilt_imm(&b, idx, 4), s03, s47);
+
+         nir_def *b32 = nir_u2u32(&b, mux);
+         nir_def *diff = nir_iadd(&b, c32, nir_ineg(&b, b32));
+         nir_def *ndiff = nir_ineg(&b, diff);
+         nir_def *signed_diff = neg_is_true ? nir_bcsel(&b, inv_cond, ndiff, diff)
+                                            : nir_bcsel(&b, inv_cond, diff, ndiff);
+
+         nir_store_var(&b, acc_var, nir_iadd(&b, nir_load_var(&b, acc_var), signed_diff), 1);
+         nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      nir_store_agx(&b, nir_load_var(&b, acc_var), out, gid,
+                    .access = ACCESS_NON_READABLE, .base = 0,
+                    .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      NIR_PASS(_, b.shader, agx_nir_opt_pack_narrow_mux_tree);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "after pack mux prenegate");
+
+      unsigned loop_ineg = 0, loop_iand7 = 0, loop_isub = 0, loop_ubfe = 0;
+      nir_foreach_block(blk, b.impl) {
+         bool in_loop = false;
+         for (nir_cf_node *n = blk->cf_node.parent; n; n = n->parent)
+            if (n->type == nir_cf_node_loop)
+               in_loop = true;
+         if (!in_loop)
+            continue;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_ineg)
+               loop_ineg++;
+            else if (alu->op == nir_op_isub)
+               loop_isub++;
+            else if (alu->op == nir_op_ubitfield_extract)
+               loop_ubfe++;
+            else if (alu->op == nir_op_iand) {
+               for (unsigned s = 0; s < 2; ++s) {
+                  nir_scalar sc = nir_scalar_resolved(alu->src[s].src.ssa, 0);
+                  if (nir_scalar_is_const(sc) && nir_scalar_as_uint(sc) == 7)
+                     loop_iand7++;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(loop_ubfe, 1u);
+      EXPECT_EQ(loop_isub, 1u);
+      EXPECT_EQ(loop_ineg, 0u);
+      EXPECT_EQ(loop_iand7, 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3VisionOpts, PackNarrowMuxTreeVectorSourceSafety)
+{
+   /* 1. fold_iadd_ineg_to_isub: scalar iadd reading .x of a vec2 `other` must
+    * be skipped rather than passing a vec2 to nir_isub/nir_def_replace. */
+   {
+      nir_builder b = make_compute_shader("iadd-ineg-vec2-other");
+      nir_def *vec_other = nir_load_preamble(&b, 2, 32, .base = 0);
+      nir_def *scalar_b = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *out = make_desc_base(&b, 8);
+      nir_def *neg_b = nir_ineg(&b, scalar_b);
+      nir_def *add = nir_iadd(&b, nir_imm_int(&b, 0), neg_b);
+      nir_alu_instr *add_alu = nir_def_as_alu(add);
+      nir_src_rewrite(&add_alu->src[0].src, vec_other);
+      add_alu->src[0].swizzle[0] = 0;
+      nir_store_global(&b, add, out);
+
+      nir_validate_shader(b.shader, "before iadd-ineg vec2 other");
+      EXPECT_FALSE(agx_nir_opt_pack_narrow_mux_tree(b.shader));
+      nir_validate_shader(b.shader, "after iadd-ineg vec2 other");
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_iadd), 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_ineg), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Pre-complement fold in pack_mux_trees_in_cf_list: multi-component `c`
+    * (mode 0) and multi-component `inv_cond` (mode 1) must be safely skipped
+    * without triggering component-count assertions. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = make_compute_shader(mode == 0 ? "pack-mux-vec-c"
+                                                    : "pack-mux-vec-cond");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *inv_cond = nir_ilt_imm(&b, gid, 4);
+      nir_def *vec_cond = nir_vec2(&b, inv_cond, nir_imm_false(&b));
+
+      nir_def *c8_vec = nir_load_agx(
+         &b, 2, 8, base, nir_imm_int(&b, 99),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE),
+         .base = 0, .format = PIPE_FORMAT_R8G8_UINT, .sign_extend = false);
+      nir_def *c32_vec = nir_u2u32(&b, c8_vec);
+      nir_def *c32_scalar = nir_u2u32(&b, nir_channel(&b, c8_vec, 0));
+
+      nir_def *v[8];
+      for (unsigned i = 0; i < 8; ++i) {
+         v[i] = nir_load_agx(
+            &b, 1, 8, base, nir_iadd_imm(&b, gid, i),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE),
+            .base = 0, .format = PIPE_FORMAT_R8_UINT, .sign_extend = false);
+      }
+
+      nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_int_type(), "acc");
+      nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, i_var);
+         nir_break_if(&b, nir_ige_imm(&b, i, 24));
+
+         nir_def *idx = nir_iand_imm(&b, i, 7);
+         nir_def *s01 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 1), v[0], v[1]);
+         nir_def *s23 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 3), v[2], v[3]);
+         nir_def *s45 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 5), v[4], v[5]);
+         nir_def *s67 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 7), v[6], v[7]);
+         nir_def *s03 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 2), s01, s23);
+         nir_def *s47 = nir_bcsel(&b, nir_ilt_imm(&b, idx, 6), s45, s67);
+         nir_def *mux = nir_bcsel(&b, nir_ilt_imm(&b, idx, 4), s03, s47);
+
+         nir_def *b32 = nir_u2u32(&b, mux);
+         nir_def *diff = nir_isub(&b, c32_scalar, b32);
+         if (mode == 0) {
+            nir_alu_instr *sub_alu = nir_def_as_alu(diff);
+            nir_src_rewrite(&sub_alu->src[0].src, c32_vec);
+            sub_alu->src[0].swizzle[0] = 0;
+         }
+         nir_def *ndiff = nir_ineg(&b, diff);
+         nir_def *signed_diff = nir_bcsel(&b, inv_cond, ndiff, diff);
+         if (mode == 1) {
+            nir_alu_instr *sel_alu = nir_def_as_alu(signed_diff);
+            nir_src_rewrite(&sel_alu->src[0].src, vec_cond);
+            sel_alu->src[0].swizzle[0] = 0;
+         }
+
+         nir_store_var(&b, acc_var, nir_iadd(&b, nir_load_var(&b, acc_var), signed_diff), 1);
+         nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_store_agx(&b, nir_load_var(&b, acc_var), out, gid,
+                    .access = ACCESS_NON_READABLE, .base = 0,
+                    .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "before pack mux vec source");
+      EXPECT_TRUE(agx_nir_opt_pack_narrow_mux_tree(b.shader));
+      nir_validate_shader(b.shader, "after pack mux vec source");
+      /* Mux tree packed, but pre-complement was safely skipped so ineg stays. */
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_ubitfield_extract), 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_ineg), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3VisionOpts, HoistRuntimeUnrollGuardBound)
+{
+   auto count_entry_bcsels = [](nir_shader *shader) {
+      unsigned n = 0;
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+      nir_block *entry = nir_start_block(impl);
+      nir_foreach_instr(instr, entry) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_bcsel)
+            n++;
+      }
+      return n;
+   };
+
+   /* Positive control: inner counted loop nested inside two outer loops with
+    * an outer-invariant bound hoists guard_bound() into entry before both
+    * outer loops. */
+   {
+      nir_builder b = make_compute_shader("hoist-guard-bound-2d");
+      nir_def *in = make_desc_base(&b, 4);
+      nir_def *wbuf = make_desc_base(&b, 8);
+      nir_def *out = make_desc_base(&b, 12);
+      nir_def *h = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *w = nir_load_preamble(&b, 1, 32, .base = 20);
+      nir_def *klen = nir_load_preamble(&b, 1, 32, .base = 24);
+
+      nir_variable *y_var = nir_local_variable_create(b.impl, glsl_int_type(), "y");
+      nir_variable *x_var = nir_local_variable_create(b.impl, glsl_int_type(), "x");
+      nir_variable *k_var = nir_local_variable_create(b.impl, glsl_int_type(), "k");
+      nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_store_var(&b, y_var, nir_imm_int(&b, 0), 1);
+
+      nir_loop *y_loop = nir_push_loop(&b);
+      {
+         nir_def *y = nir_load_var(&b, y_var);
+         nir_break_if(&b, nir_ige(&b, y, h));
+         nir_store_var(&b, x_var, nir_imm_int(&b, 0), 1);
+         nir_loop *x_loop = nir_push_loop(&b);
+         {
+            nir_def *x = nir_load_var(&b, x_var);
+            nir_break_if(&b, nir_ige(&b, x, w));
+            nir_store_var(&b, k_var, nir_imm_int(&b, 0), 1);
+            nir_store_var(&b, acc_var, nir_imm_float(&b, 0.0f), 1);
+            nir_loop *k_loop = nir_push_loop(&b);
+            {
+               nir_def *k = nir_load_var(&b, k_var);
+               nir_break_if(&b, nir_ige(&b, k, klen));
+               nir_def *idx = nir_iadd(&b, nir_iadd(&b, y, x), k);
+               nir_def *p = nir_load_agx(
+                  &b, 1, 32, in, idx,
+                  .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                  .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+               nir_def *wt = nir_load_agx(
+                  &b, 1, 32, wbuf, k,
+                  .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                  .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+               nir_store_var(&b, acc_var,
+                             nir_ffma(&b, nir_u2f32(&b, p), wt, nir_load_var(&b, acc_var)), 1);
+               nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 1);
+            }
+            nir_pop_loop(&b, k_loop);
+            nir_store_agx(&b, nir_load_var(&b, acc_var), out, nir_iadd(&b, y, x),
+                          .access = ACCESS_NON_READABLE, .base = 0,
+                          .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+            nir_store_var(&b, x_var, nir_iadd_imm(&b, x, 1), 1);
+         }
+         nir_pop_loop(&b, x_loop);
+         nir_store_var(&b, y_var, nir_iadd_imm(&b, y, 1), 1);
+      }
+      nir_pop_loop(&b, y_loop);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      unsigned widest = 0;
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 8, 320, &widest));
+      nir_validate_shader(b.shader, "hoist guard bound 2d");
+      EXPECT_EQ(widest, 8u);
+      EXPECT_GE(count_entry_bcsels(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative control: inner bound depends on the outer loop IV, so
+    * guard_bound() stays inside the outer loop and does not hoist to entry. */
+   {
+      nir_builder b = make_compute_shader("hoist-guard-bound-variant");
+      nir_def *in = make_desc_base(&b, 4);
+      nir_def *out = make_desc_base(&b, 8);
+      nir_def *h = nir_load_preamble(&b, 1, 32, .base = 16);
+
+      nir_variable *y_var = nir_local_variable_create(b.impl, glsl_int_type(), "y");
+      nir_variable *k_var = nir_local_variable_create(b.impl, glsl_int_type(), "k");
+      nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_int_type(), "acc");
+      nir_store_var(&b, y_var, nir_imm_int(&b, 0), 1);
+
+      nir_loop *y_loop = nir_push_loop(&b);
+      {
+         nir_def *y = nir_load_var(&b, y_var);
+         nir_break_if(&b, nir_ige(&b, y, h));
+         nir_def *bound = nir_iadd_imm(&b, y, 16);
+         nir_store_var(&b, k_var, nir_imm_int(&b, 0), 1);
+         nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+         nir_loop *k_loop = nir_push_loop(&b);
+         {
+            nir_def *k = nir_load_var(&b, k_var);
+            nir_break_if(&b, nir_ige(&b, k, bound));
+            nir_def *v = nir_load_agx(
+               &b, 1, 32, in, k,
+               .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+               .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+            nir_store_var(&b, acc_var, nir_iadd(&b, nir_load_var(&b, acc_var), v), 1);
+            nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 1);
+         }
+         nir_pop_loop(&b, k_loop);
+         nir_store_agx(&b, nir_load_var(&b, acc_var), out, y,
+                       .access = ACCESS_NON_READABLE, .base = 0,
+                       .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+         nir_store_var(&b, y_var, nir_iadd_imm(&b, y, 1), 1);
+      }
+      nir_pop_loop(&b, y_loop);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+
+      EXPECT_TRUE(agx_nir_unroll_runtime_loops(b.shader, 8, 320, NULL));
+      nir_validate_shader(b.shader, "hoist guard bound variant");
+      EXPECT_EQ(count_entry_bcsels(b.shader), 0u);
+      ralloc_free(b.shader);
+   }
 }

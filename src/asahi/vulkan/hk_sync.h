@@ -486,6 +486,12 @@ struct hk_sync_stream {
    /* Pre-rasterization helpers in a depth-only render do not access
     * spilled color attachments on behalf of the fragment stages. */
    bool depth_only_pre_gfx;
+   /* Pure robust-index repair pre-graphics stream: reads only draw-indirect
+    * and index buffers and writes only driver-owned VDM / scratch / heap
+    * memory, never attachments or images. Fragment-only (HK_SYNC_GFX_FRAG)
+    * and image-only (HK_SYNC_GFX_IMG) dependencies stay on the render itself
+    * unless non-robust-index pre-graphics work later enters this stream. */
+   bool robust_index_pre_gfx;
    /* Pre-graphics CDM stream created while no active pre-rasterization stage
     * reads images or writes external memory and the tilebuffer does not spill:
     * HK_SYNC_GFX_IMG is omitted from its carried requirements unless upgraded
@@ -541,6 +547,8 @@ hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
    uint16_t carry = hk_sync_full_kinds(kind);
    if (stream->depth_only_pre_gfx)
       carry &= ~HK_SYNC_GFX_FRAG;
+   if (stream->robust_index_pre_gfx)
+      carry &= ~(HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
    if (stream->pre_gfx_no_img_sync)
       carry &= ~HK_SYNC_GFX_IMG;
    return carry;
@@ -1190,10 +1198,14 @@ void hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_heap_used(struct hk_cmd_buffer *cmd);
 void hk_sync_heap_slot_used(struct hk_cmd_buffer *cmd, uint8_t slot);
 void hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
+                                          struct hk_cs *cs);
 bool hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
                                          const struct hk_cs *cs);
 bool hk_robust_idx_unshatter_enabled(void);
 void hk_robust_idx_unshatter_reset_cache(void);
+bool hk_robust_idx_batch_enabled(void);
+void hk_robust_idx_batch_reset_cache(void);
 
 /* Tile hazards: a written attachment of the pass instance being begun, then
  * the end of the list, before the instance creates its first stream. */
@@ -1446,3 +1458,11 @@ unsigned hk_sync_absorb_bare_stamp_carriers(
    uint32_t *sq_cdm_count, struct hk_sync_resolved *resolved,
    unsigned stream_count, bool *absorbed_mask,
    struct agx_timestamp_req *absorbed_ts);
+
+/* Test helper: verify recent_conflict() bloom/indexed fast path matches the
+ * unindexed linear reference scan on `q` for footprint `fp` at `completed`. */
+bool hk_sync_test_recent_conflict_parity(const struct hk_sync_queue *q,
+                                         const struct hk_sync_footprint *fp,
+                                         uint64_t completed,
+                                         uint8_t *engines_out,
+                                         uint8_t *frag_only_out);

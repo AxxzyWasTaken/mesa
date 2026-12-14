@@ -24,7 +24,7 @@
  * exact/invariant/precise and NaN/Inf/signed-zero-preserving arithmetic.
  */
 
-#define MAX_BASIS 4
+#define MAX_BASIS 8
 #define MAX_UEXPR 8192
 
 enum uexpr_kind {
@@ -48,7 +48,6 @@ struct uexpr {
 
 struct aff_entry {
    bool valid;
-   bool matched_op;
    uint8_t nbasis;
    nir_scalar basis[MAX_BASIS];
    int32_t coeff[MAX_BASIS];
@@ -105,12 +104,6 @@ is_preamble_movable(nir_def *def, struct hash_table *cache, unsigned depth)
       case nir_intrinsic_image_size:
       case nir_intrinsic_image_deref_size:
       case nir_intrinsic_bindless_image_size: {
-         if ((intr->intrinsic == nir_intrinsic_load_ubo ||
-              intr->intrinsic == nir_intrinsic_load_global_constant ||
-              intr->intrinsic == nir_intrinsic_load_constant_agx) &&
-             instr->block->cf_node.parent->type != nir_cf_node_function &&
-             !(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
-            break;
          const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
          ok = true;
          for (unsigned i = 0; i < info->num_srcs; ++i) {
@@ -340,7 +333,6 @@ aff_from_scalar(struct umm_ctx *ctx, const struct aff_entry *table,
          return false;
       *out = (struct aff_entry){
          .valid = true,
-         .matched_op = false,
          .nbasis = 0,
          .bias = u,
       };
@@ -349,7 +341,6 @@ aff_from_scalar(struct umm_ctx *ctx, const struct aff_entry *table,
 
    *out = (struct aff_entry){
       .valid = true,
-      .matched_op = false,
       .nbasis = 1,
       .basis = {s},
       .coeff = {UEXPR_ONE},
@@ -367,7 +358,6 @@ aff_scale(struct umm_ctx *ctx, const struct aff_entry *in, int32_t u,
    if (u == UEXPR_ZERO) {
       *out = (struct aff_entry){
          .valid = true,
-         .matched_op = true,
          .nbasis = 0,
          .bias = UEXPR_ZERO,
       };
@@ -376,7 +366,6 @@ aff_scale(struct umm_ctx *ctx, const struct aff_entry *in, int32_t u,
 
    *out = (struct aff_entry){
       .valid = true,
-      .matched_op = true,
       .nbasis = 0,
       .bias = uexpr_mul(ctx, in->bias, u),
    };
@@ -402,7 +391,6 @@ aff_add(struct umm_ctx *ctx, const struct aff_entry *a,
 {
    *out = (struct aff_entry){
       .valid = true,
-      .matched_op = true,
       .nbasis = 0,
       .bias = uexpr_add(ctx, a->bias, b->bias),
    };
@@ -464,8 +452,40 @@ aff_eval_ops(const struct aff_entry *e)
    return e->nbasis;
 }
 
+/* True when a multi-basis affine node is consumed more than once AND every
+ * one of its underlying basis scalars is used strictly once in the shader
+ * (so no other expression can ever share or cancel any basis term). Keeping
+ * such a node as an opaque single basis variable avoids replicating its terms
+ * across every consumer row and preserves compact 3D/4D matrix chains
+ * (e.g. M2 * (M1 * (local_pos + 16 * chunk_offset))). */
 static bool
-opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache)
+aff_is_private_multiuse_leaf(const nir_alu_instr *alu,
+                             const struct aff_entry *e)
+{
+   if (e->nbasis < 2)
+      return false;
+
+   unsigned uses = 0;
+   nir_foreach_use_including_if(u, &alu->def) {
+      if (++uses >= 2)
+         break;
+   }
+   if (uses < 2)
+      return false;
+
+   for (unsigned i = 0; i < e->nbasis; ++i) {
+      nir_def *bdef = e->basis[i].def;
+      if (bdef->num_components != 1)
+         return false;
+      if (!list_is_singular(&bdef->uses))
+         return false;
+   }
+   return true;
+}
+
+static bool
+opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
+          bool preserve_scalar_dma)
 {
    struct uexpr *pool = calloc(MAX_UEXPR, sizeof(*pool));
    if (!pool)
@@ -513,9 +533,8 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache)
       if (alu->op == nir_op_fneg) {
          struct aff_entry a;
          if (aff_from_scalar(&ctx, table, ssa_alloc,
-                             nir_get_scalar(&alu->def, 0).def
-                                ? nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0)
-                                : (nir_scalar){0}, &a) &&
+                             nir_scalar_chase_alu_src(
+                                nir_get_scalar(&alu->def, 0), 0), &a) &&
              a.nbasis > 0) {
             ok = aff_scale(&ctx, &a, UEXPR_NEG_ONE, &res);
          }
@@ -562,8 +581,7 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache)
                if (p_u >= 0) {
                   prod = (struct aff_entry){
                      .valid = true,
-                     .matched_op = true,
-                     .nbasis = 0,
+                                 .nbasis = 0,
                      .bias = p_u,
                   };
                   ok = aff_add(&ctx, &prod, &c, &res);
@@ -572,7 +590,7 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache)
          }
       }
 
-      if (ok && res.nbasis > 0) {
+      if (ok && res.nbasis > 0 && !aff_is_private_multiuse_leaf(alu, &res)) {
          /* Guard against pathological coefficient blowup. */
          uint32_t max_cost = ctx.pool[res.bias].cost;
          for (unsigned i = 0; i < res.nbasis; ++i)
@@ -668,26 +686,51 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache)
       /* Require a multi-component divergent basis (nbasis >= 2) so scalar
        * single-input chains keep pure forwarding preambles (e.g. G17P uniform
        * DMA promotion) while 2D/3D/4D affine matrix chains collapse. */
-      if (nr_sinks == 0 || nr_sinks > 16 || max_nbasis < 2 ||
+      if (nr_sinks == 0 || nr_sinks > 16 ||
+          (preserve_scalar_dma && max_nbasis < 2) ||
           old_ops < new_ops + 4)
          continue;
 
       /* Count exact unique uniform DAG ops emitted into the preamble (shared
-       * intermediate matrix products are only emitted once). */
+       * intermediate matrix products are only emitted once) and the distinct
+       * synthesized uniform outputs handed from the preamble to the main
+       * shader. Skip components that synthesize more than 2x as many brand-new
+       * preamble uniform scalars as divergent ALU ops they eliminate: when the
+       * uniform file is tight or saturated, unhoisted or high-uniform
+       * coefficients spill back into main-shader ALU/copies and bloat code. */
       bool *seen = calloc(ctx.nr_uexpr, sizeof(*seen));
-      if (!seen)
+      bool *seen_out = calloc(ctx.nr_uexpr, sizeof(*seen_out));
+      if (!seen || !seen_out) {
+         free(seen_out);
+         free(seen);
          continue;
+      }
       unsigned dag_uexpr_ops = 0;
+      unsigned new_uexpr_outputs = 0;
       for (unsigned j = 0; j < nr_nodes; ++j) {
          if (uf_find(uf, j) != root || !is_sink[j])
             continue;
          const struct aff_entry *e = &table[arr[j]->def.index];
          dag_uexpr_ops += uexpr_count_dag_ops(&ctx, e->bias, seen);
-         for (unsigned b = 0; b < e->nbasis; ++b)
-            dag_uexpr_ops += uexpr_count_dag_ops(&ctx, e->coeff[b], seen);
+         if (e->bias >= 3 && ctx.pool[e->bias].kind != UEXPR_DEF &&
+             !seen_out[e->bias]) {
+            seen_out[e->bias] = true;
+            new_uexpr_outputs++;
+         }
+         for (unsigned b = 0; b < e->nbasis; ++b) {
+            int32_t cid = e->coeff[b];
+            dag_uexpr_ops += uexpr_count_dag_ops(&ctx, cid, seen);
+            if (cid >= 3 && ctx.pool[cid].kind != UEXPR_DEF && !seen_out[cid]) {
+               seen_out[cid] = true;
+               new_uexpr_outputs++;
+            }
+         }
       }
+      free(seen_out);
       free(seen);
-      if (dag_uexpr_ops > 512)
+      if (dag_uexpr_ops > 512 ||
+          (new_uexpr_outputs > 24u &&
+           new_uexpr_outputs > 2u * (old_ops - new_ops)))
          continue;
 
       for (unsigned j = 0; j < nr_nodes; ++j) {
@@ -751,7 +794,7 @@ cleanup:
 }
 
 bool
-agx_nir_opt_uniform_matmul(nir_shader *shader)
+agx_nir_opt_uniform_matmul(nir_shader *shader, bool preserve_scalar_dma)
 {
    struct hash_table *pm_cache = _mesa_pointer_hash_table_create(NULL);
    bool progress = false;
@@ -767,7 +810,7 @@ agx_nir_opt_uniform_matmul(nir_shader *shader)
       bool impl_progress = false;
 
       nir_foreach_block(block, impl) {
-         impl_progress |= opt_block(block, ssa_alloc, pm_cache);
+         impl_progress |= opt_block(block, ssa_alloc, pm_cache, preserve_scalar_dma);
       }
 
       if (impl_progress) {
