@@ -911,6 +911,11 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
                                         nir_imm_bool(b, is_float));
    }
    rgb32 = nir_trim_vector(b, rgb32, nir_tex_instr_result_size(tex));
+   if (tex->def.bit_size != 32) {
+      rgb32 = nir_convert_to_bit_size(
+         b, rgb32, nir_alu_type_get_base_type(tex->dest_type),
+         tex->def.bit_size);
+   }
 
    /* Raw loads do not return residency information, but residency queries are
     * supported on buffer textures. Fortunately, we do not need to support
@@ -1287,9 +1292,10 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
    nir_def *desc = buffer_texture_descriptor_ptr(&b, first, options);
    nir_def *raw_mode = load_buffer_metadata(
       &b, desc, AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET, 32);
-   nir_def *is_raw =
-      nir_ine_imm(&b, raw_mode, AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
    const bool allow_rgba32 = first->def.bit_size == 32;
+   nir_def *is_raw = allow_rgba32
+      ? nir_ine_imm(&b, raw_mode, AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
+      : nir_ieq_imm(&b, raw_mode, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32);
 
    if (dep_alu_count == 0) {
       nir_def *values[2][MAX_TEX];

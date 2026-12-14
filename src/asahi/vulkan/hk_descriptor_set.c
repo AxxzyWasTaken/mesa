@@ -1251,6 +1251,22 @@ write_dynamic_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
    }
 }
 
+static inline void
+write_buffer_view_metadata(uint8_t *dst, const struct hk_buffer_view *view,
+                           bool storage)
+{
+   static_assert(sizeof(view->buffer_metadata) == 24,
+                 "texel-buffer software descriptor ABI");
+   struct hk_g17p_buffer_texture_metadata meta = view->buffer_metadata;
+   /* Storage texel buffers can be written via imageStore / atomics, so they
+    * must not take the constant-cache RAW_RGBA32 load path (mirroring
+    * hk_texel_buffer_descriptor()).
+    */
+   if (storage && meta.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
+      meta.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+   memcpy(dst, &meta, sizeof(meta));
+}
+
 static size_t
 write_buffer_view_desc_one(
    unsigned generation,
@@ -1288,10 +1304,8 @@ write_buffer_view_desc_one(
                    sizeof(heap_index));
             memcpy(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, &heap_index,
                    sizeof(heap_index));
-            static_assert(sizeof(view->buffer_metadata) == 24,
-                          "texel-buffer software descriptor ABI");
-            memcpy(packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-                   &view->buffer_metadata, sizeof(view->buffer_metadata));
+            write_buffer_view_metadata(
+               packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, view, storage);
          } else {
             memset(packed + AGX_G17P_STORAGE_HEAP_INDEX_OFFSET, 0, 32);
          }
@@ -1350,10 +1364,8 @@ write_buffer_view_desc_one(
    if (heap_index &&
        stride >= AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE) {
       VK_FROM_HANDLE(hk_buffer_view, view, bufferView);
-      static_assert(sizeof(view->buffer_metadata) == 24,
-                    "texel-buffer software descriptor ABI");
-      memcpy(packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             &view->buffer_metadata, sizeof(view->buffer_metadata));
+      write_buffer_view_metadata(
+         packed + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET, view, storage);
    }
    memcpy(dst, packed, write_size);
    return write_size;
