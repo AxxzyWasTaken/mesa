@@ -1672,6 +1672,168 @@ widen_agx3c_branch_flag_exports(nir_shader *nir)
    return true;
 }
 
+struct agx3b_const_reserve_entry {
+   uint32_t value;
+   uint16_t outside_uses;
+   bool in_loop;
+};
+
+struct agx3b_const_reserve_state {
+   struct agx3b_const_reserve_entry entries[64];
+   unsigned count;
+};
+
+static bool
+agx3b_alu_op_promotes_const32(nir_op op, bool *is_float_out)
+{
+   switch (op) {
+   case nir_op_fadd:
+   case nir_op_fmul:
+   case nir_op_ffma:
+   case nir_op_fmin:
+   case nir_op_fmax:
+   case nir_op_flt:
+   case nir_op_fge:
+   case nir_op_feq:
+   case nir_op_fneu:
+      *is_float_out = true;
+      return true;
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_bcsel:
+      *is_float_out = false;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+agx3b_const32_is_inlineable(uint32_t val, bool is_float)
+{
+   if (is_float)
+      return val == 0x00000000u || val == 0x80000000u ||
+             val == 0x3f800000u || val == 0xbf800000u;
+
+   return val <= 0xffu || val >= 0xffffff00u;
+}
+
+static void
+agx3b_record_const32(struct agx3b_const_reserve_state *st, uint32_t val,
+                     bool in_loop)
+{
+   for (unsigned i = 0; i < st->count; ++i) {
+      if (st->entries[i].value == val) {
+         st->entries[i].in_loop |= in_loop;
+         if (!in_loop && st->entries[i].outside_uses < 4)
+            st->entries[i].outside_uses++;
+         return;
+      }
+   }
+
+   if (st->count < ARRAY_SIZE(st->entries)) {
+      st->entries[st->count++] = (struct agx3b_const_reserve_entry){
+         .value = val,
+         .outside_uses = in_loop ? 0 : 1,
+         .in_loop = in_loop,
+      };
+   }
+}
+
+static void
+agx3b_scan_cf_list_hot_consts(struct exec_list *cf_list, unsigned loop_depth,
+                              struct agx3b_const_reserve_state *st)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            bool is_float = false;
+            if (!agx3b_alu_op_promotes_const32(alu->op, &is_float))
+               continue;
+
+            const unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
+            bool has_non_const = false;
+            for (unsigned s = 0; s < num_srcs; ++s) {
+               if (!nir_src_is_const(alu->src[s].src)) {
+                  has_non_const = true;
+                  break;
+               }
+            }
+            if (!has_non_const)
+               continue;
+
+            for (unsigned s = 0; s < num_srcs; ++s) {
+               if (alu->op == nir_op_bcsel && s == 0)
+                  continue;
+               if (nir_src_bit_size(alu->src[s].src) != 32 ||
+                   !nir_src_is_const(alu->src[s].src))
+                  continue;
+               const uint32_t val = nir_alu_src_as_uint(alu->src[s]);
+               if (agx3b_const32_is_inlineable(val, is_float))
+                  continue;
+               agx3b_record_const32(st, val, loop_depth > 0);
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         agx3b_scan_cf_list_hot_consts(&nif->then_list, loop_depth, st);
+         agx3b_scan_cf_list_hot_consts(&nif->else_list, loop_depth, st);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         agx3b_scan_cf_list_hot_consts(&loop->body, loop_depth + 1, st);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+/* Reserve up to 24 uniform halves in saturated AGX3B preambles when main has
+ * >= 4 distinct non-inlineable 32-bit constants used inside loops (or >= 4
+ * times outside loops) that agx_opt_promote_constants() can fold directly into
+ * uniform-capable ALU ops. */
+static unsigned
+agx3b_promoted_constant_reserve(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return 0;
+
+   struct agx3b_const_reserve_state st = {0};
+   agx3b_scan_cf_list_hot_consts(&impl->body, 0, &st);
+
+   unsigned hot_consts = 0;
+   for (unsigned i = 0; i < st.count; ++i) {
+      if (st.entries[i].in_loop || st.entries[i].outside_uses >= 4)
+         hot_consts++;
+   }
+
+   if (hot_consts < 4)
+      return 0;
+
+   return MIN2(24u, 2u * hot_consts);
+}
+
 bool
 agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                             bool agx3c, bool agx3d,
@@ -1705,18 +1867,31 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       nir_metadata_require(nir_shader_get_entrypoint(nir),
                            nir_metadata_block_index);
       options.avoid_instr_cb = agx3b_avoid_instr;
-      /* On AGX3B fragment shaders, agx_opt_promote_constants stops at
-       * AGX3_FRAGMENT_UNIFORM_END (252), so halves 480..512 cannot hold
-       * promoted constants at all. On other AGX3B stages, leaving 8 halves
-       * instead of 32 gives overflowing compute shaders 24 more uniform halves
-       * for memory loads while keeping promoted constants for non-overflowing
-       * shaders untouched. */
+      /* On AGX3B, fragment shaders default to 512 general uniform halves when
+       * no explicit cap is provided (and 504 on compute/vertex). When main
+       * has >= 4 distinct hot loop / repeated 32-bit constants that
+       * agx_opt_promote_constants() can fold directly into ALU operands,
+       * reserve up to 24 halves below the stage's constant-promotion ceiling
+       * (500 for fragment, reserving the 12-half spill/blend tail; 512 for
+       * compute/vertex) so saturated preambles do not starve hot constants. */
       options.preamble_storage_size[nir_preamble_class_general] =
          nir->info.stage == MESA_SHADER_FRAGMENT ? 512 : 504;
       if (max_general_uniforms)
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],
                  max_general_uniforms);
+      const unsigned const_reserve = agx3b_promoted_constant_reserve(nir);
+      if (const_reserve) {
+         const unsigned promote_limit =
+            nir->info.stage == MESA_SHADER_FRAGMENT
+               ? (AGX_NUM_UNIFORMS - 4 - 8)
+               : AGX_NUM_UNIFORMS;
+         if (promote_limit > const_reserve) {
+            options.preamble_storage_size[nir_preamble_class_general] =
+               MIN2(options.preamble_storage_size[nir_preamble_class_general],
+                    promote_limit - const_reserve);
+         }
+      }
       branches = surviving_branches(nir, &options, sizes, flatten);
       weight_ctx.branches = branches;
       weight_ctx.top_level_guard = find_top_level_compute_guard(nir);

@@ -16057,7 +16057,8 @@ pre_preamble:
          const bool can_use_preamble =
             !dma_info || dma_info->agx3_uniform_dma_count == 0;
          NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, preamble_size,
-                  can_use_preamble, &coarse_instrs);
+                  can_use_preamble, dma_key ? dma_key->max_preamble_uniforms : 0,
+                  &coarse_instrs);
          if (coarse) {
             if (coarse_main_instrs_out)
                *coarse_main_instrs_out = coarse_instrs;
@@ -16076,7 +16077,7 @@ pre_preamble:
       if (byte_indices || m5) {
          bool shared = false;
          NIR_PASS(shared, nir, agx_nir_share_bounds, m5);
-         if (m5 && nir->info.stage == MESA_SHADER_FRAGMENT)
+         if (nir->info.stage == MESA_SHADER_FRAGMENT)
             NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
          if (shared) {
             pre_fuse_dirty = true;
@@ -16101,7 +16102,7 @@ pre_preamble:
    } else if (allow_coarse_ubo && (byte_indices || m5)) {
       bool coarse = false;
       unsigned coarse_instrs = 0;
-      NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, NULL, false,
+      NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, NULL, false, 0,
                &coarse_instrs);
       if (coarse) {
          if (coarse_main_instrs_out)
@@ -17046,8 +17047,7 @@ agx3_order_fragment_device_loads(agx_context *ctx)
       return false;
    if (((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          !ctx->key->dev.emit_agx3d) ||
-        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         ctx->m5_hoist_window != 0)) &&
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
        !ctx->is_preamble &&
        (ctx->stage == MESA_SHADER_VERTEX ||
         ctx->stage == MESA_SHADER_FRAGMENT ||
@@ -17380,19 +17380,23 @@ agx3_merge_m5_word_loads(agx_context *ctx)
           ctx->stage == MESA_SHADER_COMPUTE)))
       return false;
 
-   const bool check_occ = ctx->stage != MESA_SHADER_FRAGMENT;
+   const bool frag_occ_guard = agx3b && ctx->stage == MESA_SHADER_FRAGMENT;
+   bool check_occ = ctx->stage != MESA_SHADER_FRAGMENT;
    unsigned occ_max_demand = UINT_MAX;
-   if (check_occ) {
+   if (check_occ || frag_occ_guard) {
       agx_compute_liveness(ctx);
       const unsigned file_budget = agx3_register_budget(ctx);
       const unsigned base_demand = agx_calc_register_demand(ctx, false);
       if (base_demand >= file_budget)
          return false;
-      const struct agx_occupancy occ =
-         agx_occupancy_for_register_count(base_demand);
-      const unsigned step_bound = MIN2(occ.max_registers, file_budget);
-      const unsigned safe_step = step_bound >= 4 ? step_bound - 4 : 0;
-      occ_max_demand = base_demand <= safe_step ? safe_step : base_demand;
+      if (check_occ || base_demand > 96u) {
+         check_occ = true;
+         const struct agx_occupancy occ =
+            agx_occupancy_for_register_count(base_demand);
+         const unsigned step_bound = MIN2(occ.max_registers, file_budget);
+         const unsigned safe_step = step_bound >= 4 ? step_bound - 4 : 0;
+         occ_max_demand = base_demand <= safe_step ? safe_step : base_demand;
+      }
    }
 
    /* A word a phi reads is better loaded alone, straight into the register
@@ -22528,9 +22532,12 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
       NIR_PASS(_, nir, nir_opt_move, move_pre);
 
       /* Split expensive expressions shared by mutually exclusive paths
-       * after ordinary sinking has found their common dominator.
+       * after ordinary sinking has found their common dominator. Keep this
+       * enabled even when agx_has_derivative_in_control_flow() suppresses
+       * generic nir_move_alu, because agx_nir_opt_sink_branch_alu() guards
+       * implicit-derivative texture and quad/subgroup uses per consumer.
        */
-      if (!post_lower && (move_all & nir_move_alu))
+      if (!post_lower)
          NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu);
    }
    /* Local-memory offsets are narrowed before the key-dependent optimizer so
@@ -27183,7 +27190,9 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
       }
       NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm_for_encoding,
                key->dev.encoding, regs, cap_rt_compute);
-      if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d &&
+      if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !key->dev.emit_agx3d)) &&
           nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
           !key->is_helper)
          NIR_PASS(post_opt_progress, nir, agx_nir_opt_sample_setup);
