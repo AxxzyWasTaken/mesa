@@ -3518,6 +3518,121 @@ test_timestamp_only_cb_pack(void)
    util_dynarray_fini(&pkt->sync_pass_records);
 }
 
+static struct hk_cmd_buffer *
+make_empty_bridge_cb(void)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   c->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   c->render_pack.head_open = true;
+   c->render_pack.head_dep = HK_M5_MERGE_DEP_LOCAL;
+   return c;
+}
+
+static void
+test_empty_bridge_cb_pack(void)
+{
+   /* Plain empty primary CB accepted. */
+   struct hk_cmd_buffer *eb = make_empty_bridge_cb();
+   T("empty bridge cb: plain empty CB accepted",
+     hk_render_pack_is_empty_bridge(eb));
+
+   /* Refusals: non-empty stream, secondary CB, host flush, events, heap,
+    * deferred clear, empty fixup, query reset, END barrier, and req cut. */
+   struct hk_cmd_buffer *r = split(3);
+   T("empty bridge cb: render CB refused", !hk_render_pack_is_empty_bridge(r));
+
+   struct hk_cmd_buffer *sec = make_empty_bridge_cb();
+   sec->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   T("empty bridge cb: secondary CB refused",
+     !hk_render_pack_is_empty_bridge(sec));
+
+   struct hk_cmd_buffer *hf = make_empty_bridge_cb();
+   hf->sync.host_flush_kinds = HK_SYNC_ALL;
+   T("empty bridge cb: deferred host flush accepted",
+     hk_render_pack_is_empty_bridge(hf));
+
+   struct hk_cmd_buffer *bad_epoch = make_empty_bridge_cb();
+   bad_epoch->sync.epoch = 1;
+   T("empty bridge cb: unnoted sync epoch refused",
+     !hk_render_pack_is_empty_bridge(bad_epoch));
+
+   struct hk_cmd_buffer *closed = make_empty_bridge_cb();
+   closed->render_pack.head_open = false;
+   T("empty bridge cb: closed head refused",
+     !hk_render_pack_is_empty_bridge(closed));
+
+   struct hk_cmd_buffer *ev = make_empty_bridge_cb();
+   ev->state.uses_events = true;
+   T("empty bridge cb: events refused", !hk_render_pack_is_empty_bridge(ev));
+
+   struct hk_cmd_buffer *heap = make_empty_bridge_cb();
+   heap->uses_heap = true;
+   T("empty bridge cb: heap refused", !hk_render_pack_is_empty_bridge(heap));
+
+   struct hk_cmd_buffer *dc = make_empty_bridge_cb();
+   dc->state.deferred_clear_count = 1;
+   T("empty bridge cb: deferred clear refused",
+     !hk_render_pack_is_empty_bridge(dc));
+
+   struct hk_cmd_buffer *fix = make_empty_bridge_cb();
+   fix->render_pack.empty_resume = true;
+   T("empty bridge cb: empty resume fixup refused",
+     !hk_render_pack_is_empty_bridge(fix));
+
+   struct hk_cmd_buffer *qreset = make_empty_bridge_cb();
+   qreset->sync.has_gpu_query_reset = true;
+   T("empty bridge cb: gpu query reset refused",
+     !hk_render_pack_is_empty_bridge(qreset));
+
+   struct hk_cmd_buffer *bad_bar = make_empty_bridge_cb();
+   bad_bar->render_pack.head_dep = HK_M5_MERGE_DEP_END;
+   T("empty bridge cb: END barrier refused",
+     !hk_render_pack_is_empty_bridge(bad_bar));
+
+   struct hk_cmd_buffer *with_cut = make_empty_bridge_cb();
+   with_cut->sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM].cut =
+      first_cs(r);
+   T("empty bridge cb: non-NULL req cut refused",
+     !hk_render_pack_is_empty_bridge(with_cut));
+
+   /* ORDERED barrier inside streamless bridge CB updates run state and folds
+    * sync.req into the packed render without marking HK_SYNC_STAMP. */
+   struct hk_cmd_buffer *ord = make_empty_bridge_cb();
+   ord->render_pack.head_dep = HK_M5_MERGE_DEP_ORDERED;
+   ord->render_pack.head_att_available = true;
+   ord->render_pack.head_att_not_visible = false;
+   ord->sync.host_flush_kinds = HK_SYNC_GFX;
+   ord->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior =
+      HK_SYNC_GFX;
+
+   struct hk_render_pack_pass pass;
+   gbuffer(&pass);
+   struct hk_render_pack_run_state st = {0};
+   T("empty bridge cb: ORDERED barrier compatible and updates run state",
+     hk_render_pack_ts_cb_compatible(ord, &pass, &st) && st.ordered &&
+        st.att_available && st.att_visible);
+
+   struct hk_cmd_buffer *cb0 = split(2);
+   struct hk_cmd_buffer *cb2 = split(3);
+   struct hk_cmd_buffer *members[3] = {cb0, ord, cb2};
+   struct hk_cmd_buffer *pkt = test_alloc(sizeof(*pkt));
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   pkt->vk.base.device = cb0->vk.base.device;
+   hk_render_pack_init(pkt, pcs, members, 3);
+   uint16_t prec = 0;
+   T("empty bridge cb: packet folds renders and bridge req without HK_SYNC_STAMP",
+     hk_render_pack_add(pkt, pcs, cb0, first_cs(cb0), true, false, &prec) &&
+        (hk_render_pack_add_empty_bridge(pkt, pcs, ord, &prec), true) &&
+        hk_render_pack_add(pkt, pcs, cb2, first_cs(cb2), false, true, &prec) &&
+        (pcs->sync.kind & HK_SYNC_STAMP) == 0 &&
+        (pkt->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior &
+         HK_SYNC_GFX) != 0 &&
+        (pkt->sync.host_flush_kinds & HK_SYNC_GFX) != 0);
+   util_dynarray_fini(&pcs->render_resources);
+   util_dynarray_fini(&pcs->timestamp_end_aliases);
+   util_dynarray_fini(&pkt->sync_pass_records);
+}
+
 static void
 test_robust_index_unshatter_pack(void)
 {
@@ -4471,6 +4586,101 @@ test_multi_stream_tail_unrelated_barrier_vdm_wait(bool exact)
 }
 
 static void
+test_gs_draw_primitive_bound(void)
+{
+   struct hk_cmd_buffer cmd = {0};
+   struct hk_api_shader *gs = calloc(1, sizeof(*gs) +
+                                        hk_num_variants(MESA_SHADER_GEOMETRY) *
+                                           sizeof(struct hk_shader));
+   struct hk_api_shader *tes = calloc(1, sizeof(*tes) +
+                                         hk_num_variants(MESA_SHADER_TESS_EVAL) *
+                                            sizeof(struct hk_shader));
+   assert(gs && tes);
+   cmd.state.gfx.shaders[MESA_SHADER_GEOMETRY] = gs;
+
+   /* 1. Small bounded GS draw (e.g. volumetric fog layered quad: 64 slices x
+    * 1 quad = 64 input quads, 4-vertex TRIANGLE_STRIP output -> 128 tris). */
+   cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_TRIANGLE_STRIP,
+      .max_indices = 4,
+   };
+   struct agx_draw small_fog = {.b = agx_3d(3, 64, 1)};
+   T("small bounded GS layered quad draw returns exact 128-tri bound",
+     hk_draw_primitive_bound(&cmd, &small_fog) == 128);
+
+   /* Single-slice 1-triangle static-list GS (e.g. FWriteToSliceGS single quad
+    * or fullscreen tri): 2 triangles <= 4 (eligible for FEW_PRIMITIVES). */
+   struct agx_draw tiny_gs = {.b = agx_3d(3, 1, 1)};
+   T("tiny bounded GS draw returns 2-tri bound (<= 4)",
+     hk_draw_primitive_bound(&cmd, &tiny_gs) == 2);
+
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_TRIANGLES,
+      .max_indices = 3,
+   };
+   T("64-slice 1-tri static-list GS returns 64-tri bound",
+     hk_draw_primitive_bound(&cmd, &small_fog) == 64);
+
+   /* 2. Large bounded GS draw exceeds small-pass threshold (12288) cleanly. */
+   cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_TRIANGLE_STRIP,
+      .max_indices = 6,
+   };
+   struct agx_draw large_gs = {.b = agx_3d(30000, 1, 1)};
+   T("large bounded GS draw returns exact 40000-tri bound (> 12288)",
+     hk_draw_primitive_bound(&cmd, &large_gs) == 40000);
+
+   /* 3. Indirect GS draw stays conservatively excluded (UINT64_MAX). */
+   struct agx_draw indirect_gs = agx_draw_indirect(0x100000);
+   T("indirect GS draw returns UINT64_MAX",
+     hk_draw_primitive_bound(&cmd, &indirect_gs) == UINT64_MAX);
+
+   /* 4. Overflowing GS draw saturates to UINT64_MAX without UB/wraparound. */
+   cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_POINTS,
+      .max_indices = 1024,
+   };
+   struct agx_draw overflow_gs = {.b = agx_3d(UINT32_MAX, UINT32_MAX, 1)};
+   T("overflowing GS draw saturates to UINT64_MAX",
+     hk_draw_primitive_bound(&cmd, &overflow_gs) == UINT64_MAX);
+
+   /* 5. Multistream GS and tessellation+GS remain conservatively excluded. */
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_TRIANGLES,
+      .max_indices = 3,
+      .multistream = true,
+   };
+   T("multistream GS returns UINT64_MAX",
+     hk_draw_primitive_bound(&cmd, &tiny_gs) == UINT64_MAX);
+
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs.multistream = false;
+   cmd.state.gfx.shaders[MESA_SHADER_TESS_EVAL] = tes;
+   T("tessellation + GS returns UINT64_MAX",
+     hk_draw_primitive_bound(&cmd, &tiny_gs) == UINT64_MAX);
+   cmd.state.gfx.shaders[MESA_SHADER_TESS_EVAL] = NULL;
+
+   /* 6. Adjacency input topology + line-strip output mode. */
+   cmd.vk.dynamic_graphics_state.ia.primitive_topology =
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+   gs->variants[HK_GS_VARIANT_COUNT].info.gs = (struct poly_gs_info){
+      .mode = MESA_PRIM_LINE_STRIP,
+      .max_indices = 5,
+   };
+   struct agx_draw adj_gs = {.b = agx_3d(18, 2, 1)};
+   T("adjacency GS with line-strip output returns 3*2*4 = 24",
+     hk_draw_primitive_bound(&cmd, &adj_gs) == 24);
+
+   free(tes);
+   free(gs);
+}
+
+static void
 test_render_pack_drop_lead_ts(void)
 {
    struct hk_cmd_buffer *c0 = split(40);
@@ -4577,6 +4787,7 @@ main(int argc, char **argv)
    test_undef_alias_va_ranges();
    test_tier2_alias_opt_att_render_pack();
    test_pass_merge_unrelated_image_barrier_unified();
+   test_gs_draw_primitive_bound();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));
@@ -4607,6 +4818,7 @@ main(int argc, char **argv)
       test_render_pack_drop_lead_ts();
       test_robust_index_unshatter_pack();
       test_timestamp_only_cb_pack();
+   test_empty_bridge_cb_pack();
    }
 
    ralloc_free(test_context);

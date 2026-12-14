@@ -14,6 +14,7 @@ extern "C" {
 }
 
 #include <gtest/gtest.h>
+#include <vector>
 
 static void
 pass(agx_context *ctx)
@@ -1099,70 +1100,125 @@ TEST_F(HoistLoads, RespectsHoistWindowCapAndTracksMaxDist)
    EXPECT_EQ(load_pos_full, 0u);
 }
 
-TEST_F(HoistLoads, Agx3BCliffBandAndAcceptanceHelpers)
+TEST_F(HoistLoads, Agx3BAllTierCliffBandAndAcceptanceHelpers)
 {
+   /* Out-of-range and max-occupancy tier (<= 104 halves) are never cliffs. */
+   EXPECT_FALSE(agx3b_in_register_cliff_band(0));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(64));
    EXPECT_FALSE(agx3b_in_register_cliff_band(104));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(193));
+
+   /* 105..112 (above 104 -> 1024 threads). */
    EXPECT_TRUE(agx3b_in_register_cliff_band(105));
    EXPECT_TRUE(agx3b_in_register_cliff_band(111));
    EXPECT_TRUE(agx3b_in_register_cliff_band(112));
-   EXPECT_FALSE(agx3b_in_register_cliff_band(113));
 
+   /* 113..128 (above 112 -> 896 threads): <= 8 above cliff is true, interior false. */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(113));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(120));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(121));
    EXPECT_FALSE(agx3b_in_register_cliff_band(128));
+
+   /* 129..136 (above 128 -> 832 threads). */
    EXPECT_TRUE(agx3b_in_register_cliff_band(129));
    EXPECT_TRUE(agx3b_in_register_cliff_band(135));
    EXPECT_TRUE(agx3b_in_register_cliff_band(136));
-   EXPECT_FALSE(agx3b_in_register_cliff_band(137));
+
+   /* 137..144 (above 136 -> 768 threads). */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(137));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(143));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(144));
+
+   /* 145..160 (above 144 -> 704 threads, 16-half margin covers full band). */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(145));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(153));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(155));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(159));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(160));
+
+   /* 161..184 (above 160 -> 640 threads): <= 16 above cliff is true, interior false. */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(161));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(176));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(177));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(184));
+
+   /* 185..192 (above 184 -> 576 threads). */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(185));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(192));
 
    agx_shader_info base = {};
-   base.nr_gprs = 111;
+   base.nr_gprs = 143;
    base.stats.instrs = 1000;
    base.stats.native = 1000;
    base.stats.cf_drains = 2;
    base.stats.loop_cf_drains = 1;
 
-   /* Strictly lifts occupancy (896 -> 1024) with 0 spills and <= 3% instrs. */
-   agx_shader_info good = base;
-   good.nr_gprs = 104;
-   good.stats.instrs = 1030;
-   good.stats.native = 1030;
-   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base, &good));
+   /* Strictly lifts occupancy (704 -> 768) with 0 spills and <= 3% instrs. */
+   agx_shader_info good_136 = base;
+   good_136.nr_gprs = 136;
+   good_136.stats.instrs = 1030;
+   good_136.stats.native = 1030;
+   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base, &good_136));
 
-   /* 135 -> 128 lifts 768 -> 832 threads. */
-   agx_shader_info base_135 = base;
-   base_135.nr_gprs = 135;
-   agx_shader_info good_128 = base_135;
-   good_128.nr_gprs = 128;
-   good_128.stats.instrs = 1020;
-   good_128.stats.native = 1020;
-   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base_135, &good_128));
+   /* Higher-tier cliff lifts: 111 -> 104, 153 -> 144, 159 -> 144, 176 -> 160. */
+   const struct {
+      unsigned from;
+      unsigned to;
+   } tier_lifts[] = {
+      {111, 104},
+      {135, 128},
+      {143, 136},
+      {153, 144},
+      {159, 144},
+      {176, 160},
+      {192, 184},
+   };
+   for (const auto &lift : tier_lifts) {
+      agx_shader_info b_info = base;
+      b_info.nr_gprs = lift.from;
+      agx_shader_info c_info = b_info;
+      c_info.nr_gprs = lift.to;
+      c_info.stats.instrs = 1025;
+      c_info.stats.native = 1025;
+      EXPECT_TRUE(agx3b_cliff_unhoist_better(&b_info, &c_info))
+         << "from=" << lift.from << " to=" << lift.to;
+   }
 
    /* Reject when occupancy tier does not strictly improve. */
    agx_shader_info same_tier = base;
-   same_tier.nr_gprs = 106;
+   same_tier.nr_gprs = 137;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &same_tier));
 
    /* Reject any spill or scratch. */
-   agx_shader_info spilled = good;
+   agx_shader_info spilled = good_136;
    spilled.stats.spills = 1;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &spilled));
 
-   agx_shader_info scratch = good;
+   agx_shader_info filled = good_136;
+   filled.stats.fills = 1;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &filled));
+
+   agx_shader_info scratch = good_136;
    scratch.stats.scratch = 4;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &scratch));
 
    /* Reject > 3% AIR or native instruction overhead. */
-   agx_shader_info over_air = good;
+   agx_shader_info over_air = good_136;
    over_air.stats.instrs = 1031;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &over_air));
 
-   agx_shader_info over_native = good;
+   agx_shader_info over_native = good_136;
    over_native.stats.native = 1031;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &over_native));
 
-   /* Reject cf_drains regression. */
-   agx_shader_info bad_cf = good;
+   /* Reject cf_drains or loop_cf_drains regression. */
+   agx_shader_info bad_cf = good_136;
    bad_cf.stats.cf_drains = 3;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &bad_cf));
+
+   agx_shader_info bad_loop_cf = good_136;
+   bad_loop_cf.stats.loop_cf_drains = 2;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &bad_loop_cf));
 }
 
 static void
@@ -1259,4 +1315,241 @@ TEST_F(HoistLoads, Agx3BLoopingFragmentCliffRescueAndNoRegression)
          saw_max_occupancy = true;
    }
    EXPECT_TRUE(saw_max_occupancy);
+}
+
+TEST_F(HoistLoads, Agx3BGfxSplitRematEligibilityAndAcceptance)
+{
+   /* Null or zero-GPR info is ineligible. */
+   EXPECT_FALSE(agx3b_should_try_gfx_split_remat(NULL));
+   agx_shader_info zero = {};
+   EXPECT_FALSE(agx3b_should_try_gfx_split_remat(&zero));
+
+   /* Clean low-register and safe tier-interior shaders are skipped (0% cost). */
+   for (unsigned g : {64u, 104u, 121u, 128u, 177u, 184u}) {
+      agx_shader_info clean = {};
+      clean.nr_gprs = g;
+      EXPECT_FALSE(agx3b_should_try_gfx_split_remat(&clean)) << "g=" << g;
+   }
+
+   /* Non-spilling shaders in any AGX3B cliff band are eligible. */
+   for (unsigned g : {105u, 112u, 120u, 135u, 143u, 153u, 155u, 159u, 176u, 192u}) {
+      agx_shader_info cliff = {};
+      cliff.nr_gprs = g;
+      EXPECT_TRUE(agx3b_should_try_gfx_split_remat(&cliff)) << "g=" << g;
+   }
+
+   /* Clean cliff-band baseline (g=143, 704 threads): strict occupancy lift with
+    * zero spills/scratch and <= 3% AIR/native overhead passes. */
+   agx_shader_info clean_base = {};
+   clean_base.nr_gprs = 143;
+   clean_base.stats.instrs = 1000;
+   clean_base.stats.native = 1000;
+   clean_base.stats.cf_drains = 2;
+   clean_base.stats.loop_cf_drains = 1;
+
+   agx_shader_info lifted = clean_base;
+   lifted.nr_gprs = 136;
+   lifted.stats.instrs = 1030;
+   lifted.stats.native = 1030;
+   EXPECT_TRUE(agx3b_gfx_split_remat_better(&clean_base, &lifted));
+
+   /* Reject > 3% AIR or native overhead. */
+   agx_shader_info over_air = lifted;
+   over_air.stats.instrs = 1031;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&clean_base, &over_air));
+
+   agx_shader_info over_native = lifted;
+   over_native.stats.native = 1031;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&clean_base, &over_native));
+
+   /* Reject any newly introduced spill, fill, or scratch. */
+   agx_shader_info new_spill = lifted;
+   new_spill.stats.spills = 1;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&clean_base, &new_spill));
+
+   agx_shader_info new_fill = lifted;
+   new_fill.stats.fills = 1;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&clean_base, &new_fill));
+
+   agx_shader_info new_scratch = lifted;
+   new_scratch.stats.scratch = 4;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&clean_base, &new_scratch));
+
+   /* Reject same-tier reduction without spilling. */
+   agx_shader_info same_tier = clean_base;
+   same_tier.nr_gprs = 137;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&clean_base, &same_tier));
+
+   /* Reject scoreboard drain regressions. */
+   agx_shader_info bad_cf = lifted;
+   bad_cf.stats.cf_drains = 3;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&clean_base, &bad_cf));
+
+   agx_shader_info bad_loop_cf = lifted;
+   bad_loop_cf.stats.loop_cf_drains = 2;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&clean_base, &bad_loop_cf));
+
+   /* Spilling baseline (e.g. fs sp=16, sc=28 at g=192): accept strict spill
+    * reduction with scratch <= base and <= 3% overhead, or spill elimination
+    * with occupancy lift. */
+   agx_shader_info spill_base = {};
+   spill_base.nr_gprs = 192;
+   spill_base.stats.spills = 8;
+   spill_base.stats.fills = 8;
+   spill_base.stats.scratch = 28;
+   spill_base.stats.instrs = 1000;
+   spill_base.stats.native = 1000;
+   spill_base.stats.cf_drains = 3;
+   spill_base.stats.loop_cf_drains = 1;
+
+   agx_shader_info fewer_spills = spill_base;
+   fewer_spills.stats.spills = 5;
+   fewer_spills.stats.fills = 5;
+   fewer_spills.stats.instrs = 1030;
+   fewer_spills.stats.native = 1030;
+   EXPECT_TRUE(agx3b_gfx_split_remat_better(&spill_base, &fewer_spills));
+
+   agx_shader_info cleared_spills = spill_base;
+   cleared_spills.nr_gprs = 184;
+   cleared_spills.stats.spills = 0;
+   cleared_spills.stats.fills = 0;
+   cleared_spills.stats.scratch = 0;
+   EXPECT_TRUE(agx3b_gfx_split_remat_better(&spill_base, &cleared_spills));
+
+   /* Reject scratch increase even when spill ops decrease. */
+   agx_shader_info bigger_scratch = fewer_spills;
+   bigger_scratch.stats.scratch = 32;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&spill_base, &bigger_scratch));
+
+   /* Reject spill increase. */
+   agx_shader_info more_spills = spill_base;
+   more_spills.stats.spills = 9;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&spill_base, &more_spills));
+
+   /* Reject > 3% native overhead even when spills drop. */
+   agx_shader_info spill_over_native = fewer_spills;
+   spill_over_native.stats.native = 1031;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&spill_base, &spill_over_native));
+
+   /* Reject occupancy tier regression even when spills drop. */
+   agx_shader_info spill_base_184 = spill_base;
+   spill_base_184.nr_gprs = 184;
+   agx_shader_info occ_regress = spill_base_184;
+   occ_regress.nr_gprs = 192;
+   occ_regress.stats.spills = 4;
+   occ_regress.stats.fills = 4;
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&spill_base_184, &occ_regress));
+
+   /* Reject no-op (same spills, same occupancy). */
+   EXPECT_FALSE(agx3b_gfx_split_remat_better(&spill_base, &spill_base));
+}
+
+static void
+compile_agx3b_split_remat_gfx(mesa_shader_stage stage, unsigned live_vecs,
+                              agx_shader_info *info_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      stage, &agx_nir_options, "AGX3B gfx split_remat test");
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *cond_val = agx_test_load_preamble(&b, 1, 32, 8);
+   nir_def *idx;
+   if (stage == MESA_SHADER_VERTEX) {
+      idx = nir_load_vertex_id(&b);
+   } else {
+      nir_def *fc = nir_load_frag_coord(&b);
+      idx = nir_f2u32(&b, nir_channel(&b, fc, 0));
+   }
+
+   /* Create live_vecs vec4 values before a branch, then consume them across
+    * the branch to create controllable register pressure (cliff bands through
+    * spilling) with rematerializable address/scale arithmetic. */
+   nir_def *row_base =
+      nir_iadd(&b, base, nir_u2u64(&b, nir_imul_imm(&b, idx, live_vecs * 16)));
+   std::vector<nir_def *> vals;
+   vals.reserve(live_vecs);
+   for (unsigned i = 0; i < live_vecs; ++i) {
+      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)i * 16);
+      nir_def *v = nir_load_global(&b, 4, 32, addr);
+      nir_intrinsic_set_align(nir_def_as_intrinsic(v), 16, 0);
+      vals.push_back(v);
+   }
+
+   nir_variable *res_var =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "res");
+   nir_store_var(&b, res_var, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f), 0xf);
+
+   nir_def *branch_cond = nir_ine_imm(&b, nir_iand(&b, idx, cond_val), 0);
+   nir_push_if(&b, branch_cond);
+   {
+      nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned i = 0; i < live_vecs; ++i) {
+         nir_def *s = nir_fmul(&b, vals[i], nir_imm_float(&b, 1.0f + 0.03f * i));
+         acc = nir_fadd(&b, acc, s);
+      }
+      nir_store_var(&b, res_var, acc, 0xf);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *acc = nir_imm_vec4(&b, 1.0f, 1.0f, 1.0f, 1.0f);
+      for (unsigned i = live_vecs; i > 0; --i) {
+         nir_def *s =
+            nir_fsub(&b, vals[i - 1], nir_imm_float(&b, 0.02f * (i - 1)));
+         acc = nir_fmax(&b, acc, s);
+      }
+      nir_store_var(&b, res_var, acc, 0xf);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *final_res = nir_load_var(&b, res_var);
+   nir_intrinsic_instr *store = nir_store_global(
+      &b, final_res, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
+   nir_intrinsic_set_align(store, 16, 0);
+
+   agx_preprocess_nir_g17p(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.no_preamble = true;
+   key.reserved_preamble = 10;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   ASSERT_TRUE(ok) << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+
+   *info_out = part.info;
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST_F(HoistLoads, Agx3BGfxSplitRematFragmentAndVertexCompile)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      /* Low-pressure shader: clean compile at max occupancy with 0 spills. */
+      agx_shader_info low = {};
+      compile_agx3b_split_remat_gfx(stage, 4, &low);
+      EXPECT_EQ(low.stats.spills, 0u) << "stage=" << stage;
+      EXPECT_EQ(low.stats.fills, 0u) << "stage=" << stage;
+      EXPECT_EQ(agx_occupancy_for_register_count(low.nr_gprs).max_threads,
+                1024u)
+         << "stage=" << stage;
+
+      /* High-pressure cliff-band & spilling shaders: compile cleanly across
+       * the bounded split_remat trials with valid register usage. */
+      bool saw_cliff_or_spill = false;
+      for (unsigned n : {16u, 20u, 26u}) {
+         agx_shader_info info = {};
+         compile_agx3b_split_remat_gfx(stage, n, &info);
+         EXPECT_GT(info.stats.instrs, 0u) << "stage=" << stage << " n=" << n;
+         EXPECT_LE(info.nr_gprs, AGX3B_NUM_REGS)
+            << "stage=" << stage << " n=" << n;
+         if (agx3b_should_try_gfx_split_remat(&info) || info.nr_gprs > 104u)
+            saw_cliff_or_spill = true;
+      }
+      EXPECT_TRUE(saw_cliff_or_spill) << "stage=" << stage;
+   }
 }
