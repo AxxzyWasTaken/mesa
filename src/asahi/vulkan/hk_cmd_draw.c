@@ -19271,11 +19271,16 @@ hk_end_graphics_for_draw(struct hk_cmd_buffer *cmd,
 }
 
 /* Record-time pool budget for non-heap robust-index fallback buffers
- * (hk_queue_robust_index()). Small non-point index bindings reserve their
- * bounded zero-padded shadow copy from the command buffer pool so the draw
- * never leases the geometry heap or schedules a post-graphics heap reset. */
-#define HK_ROBUST_INDEX_INLINE_MAX_B        4096u
-#define HK_ROBUST_INDEX_INLINE_CB_BUDGET_B (64u * 1024u)
+ * (hk_queue_robust_index()). Bounded non-point index bindings reserve their
+ * zero-padded shadow copy lazily from the command buffer pool so the draw
+ * never leases the geometry heap, sets cmd->uses_heap, or schedules a
+ * post-graphics heap reset. HK_ROBUST_IDX_UNSHATTER=0 restores the legacy
+ * M5/G18G-only 4 KiB / 64 KiB limits for A/B comparison. */
+#define HK_ROBUST_INDEX_INLINE_LEGACY_MAX_B       4096u
+#define HK_ROBUST_INDEX_INLINE_LEGACY_CB_BUDGET_B (64u * 1024u)
+
+static_assert(HK_ROBUST_INDEX_INLINE_MAX_B + 128u <= HK_CMD_BO_SIZE,
+              "inline robust-index shadow allocation must fit in one command-pool BO");
 
 bool
 hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
@@ -19284,10 +19289,23 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                 uint32_t *alloc_B)
 {
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->uses_heap ||
+   const bool unshatter = hk_robust_idx_unshatter_enabled();
+   const bool chip_ok =
+      unshatter ? agx_chip_agx3_path(dev->dev.chip)
+                : (agx_chip_g17_m5(dev->dev.chip) ||
+                   dev->dev.chip == AGX_CHIP_G18G);
+   const uint32_t max_B =
+      unshatter ? HK_ROBUST_INDEX_INLINE_MAX_B
+                : HK_ROBUST_INDEX_INLINE_LEGACY_MAX_B;
+   const uint32_t cb_budget_B =
+      unshatter ? HK_ROBUST_INDEX_INLINE_CB_BUDGET_B
+                : HK_ROBUST_INDEX_INLINE_LEGACY_CB_BUDGET_B;
+
+   if (!chip_ok ||
+       cmd->uses_heap ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
        (cmd->current_cs.pre_gfx && cmd->current_cs.pre_gfx->m5_native_rq) ||
-       draw->index_buffer_range_B > HK_ROBUST_INDEX_INLINE_MAX_B)
+       draw->index_buffer_range_B > max_B)
       return false;
 
    uint32_t size_B = 0;
@@ -19295,9 +19313,8 @@ hk_robust_index_inline_eligible(const struct hk_cmd_buffer *cmd,
                                       draw->index_size, topology, &size_B))
       return false;
 
-   if (size_B > HK_ROBUST_INDEX_INLINE_CB_BUDGET_B ||
-       cmd->robust_index_inline_used_B >
-          HK_ROBUST_INDEX_INLINE_CB_BUDGET_B - size_B)
+   if (size_B > cb_budget_B ||
+       cmd->robust_index_inline_used_B > cb_budget_B - size_B)
       return false;
 
    if (alloc_B)
@@ -25225,6 +25242,26 @@ hk_g17p_draw_robust_multi(struct hk_cmd_buffer *cmd, uint64_t buffer,
    const uint32_t views =
       gfx->render.view_mask ? util_bitcount(gfx->render.view_mask) : 1;
    const uint64_t total_jobs = (uint64_t)draw_count * views;
+
+   /* Small indirect multi-draws whose bounded zero-padded shadow copies fit
+    * inside the command buffer's inline scratch budget flow through
+    * hk_queue_robust_index() instead of libagx_draw_robust_index_batch(),
+    * avoiding geometry-heap leasing and post-graphics heap resets. */
+   const enum agx_primitive ia_prim =
+      dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+         ? AGX_PRIMITIVE_POINTS
+         : AGX_PRIMITIVE_TRIANGLES;
+   uint32_t inline_alloc_B = 0;
+   if (hk_robust_idx_unshatter_enabled() && total_jobs <= 8 &&
+       hk_robust_index_inline_eligible(cmd, &first, ia_prim,
+                                       &inline_alloc_B)) {
+      const uint64_t total_inline_B = total_jobs * inline_alloc_B;
+      if (total_inline_B <= HK_ROBUST_INDEX_INLINE_CB_BUDGET_B &&
+          cmd->robust_index_inline_used_B <=
+             HK_ROBUST_INDEX_INLINE_CB_BUDGET_B - total_inline_B)
+         return false;
+   }
+
    const uint32_t chunk_size =
       total_jobs > UINT16_MAX ? UINT16_MAX : (uint32_t)total_jobs;
    struct hk_robust_index_batch batch = {

@@ -3432,6 +3432,171 @@ check_host_qcopy_heap_reset_and_monotonic(void)
    }
 }
 
+static void
+check_host_qcopy_robust_index_unshatter(void)
+{
+   unsetenv("HK_ROBUST_IDX_UNSHATTER");
+   hk_robust_idx_unshatter_reset_cache();
+
+   struct hk_device dev = {
+      .dev.chip = AGX_CHIP_G17P,
+      .dev.params.features = UINT64_C(0x3597a6809dc07),
+      .host_qcopy_enabled = true,
+   };
+
+   const struct hk_host_qcopy_op base_op = {
+      .pool_handle = 42,
+      .pool_offset = 0,
+      .pool_stride = 8,
+      .query_count = 1,
+      .flags = VK_QUERY_RESULT_64_BIT,
+      .dst_va = 0x90000,
+      .dst_size = 64,
+   };
+
+   /* 1. Inline robust-index pre_gfx + VDM (no uses_heap, no heap_reset_only)
+    *    followed by a pure host_qcopy CB: selects and strips host_qcopy cleanly
+    *    with exact CDM ordinals. */
+   {
+      struct hk_cmd_buffer *cb1 = alloc_test_cmdbuf(&dev);
+      struct hk_cmd_buffer *cb2 = alloc_test_cmdbuf(&dev);
+      struct hk_cs cs_pre, cs_vdm, cs_hq;
+
+      init_cdm_cs(&cs_pre);
+      cs_pre.cmd = cb1;
+      cs_pre.stats.cmds = 1;
+      cs_pre.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      cs_pre.sync.seq = ++cb1->sync.next_seq;
+      list_addtail(&cs_pre.node, &cb1->control_streams);
+
+      init_vdm_cs(&cs_vdm);
+      cs_vdm.cmd = cb1;
+      cs_vdm.stats.cmds = 1;
+      cs_vdm.sync.kind = HK_SYNC_GFX;
+      cs_vdm.sync.seq = ++cb1->sync.next_seq;
+      cs_vdm.sync.dep[HK_SYNC_CDM].cut = &cs_pre;
+      cs_vdm.sync.dep_ta[HK_SYNC_CDM].cut = &cs_pre;
+      list_addtail(&cs_vdm.node, &cb1->control_streams);
+
+      init_host_qcopy_test_cs(&cs_hq, cb2, &base_op, 5, false);
+      cs_hq.sync.kind = HK_SYNC_XFER;
+      cs_hq.sync.seq = ++cb2->sync.next_seq;
+
+      struct hk_cmd_buffer *cmds[] = {cb1, cb2};
+      bool strip_mask[3] = {0};
+      unsigned op_cnt = 0;
+      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, NULL, 3,
+                                             &op_cnt) == 1);
+      assert(!strip_mask[0] && !strip_mask[1] && strip_mask[2] && op_cnt == 1);
+
+      struct hk_queue q = {0};
+      q.sync.exact_prior = true;
+      assert(hk_sync_prepare_host_qcopies(&q, 3, 2));
+      uint32_t cdm_cnt = 2;
+      bool tail_raised = false;
+      assert(hk_sync_resolve_host_qcopies(&q, cmds, 2, false, false, 0, &cdm_cnt,
+                                          3, strip_mask, 1, &tail_raised));
+      assert(cdm_cnt == 1);
+      assert(q.sync.submitted[HK_SYNC_CDM] == 1);
+      assert(q.sync.submitted[HK_SYNC_VDM] == 1);
+
+      util_dynarray_fini(&q.qcopy_remap);
+      util_dynarray_fini(&q.sync_resolved);
+      util_dynarray_fini(&cs_hq.query_access_ranges);
+      util_dynarray_fini(&cs_hq.host_qcopies);
+      util_dynarray_fini(&cs_hq.qcopy_dst_writes);
+      free(cb1);
+      free(cb2);
+   }
+
+   /* 2. Non-deferrable heap CB (uses_heap=true, promoted post_gfx with
+    *    heap_reset_only=false and non-overlapping LIBAGX_IMM_WRITE_HEAP_RESET)
+    *    allows host_qcopy under HK_ROBUST_IDX_UNSHATTER=1, rejects under =0,
+    *    still rejects when heap_reset_only=true (#2212 invariant!), and still
+    *    catches WAW dst overlap on LIBAGX_IMM_WRITE_HEAP_RESET. */
+   {
+      struct hk_cmd_buffer *cb1 = alloc_test_cmdbuf(&dev);
+      struct hk_cmd_buffer *cb2 = alloc_test_cmdbuf(&dev);
+      struct hk_cs cs_hq, cs_pre, cs_vdm, cs_post;
+
+      init_host_qcopy_test_cs(&cs_hq, cb1, &base_op, 5, false);
+      cs_hq.sync.kind = HK_SYNC_XFER;
+      cs_hq.sync.seq = ++cb1->sync.next_seq;
+
+      cb2->uses_heap = true;
+      init_cdm_cs(&cs_pre);
+      cs_pre.cmd = cb2;
+      cs_pre.stats.cmds = 1;
+      cs_pre.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      cs_pre.sync.seq = ++cb2->sync.next_seq;
+      list_addtail(&cs_pre.node, &cb2->control_streams);
+
+      init_vdm_cs(&cs_vdm);
+      cs_vdm.cmd = cb2;
+      cs_vdm.stats.cmds = 1;
+      cs_vdm.sync.kind = HK_SYNC_GFX;
+      cs_vdm.sync.seq = ++cb2->sync.next_seq;
+      list_addtail(&cs_vdm.node, &cb2->control_streams);
+
+      init_cdm_cs(&cs_post);
+      cs_post.cmd = cb2;
+      cs_post.stats.cmds = 1;
+      cs_post.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      cs_post.sync.heap_reset_only = false;
+      cs_post.sync.seq = ++cb2->sync.next_seq;
+      const struct libagx_imm_write heap_imm = {
+         .address = 0x400000,
+         .value = 64,
+         .kind = LIBAGX_IMM_WRITE_HEAP_RESET,
+      };
+      util_dynarray_append(&cs_post.imm_writes, heap_imm);
+      list_addtail(&cs_post.node, &cb2->control_streams);
+
+      struct hk_cmd_buffer *cmds[] = {cb1, cb2};
+      bool strip_mask[4] = {0};
+      uint8_t fb_reasons[4] = {0};
+      unsigned op_cnt = 0;
+      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
+                                             4, &op_cnt) == 1);
+      assert(strip_mask[0] && !strip_mask[1] && !strip_mask[2] &&
+             !strip_mask[3] && op_cnt == 1);
+
+      /* Flipping heap_reset_only=true must strictly reject (#2212 invariant). */
+      cs_post.sync.heap_reset_only = true;
+      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
+                                             4, &op_cnt) == 0);
+      assert(!strip_mask[0] && op_cnt == 0);
+      cs_post.sync.heap_reset_only = false;
+
+      /* Overlapping LIBAGX_IMM_WRITE_HEAP_RESET address must be caught as WAW. */
+      struct libagx_imm_write *imm_ptr = cs_post.imm_writes.data;
+      imm_ptr->address = base_op.dst_va;
+      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
+                                             4, &op_cnt) == 0);
+      assert(!strip_mask[0] && fb_reasons[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      imm_ptr->address = 0x400000;
+
+      /* HK_ROBUST_IDX_UNSHATTER=0 restores legacy cmd->uses_heap refusal. */
+      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
+      hk_robust_idx_unshatter_reset_cache();
+      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
+                                             4, &op_cnt) == 0);
+      assert(!strip_mask[0] && op_cnt == 0);
+
+      unsetenv("HK_ROBUST_IDX_UNSHATTER");
+      hk_robust_idx_unshatter_reset_cache();
+      assert(hk_host_qcopy_select_streams_ex(cmds, 2, 5, strip_mask, fb_reasons,
+                                             4, &op_cnt) == 1);
+
+      util_dynarray_fini(&cs_post.imm_writes);
+      util_dynarray_fini(&cs_hq.query_access_ranges);
+      util_dynarray_fini(&cs_hq.host_qcopies);
+      util_dynarray_fini(&cs_hq.qcopy_dst_writes);
+      free(cb1);
+      free(cb2);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4022,6 +4187,7 @@ main(int argc, char **argv)
    check_host_qcopy_range_bo_and_cross_queue();
    check_host_qcopy_reset_before_copy();
    check_host_qcopy_heap_reset_and_monotonic();
+   check_host_qcopy_robust_index_unshatter();
    puts("hk_query_stamps: ok");
    return 0;
 }

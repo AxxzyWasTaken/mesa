@@ -11,6 +11,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void
@@ -366,11 +367,14 @@ main(void)
          AGX_INDEX_SIZE_U8, AGX_INDEX_SIZE_U16, AGX_INDEX_SIZE_U32,
       };
       for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
-         const uint64_t ranges[] = {1, 2, 3, 66, 398, 998, 4096};
+         const uint64_t ranges[] = {
+            1, 2, 3, 66, 398, 998, 4096, 16382, 65534, HK_ROBUST_INDEX_INLINE_MAX_B,
+         };
          for (unsigned r = 0; r < ARRAY_SIZE(ranges); ++r) {
             uint32_t max_B = 0;
             assert(agx_robust_index_max_shadow_B(
                ranges[r], sizes[s], AGX_PRIMITIVE_TRIANGLES, &max_B));
+            assert(max_B <= HK_CMD_BO_SIZE);
             const uint32_t avail =
                agx_robust_index_available(0, ranges[r], sizes[s]);
             const uint32_t clamped = agx_robust_index_clamped_count(
@@ -383,57 +387,112 @@ main(void)
       }
    }
 
-   /* G17P (and all AGX3 path chips) inline robust-index scratch eligibility:
-    * a 30 B U16 binding (15 indices, odd halfword count -> needs software
-    * rewrite) reserves bounded inline scratch without leasing the geometry
-    * heap, while AGX2, simultaneous-use CBs, heap-using CBs, point lists, and
-    * oversized bindings stay ineligible. */
+   /* Inline robust-index scratch eligibility on G17P / native AGX3 / M5 / G18G:
+    * odd-size R16_UINT index buffers up to 64 KiB use lazy command-pool scratch
+    * without setting cmd->uses_heap, while larger buffers, point lists,
+    * simultaneous-use CBs, and exhausted CB budgets fall back to the heap. */
    {
-      struct agx_draw small_u16 = agx_draw_indexed_indirect(
-         UINT64_C(0x200000000), UINT64_C(0x100000000), 30, AGX_INDEX_SIZE_U16,
-         false);
-      static const enum agx_chip agx3_chips[] = {
-         AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      unsetenv("HK_ROBUST_IDX_UNSHATTER");
+      hk_robust_idx_unshatter_reset_cache();
+      assert(hk_robust_idx_unshatter_enabled());
+
+      static const enum agx_chip inline_chips[] = {
+         AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C,
          AGX_CHIP_G18G,
       };
-      for (unsigned i = 0; i < ARRAY_SIZE(agx3_chips); ++i) {
-         init_cmd(&dev, &cmd, agx3_chips[i], true);
-         assert(hk_needs_index_robustness(&cmd, &small_u16, NULL));
-         uint32_t alloc_B = 0;
-         assert(hk_robust_index_inline_eligible(
-            &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
-         assert(alloc_B == 96);
-         assert(!cmd.uses_heap);
+      for (unsigned c = 0; c < ARRAY_SIZE(inline_chips); ++c) {
+         init_cmd(&dev, &cmd, inline_chips[c], true);
 
-         assert(!hk_robust_index_inline_eligible(
-            &cmd, &small_u16, AGX_PRIMITIVE_POINTS, &alloc_B));
+         const uint64_t odd_ranges[] = {6, 4098, 16382, 65534, 65536};
+         for (unsigned r = 0; r < ARRAY_SIZE(odd_ranges); ++r) {
+            struct agx_draw d = agx_draw_indexed_indirect(
+               UINT64_C(0x200000000), UINT64_C(0x100000000), odd_ranges[r],
+               AGX_INDEX_SIZE_U16, false);
+            if (odd_ranges[r] & 3)
+               assert(hk_needs_index_robustness(&cmd, &d, NULL));
+            uint32_t alloc_B = 0;
+            assert(hk_robust_index_inline_eligible(
+               &cmd, &d, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+            assert(alloc_B > 0 && alloc_B <= HK_CMD_BO_SIZE);
+            assert(!cmd.uses_heap);
+         }
 
-         cmd.uses_heap = true;
+         /* Larger than 64 KiB falls back to the geometry heap. */
+         struct agx_draw big_odd = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000),
+            HK_ROBUST_INDEX_INLINE_MAX_B + 2, AGX_INDEX_SIZE_U16, false);
+         assert(hk_needs_index_robustness(&cmd, &big_odd, NULL));
          assert(!hk_robust_index_inline_eligible(
-            &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
-         cmd.uses_heap = false;
+            &cmd, &big_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+
+         /* Point lists, simultaneous-use CBs, existing heap use, and native RQ
+          * pre-graphics streams still reject inline scratch. */
+         struct agx_draw med_odd = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 16382,
+            AGX_INDEX_SIZE_U16, false);
+         assert(!hk_robust_index_inline_eligible(&cmd, &med_odd,
+                                                 AGX_PRIMITIVE_POINTS, NULL));
 
          cmd.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
          assert(!hk_robust_index_inline_eligible(
-            &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
          cmd.usage_flags = 0;
 
-         struct agx_draw oversized_u16 = small_u16;
-         oversized_u16.index_buffer_range_B = 4098;
+         cmd.uses_heap = true;
          assert(!hk_robust_index_inline_eligible(
-            &cmd, &oversized_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.uses_heap = false;
 
-         cmd.robust_index_inline_used_B = (64u * 1024u) - 80u;
+         struct hk_cs rq_pre = {.m5_native_rq = true};
+         cmd.current_cs.pre_gfx = &rq_pre;
          assert(!hk_robust_index_inline_eligible(
-            &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.current_cs.pre_gfx = NULL;
+
+         /* Budget accounting: 512 KiB per CB admits draws until exhausted. */
+         uint32_t alloc_B = 0;
+         assert(hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+         cmd.robust_index_inline_used_B =
+            HK_ROBUST_INDEX_INLINE_CB_BUDGET_B - alloc_B;
+         assert(hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.robust_index_inline_used_B =
+            HK_ROBUST_INDEX_INLINE_CB_BUDGET_B - alloc_B + 1;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.robust_index_inline_used_B = 0;
       }
 
-      /* AGX2 keeps the per-draw heap path. */
+      /* Non-AGX3 chips keep the existing geometry-heap path. */
       init_cmd(&dev, &cmd, AGX_CHIP_G13G, true);
-      uint32_t alloc_B = 0;
+      struct agx_draw small_odd = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), 66,
+         AGX_INDEX_SIZE_U16, false);
       assert(!hk_robust_index_inline_eligible(
-         &cmd, &small_u16, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+         &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+
+      /* HK_ROBUST_IDX_UNSHATTER=0 restores legacy M5/G18G-only 4 KiB limits. */
+      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
+      hk_robust_idx_unshatter_reset_cache();
+      assert(!hk_robust_idx_unshatter_enabled());
+
+      init_cmd(&dev, &cmd, AGX_CHIP_G17P, true);
+      assert(!hk_robust_index_inline_eligible(
+         &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+
+      init_cmd(&dev, &cmd, AGX_CHIP_G17C, true);
+      assert(hk_robust_index_inline_eligible(
+         &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+      struct agx_draw over_4k = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), 4098,
+         AGX_INDEX_SIZE_U16, false);
+      assert(!hk_robust_index_inline_eligible(
+         &cmd, &over_4k, AGX_PRIMITIVE_TRIANGLES, NULL));
+
+      unsetenv("HK_ROBUST_IDX_UNSHATTER");
+      hk_robust_idx_unshatter_reset_cache();
+      assert(hk_robust_idx_unshatter_enabled());
    }
 
    puts("hk_index_robustness: ok");

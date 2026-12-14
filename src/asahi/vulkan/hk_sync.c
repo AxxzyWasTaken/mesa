@@ -1043,6 +1043,25 @@ hk_g17p_vdm_usc_elide_enabled(void)
    return v != 0;
 }
 
+static int hk_robust_idx_unshatter_cached = -1;
+
+bool
+hk_robust_idx_unshatter_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_robust_idx_unshatter_cached);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_ROBUST_IDX_UNSHATTER", true) ? 1 : 0;
+      p_atomic_set(&hk_robust_idx_unshatter_cached, v);
+   }
+   return v != 0;
+}
+
+void
+hk_robust_idx_unshatter_reset_cache(void)
+{
+   p_atomic_set(&hk_robust_idx_unshatter_cached, -1);
+}
+
 void
 hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
