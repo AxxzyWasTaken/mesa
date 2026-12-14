@@ -999,9 +999,8 @@ fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
        agx_channels(I->dest[0]) != 1 || I->saturate || I->agx3_tex_coord_stage)
       return false;
 
-   if (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_PERSP_MUL_AGX3) {
-      if (I->nr_srcs != 2 ||
-          (I->op == AGX_OPCODE_PERSP_MUL_AGX3 && I->imm > 0x7f))
+   if (I->op == AGX_OPCODE_PERSP_MUL_AGX3) {
+      if (I->nr_srcs != 2 || I->imm > 0x7f)
          return false;
       for (unsigned i = 0; i < 2; ++i) {
          const agx_index src = I->src[i];
@@ -1012,10 +1011,32 @@ fma_staging_producer(const agx_instr *I, bool immutable_uniforms)
       return true;
    }
 
-   if (I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3)
+   if (I->op == AGX_OPCODE_FADD) {
+      if (I->nr_srcs != 2)
+         return false;
+      unsigned imms = 0;
+      for (unsigned i = 0; i < 2; ++i) {
+         const agx_index src = I->src[i];
+         const bool immediate = src.type == AGX_INDEX_IMMEDIATE;
+         if (src.size != (immediate ? AGX_SIZE_16 : AGX_SIZE_32) ||
+             agx_channels(src) != 1 || src.memory || src.abs)
+            return false;
+         if (immediate) {
+            if (src.neg || src.value >= 256)
+               return false;
+            imms++;
+         } else if (src.type != AGX_INDEX_NORMAL) {
+            return false;
+         }
+      }
+      return imms <= 1;
+   }
+
+   if ((I->op != AGX_OPCODE_FMUL || I->nr_srcs != 2) &&
+       (I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3))
       return false;
    unsigned special = 0;
-   for (unsigned i = 0; i < 3; ++i) {
+   for (unsigned i = 0; i < I->nr_srcs; ++i) {
       const agx_index src = I->src[i];
       const bool immediate = src.type == AGX_INDEX_IMMEDIATE;
       if (src.size != (immediate ? AGX_SIZE_16 : AGX_SIZE_32) ||
