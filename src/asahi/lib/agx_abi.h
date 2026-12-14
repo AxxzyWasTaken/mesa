@@ -115,6 +115,9 @@
 #define AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET 76
 #define AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET 80
 #define AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET 88
+#define AGX_G17P_BUFFER_TEXTURE_RAW_NONE     0u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_RGB32    1u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32   2u
 /* Sparse residency for a texel buffer.  G17P's buffer texture descriptor is
  * never put in AGX_IMAGE_MODE_SPARSE (hk_buffer_view.c builds a plain linear
  * 2D texture), so the hardware has no residency to report for one.  A sparse
