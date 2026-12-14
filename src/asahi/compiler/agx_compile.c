@@ -17383,6 +17383,51 @@ agx3_registers_overlap(agx_index a, agx_index b)
           b.value < a.value + agx_index_size_16(a);
 }
 
+/* Spilling leaves each fill directly before its consumer. Give the
+ * thread-private read some independent FP work to overlap, after register
+ * assignment so the longer live range cannot itself cause another spill.
+ * Preserve the order of every memory operation. Only cross scalar ALU,
+ * checking even partial register overlaps before the last-use pass.
+ */
+void
+agx3_schedule_static_fills(agx_context *ctx)
+{
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (I->op != AGX_OPCODE_STACK_LOAD || I->nr_srcs != 1 ||
+             I->src[0].type != AGX_INDEX_IMMEDIATE || I->nr_dests != 1 ||
+             I->dest[0].type != AGX_INDEX_REGISTER || I->dest[0].memory ||
+             I->mask != 1)
+            continue;
+
+         agx_instr *first = I;
+         for (unsigned i = 0; i < 8; ++i) {
+            if (first->link.prev == &block->instructions)
+               break;
+            agx_instr *J = list_entry(first->link.prev, agx_instr, link);
+            if ((J->op != AGX_OPCODE_FFMA && J->op != AGX_OPCODE_FADD &&
+                 J->op != AGX_OPCODE_FMUL) ||
+                J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
+                J->dest[0].memory || agx_channels(J->dest[0]) != 1 ||
+                J->agx3_tex_coord_stage || J->agx3_tex_coord_component ||
+                J->agx3_tex_coord_start ||
+                agx3_registers_overlap(I->dest[0], J->dest[0]))
+               break;
+            bool conflict = false;
+            agx_foreach_src(J, s)
+               conflict |= agx3_registers_overlap(I->dest[0], J->src[s]);
+            if (conflict)
+               break;
+            first = J;
+         }
+
+         if (first != I) {
+            list_del(&I->link);
+            list_addtail(&I->link, &first->link);
+         }
+      }
+   }
+}
 static bool
 agx3_loads_independent(const agx_instr *A, const agx_instr *B)
 {
@@ -20616,6 +20661,12 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (ctx->spilled_by_load)
       agx3_order_fragment_device_loads_after_ra(ctx);
 
+   if (!ctx->is_preamble && ctx->scratch_size_B &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       (ctx->stage == MESA_SHADER_COMPUTE ||
+        ctx->stage == MESA_SHADER_FRAGMENT ||
+        ctx->stage == MESA_SHADER_VERTEX))
+      agx3_schedule_static_fills(ctx);
    /* Set last-use bits after lowering pseudo for best results. */
    agx_opt_register_cache(ctx);
 
