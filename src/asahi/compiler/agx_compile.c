@@ -22282,6 +22282,12 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
          move_pre &= ~(nir_move_load_input | nir_move_load_frag_coord |
                        nir_move_load_ubo);
       NIR_PASS(_, nir, nir_opt_move, move_pre);
+
+      /* Split expensive expressions shared by mutually exclusive paths
+       * after ordinary sinking has found their common dominator.
+       */
+      if (!post_lower && (move_all & nir_move_alu))
+         NIR_PASS(_, nir, agx_nir_opt_sink_branch_alu);
    }
    /* Local-memory offsets are narrowed before the key-dependent optimizer so
     * conversion lowering and cleanup remain part of the normal pipeline.
