@@ -567,12 +567,26 @@ constant_use_accepts_uniform_effective(agx_context *ctx, const agx_instr *I,
                                        block_in_loop);
 }
 
-/* The late AGX3 round promotes only float constants that AGX3 constant
- * materialization left in GPRs for native uniform-operand forms. */
+/* The late AGX3 round promotes constants that AGX3 constant materialization
+ * and CF/modifier lowering (e.g. 0x7fffffff/0x80000000 bitops and materialized
+ * IADD/float constants) left in GPRs for native uniform-operand forms. */
 static bool
 late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
 {
+   if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD) {
+      if (I->nr_srcs > 3 || uniform >= AGX_NUM_UNIFORMS)
+         return false;
+      agx_instr candidate = *I;
+      agx_index sources[3];
+      memcpy(sources, I->src, I->nr_srcs * sizeof(*sources));
+      candidate.src = sources;
+      sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
+      struct agx3_uniform_integer_desc desc;
+      return agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
+                                               &candidate, false, &desc);
+   }
+
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
       if (agx3b_avoids_half_float_uniform_in_loop(ctx, I, size, block_in_loop))
          return false;

@@ -28,6 +28,7 @@ static_assert(AGX_VDM_STREAM_TERMINATE_CORE_LENGTH <=
               "a stream link covers the terminate record it replaces");
 
 static int hk_pass_merge_unified_ext_cache = -1;
+static int hk_pass_merge_local_att_cache = -1;
 
 bool
 hk_pass_merge_unified_ext_enabled(void)
@@ -44,6 +45,23 @@ void
 hk_pass_merge_unified_ext_set_for_test(int value)
 {
    p_atomic_set(&hk_pass_merge_unified_ext_cache, value);
+}
+
+bool
+hk_pass_merge_local_att_enabled(void)
+{
+   int v = p_atomic_read_relaxed(&hk_pass_merge_local_att_cache);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_PASS_MERGE_LOCAL_ATT", true) ? 1 : 0;
+      p_atomic_set(&hk_pass_merge_local_att_cache, v);
+   }
+   return v != 0;
+}
+
+void
+hk_pass_merge_local_att_set_for_test(int value)
+{
+   p_atomic_set(&hk_pass_merge_local_att_cache, value);
 }
 
 const char *
@@ -487,6 +505,7 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
       .ordered = cs->m5_ordered,
       .non_local_src = cs->m5_non_local_src,
       .att_available = cs->m5_att_available,
+      .att_local_avail_stages = cs->m5_att_local_avail_stages,
       .att_visible = cs->m5_ordered && cs->m5_att_available,
       .writes_memory = cs->m5_shader_writes_memory,
       .unsafe = cs->render_pack_unsafe,
@@ -495,59 +514,116 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
    };
 }
 
-/* Whether the run is ordered once `b` follows `a`: a dependency recorded
- * between them, or one inside either stream (as hk_m5_pass_merge_begin()
- * counts one recorded before an earlier continuation of a stream; its first
- * scope reaches every earlier member, its second every later one), or one
- * earlier in the run. */
-static bool
-run_ordered(const struct hk_render_pack_run_state *run,
-            const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
-            const struct hk_cs *bs)
+static void
+hk_render_pack_head_chain_replay(const struct hk_render_pack_edges *e,
+                                 const struct hk_render_pack_pass *pass,
+                                 bool *att_available,
+                                 VkPipelineStageFlags2 *stages)
 {
-   const uint8_t dep = MAX2(a->render_pack.tail_dep, b->render_pack.head_dep);
-   return run->ordered || dep == HK_M5_MERGE_DEP_ORDERED || bs->m5_ordered;
+   if (!e || !stages || !*stages)
+      return;
+   const bool unified_ext = hk_pass_merge_unified_ext_enabled();
+   for (unsigned k = 0; k < e->head_chain_count; ++k) {
+      const struct hk_render_pack_head_chain_edge *edge = &e->head_chain[k];
+      if ((*stages & edge->src) == 0)
+         continue;
+      bool promotes = edge->promotes;
+      if (promotes && edge->image && pass && unified_ext &&
+          !hk_render_pack_pass_aliases_image(pass, edge->image))
+         promotes = false;
+      if (promotes)
+         *att_available = true;
+      else
+         *stages |= edge->dst_reach;
+   }
+   if (e->head_chain_overflow && *stages) {
+      *stages = ~(VkPipelineStageFlags2)0;
+      if (e->head_chain_overflow_promotes)
+         *att_available = true;
+   }
 }
 
-/* Whether any barrier between or inside the run's members had a graphics first
- * scope outside the attachment stages (hk_m5_pass_merge_non_local_src()). */
-static bool
-run_non_local_src(const struct hk_render_pack_run_state *run,
-                  const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
-                  const struct hk_cs *bs)
+static void
+run_apply_tail(struct hk_render_pack_run_state *st,
+               const struct hk_cmd_buffer *a)
 {
-   return run->non_local_src || a->render_pack.tail_non_local_src ||
-          b->render_pack.head_non_local_src || bs->m5_non_local_src;
+   if (!st || !a || st->tail_applied)
+      return;
+
+   const struct hk_render_pack_edges *ea = &a->render_pack;
+   st->non_local_src |= ea->tail_non_local_src;
+   hk_pass_merge_chain_replay(&ea->tail_chain, &st->att_available,
+                              &st->att_local_avail_stages);
+   st->att_available |= ea->tail_att_available;
+   st->att_local_avail_stages |= ea->tail_att_local_avail_stages;
+   if (ea->tail_dep == HK_M5_MERGE_DEP_ORDERED) {
+      st->ordered = true;
+      if (!ea->tail_att_not_visible)
+         st->att_visible = true;
+   }
+   if (st->ordered && st->att_available)
+      st->att_visible = true;
+   st->tail_applied = true;
 }
 
-/* Whether any barrier between or inside the run's members made attachment
- * writes available (regardless of whether that barrier was local or ordered).
- * A later ordered barrier with srcAccessMask == 0 chains visibility onto it. */
-static bool
-run_att_available(const struct hk_render_pack_run_state *run,
-                  const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
-                  const struct hk_cs *bs)
+void
+hk_render_pack_run_note_tail(struct hk_render_pack_run_state *run,
+                             const struct hk_cmd_buffer *a)
 {
-   return run->att_available || a->render_pack.tail_att_available ||
-          b->render_pack.head_att_available || bs->m5_att_available;
+   run_apply_tail(run, a);
 }
 
-static bool
-run_att_visible(const struct hk_render_pack_run_state *run,
-                const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
-                const struct hk_cs *bs)
+/* Evaluate the run state once `b` (stream `bs`) follows `a` in chronological
+ * barrier order: `a` tail (unless already applied ahead of timestamp-only CBs)
+ * -> `b` head -> `bs` intra-CB merged barriers. */
+static struct hk_render_pack_run_state
+run_eval_next(const struct hk_render_pack_run_state *run,
+              const struct hk_cmd_buffer *a, const struct hk_cmd_buffer *b,
+              const struct hk_cs *bs)
 {
-   const bool tail_vis =
-      a->render_pack.tail_dep == HK_M5_MERGE_DEP_ORDERED &&
-      !a->render_pack.tail_att_not_visible;
-   const bool head_vis =
-      b->render_pack.head_dep == HK_M5_MERGE_DEP_ORDERED &&
-      !b->render_pack.head_att_not_visible;
-   const bool chained =
-      run_ordered(run, a, b, bs) && run_att_available(run, a, b, bs);
-   return run->att_visible || tail_vis || head_vis || chained ||
-          (bs->m5_ordered && bs->m5_att_available);
+   struct hk_render_pack_run_state next = *run;
+   const struct hk_render_pack_edges *eb = &b->render_pack;
+
+   run_apply_tail(&next, a);
+
+   next.non_local_src |= eb->head_non_local_src;
+   hk_render_pack_head_chain_replay(eb, &eb->head_pass, &next.att_available,
+                                    &next.att_local_avail_stages);
+   next.att_available |= eb->head_att_available;
+   next.att_local_avail_stages |= eb->head_att_local_avail_stages;
+   if (eb->head_dep == HK_M5_MERGE_DEP_ORDERED) {
+      next.ordered = true;
+      if (!eb->head_att_not_visible)
+         next.att_visible = true;
+      else if (eb->head_chain_count == 0 && !eb->head_chain_overflow &&
+               next.att_local_avail_stages)
+         next.att_available = true;
+   }
+
+   next.non_local_src |= bs->m5_non_local_src;
+   hk_pass_merge_chain_replay(&bs->m5_chain, &next.att_available,
+                              &next.att_local_avail_stages);
+   next.att_available |= bs->m5_att_available;
+   next.att_local_avail_stages |= bs->m5_att_local_avail_stages;
+   if (bs->m5_ordered) {
+      next.ordered = true;
+      if (bs->m5_att_available)
+         next.att_visible = true;
+      else if (bs->m5_chain.count == 0 && !bs->m5_chain.overflow &&
+               next.att_local_avail_stages)
+         next.att_available = true;
+   }
+
+   if (next.ordered && next.att_available)
+      next.att_visible = true;
+
+   next.writes_memory |= bs->m5_shader_writes_memory;
+   next.unsafe |= bs->render_pack_unsafe;
+   next.pushed_attachment |= pushes_attachment(b, &eb->head_pass);
+   next.tail_applied = false;
+   return next;
 }
+
 const char *
 hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
                         const struct hk_cmd_buffer *a,
@@ -572,9 +648,10 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    if (first->sync.usc_inval_elided)
       return "usc inval needed";
 
-   const bool ordered = run_ordered(run, a, b, bs);
-   const bool non_local_src = run_non_local_src(run, a, b, bs);
-   const bool att_visible = run_att_visible(run, a, b, bs);
+   const struct hk_render_pack_run_state next = run_eval_next(run, a, b, bs);
+   const bool ordered = next.ordered;
+   const bool non_local_src = next.non_local_src;
+   const bool att_visible = next.att_visible;
    const char *why = hk_render_pack_continues(&ea->tail_pass, &eb->head_pass,
                                               ordered, non_local_src,
                                               att_visible);
@@ -587,12 +664,11 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
     * descriptor a member pushed names an attachment (descriptor sets cannot,
     * hk_render_pack_continues() requires attachment-only layouts). */
    if (ordered) {
-      if (run->writes_memory || bs->m5_shader_writes_memory)
+      if (next.writes_memory)
          return "ordered, writes memory";
-      if (run->unsafe || bs->render_pack_unsafe)
+      if (next.unsafe)
          return "ordered, draw hazard";
-      if (att_visible &&
-          (run->pushed_attachment || pushes_attachment(b, &eb->head_pass)))
+      if (att_visible && next.pushed_attachment)
          return "ordered, attachment pushed as a descriptor";
    }
 
@@ -742,13 +818,7 @@ hk_render_pack_run_join(struct hk_render_pack_run_state *run,
 {
    if (!run || !a || !b || !bs)
       return;
-   run->ordered = run_ordered(run, a, b, bs);
-   run->non_local_src = run_non_local_src(run, a, b, bs);
-   run->att_available = run_att_available(run, a, b, bs);
-   run->att_visible = run_att_visible(run, a, b, bs);
-   run->writes_memory |= bs->m5_shader_writes_memory;
-   run->unsafe |= bs->render_pack_unsafe;
-   run->pushed_attachment |= pushes_attachment(b, &b->render_pack.head_pass);
+   *run = run_eval_next(run, a, b, bs);
 }
 
 bool
@@ -1564,11 +1634,17 @@ hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
    }
 
    state->non_local_src |= et->head_non_local_src;
+   hk_render_pack_head_chain_replay(et, next_pass, &state->att_available,
+                                    &state->att_local_avail_stages);
    state->att_available |= et->head_att_available;
+   state->att_local_avail_stages |= et->head_att_local_avail_stages;
    if (et->head_dep == HK_M5_MERGE_DEP_ORDERED) {
       state->ordered = true;
       if (!et->head_att_not_visible)
          state->att_visible = true;
+      else if (et->head_chain_count == 0 && !et->head_chain_overflow &&
+               state->att_local_avail_stages)
+         state->att_available = true;
    }
    if (state->ordered && state->att_available)
       state->att_visible = true;

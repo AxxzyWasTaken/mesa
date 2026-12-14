@@ -972,6 +972,21 @@ lower_lane_function_shuffle(nir_builder *b, nir_def *data, nir_def *target)
    return NULL;
 }
 
+/* On AGX3B (emulates_ufind_msb == true), compute ctz(ballot(true)) as
+ * bit_count(~mask & (mask - 1)). Since the calling lane is active, mask != 0
+ * and ~mask & (mask - 1) has exactly k trailing ones where k is the lowest
+ * active lane index. agx_optimizer_bitop folds ~mask & (mask - 1) into one
+ * bitop, taking 1 ballot + 3 ALU ops and sharing any live ballot(true) in the
+ * same convergent block via CSE. */
+static nir_def *
+lower_agx3b_first_active_lane(nir_builder *b)
+{
+   nir_def *active_mask = nir_ballot(b, 1, 32, nir_imm_true(b));
+   nir_def *trailing =
+      nir_iand(b, nir_inot(b, active_mask), nir_iadd_imm(b, active_mask, -1));
+   return nir_bit_count(b, trailing);
+}
+
 /* Single-source dispatch for AGX's custom subgroup lowerings.
  * When `b == NULL`, reports whether `lower()` would rewrite `intr` as a
  * required legalization (excluding the optional popcount(ballot(true))
@@ -1014,15 +1029,15 @@ lower_custom_subgroup_intrinsic(
    case nir_intrinsic_first_invocation: {
       if (!b)
          return true;
-      nir_def *active_id = nir_load_active_subgroup_invocation_agx(b, 16);
-      nir_def *is_first = nir_ieq_imm(b, active_id, 0);
-      nir_def *first_bit = nir_ballot(b, 1, 32, is_first);
-      /* first_bit is guaranteed to be a single bit (1u << k) because the
-       * calling lane is active, so popcount(first_bit - 1) == k in 2 ops
-       * without emulating ufind_msb on AGX3B. */
-      nir_def *lane = agx_options->emulates_ufind_msb
-                         ? nir_bit_count(b, nir_iadd_imm(b, first_bit, -1))
-                         : nir_ufind_msb(b, first_bit);
+      nir_def *lane;
+      if (agx_options->emulates_ufind_msb) {
+         lane = lower_agx3b_first_active_lane(b);
+      } else {
+         nir_def *active_id = nir_load_active_subgroup_invocation_agx(b, 16);
+         nir_def *is_first = nir_ieq_imm(b, active_id, 0);
+         nir_def *first_bit = nir_ballot(b, 1, 32, is_first);
+         lane = nir_ufind_msb(b, first_bit);
+      }
       nir_def_rewrite_uses(&intr->def, lane);
       return true;
    }
@@ -1054,10 +1069,7 @@ lower_custom_subgroup_intrinsic(
        */
       nir_def *active_bit;
       if (agx_options->emulates_ufind_msb) {
-         nir_def *active_id = nir_load_active_subgroup_invocation_agx(b, 16);
-         nir_def *first_bit =
-            nir_ballot(b, 1, 32, nir_ieq_imm(b, active_id, 0));
-         active_bit = nir_bit_count(b, nir_iadd_imm(b, first_bit, -1));
+         active_bit = lower_agx3b_first_active_lane(b);
       } else {
          nir_def *active_mask = nir_ballot(b, 1, 32, nir_imm_true(b));
          active_bit = nir_ufind_msb(b, active_mask);

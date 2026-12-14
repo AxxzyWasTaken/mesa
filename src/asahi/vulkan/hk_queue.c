@@ -5405,6 +5405,119 @@ hk_queue_materialize_ts_aliases(
    return VK_SUCCESS;
 }
 
+struct hk_wait_dedup_slot {
+   const struct vk_sync *sync;
+   uint32_t winner;
+   uint64_t max_val;
+};
+
+static inline uint32_t
+hk_wait_sync_hash(const struct vk_sync *sync)
+{
+   const uintptr_t p = (uintptr_t)sync;
+   return (uint32_t)(((p >> 4) ^ (p >> 13)) * 2654435761u);
+}
+
+/* Mark timeline waits that are dominated by another wait on the same timeline
+ * semaphore (strictly higher wait_value, or equal wait_value at a larger index)
+ * in O(N) expected time without heap allocation for <= 32 waits. */
+void
+hk_submit_mark_skipped_timeline_waits(const struct vk_sync_wait *waits,
+                                      uint32_t wait_count, bool *skip_out)
+{
+   if (wait_count == 0)
+      return;
+   if (wait_count == 1) {
+      skip_out[0] = false;
+      return;
+   }
+
+   if (wait_count <= 4) {
+      for (uint32_t i = 0; i < wait_count; ++i) {
+         bool skip = false;
+         if (vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE) {
+            const uint64_t v1 = waits[i].wait_value;
+            for (uint32_t j = 0; j < wait_count; ++j) {
+               const uint64_t v2 = waits[j].wait_value;
+               if (i != j && waits[i].sync == waits[j].sync &&
+                   (v1 < v2 || (v1 == v2 && i < j))) {
+                  skip = true;
+                  break;
+               }
+            }
+         }
+         skip_out[i] = skip;
+      }
+      return;
+   }
+
+   uint32_t cap = 16;
+   while (cap < wait_count * 2u && cap < (1u << 30))
+      cap <<= 1;
+
+   struct hk_wait_dedup_slot stack_ht[64];
+   struct hk_wait_dedup_slot *ht = stack_ht;
+   struct hk_wait_dedup_slot *heap_ht = NULL;
+   if (cap > ARRAY_SIZE(stack_ht)) {
+      heap_ht = calloc(cap, sizeof(*heap_ht));
+      ht = heap_ht;
+   } else {
+      memset(stack_ht, 0, cap * sizeof(*stack_ht));
+   }
+
+   if (unlikely(!ht)) {
+      for (uint32_t i = 0; i < wait_count; ++i) {
+         bool skip = false;
+         if (vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE) {
+            const uint64_t v1 = waits[i].wait_value;
+            for (uint32_t j = 0; j < wait_count; ++j) {
+               const uint64_t v2 = waits[j].wait_value;
+               if (i != j && waits[i].sync == waits[j].sync &&
+                   (v1 < v2 || (v1 == v2 && i < j))) {
+                  skip = true;
+                  break;
+               }
+            }
+         }
+         skip_out[i] = skip;
+      }
+      return;
+   }
+
+   const uint32_t mask = cap - 1u;
+   for (uint32_t i = 0; i < wait_count; ++i) {
+      skip_out[i] = false;
+      const struct vk_sync *sync = waits[i].sync;
+      if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
+         continue;
+
+      uint32_t idx = hk_wait_sync_hash(sync) & mask;
+      for (;;) {
+         if (!ht[idx].sync) {
+            ht[idx] = (struct hk_wait_dedup_slot){
+               .sync = sync,
+               .winner = i,
+               .max_val = waits[i].wait_value,
+            };
+            break;
+         }
+         if (ht[idx].sync == sync) {
+            if (waits[i].wait_value >= ht[idx].max_val) {
+               skip_out[ht[idx].winner] = true;
+               ht[idx].winner = i;
+               ht[idx].max_val = waits[i].wait_value;
+            } else {
+               skip_out[i] = true;
+            }
+            break;
+         }
+         idx = (idx + 1u) & mask;
+      }
+   }
+
+   free(heap_ht);
+}
+
 static VkResult
 queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
                               struct vk_queue_submit *submit,
@@ -6512,6 +6625,21 @@ check_ts_aliases:
       !waits_gpu_internal &&
       hk_queue_track_external_waits(dev, queue, submit, &ext_wait_new_point);
 
+   bool wait_skip_stack[64];
+   bool *wait_skip_heap = NULL;
+   bool *wait_skip = NULL;
+   if (submit->wait_count > 1) {
+      if (submit->wait_count <= ARRAY_SIZE(wait_skip_stack)) {
+         wait_skip = wait_skip_stack;
+      } else {
+         wait_skip_heap = malloc(submit->wait_count * sizeof(*wait_skip_heap));
+         wait_skip = wait_skip_heap;
+      }
+      if (wait_skip)
+         hk_submit_mark_skipped_timeline_waits(submit->waits,
+                                               submit->wait_count, wait_skip);
+   }
+
    bool wait_blocks_vtx = own_wait >= 0;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       const VkPipelineStageFlags2 wait_stages = submit->waits[i].stage_mask;
@@ -6521,22 +6649,21 @@ check_ts_aliases:
 
       /* The kernel rejects the submission if we try to wait on the same
        * timeline semaphore at multiple points: only the largest value of
-       * a timeline is waited for, which covers the others.
-       *
-       * TODO: Can we relax the UAPI?
-       *
-       * XXX: This is quadratic time.
-       */
+       * a timeline is waited for, which covers the others. */
       if (submit->wait_count > 1 &&
           (vk_sync_get_flags(submit->waits[i].sync) & VK_SYNC_IS_TIMELINE)) {
          bool skip = false;
-         const uint64_t v1 = submit->waits[i].wait_value;
-         for (unsigned j = 0; j < submit->wait_count; ++j) {
-            const uint64_t v2 = submit->waits[j].wait_value;
-            if (i != j && submit->waits[i].sync == submit->waits[j].sync &&
-                (v1 < v2 || (v1 == v2 && i < j))) {
-               skip = true;
-               break;
+         if (likely(wait_skip != NULL)) {
+            skip = wait_skip[i];
+         } else {
+            const uint64_t v1 = submit->waits[i].wait_value;
+            for (unsigned j = 0; j < submit->wait_count; ++j) {
+               const uint64_t v2 = submit->waits[j].wait_value;
+               if (i != j && submit->waits[i].sync == submit->waits[j].sync &&
+                   (v1 < v2 || (v1 == v2 && i < j))) {
+                  skip = true;
+                  break;
+               }
             }
          }
 
@@ -6560,6 +6687,7 @@ check_ts_aliases:
       asahi_fill_sync(&syncs[wait_count++], submit->waits[i].sync,
                       submit->waits[i].wait_value);
    }
+   free(wait_skip_heap);
 
    for (unsigned i = 0; i < kernel_signal_count; ++i) {
       asahi_fill_sync(&syncs[wait_count + i], submit->signals[i].sync,
@@ -8009,9 +8137,11 @@ DEBUG_GET_ONCE_OPTION(hk_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
 DEBUG_GET_ONCE_OPTION(aurora_m5_pack_atomics_opt, "AURORA_M5_PACK_ATOMICS", NULL)
 DEBUG_GET_ONCE_OPTION(m5_pack_atomics_opt, "ASAHI_M5_PACK_ATOMICS", NULL)
 
-static bool
-hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
-                               struct hk_queue_done_cache *done_cache)
+static util_once_flag hk_pack_atomics_opt_once = UTIL_ONCE_FLAG_INIT;
+static const char *hk_pack_atomics_opt_cached;
+
+static void
+hk_pack_atomics_opt_init(void)
 {
    const char *opt = debug_get_option_brl_pack_atomics_opt();
    if (!opt)
@@ -8020,6 +8150,15 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
       opt = debug_get_option_aurora_m5_pack_atomics_opt();
    if (!opt)
       opt = debug_get_option_m5_pack_atomics_opt();
+   hk_pack_atomics_opt_cached = opt;
+}
+
+static bool
+hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
+                               struct hk_queue_done_cache *done_cache)
+{
+   util_call_once(&hk_pack_atomics_opt_once, hk_pack_atomics_opt_init);
+   const char *opt = hk_pack_atomics_opt_cached;
 
    const struct hk_queue *as = dev->host_as.queue;
    if (as && as != queue && !vk_queue_is_emulated(&as->vk))
@@ -8028,14 +8167,14 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
    if (dev->dev.chip == AGX_CHIP_G16G)
       return hk_pack_atomics_choice(true, opt, queue->sib.count);
 
-   /* Check the chip default / option before querying the syncobj for
-    * sibling activity so disabled callers never pay a drmSyncobjQuery ioctl. */
+   /* Check the chip default / option and cheap in-memory queue/kick guards
+    * before querying the syncobj for sibling activity so multi-queue or
+    * disabled callers never pay a drmSyncobjQuery ioctl. */
    const bool default_on = agx_chip_agx3_path(dev->dev.chip);
    if (!hk_pack_atomics_choice(default_on, opt, 1))
       return false;
-   if ((queue->kick.watched &&
-        (!dev->compute_kick || p_atomic_read(&dev->compute_kick_queues))) ||
-       hk_sibling_in_flight(dev, queue, done_cache))
+   if (queue->kick.watched &&
+       (!dev->compute_kick || p_atomic_read(&dev->compute_kick_queues)))
       return false;
 
    vk_foreach_queue(iter, &dev->vk) {
@@ -8045,6 +8184,10 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
       if (other != queue)
          return false;
    }
+
+   if (hk_sibling_in_flight(dev, queue, done_cache))
+      return false;
+
    return true;
 }
 
@@ -13381,6 +13524,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                 sizeof(tmp_post_tail_req));
          const char *why = NULL;
          if (skipped_ts_cbs) {
+            hk_render_pack_run_note_tail(&tmp_state, cmds[prev]);
             for (unsigned t = next; t < b && !why; ++t) {
                if (!hk_render_pack_ts_cb_compatible(
                       cmds[t], &cmds[b]->render_pack.head_pass, &tmp_state)) {
@@ -14761,18 +14905,23 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
 static VkResult
 queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
                      struct vk_queue_submit *submit, bool allow_gpu_waits,
-                     bool *untouched)
+                     uint32_t submit_flags, bool *untouched)
 {
    /* Before anything copies or packs the recorded streams: which passes
     * start their depth tiles from a value their layer holds. */
-   hk_zclear_resolve(dev, submit->command_buffers,
-                     submit->command_buffer_count);
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ZCLEAR)) {
+      hk_zclear_resolve(dev, submit->command_buffers,
+                        submit->command_buffer_count);
+   }
 
    /* Render packing first: it also writes back the tails of command
     * buffers an earlier submission packed (hk_render_pack_runs()). */
    struct vk_queue_submit rendered;
    struct vk_queue_submit *original = submit;
-   if (hk_render_pack_runs(dev, queue, submit, &rendered))
+   const bool did_rpack =
+      (submit_flags & HK_CMD_SUBMIT_HAS_VDM) &&
+      hk_render_pack_runs(dev, queue, submit, &rendered);
+   if (did_rpack)
       submit = &rendered;
    struct agx_bo *rpack_pre_bo = queue->rpack.pre_bo;
    queue->rpack.pre_bo = NULL;
@@ -14780,15 +14929,21 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    /* Detach deferred graphics-scoped leading timestamps on remaining unpacked
     * heavy renders without mutating recorded command buffers. */
    struct vk_queue_submit detached;
-   if (hk_lead_ts_detach_submit(dev, queue, submit, &detached))
+   const bool did_detach =
+      (did_rpack || (submit_flags & HK_CMD_SUBMIT_HAS_LEAD_TS)) &&
+      hk_lead_ts_detach_submit(dev, queue, submit, &detached);
+   if (did_detach) {
       submit = &detached;
+      submit_flags |= HK_CMD_SUBMIT_HAS_COMPUTE;
+   }
 
-   /* Fast-path single-CB and sparse-bind submits before taking the alias
-    * patch rwlock or calling into submit packing (which carries stack buffers
-    * for multi-CB runs). */
-   if (submit->command_buffer_count < 2 || submit->buffer_bind_count ||
-       submit->image_bind_count || submit->image_opaque_bind_count ||
-       !hk_pack_runs_enabled(dev)) {
+   /* Fast-path single-CB, graphics-only, and sparse-bind submits before taking
+    * the alias patch rwlock or calling into submit packing (which carries stack
+    * buffers for multi-CB runs and may query sibling syncobjs). */
+   if (submit->command_buffer_count < 2 ||
+       !(submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE) ||
+       submit->buffer_bind_count || submit->image_bind_count ||
+       submit->image_opaque_bind_count || !hk_pack_runs_enabled(dev)) {
       VkResult result = queue_submit_recordings(
          dev, queue, submit, original, rpack_pre_bo ? &rpack_pre_bo : NULL,
          rpack_pre_bo ? 1 : 0, NULL, allow_gpu_waits, untouched);
@@ -14796,18 +14951,21 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
       return result;
    }
 
-   const bool guard = hk_compute_kick_pack_atomics_begin(dev, queue);
+   const bool has_cdm_atomics =
+      (submit_flags & HK_CMD_SUBMIT_HAS_CDM_ATOMICS) != 0;
+   const bool guard =
+      has_cdm_atomics && hk_compute_kick_pack_atomics_begin(dev, queue);
    const uint64_t before = queue->drm.timeline_value;
    bool packed_atomics = false;
-   VkResult result = queue_submit_packed_segment(dev, queue, submit, original,
-                                                rpack_pre_bo, allow_gpu_waits,
-                                                !queue->kick.watched || guard,
-                                                &packed_atomics, untouched);
+   VkResult result = queue_submit_packed_segment(
+      dev, queue, submit, original, rpack_pre_bo, allow_gpu_waits,
+      has_cdm_atomics && (!queue->kick.watched || guard),
+      &packed_atomics, untouched);
    agx_bo_unreference(&dev->dev, rpack_pre_bo);
    if (guard) {
       const uint64_t after = queue->drm.timeline_value;
-      hk_compute_kick_pack_atomics_end(dev, queue,
-                                      packed_atomics && after > before ? after : 0);
+      hk_compute_kick_pack_atomics_end(
+         dev, queue, packed_atomics && after > before ? after : 0);
    }
    return result;
 }
@@ -15008,13 +15166,17 @@ hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
 
 static VkResult
 queue_submit(struct hk_device *dev, struct hk_queue *queue,
-             struct vk_queue_submit *submit, bool *untouched)
+             struct vk_queue_submit *submit, uint32_t submit_flags,
+             bool *untouched)
 {
    unsigned host_reset_prefix = 0;
-   VkResult host_reset_res = hk_queue_try_host_reset_submit(
-      dev, queue, submit, &host_reset_prefix, untouched);
-   if (host_reset_prefix == submit->command_buffer_count && host_reset_prefix > 0)
-      return host_reset_res;
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_PURE_TS_QRESET)) {
+      VkResult host_reset_res = hk_queue_try_host_reset_submit(
+         dev, queue, submit, &host_reset_prefix, untouched);
+      if (host_reset_prefix == submit->command_buffer_count &&
+          host_reset_prefix > 0)
+         return host_reset_res;
+   }
 
    struct vk_queue_submit trimmed;
    if (host_reset_prefix > 0) {
@@ -15026,24 +15188,26 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (submit->command_buffer_count <= 1) {
-      VkResult result =
-         queue_submit_segment(dev, queue, submit, true, untouched);
+      VkResult result = queue_submit_segment(dev, queue, submit, true,
+                                             submit_flags, untouched);
       if (result != VK_SUCCESS && host_reset_prefix > 0 && untouched)
          *untouched = false;
       return result;
    }
    bool needs_split = false;
-   for (unsigned i = 1; i < submit->command_buffer_count; ++i) {
-      const struct hk_cmd_buffer *cmd =
-         (const struct hk_cmd_buffer *)submit->command_buffers[i];
-      if (cmd->sync.has_unordered_start_ts) {
-         needs_split = true;
-         break;
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_UNORDERED_TS)) {
+      for (unsigned i = 1; i < submit->command_buffer_count; ++i) {
+         const struct hk_cmd_buffer *cmd =
+            (const struct hk_cmd_buffer *)submit->command_buffers[i];
+         if (cmd->sync.has_unordered_start_ts) {
+            needs_split = true;
+            break;
+         }
       }
    }
    if (!needs_split) {
-      VkResult result =
-         queue_submit_segment(dev, queue, submit, true, untouched);
+      VkResult result = queue_submit_segment(dev, queue, submit, true,
+                                             submit_flags, untouched);
       if (result != VK_SUCCESS && host_reset_prefix > 0 && untouched)
          *untouched = false;
       return result;
@@ -15074,8 +15238,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       }
 
       bool seg_untouched = false;
-      VkResult result =
-         queue_submit_segment(dev, queue, &seg, false, &seg_untouched);
+      VkResult result = queue_submit_segment(dev, queue, &seg, false,
+                                             submit_flags, &seg_untouched);
       if (start > 0 || !seg_untouched)
          *untouched = false;
       if (result != VK_SUCCESS) {
@@ -15115,6 +15279,44 @@ hk_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit)
    return NULL;
 }
 
+/* Single-pass entry scan over submit->command_buffers[]: detects any failed
+ * recording and aggregates each command buffer's precomputed submit_flags. If
+ * any command buffer was not finalized through hk_EndCommandBuffer() (missing
+ * HK_CMD_SUBMIT_FLAGS_VALID), conservatively enables all slow-path flags and
+ * leaves HK_CMD_SUBMIT_FLAGS_VALID unset in the return value. */
+uint32_t
+hk_submit_aggregate_flags(const struct vk_queue_submit *submit,
+                          struct vk_command_buffer **errored_out)
+{
+   if (errored_out)
+      *errored_out = NULL;
+
+   uint32_t agg = 0;
+   bool all_valid = true;
+   for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+      struct vk_command_buffer *vk_cmd = submit->command_buffers[i];
+      if (unlikely(vk_command_buffer_has_error(vk_cmd))) {
+         if (errored_out)
+            *errored_out = vk_cmd;
+         return 0;
+      }
+      const struct hk_cmd_buffer *cmd = (const struct hk_cmd_buffer *)vk_cmd;
+      const uint32_t f = cmd->submit_flags;
+      if (likely(f & HK_CMD_SUBMIT_FLAGS_VALID)) {
+         agg |= f;
+      } else {
+         all_valid = false;
+         agg |= HK_CMD_SUBMIT_ALL_SLOW_MASK;
+      }
+   }
+
+   if (all_valid)
+      agg |= HK_CMD_SUBMIT_FLAGS_VALID;
+   else
+      agg &= ~HK_CMD_SUBMIT_FLAGS_VALID;
+   return agg;
+}
+
 static VkResult
 hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -15127,9 +15329,10 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    /* Submitting a command buffer whose recording failed is invalid usage,
     * and its control streams may stop short of their end. The GPU must never
     * run them: the device is lost for this client instead.
+    * Aggregate per-CB submit_flags in the same single pass.
     */
-   struct vk_command_buffer *errored =
-      hk_submit_first_errored_cmd_buffer(submit);
+   struct vk_command_buffer *errored = NULL;
+   const uint32_t submit_flags = hk_submit_aggregate_flags(submit, &errored);
    if (unlikely(errored)) {
       return vk_queue_set_lost(&queue->vk,
                                "submitted a command buffer recorded with %s",
@@ -15140,7 +15343,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * memory scope at their patch sites (hk_cdm_alias_scope()), before
     * anything reads their streams: submit packing copies them, holding
     * host_alias.patch_lock shared (queue_submit()). */
-   if (unlikely(dev->host_alias.dynamic)) {
+   if (unlikely(dev->host_alias.dynamic) &&
+       unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ALIAS_SITES)) {
       if (p_atomic_read(&dev->alias_live))
          hk_submit_patch_alias_sites(dev, submit->command_buffers,
                                      submit->command_buffer_count);
@@ -15153,7 +15357,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * carry the reduced AGX2 barrier word at their patch sites; write the
     * full word before the streams are packed (host_alias.patch_lock, same
     * lifetime rule as the alias sites above). */
-   if (unlikely(p_atomic_read(&dev->sparse_used)))
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES) &&
+       unlikely(p_atomic_read(&dev->sparse_used)))
       hk_submit_patch_sparse_sites(dev, submit->command_buffers,
                                    submit->command_buffer_count);
 
@@ -15161,13 +15366,18 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * with the kernel it can complete, and the application may then free or
     * reset them while this callback is still running on a submit thread. */
    const bool has_compute =
-      queue->kick.watched && hk_submit_has_compute(submit);
-   hk_submit_count_heap_slots(dev, submit->command_buffers,
-                              submit->command_buffer_count);
+      queue->kick.watched &&
+      ((submit_flags & HK_CMD_SUBMIT_FLAGS_VALID)
+          ? ((submit_flags & HK_CMD_SUBMIT_HAS_COMPUTE) != 0)
+          : hk_submit_has_compute(submit));
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_HEAP_LEASED))
+      hk_submit_count_heap_slots(dev, submit->command_buffers,
+                                 submit->command_buffer_count);
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
-   VkResult result = queue_submit(dev, queue, submit, &untouched);
+   VkResult result =
+      queue_submit(dev, queue, submit, submit_flags, &untouched);
    if (result != VK_SUCCESS && !untouched)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
    else if (result == VK_SUCCESS && has_compute &&

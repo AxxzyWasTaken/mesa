@@ -1458,3 +1458,11 @@ unsigned hk_sync_absorb_bare_stamp_carriers(
    uint32_t *sq_cdm_count, struct hk_sync_resolved *resolved,
    unsigned stream_count, bool *absorbed_mask,
    struct agx_timestamp_req *absorbed_ts);
+
+/* Test helper: verify recent_conflict() bloom/indexed fast path matches the
+ * unindexed linear reference scan on `q` for footprint `fp` at `completed`. */
+bool hk_sync_test_recent_conflict_parity(const struct hk_sync_queue *q,
+                                         const struct hk_sync_footprint *fp,
+                                         uint64_t completed,
+                                         uint8_t *engines_out,
+                                         uint8_t *frag_only_out);
