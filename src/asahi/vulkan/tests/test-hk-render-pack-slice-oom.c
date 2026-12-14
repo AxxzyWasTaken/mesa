@@ -463,8 +463,11 @@ pack_stamped_pair(struct hk_device *dev, bool stamp0, bool stamp1,
          if (cmd != cb[0] && cmd != cb[1])
             l.packets++;
          list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-            if (cs->type == HK_CS_CDM && cs->addr == carrier_va.addr)
+            if (cs->type == HK_CS_CDM && cs->addr == carrier_va.addr) {
+               assert((size_t)((uint8_t *)cs->current - (uint8_t *)cs->start) ==
+                      hk_ts_carrier_stream_len(dev->dev.chip));
                l.carriers++;
+            }
             if (!cs->timestamp.end.handle)
                continue;
             const unsigned bit = 1u << (cs->timestamp.end.offset_B / 8);
@@ -486,16 +489,14 @@ pack_stamped_pair(struct hk_device *dev, bool stamp0, bool stamp1,
 
 /* Both command buffers end their render with a fragment-end stamp. The
  * packet has one fragment-end slot, so the second stamp overflows onto
- * queue->ts_carrier_bo, a compute command that holds only a barrier: only a
- * chip with AGX_RECORD_CDM_BARRIER_ONLY_COMMAND completes it, and G15S
- * fail-stops on it (mesa#2233). Elsewhere the run stops at the second command
- * buffer, which keeps its own render and stamp. */
+ * queue->ts_carrier_bo (barrier-only on AGX_RECORD_CDM_BARRIER_ONLY_COMMAND
+ * chips, 1-thread dummy launch on G16G). Elsewhere (G15S, G18G) the run stops
+ * at the second command buffer, which keeps its own render and stamp. */
 static void
 test_overflow_stamp_carrier(struct hk_device *dev)
 {
    const struct stamp_landing l = pack_stamped_pair(dev, true, true, true);
-   if (agx_chip_has_record(dev->dev.chip,
-                           AGX_RECORD_CDM_BARRIER_ONLY_COMMAND)) {
+   if (hk_ts_carrier_supported(dev->dev.chip)) {
       assert(l.packed && l.packets == 1 && l.cb0_linked);
       assert(l.on_render == 1u && l.carried == 2u && l.carriers == 1);
    } else {
@@ -544,7 +545,7 @@ static void
 test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
 {
    if (!agx_chip_native_or_m5(dev->dev.chip) ||
-       !agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND))
+       !hk_ts_carrier_supported(dev->dev.chip))
       return;
 
    static uint8_t carrier_map[4096];
@@ -842,6 +843,11 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       CHECK((w0->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0);
       CHECK(list_length(&w0->control_streams) == 2 &&
             list_length(&w1->control_streams) == 2);
+      struct hk_cs *w0_car =
+         list_first_entry(&w0->control_streams, struct hk_cs, node);
+      CHECK(w0_car->type == HK_CS_CDM && w0_car->addr == carrier_va.addr &&
+            (size_t)((uint8_t *)w0_car->current - (uint8_t *)w0_car->start) ==
+               hk_ts_carrier_stream_len(dev->dev.chip));
 
       struct hk_cmd_buffer *rlist[2] = {w0, w1};
       struct hk_sync_resolved resolved[4] = {0};
@@ -983,7 +989,7 @@ make_ts_only_cb(struct hk_device *dev, struct agx_bo *pool_bo, void *pool_map,
 static void
 test_timestamp_only_cb_intervening_pack(struct hk_device *dev)
 {
-   if (!agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND))
+   if (!hk_ts_carrier_supported(dev->dev.chip))
       return;
 
    alignas(8) uint64_t ts_mem[16] = {0};
