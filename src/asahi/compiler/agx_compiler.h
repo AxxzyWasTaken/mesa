@@ -1436,10 +1436,11 @@ void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
                                        const agx_instr *fetch,
-                                       bool allow_samples);
+                                       bool allow_samples, bool same_op_only);
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
-                                        bool allow_interleaved);
+                                        bool allow_interleaved,
+                                        bool allow_packed_level);
 const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           const agx_instr *sample,
                                           bool allow_interleaved,
@@ -1488,11 +1489,13 @@ agx_needs_unhoisted_trial(unsigned window, bool compiled, unsigned max_dist)
 }
 
 bool agx3b_in_register_cliff_band(unsigned nr_gprs);
+bool agx3b_should_try_cliff_rescue(const struct agx_shader_info *base);
 bool agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
                                 const struct agx_shader_info *cand);
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
+unsigned agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs);
 
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);

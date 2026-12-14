@@ -933,6 +933,7 @@ if with_tests
          'test/test-agx3c-collect-split.cpp',
          'test/test-dce-device-load.cpp',
          'test/test-opt-licm.cpp',
+         'test/test-licm-cutset.cpp',
          'test/test-liveness.cpp',
          'test/test-g17p-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
@@ -1386,6 +1387,19 @@ if with_tests
     executable(
       'agx_nir_opt_select_load_test',
       files('test/test-opt-select-load.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_nir_subsume_dom_ubo_bounds',
+    executable(
+      'agx_nir_subsume_dom_ubo_bounds_test',
+      files('test/test-opt-subsume-uniform-bounds.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],

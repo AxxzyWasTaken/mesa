@@ -46,8 +46,9 @@
 #include "hk_image_view.h"
 #include "hk_nir_lower_mesh.h"
 #include "hk_physical_device.h"
-#include "hk_shader.h"
+#include "hk_query_pool.h"
 #include "hk_queue.h"
+#include "hk_shader.h"
 #include "libagx_shaders.h"
 
 #include "c11/threads.h"
@@ -953,6 +954,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
    struct hk_device *dev = hk_cmd_pool_device(pool);
    p_atomic_set(&cmd->pack_gen, 0);
+   cmd->submit_flags = 0;
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
    if (!already_reaped)
@@ -1016,6 +1018,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
    util_dynarray_fini(&cmd->render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd->render_pack_undef_alias_images);
    util_dynarray_fini(&cmd->oq_ends);
    hk_release_oq_segments(cmd);
    util_dynarray_fini(&cmd->oq_segments);
@@ -1059,6 +1062,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->lazy_twin_bos = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
    cmd->render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd->render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
    list_inithead(&cmd->alias_link);
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
@@ -1281,6 +1285,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->g17p_bg_eot_cache_next = 0;
       cmd->g17p_bg_eot_cache_used = false;
    }
+   cmd->empty_bg_eot_cache.valid = false;
    if (cmd->g17p_cs_cache_used) {
       cmd->g17p_cs_cache.valid = false;
       cmd->g17p_cs_fast.valid = false;
@@ -1324,6 +1329,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->suspended_pass.valid = false;
    hk_render_pack_reset(&cmd->render_pack);
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
+   util_dynarray_clear(&cmd->render_pack_undef_alias_images);
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
 }
@@ -1877,6 +1883,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    if (!list_is_linked(&cmd->dirty_link))
       list_addtail(&cmd->dirty_link, &hk_cmd_buffer_pool(cmd)->dirty_cmds);
    cmd->usage_flags = pBeginInfo->flags;
+   cmd->submit_flags = 0;
    p_atomic_set(&cmd->pack_gen, 0);
    /* A secondary command buffer is replayed into its primary, which then
     * tracks what it records. One that may be pending twice at once has no
@@ -1914,6 +1921,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->render_pack.head_open = true;
    cmd->render_pack.head_epoch = cmd->sync.epoch;
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
+   util_dynarray_clear(&cmd->render_pack_undef_alias_images);
 
    return VK_SUCCESS;
 }
@@ -2134,6 +2142,41 @@ hk_log_record_error(struct hk_cmd_buffer *cmd)
    }
 }
 
+void
+hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
+{
+   uint32_t flags = HK_CMD_SUBMIT_FLAGS_VALID;
+
+   list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM) {
+         flags |= HK_CMD_SUBMIT_HAS_VDM;
+      } else {
+         flags |= HK_CMD_SUBMIT_HAS_COMPUTE;
+         if (cs->uses_global_atomics)
+            flags |= HK_CMD_SUBMIT_HAS_CDM_ATOMICS;
+      }
+   }
+
+   if (cmd->alias_sites.size != 0)
+      flags |= HK_CMD_SUBMIT_HAS_ALIAS_SITES;
+   if (cmd->sparse_sites.size != 0)
+      flags |= HK_CMD_SUBMIT_HAS_SPARSE_SITES;
+   if (cmd->heap_leased != 0)
+      flags |= HK_CMD_SUBMIT_HAS_HEAP_LEASED;
+   if (cmd->zclear.has_passes)
+      flags |= HK_CMD_SUBMIT_HAS_ZCLEAR;
+   if ((flags & HK_CMD_SUBMIT_HAS_VDM) &&
+       hk_sync_find_deferred_lead_ts(cmd, HK_SYNC_LEAD_TS_DETACH_DRAWS) != NULL)
+      flags |= HK_CMD_SUBMIT_HAS_LEAD_TS;
+   if ((flags & HK_CMD_SUBMIT_HAS_COMPUTE) && !(flags & HK_CMD_SUBMIT_HAS_VDM) &&
+       hk_cmd_is_pure_ts_qreset(cmd))
+      flags |= HK_CMD_SUBMIT_HAS_PURE_TS_QRESET;
+   if (cmd->sync.has_unordered_start_ts)
+      flags |= HK_CMD_SUBMIT_HAS_UNORDERED_TS;
+
+   cmd->submit_flags = flags;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -2250,6 +2293,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_render_pack_end_cmd(cmd);
    if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
       hk_sync_assign_submit_slots(cmd);
+
+   hk_cmd_buffer_finalize_submit_flags(cmd);
 
    hk_cmd_print_upload_stats(cmd);
 
@@ -10384,11 +10429,14 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    const bool m5_ms_clear = (agx_chip_hal300_path(dev->dev.chip) ||
                              agx_chip_native_or_m5(dev->dev.chip)) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
+   const bool continued_empty =
+      cs->m5_continued_pass && hk_pass_merge_unified_ext_enabled();
    if ((cs->cr.process_empty_tiles && output_only_through_eot) ||
        (native_eot &&
-        (continuation || (cs->cr.process_empty_tiles &&
-                          (m5_ms_clear ||
-                           !agx_get_precompiled(&dev->bg_eot, LIBAGX_FILL_UINT4)))))) {
+        (continuation || continued_empty ||
+         (cs->cr.process_empty_tiles &&
+          (m5_ms_clear ||
+           !agx_get_precompiled(&dev->bg_eot, LIBAGX_FILL_UINT4)))))) {
       hk_init_empty_vdm_render_state(cs);
       return false;
    }

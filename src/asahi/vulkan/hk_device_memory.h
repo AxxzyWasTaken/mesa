@@ -74,6 +74,11 @@ struct hk_device_memory {
     * binding has been counted in its BO's direct_bind_count. */
    bool sparse_direct_bind_counted;
 
+   /* Dedicated buffer handle from VkMemoryDedicatedAllocateInfo, if any.
+    * Per VUID-vkBindBufferMemory-memory-01508, no other buffer or image may
+    * be bound to this memory object. */
+   VkBuffer dedicated_buffer;
+
    /* Atomic flags tracking whether an image or buffer has ever been bound to
     * this memory object. has_buffer_binding covers all direct buffer bindings
     * (including TRANSFER_DST-only clear buffers) for sparse VA-alias tracking;

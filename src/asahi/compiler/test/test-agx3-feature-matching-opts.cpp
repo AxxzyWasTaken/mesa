@@ -1005,6 +1005,158 @@ TEST(FeatureMatchingOpts, SinkImmediatesAcrossInnerLoop)
    ralloc_free(memctx);
 }
 
+/* Under high cross-block live-in pressure, rematerialize outer multi-block
+ * mov_imm constants into each non-loop consumer block (including PHI
+ * predecessors) so they do not occupy GPRs across unrelated blocks. */
+TEST(FeatureMatchingOpts, SinkMultiBlockImmediatesUnderHighPressure)
+{
+   void *memctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(memctx);
+   agx_context *ctx = b->shader;
+   agx_block *b0 = agx_start_block(ctx);
+   agx_block *b1 = agx_test_block(ctx);
+   agx_block *b2 = agx_test_block(ctx);
+   agx_block *b3 = agx_test_block(ctx);
+   agx_block *b_exit = agx_test_block(ctx);
+
+   agx_block_add_successor(b0, b1);
+   agx_block_add_successor(b0, b2);
+   agx_block_add_successor(b1, b3);
+   agx_block_add_successor(b2, b3);
+   agx_block_add_successor(b3, b_exit);
+
+   b->cursor = agx_after_block(b0);
+   /* Create 36 live 32-bit values (72 half-regs >= 64 pressure floor) crossing
+    * into b1/b2/b3 so multi-block immediate rematerialization activates. */
+   agx_index live[36];
+   for (unsigned i = 0; i < 36; ++i)
+      live[i] = agx_preload(b, agx_register(i * 2, AGX_SIZE_32));
+   agx_index c_alu = agx_mov_imm(b, 32, 0x3f4ccccdu);
+   agx_index c_phi = agx_mov_imm(b, 32, 0x3eb33333u);
+
+   b->cursor = agx_after_block(b1);
+   agx_index u1 = agx_fadd(b, live[0], c_alu);
+
+   b->cursor = agx_after_block(b2);
+   agx_index u2 = agx_fmul(b, live[1], c_alu);
+
+   b->cursor = agx_after_block(b3);
+   agx_instr *phi = agx_phi_to(b, agx_temp(ctx, AGX_SIZE_32), 2);
+   phi->src[0] = c_phi;
+   phi->src[1] = u2;
+   agx_index acc = agx_fadd(b, phi->dest[0], u1);
+   for (unsigned i = 0; i < 36; ++i)
+      acc = agx_fadd(b, acc, live[i]);
+
+   b->cursor = agx_after_block(b_exit);
+   agx_unit_test(b, acc);
+   agx_stop(b);
+
+   EXPECT_TRUE(agx_opt_sink_immediates(ctx));
+
+   /* Original outer mov_imms should be removed from b0 and cloned into b1/b2. */
+   unsigned b0_imms = 0, b1_alu = 0, b1_phi = 0, b2_alu = 0;
+   agx_foreach_instr_in_block(b0, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM)
+         b0_imms++;
+   }
+   agx_foreach_instr_in_block(b1, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x3f4ccccdu)
+         b1_alu++;
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x3eb33333u)
+         b1_phi++;
+   }
+   agx_foreach_instr_in_block(b2, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x3f4ccccdu)
+         b2_alu++;
+   }
+   EXPECT_EQ(b0_imms, 0u);
+   EXPECT_EQ(b1_alu, 1u);
+   EXPECT_EQ(b1_phi, 1u);
+   EXPECT_EQ(b2_alu, 1u);
+   EXPECT_NE(phi->src[0].value, c_phi.value);
+   ralloc_free(memctx);
+}
+
+/* Under low cross-block pressure (< 64 half-regs), keep multi-block mov_imm
+ * shared in its defining block rather than duplicating it. */
+TEST(FeatureMatchingOpts, KeepMultiBlockImmediatesUnderLowPressure)
+{
+   void *memctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(memctx);
+   agx_context *ctx = b->shader;
+   agx_block *b0 = agx_start_block(ctx);
+   agx_block *b1 = agx_test_block(ctx);
+   agx_block *b2 = agx_test_block(ctx);
+   agx_block *b_exit = agx_test_block(ctx);
+
+   agx_block_add_successor(b0, b1);
+   agx_block_add_successor(b0, b2);
+   agx_block_add_successor(b1, b_exit);
+   agx_block_add_successor(b2, b_exit);
+
+   b->cursor = agx_after_block(b0);
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index c = agx_mov_imm(b, 32, 0x3f4ccccdu);
+
+   b->cursor = agx_after_block(b1);
+   agx_index u1 = agx_fadd(b, x, c);
+   (void)u1;
+
+   b->cursor = agx_after_block(b2);
+   agx_index u2 = agx_fmul(b, x, c);
+   (void)u2;
+
+   b->cursor = agx_after_block(b_exit);
+   agx_stop(b);
+
+   EXPECT_FALSE(agx_opt_sink_immediates(ctx));
+   ralloc_free(memctx);
+}
+
+/* Never clone a multi-block mov_imm into a strictly deeper loop even under
+ * high cross-block register pressure. */
+TEST(FeatureMatchingOpts, DoNotCloneMultiBlockImmediateIntoLoop)
+{
+   void *memctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(memctx);
+   agx_context *ctx = b->shader;
+   agx_block *b0 = agx_start_block(ctx);
+   agx_block *b_loop = agx_test_block(ctx);
+   agx_block *b_exit = agx_test_block(ctx);
+
+   b_loop->loop_header = true;
+   agx_block_add_successor(b0, b_loop);
+   agx_block_add_successor(b_loop, b_loop);
+   agx_block_add_successor(b_loop, b_exit);
+
+   b->cursor = agx_after_block(b0);
+   agx_index live[36];
+   for (unsigned i = 0; i < 36; ++i)
+      live[i] = agx_preload(b, agx_register(i * 2, AGX_SIZE_32));
+   agx_index c = agx_mov_imm(b, 32, 0x3f4ccccdu);
+
+   b->cursor = agx_after_block(b_loop);
+   agx_index y = agx_fadd(b, live[0], c);
+   (void)y;
+
+   b->cursor = agx_after_block(b_exit);
+   agx_index acc = agx_fmul(b, live[1], c);
+   for (unsigned i = 0; i < 36; ++i)
+      acc = agx_fadd(b, acc, live[i]);
+   agx_unit_test(b, acc);
+   agx_stop(b);
+
+   EXPECT_FALSE(agx_opt_sink_immediates(ctx));
+   unsigned loop_imms = 0;
+   agx_foreach_instr_in_block(b_loop, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM)
+         loop_imms++;
+   }
+   EXPECT_EQ(loop_imms, 0u);
+   ralloc_free(memctx);
+}
+
 /* Pre-unroll direct-body constant-load LICM hoists speculatable bounded UBO
  * loads and their descriptor/bounds chains out of loops while leaving
  * unrelated loop-invariant integer math unhoisted. */
