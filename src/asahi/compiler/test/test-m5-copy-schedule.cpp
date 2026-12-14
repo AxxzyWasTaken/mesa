@@ -948,6 +948,23 @@ TEST(M5CopySchedule, AGX3BFragmentRespects184HalfCeiling)
              1u);
 }
 
+/* When a peak block sits within the occupancy-step margin of a tier boundary
+ * below the 184-half ceiling (e.g. 142/144 or 158/160 halves, zeroing
+ * agx3b_frag_cap/agx3b_ra_cap), genuinely sub-peak sample blocks still batch
+ * independent texture samples strictly below step_top - 16 without crossing an
+ * occupancy tier. */
+TEST(M5CopySchedule, AGX3BFragmentSubpeakSamplesBatchWhenOtherBlockAtStepTop)
+{
+   for (unsigned prefix_live_32 : {70u, 78u}) {
+      SCOPED_TRACE(prefix_live_32);
+      EXPECT_EQ(emit_frag_samples_and_count(
+                   AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, AGX_DIM_2D,
+                   FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD,
+                   false, false, prefix_live_32),
+                5u);
+   }
+}
+
 /* AGX3B shaders with a cube-array sample carry a 112-half register budget:
  * relocatable 2D samples in the same shader may hoist below 104 halves, but
  * are refused when the program already exceeds the 112-half ceiling. */
