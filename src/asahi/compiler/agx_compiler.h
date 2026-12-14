@@ -1844,7 +1844,7 @@ bool agx_nir_opt_preamble_ex(nir_shader *s, unsigned *sizes, bool g17p,
                              bool agx3c, bool agx3d,
                              const nir_opt_peephole_select_options *flatten);
 bool agx_nir_opt_preamble_capped(nir_shader *s, unsigned *sizes, bool g17p,
-                                 bool agx3c, bool agx3d,
+                                 bool agx3c, bool agx3d, bool soft_fault,
                                  unsigned max_general_uniforms,
                                  const nir_opt_peephole_select_options *flatten);
 bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);

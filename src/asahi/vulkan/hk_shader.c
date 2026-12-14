@@ -2549,19 +2549,33 @@ m5_load_uniform_windows(struct m5_word_read *r, unsigned g, unsigned g_end,
       }
 
       nir_intrinsic_instr *low = r[i].load;
+      bool all_ubo64 = true;
+      for (unsigned k = i; k < j; k++) {
+         all_ubo64 &=
+            (nir_intrinsic_access(r[k].load) & ACCESS_UBO_GRANULE_64_AGX) != 0;
+      }
+      enum gl_access_qualifier load_access =
+         (nir_intrinsic_access(low) & ~ACCESS_UBO_GRANULE_64_AGX) |
+         (all_ubo64 ? ACCESS_UBO_GRANULE_64_AGX : 0) |
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
       nir_builder b = nir_builder_at(nir_before_instr(&r[first].load->instr));
       nir_def *addr =
          nir_iadd(&b, r[i].base, nir_u2u64(&b, nir_imm_int(&b, window)));
       nir_def *v = nir_load_global_constant(
          &b, 4, 32, addr,
          .align_mul = nir_intrinsic_align_mul(low) >= 16 ? 16 : 4,
-         .access = nir_intrinsic_access(low) | ACCESS_NON_WRITEABLE |
-                   ACCESS_CAN_REORDER);
+         .access = load_access);
 
       for (unsigned k = i; k < j; k++) {
          const uint32_t offset = r[k].offset.constant;
          nir_def *word = nir_channel(&b, v, (offset - window) / 4);
-         word = nir_bounds_agx(&b, word, nir_imm_int(&b, offset + 4),
+         uint32_t end = offset + 4;
+         if ((nir_intrinsic_access(r[k].load) & ACCESS_UBO_GRANULE_64_AGX) &&
+             offset < AGX_ZERO_PAGE_SIZE &&
+             !nir_scalar_is_const(nir_scalar_resolved(r[k].bound, 0))) {
+            end = (offset & ~63u) + 1u;
+         }
+         word = nir_bounds_agx(&b, word, nir_imm_int(&b, end),
                                r[k].bound);
          struct m5_word_replace rep = {
             .load = r[k].load,
@@ -9789,8 +9803,21 @@ lower_load_global_constant_offset_instr(nir_builder *b,
       if (nir_scalar_is_const(offs)) {
          /* Compare the exclusive end against the descriptor's byte size.
           * Do not round the access down: a descriptor ending exactly where
-          * this load begins must return zero with robustBufferAccess2. */
-         uint64_t end = (uint64_t)nir_scalar_as_uint(offs) + load_size;
+          * this load begins must return zero with robustBufferAccess2.
+          *
+          * Regular UBO bindings advertise robustUniformBufferAccessSizeAlignment
+          * = HK_MIN_UBO_ALIGNMENT (64 B), so any read wholly inside one 64 B
+          * granule [G, G + 64) below AGX_ZERO_PAGE_SIZE shares the single
+          * granule predicate (G + 1 <= bound) <=> (G < bound). */
+         const uint64_t off_u = nir_scalar_as_uint(offs);
+         uint64_t end = off_u + load_size;
+         if ((nir_intrinsic_access(intrin) & ACCESS_UBO_GRANULE_64_AGX) &&
+             off_u < AGX_ZERO_PAGE_SIZE &&
+             !nir_scalar_is_const(nir_scalar_resolved(bound, 0))) {
+            const uint64_t granule = off_u & ~UINT64_C(63);
+            if (off_u + load_size <= granule + HK_MIN_UBO_ALIGNMENT)
+               end = granule + 1;
+         }
          val = end <= UINT32_MAX
                   ? bounds_check(b, val, nir_imm_int(b, end), bound)
                   : nir_imm_zero(b, val->num_components, val->bit_size);
@@ -11878,6 +11905,50 @@ hk_ubo_loads_reorderable(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* Tag regular uniform-buffer deref loads (excluding inline uniform blocks,
+ * whose constant binding size is neither padded to HK_MIN_UBO_ALIGNMENT nor
+ * bounded to AGX_ZERO_PAGE_SIZE) with ACCESS_UBO_GRANULE_64_AGX before
+ * nir_lower_explicit_io() turns them into load_global_constant_bounded. */
+static bool
+hk_mark_ubo_granule_64_instr(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                             UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+   if (!leaf || !nir_deref_mode_is(leaf, nir_var_mem_ubo))
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, leaf, NULL);
+   nir_deref_instr *root = path.path[0];
+   bool regular_ubo = false;
+   if (root && root->deref_type == nir_deref_type_cast &&
+       root->parent.ssa->num_components == 4 &&
+       root->parent.ssa->bit_size == 32) {
+      nir_scalar base_off = nir_scalar_resolved(root->parent.ssa, 3);
+      nir_scalar root_bound = nir_scalar_resolved(root->parent.ssa, 2);
+      regular_ubo = nir_scalar_is_const(base_off) &&
+                    nir_scalar_as_uint(base_off) == 0 &&
+                    !nir_scalar_is_const(root_bound);
+   }
+   nir_deref_path_finish(&path);
+   if (!regular_ubo)
+      return false;
+
+   nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) |
+                                     ACCESS_UBO_GRANULE_64_AGX);
+   return true;
+}
+
+static bool
+hk_mark_ubo_granule_64(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, hk_mark_ubo_granule_64_instr,
+                                     nir_metadata_control_flow, NULL);
+}
+
 /* Mark memory deref accesses whose variable mode is exclusively in `modes`
  * with ACCESS_IN_BOUNDS before nir_lower_explicit_io() lowers them to global
  * memory intrinsics. Used for PhysicalStorageBuffer (nir_var_mem_global, where
@@ -13099,7 +13170,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             hk_coherent_images_in_memory(&dev->dev),
             agx_chip_g17_m5(dev->dev.chip),
             agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3D,
-            gen5_shadow_gather_border);
+            gen5_shadow_gather_border, agx_has_soft_fault(&dev->dev));
    bool lowered_global_io = false;
    if (!defer_sparse_bda) {
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_global);
@@ -13160,6 +13231,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       hk_ubo_addr_format(rs->uniform_buffers);
    if (ubo_addr_format == nir_address_format_64bit_global_32bit_offset)
       NIR_PASS(_, nir, hk_mark_derefs_in_bounds, nir_var_mem_ubo);
+   else if (ubo_addr_format == nir_address_format_64bit_bounded_global)
+      NIR_PASS(_, nir, hk_mark_ubo_granule_64);
    NIR_PASS(lowered_buf_io, nir, nir_lower_explicit_io, nir_var_mem_ubo,
             ubo_addr_format);
 
