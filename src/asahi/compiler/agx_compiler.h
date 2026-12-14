@@ -1876,12 +1876,20 @@ bool agx_nir_coalesce_preamble_half_exports(nir_shader *s, unsigned reserved,
  */
 #define AGX3_SMP_HANDLE_MAX_HALF 252
 
+/* Maximum general preamble uniform halves on AGX3B fragment shaders.
+ * Reserves the trailing 12 halves (500..512) for the Borealis fragment
+ * epilog tail: a 4-half aligned eMRT spill heap pointer plus 8 halves of
+ * relocated blend constants (ALIGN_POT(base, 4) <= 512 - 12).
+ */
+#define AGX3B_FRAGMENT_PREAMBLE_LIMIT (512u - 12u)
+
 bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserved,
                                                   unsigned exports_end,
                                                   unsigned *allocated_inout);
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
+                                         unsigned max_allocated,
                                          bool load_bases, bool store_bases,
                                          bool branch_flags, bool select_flags,
                                          bool reg_cmp_flags);
