@@ -85,6 +85,7 @@ libasahi_agx_files = files(
   'agx_nir_gen1_mesh.c',
   'agx3_mesh_core.c',
   'agx_nir_opt_preamble.c',
+  'agx_nir_opt_bcsel_guard.c',
   'agx_lower_64bit.c',
   'agx_lower_divergent_shuffle.c',
   'agx_lower_parallel_copy.c',
@@ -265,6 +266,18 @@ if with_tests
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
       include_directories : [inc_include, inc_src],
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'agx_nir_opt_bcsel_guard',
+    executable(
+      'agx_nir_opt_bcsel_guard_test',
+      files('test/test-opt-bcsel-guard.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],
   )

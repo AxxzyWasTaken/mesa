@@ -26021,6 +26021,25 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       }
    }
 
+   /* This is a register-pressure heuristic for AGX3B/C selects. The AGX3D
+    * emitter uses different operand constraints for conditional selects.
+    */
+   if (agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
+      bool bcsel_guard_any = false;
+      for (unsigned bg_iter = 0; bg_iter < 6; ++bg_iter) {
+         bool bg_late = false;
+         NIR_PASS(bg_late, nir, agx_nir_opt_bcsel_guard);
+         if (!bg_late)
+            break;
+         bcsel_guard_any = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      if (bcsel_guard_any)
+         nir_divergence_analysis(nir);
+   }
+
 
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       bool guarded = false;
