@@ -7,6 +7,7 @@
 #include <string.h>
 #include "drm-uapi/drm_fourcc.h"
 #include "util/ralloc.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device_memory.h"
 #include "hk_image.h"
@@ -7498,12 +7499,16 @@ test_alias_bit_exact_va_bloom(void)
         hk_image_att_bloom(&img_b.vk) == UINT64_MAX &&
         dev->image_va_alias_gen == 3);
 
-      /* 4. Freeing memory before destroying images unlinks cleanly (no UAF). */
+      /* 4. Freeing memory before destroying images unlinks cleanly (no UAF)
+       *    and bumps image_va_alias_gen symmetrically with image destroy. */
       hk_sync_note_memory_free(dev, &mem);
-      T("memory free before image destroy clears va_bind_mem safely",
-        img_b.va_bind_mem == NULL && img_overlap.va_bind_mem == NULL);
+      T("memory free before image destroy clears va_bind_mem safely and bumps gen",
+        img_b.va_bind_mem == NULL && img_overlap.va_bind_mem == NULL &&
+        dev->image_va_alias_gen == 4);
       hk_sync_note_image_destroy(dev, &img_b);
       hk_sync_note_image_destroy(dev, &img_overlap);
+      T("post-free image destroy does not double-bump image_va_alias_gen",
+        dev->image_va_alias_gen == 4);
 
       /* 5. External, imported, host-ptr, sparse, and multi-planar stay UINT64_MAX. */
       struct hk_device_memory ext_mem = {0};
@@ -7545,6 +7550,272 @@ test_alias_bit_exact_va_bloom(void)
       img_ycbcr.has_va_alias = 0;
       T("multi-planar YCbCr ALIAS_BIT stays UINT64_MAX",
         hk_image_att_bloom(&img_ycbcr.vk) == UINT64_MAX);
+
+      /* 6. Overlapping buffer + ALIAS_BIT image WAW regression (both bind
+       *    orders): FillBuffer(buf) CDM XFER -> ImageMemoryBarrier2(img_a,
+       *    TRANSFER_WRITE -> COLOR_ATTACHMENT_WRITE) -> R1(img_a) must keep
+       *    the CDM->VDM barrier instead of dropping it. */
+      for (unsigned order = 0; order < 2; ++order) {
+         struct hk_device_memory mem_ov = {0};
+         mem_ov.bo = &bo;
+         mem_ov.vk.size = bo.size;
+         list_inithead(&mem_ov.image_va_binds);
+         list_inithead(&mem_ov.buffer_va_binds);
+
+         struct hk_buffer buf = {0};
+         buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         buf.vk.base.device = &dev->vk;
+         buf.vk.size = 0x40000;
+         buf.vk.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+         struct hk_image img_ov = {0};
+         img_ov.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         img_ov.vk.base.device = &dev->vk;
+         img_ov.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+         img_ov.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         img_ov.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+         img_ov.plane_count = 1;
+         img_ov.planes[0].mem = &mem_ov;
+         img_ov.planes[0].bo_offset_B = 0x0;
+         img_ov.planes[0].layout.size_B = 0x40000;
+         img_ov.planes[0].addr = va.addr;
+
+         struct hk_cmd_buffer *cb_pre = NULL;
+         const uint64_t gen_start = dev->image_va_alias_gen;
+         if (order == 0) {
+            /* buf first, then img_ov */
+            hk_sync_note_buffer_va_bind(dev, &buf, &mem_ov, 0x0);
+            hk_sync_note_image_bind(dev, &img_ov, &mem_ov);
+         } else {
+            /* img_ov first, pre-record CB, then overlapping buf */
+            hk_sync_note_image_bind(dev, &img_ov, &mem_ov);
+            cb_pre = new_cmd();
+            cb_pre->vk.base.device = &dev->vk;
+            hk_sync_begin_rendering(cb_pre, false);
+            cb_pre->state.gfx.render.att_bloom =
+               hk_image_att_bloom_cmd(cb_pre, &img_ov.vk);
+            add(cb_pre, false);
+            hk_sync_end_rendering(cb_pre, false);
+            T("pre-overlap CB captured exact bloom before late buffer bind",
+              img_ov.has_va_alias == 0 && cb_pre->sync.used_alias_att_bloom &&
+              cb_pre->sync.alias_att_bloom_gen == gen_start &&
+              cb_pre->state.gfx.render.att_bloom ==
+                 hk_sync_image_bloom(img_ov.planes[0].addr));
+            hk_sync_note_buffer_va_bind(dev, &buf, &mem_ov, 0x0);
+         }
+
+         struct hk_cmd_buffer *cb_waw = new_cmd();
+         cb_waw->vk.base.device = &dev->vk;
+         T("overlapping buffer+ALIAS_BIT image marks has_va_alias and UINT64_MAX bloom",
+           img_ov.has_va_alias == 1 &&
+           dev->image_va_alias_gen == gen_start + 1 &&
+           hk_image_att_bloom_cmd(cb_waw, &img_ov.vk) == UINT64_MAX);
+
+         /* Record buffer fill (CDM HK_SYNC_XFER with xfer_img_bloom == 0),
+          * image barrier (TRANSFER_WRITE -> COLOR_ATTACHMENT_WRITE), then R1. */
+         cb_waw->sync.xfer_dst = (struct hk_sync_xfer_dst){
+            .lo = va.addr,
+            .hi = va.addr + 0x40000,
+            .img_bloom = 0,
+            .valid = true,
+            .img_bloom_known = true,
+         };
+         cb_waw->sync.xfer_depth = 1;
+         struct hk_cs *x0 = add(cb_waw, true);
+         hk_sync_xfer_end(cb_waw);
+
+         const VkImageMemoryBarrier2 ib_waw = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image = hk_image_to_handle(&img_ov),
+         };
+         const VkDependencyInfo dep_waw = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &ib_waw,
+         };
+         hk_sync_pipeline_barrier_info(cb_waw, &dep_waw, true);
+
+         hk_sync_begin_rendering(cb_waw, false);
+         cb_waw->state.gfx.render.att_bloom =
+            hk_image_att_bloom_cmd(cb_waw, &img_ov.vk);
+         struct hk_cs *r1 = add(cb_waw, false);
+         hk_sync_end_rendering(cb_waw, false);
+
+         T("overlapping buffer->ALIAS_BIT image preserves in-CB CDM->VDM barrier",
+           x0->sync.xfer_img_bloom == 0 &&
+           r1->sync.dep[HK_SYNC_CDM].cut == x0);
+
+         struct hk_queue *q_waw = new_queue(true);
+         T("overlapping buffer->ALIAS_BIT WAW submit resolves",
+           submit(q_waw, cb_waw));
+         T("overlapping buffer->ALIAS_BIT WAW resolved CDM barrier waits on X0",
+           r1->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+         if (cb_pre) {
+            struct hk_queue *q_pre = new_queue(true);
+            T("pre-overlap CB resolves after late buffer bind",
+              submit(q_pre, cb_pre));
+            T("pre-overlap CB degrades vdm_att_ring to UINT64_MAX after late buffer bind",
+              q_pre->sync.recent_vdm_att_count == 1 &&
+              q_pre->sync.recent_vdm_att[0].att_bloom == UINT64_MAX);
+         }
+
+         hk_sync_note_buffer_destroy(dev, &buf);
+         T("destroying overlapping buffer keeps img has_va_alias monotonic",
+           !buf.va_bind_tracked && buf.va_bind_mem == NULL &&
+           img_ov.has_va_alias == 1);
+         hk_sync_note_image_destroy(dev, &img_ov);
+      }
+
+      /* 7. Non-overlapping Tier-2 buffer [0, 0x40000) + ALIAS_BIT image
+       *    [0x40000, 0x80000) on shared mem retains exact single-bit bloom
+       *    in both bind orders. */
+      for (unsigned order = 0; order < 2; ++order) {
+         struct hk_device_memory mem_t2 = {0};
+         mem_t2.bo = &bo;
+         mem_t2.vk.size = bo.size;
+         list_inithead(&mem_t2.image_va_binds);
+         list_inithead(&mem_t2.buffer_va_binds);
+
+         struct hk_buffer buf = {0};
+         buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         buf.vk.base.device = &dev->vk;
+         buf.vk.size = 0x40000;
+         buf.vk.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+         struct hk_image img_t2 = {0};
+         img_t2.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         img_t2.vk.base.device = &dev->vk;
+         img_t2.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+         img_t2.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         img_t2.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+         img_t2.plane_count = 1;
+         img_t2.planes[0].mem = &mem_t2;
+         img_t2.planes[0].bo_offset_B = 0x40000;
+         img_t2.planes[0].layout.size_B = 0x40000;
+         img_t2.planes[0].addr = va.addr + 0x40000;
+
+         const uint64_t gen_start = dev->image_va_alias_gen;
+         if (order == 0) {
+            hk_sync_note_buffer_va_bind(dev, &buf, &mem_t2, 0x0);
+            hk_sync_note_image_bind(dev, &img_t2, &mem_t2);
+         } else {
+            hk_sync_note_image_bind(dev, &img_t2, &mem_t2);
+            hk_sync_note_buffer_va_bind(dev, &buf, &mem_t2, 0x0);
+         }
+
+         struct hk_cmd_buffer *cb_t2 = new_cmd();
+         cb_t2->vk.base.device = &dev->vk;
+         const uint64_t expected_bloom =
+            hk_sync_image_bloom(img_t2.planes[0].addr);
+         T("non-overlapping Tier-2 buffer + ALIAS_BIT image keeps exact single-bit bloom",
+           img_t2.has_va_alias == 0 &&
+           dev->image_va_alias_gen == gen_start &&
+           hk_image_att_bloom_cmd(cb_t2, &img_t2.vk) == expected_bloom &&
+           util_bitcount64(expected_bloom) == 1);
+
+         hk_sync_note_buffer_destroy(dev, &buf);
+         T("destroying non-overlapping buffer keeps exact bloom and gen",
+           !buf.va_bind_tracked && buf.va_bind_mem == NULL &&
+           img_t2.has_va_alias == 0 &&
+           dev->image_va_alias_gen == gen_start &&
+           hk_image_att_bloom(&img_t2.vk) == expected_bloom);
+         hk_sync_note_image_destroy(dev, &img_t2);
+      }
+
+      /* 8. vkFreeMemory before vkDestroyBuffer lifetime safety, ALIAS_BIT
+       *    image_va_alias_gen symmetry on memory free, plus overflow/sparse
+       *    fail-closed poisoning. */
+      {
+         struct hk_device_memory mem_life = {0};
+         mem_life.bo = &bo;
+         mem_life.vk.size = bo.size;
+         list_inithead(&mem_life.image_va_binds);
+         list_inithead(&mem_life.buffer_va_binds);
+
+         struct hk_buffer buf_life = {0};
+         buf_life.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         buf_life.vk.base.device = &dev->vk;
+         buf_life.vk.size = 0x40000;
+
+         struct hk_image img_life = {0};
+         img_life.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         img_life.vk.base.device = &dev->vk;
+         img_life.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+         img_life.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         img_life.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+         img_life.plane_count = 1;
+         img_life.planes[0].mem = &mem_life;
+         img_life.planes[0].bo_offset_B = 0x40000;
+         img_life.planes[0].layout.size_B = 0x40000;
+         img_life.planes[0].addr = va.addr + 0x40000;
+
+         hk_sync_note_buffer_va_bind(dev, &buf_life, &mem_life, 0x0);
+         hk_sync_note_image_bind(dev, &img_life, &mem_life);
+         const uint64_t gen_before_free = dev->image_va_alias_gen;
+
+         hk_sync_note_memory_free(dev, &mem_life);
+         T("vkFreeMemory before vkDestroyBuffer unlinks cleanly and bumps gen for ALIAS_BIT image",
+           buf_life.va_bind_mem == NULL && img_life.va_bind_mem == NULL &&
+           dev->image_va_alias_gen == gen_before_free + 1);
+
+         hk_sync_note_buffer_destroy(dev, &buf_life);
+         hk_sync_note_image_destroy(dev, &img_life);
+         T("post-free buffer and image destroy are no-ops without double bump",
+           !buf_life.va_bind_tracked && !img_life.va_bind_tracked &&
+           dev->image_va_alias_gen == gen_before_free + 1);
+
+         /* Degenerate/overflowing buffer range fails closed. */
+         struct hk_device_memory mem_ovf = {0};
+         mem_ovf.bo = &bo;
+         mem_ovf.vk.size = bo.size;
+         struct hk_image img_ovf = img_life;
+         img_ovf.va_bind_mem = NULL;
+         img_ovf.va_bind_tracked = false;
+         img_ovf.has_va_alias = 0;
+         img_ovf.planes[0].mem = &mem_ovf;
+         hk_sync_note_image_bind(dev, &img_ovf, &mem_ovf);
+
+         struct hk_buffer buf_ovf = {0};
+         buf_ovf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+         buf_ovf.vk.base.device = &dev->vk;
+         buf_ovf.vk.size = 0x40000;
+         const uint64_t gen_before_ovf = dev->image_va_alias_gen;
+         hk_sync_note_buffer_va_bind(dev, &buf_ovf, &mem_ovf,
+                                     UINT64_MAX - 0x1000);
+         T("overflowing buffer bind poisons tracked images on mem and bumps gen",
+           !buf_ovf.va_bind_tracked && img_ovf.has_va_alias == 1 &&
+           hk_image_att_bloom(&img_ovf.vk) == UINT64_MAX &&
+           dev->image_va_alias_gen == gen_before_ovf + 1);
+         hk_sync_note_memory_free(dev, &mem_ovf);
+         hk_sync_note_image_destroy(dev, &img_ovf);
+
+         /* Sparse memory alias fails closed on tracked images. */
+         struct hk_device_memory mem_sp = {0};
+         mem_sp.bo = &bo;
+         mem_sp.vk.size = bo.size;
+         struct hk_image img_sp = img_life;
+         img_sp.va_bind_mem = NULL;
+         img_sp.va_bind_tracked = false;
+         img_sp.has_va_alias = 0;
+         img_sp.planes[0].mem = &mem_sp;
+         hk_sync_note_image_bind(dev, &img_sp, &mem_sp);
+         const uint64_t gen_before_sp = dev->image_va_alias_gen;
+         hk_sync_note_memory_va_alias_all(dev, &mem_sp);
+         T("sparse memory bind poisons tracked images on mem and bumps gen",
+           img_sp.has_va_alias == 1 &&
+           hk_image_att_bloom(&img_sp.vk) == UINT64_MAX &&
+           dev->image_va_alias_gen == gen_before_sp + 1);
+         hk_sync_note_memory_free(dev, &mem_sp);
+         hk_sync_note_image_destroy(dev, &img_sp);
+      }
 
       simple_mtx_destroy(&dev->image_va_binds_lock);
    }

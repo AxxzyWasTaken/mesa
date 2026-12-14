@@ -335,18 +335,40 @@ hk_descriptor_type_is_image(VkDescriptorType type)
           type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
 }
 
-static inline void
-hk_descriptor_set_merge_vs_img_alias(bool *dst_used, uint64_t *dst_gen,
-                                     bool *dst_unsafe, bool src_used,
-                                     uint64_t src_gen)
+static inline uint64_t
+hk_vs_img_alias_encode(uint64_t alias_gen)
 {
-   if (!src_used)
+   return alias_gen < HK_VS_IMG_ALIAS_UNSAFE - 1
+             ? alias_gen + 1
+             : HK_VS_IMG_ALIAS_UNSAFE;
+}
+
+static inline void
+hk_descriptor_set_merge_vs_img_alias(uint64_t *dst_state, bool *dst_unsafe,
+                                     uint64_t src_state)
+{
+   if (src_state == HK_VS_IMG_ALIAS_NONE)
       return;
-   if (!__atomic_load_n(dst_used, __ATOMIC_RELAXED)) {
-      __atomic_store_n(dst_gen, src_gen, __ATOMIC_RELAXED);
-      __atomic_store_n(dst_used, true, __ATOMIC_RELEASE);
-   } else if (__atomic_load_n(dst_gen, __ATOMIC_RELAXED) != src_gen) {
+   if (src_state == HK_VS_IMG_ALIAS_UNSAFE) {
+      __atomic_store_n(dst_state, HK_VS_IMG_ALIAS_UNSAFE, __ATOMIC_RELEASE);
       __atomic_store_n(dst_unsafe, true, __ATOMIC_RELAXED);
+      return;
+   }
+
+   uint64_t cur = __atomic_load_n(dst_state, __ATOMIC_ACQUIRE);
+   while (cur != src_state) {
+      if (cur == HK_VS_IMG_ALIAS_NONE) {
+         if (__atomic_compare_exchange_n(dst_state, &cur, src_state, true,
+                                         __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+            return;
+         continue;
+      }
+      if (cur != HK_VS_IMG_ALIAS_UNSAFE &&
+          !__atomic_compare_exchange_n(dst_state, &cur, HK_VS_IMG_ALIAS_UNSAFE,
+                                       true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+         continue;
+      __atomic_store_n(dst_unsafe, true, __ATOMIC_RELAXED);
+      return;
    }
 }
 
@@ -398,10 +420,9 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
       bloom |= hk_sync_image_bloom(image->planes[p].addr);
    }
    if (is_alias) {
-      hk_descriptor_set_merge_vs_img_alias(&set->vs_img_used_alias,
-                                           &set->vs_img_alias_gen,
-                                           &set->vs_img_unsafe, true,
-                                           alias_gen);
+      hk_descriptor_set_merge_vs_img_alias(&set->vs_img_alias_state,
+                                           &set->vs_img_unsafe,
+                                           hk_vs_img_alias_encode(alias_gen));
    }
    if (bloom)
       __atomic_fetch_or(&set->vs_img_bloom, bloom, __ATOMIC_RELAXED);
@@ -1629,13 +1650,12 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                uint64_t b = __atomic_load_n(&src->vs_img_bloom, __ATOMIC_RELAXED);
                if (b)
                   __atomic_fetch_or(&dst->vs_img_bloom, b, __ATOMIC_RELAXED);
-               if (__atomic_load_n(&src->vs_img_used_alias, __ATOMIC_ACQUIRE)) {
-                  const uint64_t src_gen =
-                     __atomic_load_n(&src->vs_img_alias_gen, __ATOMIC_RELAXED);
-                  hk_descriptor_set_merge_vs_img_alias(&dst->vs_img_used_alias,
-                                                       &dst->vs_img_alias_gen,
+               const uint64_t src_state =
+                  __atomic_load_n(&src->vs_img_alias_state, __ATOMIC_ACQUIRE);
+               if (src_state != HK_VS_IMG_ALIAS_NONE) {
+                  hk_descriptor_set_merge_vs_img_alias(&dst->vs_img_alias_state,
                                                        &dst->vs_img_unsafe,
-                                                       true, src_gen);
+                                                       src_state);
                }
             }
          }
@@ -1806,8 +1826,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
              sizeof(push_set->layout_hash)) != 0;
    if (hash_changed) {
       push_set->vs_img_bloom = 0;
-      push_set->vs_img_alias_gen = 0;
-      push_set->vs_img_used_alias = false;
+      push_set->vs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
       push_set->vs_img_unsafe = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
@@ -1838,8 +1857,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .size = sizeof(push_set->data),
       .mapped_ptr = push_set->data,
       .vs_img_bloom = push_set->vs_img_bloom,
-      .vs_img_alias_gen = push_set->vs_img_alias_gen,
-      .vs_img_used_alias = push_set->vs_img_used_alias,
+      .vs_img_alias_state = push_set->vs_img_alias_state,
       .vs_img_unsafe = push_set->vs_img_unsafe,
    };
    return true;
@@ -1987,14 +2005,9 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 
    push_set->vs_img_bloom |= set.vs_img_bloom;
    push_set->vs_img_unsafe |= set.vs_img_unsafe;
-   if (set.vs_img_used_alias) {
-      if (!push_set->vs_img_used_alias) {
-         push_set->vs_img_used_alias = true;
-         push_set->vs_img_alias_gen = set.vs_img_alias_gen;
-      } else if (push_set->vs_img_alias_gen != set.vs_img_alias_gen) {
-         push_set->vs_img_unsafe = true;
-      }
-   }
+   hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
+                                        &push_set->vs_img_unsafe,
+                                        set.vs_img_alias_state);
    return true;
 }
 
@@ -2642,14 +2655,9 @@ hk_push_descriptor_set_update_template(
       push_set->data_dirty = true;
    push_set->vs_img_bloom |= tmp_set.vs_img_bloom;
    push_set->vs_img_unsafe |= tmp_set.vs_img_unsafe;
-   if (tmp_set.vs_img_used_alias) {
-      if (!push_set->vs_img_used_alias) {
-         push_set->vs_img_used_alias = true;
-         push_set->vs_img_alias_gen = tmp_set.vs_img_alias_gen;
-      } else if (push_set->vs_img_alias_gen != tmp_set.vs_img_alias_gen) {
-         push_set->vs_img_unsafe = true;
-      }
-   }
+   hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
+                                        &push_set->vs_img_unsafe,
+                                        tmp_set.vs_img_alias_state);
    return true;
 }
 

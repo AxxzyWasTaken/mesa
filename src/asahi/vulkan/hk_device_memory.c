@@ -746,6 +746,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 
    list_inithead(&mem->image_va_binds);
+   list_inithead(&mem->buffer_va_binds);
    simple_mtx_init(&mem->shader_reach.lock, mtx_plain);
    *pMem = hk_device_memory_to_handle(mem);
 

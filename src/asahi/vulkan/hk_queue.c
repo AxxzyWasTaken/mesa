@@ -1784,7 +1784,10 @@ static inline void
 hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
                          bool is_image)
 {
-   if (!dev->host_qcopy_enabled || !mem)
+   if (!mem)
+      return;
+   hk_sync_note_memory_va_alias_all(dev, mem);
+   if (!dev->host_qcopy_enabled)
       return;
    const bool had_qcopy = p_atomic_read(&mem->has_qcopy_dst_binding);
    if (is_image) {

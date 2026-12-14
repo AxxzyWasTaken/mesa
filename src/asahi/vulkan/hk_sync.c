@@ -13,6 +13,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
@@ -1492,6 +1493,46 @@ hk_image_va_bind_eligible(const struct hk_image *image,
    return true;
 }
 
+static bool
+hk_buffer_va_bind_eligible(const struct hk_buffer *buffer,
+                           const struct hk_device_memory *mem, uint64_t offset,
+                           uint64_t *lo_out, uint64_t *hi_out)
+{
+   if (!buffer || !mem || buffer->va != NULL ||
+       (buffer->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+                                   VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                                   VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)) ||
+       !buffer->vk.size || offset > UINT64_MAX - buffer->vk.size)
+      return false;
+
+   if (mem->alias_import || mem->alias_fd || mem->host_alias_tracked ||
+       mem->vk.export_handle_types != 0 || mem->vk.import_handle_type != 0 ||
+       mem->vk.host_ptr != NULL ||
+       (mem->bo && (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                                      AGX_BO_HOST_PTR))))
+      return false;
+
+   *lo_out = offset;
+   *hi_out = offset + buffer->vk.size;
+   return true;
+}
+
+static bool
+hk_sync_poison_mem_image_va_binds_locked(struct hk_device_memory *mem)
+{
+   bool bumped = false;
+   if (!mem->image_va_binds_all_aliased && mem->image_va_binds.next) {
+      list_for_each_entry(struct hk_image, other, &mem->image_va_binds,
+                          va_bind_link) {
+         if (!__atomic_load_n(&other->has_va_alias, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&other->has_va_alias, 1, __ATOMIC_RELAXED);
+            bumped = true;
+         }
+      }
+   }
+   return bumped;
+}
+
 void
 hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                         struct hk_device_memory *mem)
@@ -1505,18 +1546,15 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    simple_mtx_lock(&dev->image_va_binds_lock);
    if (!mem->image_va_binds.next)
       list_inithead(&mem->image_va_binds);
+   if (!mem->buffer_va_binds.next)
+      list_inithead(&mem->buffer_va_binds);
 
    bool bumped = false;
+   bool poison_all = false;
    if (!eligible) {
       if (!mem->image_va_binds_all_aliased) {
-         mem->image_va_binds_all_aliased = true;
-         list_for_each_entry(struct hk_image, other, &mem->image_va_binds,
-                             va_bind_link) {
-            if (!__atomic_load_n(&other->has_va_alias, __ATOMIC_RELAXED)) {
-               __atomic_store_n(&other->has_va_alias, 1, __ATOMIC_RELAXED);
-               bumped = true;
-            }
-         }
+         bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
+         poison_all = true;
       }
       if (image->va_bind_mem) {
          list_del(&image->va_bind_link);
@@ -1541,6 +1579,16 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                }
             }
          }
+         if (!overlaps) {
+            list_for_each_entry(struct hk_buffer, buf, &mem->buffer_va_binds,
+                                va_bind_link) {
+               if (buf->va_bind_lo < hi && lo < buf->va_bind_hi) {
+                  overlaps = true;
+                  bumped = true;
+                  break;
+               }
+            }
+         }
       }
       image->va_bind_lo = lo;
       image->va_bind_hi = hi;
@@ -1555,6 +1603,103 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
    if (bumped) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+   }
+   if (poison_all)
+      __atomic_store_n(&mem->image_va_binds_all_aliased, true, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+}
+
+void
+hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
+                            struct hk_device_memory *mem, uint64_t offset)
+{
+   if (!dev || !buffer || !mem)
+      return;
+
+   uint64_t lo = 0, hi = 0;
+   const bool eligible =
+      hk_buffer_va_bind_eligible(buffer, mem, offset, &lo, &hi);
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   if (!mem->image_va_binds.next)
+      list_inithead(&mem->image_va_binds);
+   if (!mem->buffer_va_binds.next)
+      list_inithead(&mem->buffer_va_binds);
+
+   if (buffer->va_bind_mem) {
+      list_del(&buffer->va_bind_link);
+      buffer->va_bind_mem = NULL;
+   }
+
+   bool bumped = false;
+   bool poison_all = false;
+   if (!eligible) {
+      if (!mem->image_va_binds_all_aliased) {
+         bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
+         poison_all = true;
+      }
+      buffer->va_bind_tracked = false;
+   } else if (mem->image_va_binds_all_aliased) {
+      buffer->va_bind_tracked = false;
+   } else {
+      list_for_each_entry(struct hk_image, img, &mem->image_va_binds,
+                          va_bind_link) {
+         if (img->va_bind_lo < hi && lo < img->va_bind_hi) {
+            if (!__atomic_load_n(&img->has_va_alias, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&img->has_va_alias, 1, __ATOMIC_RELAXED);
+               bumped = true;
+            }
+         }
+      }
+      buffer->va_bind_lo = lo;
+      buffer->va_bind_hi = hi;
+      buffer->va_bind_mem = mem;
+      buffer->va_bind_tracked = true;
+      list_addtail(&buffer->va_bind_link, &mem->buffer_va_binds);
+      p_atomic_set(&mem->has_buffer_va_binds, true);
+   }
+
+   if (bumped) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+   }
+   if (poison_all)
+      __atomic_store_n(&mem->image_va_binds_all_aliased, true, __ATOMIC_RELEASE);
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+}
+
+void
+hk_sync_note_buffer_destroy(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   if (!dev || !buffer || !buffer->va_bind_tracked)
+      return;
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   if (buffer->va_bind_mem) {
+      list_del(&buffer->va_bind_link);
+      buffer->va_bind_mem = NULL;
+   }
+   simple_mtx_unlock(&dev->image_va_binds_lock);
+   buffer->va_bind_tracked = false;
+}
+
+void
+hk_sync_note_memory_va_alias_all(struct hk_device *dev,
+                                 struct hk_device_memory *mem)
+{
+   if (!dev || !mem ||
+       __atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_ACQUIRE))
+      return;
+
+   simple_mtx_lock(&dev->image_va_binds_lock);
+   if (!mem->image_va_binds_all_aliased) {
+      const bool bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
+      if (bumped) {
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+         __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+      }
+      __atomic_store_n(&mem->image_va_binds_all_aliased, true,
+                       __ATOMIC_RELEASE);
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
 }
@@ -1582,16 +1727,32 @@ hk_sync_note_image_destroy(struct hk_device *dev, struct hk_image *image)
 void
 hk_sync_note_memory_free(struct hk_device *dev, struct hk_device_memory *mem)
 {
-   if (!dev || !mem || !p_atomic_read(&mem->has_image_va_binds))
+   if (!dev || !mem ||
+       (!p_atomic_read(&mem->has_image_va_binds) &&
+        !p_atomic_read(&mem->has_buffer_va_binds)))
       return;
 
    simple_mtx_lock(&dev->image_va_binds_lock);
+   bool bumped = false;
    if (mem->image_va_binds.next) {
       list_for_each_entry_safe(struct hk_image, img, &mem->image_va_binds,
                                va_bind_link) {
          list_del(&img->va_bind_link);
          img->va_bind_mem = NULL;
+         if (img->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)
+            bumped = true;
       }
+   }
+   if (mem->buffer_va_binds.next) {
+      list_for_each_entry_safe(struct hk_buffer, buf, &mem->buffer_va_binds,
+                               va_bind_link) {
+         list_del(&buf->va_bind_link);
+         buf->va_bind_mem = NULL;
+      }
+   }
+   if (bumped) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
 }

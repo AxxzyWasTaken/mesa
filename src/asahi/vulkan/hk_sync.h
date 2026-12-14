@@ -51,6 +51,7 @@
 
 #include "vulkan/vulkan_core.h"
 
+struct hk_buffer;
 struct hk_cmd_buffer;
 struct vk_image;
 struct list_head;
@@ -1092,6 +1093,14 @@ void hk_ta_gfx_mem_gate_set_for_test(int value);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
                               struct hk_device_memory *mem,
                               VkBufferUsageFlags2 usage);
+void hk_sync_note_buffer_va_bind(struct hk_device *dev,
+                                 struct hk_buffer *buffer,
+                                 struct hk_device_memory *mem,
+                                 uint64_t offset);
+void hk_sync_note_buffer_destroy(struct hk_device *dev,
+                                 struct hk_buffer *buffer);
+void hk_sync_note_memory_va_alias_all(struct hk_device *dev,
+                                      struct hk_device_memory *mem);
 void hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                              struct hk_device_memory *mem);
 void hk_sync_note_image_destroy(struct hk_device *dev, struct hk_image *image);
