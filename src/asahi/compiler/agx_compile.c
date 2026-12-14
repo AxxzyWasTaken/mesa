@@ -3513,7 +3513,7 @@ agx_emit_load_scratch(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
    unsigned mask = BITFIELD_MASK(nr);
 
    if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       format == AGX_FORMAT_I8 && nr > 1) {
+       format == AGX_FORMAT_I8) {
       const unsigned n = DIV_ROUND_UP(nr, 2);
       agx_index packed = agx_vec_temp(b->shader, AGX_SIZE_16, n);
       agx_stack_load_to(b, packed, offset, format, mask)->memory_is_packed = true;
@@ -3538,7 +3538,7 @@ agx_emit_store_scratch(agx_builder *b, nir_intrinsic_instr *instr)
    const unsigned nr = nir_src_num_components(instr->src[0]);
    const bool packed_bytes =
       b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      format == AGX_FORMAT_I8 && nr > 1;
+      format == AGX_FORMAT_I8;
    if (packed_bytes) {
       agx_index channels[4] = {agx_null()}, packed[2] = {agx_null()};
       for (unsigned i = 0; i < nr; ++i)
