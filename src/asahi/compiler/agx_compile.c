@@ -2799,6 +2799,31 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
       assert(nr_packed == DIV_ROUND_UP(nr, 2));
       value = agx_emit_collect(b, nr_packed, packed);
       mask = BITFIELD_MASK(nr);
+   } else if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+               b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+              fmt == AGX_FORMAT_I8 &&
+              nir_src_bit_size(instr->src[0]) == 8 &&
+              nir_src_num_components(instr->src[0]) == 1) {
+      /* A scalar W8 device_store writes only the low 8 bits of its 16-bit
+       * source register, so skip an explicit u2u8 0xff mask when feeding one. */
+      nir_scalar sc_val = nir_scalar_resolved(instr->src[0].ssa, 0);
+      if (nir_scalar_is_alu(sc_val) &&
+          nir_scalar_alu_op(sc_val) == nir_op_u2u8) {
+         nir_scalar wide = nir_scalar_chase_alu_src(sc_val, 0);
+         if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+             wide.def->num_components == 1 && wide.def->bit_size == 16) {
+            value = agx_def_index(wide.def);
+         } else if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+                    wide.def->num_components == 1 && wide.def->bit_size == 32) {
+            value = agx_temp(b->shader, AGX_SIZE_16);
+            agx_subdivide_to(b, value, agx_def_index(wide.def), 0);
+         } else {
+            value = agx_recollect_vector(b, instr->src[0]);
+         }
+      } else {
+         value = agx_recollect_vector(b, instr->src[0]);
+      }
+      mask = 1;
    } else {
       value = agx_recollect_vector(b, instr->src[0]);
       mask = BITFIELD_MASK(nir_src_num_components(instr->src[0]));

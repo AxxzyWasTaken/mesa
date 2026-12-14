@@ -5968,3 +5968,42 @@ TEST(AGX3VisionOpts, Agx3bDeviceStoreUniformBaseFold)
    EXPECT_LT(instrs_by_mode[0], instrs_by_mode[2]);
    EXPECT_LT(instrs_by_mode[0], instrs_by_mode[3]);
 }
+
+TEST(AGX3VisionOpts, Agx3bScalarW8StorePeelsU2u8Mask)
+{
+   /* Verify scalar W8 store peels the redundant u2u8 0xff mask on AGX3B:
+    * mode 0: store_agx(R8_UINT, u2u8(x)) peels the 0xff mask.
+    * mode 1: store_agx(R8_UINT, u2u8(iand(x, 0x7f))) keeps the explicit 0x7f mask.
+    * mode 2: store_agx(R16_UINT, u2u16(u2u8(x))) cannot peel the 0xff mask
+    *         because a W16 store writes all 16 bits. */
+   unsigned alu_cnt[3] = {0, 0, 0};
+   for (int mode = 0; mode < 3; ++mode) {
+      nir_builder b = make_compute_shader("w8_store_peel");
+      b.shader->info.internal = false;
+      nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *val32 = nir_load_preamble(&b, 1, 32, .base = 6);
+      if (mode == 1)
+         val32 = nir_iand_imm(&b, val32, 0x7f);
+      nir_def *val8 = nir_u2u8(&b, val32);
+      if (mode == 2)
+         nir_store_agx(&b, nir_u2u16(&b, val8), out_base, idx,
+                       .format = PIPE_FORMAT_R16_UINT);
+      else
+         nir_store_agx(&b, val8, out_base, idx, .format = PIPE_FORMAT_R8_UINT);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G17P;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.no_preamble = true;
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      alu_cnt[mode] = part.info.stats.alu;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+   EXPECT_LT(alu_cnt[0], alu_cnt[1]);
+   EXPECT_LT(alu_cnt[0], alu_cnt[2]);
+}
