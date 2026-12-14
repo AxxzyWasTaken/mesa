@@ -1877,12 +1877,20 @@ agx3_fetch_coords_ok(const agx_instr *I, enum agx_isa_encoding enc,
       if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
           !staged ||
           (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_MS &&
-           I->dim != AGX_DIM_2D_ARRAY) ||
+           I->dim != AGX_DIM_2D_ARRAY && I->dim != AGX_DIM_3D) ||
           (count == 2) != agx_is_null(I->src[7]))
          return false;
       for (unsigned c = 0; c < count; ++c) {
-         if (!agx3_split_coord_ok(agx3_tex_coord(I, c), c, enc))
+         const agx_index coord = agx3_tex_coord(I, c);
+         if (!agx3_split_coord_ok(coord, c, enc))
             return false;
+         for (unsigned s = 1; s < 6; ++s) {
+            const agx_index other = I->src[s];
+            if (agx3_tex_plain_reg(other) &&
+                other.value < coord.value + 2 &&
+                coord.value < other.value + agx_index_size_16(other))
+               return false;
+         }
       }
       return true;
    }
@@ -2653,8 +2661,9 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
          }
          uint8_t copy[AGX3_TEX_MAX_LENGTH], copy_len = 0;
          const agx_index coord = agx3_tex_coord(I, i);
+         const unsigned discard_count = combined_array_lod ? 2 : coord_count;
          const bool last =
-            agx3_tex_coord_discard(I, i, coord_count) && rep + 1 == reps;
+            agx3_tex_coord_discard(I, i, discard_count) && rep + 1 == reps;
          /* Split coordinates on M5 may live anywhere in the register file:
           * stage them with the wide scalar COPY; on AGX3B they sit below half
           * 128 and stage with the ordinary seven-bit COPY. */
