@@ -4617,8 +4617,9 @@ agx_ilp_schedule(agx_context *ctx)
          compute_loads ? ilp_block_compute_loads(block, &device_loads) : 0;
       const unsigned samples = ilp_block_samples(ctx, block);
       const bool pure_load_block =
-         !pf_subpeak_only && agx3b_compute && dynamic && !copy &&
-         samples == 0 && device_loads >= 2 &&
+         ((!pf_subpeak_only && agx3b_compute) ||
+          (m5_compute && !ctx->key->dev.emit_agx3d)) &&
+         dynamic && !copy && samples == 0 && device_loads >= 2 &&
          ilp_is_pure_noncoherent_load_block(block);
       if (pure_load_block && ctx->out)
          ctx->out->has_pure_load_block = true;
