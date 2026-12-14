@@ -323,6 +323,14 @@ agx_fill_decompress_args(struct ail_layout *layout, unsigned layer,
       agx_fill_decompress_args(layout, layer, level, ptr, images),             \
       util_logbase2(layout->sample_count_sa))
 
+/* Each thread of libagx_fill_uint4() writes up to 4 contiguous uint4s (64 B).
+ * Compute ceil(count_uint4 / 4) without 32-bit overflow up to UINT32_MAX. */
+static inline uint32_t
+agx_fill_uint4_threads_x(uint32_t count_uint4)
+{
+   return count_uint4 ? (((count_uint4 - 1u) >> 2) + 1u) : 0u;
+}
+
 struct agx_border_packed;
 
 void agx_pack_border(struct agx_border_packed *out, const uint32_t in[4],

@@ -2546,9 +2546,11 @@ agx_generate_mipmap_sampled(struct pipe_context *pctx,
             (uint32_t)ail_tile_mode_uncompressed(layout->format);
          const uint64_t meta_addr =
             agx_map_gpu(rsrc) + layout->metadata_offset_B + meta_start;
-         libagx_fill_uint4(batch, agx_2d((meta_end - meta_start) / 16u, 1),
-                           AGX_BARRIER_NONE, meta_addr, 0, mode, mode, mode,
-                           mode);
+         const uint32_t count_uint4 = (meta_end - meta_start) / 16u;
+         libagx_fill_uint4(batch,
+                           agx_2d(agx_fill_uint4_threads_x(count_uint4), 1),
+                           AGX_BARRIER_NONE, meta_addr, 0, count_uint4, mode,
+                           mode, mode, mode);
       }
 
       const bool has_2level =

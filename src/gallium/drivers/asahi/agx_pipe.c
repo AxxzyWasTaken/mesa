@@ -3028,9 +3028,13 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
             return;
          agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
-         libagx_fill_uint4(batch, agx_2d(size / 16, 1), AGX_BARRIER_ALL,
+         const uint32_t count_uint4 = size / 16;
+         libagx_fill_uint4(batch,
+                           agx_2d(agx_fill_uint4_threads_x(count_uint4), 1),
+                           AGX_BARRIER_ALL,
                            agx_map_gpu(agx_resource(resource)) + offset, 16,
-                           color.ui[0], color.ui[1], color.ui[2], color.ui[3]);
+                           count_uint4, color.ui[0], color.ui[1], color.ui[2],
+                           color.ui[3]);
          return;
       } else if (aligned_4 && clear_value_size <= 4) {
          struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));

@@ -493,11 +493,30 @@ libagx_resolve_unorm8x4(global uint8_t *dest, global uint8_t *src,
 }
 
 KERNEL(256)
-libagx_fill_uint4(global uint4 *address, uint layer_stride_uint4, uint a,
-                  uint b, uint c, uint d)
+libagx_fill_uint4(global uint4 *address, uint layer_stride_uint4,
+                  uint count_uint4, uint a, uint b, uint c, uint d)
 {
-   uint offs = cl_global_id.x + cl_global_id.y * layer_stride_uint4;
-   address[offs] = (uint4)(a, b, c, d);
+   if (count_uint4 == 0u || cl_global_id.x > ((count_uint4 - 1u) >> 2))
+      return;
+
+   uint base = cl_global_id.x * 4u;
+   uint rem = count_uint4 - base;
+   uint offs = cl_global_id.y * layer_stride_uint4 + base;
+   global uint4 *dst = address + offs;
+   uint4 val = (uint4)(a, b, c, d);
+
+   if (rem >= 4u) {
+      dst[0] = val;
+      dst[1] = val;
+      dst[2] = val;
+      dst[3] = val;
+   } else {
+      dst[0] = val;
+      if (rem >= 2u)
+         dst[1] = val;
+      if (rem >= 3u)
+         dst[2] = val;
+   }
 }
 
 /*
