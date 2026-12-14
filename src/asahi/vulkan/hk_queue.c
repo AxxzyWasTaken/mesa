@@ -1750,21 +1750,29 @@ hk_sparse_image_opaque_bind_memory(
          if (resourceOffset >= HK_MIP_TAIL_START_OFFSET) {
             if (p != 0)
                continue;
-            assert(resourceOffset == HK_MIP_TAIL_START_OFFSET &&
-                   "must bind whole miptail... maybe...");
 
             const struct ail_layout *layout = &plane->layout;
-            uint64_t tail_offset_B =
+            const uint64_t tail_offset_B =
                layout->level_offsets_B[layout->mip_tail_first_lod];
+            const uint64_t stride = layout->mip_tail_stride;
+            uint64_t offset = resourceOffset - HK_MIP_TAIL_START_OFFSET;
+            uint64_t remaining = bind->pBinds[i].size;
+            uint64_t mem_offset = bind->pBinds[i].memoryOffset;
 
-            for (unsigned z = 0; z < layout->depth_px; ++z) {
-               uint64_t image_offs =
-                  tail_offset_B + ((uint64_t)z * layout->layer_stride_B);
-               uint64_t mem_offs = bind->pBinds[i].memoryOffset +
-                                   ((uint64_t)z * layout->mip_tail_stride);
+            /* A bind can cover any part of the packed tail. Split it at
+             * layer boundaries and skip the final sparse block's padding.
+             */
+            while (remaining && offset < stride * layout->depth_px) {
+               const uint64_t layer = offset / stride;
+               const uint64_t in_layer = offset % stride;
+               const uint64_t size = MIN2(remaining, stride - in_layer);
+               const uint64_t image_offset =
+                  layer * layout->layer_stride_B + tail_offset_B + in_layer;
 
-               hk_add_bind(&b, mem, image_offs, layout->mip_tail_stride,
-                           mem_offs);
+               hk_add_bind(&b, mem, image_offset, size, mem_offset);
+               offset += size;
+               mem_offset += size;
+               remaining -= size;
             }
             continue;
          }
