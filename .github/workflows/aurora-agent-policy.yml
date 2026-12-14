@@ -6,6 +6,7 @@ name: aurora-agent-policy
 
 on:
   push:
+    branches: [aurora-wip]
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   schedule:
