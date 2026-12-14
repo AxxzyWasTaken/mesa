@@ -1554,7 +1554,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
                             bool coherent_images_in_memory,
                             bool m5_store_window,
                             bool lower_array_cube_lod_query,
-                            bool gen5_shadow_gather_border);
+                            bool gen5_shadow_gather_border,
+                            bool soft_fault);
 
 /* Whether hk_nir_lower_descriptors() clamps descriptor array indices to their
  * binding. Code that relies on a handle staying inside its binding checks

@@ -44,6 +44,11 @@ bool agx3_stage_fma(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
                     const bool live[3], const bool discard[3],
                     uint16_t wait_mask, uint8_t out[16], uint8_t *len);
 
+bool agx3_stage_mul(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
+                    const uint16_t src[2], enum agx3_stage_fma_source source0,
+                    const bool live[2], const bool discard[2],
+                    uint16_t wait_mask, uint8_t out[16], uint8_t *len);
+
 /* General-register source liveness is independent of staging liveness.
  * Vertex outputs may export the same GPR more than once; do not kill that
  * source merely because each staging value has a single UVSW consumer. */

@@ -13524,6 +13524,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                 sizeof(tmp_post_tail_req));
          const char *why = NULL;
          if (skipped_ts_cbs) {
+            hk_render_pack_run_note_tail(&tmp_state, cmds[prev]);
             for (unsigned t = next; t < b && !why; ++t) {
                if (!hk_render_pack_ts_cb_compatible(
                       cmds[t], &cmds[b]->render_pack.head_pass, &tmp_state)) {
