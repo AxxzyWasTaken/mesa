@@ -2721,6 +2721,158 @@ test_merge_32bit_one_hole_gap_bridging(void)
    }
 }
 
+/* Verify fragment dynamic-base robust buffer cluster versioning:
+ *  - 12-word (48B) cluster versions with ACCESS_IN_BOUNDS on the 3 fast-path
+ *    vec4 loads and clears untrusted no_unsigned_wrap on the checked offset x.
+ *  - Clusters spanning an intervening texture op are left unversioned to avoid
+ *    stretching GPR live ranges across texture latency.
+ *  - Fragment cluster count is capped at 2 per shader. */
+static void
+test_version_dynamic_buffer_clusters_fragment(void)
+{
+   /* 1. 12-word fragment cluster versions, sets ACCESS_IN_BOUNDS, and clears
+    *    untrusted nuw on checked offset x = ishl.nuw(idx, 2). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "fs_dyn_cluster_12w");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *idx = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 2);
+      nir_def_as_alu(x)->no_unsigned_wrap = true;
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 12; i++) {
+         nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_CAN_SPECULATE);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "fs_dyn_cluster_12w");
+
+      /* Checked offset x must have untrusted nuw cleared. */
+      CHECK(!nir_def_as_alu(x)->no_unsigned_wrap);
+
+      unsigned fast_vec4 = 0, slow_bounded = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global &&
+                intr->num_components == 4) {
+               CHECK(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS);
+               CHECK(!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
+               fast_vec4++;
+            } else if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+               slow_bounded++;
+            }
+         }
+      }
+      CHECK(fast_vec4 == 3);
+      CHECK(slow_bounded == 12);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: intervening tex instruction prevents fragment clustering. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "fs_dyn_cluster_tex_block");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = nir_iand_imm(&b, make_input_u32(&b, 12), ~3u);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 8; i++) {
+         if (i == 4) {
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+            tex->op = nir_texop_tex;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                              nir_imm_vec2(&b, 0.5f, 0.5f));
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            acc = nir_iadd(&b, acc, nir_channel(&b, &tex->def, 0));
+         }
+         nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts cnt = count_ops(b.shader);
+      CHECK(cnt.load_global == 0);
+      CHECK(cnt.load_global_bounded == 8);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Fragment cluster cap: at most 2 versioned clusters per shader. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "fs_dyn_cluster_cap");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *acc = zero;
+
+      for (unsigned c = 0; c < 3; c++) {
+         nir_def *cond = nir_ine_imm(&b, make_input_u32(&b, 16 + 4 * c), 0);
+         nir_if *nif = nir_push_if(&b, cond);
+         nir_def *x = nir_iand_imm(&b, make_input_u32(&b, 32 + 4 * c), ~3u);
+         nir_def *local = nir_imm_int(&b, 0);
+         for (unsigned i = 0; i < 8; i++) {
+            nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+            nir_def *v = nir_load_global_bounded(
+               &b, 1, 32, base, off, size,
+               .align_mul = 4,
+               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            local = nir_iadd(&b, local, v);
+         }
+         nir_pop_if(&b, nif);
+         acc = nir_iadd(&b, acc, nir_if_phi(&b, local, zero));
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "fs_dyn_cluster_cap");
+
+      unsigned fast_vec4 = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global &&
+                   intr->num_components == 4)
+                  fast_vec4++;
+            }
+         }
+      }
+      /* 2 clusters * 2 vec4 loads = 4 fast vec4 loads (3rd cluster unversioned). */
+      CHECK(fast_vec4 == 4);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -2751,6 +2903,7 @@ main(void)
    test_version_dynamic_buffer_clusters();
    test_version_dynamic_buffer_clusters_compute();
    test_merge_32bit_one_hole_gap_bridging();
+   test_version_dynamic_buffer_clusters_fragment();
    glsl_type_singleton_decref();
    return 0;
 }
