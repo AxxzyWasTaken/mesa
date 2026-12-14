@@ -13170,6 +13170,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                   debug_get_bool_option("HK_M5_RT_FORCE_CALLBACK", false),
                .disable_first_hit =
                   !debug_get_bool_option("HK_M5_RT_FIRST_HIT", true),
+               .disable_demand_cands =
+                  !debug_get_bool_option("HK_M5_RT_DEMAND_CANDS", true),
             };
             m5_hw_ptr = &m5_hw;
          }
