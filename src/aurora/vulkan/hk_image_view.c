@@ -1135,8 +1135,15 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
          : util_format_is_pure_sint(integer) ? 1 : 2;
       view->g17p_uscaled_normalized =
          hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE;
-      view->is_rgba4 =
-         ail_pixel_format[logical].channels == AGX_CHANNELS_R4G4B4A4;
+      /* Native AGX_BORDER_COLOUR_OPAQUE_BLACK puts 1.0 in channel 3 of the
+       * shared R4G4B4A4 hardware layout before the format swizzle. Only the
+       * formats that read alpha from another channel get it wrong: VK
+       * R4G4B4A4_UNORM_PACK16 (PIPE A4B4G4R4) returns (1,0,0,0) and VK
+       * B4G4R4A4_UNORM_PACK16 (PIPE A4R4G4B4) returns (0,0,1,0). The
+       * VK_EXT_4444_formats A4R4G4B4/A4B4G4R4 read alpha from channel 3 and
+       * are exact, so they must not turn border emulation on. */
+      view->is_rgba4 = logical == PIPE_FORMAT_A4B4G4R4_UNORM ||
+                       logical == PIPE_FORMAT_A4R4G4B4_UNORM;
       if (unlikely(view->is_rgba4) && agx_chip_native_agx3(dev->dev.chip)) {
          struct hk_physical_device *pdev = hk_device_physical(dev);
          p_atomic_xchg(&pdev->has_rgba4_image, 1);
