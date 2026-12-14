@@ -54,14 +54,16 @@ extern "C" {
  * AGX3, classic and AGX2 move to 62 / 48 / 43 when shaders carry per-class
  * image-view minLod candidate and emulated masks.
  * AGX3, classic and AGX2 move to 63 / 49 / 44 when hk_shader_info carries
- * reads_external_memory. */
-#define HK_AGX3_SHADER_BINARY_VERSION 63u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 49u
+ * reads_external_memory, and to 64 / 50 / 45 when folded passthrough geometry
+ * shaders carry variant_flags4 bit 64. */
+#define HK_AGX3_SHADER_BINARY_VERSION 64u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 50u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
- * masks, and reads_external_memory. */
-#define HK_AGX2_SHADER_BINARY_VERSION 44u
+ * masks, reads_external_memory, and folded passthrough geometry shader
+ * markers. */
+#define HK_AGX2_SHADER_BINARY_VERSION 45u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

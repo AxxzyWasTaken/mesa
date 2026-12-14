@@ -86,6 +86,8 @@ hk_files = files(
   'hk_nir_lower_gs.c',
   'hk_nir_lower_tes_rq.c',
   'hk_nir_lower_gs.h',
+  'hk_nir_fold_passthrough_gs.c',
+  'hk_nir_fold_passthrough_gs.h',
   'hk_nir_vertex_preamble.c',
   'hk_nir_vertex_preamble.h',
   'hk_nir_root_size.c',
@@ -1164,6 +1166,14 @@ if with_tests
       '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
   test('hk_reads_external_memory', executable('hk_reads_external_memory_test',
     files('tests/test-hk-reads-external-memory.c'), hk_bvh_spv,
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_device_ensure_geometry_heap']), suite : ['asahi'])
+  test('hk_fold_passthrough_gs', executable('hk_fold_passthrough_gs_test',
+    files('tests/test-hk-fold-passthrough-gs.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],

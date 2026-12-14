@@ -656,6 +656,12 @@ struct hk_api_shader {
    /* Is this an internal passthrough geometry shader? */
    bool is_passthrough;
 
+   /* Is this an application 1:1 passthrough layer/viewport-routing geometry
+    * shader whose outputs were folded directly into its linked vertex shader?
+    * Binding it leaves gfx->shaders[MESA_SHADER_GEOMETRY] NULL so draws run
+    * natively through the vertex/rasterizer path without compute pre-passes. */
+   bool folded_passthrough_gs;
+
    /* Native sample-count variants: three slots on G17P, four on M5. */
    uint8_t g17p_sample_variants;
 
