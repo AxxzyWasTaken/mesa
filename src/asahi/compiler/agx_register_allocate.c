@@ -1733,15 +1733,13 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
       return best_reg;
 
    /* Still conflicted in a hot loop: allow at most 2 extra aligned steps
-    * (up to 4 halves for scalars) strictly inside the Dynamic Caching
-    * headroom tier (96 or 128 halves). G17P Dynamic Caching has no hard
-    * 64-half occupancy cliff, so loop bank-conflict avoidance is free to use
-    * the 96-half tier without forcing artificial packing at 64 halves. */
+    * (up to 4 halves for scalars) strictly inside the active AGX3B occupancy
+    * tier (preserving the 96-half Dynamic Caching tier below 104h, then
+    * exact agx_occupancy_for_register_count() ceilings across 104/112/128/
+    * 136/144/160/184 halves) so bank tie-breaking can never cross a cliff. */
    const unsigned cur_hwm = MAX2(*rctx->count[RA_GPR], first_reg + count);
    const unsigned dyn_tier_cap =
-      cur_hwm <= 96u  ? MIN2(96u, rctx->g17p_tier_cap) :
-      cur_hwm <= 128u ? MIN2(128u, rctx->g17p_tier_cap) :
-                        rctx->g17p_tier_cap;
+      agx3b_occupancy_tier_cap(cur_hwm, rctx->g17p_tier_cap);
    const unsigned step_room = 2u * MAX2(align, 2u);
    const unsigned tier_limit =
       MIN2(limit, MIN2(dyn_tier_cap, cur_hwm + step_room));
@@ -2146,34 +2144,145 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       }
    }
    assert(our_source < collect->nr_srcs);
+
+   if (rctx->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) {
+      agx_foreach_ssa_src(collect, s) {
+         if (!BITSET_TEST(rctx->visited, collect->src[s].value))
+            continue;
+         unsigned base = affinity_base_of_collect(rctx, collect, s);
+         if (base >= rctx->bound[cls])
+            continue;
+         unsigned reg = base + our_source * align;
+         if (reg < minimum || reg + count > limit || reg % align)
+            continue;
+         if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
+            *out = reg;
+            return true;
+         }
+      }
+      unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+      unsigned offset = our_source * align;
+      for (unsigned base = 0; base + collect->nr_srcs * align <= limit;
+           base += collect_align) {
+         if (base + offset >= minimum &&
+             !BITSET_TEST_COUNT(rctx->used_regs[cls], base,
+                                collect->nr_srcs * align)) {
+            *out = base + offset;
+            return true;
+         }
+      }
+      if (collect_align > align) {
+         for (unsigned reg = offset; reg + collect_align <= limit;
+              reg += collect_align) {
+            if (reg >= minimum && reg + count <= limit &&
+                !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
+               *out = reg;
+               return true;
+            }
+         }
+      }
+      return false;
+   }
+
+   /* Real COLLECT instructions are linked into a basic block and carry exact
+    * .kill flags from liveness; pseudo-collects from collect_split_hints are
+    * unlinked (link.next == NULL). For a real collect, a source that stays
+    * live past the collect (!kill) remains occupied in used_regs when the
+    * collect is allocated, so the collect can never coalesce onto its slot.
+    * Do not let such a live-across source (e.g. a shared shadow array layer
+    * across a PCF cascade) anchor its killed coordinate siblings onto an
+    * uncoalescable base. */
+   const bool real_collect = collect->link.next != NULL;
+   const bool our_killed = real_collect && collect->src[our_source].kill;
+
+   const unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+   if (!collect_align)
+      return false;
+   const unsigned collect_span = collect->nr_srcs * align;
+   const unsigned collect_min =
+      real_collect ? dest_minimum(rctx, collect, 0) : 0;
+   const unsigned collect_lim =
+      real_collect ? MIN2(dest_limit(rctx, collect, 0), rctx->bound[cls])
+                   : MIN2(limit, rctx->bound[cls]);
+   /* Cap affinity placement to the current GPR occupancy bucket ceiling so
+    * searching for a wide aligned collect hole never jumps into a higher
+    * occupancy tier when lower registers are tight; fall back to find_regs()
+    * instead. */
+   const unsigned occ_cap =
+      cls == RA_GPR
+         ? agx_occupancy_for_register_count(
+              MIN2(*rctx->count[RA_GPR], (unsigned)AGX_NUM_REGS))
+              .max_registers
+         : rctx->bound[cls];
+   const unsigned scan_lim = MIN2(collect_lim, occ_cap);
+   const unsigned fallback_lim = MIN2(limit, occ_cap);
+
    agx_foreach_ssa_src(collect, s) {
       if (!BITSET_TEST(rctx->visited, collect->src[s].value))
          continue;
+      if (our_killed && !collect->src[s].kill)
+         continue;
       unsigned base = affinity_base_of_collect(rctx, collect, s);
-      if (base >= rctx->bound[cls])
+      if (base == ~0u || base < collect_min ||
+          base + collect_align > collect_lim ||
+          (real_collect && (base % collect_align) != 0))
+         continue;
+      /* Reject a base whose collect footprint is already blocked by a
+       * live-across sibling source of the same collect. */
+      bool blocked_by_live_sibling = false;
+      if (our_killed) {
+         agx_foreach_ssa_src(collect, t) {
+            if (collect->src[t].kill ||
+                !BITSET_TEST(rctx->visited, collect->src[t].value))
+               continue;
+            unsigned treg = rctx->ssa_to_reg[collect->src[t].value];
+            unsigned tcnt = rctx->ncomps[collect->src[t].value];
+            if (treg < base + collect_align && base < treg + tcnt) {
+               blocked_by_live_sibling = true;
+               break;
+            }
+         }
+      }
+      if (blocked_by_live_sibling)
          continue;
       unsigned reg = base + our_source * align;
-      if (reg < minimum || reg + count > limit || reg % align)
+      if (reg < minimum || reg + count > fallback_lim || reg % align)
          continue;
       if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
          *out = reg;
          return true;
       }
    }
-   unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+
+   const unsigned base_start = ALIGN_POT(collect_min, collect_align);
    unsigned offset = our_source * align;
-   for (unsigned base = 0; base + collect->nr_srcs * align <= limit;
-        base += collect_align) {
-      if (base + offset >= minimum &&
-          !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect->nr_srcs * align)) {
+   /* First search for a base where the collect's full aligned allocation
+    * footprint (collect_align, e.g. 8 halves for a 3-channel f32 tuple) is
+    * free inside both our limits, the collect's own bank limits, and the
+    * current occupancy bucket. */
+   for (unsigned base = base_start;
+        base + collect_align <= scan_lim; base += collect_align) {
+      if (base + offset >= minimum && base + offset + count <= fallback_lim &&
+          !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_align)) {
          *out = base + offset;
          return true;
       }
    }
+   if (collect_span < collect_align) {
+      for (unsigned base = base_start;
+           base + collect_span <= scan_lim; base += collect_align) {
+         if (base + offset >= minimum &&
+             base + offset + count <= fallback_lim &&
+             !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_span)) {
+            *out = base + offset;
+            return true;
+         }
+      }
+   }
    if (collect_align > align) {
-      for (unsigned reg = offset; reg + collect_align <= limit;
+      for (unsigned reg = offset; reg + collect_align <= fallback_lim;
            reg += collect_align) {
-         if (reg >= minimum &&
+         if (reg >= minimum && reg + count <= fallback_lim &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
             *out = reg;
             return true;
@@ -4095,19 +4204,33 @@ agx_ra_mem_bound(agx_context *ctx)
  * sized for stays the same. A flat headroom past the boundary changed it and
  * miscompiled programs near the top of the AGX3C file.
  */
+/* Exact AGX3B occupancy-step ceiling for register demand or high-water mark
+ * `regs` halves: preserve the 96-half Dynamic Caching tier below 104h, then
+ * match every AGX3B occupancy boundary in agx_occupancy_for_register_count()
+ * (104/112/128/136/144/160/184) clamped to `max_regs`. */
+unsigned
+agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs)
+{
+   unsigned step_ceil;
+   if (regs <= 96u) {
+      step_ceil = 96u;
+   } else {
+      step_ceil =
+         agx_occupancy_for_register_count(MIN2(regs, (unsigned)AGX3B_NUM_REGS))
+            .max_registers;
+   }
+   return MIN2(step_ceil, max_regs);
+}
+
 static unsigned
 post_spill_licm_demand(const agx_context *ctx, unsigned effective_demand,
                        unsigned max_possible_regs, unsigned licm_file)
 {
    unsigned cap = MIN2(max_possible_regs, licm_file);
-   /* Preserve AGX3B Dynamic Caching tier boundaries (96 / 128 halves) just
-    * like the scheduler and g17p_tier_cap below. */
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-      if (effective_demand <= 96u)
-         cap = MIN2(cap, 96u);
-      else if (effective_demand <= 128u)
-         cap = MIN2(cap, 128u);
-   }
+   /* Preserve every AGX3B occupancy tier boundary (96/104/112/128/136/144/
+    * 160/184 halves) just like the scheduler and g17p_tier_cap below. */
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
+      cap = agx3b_occupancy_tier_cap(effective_demand, cap);
    return cap;
 }
 
@@ -5339,12 +5462,8 @@ agx_ra(agx_context *ctx)
    struct g17p_coread_entry *g17p_coread =
       g17p_build_coread_table(ctx, ncomps, classes, &g17p_has_loop);
    unsigned g17p_tier_cap = max_regs;
-   if (g17p_coread) {
-      if (demand <= 96)
-         g17p_tier_cap = MIN2(96u, max_regs);
-      else if (demand <= 128)
-         g17p_tier_cap = MIN2(128u, max_regs);
-   }
+   if (g17p_coread)
+      g17p_tier_cap = agx3b_occupancy_tier_cap(demand, max_regs);
 
    /* Assign registers in dominance-order. This coincides with source-order due
     * to a NIR invariant, so we do not need special handling for this.
