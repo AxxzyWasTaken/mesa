@@ -771,6 +771,20 @@ hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_sync_promote_robust_index_pre_gfx(struct hk_cmd_buffer *cmd,
+                                     struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+}
+
+bool
+hk_robust_idx_batch_enabled(void)
+{
+   return true;
+}
+
+void
 hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;

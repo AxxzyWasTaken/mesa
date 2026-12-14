@@ -136,6 +136,11 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
     * compile only when the kernel reports the bound their slot pool needs. */
    const bool mesh_spill = dev->params.max_mesh_workgroups != 0;
    _mesa_blake3_update(&blake3_ctx, &mesh_spill, sizeof(mesh_spill));
+   /* M5 compute ray queries and RT pipelines select the hardware intersector
+    * from hk_m5_rt_supported(), which on drm/aurora also checks
+    * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (not carried in params.features). */
+   const bool m5_rt = hk_m5_rt_supported(dev);
+   _mesa_blake3_update(&blake3_ctx, &m5_rt, sizeof(m5_rt));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
@@ -2371,28 +2376,20 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
 uint64_t
 hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allocation_limit)
 {
-   uint64_t total_ram_B = 0;
-   const bool has_mem = os_get_total_physical_memory(&total_ram_B);
-
    if (pdev->sysmem) {
-      if (has_mem && total_ram_B > 0) {
-         float pct = (float)((double)pdev->sysmem / (double)total_ram_B);
-         pdev->sysmem_heap_percent = CLAMP(pct, FLT_MIN, 1.0f);
-      } else {
-         pdev->sysmem_heap_percent = 1.0f;
-      }
       *allocation_limit = pdev->sysmem;
       return pdev->sysmem;
    }
 
-   if (!has_mem)
+   uint64_t total_ram_B = 0;
+   if (!os_get_total_physical_memory(&total_ram_B))
       return 0;
 
    struct hk_instance *instance = hk_physical_device_instance(pdev);
    const uint64_t heap = hk_resolve_uma_sysmem_heap(
       total_ram_B, instance->drirc.misc.heap_memory_percent,
       pdev->dev.has_memory_limits, pdev->dev.params.memory_limit,
-      pdev->dev.params.client_memory_limit, &pdev->sysmem_heap_percent);
+      pdev->dev.params.client_memory_limit);
    /* Without an advertised cap, preserve the pre-all-RAM admission limit.
     * The heap property still describes the entire addressable UMA heap. */
    bool uncapped = !pdev->dev.has_memory_limits ||
@@ -3039,13 +3036,13 @@ hk_GetPhysicalDeviceMemoryProperties2(
                budget = MIN2(sysmem_budget + used, heap->size);
                budget = ROUND_DOWN_TO((uint64_t)(budget * percent), 1 << 20);
             } else {
-               /* Scale the budget the same way the heap was scaled. */
-               percent *= pdev->sysmem_heap_percent;
-
                /* vkAllocateMemory refuses what would leave less than
                 * hk_memory_reserve() free, after freeing the idle cached
                 * BOs. Count only free memory above the reserve, and the
-                * cached BOs once they make up any shortfall below it. */
+                * cached BOs once they make up any shortfall below it.
+                * heap->size and allocation_limit already enforce the heap cap,
+                * so keep percent at 0.9f rather than scaling free RAM a second
+                * time by the heap fraction. */
                uint64_t available;
                budget = 0;
                const uint64_t reserve = hk_memory_reserve();

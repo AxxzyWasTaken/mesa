@@ -12955,6 +12955,8 @@ struct hk_render_packet {
    struct hk_cs pre_cs[HK_RENDER_PACK_MAX_PRE];
    struct hk_cs post_cs[HK_HEAP_SLOTS];
    struct hk_cs stamp_cs[HK_RENDER_PACK_MAX_STAMPS];
+   unsigned pre_count;
+   unsigned post_count;
 };
 
 struct hk_render_pack_run {
@@ -13193,6 +13195,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                     struct vk_queue_submit *effective)
 {
    const unsigned n = submit->command_buffer_count;
+   if (queue->rpack.pre_bo) {
+      agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
+      queue->rpack.pre_bo = NULL;
+   }
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
    const bool enabled = n >= 2 && !submit->buffer_bind_count &&
@@ -13835,6 +13841,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.vtx_exec = pre->sync.vtx_exec;
             dst->sync.vtx_mem = pre->sync.vtx_mem;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
+            dst->sync.robust_index_pre_gfx = pre->sync.robust_index_pre_gfx;
             dst->sync.pre_gfx_no_img_sync = pre->sync.pre_gfx_no_img_sync;
             dst->sync.xfer_img_bloom = pre->sync.xfer_img_bloom;
             const uint16_t pre_carry = hk_sync_stream_carry(&dst->sync,
@@ -13967,12 +13974,16 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                   const struct hk_sync_dep *req = &source->sync.req[k][sq];
                   carried_req[k][sq] |= req->prior;
-                  if (m == 0 && run->first_after_head && req->cut &&
-                      (req->cut == shared_head_vdm ||
-                       req->cut == shared_head_pre)) {
-                     carried_req[k][sq] |= req->cut->sync.kind;
-                     hk_sync_dep_merge_prior(&p->cmd.sync.req[k][sq],
-                                             req->cut->sync.kind, UINT64_MAX);
+                  if (m == 0 && run->first_after_head && req->cut) {
+                     if (req->cut == shared_head_vdm ||
+                         req->cut == shared_head_pre) {
+                        carried_req[k][sq] |= req->cut->sync.kind;
+                        hk_sync_dep_merge_prior(&p->cmd.sync.req[k][sq],
+                                                req->cut->sync.kind, UINT64_MAX);
+                     } else if (sq == HK_SYNC_VDM && shared_head_vdm &&
+                                req->cut == item) {
+                        carried_req[k][sq] |= shared_head_vdm->sync.kind;
+                     }
                   }
                }
             }
@@ -13989,6 +14000,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          p->cs.g17p_pass_ends = true;
       p->cs.uploaded_scissor = run->scissor->uploaded_scissor;
       p->cs.uploaded_zbias = run->zbias->uploaded_zbias;
+      p->pre_count = n_pre;
+      p->post_count = n_post;
       hk_render_pack_finish(&p->cmd, &p->cs);
       if (n_pre || n_post || n_stamps || run->detach_lead_ts) {
          list_inithead(&p->cmd.control_streams);
@@ -14130,6 +14143,71 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          assert(out == total_commands);
          assert(slice_idx == total_slices);
          assert(slice_cs_off == total_slice_cs);
+
+         /* Coalesce contiguous hoisted robust-index pre_cs CDM streams across
+          * packed render packets into one shared BO so multiple member CBs pay
+          * one CDM kick and one trailing visibility flush instead of one per
+          * member CB. */
+         if (hk_robust_idx_batch_enabled() && dev->dev.ops.bo_alloc) {
+            uint8_t pre_term[HK_PACK_CDM_TERMINATE_MAX];
+            const size_t pre_term_sz =
+               hk_pack_cdm_terminate(dev->dev.chip, pre_term);
+            if (pre_term_sz == AGX3_CDM_STREAM_TERMINATE_SIZE) {
+               const bool alias_dynamic = dev->host_alias.dynamic;
+               if (unlikely(alias_dynamic))
+                  u_rwlock_rdlock(&dev->host_alias.patch_lock);
+               const bool alias_scope = hk_cdm_alias_scope(dev);
+               size_t pre_total_bytes = 0;
+               for (unsigned r = 0; r < run_count; ++r) {
+                  struct hk_render_packet *p = &queue->rpack.packets[r];
+                  if (p->pre_count < 2)
+                     continue;
+                  pre_total_bytes += hk_render_pack_pre_cs_plan(
+                     dev, p->pre_cs, p->pre_count, pre_term, pre_term_sz,
+                     alias_scope, pre_total_bytes, NULL, NULL);
+               }
+               if (pre_total_bytes > 0) {
+                  const bool pre_cached = hk_g17p_cached_cmd_memory(&dev->dev);
+                  struct agx_bo *pre_bo = agx_bo_create(
+                     &dev->dev, ALIGN_POT(pre_total_bytes, 4096u), 0,
+                     pre_cached ? AGX_BO_WRITEBACK : 0,
+                     "Render pack pre_cs");
+                  uint8_t *pre_map = pre_bo ? agx_bo_map(pre_bo) : NULL;
+                  if (pre_bo && pre_map && pre_bo->va) {
+                     size_t off = 0;
+                     for (unsigned r = 0; r < run_count; ++r) {
+                        struct hk_render_packet *p = &queue->rpack.packets[r];
+                        if (p->pre_count < 2)
+                           continue;
+                        struct hk_rpack_pre_group groups[HK_RENDER_PACK_MAX_PRE / 2];
+                        unsigned ng = 0;
+                        const size_t bytes = hk_render_pack_pre_cs_plan(
+                           dev, p->pre_cs, p->pre_count, pre_term, pre_term_sz,
+                           alias_scope, off, groups, &ng);
+                        if (!ng)
+                           continue;
+                        if (unlikely(off + bytes > pre_total_bytes))
+                           break;
+                        p->pre_count = hk_render_pack_pre_cs_coalesce(
+                           dev, &p->cmd, &p->cs, p->pre_cs, p->pre_count,
+                           p->post_cs, p->post_count, groups, ng, pre_map,
+                           pre_bo->va->addr, pre_term, pre_term_sz);
+                        off += bytes;
+                     }
+                     assert(off == pre_total_bytes);
+                     if (pre_cached) {
+                        util_flush_range_no_fence(pre_map, pre_total_bytes);
+                        util_post_flush_fence();
+                     }
+                     queue->rpack.pre_bo = pre_bo;
+                  } else if (pre_bo) {
+                     agx_bo_unreference(&dev->dev, pre_bo);
+                  }
+               }
+               if (unlikely(alias_dynamic))
+                  u_rwlock_rdunlock(&dev->host_alias.patch_lock);
+            }
+         }
       }
    }
 
@@ -14212,6 +14290,10 @@ hk_lead_ts_detach_submit(struct hk_device *dev, struct hk_queue *queue,
       return false;
 
    const unsigned n = submit->command_buffer_count;
+   if (queue->rpack.pre_bo) {
+      agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
+      queue->rpack.pre_bo = NULL;
+   }
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
 
@@ -14561,6 +14643,7 @@ static VkResult
 queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
                             struct vk_queue_submit *submit,
                             struct vk_queue_submit *original,
+                            struct agx_bo *rpack_pre_bo,
                             bool allow_gpu_waits, bool allow_atomics,
                             bool *packed_atomics, bool *untouched)
 {
@@ -14639,14 +14722,21 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
 
    const uint64_t prev_pt = queue->drm.timeline_value;
    if (!have_runs) {
-      VkResult result = queue_submit_recordings(dev, queue, submit, original,
-                                                NULL, 0, &done_cache,
-                                                allow_gpu_waits, untouched);
+      VkResult result = queue_submit_recordings(
+         dev, queue, submit, original, rpack_pre_bo ? &rpack_pre_bo : NULL,
+         rpack_pre_bo ? 1 : 0, &done_cache, allow_gpu_waits, untouched);
       if (result == VK_SUCCESS && runs.loop_count >= 2 && runs.cb_hash != 0 &&
           queue->drm.timeline_value > prev_pt)
          hk_pack_obs_arm(queue, runs.cb_hash, submit->command_buffer_count,
                          runs.loop_count, false, queue->drm.timeline_value);
       return result;
+   }
+
+   if (rpack_pre_bo && !hk_pack_add_bo(runs.extra_bos, rpack_pre_bo)) {
+      hk_packed_runs_free(dev, &runs);
+      return queue_submit_recordings(dev, queue, submit, original,
+                                     &rpack_pre_bo, 1, &done_cache,
+                                     allow_gpu_waits, untouched);
    }
 
    struct vk_queue_submit effective = *submit;
@@ -14684,6 +14774,8 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    struct vk_queue_submit *original = submit;
    if (hk_render_pack_runs(dev, queue, submit, &rendered))
       submit = &rendered;
+   struct agx_bo *rpack_pre_bo = queue->rpack.pre_bo;
+   queue->rpack.pre_bo = NULL;
 
    /* Detach deferred graphics-scoped leading timestamps on remaining unpacked
     * heavy renders without mutating recorded command buffers. */
@@ -14696,17 +14788,22 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
     * for multi-CB runs). */
    if (submit->command_buffer_count < 2 || submit->buffer_bind_count ||
        submit->image_bind_count || submit->image_opaque_bind_count ||
-       !hk_pack_runs_enabled(dev))
-      return queue_submit_recordings(dev, queue, submit, original, NULL, 0,
-                                     NULL, allow_gpu_waits, untouched);
+       !hk_pack_runs_enabled(dev)) {
+      VkResult result = queue_submit_recordings(
+         dev, queue, submit, original, rpack_pre_bo ? &rpack_pre_bo : NULL,
+         rpack_pre_bo ? 1 : 0, NULL, allow_gpu_waits, untouched);
+      agx_bo_unreference(&dev->dev, rpack_pre_bo);
+      return result;
+   }
 
    const bool guard = hk_compute_kick_pack_atomics_begin(dev, queue);
    const uint64_t before = queue->drm.timeline_value;
    bool packed_atomics = false;
    VkResult result = queue_submit_packed_segment(dev, queue, submit, original,
-                                                allow_gpu_waits,
+                                                rpack_pre_bo, allow_gpu_waits,
                                                 !queue->kick.watched || guard,
                                                 &packed_atomics, untouched);
+   agx_bo_unreference(&dev->dev, rpack_pre_bo);
    if (guard) {
       const uint64_t after = queue->drm.timeline_value;
       hk_compute_kick_pack_atomics_end(dev, queue,
@@ -15043,10 +15140,14 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * memory scope at their patch sites (hk_cdm_alias_scope()), before
     * anything reads their streams: submit packing copies them, holding
     * host_alias.patch_lock shared (queue_submit()). */
-   if (unlikely(dev->host_alias.dynamic) &&
-       p_atomic_read(&dev->alias_live))
-      hk_submit_patch_alias_sites(dev, submit->command_buffers,
-                                  submit->command_buffer_count);
+   if (unlikely(dev->host_alias.dynamic)) {
+      if (p_atomic_read(&dev->alias_live))
+         hk_submit_patch_alias_sites(dev, submit->command_buffers,
+                                     submit->command_buffer_count);
+      else if (unlikely(p_atomic_read(&dev->had_linear_shader_image)))
+         hk_submit_patch_linear_image_sites(dev, submit->command_buffers,
+                                            submit->command_buffer_count);
+   }
 
    /* Command buffers recorded before the device held a sparse resource
     * carry the reduced AGX2 barrier word at their patch sites; write the
@@ -15560,6 +15661,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    agx_bo_unreference(&dev->dev, queue->g17p_sstt_flush_bo);
    agx_bo_unreference(&dev->dev, queue->ts_carrier_bo);
    agx_bo_unreference(&dev->dev, queue->host_flush_bo);
+   agx_bo_unreference(&dev->dev, queue->rpack.pre_bo);
+   queue->rpack.pre_bo = NULL;
    hk_pack_cache_fini(dev, queue);
    util_dynarray_fini(&queue->sync_resolved);
    util_dynarray_fini(&queue->qcopy_remap);

@@ -8,7 +8,6 @@
 #pragma once
 
 #include "asahi/lib/agx_device.h"
-#include <float.h>
 #include <sys/types.h>
 #include "hk_private.h"
 #include "util/os_misc.h"
@@ -90,7 +89,6 @@ struct hk_physical_device {
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
    uint64_t sysmem;
-   float sysmem_heap_percent;
 
    struct {
       simple_mtx_t lock;
@@ -225,7 +223,7 @@ uint64_t hk_get_sysmem_heap_size(struct hk_physical_device *pdev, uint64_t *allo
 static inline uint64_t
 hk_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,
                            bool has_memory_limits, uint64_t memory_limit_B,
-                           uint64_t client_memory_limit_B, float *percent_out)
+                           uint64_t client_memory_limit_B)
 {
    if (total_ram_B == 0)
       return 0;
@@ -254,14 +252,6 @@ hk_resolve_uma_sysmem_heap(uint64_t total_ram_B, float driconf_pct,
       heap_B = ROUND_DOWN_TO(MIN2(kernel_limit_B, total_ram_B), 1ull << 20);
    } else {
       heap_B = total_aligned_B;
-   }
-
-   if (percent_out) {
-      float pct = (float)((double)heap_B / (double)total_ram_B);
-      pct = CLAMP(pct, 0.0f, 1.0f);
-      if (heap_B > 0 && pct == 0.0f)
-         pct = FLT_MIN;
-      *percent_out = pct;
    }
 
    return heap_B;

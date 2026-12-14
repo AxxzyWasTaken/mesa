@@ -1877,12 +1877,20 @@ agx3_fetch_coords_ok(const agx_instr *I, enum agx_isa_encoding enc,
       if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
           !staged ||
           (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_MS &&
-           I->dim != AGX_DIM_2D_ARRAY) ||
+           I->dim != AGX_DIM_2D_ARRAY && I->dim != AGX_DIM_3D) ||
           (count == 2) != agx_is_null(I->src[7]))
          return false;
       for (unsigned c = 0; c < count; ++c) {
-         if (!agx3_split_coord_ok(agx3_tex_coord(I, c), c, enc))
+         const agx_index coord = agx3_tex_coord(I, c);
+         if (!agx3_split_coord_ok(coord, c, enc))
             return false;
+         for (unsigned s = 1; s < 6; ++s) {
+            const agx_index other = I->src[s];
+            if (agx3_tex_plain_reg(other) &&
+                other.value < coord.value + 2 &&
+                coord.value < other.value + agx_index_size_16(other))
+               return false;
+         }
       }
       return true;
    }
@@ -2481,7 +2489,8 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
    uint16_t bank_waited = 0;
    const bool reuse = group && group->reuse;
    if (reuse) {
-      if (!m5 || !stage_coordinates || !banks || !plain_bank)
+      if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
+          !stage_coordinates || !banks || !plain_bank)
          return false;
       staging_coord = group->coord;
       /* Other sources and destination hazards still belong to this fetch;
@@ -2653,8 +2662,9 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
          }
          uint8_t copy[AGX3_TEX_MAX_LENGTH], copy_len = 0;
          const agx_index coord = agx3_tex_coord(I, i);
+         const unsigned discard_count = combined_array_lod ? 2 : coord_count;
          const bool last =
-            agx3_tex_coord_discard(I, i, coord_count) && rep + 1 == reps;
+            agx3_tex_coord_discard(I, i, discard_count) && rep + 1 == reps;
          /* Split coordinates on M5 may live anywhere in the register file:
           * stage them with the wide scalar COPY; on AGX3B they sit below half
           * 128 and stage with the ordinary seven-bit COPY. */
@@ -4710,18 +4720,21 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
             return agx3_tex_decline(I, __LINE__);
       }
    }
+   const unsigned split_coords = (array || three_d) ? 3 : 2;
    if (split) {
       /* Split x and y stage through scalar COPY (wide on M5, seven-bit on
-       * AGX3B). No other operand names their registers
+       * AGX3B); a 3D z or 2D-array layer stages through seven-bit COPY or
+       * PACK_SMPIR. No other operand names their registers
        * (agx3_split_texture_coordinates() keeps such a component in the
        * vector): a level, bias or offset staged before them could otherwise
        * discard one first. */
       if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
           I->nr_srcs != 8 ||
-          I->dim != AGX_DIM_2D || published || query_lod ||
-          native_coord_slot || !agx_is_null(I->src[7]))
+          (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_ARRAY && !three_d) ||
+          published || query_lod || native_coord_slot ||
+          (split_coords == 2) != agx_is_null(I->src[7]))
          return agx3_tex_decline(I, __LINE__);
-      for (unsigned c = 0; c < 2; ++c) {
+      for (unsigned c = 0; c < split_coords; ++c) {
          const agx_index coord = agx3_tex_coord(I, c);
          if (!agx3_split_coord_ok(coord, c, enc))
             return agx3_tex_decline(I, __LINE__);
@@ -4947,6 +4960,16 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
     * carries the layer and the bias, or the minimum: a gradient's, or a
     * non-array bias's. Only the 2D-array bias still stages its minimum. */
    const bool packed_array_word = array && staged_packed_offset;
+   const agx_index c2 = split_coords == 3 ? agx3_tex_coord(I, 2) : agx_null();
+   /* When a split 2D-array layer is staged before x and y, keep its register
+    * live if x or y also reads it; x and y then own the final discard. */
+   const bool c2_shared_with_xy =
+      split && split_coords == 3 &&
+      (c2.value == agx3_tex_coord(I, 0).value ||
+       c2.value == agx3_tex_coord(I, 1).value);
+   const bool c2_early_discard = c2.discard && !c2_shared_with_xy;
+   const bool c2_staged_after_xy =
+      three_d || (array && !cube && !combined_array_lod && !staged_offset);
    /* C's COPY names exactly one lifetime hint per source, as its other
     * staging publishers do: cache unless this is the last use. */
    const bool word_cache = enc == AGX_ISA_ENCODING_AGX3C
@@ -4971,8 +4994,11 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
               enc, 6, offset_base, stage_slot, shadow ? wait_mask : 0,
               word_cache, I->src[5].discard, bytes, &len)
          : agx3_tex_stage_array_lod(
-              enc, I->src[0].value + 4, I->src[1].value, stage_slot,
-              shadow ? wait_mask : 0, I->src[0].cache, I->src[0].discard,
+              enc, c2.value, I->src[1].value, stage_slot,
+              shadow ? wait_mask : 0,
+              split && enc == AGX_ISA_ENCODING_AGX3C ? !c2_early_discard
+                                                     : c2.cache,
+              c2_early_discard,
               I->src[1].cache, !minimum_last && I->src[1].discard, bytes,
               &len);
       if (!bank6 || !agx3_append(emission, bytes, len))
@@ -4994,12 +5020,12 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                     enc, 6, offset_base, stage_slot, wait_mask,
                     word_cache, I->src[5].discard, bytes, &len)
                : agx3_tex_stage_array_minimum_gradient(
-                    enc, I->src[0].value + 4,
+                    enc, c2.value,
                     I->src[1].value + 2 * gradient_channels, stage_slot,
                     wait_mask,
-                    enc == AGX_ISA_ENCODING_AGX3C ? !I->src[0].discard
-                                                  : I->src[0].cache,
-                    I->src[0].discard,
+                    enc == AGX_ISA_ENCODING_AGX3C ? !c2_early_discard
+                                                  : c2.cache,
+                    c2_early_discard,
                     enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard
                                                   : I->src[1].cache,
                     I->src[1].discard, bytes, &len)) ||
@@ -5050,11 +5076,11 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       wait_mask = 0;
    } else if (combined_array_lod) {
       if (!agx3_tex_stage_array_lod_at(
-             enc, bank_base, I->src[0].value + 4, I->src[1].value, stage_slot,
+             enc, bank_base, c2.value, I->src[1].value, stage_slot,
              wait_mask,
-             enc == AGX_ISA_ENCODING_AGX3C ? !I->src[0].discard
-                                           : I->src[0].cache,
-             I->src[0].discard,
+             enc == AGX_ISA_ENCODING_AGX3C ? !c2_early_discard
+                                           : c2.cache,
+             c2_early_discard,
              enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard
                                            : I->src[1].cache,
              I->src[1].discard, bytes, &len) ||
@@ -5138,11 +5164,13 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       }
    } else if (split && !reuse_xy) {
       /* Split coordinates stage with the wide scalar COPY on M5 and the
-       * seven-bit scalar COPY on AGX3B. Nothing after them reads their
-       * registers, so the later read of a shared register discards it. */
+       * seven-bit scalar COPY on AGX3B. When a third coordinate (3D z or a
+       * 2D-array layer) stages after x and y, defer discarding a shared
+       * register until that final read. */
+      const unsigned xy_discard_count = c2_staged_after_xy ? 3 : 2;
       for (unsigned c = 0; c < 2; ++c) {
          const agx_index c_idx = agx3_tex_coord(I, c);
-         const bool last = agx3_tex_coord_discard(I, c, 2);
+         const bool last = agx3_tex_coord_discard(I, c, xy_discard_count);
          const bool copied = enc == AGX_ISA_ENCODING_AGX3C
             ? agx3_tex_stage_copy_scalar_m5(coord + 2 * c, c_idx.value,
                                             stage_slot, c ? 0 : wait_mask,
@@ -5176,10 +5204,10 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
 
    if (three_d && !published &&
        (!agx3_tex_stage_copy_hints(
-           enc, coord + 4, I->src[0].value + 4, stage_slot, 0,
+           enc, coord + 4, c2.value, stage_slot, 0,
            enc == AGX_ISA_ENCODING_AGX3C
-              ? !I->src[0].discard : I->src[0].cache,
-           I->src[0].discard, bytes, &len) ||
+              ? !c2.discard : c2.cache,
+           c2.discard, bytes, &len) ||
         !agx3_append(emission, bytes, len)))
       return agx3_tex_decline(I, __LINE__);
 
@@ -5192,10 +5220,10 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
        !register_offset &&
        !staged_offset &&
        (!agx3_tex_stage_array_layer_at(
-           enc, bank_base, I->src[0].value + 4, stage_slot, 0,
-           enc == AGX_ISA_ENCODING_AGX3C ? !I->src[0].discard
-                                         : I->src[0].cache,
-           I->src[0].discard, bytes, &len) ||
+           enc, bank_base, c2.value, stage_slot, 0,
+           enc == AGX_ISA_ENCODING_AGX3C ? !c2.discard
+                                         : c2.cache,
+           c2.discard, bytes, &len) ||
         !agx3_append(emission, bytes, len)))
       return agx3_tex_decline(I, __LINE__);
 
@@ -5262,8 +5290,8 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
    if (register_offset) {
       if (array &&
           (!agx3_tex_pack_ms_array_layer(
-              enc, I->src[0].value + 4, array_scratch,
-              I->src[0].cache, I->src[0].discard, bytes, &len) ||
+              enc, c2.value, array_scratch,
+              c2.cache, c2.discard, bytes, &len) ||
            !agx3_append(emission, bytes, len)))
          return agx3_tex_decline(I, __LINE__);
       if (!agx3_tex_stage_gather_offset(
@@ -5371,7 +5399,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
       .lod_x64 = immediate_lod ? immediate_x64_field : 0,
       .array = array,
       .array_layer = array && !query_lod
-                        ? I->src[0].value + (cube_array ? 6 : 4) : 0,
+                        ? (cube_array ? I->src[0].value + 6 : c2.value) : 0,
       .three_d = three_d,
       .cube = cube,
       .slot = slot,
@@ -5388,6 +5416,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
        * AGX IR source. Ordinary dimensions retain their existing last-use
        * mapping. */
       .coord_kill = keep_xy ? false
+                      : reuse_xy ? true
                       : published ? publication_last
                       : cube ? true
                          : native_staged_coords
@@ -15697,8 +15726,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
    /* Traversal also writes fixed staging words outside the bank allocator. */
    const bool use_stage_cache =
-      enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
-      !ctx->is_preamble && !has_ray_traversal &&
+      (enc == AGX_ISA_ENCODING_AGX3B ||
+       (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d)) &&
+      !ctx->is_preamble && !has_ray_traversal && !resource_count &&
       (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE);
 
    agx_foreach_block(ctx, block) {
@@ -16966,12 +16996,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      break;
                   }
                }
-               if (I->op == AGX_OPCODE_TEXTURE_LOAD && !open_pixel_fetch &&
-                   !separate_write_coords &&
+               if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                    I->op == AGX_OPCODE_IMAGE_LOAD) && !open_pixel_fetch &&
                    stage_cache_active < ARRAY_SIZE(stage_cache)) {
+                  const bool same_op_only =
+                     image_writes_left != 0 &&
+                     !(enc == AGX_ISA_ENCODING_AGX3B &&
+                       g17p_storage_image_protocol);
                   next_cached_fetch = agx3_m5_next_fetch_xy(
                      block, I,
-                     ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open);
+                     ctx->stage == MESA_SHADER_COMPUTE || g17p_colour_open,
+                     same_op_only);
                }
                fetch_group.keep = next_cached_fetch != NULL;
                fetch_group.reserved_halves = stage_cache_halves;
@@ -17434,8 +17469,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      if (m5_banked_2d_grad && !next_reuse_grad)
                         next_sample = NULL;
                   } else if (relocatable_coordinates) {
-                     next_sample = agx3_m5_next_sample_xy(block, I,
-                                                          allow_interleaved);
+                     next_sample = agx3_m5_next_sample_xy(
+                        block, I, allow_interleaved,
+                        enc == AGX_ISA_ENCODING_AGX3C);
                   }
                   if (next_sample) {
                      for (unsigned ci = 0; ci < ARRAY_SIZE(stage_cache); ++ci) {

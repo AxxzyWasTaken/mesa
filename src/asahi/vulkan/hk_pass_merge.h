@@ -212,6 +212,25 @@ hk_m5_barrier_makes_att_visible(VkPipelineStageFlags2 src_stages,
    return (src_stages & att_stages) != 0 && (src_access & att_access) != 0;
 }
 
+/* Whether a single VkImageMemoryBarrier2 (without queue-family ownership
+ * transfer) can make an open render pass's attachment writes available. Under
+ * Vulkan's memory dependency model, an image memory barrier's availability
+ * scope is restricted to the named image subresource range: when the image is
+ * proven neither an attachment of the open pass nor aliasing any attachment
+ * (including non-external local VA), it orders execution without making the
+ * open pass's attachment writes available. Global memory barriers, buffer
+ * barriers, and ownership transfers pass unrelated_local_image = false. */
+static inline bool
+hk_pass_merge_image_barrier_makes_att_available(VkPipelineStageFlags2 src_stages,
+                                                VkAccessFlags2 src_access,
+                                                bool unrelated_local_image,
+                                                bool unified_ext_enabled)
+{
+   if (!hk_m5_barrier_makes_att_visible(src_stages, src_access))
+      return false;
+   return !(unrelated_local_image && unified_ext_enabled);
+}
+
 /* Whether intra-CB render-pass continuation may merge a pass whose active
  * attachments are a strict subset of the preceding pass's tile-resident
  * attachments (keeping inactive resident attachments untouched in tile memory

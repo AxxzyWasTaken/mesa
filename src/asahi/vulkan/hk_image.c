@@ -27,6 +27,7 @@
 #include "hk_queue.h"
 #include "hk_device_memory.h"
 #include "util/u_atomic.h"
+#include "util/u_call_once.h"
 #include "hk_entrypoints.h"
 #include "hk_g17p_meta_copy_core.h"
 #include "hk_image_layout_core.h"
@@ -622,6 +623,16 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    if (agx_chip_native_agx3(dev->chip))
       return false;
 
+   /* Chips with agx_chip_m5_layer_operand() (G17C) keep layered storage views
+    * as native 2D-array Gen10 PBE descriptors, whose mip-chain encoding
+    * (agx_pbe_agx3_core.c) supports compressed levels alongside uncompressed
+    * small mip tails. Qualify B10G11R11_UFLOAT_PACK32 first; chips without a
+    * layer operand (G17G/G17S/G17D) lower layered storage to single-level
+    * compressed 3D PBE descriptors and keep mipLevels == 1. */
+   const bool native_layered_mips =
+      agx_chip_m5_layer_operand(dev->chip) &&
+      info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+
    if (!hk_chip_supports_compressed_storage_pbe(dev->chip) || plane ||
        !chain_ok ||
        (info->flags & ~allowed_flags) ||
@@ -634,7 +645,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
          info->arrayLayers % 6)) ||
        (info->arrayLayers > 1 &&
         (!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_LAYERED) ||
-         info->mipLevels != 1 ||
+         (info->mipLevels != 1 && !native_layered_mips) ||
          info->arrayLayers > HK_M5_STORE_MAX_SLICES)) ||
        info->samples != VK_SAMPLE_COUNT_1_BIT ||
        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
@@ -649,9 +660,10 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
       return false;
 
    /* Layered storage views on G17G/G17S pack as single-level compressed 3D
-    * PBE descriptors (agx_pbe_agx3_core.c). Keep layered compressed storage
-    * to 1-8 byte texels whose layer size is at least one GPU page so the 2D
-    * array and single-level 3D layouts agree (page_aligned_layers = true). */
+    * PBE descriptors (agx_pbe_agx3_core.c), while G17C keeps native 2D-array
+    * PBE descriptors. Keep layered compressed storage to 1-8 byte texels whose
+    * base layer size is at least one GPU page so layers stay page-aligned
+    * (page_aligned_layers = true). */
    if (info->arrayLayers > 1) {
       const enum pipe_format p_format = hk_format_to_pipe_format(info->format);
       const unsigned blocksize_B =
@@ -1484,11 +1496,33 @@ hk_GetPhysicalDeviceSparseImageFormatProperties2(
    }
 }
 
+static util_once_flag hk_3d_rt_compress_once = UTIL_ONCE_FLAG_INIT;
+static bool hk_3d_rt_compress_flag = true;
+
+static void
+hk_3d_rt_compress_init(void)
+{
+   hk_3d_rt_compress_flag =
+      hk_3d_rt_compress_parse_opt(getenv("HK_3D_RT_COMPRESS"));
+}
+
+static bool
+hk_3d_rt_compress_enabled(void)
+{
+   util_call_once(&hk_3d_rt_compress_once, hk_3d_rt_compress_init);
+   return hk_3d_rt_compress_flag;
+}
+
 static bool
 hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
                             const VkImageCreateInfo *info,
                             bool float_image_atomics, bool srgb_pair_views)
 {
+   if (info && info->imageType == VK_IMAGE_TYPE_3D &&
+       (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+       !hk_3d_rt_compress_enabled())
+      return false;
+
    /* An image created in VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT must read as
     * zero from its zeroed memory. M5's zeroed compression metadata already
     * decodes as zero (hk_chip_zeroed_compression_reads_zero()); AGX2 and
@@ -2118,6 +2152,16 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
          vk_free2(&dev->vk.alloc, pAllocator, image);
          return result;
       }
+   }
+
+   if (((image->vk.usage | image->vk.stencil_usage) &
+        (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+       (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+        (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+         image->planes[0].layout.tiling == AIL_TILING_LINEAR))) {
+      if (p_atomic_xchg(&dev->had_linear_shader_image, 1) == 0 &&
+          dev->host_alias.dynamic)
+         hk_device_patch_linear_image_sites(dev);
    }
 
    *pImage = hk_image_to_handle(image);

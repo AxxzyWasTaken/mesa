@@ -1948,6 +1948,145 @@ test_mutable_missing_type_lists(enum agx_chip chip)
 }
 
 static void
+test_mutable_descriptor_stride_sizing(enum agx_chip chip)
+{
+   struct test_env *e = create_env(chip, false);
+   const VkDevice dev = hk_device_to_handle(&e->dev);
+   const struct hk_physical_device *pdev = &e->pdev;
+   const unsigned gen = agx_chip_descriptor_generation(chip);
+   const bool agx2 = hk_descriptor_generation_is_agx2(gen);
+   const uint32_t sampled_stride =
+      hk_sampled_image_descriptor_layout(gen).stride;
+   const uint32_t sampled_db_stride =
+      util_next_power_of_two(sampled_stride);
+   const uint32_t max_packed = agx2 ? sampled_stride : HK_MAX_DESCRIPTOR_SIZE;
+   const uint32_t max_db = util_next_power_of_two(max_packed);
+
+   const VkDescriptorType as_only[] = {
+      VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+   };
+   const VkDescriptorType buf_types[] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+   };
+   const VkDescriptorType buf_as_types[] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+   };
+   const VkDescriptorType sampled_only[] = {
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+   };
+   const VkDescriptorType sampled_ubo[] = {
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+   };
+   const VkDescriptorType vkd3d_typed[] = {
+      VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+   };
+
+   const struct {
+      const VkDescriptorType *types;
+      uint32_t count;
+      uint32_t expected_packed;
+      uint32_t expected_align;
+      uint32_t expected_db;
+   } cases[] = {
+      {as_only, ARRAY_SIZE(as_only), 8, 8, 8},
+      {buf_types, ARRAY_SIZE(buf_types), 16, 16, 16},
+      {buf_as_types, ARRAY_SIZE(buf_as_types), 16, 16, 16},
+      {sampled_only, ARRAY_SIZE(sampled_only), sampled_stride,
+       agx2 ? sampled_stride : 8, sampled_db_stride},
+      /* On AGX3, sampled_stride is 72 (align 8) and UBO is 16 (align 16), so
+       * packed pool/push stride must align to 80 while DB rounds to 128. */
+      {sampled_ubo, ARRAY_SIZE(sampled_ubo),
+       align(sampled_stride, agx2 ? sampled_stride : 16),
+       agx2 ? sampled_stride : 16, sampled_db_stride},
+      {vkd3d_typed, ARRAY_SIZE(vkd3d_typed), max_packed,
+       agx2 ? sampled_stride : HK_G17P_STORAGE_ALIGNMENT, max_db},
+      {NULL, 0, max_packed,
+       agx2 ? sampled_stride : HK_G17P_STORAGE_ALIGNMENT, max_db},
+   };
+
+   const VkDescriptorSetLayoutCreateFlags push_flags[] = {
+      0,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      const VkMutableDescriptorTypeListEXT list = {
+         .descriptorTypeCount = cases[c].count,
+         .pDescriptorTypes = cases[c].types,
+      };
+      const VkMutableDescriptorTypeListEXT *list_ptr =
+         cases[c].count ? &list : NULL;
+
+      for (unsigned f = 0; f < ARRAY_SIZE(push_flags); ++f) {
+         uint32_t stride = 0, align_val = 0;
+         assert(hk_descriptor_stride_align_for_layout(
+            pdev, push_flags[f], VK_DESCRIPTOR_TYPE_MUTABLE_EXT, list_ptr,
+            &stride, &align_val));
+         assert(stride == cases[c].expected_packed);
+         assert(align_val == cases[c].expected_align);
+         assert((stride % align_val) == 0);
+      }
+
+      uint32_t db_stride = 0, db_align = 0;
+      assert(hk_descriptor_stride_align_for_layout(
+         pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+         VK_DESCRIPTOR_TYPE_MUTABLE_EXT, list_ptr, &db_stride, &db_align));
+      assert(db_stride == cases[c].expected_db);
+      assert(util_is_power_of_two_nonzero(db_stride));
+      assert(db_stride == 8 || db_stride == 16 || db_stride == 32 ||
+             db_stride == 64 || db_stride == 128);
+   }
+
+   /* End-to-end layout check: DESCRIPTOR_BUFFER_BIT_EXT | PUSH_DESCRIPTOR_BIT
+    * with {SAMPLED_IMAGE, UNIFORM_BUFFER} must keep the 16-byte aligned
+    * stride (80 on AGX3) rather than dropping to misaligned 72. */
+   const VkMutableDescriptorTypeListEXT su_list = {
+      .descriptorTypeCount = ARRAY_SIZE(sampled_ubo),
+      .pDescriptorTypes = sampled_ubo,
+   };
+   const VkMutableDescriptorTypeCreateInfoEXT su_info = {
+      .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+      .mutableDescriptorTypeListCount = 1,
+      .pMutableDescriptorTypeLists = &su_list,
+   };
+   const VkDescriptorSetLayoutBinding su_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+      .descriptorCount = 3,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   const VkDescriptorSetLayoutCreateInfo push_db_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &su_info,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+               VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      .bindingCount = 1,
+      .pBindings = &su_binding,
+   };
+   VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(dev, &push_db_ci, NULL, &handle) ==
+          VK_SUCCESS);
+   VK_FROM_HANDLE(hk_descriptor_set_layout, layout, handle);
+   const uint32_t expected_su =
+      align(sampled_stride, agx2 ? sampled_stride : 16);
+   assert(layout->binding[0].stride == expected_su);
+   assert((layout->binding[0].stride % 16) == 0);
+   assert(layout->non_variable_descriptor_buffer_size == 3 * expected_su);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+
+   destroy_env(e);
+}
+
+static void
 test_layout_binding_and_sampler_wrap(void)
 {
    struct test_env *e = create_env(AGX_CHIP_G17P, false);
@@ -3077,6 +3216,9 @@ main(int argc, char **argv)
    test_update_seq_after_publish();
    test_mutable_missing_type_lists(AGX_CHIP_G13G);
    test_mutable_missing_type_lists(AGX_CHIP_G17P);
+   test_mutable_descriptor_stride_sizing(AGX_CHIP_G13G);
+   test_mutable_descriptor_stride_sizing(AGX_CHIP_G17P);
+   test_mutable_descriptor_stride_sizing(AGX_CHIP_G17S);
    test_layout_binding_and_sampler_wrap();
    test_layout_size_and_dynamic_overflow();
    test_descriptor_table_reserve_underflow();

@@ -324,6 +324,7 @@ struct hk_queue {
       unsigned packets_cap;
       struct hk_cmd_buffer *slices;
       unsigned slices_cap;
+      struct agx_bo *pre_bo;
    } rpack;
 
    /* Reusable scratch for submit-time deferred leading timestamp detachment

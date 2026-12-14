@@ -18306,10 +18306,10 @@ TEST_F(AGX3PackBinary, OverlappingComputeReadsStageDisjointBanks)
       const auto enc = AGX_ISA_ENCODING_AGX3B;
       agx_builder *b = builder(enc);
       b->shader->stage = MESA_SHADER_COMPUTE;
-      agx_index coord = agx_register(0, AGX_SIZE_32);
-      coord.channels_m1 = 1;
       const agx_index heap = agx_uniform(6, AGX_SIZE_64);
       for (unsigned i = 0; i < 2; ++i) {
+         agx_index coord = agx_register(4 * i, AGX_SIZE_32);
+         coord.channels_m1 = 1;
          agx_index data = agx_register(8 + 8 * i, AGX_SIZE_32);
          data.channels_m1 = 3;
          agx_image_load_to(b, data, coord, agx_immediate(0), heap,
@@ -18327,13 +18327,13 @@ TEST_F(AGX3PackBinary, OverlappingComputeReadsStageDisjointBanks)
       const std::vector<uint8_t> code = pack(b);
       ASSERT_FALSE(code.empty());
 
-      /* metal-nt -arch applegpu_g17p: two texture2d reads in flight at once
-       * stage their coordinates in disjoint banks. */
+      /* metal-nt -arch applegpu_g17p: two texture2d reads with distinct
+       * coordinates in flight at once stage their coordinates in disjoint banks. */
       std::vector<uint8_t> second;
       uint8_t copy[AGX3_TEX_MAX_LENGTH], len = 0;
       const uint16_t bank = retired ? 0 : 8;
       for (unsigned c = 0; c < 2; ++c) {
-         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, bank + 2 * c, 2 * c, 1, 0,
+         ASSERT_TRUE(agx3_tex_stage_copy_hints(enc, bank + 2 * c, 4 + 2 * c, 1, 0,
                                                false, false, copy, &len));
          append(second, copy, len);
       }
@@ -24976,4 +24976,120 @@ TEST_F(AGX3PackBinary, ExtraWaitRefusesMultiplePendingWarReadersSameHalf)
    agx_stop(b);
 
    EXPECT_TRUE(pack(b, false).empty());
+}
+
+TEST_F(AGX3PackBinary, Agx3bAndM5ImageLoadReusesCachedCoordinates)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      key.dev.chip = enc == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                   : AGX_CHIP_G17P;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      const agx_index heap = agx_uniform(6, AGX_SIZE_64);
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_index data = agx_register(8 + 8 * i, AGX_SIZE_32);
+         data.channels_m1 = 3;
+         agx_image_load_to(b, data, coord, agx_immediate(0), heap,
+                           agx_register(40 + 8 * i, AGX_SIZE_64),
+                           agx_immediate(0), agx_null(), AGX_DIM_2D,
+                           AGX_LOD_MODE_AUTO_LOD, 15, false, false, false);
+      }
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << "enc=" << enc;
+      /* Both 2D image loads reuse bank 0 instead of allocating bank 8. */
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 4u) << "enc=" << enc;
+   }
+}
+
+TEST_F(AGX3PackBinary, Agx3bTextureAndImageLoadShareCachedCoordinates)
+{
+   for (unsigned with_store = 0; with_store < 2; ++with_store) {
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      const agx_index heap = agx_uniform(6, AGX_SIZE_64);
+
+      agx_index d0 = agx_register(8, AGX_SIZE_32);
+      d0.channels_m1 = 3;
+      agx_texture_load_to(b, d0, coord, agx_immediate(0), agx_immediate(0),
+                          agx_immediate(0), agx_immediate(0), agx_null(),
+                          AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15, false, false);
+
+      agx_index d1 = agx_register(16, AGX_SIZE_32);
+      d1.channels_m1 = 3;
+      agx_image_load_to(b, d1, coord, agx_immediate(0), heap,
+                        agx_register(40, AGX_SIZE_64), agx_immediate(0),
+                        agx_null(), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 15,
+                        false, false, false);
+
+      if (with_store) {
+         agx_image_write(b, d1, coord, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), AGX_DIM_2D, true);
+      }
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << "with_store=" << with_store;
+      if (!with_store) {
+         /* Without an image store, TEXTURE_LOAD and IMAGE_LOAD share bank 0. */
+         EXPECT_EQ(b->shader->agx3_staging_halfs, 4u);
+      } else {
+         /* With an image store and !g17p_storage_image_protocol, TEXTURE_LOAD
+          * stays at bank 0 while IMAGE_LOAD keeps its separate bank >= 16. */
+         EXPECT_GE(b->shader->agx3_staging_halfs, 20u);
+      }
+   }
+}
+
+TEST_F(AGX3PackBinary, Agx3bSplitSampleReusesCachedXYAcrossDeviceLoad)
+{
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index x = agx_register(0, AGX_SIZE_32);
+   agx_index y = agx_register(4, AGX_SIZE_32);
+   agx_index base = agx_uniform(4, AGX_SIZE_64);
+
+   for (unsigned i = 0; i < 2; ++i) {
+      agx_index dst = agx_register(8 + 8 * i, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *S = agx_texture_sample_to(
+         b, dst, x, agx_immediate(0), agx_immediate(0),
+         agx_uniform(16 + 4 * i, AGX_SIZE_64), agx_uniform(24, AGX_SIZE_64),
+         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      S->mask = 15;
+      agx_instr *split = agx_alloc_instr(b, S->op, 1, 8);
+      split->dest[0] = S->dest[0];
+      for (unsigned s = 0; s < 6; ++s)
+         split->src[s] = S->src[s];
+      split->src[6] = y;
+      split->src[7] = agx_null();
+      split->dim = S->dim;
+      split->lod_mode = S->lod_mode;
+      split->mask = S->mask;
+      split->agx3_split_coords = true;
+      list_add(&split->link, &S->link);
+      b->cursor = agx_after_instr(split);
+      agx_remove_instruction(S);
+
+      if (i == 0) {
+         agx_device_load_to(b, agx_register(32, AGX_SIZE_32), base,
+                            agx_immediate(0), AGX_FORMAT_I32, 1, 0, 0);
+      }
+   }
+   agx_stop(b);
+
+   const std::vector<uint8_t> code = pack(b);
+   ASSERT_FALSE(code.empty());
+   /* Both split 2D samples reuse bank 0 across the intervening DEVICE_LOAD. */
+   EXPECT_EQ(b->shader->agx3_staging_halfs, 4u);
 }

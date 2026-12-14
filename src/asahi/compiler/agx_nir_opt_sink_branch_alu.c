@@ -39,11 +39,13 @@ destination(nir_block *from, nir_src *use)
       if (instr->type == nir_instr_type_tex &&
           nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))
          return NULL;
-      if (instr->type == nir_instr_type_intrinsic &&
-          nir_intrinsic_has_semantic(
-             nir_instr_as_intrinsic(instr),
-             NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
-         return NULL;
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_has_semantic(
+                intr, NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP) ||
+             intr->intrinsic == nir_intrinsic_quad_ballot_agx)
+            return NULL;
+      }
    }
 
    nir_cf_node *scope = from->cf_node.parent;

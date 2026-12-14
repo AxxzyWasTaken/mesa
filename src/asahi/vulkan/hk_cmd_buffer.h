@@ -1732,6 +1732,12 @@ struct hk_graphics_state {
    uint32_t shaders_dirty;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
 
+   /* True when the currently bound API geometry stage is a folded 1:1
+    * passthrough GS (its logic now lives in shaders[MESA_SHADER_VERTEX], and
+    * shaders[MESA_SHADER_GEOMETRY] stays NULL unless an internal passthrough
+    * GS is needed for line stipple or vertex scratch). */
+   bool folded_gs;
+
    /* Stages bound to a shader compiled without custom-border emulation that
     * has an emulating twin to switch to once the device needs it. */
    uint32_t border_free_stages;
@@ -2420,6 +2426,18 @@ struct hk_cs {
     * before the first non-upload dispatch or at stream close. */
    bool pending_xfer_visibility_flush;
 
+   /* Pure robust-index repair pre-graphics CDM stream (hk_queue_robust_index()
+    * / hk_flush_robust_index_batch()). Writes only driver-owned VDM slots and
+    * inline scratch / geometry heap memory, never user or host-aliased memory,
+    * so consecutive batches overlap via AGX_BARRIER_OVERLAP and hoisted
+    * render-pack pre_cs streams coalesce at submit time without alias patch
+    * sites. Cleared if non-robust-index work later enters pre_gfx. */
+   bool robust_index_only;
+   /* Deferred device-scoped strong CDM visibility flush after an overlapping
+    * robust-index repair launch; materialized before any non-robust-index
+    * dispatch on pre_gfx or at stream close. */
+   bool pending_robust_index_flush;
+
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
     * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
@@ -2568,6 +2586,12 @@ struct hk_cs {
     * descriptor sets bound for graphics need not end an ordered continuation
     * (hk_m5_attachments_exclude_descriptors()). */
    bool m5_layout_proof;
+
+   /* Whether descriptor set/buffer binds or attachment push descriptors while
+    * this ordered continuation is open must split the stream (true when
+    * attachment writes were made available by a barrier, or conservatively
+    * when HK_PASS_MERGE_UNIFIED_EXT=0). */
+   bool m5_ordered_needs_att_split;
 
    /* A draw recorded into this stream could break the memory equivalence of
     * an ordered continuation (hk_m5_ordered_draw_hazard()): transform
@@ -4154,10 +4178,12 @@ struct hk_cmd_buffer {
     * (hk_render_pack.h). */
    struct hk_render_pack_edges render_pack;
    /* Exact sorted, coalesced GPU VA intervals (`struct hk_render_pack_va_range`)
-    * of ALIAS_BIT images transitioned from UNDEFINED before the command
-    * buffer's first render pass. Kept outside `render_pack` so
-    * hk_render_pack_reset() never zeroes its owned dynarray buffer. */
+    * and unique image pointers (`const struct vk_image *`) of ALIAS_BIT images
+    * transitioned from UNDEFINED before the command buffer's first render pass.
+    * Kept outside `render_pack` so hk_render_pack_reset() never zeroes their
+    * owned dynarray buffers. */
    struct util_dynarray render_pack_undef_alias_va;
+   struct util_dynarray render_pack_undef_alias_images;
 
    /* Per-recording compute group-count cache (384 B) lives outside `state` so
     * empty and graphics-only command buffer resets skip zeroing it. */
@@ -4503,6 +4529,9 @@ struct hk_cmd_buffer {
    struct util_dynarray alias_sites;
    uint32_t alias_patched;
    uint32_t alias_registered;
+   /* True if this command buffer deferred a pure-SSBO visibility flush across a
+    * read-only optimal texture dispatch assuming !dev->had_linear_shader_image. */
+   bool linear_img_deferred_ro_tex;
    struct list_head alias_link;
 
    /* Device-monotonic generation set on hk_EndCommandBuffer, bumped if alias
@@ -4579,6 +4608,9 @@ void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
  * otherwise retain the sticky obligation across unrelated SSBO-only dispatches
  * until a strong flush or stream close. Mark `cdm_stream_has_images` only when
  * the dispatch can write PBE/images or meta/RT state (`writes_images`). */
+bool hk_agx3_shader_needs_ssbo_flush_for_cdm(
+   struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+   const struct hk_linked_shader *linked);
 void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs, bool needs_flush,
                                      bool writes_images);
@@ -5278,6 +5310,21 @@ hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                         VkRenderingAttachmentInfo *depth,
                         VkRenderingAttachmentInfo *stencil);
 
+/* Whether every pending deferred clear in `cmd` is already embodied by the
+ * kept clear-only VDM stream `cs` (and at least one entry is pending). */
+static inline bool
+hk_deferred_clears_owned_by_vdm(const struct hk_cmd_buffer *cmd,
+                                const struct hk_cs *cs)
+{
+   if (!cmd || !cs || !cmd->state.deferred_clear_count)
+      return false;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      if (cmd->state.deferred_clear[i].vdm_cs != cs)
+         return false;
+   }
+   return true;
+}
+
 void hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *cs);
@@ -5453,11 +5500,19 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    /* Other work for a pre-graphics stream follows the robust-index repairs
     * recorded before it. Launched here, before this call can decide to end
     * the stream, so the launch never runs inside the stream's own end. */
-   if (compute && *ptr && unlikely((*ptr)->robust_index_pending.count) &&
-       !cmd->state.robust_index_recording) {
-      hk_flush_robust_index_pending(cmd, *ptr);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return NULL;
+   if (compute && *ptr && !cmd->state.robust_index_recording) {
+      if (unlikely((*ptr)->robust_index_pending.count)) {
+         hk_flush_robust_index_pending(cmd, *ptr);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return NULL;
+      }
+      if (ptr == &cmd->current_cs.pre_gfx && *ptr &&
+          unlikely((*ptr)->robust_index_only)) {
+         (*ptr)->robust_index_only = false;
+         (*ptr)->overlap_precomp_end = NULL;
+         if ((*ptr)->sync.robust_index_pre_gfx)
+            hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
+      }
    }
    if (compute && *ptr && unlikely((*ptr)->g17p_mesh_skip_pending.count) &&
        !cmd->state.g17p_mesh_skip_recording) {
@@ -5583,6 +5638,10 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       }
 
       *ptr = cs;
+
+      if (compute && before_gfx && cmd->state.robust_index_recording &&
+          hk_robust_idx_batch_enabled())
+         cs->robust_index_only = true;
 
       const bool rpack_head_cs_ok =
          compute && ptr == &cmd->current_cs.cs && !cmd->in_meta &&
@@ -6104,11 +6163,18 @@ void hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 bool hk_cdm_war_exec_only_enabled(void);
 void hk_cdm_war_exec_only_set_for_test(int value);
 
+/* Whether intra-stream CDM flush narrowing refinements are enabled
+ * (HK_CDM_FLUSH_NARROW, default true). */
+bool hk_cdm_flush_narrow_enabled(void);
+void hk_cdm_flush_narrow_set_for_test(int value);
+
 /* Whether a VkDependencyInfo requires a CDM cache writeback or invalidate
  * (any write access in src, any read/host-write access in dst, QFOT, or
  * metadata init). Pure WAR and execution-only barriers return false. */
 bool hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
                                      const VkDependencyInfo *info);
+bool hk_dependency_needs_cdm_cache_flush(const struct hk_cmd_buffer *cmd,
+                                         const VkDependencyInfo *info);
 
 /* Record a non-native pipeline barrier against the open compute stream.
  * Returns true when the caller must end the open compute stream (non-AGX2
@@ -6445,6 +6511,8 @@ void hk_m5_pass_merge_barrier(struct hk_cmd_buffer *cmd,
 /* Submit-time render packing (hk_render_pack.h, hk_cmd_draw.c): a pipeline
  * barrier beside the command buffer's first or last render pass instance
  * (and its end), and the edges of a command buffer whose recording ends. */
+void hk_render_pack_begin(struct hk_cmd_buffer *cmd,
+                          const VkRenderingInfo *info);
 void hk_render_pack_note_barrier(struct hk_cmd_buffer *cmd,
                                  const VkDependencyInfo *info);
 void hk_render_pack_barrier_done(struct hk_cmd_buffer *cmd);
@@ -6465,7 +6533,7 @@ static inline void
 hk_m5_pass_merge_note_set_bind(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
-   if (unlikely(cs && cs->m5_ordered && !cs->m5_layout_proof))
+   if (unlikely(cs && cs->m5_ordered_needs_att_split && !cs->m5_layout_proof))
       cmd->state.m5_ordered_split = true;
 }
 
@@ -7009,6 +7077,7 @@ struct hk_meta_save {
    struct vk_sample_locations_state _dynamic_sl;
    struct vk_dynamic_graphics_state dynamic;
    struct hk_api_shader *shaders[MESA_SHADER_MESH + 1];
+   bool folded_gs;
    struct hk_addr_range vb0;
    struct hk_descriptor_set *desc0;
    uint32_t desc0_update_seq;
