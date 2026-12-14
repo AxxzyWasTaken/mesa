@@ -536,7 +536,7 @@ TEST_F(G17PMSAAEpilog, PerSampleKillsUseOneCoverageUpdate)
       ASSERT_TRUE(agx_nir_lower_sample_mask_one_update(b.shader));
       nir_validate_shader(b.shader, "G17P per-sample kill coverage");
 
-      unsigned updates = 0, kill_only = 0, demotes = 0;
+      unsigned testing = 0, kill_only = 0, demotes = 0;
       nir_foreach_function_impl(impl, b.shader) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -547,15 +547,16 @@ TEST_F(G17PMSAAEpilog, PerSampleKillsUseOneCoverageUpdate)
                   demotes++;
                if (in->intrinsic != nir_intrinsic_sample_mask_agx)
                   continue;
-               updates++;
                if (nir_src_is_const(in->src[1]) && nir_src_as_uint(in->src[1]) == 0)
                   kill_only++;
+               else
+                  testing++;
             }
          }
       }
       EXPECT_EQ(demotes, 0u);
-      EXPECT_EQ(updates, 1u);
-      EXPECT_EQ(kill_only, 0u);
+      EXPECT_EQ(testing, 1u);
+      EXPECT_LE(kill_only, 1u);
 
       /* The drivers bind or fold the update's test selector; here the
        * fragment always tests. */

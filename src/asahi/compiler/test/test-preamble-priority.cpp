@@ -218,6 +218,21 @@ TEST_F(PreamblePriority, FragmentUsesFullUniformFileOnAGX3B)
    ralloc_free(b.shader);
 }
 
+TEST_F(PreamblePriority, FragmentRespectsMaxGeneralUniformCapOnAGX3B)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "frag480");
+   for (unsigned i = 0; i < 252; ++i)
+      consume(&b, ubo_load(&b, 1, 4 * i));
+
+   unsigned sizes[] = {0, 1000, 1000};
+   ASSERT_TRUE(
+      agx_nir_opt_preamble_capped(b.shader, sizes, true, false, false, 480u, &flatten));
+   EXPECT_GT(sizes[0], 0u);
+   EXPECT_LE(sizes[0], 480u);
+   ralloc_free(b.shader);
+}
+
 static unsigned
 main_const_agx_loads(nir_shader *s, unsigned comps)
 {

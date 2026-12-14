@@ -18628,8 +18628,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * must not release it either. Native G17P kill_fetch and
              * kill_memory emit these early MOVMSKs without PIXREL(1),
              * then bracket the eventual testing update with one wait and
-             * release. Keep that release paired with its acquire. */
-            if ((I->imm & 2) && !force_early &&
+             * release. Release class 1 for explicit-early updates too
+             * (acquired ahead of SR2/SR39 via WAIT_PIX(1)): colourless
+             * depthless fragments otherwise exit with class 1 still held. */
+            if ((I->imm & 2) &&
                 (!agx3_pixel_release(enc, 1, false, 0, bytes, &len) ||
                  !agx3_append(emission, bytes, len)))
                AGX3_REFUSE(I);

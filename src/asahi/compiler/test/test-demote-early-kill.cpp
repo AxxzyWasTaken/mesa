@@ -375,9 +375,9 @@ TEST_F(DemoteEarlyKill, G17PUpdatesOnceOnEveryPathAfterTheLastDemote)
    }
 }
 
-/* One SIMD group must not run two testing updates, so the update sits in
- * top-level control flow, where every lane reaches it, and the derivatives
- * below the demotes come after it. */
+/* One SIMD group must not run two testing updates, so the uniform testing-vs-
+ * kill-only selector sits in top-level control flow, where every lane reaches
+ * it, and the derivatives below the demotes come after it. */
 TEST_F(DemoteEarlyKill, G17PSplitsIfsAroundASingleTopLevelUpdate)
 {
    for (enum shape s : {DEMOTE_IN_LOOP_IN_ARM, DEMOTES_IN_NESTED_ARMS}) {
@@ -387,21 +387,28 @@ TEST_F(DemoteEarlyKill, G17PSplitsIfsAroundASingleTopLevelUpdate)
       nir_validate_shader(nir, "split if");
       nir_function_impl *impl = nir_shader_get_entrypoint(nir);
 
-      unsigned top_level_updates = 0;
+      unsigned testing_updates = 0, kill_only_updates = 0;
       bool deriv_after_update = false;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
-            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-            if (op == nir_intrinsic_sample_mask_agx) {
-               EXPECT_EQ(block->cf_node.parent, &impl->cf_node) << s;
-               top_level_updates++;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_sample_mask_agx) {
+               ASSERT_EQ(block->cf_node.parent->type, nir_cf_node_if) << s;
+               EXPECT_EQ(block->cf_node.parent->parent, &impl->cf_node) << s;
+               if (nir_src_is_const(intr->src[1]) &&
+                   nir_src_as_uint(intr->src[1]) == 0)
+                  kill_only_updates++;
+               else
+                  testing_updates++;
             }
-            deriv_after_update |= top_level_updates && op == nir_intrinsic_ddx;
+            deriv_after_update |=
+               testing_updates && intr->intrinsic == nir_intrinsic_ddx;
          }
       }
-      EXPECT_EQ(top_level_updates, 1u) << s;
+      EXPECT_EQ(testing_updates, 1u) << s;
+      EXPECT_EQ(kill_only_updates, 1u) << s;
       EXPECT_TRUE(deriv_after_update) << s;
       ralloc_free(nir);
    }
@@ -784,6 +791,18 @@ expect_m5_final_update(nir_shader *s)
    }
    EXPECT_EQ(testing, 1u);
    EXPECT_EQ(fused, 0u);
+}
+
+TEST_F(DemoteEarlyKill, G17PFinalCoverageUpdateIsUniform)
+{
+   for (enum shape s : {UNGUARDED, GUARDED_NOT, QUAD_IN_LOOP}) {
+      nir_shader *nir = build(s);
+      agx_nir_lower_discard_zs_emit(nir);
+      agx_nir_lower_sample_mask_deferred_g17p(nir, NULL);
+      nir_validate_shader(nir, "G17P coverage update");
+      expect_m5_final_update(nir);
+      ralloc_free(nir);
+   }
 }
 
 TEST_F(DemoteEarlyKill, M5FinalCoverageUpdateIsUniform)

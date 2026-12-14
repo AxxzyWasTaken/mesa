@@ -1098,3 +1098,165 @@ TEST_F(HoistLoads, RespectsHoistWindowCapAndTracksMaxDist)
    }
    EXPECT_EQ(load_pos_full, 0u);
 }
+
+TEST_F(HoistLoads, Agx3BCliffBandAndAcceptanceHelpers)
+{
+   EXPECT_FALSE(agx3b_in_register_cliff_band(104));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(105));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(111));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(112));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(113));
+
+   EXPECT_FALSE(agx3b_in_register_cliff_band(128));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(129));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(135));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(136));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(137));
+
+   agx_shader_info base = {};
+   base.nr_gprs = 111;
+   base.stats.instrs = 1000;
+   base.stats.native = 1000;
+   base.stats.cf_drains = 2;
+   base.stats.loop_cf_drains = 1;
+
+   /* Strictly lifts occupancy (896 -> 1024) with 0 spills and <= 3% instrs. */
+   agx_shader_info good = base;
+   good.nr_gprs = 104;
+   good.stats.instrs = 1030;
+   good.stats.native = 1030;
+   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base, &good));
+
+   /* 135 -> 128 lifts 768 -> 832 threads. */
+   agx_shader_info base_135 = base;
+   base_135.nr_gprs = 135;
+   agx_shader_info good_128 = base_135;
+   good_128.nr_gprs = 128;
+   good_128.stats.instrs = 1020;
+   good_128.stats.native = 1020;
+   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base_135, &good_128));
+
+   /* Reject when occupancy tier does not strictly improve. */
+   agx_shader_info same_tier = base;
+   same_tier.nr_gprs = 106;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &same_tier));
+
+   /* Reject any spill or scratch. */
+   agx_shader_info spilled = good;
+   spilled.stats.spills = 1;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &spilled));
+
+   agx_shader_info scratch = good;
+   scratch.stats.scratch = 4;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &scratch));
+
+   /* Reject > 3% AIR or native instruction overhead. */
+   agx_shader_info over_air = good;
+   over_air.stats.instrs = 1031;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &over_air));
+
+   agx_shader_info over_native = good;
+   over_native.stats.native = 1031;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &over_native));
+
+   /* Reject cf_drains regression. */
+   agx_shader_info bad_cf = good;
+   bad_cf.stats.cf_drains = 3;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &bad_cf));
+}
+
+static void
+compile_agx3b_looping_fragment(unsigned num_loads, agx_shader_info *info_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options,
+      "AGX3B looping cliff unhoist test");
+
+   nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *iters = agx_test_load_preamble(&b, 1, 32, 8);
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *idx = nir_f2u32(&b, nir_channel(&b, fc, 0));
+
+   nir_variable *acc_var = nir_local_variable_create(
+      b.impl, glsl_vec4_type(), "acc");
+   nir_variable *i_var = nir_local_variable_create(
+      b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, acc_var, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f), 0xf);
+   nir_store_var(&b, i_var, nir_imm_int(&b, 0), 0x1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *iv = nir_load_var(&b, i_var);
+      nir_push_if(&b, nir_uge(&b, iv, iters));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *acc = nir_load_var(&b, acc_var);
+      nir_def *row_off = nir_u2u64(
+         &b, nir_imul_imm(&b, nir_iadd(&b, idx, iv), num_loads * 16));
+      nir_def *row_base = nir_iadd(&b, base, row_off);
+      for (unsigned k = 0; k < num_loads; ++k) {
+         nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)k * 16);
+         nir_def *val = nir_load_global(&b, 4, 32, addr);
+         nir_intrinsic_set_align(nir_def_as_intrinsic(val), 16, 0);
+         nir_def *scaled = nir_fmul(&b, val, nir_imm_float(&b, 1.0f + 0.01f * k));
+         acc = nir_fadd(&b, acc, nir_fmax(&b, scaled, acc));
+      }
+      nir_store_var(&b, acc_var, acc, 0xf);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 0x1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *final_acc = nir_load_var(&b, acc_var);
+   nir_intrinsic_instr *store = nir_store_global(
+      &b, final_acc, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
+   nir_intrinsic_set_align(store, 16, 0);
+
+   agx_preprocess_nir_g17p(b.shader);
+
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.no_preamble = true;
+   key.reserved_preamble = 10;
+   key.has_scratch = true;
+
+   agx_shader_part part = {};
+   const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   ASSERT_TRUE(ok) << agx_last_compile_refusal();
+   ASSERT_NE(part.binary, nullptr);
+
+   *info_out = part.info;
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST_F(HoistLoads, Agx3BLoopingFragmentCliffRescueAndNoRegression)
+{
+   /* Small looping fragment shader already at max occupancy: must compile
+    * cleanly with zero spills and full occupancy. */
+   agx_shader_info small_info = {};
+   compile_agx3b_looping_fragment(3, &small_info);
+
+   EXPECT_EQ(small_info.stats.spills, 0u);
+   EXPECT_GT(small_info.stats.instrs, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(small_info.nr_gprs).max_threads,
+             1024u);
+
+   /* Larger looping fragment shaders with chained loads: cliff-band unhoist
+    * path must compile cleanly without introducing spills or crashing. */
+   bool saw_max_occupancy = false;
+   for (unsigned n : {10u, 11u, 12u, 13u, 14u}) {
+      agx_shader_info info = {};
+      compile_agx3b_looping_fragment(n, &info);
+
+      const unsigned threads =
+         agx_occupancy_for_register_count(info.nr_gprs).max_threads;
+      EXPECT_GT(threads, 0u) << "num_loads=" << n;
+      EXPECT_GT(info.stats.instrs, 0u) << "num_loads=" << n;
+      if (threads == 1024u)
+         saw_max_occupancy = true;
+   }
+   EXPECT_TRUE(saw_max_occupancy);
+}

@@ -3456,6 +3456,12 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       ckey.g17p_native_uniforms = true;
       if (promote_fs && i == 0)
          ckey.promote_constants = true;
+      /* Reserve the final 12 uniform halves required by
+       * agx3_g17p_fragment_spill_base() (4-half spill heap pointer + 8 blend
+       * halves), and leave 20 halves below that boundary when fragment
+       * constant promotion is active so hot literals still promote. */
+      if (try_fs_cprog && agx_chip_native_agx3(dev->chip))
+         ckey.max_preamble_uniforms = ckey.promote_constants ? 480 : 500;
       if (try_vs_cprog || try_cs_cprog)
          ckey.agx3_native_cprog = true;
       if (try_vs_cprog) {
