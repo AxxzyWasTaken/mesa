@@ -2065,6 +2065,9 @@ hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
 {
    if (!pre_gfx)
       return;
+   pre_gfx->sync.depth_only_pre_gfx = false;
+   pre_gfx->sync.robust_index_pre_gfx = false;
+   pre_gfx->sync.pre_gfx_no_img_sync = false;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, HK_SYNC_ALL, dep);
    clamp_dep_before(cmd, pre_gfx, dep, true);
