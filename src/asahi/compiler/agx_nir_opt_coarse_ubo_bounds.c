@@ -51,7 +51,8 @@
 #define COARSE_UBO_MAX_GROUPS      4u
 #define COARSE_UBO_MIN_PER_GROUP   4u
 #define COARSE_UBO_MIN_TOTAL       16u
-#define COARSE_UBO_MAX_MAIN_INSTRS 12000u
+#define COARSE_UBO_MAX_MAIN_INSTRS 2048u
+#define COARSE_UBO_MIN_DENSITY_DIV 16u
 
 enum coarse_size_kind {
    COARSE_SIZE_PREAMBLE,
@@ -337,9 +338,13 @@ emit_coarse_condition(nir_builder *b, struct coarse_group *const *selected,
 }
 
 bool
-agx_nir_opt_coarse_ubo_bounds(nir_shader *nir, uint16_t *preamble_size,
-                              bool allow_preamble_flag)
+agx_nir_opt_coarse_ubo_bounds_ex(nir_shader *nir, uint16_t *preamble_size,
+                                 bool allow_preamble_flag,
+                                 unsigned *main_instrs_out)
 {
+   if (main_instrs_out)
+      *main_instrs_out = 0;
+
    if (nir->info.internal || nir->info.shared_size > 0)
       return false;
 
@@ -488,7 +493,8 @@ agx_nir_opt_coarse_ubo_bounds(nir_shader *nir, uint16_t *preamble_size,
       total_checks += n;
    }
 
-   if (total_checks < COARSE_UBO_MIN_TOTAL) {
+   if (total_checks < COARSE_UBO_MIN_TOTAL ||
+       total_checks * COARSE_UBO_MIN_DENSITY_DIV < instr_count) {
       ralloc_free(mem_ctx);
       nir_foreach_function_impl(other, nir)
          nir_no_progress(other);
@@ -628,5 +634,16 @@ agx_nir_opt_coarse_ubo_bounds(nir_shader *nir, uint16_t *preamble_size,
          nir_no_progress(other);
       }
    }
+   if (main_instrs_out)
+      *main_instrs_out = instr_count;
+
    return true;
+}
+
+bool
+agx_nir_opt_coarse_ubo_bounds(nir_shader *nir, uint16_t *preamble_size,
+                              bool allow_preamble_flag)
+{
+   return agx_nir_opt_coarse_ubo_bounds_ex(nir, preamble_size,
+                                           allow_preamble_flag, NULL);
 }

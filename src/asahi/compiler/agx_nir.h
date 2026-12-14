@@ -145,6 +145,9 @@ bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops_for_encoding(struct nir_shader *shader,
                                               enum agx_isa_encoding encoding);
+bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
+                                    enum agx_isa_encoding encoding,
+                                    bool aggressive);
 bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
@@ -173,6 +176,10 @@ bool agx_nir_lower_word_bounds(struct nir_shader *s);
 bool agx_nir_opt_coarse_ubo_bounds(struct nir_shader *s,
                                    uint16_t *preamble_size,
                                    bool allow_preamble_flag);
+bool agx_nir_opt_coarse_ubo_bounds_ex(struct nir_shader *s,
+                                      uint16_t *preamble_size,
+                                      bool allow_preamble_flag,
+                                      unsigned *main_instrs_out);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);

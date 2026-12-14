@@ -377,6 +377,53 @@ hk_gen1_render_ray_query_stages(struct hk_device *dev, const struct hk_cs *cs,
    }
 }
 
+static bool
+hk_queue_compute_resources(const struct hk_device *dev)
+{
+   return (agx_chip_g17_m5(dev->dev.chip) &&
+           (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) ||
+          (dev->gen1_native_rq && hk_gen1_rq_resources(&dev->dev));
+}
+
+static bool
+hk_queue_legacy_render_rq(const struct hk_device *dev)
+{
+   return (dev->gen1_native_graphics_rq || dev->gen1_native_fragment_rq) &&
+          !hk_gen1_rq_resources(&dev->dev);
+}
+
+/* One scratch and intersection binding per active render stage. */
+static unsigned
+hk_gen1_scs_programs(struct hk_device *dev, const struct hk_cs *cs,
+                     struct drm_asahi_render_program_v2 out[2])
+{
+   if (!cs->gen1_native_vertex_rq && !cs->gen1_native_fragment_rq)
+      return 0;
+
+   struct drm_asahi_render_ray_query_stage stages[2] = {0};
+   hk_gen1_render_ray_query_stages(dev, cs, stages);
+   unsigned n = 0;
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct drm_asahi_render_ray_query_stage *rt = &stages[i];
+      if (!rt->scs_layout)
+         continue;
+
+      out[n++] = (struct drm_asahi_render_program_v2){
+         .legacy.stage = i,
+         .usage_flags = DRM_ASAHI_RENDER_PROGRAM_SCS,
+         .scs_layout = rt->scs_layout,
+         .intersection_pool = rt->intersection_pool,
+         .intersection_pool_bytes = rt->intersection_pool_bytes,
+         .intersection_first = rt->intersection_first,
+         .intersection_count = rt->intersection_count,
+         .intersection_default_program = rt->intersection_default,
+         .intersection_default_control = rt->intersection_default_control,
+      };
+   }
+
+   return n;
+}
+
 static void
 asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
                        bool no_query_access,
@@ -2172,7 +2219,7 @@ hk_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
          return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, fence);
 
       const bool rq_capable =
-         dev->gen1_native_graphics_rq || dev->gen1_native_fragment_rq;
+         hk_queue_legacy_render_rq(dev);
       bool needs_queue = false;
       unsigned render_rq = 0;
       for (uint32_t i = 0; i < submitCount; i++) {
@@ -4349,8 +4396,7 @@ hk_queue_emit_deferred_heap_reset(
    perf_debug(dcmd, "%u: Submitting deferred heap-reset CDM", di);
    assert(dcs->stats.cmds > 0 || dcs->stats.flushes > 0);
    asahi_append_compute_attachments(dev, payload, dcs);
-   if (agx_chip_g17_m5(dev->dev.chip) &&
-       (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) {
+   if (hk_queue_compute_resources(dev)) {
       if (dcs->compute_resources.size > UINT16_MAX) {
          hk_queue_reset_submit_payload(queue);
          if (unlikely(anatomy))
@@ -4997,12 +5043,10 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    unsigned render_rq = 0;
    size_t est_payload_bytes = 1024;
    const bool check_render_rq =
-      dev->gen1_native_graphics_rq || dev->gen1_native_fragment_rq;
+      hk_queue_legacy_render_rq(dev);
    const bool native_attachments = agx_chip_native_or_g18g(dev->dev.chip);
    const bool fragment_attachments = agx_uses_fragment_attachments(&dev->dev);
-   const bool has_compute_res =
-      agx_chip_g17_m5(dev->dev.chip) &&
-      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES);
+   const bool has_compute_res = hk_queue_compute_resources(dev);
    const bool has_g18_compute_res = agx_g18_compute_resources(&dev->dev);
    const bool has_g18_render_res = agx_g18_graphics_scratch(&dev->dev);
    const bool has_render_res =
@@ -5040,7 +5084,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             }
             if (has_render_res) {
                est_payload_bytes += sizeof(struct drm_asahi_cmd_header) +
-                                    sizeof(struct drm_asahi_render_program_v2) +
+                                    sizeof(struct drm_asahi_render_program_v2) *
+                                       (1 + cs->gen1_native_vertex_rq +
+                                        cs->gen1_native_fragment_rq) +
                                     cs->render_resources.size;
             }
          } else {
@@ -6358,8 +6404,7 @@ check_ts_aliases:
                    cs->timestamp.end.handle || cs->timestamp.start.handle);
 
             asahi_append_compute_attachments(dev, payload, cs);
-            if (agx_chip_g17_m5(dev->dev.chip) &&
-                (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_RESOURCES)) {
+            if (hk_queue_compute_resources(dev)) {
                /* The header size is 16 bits; never let it truncate. */
                if (cs->compute_resources.size > UINT16_MAX) {
                   hk_queue_reset_submit_payload(queue);
@@ -6483,8 +6528,12 @@ check_ts_aliases:
                   .legacy = cs->tile_resources};
                const size_t tile_bytes =
                   v2 ? sizeof(tile) : sizeof(cs->tile_resources);
+               struct drm_asahi_render_program_v2 scs[2];
+               const size_t scs_bytes =
+                  v2 && hk_gen1_rq_resources(&dev->dev)
+                     ? hk_gen1_scs_programs(dev, cs, scs) * sizeof(scs[0]) : 0;
                /* The header size is 16 bits; never let it truncate. */
-               if (cs->render_resources.size + tile_bytes > UINT16_MAX) {
+               if (cs->render_resources.size > UINT16_MAX - tile_bytes - scs_bytes) {
                   hk_queue_reset_submit_payload(queue);
                   if (unlikely(anatomy))
                      hk_frame_anatomy_end_submit(anatomy, dev, queue,
@@ -6501,7 +6550,7 @@ check_ts_aliases:
                const struct drm_asahi_cmd_header resources = {
                   .cmd_type = v2 ? DRM_ASAHI_SET_RENDER_RESOURCES_V2
                                  : DRM_ASAHI_SET_RENDER_RESOURCES,
-                  .size = cs->render_resources.size + tile_bytes,
+                  .size = cs->render_resources.size + tile_bytes + scs_bytes,
                   .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
                   .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
                };
@@ -6510,6 +6559,8 @@ check_ts_aliases:
                   payload, uint8_t,
                   v2 ? (const void *)&tile : (const void *)&cs->tile_resources,
                   tile_bytes);
+               if (scs_bytes)
+                  util_dynarray_append_array(payload, uint8_t, scs, scs_bytes);
                util_dynarray_append_array(payload, uint8_t,
                                          cs->render_resources.data,
                                          cs->render_resources.size);
@@ -6743,13 +6794,13 @@ check_ts_aliases:
                      .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                   },
                };
-               if (g17p_staged)
+               if (g17p_staged && check_render_rq)
                   hk_gen1_render_ray_query_stages(dev, cs, staged.render.ray_query);
                header.size = sizeof(staged);
                util_dynarray_append(payload, header);
                util_dynarray_append_array(payload, uint8_t, &staged, header.size);
-            } else if (!agx_chip_g17_m5(dev->dev.chip) &&
-                (cs->gen1_native_fragment_rq || cs->gen1_native_vertex_rq)) {
+            } else if (check_render_rq &&
+                       (cs->gen1_native_fragment_rq || cs->gen1_native_vertex_rq)) {
                struct drm_asahi_cmd_render_with_ray_query extended = {.legacy = cmd};
                hk_gen1_render_ray_query_stages(dev, cs, extended.ray_query);
                header.size = sizeof(extended);

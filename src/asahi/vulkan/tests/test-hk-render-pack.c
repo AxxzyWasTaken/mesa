@@ -3496,6 +3496,52 @@ test_timestamp_only_cb_pack(void)
    util_dynarray_fini(&pkt->sync_pass_records);
 }
 
+static void
+test_tier2_alias_opt_att_render_pack(void)
+{
+   /* An optimal ALIAS_BIT render target on a Tier 2 mixed heap does not carry
+    * HK_SYNC_GFX_MEM, so driver pre_cs hoisting past an earlier optimal-RT
+    * member is no longer blocked by a GFX->VERTEX barrier's HK_SYNC_GFX_MEM
+    * prior wait, while a shader-writing member still refuses hoisting. */
+   struct agx_va va_a = {.addr = 0x70000000ULL};
+   struct agx_bo bo_a = {.va = &va_a, .size = 0x1000000};
+   struct hk_device dev = {0};
+   struct hk_device_memory mem_t2 = {.bo = &bo_a, .has_image_binding = true};
+   hk_sync_note_buffer_bind(&dev, &mem_t2,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   struct hk_image rt = {0};
+   rt.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   rt.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   rt.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+   rt.plane_count = 1;
+   rt.planes[0].mem = &mem_t2;
+   rt.planes[0].addr = va_a.addr + 0x10000ULL;
+
+   const bool reaches = hk_image_attachment_reaches_memory(&rt, NULL);
+   const uint16_t run_vdm_kinds = HK_SYNC_GFX | (reaches ? HK_SYNC_GFX_MEM : 0);
+   struct hk_render_pack_run_state state = {.writes_memory = false};
+   struct hk_cs pre = {.type = HK_CS_CDM};
+   pre.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   pre.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX_MEM;
+   pre.sync.dep_ta[HK_SYNC_VDM].prior = HK_SYNC_GFX_MEM;
+   uint16_t tail_req[HK_SYNC_NUM_KINDS] = {0};
+   tail_req[util_logbase2(HK_SYNC_GFX)] = HK_SYNC_GFX_MEM;
+
+   T("Tier 2 optimal ALIAS_BIT RT allows driver pre_cs hoist across GFX->VERTEX barrier",
+     !reaches &&
+     hk_render_pack_pre_cs_refusal(&state, &pre, 0, 0, true, run_vdm_kinds,
+                                   tail_req, NULL) == NULL);
+
+   /* Negative control: a shader-writing member still refuses pre_cs hoist. */
+   state.writes_memory = true;
+   T("shader-writing member still refuses driver pre_cs hoist",
+     hk_render_pack_pre_cs_refusal(&state, &pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM, tail_req,
+                                   NULL) != NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3532,6 +3578,7 @@ main(int argc, char **argv)
    test_note_image_unique();
    test_va_aware_alias_pack();
    test_undef_alias_va_ranges();
+   test_tier2_alias_opt_att_render_pack();
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       chip = chips[i];
       printf("# %s\n", agx_chip_name(chip));

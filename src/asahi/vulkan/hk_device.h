@@ -596,6 +596,10 @@ struct hk_device {
    } external_bos;
 };
 
+VkResult hk_init_internal_shaders(struct hk_internal_shaders *s);
+void hk_destroy_internal_shaders(struct hk_device *dev,
+                                 struct hk_internal_shaders *s, bool part);
+
 void hk_g17p_compute_program_cache_finish(struct hk_device *dev);
 bool hk_g17p_compute_program_cache_prewarm(struct hk_device *dev,
                                            enum libagx_program program,
