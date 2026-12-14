@@ -1325,11 +1325,12 @@ memory_barrier_may_sync_vtx_images(const VkMemoryBarrier2 *b)
    if (!b->dstAccessMask)
       return true;
 
-   /* Attachment or global memory writes made available here could be made
-    * visible to pre-raster image reads by a later chained barrier. */
+   /* Attachment, transfer, or global memory writes made available here could
+    * be made visible to pre-raster image reads by a later chained barrier. */
    const VkAccessFlags2 att_write_src_access =
       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT |
       VK_ACCESS_2_MEMORY_WRITE_BIT;
    if (b->srcAccessMask & att_write_src_access)
       return true;

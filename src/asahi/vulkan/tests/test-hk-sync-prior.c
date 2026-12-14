@@ -6336,6 +6336,66 @@ test_ta_img_sync_tight(void)
       cb5->current_cs.pre_gfx = NULL;
    }
 
+   /* 11. Two-barrier VDM transfer availability chain:
+    * BLIT/TRANSFER_WRITE -> VERTEX_INPUT/VERTEX_ATTRIBUTE_READ, then
+    * VERTEX_INPUT/0 -> VERTEX_SHADER/SHADER_SAMPLED_READ.
+    * An attachment-only VDM transfer render (HK_SYNC_XFER without
+    * HK_SYNC_XFER_MEM) must stay visible in req[HK_SYNC_GFX_IMG][VDM] and
+    * stall an image-reading VS TA behind the blit render. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_api_shader *vs_img = test_api_shader(MESA_SHADER_VERTEX);
+      vs_img->variants[HK_VS_VARIANT_HW].info.reads_images = true;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_img;
+      cmd->state.gfx.descriptors.buffer_active = true;
+
+      cmd->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *blit = add(cmd, false);
+      cmd->sync.kind_override = 0;
+      T("VDM blit transfer render records HK_SYNC_XFER without HK_SYNC_XFER_MEM",
+        blit->sync.kind == HK_SYNC_XFER);
+
+      const VkMemoryBarrier2 bar1 = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+      };
+      const VkDependencyInfo dep1 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &bar1,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep1, true);
+
+      const VkMemoryBarrier2 bar2 = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      };
+      const VkDependencyInfo dep2 = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &bar2,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep2, true);
+
+      T("2-barrier BLIT/TRANSFER_WRITE chain preserves HK_SYNC_XFER in req[GFX_IMG][VDM]",
+        cmd->sync.req[util_logbase2(HK_SYNC_GFX_IMG)][HK_SYNC_VDM].cut == blit);
+
+      struct hk_cs *r2 = add(cmd, false);
+      hk_note_pre_raster_images(cmd, r2);
+      T("image-reading VS TA waits on VDM blit render after 2-barrier chain",
+        r2->sync.vtx_images && r2->sync.dep_ta[HK_SYNC_VDM].cut == blit);
+      T("2-barrier BLIT/TRANSFER_WRITE chain resolves with TA barrier on blit",
+        submit(q, cmd) && !r2->sync.resolved.ta_split &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == blit->sync.resolved.index);
+   }
+
    hk_sync_set_ta_img_sync_tight_for_test(-1);
 }
 
