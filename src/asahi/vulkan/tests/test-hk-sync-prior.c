@@ -7594,6 +7594,35 @@ test_ta_gfx_mem_gate(void)
 }
 
 static void
+test_pre_gfx_wait_all_clears_narrowing(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *pre = add_slot(cmd, &cmd->current_cs.pre_gfx, true);
+   pre->sync.depth_only_pre_gfx = true;
+   pre->sync.robust_index_pre_gfx = true;
+   pre->sync.pre_gfx_no_img_sync = true;
+
+   const uint16_t narrowed_carry =
+      hk_sync_stream_carry(&pre->sync, pre->sync.kind);
+   T("narrowed pre_gfx strips HK_SYNC_GFX_IMG and HK_SYNC_GFX_FRAG",
+     (narrowed_carry & (HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG)) == 0);
+
+   hk_sync_pre_gfx_wait_all(cmd, pre);
+   T("hk_sync_pre_gfx_wait_all clears all pre_gfx narrowing flags",
+     !pre->sync.depth_only_pre_gfx &&
+     !pre->sync.robust_index_pre_gfx &&
+     !pre->sync.pre_gfx_no_img_sync);
+
+   const uint16_t widened_carry =
+      hk_sync_stream_carry(&pre->sync, pre->sync.kind);
+   T("widened pre_gfx preserves HK_SYNC_GFX_IMG and HK_SYNC_GFX_FRAG",
+     (widened_carry & (HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG)) ==
+     (HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG));
+   hk_sync_end_rendering(cmd, false);
+}
+
+static void
 test_robust_index_pre_gfx_sync(void)
 {
    unsetenv("HK_ROBUST_IDX_BATCH");
@@ -10026,6 +10055,7 @@ main(void)
    test_ta_img_sync_tight();
    test_ta_gfx_mem_gate();
    test_robust_index_pre_gfx_sync();
+   test_pre_gfx_wait_all_clears_narrowing();
    test_alias_bit_exact_va_bloom();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);

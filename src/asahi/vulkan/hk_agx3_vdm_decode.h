@@ -57,15 +57,16 @@ extern "C" {
  * reads_external_memory, to 64 / 50 / 45 when hk_shader_info tracks
  * reads_texel_buffers separately from reads_images, to 65 / 51 / 46 when
  * folded passthrough geometry shaders carry variant_flags4 bit 64, and to
- * 66 / 52 / 47 when hk_shader_info tracks reads_ubo. */
-#define HK_AGX3_SHADER_BINARY_VERSION 66u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 52u
+ * 66 / 52 / 47 when hk_shader_info tracks reads_ubo, and to 67 / 53 / 48 for
+ * reads_storage_images in hk_shader_info. */
+#define HK_AGX3_SHADER_BINARY_VERSION 67u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 53u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
  * masks, reads_external_memory, reads_texel_buffers, folded passthrough
- * geometry shader markers, and reads_ubo. */
-#define HK_AGX2_SHADER_BINARY_VERSION 47u
+ * geometry shader markers, reads_ubo, and reads_storage_images. */
+#define HK_AGX2_SHADER_BINARY_VERSION 48u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

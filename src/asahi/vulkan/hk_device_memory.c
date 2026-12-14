@@ -7,6 +7,7 @@
 #include "hk_device_memory.h"
 
 #include "hk_device.h"
+#include "hk_g17p_storage_decomp.h"
 #include "hk_queue.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -904,6 +905,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (mem->sparse_direct_bind_counted ||
        p_atomic_read(&dev->sparse_alias.bo_entries_live))
       hk_sparse_alias_memory_free(dev, mem);
+   hk_g17p_storage_dev_forget_memory(dev, mem);
    hk_sync_note_memory_free(dev, mem);
 
    agx_bo_unreference(&dev->dev, mem->bo);

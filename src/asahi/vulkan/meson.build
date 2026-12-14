@@ -56,6 +56,8 @@ hk_files = files(
   'hk_event.h',
   'hk_format.c',
   'hk_g17p_meta_copy_core.c',
+  'hk_g17p_storage_decomp.c',
+  'hk_g17p_storage_decomp.h',
   'hk_ioto_arena.c',
   'hk_ioto_arena_core.c',
   'hk_ioto_arena_core.h',
@@ -1552,6 +1554,14 @@ if with_tests and ld_args_gc_sections.length() > 0
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
         inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
       dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+      link_args : [ld_args_gc_sections],
+      gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
+  test(
+    'hk_g17p_storage_rt_compress', executable('hk_g17p_storage_rt_compress_test',
+      files('tests/test-hk-g17p-storage-rt-compress.c'),
+      include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+        inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+      dependencies : [hk_deps], link_with : [libhk, libasahi_layout, libagx3b_disasm],
       link_args : [ld_args_gc_sections],
       gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
   test(

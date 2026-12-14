@@ -2478,6 +2478,20 @@ hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    usc_inval_update_coverage(cs);
 }
 
+void
+hk_sync_pre_gfx_wait_all(struct hk_cmd_buffer *cmd, struct hk_cs *pre_gfx)
+{
+   if (!pre_gfx)
+      return;
+   pre_gfx->sync.depth_only_pre_gfx = false;
+   pre_gfx->sync.robust_index_pre_gfx = false;
+   pre_gfx->sync.pre_gfx_no_img_sync = false;
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   req_for_kinds(cmd, HK_SYNC_ALL, dep);
+   clamp_dep_before(cmd, pre_gfx, dep, true);
+   hk_sync_stream_wait(pre_gfx, dep);
+}
+
 static void
 sync_vertex_gate(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t mask,
                  bool *flag, uint32_t *epoch)
@@ -2712,51 +2726,59 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * only (brl_sync_transition_prepare()). */
       memcpy(dep, st->brl_transition_dep, sizeof(dep));
    } else if (compute && slot == &cmd->current_cs.pre_gfx) {
-      /* The pre-graphics work of a pipeline without software
-       * pre-rasterization stages (draw parameter patching, index rewriting,
-       * statistics) reads buffers in the draw-indirect and vertex-input
-       * stages alone: image barriers (HK_SYNC_GFX_IMG) do not order it.
-       * A spilling render pass's pre-graphics decompression accesses the
-       * spilled colour attachments themselves, so it must still honour
-       * image barriers. */
-      const bool tight = hk_ta_img_sync_tight_enabled();
-      bool writes_mem = false;
-      const bool non_vs_needs_img =
-         hk_pre_raster_non_vs_image_sync(&cmd->state.gfx, tight, &writes_mem);
-      const bool pre_gfx_writes_mem =
-         tight && (writes_mem || cmd->state.gfx.xfb_enabled ||
-                   (cmd->current_cs.gfx && cmd->current_cs.gfx->sync.vtx_exec));
-      cs->sync.depth_only_pre_gfx =
-         st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
-         !cmd->state.gfx.render.color_att_count &&
-         (cmd->state.gfx.render.depth_att.iview ||
-          cmd->state.gfx.render.stencil_att.iview) &&
-         !pre_gfx_writes_mem;
-      cs->sync.robust_index_pre_gfx =
-         hk_robust_idx_batch_enabled() &&
-         cmd->state.robust_index_recording &&
-         st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
-      /* A depth-only pass or a pure robust-index repair stream has no color
-       * attachment work in pre_gfx. Keep fragment-only dependencies on the
-       * render itself so draw preparation can run while the preceding fragment
-       * work finishes. */
-      uint16_t classes = stream_carry(cs);
-      if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
-          !non_vs_needs_img &&
-          !(cmd->state.gfx.xfb_enabled && tight)) {
-         cs->sync.pre_gfx_no_img_sync = tight;
-         classes &= ~HK_SYNC_GFX_IMG;
-      }
-      if (cs->sync.robust_index_pre_gfx)
-         classes &= ~HK_SYNC_GFX_IMG;
-      req_for_kinds_ta(cmd, cs->sync.kind, dep);
-      u_foreach_bit(k, classes) {
-         const bool merge_pass =
-            st->in_pass && BITFIELD_BIT(k) != HK_SYNC_GFX_FRAG;
-         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-            dep_max(&dep[sq], &st->req[k][sq]);
-            if (merge_pass)
-               dep_max(&dep[sq], &st->pass_req[k][sq]);
+      if (cmd->state.g17p_storage_decomp_recording) {
+         /* Lazy Gen9 storage-RT decompression runs in pre_gfx before a render
+          * pass whose shader accesses a storage image: wait on every prior
+          * dependency (including VDM colour stores and image barriers),
+          * clamped strictly before pre_gfx below. */
+         req_for_kinds(cmd, HK_SYNC_ALL, dep);
+      } else {
+         /* The pre-graphics work of a pipeline without software
+          * pre-rasterization stages (draw parameter patching, index rewriting,
+          * statistics) reads buffers in the draw-indirect and vertex-input
+          * stages alone: image barriers (HK_SYNC_GFX_IMG) do not order it.
+          * A spilling render pass's pre-graphics decompression accesses the
+          * spilled colour attachments themselves, so it must still honour
+          * image barriers. */
+         const bool tight = hk_ta_img_sync_tight_enabled();
+         bool writes_mem = false;
+         const bool non_vs_needs_img =
+            hk_pre_raster_non_vs_image_sync(&cmd->state.gfx, tight, &writes_mem);
+         const bool pre_gfx_writes_mem =
+            tight && (writes_mem || cmd->state.gfx.xfb_enabled ||
+                      (cmd->current_cs.gfx && cmd->current_cs.gfx->sync.vtx_exec));
+         cs->sync.depth_only_pre_gfx =
+            st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
+            !cmd->state.gfx.render.color_att_count &&
+            (cmd->state.gfx.render.depth_att.iview ||
+             cmd->state.gfx.render.stencil_att.iview) &&
+            !pre_gfx_writes_mem;
+         cs->sync.robust_index_pre_gfx =
+            hk_robust_idx_batch_enabled() &&
+            cmd->state.robust_index_recording &&
+            st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
+         /* A depth-only pass or a pure robust-index repair stream has no color
+          * attachment work in pre_gfx. Keep fragment-only dependencies on the
+          * render itself so draw preparation can run while the preceding fragment
+          * work finishes. */
+         uint16_t classes = stream_carry(cs);
+         if (!agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
+             !non_vs_needs_img &&
+             !(cmd->state.gfx.xfb_enabled && tight)) {
+            cs->sync.pre_gfx_no_img_sync = tight;
+            classes &= ~HK_SYNC_GFX_IMG;
+         }
+         if (cs->sync.robust_index_pre_gfx)
+            classes &= ~HK_SYNC_GFX_IMG;
+         req_for_kinds_ta(cmd, cs->sync.kind, dep);
+         u_foreach_bit(k, classes) {
+            const bool merge_pass =
+               st->in_pass && BITFIELD_BIT(k) != HK_SYNC_GFX_FRAG;
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+               dep_max(&dep[sq], &st->req[k][sq]);
+               if (merge_pass)
+                  dep_max(&dep[sq], &st->pass_req[k][sq]);
+            }
          }
       }
    } else if (heap_reset_only) {

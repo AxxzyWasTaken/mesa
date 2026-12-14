@@ -259,6 +259,18 @@ main(void)
       const enum agx_texture_type type =
          channels == AGX_CHANNELS_R5G6B5 ? AGX_TEXTURE_TYPE_UNORM
                                          : AGX_TEXTURE_TYPE_UINT;
+      const bool has_g =
+         channels != AGX_CHANNELS_R8 && channels != AGX_CHANNELS_R16 &&
+         channels != AGX_CHANNELS_R32;
+      const bool has_b =
+         has_g && channels != AGX_CHANNELS_R8G8 &&
+         channels != AGX_CHANNELS_R16G16 && channels != AGX_CHANNELS_R32G32;
+      const bool has_a =
+         has_b && channels != AGX_CHANNELS_R5G6B5 &&
+         channels != AGX_CHANNELS_R11G11B10;
+      const enum agx_channel exp_g = has_g ? AGX_CHANNEL_G : AGX_CHANNEL_0;
+      const enum agx_channel exp_b = has_b ? AGX_CHANNEL_B : AGX_CHANNEL_0;
+      const enum agx_channel exp_a = has_a ? AGX_CHANNEL_A : AGX_CHANNEL_1;
 
       for (unsigned samples = 1; samples <= 4; samples *= 2) {
          for (unsigned layered = 0; layered < 2; ++layered) {
@@ -273,9 +285,9 @@ main(void)
             cfg.channels = channels;
             cfg.type = type;
             cfg.swizzle_r = AGX_CHANNEL_R;
-            cfg.swizzle_g = AGX_CHANNEL_G;
-            cfg.swizzle_b = AGX_CHANNEL_B;
-            cfg.swizzle_a = AGX_CHANNEL_A;
+            cfg.swizzle_g = exp_g;
+            cfg.swizzle_b = exp_b;
+            cfg.swizzle_a = exp_a;
             cfg.address = 0x100000;
             cfg.width = 256;
             cfg.height = 128;
@@ -293,9 +305,9 @@ main(void)
             struct hk_native_texture_descriptor packed;
             assert(hk_pack_native_texture(9, &packed, &cfg));
 
-            /* Verify hk_agx3_decompress_texture_format() preserves exact prior
-             * HAL200 (Gen9) descriptors for every admitted format, including
-             * 1-/2-channel and RGB565 swizzles. */
+            /* Verify hk_agx3_decompress_texture_format() matches swizzles to
+             * each format's actual channels on Gen9 (HAL200), avoiding absent
+             * channel swizzles on compressed 1-/2-/3-channel targets. */
             struct AGX_TEXTURE cfg_gen9 = cfg;
             cfg_gen9.type = AGX_TEXTURE_TYPE_FLOAT;
             cfg_gen9.swizzle_r = AGX_CHANNEL_0;
@@ -305,9 +317,9 @@ main(void)
             hk_agx3_decompress_texture_format(9, channels, &cfg_gen9);
             assert(cfg_gen9.type == type);
             assert(cfg_gen9.swizzle_r == AGX_CHANNEL_R);
-            assert(cfg_gen9.swizzle_g == AGX_CHANNEL_G);
-            assert(cfg_gen9.swizzle_b == AGX_CHANNEL_B);
-            assert(cfg_gen9.swizzle_a == AGX_CHANNEL_A);
+            assert(cfg_gen9.swizzle_g == exp_g);
+            assert(cfg_gen9.swizzle_b == exp_b);
+            assert(cfg_gen9.swizzle_a == exp_a);
             struct hk_native_texture_descriptor packed_gen9;
             assert(hk_pack_native_texture(9, &packed_gen9, &cfg_gen9));
             assert(memcmp(&packed_gen9, &packed, sizeof(packed)) == 0);
