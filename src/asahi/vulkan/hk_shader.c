@@ -14938,6 +14938,68 @@ hk_shader_reads_external_memory(nir_shader *nir)
    return hk_nir_function_reads_external_memory(entry);
 }
 
+/* Whether an unlowered Vulkan shader may read a uniform buffer covered by
+ * VK_ACCESS_2_UNIFORM_READ_BIT (regular, dynamic, or inline UBOs, including
+ * loads later hoisted into a preamble). Push constants, VBOs, and sysvals
+ * return false. Must run before hk_lower_nir_ex() lowers UBOs to global
+ * loads. */
+static bool
+hk_nir_function_reads_ubo(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            nir_function *callee = nir_instr_as_call(instr)->callee;
+            if (!callee->impl || hk_nir_function_reads_ubo(callee->impl))
+               return true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_deref: {
+            const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (!deref || !deref->modes ||
+                nir_deref_mode_may_be(deref, nir_var_mem_ubo))
+               return true;
+            break;
+         }
+         case nir_intrinsic_copy_deref:
+         case nir_intrinsic_memcpy_deref: {
+            const nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+            if (!src || !src->modes ||
+                nir_deref_mode_may_be(src, nir_var_mem_ubo))
+               return true;
+            break;
+         }
+         case nir_intrinsic_load_ubo:
+         case nir_intrinsic_load_ubo_vec4:
+            return true;
+         default: {
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (strstr(name, "ubo"))
+               return true;
+            break;
+         }
+         }
+      }
+   }
+   return false;
+}
+
+bool
+hk_shader_reads_ubo(nir_shader *nir)
+{
+   if (!nir)
+      return true;
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   if (!entry)
+      return true;
+   return hk_nir_function_reads_ubo(entry);
+}
+
 /* Whether a shader accesses image texel data: a texture instruction other
  * than a size or sample-count query, or any image intrinsic other than those
  * queries. Bindless handles count, so the answer holds for any descriptor. */
@@ -16745,6 +16807,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.stage = sw_stage;
    shader->info.writes_external_memory = writes_external_memory;
    shader->info.reads_external_memory = true;
+   shader->info.reads_ubo = true;
    shader->info.reads_images = reads_images;
    shader->info.reads_texel_buffers = reads_texel_buffers;
    shader->info.writes_images = writes_images;
@@ -19029,6 +19092,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool independent_layer_fs,
                   const struct hk_vs_cover_info *vs_covers,
                   const bool *reads_external_memory_in,
+                  const bool *reads_ubo_in,
                   bool m5_no_grid_record,
                   bool twin_has_vertex_robustness,
                   struct hk_byte_stencil_candidate *bs_cand,
@@ -19112,6 +19176,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       twin_of != NULL ? true
       : reads_external_memory_in != NULL ? *reads_external_memory_in
       : (nir->info.io_lowered || hk_shader_reads_external_memory(nir));
+   const bool api_reads_ubo =
+      twin_of != NULL ? true
+      : reads_ubo_in != NULL ? *reads_ubo_in
+      : (nir->info.io_lowered || hk_shader_reads_ubo(nir));
 
    /* hk_lower_nir turns these into draw-root loads. Scan for them first
     * (after compute system-value lowering, which can introduce
@@ -20358,6 +20426,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                shader->info.writes_external_memory ||
                shader->info.reads_images ||
                shader->info.agx3_gen1_fragment_rq;
+            shader->info.reads_ubo = api_reads_ubo;
          }
          shader->info.vs.covers_clip_square =
             (vs_cover.mask & HK_VS_COVER_SHAPES_MASK) != 0;
@@ -20580,11 +20649,11 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
    VkResult result = hk_compile_shader_impl(dev, info, state, features,
                                             allocator, NULL, NULL, false, false,
-                                            false, NULL, NULL, false, false,
-                                            bs_ptr, s2d_ptr, co_ptr, NULL, NULL,
-                                            false, false, 0u, 0u, false, false,
-                                            HK_TWIN_BORDER, false, NULL, false,
-                                            shader_out);
+                                            false, NULL, NULL, NULL, false,
+                                            false, bs_ptr, s2d_ptr, co_ptr,
+                                            NULL, NULL, false, false, 0u, 0u,
+                                            false, false, HK_TWIN_BORDER, false,
+                                            NULL, false, shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
    if (s2d_cand.tiled_nir)
@@ -20673,7 +20742,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
-                                            NULL, NULL, m5_no_grid_record,
+                                            NULL, NULL, NULL, m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
                                             twin_deferred_min_lod,
@@ -21859,6 +21928,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    bool has_ias[shader_count];
    struct hk_vs_cover_info vs_covers[shader_count];
    bool vs_reads_external_memory[shader_count];
+   bool vs_reads_ubo[shader_count];
    struct hk_byte_stencil_candidate bs_cands[shader_count];
    struct hk_2d_stencil_candidate s2d_cands[shader_count];
    struct hk_compute_opt_candidate co_cands[shader_count];
@@ -21885,6 +21955,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    for (uint32_t i = 0; i < shader_count; i++) {
       vs_covers[i] = (struct hk_vs_cover_info){0};
       vs_reads_external_memory[i] = true;
+      vs_reads_ubo[i] = true;
    }
    bool has_mesh = false;
    bool any_lr = false;
@@ -21931,6 +22002,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          if (agx_chip_agx3_path(dev->dev.chip))
             vs_covers[i] = hk_vs_analyze_coverage(nir);
          vs_reads_external_memory[i] = hk_shader_reads_external_memory(nir);
+         vs_reads_ubo[i] = hk_shader_reads_ubo(nir);
       }
       if (!hk_mesh_task_grid(dev, nir, info->flags)) {
          for (uint32_t j = 0; j < shader_count; j++) {
@@ -22297,7 +22369,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                 mesh_default_layer &&
                                    infos[i].stage == MESA_SHADER_MESH,
                                 independent_layer_fs, &vs_covers[i],
-                                &vs_reads_external_memory[i],
+                                &vs_reads_external_memory[i], &vs_reads_ubo[i],
                                 no_grid_record, false,
                                 bs_cands[i].tiled_nir ? &bs_cands[i] : NULL,
                                 s2d_cands[i].tiled_nir ? &s2d_cands[i] : NULL,

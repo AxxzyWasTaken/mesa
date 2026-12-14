@@ -22985,7 +22985,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
 
       if (unlikely(hk_attachmentless_render(cs)))
          hk_note_attachmentless_draws(cmd, cs, 1);
-      hk_note_pre_raster_images(cmd, cs);
+      hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
       hk_m5_note_render_resources(cmd, cs);
       if (unlikely(dev->frame_anatomy)) {
          hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -24199,7 +24199,7 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
          cs->restart_index_set = false;
    }
    hk_note_attachmentless_draws(cmd, cs, 1);
-   hk_note_pre_raster_images(cmd, cs);
+   hk_note_pre_raster_images_ex(cmd, cs, draw.indexed);
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -24757,7 +24757,7 @@ hk_agx3_emit_indirect_multi(struct hk_cmd_buffer *cmd,
       hk_upload_stat(cmd, draws, emitted);
       if (unlikely(hk_attachmentless_render(cs)))
          hk_note_attachmentless_draws(cmd, cs, emitted);
-      hk_note_pre_raster_images(cmd, cs);
+      hk_note_pre_raster_images_ex(cmd, cs, template_draw->indexed);
       hk_m5_note_render_resources(cmd, cs);
    }
 
@@ -25378,7 +25378,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    cs->stats.cmds++;
    hk_upload_stat(cmd, draws, max_draw_count);
    hk_note_attachmentless_draws(cmd, cs, 1);
-   hk_note_pre_raster_images(cmd, cs);
+   hk_note_pre_raster_images_ex(cmd, cs, indexed);
    hk_m5_note_render_resources(cmd, cs);
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
@@ -26275,7 +26275,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
              (agx_chip_hal300_path(dev->dev.chip) && indexed))
             cs->restart_index_set = false;
          hk_note_attachmentless_draws(cmd, cs, remaining);
-         hk_note_pre_raster_images(cmd, cs);
+         hk_note_pre_raster_images_ex(cmd, cs, indexed);
          hk_m5_note_render_resources(cmd, cs);
          if (unlikely(dev->frame_anatomy)) {
             hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));

@@ -1534,7 +1534,7 @@ render_pack_fold_bridge_reqs(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const bool exact_bloom = cs->sync.vtx_images && !cs->sync.vtx_img_unsafe;
    const uint16_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
-      (cs->sync.vtx_mem ? HK_SYNC_GFX_VTX_MEM : 0);
+      hk_sync_stream_vtx_gates(&cs->sync);
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    if (source->sync.used_alias_att_bloom)
       hk_sync_note_alias_att_bloom(packet, source->sync.alias_att_bloom_gen);
@@ -1710,6 +1710,8 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    bool vtx_images = false;
    bool vtx_exec = false;
    bool vtx_mem = false;
+   bool vtx_vb = false;
+   bool vtx_ubo = false;
    bool elided_diff = false;
    bool vtx_img_unsafe = false;
    uint64_t att_bloom = 0;
@@ -1730,6 +1732,8 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       vtx_images |= item->sync.vtx_images;
       vtx_exec |= item->sync.vtx_exec;
       vtx_mem |= item->sync.vtx_mem;
+      vtx_vb |= item->sync.vtx_vb;
+      vtx_ubo |= item->sync.vtx_ubo;
       if (item->render_pack_elided != first->render_pack_elided)
          elided_diff = true;
       zls_elided_all &= item->render_pack_zls_elided_aspects;
@@ -1816,6 +1820,8 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.vtx_images = vtx_images;
    cs->sync.vtx_exec = vtx_exec;
    cs->sync.vtx_mem = vtx_mem;
+   cs->sync.vtx_vb = vtx_vb;
+   cs->sync.vtx_ubo = vtx_ubo;
    cs->sync.vtx_img_unsafe = vtx_img_unsafe;
    cs->sync.att_bloom = att_bloom;
    cs->sync.vtx_img_bloom = vtx_img_bloom;
@@ -2040,7 +2046,7 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const uint16_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0) |
       (cs->sync.vtx_exec ? HK_SYNC_GFX_FRAG : 0) |
-      (cs->sync.vtx_mem ? HK_SYNC_GFX_VTX_MEM : 0);
+      hk_sync_stream_vtx_gates(&cs->sync);
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
