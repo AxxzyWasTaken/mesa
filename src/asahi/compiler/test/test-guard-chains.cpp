@@ -1429,4 +1429,217 @@ TEST(GuardUniformBlend, G18GCompilesGuardedFragment)
    ralloc_free(b.shader);
 }
 
+enum diamond_load_case {
+   DIAMOND_MATCH_POSITIVE,
+   DIAMOND_MATCH_LOAD_AGX_POSITIVE,
+   DIAMOND_DIFF_HIGH_FALLBACK,
+   DIAMOND_DIFF_RANGE_LIMIT,
+   DIAMOND_ALIASING_STORE_THEN,
+   DIAMOND_DISCARD_THEN,
+   DIAMOND_BARRIER_THEN,
+   DIAMOND_BAD_ACCESS_COHERENT,
+   DIAMOND_BAD_ACCESS_VOLATILE,
+   DIAMOND_MISSING_CAN_SPECULATE,
+   DIAMOND_MISSING_NON_WRITEABLE,
+   DIAMOND_MISSING_CAN_REORDER,
+   DIAMOND_NON_EMPTY_ELSE,
+   DIAMOND_VEC_UNCLONEABLE_OTHER_LANE,
+};
+
+static nir_def *
+make_guarded_diamond_load(nir_builder *b, bool use_load_agx, nir_def *idx,
+                          nir_def *limit, nir_def *base_lo, nir_def *base_hi,
+                          uint32_t hi_fallback, int base_off,
+                          gl_access_qualifier access)
+{
+   nir_def *scaled = nir_imul_imm(b, idx, 6);
+   nir_def *elem = nir_iadd_imm(b, scaled, 256);
+   nir_def *in_bounds = nir_ult(b, elem, limit);
+   nir_def *hi = nir_bcsel(b, in_bounds, base_hi, nir_imm_int(b, hi_fallback));
+   nir_def *lo = nir_bcsel(b, in_bounds, base_lo, nir_imm_int(b, 0));
+   nir_def *ptr = nir_pack_64_2x32_split(b, lo, hi);
+   nir_def *byte_off = nir_imul_imm(b, idx, 96);
+   if (use_load_agx) {
+      return nir_load_agx(b, 3, 32, ptr, byte_off, .access = access,
+                          .base = base_off, .format = PIPE_FORMAT_R32_UINT,
+                          .sign_extend = false);
+   }
+   return nir_load_constant_agx(b, 3, 32, ptr, byte_off, .access = access,
+                                .base = base_off,
+                                .format = PIPE_FORMAT_R32_UINT,
+                                .sign_extend = false);
+}
+
+TEST(GuardChains, ShareDiamondGuardedLoadsPositiveAndNegativeCases)
+{
+   const enum diamond_load_case cases[] = {
+      DIAMOND_MATCH_POSITIVE,          DIAMOND_MATCH_LOAD_AGX_POSITIVE,
+      DIAMOND_DIFF_HIGH_FALLBACK,      DIAMOND_DIFF_RANGE_LIMIT,
+      DIAMOND_ALIASING_STORE_THEN,     DIAMOND_DISCARD_THEN,
+      DIAMOND_BARRIER_THEN,            DIAMOND_BAD_ACCESS_COHERENT,
+      DIAMOND_BAD_ACCESS_VOLATILE,     DIAMOND_MISSING_CAN_SPECULATE,
+      DIAMOND_MISSING_NON_WRITEABLE,   DIAMOND_MISSING_CAN_REORDER,
+      DIAMOND_NON_EMPTY_ELSE,          DIAMOND_VEC_UNCLONEABLE_OTHER_LANE,
+   };
+
+   const gl_access_qualifier full_access =
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                            ACCESS_CAN_SPECULATE);
+
+   for (enum diamond_load_case tc : cases) {
+      SCOPED_TRACE(tc);
+      const bool use_load_agx = tc == DIAMOND_MATCH_LOAD_AGX_POSITIVE;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "diamond-guarded-loads");
+      nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *limit_a = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *limit_b = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *base_lo = nir_load_preamble(&b, 1, 32, .base = 6);
+      nir_def *base_hi = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 10);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 14), 0);
+      nir_def *w1 = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_def *w2 = nir_channel(&b, nir_load_frag_coord(&b), 1);
+      nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+      gl_access_qualifier ld_access = full_access;
+      if (tc == DIAMOND_BAD_ACCESS_COHERENT) {
+         ld_access = (gl_access_qualifier)(full_access | ACCESS_COHERENT);
+      } else if (tc == DIAMOND_BAD_ACCESS_VOLATILE) {
+         ld_access = (gl_access_qualifier)(full_access | ACCESS_VOLATILE);
+      } else if (tc == DIAMOND_MISSING_CAN_SPECULATE) {
+         ld_access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      } else if (tc == DIAMOND_MISSING_NON_WRITEABLE) {
+         ld_access = (gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+      } else if (tc == DIAMOND_MISSING_CAN_REORDER) {
+         ld_access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE);
+      }
+
+      nir_if *nif = nir_push_if(&b, cond);
+      if (tc == DIAMOND_ALIASING_STORE_THEN) {
+         nir_store_agx(&b, idx, out_ptr, nir_imm_int(&b, 0),
+                       .base = 0, .format = PIPE_FORMAT_R32_UINT);
+      } else if (tc == DIAMOND_DISCARD_THEN) {
+         nir_demote(&b);
+      } else if (tc == DIAMOND_BARRIER_THEN) {
+         nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+                     .memory_scope = SCOPE_DEVICE,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_ssbo);
+      }
+      nir_def *t_idx = idx;
+      if (tc == DIAMOND_VEC_UNCLONEABLE_OTHER_LANE) {
+         nir_def *other = nir_load_agx(&b, 1, 32, out_ptr, nir_imm_int(&b, 8),
+                                       .access = full_access, .base = 0,
+                                       .format = PIPE_FORMAT_R32_UINT,
+                                       .sign_extend = false);
+         nir_def *pair = nir_vec2(&b, other, idx);
+         t_idx = nir_channel(&b, pair, 1);
+      }
+      nir_def *t_ld = make_guarded_diamond_load(&b, use_load_agx, t_idx,
+                                                limit_a, base_lo, base_hi,
+                                                1, 16, ld_access);
+      nir_def *t_val = nir_fmul(&b, nir_channel(&b, t_ld, 0), w1);
+
+      nir_push_else(&b, nif);
+      nir_def *e_val = zero_f;
+      if (tc == DIAMOND_NON_EMPTY_ELSE)
+         e_val = nir_fadd(&b, w1, w2);
+      nir_pop_if(&b, nif);
+
+      nir_def *merged = nir_if_phi(&b, t_val, e_val);
+      nir_def *m_ld = make_guarded_diamond_load(
+         &b, use_load_agx, idx,
+         tc == DIAMOND_DIFF_RANGE_LIMIT ? limit_b : limit_a, base_lo, base_hi,
+         tc == DIAMOND_DIFF_HIGH_FALLBACK ? 2 : 1, 16, ld_access);
+      nir_def *sum = nir_ffma(&b, nir_channel(&b, m_ld, 0), w2, merged);
+      nir_store_agx(&b, sum, out_ptr, nir_imm_int(&b, 4),
+                    .base = 0, .format = PIPE_FORMAT_R32_UINT);
+
+      const bool expect =
+         tc == DIAMOND_MATCH_POSITIVE || tc == DIAMOND_MATCH_LOAD_AGX_POSITIVE;
+      EXPECT_EQ(agx_nir_has_shareable_diamond_loads(b.shader), expect);
+      EXPECT_EQ(agx_nir_opt_share_diamond_guarded_loads(b.shader), expect);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after diamond guarded loads");
+
+      const nir_intrinsic_op target_op =
+         use_load_agx ? nir_intrinsic_load_agx : nir_intrinsic_load_constant_agx;
+      unsigned loads_total = 0;
+      unsigned loads_in_pre = 0;
+      nir_block *pre_blk = nir_start_block(b.impl);
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == target_op) {
+               loads_total++;
+               if (block == pre_blk)
+                  loads_in_pre++;
+            }
+         }
+      }
+      EXPECT_EQ(loads_total, expect ? 1u : 2u);
+      EXPECT_EQ(loads_in_pre, expect ? 1u : 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardChains, ShareDiamondGuardedLoadsAgx3BFragmentCompile)
+{
+   /* Verify the speculative diamond-load sharing trial runs on AGX3B main
+    * fragment shaders and cuts instructions without regressing spills or
+    * occupancy. */
+   const gl_access_qualifier full_access =
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                            ACCESS_CAN_SPECULATE);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b-diamond-guarded-loads");
+   b.shader->info.internal = false;
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *base_lo = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *base_hi = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *frag = nir_load_frag_coord(&b);
+   nir_def *w1 = nir_channel(&b, frag, 0);
+   nir_def *w2 = nir_channel(&b, frag, 1);
+   nir_def *cond = nir_flt(&b, w1, w2);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *t_ld = make_guarded_diamond_load(&b, false, idx, limit, base_lo,
+                                             base_hi, 1, 0, full_access);
+   nir_def *t_sum = nir_fadd(&b, nir_channel(&b, t_ld, 0),
+                             nir_fadd(&b, nir_channel(&b, t_ld, 1),
+                                      nir_channel(&b, t_ld, 2)));
+   nir_def *t_val = nir_fmul(&b, t_sum, w1);
+   nir_push_else(&b, nif);
+   nir_pop_if(&b, nif);
+
+   nir_def *merged = nir_if_phi(&b, t_val, zero_f);
+   nir_def *m_ld = make_guarded_diamond_load(&b, false, idx, limit, base_lo,
+                                             base_hi, 1, 0, full_access);
+   nir_def *m_sum = nir_fadd(&b, nir_channel(&b, m_ld, 0),
+                             nir_fadd(&b, nir_channel(&b, m_ld, 1),
+                                      nir_channel(&b, m_ld, 2)));
+   nir_def *sum = nir_ffma(&b, m_sum, w2, merged);
+   nir_store_agx(&b, sum, out_ptr, nir_imm_int(&b, 0),
+                 .base = 0, .format = PIPE_FORMAT_R32_UINT);
+
+   ASSERT_TRUE(agx_nir_has_shareable_diamond_loads(b.shader));
+   agx_preprocess_nir_g17p(b.shader);
+
+   struct agx_shader_key key = g17p_key();
+   key.no_preamble = true;
+   struct agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   EXPECT_EQ(part.info.stats.fills, 0u);
+   EXPECT_EQ(part.info.device_loads, 1u);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
 } // namespace

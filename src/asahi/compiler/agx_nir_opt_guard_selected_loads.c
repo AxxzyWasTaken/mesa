@@ -268,6 +268,394 @@ agx_nir_opt_guard_selected_loads(nir_shader *shader)
    return progress;
 }
 
+static bool instr_may_alias_or_sync(const nir_instr *instr);
+
+static bool
+is_diamond_shareable_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_constant_agx &&
+       intr->intrinsic != nir_intrinsic_load_agx)
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (!(access & ACCESS_NON_WRITEABLE) || !(access & ACCESS_CAN_REORDER) ||
+       !(access & ACCESS_CAN_SPECULATE))
+      return false;
+   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
+      return false;
+
+   return intr->def.bit_size <= 32 && intr->def.num_components <= 4;
+}
+
+static bool
+diamond_alu_commutative(nir_op op)
+{
+   switch (op) {
+   case nir_op_iadd:
+   case nir_op_imul:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_imin:
+   case nir_op_imax:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+diamond_scalars_equal(nir_scalar a, nir_scalar b, nir_block *pre,
+                      nir_block *then_blk, nir_block *merge_blk,
+                      unsigned depth, unsigned *budget)
+{
+   if (*budget == 0)
+      return false;
+   (*budget)--;
+
+   a = nir_scalar_chase_movs(a);
+   b = nir_scalar_chase_movs(b);
+
+   if (a.def->bit_size != b.def->bit_size)
+      return false;
+
+   if (nir_scalar_is_const(a) && nir_scalar_is_const(b))
+      return nir_scalar_as_uint(a) == nir_scalar_as_uint(b);
+
+   if (a.def == b.def && a.comp == b.comp)
+      return nir_block_dominates(nir_def_block(a.def), pre);
+
+   if (depth == 0)
+      return false;
+
+   nir_instr *ia = nir_def_instr(a.def);
+   nir_instr *ib = nir_def_instr(b.def);
+
+   if (ia->type == nir_instr_type_intrinsic &&
+       ib->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *ina = nir_instr_as_intrinsic(ia);
+      nir_intrinsic_instr *inb = nir_instr_as_intrinsic(ib);
+      return ina->intrinsic == nir_intrinsic_load_preamble &&
+             inb->intrinsic == nir_intrinsic_load_preamble &&
+             nir_intrinsic_base(ina) == nir_intrinsic_base(inb) &&
+             a.comp == b.comp && nir_block_dominates(ia->block, pre) &&
+             nir_block_dominates(ib->block, pre);
+   }
+
+   if (ia->type != nir_instr_type_alu || ib->type != nir_instr_type_alu)
+      return false;
+
+   /* Non-dominating nodes on the `then` side must live in `then_blk` so we can
+    * clone them into `pre`; on the `merge` side they must live in `merge_blk`
+    * or dominate `pre`. */
+   if (!nir_block_dominates(ia->block, pre) && ia->block != then_blk)
+      return false;
+   if (!nir_block_dominates(ib->block, pre) && ib->block != merge_blk)
+      return false;
+
+   nir_alu_instr *aa = nir_instr_as_alu(ia);
+   nir_alu_instr *ab = nir_instr_as_alu(ib);
+   if (aa->op != ab->op || aa->fp_math_ctrl != ab->fp_math_ctrl)
+      return false;
+
+   const nir_op_info *info = &nir_op_infos[aa->op];
+   if (info->num_inputs == 2 && info->input_sizes[0] == 0 &&
+       info->input_sizes[1] == 0 && diamond_alu_commutative(aa->op)) {
+      nir_scalar a0 = nir_get_scalar(aa->src[0].src.ssa, aa->src[0].swizzle[a.comp]);
+      nir_scalar a1 = nir_get_scalar(aa->src[1].src.ssa, aa->src[1].swizzle[a.comp]);
+      nir_scalar b0 = nir_get_scalar(ab->src[0].src.ssa, ab->src[0].swizzle[b.comp]);
+      nir_scalar b1 = nir_get_scalar(ab->src[1].src.ssa, ab->src[1].swizzle[b.comp]);
+      return (diamond_scalars_equal(a0, b0, pre, then_blk, merge_blk,
+                                    depth - 1, budget) &&
+              diamond_scalars_equal(a1, b1, pre, then_blk, merge_blk,
+                                    depth - 1, budget)) ||
+             (diamond_scalars_equal(a0, b1, pre, then_blk, merge_blk,
+                                    depth - 1, budget) &&
+              diamond_scalars_equal(a1, b0, pre, then_blk, merge_blk,
+                                    depth - 1, budget));
+   }
+
+   for (unsigned i = 0; i < info->num_inputs; ++i) {
+      if (info->input_sizes[i] != 0) {
+         for (unsigned c = 0; c < info->input_sizes[i]; ++c) {
+            nir_scalar sa = nir_get_scalar(aa->src[i].src.ssa, aa->src[i].swizzle[c]);
+            nir_scalar sb = nir_get_scalar(ab->src[i].src.ssa, ab->src[i].swizzle[c]);
+            if (!diamond_scalars_equal(sa, sb, pre, then_blk, merge_blk,
+                                       depth - 1, budget))
+               return false;
+         }
+      } else {
+         nir_scalar sa =
+            nir_get_scalar(aa->src[i].src.ssa, aa->src[i].swizzle[a.comp]);
+         nir_scalar sb =
+            nir_get_scalar(ab->src[i].src.ssa, ab->src[i].swizzle[b.comp]);
+         if (!diamond_scalars_equal(sa, sb, pre, then_blk, merge_blk,
+                                    depth - 1, budget))
+            return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+diamond_dag_cloneable(nir_def *def, nir_block *pre, nir_block *then_blk,
+                      unsigned depth)
+{
+   if (nir_block_dominates(nir_def_block(def), pre))
+      return true;
+
+   if (depth == 0)
+      return false;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->block != then_blk)
+      return false;
+
+   if (instr->type == nir_instr_type_load_const)
+      return true;
+
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (!diamond_dag_cloneable(alu->src[i].src.ssa, pre, then_blk, depth - 1))
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+diamond_loads_match(const nir_intrinsic_instr *then_ld,
+                    const nir_intrinsic_instr *merge_ld, nir_block *pre,
+                    nir_block *then_blk, nir_block *merge_blk)
+{
+   if (then_ld->intrinsic != merge_ld->intrinsic ||
+       then_ld->def.num_components != merge_ld->def.num_components ||
+       then_ld->def.bit_size != merge_ld->def.bit_size ||
+       nir_intrinsic_base(then_ld) != nir_intrinsic_base(merge_ld) ||
+       nir_intrinsic_format(then_ld) != nir_intrinsic_format(merge_ld) ||
+       nir_intrinsic_sign_extend(then_ld) != nir_intrinsic_sign_extend(merge_ld) ||
+       nir_intrinsic_access(then_ld) != nir_intrinsic_access(merge_ld))
+      return false;
+
+   if (nir_intrinsic_has_align_mul(then_ld) &&
+       (nir_intrinsic_align_mul(then_ld) != nir_intrinsic_align_mul(merge_ld) ||
+        nir_intrinsic_align_offset(then_ld) !=
+           nir_intrinsic_align_offset(merge_ld)))
+      return false;
+
+   if (then_ld->src[0].ssa->num_components != 1 ||
+       merge_ld->src[0].ssa->num_components != 1 ||
+       then_ld->src[1].ssa->num_components != 1 ||
+       merge_ld->src[1].ssa->num_components != 1)
+      return false;
+
+   if (!diamond_dag_cloneable(then_ld->src[0].ssa, pre, then_blk, 16) ||
+       !diamond_dag_cloneable(then_ld->src[1].ssa, pre, then_blk, 16))
+      return false;
+
+   unsigned budget = 4096;
+   return diamond_scalars_equal(nir_get_scalar(then_ld->src[0].ssa, 0),
+                                nir_get_scalar(merge_ld->src[0].ssa, 0), pre,
+                                then_blk, merge_blk, 16, &budget) &&
+          diamond_scalars_equal(nir_get_scalar(then_ld->src[1].ssa, 0),
+                                nir_get_scalar(merge_ld->src[1].ssa, 0), pre,
+                                then_blk, merge_blk, 16, &budget);
+}
+
+static nir_def *
+clone_diamond_dag(nir_builder *b, nir_def *def, nir_block *pre,
+                  struct hash_table *remap)
+{
+   if (nir_block_dominates(nir_def_block(def), pre))
+      return def;
+
+   struct hash_entry *he = _mesa_hash_table_search(remap, def);
+   if (he)
+      return he->data;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+         clone_diamond_dag(b, alu->src[i].src.ssa, pre, remap);
+   }
+
+   nir_instr *clone = nir_instr_clone_deep(b->shader, instr, remap);
+   if (clone->type == nir_instr_type_alu) {
+      nir_alu_instr *cloned_alu = nir_instr_as_alu(clone);
+      cloned_alu->no_signed_wrap = false;
+      cloned_alu->no_unsigned_wrap = false;
+   }
+   nir_builder_instr_insert(b, clone);
+   nir_def *res = nir_instr_def(clone);
+   _mesa_hash_table_insert(remap, def, res);
+   return res;
+}
+
+static bool
+try_share_diamond_in_merge(nir_builder *b, nir_block *merge)
+{
+   nir_cf_node *prev = nir_cf_node_prev(&merge->cf_node);
+   if (!prev || prev->type != nir_cf_node_if)
+      return false;
+
+   nir_if *nif = nir_cf_node_as_if(prev);
+   nir_cf_node *pre_node = nir_cf_node_prev(&nif->cf_node);
+   if (!pre_node || pre_node->type != nir_cf_node_block)
+      return false;
+   nir_block *pre = nir_cf_node_as_block(pre_node);
+
+   /* Require an empty else arm, single-block straight-line then arm, and an
+    * unconditional merge block postdominating the branch. */
+   if (!exec_list_is_singular(&nif->else_list) ||
+       !exec_list_is_singular(&nif->then_list))
+      return false;
+
+   nir_block *then_blk = nir_if_first_then_block(nif);
+   nir_block *else_blk = nir_if_first_else_block(nif);
+   if (!exec_list_is_empty(&else_blk->instr_list) ||
+       nir_block_ends_in_jump(then_blk))
+      return false;
+
+   if (util_dynarray_num_elements(&merge->predecessors, nir_block *) != 2)
+      return false;
+   bool has_then = false, has_else = false;
+   util_dynarray_foreach(&merge->predecessors, nir_block *, pred) {
+      has_then |= (*pred == then_blk);
+      has_else |= (*pred == else_blk);
+   }
+   if (!has_then || !has_else)
+      return false;
+
+   /* Reject any discard, demote, barrier, aliasing store, or jump in then. */
+   nir_intrinsic_instr *then_loads[32];
+   unsigned n_then = 0;
+   nir_foreach_instr(instr, then_blk) {
+      if (instr->type == nir_instr_type_jump || instr_may_alias_or_sync(instr))
+         return false;
+      if (is_diamond_shareable_load(instr) && n_then < ARRAY_SIZE(then_loads))
+         then_loads[n_then++] = nir_instr_as_intrinsic(instr);
+   }
+   if (!n_then)
+      return false;
+
+   /* Collect shareable loads in merge before any aliasing store, discard,
+    * demote, or barrier. */
+   nir_intrinsic_instr *merge_loads[32];
+   unsigned n_merge = 0;
+   nir_foreach_instr(instr, merge) {
+      if (instr->type == nir_instr_type_phi)
+         continue;
+      if (instr->type == nir_instr_type_jump || instr_may_alias_or_sync(instr))
+         break;
+      if (is_diamond_shareable_load(instr) && n_merge < ARRAY_SIZE(merge_loads))
+         merge_loads[n_merge++] = nir_instr_as_intrinsic(instr);
+   }
+   if (!n_merge)
+      return false;
+
+   bool progress = false;
+   struct hash_table *remap = NULL;
+   if (b) {
+      remap = _mesa_pointer_hash_table_create(NULL);
+      b->cursor = nir_after_block_before_jump(pre);
+   }
+
+   for (unsigned i = 0; i < n_then; ++i) {
+      nir_intrinsic_instr *tld = then_loads[i];
+      if (!tld)
+         continue;
+
+      /* Find all matching loads in merge (and any duplicate in then). */
+      bool matched_any = false;
+      for (unsigned j = 0; j < n_merge; ++j) {
+         if (merge_loads[j] &&
+             diamond_loads_match(tld, merge_loads[j], pre, then_blk, merge)) {
+            matched_any = true;
+            break;
+         }
+      }
+      if (!matched_any)
+         continue;
+
+      if (!b)
+         return true;
+
+      /* Clone the address/index DAG into `pre`, then clone the load itself. */
+      clone_diamond_dag(b, tld->src[0].ssa, pre, remap);
+      clone_diamond_dag(b, tld->src[1].ssa, pre, remap);
+      nir_instr *cloned_ld = nir_instr_clone_deep(b->shader, &tld->instr, remap);
+      nir_builder_instr_insert(b, cloned_ld);
+      nir_def *hoisted_def = nir_instr_def(cloned_ld);
+
+      for (unsigned j = 0; j < n_merge; ++j) {
+         if (merge_loads[j] &&
+             diamond_loads_match(tld, merge_loads[j], pre, then_blk, merge)) {
+            nir_def_replace(&merge_loads[j]->def, hoisted_def);
+            merge_loads[j] = NULL;
+         }
+      }
+      for (unsigned k = i + 1; k < n_then; ++k) {
+         if (then_loads[k] &&
+             diamond_loads_match(tld, then_loads[k], pre, then_blk, then_blk)) {
+            nir_def_replace(&then_loads[k]->def, hoisted_def);
+            then_loads[k] = NULL;
+         }
+      }
+      nir_def_replace(&tld->def, hoisted_def);
+      then_loads[i] = NULL;
+      progress = true;
+   }
+
+   if (remap)
+      _mesa_hash_table_destroy(remap, NULL);
+   return progress;
+}
+
+bool
+agx_nir_has_shareable_diamond_loads(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_foreach_block(block, impl) {
+      if (nir_block_is_unreachable(block))
+         continue;
+      if (try_share_diamond_in_merge(NULL, block))
+         return true;
+   }
+
+   return false;
+}
+
+bool
+agx_nir_opt_share_diamond_guarded_loads(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   bool impl_progress = false;
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_builder b = nir_builder_create(impl);
+
+   nir_foreach_block(block, impl) {
+      if (nir_block_is_unreachable(block))
+         continue;
+      impl_progress |= try_share_diamond_in_merge(&b, block);
+   }
+
+   return nir_progress(impl_progress, impl, nir_metadata_control_flow);
+}
+
 /*
  * Canonical representation of a 32-bit integer address/index expression for
  * store-to-load forwarding across an if/else merge.

@@ -25491,6 +25491,29 @@ agx_m5_sampled_sched_better(const struct agx_shader_info *base,
    return true;
 }
 
+static bool
+agx_m5_diamond_share_better(const struct agx_shader_info *base,
+                            const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+
+   return cand_threads >= base_threads &&
+          agx_spill_ops(&cand->stats) <= agx_spill_ops(&base->stats) &&
+          agx_effective_scratch_B(cand) <= agx_effective_scratch_B(base) &&
+          cand->stats.texture_operations == base->stats.texture_operations &&
+          cand->stats.cf_drains <= base->stats.cf_drains &&
+          cand->stats.loop_cf_drains <= base->stats.loop_cf_drains &&
+          cand->stats.carriers <= base->stats.carriers &&
+          cand->stats.instrs < base->stats.instrs &&
+          cand->stats.native <= base->stats.native;
+}
+
 bool
 agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                              const struct agx_shader_info *cand)
@@ -27991,6 +28014,56 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
          binary.size = saved_size;
          compiled = agx_compile_function(nir, impl, key, &binary,
                                          &out->info, &offset, false, NULL);
+      }
+
+      /* On main AGX3B fragments, try hoisting identical guarded loads
+       * shared across an empty-else diamond before the branch, keeping the
+       * transform only when it cuts instructions without regressing occupancy,
+       * spills, scoreboard carriers, or control-flow drains. */
+      if (compiled && func->is_entrypoint &&
+          key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          nir->info.stage == MESA_SHADER_FRAGMENT &&
+          !key->is_helper && !nir->info.internal &&
+          out->info.stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+          !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)) &&
+          agx_nir_has_shareable_diamond_loads(nir)) {
+         nir_shader *diamond_nir = nir_shader_clone(NULL, nir);
+         if (diamond_nir &&
+             agx_nir_opt_share_diamond_guarded_loads(diamond_nir)) {
+            nir_opt_dce(diamond_nir);
+            nir_divergence_analysis(diamond_nir);
+            struct util_dynarray trial_binary = UTIL_DYNARRAY_INIT;
+            bool prefix_ok = true;
+            if (saved_size) {
+               void *dst = util_dynarray_grow_bytes(&trial_binary, 1, saved_size);
+               if (dst)
+                  memcpy(dst, binary.data, saved_size);
+               else
+                  prefix_ok = false;
+            }
+            struct agx_shader_info trial_info = saved_info;
+            struct agx_shader_key trial_key = saved_key;
+            unsigned trial_offset = 0;
+            bool trial_shifted = false;
+            const bool trial_ok =
+               prefix_ok &&
+               agx_compile_function(diamond_nir,
+                                    nir_shader_get_entrypoint(diamond_nir),
+                                    &trial_key, &trial_binary, &trial_info,
+                                    &trial_offset, opt_select_shifted_half,
+                                    &trial_shifted);
+            if (trial_ok &&
+                agx_m5_diamond_share_better(&out->info, &trial_info)) {
+               util_dynarray_fini(&binary);
+               binary = trial_binary;
+               out->info = trial_info;
+               *key = trial_key;
+               offset = trial_offset;
+            } else {
+               util_dynarray_fini(&trial_binary);
+            }
+         }
+         ralloc_free(diamond_nir);
       }
 
 
