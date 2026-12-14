@@ -1007,6 +1007,7 @@ if with_tests
          'test/test-ftz-subgroup-minmax.cpp',
          'test/test-lower-atomics.cpp',
          'test/test-bfdot.cpp',
+         'test/test-mixed-fdot.cpp',
          'test/test-m5-half-widen-once.cpp',
          'test/test-shrink-memory-loads.cpp',
          'test/test-m5-byte-to-float.cpp',

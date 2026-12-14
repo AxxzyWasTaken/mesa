@@ -22340,6 +22340,44 @@ agx_assert_post_lower_invariants(const nir_shader *nir, bool g17p, bool m5,
 }
 #endif
 
+static bool
+lower_f16dot2_fadd_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->op != nir_op_f16dot2_fadd)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   unsigned old_fp_math_ctrl = b->fp_math_ctrl;
+
+   nir_def *a0 = nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+   nir_def *a1 = nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[1]);
+   nir_def *b0 = nir_channel(b, alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+   nir_def *b1 = nir_channel(b, alu->src[1].src.ssa, alu->src[1].swizzle[1]);
+   nir_def *c = nir_channel(b, alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+   if (alu->def.bit_size == 32) {
+      a0 = nir_f2f32(b, a0);
+      a1 = nir_f2f32(b, a1);
+      b0 = nir_f2f32(b, b0);
+      b1 = nir_f2f32(b, b1);
+   }
+
+   nir_def *acc = nir_ffma(b, a0, b0, c);
+   nir_def *res = nir_ffma(b, a1, b1, acc);
+   b->fp_math_ctrl = old_fp_math_ctrl;
+
+   nir_def_replace(&alu->def, res);
+   return true;
+}
+
+bool
+agx_nir_lower_f16dot2_fadd(nir_shader *shader)
+{
+   return nir_shader_alu_pass(shader, lower_f16dot2_fadd_instr,
+                              nir_metadata_control_flow, NULL);
+}
+
 static void
 agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_depth,
                             bool g18g, bool m5, bool signed_zero_select,
@@ -22411,6 +22449,7 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
    /* Clean up deref gunk after lowering I/O */
    NIR_PASS(_, nir, nir_opt_dce);
 
+   NIR_PASS(_, nir, agx_nir_lower_f16dot2_fadd);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    if (!post_lower) {
       if (g17p || native_fragment_depth) {
@@ -25334,6 +25373,7 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
    }
    NIR_PASS(_, nir, nir_lower_pack);
    NIR_PASS(_, nir, nir_lower_bit_size, lower_bit_size_callback, NULL);
+   NIR_PASS(_, nir, agx_nir_lower_f16dot2_fadd);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, agx_nir_lower_bf_alu);
@@ -26546,6 +26586,7 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
       }
 
       /* Late blend lowering creates vectors */
+      NIR_PASS(_, nir, agx_nir_lower_f16dot2_fadd);
       NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
 

@@ -422,6 +422,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .NV_raw_access_chains = true,
       .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
+      .VALVE_shader_mixed_float_dot_product = true,
    };
 }
 
@@ -1107,6 +1108,9 @@ hk_get_device_features(
 
       /* VK_NV_raw_access_chains */
       .shaderRawAccessChains = true,
+
+      /* VK_VALVE_shader_mixed_float_dot_product */
+      .shaderMixedFloatDotProductFloat16AccFloat32 = true,
 
 #ifdef HK_USE_WSI_PLATFORM
       /* VK_EXT_present_timing */
