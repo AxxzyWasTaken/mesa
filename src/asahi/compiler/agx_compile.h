@@ -703,6 +703,12 @@ struct agx_shader_key {
    uint16_t g17p_dma_root;
    /* Guaranteed resident prefix at g17p_dma_root for speculative VS loads. */
    uint16_t preamble_root_size_B;
+   /* Optional cap on general preamble uniform halves (0 uses the stage
+    * default). Gallium AGX3 fragment constant programs reserve the final 12
+    * uniform halves for a spilling epilog heap pointer and blend constants,
+    * so capping the preamble keeps overflowing shaders qualified instead of
+    * discarding the preamble and falling back to an unpromoted main body. */
+   uint16_t max_preamble_uniforms;
    uint8_t g17p_dma_set_mask;
    uint8_t g17p_dma_static_set_mask;
    uint8_t g17p_dma_buffer_count;
