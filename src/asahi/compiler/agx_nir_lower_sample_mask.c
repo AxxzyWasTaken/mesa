@@ -116,7 +116,8 @@ final_coverage_update(nir_builder *b, nir_def *killed, bool uniform_tests)
    }
 
    nir_push_if(b, nir_ine_imm(b, testing, 0));
-   nir_sample_mask_agx(b, all_samples, live);
+   nir_intrinsic_instr *sm = nir_sample_mask_agx(b, all_samples, live);
+   nir_intrinsic_set_flags(sm, AGX_SAMPLE_MASK_FORCE_TESTS);
    nir_push_else(b, NULL);
    nir_sample_mask_agx(b, killed, nir_imm_intN_t(b, 0, 16));
    nir_pop_if(b, NULL);
@@ -1252,7 +1253,7 @@ bool
 agx_nir_lower_sample_mask_one_update(nir_shader *shader)
 {
    assert(!shader->info.fs.early_fragment_tests);
-   return lower_sample_mask_deferred(shader, false, false, NULL, true, true);
+   return lower_sample_mask_deferred(shader, true, false, NULL, true, true);
 }
 
 /* M5: the same, with M5's uniformly selected final update. */
@@ -1275,7 +1276,7 @@ agx_nir_lower_sample_mask_deferred(nir_shader *shader)
 bool
 agx_nir_lower_sample_mask_deferred_g17p(nir_shader *shader, bool *a2c_in_main)
 {
-   return lower_sample_mask_deferred(shader, false, true, a2c_in_main, false,
+   return lower_sample_mask_deferred(shader, true, true, a2c_in_main, false,
                                      false);
 }
 

@@ -4299,7 +4299,12 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
        * though LIVE itself is nonzero.  Treating that as a testing MOVMSK ran
        * depth before the main shader and made a later explicit-early update
        * test the surviving sample twice. */
-      bool no_tests = nir_src_is_const(instr->src[1]) &&
+      const unsigned sm_flags =
+         nir_intrinsic_flags(instr) & ~AGX_SAMPLE_MASK_FORCE_TESTS;
+      const bool force_tests =
+         b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+         (nir_intrinsic_flags(instr) & AGX_SAMPLE_MASK_FORCE_TESTS);
+      bool no_tests = !force_tests && nir_src_is_const(instr->src[1]) &&
          (nir_src_as_uint(instr->src[1]) == 0 ||
           (nir_src_is_const(instr->src[0]) &&
            !(nir_src_as_uint(instr->src[0]) &
@@ -4335,7 +4340,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           !b->shader->key->fs.inside_sample_loop &&
           !no_tests &&
           (agx_g18_all_sample_targets(instr->src[0], g18_samples) ||
-           nir_intrinsic_flags(instr) == AGX_SAMPLE_MASK_FULL_OR_KILL)) {
+           sm_flags == AGX_SAMPLE_MASK_FULL_OR_KILL)) {
          const bool force_early = b->shader->force_early_tests_pending;
          b->shader->force_early_tests_pending = false;
          if (force_early)
@@ -4356,7 +4361,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
          }
          agx_index word = agx_temp(b->shader, AGX_SIZE_32);
          agx_emit_collect_to(b, word, 2, (agx_index[]){coverage, keep});
-         if (nir_intrinsic_flags(instr) == AGX_SAMPLE_MASK_FULL_OR_KILL ||
+         if (sm_flags == AGX_SAMPLE_MASK_FULL_OR_KILL ||
              !nir_src_is_const(instr->src[1])) {
             const unsigned all = BITFIELD_MASK(g18_samples);
             agx_index target = nir_src_is_const(instr->src[0])
@@ -4380,6 +4385,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                            AGX_ICOND_UEQ);
             word = selected;
          }
+         if (force_early)
+            b->shader->already_pixel_waited &= ~0x1;
          return agx_sample_mask_agx3(b, agx_mov_imm(b, 16, 1), word,
                                      2 | (force_early ? 1 : 0));
       }
@@ -4402,7 +4409,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           (g18_samples == 2 || g18_samples == 4) &&
           !b->shader->key->fs.inside_sample_loop &&
           !b->shader->force_early_tests_pending && !no_tests &&
-          nir_intrinsic_flags(instr) == AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL &&
+          sm_flags == AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL &&
           agx_g18_single_sample_target(instr, g18_samples)) {
          if (!(b->shader->out->g18_sample_mask_forms &
                AGX_G18_SAMPLE_MASK_SAMPLE))
@@ -4551,6 +4558,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                                  agx_zero(), AGX_ICOND_UGT);
                }
             }
+            if (force_early)
+               b->shader->already_pixel_waited &= ~0x1;
             return agx_sample_mask_agx3(b, affected, selected,
                (!no_tests ? 2 : 0) | (force_early ? 1 : 0));
          }
@@ -4595,6 +4604,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                                  agx_zero(), AGX_ICOND_UGT);
                }
             }
+            if (force_early)
+               b->shader->already_pixel_waited &= ~0x1;
             return agx_sample_mask_agx3(b, affected, selected,
                (!no_tests ? 2 : 0) | (force_early ? 1 : 0));
          }
@@ -4628,6 +4639,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                 * perform the epilog's depth/stencil tests prematurely. */
                agx_index affected = agx_and(b, t16, target);
                keep = agx_and(b, affected, keep);
+               if (force_early)
+                  b->shader->already_pixel_waited &= ~0x1;
                return agx_sample_mask_agx3(
                   b, target,
                   agx_g18_sample_mask_word(b, affected, keep, no_tests),
@@ -4677,6 +4690,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
             agx_imad_to(b, selected, agx_abs(target), agx_abs(word), agx_zero(),
                         0);
          }
+         if (force_early)
+            b->shader->already_pixel_waited &= ~0x1;
          return agx_sample_mask_agx3(
             b, target, selected,
             (!no_tests ? 2 : 0) | (force_early ? 1 : 0));
@@ -24401,8 +24416,11 @@ static bool
 agx_g17p_discard_word_instr(nir_builder *b, nir_intrinsic_instr *intr,
                             void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_sample_mask_agx ||
-       nir_intrinsic_flags(intr))
+   if (intr->intrinsic != nir_intrinsic_sample_mask_agx)
+      return false;
+   const unsigned preserved =
+      nir_intrinsic_flags(intr) & AGX_SAMPLE_MASK_FORCE_TESTS;
+   if (nir_intrinsic_flags(intr) & ~AGX_SAMPLE_MASK_FORCE_TESTS)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
@@ -24419,7 +24437,7 @@ agx_g17p_discard_word_instr(nir_builder *b, nir_intrinsic_instr *intr,
       nir_src_rewrite(&intr->src[i], bit0);
       flags |= BITFIELD_BIT(i);
    }
-   nir_intrinsic_set_flags(intr, flags);
+   nir_intrinsic_set_flags(intr, flags | preserved);
    return flags != 0;
 }
 
@@ -24520,8 +24538,12 @@ static bool
 agx_m5_discard_word_instr(nir_builder *b, nir_intrinsic_instr *intr,
                           void *data)
 {
-   if (intr->intrinsic != nir_intrinsic_sample_mask_agx ||
-       nir_intrinsic_flags(intr) || !nir_src_is_const(intr->src[0]) ||
+   if (intr->intrinsic != nir_intrinsic_sample_mask_agx)
+      return false;
+   const unsigned preserved =
+      nir_intrinsic_flags(intr) & AGX_SAMPLE_MASK_FORCE_TESTS;
+   if ((nir_intrinsic_flags(intr) & ~AGX_SAMPLE_MASK_FORCE_TESTS) ||
+       !nir_src_is_const(intr->src[0]) ||
        !(nir_src_as_uint(intr->src[0]) & 1) || nir_src_is_const(intr->src[1]))
       return false;
 
@@ -24538,7 +24560,7 @@ agx_m5_discard_word_instr(nir_builder *b, nir_intrinsic_instr *intr,
                   nir_imm_intN_t(b, y << 8, 16))
       : nir_ishl_imm(b, bit0, 8);
    nir_src_rewrite(&intr->src[1], high);
-   nir_intrinsic_set_flags(intr, BITFIELD_BIT(2));
+   nir_intrinsic_set_flags(intr, BITFIELD_BIT(2) | preserved);
    return true;
 }
 

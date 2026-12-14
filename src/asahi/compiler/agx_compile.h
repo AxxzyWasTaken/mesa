@@ -866,6 +866,9 @@ bool agx_nir_lower_sample_mask(nir_shader *s);
 #define AGX_SAMPLE_MASK_FULL_OR_KILL (1u << 2)
 /* Proof about the unmasked source; not permission to emit a full update. */
 #define AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL (1u << 3)
+/* Marks the fragment's own testing coverage update so AGX3B still brackets it
+ * with class-1 wait/release even when LIVE folds to 0 (unconditional discard). */
+#define AGX_SAMPLE_MASK_FORCE_TESTS (1u << 4)
 /* sample_mask_agx3 IMM bit: stage the word at staging 2 with scoreboard slot
  * 2 and no class transaction (native1121 psdiscard's update word). */
 #define AGX_SAMPLE_MASK_AGX3_SECOND_STAGING (1u << 2)
