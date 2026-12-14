@@ -168,6 +168,19 @@ hk_sparse_buffer_unmapped(const struct agx_device *dev)
    return agx_chip_g17p_or_m5(dev->chip) && agx_has_soft_fault(dev);
 }
 
+/* Chips that lazily specialize sparse-buffer shader guards until the first
+ * VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT buffer is created on the device.
+ * M5 defers physical BDA loads, SSBO store/atomic guards, and texel-buffer
+ * residency checks; G17P defers SSBO store/atomic guards (when soft faults
+ * leave unbound pages unmapped) and texel-buffer residency checks; G16G
+ * defers texel-buffer residency checks (leaving unmapped-VA SSBO guards and
+ * physical_sparse_map off, matching the g16 kernel contract). */
+static inline bool
+hk_chip_lazy_sparse_bda(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G16G || agx_chip_g17p_or_m5(chip);
+}
+
 /* Binding-only sparse buffers on soft-fault chips (G17P / M5) leave unbound
  * primary pages unmapped (hardware zero-read / dropped-write) and have no
  * residency bitmap or capture/replay alias, so reads and writes can both use
