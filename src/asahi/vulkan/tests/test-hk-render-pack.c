@@ -3518,6 +3518,121 @@ test_timestamp_only_cb_pack(void)
    util_dynarray_fini(&pkt->sync_pass_records);
 }
 
+static struct hk_cmd_buffer *
+make_empty_bridge_cb(void)
+{
+   struct hk_cmd_buffer *c = new_cmd();
+   c->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   c->render_pack.head_open = true;
+   c->render_pack.head_dep = HK_M5_MERGE_DEP_LOCAL;
+   return c;
+}
+
+static void
+test_empty_bridge_cb_pack(void)
+{
+   /* Plain empty primary CB accepted. */
+   struct hk_cmd_buffer *eb = make_empty_bridge_cb();
+   T("empty bridge cb: plain empty CB accepted",
+     hk_render_pack_is_empty_bridge(eb));
+
+   /* Refusals: non-empty stream, secondary CB, host flush, events, heap,
+    * deferred clear, empty fixup, query reset, END barrier, and req cut. */
+   struct hk_cmd_buffer *r = split(3);
+   T("empty bridge cb: render CB refused", !hk_render_pack_is_empty_bridge(r));
+
+   struct hk_cmd_buffer *sec = make_empty_bridge_cb();
+   sec->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   T("empty bridge cb: secondary CB refused",
+     !hk_render_pack_is_empty_bridge(sec));
+
+   struct hk_cmd_buffer *hf = make_empty_bridge_cb();
+   hf->sync.host_flush_kinds = HK_SYNC_ALL;
+   T("empty bridge cb: deferred host flush accepted",
+     hk_render_pack_is_empty_bridge(hf));
+
+   struct hk_cmd_buffer *bad_epoch = make_empty_bridge_cb();
+   bad_epoch->sync.epoch = 1;
+   T("empty bridge cb: unnoted sync epoch refused",
+     !hk_render_pack_is_empty_bridge(bad_epoch));
+
+   struct hk_cmd_buffer *closed = make_empty_bridge_cb();
+   closed->render_pack.head_open = false;
+   T("empty bridge cb: closed head refused",
+     !hk_render_pack_is_empty_bridge(closed));
+
+   struct hk_cmd_buffer *ev = make_empty_bridge_cb();
+   ev->state.uses_events = true;
+   T("empty bridge cb: events refused", !hk_render_pack_is_empty_bridge(ev));
+
+   struct hk_cmd_buffer *heap = make_empty_bridge_cb();
+   heap->uses_heap = true;
+   T("empty bridge cb: heap refused", !hk_render_pack_is_empty_bridge(heap));
+
+   struct hk_cmd_buffer *dc = make_empty_bridge_cb();
+   dc->state.deferred_clear_count = 1;
+   T("empty bridge cb: deferred clear refused",
+     !hk_render_pack_is_empty_bridge(dc));
+
+   struct hk_cmd_buffer *fix = make_empty_bridge_cb();
+   fix->render_pack.empty_resume = true;
+   T("empty bridge cb: empty resume fixup refused",
+     !hk_render_pack_is_empty_bridge(fix));
+
+   struct hk_cmd_buffer *qreset = make_empty_bridge_cb();
+   qreset->sync.has_gpu_query_reset = true;
+   T("empty bridge cb: gpu query reset refused",
+     !hk_render_pack_is_empty_bridge(qreset));
+
+   struct hk_cmd_buffer *bad_bar = make_empty_bridge_cb();
+   bad_bar->render_pack.head_dep = HK_M5_MERGE_DEP_END;
+   T("empty bridge cb: END barrier refused",
+     !hk_render_pack_is_empty_bridge(bad_bar));
+
+   struct hk_cmd_buffer *with_cut = make_empty_bridge_cb();
+   with_cut->sync.req[util_logbase2(HK_SYNC_GFX)][HK_SYNC_VDM].cut =
+      first_cs(r);
+   T("empty bridge cb: non-NULL req cut refused",
+     !hk_render_pack_is_empty_bridge(with_cut));
+
+   /* ORDERED barrier inside streamless bridge CB updates run state and folds
+    * sync.req into the packed render without marking HK_SYNC_STAMP. */
+   struct hk_cmd_buffer *ord = make_empty_bridge_cb();
+   ord->render_pack.head_dep = HK_M5_MERGE_DEP_ORDERED;
+   ord->render_pack.head_att_available = true;
+   ord->render_pack.head_att_not_visible = false;
+   ord->sync.host_flush_kinds = HK_SYNC_GFX;
+   ord->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior =
+      HK_SYNC_GFX;
+
+   struct hk_render_pack_pass pass;
+   gbuffer(&pass);
+   struct hk_render_pack_run_state st = {0};
+   T("empty bridge cb: ORDERED barrier compatible and updates run state",
+     hk_render_pack_ts_cb_compatible(ord, &pass, &st) && st.ordered &&
+        st.att_available && st.att_visible);
+
+   struct hk_cmd_buffer *cb0 = split(2);
+   struct hk_cmd_buffer *cb2 = split(3);
+   struct hk_cmd_buffer *members[3] = {cb0, ord, cb2};
+   struct hk_cmd_buffer *pkt = test_alloc(sizeof(*pkt));
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   pkt->vk.base.device = cb0->vk.base.device;
+   hk_render_pack_init(pkt, pcs, members, 3);
+   uint16_t prec = 0;
+   T("empty bridge cb: packet folds renders and bridge req without HK_SYNC_STAMP",
+     hk_render_pack_add(pkt, pcs, cb0, first_cs(cb0), true, false, &prec) &&
+        (hk_render_pack_add_empty_bridge(pkt, pcs, ord, &prec), true) &&
+        hk_render_pack_add(pkt, pcs, cb2, first_cs(cb2), false, true, &prec) &&
+        (pcs->sync.kind & HK_SYNC_STAMP) == 0 &&
+        (pkt->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior &
+         HK_SYNC_GFX) != 0 &&
+        (pkt->sync.host_flush_kinds & HK_SYNC_GFX) != 0);
+   util_dynarray_fini(&pcs->render_resources);
+   util_dynarray_fini(&pcs->timestamp_end_aliases);
+   util_dynarray_fini(&pkt->sync_pass_records);
+}
+
 static void
 test_robust_index_unshatter_pack(void)
 {
@@ -3987,6 +4102,7 @@ main(int argc, char **argv)
       test_render_pack_drop_lead_ts();
       test_robust_index_unshatter_pack();
       test_timestamp_only_cb_pack();
+   test_empty_bridge_cb_pack();
    }
 
    ralloc_free(test_context);
