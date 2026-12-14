@@ -2275,7 +2275,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak;
    const bool xfer_forgets_to_gfx =
       (src_kinds & HK_SYNC_XFER) &&
-      (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)) &&
+      (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG |
+                    HK_SYNC_GFX_VTX_MEM)) &&
       hk_sync_xfer_pending(&cmd->sync);
    const bool weak_scope_ok =
       no_cache_flush

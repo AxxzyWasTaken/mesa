@@ -130,9 +130,24 @@ enum hk_sync_kind {
     * instead of HK_SYNC_GFX_MEM so a pure COPY -> VERTEX barrier does not
     * wait on unrelated memory-writing graphics renders. */
    HK_SYNC_XFER_MEM = 1 << 8,
+
+   /* Destination scopes only, never a stream's kind: pre-rasterization
+    * shaders that read or write external memory (SSBOs, BDA/global memory,
+    * texel buffers, images, ray queries, or external writes/XFB). On native
+    * AGX3 and M5, a memory or buffer barrier whose destination stages are
+    * pre-raster shader stages and whose destination accesses cover only
+    * shader memory/image accesses (SHADER_READ / SHADER_STORAGE_READ /
+    * SHADER_SAMPLED_READ / SHADER_WRITE / SHADER_STORAGE_WRITE, plus
+    * non-pre-raster accesses) names this class (alongside HK_SYNC_GFX_FRAG
+    * and HK_SYNC_GFX_IMG) instead of unconditional HK_SYNC_GFX: a render's
+    * fragment half always waits on it, while its vertex half waits only once
+    * it draws with a pre-rasterization stage that may read/write external
+    * memory (hk_sync_vertex_mem()). VBO/IBO/UBO/indirect/execution-only
+    * barriers keep unconditional HK_SYNC_GFX. */
+   HK_SYNC_GFX_VTX_MEM = 1 << 9,
 };
 
-#define HK_SYNC_NUM_KINDS 9
+#define HK_SYNC_NUM_KINDS 10
 
 static inline uint16_t
 hk_sync_with_xfer_mem(uint16_t kind, bool is_vdm)
@@ -164,16 +179,16 @@ hk_sync_stamp_scope(uint16_t src_kinds)
 }
 
 /* The destination classes a stream of the given kinds belongs to: graphics
- * work is in every graphics class (HK_SYNC_GFX_FRAG, HK_SYNC_GFX_IMG), and a
- * timestamp stream in every class. A stream waits for the requirements
- * carried in for each of them. */
+ * work is in every graphics class (HK_SYNC_GFX_FRAG, HK_SYNC_GFX_IMG,
+ * HK_SYNC_GFX_VTX_MEM), and a timestamp stream in every class. A stream waits
+ * for the requirements carried in for each of them. */
 static inline uint16_t
 hk_sync_full_kinds(uint16_t kinds)
 {
    if (kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET))
       kinds |= HK_SYNC_ALL;
    return kinds & HK_SYNC_GFX
-             ? kinds | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG
+             ? kinds | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG | HK_SYNC_GFX_VTX_MEM
              : kinds;
 }
 
@@ -442,9 +457,14 @@ struct hk_sync_stream {
     * so VDM waits only on renders whose att_bloom intersects it. */
    bool vtx_images;
    bool vtx_img_unsafe;
+   /* For a render: it draws with a pre-rasterization stage that may read or
+    * write external memory (SSBO/BDA/texel-buffer/image/XFB/SW stage), so its
+    * vertex half joins HK_SYNC_GFX_VTX_MEM as of vtx_mem_epoch. */
+   bool vtx_mem;
    uint16_t dep_ta_img_prior;
    uint16_t dep_ta_cdm_img_prior;
    uint32_t vtx_images_epoch;
+   uint32_t vtx_mem_epoch;
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
    uint64_t xfer_img_bloom;
@@ -993,6 +1013,8 @@ void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint16_t src_kinds,
                      uint16_t dst_kinds);
 bool hk_gfx_mem_alias_split_enabled(void);
 void hk_gfx_mem_alias_split_set_for_test(int value);
+bool hk_ta_gfx_mem_gate_enabled(void);
+void hk_ta_gfx_mem_gate_set_for_test(int value);
 void hk_sync_note_buffer_bind(struct hk_device *dev,
                               struct hk_device_memory *mem,
                               VkBufferUsageFlags2 usage);
@@ -1022,6 +1044,9 @@ struct hk_cs *hk_query_command_cs(struct hk_cmd_buffer *cmd);
 void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
+/* The render stream draws with a pre-rasterization stage that may read or
+ * write external memory: its vertex half joins HK_SYNC_GFX_VTX_MEM. */
+void hk_sync_vertex_mem(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);

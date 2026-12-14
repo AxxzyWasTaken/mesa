@@ -14798,6 +14798,114 @@ hk_shader_writes_external_memory(nir_shader *nir)
           hk_nir_function_writes_external_memory(nir_shader_get_entrypoint(nir));
 }
 
+/* Whether an unlowered Vulkan shader may read external memory covered by
+ * VK_ACCESS_2_SHADER_READ_BIT / SHADER_STORAGE_READ_BIT /
+ * SHADER_SAMPLED_READ_BIT (SSBOs, physical storage buffers / BDA / global
+ * memory, images, uniform/storage texel buffers, ray queries, or any external
+ * write/atomic). Pure VBO, IBO, UBO, push-constant, and system-value reads
+ * return false (those require VERTEX_ATTRIBUTE_READ / INDEX_READ /
+ * UNIFORM_READ / INDIRECT_COMMAND_READ / MEMORY_READ instead). Must run before
+ * hk_lower_nir_ex() lowers UBOs to global loads. */
+static bool
+hk_nir_function_reads_external_memory(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
+                (tex->op != nir_texop_txs &&
+                 tex->op != nir_texop_query_levels &&
+                 tex->op != nir_texop_texture_samples))
+               return true;
+            continue;
+         }
+         if (instr->type == nir_instr_type_call) {
+            nir_function *callee = nir_instr_as_call(instr)->callee;
+            if (!callee->impl ||
+                hk_nir_function_reads_external_memory(callee->impl))
+               return true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_writes_external_memory(intr))
+            return true;
+
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_deref: {
+            const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (!deref || !deref->modes ||
+                nir_deref_mode_may_be(deref, nir_var_mem_ssbo |
+                                             nir_var_mem_global |
+                                             nir_var_image))
+               return true;
+            break;
+         }
+         case nir_intrinsic_copy_deref: {
+            const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            const nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+            if (!dst || !dst->modes || !src || !src->modes ||
+                nir_deref_mode_may_be(dst, nir_var_mem_ssbo |
+                                           nir_var_mem_global |
+                                           nir_var_image) ||
+                nir_deref_mode_may_be(src, nir_var_mem_ssbo |
+                                           nir_var_mem_global |
+                                           nir_var_image))
+               return true;
+            break;
+         }
+         case nir_intrinsic_deref_atomic:
+         case nir_intrinsic_deref_atomic_swap:
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_global_bounded:
+         case nir_intrinsic_load_global_constant_bounded:
+         case nir_intrinsic_load_global_constant_offset:
+         case nir_intrinsic_get_ssbo_size:
+         case nir_intrinsic_rq_initialize:
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_terminate:
+         case nir_intrinsic_rq_generate_intersection:
+         case nir_intrinsic_rq_confirm_intersection:
+         case nir_intrinsic_rq_load:
+         case nir_intrinsic_intersect_ray_gen1_agx:
+         case nir_intrinsic_trace_ray:
+         case nir_intrinsic_execute_callable:
+            return true;
+
+         default: {
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (strstr(name, "ssbo") || strstr(name, "global") ||
+                (strstr(name, "image") && !strstr(name, "_size") &&
+                 !strstr(name, "_samples") && !strstr(name, "descriptor")) ||
+                strstr(name, "cmat_load") || strstr(name, "cmat_store") ||
+                !strncmp(name, "rq_", 3) || strstr(name, "trace_ray") ||
+                strstr(name, "atomic"))
+               return true;
+            break;
+         }
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+hk_shader_reads_external_memory(nir_shader *nir)
+{
+   if (!nir || nir->info.io_lowered || nir->info.ray_queries ||
+       nir->info.has_transform_feedback_varyings || nir->info.writes_memory)
+      return true;
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   if (!entry)
+      return true;
+   return hk_nir_function_reads_external_memory(entry);
+}
+
 /* Whether a shader accesses image texel data: a texture instruction other
  * than a size or sample-count query, or any image intrinsic other than those
  * queries. Bindless handles count, so the answer holds for any descriptor. */
@@ -16533,6 +16641,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
 
    shader->info.stage = sw_stage;
    shader->info.writes_external_memory = writes_external_memory;
+   shader->info.reads_external_memory = true;
    shader->info.reads_images = reads_images;
    shader->info.writes_images = writes_images;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
@@ -18889,6 +18998,9 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
     * (after compute system-value lowering, which can introduce
     * num_workgroups); NIR that arrives already lowered keeps the
     * conservative answer. */
+   const bool api_reads_external_memory =
+      twin_of != NULL || nir->info.io_lowered ||
+      hk_shader_reads_external_memory(nir);
    const bool mesh_reads_draw_id =
       (nir->info.stage == MESA_SHADER_MESH ||
        nir->info.stage == MESA_SHADER_TASK) &&
@@ -20116,6 +20228,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             if (!last)
                ralloc_free(nir);
             return result;
+         }
+         if (sw_stage == MESA_SHADER_VERTEX) {
+            shader->info.reads_external_memory =
+               api_reads_external_memory ||
+               shader->info.writes_external_memory ||
+               shader->info.reads_images ||
+               shader->info.agx3_gen1_fragment_rq;
          }
          shader->info.vs.covers_clip_square =
             (vs_cover.mask & HK_VS_COVER_SHAPES_MASK) != 0;
