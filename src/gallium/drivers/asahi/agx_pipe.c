@@ -956,11 +956,18 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
 }
 
 void
-agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image)
+agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
+                      const struct pipe_image_view *image, bool needs_pbe)
 {
    struct agx_resource *rsrc = agx_resource(image->resource);
 
-   if (image->shader_access & PIPE_IMAGE_ACCESS_WRITE) {
+   const bool write =
+      needs_pbe || (image->shader_access & PIPE_IMAGE_ACCESS_WRITE);
+   if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE &&
+       (write || (image->access & PIPE_IMAGE_ACCESS_WRITE)))
+      agx_batch_require_vtx_barriers(batch);
+
+   if (write) {
       batch->incoherent_writes = true;
 
       if (rsrc->base.b.target == PIPE_BUFFER) {
@@ -970,7 +977,7 @@ agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image)
          agx_batch_writes_storage(batch, rsrc, image->u.tex.level);
       }
    } else {
-      agx_batch_reads(batch, rsrc);
+      agx_batch_reads_stage(batch, rsrc, stage);
    }
 }
 
