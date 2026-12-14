@@ -50,7 +50,7 @@ const struct drm_driver_descriptor descriptor_name = {         \
 #undef GALLIUM_ETNAVIV
 #undef GALLIUM_PANFROST
 #undef GALLIUM_LIMA
-#undef GALLIUM_ASAHI
+#undef GALLIUM_AURORA
 #undef GALLIUM_ROCKET
 #undef GALLIUM_ETHOSU
 #undef GALLIUM_EARTHQAIC
@@ -341,11 +341,11 @@ DRM_DRIVER_DESCRIPTOR_STUB(panfrost)
 DRM_DRIVER_DESCRIPTOR_STUB(panthor)
 #endif
 
-#ifdef GALLIUM_ASAHI
-#include "asahi/drm/asahi_drm_public.h"
+#ifdef GALLIUM_AURORA
+#include "aurora/drm/asahi_drm_public.h"
 
 static struct pipe_screen *
-pipe_asahi_create_screen(int fd, const struct pipe_screen_config *config)
+pipe_aurora_create_screen(int fd, const struct pipe_screen_config *config)
 {
    struct pipe_screen *screen;
 
@@ -353,20 +353,20 @@ pipe_asahi_create_screen(int fd, const struct pipe_screen_config *config)
    return screen ? debug_screen_wrap(screen) : NULL;
 }
 
-const driOptionDescription asahi_driconf[] = {
-      #include "asahi/driinfo_asahi.h"
+const driOptionDescription aurora_driconf[] = {
+      #include "aurora/driinfo_asahi.h"
 };
-DRM_DRIVER_DESCRIPTOR(asahi, asahi_driconf, ARRAY_SIZE(asahi_driconf))
-/* The kernel driver is "aurora"; "asahi" stays for older kernels and for
+DRM_DRIVER_DESCRIPTOR(aurora, aurora_driconf, ARRAY_SIZE(aurora_driconf))
+/* Keep the "asahi" alias for older kernels and for
  * MESA_LOADER_DRIVER_OVERRIDE and dri_driver settings that name it.
  */
-DRM_DRIVER_DESCRIPTOR_ALIAS(asahi, aurora, asahi_driconf, ARRAY_SIZE(asahi_driconf))
+DRM_DRIVER_DESCRIPTOR_ALIAS(aurora, asahi, aurora_driconf, ARRAY_SIZE(aurora_driconf))
 /* drm/aurora's name (AGX_DRM_DRIVER_NAME_AURORA), which is no identifier. */
 const struct drm_driver_descriptor aurora_agx_driver_descriptor = {
    .driver_name = "aurora-agx",
-   .driconf = asahi_driconf,
-   .driconf_count = ARRAY_SIZE(asahi_driconf),
-   .create_screen = pipe_asahi_create_screen,
+   .driconf = aurora_driconf,
+   .driconf_count = ARRAY_SIZE(aurora_driconf),
+   .create_screen = pipe_aurora_create_screen,
 };
 
 #else
@@ -374,7 +374,7 @@ DRM_DRIVER_DESCRIPTOR_STUB(asahi)
 DRM_DRIVER_DESCRIPTOR_STUB(aurora)
 const struct drm_driver_descriptor aurora_agx_driver_descriptor = {
    .driver_name = "aurora-agx",
-   .create_screen = pipe_asahi_create_screen,
+   .create_screen = pipe_aurora_create_screen,
 };
 #endif
 
@@ -548,8 +548,8 @@ const driOptionDescription kmsro_driconf[] = {
 #if defined(GALLIUM_VC4) || defined(GALLIUM_V3D)
       #include "v3d/driinfo_v3d.h"
 #endif
-#ifdef GALLIUM_ASAHI
-      #include "asahi/driinfo_asahi.h"
+#ifdef GALLIUM_AURORA
+      #include "aurora/driinfo_asahi.h"
 #endif
 #ifdef GALLIUM_FREEDRENO
       #include "freedreno/driinfo_freedreno.h"
