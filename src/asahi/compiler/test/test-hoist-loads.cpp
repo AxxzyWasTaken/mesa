@@ -1099,70 +1099,125 @@ TEST_F(HoistLoads, RespectsHoistWindowCapAndTracksMaxDist)
    EXPECT_EQ(load_pos_full, 0u);
 }
 
-TEST_F(HoistLoads, Agx3BCliffBandAndAcceptanceHelpers)
+TEST_F(HoistLoads, Agx3BAllTierCliffBandAndAcceptanceHelpers)
 {
+   /* Out-of-range and max-occupancy tier (<= 104 halves) are never cliffs. */
+   EXPECT_FALSE(agx3b_in_register_cliff_band(0));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(64));
    EXPECT_FALSE(agx3b_in_register_cliff_band(104));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(193));
+
+   /* 105..112 (above 104 -> 1024 threads). */
    EXPECT_TRUE(agx3b_in_register_cliff_band(105));
    EXPECT_TRUE(agx3b_in_register_cliff_band(111));
    EXPECT_TRUE(agx3b_in_register_cliff_band(112));
-   EXPECT_FALSE(agx3b_in_register_cliff_band(113));
 
+   /* 113..128 (above 112 -> 896 threads): <= 8 above cliff is true, interior false. */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(113));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(120));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(121));
    EXPECT_FALSE(agx3b_in_register_cliff_band(128));
+
+   /* 129..136 (above 128 -> 832 threads). */
    EXPECT_TRUE(agx3b_in_register_cliff_band(129));
    EXPECT_TRUE(agx3b_in_register_cliff_band(135));
    EXPECT_TRUE(agx3b_in_register_cliff_band(136));
-   EXPECT_FALSE(agx3b_in_register_cliff_band(137));
+
+   /* 137..144 (above 136 -> 768 threads). */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(137));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(143));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(144));
+
+   /* 145..160 (above 144 -> 704 threads, 16-half margin covers full band). */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(145));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(153));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(155));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(159));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(160));
+
+   /* 161..184 (above 160 -> 640 threads): <= 16 above cliff is true, interior false. */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(161));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(176));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(177));
+   EXPECT_FALSE(agx3b_in_register_cliff_band(184));
+
+   /* 185..192 (above 184 -> 576 threads). */
+   EXPECT_TRUE(agx3b_in_register_cliff_band(185));
+   EXPECT_TRUE(agx3b_in_register_cliff_band(192));
 
    agx_shader_info base = {};
-   base.nr_gprs = 111;
+   base.nr_gprs = 143;
    base.stats.instrs = 1000;
    base.stats.native = 1000;
    base.stats.cf_drains = 2;
    base.stats.loop_cf_drains = 1;
 
-   /* Strictly lifts occupancy (896 -> 1024) with 0 spills and <= 3% instrs. */
-   agx_shader_info good = base;
-   good.nr_gprs = 104;
-   good.stats.instrs = 1030;
-   good.stats.native = 1030;
-   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base, &good));
+   /* Strictly lifts occupancy (704 -> 768) with 0 spills and <= 3% instrs. */
+   agx_shader_info good_136 = base;
+   good_136.nr_gprs = 136;
+   good_136.stats.instrs = 1030;
+   good_136.stats.native = 1030;
+   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base, &good_136));
 
-   /* 135 -> 128 lifts 768 -> 832 threads. */
-   agx_shader_info base_135 = base;
-   base_135.nr_gprs = 135;
-   agx_shader_info good_128 = base_135;
-   good_128.nr_gprs = 128;
-   good_128.stats.instrs = 1020;
-   good_128.stats.native = 1020;
-   EXPECT_TRUE(agx3b_cliff_unhoist_better(&base_135, &good_128));
+   /* Higher-tier cliff lifts: 111 -> 104, 153 -> 144, 159 -> 144, 176 -> 160. */
+   const struct {
+      unsigned from;
+      unsigned to;
+   } tier_lifts[] = {
+      {111, 104},
+      {135, 128},
+      {143, 136},
+      {153, 144},
+      {159, 144},
+      {176, 160},
+      {192, 184},
+   };
+   for (const auto &lift : tier_lifts) {
+      agx_shader_info b_info = base;
+      b_info.nr_gprs = lift.from;
+      agx_shader_info c_info = b_info;
+      c_info.nr_gprs = lift.to;
+      c_info.stats.instrs = 1025;
+      c_info.stats.native = 1025;
+      EXPECT_TRUE(agx3b_cliff_unhoist_better(&b_info, &c_info))
+         << "from=" << lift.from << " to=" << lift.to;
+   }
 
    /* Reject when occupancy tier does not strictly improve. */
    agx_shader_info same_tier = base;
-   same_tier.nr_gprs = 106;
+   same_tier.nr_gprs = 137;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &same_tier));
 
    /* Reject any spill or scratch. */
-   agx_shader_info spilled = good;
+   agx_shader_info spilled = good_136;
    spilled.stats.spills = 1;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &spilled));
 
-   agx_shader_info scratch = good;
+   agx_shader_info filled = good_136;
+   filled.stats.fills = 1;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &filled));
+
+   agx_shader_info scratch = good_136;
    scratch.stats.scratch = 4;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &scratch));
 
    /* Reject > 3% AIR or native instruction overhead. */
-   agx_shader_info over_air = good;
+   agx_shader_info over_air = good_136;
    over_air.stats.instrs = 1031;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &over_air));
 
-   agx_shader_info over_native = good;
+   agx_shader_info over_native = good_136;
    over_native.stats.native = 1031;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &over_native));
 
-   /* Reject cf_drains regression. */
-   agx_shader_info bad_cf = good;
+   /* Reject cf_drains or loop_cf_drains regression. */
+   agx_shader_info bad_cf = good_136;
    bad_cf.stats.cf_drains = 3;
    EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &bad_cf));
+
+   agx_shader_info bad_loop_cf = good_136;
+   bad_loop_cf.stats.loop_cf_drains = 2;
+   EXPECT_FALSE(agx3b_cliff_unhoist_better(&base, &bad_loop_cf));
 }
 
 static void

@@ -25265,8 +25265,21 @@ agx_m5_fragment_remat_better(const struct agx_shader_info *base,
 bool
 agx3b_in_register_cliff_band(unsigned nr_gprs)
 {
-   return (nr_gprs > 104u && nr_gprs <= 112u) ||
-          (nr_gprs > 128u && nr_gprs <= 136u);
+   if (!nr_gprs || nr_gprs > AGX3B_NUM_REGS)
+      return false;
+
+   const unsigned cur_threads =
+      agx_occupancy_for_register_count(nr_gprs).max_threads;
+   if (cur_threads >= agx_occupancy_for_register_count(0).max_threads)
+      return false;
+
+   /* Use an 8-half margin on the tighter high-occupancy tiers (<= 144 halves)
+    * and a 16-half margin on the wider lower-occupancy tiers (> 144 halves)
+    * so every AGX3B occupancy cliff (104/112/128/136/144/160/184) is covered
+    * while leaving wide tier interiors (121..128, 177..184) untouched. */
+   const unsigned margin = nr_gprs > 144u ? 16u : 8u;
+   const unsigned reduced = nr_gprs > margin ? nr_gprs - margin : 0u;
+   return agx_occupancy_for_register_count(reduced).max_threads > cur_threads;
 }
 
 bool
@@ -25454,7 +25467,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                agx3b_cliff_unhoist_better(out, &info) &&
                info.stats.carriers <= out->stats.carriers &&
                (!m5_fragment ||
-                info.stats.texture_operations == out->stats.texture_operations);
+                info.stats.texture_operations == out->stats.texture_operations) &&
+               (!m5_vertex ||
+                (info.device_loads <= out->device_loads &&
+                 info.shared_loads <= out->shared_loads));
          } else {
             take_unhoist =
                agx_m5_sampled_sched_better(out, &info) &&
