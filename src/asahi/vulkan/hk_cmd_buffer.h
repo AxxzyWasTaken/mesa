@@ -52,6 +52,7 @@
 #include "hk_cs_root_size.h"
 #include "hk_descriptor_set.h"
 #include "hk_drm_render_core.h"
+#include "hk_attachment_footprint.h"
 #include "hk_g17p_patch.h"
 #include "hk_ioto_arena_core.h"
 #include "hk_nir_root_size.h"
@@ -5204,6 +5205,15 @@ hk_pool_vdm_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 }
 
 bool hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_cs_add_fragment_attachment_view(const struct hk_device *dev,
+                                        struct hk_drm_attachment_set *set,
+                                        const struct hk_image_view *view,
+                                        VkImageAspectFlags aspect,
+                                        uint32_t pass_layers,
+                                        uint32_t remaining_views);
+void hk_cs_capture_fragment_attachments(const struct hk_device *dev,
+                                        const struct hk_rendering_state *render,
+                                        struct hk_cs *cs);
 /* A depth/stencil clear touched the pass's attachment (ZLS elision). */
 void hk_g17p_note_depth_clear(struct hk_cmd_buffer *cmd,
                               VkImageAspectFlags aspects);
