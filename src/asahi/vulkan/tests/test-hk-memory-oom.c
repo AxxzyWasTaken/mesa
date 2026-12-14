@@ -527,10 +527,9 @@ test_budget_admission(struct hk_device *dev)
    fake_total = 8 * gib;
    heap->size = hk_resolve_uma_sysmem_heap(fake_total,
                                            OS_GPU_HEAP_SIZE_HEURISTIC, true,
-                                           5007 * MIB, 3738 * MIB,
-                                           &pdev->sysmem_heap_percent);
+                                           5007 * MIB, 3738 * MIB);
    heap->allocation_limit = heap->size;
-   const float pct = 0.9f * pdev->sysmem_heap_percent;
+   const float pct = 0.9f;
    uint64_t reserve = gib;
 
    /* 1 GiB free, no reusable BO: a 16 MiB request is refused, so the budget
@@ -544,7 +543,7 @@ test_budget_admission(struct hk_device *dev)
    assert(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    check_budget(dev, "8 GiB RAM, at the reserve", 1);
 
-   /* Free memory above the reserve counts, scaled like the heap. */
+   /* Free memory above the reserve counts at 90%, bounded by the heap. */
    fake_available = reserve + 64 * MIB;
    check_budget(dev, "8 GiB RAM, 64 MiB above the reserve",
                 vk_physical_device_heap_budget(64 * MIB, pct, heap->size, 0));
@@ -593,7 +592,7 @@ test_budget_admission(struct hk_device *dev)
    fake_total = 128 * gib;
    heap->size = hk_resolve_uma_sysmem_heap(fake_total,
                                            OS_GPU_HEAP_SIZE_HEURISTIC, false,
-                                           0, 0, &pdev->sysmem_heap_percent);
+                                           0, 0);
    heap->allocation_limit = heap->size / 2;
    reserve = fake_total / 50;
    fake_available = 2 * gib;
@@ -774,6 +773,19 @@ main(void)
    heap_usage.used[0] = 0;
    assert(bo_calls == before);
    pdev->mem_heaps[0].allocation_limit = 8 * 1024 * MIB;
+
+   /* With a full-size app limit, live driver BOs consume heap capacity.
+    * Reject before allocating a BO, including when usage exceeds size.
+    */
+   pdev->mem_heaps[0].internal = &heap_usage.internal[0];
+   heap_usage.used[0] = 8 * 1024 * MIB - 2 * MIB;
+   p_atomic_set(&heap_usage.internal[0].value, MIB);
+   assert(alloc(dev, 2 * MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   heap_usage.used[0] = 0;
+   p_atomic_set(&heap_usage.internal[0].value, 9 * 1024 * MIB);
+   assert(alloc(dev, MIB, &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == before);
+   p_atomic_set(&heap_usage.internal[0].value, 0);
 
    /* Missing/unlimited cgroups keep normal allocation behavior. */
    limited = false;
@@ -1014,6 +1026,19 @@ main(void)
    assert(hk_AllocateMemory(hk_device_to_handle(dev), &import_alloc, &allocator,
                             &memory) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
    assert(!pinned && fcntl(import_info.fd, F_GETFD) != -1);
+
+   /* The requested 1 MiB fits, but the actual imported BO does not.
+    * Roll back its charge and leave the fd with the caller.
+    */
+   import_size = 4 * MIB;
+   before = bo_calls;
+   p_atomic_set(&heap_usage.internal[0].value, pdev->mem_heaps[0].size - 2 * MIB);
+   assert(hk_AllocateMemory(hk_device_to_handle(dev), &import_alloc, &allocator,
+                            &memory) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == before + 1 && !pinned && !host_live);
+   assert(!heap_usage.used[0] && fcntl(import_info.fd, F_GETFD) != -1);
+   p_atomic_set(&heap_usage.internal[0].value, 0);
+
    for (unsigned i = 0; i < 2; ++i) {
       import_size = i ? 4 * MIB : MIB;
       const int fd = import_info.fd;

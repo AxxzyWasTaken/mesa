@@ -19,6 +19,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_nir_lower_image_view_min_lod.h"
 #include "hk_physical_device.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
@@ -2892,8 +2893,10 @@ direct_draw_fast_path_correctness(struct fixture *f)
          fast->root = cmd->state.gfx.root;
          fast->sync_epoch = cmd->sync.epoch;
          fast->min_lod_free_stages = BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+         fast->min_lod_unemulated_mask =
+            HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
          fast->valid = true;
-         CHECK(!p_atomic_read(&f->pdev.min_lod_emulation));
+         CHECK(!p_atomic_read(&f->pdev.min_lod_emulation_mask));
 
          /* Emulation not yet needed: the cached draw still records. */
          const uint32_t calls_armed = cs.stats.calls;
@@ -2901,18 +2904,30 @@ direct_draw_fast_path_correctness(struct fixture *f)
          CHECK(cs.stats.calls == calls_armed + 1);
          CHECK(fast->valid);
 
-         /* The device needs emulation now: the cached draw declines and the
-          * general path records the draw, which drops the cached draw or
-          * re-arms it over the stages it bound. Without the guard the cached
-          * draw records and stays armed over the minLod-free stage. */
-         p_atomic_set(&f->pdev.min_lod_emulation, 1);
+         /* Unrelated class (Cube): the cached draw still records. */
+         p_atomic_set(
+            &f->pdev.min_lod_emulation_mask,
+            HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_CUBE, HK_MIN_LOD_TYPE_FLOAT));
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(cs.stats.calls == calls_armed + 2);
+         CHECK(fast->valid);
+
+         /* The device needs emulation for 2D float now: the cached draw
+          * declines and the general path records the draw, which drops the
+          * cached draw or re-arms it over the stages it bound. Without the
+          * guard the cached draw records and stays armed over the minLod-free
+          * stage. */
+         p_atomic_set(
+            &f->pdev.min_lod_emulation_mask,
+            HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT));
          hk_CmdDraw(cb, 6, 1, 0, 0);
          CHECK(!fast->valid || fast->min_lod_free_stages !=
                                   BITFIELD_BIT(MESA_SHADER_FRAGMENT));
          cmd->vk.record_result = VK_SUCCESS;
 
-         p_atomic_set(&f->pdev.min_lod_emulation, 0);
+         p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
          fast->min_lod_free_stages = 0;
+         fast->min_lod_unemulated_mask = 0;
       }
 
       /* 3. Static depth_bias.enable and non-ordered cs.m5_continued_pass hit

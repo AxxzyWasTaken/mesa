@@ -131,5 +131,8 @@ struct hk_m5_rt_hw_config {
  * (hk_nir_lower_m5_ray_queries.c). */
 bool hk_nir_lower_m5_ray_queries(struct nir_shader *shader,
                                  const struct hk_m5_rt_hw_config *hw);
+bool hk_nir_lower_m5_ray_queries_ex(struct nir_shader *shader,
+                                    const struct hk_m5_rt_hw_config *hw,
+                                    bool short_stack);
 
 #endif /* HK_NIR_RAY_TRACING_H */

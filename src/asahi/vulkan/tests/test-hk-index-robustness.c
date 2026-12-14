@@ -11,6 +11,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void
@@ -366,11 +367,14 @@ main(void)
          AGX_INDEX_SIZE_U8, AGX_INDEX_SIZE_U16, AGX_INDEX_SIZE_U32,
       };
       for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
-         const uint64_t ranges[] = {1, 2, 3, 66, 398, 998, 4096};
+         const uint64_t ranges[] = {
+            1, 2, 3, 66, 398, 998, 4096, 16382, 65534, HK_ROBUST_INDEX_INLINE_MAX_B,
+         };
          for (unsigned r = 0; r < ARRAY_SIZE(ranges); ++r) {
             uint32_t max_B = 0;
             assert(agx_robust_index_max_shadow_B(
                ranges[r], sizes[s], AGX_PRIMITIVE_TRIANGLES, &max_B));
+            assert(max_B <= HK_CMD_BO_SIZE);
             const uint32_t avail =
                agx_robust_index_available(0, ranges[r], sizes[s]);
             const uint32_t clamped = agx_robust_index_clamped_count(
@@ -381,6 +385,168 @@ main(void)
             assert(payload_B <= max_B && need_B <= max_B);
          }
       }
+   }
+
+   /* Inline robust-index scratch eligibility on G17P / native AGX3 / M5 / G18G:
+    * odd-size R16_UINT index buffers up to 64 KiB use lazy command-pool scratch
+    * without setting cmd->uses_heap, while larger buffers, point lists,
+    * simultaneous-use CBs, and exhausted CB budgets fall back to the heap. */
+   {
+      unsetenv("HK_ROBUST_IDX_UNSHATTER");
+      hk_robust_idx_unshatter_reset_cache();
+      assert(hk_robust_idx_unshatter_enabled());
+
+      static const enum agx_chip inline_chips[] = {
+         AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C,
+         AGX_CHIP_G18G,
+      };
+      for (unsigned c = 0; c < ARRAY_SIZE(inline_chips); ++c) {
+         init_cmd(&dev, &cmd, inline_chips[c], true);
+
+         const uint64_t odd_ranges[] = {6, 4098, 16382, 65534, 65536};
+         for (unsigned r = 0; r < ARRAY_SIZE(odd_ranges); ++r) {
+            struct agx_draw d = agx_draw_indexed_indirect(
+               UINT64_C(0x200000000), UINT64_C(0x100000000), odd_ranges[r],
+               AGX_INDEX_SIZE_U16, false);
+            if (odd_ranges[r] & 3)
+               assert(hk_needs_index_robustness(&cmd, &d, NULL));
+            uint32_t alloc_B = 0;
+            assert(hk_robust_index_inline_eligible(
+               &cmd, &d, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+            assert(alloc_B > 0 && alloc_B <= HK_CMD_BO_SIZE);
+            assert(!cmd.uses_heap);
+         }
+
+         /* Larger than 64 KiB falls back to the geometry heap. */
+         struct agx_draw big_odd = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000),
+            HK_ROBUST_INDEX_INLINE_MAX_B + 2, AGX_INDEX_SIZE_U16, false);
+         assert(hk_needs_index_robustness(&cmd, &big_odd, NULL));
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &big_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+
+         /* Point lists, simultaneous-use CBs, existing heap use, and native RQ
+          * pre-graphics streams still reject inline scratch. */
+         struct agx_draw med_odd = agx_draw_indexed_indirect(
+            UINT64_C(0x200000000), UINT64_C(0x100000000), 16382,
+            AGX_INDEX_SIZE_U16, false);
+         assert(!hk_robust_index_inline_eligible(&cmd, &med_odd,
+                                                 AGX_PRIMITIVE_POINTS, NULL));
+
+         cmd.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.usage_flags = 0;
+
+         cmd.uses_heap = true;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.uses_heap = false;
+
+         struct hk_cs rq_pre = {.m5_native_rq = true};
+         cmd.current_cs.pre_gfx = &rq_pre;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.current_cs.pre_gfx = NULL;
+
+         /* Budget accounting: 512 KiB per CB admits draws until exhausted. */
+         uint32_t alloc_B = 0;
+         assert(hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+         cmd.robust_index_inline_used_B =
+            HK_ROBUST_INDEX_INLINE_CB_BUDGET_B - alloc_B;
+         assert(hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.robust_index_inline_used_B =
+            HK_ROBUST_INDEX_INLINE_CB_BUDGET_B - alloc_B + 1;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &med_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.robust_index_inline_used_B = 0;
+      }
+
+      /* Non-AGX3 chips keep the existing geometry-heap path. */
+      init_cmd(&dev, &cmd, AGX_CHIP_G13G, true);
+      struct agx_draw small_odd = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), 66,
+         AGX_INDEX_SIZE_U16, false);
+      assert(!hk_robust_index_inline_eligible(
+         &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+
+      /* HK_ROBUST_IDX_UNSHATTER=0 retains agx_chip_agx3_path() admission and
+       * restores only the original 4 KiB / 64 KiB inline scratch budgets. */
+      setenv("HK_ROBUST_IDX_UNSHATTER", "0", 1);
+      hk_robust_idx_unshatter_reset_cache();
+      assert(!hk_robust_idx_unshatter_enabled());
+
+      struct agx_draw over_4k = agx_draw_indexed_indirect(
+         UINT64_C(0x200000000), UINT64_C(0x100000000), 4098,
+         AGX_INDEX_SIZE_U16, false);
+      for (unsigned c = 0; c < ARRAY_SIZE(inline_chips); ++c) {
+         init_cmd(&dev, &cmd, inline_chips[c], true);
+         uint32_t alloc_B = 0;
+         assert(hk_robust_index_inline_eligible(
+            &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, &alloc_B));
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &over_4k, AGX_PRIMITIVE_TRIANGLES, NULL));
+
+         cmd.robust_index_inline_used_B = (64u * 1024u) - alloc_B;
+         assert(hk_robust_index_inline_eligible(
+            &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+         cmd.robust_index_inline_used_B = (64u * 1024u) - alloc_B + 1;
+         assert(!hk_robust_index_inline_eligible(
+            &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+      }
+
+      init_cmd(&dev, &cmd, AGX_CHIP_G13G, true);
+      assert(!hk_robust_index_inline_eligible(
+         &cmd, &small_odd, AGX_PRIMITIVE_TRIANGLES, NULL));
+
+      unsetenv("HK_ROBUST_IDX_UNSHATTER");
+      hk_robust_idx_unshatter_reset_cache();
+      assert(hk_robust_idx_unshatter_enabled());
+   }
+
+   /* Verify HK_ROBUST_IDX_BATCH toggle and hk_cdm_end_stream_flush() behavior
+    * for pure robust-index pre_gfx streams (no alias site recorded; pending
+    * overlapping-launch weak barrier upgraded to strong at stream close). */
+   {
+      unsetenv("HK_ROBUST_IDX_BATCH");
+      hk_robust_idx_batch_reset_cache();
+      assert(hk_robust_idx_batch_enabled());
+
+      struct hk_device dev;
+      struct hk_cmd_buffer cmd;
+      init_cmd(&dev, &cmd, AGX_CHIP_G17P, true);
+      dev.host_alias.dynamic = true;
+      dev.host_alias.flush_word = 0x12345678u;
+
+      uint8_t stream_buf[256 + HK_CS_SPACE_PADDING];
+      memset(stream_buf, 0, sizeof(stream_buf));
+      struct hk_cs cs = {0};
+      cs.cmd = &cmd;
+      cs.type = HK_CS_CDM;
+      cs.stats.cmds = 2;
+      cs.robust_index_only = true;
+      cs.pending_robust_index_flush = true;
+      cs.start = stream_buf;
+      cs.current = stream_buf + 24;
+      cs.end = stream_buf + sizeof(stream_buf);
+      cs.weak_barrier_end = cs.current;
+      cs.overlap_precomp_end = cs.current;
+
+      hk_cdm_end_stream_flush(&cmd, &cs);
+      assert(!cs.pending_robust_index_flush);
+      assert(cs.strong_flush_end == cs.current);
+      assert(cs.weak_barrier_end == NULL);
+      assert(cs.alias_sites == 0);
+      assert(cs.memory_flush_end == NULL);
+
+      setenv("HK_ROBUST_IDX_BATCH", "0", 1);
+      hk_robust_idx_batch_reset_cache();
+      assert(!hk_robust_idx_batch_enabled());
+      unsetenv("HK_ROBUST_IDX_BATCH");
+      hk_robust_idx_batch_reset_cache();
+      assert(hk_robust_idx_batch_enabled());
    }
 
    puts("hk_index_robustness: ok");

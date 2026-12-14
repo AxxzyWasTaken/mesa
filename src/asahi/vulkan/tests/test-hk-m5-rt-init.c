@@ -12,6 +12,7 @@
 
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/lib/agx_bo.h"
+#include "asahi/lib/agx_device_aurora.h"
 #include "compiler/glsl_types.h"
 #include "drm-uapi/asahi_drm.h"
 #include "util/u_math.h"
@@ -362,6 +363,24 @@ check_m5_rt_init_va_and_nulls(void)
 
    /* NULL pointer guards on public entry points. */
    CHECK(!hk_m5_rt_supported(NULL));
+   init_m5_dev(&dev, true, false);
+   CHECK(hk_m5_rt_supported(&dev.dev));
+   struct agx_aurora_v2_state aurora = {0};
+   dev.dev.aurora_v2 = &aurora;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS && !dev.m5_rt.enabled);
+   aurora.info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RESOURCES |
+                             DRM_AURORA_FEAT_RENDER_RAY_QUERY;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   aurora.info.feat_compat = DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   dev.dev.params.features = 0;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+   dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_RESOURCES;
+   aurora.info.feat_compat |= DRM_AURORA_FEAT_COMPUTE_RESOURCES;
+   CHECK(hk_m5_rt_supported(&dev.dev));
+   dev.dev.chip = AGX_CHIP_G17P;
+   CHECK(!hk_m5_rt_supported(&dev.dev));
+
    CHECK(hk_m5_rt_init(NULL) == VK_ERROR_INITIALIZATION_FAILED);
    hk_m5_rt_finish(NULL);
    CHECK(hk_m5_rt_build_tri_program(NULL) == NULL);
@@ -446,9 +465,10 @@ check_m5_rt_init_va_and_nulls(void)
       }
    }
 
-   /* Positive control: valid init populates cmd fields via fill_compute(). */
+   /* Aurora needs compute ray queries and resources, not render queries. */
    reset_fakes(0, 0, false);
    init_m5_dev(&dev, true, true);
+   dev.dev.aurora_v2 = &aurora;
    CHECK(hk_m5_rt_init(&dev) == VK_SUCCESS);
    CHECK(dev.m5_rt.enabled);
    memset(&cmd, 0, sizeof(cmd));

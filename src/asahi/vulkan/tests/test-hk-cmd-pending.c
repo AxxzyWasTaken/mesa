@@ -8,6 +8,7 @@
 #include "hk_device.h"
 #include "hk_queue.h"
 #include "asahi/lib/agx_bo.h"
+#include "asahi/lib/agx_device_aurora.h"
 #include "util/u_atomic.h"
 
 #undef NDEBUG
@@ -212,6 +213,9 @@ test_vm_status_mirror_fast_reap(void)
 
       int32_t vm_ok = 0;
       dev.vm_status_mirror.word = &vm_ok;
+      struct drm_aurora_vm_status_page status = {.deferred_ok = 1};
+      struct agx_aurora_v2_state aurora = {.vm_status = &status};
+      dev.dev.aurora_v2 = &aurora;
       dev.cmd_syncobjs[0] = 0xdead;
       dev.cmd_syncobj_count = 1;
 
@@ -280,10 +284,9 @@ test_vm_status_mirror_fast_reap(void)
       simple_mtx_destroy(&dev.dev.bo_map_lock);
    }
 
-   /* Case 3: non-zero vm_status_mirror, lost device, multi-chunk submit, or
-    * async-submit queue must all fall back to per-syncobj polling (never
-    * fast-reap on fd == -1). */
-   for (unsigned mode = 0; mode < 4; ++mode) {
+   /* A VM error, device loss, multiple chunks, async submission or Aurora
+    * cancellation each require polling. An invalid fd cannot prove success. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
       struct hk_device dev;
       struct hk_queue queue;
       init_test_device(&dev, AGX_CHIP_G17S);
@@ -296,6 +299,11 @@ test_vm_status_mirror_fast_reap(void)
          p_atomic_set(&dev.vk._lost.lost, 1);
       if (mode == 3)
          queue.drm.async_submit = true;
+
+      struct drm_aurora_vm_status_page status = {0};
+      struct agx_aurora_v2_state aurora = {.vm_status = &status};
+      if (mode == 4)
+         dev.dev.aurora_v2 = &aurora;
 
       const unsigned chunks = (mode == 2) ? 2 : 1;
       for (unsigned i = 0; i < chunks; ++i)

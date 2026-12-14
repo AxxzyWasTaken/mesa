@@ -72,6 +72,8 @@ dep(const VkMemoryBarrier2 *b)
 
 /* Records and ends the case, then returns the patched= count the trace
  * reports when the first aliasing resource appears. */
+static bool g_use_residency;
+
 static unsigned
 run_case(enum wait_kind kind)
 {
@@ -116,7 +118,8 @@ run_case(enum wait_kind kind)
    }
    const VkBufferCreateInfo sbi = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+      .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+               (g_use_residency ? VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT : 0),
       .size = 1 << 20,
       .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
    };
@@ -190,7 +193,11 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .synchronization2 = VK_TRUE,
    };
-   const VkPhysicalDeviceFeatures f = {.sparseBinding = VK_TRUE};
+   g_use_residency = supported.sparseResidencyBuffer;
+   const VkPhysicalDeviceFeatures f = {
+      .sparseBinding = VK_TRUE,
+      .sparseResidencyBuffer = supported.sparseResidencyBuffer,
+   };
    const VkDeviceCreateInfo dci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f13,

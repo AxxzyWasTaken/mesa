@@ -245,7 +245,7 @@ hk_ResetEvent(VkDevice device, VkEvent _event)
  */
 static void
 hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                     uint8_t src_kinds, const struct hk_event *event)
+                     uint16_t src_kinds, const struct hk_event *event)
 {
    if (!cs || vk_command_buffer_has_error(&cmd->vk))
       return;
@@ -264,14 +264,14 @@ hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 static void
 hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
-               uint8_t src_kinds, bool set)
+               uint16_t src_kinds, bool set)
 {
    /* An earlier timestamp write is in a non-empty first scope: the host may
     * read its query once it sees the event. */
    if (src_kinds)
       hk_sync_flush_stamp_copies(cmd);
-   const uint8_t host_kinds = hk_sync_take_host_flush(cmd);
-   uint8_t scope = hk_sync_stamp_scope(src_kinds) | host_kinds;
+   const uint16_t host_kinds = hk_sync_take_host_flush(cmd);
+   uint16_t scope = hk_sync_stamp_scope(src_kinds) | host_kinds;
    /* A stamped event may have been set by a retirement timestamp on an
     * earlier stream; include HK_SYNC_STAMP even for an empty source scope so
     * a subsequent reset orders after that retirement publication. */
@@ -356,7 +356,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    perf_debug(cmd, "Set event");
 
    assert(pDependencyInfo->sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-   uint8_t src_kinds, dst_kinds;
+   uint16_t src_kinds, dst_kinds;
    hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                             &src_kinds, &dst_kinds);
 
@@ -508,7 +508,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       VK_FROM_HANDLE(hk_event, event, pEvents[i]);
       assert(pDependencyInfos[i].sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
 
-      uint8_t src_kinds, dst_kinds;
+      uint16_t src_kinds, dst_kinds;
       hk_sync_dependency_kinds(&pDependencyInfos[i], hk_sync_image_class(cmd),
                                &src_kinds, &dst_kinds);
 
@@ -518,7 +518,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
        * destination stages. The wait itself is a compute stream that polls
        * the status word on G17P, so a host-side vkSetEvent is honoured;
        * ordering behind the set's source scope then carries through it. */
-      uint8_t wait_scope = src_kinds;
+      uint16_t wait_scope = src_kinds;
       if (event->ts_handle)
          wait_scope |= HK_SYNC_STAMP;
       struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
@@ -560,7 +560,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
        * that scope passed in so its decode waits for the set's work. A host
        * operation there needs no GPU wait: the host sets the event before it
        * submits the wait (VUID-vkSetEvent-event-09543). */
-      uint8_t init_dst;
+      uint16_t init_dst;
       const bool init = brl_discard_init_prepare(
          cmd, &pDependencyInfos[i],
          hk_event_wait_polls(dev) ? 0 : src_kinds, &init_dst);
@@ -573,6 +573,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
           !HK_PERF(dev, FULLCDMBARRIER)) {
          cmd->state.cs.cdm_barrier_pending = true;
          cmd->state.cs.cdm_barrier_full_needed = true;
+         cmd->state.cs.cdm_barrier_war_only = false;
       }
       hk_sync_pipeline_barrier_info(cmd, &pDependencyInfos[i],
                                     hk_sync_image_class(cmd));

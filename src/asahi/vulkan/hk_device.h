@@ -27,6 +27,7 @@
 #include "hk_descriptor_table.h"
 #include "hk_gpu_waits.h"
 #include "hk_host_alias.h"
+#include "hk_sparse_alias.h"
 #include "hk_native_sampler.h"
 #include "hk_queue.h"
 #include "hk_m5_rt.h"
@@ -178,6 +179,57 @@ struct hk_device {
     * conservatively upgrade their aliased attachment renders to
     * HK_SYNC_GFX_MEM. */
    uint32_t buffer_alias_mem_gen;
+
+   /* Atomic 0->1 sticky flag set once the device creates any linear shader
+    * image (VK_IMAGE_TILING_LINEAR or DRM_FORMAT_MOD_LINEAR with SAMPLED or
+    * STORAGE usage). While 0, optimal 1D/2D/3D/Cube texture reads cannot
+    * legally observe bytes written via a VkBuffer SSBO store. */
+   uint32_t had_linear_shader_image;
+
+   /* Monotonic counter incremented atomically whenever a GPU-readable buffer
+    * or an image aliases an hk_device_memory that also backs a
+    * TRANSFER_DST-only buffer. Checked by host-CPU async query copy so late
+    * aliasing conservatively marks the destination GPU-readable. */
+   uint32_t qcopy_alias_gen;
+
+   /* Host-CPU async query copy controls and fast-path atomic counters.
+    * host_qcopy_enabled is computed once at device creation from HK_HOST_QCOPY
+    * and hk_queue_host_qcopy_supported() so non-native-AGX3 chips pay zero
+    * tracking overhead. When host_qcopy_inflight == 0, submits and teardown
+    * skip all host-qcopy worker locks. */
+   bool host_qcopy_enabled;
+   bool host_qcopy_stats;
+   /* Submit-time detachment of deferred graphics-scoped leading timestamps
+    * onto barrier-only CDM carriers (or preceding untimestamped streams) so
+    * TA(B) can overlap 3D(A). Controlled by HK_LEAD_TS_DETACH (default on). */
+   bool lead_ts_detach_enabled;
+   bool ts_alias_pack_enabled;
+   bool empty_cdm_coalesce_enabled;
+   int32_t host_qcopy_inflight;
+   /* Monotonic count of queues that have ever submitted VkEvent work and may
+    * still have an unresolved vkCmdWaitEvents pending. */
+   uint32_t host_qcopy_event_submits;
+
+   /* Host-CPU timestamp query reset elision controls (HK_HOST_QRESET=0
+    * disables both leading-prefix CB elision and mid-submit stream stripping).
+    * Atomic diagnostic counters are updated only when host_qreset_stats is
+    * true. */
+   bool host_qreset_enabled;
+   bool host_qreset_stats;
+   struct {
+      uint64_t elided_cbs;
+      uint64_t elided_streams;
+      uint64_t elided_resets;
+      uint64_t elided_queries;
+      uint64_t fb_ext_wait;
+      uint64_t fb_wait_pending;
+      uint64_t fb_stamp;
+      uint64_t fb_gpu_access;
+      uint64_t fb_budget;
+      uint64_t fb_unavailable;
+      uint64_t fb_host_qcopy;
+      uint64_t fb_same_submit;
+   } host_qreset_counters;
    struct {
       /* VA-tagged caches (hk_va_tagged_caches()): the device enabled a
        * feature through which memory can get a second address, so the scope
@@ -202,6 +254,9 @@ struct hk_device {
        * it exclusively (taken after cmd_lock). */
       struct u_rwlock patch_lock;
    } host_alias;
+   /* Exact per-page sparse-buffer VA-alias tracker for single-VA binding-only
+    * sparse buffers on soft-fault VA-tagged chips. */
+   struct hk_sparse_alias sparse_alias;
    /* Monotonic generation counter bumped on vkEndCommandBuffer and when a
     * command buffer's alias/sparse patch sites are rewritten; validates
     * per-queue cached packed compute submissions by (pointer, pack_gen). */
@@ -410,6 +465,21 @@ struct hk_device {
       uint32_t next_size[HK_CMD_SLAB_COUNT];
    } vdm;
 
+   /* Active VkCommandPool count (atomic), used to bound per-pool idle caches
+    * when an application keeps many command pools alive at once. */
+   uint32_t num_cmd_pools;
+
+   /* Bounded device-wide cache of warm standalone hk_cmd_bo objects (mapped,
+    * zero-faulted, and retaining any VDM alias). Pools above their scaled
+    * local cache cap hand idle BOs here so multi-pool workloads reuse warm
+    * command memory without hoarding it per pool. */
+   struct {
+      bool ready;
+      simple_mtx_t lock;
+      struct list_head free_bos[HK_CMD_BO_TYPE_COUNT];
+      uint32_t num_free_bos[HK_CMD_BO_TYPE_COUNT];
+   } cmd_bos;
+
    bool cmd_pending_ready;
    /* Number of queues currently linked into cmd_pending_queues. */
    int cmd_pending_active;
@@ -450,6 +520,15 @@ struct hk_device {
       bool ready;
       bool oom;
       bool gpu_access_oom;
+      /* Set if any noted stamp had an offset not aligned to sizeof(uint64_t),
+       * disabling direct O(1) per-query hash lookups in host-reset checks. */
+      bool has_unaligned_stamp;
+      /* Small set of queues that currently have entries in pending[], used by
+       * hk_query_stamps_host_reset_conflict() to probe slot_index in O(1) per
+       * reset query instead of linearly scanning thousands of pending stamps. */
+      bool stamp_queues_overflow;
+      uint32_t stamp_queue_count;
+      struct hk_queue *stamp_queues[16];
       /* Atomic mirrors of pending / gpu_access element counts for lock-free
        * empty checks. */
       uint32_t pending_count;
@@ -557,6 +636,10 @@ struct hk_device {
       struct util_dynarray counts;
    } external_bos;
 };
+
+VkResult hk_init_internal_shaders(struct hk_internal_shaders *s);
+void hk_destroy_internal_shaders(struct hk_device *dev,
+                                 struct hk_internal_shaders *s, bool part);
 
 void hk_g17p_compute_program_cache_finish(struct hk_device *dev);
 bool hk_g17p_compute_program_cache_prewarm(struct hk_device *dev,
@@ -717,6 +800,11 @@ hk_cdm_caches_pending(const struct hk_device *dev)
  * alias appears. Returns how many command buffers it wrote. */
 unsigned hk_device_patch_alias_sites(struct hk_device *dev);
 
+/* Writes the patch sites only of executable command buffers that deferred an
+ * SSBO visibility flush across a read-only optimal texture dispatch
+ * (linear_img_deferred_ro_tex), leaving pure-SSBO recordings untouched. */
+unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
+
 /* What made alias_live leave 0 (ASAHI_MESA_DEBUG=hktrace). */
 enum hk_alias_cause {
    HK_ALIAS_CAUSE_IMPORT,
@@ -792,6 +880,9 @@ hk_device_va_alias_put(struct hk_device *dev)
 void hk_submit_patch_alias_sites(struct hk_device *dev,
                                  struct vk_command_buffer *const *cmds,
                                  unsigned count);
+void hk_submit_patch_linear_image_sites(struct hk_device *dev,
+                                        struct vk_command_buffer *const *cmds,
+                                        unsigned count);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)

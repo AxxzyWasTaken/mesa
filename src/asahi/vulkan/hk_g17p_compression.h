@@ -260,7 +260,7 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
    VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
       VK_IMAGE_CREATE_ALIAS_BIT;
-   if (color && info->imageType == VK_IMAGE_TYPE_2D)
+   if ((color || depth) && info->imageType == VK_IMAGE_TYPE_2D)
       allowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
    if (color_1_8b && info->imageType == VK_IMAGE_TYPE_3D)
       allowed_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
@@ -312,17 +312,21 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
           info->samples == VK_SAMPLE_COUNT_4_BIT) &&
          depth && !(info->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
       /* Single-level depth arrays across native HAL200 (single-sample both
-       * planes, and 2x/4x MSAA plane 0). Every access to one layer addresses
-       * its metadata at compression_layer_stride_B: ZLS (with the metadata
-       * layer stride for layered rendering), the metadata fast clear, the
-       * texture and PBE descriptors. The graphics copies, uploads and blits
-       * split into single-layer passes (hk_cmd_meta.c). */
+       * planes, including cube-compatible single-sample depth arrays, and
+       * 2x/4x MSAA plane 0). Every access to one layer addresses its metadata
+       * at compression_layer_stride_B: ZLS (with the metadata layer stride
+       * for layered and single-face rendering), the metadata fast clear, and
+       * the Gen9 texture and PBE descriptors. The graphics copies, uploads
+       * and blits split into single-layer passes (hk_cmd_meta.c). */
       const bool depth_array =
          (info->samples == VK_SAMPLE_COUNT_1_BIT || depth_ms) &&
          info->mipLevels == 1 && depth;
       if (info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
           !info->arrayLayers || (info->arrayLayers != 1 && !depth_array) ||
           (info->samples != VK_SAMPLE_COUNT_1_BIT && !depth_ms) ||
+          ((info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+           (multisampled || info->extent.width != info->extent.height ||
+            info->arrayLayers % 6)) ||
           info->tiling != VK_IMAGE_TILING_OPTIMAL || info->mipLevels < 1 ||
           (info->flags & ~allowed_flags) || (info->usage & ~allowed_usage) ||
           info->extent.width < 16 || info->extent.height < 16)
@@ -385,6 +389,31 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
                                  info->extent.height))
       return false;
    return true;
+}
+
+/* Parse HK_3D_RT_COMPRESS env override: enabled by default; "0", "false",
+ * "no", or "off" (ASCII case-insensitive) disables 3D color-attachment
+ * compression for A/B testing. */
+static inline bool
+hk_3d_rt_compress_parse_opt(const char *val)
+{
+   if (!val || !val[0])
+      return true;
+
+   char lower[8];
+   size_t n = 0;
+   while (val[n] && n < sizeof(lower) - 1) {
+      char c = val[n];
+      if (c >= 'A' && c <= 'Z')
+         c = (char)(c - 'A' + 'a');
+      lower[n++] = c;
+   }
+   if (val[n])
+      return true;
+   lower[n] = '\0';
+
+   return strcmp(lower, "0") != 0 && strcmp(lower, "false") != 0 &&
+          strcmp(lower, "no") != 0 && strcmp(lower, "off") != 0;
 }
 
 /* HAL200 compression policy without a specific chip id: admits all
@@ -755,8 +784,10 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
  * heavily is slow on this GPU. R16F (bit 2) is a separate class and keeps
  * compressing. */
 #define HK_M5_STORAGE_R16 (1u << 10)
-/* Single-level, page-aligned 2D arrays and cube maps (1-8 byte texels,
- * <= HK_M5_STORE_MAX_SLICES layers) with Gen10 compressed storage PBE. */
+/* Page-aligned 2D arrays and cube maps (1-8 byte texels,
+ * <= HK_M5_STORE_MAX_SLICES layers) with Gen10 compressed storage PBE
+ * (single-level on 3D-lowered parts; mipmapped B10G11R11_UFLOAT_PACK32 on
+ * parts with agx_chip_m5_layer_operand()). */
 #define HK_M5_STORAGE_LAYERED (1u << 15)
 
 /* Every M5 storage compression class (bits 0-15), less R16. */

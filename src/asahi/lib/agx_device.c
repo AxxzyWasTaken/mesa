@@ -24,6 +24,7 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_compile.h"
+#include "agx_device_aurora.h"
 #include "agx_device_virtio.h"
 #include "agx_scratch.h"
 #include "decode.h"
@@ -165,27 +166,36 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
     */
    bool free_va = true;
    if (dev->is_virtio && bo->va) {
+      const bool has_ro = bo->ro_shadow_bound || bo->va->ro_guard_bound;
       struct drm_asahi_gem_bind_op ops[2] = {
          {
             .flags = DRM_ASAHI_BIND_UNBIND,
-            .range = bo->size,
+            .range = bo->va->guard_bound ? bo->va->size_B : bo->size,
             .addr = bo->va->addr,
          },
          {
             .flags = DRM_ASAHI_BIND_UNBIND,
-            .range = bo->size,
-            .addr = bo->ro_shadow_bound
-                       ? agx_rw_addr_to_ro(dev, bo->va->addr)
-                       : 0,
+            .range = bo->va->ro_guard_bound ? bo->va->size_B : bo->size,
+            .addr = has_ro ? agx_rw_addr_to_ro(dev, bo->va->addr) : 0,
          },
       };
-      free_va = !dev->ops.bo_bind(dev, ops, bo->ro_shadow_bound ? 2 : 1);
+      free_va = !dev->ops.bo_bind(dev, ops, has_ro ? 2 : 1);
+      if (free_va) {
+         bo->va->guard_bound = false;
+         bo->va->ro_guard_bound = false;
+      }
    }
    if (free_va)
       agx_va_free(dev, bo->va, false);
 
    if (bo->prime_fd != -1)
       close(bo->prime_fd);
+
+   if (bo->live_counted) {
+      bo->live_counted = false;
+      if (dev->live_bo_size_counter)
+         p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+   }
 
    /* Reset the handle. This has to happen before the GEM close to avoid a race.
     */
@@ -208,6 +218,9 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
 static bool
 agx_drm_vm_status(struct agx_device *dev, int32_t *error)
 {
+   if (dev->aurora_v2)
+      return agx_aurora_v2_vm_failed(dev, error);
+
    if (!(dev->params.features & DRM_ASAHI_FEATURE_VM_STATUS))
       return false;
 
@@ -236,9 +249,28 @@ agx_device_vm_failed(struct agx_device *dev)
    return agx_drm_vm_status(dev, &error) && error != 0;
 }
 
+/* A word the kernel keeps equal to this device's VM error and that is mapped
+ * without registration, read as DRM_ASAHI_FEATURE_VM_STATUS_MIRROR's: the
+ * status page drm/aurora maps for every VM. NULL where there is none. */
+const int32_t *
+agx_vm_status_word(struct agx_device *dev)
+{
+   return dev->aurora_v2 ? agx_aurora_v2_vm_status_word(dev) : NULL;
+}
+
+/* Whether compute commands may carry shader-context scratch and intersection
+ * tables: on the native path, where the kernel's own driver takes them with
+ * every compute command, and on drm/aurora where it reports
+ * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY. */
+bool
+agx_compute_ray_query(const struct agx_device *dev)
+{
+   return !dev->aurora_v2 || agx_aurora_v2_compute_ray_query(dev);
+}
+
 static int
-agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
-                uint32_t count)
+agx_drm_bo_bind_batch(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                      uint32_t count, bool quiet_einval, bool *vm_failed_out)
 {
    struct drm_asahi_vm_bind vm_bind = {
       .num_binds = count,
@@ -250,6 +282,19 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
    /* Before the trace, whose logging may change errno. */
    const int saved_errno = errno;
+   int32_t vm_error = 0;
+   bool vm_failed = false;
+
+   if (ret) {
+      vm_failed = agx_drm_vm_status(dev, &vm_error) && vm_error != 0;
+      if (vm_failed_out)
+         *vm_failed_out = vm_failed;
+      if (quiet_einval && saved_errno == EINVAL && !vm_failed) {
+         errno = saved_errno;
+         return ret;
+      }
+   }
+
    for (uint32_t i = 0; i < count; ++i) {
       agx_bo_trace(dev, "%c addr=%#" PRIx64 " range=%#" PRIx64 " handle=%u "
                    "offset=%#" PRIx64 " flags=%#x ret=%d",
@@ -269,8 +314,7 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                  (unsigned long long)ops[i].offset, ops[i].handle,
                  ops[i].flags);
       }
-      int32_t vm_error = 0;
-      if (agx_drm_vm_status(dev, &vm_error) && vm_error != 0) {
+      if (vm_failed) {
          fprintf(stderr, "; VM %u carries sticky error %d (%s) -- every later "
                          "map is refused, so this bind is a consequence of an "
                          "earlier submission failure, not of this address",
@@ -281,6 +325,41 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
    }
 
    return ret;
+}
+
+static int
+agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                uint32_t count)
+{
+   /* Match MAX_BINDS in the kernel's g16/params.rs. */
+   const uint32_t limit = 4096;
+   uint32_t cap = p_atomic_read_relaxed(&dev->vm_bind_limit);
+
+   if (!cap) {
+      bool vm_failed = false;
+      int ret = agx_drm_bo_bind_batch(dev, ops, count, count > limit,
+                                      &vm_failed);
+      if (!ret || count <= limit || errno != EINVAL || vm_failed)
+         return ret;
+      cap = limit;
+   }
+
+   if (count <= cap)
+      return agx_drm_bo_bind_batch(dev, ops, count, false, NULL);
+
+   for (uint32_t first = 0; first < count;) {
+      const uint32_t n = MIN2(count - first, cap);
+      int ret = agx_drm_bo_bind_batch(dev, ops + first, n, false, NULL);
+      if (ret)
+         return first ? AGX_BO_BIND_PARTIAL : ret;
+
+      if (!first)
+         p_atomic_set(&dev->vm_bind_limit, cap);
+
+      first += n;
+   }
+
+   return 0;
 }
 
 uint64_t
@@ -345,6 +424,118 @@ agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
    };
 
    return dev->ops.bo_bind(dev, &op, 1);
+}
+
+/*
+ * Bind a BO at `addr` and, on !soft_fault non-USC VAs, batch a second op in
+ * the same VM_BIND ioctl mapping dev->zero_bo read-only over the trailing
+ * dev->guard_size bytes.
+ */
+int
+agx_bo_bind_with_guard(struct agx_device *dev, struct agx_bo *bo,
+                       struct agx_va *va, uint64_t addr, size_t size_B,
+                       uint64_t offset_B, uint32_t flags, bool is_ro)
+{
+   if (!agx_va_needs_zero_guard(dev, va) ||
+       va->size_B - dev->guard_size != size_B)
+      return agx_bo_bind(dev, bo, addr, size_B, offset_B, flags);
+
+   assert((size_B % 16384) == 0 && "alignment required");
+   assert((offset_B % 16384) == 0 && "alignment required");
+   assert((addr % 16384) == 0 && "alignment required");
+   assert((dev->guard_size % 16384) == 0 && "alignment required");
+
+   const uint64_t guard_addr = addr + size_B;
+   if (agx_va_overlaps_runtime_graph_hole(dev->chip, addr, size_B) ||
+       agx_va_overlaps_runtime_graph_hole(dev->chip, guard_addr,
+                                          dev->guard_size)) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   struct drm_asahi_gem_bind_op ops[2] = {
+      {
+         .flags = flags,
+         .handle = bo ? bo->uapi_handle : 0,
+         .offset = offset_B,
+         .range = size_B,
+         .addr = addr,
+      },
+      {
+         .flags = DRM_ASAHI_BIND_READ,
+         .handle = dev->zero_bo->uapi_handle,
+         .offset = 0,
+         .range = dev->guard_size,
+         .addr = guard_addr,
+      },
+   };
+
+   int ret = dev->ops.bo_bind(dev, ops, ARRAY_SIZE(ops));
+   if (!ret) {
+      if (is_ro)
+         va->ro_guard_bound = true;
+      else
+         va->guard_bound = true;
+   }
+   return ret;
+}
+
+/*
+ * Map dev->zero_bo read-only over the trailing dev->guard_size bytes of `va`
+ * (and optionally its +sparse_ro_offset read-only shadow) in one VM_BIND.
+ */
+int
+agx_va_bind_zero_guard(struct agx_device *dev, struct agx_va *va, bool with_ro)
+{
+   if (!agx_va_needs_zero_guard(dev, va))
+      return 0;
+
+   assert((dev->guard_size % 16384) == 0 && "alignment required");
+
+   const uint64_t bound_size_B = va->size_B - dev->guard_size;
+   const uint64_t rw_guard = va->addr + bound_size_B;
+   const bool do_ro = with_ro && !(va->flags & AGX_VA_EXTRA);
+
+   if (agx_va_overlaps_runtime_graph_hole(dev->chip, rw_guard,
+                                          dev->guard_size)) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   struct drm_asahi_gem_bind_op ops[2];
+   uint32_t count = 0;
+
+   ops[count++] = (struct drm_asahi_gem_bind_op){
+      .flags = DRM_ASAHI_BIND_READ,
+      .handle = dev->zero_bo->uapi_handle,
+      .offset = 0,
+      .range = dev->guard_size,
+      .addr = rw_guard,
+   };
+
+   if (do_ro) {
+      const uint64_t ro_guard = agx_rw_addr_to_ro(dev, va->addr) + bound_size_B;
+      if (agx_va_overlaps_runtime_graph_hole(dev->chip, ro_guard,
+                                             dev->guard_size)) {
+         errno = EINVAL;
+         return -1;
+      }
+      ops[count++] = (struct drm_asahi_gem_bind_op){
+         .flags = DRM_ASAHI_BIND_READ,
+         .handle = dev->zero_bo->uapi_handle,
+         .offset = 0,
+         .range = dev->guard_size,
+         .addr = ro_guard,
+      };
+   }
+
+   int ret = dev->ops.bo_bind(dev, ops, count);
+   if (!ret) {
+      va->guard_bound = true;
+      if (do_ro)
+         va->ro_guard_bound = true;
+   }
+   return ret;
 }
 
 /*
@@ -478,7 +669,8 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       bind |= DRM_ASAHI_BIND_WRITE;
    }
 
-   ret = agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0, bind);
+   ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
+                                bind, false);
    if (ret) {
       int32_t vm_error = 0;
 
@@ -504,6 +696,9 @@ static int
 agx_drm_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
                    bool read_only, uint32_t *handle)
 {
+   if (dev->aurora_v2)
+      return agx_aurora_v2_bo_userptr(dev, ptr, size, read_only, handle);
+
    struct drm_asahi_gem_userptr args = {
       .userptr = (uintptr_t)ptr,
       .size = size,
@@ -598,7 +793,8 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
    if (!(flags & AGX_BO_READONLY))
       bind |= DRM_ASAHI_BIND_WRITE;
 
-   if (agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0, bind)) {
+   if (agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0, bind,
+                              false)) {
       int err = errno;
       agx_bo_free(dev, bo);
       errno = err;
@@ -616,6 +812,9 @@ agx_bo_set_resident(struct agx_device *dev, struct agx_bo *bo, bool keep)
 {
    if (!agx_has_residency_control(dev))
       return -EOPNOTSUPP;
+
+   if (dev->aurora_v2)
+      return agx_aurora_v2_bo_set_resident(dev, bo->uapi_handle, keep);
 
    struct drm_asahi_gem_residency args = {
       .handle = bo->uapi_handle,
@@ -730,8 +929,9 @@ agx_bo_import(struct agx_device *dev, int fd)
          bo->uapi_handle = bo->handle;
       }
 
-      ret = agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0,
-                        DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+      ret = agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
+                                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+                                   false);
       if (ret) {
          fprintf(stderr, "import failed: Could not bind BO at 0x%llx\n",
                  (long long)bo->va->addr);
@@ -1064,7 +1264,9 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
       agx_bo_unreference(dev, dev->usc_base_bo);
       agx_bo_unreference(dev, dev->g17p_render_context_bo);
       agx_bo_unreference(dev, dev->scratch_bo);
+      agx_bo_cache_evict_all(dev);
       agx_bo_unreference(dev, dev->zero_bo);
+      dev->zero_bo = NULL;
       if (initialized & AGX_INIT_PRINTF)
          u_printf_destroy(&dev->printf);
       agx_bo_cache_evict_all(dev);
@@ -1094,6 +1296,8 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
       vdrm_device_close(dev->vdrm);
       dev->vdrm = NULL;
    }
+   if (dev->aurora_v2)
+      agx_aurora_v2_close_device(dev);
 }
 
 bool
@@ -1119,7 +1323,28 @@ agx_open_device(void *memctx, struct agx_device *dev)
          goto fail;
       }
 
-      if (agx_is_native_drm_driver(version->name)) {
+      /* drm/aurora reports "aurora-agx" and takes UAPI 3 (aurora_drm.h) from
+       * 3.1 (3.0 refuses its render and compute flags); a later major is
+       * refused. Stock drm/asahi reports "aurora" (or "asahi") at any major
+       * and takes the native asahi_drm.h path below. */
+      const bool aurora_v2 =
+         !strcmp(version->name, AGX_DRM_DRIVER_NAME_AURORA);
+      if (aurora_v2 &&
+          (version->version_major != 3 || version->version_minor < 1)) {
+         fprintf(stderr, "Unsupported Aurora DRM UAPI version %d.%d\n",
+                 version->version_major, version->version_minor);
+         drmFreeVersion(version);
+         goto fail;
+      } else if (aurora_v2) {
+         dev->is_virtio = false;
+         dev->render_rsrc_spec_hi = true;
+         dev->ops = agx_aurora_v2_ops;
+         if (!agx_aurora_v2_open_device(dev)) {
+            fprintf(stderr, "Error initializing Aurora DRM backend\n");
+            drmFreeVersion(version);
+            goto fail;
+         }
+      } else if (agx_is_native_drm_driver(version->name)) {
          dev->is_virtio = false;
          /* The 0.2 rule describes the "asahi" numbering only. The "aurora"
           * kernel versions its UAPI separately and gates the high dwords on
@@ -1788,8 +2013,10 @@ agx_close_device(struct agx_device *dev)
          dev, ARRAY_SIZE(agx_g17p_render_context_low_slots));
    }
    agx_bo_unreference(dev, dev->g17p_render_context_bo);
-   agx_bo_unreference(dev, dev->zero_bo);
    agx_bo_unreference(dev, dev->scratch_bo);
+   agx_bo_cache_evict_all(dev);
+   agx_bo_unreference(dev, dev->zero_bo);
+   dev->zero_bo = NULL;
    u_printf_destroy(&dev->printf);
    agx_bo_cache_evict_all(dev);
    util_sparse_array_finish(&dev->bo_map);
@@ -1804,6 +2031,9 @@ agx_close_device(struct agx_device *dev)
    if (agx_chip_native_agx3(dev->chip))
       util_vma_heap_finish(&dev->g17p_vdm_alias_heap);
    glsl_type_singleton_decref();
+
+   if (dev->aurora_v2)
+      agx_aurora_v2_close_device(dev);
 
    close(dev->fd);
    dev->fd = -1;

@@ -4,6 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "hk_agx3_as_format.h"
 #include "hk_device.h"
 #include "hk_buffer_view.h"
 #include "hk_frame_anatomy.h"
@@ -259,7 +260,7 @@ internal_key_equal(const void *a_, const void *b_)
           a->stop == b->stop && memcmp(a->key, b->key, a->key_size) == 0;
 }
 
-static VkResult
+VkResult
 hk_init_internal_shaders(struct hk_internal_shaders *s)
 {
    s->ht = _mesa_hash_table_create(NULL, internal_key_hash, internal_key_equal);
@@ -270,7 +271,7 @@ hk_init_internal_shaders(struct hk_internal_shaders *s)
    return VK_SUCCESS;
 }
 
-static void
+void
 hk_destroy_internal_shaders(struct hk_device *dev,
                             struct hk_internal_shaders *s, bool part)
 {
@@ -533,6 +534,15 @@ hk_init_vm_status_mirror(struct hk_device *dev)
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_VM_STATUS_MIRROR))
       return;
 
+   /* drm/aurora keeps the word in the status page every VM maps: read it
+    * there. hk_finish_vm_status_mirror() drops it before agx_close_device()
+    * destroys the VM and unmaps the page. */
+   const int32_t *direct = agx_vm_status_word(&dev->dev);
+   if (direct) {
+      dev->vm_status_mirror.word = (int32_t *)direct;
+      return;
+   }
+
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, 16384, 0, AGX_BO_WRITEBACK, "VM status mirror");
    if (!bo)
@@ -555,7 +565,7 @@ hk_init_vm_status_mirror(struct hk_device *dev)
       .pointer = (uintptr_t)&mirror,
       .size = sizeof(mirror),
    };
-   if (drmIoctl(dev->dev.fd, DRM_IOCTL_ASAHI_GET_PARAMS, &query)) {
+   if (dev->dev.ops.simple_ioctl(&dev->dev, DRM_IOCTL_ASAHI_GET_PARAMS, &query)) {
       agx_bo_unreference(&dev->dev, bo);
       return;
    }
@@ -701,7 +711,7 @@ hk_check_status(struct vk_device *device)
       };
       /* A DRM syncobj can signal an error fence successfully. The kernel
        * publishes this sticky VM error before signaling such a fence. */
-      if (drmIoctl(dev->dev.fd, DRM_IOCTL_ASAHI_GET_PARAMS, &query))
+      if (dev->dev.ops.simple_ioctl(&dev->dev, DRM_IOCTL_ASAHI_GET_PARAMS, &query))
          return vk_device_set_lost(&dev->vk, "VM status query failed: %m");
       if (status.error)
          return vk_device_set_lost(&dev->vk, "GPU VM %u failed: %s",
@@ -1130,6 +1140,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
    list_inithead(&dev->host_alias.cmd_buffers);
    u_rwlock_init(&dev->host_alias.patch_lock);
+   hk_sparse_alias_init(&dev->sparse_alias);
    /* dev->dev is opened below: the chip comes from pdev. */
    dev->host_alias.trace = hk_va_tagged_caches(pdev->dev.chip) &&
       (pdev->dev.debug & AGX_DBG_HKTRACE);
@@ -1218,9 +1229,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.enabled_features.descriptorBufferCaptureReplay;
 
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
-    * vkFreeMemory, so include their bytes across every logical device. */
+    * vkFreeMemory, and driver-internal live BOs consume the same heap, so
+    * include both across every logical device. */
    assert(pdev->mem_heap_count == 1);
    dev->dev.bo_cache.size_counter = pdev->mem_heaps[0].cached;
+   dev->dev.live_bo_size_counter = pdev->mem_heaps[0].internal;
    bool succ = agx_open_device(NULL, &dev->dev);
    drmFreeDevice(&drm_device);
    if (!succ) {
@@ -1239,6 +1252,30 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->submit_batch_size = instance->drirc.performance.submit_batch_size;
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
+   const bool host_qcopy_env = debug_get_bool_option("HK_HOST_QCOPY", true);
+   dev->host_qcopy_enabled =
+      hk_queue_host_qcopy_supported(&dev->dev, host_qcopy_env);
+   dev->host_qcopy_stats =
+      dev->host_qcopy_enabled &&
+      (debug_get_bool_option("HK_HOST_QCOPY_STATS", false) ||
+       (dev->dev.debug & AGX_DBG_PERF) != 0);
+   const bool host_qreset_env = debug_get_bool_option("HK_HOST_QRESET", true);
+   dev->host_qreset_enabled =
+      hk_queue_host_qreset_supported(&dev->dev, host_qreset_env);
+   dev->host_qreset_stats =
+      dev->host_qreset_enabled &&
+      (debug_get_bool_option("HK_HOST_QRESET_STATS", false) ||
+       (dev->dev.debug & AGX_DBG_PERF) != 0);
+   dev->lead_ts_detach_enabled =
+      debug_get_bool_option("HK_LEAD_TS_DETACH", true);
+   dev->ts_alias_pack_enabled =
+      debug_get_bool_option("HK_TS_ALIAS_PACK", true) &&
+      dev->host_qcopy_enabled &&
+      agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) !=
+         0;
+   dev->empty_cdm_coalesce_enabled =
+      debug_get_bool_option("HK_EMPTY_CDM_COALESCE", true);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
@@ -1443,6 +1480,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_cmd_pending_init(dev);
    hk_query_stamps_init(dev);
    hk_events_init(dev);
+   hk_device_init_cmd_bos(dev);
    simple_mtx_init(&dev->vdm.lock, mtx_plain);
    for (unsigned class = 0; class < HK_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev->vdm.slabs[class]);
@@ -1473,7 +1511,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 fail_null_fs:
    hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
 fail_meta:
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
       hk_gen1_rq_finish(dev);
    hk_device_finish_meta(dev);
 fail_accel_struct:
@@ -1523,6 +1561,7 @@ fail_dev:
 fail_fd:
    close(dev->dev.fd);
 fail_init:
+   hk_sparse_alias_fini(&dev->sparse_alias);
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
@@ -1556,7 +1595,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    util_dynarray_fini(&dev->external_bos.list);
    u_rwlock_destroy(&dev->external_bos.lock);
 
-   if (!agx_chip_g17_m5(dev->dev.chip))
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
       hk_gen1_rq_finish(dev);
    hk_device_finish_meta(dev);
    hk_shader_binary_cache_finish(dev);
@@ -1592,7 +1631,49 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_cmd_pending_finish(dev);
    simple_mtx_destroy(&dev->cmd_pending_lock);
    hk_events_finish(dev);
+   if (dev->host_qreset_stats) {
+      const uint64_t elided_cbs =
+         p_atomic_read(&dev->host_qreset_counters.elided_cbs);
+      const uint64_t elided_streams =
+         p_atomic_read(&dev->host_qreset_counters.elided_streams);
+      const uint64_t elided_resets =
+         p_atomic_read(&dev->host_qreset_counters.elided_resets);
+      const uint64_t elided_queries =
+         p_atomic_read(&dev->host_qreset_counters.elided_queries);
+      const uint64_t fb_ext_wait =
+         p_atomic_read(&dev->host_qreset_counters.fb_ext_wait);
+      const uint64_t fb_wait_pending =
+         p_atomic_read(&dev->host_qreset_counters.fb_wait_pending);
+      const uint64_t fb_stamp =
+         p_atomic_read(&dev->host_qreset_counters.fb_stamp);
+      const uint64_t fb_gpu_access =
+         p_atomic_read(&dev->host_qreset_counters.fb_gpu_access);
+      const uint64_t fb_budget =
+         p_atomic_read(&dev->host_qreset_counters.fb_budget);
+      const uint64_t fb_unavailable =
+         p_atomic_read(&dev->host_qreset_counters.fb_unavailable);
+      const uint64_t fb_host_qcopy =
+         p_atomic_read(&dev->host_qreset_counters.fb_host_qcopy);
+      const uint64_t fb_same_submit =
+         p_atomic_read(&dev->host_qreset_counters.fb_same_submit);
+      if (elided_cbs || elided_streams || fb_ext_wait || fb_wait_pending ||
+          fb_stamp || fb_gpu_access || fb_budget || fb_unavailable ||
+          fb_host_qcopy || fb_same_submit) {
+         fprintf(stderr,
+                 "borealis: host_qreset stats: elided_cbs=%" PRIu64
+                 " elided_streams=%" PRIu64 " elided_resets=%" PRIu64
+                 " elided_queries=%" PRIu64 " fb_ext_wait=%" PRIu64
+                 " fb_wait_pending=%" PRIu64 " fb_stamp=%" PRIu64
+                 " fb_gpu_access=%" PRIu64 " fb_budget=%" PRIu64
+                 " fb_unavailable=%" PRIu64 " fb_host_qcopy=%" PRIu64
+                 " fb_same_submit=%" PRIu64 "\n",
+                 elided_cbs, elided_streams, elided_resets, elided_queries,
+                 fb_ext_wait, fb_wait_pending, fb_stamp, fb_gpu_access,
+                 fb_budget, fb_unavailable, fb_host_qcopy, fb_same_submit);
+      }
+   }
    hk_query_stamps_finish(dev);
+   hk_device_finish_cmd_bos(dev);
    hk_device_finish_vdm_slabs(dev);
    simple_mtx_destroy(&dev->vdm.lock);
 
@@ -1627,6 +1708,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
+   hk_sparse_alias_fini(&dev->sparse_alias);
    hk_host_imports_fini(&dev->host_alias.imports);
    simple_mtx_destroy(&dev->host_alias.lock);
    simple_mtx_destroy(&dev->host_alias.cmd_lock);

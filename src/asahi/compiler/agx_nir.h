@@ -72,6 +72,8 @@ bool agx_nir_opt_popcount_idiom(struct nir_shader *shader);
 bool agx_nir_fold_pixel_coord(struct nir_shader *shader);
 bool agx_nir_fold_extract16_bfe(struct nir_shader *shader);
 bool agx_nir_opt_half_bitfield_extract(struct nir_shader *shader);
+bool agx_nir_opt_bypass_packed_byte_extract(struct nir_shader *shader);
+bool agx_nir_opt_narrow_signed_half(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);
 bool agx_nir_lower_lea(struct nir_shader *shader);
@@ -83,6 +85,7 @@ bool agx_nir_opt_select_load(struct nir_shader *shader);
 bool agx_nir_opt_narrow_subword_loads(struct nir_shader *shader);
 bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
                                unsigned max_loads);
+bool agx_nir_opt_sink_branch_alu(struct nir_shader *shader);
 bool agx_nir_opt_sink_conditional_loads(struct nir_shader *shader);
 bool agx_nir_dce_unused_scs_loads(struct nir_shader *shader);
 bool agx_nir_opt_merge_nested_early_exits(struct nir_shader *shader);
@@ -91,12 +94,14 @@ bool agx_nir_opt_guard_chains(struct nir_shader *shader);
 bool agx_nir_opt_pack_byte_lut_select(struct nir_shader *shader);
 bool agx_nir_opt_factor_loop_mac(struct nir_shader *shader);
 bool agx_nir_opt_uniform_affine_bcsel(struct nir_shader *shader);
+bool agx_nir_opt_uniform_matmul(struct nir_shader *shader, bool preserve_scalar_dma);
 bool agx_nir_opt_loop_accumulators(struct nir_shader *shader);
 bool agx_nir_opt_guard_alu(struct nir_shader *shader);
 bool agx_nir_opt_flatten_short_circuit_uniform_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_loop_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
+bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
 bool agx_nir_fuse_algebraic_late(struct nir_shader *shader);
 bool agx_nir_fuse_doubled_add(struct nir_shader *shader);
 bool agx_nir_fold_byte_to_float(struct nir_shader *shader);
@@ -142,6 +147,10 @@ bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops(struct nir_shader *shader);
 bool agx_nir_opt_sink_past_loops_for_encoding(struct nir_shader *shader,
                                               enum agx_isa_encoding encoding);
+bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
+                                    enum agx_isa_encoding encoding,
+                                    bool aggressive);
+bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
@@ -166,6 +175,14 @@ bool agx_nir_lower_fp16_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp32_rtz(struct nir_shader *s);
 bool agx_nir_drop_operand_flushes(struct nir_shader *s);
 bool agx_nir_lower_word_bounds(struct nir_shader *s);
+bool agx_nir_opt_coarse_ubo_bounds(struct nir_shader *s,
+                                   uint16_t *preamble_size,
+                                   bool allow_preamble_flag);
+bool agx_nir_opt_coarse_ubo_bounds_ex(struct nir_shader *s,
+                                      uint16_t *preamble_size,
+                                      bool allow_preamble_flag,
+                                      uint16_t max_preamble_uniforms,
+                                      unsigned *main_instrs_out);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
@@ -181,6 +198,7 @@ bool agx_nir_lower_log(struct nir_shader *s);
 bool agx_nir_lower_sincos(struct nir_shader *s);
 
 bool agx_nir_lower_texture_early(struct nir_shader *s, bool support_lod_bias);
+bool agx_nir_opt_txf_bounds(struct nir_shader *s);
 bool agx_nir_lower_rectangle_lod(struct nir_shader *s);
 bool agx_nir_lower_bound_image_atomics(struct nir_shader *s);
 bool agx_nir_lower_bound_ms_image_stores(struct nir_shader *s);
@@ -488,9 +506,13 @@ bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);
 bool agx_nir_shrink_memory_loads(struct nir_shader *nir, bool byte_offsets);
 
 bool agx_nir_merge_global_words(struct nir_shader *shader);
+bool agx_nir_merge_global_words_ex(struct nir_shader *shader,
+                                   bool checked_offsets);
 bool agx_nir_opt_shifted_index(struct nir_shader *shader,
                                uint64_t max_binding_range);
 bool agx_nir_hoist_readonly_loop_loads(struct nir_shader *shader);
+bool agx_nir_hoist_readonly_loop_loads_ex(struct nir_shader *shader,
+                                          bool checked_offsets);
 bool agx_nir_fold_w8_byte_sum(struct nir_shader *nir);
 bool agx_nir_narrow_single_subgroup_barriers(struct nir_shader *shader);
 bool agx_nir_narrow_subgroup0_barriers(struct nir_shader *shader);
@@ -498,6 +520,8 @@ bool agx_nir_opt_uniform_stride(struct nir_shader *shader);
 bool agx_nir_fold_m5_offsets(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_fold_m5_offsets_ex(struct nir_shader *shader, bool soft_fault,
                                 bool full_u32_range);
+bool agx_nir_fold_m5_offsets_checked(struct nir_shader *shader, bool soft_fault,
+                                     bool full_u32_range, bool checked_offsets);
 bool agx_nir_unroll_runtime_loops(struct nir_shader *shader, unsigned factor,
                                   unsigned max_instrs, unsigned *widest);
 bool agx_nir_unroll_runtime_loops_ex(struct nir_shader *shader, unsigned factor,
@@ -510,6 +534,7 @@ bool agx_nir_reassoc_const_offsets(struct nir_shader *shader);
 bool agx_nir_fold_aligned_masks(struct nir_shader *shader);
 bool agx_nir_guard_uniform_blend(struct nir_shader *shader);
 bool agx_nir_opt_guard_selected_loads(struct nir_shader *shader);
+bool agx_nir_opt_bcsel_guard(struct nir_shader *shader);
 bool agx_nir_opt_forward_merge_loads(struct nir_shader *shader);
 bool agx_nir_fold_const_select_alu(struct nir_shader *shader);
 bool agx_nir_opt_narrow_u8_fadd_tree(struct nir_shader *shader);

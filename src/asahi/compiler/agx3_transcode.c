@@ -117,6 +117,12 @@
  *    more than one, f114 splat (5) or RGB-and-one (2), the cube texture
  *    type f72 4, and a one-component write other than kick 19's 2D integer
  *    one.
+ *  - the fGeMM16x16x16 / 16x8x16 / 8x16x16 forms, whose AGX3C input-type
+ *    fields f10/f21 the agx3d table dropped and which no witness shows.
+ *    The 8x8 matmads are witnessed (probe m6-simdgroup-matrix-reference:
+ *    f16matmad8x8 and f32matmad8x8 with half, float, half->float and
+ *    bfloat->float inputs) and keep their G17G field vector, so they take
+ *    the generic path like iGeMM16x16x16.
  *
  * Not modelled: Apple's G18G vertex programs add a bit_andc/iself32/bit_and/
  * bit_or epilogue on float varyings that G17G does not. Its purpose is not
@@ -309,6 +315,22 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
    }
    if (is_control_flow(mnemonic)) {
       *why = "control flow (branch relocation is not grounded for G18G)";
+      return false;
+   }
+   /* The AGX3D fGeMM forms dropped the AGX3C input-type fields f10/f21 and
+    * no witness shows them (Metal 4 tensor ops do not compile offline), so
+    * no grounded re-encoding exists: refuse rather than let the strict
+    * compose drop the precision. The matmads keep their full field set,
+    * input types f26/f43 included, and Apple's G18G compiler emits them with
+    * the G17G field vector (probe m6-simdgroup-matrix-reference: every
+    * f16matmad8x8 and f32matmad8x8 pair, half, float, half->float and
+    * bfloat->float, differs only in the scoreboard wait slot it chose; the
+    * no-load and chained forms are byte-identical), so they transcode
+    * through the generic path, as does iGeMM16x16x16. */
+   if (mnemonic == AGX3_MN_fGeMM16x16x16 || mnemonic == AGX3_MN_fGeMM16x8x16 ||
+       mnemonic == AGX3_MN_fGeMM8x16x16) {
+      *why = "float 16x16 GEMM whose AGX3C input-type fields have no grounded "
+             "G18G encoding";
       return false;
    }
    /* Native G18 PACK_SMPIR takes a 32-bit multisample index. The G17

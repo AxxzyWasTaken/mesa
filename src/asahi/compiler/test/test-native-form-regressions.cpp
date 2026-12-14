@@ -7,6 +7,7 @@
 #include "agx3_tex_core.h"
 #include "agx_test.h"
 #include "agx3_tile_core.h"
+#include "agx3_uniform_alu.h"
 #include "agx3_sr_core.h"
 #include "agx3_subgroup_core.h"
 #include "agx3_matrix_core.h"
@@ -7905,6 +7906,220 @@ TEST(NativeForms, Agx3bFfmaKeepsUnmodifiedHalfGprNative)
    }
 }
 
+TEST(NativeForms, Agx3bSharedNegativeZero)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+   SCOPED_TRACE(chip);
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = agx_chip_isa_encoding(chip);
+   ASSERT_EQ(key.dev.encoding, AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = chip;
+   b->shader->key = &key;
+   agx_instr *adds[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      adds[c] = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                          agx_uniform(16 + 2*c, AGX_SIZE_32), agx_negzero());
+      adds[c]->saturate = true;
+   }
+   agx_lower_uniform_sources(b->shader);
+   for (unsigned c = 0; c < 4; ++c) {
+      EXPECT_TRUE(adds[c]->saturate);
+      EXPECT_EQ(adds[c]->op, AGX_OPCODE_FADD);
+      EXPECT_EQ(adds[c]->dest[0].size, AGX_SIZE_32);
+      EXPECT_EQ(adds[c]->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(adds[c]->src[1].size, AGX_SIZE_32);
+      EXPECT_TRUE(agx_is_equiv(adds[c]->src[1], adds[0]->src[1]));
+   }
+   unsigned zeros = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x80000000) zeros++;
+   }
+   EXPECT_EQ(zeros, 1u);
+   ralloc_free(mem);
+   }
+}
+
+TEST(NativeForms, G16CapturedBlend)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+      &agx_nir_options, "G16 captured RGBA8 blend");
+   nir_def *mask = nir_imm_intN_t(&b, 255, 16);
+   nir_def *dst = nir_load_local_pixel_agx(&b, 4, 32, mask);
+   nir_intrinsic_instr *ld = nir_def_as_intrinsic(dst);
+   nir_intrinsic_set_format(ld, PIPE_FORMAT_R8_UNORM);
+   nir_def *src = agx_test_load_preamble(&b, 4, 32, 16);
+   nir_def *a = nir_fsat(&b, nir_channel(&b, src, 3));
+   nir_def *inv = nir_fsub(&b, nir_imm_float(&b, 1), a);
+   nir_def *v[4];
+   for (unsigned i=0; i<3; i++)
+      v[i] = nir_ffma(&b, nir_fsat(&b, nir_channel(&b, src, i)), a,
+                        nir_fmul(&b, nir_channel(&b, dst, i), inv));
+   v[3] = nir_ffma(&b, nir_channel(&b, dst, 3), inv, a);
+   agx_test_store_local_pixel_agx(&b, nir_vec4(&b,v[0],v[1],v[2],v[3]), mask,
+      nir_undef(&b,2,16),0,15,PIPE_FORMAT_R8_UNORM);
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+   b.shader->info.outputs_read = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+   b.shader->info.fs.uses_fbfetch_output = true;
+   b.shader->info.io_lowered = true;
+   agx_shader_key key = {};
+   key.dev.encoding=AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip=AGX_CHIP_G16G;
+   key.no_preamble=true;
+   key.reserved_preamble=24;
+   key.fs.nr_samples=1;
+   agx_shader_part part={};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader,&key,&part));
+   EXPECT_EQ(part.info.stats.instrs, 22u);
+   EXPECT_EQ(part.info.binary_size, 170u);
+   fprintf(stderr,"G16 CAPTURED: instructions=%u bytes=%u gprs=%u spills=%u\n",
+      part.info.stats.instrs,part.info.binary_size,part.info.nr_gprs,part.info.stats.spills);
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(NativeForms, G16NegativeZeroBoundaries)
+{
+   for (bool saturate : {false,true}) {
+      for (unsigned imm : {0u,0x80u,0x38u}) {
+         void *mem=ralloc_context(NULL);
+         agx_builder *b=agx_test_builder(mem);
+         agx_shader_key key={};
+         key.dev.chip=AGX_CHIP_G16G;
+         key.dev.encoding=AGX_ISA_ENCODING_AGX3B;
+         b->shader->key=&key;
+         agx_instr *adds[2];
+         for (unsigned c=0; c<2; ++c) {
+            adds[c]=agx_fadd_to(b,agx_temp(b->shader,AGX_SIZE_32),
+                                agx_uniform(16+2*c,AGX_SIZE_32),agx_immediate(imm));
+            adds[c]->saturate=saturate;
+         }
+         agx_lower_uniform_sources(b->shader);
+         bool eligible=saturate && imm==0x80;
+         for (agx_instr *I : adds) {
+            EXPECT_EQ(I->src[0].type,eligible ? AGX_INDEX_UNIFORM : AGX_INDEX_NORMAL);
+            EXPECT_EQ(I->saturate,saturate);
+            EXPECT_EQ(I->op,AGX_OPCODE_FADD);
+         }
+         ralloc_free(mem);
+      }
+   }
+   /* A lone clamp in a block keeps the uniform copy: sharing -0.0 would
+    * add a mov_imm and save no instruction. */
+   {
+      void *mem=ralloc_context(NULL);
+      agx_builder *b=agx_test_builder(mem);
+      agx_shader_key key={};
+      key.dev.chip=AGX_CHIP_G16G;
+      key.dev.encoding=AGX_ISA_ENCODING_AGX3B;
+      b->shader->key=&key;
+      agx_instr *I=agx_fadd_to(b,agx_temp(b->shader,AGX_SIZE_32),
+                             agx_uniform(16,AGX_SIZE_32),agx_negzero());
+      I->saturate=true;
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(I->src[0].type,AGX_INDEX_NORMAL);
+      unsigned zeros=0;
+      agx_foreach_instr_global(b->shader, J) {
+         if (J->op==AGX_OPCODE_MOV_IMM && J->imm==0x80000000) zeros++;
+      }
+      EXPECT_EQ(zeros,0u);
+      ralloc_free(mem);
+   }
+   /* Clamps in different blocks count separately: one eligible clamp in
+    * each of two blocks shares nothing, and both keep their uniform copies. */
+   {
+      void *mem=ralloc_context(NULL);
+      agx_builder *b=agx_test_builder(mem);
+      agx_shader_key key={};
+      key.dev.chip=AGX_CHIP_G16G;
+      key.dev.encoding=AGX_ISA_ENCODING_AGX3B;
+      b->shader->key=&key;
+      agx_block *entry=agx_start_block(b->shader);
+      agx_block *next=agx_test_block(b->shader);
+      agx_block_add_successor(entry,next);
+      b->cursor=agx_after_block(entry);
+      agx_instr *I=agx_fadd_to(b,agx_temp(b->shader,AGX_SIZE_32),
+                             agx_uniform(16,AGX_SIZE_32),agx_negzero());
+      I->saturate=true;
+      b->cursor=agx_after_block(next);
+      agx_instr *I2=agx_fadd_to(b,agx_temp(b->shader,AGX_SIZE_32),
+                              agx_uniform(18,AGX_SIZE_32),agx_negzero());
+      I2->saturate=true;
+      agx_lower_uniform_sources(b->shader);
+      for (agx_instr *J : {I,I2}) {
+         EXPECT_EQ(J->src[0].type,AGX_INDEX_NORMAL);
+         EXPECT_TRUE(agx_is_equiv(J->src[1],agx_negzero()));
+         EXPECT_TRUE(J->saturate);
+      }
+      unsigned zeros=0;
+      agx_foreach_instr_global(b->shader, J) {
+         if (J->op==AGX_OPCODE_MOV_IMM && J->imm==0x80000000) zeros++;
+      }
+      EXPECT_EQ(zeros,0u);
+      ralloc_free(mem);
+   }
+   /* An odd-half uniform is not counted: one eligible clamp and one odd-half
+    * clamp in a block leave a single match, so nothing is shared. */
+   {
+      void *mem=ralloc_context(NULL);
+      agx_builder *b=agx_test_builder(mem);
+      agx_shader_key key={};
+      key.dev.chip=AGX_CHIP_G16G;
+      key.dev.encoding=AGX_ISA_ENCODING_AGX3B;
+      b->shader->key=&key;
+      agx_instr *I=agx_fadd_to(b,agx_temp(b->shader,AGX_SIZE_32),
+                             agx_uniform(16,AGX_SIZE_32),agx_negzero());
+      I->saturate=true;
+      agx_instr *I2=agx_fadd_to(b,agx_temp(b->shader,AGX_SIZE_32),
+                              agx_uniform(17,AGX_SIZE_32),agx_negzero());
+      I2->saturate=true;
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(I->src[0].type,AGX_INDEX_NORMAL);
+      for (agx_instr *J : {I,I2}) {
+         EXPECT_TRUE(agx_is_equiv(J->src[1],agx_negzero()));
+         EXPECT_TRUE(J->saturate);
+      }
+      unsigned zeros=0;
+      agx_foreach_instr_global(b->shader, J) {
+         if (J->op==AGX_OPCODE_MOV_IMM && J->imm==0x80000000) zeros++;
+      }
+      EXPECT_EQ(zeros,0u);
+      ralloc_free(mem);
+   }
+   /* The rewritten operands must have a native AGX3B encoding: the aligned
+    * f32 uniform in src0 and a register in src1, saturated. */
+   {
+      void *mem=ralloc_context(NULL);
+      agx_builder *b=agx_test_builder(mem);
+      agx_shader_key key={};
+      key.dev.chip=AGX_CHIP_G16G;
+      key.dev.encoding=AGX_ISA_ENCODING_AGX3B;
+      b->shader->key=&key;
+      agx_instr *I=agx_fadd_to(b,agx_temp(b->shader,AGX_SIZE_32),
+                             agx_uniform(16,AGX_SIZE_32),agx_negzero());
+      I->saturate=true;
+      agx_instr *I2=agx_fadd_to(b,agx_temp(b->shader,AGX_SIZE_32),
+                              agx_uniform(18,AGX_SIZE_32),agx_negzero());
+      I2->saturate=true;
+      agx_lower_uniform_sources(b->shader);
+      ASSERT_EQ(I2->src[0].type,AGX_INDEX_UNIFORM);
+      ASSERT_EQ(I->src[0].type,AGX_INDEX_UNIFORM);
+      ASSERT_EQ(I->src[1].type,AGX_INDEX_NORMAL);
+      struct agx3_uniform_float_src src[3]={};
+      src[0].kind=AGX3_FLOAT_UNIFORM;
+      src[0].value=I->src[0].value;
+      src[1].kind=AGX3_FLOAT_REGISTER;
+      src[1].value=2;
+      uint8_t bytes[16],length=0;
+      EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B,
+                                            AGX3_UNIFORM_FADD,0,src,true,
+                                            false,0,bytes,&length));
+      EXPECT_GT(length,0u);
+      ralloc_free(mem);
+   }
+}
+
 /* On AGX3C (M5), fence_mem_to_tex_agx must emit the non-rendezvous device and
  * texture fences rather than the workgroup-rendezvous DEVICE/TEXTURE barriers:
  * the intrinsic sits inside per-invocation bounds checks and must make device
@@ -9859,17 +10074,22 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
    }
 
    /* 2. Direct AGX IR pass check: `hi` and `lo` stay unconsumed across an
-    * intervening coherent store, so `agx3_order_fragment_device_loads` itself
-    * must hoist `lo` ahead of `hi` while clearing its live table at the store
+    * intervening ALU op, so `agx3_order_fragment_device_loads` itself must
+    * hoist `lo` ahead of `hi` (on both AGX3C and AGX3B compute even with
+    * m5_hoist_window == 0) while clearing its live table at the coherent store
     * so `after` does not cross it. */
-   {
+   for (const enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3C, AGX_ISA_ENCODING_AGX3B}) {
+      SCOPED_TRACE(enc);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G17S;
+      key.dev.encoding = enc;
+      key.dev.chip = enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P
+                                                   : AGX_CHIP_G17S;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->m5_hoist_window = 0;
 
       agx_index base = agx_uniform(0, AGX_SIZE_64);
       agx_index idx = agx_preload(b, agx_register(2, AGX_SIZE_32));
@@ -10024,6 +10244,272 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
 
       free(part.binary);
       ralloc_free(b.shader);
+   }
+}
+
+TEST(NativeForms, M5NarrowingF32ToF16AndImmediateFalu)
+{
+   enum CaseKind {
+      PLAIN_F2F16,
+      FADD_IMM,
+      FADD_IMM_EXACT,
+      FFMA_ADDEND_IMM,
+      FFMA_MUL_IMM,
+      FFMA_TWO_IMM_ABS,
+   };
+
+   const struct {
+      const char *name;
+      CaseKind kind;
+      unsigned expect_m5_f32add;
+      unsigned expect_m5_f32fma;
+      bool expect_narrow_f32add;
+   } cases[] = {
+      {"plain_f2f16", PLAIN_F2F16, 1u, 0u, true},
+      {"fadd_imm", FADD_IMM, 1u, 0u, true},
+      {"fadd_imm_exact", FADD_IMM_EXACT, 2u, 0u, true},
+      {"ffma_addend_imm", FFMA_ADDEND_IMM, 0u, 1u, false},
+      {"ffma_mul_imm", FFMA_MUL_IMM, 0u, 1u, false},
+      {"ffma_two_imm_abs", FFMA_TWO_IMM_ABS, 0u, 1u, false},
+   };
+
+   for (const auto &c : cases) {
+      for (bool emit_agx3d : {false, true}) {
+         SCOPED_TRACE(std::string(c.name) + (emit_agx3d ? "_g18g" : "_m5"));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "%s", c.name);
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *idx = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
+         nir_def *v = _nir_build_load_agx(
+            &b, 2, 32, base, idx,
+            {.access = ACCESS_CAN_REORDER, .base = 2,
+             .format = PIPE_FORMAT_R32_UINT});
+         nir_def *x = nir_channel(&b, v, 0);
+         nir_def *y = nir_channel(&b, v, 1);
+         nir_def *f32 = NULL;
+         switch (c.kind) {
+         case PLAIN_F2F16:
+            f32 = x;
+            break;
+         case FADD_IMM:
+            f32 = nir_fadd_imm(&b, x, 1.0);
+            break;
+         case FADD_IMM_EXACT:
+            b.fp_math_ctrl = nir_fp_exact;
+            f32 = nir_fadd_imm(&b, x, 1.0);
+            b.fp_math_ctrl = nir_fp_fast_math;
+            break;
+         case FFMA_ADDEND_IMM:
+            f32 = nir_ffma(&b, x, y, nir_imm_float(&b, 1.0f));
+            break;
+         case FFMA_MUL_IMM:
+            f32 = nir_ffma(&b, x, nir_imm_float(&b, 0.5f), y);
+            break;
+         case FFMA_TWO_IMM_ABS:
+            f32 = nir_ffma(&b, nir_fabs(&b, x), nir_imm_float(&b, 0.5f),
+                           nir_imm_float(&b, 1.0f));
+            break;
+         }
+         nir_def *f16 = nir_f2f16(&b, f32);
+         _nir_build_store_agx(
+            &b, f16, base, nir_iadd_imm(&b, idx, 8),
+            {.access = ACCESS_COHERENT, .base = 1,
+             .format = PIPE_FORMAT_R16_FLOAT});
+
+         agx_preprocess_nir_m5(b.shader);
+
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+         key.dev.emit_agx3d = emit_agx3d;
+         key.reserved_preamble = 8;
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         ASSERT_NE(part.binary, nullptr);
+
+         const uint8_t *bin = (const uint8_t *)part.binary;
+         ASSERT_GT(part.info.main_size, 0u);
+         const agx3_table *table = emit_agx3d ? &agx3d_table : &agx3c_table;
+         unsigned f32add_count = 0, f32fma_count = 0, ldimm_count = 0;
+         unsigned narrow_add_count = 0, narrow_fma_count = 0;
+         unsigned matched_form_count = 0;
+         size_t off = 0;
+         while (off < part.info.main_size) {
+            const char *name = NULL;
+            const int len =
+               emit_agx3d
+                  ? agx3d_instr_length(bin + off, part.info.main_size - off,
+                                       &name)
+                  : agx3c_instr_length(bin + off, part.info.main_size - off,
+                                       &name);
+            ASSERT_GT(len, 0) << "failed to step instr at " << off;
+            uint64_t f[AGX3_MAX_FIELDS] = {0};
+            if (agx3_decode(table, bin + off, (unsigned)len, AGX3_MN_f32add,
+                            f) >= 0) {
+               f32add_count++;
+               if (f[10] == 1) {
+                  narrow_add_count++;
+                  if (emit_agx3d &&
+                      (c.kind == FADD_IMM || c.kind == FADD_IMM_EXACT) &&
+                      f[25] == 2 && f[42] == 2)
+                     matched_form_count++;
+                  else if (c.kind == PLAIN_F2F16 && f[25] == 2 && f[42] == 1 &&
+                      f[34] == 0x80)
+                     matched_form_count++;
+                  else if (c.kind == FADD_IMM && f[25] == 2 && f[42] == 1 &&
+                           f[34] == 0x30)
+                     matched_form_count++;
+                  else if (c.kind == FADD_IMM_EXACT && f[25] == 2 &&
+                           f[42] == 1 && f[34] == 0x80)
+                     matched_form_count++;
+               }
+            } else if (agx3_decode(table, bin + off, (unsigned)len,
+                                   AGX3_MN_f32fma, f) >= 0) {
+               f32fma_count++;
+               if (f[10] == 1) {
+                  narrow_fma_count++;
+                  if (c.kind == FFMA_ADDEND_IMM && f[25] == 2 && f[42] == 2 &&
+                      f[59] == 1 && f[51] == 0x30)
+                     matched_form_count++;
+                  else if (c.kind == FFMA_MUL_IMM && f[25] == 2 &&
+                           f[42] == 1 && f[59] == 2 && f[34] == 0x20)
+                     matched_form_count++;
+                  else if (c.kind == FFMA_TWO_IMM_ABS && f[25] == 2 &&
+                           f[42] == 1 && f[59] == 1 && f[30] == 1 &&
+                           f[34] == 0x20 && f[51] == 0x30)
+                     matched_form_count++;
+               }
+            } else if (name && strstr(name, "ldimm")) {
+               ldimm_count++;
+            }
+            off += (size_t)len;
+         }
+
+         if (!emit_agx3d) {
+            EXPECT_EQ(f32add_count, c.expect_m5_f32add);
+            EXPECT_EQ(f32fma_count, c.expect_m5_f32fma);
+            EXPECT_EQ(ldimm_count, 0u);
+            EXPECT_EQ(matched_form_count, 1u);
+            if (c.expect_narrow_f32add)
+               EXPECT_EQ(narrow_add_count, 1u);
+            else
+               EXPECT_EQ(narrow_fma_count, 1u);
+         } else if (c.kind == PLAIN_F2F16) {
+            EXPECT_EQ(f32add_count, 1u);
+            EXPECT_EQ(narrow_add_count, 1u);
+            EXPECT_EQ(matched_form_count, 1u);
+         } else if (c.kind == FADD_IMM || c.kind == FADD_IMM_EXACT) {
+            /* AGX3D materializes the constant in a register. The
+             * register-register add has a native half destination. */
+            EXPECT_EQ(f32add_count, 1u);
+            EXPECT_EQ(narrow_add_count, 1u);
+            EXPECT_EQ(matched_form_count, 1u);
+         }
+
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+TEST(NativeForms, M5TwoImmFmaNativeSrcAbs)
+{
+   /* Direct encoder check: fma(|r4|, -2.0f, 1.0f) -> r2 sets f30=1 on M5. */
+   {
+      const struct agx3_falu_runtime rt = {};
+      uint8_t out[AGX3_FALU_MOD_MAX_LENGTH] = {0}, len = 0;
+      ASSERT_TRUE(agx3_falu_fma_two_imm_m5(2, 4, 0xc0, 0x30, true, false, &rt,
+                                           out, &len));
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      const int32_t form =
+         agx3_decode(&agx3c_table, out, len, AGX3_MN_f32fma, f);
+      ASSERT_GE(form, 0);
+      EXPECT_EQ(f[25], 2u);
+      EXPECT_EQ(f[42], 1u);
+      EXPECT_EQ(f[59], 1u);
+      EXPECT_EQ(f[30], 1u);
+      EXPECT_EQ(f[34], 0xc0u);
+      EXPECT_EQ(f[51], 0x30u);
+   }
+
+   const struct {
+      const char *name;
+      bool negate_abs;
+      float addend;
+      unsigned expect_mul_imm;
+      unsigned expect_add_imm;
+   } cases[] = {
+      {"pos_abs_add_one", false, 1.0f, 0x20u, 0x30u},
+      {"neg_abs_add_neg_one", true, -1.0f, 0xa0u, 0xb0u},
+   };
+
+   for (const auto &c : cases) {
+      for (bool emit_agx3d : {false, true}) {
+         SCOPED_TRACE(std::string(c.name) + (emit_agx3d ? "_G18G" : "_M5"));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "%s", c.name);
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *idx = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
+         nir_def *x = _nir_build_load_agx(
+            &b, 1, 32, base, idx,
+            {.access = ACCESS_CAN_REORDER, .base = 2,
+             .format = PIPE_FORMAT_R32_UINT});
+         nir_def *ax = nir_fabs(&b, x);
+         if (c.negate_abs)
+            ax = nir_fneg(&b, ax);
+         nir_def *res = nir_ffma(&b, ax, nir_imm_float(&b, 0.5f),
+                                 nir_imm_float(&b, c.addend));
+         _nir_build_store_agx(
+            &b, res, base, nir_iadd_imm(&b, idx, 4),
+            {.access = ACCESS_COHERENT, .base = 2,
+             .format = PIPE_FORMAT_R32_UINT});
+
+         agx_preprocess_nir_m5(b.shader);
+
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+         key.dev.emit_agx3d = emit_agx3d;
+         key.reserved_preamble = 8;
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+         ASSERT_NE(part.binary, nullptr);
+
+         if (!emit_agx3d) {
+            const uint8_t *bin = (const uint8_t *)part.binary;
+            ASSERT_GT(part.info.main_size, 0u);
+            unsigned f32fma_abs_two_imm = 0, ldimm_count = 0;
+            size_t off = 0;
+            while (off < part.info.main_size) {
+               const char *name = NULL;
+               const int len = agx3c_instr_length(
+                  bin + off, part.info.main_size - off, &name);
+               ASSERT_GT(len, 0) << "failed to step AGX3C instr at " << off;
+               uint64_t f[AGX3_MAX_FIELDS] = {0};
+               if (agx3_decode(&agx3c_table, bin + off, (unsigned)len,
+                               AGX3_MN_f32fma, f) >= 0 &&
+                   f[25] == 2 && f[42] == 1 && f[59] == 1 && f[30] == 1 &&
+                   f[34] == c.expect_mul_imm && f[51] == c.expect_add_imm)
+                  f32fma_abs_two_imm++;
+               else if (name && strstr(name, "ldimm"))
+                  ldimm_count++;
+               off += (size_t)len;
+            }
+            EXPECT_EQ(f32fma_abs_two_imm, 1u);
+            EXPECT_EQ(ldimm_count, 0u);
+         }
+
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
    }
 }
 

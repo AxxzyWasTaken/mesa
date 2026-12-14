@@ -22,6 +22,20 @@ struct hk_buffer {
    uint32_t storage_backing_handle;
    uint64_t storage_backing_offset;
 
+   /* Backing device memory for private, non-sparse, non-capture-replay,
+    * writable, host-visible, host-coherent buffers (NULL otherwise). Used by
+    * host-CPU async query copy to obtain an independent CPU mapping via
+    * hk_device_memory_copy_map() without touching vkMapMemory state. */
+   struct hk_device_memory *qcopy_dst_mem;
+
+   /* True if this TRANSFER_DST-only private buffer was bound to memory with
+    * no GPU-readable buffer or image bindings at bind time. */
+   bool qcopy_dst_mem_safe;
+
+   /* True for synthetic raw-address wrapper buffers created by
+    * hk_address_range_buffer() (VK_KHR_device_address_commands). */
+   bool raw_addr_wrapper;
+
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
@@ -38,7 +52,28 @@ struct hk_buffer {
    uint32_t sparse_map_entries;
    /** Link in hk_device::sparse_buffers while sparse_map is set. */
    struct list_head sparse_link;
+   /** True when tracked per-page in dev->sparse_alias instead of raising
+    * HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
+   bool sparse_alias_tracked;
+   struct hk_sparse_va_table sparse_va_table;
 };
+
+static inline bool
+hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)
+{
+   return buf && buf->qcopy_dst_mem_safe && buf->qcopy_dst_mem != NULL &&
+          !p_atomic_read(&buf->qcopy_dst_mem->has_gpu_readable_binding) &&
+          !p_atomic_read(&buf->qcopy_dst_mem->has_image_binding);
+}
+
+static inline bool
+hk_buffer_may_alias_qcopy_dst(const struct hk_buffer *buf)
+{
+   return buf &&
+          (buf->raw_addr_wrapper ||
+           (buf->qcopy_dst_mem != NULL &&
+            p_atomic_read(&buf->qcopy_dst_mem->has_qcopy_dst_binding)));
+}
 
 static inline uint64_t
 hk_buffer_sparse_map_addr(const struct hk_buffer *buffer)
@@ -131,6 +166,22 @@ static inline bool
 hk_sparse_buffer_unmapped(const struct agx_device *dev)
 {
    return agx_chip_g17p_or_m5(dev->chip) && agx_has_soft_fault(dev);
+}
+
+/* Binding-only sparse buffers on soft-fault chips (G17P / M5) leave unbound
+ * primary pages unmapped (hardware zero-read / dropped-write) and have no
+ * residency bitmap or capture/replay alias, so reads and writes can both use
+ * the single primary VA without introducing an internal RW/RO VA alias. */
+static inline bool
+hk_buffer_single_va_sparse(const struct hk_device *dev,
+                           const struct hk_buffer *buffer)
+{
+   return hk_sparse_buffer_unmapped(&dev->dev) && buffer->va != NULL &&
+          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
+          !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) &&
+          !(buffer->vk.create_flags &
+            (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
+             VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT));
 }
 
 /* G13 and G14 build a texel buffer as a plain linear texture, which has no

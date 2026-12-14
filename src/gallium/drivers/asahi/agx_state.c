@@ -3053,6 +3053,16 @@ agx_g17p_fs_cprog_qualified(const struct agx_shader_info *info)
            info->agx3_preamble_tps_inputs);
 }
 
+/* A preamble can absorb every memory access. Only the final main program's
+ * staging footprint proves that direct literal ranges can accompany it.
+ */
+static bool
+agx_g17p_fs_rodata_qualified(const struct agx_shader_info *info)
+{
+   return agx_g17p_fs_cprog_qualified(info) && info->agx3_staging_known &&
+          info->agx3_staging_halfs != 0;
+}
+
 /* hk_g17p_compile_vs_cprog() + hk_agx3_g17p_vertex_program_info(): native
  * AGX3B vertex constant program launch contract (G15* with spill launch,
  * G16G, G17P). */
@@ -3254,9 +3264,8 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
        * program (the byte-exact fs-flat-colour compiler ratchet covers that
        * sequence). A promoted literal instead requires an Ioto direct-uniform
        * range before a fragment with no asynchronous staging; that unwitnessed
-       * combination retires without shading on hardware. Keep ordinary UBO
-       * uniforms and proven compute/vertex promotion, but materialize fragment
-       * literals through the native immediate path. */
+       * combination retires without shading on hardware. Only the staged
+       * AGX3B constant-program attempt below may promote fragment literals. */
       .promote_constants =
          !(agx_chip_native_or_m5(dev->chip) &&
            stage == MESA_SHADER_FRAGMENT),
@@ -3431,11 +3440,28 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
-   if (try_fs_cprog || try_vs_cprog || try_cs_cprog) {
+
+   /* Lowered texture operations need not appear in the resource counts.
+    * Qualify promoted fragments after packing and retry the original CProg
+    * if the main lacks staging or the promoted variant fails to compile.
+    */
+   const bool promote_fs =
+      try_fs_cprog && key.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const unsigned attempts =
+      promote_fs ? 2 : (try_fs_cprog || try_vs_cprog || try_cs_cprog);
+   for (unsigned i = 0; i < attempts && !cprog_done; ++i) {
       nir_shader *attempt = nir_shader_clone(NULL, nir);
       struct agx_shader_key ckey = key;
       ckey.no_preamble = false;
       ckey.g17p_native_uniforms = true;
+      if (promote_fs && i == 0)
+         ckey.promote_constants = true;
+      /* Reserve the final 12 uniform halves required by
+       * agx3_g17p_fragment_spill_base() (4-half spill heap pointer + 8 blend
+       * halves), and leave 20 halves below that boundary when fragment
+       * constant promotion is active so hot literals still promote. */
+      if (try_fs_cprog && agx_chip_native_agx3(dev->chip))
+         ckey.max_preamble_uniforms = ckey.promote_constants ? 480 : 500;
       if (try_vs_cprog || try_cs_cprog)
          ckey.agx3_native_cprog = true;
       if (try_vs_cprog) {
@@ -3465,6 +3491,9 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
          /* The same fragment variant may later link with a spilling epilog.
           * Fall back now if the heap pointer and blend constants won't fit. */
          if (try_fs_cprog && agx_chip_native_agx3(dev->chip)) {
+            if (compiled->b.info.rodata.size_16)
+               qualified &= agx_g17p_fs_rodata_qualified(&compiled->b.info);
+
             uint16_t base;
             qualified &= agx3_g17p_fragment_spill_base(
                dev->chip, agx_g17p_fragment_uniform_end(&compiled->b.info), &base);
@@ -3676,6 +3705,32 @@ agx_nir_fold_zero_lod_bias(nir_shader *nir, uint32_t zero_lod_bias)
                                        &zero_lod_bias);
 }
 
+/* In compatibility-profile GL, glShadeModel(GL_FLAT) and
+ * GL_VERTEX_PROGRAM_TWO_SIDE are lowered in st/mesa on the fragment shader
+ * variant at draw time, after nir_opt_varyings has copied link-time
+ * interpolation qualifiers into the producer.
+ *
+ * When a producer writes legacy colour outputs whose draw-time interpolation
+ * can still change -- non-flat COL0/COL1 (which glShadeModel(GL_FLAT) turns
+ * flat) or BFC0/BFC1 (which are absent from link-time perspective_varyings
+ * because the link-time FS does not read them, so agx_nir_lower_uvs would
+ * group them as flat even under GL_SMOOTH) -- forget the stale link-time
+ * qualifiers so agx_nir_lower_uvs uses draw-time uvs_index uniforms instead
+ * of baking mismatched UVS offsets into the producer.
+ */
+static void
+agx_forget_shade_model_qualifiers(nir_shader *nir)
+{
+   const uint64_t front_color_slots = VARYING_BIT_COL0 | VARYING_BIT_COL1;
+   const uint64_t back_color_slots = VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
+
+   if (nir->info.known_interpolation_qualifiers &&
+       ((nir->info.outputs_written & front_color_slots &
+         (nir->info.perspective_varyings | nir->info.linear_varyings)) ||
+        (nir->info.outputs_written & back_color_slots)))
+      nir->info.known_interpolation_qualifiers = false;
+}
+
 /* Does not take ownership of key. Clones if necessary. */
 
 static struct agx_compiled_shader *
@@ -3687,6 +3742,14 @@ agx_compile_variant(struct agx_device *dev,
    struct blob_reader reader;
    blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
    nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+
+   if (so->type == MESA_SHADER_FRAGMENT && key_->fs.inline_uniforms) {
+      NIR_PASS(_, nir, nir_inline_uniforms, nir->info.num_inlinable_uniforms,
+               key_->fs.inlined_uniforms,
+               nir->info.inlinable_uniform_dw_offsets);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+   }
 
    /* Compiler statistics are GL_DEBUG_SOURCE_SHADER_COMPILER notifications.
     * Report them for application shaders only. Utility shaders (u_blitter,
@@ -3780,6 +3843,8 @@ agx_compile_variant(struct agx_device *dev,
             nir->info.linear_varyings = key->linear_varyings;
             nir->info.perspective_varyings =
                ~(key->flat_varyings | key->linear_varyings);
+         } else {
+            agx_forget_shade_model_qualifiers(nir);
          }
          if (key->g17g_fs_inputs) {
             uint64_t read = key->g17g_fs_inputs;
@@ -4272,6 +4337,8 @@ agx_compile_variant(struct agx_device *dev,
          gs_copy->info.linear_varyings = key_->gs.linear_varyings;
          gs_copy->info.perspective_varyings =
             ~(key_->gs.flat_varyings | key_->gs.linear_varyings);
+      } else {
+         agx_forget_shade_model_qualifiers(gs_copy);
       }
 
       struct agx_unlinked_uvs_layout uvs = {0};
@@ -4322,6 +4389,9 @@ agx_get_shader_variant(struct agx_screen *screen,
 {
    struct agx_compiled_shader *compiled =
       agx_disk_cache_retrieve(screen, so, key);
+
+   if (so->type == MESA_SHADER_FRAGMENT && key->fs.inline_uniforms)
+      so->info.inlined_variants++;
 
    if (!compiled) {
       compiled = agx_compile_variant(&screen->dev, debug_cb, so, key);
@@ -5852,6 +5922,14 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       nir->info.vs.tes_poly = true;
    }
 
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_find_inlinable_uniforms(nir);
+      so->info.nr_inlinable_uniforms = nir->info.num_inlinable_uniforms;
+      memcpy(so->info.inlinable_uniform_dw_offsets,
+             nir->info.inlinable_uniform_dw_offsets,
+             sizeof(so->info.inlinable_uniform_dw_offsets));
+   }
+
    blob_init(&so->serialized_nir);
    nir_serialize(&so->serialized_nir, nir, true);
    _mesa_blake3_compute(so->serialized_nir.data, so->serialized_nir.size,
@@ -6585,7 +6663,8 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
          m->preamble_scratch_size < m->agx3_preamble_inputs.storage_bytes)))
       return false;
    if (m->rodata.size_16 != a->rodata.size_16 ||
-       (m->rodata.size_16 && (m->rodata.base_uniform & 1)))
+       (m->rodata.size_16 && ((m->rodata.base_uniform & 1) ||
+                              !agx_g17p_fs_rodata_qualified(m))))
       return false;
 
    /* A program that spills where the main does not runs slower than the
@@ -7151,6 +7230,55 @@ agx_fs_launch_shader(const struct agx_context *ctx)
    return ctx->fs;
 }
 
+#define AGX_MAX_INLINED_VARIANTS 8
+
+/*
+ * Uber-shaders choose their path with uniforms: Hyprland's colour management
+ * switches on transfer-function uniforms. Each level of such an if-ladder costs
+ * every pixel a compare, jump and exec-mask pop, so compile the current values
+ * in, as radeonsi and zink do with the same NIR passes. The values come from
+ * constant buffer 0 as bound for this draw, and only when it is upload memory
+ * (PIPE_RESOURCE_FLAG_DRV_PRIV, agx_create_context): mesa/st writes every
+ * uniform change into a fresh upload and binds it, which raises
+ * AGX_STAGE_DIRTY_CONST. Any other buffer can change while it stays bound.
+ */
+static void
+agx_fs_inline_uniforms(struct agx_context *ctx,
+                       struct agx_uncompiled_shader *so,
+                       struct asahi_fs_shader_key *key)
+{
+   const struct agx_stage *s = &ctx->stage[MESA_SHADER_FRAGMENT];
+   const struct pipe_constant_buffer *cb = &s->cb[0];
+   unsigned n = so->info.nr_inlinable_uniforms;
+
+   if (!n || !(s->cb_mask & BITFIELD_BIT(0)) || !cb->buffer ||
+       !(cb->buffer->flags & PIPE_RESOURCE_FLAG_DRV_PRIV))
+      return;
+
+   /* Upload memory is always CPU-mapped */
+   struct agx_resource *rsrc = agx_resource(cb->buffer);
+   const uint8_t *map = (const uint8_t *)agx_bo_map(rsrc->bo) +
+                        rsrc->layout.level_offsets_B[0] + cb->buffer_offset;
+   uint32_t values[MAX_INLINABLE_UNIFORMS];
+   for (unsigned i = 0; i < n; ++i) {
+      unsigned offset_B = so->info.inlinable_uniform_dw_offsets[i] * 4;
+      if (offset_B + 4 > cb->buffer_size)
+         return;
+
+      memcpy(&values[i], map + offset_B, 4);
+   }
+
+   memcpy(key->inlined_uniforms, values, n * 4);
+   key->inline_uniforms = true;
+
+   /* Past the cap, keep using the variants already built but build no more */
+   if (so->info.inlined_variants >= AGX_MAX_INLINED_VARIANTS &&
+       !_mesa_hash_table_search(so->variants, key)) {
+      memset(key->inlined_uniforms, 0, sizeof(key->inlined_uniforms));
+      key->inline_uniforms = false;
+   }
+}
+
 static bool
 agx_update_fs(struct agx_batch *batch)
 {
@@ -7164,10 +7292,15 @@ agx_update_fs(struct agx_batch *batch)
     * sample_mask: SAMPLE_MASK
     * reduced_prim: PRIM
     */
+   struct agx_uncompiled_shader *so = ctx->stage[MESA_SHADER_FRAGMENT].shader;
+   bool inlined_changed =
+      so->info.nr_inlinable_uniforms &&
+      (ctx->stage[MESA_SHADER_FRAGMENT].dirty & AGX_STAGE_DIRTY_CONST);
+
    if (!(ctx->dirty & (AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG | AGX_DIRTY_RS |
                        AGX_DIRTY_BLEND | AGX_DIRTY_SAMPLE_MASK |
                        AGX_DIRTY_PRIM | AGX_DIRTY_QUERY)) &&
-       !ctx->stage[MESA_SHADER_GEOMETRY].dirty)
+       !ctx->stage[MESA_SHADER_GEOMETRY].dirty && !inlined_changed)
       return false;
 
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -7222,6 +7355,8 @@ agx_update_fs(struct agx_batch *batch)
 
    if (ctx->g17g_mrt_split)
       key.g17g_mrt_output = ctx->g17g_mrt_rt + 1;
+
+   agx_fs_inline_uniforms(ctx, so, &key);
 
    agx_update_shader(ctx, &ctx->fs, MESA_SHADER_FRAGMENT,
                      (union asahi_shader_key *)&key);
@@ -8182,9 +8317,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       struct agx_resource *rsrc = tex->rsrc;
-      agx_batch_reads(batch, tex->rsrc);
-      if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE)
-         agx_batch_note_vtx_read(batch, rsrc);
+      agx_batch_reads_stage(batch, rsrc, stage);
 
       /* Admit only resources covered by the native-backed stored path. */
       if (dev->chip == AGX_CHIP_G18G && rsrc->base.b.nr_samples > 1 &&
@@ -8280,24 +8413,16 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       struct pipe_image_view *view = &ctx->stage[stage].images[i];
-      agx_batch_track_image(batch, view);
-      if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
-         if (((view->shader_access | view->access) & PIPE_IMAGE_ACCESS_WRITE) ||
-             (cs->so->info.image_pbe_mask & BITFIELD64_BIT(i)))
-            batch->vtx_needs_render_barrier = true;
-         else
-            agx_batch_note_vtx_read(batch, agx_resource(view->resource));
-      }
-      if (agx_chip_native_or_g18g(dev->chip) &&
-          view->resource->target == PIPE_BUFFER)
-         batch->stage_uniforms[stage].image_buffer_size[i] =
-            agx_texture_buffer_size_el(view->format, view->u.buf.size);
-
       /* A store to another binding does not consume this image's PBE.
        * Shader/API access flags can conservatively include writes even for
        * a size query; use the actual descriptor consumers recorded by NIR. */
       const bool needs_pbe =
          cs->so->info.image_pbe_mask & BITFIELD64_BIT(i);
+      agx_batch_track_image(batch, stage, view, needs_pbe);
+      if (agx_chip_native_or_g18g(dev->chip) &&
+          view->resource->target == PIPE_BUFFER)
+         batch->stage_uniforms[stage].image_buffer_size[i] =
+            agx_texture_buffer_size_el(view->format, view->u.buf.size);
 
       if (cs->so->info.image_address_mask & BITFIELD64_BIT(i)) {
          uint32_t metadata[10];
@@ -14470,6 +14595,237 @@ agx_default_sample_positions(unsigned nr_samples)
    }
 }
 
+
+static bool
+agx_batch_is_pure_fast_clear(const struct agx_batch *w)
+{
+   return !w->cdm.bo && w->vdm.bo && w->initialized && !w->draws && !w->draw &&
+          !w->known_prims && !w->prims_unknown && w->clear &&
+          w->resolve == w->clear && !w->key.resolve && !w->feedback &&
+          !w->native_rejected && !w->draws_refused && !w->timestamps.size &&
+          !w->query_access && !w->heap && !w->exported_fence &&
+          !w->incoherent_writes;
+}
+
+static bool
+agx_surface_eq_for_clear(const struct pipe_surface *a,
+                         const struct pipe_surface *b)
+{
+   return a->texture == b->texture && a->format == b->format &&
+          a->level == b->level && a->first_layer == b->first_layer &&
+          a->last_layer == b->last_layer;
+}
+
+static unsigned
+agx_batch_bo_fb_slots(const struct agx_batch *w, const struct agx_bo *bo)
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < w->key.nr_cbufs; ++i) {
+      if (w->key.cbufs[i].texture &&
+          agx_resource(w->key.cbufs[i].texture)->bo == bo)
+         n++;
+   }
+   if (w->key.zsbuf.texture) {
+      struct agx_resource *z = agx_resource(w->key.zsbuf.texture);
+      if (z->bo == bo)
+         n++;
+      if (z->separate_stencil && z->separate_stencil->bo == bo)
+         n++;
+   }
+   return n;
+}
+
+static bool
+agx_rt_allows_fast_clear(const struct agx_device *dev,
+                         const struct agx_batch *batch, unsigned rt)
+{
+   if (!agx_chip_native_agx3(dev->chip))
+      return true;
+   const struct agx_tilebuffer_layout *tib = &batch->tilebuffer_layout;
+   const bool clear_all =
+      tib->nr_samples > 1 &&
+      (agx_tilebuffer_spills(tib) ||
+       (agx_chip_uncovered_tile_ms_defect(dev->chip) &&
+        tib->sample_size_B > AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE));
+   return !tib->spilled[rt] && !clear_all;
+}
+
+/* If w is an active pure fast-clear batch whose every cleared attachment is
+ * bound with an identical surface view in batch (and fast-clear eligible),
+ * absorb all of w's clears into batch and completely discard w. Requiring
+ * 100% coverage of w->clear guarantees w is never left half-absorbed (avoiding
+ * VDM EOT store hazards and false BO conflicts). */
+static unsigned
+agx_try_absorb_whole_clear_batch(struct agx_batch *batch, struct agx_batch *w)
+{
+   struct agx_context *ctx = batch->ctx;
+   struct agx_device *dev = agx_device(ctx->base.screen);
+
+   if (!w || w == batch || ctx->batch == w || agx_chip_g17_m5(dev->chip) ||
+       !agx_batch_is_active(w) || !agx_batch_is_pure_fast_clear(w))
+      return 0;
+
+   if (w->key.width != batch->key.width || w->key.height != batch->key.height ||
+       w->key.viewmask != batch->key.viewmask ||
+       util_framebuffer_get_num_layers(&w->key) !=
+          util_framebuffer_get_num_layers(&batch->key) ||
+       util_framebuffer_get_num_samples(&w->key) !=
+          util_framebuffer_get_num_samples(&batch->key))
+      return 0;
+
+   /* Refuse absorption if w bound any uncleared attachment or owns any BO in
+    * ctx->writers that batch will not immediately reclaim via agx_batch_writes().
+    * Otherwise discarding w would clear ctx->writers[bo] to NULL and hide a
+    * prior queued/in-flight writer from subsequent CPU syncs. */
+   for (unsigned j = 0; j < w->key.nr_cbufs; ++j) {
+      if (w->key.cbufs[j].texture && !(w->clear & (PIPE_CLEAR_COLOR0 << j)))
+         return 0;
+   }
+   if (w->key.zsbuf.texture && !(w->clear & PIPE_CLEAR_DEPTHSTENCIL))
+      return 0;
+   AGX_BATCH_FOREACH_BO(w, bo) {
+      if (agx_writer_get(ctx, (*bo)->handle) == w &&
+          agx_batch_bo_fb_slots(batch, *bo) == 0)
+         return 0;
+   }
+
+   /* Verify every cleared attachment in w maps cleanly to a matching slot in batch. */
+   int dst_rt_for_src[PIPE_MAX_COLOR_BUFS];
+   unsigned matched_dst_colors = 0;
+   for (unsigned j = 0; j < PIPE_MAX_COLOR_BUFS; ++j)
+      dst_rt_for_src[j] = -1;
+
+   unsigned remaining = w->clear;
+   if (remaining & PIPE_CLEAR_DEPTHSTENCIL) {
+      if (!w->key.zsbuf.texture || !batch->key.zsbuf.texture ||
+          !agx_surface_eq_for_clear(&w->key.zsbuf, &batch->key.zsbuf))
+         return 0;
+      struct agx_resource *zres = agx_resource(batch->key.zsbuf.texture);
+      if (!zres->bo || agx_writer_get(ctx, zres->bo->handle) != w ||
+          agx_batch_bo_fb_slots(w, zres->bo) != 1 ||
+          agx_batch_bo_fb_slots(batch, zres->bo) != 1)
+         return 0;
+      if (zres->separate_stencil) {
+         struct agx_bo *sbo = zres->separate_stencil->bo;
+         if (!sbo || agx_batch_bo_fb_slots(w, sbo) != 1 ||
+             agx_batch_bo_fb_slots(batch, sbo) != 1)
+            return 0;
+         struct agx_batch *sw = agx_writer_get(ctx, sbo->handle);
+         if (sw && sw != w)
+            return 0;
+      }
+      remaining &= ~PIPE_CLEAR_DEPTHSTENCIL;
+   }
+
+   for (unsigned j = 0; j < w->key.nr_cbufs; ++j) {
+      unsigned w_bit = PIPE_CLEAR_COLOR0 << j;
+      if (!(remaining & w_bit))
+         continue;
+      const struct pipe_surface *wsurf = &w->key.cbufs[j];
+      if (!wsurf->texture)
+         return 0;
+      struct agx_resource *rsrc = agx_resource(wsurf->texture);
+      if (!rsrc->bo || agx_writer_get(ctx, rsrc->bo->handle) != w ||
+          agx_batch_bo_fb_slots(w, rsrc->bo) != 1 ||
+          agx_batch_bo_fb_slots(batch, rsrc->bo) != 1)
+         return 0;
+
+      int dst_rt = -1;
+      for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+         if (!(matched_dst_colors & (1u << i)) &&
+             batch->key.cbufs[i].texture &&
+             agx_rt_allows_fast_clear(dev, batch, i) &&
+             agx_surface_eq_for_clear(wsurf, &batch->key.cbufs[i])) {
+            dst_rt = (int)i;
+            break;
+         }
+      }
+      if (dst_rt < 0)
+         return 0;
+      dst_rt_for_src[j] = dst_rt;
+      matched_dst_colors |= (1u << dst_rt);
+      remaining &= ~w_bit;
+   }
+
+   if (remaining != 0)
+      return 0;
+
+   /* Pre-upload all clear colors before mutating w so OOM leaves w intact. */
+   uint64_t uploaded[PIPE_MAX_COLOR_BUFS] = {0};
+   for (unsigned j = 0; j < w->key.nr_cbufs; ++j) {
+      if (dst_rt_for_src[j] < 0)
+         continue;
+      uploaded[j] = agx_pool_upload_aligned(
+         &batch->pool, w->clear_color[j].f, sizeof(w->clear_color[j].f), 16);
+      if (!uploaded[j])
+         return 0;
+   }
+
+   /* Commit absorption and discard w completely. */
+   unsigned absorbed_bits = 0;
+   if (w->clear & PIPE_CLEAR_DEPTH) {
+      batch->clear_depth = w->clear_depth;
+      absorbed_bits |= PIPE_CLEAR_DEPTH;
+   }
+   if (w->clear & PIPE_CLEAR_STENCIL) {
+      batch->clear_stencil = w->clear_stencil;
+      absorbed_bits |= PIPE_CLEAR_STENCIL;
+   }
+   for (unsigned j = 0; j < w->key.nr_cbufs; ++j) {
+      int rt = dst_rt_for_src[j];
+      if (rt < 0)
+         continue;
+      batch->clear_color[rt] = w->clear_color[j];
+      batch->uploaded_clear_color[rt] = uploaded[j];
+      if (rt == 0)
+         batch->g17p_resolve_reload = false;
+      absorbed_bits |= (PIPE_CLEAR_COLOR0 << rt);
+   }
+
+   batch->clear |= absorbed_bits;
+   batch->resolve |= absorbed_bits;
+   w->clear = 0;
+   w->resolve = 0;
+
+   AGX_BATCH_FOREACH_BO(w, entry) {
+      struct agx_bo *bo = *entry;
+      if (agx_writer_get(ctx, bo->handle) == w)
+         agx_writer_remove(ctx, bo->handle);
+   }
+   w->initialized = false;
+   agx_batch_reset(ctx, w);
+   return absorbed_bits;
+}
+
+static unsigned
+agx_absorb_pending_clears(struct agx_batch *batch)
+{
+   struct agx_context *ctx = batch->ctx;
+   unsigned absorbed = 0;
+
+   if (batch->key.zsbuf.texture) {
+      struct agx_resource *zres = agx_resource(batch->key.zsbuf.texture);
+      if (zres->bo) {
+         struct agx_batch *w = agx_writer_get(ctx, zres->bo->handle);
+         if (w)
+            absorbed |= agx_try_absorb_whole_clear_batch(batch, w);
+      }
+   }
+
+   for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
+      if (!batch->key.cbufs[i].texture)
+         continue;
+      struct agx_resource *rsrc = agx_resource(batch->key.cbufs[i].texture);
+      if (rsrc->bo) {
+         struct agx_batch *w = agx_writer_get(ctx, rsrc->bo->handle);
+         if (w)
+            absorbed |= agx_try_absorb_whole_clear_batch(batch, w);
+      }
+   }
+
+   return absorbed;
+}
+
 void
 agx_batch_init_state(struct agx_batch *batch)
 {
@@ -14708,6 +15064,8 @@ agx_batch_init_state(struct agx_batch *batch)
       }
    }
 
+   const unsigned absorbed_clears = agx_absorb_pending_clears(batch);
+
    if (batch->key.zsbuf.texture) {
       unsigned level = batch->key.zsbuf.level;
       struct agx_resource *rsrc = agx_resource(batch->key.zsbuf.texture);
@@ -14727,7 +15085,8 @@ agx_batch_init_state(struct agx_batch *batch)
             agx_native_descriptor_reject_batch(
                batch, "incompatible compressed render target");
 
-         if (agx_resource_valid(rsrc, level))
+         if (!(absorbed_clears & (PIPE_CLEAR_COLOR0 << i)) &&
+             agx_resource_valid(rsrc, level))
             batch->load |= PIPE_CLEAR_COLOR0 << i;
 
          agx_batch_writes(batch, rsrc, level);
@@ -17208,8 +17567,7 @@ agx_index_buffer_rsrc_ptr(struct agx_batch *batch,
    assert(!info->has_user_indices && "cannot use user pointers with indirect");
 
    struct agx_resource *rsrc = agx_resource(info->index.resource);
-   agx_batch_reads(batch, rsrc);
-   agx_batch_note_vtx_read(batch, rsrc);
+   agx_batch_reads_stage(batch, rsrc, MESA_SHADER_VERTEX);
 
    *extent =
       ALIGN_POT(rsrc->layout.size_B - rsrc->layout.level_offsets_B[0], 4);
@@ -17580,8 +17938,7 @@ agx_indirect_buffer_ptr(struct agx_batch *batch,
    assert(indirect->buffer && "drawauto already handled");
 
    struct agx_resource *rsrc = agx_resource(indirect->buffer);
-   agx_batch_reads(batch, rsrc);
-   agx_batch_note_vtx_read(batch, rsrc);
+   agx_batch_reads_stage(batch, rsrc, MESA_SHADER_VERTEX);
    return agx_map_gpu(rsrc) + indirect->offset;
 }
 
@@ -19195,6 +19552,7 @@ agx_multidraw_emit_body(struct agx_context *ctx, struct agx_batch *batch,
    assert((batch->vdm.current + AGX_VDM_STREAM_LINK_LENGTH) <= batch->vdm.end &&
           "Failed to reserve sufficient space in encoder");
 
+   agx_batch_record_barriers(batch);
    batch->draws++;
 
    if (unlikely(dev->debug & AGX_DBG_PERF))
@@ -19936,8 +20294,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
 
       if (clean) {
          struct agx_resource *indirect_rsrc = agx_resource(indirect->buffer);
-         agx_batch_reads(clean, indirect_rsrc);
-         agx_batch_note_vtx_read(clean, indirect_rsrc);
+         agx_batch_reads_stage(clean, indirect_rsrc, MESA_SHADER_VERTEX);
          indirect_rsrc_base = agx_map_gpu(indirect_rsrc);
          if (info->index_size)
             ib_base = agx_index_buffer_rsrc_ptr(clean, info, &ib_size);
@@ -20714,6 +21071,7 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
     * batch of many replays keeps the first draw's count and is submitted with
     * DRM_ASAHI_RENDER_FEW_PRIMITIVES. */
    agx_batch_note_draw_prims(batch, info, draw);
+   agx_batch_record_barriers(batch);
    batch->draws++;
 
    if (unlikely(dev->debug & AGX_DBG_PERF))
@@ -20745,6 +21103,17 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       u_foreach_bit(s, compiling)
          agx_shader_wait_ready(ctx->stage[s].shader);
       ctx->stages_compiling = 0;
+   }
+
+   if (unlikely(ctx->pending_shader_readers)) {
+      for (unsigned stage = MESA_SHADER_VERTEX; stage <= MESA_SHADER_FRAGMENT;
+           ++stage) {
+         if (ctx->stage[stage].shader &&
+             ctx->stage[stage].shader->info.writes_memory) {
+            agx_flush_shader_readers(ctx);
+            break;
+         }
+      }
    }
 
    if (num_draws > 1) {
@@ -21032,13 +21401,13 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    batch->repeat.valid = false;
    batch->g17g_small_budget |= g17g_budget && g17g_small;
 
-   if (indirect || ctx->cond_query ||
+   if (indirect || ctx->cond_query || info->mode == MESA_PRIM_PATCHES ||
        ctx->stage[MESA_SHADER_GEOMETRY].shader ||
        ctx->stage[MESA_SHADER_TESS_EVAL].shader || ctx->in_tess ||
        ctx->streamout.num_targets ||
        (ctx->stage[MESA_SHADER_VERTEX].shader &&
         ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory))
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
 
    if (indirect || info->mode == MESA_PRIM_PATCHES ||
        ctx->stage[MESA_SHADER_GEOMETRY].shader ||
@@ -21152,7 +21521,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
 
    if (ctx->gs) {
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
       batch->prims_unknown = true;
       batch->uniforms.geometry_params =
          agx_batch_geometry_params(batch, ib, ib_extent, info, draws, indirect);
@@ -21217,7 +21586,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (ctx->gs || ctx->in_tess || ctx->streamout.num_targets ||
        ctx->cond_query ||
        (ctx->vs && ctx->vs->so && ctx->vs->so->info.writes_memory))
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
 
    if (IS_DIRTY(VS) || IS_DIRTY(FS) || ctx->gs || IS_DIRTY(VERTEX) ||
        IS_DIRTY(BLEND_COLOR) || IS_DIRTY(QUERY) || IS_DIRTY(POLY_STIPPLE) ||
@@ -21527,6 +21896,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (first_draw)
       agx_try_elide_color_reload(ctx, batch, info, indirect, draws);
 
+   agx_batch_record_barriers(batch);
    batch->draws++;
    if (ctx->stage[MESA_SHADER_FRAGMENT].shader)
       batch->last_fs_source = ctx->stage[MESA_SHADER_FRAGMENT].shader->source_hash;
@@ -21586,6 +21956,8 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    if (!linked && agx_is_shader_empty(&cs->b) && !native_g18_compute)
       return;
 
+   agx_batch_record_barriers(batch);
+
    /* To implement load_num_workgroups, the number of workgroups needs to be
     * available in GPU memory. This is either the indirect buffer, or just a
     * buffer we upload ourselves if not indirect.
@@ -21614,6 +21986,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
 
       struct agx_resource *buffer = agx_resource(*res);
       agx_batch_writes_storage(batch, buffer, 0);
+      batch->barrier_untracked = true;
       batch->incoherent_writes = true;
    }
 
@@ -22008,6 +22381,13 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       return;
    }
 
+   struct agx_uncompiled_shader *uncompiled =
+      ctx->stage[MESA_SHADER_COMPUTE].shader;
+   agx_shader_wait_ready(uncompiled);
+   if (unlikely(ctx->pending_shader_readers) &&
+       (uncompiled->info.writes_memory || ctx->global_buffers.size))
+      agx_flush_shader_readers(ctx);
+
    struct agx_batch *batch = agx_get_compute_batch(ctx);
    if (unlikely(!batch))
       return;
@@ -22046,10 +22426,6 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
 
    agx_batch_init_state(batch);
-
-   struct agx_uncompiled_shader *uncompiled =
-      ctx->stage[MESA_SHADER_COMPUTE].shader;
-   agx_shader_wait_ready(uncompiled);
 
    union asahi_shader_key key = {
       .cs.custom_borders =

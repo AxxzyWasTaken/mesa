@@ -956,11 +956,18 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
 }
 
 void
-agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image)
+agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
+                      const struct pipe_image_view *image, bool needs_pbe)
 {
    struct agx_resource *rsrc = agx_resource(image->resource);
 
-   if (image->shader_access & PIPE_IMAGE_ACCESS_WRITE) {
+   const bool write =
+      needs_pbe || (image->shader_access & PIPE_IMAGE_ACCESS_WRITE);
+   if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE &&
+       (write || (image->access & PIPE_IMAGE_ACCESS_WRITE)))
+      agx_batch_require_vtx_barriers(batch);
+
+   if (write) {
       batch->incoherent_writes = true;
 
       if (rsrc->base.b.target == PIPE_BUFFER) {
@@ -970,7 +977,7 @@ agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image)
          agx_batch_writes_storage(batch, rsrc, image->u.tex.level);
       }
    } else {
-      agx_batch_reads(batch, rsrc);
+      agx_batch_reads_stage(batch, rsrc, stage);
    }
 }
 
@@ -1814,6 +1821,12 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
    unsigned slowclear = buffers & ~fastclear;
 
+   /* Initialize the batch before writing new clear values on all chips so
+    * whole-batch clear absorption inside agx_batch_init_state() runs before
+    * the caller's new clear values are stored (never overwriting V2 with V1). */
+   if (fastclear)
+      agx_batch_init_state(batch);
+
    assert(scissor_state == NULL &&
           "we don't support pipe_caps.clear_scissored");
 
@@ -1862,6 +1875,7 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
          agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
    }
 
+   agx_batch_record_barriers(batch);
    batch->clear |= fastclear;
    batch->resolve |= buffers;
    assert((batch->draw & slowclear) == slowclear);
@@ -3070,7 +3084,16 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    util_dynarray_init(&ctx->global_buffers, ctx);
    util_dynarray_init(&ctx->pending.batches, ctx);
 
-   pctx->stream_uploader = u_upload_create_default(pctx);
+   /* PIPE_RESOURCE_FLAG_DRV_PRIV marks upload memory: each range is written
+    * by whoever allocates it, before it is used, and never again. That lets
+    * agx_fs_inline_uniforms compile in values from a constant buffer bound
+    * there. u_threaded_context's uploaders are clones and keep the flag.
+    */
+   pctx->stream_uploader = u_upload_create(
+      pctx, 1024 * 1024,
+      PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
+         PIPE_BIND_CONSTANT_BUFFER,
+      PIPE_USAGE_STREAM, PIPE_RESOURCE_FLAG_DRV_PRIV);
    if (!pctx->stream_uploader) {
       ralloc_free(ctx);
       return NULL;

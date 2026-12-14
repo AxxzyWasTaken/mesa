@@ -40,13 +40,14 @@ struct lower_address_options {
  */
 static bool
 scale_is_exact(const struct lower_address_options *options, nir_scalar value,
-               nir_scalar x, unsigned amount, bool sign_extend)
+               nir_scalar x, unsigned amount, bool sign_extend,
+               bool access_in_bounds)
 {
    if (amount == 0)
       return true;
 
    nir_alu_instr *alu = nir_def_as_alu(value.def);
-   if (!options->checked_offsets &&
+   if ((!options->checked_offsets || access_in_bounds) &&
        (sign_extend ? alu->no_signed_wrap : alu->no_unsigned_wrap))
       return true;
 
@@ -66,9 +67,11 @@ scale_is_exact(const struct lower_address_options *options, nir_scalar value,
 static void
 take_scaled(nir_builder *b, const struct lower_address_options *options,
             nir_scalar value, nir_scalar x, unsigned amount, bool sign_extend,
-            bool allow_byte_index, nir_scalar *offset, uint8_t *shift)
+            bool allow_byte_index, bool access_in_bounds, nir_scalar *offset,
+            uint8_t *shift)
 {
-   if (scale_is_exact(options, value, x, amount, sign_extend)) {
+   if (scale_is_exact(options, value, x, amount, sign_extend,
+                      access_in_bounds)) {
       *offset = x;
       *shift = amount;
    } else if (allow_byte_index && !sign_extend) {
@@ -88,7 +91,7 @@ take_scaled(nir_builder *b, const struct lower_address_options *options,
 static void
 peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
                 nir_scalar *offset, uint8_t *shift, unsigned max_shift,
-                bool sign_extend, bool allow_byte_index)
+                bool sign_extend, bool allow_byte_index, bool access_in_bounds)
 {
    nir_scalar value = nir_scalar_chase_movs(*offset);
    if (!nir_scalar_is_alu(value))
@@ -101,7 +104,7 @@ peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
           nir_scalar_as_uint(amount) <= max_shift)
          take_scaled(b, options, value, nir_scalar_chase_alu_src(value, 0),
                      nir_scalar_as_uint(amount), sign_extend, allow_byte_index,
-                     offset, shift);
+                     access_in_bounds, offset, shift);
       return;
    }
 
@@ -120,7 +123,8 @@ peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
       const unsigned amount = util_logbase2(raw);
       if (amount <= max_shift)
          take_scaled(b, options, value, nir_scalar_chase_alu_src(value, 1 - i),
-                     amount, sign_extend, allow_byte_index, offset, shift);
+                     amount, sign_extend, allow_byte_index, access_in_bounds,
+                     offset, shift);
       return;
    }
 }
@@ -146,7 +150,8 @@ strip_zero_shift(nir_scalar value)
 static bool
 peel_u2u64_index(nir_builder *b, const struct lower_address_options *options,
                  nir_scalar wide, nir_scalar *narrow, uint8_t *shift,
-                 unsigned max_shift, bool allow_byte_index)
+                 unsigned max_shift, bool allow_byte_index,
+                 bool access_in_bounds)
 {
    wide = strip_zero_shift(wide);
    if (!nir_scalar_is_alu(wide) || nir_scalar_alu_op(wide) != nir_op_u2u64)
@@ -157,7 +162,7 @@ peel_u2u64_index(nir_builder *b, const struct lower_address_options *options,
       return false;
 
    peel_scaled_u32(b, options, narrow, shift, max_shift, false,
-                   allow_byte_index);
+                   allow_byte_index, access_in_bounds);
    return true;
 }
 
@@ -738,7 +743,11 @@ u32_add_no_wrap(const struct lower_address_options *options,
    if (uc == 0)
       return true;
 
-   if (!options->checked_offsets &&
+   const bool checked =
+      options->checked_offsets &&
+      !(nir_intrinsic_access(access) & ACCESS_IN_BOUNDS);
+
+   if (!checked &&
        nir_def_as_alu(add_scalar.def)->no_unsigned_wrap)
       return true;
 
@@ -760,7 +769,7 @@ u32_add_no_wrap(const struct lower_address_options *options,
    if (tz >= 32u || (tz > 0 && uc < (1u << tz)))
       return true;
 
-   if (options->checked_offsets)
+   if (checked)
       return false;
 
    /* Walk enclosing loops looking for a top-tested exit guard that bounds
@@ -857,9 +866,10 @@ u32_add_no_wrap(const struct lower_address_options *options,
  */
 static bool
 s32_add_no_wrap(const struct lower_address_options *options,
-                nir_scalar add_scalar, nir_scalar rest, int64_t c)
+                nir_scalar add_scalar, nir_scalar rest, int64_t c,
+                bool access_in_bounds)
 {
-   if (!options->checked_offsets &&
+   if ((!options->checked_offsets || access_in_bounds) &&
        nir_def_as_alu(add_scalar.def)->no_signed_wrap)
       return true;
 
@@ -938,6 +948,10 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
    if (offset.def->bit_size != 32 || !nir_scalar_is_alu(offset))
       return;
 
+   const bool access_in_bounds =
+      (nir_intrinsic_access(access) & ACCESS_IN_BOUNDS) != 0;
+   const bool checked = options->checked_offsets && !access_in_bounds;
+
    if (nir_scalar_alu_op(offset) == nir_op_iadd ||
        nir_scalar_alu_op(offset) == nir_op_uadd_sat ||
        nir_scalar_alu_op(offset) == nir_op_ior) {
@@ -965,11 +979,10 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
                 !u32_add_no_wrap(options, access, offset, rest, (uint32_t)c))
                return;
          } else if (sign_extend) {
-            if (!s32_add_no_wrap(options, offset, rest, c))
+            if (!s32_add_no_wrap(options, offset, rest, c, access_in_bounds))
                return;
          } else if (c < 0 ||
-                    ((!options->checked_offsets ? !is_amul_sum(rest, 0)
-                                                : true) &&
+                    ((!checked ? !is_amul_sum(rest, 0) : true) &&
                      !u32_add_no_wrap(options, access, offset, rest,
                                       (uint32_t)c))) {
             return;
@@ -984,7 +997,7 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
    /* amul(i + c, stride) or amul(i, stride) */
    nir_scalar index = offset;
    uint64_t stride = 0;
-   if (!options->checked_offsets && nir_scalar_is_alu(offset) &&
+   if (!checked && nir_scalar_is_alu(offset) &&
        nir_scalar_alu_op(offset) == nir_op_amul) {
       for (unsigned i = 0; i < 2; ++i) {
          nir_scalar d = nir_scalar_chase_alu_src(offset, i);
@@ -1129,6 +1142,8 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    const struct lower_address_options *options = data;
    const bool byte_indices = options->byte_indices;
+   const bool access_in_bounds =
+      (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) != 0;
    b->cursor = nir_before_instr(&intr->instr);
 
    unsigned bitsize = intr->intrinsic == nir_intrinsic_store_global
@@ -1185,10 +1200,11 @@ match_base:
             uint8_t extra_shift = 0;
             if (op != nir_op_ulea_agx ||
                 !peel_u2u64_index(b, options, offset, &offset, &extra_shift,
-                                  max_shift - shift, allow_byte))
+                                  max_shift - shift, allow_byte,
+                                  access_in_bounds))
                peel_scaled_u32(b, options, &offset, &extra_shift,
                                max_shift - shift, op == nir_op_ilea_agx,
-                               allow_byte);
+                               allow_byte, access_in_bounds);
 
             unsigned total_shift = shift + extra_shift;
             /* Only an unpeeled offset is the value the access extends. */
@@ -1220,7 +1236,8 @@ match_base:
             uint8_t shift = 0;
             const bool allow_byte = byte_indices && !shift_must_match;
             if (!peel_u2u64_index(b, options, nir_scalar_chase_alu_src(base, i),
-                                  &narrow, &shift, max_shift, allow_byte))
+                                  &narrow, &shift, max_shift, allow_byte,
+                                  access_in_bounds))
                continue;
             if (options->byte_offsets && !shift_must_match && !allow_byte &&
                 shift == 0) {
@@ -1437,10 +1454,63 @@ matched:
  * exact rules for imul and ishl (scale_is_exact) still take the index itself
  * wherever its range proves the product cannot wrap.
  */
+/* Return true only if every transitive consumer of `def` is the address
+ * operand of a global memory intrinsic tagged ACCESS_IN_BOUNDS (never a
+ * bounds check, conditional, or non-in-bounds robust access). */
+static bool
+amul_only_feeds_in_bounds(const nir_def *def, unsigned depth)
+{
+   if (list_is_empty(&def->uses))
+      return false;
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_global_atomic:
+         case nir_intrinsic_global_atomic_swap:
+            if (src != nir_get_io_offset_src(intr) ||
+                !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+               return false;
+            break;
+         default:
+            return false;
+         }
+         continue;
+      }
+      if (use->type != nir_instr_type_alu || depth == 0)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      switch (alu->op) {
+      case nir_op_mov:
+      case nir_op_iadd:
+      case nir_op_isub:
+      case nir_op_amul:
+      case nir_op_u2u64:
+      case nir_op_i2i64:
+      case nir_op_ulea_agx:
+      case nir_op_ilea_agx:
+         if (!amul_only_feeds_in_bounds(&alu->def, depth - 1))
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
 static bool
 amul_to_imul(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
    if (alu->op != nir_op_amul || alu->def.bit_size != 32)
+      return false;
+   if (amul_only_feeds_in_bounds(&alu->def, 6))
       return false;
 
    alu->op = nir_op_imul;

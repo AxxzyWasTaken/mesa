@@ -36,6 +36,7 @@
 typedef int (*ioctl_fn_t)(int fd, unsigned long request, void *arg);
 
 struct shim_bo;
+struct shim_fd;
 
 struct shim_device {
    /* Mapping from int fd to struct shim_fd *. */
@@ -63,6 +64,9 @@ struct shim_device {
    int driver_ioctl_count;
 
    void (*driver_bo_free)(struct shim_bo *bo);
+
+   /* Called when a device fd closes, before its GEM handles go. */
+   void (*driver_fd_close)(struct shim_fd *shim_fd);
 
    /* Returned by drmGetVersion(). */
    const char *driver_name;

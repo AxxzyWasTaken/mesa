@@ -31,6 +31,7 @@
  */
 
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,11 +42,12 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
-#include "util/u_inlines.h"
+#include "util/driconf.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
+#include "util/u_gen_mipmap.h"
+#include "util/u_inlines.h"
 #include "util/u_memory.h"
-#include "util/driconf.h"
 #include "util/xmlconfig.h"
 
 #include "asahi/compiler/agx_compile.h"
@@ -1910,6 +1912,258 @@ agx_mip_ref_downsample(const uint8_t *src, uint32_t sw, uint32_t sh,
    return true;
 }
 
+/* The shim checks commands only. On a GPU, compare each reduction against
+ * the preceding level's actual texels, so rounding never accumulates in
+ * the reference. Exercise signed values and HDR values above one.
+ */
+static bool
+filtered_mip_pixels(struct pipe_context *pctx, struct pipe_resource *tex,
+                    unsigned level)
+{
+   const enum pipe_format fmt = tex->format;
+   const unsigned bytes = util_format_get_blocksize(fmt);
+   const unsigned width = u_minify(tex->width0, level);
+   const unsigned height = u_minify(tex->height0, level);
+   struct pipe_box box = {.width = width, .height = height, .depth = 1};
+   struct pipe_transfer *xfer = NULL;
+   uint8_t *map = pctx->texture_map(
+      pctx, tex, level, level ? PIPE_MAP_READ : PIPE_MAP_WRITE, &box, &xfer);
+   if (!map)
+      return false;
+
+   if (!level) {
+      for (unsigned y = 0; y < height; ++y) {
+         for (unsigned x = 0; x < width; ++x) {
+            float value[4];
+            for (unsigned c = 0; c < 4; ++c) {
+               float f = ((x * 13 + y * 7 + c * 53) & 255) / 256.0f;
+               value[c] =
+                  fmt == PIPE_FORMAT_R11G11B10_FLOAT ? 4 * f : 2 * f - 1;
+            }
+            util_format_pack_rgba(fmt, map + y * xfer->stride + x * bytes,
+                                  value, 1);
+         }
+      }
+      pctx->texture_unmap(pctx, xfer);
+      return true;
+   }
+
+   const unsigned sw = u_minify(tex->width0, level - 1);
+   const unsigned sh = u_minify(tex->height0, level - 1);
+   struct pipe_transfer *prev = NULL;
+   box.width = sw;
+   box.height = sh;
+   const uint8_t *src =
+      pctx->texture_map(pctx, tex, level - 1, PIPE_MAP_READ, &box, &prev);
+   bool ok = src != NULL;
+   for (unsigned y = 0; ok && y < height; ++y) {
+      const float v = (y + 0.5f) * sh / height - 0.5f;
+      const unsigned y0 = v;
+      for (unsigned x = 0; ok && x < width; ++x) {
+         const float u = (x + 0.5f) * sw / width - 0.5f;
+         const unsigned x0 = u;
+         float actual[4], expected[4] = {0};
+         util_format_unpack_rgba(fmt, actual,
+                                 map + y * xfer->stride + x * bytes, 1);
+         for (unsigned i = 0; i < 4; ++i) {
+            unsigned sx = MIN2(x0 + (i & 1), sw - 1);
+            unsigned sy = MIN2(y0 + (i >> 1), sh - 1);
+            float wx = (i & 1) ? u - x0 : 1 - (u - x0);
+            float wy = (i & 2) ? v - y0 : 1 - (v - y0);
+            float tap[4];
+            util_format_unpack_rgba(fmt, tap,
+                                    src + sy * prev->stride + sx * bytes, 1);
+            for (unsigned c = 0; c < 4; ++c)
+               expected[c] += wx * wy * tap[c];
+         }
+
+         for (unsigned c = 0; c < util_format_get_nr_components(fmt); ++c) {
+            /* Allow sampler weight quantization plus one destination ULP. */
+            float tolerance = fmt == PIPE_FORMAT_R11G11B10_FLOAT
+                                 ? 0.016f + expected[c] / (c == 2 ? 32 : 64)
+                              : fmt == PIPE_FORMAT_R8G8B8A8_SNORM ? 0.016f
+                                                                  : 0.009f;
+            if (!(fabsf(actual[c] - expected[c]) <= tolerance)) {
+               fprintf(stderr, "Mip %u (%u,%u) channel %u: %g expected %g\n",
+                       level, x, y, c, actual[c], expected[c]);
+               ok = false;
+               break;
+            }
+         }
+      }
+   }
+   if (src)
+      pctx->texture_unmap(pctx, prev);
+   pctx->texture_unmap(pctx, xfer);
+   return ok;
+}
+
+/* Check the actual CDM stream, including the NPOT tail. A successful return
+ * from generate_mipmap alone also permits a fallback through u_blitter.
+ */
+static bool
+check_filtered_mip_dispatch(struct pipe_context *pctx,
+                            struct pipe_resource *tex, unsigned first,
+                            unsigned last, bool via_blit)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_device *dev = agx_device(pctx->screen);
+   pctx->flush(pctx, NULL, 0);
+
+   bool ok = via_blit ? util_gen_mipmap(pctx, tex, tex->format, first, last, 0,
+                                        0, PIPE_TEX_FILTER_LINEAR)
+                      : pctx->generate_mipmap(pctx, tex, tex->format, first,
+                                              last, 0, 0);
+   if (!ok || !ctx->batch || !ctx->batch->cdm.bo || ctx->batch->vdm.bo ||
+       has_rejected_active_batch(ctx) || ctx->compute_blitter.active)
+      return false;
+
+   const uint8_t *ptr = agx_bo_map(ctx->batch->cdm.bo);
+   const uint8_t *end = ctx->batch->cdm.current;
+   unsigned level = first, barriers = 0;
+   while (ptr < end) {
+      struct agx3_cdm_decoded_record rec;
+      if (!agx3_cdm_decode_one(dev->chip, ptr, end - ptr, &rec) || !rec.length)
+         return false;
+      ptr += rec.length;
+      if (rec.kind == AGX3_CDM_RECORD_BARRIER) {
+         /* G18G submits each terminated command separately. */
+         if (dev->chip != AGX_CHIP_G18G && rec.data.barrier.flags != 5)
+            return false;
+         ++barriers;
+      }
+      if (rec.kind != AGX3_CDM_RECORD_LAUNCH)
+         continue;
+
+      ++level;
+      if (level > last || rec.data.launch.local_size[0] != 16 ||
+          rec.data.launch.local_size[1] != 16 ||
+          rec.data.launch.local_size[2] != 1 ||
+          rec.data.launch.global_size[0] !=
+             align(u_minify(tex->width0, level), 16) ||
+          rec.data.launch.global_size[1] !=
+             align(u_minify(tex->height0, level), 16) ||
+          rec.data.launch.global_size[2] != 1)
+         return false;
+   }
+
+   return level == last && barriers == last - first;
+}
+
+static bool
+check_filtered_mip_guards(const struct agx_device *dev,
+                          struct agx_resource *tex)
+{
+   const enum pipe_format format = tex->base.b.format;
+   const struct agx_device legacy = {.chip = AGX_CHIP_G13G};
+   const struct agx_device no_resources = {.chip = AGX_CHIP_G18G};
+   if (agx_sampled_mip_supported(&legacy, tex, format, 0, 9, 0, 0) ||
+       agx_sampled_mip_supported(&no_resources, tex, format, 0, 9, 0, 0))
+      return false;
+
+#define SUPPORTED(fmt, first, last)                                            \
+   agx_sampled_mip_supported(dev, tex, fmt, first, last, 0, 0)
+   if (!SUPPORTED(format, 0, 9) || !SUPPORTED(format, 2, 4) ||
+       SUPPORTED(format, 0, 10) || SUPPORTED(format, 4, 4) ||
+       SUPPORTED(PIPE_FORMAT_R32_FLOAT, 0, 9) ||
+       agx_sampled_mip_supported(dev, tex, format, 0, 9, 0, 1) ||
+       agx_generate_mipmap_agx3_supported(dev, tex, format, 0, 9, 0, 0))
+      return false;
+
+   /* Probe invalid combinations without changing the live resource. */
+   struct agx_resource copy = {.layout = tex->layout};
+   copy.base.b = tex->base.b;
+   tex = &copy;
+   tex->layout.tiling = AIL_TILING_LINEAR;
+   if (SUPPORTED(format, 0, 9))
+      return false;
+   tex->layout.tiling = AIL_TILING_GPU;
+   tex->layout.sample_count_sa = 4;
+   if (SUPPORTED(format, 0, 9))
+      return false;
+   tex->layout.sample_count_sa = 1;
+   tex->layout.sparse_residency = true;
+   if (SUPPORTED(format, 0, 9))
+      return false;
+   tex->layout.sparse_residency = false;
+   tex->layout.compressed = true;
+   tex->layout.policy = AIL_LAYOUT_POLICY_M5;
+   if (SUPPORTED(format, 0, 9))
+      return false;
+   tex->layout.compressed = false;
+   tex->base.b.target = PIPE_TEXTURE_2D_ARRAY;
+   if (SUPPORTED(format, 0, 9))
+      return false;
+   tex->base.b.target = PIPE_TEXTURE_2D;
+
+   const enum pipe_format excluded[] = {
+      PIPE_FORMAT_R8G8B8A8_SRGB,  PIPE_FORMAT_R8G8B8A8_UINT,
+      PIPE_FORMAT_R9G9B9E5_FLOAT, PIPE_FORMAT_R32_FLOAT,
+      PIPE_FORMAT_Z32_FLOAT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(excluded); ++i) {
+      tex->layout.format = tex->base.b.format = excluded[i];
+      if (SUPPORTED(excluded[i], 0, 9))
+         return false;
+   }
+#undef SUPPORTED
+   return true;
+}
+
+static bool
+check_filtered_mipmaps(struct pipe_screen *screen, struct pipe_context *pctx)
+{
+   const struct agx_device *dev = agx_device(screen);
+   const enum pipe_format formats[] = {
+      PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R16_FLOAT,
+      PIPE_FORMAT_R16G16_FLOAT,    PIPE_FORMAT_R16G16B16A16_FLOAT,
+      PIPE_FORMAT_R8G8B8A8_SNORM,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(formats); ++i) {
+      const struct pipe_resource tmpl = {
+         .target = PIPE_TEXTURE_2D,
+         .format = formats[i],
+         .width0 = 960,
+         .height0 = 540,
+         .depth0 = 1,
+         .array_size = 1,
+         .last_level = 9,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+      };
+      const uint64_t mod = DRM_FORMAT_MOD_APPLE_GPU_TILED;
+      for (unsigned priv = 0; priv <= 1; ++priv) {
+         struct pipe_resource *tex =
+            priv
+               ? screen->resource_create(screen, &tmpl)
+               : screen->resource_create_with_modifiers(screen, &tmpl, &mod, 1);
+         if (!tex)
+            return false;
+
+         const bool compressed = agx_resource(tex)->layout.compressed;
+         const bool pixels = !getenv("ASAHI_SHIM_CHIP");
+         const bool expect = priv && agx_chip_gen9_color_compression(dev->chip);
+         bool ok = compressed == expect &&
+                   check_filtered_mip_guards(dev, agx_resource(tex)) &&
+                   (!pixels || filtered_mip_pixels(pctx, tex, 0)) &&
+                   check_filtered_mip_dispatch(pctx, tex, 0, 9,
+                                               !pctx->generate_mipmap);
+         for (unsigned l = 1; ok && pixels && l <= 9; ++l)
+            ok = filtered_mip_pixels(pctx, tex, l);
+         if (ok)
+            ok = check_filtered_mip_dispatch(pctx, tex, 2, 5, true);
+         pipe_resource_reference(&tex, NULL);
+         if (!ok) {
+            fprintf(
+               stderr,
+               "Filtered mipmap failed for %s (private=%u compressed=%u)\n",
+               util_format_name(formats[i]), priv, compressed);
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
 static bool
 check_agx3_compute_mipmap_case(struct pipe_screen *screen,
                                struct pipe_context *pctx,
@@ -3300,6 +3554,14 @@ main(void)
 
    if (getenv("AGX_TEST_VERTEX_OUTPUT_SHAPES")) {
       const bool ok = check_vertex_output_shapes(pctx);
+      pctx->destroy(pctx);
+      screen->destroy(screen);
+      close(fd);
+      return ok ? 0 : 1;
+   }
+
+   if (getenv("AGX_TEST_FILTERED_MIPMAP")) {
+      const bool ok = check_filtered_mipmaps(screen, pctx);
       pctx->destroy(pctx);
       screen->destroy(screen);
       close(fd);
