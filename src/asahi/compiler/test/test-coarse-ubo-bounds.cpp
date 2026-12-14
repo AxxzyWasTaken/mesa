@@ -432,4 +432,123 @@ TEST(CoarseUboBounds, FragmentDirectExportOfBoundsAgx)
    ralloc_free(b.shader);
 }
 
+TEST(CoarseUboBounds, CapsLargeShadersAndSparseBoundsDensity)
+{
+   /* 1. Large shader (> 2048 main instructions) must not clone whole body even
+    * with dense bounds_agx checks. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo over 2048");
+      b.shader->info.internal = false;
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+      /* 120 vec4s => 480 bounds_agx checks and > 2400 NIR instructions. */
+      nir_def *sum = emit_checked_ubo_sum(&b, d0, 120, 0x10);
+      nir_store_global(&b, sum, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      unsigned main_instrs = 0;
+      EXPECT_FALSE(agx_nir_opt_coarse_ubo_bounds_ex(b.shader, NULL, false,
+                                                    &main_instrs));
+      EXPECT_EQ(main_instrs, 0u);
+      EXPECT_EQ(find_first_if(nir_shader_get_entrypoint(b.shader)), nullptr);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Sparse bounds_agx density (total_checks * 16 < main_instrs) must not
+    * clone the whole shader body for a handful of checks. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo sparse density");
+      b.shader->info.internal = false;
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+      /* 4 vec4s => 16 checks (threshold 16*16 = 256 instrs), padded with 350
+       * non-bounds ALU ops so instr_count > 400. */
+      nir_def *acc = emit_checked_ubo_sum(&b, d0, 4, 0x10);
+      for (unsigned i = 0; i < 350; ++i)
+         acc = nir_ixor(&b, acc, nir_iadd_imm(&b, gid, i + 1));
+      nir_store_global(&b, acc, out_ptr, .write_mask = 1, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_coarse_ubo_bounds(b.shader, NULL, false));
+      EXPECT_EQ(find_first_if(nir_shader_get_entrypoint(b.shader)), nullptr);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(CoarseUboBounds, LargeShaderRollbackPredicateAndCompile)
+{
+   /* Verify rollback rejects occupancy drops, scratch growth, and spill growth,
+    * while accepting equal-or-better compiles. */
+   struct agx_shader_info base = {};
+   base.nr_gprs = 96; /* 1024 threads */
+   base.scratch_size = 0;
+   base.stats.spills = 0;
+   base.stats.fills = 0;
+   base.ra_spill_ops = 0;
+
+   struct agx_shader_info good = base;
+   EXPECT_FALSE(agx_coarse_ubo_should_rollback(&base, &good));
+
+   struct agx_shader_info lower_occ = base;
+   lower_occ.nr_gprs = 128; /* drops occupancy tier */
+   EXPECT_TRUE(agx_coarse_ubo_should_rollback(&base, &lower_occ));
+
+   struct agx_shader_info more_scratch = base;
+   more_scratch.scratch_size = 32;
+   EXPECT_TRUE(agx_coarse_ubo_should_rollback(&base, &more_scratch));
+
+   struct agx_shader_info more_spills = base;
+   more_spills.stats.spills = 1;
+   EXPECT_TRUE(agx_coarse_ubo_should_rollback(&base, &more_spills));
+
+   struct agx_shader_info more_ra_spills = base;
+   more_ra_spills.ra_spill_ops = 2;
+   EXPECT_TRUE(agx_coarse_ubo_should_rollback(&base, &more_ra_spills));
+
+   /* Build a shader with 1024 < instr_count <= 2048 and dense bounds_agx
+    * (total_checks * 16 >= instr_count) so coarse fires and triggers the
+    * >1024-instruction compile-result rollback verification path end to end. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "coarse ubo large rollback e2e");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *d0 = emit_ubo_desc(&b, tbl, 0);
+   /* 64 vec4s => 256 bounds_agx checks (~1200-1400 NIR instrs). */
+   nir_def *sum = emit_checked_ubo_sum(&b, d0, 64, 0x10);
+   nir_def *res = nir_iadd(&b, sum, gid);
+   nir_store_global(&b, res,
+                    nir_iadd(&b, out_ptr, nir_u2u64(&b, nir_ishl_imm(&b, gid, 2))),
+                    .write_mask = 1, .align_mul = 4);
+
+   /* First confirm coarse fires with > 1024 instrs on a clone. */
+   nir_shader *probe = nir_shader_clone(NULL, b.shader);
+   unsigned probe_instrs = 0;
+   EXPECT_TRUE(agx_nir_opt_coarse_ubo_bounds_ex(probe, NULL, false,
+                                                &probe_instrs));
+   EXPECT_GT(probe_instrs, 1024u);
+   EXPECT_LE(probe_instrs, 2048u);
+   ralloc_free(probe);
+
+   /* End-to-end AGX3B compilation (with no_preamble so coarse runs on the
+    * >1024-instr body and invokes the rollback guard). */
+   struct agx_shader_key key = make_g17p_key();
+   key.no_preamble = true;
+   agx_preprocess_nir(b.shader);
+   struct agx_shader_part part = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
 } // namespace
