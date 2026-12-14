@@ -3462,6 +3462,77 @@ TEST(NativeForms, AGX3BComputeMixedManySamplesRegisterDescAndSplit3DArray)
    ralloc_free(mem);
 }
 
+TEST(NativeForms, ComputeScalarTextureFmaStagingDoesNotHoistAcrossBlockImageStore)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index idx = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index ox = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index oy = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+   agx_index u = agx_ffma(b, base, agx_uniform(16, AGX_SIZE_32), base);
+   agx_index v = agx_ffma(b, base, agx_uniform(18, AGX_SIZE_32), base);
+
+   /* BLOCK_IMAGE_STORE uses staging halves 0..5 without a modeled texture
+    * resource; fusing must not hoist the scalar publication before it. */
+   agx_index origin = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *orig_col = agx_collect_to(b, origin, 2);
+   orig_col->src[0] = ox;
+   orig_col->src[1] = oy;
+   agx_block_image_store(b, agx_uniform(12, AGX_SIZE_64), idx,
+                         agx_immediate(0), origin, AGX_FORMAT_I8, AGX_DIM_2D,
+                         true);
+
+   agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coord, 2);
+   col->src[0] = u;
+   col->src[1] = v;
+   agx_index res = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(
+      b, res, coord, agx_immediate(0), agx_zero(),
+      agx_uniform(24, AGX_SIZE_64), agx_uniform(28, AGX_SIZE_64), agx_null(),
+      AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15, false, false, false,
+      AGX_GATHER_NONE, false);
+   agx_index ch = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *sp = agx_split(b, 4, res);
+   sp->dest[0] = ch;
+   for (unsigned c = 1; c < 4; ++c)
+      sp->dest[c] = agx_null();
+   agx_device_store(b, ch, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(b);
+
+   ASSERT_TRUE(agx3_lower_scalar_texture_publications(b->shader));
+   agx_validate(b->shader, "compute block store scalar pub");
+   agx_dce(b->shader, true);
+   agx3_fuse_fma_texture_publications(b->shader);
+   agx_validate(b->shader, "compute block store fma fuse");
+   agx_dce(b->shader, true);
+
+   bool saw_block_store = false;
+   bool saw_pub = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE)
+         saw_block_store = true;
+      if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) {
+         EXPECT_TRUE(saw_block_store);
+         saw_pub = true;
+      }
+   }
+   EXPECT_TRUE(saw_block_store);
+   EXPECT_TRUE(saw_pub);
+   ralloc_free(mem);
+}
+
 TEST(NativeForms, TextureFmaStagingRespectsCoverageOrdering)
 {
    for (unsigned position = 0; position < 3; ++position) {

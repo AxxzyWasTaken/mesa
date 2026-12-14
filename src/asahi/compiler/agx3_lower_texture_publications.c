@@ -992,7 +992,8 @@ staging_without_resource(const agx_instr *I)
    return (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
            I->op == AGX_OPCODE_TEXTURE_LOAD ||
            I->op == AGX_OPCODE_IMAGE_LOAD ||
-           I->op == AGX_OPCODE_IMAGE_WRITE) &&
+           I->op == AGX_OPCODE_IMAGE_WRITE ||
+           I->op == AGX_OPCODE_BLOCK_IMAGE_STORE) &&
           !agx_texture_resource(I) && !I->agx3_tex_coords_staged;
 }
 
