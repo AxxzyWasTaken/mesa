@@ -11,8 +11,8 @@ export LDFLAGS="-flto=auto"
 gcc --version
 g++ --version
 meson setup build-gcc \
-  -Dgallium-drivers=asahi -Dvulkan-drivers=asahi \
+  -Dgallium-drivers=aurora -Dvulkan-drivers=aurora \
   -Dplatforms= -Dglx=disabled -Dbuild-tests=true \
   -Doptimization=2 -Ddebug=false -Db_ndebug=true
-ninja -C build-gcc -j "$(nproc)" src/asahi/compiler/agx_tests
+ninja -C build-gcc -j "$(nproc)" src/aurora/compiler/agx_tests
 meson test -C build-gcc --no-rebuild --print-errorlogs agx_tests

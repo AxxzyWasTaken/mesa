@@ -1,6 +1,6 @@
 name: asahi
 
-# Builds the Asahi Gallium and Honeykrisp Vulkan drivers with their unit tests
+# Builds the Aurora Gallium and Borealis Vulkan drivers with their unit tests
 # on 64-bit Arm Linux and runs the asahi test suite.
 
 on:
@@ -92,11 +92,16 @@ jobs:
           import sys
 
           stage = Path(sys.argv[1])
-          manifest, = stage.rglob("asahi_icd*.json")
+          manifest, = stage.rglob("aurora_icd*.json")
           data = json.loads(manifest.read_text())
           library = stage / data["ICD"]["library_path"].lstrip("/")
-          if not library.is_file():
-              raise SystemExit(f"Missing staged Vulkan driver: {library}")
+          if library.name != "libvulkan_aurora.so" or not library.is_file():
+              raise SystemExit(f"Unexpected or missing staged Vulkan driver: {library}")
+          if any(stage.rglob("asahi_icd*.json")):
+              raise SystemExit("Multiple ICDs would expose the same GPU twice")
+          dri, = stage.rglob("aurora_dri.so")
+          if not dri.is_file() or not dri.resolve().is_relative_to(stage.resolve()):
+              raise SystemExit(f"Invalid staged Aurora DRI driver: {dri}")
           data["ICD"]["library_path"] = os.path.relpath(library, manifest.parent)
           manifest.write_text(json.dumps(data, indent=2) + "\n")
           PYTHON
