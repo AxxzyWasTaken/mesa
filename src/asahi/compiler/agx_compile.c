@@ -16029,28 +16029,14 @@ pre_preamble:
          agx_remove_empty_preamble(nir);
       }
 
-      /* AGX3: check surviving constant-program constant-offset buffer reads
-       * past 255 bytes in words, so their ends stay immediates
-       * (agx_nir_lower_word_bounds.c). Run after uniform DMA lowering so DMA
-       * still matches the original byte bounds of reads it copies, while
-       * surviving preamble reads past 255 bytes still get word checks. */
-      if (byte_indices || m5) {
-         bool words = false;
-         NIR_PASS(words, nir, agx_nir_lower_word_bounds);
-         if (words) {
-            pre_fuse_dirty = true;
-            NIR_PASS(_, nir, nir_opt_cse);
-            NIR_PASS(_, nir, nir_opt_dce);
-         }
-      }
-
       /* AGX3: when a shader overflows the preamble and retains many constant-end
        * uniform bounds_agx checks in main, split main behind one coarse
        * `desc.z >= max_end` guard so the fast path drops per-word bounds_agx
        * and desc.z live ranges while the slow path preserves exact
        * robustBufferAccess2 partial-OOB zeroing. Run after uniform DMA and
-       * word-bounds lowering, before agx_nir_share_bounds so the fast path
-       * emits no usub_sat remainders. */
+       * before zero-page granule collapse, word-bounds lowering, and
+       * agx_nir_share_bounds so the fast path emits no extra guards or
+       * usub_sat remainders. */
       if (allow_coarse_ubo && (byte_indices || m5)) {
          bool coarse = false;
          unsigned coarse_instrs = 0;
@@ -16066,6 +16052,34 @@ pre_preamble:
             NIR_PASS(_, nir, nir_opt_copy_prop);
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
+         }
+      }
+
+      /* AGX3: collapse surviving 64-byte UBO granule bounds_agx groups in main
+       * and non-DMA @preamble into one zero-page pointer mux per granule. */
+      if (byte_indices || m5) {
+         bool collapsed = false;
+         NIR_PASS(collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
+         if (collapsed) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
+
+      /* AGX3: check surviving constant-program constant-offset buffer reads
+       * past 255 bytes in words (or 64B granules), so their ends stay
+       * immediates (agx_nir_lower_word_bounds.c). Run after uniform DMA
+       * lowering and granule collapse so DMA still matches original bounds and
+       * surviving single-word preamble reads still get compact checks. */
+      if (byte_indices || m5) {
+         bool words = false;
+         NIR_PASS(words, nir, agx_nir_lower_word_bounds);
+         if (words) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
          }
       }
 
@@ -16099,18 +16113,28 @@ pre_preamble:
       /* if something other than the txf sampler is written... */
       if (ss_count && state_promotion && sizes[2] > 1)
          *ss_count = sizes[2];
-   } else if (allow_coarse_ubo && (byte_indices || m5)) {
-      bool coarse = false;
-      unsigned coarse_instrs = 0;
-      NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, NULL, false, 0,
-               &coarse_instrs);
-      if (coarse) {
-         if (coarse_main_instrs_out)
-            *coarse_main_instrs_out = coarse_instrs;
+   } else if (byte_indices || m5) {
+      if (allow_coarse_ubo) {
+         bool coarse = false;
+         unsigned coarse_instrs = 0;
+         NIR_PASS(coarse, nir, agx_nir_opt_coarse_ubo_bounds_ex, NULL, false, 0,
+                  &coarse_instrs);
+         if (coarse) {
+            if (coarse_main_instrs_out)
+               *coarse_main_instrs_out = coarse_instrs;
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
+      bool collapsed = false;
+      NIR_PASS(collapsed, nir, agx_nir_opt_ubo_granule_zero_page);
+      if (collapsed) {
          pre_fuse_dirty = true;
          NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
-         nir_divergence_analysis(nir);
       }
    }
 
@@ -23296,6 +23320,12 @@ agx3_uniform_dma_matches_bounds(const struct agx3_uniform_dma_candidate *c,
    if (bounds->op == nir_op_bounds_agx) {
       const uint32_t need = nir_alu_src_as_uint(bounds->src[1]);
       if (need == offset_B + comp_B &&
+          agx3_uniform_dma_is_size(c, bound))
+         return true;
+      if ((nir_intrinsic_access(c->load) & ACCESS_UBO_GRANULE_64_AGX) &&
+          offset_B < AGX_ZERO_PAGE_SIZE &&
+          (uint64_t)offset_B + comp_B <= (uint64_t)(offset_B & ~63u) + 64u &&
+          need == (offset_B & ~63u) + 1u &&
           agx3_uniform_dma_is_size(c, bound))
          return true;
       /* Merged robust loads from hk_nir_g16_merge_bounded_loads() test

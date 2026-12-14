@@ -69,6 +69,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_fp32_rtz.c',
   'agx_nir_lower_word_bounds.c',
   'agx_nir_opt_coarse_ubo_bounds.c',
+  'agx_nir_opt_ubo_granule_zero_page.c',
   'agx_nir_share_bounds.c',
   'agx_nir_lower_frag_sidefx.c',
   'agx_nir_lower_sample_mask.c',
