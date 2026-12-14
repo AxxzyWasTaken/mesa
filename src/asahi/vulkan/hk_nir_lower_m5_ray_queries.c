@@ -43,6 +43,7 @@
 #include "hk_nir_m5_rt_packet.h"
 #include "compiler/spirv/spirv.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 #include "util/format/u_formats.h"
 #include "util/hash_table.h"
 
@@ -2754,11 +2755,279 @@ init_immediately_followed_by_proceed(nir_intrinsic_instr *init, nir_variable *va
    return false;
 }
 
+static bool
+cf_list_is_empty_blocks(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, n, node, list) {
+      if (n->type != nir_cf_node_block)
+         return false;
+      if (!exec_list_is_empty(&nir_cf_node_as_block(n)->instr_list))
+         return false;
+   }
+   return true;
+}
+
+static bool
+m5_block_only_proceed(nir_block *blk, nir_intrinsic_instr *proceed,
+                      nir_alu_instr *not_alu)
+{
+   nir_foreach_instr(instr, blk) {
+      if (instr == &proceed->instr)
+         continue;
+      if (not_alu && instr == &not_alu->instr)
+         continue;
+      if (instr->type == nir_instr_type_deref)
+         continue;
+      return false;
+   }
+   return true;
+}
+
+/* Match `%p = rq_proceed(var)` (optionally negated by `inot`) at the end of
+ * @blk feeding @cond_def as its sole use. No non-deref instructions may follow
+ * the matched proceed/inot in @blk. */
+static bool
+m5_match_tail_proceed(nir_block *blk, nir_def *cond_def,
+                      nir_intrinsic_instr **proceed_out,
+                      nir_alu_instr **not_out, nir_variable **var_out)
+{
+   if (!cond_def || !list_is_singular(&cond_def->uses))
+      return false;
+
+   nir_alu_instr *not_alu = NULL;
+   nir_def *p_def = cond_def;
+   if (nir_def_instr(cond_def)->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond_def));
+      if (alu->op != nir_op_inot || alu->instr.block != blk)
+         return false;
+      not_alu = alu;
+      p_def = alu->src[0].src.ssa;
+      if (!list_is_singular(&p_def->uses))
+         return false;
+   }
+
+   if (nir_def_instr(p_def)->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(p_def));
+   if (intr->intrinsic != nir_intrinsic_rq_proceed || intr->instr.block != blk)
+      return false;
+
+   nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+   if (!d || d->deref_type != nir_deref_type_var || !d->var->data.ray_query ||
+       glsl_type_is_array(d->var->type))
+      return false;
+
+   for (nir_instr *i = nir_instr_next(&intr->instr); i; i = nir_instr_next(i)) {
+      if (not_alu && i == &not_alu->instr)
+         continue;
+      if (i->type == nir_instr_type_deref)
+         continue;
+      return false;
+   }
+
+   *proceed_out = intr;
+   *not_out = not_alu;
+   *var_out = d->var;
+   return true;
+}
+
+/* Match `if (cond) {} else { break }` or `if (!cond) { break } else {}`. */
+static bool
+m5_if_is_break_on_false(nir_if *nif, bool *break_on_true_out)
+{
+   for (unsigned side = 0; side < 2; ++side) {
+      struct exec_list *empty = side ? &nif->else_list : &nif->then_list;
+      struct exec_list *brk = side ? &nif->then_list : &nif->else_list;
+      if (!cf_list_is_empty_blocks(empty) || exec_list_length(brk) != 1)
+         continue;
+      nir_cf_node *bn = exec_node_data(nir_cf_node, exec_list_get_head(brk), node);
+      if (bn->type != nir_cf_node_block)
+         continue;
+      nir_block *bb = nir_cf_node_as_block(bn);
+      if (exec_list_length(&bb->instr_list) != 1)
+         continue;
+      nir_instr *j = nir_block_first_instr(bb);
+      if (j->type == nir_instr_type_jump &&
+          nir_instr_as_jump(j)->type == nir_jump_break) {
+         *break_on_true_out = side != 0;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Match a rotated `do-while` ray-query proceed loop (as emitted by dxil-spirv
+ * for D3D12 DXR 1.1):
+ *
+ *   p0 = rq_proceed(q);
+ *   if (p0) {
+ *      loop {
+ *         BODY
+ *         p1 = rq_proceed(q);
+ *         if (!p1) break;
+ *      }
+ *   }
+ *
+ * Succeeds whether @proceed is the pre-loop `p0` or the latch `p1`, without
+ * altering the rotated fast path (which keeps opaque hits out of the loop). */
+static bool
+m5_match_rotated_outer_if(nir_intrinsic_instr *proceed,
+                          nir_if *outer_if, nir_block *pre,
+                          nir_loop **loop_out,
+                          nir_block **tail_blk_out,
+                          nir_intrinsic_instr **p1_out,
+                          nir_alu_instr **not1_out)
+{
+   nir_intrinsic_instr *p0 = NULL;
+   nir_alu_instr *not0 = NULL;
+   nir_variable *qvar0 = NULL;
+   if (!m5_match_tail_proceed(pre, outer_if->condition.ssa, &p0, &not0, &qvar0))
+      return false;
+
+   bool invert0 = not0 != NULL;
+   struct exec_list *loop_branch = invert0 ? &outer_if->else_list : &outer_if->then_list;
+   struct exec_list *empty_branch = invert0 ? &outer_if->then_list : &outer_if->else_list;
+   if (!cf_list_is_empty_blocks(empty_branch) || exec_list_length(loop_branch) != 3)
+      return false;
+
+   nir_cf_node *n0 = exec_node_data(nir_cf_node, exec_list_get_head(loop_branch), node);
+   nir_cf_node *n1 = nir_cf_node_next(n0);
+   nir_cf_node *n2 = nir_cf_node_next(n1);
+   if (n0->type != nir_cf_node_block ||
+       n1->type != nir_cf_node_loop ||
+       n2->type != nir_cf_node_block)
+      return false;
+   if (!exec_list_is_empty(&nir_cf_node_as_block(n0)->instr_list) ||
+       !exec_list_is_empty(&nir_cf_node_as_block(n2)->instr_list))
+      return false;
+
+   nir_loop *loop = nir_cf_node_as_loop(n1);
+   if (nir_loop_has_continue_construct(loop) || exec_list_length(&loop->body) < 3)
+      return false;
+
+   nir_cf_node *tail_latch = exec_node_data(nir_cf_node, exec_list_get_tail(&loop->body), node);
+   nir_cf_node *tail_if_n = nir_cf_node_prev(tail_latch);
+   nir_cf_node *tail_blk_n = tail_if_n ? nir_cf_node_prev(tail_if_n) : NULL;
+   if (!tail_blk_n || tail_latch->type != nir_cf_node_block ||
+       tail_if_n->type != nir_cf_node_if ||
+       tail_blk_n->type != nir_cf_node_block)
+      return false;
+   if (!exec_list_is_empty(&nir_cf_node_as_block(tail_latch)->instr_list))
+      return false;
+
+   nir_if *tail_if = nir_cf_node_as_if(tail_if_n);
+   bool break_on_true = false;
+   if (!m5_if_is_break_on_false(tail_if, &break_on_true))
+      return false;
+
+   nir_block *tail_blk = nir_cf_node_as_block(tail_blk_n);
+   nir_intrinsic_instr *p1 = NULL;
+   nir_alu_instr *not1 = NULL;
+   nir_variable *qvar1 = NULL;
+   if (!m5_match_tail_proceed(tail_blk, tail_if->condition.ssa, &p1, &not1, &qvar1))
+      return false;
+   if (qvar1 != qvar0 || (not1 != NULL) != break_on_true)
+      return false;
+   if (proceed != p0 && proceed != p1)
+      return false;
+
+   *loop_out = loop;
+   *tail_blk_out = tail_blk;
+   *p1_out = p1;
+   *not1_out = not1;
+   return true;
+}
+
+static bool
+m5_match_rotated_proceed_loop(nir_intrinsic_instr *proceed,
+                              nir_loop **loop_out,
+                              nir_block **tail_blk_out,
+                              nir_intrinsic_instr **p1_out,
+                              nir_alu_instr **not1_out)
+{
+   nir_block *blk = proceed->instr.block;
+   if (!blk)
+      return false;
+
+   /* Case 1: @proceed is `p0` at the end of the block preceding `if (p0)`. */
+   nir_cf_node *next_n = nir_cf_node_next(&blk->cf_node);
+   if (next_n && next_n->type == nir_cf_node_if &&
+       m5_match_rotated_outer_if(proceed, nir_cf_node_as_if(next_n), blk,
+                                 loop_out, tail_blk_out, p1_out, not1_out))
+      return true;
+
+   /* Case 2: @proceed is `p1` at the tail of `loop->body` inside `if (p0)`. */
+   if (blk->cf_node.parent->type == nir_cf_node_loop) {
+      nir_loop *loop = nir_cf_node_as_loop(blk->cf_node.parent);
+      if (loop->cf_node.parent->type == nir_cf_node_if) {
+         nir_if *outer_if = nir_cf_node_as_if(loop->cf_node.parent);
+         nir_cf_node *prev_n = nir_cf_node_prev(&outer_if->cf_node);
+         if (prev_n && prev_n->type == nir_cf_node_block &&
+             m5_match_rotated_outer_if(proceed, outer_if, nir_cf_node_as_block(prev_n),
+                                       loop_out, tail_blk_out, p1_out, not1_out))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+m5_body_is_triangle_only(nir_block *body_first, nir_if *tri_if, nir_variable *var)
+{
+   nir_def *type_def = NULL;
+   nir_def *cmp_def = NULL;
+   bool cmp_eq_zero = false;
+   nir_foreach_instr(instr, body_first) {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_rq_load &&
+             !nir_intrinsic_committed(intr) &&
+             nir_intrinsic_ray_query_value(intr) == nir_ray_query_value_intersection_type) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (d && nir_deref_instr_get_variable(d) == var) {
+               type_def = &intr->def;
+               continue;
+            }
+         }
+      }
+      if (instr->type == nir_instr_type_alu && type_def) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if ((alu->op == nir_op_ieq || alu->op == nir_op_ine) &&
+             ((alu->src[0].src.ssa == type_def && nir_src_is_const(alu->src[1].src) &&
+               nir_src_as_uint(alu->src[1].src) == 0) ||
+              (alu->src[1].src.ssa == type_def && nir_src_is_const(alu->src[0].src) &&
+               nir_src_as_uint(alu->src[0].src) == 0))) {
+            cmp_def = &alu->def;
+            cmp_eq_zero = (alu->op == nir_op_ieq);
+            continue;
+         }
+      }
+      if (!instr_is_pure_between_init_and_proceed(instr, var))
+         return false;
+   }
+   if (!cmp_def || tri_if->condition.ssa != cmp_def)
+      return false;
+   struct exec_list *aabb_list = cmp_eq_zero ? &tri_if->else_list : &tri_if->then_list;
+   return cf_list_is_empty_blocks(aabb_list);
+}
+
 /* Return true if a rq_proceed intrinsic sits in an empty `while (proceed) {}`
- * loop whose return value cannot affect any side effect or state. */
+ * (or rotated `if (p0) { do {} while (p1); }`) loop whose return value cannot
+ * affect any side effect or state. */
 static bool
 is_empty_proceed_loop(nir_intrinsic_instr *proceed)
 {
+   nir_loop *rot_loop = NULL;
+   nir_block *rot_tail = NULL;
+   nir_intrinsic_instr *rot_p1 = NULL;
+   nir_alu_instr *rot_not1 = NULL;
+   if (m5_match_rotated_proceed_loop(proceed, &rot_loop, &rot_tail, &rot_p1, &rot_not1)) {
+      if (exec_list_length(&rot_loop->body) == 3 &&
+          m5_block_only_proceed(rot_tail, rot_p1, rot_not1))
+         return true;
+   }
+
    nir_block *blk = proceed->instr.block;
    if (!blk || blk->cf_node.parent->type != nir_cf_node_loop)
       return false;
@@ -2828,24 +3097,29 @@ is_empty_proceed_loop(nir_intrinsic_instr *proceed)
           nir_instr_as_jump(j)->type == nir_jump_break;
 }
 
-static bool
-cf_list_is_empty_blocks(struct exec_list *list)
-{
-   foreach_list_typed(nir_cf_node, n, node, list) {
-      if (n->type != nir_cf_node_block)
-         return false;
-      if (!exec_list_is_empty(&nir_cf_node_as_block(n)->instr_list))
-         return false;
-   }
-   return true;
-}
-
 /* Return true if a rq_proceed loop body has zero observable effect when
  * rq_load(var, candidate, intersection_type) != 0 (i.e. AABB candidate):
- * matches `while (proceed) { if (cand_type == TRIANGLE) { ... } }`. */
+ * matches both `while (proceed) { if (cand_type == TRIANGLE) { ... } }` and
+ * rotated `if (p0) { do { if (cand_type == TRIANGLE) { ... } } while (p1); }`. */
 static bool
 is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
 {
+   nir_loop *rot_loop = NULL;
+   nir_block *rot_tail = NULL;
+   nir_intrinsic_instr *rot_p1 = NULL;
+   nir_alu_instr *rot_not1 = NULL;
+   if (m5_match_rotated_proceed_loop(proceed, &rot_loop, &rot_tail, &rot_p1, &rot_not1)) {
+      if (exec_list_length(&rot_loop->body) == 5 &&
+          m5_block_only_proceed(rot_tail, rot_p1, rot_not1)) {
+         nir_cf_node *b0 = exec_node_data(nir_cf_node, exec_list_get_head(&rot_loop->body), node);
+         nir_cf_node *g0 = nir_cf_node_next(b0);
+         if (b0->type == nir_cf_node_block && g0 && g0->type == nir_cf_node_if &&
+             nir_cf_node_next(g0) == &rot_tail->cf_node &&
+             m5_body_is_triangle_only(nir_cf_node_as_block(b0), nir_cf_node_as_if(g0), var))
+            return true;
+      }
+   }
+
    nir_block *blk = proceed->instr.block;
    if (!blk || blk->cf_node.parent->type != nir_cf_node_loop)
       return false;
@@ -2916,47 +3190,8 @@ is_triangle_only_proceed_loop(nir_intrinsic_instr *proceed, nir_variable *var)
          return false;
    }
 
-   /* Verify body_first has only pure ops plus candidate intersection_type load
-    * and comparison against 0 (TRIANGLE). */
-   nir_def *type_def = NULL;
-   nir_def *cmp_def = NULL;
-   bool cmp_eq_zero = false;
-   nir_foreach_instr(instr, nir_cf_node_as_block(body_first)) {
-      if (instr->type == nir_instr_type_intrinsic) {
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_rq_load &&
-             !nir_intrinsic_committed(intr) &&
-             nir_intrinsic_ray_query_value(intr) == nir_ray_query_value_intersection_type) {
-            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
-            if (d && nir_deref_instr_get_variable(d) == var) {
-               type_def = &intr->def;
-               continue;
-            }
-         }
-      }
-      if (instr->type == nir_instr_type_alu && type_def) {
-         nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if ((alu->op == nir_op_ieq || alu->op == nir_op_ine) &&
-             ((alu->src[0].src.ssa == type_def && nir_src_is_const(alu->src[1].src) &&
-               nir_src_as_uint(alu->src[1].src) == 0) ||
-              (alu->src[1].src.ssa == type_def && nir_src_is_const(alu->src[0].src) &&
-               nir_src_as_uint(alu->src[0].src) == 0))) {
-            cmp_def = &alu->def;
-            cmp_eq_zero = (alu->op == nir_op_ieq);
-            continue;
-         }
-      }
-      if (!instr_is_pure_between_init_and_proceed(instr, var))
-         return false;
-   }
-   if (!cmp_def)
-      return false;
-
-   nir_if *tri_if = nir_cf_node_as_if(guard_n);
-   if (tri_if->condition.ssa != cmp_def)
-      return false;
-   struct exec_list *aabb_list = cmp_eq_zero ? &tri_if->else_list : &tri_if->then_list;
-   return cf_list_is_empty_blocks(aabb_list);
+   return m5_body_is_triangle_only(nir_cf_node_as_block(body_first),
+                                   nir_cf_node_as_if(guard_n), var);
 }
 
 static struct m5_rq_usage

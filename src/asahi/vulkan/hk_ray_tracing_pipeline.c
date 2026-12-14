@@ -1392,10 +1392,29 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
     * does not change the native intersection query. */
    nir_def *query_flags = nir_iand_imm(b, flags,
       ~SpvRayFlagsSkipClosestHitShaderKHRMask);
-   if (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)
+   if (!has_isec ||
+       (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR))
       query_flags = nir_ior_imm(b, query_flags, SpvRayFlagsSkipAABBsKHRMask);
    if (compiler->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)
       query_flags = nir_ior_imm(b, query_flags, SpvRayFlagsSkipTrianglesKHRMask);
+   /* When the pipeline has neither intersection nor any-hit shaders, every
+    * non-opaque triangle candidate is unconditionally confirmed. Unless the
+    * ray culls by opacity (CullOpaque/CullNoOpaque), promote it to OpaqueKHR
+    * (clearing NoOpaqueKHR) so hardware commits triangles directly without
+    * suspending on non-opaque leaves. */
+   if (!has_isec && !has_ahit &&
+       debug_get_bool_option("HK_M5_RT_PIPELINE_PROMOTE_OPAQUE", true)) {
+      nir_def *no_opacity_cull = nir_ieq_imm(
+         b,
+         nir_iand_imm(b, query_flags,
+                      SpvRayFlagsCullOpaqueKHRMask |
+                         SpvRayFlagsCullNoOpaqueKHRMask),
+         0);
+      nir_def *promoted = nir_ior_imm(
+         b, nir_iand_imm(b, query_flags, ~SpvRayFlagsNoOpaqueKHRMask),
+         SpvRayFlagsOpaqueKHRMask);
+      query_flags = nir_bcsel(b, no_opacity_cull, promoted, query_flags);
+   }
    nir_rq_initialize(b, q, as, query_flags, mask, origin, tmin, dir, tmax);
    if (!has_isec && !has_ahit) {
       nir_push_loop(b);

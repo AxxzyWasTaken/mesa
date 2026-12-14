@@ -9,7 +9,9 @@
 #include "hk_nir_ray_tracing.h"
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_debug.h"
+#include "asahi/compiler/agx_nir.h"
 #include "asahi/compiler/agx3_graphics_program.h"
+#include "compiler/spirv/spirv.h"
 #include <string.h>
 #include "nir_builder.h"
 #include <stdio.h>
@@ -1421,6 +1423,118 @@ check_g18g_gfx_short_stack(void)
    return true;
 }
 
+/* Verify recognition of dxil-spirv rotated do-while ray-query proceed loops:
+ *   mode 0: empty rotated loop -> CullNoOpaque | SkipAABBs, 0 cand loads
+ *   mode 1: triangle-only rotated loop -> SkipAABBs (no CullNoOpaque)
+ *   mode 2: rotated loop with non-empty else branch -> neither flag added */
+static bool
+check_unrotate_proceed_loops(const struct hk_m5_rt_hw_config *hw, unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "rq_unrotate");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *q = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+   q->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, q)->def;
+   nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+   init(&b, rq, as);
+
+   nir_def *p0 = nir_rq_proceed(&b, 1, rq);
+   nir_push_if(&b, p0);
+   {
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         if (mode == 1 || mode == 2) {
+            nir_def *ct = nir_rq_load(&b, 1, 32, rq, .committed = false,
+                                      .ray_query_value = nir_ray_query_value_intersection_type);
+            nir_push_if(&b, nir_ieq_imm(&b, ct, 0));
+            {
+               nir_rq_confirm_intersection(&b, rq);
+               nir_rq_terminate(&b, rq);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_def *p1 = nir_rq_proceed(&b, 1, rq);
+         nir_push_if(&b, p1);
+         nir_push_else(&b, NULL);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, loop);
+   }
+   if (mode == 2) {
+      nir_push_else(&b, NULL);
+      nir_store_global(&b, nir_imm_int(&b, 42), nir_imm_int64(&b, 0x300000000ull),
+                       .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *ht = nir_rq_load(&b, 1, 32, rq, .committed = true,
+                             .ray_query_value = nir_ray_query_value_intersection_type);
+   nir_store_global(&b, ht, nir_imm_int64(&b, 0x200000000ull), .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after unrotate proceed loop lowering");
+
+   unsigned continues = 0;
+   unsigned cand_loads = 0;
+   bool saw_cull_no_opaque = false;
+   bool saw_skip_aabb = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_continue_ray_agx)
+            continues++;
+         if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
+             nir_src_num_components(intr->src[0]) == 4 &&
+             !nir_src_is_const(intr->src[1])) {
+            /* SoA s10 header store: {tmax_hw, 0, s10_flags, tmin_hw}. */
+            nir_scalar f1 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_STATUS_B / 4));
+            nir_scalar f2 = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4));
+            if (nir_scalar_is_const(f1) && nir_scalar_as_uint(f1) == 0u &&
+                nir_scalar_is_const(f2)) {
+               uint32_t c2 = nir_scalar_as_uint(f2);
+               if (c2 & SpvRayFlagsCullNoOpaqueKHRMask)
+                  saw_cull_no_opaque = true;
+               if (c2 & SpvRayFlagsSkipAABBsKHRMask)
+                  saw_skip_aabb = true;
+            }
+         }
+         if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+             intr->def.num_components == 4 &&
+             !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
+            cand_loads++;
+         }
+      }
+   }
+
+   if (mode == 0) {
+      CHECK(continues == 2);
+      CHECK(saw_cull_no_opaque);
+      CHECK(saw_skip_aabb);
+      CHECK(cand_loads == 0);
+   } else if (mode == 1) {
+      CHECK(continues == 2);
+      CHECK(!saw_cull_no_opaque);
+      CHECK(saw_skip_aabb);
+   } else {
+      CHECK(continues == 2);
+      CHECK(!saw_cull_no_opaque);
+      CHECK(!saw_skip_aabb);
+   }
+
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -1472,6 +1586,9 @@ main(void)
              check_eager_launch(&hw, 0) && check_eager_launch(&hw, 1) &&
              check_eager_launch(&hw, 2) && check_eager_launch(&hw, 3) &&
              check_eager_launch(&hw, 4) &&
+             check_unrotate_proceed_loops(&hw, 0) &&
+             check_unrotate_proceed_loops(&hw, 1) &&
+             check_unrotate_proceed_loops(&hw, 2) &&
              check_position_fetch(NULL, false) &&
              check_position_fetch(NULL, true) &&
              check_position_fetch(&hw, false) &&
