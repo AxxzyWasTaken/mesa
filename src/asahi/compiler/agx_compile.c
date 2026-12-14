@@ -20183,12 +20183,15 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          bool compute_split_remat,
                          enum agx_m5_sample_sched_mode sample_sched_mode,
                          unsigned m5_hoist_window,
-                         unsigned *hoist_max_dist_out)
+                         unsigned *hoist_max_dist_out,
+                         unsigned *ra_file_alignment_out)
 {
    if (did_select_shifted_half)
       *did_select_shifted_half = false;
    if (hoist_max_dist_out)
       *hoist_max_dist_out = 0;
+   if (ra_file_alignment_out)
+      *ra_file_alignment_out = 0;
    const unsigned initial_binary_size = binary->size;
    const struct agx_shader_info initial_out = *out;
    if (!occupancy_remat_cap && !impl->function->is_preamble && !ra_budget_cut)
@@ -20714,6 +20717,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    /* Record provenance before RA can create stack instructions. */
    const bool imports_only_before_ra = agx3_cprog_spill_provenance(ctx);
    agx_ra(ctx);
+   if (ra_file_alignment_out)
+      *ra_file_alignment_out = ctx->ra_file_alignment;
 
    /* A failed allocation is refused and retried below; its AIR is not a
     * program to validate (agx_validate exits on it). */
@@ -20736,7 +20741,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             next_level, m5_rt_budget, opt_select_shifted_half,
             did_select_shifted_half, occupancy_remat_cap,
             compute_split_remat, sample_sched_mode, m5_hoist_window,
-            hoist_max_dist_out);
+            hoist_max_dist_out, ra_file_alignment_out);
       }
 
       /* Spilling only targets total demand; pinned values can still leave the
@@ -20754,7 +20759,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
             ra_budget_cut ? ra_budget_cut * 2 : 16,
             sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
             did_select_shifted_half, 0, compute_split_remat,
-            sample_sched_mode, m5_hoist_window, hoist_max_dist_out);
+            sample_sched_mode, m5_hoist_window, hoist_max_dist_out,
+            ra_file_alignment_out);
       }
       agx_set_refusal(ctx, "register allocation found no legal placement",
                       __LINE__);
@@ -20777,7 +20783,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
          next_level, m5_rt_budget, opt_select_shifted_half,
          did_select_shifted_half, occupancy_remat_cap,
          compute_split_remat, sample_sched_mode, m5_hoist_window,
-         hoist_max_dist_out);
+         hoist_max_dist_out, ra_file_alignment_out);
    }
 
    /* Apple's G17P compiler publishes a 16-byte scratch footprint for compute,
@@ -20878,7 +20884,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                next_level, m5_rt_budget, opt_select_shifted_half,
                did_select_shifted_half, occupancy_remat_cap,
                compute_split_remat, sample_sched_mode, m5_hoist_window,
-               hoist_max_dist_out);
+               hoist_max_dist_out, ra_file_alignment_out);
          }
          agx_set_refusal(ctx, "AGX3 scratch frame exceeds target limit",
                          __LINE__);
@@ -25344,17 +25350,30 @@ agx_spill_ops(const struct agx2_stats *stats)
    return stats->spills + stats->fills;
 }
 
+static unsigned
+agx_info_gprs(const struct agx_shader_info *info)
+{
+   return info->nr_gprs ? info->nr_gprs : info->stats.gprs;
+}
+
 bool
 agx_m5_compute_retry_needed(bool rt, unsigned tier,
-                            const struct agx2_stats *current)
+                            const struct agx_shader_info *current)
 {
    if (!current)
       return rt;
 
-   const unsigned spills = agx_spill_ops(current);
-   if (current->gprs > 0 && (spills > 0 || current->scratch > 0) &&
+   const unsigned gprs = agx_info_gprs(current);
+   const unsigned spills =
+      rt ? current->ra_spill_ops : agx_spill_ops(&current->stats);
+   const unsigned scratch =
+      rt ? current->ra_spill_bytes : current->stats.scratch;
+   const unsigned inner_spills =
+      rt ? current->innermost_loop_ra_spill_ops : 0;
+
+   if (gprs > 0 && (spills > 0 || scratch > 0) &&
        agx_occupancy_for_register_count(tier).max_threads >=
-       agx_occupancy_for_register_count(current->gprs).max_threads)
+       agx_occupancy_for_register_count(gprs).max_threads)
       return true;
 
    if (!rt)
@@ -25362,11 +25381,14 @@ agx_m5_compute_retry_needed(bool rt, unsigned tier,
 
    switch (tier) {
    case 176:
+   case 184:
       return spills > AGX_M5_RT_640_SPILL_OPS ||
-             current->scratch > AGX_M5_RT_640_SCRATCH_B;
+             scratch > AGX_M5_RT_640_SCRATCH_B ||
+             inner_spills >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS;
    case 192:
    case 208:
-      return spills >= 16 || current->scratch >= 32;
+      return spills >= 16 || scratch >= 32 ||
+             inner_spills >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS;
    default:
       UNREACHABLE("Invalid M5 register budget");
    }
@@ -25374,52 +25396,92 @@ agx_m5_compute_retry_needed(bool rt, unsigned tier,
 
 bool
 agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
-                                const struct agx2_stats *current,
-                                const struct agx2_stats *trial)
+                                const struct agx_shader_info *current,
+                                const struct agx_shader_info *trial)
 {
+   if (!trial || !agx_info_gprs(trial))
+      return false;
+
    if (!current)
       return rt;
 
-   const unsigned old_spills = agx_spill_ops(current);
-   const unsigned new_spills = agx_spill_ops(trial);
+   const unsigned old_gprs = agx_info_gprs(current);
+   const unsigned new_gprs = agx_info_gprs(trial);
+   const unsigned old_threads =
+      old_gprs > 0 ? agx_occupancy_for_register_count(old_gprs).max_threads : 0;
+   const unsigned new_threads =
+      agx_occupancy_for_register_count(new_gprs).max_threads;
+   const unsigned old_spills =
+      rt ? current->ra_spill_ops : agx_spill_ops(&current->stats);
+   const unsigned new_spills =
+      rt ? trial->ra_spill_ops : agx_spill_ops(&trial->stats);
+   const unsigned old_scratch =
+      rt ? current->ra_spill_bytes : current->stats.scratch;
+   const unsigned new_scratch =
+      rt ? trial->ra_spill_bytes : trial->stats.scratch;
+   const unsigned old_inner =
+      rt ? current->innermost_loop_ra_spill_ops : 0;
+   const unsigned new_inner =
+      rt ? trial->innermost_loop_ra_spill_ops : 0;
+
    if (!rt) {
-      if (current->gprs > 0 && trial->gprs > 0 &&
-          agx_occupancy_for_register_count(trial->gprs).max_threads >=
-          agx_occupancy_for_register_count(current->gprs).max_threads) {
+      if (old_threads > 0 && new_threads >= old_threads) {
          return new_spills < old_spills ||
-                (new_spills == old_spills && trial->scratch < current->scratch);
+                (new_spills == old_spills && new_scratch < old_scratch);
       }
-      return new_spills <= old_spills / 2 && trial->scratch <= current->scratch;
+      return new_spills <= old_spills / 2 && new_scratch <= old_scratch;
+   }
+
+   /* Same or higher occupancy tier (e.g. 176 -> 184 at 576 threads or
+    * 192 -> 208 at 512 threads): any allocator spill improvement wins. */
+   if (old_threads > 0 && new_threads >= old_threads) {
+      return (new_inner < old_inner && new_spills <= old_spills) ||
+             new_spills < old_spills ||
+             (new_spills == old_spills && new_scratch < old_scratch);
    }
 
    switch (tier) {
    case 176:
-      if (old_spills < 12 && current->scratch < 16)
-         return !new_spills && !trial->scratch;
+   case 184:
+      if (old_inner >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS &&
+          new_inner <= old_inner / 2 && new_spills <= old_spills)
+         return true;
+      if (old_spills < 12 && old_scratch < 16)
+         return !new_spills && !new_scratch;
       return (new_spills < old_spills && new_spills <= old_spills / 2) ||
-             (trial->scratch < 8 && trial->scratch < current->scratch &&
+             (new_scratch < 8 && new_scratch < old_scratch &&
               new_spills <= old_spills);
    case 192:
-      return old_spills >= 16 && new_spills <= old_spills - 16;
    case 208:
-      return new_spills < old_spills ||
-             (new_spills == old_spills && trial->scratch < current->scratch);
+      if (old_inner >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS &&
+          new_inner <= old_inner / 2 && new_spills < old_spills)
+         return true;
+      return old_spills >= 16 && new_spills <= old_spills - 16;
    default:
       UNREACHABLE("Invalid M5 register budget");
    }
 }
 
 bool
-agx_m5_rt_step_up_worthwhile(const struct agx2_stats *current,
-                             const struct agx2_stats *trial)
+agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
+                             const struct agx_shader_info *trial)
 {
-   if (!current || !trial || !current->gprs || !trial->gprs)
+   if (!current || !trial)
       return false;
 
-   return agx_occupancy_for_register_count(trial->gprs).max_threads >
-             agx_occupancy_for_register_count(current->gprs).max_threads &&
-          agx_spill_ops(trial) <= AGX_M5_RT_640_SPILL_OPS &&
-          trial->scratch <= AGX_M5_RT_640_SCRATCH_B;
+   const unsigned current_gprs = agx_info_gprs(current);
+   const unsigned trial_gprs = agx_info_gprs(trial);
+   if (!current_gprs || !trial_gprs)
+      return false;
+
+   return agx_occupancy_for_register_count(trial_gprs).max_threads >
+             agx_occupancy_for_register_count(current_gprs).max_threads &&
+          trial->ra_spill_ops <= AGX_M5_RT_640_SPILL_OPS &&
+          trial->ra_spill_bytes <= AGX_M5_RT_640_SCRATCH_B &&
+          (trial->innermost_loop_ra_spill_ops <
+              AGX_M5_RT_640_INNER_LOOP_SPILL_OPS ||
+           trial->innermost_loop_ra_spill_ops <=
+              current->innermost_loop_ra_spill_ops);
 }
 
 static bool
@@ -25434,16 +25496,20 @@ agx_compile_function_with_rt_budget_retries(
    const struct agx_shader_info initial_out = *out;
    const struct agx_shader_key initial_key = *key;
    const unsigned prefix = binary->size;
+   unsigned ra_file_align = 0;
    bool compiled = agx_compile_function_nir(
       nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
       budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
-      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, hoist_max_dist_out);
+      AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, hoist_max_dist_out,
+      &ra_file_align);
    unsigned selected_budget = budget;
 
-   static const unsigned tiers[] = { 176, 192, 208 };
+   static const unsigned tiers[] = { 176, 184, 192, 208 };
    for (unsigned i = 0; retry_rt_budgets && i < ARRAY_SIZE(tiers); ++i) {
       const unsigned tier = tiers[i];
-      const struct agx2_stats *current = compiled ? &out->stats : NULL;
+      if (ra_file_align > 0 && (tier % ra_file_align) != 0)
+         continue;
+      const struct agx_shader_info *current = compiled ? out : NULL;
       if (!agx_m5_compute_retry_needed(true, tier, current))
          break;
 
@@ -25461,13 +25527,16 @@ agx_compile_function_with_rt_budget_retries(
       unsigned offset = 0;
       bool shifted = false;
       unsigned trial_hoist_dist = 0;
+      unsigned trial_file_align = 0;
       bool ok = agx_compile_function_nir(
          nir, impl, &trial_key, &trial, &info, &offset, 0,
          AGX_SAMPLED_CAP_DENSE, tier, opt_select_shifted_half, &shifted, 0,
-         false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window, &trial_hoist_dist);
+         false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
+         &trial_hoist_dist, &trial_file_align);
+      if (trial_file_align > 0 && ra_file_align == 0)
+         ra_file_align = trial_file_align;
 
-      if (ok && agx_m5_compute_retry_worthwhile(true, tier, current,
-                                                &info.stats)) {
+      if (ok && agx_m5_compute_retry_worthwhile(true, tier, current, &info)) {
          util_dynarray_fini(binary);
          *binary = trial;
          *key = trial_key;
@@ -25477,6 +25546,8 @@ agx_compile_function_with_rt_budget_retries(
             *did_select_shifted_half = shifted;
          if (hoist_max_dist_out)
             *hoist_max_dist_out = trial_hoist_dist;
+         if (trial_file_align > 0)
+            ra_file_align = trial_file_align;
          compiled = true;
          selected_budget = tier;
       } else {
@@ -25723,7 +25794,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       return agx_compile_function_nir(
          nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
          rt_budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL);
+         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL, NULL);
    }
 
    const struct agx_shader_info initial_out = *out;
@@ -25765,8 +25836,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, step_up[i], opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_window,
-            &trial_hoist_dist);
-         if (ok && agx_m5_rt_step_up_worthwhile(&out->stats, &info.stats)) {
+            &trial_hoist_dist, NULL);
+         if (ok && agx_m5_rt_step_up_worthwhile(out, &info)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -25840,7 +25911,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       ok = ok && agx_compile_function_nir(
          nir, impl, &trial_key, &trial, &info, &offset, 0,
          AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
-         &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL);
+         &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, NULL, NULL);
       bool take_unhoist = ok && !compiled;
       if (ok && compiled) {
          if (check_compute_hoist) {
@@ -25957,7 +26028,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
             &shifted, 0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, w,
-            &trial_max_dist);
+            &trial_max_dist, NULL);
          bool take_trial = false;
          if (ok) {
             const unsigned cur_threads =
@@ -26086,7 +26157,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          ok = ok && agx_compile_function_nir(
             cand_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_TIGHT, selected_budget, opt_select_shifted_half,
-            &shifted, 0, false, selected_sched_mode, hoist_window, NULL);
+            &shifted, 0, false, selected_sched_mode, hoist_window, NULL, NULL);
 
          /* If a spilling NIR pressure pass reduced spills but spilled down to
           * the full 192-half file instead of staying at the baseline's 184-half
@@ -26112,7 +26183,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                cand_nir, cand_impl, &cut_key, &cut_trial, &cut_info,
                &cut_offset, 8, AGX_SAMPLED_CAP_TIGHT, selected_budget,
                opt_select_shifted_half, &cut_shifted, 0, false,
-               selected_sched_mode, hoist_window, NULL);
+               selected_sched_mode, hoist_window, NULL, NULL);
             if (cut_ok && cut_info.nr_gprs <= 184) {
                util_dynarray_fini(&trial);
                trial = cut_trial;
@@ -26341,7 +26412,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             split_remat,
             trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
                                      : selected_sched_mode,
-            trial_hoist_window, &trial_hoist_dist);
+            trial_hoist_window, &trial_hoist_dist, NULL);
          skip_unhoisted[i] =
             !agx_needs_unhoisted_trial(trial_hoist_window, ok, trial_hoist_dist);
 

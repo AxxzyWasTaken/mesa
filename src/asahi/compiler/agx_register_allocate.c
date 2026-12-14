@@ -4230,6 +4230,9 @@ agx_ra(agx_context *ctx)
          agx_max_registers_for_occupancy(threads_per_workgroup);
    }
 
+   const unsigned file_align = ra_file_alignment(ctx);
+   ctx->ra_file_alignment = file_align;
+
    if (agx_isa_is_agx3(ctx->key->dev.encoding))
       max_possible_regs = MIN2(max_possible_regs, agx3_register_budget(ctx));
 
@@ -4244,7 +4247,7 @@ agx_ra(agx_context *ctx)
       if (ctx->m5_rt_register_budget) {
          max_possible_regs = ROUND_DOWN_TO(
             MIN2(max_possible_regs, ctx->m5_rt_register_budget),
-            ra_file_alignment(ctx));
+            file_align);
       } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
          max_possible_regs = MIN2(max_possible_regs, AGX_M5_RT_REGISTER_BUDGET);
       } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
