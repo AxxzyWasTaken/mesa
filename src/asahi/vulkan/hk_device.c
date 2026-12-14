@@ -1274,12 +1274,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        (dev->dev.debug & AGX_DBG_PERF) != 0);
    dev->lead_ts_detach_enabled =
       debug_get_bool_option("HK_LEAD_TS_DETACH", true);
-   dev->ts_alias_pack_enabled =
-      debug_get_bool_option("HK_TS_ALIAS_PACK", true) &&
-      dev->host_qcopy_enabled &&
-      agx_chip_has_record(dev->dev.chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
-      (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS) !=
-         0;
+   dev->ts_alias_pack_enabled = hk_queue_ts_alias_pack_supported(
+      &dev->dev, dev->host_qcopy_enabled,
+      debug_get_bool_option("HK_TS_ALIAS_PACK", true));
    dev->empty_cdm_coalesce_enabled =
       debug_get_bool_option("HK_EMPTY_CDM_COALESCE", true);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
