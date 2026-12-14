@@ -8360,9 +8360,24 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          const uint32_t elements =
             agx_texture_buffer_size_el(tex->format, tex->base.u.buf.size);
          const uint64_t address = agx_map_gpu(rsrc) + tex->base.u.buf.offset;
-         const uint32_t rgb32 = tex->format == PIPE_FORMAT_R32G32B32_FLOAT ||
-                                tex->format == PIPE_FORMAT_R32G32B32_UINT ||
-                                tex->format == PIPE_FORMAT_R32G32B32_SINT;
+         const bool is_rgb32 = tex->format == PIPE_FORMAT_R32G32B32_FLOAT ||
+                               tex->format == PIPE_FORMAT_R32G32B32_UINT ||
+                               tex->format == PIPE_FORMAT_R32G32B32_SINT;
+         const bool is_rgba32 =
+            (tex->format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+             tex->format == PIPE_FORMAT_R32G32B32A32_UINT ||
+             tex->format == PIPE_FORMAT_R32G32B32A32_SINT) &&
+            tex->base.swizzle_r == PIPE_SWIZZLE_X &&
+            tex->base.swizzle_g == PIPE_SWIZZLE_Y &&
+            tex->base.swizzle_b == PIPE_SWIZZLE_Z &&
+            tex->base.swizzle_a == PIPE_SWIZZLE_W &&
+            elements <= AGX_TEXTURE_BUFFER_MAX_SIZE &&
+            (address & 3) == 0;
+         const uint32_t rgb32 = is_rgb32
+                                   ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
+                                   : (is_rgba32
+                                         ? AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
+                                         : AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
          memcpy(entry, &tex->desc, descriptor_size);
          memcpy(entry + AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET, &elements, 4);
          memcpy(entry + AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, &address, 8);

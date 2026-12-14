@@ -157,6 +157,9 @@ struct hk_image {
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
 
+   /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
+   bool alias_fd;
+
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
     * for exact ALIAS_BIT att_bloom (hk_sync.c). List linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
@@ -171,6 +174,11 @@ struct hk_image {
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+
+struct hk_device;
+
+void hk_image_promote_alias_fd(struct hk_device *dev,
+                               const struct hk_image *image);
 
 static inline uint64_t
 hk_image_plane_base_address(const struct hk_image_plane *plane)

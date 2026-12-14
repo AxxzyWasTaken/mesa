@@ -1786,6 +1786,8 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
 {
    if (!mem)
       return;
+   if (mem->alias_fd)
+      hk_device_memory_promote_alias_fd(dev, mem);
    hk_sync_note_memory_va_alias_all(dev, mem);
    if (!dev->host_qcopy_enabled)
       return;

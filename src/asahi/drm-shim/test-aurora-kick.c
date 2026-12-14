@@ -29,6 +29,13 @@ struct compute {
    struct drm_aurora_ray_query ray;
 };
 
+struct compute_write {
+   struct drm_aurora_pkt_hdr hdr;
+   struct drm_aurora_pkt_compute body;
+   struct drm_aurora_sub_hdr ranges;
+   struct drm_aurora_attachment range;
+};
+
 int
 main(void)
 {
@@ -93,6 +100,29 @@ main(void)
       CHECK(drmIoctl(fd, DRM_IOCTL_AURORA_KICK, &k) == -1 && errno == EINVAL);
       r->programs.count = 1;
       CHECK(progress->ring_cons == start);
+      CHECK(!drmIoctl(fd, DRM_IOCTL_AURORA_KICK, &k));
+      CHECK(progress->ring_cons == k.prod_bytes);
+   } else {
+      CHECK(drmIoctl(fd, DRM_IOCTL_AURORA_KICK, &k) == -1 && errno == EOPNOTSUPP);
+      CHECK(progress->ring_cons == start);
+   }
+
+   /* Compute and render advertise attachment support independently. */
+   start = progress->ring_cons;
+   struct compute_write *w = (void *)(ring + start);
+   *w = (struct compute_write){
+      .hdr = {.type = DRM_AURORA_PKT_COMPUTE, .size_bytes = sizeof(*w)},
+      .body = {.cdm_ctrl_stream_base = 0x4000, .cdm_ctrl_stream_end = 0x4040},
+      .ranges = {DRM_AURORA_SUB_ATTACHMENTS, 1,
+                 sizeof(w->ranges) + sizeof(w->range)},
+      .range = {.pointer = 0x8000, .size = 0x4000},
+   };
+   k.prod_bytes = start + sizeof(*w);
+   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS) {
+      w->range.size = 0;
+      CHECK(drmIoctl(fd, DRM_IOCTL_AURORA_KICK, &k) == -1 && errno == EINVAL);
+      CHECK(progress->ring_cons == start);
+      w->range.size = 0x4000;
       CHECK(!drmIoctl(fd, DRM_IOCTL_AURORA_KICK, &k));
       CHECK(progress->ring_cons == k.prod_bytes);
    } else {

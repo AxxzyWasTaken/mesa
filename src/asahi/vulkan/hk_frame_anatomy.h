@@ -35,6 +35,7 @@ struct hk_sync_resolved;
 struct hk_shader;
 struct drm_asahi_cmd_render;
 struct drm_asahi_cmd_compute;
+struct hk_frame_anatomy;
 struct hk_frame_anatomy_submit;
 
 /* Per-render-target load/store summary carried by struct hk_bg_eot, recorded
@@ -63,11 +64,18 @@ void hk_frame_anatomy_finish(struct hk_device *dev);
 void hk_frame_anatomy_note(struct hk_device *dev, const char *fmt, ...)
    PRINTFLIKE(2, 3);
 
+/* Active M5 AS recording mode bitmask tracked on hk_cmd_buffer::state only
+ * while the frame anatomy profiler is enabled. */
+#define HK_FA_AS_MODE_BUILD  (1u << 0)
+#define HK_FA_AS_MODE_UPDATE (1u << 1)
+
 /* Count one draw of a render stream with fragment program fs (NULL for no
  * fragment shader). Called only while the profiler is enabled. */
 void hk_frame_anatomy_note_fs(struct hk_cs *cs, const struct hk_shader *fs);
 void hk_frame_anatomy_note_vs(struct hk_cs *cs, const struct hk_shader *vs);
 void hk_frame_anatomy_note_m5_fragment(struct hk_cs *cs);
+void hk_frame_anatomy_note_m5_rt(struct hk_cs *cs, bool is_trace_rays,
+                                 bool uses_m5_rq, uint8_t as_mode);
 void hk_frame_anatomy_note_grid(struct hk_cs *cs, const struct hk_shader *cs_shader,
                                  uint64_t threads, uint64_t groups, bool indirect);
 
@@ -105,6 +113,12 @@ void hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
                               struct drm_asahi_cmd_compute *c,
                               unsigned cmdbuf_index, unsigned command_index,
                               size_t header_offset);
+size_t hk_frame_anatomy_format_compute(char *buf, size_t cap,
+                                       struct hk_frame_anatomy *fa,
+                                       uint64_t seq, unsigned cmdbuf_index,
+                                       unsigned command_index,
+                                       const struct hk_cs *cs, bool has_helper,
+                                       unsigned end_copies);
 
 /* Payload complete, before any ioctl: "edges" mode claims the timestamp
  * slots of the first and last recorded command in place. */

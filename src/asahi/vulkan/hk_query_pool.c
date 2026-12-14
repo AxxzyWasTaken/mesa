@@ -3555,6 +3555,7 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
       cmd->g17p_storage.writes_buffer_mem = true;
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
+   hk_cmd_note_alias_fd_buffer(cmd, dst_buffer);
 
    cmd->sync.kind_override = HK_SYNC_ALL;
    hk_cmd_copy_query_pool_results(cmd, pool, firstQuery, queryCount,

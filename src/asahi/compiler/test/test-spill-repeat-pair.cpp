@@ -343,10 +343,12 @@ TEST_F(SpillRepeatPair, DeadLeafIsFilled)
 }
 
 /* A repeated DAG admits up to AGX_REPEAT_DAG_MAX (14) ops and stops once it
- * exceeds 14 ops.
+ * exceeds 14 ops on AGX3B.
  */
 TEST_F(SpillRepeatPair, FourteenLevelsAreRepeated)
 {
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
    agx_index s = leaf(0), c = leaf(1);
    agx_index cur = s;
    for (unsigned i = 0; i < 12; ++i)
@@ -367,12 +369,64 @@ TEST_F(SpillRepeatPair, FourteenLevelsAreRepeated)
 
 TEST_F(SpillRepeatPair, FifteenLevelsAreFilled)
 {
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
    agx_index s = leaf(0), c = leaf(1);
    agx_index cur = s;
    for (unsigned i = 0; i < 13; ++i)
       cur = agx_fadd(b, cur, u(10 + i));
    agx_index t = agx_fmul(b, cur, u(2));
    agx_index v = agx_ffma(b, c, u(3), t);
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   use_after_peak(v, s, c, q, 4);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 1u);
+   EXPECT_EQ(n.fills, 1u);
+}
+
+/* AGX3C repeats DAGs of at most AGX3C_REPEAT_DAG_MAX (10) ops. */
+static void
+fadd_chain(agx_builder *b, agx_index s, agx_index c, unsigned n,
+           agx_index (*u)(unsigned), agx_index *v)
+{
+   agx_index cur = s;
+   for (unsigned i = 0; i < n; ++i)
+      cur = agx_fadd(b, cur, u(10 + i));
+   agx_index t = agx_fmul(b, cur, u(2));
+   *v = agx_ffma(b, c, u(3), t);
+}
+
+static agx_index
+u32(unsigned i)
+{
+   return agx_uniform(2 * i, AGX_SIZE_32);
+}
+
+TEST_F(SpillRepeatPair, TenLevelsAreRepeatedOnAGX3C)
+{
+   agx_index s = leaf(0), c = leaf(1), v;
+   fadd_chain(b, s, c, 8, u32, &v);
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   use_after_peak(v, s, c, q, 4);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, ElevenLevelsAreFilledOnAGX3C)
+{
+   agx_index s = leaf(0), c = leaf(1), v;
+   fadd_chain(b, s, c, 9, u32, &v);
    agx_index q[4];
    for (unsigned i = 0; i < 4; ++i)
       q[i] = leaf(4 + i);

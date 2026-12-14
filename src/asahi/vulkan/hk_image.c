@@ -2518,6 +2518,23 @@ hk_GetDeviceImageSubresourceLayoutKHR(
    hk_image_finish(dev, &image, NULL);
 }
 
+void
+hk_image_promote_alias_fd(struct hk_device *dev, const struct hk_image *image)
+{
+   if (!dev || !image || !image->alias_fd || !dev->host_alias.dynamic)
+      return;
+   bool promoted_any = false;
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      struct hk_device_memory *mem = image->planes[p].mem;
+      if (mem && mem->alias_fd) {
+         hk_device_memory_promote_alias_fd(dev, mem);
+         promoted_any = true;
+      }
+   }
+   if (!promoted_any)
+      hk_device_promote_scoped_alias_fd(dev);
+}
+
 static bool
 hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                     struct hk_device_memory *mem, uint64_t memory_offset_B)
@@ -2525,6 +2542,7 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
    if (plane->ax03.enabled) {
       if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
          return false;
+      plane->mem = mem;
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2603,6 +2621,16 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
 #endif
 
       assert(mem);
+      if (mem->alias_fd) {
+         image->alias_fd = true;
+         const VkImageCreateFlags promote_flags =
+            VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT |
+            VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+            VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+            VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+         if (image->vk.create_flags & promote_flags)
+            hk_device_memory_promote_alias_fd(dev, mem);
+      }
       const uint64_t offset_B = pBindInfos[i].memoryOffset;
       if (image->disjoint) {
          const VkBindImagePlaneMemoryInfo *plane_info = vk_find_struct_const(

@@ -1977,7 +1977,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       nir_metadata_require(nir_shader_get_entrypoint(nir),
                            nir_metadata_block_index);
       options.avoid_instr_cb = agx3b_avoid_instr;
-      /* On AGX3B, fragment shaders default to 512 general uniform halves when
+      /* On AGX3B, fragment shaders default to 500 general uniform halves when
        * no explicit cap is provided (and 504 on compute/vertex). When main
        * has >= 4 distinct hot loop / repeated 32-bit constants that
        * agx_opt_promote_constants() can fold directly into ALU operands,
@@ -1985,7 +1985,9 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
        * (500 for fragment, reserving the 12-half spill/blend tail; 512 for
        * compute/vertex) so saturated preambles do not starve hot constants. */
       options.preamble_storage_size[nir_preamble_class_general] =
-         nir->info.stage == MESA_SHADER_FRAGMENT ? 512 : 504;
+         nir->info.stage == MESA_SHADER_FRAGMENT
+            ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
+            : 504;
       if (max_general_uniforms)
          options.preamble_storage_size[nir_preamble_class_general] =
             MIN2(options.preamble_storage_size[nir_preamble_class_general],
@@ -1994,7 +1996,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       if (const_reserve) {
          const unsigned promote_limit =
             nir->info.stage == MESA_SHADER_FRAGMENT
-               ? (AGX_NUM_UNIFORMS - 4 - 8)
+               ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
                : AGX_NUM_UNIFORMS;
          if (promote_limit > const_reserve) {
             options.preamble_storage_size[nir_preamble_class_general] =
@@ -2664,7 +2666,8 @@ find_slot(struct preamble_slot *slots, unsigned n, unsigned half)
 bool
 agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                                    unsigned exports_end,
-                                   unsigned *allocated_inout, bool load_bases,
+                                   unsigned *allocated_inout,
+                                   unsigned max_allocated, bool load_bases,
                                    bool store_bases, bool branch_flags,
                                    bool select_flags, bool reg_cmp_flags)
 {
@@ -2672,7 +2675,8 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
    if (!nir_shader_get_entrypoint(nir)->preamble || allocated > 512 ||
        exports_end > allocated)
       return false;
-   const unsigned limit = exports_end < allocated ? exports_end : 512;
+   const unsigned file_limit = MIN2(max_allocated, 512u);
+   const unsigned limit = exports_end < allocated ? exports_end : file_limit;
 
    struct preamble_slot slots[512];
    unsigned n = 0;

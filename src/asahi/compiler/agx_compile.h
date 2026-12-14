@@ -382,6 +382,7 @@ struct agx_shader_info {
 
    /* Register-allocator spill summary for the main program (excluding NIR
     * explicit scratch below spill_base_B and non-spill TPS reservations). */
+   uint32_t spill_base_B;
    uint32_t ra_spill_ops;
    uint32_t innermost_loop_ra_spill_ops;
    uint32_t ra_spill_bytes;

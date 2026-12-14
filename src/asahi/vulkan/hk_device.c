@@ -587,7 +587,8 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
     * discard the active chunk's remaining USC window space. */
    if (size > HK_CODE_CHUNK_SIZE) {
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+         agx_bo_create(&dev->dev, size, 0,
+                       AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
                        "Shader code");
       if (!bo || !agx_bo_map(bo)) {
          agx_bo_unreference(&dev->dev, bo);
@@ -614,7 +615,8 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
     * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
    struct agx_bo *new_chunk =
       agx_bo_create(&dev->dev, HK_CODE_CHUNK_SIZE, 0,
-                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
+                    AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
+                    "Shader code");
    if (!new_chunk || !agx_bo_map(new_chunk)) {
       agx_bo_unreference(&dev->dev, new_chunk);
       return NULL;
@@ -1166,6 +1168,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (agx3_cdm_barrier_pack(&info, packed)) {
          dev->host_alias.flush_word = agx3_cmdstream_load_le32(packed);
          dev->host_alias.dynamic = true;
+         dev->host_alias.scoped_fd =
+            debug_get_bool_option("HK_SCOPED_ALIAS_FD", true);
          dev->may_alias_memory = false;
       }
    }

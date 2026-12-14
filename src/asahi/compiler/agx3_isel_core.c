@@ -250,11 +250,12 @@ operand_ok(enum agx3_isel_operand kind, uint16_t value, bool narrow)
 /* Fresh G17P eq0/eq0_live/lt2/gt255 native witnesses. This form uses kind-2
  * selected registers even with two register selections; it cannot reuse the
  * older register-comparand form's kind-3 fields. */
-/* Uniform operands: aligned 32-bit words in the low uniform file. */
+/* Uniform operands: aligned 32-bit words across the full 512-half uniform file
+ * (f36/f51/f66/f83 are 9-bit half indices on AGX3B). */
 static bool
 uniform32_ok(uint16_t half)
 {
-   return (half & 1) == 0 && half + 2 <= 256;
+   return (half & 1) == 0 && half + 2 <= 512;
 }
 
 static bool
@@ -576,11 +577,13 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
       const bool tu = d->true_kind == AGX3_ISEL_UNIFORM;
       const bool fu = d->false_kind == AGX3_ISEL_UNIFORM;
       const bool any_uniform = d->cmp1_uniform || tu || fu;
-      /* Native M5 ray/SVGF shaders use an aligned full32 uniform as the
-       * right comparand and/or either selected value. A left uniform and
-       * narrow/mixed-width uniform forms are not part of this admission. */
+      /* Native M5 shaders encode an aligned full32 uniform as the right
+       * comparand (for 32-bit or 16-bit results with 32-bit comparands) and/or
+       * either 32-bit selected value. Left uniforms, narrow/mixed-width
+       * comparands, and 16-bit uniform select arms are not admitted. */
       if (!cond_ok(d->cond) || d->cmp0_uniform ||
-          (any_uniform && (d->dest_16 || d->cmp_16 || d->cmp_mixed_width)) ||
+          (any_uniform && (d->cmp_16 || d->cmp_mixed_width)) ||
+          ((tu || fu) && d->dest_16) ||
           (d->cmp1_uniform && (d->cmp1_immediate || (d->cmp1 & 1) ||
                               d->cmp1 >= 512 || d->cache[1] || d->discard[1])) ||
           !(d->dest_16 ? reg16_ok(d->dest) : reg32_ok(d->dest)) ||

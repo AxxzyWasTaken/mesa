@@ -356,6 +356,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    perf_debug(cmd, "Set event");
 
    assert(pDependencyInfo->sType == VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+   hk_cmd_note_alias_fd_dep(cmd, pDependencyInfo);
    uint16_t src_kinds, dst_kinds;
    hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
                             &src_kinds, &dst_kinds);
@@ -500,9 +501,11 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    perf_debug(cmd, "Wait events");
 
    /* An event the host sets (hk_cmd_alias_scope()). */
-   for (uint32_t i = 0; i < eventCount; ++i)
+   for (uint32_t i = 0; i < eventCount; ++i) {
+      hk_cmd_note_alias_fd_dep(cmd, &pDependencyInfos[i]);
       cmd->state.alias_host_wait |=
          hk_dependency_waits_for_host(&pDependencyInfos[i]);
+   }
 
    for (uint32_t i = 0; i < eventCount; ++i) {
       VK_FROM_HANDLE(hk_event, event, pEvents[i]);

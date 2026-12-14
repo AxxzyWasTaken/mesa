@@ -8396,10 +8396,11 @@ agx3_cf_imm8(agx_index src)
 
 /* An aligned 32-bit uniform the icmp first-operand uniform class addresses. */
 static bool
-agx3_cf_uniform32(agx_index src)
+agx3_cf_uniform32(enum agx_isa_encoding enc, agx_index src)
 {
+   const unsigned limit = enc == AGX_ISA_ENCODING_AGX3B ? 512 : 256;
    return src.type == AGX_INDEX_UNIFORM && src.size == AGX_SIZE_32 &&
-          agx_channels(src) == 1 && !(src.value & 1) && src.value < 256 &&
+          agx_channels(src) == 1 && !(src.value & 1) && src.value < limit &&
           !src.abs && !src.neg;
 }
 
@@ -8667,10 +8668,10 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
     * does) and emit the uniform/immediate icmp loop-guard form. */
    if (!is_float && (enc == AGX_ISA_ENCODING_AGX3B ||
                      enc == AGX_ISA_ENCODING_AGX3C)) {
-      const bool uniform_first = agx3_cf_uniform32(I->src[0]) &&
+      const bool uniform_first = agx3_cf_uniform32(enc, I->src[0]) &&
                                  agx3_cf_imm8(I->src[1]);
       const bool uniform_second = agx3_cf_imm8(I->src[0]) &&
-                                  agx3_cf_uniform32(I->src[1]);
+                                  agx3_cf_uniform32(enc, I->src[1]);
       if (uniform_first || uniform_second) {
          const agx_index uniform = I->src[uniform_first ? 0 : 1];
          const agx_index constant = I->src[uniform_first ? 1 : 0];
@@ -14882,7 +14883,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (split_sample_staging &&
              agx3_sample_stages_on_own_slot(
                 enc, ctx->key->dev.emit_agx3d, ctx->stage, I)) {
-            e->transient_slots = 1u << (sample_staging_slot - 1);
+            if (!agx_texture_resource(I))
+               e->transient_slots = 1u << (sample_staging_slot - 1);
             e->max_slot = sample_staging_slot - 1;
             e->join_class = AGX3_SAMPLE_JOIN_CLASS;
             e->join_limit = AGX3_SAMPLE_RESULTS_PER_SLOT;
@@ -16458,20 +16460,81 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             } else if (I->op == AGX_OPCODE_FADD) {
                if (I->nr_srcs != 2 || I->saturate)
                   AGX3_REFUSE(I);
+               const unsigned imm_idx =
+                  I->src[0].type == AGX_INDEX_IMMEDIATE ? 0
+                  : I->src[1].type == AGX_INDEX_IMMEDIATE ? 1
+                  : 2;
+               const bool imm1 = imm_idx < 2;
+               const unsigned order[2] = {
+                  imm_idx == 0 ? 1u : 0u,
+                  imm_idx == 0 ? 0u : 1u,
+               };
                uint16_t src[2];
-               enum agx3_alu_hint hints[2];
+               bool neg[2] = {false, false};
+               enum agx3_alu_hint hints[2] = {
+                  AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE,
+               };
                for (unsigned s = 0; s < 2; ++s) {
-                  if (!agx3_vary_reg32(I->src[s]) ||
-                      agx_channels(I->src[s]) != 1 || I->src[s].abs ||
-                      I->src[s].neg || I->src[s].kill ||
-                      (I->src[s].cache && I->src[s].discard))
-                     AGX3_REFUSE(I);
-                  src[s] = I->src[s].value;
-                  hints[s] = agx3_post_ra_hint(I->src[s]);
+                  const agx_index v = I->src[order[s]];
+                  if (s == 1 && imm1) {
+                     if (v.type != AGX_INDEX_IMMEDIATE ||
+                         v.size != AGX_SIZE_16 || agx_channels(v) != 1 ||
+                         v.memory || v.abs || v.neg || v.kill || v.cache ||
+                         v.discard || v.value > UINT8_MAX)
+                        AGX3_REFUSE(I);
+                     src[s] = v.value;
+                  } else {
+                     agx_index base = v;
+                     base.neg = false;
+                     if (!agx3_vary_reg32(base) || agx_channels(v) != 1 ||
+                         v.abs || v.kill || (v.cache && v.discard))
+                        AGX3_REFUSE(I);
+                     src[s] = v.value;
+                     neg[s] = v.neg;
+                     hints[s] = agx3_post_ra_hint(v);
+                  }
                }
-               if (!agx3_alu_fadd_stage(enc, staging_dest,
-                                        native_coord_slot, src, hints, wait,
-                                        bytes, &len))
+               if (!agx3_alu_fadd_stage_ex(enc, staging_dest,
+                                           native_coord_slot, src, neg, imm1,
+                                           hints, wait, bytes, &len))
+                  AGX3_REFUSE(I);
+            } else if (I->op == AGX_OPCODE_FMUL) {
+               if (I->nr_srcs != 2 || I->saturate)
+                  AGX3_REFUSE(I);
+               const unsigned first =
+                  I->src[1].type == AGX_INDEX_UNIFORM ||
+                        I->src[1].type == AGX_INDEX_IMMEDIATE
+                     ? 1
+                     : 0;
+               const unsigned order[2] = {first, first ^ 1};
+               const enum agx3_stage_fma_source source0 =
+                  I->src[first].type == AGX_INDEX_UNIFORM
+                     ? AGX3_STAGE_FMA_UNIFORM
+                  : I->src[first].type == AGX_INDEX_IMMEDIATE
+                     ? AGX3_STAGE_FMA_IMMEDIATE
+                     : AGX3_STAGE_FMA_REGISTER;
+               uint16_t src[2];
+               bool live[2], discard[2];
+               for (unsigned i = 0; i < 2; ++i) {
+                  const agx_index value = I->src[order[i]];
+                  const bool immediate =
+                     i == 0 && source0 == AGX3_STAGE_FMA_IMMEDIATE;
+                  const bool special =
+                     i == 0 && source0 != AGX3_STAGE_FMA_REGISTER;
+                  if (value.size != (immediate ? AGX_SIZE_16 : AGX_SIZE_32) ||
+                      agx_channels(value) != 1 || value.memory || value.abs ||
+                      value.neg || value.kill || value.value >= 256 ||
+                      (!immediate && (value.value & 1)) ||
+                      (value.cache && value.discard) ||
+                      (special ? value.cache || value.discard
+                               : value.type != AGX_INDEX_REGISTER))
+                     AGX3_REFUSE(I);
+                  src[i] = value.value;
+                  live[i] = value.cache;
+                  discard[i] = value.discard;
+               }
+               if (!agx3_stage_mul(enc, staging_dest, native_coord_slot, src,
+                                   source0, live, discard, wait, bytes, &len))
                   AGX3_REFUSE(I);
             } else if (I->op == AGX_OPCODE_FFMA) {
                if (I->nr_srcs != 3 || I->saturate)
@@ -22458,7 +22521,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1) {
             /* Apple's uniform->GPR copy form has no wait field, but the
              * witnessed dual-uniform iseli32 form carries the full scoreboard
-             * wait mask on AGX3B (u < 256) and AGX3C (u < 512). Selecting the
+             * wait mask on AGX3B and AGX3C (u < 512). Selecting the
              * same uniform on both arms of (dest == 0) copies all 32 bits
              * verbatim while retiring `wait` in a single instruction (the wait
              * retires any in-flight WAW/WAR slots on `dest` first). */

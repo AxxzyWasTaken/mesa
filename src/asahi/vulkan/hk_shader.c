@@ -13392,9 +13392,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
             return;
          }
       } else if (dev->m5_native_as) {
-         /* Sequential queries share one state before it is expanded. */
+         /* Drop unread queries, but leave disjoint-range coalescing to
+          * hk_nir_lower_m5_ray_queries_ex() so it records per-site usage
+          * (visibility_only, flag bits, candidate needs) before merging. */
          NIR_PASS(_, nir, nir_opt_ray_queries);
-         NIR_PASS(_, nir, nir_opt_ray_query_ranges);
          struct hk_m5_rt_hw_config m5_hw = {0};
          const struct hk_m5_rt_hw_config *m5_hw_ptr = NULL;
          if (nir->info.stage == MESA_SHADER_COMPUTE &&
@@ -13410,6 +13411,12 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
                .levels = rt->layout.levels,
                .user_B = rt->layout.user_B,
                .driver_B = rt->layout.driver_B,
+               .force_callback =
+                  debug_get_bool_option("HK_M5_RT_FORCE_CALLBACK", false),
+               .disable_first_hit =
+                  !debug_get_bool_option("HK_M5_RT_FIRST_HIT", true),
+               .disable_demand_cands =
+                  !debug_get_bool_option("HK_M5_RT_DEMAND_CANDS", true),
             };
             m5_hw_ptr = &m5_hw;
          }

@@ -53,6 +53,7 @@
 #include "hk_cs_root_size.h"
 #include "hk_descriptor_set.h"
 #include "hk_drm_render_core.h"
+#include "hk_attachment_footprint.h"
 #include "hk_g17p_patch.h"
 #include "hk_ioto_arena_core.h"
 #include "hk_nir_root_size.h"
@@ -2996,6 +2997,14 @@ struct hk_cs {
    uint64_t anatomy_api_src, anatomy_api_dst;
    uint64_t anatomy_api_src_access, anatomy_api_dst_access;
 
+   /* Frame anatomy profiler only, M5 RT phase counts: TraceRays launches
+    * (excluding template captures), inline M5 ray-query compute dispatches,
+    * and M5 AS build / update dispatches. */
+   uint32_t anatomy_m5_rt_trace_rays;
+   uint32_t anatomy_m5_rt_inline_rq;
+   uint32_t anatomy_m5_as_build;
+   uint32_t anatomy_m5_as_update;
+
    /* Timestamp writes: the start of the command (compute start, render
     * vertex start) and its end (compute end, render fragment end). The
     * kernel writes both from the firmware's native pass record.
@@ -4004,6 +4013,10 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->anatomy_precomp[i].dispatches += b->anatomy_precomp[j].dispatches;
    }
    a->anatomy_precomp_other += b->anatomy_precomp_other;
+   a->anatomy_m5_rt_trace_rays += b->anatomy_m5_rt_trace_rays;
+   a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
+   a->anatomy_m5_as_build += b->anatomy_m5_as_build;
+   a->anatomy_m5_as_update += b->anatomy_m5_as_update;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
 }
@@ -4494,8 +4507,16 @@ struct hk_cmd_buffer {
        * device stage as their source (hk_CmdWaitEvents2()). */
       bool alias_host_wait;
 
+      /* This recording bound or accessed a buffer/image backed by an fd or
+       * dma-buf import (scoped HK_ALIAS_CAUSE_FD). */
+      bool touches_alias_fd;
+
       /* Scoped around direct/indirect AS builds, including their meta blits. */
       bool as_build_recording;
+
+      /* Frame anatomy profiler only: HK_FA_AS_MODE_* bitmask of active M5 AS
+       * build/update recording (zero when HK_FRAME_ANATOMY is unset). */
+      uint8_t anatomy_as_mode;
 
       /* Scoped around independent transfer meta dispatches (e.g. tiled uploads)
        * whose consecutive launches may overlap on AGX3 CDM. */
@@ -4830,6 +4851,27 @@ struct hk_sparse_site {
    uint32_t *word;
    uint32_t value;
 };
+
+static inline void
+hk_cmd_note_alias_fd(struct hk_cmd_buffer *cmd)
+{
+   cmd->state.touches_alias_fd = true;
+}
+
+#define hk_cmd_note_alias_fd_buffer(cmd, buf)                                  \
+   do {                                                                        \
+      if (unlikely((buf) && (buf)->alias_fd))                                  \
+         hk_cmd_note_alias_fd(cmd);                                            \
+   } while (0)
+
+#define hk_cmd_note_alias_fd_image(cmd, img)                                   \
+   do {                                                                        \
+      if (unlikely((img) && (img)->alias_fd))                                  \
+         hk_cmd_note_alias_fd(cmd);                                            \
+   } while (0)
+
+void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
+                              const VkDependencyInfo *dep);
 
 /* Whether an application dependency recorded now needs memory scope: as
  * hk_cdm_alias_scope(), and also, with host_alias.dynamic, in a command
@@ -5703,6 +5745,12 @@ hk_pool_vdm_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 }
 
 bool hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_cs_add_direct_resolves(const struct hk_device *dev,
+                               const struct hk_rendering_state *render,
+                               struct hk_cs *cs);
+void hk_cs_capture_fragment_attachments(const struct hk_device *dev,
+                                        const struct hk_rendering_state *render,
+                                        struct hk_cs *cs);
 /* A depth/stencil clear touched the pass's attachment (ZLS elision). */
 void hk_g17p_note_depth_clear(struct hk_cmd_buffer *cmd,
                               VkImageAspectFlags aspects);
