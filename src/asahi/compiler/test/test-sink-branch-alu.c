@@ -357,6 +357,34 @@ preprocess_fragment_with_derivative_in_cf(void)
    ralloc_free(b.shader);
 }
 
+/* Do not populate an empty else arm when the then arm is non-empty:
+ * turning an empty else into a populated branch defeats agx_opt_empty_else
+ * and forces extra control-flow and drain boundaries. Covers both a
+ * two-destination cone (then + empty else) and a single-destination empty-else
+ * phi edge.
+ */
+static void
+reject_empty_else_arm(bool single_dest)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "reject_empty_else");
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *y = chain(&b, x, 10);
+
+   nir_def *cond = nir_ieq_imm(
+      &b, nir_channel(&b, nir_load_local_invocation_id(&b), 0), 0);
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *then_v = single_dest ? nir_fneg(&b, x) : nir_fneg(&b, y);
+   nir_pop_if(&b, nif);
+   nir_def *res = nir_if_phi(&b, then_v, y);
+   nir_store_global(&b, res, nir_imm_int64(&b, 0x1000));
+
+   run(&b, false);
+   CHECK(nir_def_block(y) == nir_start_block(b.impl));
+   CHECK(exec_list_is_empty(&nir_if_first_else_block(nif)->instr_list));
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -367,6 +395,8 @@ main(void)
    branches(128, 3, 2);
    shared_outputs();
    phi_edge();
+   reject_empty_else_arm(false);
+   reject_empty_else_arm(true);
    shared_leaf();
    for (enum reject why = DERIVATIVE; why <= ESCAPE; why++)
       reject(why);

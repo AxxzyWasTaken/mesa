@@ -311,3 +311,56 @@ TEST(UniformMatmul, PrivateMultiuseLeafPreservedAcrossChainedMat4)
    EXPECT_LE(count_main_float_alu(b.shader), 18u);
    ralloc_free(b.shader);
 }
+
+static void
+build_fanout_shader(nir_builder *b, unsigned nr_sinks)
+{
+   nir_def *lid = nir_load_local_invocation_id(b);
+   nir_def *x = nir_u2f32(b, nir_channel(b, lid, 0));
+   nir_def *y = nir_u2f32(b, nir_channel(b, lid, 1));
+   nir_def *z = nir_u2f32(b, nir_channel(b, lid, 2));
+
+   /* Give x and y a non-affine second use so `base` is not treated as an
+    * opaque private multi-use leaf and stays connected to all sinks. */
+   nir_store_global(b, nir_fmax(b, x, y), nir_imm_int64(b, 0x2000));
+
+   /* One connected component with nr_sinks sinks over 3 basis scalars (x,y,z):
+    * old_ops = 2 + nr_sinks * 4, new_ops = nr_sinks * 3 (saved = 2 + nr_sinks),
+    * synthesizing 4 * nr_sinks distinct preamble uniform outputs. */
+   nir_def *base = nir_ffma(b, y, load_u32_f(b, 4),
+                            nir_fmul(b, x, load_u32_f(b, 0)));
+   nir_def *sum = nir_imm_float(b, 0.0f);
+   for (unsigned i = 0; i < nr_sinks; ++i) {
+      unsigned off = 64 + i * 32;
+      nir_def *p = nir_ffma(b, base, load_u32_f(b, off),
+                            nir_fmul(b, z, load_u32_f(b, off + 4)));
+      nir_def *q = nir_ffma(b, p, load_u32_f(b, off + 8),
+                            load_u32_f(b, off + 12));
+      nir_def *r = nir_ffma(b, q, load_u32_f(b, off + 16),
+                            load_u32_f(b, off + 20));
+      sum = nir_fmax(b, sum, r);
+   }
+   nir_store_global(b, sum, nir_imm_int64(b, 0x1000));
+}
+
+TEST(UniformMatmul, SkipsHighFanoutLowRoiUniformExpansion)
+{
+   /* Positive control at the threshold: 6 sinks -> saved = 8 (>= 4),
+    * new_uexpr_outputs = 24 (not > 24), so the component is accepted. */
+   nir_builder b_ok = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "fanout-at-cap");
+   build_fanout_shader(&b_ok, 6);
+   EXPECT_TRUE(agx_nir_opt_uniform_matmul(b_ok.shader, false));
+   nir_validate_shader(b_ok.shader, "fanout-at-cap");
+   ralloc_free(b_ok.shader);
+
+   /* Above threshold: 10 sinks -> saved = 12 (>= 4), dag_uexpr_ops <= 512,
+    * new_uexpr_outputs = 40 (> 24 and > 2 * 12 = 24), rejected by the cap. */
+   nir_builder b_skip = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       &agx_nir_options,
+                                                       "fanout-over-cap");
+   build_fanout_shader(&b_skip, 10);
+   EXPECT_FALSE(agx_nir_opt_uniform_matmul(b_skip.shader, false));
+   ralloc_free(b_skip.shader);
+}
