@@ -207,8 +207,9 @@ TEST(AffineIvSr, UnsafeScaleProductCannotJustifyAnInverse)
          if (block->cf_node.parent != &b.impl->cf_node)
             continue;
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_alu)
+            if (instr->type == nir_instr_type_alu) {
                EXPECT_NE(nir_instr_as_alu(instr)->op, nir_op_frcp);
+            }
          }
       }
       ralloc_free(b.shader);
@@ -292,8 +293,9 @@ TEST(AffineIvSr, ZBiasFoldingStandaloneFourTaps)
    nir_instr_insert(nir_before_block(header), &z_phi->instr);
    nir_pop_loop(&b, loop);
 
-   /* Post-loop use of z recovers via bias - z_b. */
-   nir_store_global(&b, nir_fadd(&b, z, dz), ptr, .align_mul = 4);
+   /* Use a distinct relaxed exit expression so CSE cannot reuse tap 1. */
+   nir_def *exit_z = nir_ffma(&b, dz, nir_imm_float(&b, 0.25f), z);
+   nir_store_global(&b, exit_z, ptr, .align_mul = 4);
 
    clean_nir(b.shader);
 
@@ -1127,4 +1129,3 @@ TEST(AffineIvSr, PrunesDeadOnMissHeaderIvExit)
       ralloc_free(b.shader);
    }
 }
-
