@@ -25313,6 +25313,57 @@ agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
    return true;
 }
 
+bool
+agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base)
+{
+   if (!base || !base->nr_gprs)
+      return false;
+
+   return agx3b_in_register_cliff_band(base->nr_gprs);
+}
+
+bool
+agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
+                             const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const unsigned base_spills = agx_spill_ops(&base->stats);
+   const unsigned cand_spills = agx_spill_ops(&cand->stats);
+   const unsigned base_scratch = agx_effective_scratch_B(base);
+   const unsigned cand_scratch = agx_effective_scratch_B(cand);
+
+   /* Never introduce spills/scratch or regress existing spill traffic. */
+   if (cand_spills > base_spills || cand_scratch > base_scratch)
+      return false;
+
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(base->nr_gprs).max_threads;
+   const unsigned cand_threads =
+      agx_occupancy_for_register_count(cand->nr_gprs).max_threads;
+
+   /* Never regress occupancy tier or scoreboard drains. */
+   if (cand_threads < base_threads ||
+       cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
+      return false;
+
+   /* Strict <= 3% instruction overhead cap (both AIR and native). */
+   if ((uint64_t)cand->stats.instrs * 100u >
+          (uint64_t)base->stats.instrs * 103u ||
+       (uint64_t)cand->stats.native * 100u >
+          (uint64_t)base->stats.native * 103u)
+      return false;
+
+   /* Require either a strict occupancy lift or, when the baseline already
+    * spills, a strict reduction in spill operations. */
+   if (cand_threads > base_threads)
+      return true;
+
+   return base_spills != 0 && cand_spills < base_spills;
+}
+
 /* Each optional retry in agx_compile_function() compiles the whole function
  * again. Past this size one backend compile takes seconds, and a soft-fp64
  * ray-tracing kernel of 110,805 instructions went through nine of them. Keep
@@ -25824,6 +25875,9 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * agx_ilp_schedule to overlap multi-tap texture fetches rather than
        * serializing them to chase an extra occupancy tier. */
       const bool has_loop = agx_nir_has_loop(nir);
+      const bool agx3b_gfx_cliff_split_remat =
+         agx3b_main && (m5_fragment || m5_vertex) && remat_cap != 0 &&
+         !spilling && agx3b_should_try_gfx_split_remat(out);
       const bool try_compute_pf =
          m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
@@ -25835,35 +25889,39 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool pressure_first;
          bool unhoist;
          bool cliff_rescue;
+         bool gfx_split_remat;
       } trials[] = {
-         {remat_cap, false, remat_cap != 0 && !spilling, false, false, false},
-         {remat_cap, true, remat_cap != 0 && m5_compute, false, false, false},
-         {remat_cap, true, try_compute_pf, true, false, false},
-         {remat_cap, false, remat_cap != 0 && !spilling && hoist_window != 0 && agx3b_main, false, true, false},
-         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_window != 0 && agx3b_main, false, true, false},
-         {remat_cap, true, try_compute_pf && hoist_window != 0 && agx3b_main, true, true, false},
-         {0, true, compute_spill_remat, false, false, false},
-         {0, true, compute_spill_remat && hoist_window != 0 && agx3b_main, false, true, false},
+         {remat_cap, false, remat_cap != 0 && !spilling, false, false, false, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute, false, false, false, false},
+         {remat_cap, true, agx3b_gfx_cliff_split_remat, false, false, false, true},
+         {remat_cap, true, try_compute_pf, true, false, false, false},
+         {remat_cap, false, remat_cap != 0 && !spilling && hoist_window != 0 && agx3b_main, false, true, false, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_window != 0 && agx3b_main, false, true, false, false},
+         {remat_cap, true, agx3b_gfx_cliff_split_remat && hoist_window != 0, false, true, false, true},
+         {remat_cap, true, try_compute_pf && hoist_window != 0 && agx3b_main, true, true, false, false},
+         {0, true, compute_spill_remat, false, false, false, false},
+         {0, true, compute_spill_remat && hoist_window != 0 && agx3b_main, false, true, false, false},
          {0, true,
           compute_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
-          true, false, false},
-         {0, true, agx3b_gfx_spill_remat, false, false, false},
+          true, false, false, false},
+         {0, true, agx3b_gfx_spill_remat, false, false, false, false},
+         {0, true, agx3b_gfx_spill_remat && hoist_window != 0, false, true, false, true},
          {0, true,
           agx3b_gfx_spill_remat &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
-          true, true, false},
+          true, true, false, false},
          {remat_cap, agx3b_main,
           (m5_fragment || m5_vertex) && remat_cap != 0 &&
              (agx3b_main ||
               selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST),
-          true, false, false},
+          true, false, false, false},
          {remat_cap, agx3b_main,
           try_unhoisted && agx3b_main && !spilling &&
              (m5_fragment || m5_vertex) && remat_cap != 0 &&
              hoist_window != 0 && has_loop &&
              agx3b_in_register_cliff_band(gprs),
-          true, true, true},
+          true, true, true, false},
       };
 
       bool lifted_tier = false;
@@ -26020,6 +26078,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          if (ok && fits && ssbo_loads_ok && vertex_remat_ok &&
              (!trials[i].cliff_rescue ||
               agx3b_cliff_unhoist_better(out, &info)) &&
+             (!trials[i].gfx_split_remat ||
+              agx3b_gfx_split_remat_better(out, &info)) &&
              info.stats.instrs <= out->stats.instrs + air_slack &&
              info.stats.native <= out->stats.native + native_slack &&
              remat_better) {
