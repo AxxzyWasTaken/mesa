@@ -692,21 +692,45 @@ opt_block(nir_block *block, unsigned ssa_alloc, struct hash_table *pm_cache,
          continue;
 
       /* Count exact unique uniform DAG ops emitted into the preamble (shared
-       * intermediate matrix products are only emitted once). */
+       * intermediate matrix products are only emitted once) and the distinct
+       * synthesized uniform outputs handed from the preamble to the main
+       * shader. Skip components that synthesize more than 2x as many brand-new
+       * preamble uniform scalars as divergent ALU ops they eliminate: when the
+       * uniform file is tight or saturated, unhoisted or high-uniform
+       * coefficients spill back into main-shader ALU/copies and bloat code. */
       bool *seen = calloc(ctx.nr_uexpr, sizeof(*seen));
-      if (!seen)
+      bool *seen_out = calloc(ctx.nr_uexpr, sizeof(*seen_out));
+      if (!seen || !seen_out) {
+         free(seen_out);
+         free(seen);
          continue;
+      }
       unsigned dag_uexpr_ops = 0;
+      unsigned new_uexpr_outputs = 0;
       for (unsigned j = 0; j < nr_nodes; ++j) {
          if (uf_find(uf, j) != root || !is_sink[j])
             continue;
          const struct aff_entry *e = &table[arr[j]->def.index];
          dag_uexpr_ops += uexpr_count_dag_ops(&ctx, e->bias, seen);
-         for (unsigned b = 0; b < e->nbasis; ++b)
-            dag_uexpr_ops += uexpr_count_dag_ops(&ctx, e->coeff[b], seen);
+         if (e->bias >= 3 && ctx.pool[e->bias].kind != UEXPR_DEF &&
+             !seen_out[e->bias]) {
+            seen_out[e->bias] = true;
+            new_uexpr_outputs++;
+         }
+         for (unsigned b = 0; b < e->nbasis; ++b) {
+            int32_t cid = e->coeff[b];
+            dag_uexpr_ops += uexpr_count_dag_ops(&ctx, cid, seen);
+            if (cid >= 3 && ctx.pool[cid].kind != UEXPR_DEF && !seen_out[cid]) {
+               seen_out[cid] = true;
+               new_uexpr_outputs++;
+            }
+         }
       }
+      free(seen_out);
       free(seen);
-      if (dag_uexpr_ops > 512)
+      if (dag_uexpr_ops > 512 ||
+          (new_uexpr_outputs > 24u &&
+           new_uexpr_outputs > 2u * (old_ops - new_ops)))
          continue;
 
       for (unsigned j = 0; j < nr_nodes; ++j) {

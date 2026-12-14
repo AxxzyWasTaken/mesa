@@ -36,6 +36,12 @@ struct hk_buffer {
     * hk_address_range_buffer() (VK_KHR_device_address_commands). */
    bool raw_addr_wrapper;
 
+   /* True when this odd-U16-sized ((vk.size & 3) == 2) index buffer is backed
+    * by a private, non-sparse, non-external, non-host-visible, non-BDA
+    * dedicated VkDeviceMemory allocation at offset 0 whose two padding bytes
+    * at [vk.size, vk.size + 2) are mapped and zeroed for the buffer's lifetime. */
+   bool odd_u16_tail_zero;
+
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
@@ -166,6 +172,19 @@ static inline bool
 hk_sparse_buffer_unmapped(const struct agx_device *dev)
 {
    return agx_chip_g17p_or_m5(dev->chip) && agx_has_soft_fault(dev);
+}
+
+/* Chips that lazily specialize sparse-buffer shader guards until the first
+ * VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT buffer is created on the device.
+ * M5 defers physical BDA loads, SSBO store/atomic guards, and texel-buffer
+ * residency checks; G17P defers SSBO store/atomic guards (when soft faults
+ * leave unbound pages unmapped) and texel-buffer residency checks; G16G
+ * defers texel-buffer residency checks (leaving unmapped-VA SSBO guards and
+ * physical_sparse_map off, matching the g16 kernel contract). */
+static inline bool
+hk_chip_lazy_sparse_bda(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G16G || agx_chip_g17p_or_m5(chip);
 }
 
 /* Binding-only sparse buffers on soft-fault chips (G17P / M5) leave unbound

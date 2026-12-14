@@ -131,6 +131,39 @@ intrinsic_disallowed(const nir_intrinsic_instr *intr, bool if_is_divergent)
        nir_intrinsic_execution_scope(intr) != SCOPE_NONE)
       return true;
 
+   /* Unconditionally reject workgroup/phase barriers, interlocks, paired
+    * hardware transactions, shader-part boundary exports, and mesh/GS/helper
+    * protocol intrinsics that must not be reordered across control flow. */
+   switch (intr->intrinsic) {
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock:
+   case nir_intrinsic_rt_scs_barrier_agx:
+   case nir_intrinsic_mesh_payload_entry_barrier_agx:
+   case nir_intrinsic_object_payload_exit_barrier_agx:
+   case nir_intrinsic_fence_mesh_uvb_agx:
+   case nir_intrinsic_fence_helper_exit_agx:
+   case nir_intrinsic_fence_pbe_to_tex_pixel_agx:
+   case nir_intrinsic_allocate_mesh_uvb_agx:
+   case nir_intrinsic_store_mesh_uvb_agx:
+   case nir_intrinsic_store_object_childcount_agx:
+   case nir_intrinsic_zs_transaction_agx:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_load_exported_agx:
+   case nir_intrinsic_doorbell_agx:
+   case nir_intrinsic_stack_map_agx:
+   case nir_intrinsic_stack_unmap_agx:
+   case nir_intrinsic_launch_mesh_workgroups:
+   case nir_intrinsic_launch_mesh_workgroups_with_payload_deref:
+   case nir_intrinsic_set_vertex_and_primitive_count:
+   case nir_intrinsic_emit_vertex:
+   case nir_intrinsic_end_primitive:
+   case nir_intrinsic_emit_vertex_with_counter:
+   case nir_intrinsic_end_primitive_with_counter:
+      return true;
+   default:
+      break;
+   }
+
    if (if_is_divergent) {
       if (nir_intrinsic_has_semantic(
              intr, NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
@@ -139,6 +172,7 @@ intrinsic_disallowed(const nir_intrinsic_instr *intr, bool if_is_divergent)
       switch (intr->intrinsic) {
       case nir_intrinsic_load_active_subgroup_invocation_agx:
       case nir_intrinsic_load_active_subgroup_count_agx:
+      case nir_intrinsic_quad_ballot_agx:
       case nir_intrinsic_load_subgroup_invocation:
       case nir_intrinsic_load_subgroup_eq_mask:
       case nir_intrinsic_load_subgroup_ge_mask:
@@ -147,15 +181,69 @@ intrinsic_disallowed(const nir_intrinsic_instr *intr, bool if_is_divergent)
       case nir_intrinsic_load_subgroup_lt_mask:
       case nir_intrinsic_demote:
       case nir_intrinsic_demote_if:
+      case nir_intrinsic_demote_samples:
+      case nir_intrinsic_sample_mask_agx:
       case nir_intrinsic_terminate:
       case nir_intrinsic_terminate_if:
       case nir_intrinsic_is_helper_invocation:
+      case nir_intrinsic_load_helper_invocation:
       case nir_intrinsic_ddx:
       case nir_intrinsic_ddy:
       case nir_intrinsic_ddx_fine:
       case nir_intrinsic_ddy_fine:
       case nir_intrinsic_ddx_coarse:
       case nir_intrinsic_ddy_coarse:
+      case nir_intrinsic_intersect_ray_agx:
+      case nir_intrinsic_continue_ray_agx:
+      case nir_intrinsic_intersect_ray_gen1_agx:
+      case nir_intrinsic_continue_ray_gen1_agx:
+      case nir_intrinsic_enter_query_agx:
+      case nir_intrinsic_load_scs_agx:
+      case nir_intrinsic_store_scs_agx:
+      case nir_intrinsic_load_scs_indexed_agx:
+      case nir_intrinsic_store_scs_indexed_agx:
+      case nir_intrinsic_load_scs_uniform_agx:
+      case nir_intrinsic_store_scs_uniform_agx:
+      case nir_intrinsic_load_scs_base_agx:
+      case nir_intrinsic_store_scs_base_agx:
+      case nir_intrinsic_load_scs_register_agx:
+      case nir_intrinsic_shader_clock:
+      case nir_intrinsic_as_uniform:
+      case nir_intrinsic_terminate_ray:
+      case nir_intrinsic_ignore_ray_intersection:
+      case nir_intrinsic_accept_ray_intersection:
+      case nir_intrinsic_report_ray_intersection:
+      case nir_intrinsic_trace_ray:
+      case nir_intrinsic_rt_trace_ray:
+      case nir_intrinsic_execute_callable:
+      case nir_intrinsic_rt_execute_callable:
+      case nir_intrinsic_rt_resume:
+      case nir_intrinsic_hit_object_trace_ray:
+      case nir_intrinsic_hit_object_record_miss:
+      case nir_intrinsic_hit_object_record_empty:
+      case nir_intrinsic_hit_object_record_from_query:
+      case nir_intrinsic_hit_object_execute_shader:
+      case nir_intrinsic_hit_object_load:
+      case nir_intrinsic_hit_object_load_attributes:
+      case nir_intrinsic_hit_object_set_sbt_record_index:
+      case nir_intrinsic_select_vertex_poly:
+      case nir_intrinsic_debug_break:
+      case nir_intrinsic_cmat_construct:
+      case nir_intrinsic_cmat_load:
+      case nir_intrinsic_cmat_store:
+      case nir_intrinsic_cmat_length:
+      case nir_intrinsic_cmat_muladd:
+      case nir_intrinsic_cmat_convert:
+      case nir_intrinsic_cmat_unary_op:
+      case nir_intrinsic_cmat_binary_op:
+      case nir_intrinsic_cmat_scalar_op:
+      case nir_intrinsic_cmat_bitcast:
+      case nir_intrinsic_cmat_extract:
+      case nir_intrinsic_cmat_insert:
+      case nir_intrinsic_cmat_copy:
+      case nir_intrinsic_cmat_transpose:
+      case nir_intrinsic_cmat_get_coordinate:
+      case nir_intrinsic_cmat_muladd_agx:
          return true;
       default:
          break;
@@ -370,8 +458,7 @@ instr_is_hoistable_speculatable(const nir_instr *instr)
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic((nir_instr *)instr);
       if (intr->intrinsic == nir_intrinsic_load_preamble)
          return true;
-      if (nir_intrinsic_has_semantic(
-             intr, NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP))
+      if (intrinsic_disallowed(intr, true))
          return false;
       if (!nir_intrinsic_can_reorder(intr))
          return false;
@@ -1621,19 +1708,345 @@ verify_suffix_and_after_phis(struct tail_match_ctx *ctx,
 }
 
 static void
-ensure_divergence(nir_function_impl *impl)
+ensure_divergence(nir_function_impl *impl, bool *divergence_valid)
 {
-   if (impl->valid_metadata & nir_metadata_divergence)
-      return;
    nir_shader *shader = impl->function->shader;
-   nir_divergence_options opts =
-      shader->options ? shader->options->divergence_analysis_options : 0;
-   nir_divergence_analysis_impl(impl, opts);
+   if (*divergence_valid &&
+       (!shader->options || (impl->valid_metadata & nir_metadata_divergence)))
+      return;
+   if (shader->options) {
+      nir_metadata_require(impl, nir_metadata_divergence);
+   } else {
+      nir_divergence_analysis_impl(impl, 0);
+   }
+   *divergence_valid = true;
+}
+
+static int
+intrinsic_non_uniform_resource_src(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_store_ssbo:
+      return 1;
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_ssbo_address:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_deref_buffer_array_length:
+   case nir_intrinsic_deref_buffer_address:
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_load_heap_descriptor_deref:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_image_levels:
+   case nir_intrinsic_image_samples:
+   case nir_intrinsic_image_texel_address:
+   case nir_intrinsic_image_samples_identical:
+   case nir_intrinsic_image_format:
+   case nir_intrinsic_image_order:
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_input_attachment_load:
+   case nir_intrinsic_image_deref_depth_input_attachment_load:
+   case nir_intrinsic_image_deref_stencil_input_attachment_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_deref_texel_address:
+   case nir_intrinsic_image_deref_samples_identical:
+   case nir_intrinsic_image_deref_format:
+   case nir_intrinsic_image_deref_order:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_bindless_image_levels:
+   case nir_intrinsic_bindless_image_samples:
+   case nir_intrinsic_bindless_image_texel_address:
+   case nir_intrinsic_bindless_image_samples_identical:
+   case nir_intrinsic_bindless_image_format:
+   case nir_intrinsic_bindless_image_order:
+   case nir_intrinsic_bindless_image_store_block_agx:
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_sparse_load:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+   case nir_intrinsic_image_heap_size:
+   case nir_intrinsic_image_heap_levels:
+   case nir_intrinsic_image_heap_samples:
+   case nir_intrinsic_image_heap_texel_address:
+   case nir_intrinsic_image_heap_samples_identical:
+   case nir_intrinsic_image_heap_format:
+   case nir_intrinsic_image_heap_order:
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+struct div_src_check {
+   struct set *div_defs;
+   bool found;
+};
+
+static bool
+check_src_in_div_set_cb(nir_src *src, void *state)
+{
+   struct div_src_check *c = state;
+   if (_mesa_set_search(c->div_defs, src->ssa)) {
+      c->found = true;
+      return false;
+   }
+   return true;
+}
+
+static bool
+mark_block_phis_div(nir_block *block, struct set *div_defs)
+{
+   bool changed = false;
+   nir_foreach_phi(phi, block) {
+      if (!_mesa_set_search(div_defs, &phi->def)) {
+         _mesa_set_add(div_defs, &phi->def);
+         changed = true;
+      }
+   }
+   return changed;
+}
+
+static bool
+cf_list_has_jump(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
+            return true;
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_jump(&nif->then_list) ||
+             cf_list_has_jump(&nif->else_list))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop:
+         /* Jumps inside an inner loop target that inner loop. */
+         break;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+propagate_div_cf_list(struct exec_list *list, struct set *div_defs,
+                      bool *loop_div_jump_out)
+{
+   bool changed = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def || _mesa_set_search(div_defs, def))
+               continue;
+            struct div_src_check chk = { .div_defs = div_defs, .found = false };
+            nir_foreach_src(instr, check_src_in_div_set_cb, &chk);
+            if (chk.found) {
+               _mesa_set_add(div_defs, def);
+               changed = true;
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool cond_div = _mesa_set_search(div_defs, nif->condition.ssa) != NULL;
+         changed |= propagate_div_cf_list(&nif->then_list, div_defs,
+                                          loop_div_jump_out);
+         changed |= propagate_div_cf_list(&nif->else_list, div_defs,
+                                          loop_div_jump_out);
+         if (cond_div) {
+            nir_cf_node *next = nir_cf_node_next(node);
+            if (next && next->type == nir_cf_node_block)
+               changed |= mark_block_phis_div(nir_cf_node_as_block(next), div_defs);
+            if (loop_div_jump_out &&
+                (cf_list_has_jump(&nif->then_list) ||
+                 cf_list_has_jump(&nif->else_list)))
+               *loop_div_jump_out = true;
+         }
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         bool inner_div_jump = false;
+         changed |= propagate_div_cf_list(&loop->body, div_defs, &inner_div_jump);
+         if (nir_loop_has_continue_construct(loop))
+            changed |= propagate_div_cf_list(&loop->continue_list, div_defs,
+                                             &inner_div_jump);
+         if (inner_div_jump) {
+            changed |= mark_block_phis_div(nir_loop_first_block(loop), div_defs);
+            nir_cf_node *next = nir_cf_node_next(node);
+            if (next && next->type == nir_cf_node_block)
+               changed |= mark_block_phis_div(nir_cf_node_as_block(next), div_defs);
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return changed;
+}
+
+static void
+apply_non_uniform_flags_cf_list(struct exec_list *list, struct set *div_defs)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               for (unsigned i = 0; i < tex->num_srcs; i++) {
+                  if (!_mesa_set_search(div_defs, tex->src[i].src.ssa))
+                     continue;
+                  switch (tex->src[i].src_type) {
+                  case nir_tex_src_texture_deref:
+                  case nir_tex_src_texture_handle:
+                  case nir_tex_src_texture_offset:
+                  case nir_tex_src_texture_heap_offset:
+                  case nir_tex_src_texture_deref_intrinsic:
+                     tex->texture_non_uniform = true;
+                     break;
+                  case nir_tex_src_sampler_deref:
+                  case nir_tex_src_sampler_handle:
+                  case nir_tex_src_sampler_offset:
+                  case nir_tex_src_sampler_heap_offset:
+                  case nir_tex_src_sampler_deref_intrinsic:
+                     tex->sampler_non_uniform = true;
+                     break;
+                  case nir_tex_src_texture_2_deref:
+                  case nir_tex_src_texture_2_handle:
+                  case nir_tex_src_texture_2_heap_offset:
+                     tex->texture_2_non_uniform = true;
+                     break;
+                  case nir_tex_src_sampler_2_deref:
+                  case nir_tex_src_sampler_2_handle:
+                  case nir_tex_src_sampler_2_heap_offset:
+                     tex->sampler_2_non_uniform = true;
+                     break;
+                  default:
+                     break;
+                  }
+               }
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_copy_deref ||
+                   intr->intrinsic == nir_intrinsic_memcpy_deref) {
+                  if (_mesa_set_search(div_defs, intr->src[0].ssa)) {
+                     nir_intrinsic_set_dst_access(
+                        intr, nir_intrinsic_dst_access(intr) |
+                                 ACCESS_NON_UNIFORM);
+                  }
+                  if (_mesa_set_search(div_defs, intr->src[1].ssa)) {
+                     nir_intrinsic_set_src_access(
+                        intr, nir_intrinsic_src_access(intr) |
+                                 ACCESS_NON_UNIFORM);
+                  }
+               } else if (nir_intrinsic_has_access(intr)) {
+                  int res_src =
+                     intrinsic_non_uniform_resource_src(intr->intrinsic);
+                  if (res_src >= 0 &&
+                      _mesa_set_search(div_defs, intr->src[res_src].ssa)) {
+                     nir_intrinsic_set_access(
+                        intr, nir_intrinsic_access(intr) | ACCESS_NON_UNIFORM);
+                  }
+               }
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         apply_non_uniform_flags_cf_list(&nif->then_list, div_defs);
+         apply_non_uniform_flags_cf_list(&nif->else_list, div_defs);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         apply_non_uniform_flags_cf_list(&loop->body, div_defs);
+         if (nir_loop_has_continue_construct(loop))
+            apply_non_uniform_flags_cf_list(&loop->continue_list, div_defs);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+static void
+propagate_non_uniform_across_divergent_if(struct tail_match_ctx *ctx,
+                                          nir_cf_list *then_suffix)
+{
+   struct set *div_defs = _mesa_pointer_set_create(NULL);
+   struct boundary_pair *bp_arr = ctx->boundaries.data;
+
+   /* Every boundary phi across a divergent if is divergent. */
+   util_dynarray_foreach(&ctx->boundaries, struct boundary_pair, bp) {
+      if (bp->kind == BOUNDARY_PHI && bp->replacement)
+         _mesa_set_add(div_defs, bp->replacement);
+   }
+
+   /* Reconstructed bindless handles consuming a divergent boundary phi are
+    * also divergent. */
+   util_dynarray_foreach(&ctx->boundaries, struct boundary_pair, bp) {
+      if (bp->kind != BOUNDARY_BINDLESS_IMAGE &&
+          bp->kind != BOUNDARY_BINDLESS_SAMPLER)
+         continue;
+      unsigned num_payloads = bp->kind == BOUNDARY_BINDLESS_SAMPLER ? 2 : 1;
+      for (unsigned p = 0; p < num_payloads; p++) {
+         int pb = bp->payload_boundary[p];
+         if (pb >= 0 && bp_arr[pb].replacement &&
+             _mesa_set_search(div_defs, bp_arr[pb].replacement)) {
+            _mesa_set_add(div_defs, bp->replacement);
+            break;
+         }
+      }
+   }
+
+   if (div_defs->entries > 0) {
+      while (propagate_div_cf_list(&then_suffix->list, div_defs, NULL))
+         ;
+      apply_non_uniform_flags_cf_list(&then_suffix->list, div_defs);
+   }
+
+   _mesa_set_destroy(div_defs, NULL);
 }
 
 static bool
 try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
-                  nir_block **resume_block_out)
+                  bool *divergence_valid, nir_block **resume_block_out)
 {
    nir_block *then_last = nir_if_last_then_block(nif);
    nir_block *else_last = nir_if_last_else_block(nif);
@@ -1646,7 +2059,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    if (!block_has_exact_two_preds(after_if, then_last, else_last))
       return false;
 
-   ensure_divergence(impl);
+   ensure_divergence(impl, divergence_valid);
    const bool if_is_divergent = nif->condition.ssa->divergent;
 
    /* Phase 1: walk backwards from the ends of then_list and else_list to find
@@ -1707,6 +2120,10 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
           e_before->type != nir_cf_node_block)
          break;
 
+      if (nir_block_ends_in_jump(nir_cf_node_as_block(t_before)) ||
+          nir_block_ends_in_jump(nir_cf_node_as_block(e_before)))
+         break;
+
       split_t_block = nir_cf_node_as_block(t_before);
       split_t_instr = NULL;
       split_e_block = nir_cf_node_as_block(e_before);
@@ -1720,7 +2137,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    if (split_t_block == then_last && split_t_instr == NULL)
       return false;
 
-   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance);
 
    struct tail_match_ctx ctx = {
       .shader = shader,
@@ -1934,11 +2351,24 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
       nir_src_rewrite(rw->src, bp_arr[rw->boundary_idx].replacement);
    }
 
+   /* When sinking across a divergent if, any descriptor/resource handle that
+    * now varies between arms (via a boundary phi, reconstructed bindless
+    * handle, or derived suffix def) becomes non-uniform across the subgroup. */
+   if (if_is_divergent)
+      propagate_non_uniform_across_divergent_if(&ctx, &then_suffix);
+
    /* Step 5: reinsert then_suffix right after after_if's phis and any
     * reconstructed bindless handle tokens. */
    nir_cursor end_cursor = nir_cf_reinsert(&then_suffix, reinsert_cursor);
    if (resume_block_out)
       *resume_block_out = nir_cursor_current_block(end_cursor);
+
+   /* Invalidate block indices, dominance, and divergence immediately after
+    * every merge so any subsequent merge in the same function recomputes fresh
+    * dominance for split/moved blocks and fresh divergence for new boundary
+    * phis and collapsed after-if phis. */
+   nir_progress(true, impl, nir_metadata_none);
+   *divergence_valid = false;
 
    _mesa_hash_table_destroy(ctx.t_to_e, NULL);
    _mesa_hash_table_destroy(ctx.e_to_t, NULL);
@@ -1959,7 +2389,7 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
 
 static bool
 tail_merge_cf_list(nir_shader *shader, nir_function_impl *impl,
-                   struct exec_list *cf_list)
+                   struct exec_list *cf_list, bool *divergence_valid)
 {
    bool progress = false;
 
@@ -1972,9 +2402,11 @@ tail_merge_cf_list(nir_shader *shader, nir_function_impl *impl,
 
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= tail_merge_cf_list(shader, impl, &loop->body);
+         progress |=
+            tail_merge_cf_list(shader, impl, &loop->body, divergence_valid);
          if (nir_loop_has_continue_construct(loop))
-            progress |= tail_merge_cf_list(shader, impl, &loop->continue_list);
+            progress |= tail_merge_cf_list(shader, impl, &loop->continue_list,
+                                           divergence_valid);
          node = nir_cf_node_next(node);
          break;
       }
@@ -1982,11 +2414,14 @@ tail_merge_cf_list(nir_shader *shader, nir_function_impl *impl,
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
          /* Bottom-up: process children before the enclosing if. */
-         progress |= tail_merge_cf_list(shader, impl, &nif->then_list);
-         progress |= tail_merge_cf_list(shader, impl, &nif->else_list);
+         progress |= tail_merge_cf_list(shader, impl, &nif->then_list,
+                                        divergence_valid);
+         progress |= tail_merge_cf_list(shader, impl, &nif->else_list,
+                                        divergence_valid);
 
          nir_block *resume_block = NULL;
-         if (try_tail_merge_if(shader, impl, nif, &resume_block)) {
+         if (try_tail_merge_if(shader, impl, nif, divergence_valid,
+                               &resume_block)) {
             progress = true;
             /* Advance past the reinserted suffix (whose nested ifs were
              * already visited while inside then_list). */
@@ -2011,8 +2446,8 @@ agx_nir_opt_tail_merge_if(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      ensure_divergence(impl);
-      if (tail_merge_cf_list(shader, impl, &impl->body)) {
+      bool divergence_valid = false;
+      if (tail_merge_cf_list(shader, impl, &impl->body, &divergence_valid)) {
          nir_progress(true, impl, nir_metadata_none);
          progress = true;
       } else {

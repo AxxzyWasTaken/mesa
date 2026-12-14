@@ -1585,27 +1585,36 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
           I->nr_srcs != (fma ? 4 : 3))
          return false;
       uint16_t src[3] = {0};
-      bool live[3] = {0}, discard[3] = {0};
-      const bool uniform0 = I->src[1].type == AGX_INDEX_UNIFORM;
-      const bool imm0 = fma && enc == AGX_ISA_ENCODING_AGX3B &&
-                        I->src[1].type == AGX_INDEX_IMMEDIATE;
+      bool live[3] = {0}, discard[3] = {0}, neg[3] = {0};
+      const bool agx3b = enc == AGX_ISA_ENCODING_AGX3B;
+      const bool uniform0 = I->src[1].type == AGX_INDEX_UNIFORM &&
+                            (fma || agx3b);
+      const bool imm0 = agx3b && I->src[1].type == AGX_INDEX_IMMEDIATE;
+      const bool is_fadd = fma && imm0 &&
+                           I->src[1].value == agx_minifloat_encode(1.0f);
+      const bool fadd_imm1 = is_fadd && I->src[3].type == AGX_INDEX_IMMEDIATE;
       for (unsigned s = 1; s < I->nr_srcs; ++s) {
          agx_index x = I->src[s];
-         const bool is_imm0 = imm0 && s == 1;
-         if (x.size != (is_imm0 ? AGX_SIZE_16 : AGX_SIZE_32) ||
-             agx_channels(x) != 1 || x.abs || x.neg || x.memory ||
+         const bool is_imm = (imm0 && s == 1) || (fadd_imm1 && s == 3);
+         const bool allow_neg = is_fadd && (s == 2 || (s == 3 && !fadd_imm1));
+         if (x.size != (is_imm ? AGX_SIZE_16 : AGX_SIZE_32) ||
+             agx_channels(x) != 1 || x.abs || (x.neg && !allow_neg) ||
+             x.memory ||
              !(agx3_src_is_register(x) ||
-               (fma && s == 1 && (uniform0 || imm0))))
+               (s == 1 && (uniform0 || imm0)) ||
+               (s == 3 && fadd_imm1)))
             return false;
          src[s - 1] = x.value;
+         neg[s - 1] = x.neg;
          if (x.type != AGX_INDEX_UNIFORM && x.type != AGX_INDEX_IMMEDIATE) {
             discard[s - 1] = x.discard || x.kill;
             live[s - 1] = x.cache && !discard[s - 1];
          }
       }
       bool ok = false;
-      if (imm0 && src[0] == agx_minifloat_encode(1.0f)) {
+      if (is_fadd) {
          const uint16_t add_src[2] = {src[1], src[2]};
+         const bool add_neg[2] = {neg[1], neg[2]};
          const enum agx3_alu_hint add_hints[2] = {
             discard[1] ? AGX3_ALU_HINT_DISCARD
             : live[1]  ? AGX3_ALU_HINT_CACHE
@@ -1614,8 +1623,11 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
             : live[2]  ? AGX3_ALU_HINT_CACHE
                        : AGX3_ALU_HINT_NONE,
          };
-         ok = agx3_alu_fadd_stage(enc, staging_half, slot, add_src, add_hints,
-                                  wait_mask, bytes, &len);
+         ok = agx3_alu_fadd_stage_ex(enc, staging_half, slot, add_src, add_neg,
+                                     fadd_imm1, add_hints, wait_mask, bytes,
+                                     &len);
+         if (!ok && (add_neg[0] || add_neg[1] || fadd_imm1))
+            return false;
       }
       if (!ok) {
          const enum agx3_stage_fma_source source0 =
@@ -1624,9 +1636,8 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
                      : AGX3_STAGE_FMA_REGISTER;
          ok = fma ? agx3_stage_fma(enc, staging_half, slot, src, source0,
                                    live, discard, wait_mask, bytes, &len)
-                  : agx3_stage_vertex_alu(enc, false, staging_half, slot, src,
-                                          false, live, discard, wait_mask,
-                                          bytes, &len);
+                  : agx3_stage_mul(enc, staging_half, slot, src, source0,
+                                   live, discard, wait_mask, bytes, &len);
       }
       if (!ok)
          return false;
@@ -21303,7 +21314,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                (c0_uni != c1_uni && (c0_uni ? c1_imm : c0_imm) &&
                 (c0_uni ? c1 : c0).value == 0 &&
                 agx3_plain_immediate(c0_uni ? c1 : c0) &&
-                agx3_plain_uniform(c0_uni ? c0 : c1)) ||
+                agx3_plain_uniform_wide(c0_uni ? c0 : c1)) ||
                (c1_uni && !c0_uni && !c0_imm && agx3_plain_uniform_wide(c1) &&
                 agx3_src_is_register(c0) && !c0.neg);
             if (!(c0_imm && c1_imm) && uniform_ok &&
@@ -21387,9 +21398,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   !tv.kill && !fv.kill && !tv.memory && !fv.memory &&
                   (!tv_imm || agx3_plain_immediate(tv)) &&
                   (!fv_imm || agx3_plain_immediate(fv)) &&
-                  (!tv_uni || (agx3_plain_uniform(tv) &&
+                  (!tv_uni || (agx3_plain_uniform_wide(tv) &&
                                tv.size == I->dest[0].size)) &&
-                  (!fv_uni || (agx3_plain_uniform(fv) &&
+                  (!fv_uni || (agx3_plain_uniform_wide(fv) &&
                                fv.size == I->dest[0].size)) &&
                   !(cmp0.cache && cmp0.discard) &&
                   !(cmp1.cache && cmp1.discard) &&

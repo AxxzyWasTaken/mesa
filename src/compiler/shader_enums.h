@@ -1320,6 +1320,15 @@ enum gl_access_qualifier
     * when an access through it executes (never that speculation is safe).
     */
    ACCESS_BUFFER_BINDING_AGX = (1 << 26),
+
+   /**
+    * On Asahi, this load originates from a regular uniform buffer binding
+    * (not an inline uniform block or storage buffer) whose robustness window
+    * is rounded up to HK_MIN_UBO_ALIGNMENT (64 bytes). Constant-offset reads
+    * wholly inside a single 64-byte granule [G, G + 64) below
+    * AGX_ZERO_PAGE_SIZE may share the single granule predicate (G < bound).
+    */
+   ACCESS_UBO_GRANULE_64_AGX = (1 << 27),
 };
 
 enum gl_tess_spacing

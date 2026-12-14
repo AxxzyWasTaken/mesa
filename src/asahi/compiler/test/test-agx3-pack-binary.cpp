@@ -19449,6 +19449,156 @@ TEST(AGX3VertexExportAlu, RejectsUnqualifiedOperands)
    }
 }
 
+TEST(AGX3VertexExportAlu, StageMulImmediateAndUniformRoundTrip)
+{
+   uint8_t out[16], len;
+   uint64_t fields[AGX3_MAX_FIELDS];
+
+   for (uint16_t wait_mask : {uint16_t(0), uint16_t(0x15), uint16_t(0x3f)}) {
+      const uint16_t imm_src[2] = {agx_minifloat_encode(8.0f), 12};
+      const bool live[2] = {false, false}, discard[2] = {false, true};
+      ASSERT_TRUE(agx3_stage_mul(AGX_ISA_ENCODING_AGX3B, 4, 2, imm_src,
+                                 AGX3_STAGE_FMA_IMMEDIATE, live, discard,
+                                 wait_mask, out, &len))
+         << "wait_mask=" << wait_mask;
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_f32mul, fields), 0);
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[5], 4u);
+      EXPECT_EQ(fields[12], 2u);
+      EXPECT_EQ(fields[25], 1u);
+      EXPECT_EQ(fields[17], agx_minifloat_encode(8.0f));
+      EXPECT_EQ(fields[42], 2u);
+      EXPECT_EQ(fields[35], 12u);
+      EXPECT_EQ(fields[46], 1u);
+      for (unsigned s = 0; s < 6; ++s) {
+         const uint64_t got = fields[80 + s] == UINT64_MAX ? 0u : fields[80 + s];
+         EXPECT_EQ(got, (uint64_t)((wait_mask >> s) & 1u));
+      }
+
+      const uint16_t uni_src[2] = {22, 14};
+      ASSERT_TRUE(agx3_stage_mul(AGX_ISA_ENCODING_AGX3B, 6, 3, uni_src,
+                                 AGX3_STAGE_FMA_UNIFORM, live, discard,
+                                 wait_mask, out, &len))
+         << "wait_mask=" << wait_mask;
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_f32mul, fields), 0);
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[5], 6u);
+      EXPECT_EQ(fields[12], 3u);
+      EXPECT_EQ(fields[42], 3u);
+      EXPECT_EQ(fields[36], 22u);
+      EXPECT_EQ(fields[25], 2u);
+      EXPECT_EQ(fields[18], 14u);
+      EXPECT_EQ(fields[29], 1u);
+      for (unsigned s = 0; s < 6; ++s) {
+         const uint64_t got = fields[80 + s] == UINT64_MAX ? 0u : fields[80 + s];
+         EXPECT_EQ(got, (uint64_t)((wait_mask >> s) & 1u));
+      }
+   }
+
+   /* Reject AGX3C and out-of-range operands for immediate/uniform staged MUL. */
+   const uint16_t ok_imm[2] = {agx_minifloat_encode(2.0f), 8};
+   const uint16_t bad_imm[2] = {256, 8};
+   const uint16_t bad_uni[2] = {256, 8};
+   const uint16_t odd_uni[2] = {3, 8};
+   const bool none[2] = {false, false};
+   EXPECT_FALSE(agx3_stage_mul(AGX_ISA_ENCODING_AGX3C, 0, 1, ok_imm,
+                               AGX3_STAGE_FMA_IMMEDIATE, none, none, 0, out, &len));
+   EXPECT_FALSE(agx3_stage_mul(AGX_ISA_ENCODING_AGX3C, 0, 1, ok_imm,
+                               AGX3_STAGE_FMA_UNIFORM, none, none, 0, out, &len));
+   EXPECT_FALSE(agx3_stage_mul(AGX_ISA_ENCODING_AGX3B, 0, 1, bad_imm,
+                               AGX3_STAGE_FMA_IMMEDIATE, none, none, 0, out, &len));
+   EXPECT_FALSE(agx3_stage_mul(AGX_ISA_ENCODING_AGX3B, 0, 1, bad_uni,
+                               AGX3_STAGE_FMA_UNIFORM, none, none, 0, out, &len));
+   EXPECT_FALSE(agx3_stage_mul(AGX_ISA_ENCODING_AGX3B, 0, 1, odd_uni,
+                               AGX3_STAGE_FMA_UNIFORM, none, none, 0, out, &len));
+}
+
+TEST(AGX3VertexExportAlu, StageFaddNegAndImmediateRoundTrip)
+{
+   uint8_t out[AGX3_ALU_MAX_LENGTH], len;
+   uint64_t fields[AGX3_MAX_FIELDS];
+   const enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_NONE};
+
+   for (uint16_t wait_mask : {uint16_t(0), uint16_t(0x2a), uint16_t(0x3f)}) {
+      const uint16_t imm_src[2] = {10, agx_minifloat_encode(-0.0f)};
+      const bool neg_src0[2] = {true, false};
+      ASSERT_TRUE(agx3_alu_fadd_stage_ex(AGX_ISA_ENCODING_AGX3B, 4, 2, imm_src,
+                                         neg_src0, true, hints, wait_mask, out,
+                                         &len))
+         << "wait_mask=" << wait_mask;
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_f32add, fields), 0);
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[5], 4u);
+      EXPECT_EQ(fields[12], 2u);
+      EXPECT_EQ(fields[25], 1u);
+      EXPECT_EQ(fields[17], agx_minifloat_encode(-0.0f));
+      EXPECT_EQ(fields[42], 2u);
+      EXPECT_EQ(fields[35], 10u);
+      EXPECT_EQ(fields[48], 1u);
+      for (unsigned s = 0; s < 6; ++s) {
+         const uint64_t got = fields[52 + s] == UINT64_MAX ? 0u : fields[52 + s];
+         EXPECT_EQ(got, (uint64_t)((wait_mask >> s) & 1u));
+      }
+
+      const uint16_t reg_src[2] = {10, 12};
+      const bool neg_both[2] = {true, true};
+      ASSERT_TRUE(agx3_alu_fadd_stage_ex(AGX_ISA_ENCODING_AGX3B, 6, 3, reg_src,
+                                         neg_both, false, hints, wait_mask, out,
+                                         &len))
+         << "wait_mask=" << wait_mask;
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_f32add, fields), 0);
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[5], 6u);
+      EXPECT_EQ(fields[12], 3u);
+      EXPECT_EQ(fields[25], 2u);
+      EXPECT_EQ(fields[18], 12u);
+      EXPECT_EQ(fields[42], 2u);
+      EXPECT_EQ(fields[35], 10u);
+      EXPECT_EQ(fields[48], 1u);
+      EXPECT_EQ(fields[31], 1u);
+      for (unsigned s = 0; s < 6; ++s) {
+         const uint64_t got = fields[52 + s] == UINT64_MAX ? 0u : fields[52 + s];
+         EXPECT_EQ(got, (uint64_t)((wait_mask >> s) & 1u));
+      }
+   }
+
+   const uint16_t imm_src[2] = {10, agx_minifloat_encode(-0.0f)};
+   const bool neg_imm[2] = {false, true};
+   EXPECT_FALSE(agx3_alu_fadd_stage_ex(AGX_ISA_ENCODING_AGX3B, 0, 1, imm_src,
+                                       neg_imm, true, hints, 0, out, &len));
+   EXPECT_FALSE(agx3_alu_fadd_stage_ex(AGX_ISA_ENCODING_AGX3C, 0, 1, imm_src,
+                                       NULL, true, hints, 0, out, &len));
+}
+
+TEST_F(AGX3PackBinary, FusedVertexExportsAcceptImmUniformMulAndNegFaddOnAGX3B)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_st_vary_mul_agx3(b, agx_immediate(0), agx_immediate_f(8.0f),
+                        agx_register(4, AGX_SIZE_32));
+   agx_st_vary_mul_agx3(b, agx_immediate(1), agx_uniform(20, AGX_SIZE_32),
+                        agx_register(6, AGX_SIZE_32));
+   agx_st_vary_fma_agx3(b, agx_immediate(2), agx_immediate_f(1.0f),
+                        agx_neg(agx_register(8, AGX_SIZE_32)),
+                        agx_immediate_f(-0.0f));
+   agx_st_vary_fma_agx3(b, agx_immediate(3), agx_immediate_f(1.0f),
+                        agx_register(10, AGX_SIZE_32),
+                        agx_neg(agx_register(12, AGX_SIZE_32)));
+   agx_stop(b);
+
+   agx3_native_stats = (struct agx3_native_stats){0};
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin));
+   EXPECT_EQ(agx3_native_stats.staging_copies, 0u);
+   EXPECT_GT(bin.size, 0u);
+}
+
 TEST_F(AGX3PackBinary, FusedVertexExportsRetireEachSixSlotBatch)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3B;
