@@ -647,6 +647,13 @@ void hk_device_wait_submitted(struct hk_device *dev, uint64_t timeout_ns);
 struct vk_command_buffer *
 hk_submit_first_errored_cmd_buffer(const struct vk_queue_submit *submit);
 
+uint32_t hk_submit_aggregate_flags(const struct vk_queue_submit *submit,
+                                   struct vk_command_buffer **errored_out);
+
+void hk_submit_mark_skipped_timeline_waits(const struct vk_sync_wait *waits,
+                                           uint32_t wait_count,
+                                           bool *skip_out);
+
 VkResult hk_queue_submit_bind_sparse_memory(struct hk_device *device,
                                             struct vk_queue_submit *submission);
 
