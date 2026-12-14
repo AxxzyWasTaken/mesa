@@ -208,6 +208,42 @@ intrinsic_disallowed(const nir_intrinsic_instr *intr, bool if_is_divergent)
       case nir_intrinsic_store_scs_base_agx:
       case nir_intrinsic_load_scs_register_agx:
       case nir_intrinsic_shader_clock:
+      case nir_intrinsic_as_uniform:
+      case nir_intrinsic_terminate_ray:
+      case nir_intrinsic_ignore_ray_intersection:
+      case nir_intrinsic_accept_ray_intersection:
+      case nir_intrinsic_report_ray_intersection:
+      case nir_intrinsic_trace_ray:
+      case nir_intrinsic_rt_trace_ray:
+      case nir_intrinsic_execute_callable:
+      case nir_intrinsic_rt_execute_callable:
+      case nir_intrinsic_rt_resume:
+      case nir_intrinsic_hit_object_trace_ray:
+      case nir_intrinsic_hit_object_record_miss:
+      case nir_intrinsic_hit_object_record_empty:
+      case nir_intrinsic_hit_object_record_from_query:
+      case nir_intrinsic_hit_object_execute_shader:
+      case nir_intrinsic_hit_object_load:
+      case nir_intrinsic_hit_object_load_attributes:
+      case nir_intrinsic_hit_object_set_sbt_record_index:
+      case nir_intrinsic_select_vertex_poly:
+      case nir_intrinsic_debug_break:
+      case nir_intrinsic_cmat_construct:
+      case nir_intrinsic_cmat_load:
+      case nir_intrinsic_cmat_store:
+      case nir_intrinsic_cmat_length:
+      case nir_intrinsic_cmat_muladd:
+      case nir_intrinsic_cmat_convert:
+      case nir_intrinsic_cmat_unary_op:
+      case nir_intrinsic_cmat_binary_op:
+      case nir_intrinsic_cmat_scalar_op:
+      case nir_intrinsic_cmat_bitcast:
+      case nir_intrinsic_cmat_extract:
+      case nir_intrinsic_cmat_insert:
+      case nir_intrinsic_cmat_copy:
+      case nir_intrinsic_cmat_transpose:
+      case nir_intrinsic_cmat_get_coordinate:
+      case nir_intrinsic_cmat_muladd_agx:
          return true;
       default:
          break;
@@ -1686,6 +1722,328 @@ ensure_divergence(nir_function_impl *impl, bool *divergence_valid)
    *divergence_valid = true;
 }
 
+static int
+intrinsic_non_uniform_resource_src(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_store_ssbo:
+      return 1;
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_ssbo_address:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_deref_buffer_array_length:
+   case nir_intrinsic_deref_buffer_address:
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_load_heap_descriptor_deref:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_image_levels:
+   case nir_intrinsic_image_samples:
+   case nir_intrinsic_image_texel_address:
+   case nir_intrinsic_image_samples_identical:
+   case nir_intrinsic_image_format:
+   case nir_intrinsic_image_order:
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_input_attachment_load:
+   case nir_intrinsic_image_deref_depth_input_attachment_load:
+   case nir_intrinsic_image_deref_stencil_input_attachment_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_deref_texel_address:
+   case nir_intrinsic_image_deref_samples_identical:
+   case nir_intrinsic_image_deref_format:
+   case nir_intrinsic_image_deref_order:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_bindless_image_levels:
+   case nir_intrinsic_bindless_image_samples:
+   case nir_intrinsic_bindless_image_texel_address:
+   case nir_intrinsic_bindless_image_samples_identical:
+   case nir_intrinsic_bindless_image_format:
+   case nir_intrinsic_bindless_image_order:
+   case nir_intrinsic_bindless_image_store_block_agx:
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_sparse_load:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+   case nir_intrinsic_image_heap_size:
+   case nir_intrinsic_image_heap_levels:
+   case nir_intrinsic_image_heap_samples:
+   case nir_intrinsic_image_heap_texel_address:
+   case nir_intrinsic_image_heap_samples_identical:
+   case nir_intrinsic_image_heap_format:
+   case nir_intrinsic_image_heap_order:
+      return 0;
+   default:
+      return -1;
+   }
+}
+
+struct div_src_check {
+   struct set *div_defs;
+   bool found;
+};
+
+static bool
+check_src_in_div_set_cb(nir_src *src, void *state)
+{
+   struct div_src_check *c = state;
+   if (_mesa_set_search(c->div_defs, src->ssa)) {
+      c->found = true;
+      return false;
+   }
+   return true;
+}
+
+static bool
+mark_block_phis_div(nir_block *block, struct set *div_defs)
+{
+   bool changed = false;
+   nir_foreach_phi(phi, block) {
+      if (!_mesa_set_search(div_defs, &phi->def)) {
+         _mesa_set_add(div_defs, &phi->def);
+         changed = true;
+      }
+   }
+   return changed;
+}
+
+static bool
+cf_list_has_jump(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
+            return true;
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_jump(&nif->then_list) ||
+             cf_list_has_jump(&nif->else_list))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop:
+         /* Jumps inside an inner loop target that inner loop. */
+         break;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+propagate_div_cf_list(struct exec_list *list, struct set *div_defs,
+                      bool *loop_div_jump_out)
+{
+   bool changed = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def || _mesa_set_search(div_defs, def))
+               continue;
+            struct div_src_check chk = { .div_defs = div_defs, .found = false };
+            nir_foreach_src(instr, check_src_in_div_set_cb, &chk);
+            if (chk.found) {
+               _mesa_set_add(div_defs, def);
+               changed = true;
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool cond_div = _mesa_set_search(div_defs, nif->condition.ssa) != NULL;
+         changed |= propagate_div_cf_list(&nif->then_list, div_defs,
+                                          loop_div_jump_out);
+         changed |= propagate_div_cf_list(&nif->else_list, div_defs,
+                                          loop_div_jump_out);
+         if (cond_div) {
+            nir_cf_node *next = nir_cf_node_next(node);
+            if (next && next->type == nir_cf_node_block)
+               changed |= mark_block_phis_div(nir_cf_node_as_block(next), div_defs);
+            if (loop_div_jump_out &&
+                (cf_list_has_jump(&nif->then_list) ||
+                 cf_list_has_jump(&nif->else_list)))
+               *loop_div_jump_out = true;
+         }
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         bool inner_div_jump = false;
+         changed |= propagate_div_cf_list(&loop->body, div_defs, &inner_div_jump);
+         if (nir_loop_has_continue_construct(loop))
+            changed |= propagate_div_cf_list(&loop->continue_list, div_defs,
+                                             &inner_div_jump);
+         if (inner_div_jump) {
+            changed |= mark_block_phis_div(nir_loop_first_block(loop), div_defs);
+            nir_cf_node *next = nir_cf_node_next(node);
+            if (next && next->type == nir_cf_node_block)
+               changed |= mark_block_phis_div(nir_cf_node_as_block(next), div_defs);
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return changed;
+}
+
+static void
+apply_non_uniform_flags_cf_list(struct exec_list *list, struct set *div_defs)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               for (unsigned i = 0; i < tex->num_srcs; i++) {
+                  if (!_mesa_set_search(div_defs, tex->src[i].src.ssa))
+                     continue;
+                  switch (tex->src[i].src_type) {
+                  case nir_tex_src_texture_deref:
+                  case nir_tex_src_texture_handle:
+                  case nir_tex_src_texture_offset:
+                  case nir_tex_src_texture_heap_offset:
+                  case nir_tex_src_texture_deref_intrinsic:
+                     tex->texture_non_uniform = true;
+                     break;
+                  case nir_tex_src_sampler_deref:
+                  case nir_tex_src_sampler_handle:
+                  case nir_tex_src_sampler_offset:
+                  case nir_tex_src_sampler_heap_offset:
+                  case nir_tex_src_sampler_deref_intrinsic:
+                     tex->sampler_non_uniform = true;
+                     break;
+                  case nir_tex_src_texture_2_deref:
+                  case nir_tex_src_texture_2_handle:
+                  case nir_tex_src_texture_2_heap_offset:
+                     tex->texture_2_non_uniform = true;
+                     break;
+                  case nir_tex_src_sampler_2_deref:
+                  case nir_tex_src_sampler_2_handle:
+                  case nir_tex_src_sampler_2_heap_offset:
+                     tex->sampler_2_non_uniform = true;
+                     break;
+                  default:
+                     break;
+                  }
+               }
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_copy_deref ||
+                   intr->intrinsic == nir_intrinsic_memcpy_deref) {
+                  if (_mesa_set_search(div_defs, intr->src[0].ssa)) {
+                     nir_intrinsic_set_dst_access(
+                        intr, nir_intrinsic_dst_access(intr) |
+                                 ACCESS_NON_UNIFORM);
+                  }
+                  if (_mesa_set_search(div_defs, intr->src[1].ssa)) {
+                     nir_intrinsic_set_src_access(
+                        intr, nir_intrinsic_src_access(intr) |
+                                 ACCESS_NON_UNIFORM);
+                  }
+               } else if (nir_intrinsic_has_access(intr)) {
+                  int res_src =
+                     intrinsic_non_uniform_resource_src(intr->intrinsic);
+                  if (res_src >= 0 &&
+                      _mesa_set_search(div_defs, intr->src[res_src].ssa)) {
+                     nir_intrinsic_set_access(
+                        intr, nir_intrinsic_access(intr) | ACCESS_NON_UNIFORM);
+                  }
+               }
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         apply_non_uniform_flags_cf_list(&nif->then_list, div_defs);
+         apply_non_uniform_flags_cf_list(&nif->else_list, div_defs);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         apply_non_uniform_flags_cf_list(&loop->body, div_defs);
+         if (nir_loop_has_continue_construct(loop))
+            apply_non_uniform_flags_cf_list(&loop->continue_list, div_defs);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+static void
+propagate_non_uniform_across_divergent_if(struct tail_match_ctx *ctx,
+                                          nir_cf_list *then_suffix)
+{
+   struct set *div_defs = _mesa_pointer_set_create(NULL);
+   struct boundary_pair *bp_arr = ctx->boundaries.data;
+
+   /* Every boundary phi across a divergent if is divergent. */
+   util_dynarray_foreach(&ctx->boundaries, struct boundary_pair, bp) {
+      if (bp->kind == BOUNDARY_PHI && bp->replacement)
+         _mesa_set_add(div_defs, bp->replacement);
+   }
+
+   /* Reconstructed bindless handles consuming a divergent boundary phi are
+    * also divergent. */
+   util_dynarray_foreach(&ctx->boundaries, struct boundary_pair, bp) {
+      if (bp->kind != BOUNDARY_BINDLESS_IMAGE &&
+          bp->kind != BOUNDARY_BINDLESS_SAMPLER)
+         continue;
+      unsigned num_payloads = bp->kind == BOUNDARY_BINDLESS_SAMPLER ? 2 : 1;
+      for (unsigned p = 0; p < num_payloads; p++) {
+         int pb = bp->payload_boundary[p];
+         if (pb >= 0 && bp_arr[pb].replacement &&
+             _mesa_set_search(div_defs, bp_arr[pb].replacement)) {
+            _mesa_set_add(div_defs, bp->replacement);
+            break;
+         }
+      }
+   }
+
+   if (div_defs->entries > 0) {
+      while (propagate_div_cf_list(&then_suffix->list, div_defs, NULL))
+         ;
+      apply_non_uniform_flags_cf_list(&then_suffix->list, div_defs);
+   }
+
+   _mesa_set_destroy(div_defs, NULL);
+}
+
 static bool
 try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
                   bool *divergence_valid, nir_block **resume_block_out)
@@ -1992,6 +2350,12 @@ try_tail_merge_if(nir_shader *shader, nir_function_impl *impl, nir_if *nif,
    util_dynarray_foreach(&ctx.src_rewrites, struct src_rewrite, rw) {
       nir_src_rewrite(rw->src, bp_arr[rw->boundary_idx].replacement);
    }
+
+   /* When sinking across a divergent if, any descriptor/resource handle that
+    * now varies between arms (via a boundary phi, reconstructed bindless
+    * handle, or derived suffix def) becomes non-uniform across the subgroup. */
+   if (if_is_divergent)
+      propagate_non_uniform_across_divergent_if(&ctx, &then_suffix);
 
    /* Step 5: reinsert then_suffix right after after_if's phis and any
     * reconstructed bindless handle tokens. */

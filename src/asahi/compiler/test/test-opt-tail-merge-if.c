@@ -1399,6 +1399,268 @@ test_reject_demote_samples_and_rt_scs_barrier_agx(void)
    }
 }
 
+/* Sinking across a divergent if must propagate *_non_uniform on nir_tex_instr
+ * and ACCESS_NON_UNIFORM on resource intrinsics whenever a descriptor/handle
+ * source becomes divergent across the arms, so nir_divergence_analysis sees
+ * the merged load/sample result as divergent even with uniform coordinates. */
+static void
+test_divergent_if_propagates_non_uniform_flags(void)
+{
+   /* Subtest 1: tex with uniform coord & per-arm different texture handle. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "tail_merge_div_tex_non_unif");
+      b.shader->info.num_textures = 2;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *div_cond = nir_ine_imm(&b, lid, 0);
+      nir_def *ucoord = nir_vec2(&b, nir_load_preamble(&b, 1, 32, .base = 4),
+                                 nir_imm_int(&b, 0));
+
+      nir_def *t_out = NULL, *e_out = NULL;
+      nir_push_if(&b, div_cond);
+      {
+         nir_def *h = nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+         emit_tex_alu_tail(&b, h, NULL, ucoord, &t_out);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *h = nir_bindless_image_agx(&b, nir_imm_int(&b, 1), .desc_set = 0);
+         emit_tex_alu_tail(&b, h, NULL, ucoord, &e_out);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *res = nir_if_phi(&b, t_out, e_out);
+      nir_store_global(&b, res, base, .align_mul = 4, .write_mask = 1);
+      nir_validate_shader(b.shader, "before div tex non_uniform");
+
+      CHECK(agx_nir_opt_tail_merge_if(b.shader));
+      nir_validate_shader(b.shader, "after div tex non_uniform");
+      CHECK(count_tex_instrs(b.shader) == 1);
+
+      nir_divergence_analysis(b.shader);
+      unsigned found_tex = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            CHECK(tex->texture_non_uniform);
+            CHECK(!tex->sampler_non_uniform);
+            CHECK(tex->def.divergent);
+            found_tex++;
+         }
+      }
+      CHECK(found_tex == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Subtest 2: tex with uniform coord & shared texture, per-arm different sampler handle. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "tail_merge_div_smp_non_unif");
+      b.shader->info.num_textures = 2;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *div_cond = nir_ine_imm(&b, lid, 0);
+      nir_def *ucoord = nir_vec2(
+         &b, nir_u2f32(&b, nir_load_preamble(&b, 1, 32, .base = 4)),
+         nir_imm_float(&b, 0.5f));
+      nir_def *shared_img =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+
+      nir_def *t_out = NULL, *e_out = NULL;
+      nir_push_if(&b, div_cond);
+      {
+         nir_def *s = nir_bindless_sampler_agx(
+            &b, nir_imm_int(&b, 0), nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+         emit_tex_alu_tail(&b, shared_img, s, ucoord, &t_out);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *s = nir_bindless_sampler_agx(
+            &b, nir_imm_int(&b, 32), nir_imm_intN_t(&b, 2, 16), .desc_set = 0);
+         emit_tex_alu_tail(&b, shared_img, s, ucoord, &e_out);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *res = nir_if_phi(&b, t_out, e_out);
+      nir_store_global(&b, res, base, .align_mul = 4, .write_mask = 1);
+      nir_validate_shader(b.shader, "before div sampler non_uniform");
+
+      CHECK(agx_nir_opt_tail_merge_if(b.shader));
+      nir_validate_shader(b.shader, "after div sampler non_uniform");
+      CHECK(count_tex_instrs(b.shader) == 1);
+
+      nir_divergence_analysis(b.shader);
+      unsigned found_tex = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            CHECK(!tex->texture_non_uniform);
+            CHECK(tex->sampler_non_uniform);
+            CHECK(tex->def.divergent);
+            found_tex++;
+         }
+      }
+      CHECK(found_tex == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Subtest 3: load_ubo with uniform offset & per-arm different buffer index. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "tail_merge_div_ubo_non_unif");
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *uoff = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *div_cond = nir_ine_imm(&b, lid, 0);
+
+      nir_def *t_out = NULL, *e_out = NULL;
+      nir_push_if(&b, div_cond);
+      {
+         nir_def *v = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), uoff,
+                                   .align_mul = 4, .range_base = 0, .range = 64);
+         t_out = emit_alu_chain(&b, v, 26, nir_fp_fast_math);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *v = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 1), uoff,
+                                   .align_mul = 4, .range_base = 0, .range = 64);
+         e_out = emit_alu_chain(&b, v, 26, nir_fp_fast_math);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *res = nir_if_phi(&b, t_out, e_out);
+      nir_store_global(&b, res, base, .align_mul = 4, .write_mask = 1);
+      nir_validate_shader(b.shader, "before div ubo non_uniform");
+
+      CHECK(agx_nir_opt_tail_merge_if(b.shader));
+      nir_validate_shader(b.shader, "after div ubo non_uniform");
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_load_ubo) == 1);
+
+      nir_divergence_analysis(b.shader);
+      unsigned found_ubo = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo)
+               continue;
+            CHECK(nir_intrinsic_access(intr) & ACCESS_NON_UNIFORM);
+            CHECK(intr->def.divergent);
+            found_ubo++;
+         }
+      }
+      CHECK(found_ubo == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Subtest 4: bindless_image_load with uniform coord & per-arm different
+    * reconstructed bindless_image_agx handle. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "tail_merge_div_img_non_unif");
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *ucoord = nir_vec4(&b, nir_load_preamble(&b, 1, 32, .base = 4),
+                                 nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                 nir_imm_int(&b, 0));
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *div_cond = nir_ine_imm(&b, lid, 0);
+
+      nir_def *t_out = NULL, *e_out = NULL;
+      nir_push_if(&b, div_cond);
+      {
+         nir_def *h = nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+         nir_def *v = nir_bindless_image_load(
+            &b, 4, 32, h, ucoord, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+            .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+         t_out = emit_alu_chain(&b, nir_channel(&b, v, 0), 26, nir_fp_fast_math);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *h = nir_bindless_image_agx(&b, nir_imm_int(&b, 1), .desc_set = 0);
+         nir_def *v = nir_bindless_image_load(
+            &b, 4, 32, h, ucoord, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+            .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+         e_out = emit_alu_chain(&b, nir_channel(&b, v, 0), 26, nir_fp_fast_math);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *res = nir_if_phi(&b, t_out, e_out);
+      nir_store_global(&b, res, base, .align_mul = 4, .write_mask = 1);
+      nir_validate_shader(b.shader, "before div bindless_image_load non_uniform");
+
+      CHECK(agx_nir_opt_tail_merge_if(b.shader));
+      nir_validate_shader(b.shader, "after div bindless_image_load non_uniform");
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_bindless_image_load) == 1);
+
+      nir_divergence_analysis(b.shader);
+      unsigned found_img = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_bindless_image_load)
+               continue;
+            CHECK(nir_intrinsic_access(intr) & ACCESS_NON_UNIFORM);
+            CHECK(intr->def.divergent);
+            found_img++;
+         }
+      }
+      CHECK(found_img == 1);
+      ralloc_free(b.shader);
+   }
+}
+
+/* as_uniform asserts uniformity of its source inside the active arm; sinking
+ * it across a divergent if can feed it a divergent boundary phi, so it must be
+ * disallowed under a divergent if. */
+static void
+test_reject_as_uniform_divergent_if(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "tail_merge_reject_as_uniform");
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *u_a = nir_u2f32(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+   nir_def *u_b = nir_u2f32(&b, nir_load_preamble(&b, 1, 32, .base = 6));
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *div_cond = nir_ine_imm(&b, lid, 0);
+
+   nir_def *t_out = NULL, *e_out = NULL;
+   nir_push_if(&b, div_cond);
+   {
+      nir_def *v = emit_alu_chain(&b, u_a, 28, nir_fp_fast_math);
+      t_out = nir_as_uniform(&b, v);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *v = emit_alu_chain(&b, u_b, 28, nir_fp_fast_math);
+      e_out = nir_as_uniform(&b, v);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *res = nir_if_phi(&b, t_out, e_out);
+   nir_store_global(&b, res, base, .align_mul = 4, .write_mask = 1);
+
+   nir_validate_shader(b.shader, "before as_uniform test");
+   CHECK(!agx_nir_opt_tail_merge_if(b.shader));
+   nir_validate_shader(b.shader, "after as_uniform test");
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_as_uniform) == 2);
+   CHECK(count_alu_op(b.shader, nir_op_ffma) == 56);
+
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1427,6 +1689,8 @@ main(int argc, char **argv)
    test_multi_merge_dominance_and_divergence_refresh();
    test_reject_quad_ballot_agx_divergent_if();
    test_reject_demote_samples_and_rt_scs_barrier_agx();
+   test_divergent_if_propagates_non_uniform_flags();
+   test_reject_as_uniform_divergent_if();
 
    glsl_type_singleton_decref();
 

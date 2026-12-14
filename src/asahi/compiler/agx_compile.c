@@ -15554,11 +15554,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                nir_metadata_control_flow, NULL);
    }
 
-   /* Sink large structurally isomorphic if/else suffixes on AGX3 after
-    * set_speculate (so soft-fault loads carry ACCESS_CAN_SPECULATE for
-    * hoisting tiny unmatched nested-block load prefixes) and before
-    * vectorization, address lowering, and preamble formation. */
-   if ((agx3b || m5) && !single_block && !nir->info.internal) {
+   /* Sink large structurally isomorphic if/else suffixes on AGX3B/M5 (excluding
+    * AGX3D/G18G) after set_speculate (so soft-fault loads carry
+    * ACCESS_CAN_SPECULATE for hoisting tiny unmatched nested-block load
+    * prefixes) and before vectorization, address lowering, and preamble
+    * formation. */
+   if ((agx3b || m5) && !g18_scans && !single_block && !nir->info.internal) {
       bool tail_merged = false;
       NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
       if (tail_merged) {
