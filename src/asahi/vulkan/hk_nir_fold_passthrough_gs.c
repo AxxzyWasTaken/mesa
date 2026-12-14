@@ -388,7 +388,8 @@ hk_fold_vs_scalar_is_instance_uniform(struct hk_vs_unif_ctx *ctx, nir_scalar s,
  * when evaluated per vertex in VS. */
 static bool
 hk_fold_gs_match_expr_dag(const nir_scalar exprs[HK_FOLD_GS_MAX_VERTS],
-                          unsigned verts_in, bool static_first_provoking,
+                          unsigned verts_in,
+                          bool static_first_provoking_tri_list,
                           const struct hk_vs_comp_out vs_out[VARYING_SLOT_MAX][4],
                           struct hk_vs_unif_ctx *unif_ctx, unsigned depth,
                           unsigned *node_budget)
@@ -464,10 +465,15 @@ hk_fold_gs_match_expr_dag(const nir_scalar exprs[HK_FOLD_GS_MAX_VERTS],
          return true;
 
       /* Mode B2: non-uniform in[0] matches hardware VS evaluation at the
-       * provoking vertex iff provoking vertex mode is statically FIRST_VERTEX
-       * (for points/lines/triangles/strips/fans, in[0] is the provoking vertex
-       * under VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT). */
-      return vtx[0] == 0 && static_first_provoking;
+       * provoking vertex only when provoking-vertex mode is statically
+       * VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT and input-assembly topology
+       * is statically VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST. For TRIANGLE_FAN
+       * (provoking vertex is in[1]) and odd triangles of TRIANGLE_STRIP (GS
+       * receives reversed winding so provoking vertex is in[1]), as well as
+       * dynamic topology, in[0] does not match the hardware provoking vertex
+       * and must be rejected. (For verts_in == 1 / POINTS, Mode A already
+       * handled in[0] == in[v] above.) */
+      return vtx[0] == 0 && static_first_provoking_tri_list;
    }
 
    case nir_instr_type_alu: {
@@ -492,7 +498,8 @@ hk_fold_gs_match_expr_dag(const nir_scalar exprs[HK_FOLD_GS_MAX_VERTS],
             child[v] = nir_get_scalar(aluv->src[i].src.ssa,
                                       aluv->src[i].swizzle[s[v].comp]);
          }
-         if (!hk_fold_gs_match_expr_dag(child, verts_in, static_first_provoking,
+         if (!hk_fold_gs_match_expr_dag(child, verts_in,
+                                        static_first_provoking_tri_list,
                                         vs_out, unif_ctx, depth + 1,
                                         node_budget))
             return false;
@@ -592,7 +599,7 @@ hk_fold_clone_gs_expr_to_vs(nir_builder *b, nir_scalar s,
 
 bool
 hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
-                                     bool static_first_provoking)
+                                     bool static_first_provoking_tri_list)
 {
    if (!vs || !gs || vs->info.stage != MESA_SHADER_VERTEX ||
        gs->info.stage != MESA_SHADER_GEOMETRY)
@@ -865,8 +872,8 @@ hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
 
             unsigned budget = HK_FOLD_GS_MAX_EXPR_NODES;
             if (!hk_fold_gs_match_expr_dag(exprs, verts_in,
-                                           static_first_provoking, vs_out,
-                                           &unif_ctx, 0, &budget)) {
+                                           static_first_provoking_tri_list,
+                                           vs_out, &unif_ctx, 0, &budget)) {
                matched = false;
                break;
             }

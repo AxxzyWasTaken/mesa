@@ -1353,6 +1353,19 @@ hk_fold_passthrough_gs_enabled(void)
    return v != 0;
 }
 
+static bool
+hk_fold_passthrough_gs_static_first_provoking_tri_list(
+   const struct vk_graphics_pipeline_state *state)
+{
+   return state != NULL && state->rs != NULL &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
+          state->rs->provoking_vertex ==
+             VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
+          state->ia != NULL &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
+          state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+}
+
 static void
 hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
                                   const struct vk_graphics_pipeline_state *state,
@@ -1404,21 +1417,19 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
    }
 
    /* Folding a 1:1 passthrough GS depends on the HK_FOLD_PASSTHROUGH_GS toggle
-    * and, when reading in[0] from a per-vertex varying, on static FIRST_VERTEX
-    * provoking-vertex mode. */
+    * and, when reading in[0] from a non-uniform per-vertex varying on
+    * triangles, on static FIRST_VERTEX provoking-vertex mode combined with
+    * static VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST. */
    if (state &&
        (stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)) ==
           (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)) {
       const bool fold_passthrough_gs = hk_fold_passthrough_gs_enabled();
       _mesa_blake3_update(&blake3_ctx, &fold_passthrough_gs,
                           sizeof(fold_passthrough_gs));
-      const bool static_first_provoking =
-         state->rs != NULL &&
-         !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
-         state->rs->provoking_vertex ==
-            VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
-      _mesa_blake3_update(&blake3_ctx, &static_first_provoking,
-                          sizeof(static_first_provoking));
+      const bool static_first_provoking_tri_list =
+         hk_fold_passthrough_gs_static_first_provoking_tri_list(state);
+      _mesa_blake3_update(&blake3_ctx, &static_first_provoking_tri_list,
+                          sizeof(static_first_provoking_tri_list));
    }
 
    /* Every AGX3-path chip removes user varyings and omits the default layer
@@ -22122,14 +22133,12 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
           infos[vs_idx].next_stage_mask == VK_SHADER_STAGE_GEOMETRY_BIT &&
           (infos[gs_idx].next_stage_mask & ~VK_SHADER_STAGE_FRAGMENT_BIT) == 0 &&
           !deferred_min_lod[gs_idx] && !deferred_sparse_bda[gs_idx]) {
-         const bool static_first_provoking =
-            state != NULL && state->rs != NULL &&
-            !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
-            state->rs->provoking_vertex ==
-               VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+         const bool static_first_provoking_tri_list =
+            hk_fold_passthrough_gs_static_first_provoking_tri_list(state);
 
          if (hk_nir_try_fold_passthrough_layer_gs(
-                shaders[vs_idx], shaders[gs_idx], static_first_provoking)) {
+                shaders[vs_idx], shaders[gs_idx],
+                static_first_provoking_tri_list)) {
             folded_gs_idx = gs_idx;
             next_stage_masks[vs_idx] = infos[gs_idx].next_stage_mask;
             can_post_lower[vs_idx] = false;

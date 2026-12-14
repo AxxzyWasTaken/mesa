@@ -841,7 +841,7 @@ build_deref_vs(bool uniform_layer)
 }
 
 static nir_shader *
-build_deref_gs(bool write_viewport)
+build_deref_gs_mode(bool write_viewport, bool per_vertex_layer)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_GEOMETRY, &agx_nir_options, "e2e fold gs");
@@ -890,16 +890,27 @@ build_deref_gs(bool write_viewport)
          &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, in_pos), v));
       nir_def *u = nir_load_deref(
          &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, in_uv), v));
+      nir_def *slice =
+         per_vertex_layer
+            ? nir_load_deref(&b, nir_build_deref_array_imm(
+                                    &b, nir_build_deref_var(&b, in_slice), v))
+            : slice0;
       nir_store_var(&b, out_pos, p, 0xf);
       nir_store_var(&b, out_uv, u, 0x3);
-      nir_store_var(&b, out_layer, nir_iand_imm(&b, slice0, 63), 0x1);
+      nir_store_var(&b, out_layer, nir_iand_imm(&b, slice, 63), 0x1);
       if (out_vp)
-         nir_store_var(&b, out_vp, nir_ushr_imm(&b, slice0, 6), 0x1);
+         nir_store_var(&b, out_vp, nir_ushr_imm(&b, slice, 6), 0x1);
       nir_emit_vertex(&b, .stream_id = 0);
    }
    nir_end_primitive(&b, .stream_id = 0);
    nir_shader_gather_info(b.shader, b.impl);
    return b.shader;
+}
+
+static nir_shader *
+build_deref_gs(bool write_viewport)
+{
+   return build_deref_gs_mode(write_viewport, false);
 }
 
 static nir_shader *
@@ -966,7 +977,7 @@ test_e2e_disabled_override(enum agx_chip chip, blake3_hash h_disabled_out)
       fixture_init(&f, chip);
 
       struct vk_input_assembly_state ia = {
-         .primitive_topology = MESA_PRIM_TRIANGLES,
+         .primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
       };
       struct vk_rasterization_state rs_first = {
          .provoking_vertex = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
@@ -1068,7 +1079,7 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
    fixture_init(&f, chip);
 
    struct vk_input_assembly_state ia = {
-      .primitive_topology = MESA_PRIM_TRIANGLES,
+      .primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
    };
    struct vk_rasterization_state rs_first = {
       .provoking_vertex = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
@@ -1103,11 +1114,12 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
       .cal = &cal,
    };
 
-   /* Verify state hash distinguishes FIRST_VERTEX vs LAST_VERTEX and
+   /* Verify state hash distinguishes FIRST_VERTEX vs LAST_VERTEX,
+    * TRIANGLE_LIST vs TRIANGLE_STRIP / TRIANGLE_FAN / dynamic topology, and
     * HK_FOLD_PASSTHROUGH_GS=1 vs HK_FOLD_PASSTHROUGH_GS=0 when VS+GS are
     * compiled together. */
    unsetenv("HK_FOLD_PASSTHROUGH_GS");
-   blake3_hash h_first, h_last;
+   blake3_hash h_first, h_last, h_strip, h_fan, h_dyn_topo;
    hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
                                    &f.dev->vk.enabled_features,
                                    VK_SHADER_STAGE_VERTEX_BIT |
@@ -1122,6 +1134,32 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
                                    h_last);
    CHECK(memcmp(h_first, h_last, sizeof(h_first)) != 0);
    state.rs = &rs_first;
+
+   ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+   hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
+                                   &f.dev->vk.enabled_features,
+                                   VK_SHADER_STAGE_VERTEX_BIT |
+                                      VK_SHADER_STAGE_GEOMETRY_BIT,
+                                   h_strip);
+   CHECK(memcmp(h_first, h_strip, sizeof(h_first)) != 0);
+
+   ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+   hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
+                                   &f.dev->vk.enabled_features,
+                                   VK_SHADER_STAGE_VERTEX_BIT |
+                                      VK_SHADER_STAGE_GEOMETRY_BIT,
+                                   h_fan);
+   CHECK(memcmp(h_first, h_fan, sizeof(h_first)) != 0);
+
+   ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+   hk_device_shader_ops.hash_state(&f.pdev->vk, &state,
+                                   &f.dev->vk.enabled_features,
+                                   VK_SHADER_STAGE_VERTEX_BIT |
+                                      VK_SHADER_STAGE_GEOMETRY_BIT,
+                                   h_dyn_topo);
+   CHECK(memcmp(h_first, h_dyn_topo, sizeof(h_first)) != 0);
+   BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
 
    /* 1. Positive E2E fold with HK_FOLD_PASSTHROUGH_GS enabled (default). */
    {
@@ -1359,6 +1397,82 @@ test_e2e_compile_and_bind(enum agx_chip chip, const blake3_hash h_disabled)
          vk_shader_destroy(&f.dev->vk, out[i], &f.dev->vk.alloc);
    }
    state.rs = &rs_first;
+
+   /* 3. Mode B2 topology gating: non-uniform in[0].VAR1 under static
+    *    FIRST_VERTEX must FOLD only for static TRIANGLE_LIST, and must be
+    *    REJECTED for TRIANGLE_STRIP, TRIANGLE_FAN, and dynamic topology.
+    *    Meanwhile, instance-uniform in[0].VAR1 (Mode B1/C) and per-vertex
+    *    in[v].VAR1 (Mode A) still FOLD on TRIANGLE_STRIP and TRIANGLE_FAN. */
+   const struct {
+      VkPrimitiveTopology topology;
+      bool dynamic_topology;
+      bool uniform_layer;
+      bool per_vertex_layer;
+      bool expect_fold;
+   } topo_cases[] = {
+      /* Mode B2 (non-uniform in[0]): only static TRIANGLE_LIST folds. */
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, false, false, true},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, false, false, false, false},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, false, false, false, false},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, false, false, false},
+      /* Mode B1/C (instance-uniform in[0]): folds across strip & fan. */
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, false, true, false, true},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, false, true, false, true},
+      /* Mode A (non-uniform per-vertex in[v]): folds across strip & fan. */
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, false, false, true, true},
+      {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, false, false, true, true},
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(topo_cases); ++t) {
+      ia.primitive_topology = topo_cases[t].topology;
+      if (topo_cases[t].dynamic_topology)
+         BITSET_SET(state.dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+      else
+         BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+
+      struct vk_shader_compile_info infos[3] = {
+         {
+            .stage = MESA_SHADER_VERTEX,
+            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
+            .next_stage_mask = VK_SHADER_STAGE_GEOMETRY_BIT,
+            .nir = build_deref_vs(topo_cases[t].uniform_layer),
+            .robustness = &vk_robustness_disabled,
+         },
+         {
+            .stage = MESA_SHADER_GEOMETRY,
+            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
+            .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .nir = build_deref_gs_mode(false, topo_cases[t].per_vertex_layer),
+            .robustness = &vk_robustness_disabled,
+         },
+         {
+            .stage = MESA_SHADER_FRAGMENT,
+            .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
+            .next_stage_mask = 0,
+            .nir = build_deref_fs(),
+            .robustness = &vk_robustness_disabled,
+         },
+      };
+      struct vk_shader *out[3] = {NULL};
+      VkResult res = hk_device_shader_ops.compile(
+         &f.dev->vk, 3, infos, &state, &f.dev->vk.enabled_features,
+         &f.dev->vk.alloc, out);
+      CHECK(res == VK_SUCCESS);
+
+      struct hk_api_shader *vs = container_of(out[0], struct hk_api_shader, vk);
+      struct hk_api_shader *gs = container_of(out[1], struct hk_api_shader, vk);
+      CHECK(gs->folded_passthrough_gs == topo_cases[t].expect_fold);
+      if (topo_cases[t].expect_fold) {
+         CHECK(vs->variants[HK_VS_VARIANT_HW].compiled);
+         CHECK(!vs->variants[HK_VS_VARIANT_SW].compiled);
+      } else {
+         CHECK(gs->variants[HK_GS_VARIANT_MAIN].compiled);
+      }
+
+      for (unsigned i = 0; i < 3; ++i)
+         vk_shader_destroy(&f.dev->vk, out[i], &f.dev->vk.alloc);
+   }
+   ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   BITSET_CLEAR(state.dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
 
    /* 4. Unlinked shaders (missing VK_SHADER_CREATE_LINK_STAGE_BIT_EXT) must
     *    NOT fold. */

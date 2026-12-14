@@ -33,7 +33,7 @@ extern "C" {
  * On failure, `vs` is left completely unmodified and false is returned.
  */
 bool hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
-                                          bool static_first_provoking);
+                                          bool static_first_provoking_tri_list);
 
 #ifdef __cplusplus
 }
