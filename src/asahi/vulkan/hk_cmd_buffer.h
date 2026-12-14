@@ -37,6 +37,7 @@
 #include "hk_query_pool.h"
 
 #include "hk_private.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_barrier.h"
 #include "hk_conditional_render_core.h"
 #include "hk_early_reject.h"
@@ -6302,6 +6303,17 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_reserve_scratch_slow(cmd, cs, s);
 }
 
+/* Whether non-NULL stream a precedes b in recording/list order, matching
+ * hk_sync_later(). */
+static inline bool
+hk_sync_before(const struct hk_cs *a, const struct hk_cs *b)
+{
+   assert(a && b);
+   if (a->sync.seq != b->sync.seq)
+      return a->sync.seq < b->sync.seq;
+   return a->sync.pre_seq < b->sync.pre_seq;
+}
+
 /* Whether image barriers of the command buffer order only the vertex work
  * that reads images (hk_sync.h, HK_SYNC_GFX_IMG). */
 static inline bool
@@ -6309,6 +6321,155 @@ hk_sync_image_class(const struct hk_cmd_buffer *cmd)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    return agx_chip_native_or_m5(chip);
+}
+
+/* Check whether any bound pre-rasterization stage reads images or writes
+ * external memory when a non-VS pre-raster stage (TCS/TES/GS/Task/Mesh) is
+ * active. Returns true when image sync is needed; sets *writes_mem_out when
+ * any active pre-raster stage writes external memory (or XFB is enabled). */
+static inline bool
+hk_pre_raster_non_vs_image_sync(const struct hk_graphics_state *gfx, bool tight,
+                                bool *writes_mem_out)
+{
+   const bool non_vs =
+      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+      gfx->shaders[MESA_SHADER_GEOMETRY] ||
+      gfx->shaders[MESA_SHADER_TASK] ||
+      gfx->shaders[MESA_SHADER_MESH];
+   if (!non_vs)
+      return false;
+
+   if (!tight) {
+      if (writes_mem_out)
+         *writes_mem_out = true;
+      return true;
+   }
+
+   if (gfx->xfb_enabled) {
+      if (writes_mem_out)
+         *writes_mem_out = true;
+      return true;
+   }
+
+   static const mesa_shader_stage pre_raster_stages[] = {
+      MESA_SHADER_VERTEX,
+      MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL,
+      MESA_SHADER_GEOMETRY,
+      MESA_SHADER_TASK,
+      MESA_SHADER_MESH,
+   };
+   bool reads_img = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(pre_raster_stages); ++i) {
+      const mesa_shader_stage stage = pre_raster_stages[i];
+      const struct hk_api_shader *api = gfx->shaders[stage];
+      if (!api)
+         continue;
+      const unsigned n = hk_num_variants(stage);
+      for (unsigned v = 0; v < n; ++v) {
+         const struct hk_shader *s = &api->variants[v];
+         if (s->info.writes_external_memory) {
+            if (writes_mem_out)
+               *writes_mem_out = true;
+            return true;
+         }
+         if (s->info.reads_images)
+            reads_img = true;
+      }
+   }
+   return reads_img;
+}
+
+/* G17P and M5: a draw whose pre-rasterization shaders may read images
+ * orders its render's vertex half after the image barriers before it
+ * (HK_SYNC_GFX_IMG). When HK_TA_IMG_SYNC_TIGHT is enabled (default),
+ * software tessellation, geometry, task, and mesh stages check per-stage
+ * reads_images / writes_external_memory instead of forcing image sync
+ * unconditionally, and texel-buffer-only vertex shaders (reads_texel_buffers)
+ * do not trigger image sync.
+ *
+ * An image or buffer barrier's memory dependency covers only its resource,
+ * but its execution dependency covers all work in its stages, so pre-raster
+ * work that writes external memory (stores, atomics, transform feedback) is
+ * ordered after all earlier graphics barriers (hk_sync_vertex_exec). */
+static inline void
+hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (!hk_sync_image_class(cmd))
+      return;
+
+   struct hk_cs *pre = cmd->current_cs.pre_gfx;
+   const bool upgrade_pre =
+      pre && hk_sync_before(pre, cs) &&
+      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx);
+   if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
+       !upgrade_pre)
+      return;
+
+   const bool tight = hk_ta_img_sync_tight_enabled();
+   const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   if (!hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled) {
+      if (tight)
+         hk_sync_vertex_exec(cmd, cs);
+      else
+         hk_sync_vertex_images(cmd, cs);
+      return;
+   }
+
+   const bool non_vs_pre_raster =
+      gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+      gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+      gfx->shaders[MESA_SHADER_GEOMETRY] ||
+      gfx->shaders[MESA_SHADER_TASK] ||
+      gfx->shaders[MESA_SHADER_MESH];
+   if (non_vs_pre_raster) {
+      bool writes_mem = false;
+      if (!hk_pre_raster_non_vs_image_sync(gfx, tight, &writes_mem))
+         return;
+      if (writes_mem && tight)
+         hk_sync_vertex_exec(cmd, cs);
+      else
+         hk_sync_vertex_images(cmd, cs);
+      return;
+   }
+
+   if (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
+       !upgrade_pre)
+      return;
+
+   const bool vs_reads_images =
+      hw_vs->info.reads_images || (!tight && hw_vs->info.reads_texel_buffers);
+   if (!vs_reads_images)
+      return;
+
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   if (desc->buffer_active) {
+      hk_sync_vertex_images(cmd, cs);
+      return;
+   }
+
+   uint64_t draw_bloom = 0;
+   for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+      if (desc->push_active & BITFIELD_BIT(s)) {
+         if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {
+            hk_sync_vertex_images(cmd, cs);
+            return;
+         }
+         draw_bloom |= desc->push[s]->vs_img_bloom;
+      } else if (desc->sets[s]) {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (!set->layout || set->layout->has_uab_vs_images ||
+             __atomic_load_n(&set->vs_img_unsafe, __ATOMIC_RELAXED)) {
+            hk_sync_vertex_images(cmd, cs);
+            return;
+         }
+         draw_bloom |= __atomic_load_n(&set->vs_img_bloom, __ATOMIC_RELAXED);
+      }
+   }
+
+   hk_sync_vertex_images_bloom(cmd, cs, draw_bloom);
 }
 
 /* AGX2 returns its shader-base-relative USC offset.  G17P returns the absolute
@@ -6574,7 +6735,8 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
    uint32_t usc = uploaded;
 
-   if (s->info.reads_images || s->b.info.texture_state_count != 0 ||
+   if (s->info.reads_images || s->info.reads_texel_buffers ||
+       s->b.info.texture_state_count != 0 ||
        s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
        s->b.info.uses_txf || s->info.stage != MESA_SHADER_COMPUTE ||
        cmd->in_meta) {

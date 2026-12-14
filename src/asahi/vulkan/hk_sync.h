@@ -434,6 +434,11 @@ struct hk_sync_stream {
     * so VDM waits only on renders whose att_bloom intersects it. */
    bool vtx_images;
    bool vtx_img_unsafe;
+   /* Pre-rasterization work writes external memory or transform feedback: its
+    * vertex half requires full execution ordering against all earlier graphics
+    * barriers (HK_SYNC_GFX_IMG | HK_SYNC_GFX_FRAG), including buffer-only
+    * barriers that may protect a write-after-read hazard. */
+   bool vtx_exec;
    uint16_t dep_ta_img_prior;
    uint16_t dep_ta_cdm_img_prior;
    uint32_t vtx_images_epoch;
@@ -453,6 +458,11 @@ struct hk_sync_stream {
    /* Pre-rasterization helpers in a depth-only render do not access
     * spilled color attachments on behalf of the fragment stages. */
    bool depth_only_pre_gfx;
+   /* Pre-graphics CDM stream created while no active pre-rasterization stage
+    * reads images or writes external memory and the tilebuffer does not spill:
+    * HK_SYNC_GFX_IMG is omitted from its carried requirements unless upgraded
+    * by hk_sync_vertex_images() / hk_sync_vertex_exec(). */
+   bool pre_gfx_no_img_sync;
    /* 1..HK_HEAP_SLOTS when this stream belongs to a geometry-heap slot pass. */
    uint8_t heap_slot;
    /* Pure ring-heap-slot reset post-graphics stream: carries no application
@@ -487,6 +497,8 @@ hk_sync_stream_carry(const struct hk_sync_stream *stream, uint16_t kind)
    uint16_t carry = hk_sync_full_kinds(kind);
    if (stream->depth_only_pre_gfx)
       carry &= ~HK_SYNC_GFX_FRAG;
+   if (stream->pre_gfx_no_img_sync)
+      carry &= ~HK_SYNC_GFX_IMG;
    return carry;
 }
 
@@ -1008,8 +1020,11 @@ struct hk_cs *hk_query_command_cs(struct hk_cmd_buffer *cmd);
 /* The render stream draws with a pre-rasterization shader that reads images:
  * its vertex half joins the image-barrier requirements (HK_SYNC_GFX_IMG). */
 void hk_sync_vertex_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  uint64_t bloom);
+bool hk_ta_img_sync_tight_enabled(void);
+void hk_sync_set_ta_img_sync_tight_for_test(int val);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);

@@ -20503,64 +20503,8 @@ hk_emit_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
-/* G17P and M5: a draw whose pre-rasterization shaders may read images
- * orders its render's vertex half after the image barriers before it
- * (HK_SYNC_GFX_IMG). Software tessellation, geometry, task and mesh stages
- * are assumed to read.
- *
- * An image barrier's memory dependency covers only its image, but its
- * execution dependency covers all work in its stages, so vertex work that
- * writes memory (stores, atomics, transform feedback) is ordered after it
- * too: a write after an earlier pass's read of another resource may rely on
- * that execution dependency alone. */
-static inline void
-hk_note_pre_raster_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
-{
-   struct hk_graphics_state *gfx = &cmd->state.gfx;
-   if (!hk_sync_image_class(cmd) ||
-       (cs->sync.vtx_img_unsafe && cs->sync.vtx_images_epoch == cmd->sync.epoch))
-      return;
-
-   const struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   if (!hw_vs || hw_vs->info.writes_external_memory || gfx->xfb_enabled ||
-       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-       gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
-       gfx->shaders[MESA_SHADER_MESH]) {
-      hk_sync_vertex_images(cmd, cs);
-      return;
-   }
-
-   if (!hw_vs->info.reads_images)
-      return;
-
-   const struct hk_descriptor_state *desc = &gfx->descriptors;
-   if (desc->buffer_active) {
-      hk_sync_vertex_images(cmd, cs);
-      return;
-   }
-
-   uint64_t draw_bloom = 0;
-   for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
-      if (desc->push_active & BITFIELD_BIT(s)) {
-         if (!desc->push[s] || desc->push[s]->vs_img_unsafe) {
-            hk_sync_vertex_images(cmd, cs);
-            return;
-         }
-         draw_bloom |= desc->push[s]->vs_img_bloom;
-      } else if (desc->sets[s]) {
-         const struct hk_descriptor_set *set = desc->sets[s];
-         if (!set->layout || set->layout->has_uab_vs_images ||
-             __atomic_load_n(&set->vs_img_unsafe, __ATOMIC_RELAXED)) {
-            hk_sync_vertex_images(cmd, cs);
-            return;
-         }
-         draw_bloom |= __atomic_load_n(&set->vs_img_bloom, __ATOMIC_RELAXED);
-      }
-   }
-
-   hk_sync_vertex_images_bloom(cmd, cs, draw_bloom);
-}
+/* hk_note_pre_raster_images() lives in hk_cmd_buffer.h so both command
+ * recording and sync unit tests share the exact pre-raster image sync logic. */
 
 static inline void
 hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
@@ -20812,6 +20756,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !fs_src->info.agx3_combined_sampler_valid &&
       !hw_vs->info.agx3_combined_sampler_valid &&
       !fs_src->info.agx3_gen1_fragment_rq && !hw_vs->info.reads_images &&
+      (hk_ta_img_sync_tight_enabled() || !hw_vs->info.reads_texel_buffers) &&
       fast->last_vs_program != 0 &&
       (is_native_agx3
           ? (gfx->g17p_bind_tail_memo.valid &&

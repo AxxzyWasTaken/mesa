@@ -2257,7 +2257,8 @@ hk_agx3_shader_uses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                    const struct hk_linked_shader *linked)
 {
    return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_images || s->info.writes_images ||
+          s->info.reads_images || s->info.reads_texel_buffers ||
+          s->info.writes_images ||
           s->b.info.texture_state_count != 0 ||
           s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
           s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
@@ -5165,6 +5166,7 @@ hk_fused_compute_agx2_eligible(const struct hk_device *dev, struct hk_shader *s,
     * widen the stream's barrier for image and sampler state. */
    if (s->b.info.scratch_size || s->b.info.preamble_scratch_size ||
        linked->b.scratch_size || s->data_size || s->info.reads_images ||
+       s->info.reads_texel_buffers ||
        s->b.info.texture_state_count || s->b.info.sampler_state_count ||
        s->b.info.uses_sampler_heap || s->b.info.uses_txf || linked->b.uses_txf)
       return false;
