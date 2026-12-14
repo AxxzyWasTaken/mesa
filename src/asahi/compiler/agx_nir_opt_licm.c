@@ -2053,6 +2053,1004 @@ agx_nir_opt_licm_pressure_neutral(nir_shader *shader,
    return any;
 }
 
+static const nir_loop *
+block_nearest_enclosing_loop(const nir_block *block)
+{
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   }
+   return NULL;
+}
+
+static bool
+cutset_alu_is_pure_trap_free(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   return agx_licm_can_speculate((nir_instr *)instr);
+}
+
+static bool
+cutset_instr_is_spec_const_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if ((intr->intrinsic != nir_intrinsic_load_constant_agx &&
+        intr->intrinsic != nir_intrinsic_load_global_constant) ||
+       !nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr))
+      return false;
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   return (access & ACCESS_CAN_SPECULATE) &&
+          (access & ACCESS_NON_WRITEABLE) &&
+          !(access & (ACCESS_COHERENT | ACCESS_VOLATILE |
+                      ACCESS_BUFFER_DESCRIPTOR_AGX |
+                      ACCESS_BUFFER_BINDING_AGX));
+}
+
+static unsigned
+cutset_instr_num_srcs(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_alu)
+      return nir_op_infos[nir_instr_as_alu(instr)->op].num_inputs;
+   if (instr->type == nir_instr_type_intrinsic)
+      return nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].num_srcs;
+   return 0;
+}
+
+static nir_src *
+cutset_instr_src(nir_instr *instr, unsigned s)
+{
+   if (instr->type == nir_instr_type_alu)
+      return &nir_instr_as_alu(instr)->src[s].src;
+   return &nir_instr_as_intrinsic(instr)->src[s];
+}
+
+struct cutset_metrics {
+   unsigned non_mov_ops;
+   unsigned sfu_ops;
+   unsigned const_loads;
+   unsigned escaping_scalars;
+   unsigned added_halves;
+   unsigned freed_halves;
+   int net_halves;
+   unsigned benefit;
+   bool has_cond;
+   bool has_load;
+   bool has_escaping;
+};
+
+static void
+cutset_evaluate(const struct licm_estimate *est, nir_loop *loop, nir_block *pre,
+                nir_instr *const *carr, const int *cand_idx,
+                const bool *cand_is_cond, const bool *in_set, unsigned nr_cands,
+                struct cutset_metrics *out, void *mem_ctx)
+{
+   memset(out, 0, sizeof(*out));
+   struct util_dynarray ext_comps;
+   util_dynarray_init(&ext_comps, mem_ctx);
+
+   for (unsigned j = 0; j < nr_cands; ++j) {
+      if (!in_set[j])
+         continue;
+      nir_instr *instr = carr[j];
+      if (cand_is_cond[j])
+         out->has_cond = true;
+
+      if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_mov)
+            out->non_mov_ops++;
+         if (alu_is_expensive_sfu(alu->op))
+            out->sfu_ops++;
+      } else if (cutset_instr_is_spec_const_load(instr)) {
+         out->non_mov_ops++;
+         out->const_loads++;
+         out->has_load = true;
+      }
+
+      nir_def *def = nir_instr_def(instr);
+      bool escapes = false;
+      nir_foreach_use_including_if(u, def) {
+         if (nir_src_is_if(u)) {
+            escapes = true;
+            break;
+         }
+         nir_instr *ui = nir_src_use_instr(u);
+         nir_def *udef = nir_instr_def(ui);
+         int uidx = (udef && udef->index < est->ssa_alloc)
+                       ? cand_idx[udef->index]
+                       : -1;
+         if (uidx < 0 || !in_set[uidx]) {
+            escapes = true;
+            break;
+         }
+      }
+      if (escapes) {
+         out->has_escaping = true;
+         unsigned h = def->index < est->ssa_alloc ? est->halves[def->index]
+                                                  : def_halves(est, def);
+         if (h > 0) {
+            out->escaping_scalars++;
+            out->added_halves += h;
+         }
+      }
+
+      const unsigned nsrcs = cutset_instr_num_srcs(instr);
+      for (unsigned s = 0; s < nsrcs; ++s) {
+         nir_def *sd = cutset_instr_src(instr, s)->ssa;
+         nir_instr *si = nir_def_instr(sd);
+         if (pn_block_inside_loop(si->block, loop) ||
+             def_is_zero_half_uniform(est, sd))
+            continue;
+
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            const unsigned sc = nir_ssa_alu_instr_src_components(alu, s);
+            const unsigned elem_h = DIV_ROUND_UP(sd->bit_size, 16);
+            for (unsigned c = 0; c < sc; ++c) {
+               uint8_t comp = alu->src[s].swizzle[c];
+               bool dup = false;
+               util_dynarray_foreach(&ext_comps, struct pn_ext_comp, ec) {
+                  if (ec->def == sd && ec->comp == comp) {
+                     dup = true;
+                     break;
+                  }
+               }
+               if (!dup) {
+                  struct pn_ext_comp ec = {
+                     .def = sd,
+                     .comp = comp,
+                     .halves = (uint8_t)MIN2(elem_h, UINT8_MAX),
+                  };
+                  util_dynarray_append(&ext_comps, ec);
+               }
+            }
+         } else {
+            const unsigned elem_h = DIV_ROUND_UP(sd->bit_size, 16);
+            for (unsigned c = 0; c < sd->num_components; ++c) {
+               bool dup = false;
+               util_dynarray_foreach(&ext_comps, struct pn_ext_comp, ec) {
+                  if (ec->def == sd && ec->comp == c) {
+                     dup = true;
+                     break;
+                  }
+               }
+               if (!dup) {
+                  struct pn_ext_comp ec = {
+                     .def = sd,
+                     .comp = (uint8_t)c,
+                     .halves = (uint8_t)MIN2(elem_h, UINT8_MAX),
+                  };
+                  util_dynarray_append(&ext_comps, ec);
+               }
+            }
+         }
+      }
+   }
+
+   util_dynarray_foreach(&ext_comps, struct pn_ext_comp, ec) {
+      bool still_live = false;
+      nir_foreach_use_including_if(u, ec->def) {
+         if (nir_src_is_if(u)) {
+            nir_block *if_blk = nir_cf_node_as_block(
+               nir_cf_node_prev(&nir_src_use_if(u)->cf_node));
+            if (if_blk != pre && !nir_block_dominates(if_blk, pre)) {
+               still_live = true;
+               break;
+            }
+            continue;
+         }
+         nir_instr *ui = nir_src_use_instr(u);
+         nir_def *udef = nir_instr_def(ui);
+         int uidx = (udef && udef->index < est->ssa_alloc)
+                       ? cand_idx[udef->index]
+                       : -1;
+         if (uidx >= 0 && in_set[uidx])
+            continue;
+         if (!pn_block_inside_loop(ui->block, loop) &&
+             nir_block_dominates(ui->block, pre))
+            continue;
+         if (ui->type == nir_instr_type_alu &&
+             !pn_alu_uses_comp(nir_instr_as_alu(ui), ec->def, ec->comp))
+            continue;
+         still_live = true;
+         break;
+      }
+      if (!still_live)
+         out->freed_halves += ec->halves;
+   }
+
+   util_dynarray_fini(&ext_comps);
+   out->net_halves = (int)out->added_halves - (int)out->freed_halves;
+   out->benefit =
+      out->non_mov_ops + 5 * out->sfu_ops + 6 * out->const_loads;
+}
+
+static bool
+cutset_def_escapes(nir_def *def, const int *cand_idx, unsigned ssa_alloc,
+                   const bool *in_set, int ignore_idx)
+{
+   nir_foreach_use_including_if(u, def) {
+      if (nir_src_is_if(u))
+         return true;
+      nir_instr *ui = nir_src_use_instr(u);
+      nir_def *udef = nir_instr_def(ui);
+      int uidx = (udef && udef->index < ssa_alloc) ? cand_idx[udef->index] : -1;
+      if (uidx == ignore_idx)
+         continue;
+      if (uidx < 0 || !in_set[uidx])
+         return true;
+   }
+   return false;
+}
+
+/* Prune cheap non-SFU, non-load escaping sinks whose internal inputs are
+ * already escaping (or zero-half uniforms). Removing such a sink strictly
+ * narrows the live-out cut-set without exposing any new live-through value. */
+static bool
+cutset_prune_redundant_leaves(const struct licm_estimate *est,
+                              nir_instr *const *carr, const int *cand_idx,
+                              bool *in_set, unsigned nr_cands)
+{
+   bool pruned_any = false;
+   bool changed;
+   do {
+      changed = false;
+      for (unsigned j = nr_cands; j-- > 0;) {
+         if (!in_set[j])
+            continue;
+         nir_instr *instr = carr[j];
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu_is_expensive_sfu(alu->op))
+            continue;
+
+         nir_def *def = &alu->def;
+         unsigned dh = def->index < est->ssa_alloc ? est->halves[def->index]
+                                                   : def_halves(est, def);
+         if (dh == 0)
+            continue;
+
+         /* Must be a sink inside in_set (no in_set consumers). */
+         bool has_internal_use = false;
+         nir_foreach_use_including_if(u, def) {
+            if (nir_src_is_if(u))
+               continue;
+            nir_def *udef = nir_instr_def(nir_src_use_instr(u));
+            int uidx = (udef && udef->index < est->ssa_alloc)
+                          ? cand_idx[udef->index]
+                          : -1;
+            if (uidx >= 0 && in_set[uidx]) {
+               has_internal_use = true;
+               break;
+            }
+         }
+         if (has_internal_use)
+            continue;
+
+         /* Check how many new escaping halves would be exposed by removing j. */
+         unsigned newly_exposed_halves = 0;
+         const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+         for (unsigned s = 0; s < nsrcs; ++s) {
+            nir_def *sd = alu->src[s].src.ssa;
+            int sidx = sd->index < est->ssa_alloc ? cand_idx[sd->index] : -1;
+            if (sidx < 0 || !in_set[sidx])
+               continue;
+            unsigned sh = sd->index < est->ssa_alloc ? est->halves[sd->index]
+                                                     : def_halves(est, sd);
+            if (sh == 0)
+               continue;
+            if (!cutset_def_escapes(sd, cand_idx, est->ssa_alloc, in_set,
+                                    (int)j)) {
+               newly_exposed_halves += sh;
+               break;
+            }
+         }
+         if (newly_exposed_halves == 0) {
+            in_set[j] = false;
+            changed = true;
+            pruned_any = true;
+         }
+      }
+   } while (changed);
+   return pruned_any;
+}
+
+/* Extract the backward closure of the first `max_sfus` SFU instructions in
+ * `comp_set` (plus their direct scalar finish ops whose inputs stay inside the
+ * slice, like vector-normalize muls/bcsels), then prune redundant leaves. */
+static bool
+cutset_build_sfu_prefix(const struct licm_estimate *est, nir_instr *const *carr,
+                        const int *cand_idx, const bool *comp_set,
+                        unsigned nr_cands, unsigned max_sfus, bool *out_set)
+{
+   memset(out_set, 0, nr_cands * sizeof(bool));
+   unsigned sfu_seen = 0;
+   unsigned last_sfu = 0;
+   for (unsigned j = 0; j < nr_cands; ++j) {
+      if (!comp_set[j] || carr[j]->type != nir_instr_type_alu)
+         continue;
+      if (alu_is_expensive_sfu(nir_instr_as_alu(carr[j])->op)) {
+         out_set[j] = true;
+         last_sfu = j;
+         if (++sfu_seen >= max_sfus)
+            break;
+      }
+   }
+   if (sfu_seen == 0)
+      return false;
+
+   /* Close backward dependencies inside `comp_set` first so direct consumers
+    * of the SFU (like vector-normalize `fmul(v_i, rsq)` whose other operand is
+    * already in the SFU's backward slice) see all their operands in `out_set`. */
+   for (unsigned j = nr_cands; j-- > 0;) {
+      if (!out_set[j])
+         continue;
+      const unsigned nsrcs = cutset_instr_num_srcs(carr[j]);
+      for (unsigned s = 0; s < nsrcs; ++s) {
+         nir_def *sd = cutset_instr_src(carr[j], s)->ssa;
+         int sidx = sd->index < est->ssa_alloc ? cand_idx[sd->index] : -1;
+         if (sidx >= 0 && comp_set[sidx])
+            out_set[sidx] = true;
+      }
+   }
+
+   /* Include direct consumers after `last_sfu` (e.g. normalize multiplies /
+    * guarded bcsels) up to the next SFU, if all their in-component operands are
+    * already in `out_set`. */
+   for (unsigned j = last_sfu + 1; j < nr_cands; ++j) {
+      if (!comp_set[j] || carr[j]->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(carr[j]);
+      if (alu_is_expensive_sfu(alu->op))
+         break;
+      /* Stop before starting a second unrelated chain if this op consumes no
+       * `out_set` value. */
+      bool uses_out = false;
+      bool all_in = true;
+      const unsigned nsrcs = nir_op_infos[alu->op].num_inputs;
+      for (unsigned s = 0; s < nsrcs; ++s) {
+         nir_def *sd = alu->src[s].src.ssa;
+         int sidx = sd->index < est->ssa_alloc ? cand_idx[sd->index] : -1;
+         if (sidx >= 0 && comp_set[sidx]) {
+            if (out_set[sidx])
+               uses_out = true;
+            else
+               all_in = false;
+         }
+      }
+      if (uses_out && all_in)
+         out_set[j] = true;
+   }
+
+   cutset_prune_redundant_leaves(est, carr, cand_idx, out_set, nr_cands);
+   return true;
+}
+
+static bool
+cutset_is_eligible(const struct cutset_metrics *m)
+{
+   if (!m->has_escaping || m->non_mov_ops == 0)
+      return false;
+
+   if (m->has_cond) {
+      if (m->has_load) {
+         /* Bounds-checked speculatable load_constant_agx chains inside
+          * conditional blocks (e.g. VolFogMain Loop4 CBV load): require a
+          * tiny live-out footprint so pressure barely moves. */
+         return m->const_loads >= 1 && m->escaping_scalars <= 2 &&
+                m->net_halves <= 4;
+      }
+      /* Conditional-block pure ALU cut-sets:
+       * - With 0 SFUs, require strictly pressure-neutral (net_halves <= 0)
+       *   so speculative non-SFU ALU never pushes tight loops into spills
+       *   (e.g. TileLight2L Loop0).
+       * - With >=1 SFU (e.g. HeavyMarch tan(cone_angle)), require >=12 ops or
+       *   >=2 SFUs and a tight live-out budget (<=6 scalars / <=12 net halves). */
+      if (m->sfu_ops == 0)
+         return m->non_mov_ops >= 12 && m->net_halves <= 0;
+      if (m->non_mov_ops < 12 && m->sfu_ops < 2)
+         return false;
+      return m->escaping_scalars <= 6 && m->net_halves <= 12;
+   }
+
+   /* Direct-body / exit-dominating cut-sets:
+    * - Pure 0-SFU, 0-load ALU must stay pressure-neutral (net_halves <= 0)
+    *   once whole-loop LICM_SPEC_ALL has declined, so cheap multi-output
+    *   address math (e.g. 8-scalar im2col index chains) cannot widen live
+    *   ranges across tight loops and drop occupancy.
+    * - High-ROI SFU chains (>=2 SFUs, or >=1 SFU with >=4 ops) and
+    *   speculatable const loads allow a tight net live-out budget
+    *   (<=12 net halves / <=12 escaping scalars). */
+   if (m->sfu_ops == 0 && m->const_loads == 0)
+      return m->non_mov_ops >= 12 && m->net_halves <= 0;
+   if (m->sfu_ops < 2 && m->const_loads == 0 &&
+       !(m->sfu_ops >= 1 && m->non_mov_ops >= 4))
+      return false;
+   return m->escaping_scalars <= 12 && m->net_halves <= 12;
+}
+
+/* Simulate hoisting `hoist_instrs` into `pre` and verify that the whole
+ * function's register demand stays within `occ_max` (never dropping an
+ * occupancy tier or exceeding `limit`), and that already-heavy loops
+ * (`initial_occ_max >= 144`) keep RA headroom so backend live-range splitting
+ * cannot tip them into spilling. */
+static bool
+cutset_fits_occupancy(nir_function_impl *impl, enum agx_isa_encoding encoding,
+                      unsigned budget, bool cap_rt_compute, nir_loop *loop,
+                      nir_block *pre, nir_instr *const *hoist_instrs,
+                      unsigned nr_hoist, unsigned initial_occ_max)
+{
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance |
+                                 nir_metadata_live_defs);
+
+   void *mem_ctx = ralloc_context(NULL);
+   BITSET_DECLARE(stack_live, 4096);
+   BITSET_WORD *est_live =
+      impl->ssa_alloc <= 4096 ? stack_live
+                              : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
+   struct licm_estimate est = {
+      .encoding = encoding,
+      .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
+      .mem_ctx = mem_ctx,
+      .live = est_live,
+      .ssa_alloc = impl->ssa_alloc,
+   };
+
+   const unsigned max_file =
+      encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
+   unsigned impl_limit = MIN2(budget, max_file);
+   if (cap_rt_compute && !impl->function->is_preamble)
+      impl_limit = MIN2(impl_limit, AGX_M5_RT_REGISTER_BUDGET);
+   scan_shader_ra_props(&est, impl, &impl_limit);
+
+   const unsigned limit = ROUND_DOWN_TO(MIN2(impl_limit, max_file), est.align);
+   const unsigned occ_max = MIN2(initial_occ_max, limit);
+
+   struct hash_table *move_set = _mesa_pointer_hash_table_create(mem_ctx);
+   for (unsigned i = 0; i < nr_hoist; ++i)
+      _mesa_hash_table_insert(move_set, hoist_instrs[i], (void *)1);
+
+   struct sim_block *blocks =
+      rzalloc_array(mem_ctx, struct sim_block, impl->num_blocks);
+
+   unsigned func_base = 0;
+   unsigned loop_base = 0;
+   nir_foreach_block(block, impl) {
+      struct sim_block *sb = &blocks[block->index];
+      sb->block = block;
+      util_dynarray_init(&sb->instrs, mem_ctx);
+
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_phi)
+            util_dynarray_append(&sb->instrs, instr);
+      }
+      unsigned pk = block_peak_instrs(
+         &est, block, &block->live_out, NULL, util_dynarray_begin(&sb->instrs),
+         util_dynarray_num_elements(&sb->instrs, nir_instr *));
+      func_base = MAX2(func_base, pk);
+      if (pn_block_inside_loop(block, loop))
+         loop_base = MAX2(loop_base, pk);
+   }
+
+   /* Rebuild simulated block instruction lists with `move_set` moved to `pre`
+    * (loop-local zero-half leaves are cloned on commit and contribute 0 halves,
+    * so omitting them from move_set keeps exact liveness). */
+   nir_foreach_block(block, impl) {
+      struct sim_block *sb = &blocks[block->index];
+      unsigned nr = util_dynarray_num_elements(&sb->instrs, nir_instr *);
+      nir_instr **data = util_dynarray_begin(&sb->instrs);
+      unsigned kept = 0;
+      for (unsigned i = 0; i < nr; ++i) {
+         if (!_mesa_hash_table_search(move_set, data[i]))
+            data[kept++] = data[i];
+      }
+      sb->instrs.size = kept * sizeof(nir_instr *);
+   }
+
+   struct sim_block *pre_sb = &blocks[pre->index];
+   for (unsigned i = 0; i < nr_hoist; ++i)
+      util_dynarray_append(&pre_sb->instrs, hoist_instrs[i]);
+
+   compute_sim_liveness(impl, blocks, mem_ctx);
+
+   unsigned func_post = 0;
+   unsigned loop_post = 0;
+   nir_foreach_block(block, impl) {
+      struct sim_block *sb = &blocks[block->index];
+      unsigned pk = block_peak_instrs(
+         &est, block, &sb->sparse_live_out, sb->dense_live_out,
+         util_dynarray_begin(&sb->instrs),
+         util_dynarray_num_elements(&sb->instrs, nir_instr *));
+      func_post = MAX2(func_post, pk);
+      if (pn_block_inside_loop(block, loop))
+         loop_post = MAX2(loop_post, pk);
+   }
+
+   bool fits = true;
+   if (func_post > func_base) {
+      unsigned post_demand = ALIGN_POT(func_post + est.reserve, est.align);
+      if (post_demand > occ_max)
+         fits = false;
+   }
+   if (fits && loop_post > loop_base) {
+      unsigned loop_demand = ALIGN_POT(loop_post + est.reserve, est.align);
+      if (loop_demand > occ_max)
+         fits = false;
+   }
+
+   ralloc_free(mem_ctx);
+   return fits;
+}
+
+static void
+cutset_commit_hoist(nir_loop *loop, nir_block *pre,
+                    nir_instr *const *hoist_instrs, unsigned nr_hoist)
+{
+   nir_builder b = nir_builder_at(nir_after_block_before_jump(pre));
+   for (unsigned i = 0; i < nr_hoist; ++i) {
+      nir_instr *instr = hoist_instrs[i];
+      const unsigned nsrcs = cutset_instr_num_srcs(instr);
+      for (unsigned s = 0; s < nsrcs; ++s) {
+         nir_src *src = cutset_instr_src(instr, s);
+         nir_def *sd = src->ssa;
+         nir_instr *si = nir_def_instr(sd);
+         if (!pn_block_inside_loop(si->block, loop))
+            continue;
+         if (si->type == nir_instr_type_load_const) {
+            nir_load_const_instr *lc = nir_instr_as_load_const(si);
+            nir_def *clone =
+               nir_build_imm(&b, lc->def.num_components, lc->def.bit_size,
+                             lc->value);
+            nir_src_rewrite(src, clone);
+         } else if (si->type == nir_instr_type_undef) {
+            nir_def *clone = nir_undef(&b, sd->num_components, sd->bit_size);
+            nir_src_rewrite(src, clone);
+         } else if (si->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(si)->intrinsic ==
+                       nir_intrinsic_load_preamble) {
+            nir_intrinsic_instr *lp = nir_instr_as_intrinsic(si);
+            nir_def *clone = nir_load_preamble(
+               &b, lp->def.num_components, lp->def.bit_size,
+               .base = nir_intrinsic_base(lp),
+               .preamble_class = nir_intrinsic_preamble_class(lp));
+            nir_src_rewrite(src, clone);
+         }
+      }
+      nir_instr_move(nir_after_block_before_jump(pre), instr);
+   }
+}
+
+struct cutset_proposal {
+   bool *in_set;
+   struct cutset_metrics metrics;
+   unsigned score;
+   bool *fallback_set;
+   struct cutset_metrics fallback_metrics;
+   bool has_fallback;
+};
+
+static bool
+hoist_high_roi_cutsets_loop(nir_function_impl *impl,
+                            enum agx_isa_encoding encoding, unsigned budget,
+                            bool cap_rt_compute, nir_loop *loop,
+                            unsigned initial_occ_max,
+                            unsigned *loop_added_halves)
+{
+   if (!loop_hoists(loop) || loop_has_terminate(loop))
+      return false;
+
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance);
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_block *succ = nir_loop_successor_block(loop);
+
+   void *mem_ctx = ralloc_context(NULL);
+   struct licm_estimate est = {
+      .encoding = encoding,
+      .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
+      .mem_ctx = mem_ctx,
+      .ssa_alloc = impl->ssa_alloc,
+   };
+   unsigned dummy_limit = 256u;
+   scan_shader_ra_props(&est, impl, &dummy_limit);
+
+   struct util_dynarray cands, cands_is_cond;
+   util_dynarray_init(&cands, mem_ctx);
+   util_dynarray_init(&cands_is_cond, mem_ctx);
+
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      if (nir_block_is_unreachable(block) ||
+          block_nearest_enclosing_loop(block) != loop)
+         continue;
+      const bool dom_exit = nir_block_dominates(block, succ);
+      const bool direct_body = block_is_direct_loop_body(block, loop);
+      const bool is_cond = !dom_exit && !direct_body;
+
+      nir_foreach_instr(instr, block) {
+         bool is_spec_const = cutset_instr_is_spec_const_load(instr);
+         /* In conditional blocks, only allow load_constant_agx (which Borealis
+          * robustness lowering bounds-clamps to the zero page before setting
+          * ACCESS_CAN_SPECULATE); keep raw load_global_constant direct-only. */
+         bool load_ok = is_spec_const &&
+                        (!is_cond ||
+                         nir_instr_as_intrinsic(instr)->intrinsic ==
+                            nir_intrinsic_load_constant_agx);
+         bool ok = cutset_alu_is_pure_trap_free(instr) || load_ok;
+         if (ok) {
+            util_dynarray_append(&cands, instr);
+            util_dynarray_append(&cands_is_cond, is_cond);
+         }
+      }
+   }
+
+   const unsigned nr_cands = util_dynarray_num_elements(&cands, nir_instr *);
+   if (nr_cands == 0) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   nir_instr **carr = cands.data;
+   bool *cand_is_cond = cands_is_cond.data;
+   int *cand_idx = ralloc_array(mem_ctx, int, impl->ssa_alloc);
+   for (unsigned i = 0; i < impl->ssa_alloc; ++i)
+      cand_idx[i] = -1;
+   for (unsigned i = 0; i < nr_cands; ++i)
+      cand_idx[nir_instr_def(carr[i])->index] = (int)i;
+
+   bool *is_inv = rzalloc_array(mem_ctx, bool, nr_cands);
+   bool changed;
+   do {
+      changed = false;
+      for (unsigned i = 0; i < nr_cands; ++i) {
+         if (is_inv[i])
+            continue;
+         nir_instr *instr = carr[i];
+         const unsigned nsrcs = cutset_instr_num_srcs(instr);
+         bool ok = true;
+         for (unsigned s = 0; s < nsrcs; ++s) {
+            nir_def *sd = cutset_instr_src(instr, s)->ssa;
+            nir_instr *si = nir_def_instr(sd);
+            if (pn_is_clonable_leaf(si))
+               continue;
+            if (!pn_block_inside_loop(si->block, loop)) {
+               if (!nir_block_dominates(si->block, pre)) {
+                  ok = false;
+                  break;
+               }
+               continue;
+            }
+            int idx = sd->index < impl->ssa_alloc ? cand_idx[sd->index] : -1;
+            if (idx < 0 || !is_inv[idx]) {
+               ok = false;
+               break;
+            }
+         }
+         if (ok) {
+            is_inv[i] = true;
+            changed = true;
+         }
+      }
+   } while (changed);
+
+   unsigned *uf = ralloc_array(mem_ctx, unsigned, nr_cands);
+   for (unsigned i = 0; i < nr_cands; ++i)
+      uf[i] = i;
+
+   unsigned nr_inv = 0;
+   for (unsigned i = 0; i < nr_cands; ++i) {
+      if (!is_inv[i])
+         continue;
+      nr_inv++;
+      const unsigned nsrcs = cutset_instr_num_srcs(carr[i]);
+      for (unsigned s = 0; s < nsrcs; ++s) {
+         nir_def *sd = cutset_instr_src(carr[i], s)->ssa;
+         int src_i = sd->index < impl->ssa_alloc ? cand_idx[sd->index] : -1;
+         if (src_i >= 0 && is_inv[src_i]) {
+            unsigned ra = pn_uf_find(uf, i);
+            unsigned rb = pn_uf_find(uf, (unsigned)src_i);
+            if (ra != rb)
+               uf[rb] = ra;
+         }
+      }
+   }
+
+   if (nr_inv == 0) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   struct util_dynarray proposals;
+   util_dynarray_init(&proposals, mem_ctx);
+   bool *visited_root = rzalloc_array(mem_ctx, bool, nr_cands);
+
+   for (unsigned i = 0; i < nr_cands; ++i) {
+      if (!is_inv[i])
+         continue;
+      unsigned root = pn_uf_find(uf, i);
+      if (visited_root[root])
+         continue;
+      visited_root[root] = true;
+
+      bool *comp_set = rzalloc_array(mem_ctx, bool, nr_cands);
+      for (unsigned j = 0; j < nr_cands; ++j)
+         comp_set[j] = is_inv[j] && pn_uf_find(uf, j) == root;
+
+      bool *pruned = ralloc_array(mem_ctx, bool, nr_cands);
+      memcpy(pruned, comp_set, nr_cands * sizeof(bool));
+      cutset_prune_redundant_leaves(&est, carr, cand_idx, pruned, nr_cands);
+
+      struct cutset_metrics pm;
+      cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond, pruned,
+                      nr_cands, &pm, mem_ctx);
+
+      struct cutset_proposal prop = {0};
+      if (cutset_is_eligible(&pm)) {
+         prop.in_set = pruned;
+         prop.metrics = pm;
+         /* Also prepare a tighter SFU-prefix fallback if this component has
+          * net_halves > 0 and >= 2 SFUs, in case the full pruned set does not
+          * fit occ_max. */
+         if (pm.net_halves > 0 && pm.sfu_ops >= 2) {
+            for (unsigned k = 2; k >= 1; --k) {
+               bool *sub = rzalloc_array(mem_ctx, bool, nr_cands);
+               if (cutset_build_sfu_prefix(&est, carr, cand_idx, comp_set,
+                                           nr_cands, k, sub)) {
+                  struct cutset_metrics sm;
+                  cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond,
+                                  sub, nr_cands, &sm, mem_ctx);
+                  if (cutset_is_eligible(&sm) && sm.net_halves < pm.net_halves) {
+                     prop.fallback_set = sub;
+                     prop.fallback_metrics = sm;
+                     prop.has_fallback = true;
+                     break;
+                  }
+               }
+            }
+         }
+      } else {
+         /* Component was too wide (e.g. HeavyMarch b3 GGX basis): try tighter
+          * SFU-prefix cut-sets (2 SFUs, then 1 SFU). If the 2-SFU prefix has
+          * net_halves > 0, also keep the 1-SFU prefix as a tighter fallback
+          * (e.g. HeavyMarch b3 normalize prefix has net_halves == 0). */
+         for (unsigned k = 2; k >= 1; --k) {
+            bool *sub = rzalloc_array(mem_ctx, bool, nr_cands);
+            if (cutset_build_sfu_prefix(&est, carr, cand_idx, comp_set,
+                                        nr_cands, k, sub)) {
+               struct cutset_metrics sm;
+               cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond,
+                               sub, nr_cands, &sm, mem_ctx);
+               if (cutset_is_eligible(&sm)) {
+                  if (!prop.in_set) {
+                     prop.in_set = sub;
+                     prop.metrics = sm;
+                     if (sm.net_halves <= 0)
+                        break;
+                  } else if (sm.net_halves < prop.metrics.net_halves) {
+                     prop.fallback_set = sub;
+                     prop.fallback_metrics = sm;
+                     prop.has_fallback = true;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+
+      if (!prop.in_set)
+         continue;
+
+      unsigned denom = prop.metrics.net_halves <= 0
+                          ? 1u
+                          : (unsigned)(prop.metrics.net_halves + 1);
+      prop.score = (prop.metrics.benefit * 16u) / denom;
+      if (prop.metrics.net_halves <= 0)
+         prop.score += 10000u;
+      util_dynarray_append(&proposals, prop);
+   }
+
+   unsigned nr_props =
+      util_dynarray_num_elements(&proposals, struct cutset_proposal);
+   if (nr_props == 0) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   /* Sort proposals by ROI score descending (small list, simple selection). */
+   struct cutset_proposal *parr = proposals.data;
+   for (unsigned a = 0; a < nr_props; ++a) {
+      unsigned best = a;
+      for (unsigned b = a + 1; b < nr_props; ++b) {
+         if (parr[b].score > parr[best].score)
+            best = b;
+      }
+      if (best != a) {
+         struct cutset_proposal tmp = parr[a];
+         parr[a] = parr[best];
+         parr[best] = tmp;
+      }
+   }
+
+   bool hoisted_any = false;
+   unsigned hoisted_count = 0;
+   /* On heavy shaders (occ_max >= 144, e.g. HeavyMarch/VolFog/TileLight),
+    * cap total net live-through growth added per loop at 4 halves across all
+    * rounds so multiple cut-sets cannot accumulate into occupancy drops or
+    * backend RA spills, while still admitting pressure-neutral (net_halves <= 0)
+    * and high-ROI tiny-footprint cut-sets. */
+   const unsigned max_loop_added = initial_occ_max >= 144 ? 4u : 12u;
+   struct util_dynarray to_hoist;
+   util_dynarray_init(&to_hoist, mem_ctx);
+
+   for (unsigned p = 0; p < nr_props && hoisted_count < 6; ++p) {
+      const bool *chosen = parr[p].in_set;
+      const struct cutset_metrics *cm = &parr[p].metrics;
+      for (unsigned attempt = 0; attempt < 2; ++attempt) {
+         if (attempt == 1) {
+            if (!parr[p].has_fallback)
+               break;
+            chosen = parr[p].fallback_set;
+            cm = &parr[p].fallback_metrics;
+         }
+
+         unsigned add_h = cm->net_halves > 0 ? (unsigned)cm->net_halves : 0u;
+         if (add_h > 0 && *loop_added_halves + add_h > max_loop_added)
+            continue;
+
+         util_dynarray_clear(&to_hoist);
+         for (unsigned j = 0; j < nr_cands; ++j) {
+            if (chosen[j])
+               util_dynarray_append(&to_hoist, carr[j]);
+         }
+         unsigned nr_hoist =
+            util_dynarray_num_elements(&to_hoist, nir_instr *);
+         if (nr_hoist == 0)
+            continue;
+
+         if (cutset_fits_occupancy(impl, encoding, budget, cap_rt_compute, loop,
+                                   pre, util_dynarray_begin(&to_hoist),
+                                   nr_hoist, initial_occ_max)) {
+            cutset_commit_hoist(loop, pre, util_dynarray_begin(&to_hoist),
+                                nr_hoist);
+            nir_progress(true, impl, nir_metadata_control_flow);
+            hoisted_any = true;
+            hoisted_count++;
+            *loop_added_halves += add_h;
+            break;
+         }
+      }
+   }
+
+   ralloc_free(mem_ctx);
+   return hoisted_any;
+}
+
+static bool
+hoist_high_roi_cutsets_cf_list(nir_function_impl *impl,
+                               enum agx_isa_encoding encoding, unsigned budget,
+                               bool cap_rt_compute, struct exec_list *list,
+                               unsigned initial_occ_max)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= hoist_high_roi_cutsets_cf_list(
+            impl, encoding, budget, cap_rt_compute, &nif->then_list,
+            initial_occ_max);
+         progress |= hoist_high_roi_cutsets_cf_list(
+            impl, encoding, budget, cap_rt_compute, &nif->else_list,
+            initial_occ_max);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= hoist_high_roi_cutsets_cf_list(
+            impl, encoding, budget, cap_rt_compute, &loop->body,
+            initial_occ_max);
+         progress |= hoist_high_roi_cutsets_cf_list(
+            impl, encoding, budget, cap_rt_compute, &loop->continue_list,
+            initial_occ_max);
+         /* Run up to 2 rounds per loop so hoisting a 2-SFU prefix of a wider
+          * invariant subgraph (e.g. HeavyMarch b3 GGX basis) exposes a second
+          * high-ROI SFU cut-set if occupancy headroom still permits. */
+         unsigned loop_added_halves = 0;
+         for (unsigned round = 0; round < 2; ++round) {
+            if (!hoist_high_roi_cutsets_loop(impl, encoding, budget,
+                                             cap_rt_compute, loop,
+                                             initial_occ_max,
+                                             &loop_added_halves))
+               break;
+            progress = true;
+         }
+      }
+   }
+   return progress;
+}
+
+static bool
+agx_nir_opt_licm_high_roi_cutsets(nir_shader *shader,
+                                  enum agx_isa_encoding encoding,
+                                  unsigned budget, bool cap_rt_compute)
+{
+   bool any = false;
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble || !cf_list_has_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance |
+                                    nir_metadata_live_defs);
+      if (cf_list_has_unsafe_preheader_loop(&impl->body, true)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      /* Compute the function's initial occupancy ceiling once so greedy
+       * hoisting never crosses an occupancy cliff or exceeds `budget`. */
+      void *mem_ctx = ralloc_context(NULL);
+      BITSET_DECLARE(stack_live, 4096);
+      BITSET_WORD *est_live =
+         impl->ssa_alloc <= 4096 ? stack_live
+                                 : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
+      struct licm_estimate est = {
+         .encoding = encoding,
+         .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
+         .mem_ctx = mem_ctx,
+         .live = est_live,
+         .ssa_alloc = impl->ssa_alloc,
+      };
+      const unsigned max_file =
+         encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
+      unsigned impl_limit = MIN2(budget, max_file);
+      if (cap_rt_compute && !impl->function->is_preamble)
+         impl_limit = MIN2(impl_limit, AGX_M5_RT_REGISTER_BUDGET);
+      scan_shader_ra_props(&est, impl, &impl_limit);
+
+      unsigned func_base = 0;
+      struct util_dynarray tmp;
+      util_dynarray_init(&tmp, mem_ctx);
+      nir_foreach_block(block, impl) {
+         util_dynarray_clear(&tmp);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_phi)
+               util_dynarray_append(&tmp, instr);
+         }
+         unsigned pk = block_peak_instrs(
+            &est, block, &block->live_out, NULL, util_dynarray_begin(&tmp),
+            util_dynarray_num_elements(&tmp, nir_instr *));
+         func_base = MAX2(func_base, pk);
+      }
+
+      const unsigned limit =
+         ROUND_DOWN_TO(MIN2(impl_limit, max_file), est.align);
+      const unsigned base_demand = ALIGN_POT(func_base + est.reserve, est.align);
+      const unsigned occ_max =
+         base_demand <= limit
+            ? MIN2(limit,
+                   ROUND_DOWN_TO(
+                      agx_occupancy_for_register_count(base_demand).max_registers,
+                      est.align))
+            : 0u;
+      ralloc_free(mem_ctx);
+
+      if (occ_max == 0) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      bool progress = hoist_high_roi_cutsets_cf_list(
+         impl, encoding, budget, cap_rt_compute, &impl->body, occ_max);
+      any |= nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+   return any;
+}
+
 /*
  * Run nir_opt_licm if no loop or shader peak's estimated register demand would
  * exceed budget halves or cross an occupancy step with the invariants hoisted.
@@ -2062,31 +3060,35 @@ agx_nir_opt_licm_pressure_neutral(nir_shader *shader,
  * hoist only the invariant SFU chain so unrelated address math stays unhoisted
  * and full 1024-thread occupancy is preserved. All higher-pressure shaders
  * use exit-dominating blocks only (NULL filter), followed by pressure-neutral
- * per-chain hoisting (net_live_halves <= 0) when whole-shader LICM could not
- * hoist direct-body chains within budget.
+ * per-chain hoisting (net_live_halves <= 0) and high-ROI cut-set / conditional-
+ * block hoisting strictly bounded by the shader's occupancy ceiling.
  */
 bool
 agx_nir_opt_licm_for_encoding(nir_shader *shader, enum agx_isa_encoding encoding,
                               unsigned budget, bool cap_rt_compute)
 {
    bool any_hoist = false;
+   bool progress = false;
    if (simulate_shader_licm(shader, encoding, budget, cap_rt_compute,
                             LICM_SPEC_ALL, &any_hoist)) {
-      if (!any_hoist)
-         return false;
-      return nir_opt_licm(shader, agx_licm_filter_all);
+      if (any_hoist)
+         progress |= nir_opt_licm(shader, agx_licm_filter_all);
+      progress |= agx_nir_opt_licm_high_roi_cutsets(shader, encoding, budget,
+                                                    cap_rt_compute);
+      return progress;
    }
 
    if (shader_has_direct_body_sfu(shader) &&
        simulate_shader_licm(shader, encoding, budget, cap_rt_compute,
                             LICM_SPEC_SFU_CHAIN, &any_hoist)) {
-      bool progress = any_hoist ? nir_opt_licm(shader, agx_licm_filter_sfu)
-                                : false;
+      if (any_hoist)
+         progress |= nir_opt_licm(shader, agx_licm_filter_sfu);
       progress |= agx_nir_opt_licm_pressure_neutral(shader, encoding);
+      progress |= agx_nir_opt_licm_high_roi_cutsets(shader, encoding, budget,
+                                                    cap_rt_compute);
       return progress;
    }
 
-   bool progress = false;
    if (simulate_shader_licm(shader, encoding, budget, cap_rt_compute,
                             LICM_SPEC_NONE, &any_hoist) &&
        any_hoist) {
@@ -2094,6 +3096,8 @@ agx_nir_opt_licm_for_encoding(nir_shader *shader, enum agx_isa_encoding encoding
    }
 
    progress |= agx_nir_opt_licm_pressure_neutral(shader, encoding);
+   progress |= agx_nir_opt_licm_high_roi_cutsets(shader, encoding, budget,
+                                                 cap_rt_compute);
    return progress;
 }
 
