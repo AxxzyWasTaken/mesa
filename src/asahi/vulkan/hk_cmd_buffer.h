@@ -2980,6 +2980,8 @@ struct hk_cs {
    struct util_dynarray imm_write_query_ranges;
    /* Native AGX3 deferred occlusion availability stamps. Implies CDM. */
    struct util_dynarray oq_stamps;
+   /* Overflow inline occlusion availability records beyond oq_pending[3]. */
+   struct util_dynarray oq_pending_extra;
    /* Query words in kernel-bound timestamp buffers this stream accesses. */
    struct util_dynarray query_access_ranges;
    /* Host-CPU async query copy descriptors (struct hk_host_qcopy_op) recorded
@@ -5267,6 +5269,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->imm_writes = UTIL_DYNARRAY_INIT;
       cs->imm_write_query_ranges = UTIL_DYNARRAY_INIT;
       cs->oq_stamps = UTIL_DYNARRAY_INIT;
+      cs->oq_pending_extra = UTIL_DYNARRAY_INIT;
       cs->query_access_ranges = UTIL_DYNARRAY_INIT;
       cs->host_qcopies = UTIL_DYNARRAY_INIT;
       cs->ts_qresets = UTIL_DYNARRAY_INIT;
@@ -5498,6 +5501,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          !cmd->sync.xfer_depth && !cmd->sync.brl_transition_active &&
          !cmd->sync.kind_override;
       hk_sync_stream_created(cmd, cs, ptr, compute);
+      if (!compute && cmd->used_gfx &&
+          cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
+         cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
       if (rpack_head_cs_ok)
          cmd->render_pack.head_epoch = cmd->sync.epoch;
    } else if (ptr == &cmd->current_cs.cs &&
@@ -5909,6 +5915,7 @@ hk_cs_destroy(struct hk_cs *cs)
    cs->imm_writes_ordered = false;
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
+   util_dynarray_fini(&cs->oq_pending_extra);
    util_dynarray_fini(&cs->query_access_ranges);
    util_dynarray_fini(&cs->host_qcopies);
    util_dynarray_fini(&cs->ts_qresets);
@@ -5957,6 +5964,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    cs->imm_writes_ordered = false;
    hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
    hk_cs_recycle_dynarray(&cs->oq_stamps);
+   hk_cs_recycle_dynarray(&cs->oq_pending_extra);
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
    hk_cs_recycle_dynarray(&cs->host_qcopies);
    hk_cs_recycle_dynarray(&cs->ts_qresets);
@@ -6085,7 +6093,10 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
    cmd->state.oq_pending_render = NULL;
    const uint8_t count = render->oq_pending_count;
    render->oq_pending_count = 0;
-   if (!count)
+   const unsigned extra_count =
+      util_dynarray_num_elements(&render->oq_pending_extra,
+                                 struct hk_oq_pending);
+   if (!count && !extra_count)
       return;
 
    const uint16_t saved_kind = cmd->sync.kind_override;
@@ -6099,16 +6110,21 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
    cmd->sync.heap_reset_recording = saved_heap_rec;
    cmd->sync.oq_single_render_post_gfx = saved_oq_single;
    cmd->sync.kind_override = saved_kind;
-   if (!cs || vk_command_buffer_has_error(&cmd->vk))
+   if (!cs || vk_command_buffer_has_error(&cmd->vk)) {
+      util_dynarray_clear(&render->oq_pending_extra);
       return;
+   }
 
    if (!cs->imm_writes.data)
       cs->imm_writes = UTIL_DYNARRAY_INIT;
    if (!cs->oq_stamps.data)
       cs->oq_stamps = UTIL_DYNARRAY_INIT;
 
-   for (unsigned i = 0; i < count; ++i) {
-      const struct hk_oq_pending *p = &render->oq_pending[i];
+   const struct hk_oq_pending *extra =
+      extra_count ? render->oq_pending_extra.data : NULL;
+   for (unsigned i = 0; i < count + extra_count; ++i) {
+      const struct hk_oq_pending *p =
+         i < count ? &render->oq_pending[i] : &extra[i - count];
       const struct libagx_imm_write imm = {
          .address = p->avail_addr,
          .value = 1,
@@ -6124,6 +6140,7 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
       };
       util_dynarray_append(&cs->oq_stamps, stamp);
    }
+   util_dynarray_clear(&render->oq_pending_extra);
 
    if (cmd->current_cs.gfx != render)
       hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);

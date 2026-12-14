@@ -2236,11 +2236,58 @@ test_oq_query_range_and_event_poll_guards(void)
    test_chip = AGX_CHIP_G17P;
 }
 
+static void
+test_inline_overflow_extra(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *render = add_inline_render(cmd, 3);
+   render->oq_pending_extra = UTIL_DYNARRAY_INIT;
+   for (unsigned i = 3; i < 8; ++i) {
+      const uint32_t offset = 8 * (i + 1);
+      const struct hk_oq_pending extra = {
+         .avail_addr = 0x10000 + offset,
+         .handle = i + 1,
+         .offset_B = offset,
+         .avail_size = 8,
+      };
+      util_dynarray_append(&render->oq_pending_extra, extra);
+   }
+
+   hk_resolve_pending_oq_available(cmd);
+   struct hk_cs *post = last_cs(cmd);
+   T("overflow inline staging allocates one post-graphics stream for all 8",
+     cs_allocs == 1 && post != render && post->oq_avail_deferred &&
+        post->sync.dep[HK_SYNC_VDM].cut == render &&
+        !cmd->state.oq_pending_render && render->oq_pending_count == 0 &&
+        render->oq_pending_extra.size == 0);
+
+   const struct libagx_imm_write *writes = post->imm_writes.data;
+   const struct hk_oq_stamp *stamps = post->oq_stamps.data;
+   bool order_ok =
+      util_dynarray_num_elements(&post->imm_writes, struct libagx_imm_write) == 8 &&
+      util_dynarray_num_elements(&post->oq_stamps, struct hk_oq_stamp) == 8;
+   for (unsigned i = 0; order_ok && i < 8; ++i) {
+      const uint32_t offset = 8 * (i + 1);
+      order_ok &= writes[i].address == 0x10000 + offset && writes[i].value == 1 &&
+                  stamps[i].handle == i + 1 && stamps[i].offset_B == offset &&
+                  stamps[i].render_seq == render->sync.seq;
+   }
+   T("overflow inline staging preserves all 8 availability writes and stamps in order",
+     order_ok);
+
+   hk_resolve_deferred_oq_available(cmd);
+   T("overflow inline staging dispatches all 8 stores in one post_gfx batch",
+     ndispatched == 1 && dispatched[0].cs == post && dispatched[0].writes == 8 &&
+        nstreams(cmd) == 2);
+   util_dynarray_fini(&render->oq_pending_extra);
+}
+
 int
 main(void)
 {
    test_context = ralloc_context(NULL);
    test_inline_stamps();
+   test_inline_overflow_extra();
    test_inline_fallback(true);
    test_inline_fallback(false);
    test_inline_copy();

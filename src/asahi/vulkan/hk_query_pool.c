@@ -640,10 +640,9 @@ hk_queue_query_available_write(struct hk_cmd_buffer *cmd,
 }
 
 static void
-hk_cmd_end_query_stamped(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
-                         uint32_t query)
+hk_cmd_end_query_stamped(struct hk_cmd_buffer *cmd, struct hk_cs *render,
+                         struct hk_query_pool *pool, uint32_t query)
 {
-   struct hk_cs *render = cmd->current_cs.gfx;
    const uint64_t offset_B = hk_query_available_offset(pool, query);
 
    /* Fast path: stage up to 3 availability writes inline on the active render
@@ -652,15 +651,22 @@ hk_cmd_end_query_stamped(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    if (!cmd->current_cs.post_gfx &&
        (!cmd->state.oq_pending_render ||
         cmd->state.oq_pending_render == render) &&
-       render->oq_pending_count < ARRAY_SIZE(render->oq_pending) &&
        offset_B <= UINT32_MAX) {
-      render->oq_pending[render->oq_pending_count++] = (struct hk_oq_pending){
+      const struct hk_oq_pending entry = {
          .avail_addr = hk_query_available_addr(pool, query),
          .handle = pool->handle,
          .offset_B = (uint32_t)offset_B,
          .avail_size = (uint8_t)hk_query_available_size(pool),
       };
+      if (render->oq_pending_count < ARRAY_SIZE(render->oq_pending)) {
+         render->oq_pending[render->oq_pending_count++] = entry;
+      } else {
+         if (!render->oq_pending_extra.data)
+            render->oq_pending_extra = UTIL_DYNARRAY_INIT;
+         util_dynarray_append(&render->oq_pending_extra, entry);
+      }
       cmd->state.oq_pending_render = render;
+      cmd->render_pack.tail_open = false;
       return;
    }
 
@@ -1604,7 +1610,7 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
          hk_oq_select_counter(cmd);
          if (!end) {
             gfx->occlusion.begin_render_seq =
-               cmd->current_cs.gfx ? cmd->current_cs.gfx->sync.seq : 0;
+               cmd->current_cs.gfx ? cmd->current_cs.gfx->sync.seq : UINT32_MAX;
          }
       } else if (end) {
          cmd->state.gfx.occlusion.mode = AGX_VISIBILITY_MODE_NONE;
@@ -1613,7 +1619,7 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
                                             ? AGX_VISIBILITY_MODE_COUNTING
                                             : AGX_VISIBILITY_MODE_BOOLEAN;
          cmd->state.gfx.occlusion.begin_render_seq =
-            cmd->current_cs.gfx ? cmd->current_cs.gfx->sync.seq : 0;
+            cmd->current_cs.gfx ? cmd->current_cs.gfx->sync.seq : UINT32_MAX;
       }
 
       cmd->state.gfx.dirty |= HK_DIRTY_OCCLUSION;
@@ -1720,14 +1726,28 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
                                     hk_query_available_offset(pool, query),
                                     hk_query_available_size(pool));
          }
-      } else if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION &&
-                 pool->handle && cmd->current_cs.gfx &&
-                 cmd->current_cs.gfx->sync.seq ==
-                    cmd->state.gfx.occlusion.begin_render_seq) {
-         hk_cmd_end_query_stamped(cmd, pool, query);
       } else {
-         hk_queue_query_available_write(cmd, pool, query, 1, graphics);
+         struct hk_cs *oq_render = cmd->current_cs.gfx;
+         if (!oq_render && !cmd->current_cs.post_gfx &&
+             cmd->pass_merge.valid && cmd->pass_merge.cs &&
+             !list_is_empty(&cmd->control_streams) &&
+             list_last_entry(&cmd->control_streams, struct hk_cs, node) ==
+                cmd->pass_merge.cs)
+            oq_render = cmd->pass_merge.cs;
+
+         if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION &&
+             pool->handle && oq_render &&
+             oq_render->sync.seq ==
+                cmd->state.gfx.occlusion.begin_render_seq) {
+            hk_cmd_end_query_stamped(cmd, oq_render, pool, query);
+         } else {
+            hk_queue_query_available_write(cmd, pool, query, 1, graphics);
+         }
       }
+
+      if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION &&
+          !cmd->state.gfx.occlusion.active_count)
+         cmd->state.gfx.occlusion.begin_render_seq = 0;
    }
 }
 
