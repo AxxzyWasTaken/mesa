@@ -16986,8 +16986,7 @@ agx3_order_fragment_device_loads(agx_context *ctx)
       return false;
    if (((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          !ctx->key->dev.emit_agx3d) ||
-        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-         ctx->m5_hoist_window != 0)) &&
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
        !ctx->is_preamble &&
        (ctx->stage == MESA_SHADER_VERTEX ||
         ctx->stage == MESA_SHADER_FRAGMENT ||
@@ -17320,19 +17319,23 @@ agx3_merge_m5_word_loads(agx_context *ctx)
           ctx->stage == MESA_SHADER_COMPUTE)))
       return false;
 
-   const bool check_occ = ctx->stage != MESA_SHADER_FRAGMENT;
+   const bool frag_occ_guard = agx3b && ctx->stage == MESA_SHADER_FRAGMENT;
+   bool check_occ = ctx->stage != MESA_SHADER_FRAGMENT;
    unsigned occ_max_demand = UINT_MAX;
-   if (check_occ) {
+   if (check_occ || frag_occ_guard) {
       agx_compute_liveness(ctx);
       const unsigned file_budget = agx3_register_budget(ctx);
       const unsigned base_demand = agx_calc_register_demand(ctx, false);
       if (base_demand >= file_budget)
          return false;
-      const struct agx_occupancy occ =
-         agx_occupancy_for_register_count(base_demand);
-      const unsigned step_bound = MIN2(occ.max_registers, file_budget);
-      const unsigned safe_step = step_bound >= 4 ? step_bound - 4 : 0;
-      occ_max_demand = base_demand <= safe_step ? safe_step : base_demand;
+      if (check_occ || base_demand > 96u) {
+         check_occ = true;
+         const struct agx_occupancy occ =
+            agx_occupancy_for_register_count(base_demand);
+         const unsigned step_bound = MIN2(occ.max_registers, file_budget);
+         const unsigned safe_step = step_bound >= 4 ? step_bound - 4 : 0;
+         occ_max_demand = base_demand <= safe_step ? safe_step : base_demand;
+      }
    }
 
    /* A word a phi reads is better loaded alone, straight into the register
