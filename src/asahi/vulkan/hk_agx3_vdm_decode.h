@@ -50,13 +50,16 @@ extern "C" {
  * from rodata at (agx3_root_uniform - 4) and enable mesh uniform DMA. AGX3,
  * classic and AGX2 move to 60 / 46 / 42 when twin sources carry the line
  * stipple mode and vertex shaders may carry a software vertex source.
- * AGX3 and classic move to 61 / 47 for independent Layer defaults. */
-#define HK_AGX3_SHADER_BINARY_VERSION 61u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 47u
+ * AGX3 and classic move to 61 / 47 for independent Layer defaults.
+ * AGX3, classic and AGX2 move to 62 / 48 / 43 when shaders carry per-class
+ * image-view minLod candidate and emulated masks. */
+#define HK_AGX3_SHADER_BINARY_VERSION 62u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 48u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
- * root prefix, and the line stipple mode of twin sources. */
-#define HK_AGX2_SHADER_BINARY_VERSION 42u
+ * root prefix, the line stipple mode of twin sources, and per-class minLod
+ * masks. */
+#define HK_AGX2_SHADER_BINARY_VERSION 43u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

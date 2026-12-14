@@ -991,6 +991,63 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    agx_blit_render(pipe, info);
 }
 
+/* u_blitter writes depth with ALWAYS and no discard, or replaces the
+ * enabled colour channels. Only a single, unconditional full-surface draw
+ * makes the initial tile contents dead. Array blits can switch framebuffers
+ * (and flush the previous layer's writer) between draws.
+ */
+static void
+agx_blit_elide_reload(struct agx_context *ctx,
+                      const struct pipe_blit_info *info)
+{
+   struct pipe_resource *dst = info->dst.resource;
+   const struct pipe_box *box = &info->dst.box;
+
+   if (info->scissor_enable || info->alpha_blend ||
+       info->num_window_rectangles || info->window_rectangle_include ||
+       (info->render_condition_enable && ctx->cond_query) ||
+       info->sample0_only || info->dst_sample || info->swizzle_enable ||
+       dst->nr_samples > 1 || info->src.resource->nr_samples > 1 ||
+       agx_resource(dst)->bo == agx_resource(info->src.resource)->bo)
+      return;
+
+   if (info->dst.level > dst->last_level || info->src.box.width <= 0 ||
+       info->src.box.height <= 0 || info->src.box.depth != 1 ||
+       box->depth != 1 || box->z < 0 || box->x || box->y || box->width <= 0 ||
+       box->height <= 0 ||
+       (unsigned)box->width != u_minify(dst->width0, info->dst.level) ||
+       (unsigned)box->height != u_minify(dst->height0, info->dst.level))
+      return;
+
+   const struct util_format_description *desc =
+      util_format_description(info->dst.format);
+   const bool depth = util_format_has_depth(desc);
+   const unsigned channels = depth ? PIPE_MASK_Z : util_format_colormask(desc);
+   if (!channels || (info->mask & channels) != channels)
+      return;
+
+   /* u_blitter has restored the caller's framebuffer. Find the new writer
+    * after agx_flush_writer() and verify the exact surface it drew to.
+    */
+   struct agx_batch *batch = agx_writer_get(ctx, agx_resource(dst)->bo->handle);
+   const unsigned bit = depth ? PIPE_CLEAR_DEPTH : PIPE_CLEAR_COLOR0;
+   if (!batch || !agx_batch_is_active(batch) || batch->draws != 1 ||
+       batch->clear || batch->feedback || batch->native_rejected ||
+       batch->draws_refused || !(batch->resolve & bit))
+      return;
+
+   const struct pipe_surface *surf =
+      depth ? &batch->key.zsbuf : &batch->key.cbufs[0];
+   if (surf->texture != dst || surf->format != info->dst.format ||
+       surf->level != info->dst.level || surf->first_layer != box->z ||
+       surf->last_layer != box->z || batch->key.width != box->width ||
+       batch->key.height != box->height)
+      return;
+
+   /* Leave stencil, ZLS compression metadata and all stores intact. */
+   batch->load &= ~bit;
+}
+
 /* The GPU half of agx_blit(). A transfer map of a compressed level copies
  * through a staging image with this, because the CPU copy above maps the
  * level again and would never return. SNORM levels reach that copy: their
@@ -1091,6 +1148,7 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (agx_device(pipe->screen)->debug & AGX_DBG_FAULTTRACE)
       fprintf(stderr, "M5_BLIT entering u_blitter\n");
    util_blitter_blit(ctx->blitter, info, NULL);
+   agx_blit_elide_reload(ctx, info);
 
    /* The first DRI drawable validation seeds its private MSAA colourbuffer
     * from the WSI image. Keep that copy in the same tile batch, and publish

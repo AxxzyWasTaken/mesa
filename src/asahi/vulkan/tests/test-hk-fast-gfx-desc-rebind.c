@@ -489,6 +489,58 @@ bind_initial_and_arm(struct test_fixture *f, bool use_descbuf)
 }
 
 static void
+test_vertex_uniform_prefixes(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, true);
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   const uint64_t root = f.root_va.addr;
+   size_t count = 0;
+
+   /* Four attributes, with only the first and third bases read. The
+    * preamble needs set 0 but the pipeline also declares set 1. */
+   BITSET_SET_RANGE(vs->info.vs.attrib_components_read, 0, 15);
+   vs->info.vs.use_prolog = false;
+   vs->info.agx3_root_uniform = 36;
+   vs->b.info.agx3_preamble_in_base_half = 40;
+   vs->b.info.agx3_preamble_out_start_half = 48;
+   vs->b.info.agx3_uniform_dma[0].pointer = 36;
+   vs->b.info.agx3_uniform_dma[0].dest = 56;
+   vs->b.info.agx3_uniform_halfs[0] =
+      BITFIELD64_RANGE(0, 4) | BITFIELD64_RANGE(8, 4) | BITFIELD64_RANGE(40, 4);
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 3 && sources[0] == HK_G17P_RANGE_SOURCE_ATTRIB_BASE);
+   CHECK(ranges[0].size_halfs == 12);
+   CHECK(sources[1] == HK_G17P_RANGE_SOURCE_ROOT && ranges[1].size_halfs == 8);
+   CHECK(sources[2] == HK_G17P_RANGE_SOURCE_PUSH);
+
+   /* Even half of the second clamp keeps both dwords at the original
+    * location, after all four base slots. */
+   vs->b.info.agx3_uniform_halfs[0] |= BITFIELD64_BIT(19);
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 4 && sources[1] == HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP);
+   CHECK(ranges[1].start_halfs == 16 && ranges[1].size_halfs == 4);
+   CHECK(ranges[1].address == root + hk_root_descriptor_offset(draw.attrib_clamps));
+
+   /* A separate prolog keeps both tables. Unknown reads also keep every
+    * descriptor-set pointer. */
+   for (unsigned prolog = 0; prolog <= 1; ++prolog) {
+      vs->info.vs.use_prolog = prolog;
+      vs->b.info.agx3_uniform_halfs_valid = prolog;
+      CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
+                                            ranges, &count, sources));
+      CHECK(count == 4 && ranges[0].size_halfs == 16);
+      CHECK(ranges[1].size_halfs == 8);
+      CHECK(ranges[2].size_halfs == (prolog ? 8 : 12));
+   }
+   fixture_fini(&f);
+}
+
+static void
 test_fs_only_sets_rebind_and_zero_root_upload(void)
 {
    struct test_fixture f;
@@ -798,6 +850,65 @@ test_declines_and_guardrails(void)
    CHECK(f.cs.current == vdm_before);
    CHECK(cmd->state.upload_stats.root_uploads == root_uploads_before);
    cmd->uploader.main.offset = saved_main_off;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+
+   /* Allocated push descriptor flushes inline on fast draw without marking
+    * other_non_sets_dirty, keeping desc_rebind active (including VS
+    * AGX3_UNIFORM_DMA_BUFFER reads from pushed set 0). */
+   struct hk_push_descriptor_set push_set = {0};
+   push_set.size = 32;
+   push_set.data_dirty = true;
+   const struct hk_buffer_address push_cbv = {
+      .base_addr = UINT64_C(0x8c000000),
+      .size = 256,
+   };
+   memcpy(push_set.data, &push_cbv, sizeof(push_cbv));
+   desc->push[0] = &push_set;
+   desc->push_active = BITFIELD_BIT(0);
+   desc->push_dirty = BITFIELD_BIT(0);
+   const uint64_t prev_set0 = desc->root.sets[0];
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(desc->push_dirty == 0);
+   CHECK(desc->root.sets[0] != 0 && desc->root.sets[0] != prev_set0);
+   CHECK(!desc->root_change.other_non_sets_dirty);
+   CHECK(desc->fast_sets_dirty == 0);
+   desc->push[0] = NULL;
+
+   /* Embedded immutable samplers use the layout's device-lifetime BO (zero
+    * uploader traffic) and early-out when re-bound unchanged. */
+   uint8_t emb_bytes[64] = {0};
+   struct agx_va emb_va = {.addr = UINT64_C(0x9e000000), .size_B = 4096};
+   struct agx_bo emb_bo = {.dev = &f.dev.dev, .va = &emb_va, .size = 4096, .refcnt = 1};
+   f.dsl1.non_variable_descriptor_buffer_size = 64;
+   f.dsl1.embedded_samplers = emb_bytes;
+   f.dsl1.embedded_samplers_bo = &emb_bo;
+   const VkBindDescriptorBufferEmbeddedSamplersInfoEXT emb_info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS_INFO_EXT,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .layout = vk_pipeline_layout_to_handle(&f.pl),
+      .set = 1,
+   };
+   const uint32_t main_before_emb = cmd->uploader.main.offset;
+   const uint64_t gen_before_emb = desc->generation;
+   hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
+                                                  &emb_info);
+   CHECK(desc->root.sets[1] == emb_va.addr);
+   CHECK(desc->set_sizes[1] == 64);
+   CHECK(cmd->uploader.main.offset == main_before_emb);
+   CHECK(desc->generation == gen_before_emb + 1);
+   CHECK(emb_bo.refcnt == 2);
+
+   const uint64_t gen_after_first_emb = desc->generation;
+   const uint64_t np_after_first_emb = desc->non_push_generation;
+   const uint64_t nd_after_first_emb = desc->non_dynbuf_generation;
+   hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(hk_cmd_buffer_to_handle(cmd),
+                                                  &emb_info);
+   CHECK(desc->generation == gen_after_first_emb);
+   CHECK(desc->non_push_generation == np_after_first_emb);
+   CHECK(desc->non_dynbuf_generation == nd_after_first_emb);
+   CHECK(cmd->uploader.main.offset == main_before_emb);
+   f.dsl1.embedded_samplers = NULL;
+   f.dsl1.embedded_samplers_bo = NULL;
 
    fixture_fini(&f);
    printf("PASS test_declines_and_guardrails\n");
@@ -806,6 +917,7 @@ test_declines_and_guardrails(void)
 int
 main(void)
 {
+   test_vertex_uniform_prefixes();
    test_fs_only_sets_rebind_and_zero_root_upload();
    test_preamble_vs_descbuf_and_full_obj_rebind();
    test_declines_and_guardrails();

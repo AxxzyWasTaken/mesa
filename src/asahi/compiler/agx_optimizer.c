@@ -742,6 +742,100 @@ agx_optimizer_minifloat_select(agx_context *ctx, agx_instr **defs,
    }
 }
 
+/* Legalization can leave the minifloat flag set after rematerializing
+ * AGX3B clamp operands. Match the final operands themselves. Only tied
+ * min/max selects interpret the same constant in both pairs as a float.
+ */
+static bool
+agx3_can_fold_fsel_threshold(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 ||
+       I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != 1 || I->saturate)
+      return false;
+
+   agx_foreach_src(I, s) {
+      const agx_index x = I->src[s];
+      if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+          x.memory || x.abs || x.neg || agx_channels(x) != 1)
+         return false;
+   }
+
+   return I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+          I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_LE ||
+          I->fcond == AGX_FCOND_GE || agx_fcmpsel_is_tied_minmax(I);
+}
+
+bool
+agx_opt_agx3_fsel_immediates(agx_context *ctx)
+{
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble)
+      return false;
+
+   struct threshold {
+      uint32_t bits;
+      bool keep;
+   };
+   struct threshold *constants = calloc(ctx->alloc, sizeof(*constants));
+   if (!constants)
+      return false;
+
+   /* An immediate select can be longer. Avoid growing the program for a
+    * constant that still needs a register, e.g. for an integer select.
+    */
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].type == AGX_INDEX_NORMAL &&
+          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1)
+         constants[I->dest[0].value].bits = I->imm;
+
+      const bool fold = agx3_can_fold_fsel_threshold(I);
+      const bool tied = fold && agx_fcmpsel_is_tied_minmax(I);
+      agx_foreach_ssa_src(I, s) {
+         if (!fold || (!tied && s >= 2))
+            constants[I->src[s].value].keep = true;
+      }
+   }
+
+   bool progress = false;
+   agx_foreach_instr_global(ctx, I) {
+      if (!agx3_can_fold_fsel_threshold(I))
+         continue;
+
+      const bool tied = agx_fcmpsel_is_tied_minmax(I);
+      for (unsigned s = 0; s < 2; ++s) {
+         const struct threshold c = constants[I->src[s].value];
+         const float k = uif(c.bits);
+         if (c.keep || !isnormal(k) || !agx_minifloat_exact(k))
+            continue;
+
+         const agx_index imm = agx_immediate_f(k);
+         if (tied) {
+            /* AGX3B takes the minifloat twice. AGX3C/D fself32 takes
+             * an ordered comparison and a float alternative. Put k on
+             * the false arm so NaN x returns k. Equality is bit-exact
+             * because k is finite and nonzero, excluding signed-zero ties.
+             */
+            const agx_index x = I->src[s ^ 1];
+            I->src[0] = x;
+            I->src[1] = imm;
+            I->src[2] = x;
+            I->src[3] = imm;
+            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+               I->fcond = I->fcond == AGX_FCOND_GTN ? AGX_FCOND_GT
+                                                     : AGX_FCOND_LT;
+         } else {
+            /* Ordered comparisons select raw payloads. */
+            I->src[s] = imm;
+         }
+         I->fcmpsel_minifloat_select = tied;
+         progress = true;
+         break;
+      }
+   }
+
+   free(constants);
+   return progress;
+}
 
 /* Whether agx3_translate_mem() can encode an immediate index: with a byte
  * displacement it must fold into that displacement; without one it may also
@@ -1248,17 +1342,20 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
          I->op != AGX_OPCODE_FFMA)))
       return false;
 
-   /* M5 and G18G (AGX3C): an f16-destination ADD/MUL/FMA fed by an immediate
-    * has no grounded encoding -- the packer refuses `ffma d16, r32, #imm16, r32`
-    * (RayTracedGL1's IndirectInit raygen). Keep the explicit narrowing move in
-    * that case only; register-only producers still fold. */
+   /* Fold immediate operands only for native narrowing forms. AGX3D
+    * also needs the explicit move for an immediate-bearing FMUL. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
        (I->op != AGX_OPCODE_FMUL || agx_is_g18g(&ctx->key->dev))) {
+      bool has_imm = false;
       agx_foreach_src(I, s) {
          if (I->src[s].type == AGX_INDEX_IMMEDIATE)
-            return false;
+            has_imm = true;
       }
+      if (has_imm &&
+          (I->no_contraction || use->no_contraction ||
+           !agx3c_native_narrow_imm_falu(I, ctx->key->dev.emit_agx3d)))
+         return false;
    }
 
    /* ...and that narrowing FMUL takes plain unsaturated registers only: a
@@ -1289,6 +1386,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
 
    /* saturate(saturate(x)) = saturate(x) */
    I->saturate |= use->saturate;
+   I->no_contraction |= use->no_contraction;
    I->dest[0] = use->dest[0];
    return true;
 }
@@ -1938,11 +2036,97 @@ agx_optimizer_fold_icmp(agx_context *ctx, agx_instr *I)
    return folded;
 }
 
-static agx_instr *
-agx_optimizer_fold_icmpsel(agx_context *ctx, agx_instr *I)
+static bool
+agx_same_select_value(agx_index a, agx_index b);
+
+static bool
+agx_resolve_const_icond_operand(agx_instr **defs, agx_index s, uint32_t *val,
+                                enum agx_size *size_out)
 {
-   bool cond;
-   if (!agx_eval_immediate_icond(ctx, I->icond, I->src[0], I->src[1], &cond))
+   if (s.neg || s.abs || s.memory)
+      return false;
+   if (s.type == AGX_INDEX_IMMEDIATE) {
+      *val = s.value;
+      *size_out = s.size;
+      return true;
+   }
+   if (defs && s.type == AGX_INDEX_NORMAL && defs[s.value] &&
+       defs[s.value]->op == AGX_OPCODE_MOV_IMM) {
+      const uint32_t mask = s.size == AGX_SIZE_16 ? 0xffffu : 0xffffffffu;
+      *val = (uint32_t)defs[s.value]->imm & mask;
+      *size_out = s.size;
+      return true;
+   }
+   return false;
+}
+
+static bool
+agx_eval_const_icond(agx_context *ctx, agx_instr **defs, enum agx_icond icond,
+                     agx_index x, agx_index y, bool *result)
+{
+   if (agx_eval_immediate_icond(ctx, icond, x, y, result))
+      return true;
+
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding))
+      return false;
+
+   uint32_t xv = 0, yv = 0;
+   enum agx_size xsz = AGX_SIZE_32, ysz = AGX_SIZE_32;
+   if (!agx_resolve_const_icond_operand(defs, x, &xv, &xsz) ||
+       !agx_resolve_const_icond_operand(defs, y, &yv, &ysz))
+      return false;
+
+   const bool is_signed = icond == AGX_ICOND_SEQ || icond == AGX_ICOND_SLT ||
+                          icond == AGX_ICOND_SGT;
+   const bool use_16 =
+      (x.type == AGX_INDEX_NORMAL && xsz == AGX_SIZE_16) ||
+      (y.type == AGX_INDEX_NORMAL && ysz == AGX_SIZE_16);
+   if (x.type == AGX_INDEX_NORMAL && y.type == AGX_INDEX_NORMAL && xsz != ysz)
+      return false;
+
+   if (is_signed) {
+      int32_t sx = use_16 ? (int32_t)(int16_t)xv : (int32_t)xv;
+      int32_t sy = use_16 ? (int32_t)(int16_t)yv : (int32_t)yv;
+      switch (icond) {
+      case AGX_ICOND_SEQ:
+         *result = sx == sy;
+         return true;
+      case AGX_ICOND_SLT:
+         *result = sx < sy;
+         return true;
+      case AGX_ICOND_SGT:
+         *result = sx > sy;
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   switch (icond) {
+   case AGX_ICOND_UEQ:
+      *result = xv == yv;
+      return true;
+   case AGX_ICOND_ULT:
+      *result = xv < yv;
+      return true;
+   case AGX_ICOND_UGT:
+      *result = xv > yv;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static agx_instr *
+agx_optimizer_fold_icmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
+{
+   bool cond = true;
+   const bool same_arms =
+      !I->saturate && agx_same_select_value(I->src[2], I->src[3]) &&
+      I->src[2].size == I->dest[0].size &&
+      agx_channels(I->src[2]) == agx_channels(I->dest[0]);
+   if (!same_arms &&
+       !agx_eval_const_icond(ctx, defs, I->icond, I->src[0], I->src[1], &cond))
       return NULL;
 
    const agx_index chosen = cond ? I->src[2] : I->src[3];
@@ -2719,7 +2903,7 @@ agx_optimizer_forward(agx_context *ctx)
             agx_optimizer_select_guard(ctx, defs, I);
          }
          agx_instr *folded = I->op == AGX_OPCODE_ICMPSEL
-                                ? agx_optimizer_fold_icmpsel(ctx, I)
+                                ? agx_optimizer_fold_icmpsel(ctx, defs, I)
                                 : NULL;
          if (!folded)
             folded = agx_optimizer_fold_trivial_cmpsel(ctx, I);

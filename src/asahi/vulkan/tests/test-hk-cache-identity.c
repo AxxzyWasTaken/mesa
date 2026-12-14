@@ -114,12 +114,30 @@ main(void)
    unsetenv("BRL_PERFTEST");
    unsetenv("BRL_FRAME_ANATOMY");
    unsetenv("BRL_FRAME_ANATOMY_DUMP");
+   unsetenv("BRL_PRELINK");
+   unsetenv("BRL_PRELINK_EXTRA");
    const uint64_t env_base = hk_codegen_env_hash();
 
    setenv("AURORA_MESA_DEBUG", "nocompress", 1);
    CHECK(hk_codegen_env_hash() != env_base);
    unsetenv("AURORA_MESA_DEBUG");
    CHECK(hk_codegen_env_hash() == env_base);
+
+   /* Replay and draw must agree on the cache identity. Only the exact
+    * prelink option is runtime-only, including in combination with a
+    * code-generating option.
+    */
+   setenv("BRL_PRELINK", "fragment,unusedr8", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   setenv("BRL_PRELINK_EXTRA", "1", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("BRL_PRELINK_EXTRA");
+   setenv("BRL_PERFTEST", "noborder", 1);
+   const uint64_t with_prelink = hk_codegen_env_hash();
+   CHECK(with_prelink != env_base);
+   unsetenv("BRL_PRELINK");
+   CHECK(hk_codegen_env_hash() == with_prelink);
+   unsetenv("BRL_PERFTEST");
 
    setenv("BRL_PERFTEST", "noborder", 1);
    CHECK(hk_codegen_env_hash() != env_base);

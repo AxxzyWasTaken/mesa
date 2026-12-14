@@ -244,7 +244,7 @@ check_main_tps_policy(void)
 }
 
 static nir_shader *
-build_stage_nir(mesa_shader_stage stage, bool main_scratch)
+build_stage_nir(mesa_shader_stage stage, bool main_scratch, unsigned set)
 {
    nir_builder b =
       nir_builder_init_simple_shader(stage, &agx_nir_options, "m5_vs_cprog");
@@ -254,7 +254,7 @@ build_stage_nir(mesa_shader_stage stage, bool main_scratch)
    const unsigned ubo_bits = nir_address_format_bit_size(ubo_fmt);
    nir_def *idx = nir_vulkan_resource_index(
       &b, ubo_comps, ubo_bits, nir_imm_int(&b, 0),
-      .desc_set = 0, .binding = 0,
+      .desc_set = set, .binding = 0,
       .desc_type = nir_descriptor_type_uniform_buffer);
    nir_def *desc = nir_load_vulkan_descriptor(
       &b, ubo_comps, ubo_bits, idx,
@@ -387,9 +387,9 @@ build_scratch_stage_nir(mesa_shader_stage stage)
 }
 
 static void
-compile_production_case_ex(enum agx_chip chip, uint64_t features,
-                           mesa_shader_stage sw_stage, bool main_scratch,
-                           bool expect_cprog)
+compile_production_layout(enum agx_chip chip, uint64_t features,
+                          mesa_shader_stage sw_stage, bool main_scratch,
+                          bool expect_cprog, bool static_ubo)
 {
    fake_code_next = 0;
 
@@ -404,7 +404,14 @@ compile_production_case_ex(enum agx_chip chip, uint64_t features,
       .array_size = 1,
       .dynamic_buffer_index = 0,
    };
-   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+   struct vk_descriptor_set_layout *layouts[] = {
+      &layout->vk, &layout->vk, &layout->vk, &layout->vk,
+   };
+   if (static_ubo) {
+      layout->vk.dynamic_descriptor_count = 0;
+      layout->binding[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      layout->binding[0].stride = sizeof(struct hk_buffer_address);
+   }
 
    struct hk_instance *instance = calloc(1, sizeof(*instance));
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
@@ -422,14 +429,15 @@ compile_production_case_ex(enum agx_chip chip, uint64_t features,
    dev->dev = pdev->dev;
 
    const bool agx2 = agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
-   nir_shader *nir = agx2 ? build_scratch_stage_nir(sw_stage)
-                          : build_stage_nir(sw_stage, main_scratch);
+   nir_shader *nir = agx2
+      ? build_scratch_stage_nir(sw_stage)
+      : build_stage_nir(sw_stage, main_scratch, static_ubo ? 2 : 0);
    struct vk_shader_compile_info info = {
       .stage = sw_stage,
       .nir = nir,
       .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
       .robustness = &vk_robustness_disabled,
-      .set_layout_count = 1,
+      .set_layout_count = static_ubo ? ARRAY_SIZE(layouts) : 1,
       .set_layouts = layouts,
    };
    struct vk_features vk_feats = {0};
@@ -456,6 +464,15 @@ compile_production_case_ex(enum agx_chip chip, uint64_t features,
          CHECK(compute->b.info.scratch_size > 0);
       }
       goto destroy_shader;
+   }
+
+   /* The dynamic UBO comes from the root. A static UBO in set 2 needs
+    * the original slots through set 2 but no reservation for set 3. */
+   if (sw_stage == MESA_SHADER_VERTEX) {
+      CHECK(shader->info.set_count == (static_ubo ? 3 : 0));
+      CHECK(shader->b.info.agx3_uniform_halfs_valid);
+   } else {
+      CHECK(shader->info.set_count == info.set_layout_count);
    }
 
    if (main_scratch)
@@ -529,6 +546,19 @@ compile_production_case_ex(enum agx_chip chip, uint64_t features,
       shader->only_linked ? shader->only_linked : &dummy_linked;
    CHECK(hk_g17p_graphics_uniform_ranges(cmd, shader, linked, root_va, ranges,
                                          &count, sources));
+
+   if (expect_cprog) {
+      bool found_root = false;
+      for (size_t i = 0; i < count; ++i) {
+         if (sources[i] == HK_G17P_RANGE_SOURCE_ROOT &&
+             ranges[i].start_halfs == shader->info.agx3_root_uniform) {
+            CHECK(ranges[i].address == root_va);
+            CHECK(ranges[i].size_halfs == (static_ubo ? 16 : 4));
+            found_root = true;
+         }
+      }
+      CHECK(found_root);
+   }
 
    if (sw_stage == MESA_SHADER_VERTEX && !expect_cprog) {
       /* API VS uses uniform DMA for its dynamic UBO buffer; verify both the
@@ -604,6 +634,15 @@ destroy_shader:
 }
 
 static void
+compile_production_case_ex(enum agx_chip chip, uint64_t features,
+                           mesa_shader_stage sw_stage, bool main_scratch,
+                           bool expect_cprog)
+{
+   compile_production_layout(chip, features, sw_stage, main_scratch,
+                             expect_cprog, false);
+}
+
+static void
 compile_production_case(enum agx_chip chip, uint64_t features,
                         mesa_shader_stage sw_stage, bool expect_cprog)
 {
@@ -633,6 +672,9 @@ main(void)
    compile_production_case(AGX_CHIP_G17C, ep | v2, MESA_SHADER_VERTEX, false);
    compile_production_case(AGX_CHIP_G17C, ep | v1, MESA_SHADER_VERTEX, false);
 
+   /* AGX3D uses the same VS uniform layout with no constant program. */
+   compile_production_case(AGX_CHIP_G18G, ep | v2, MESA_SHADER_VERTEX, false);
+
    /* M5 lacking either exact prior barriers or stage prefixes preserves the
     * VS CProg. */
    compile_production_case(AGX_CHIP_G17C, 0, MESA_SHADER_VERTEX, true);
@@ -655,6 +697,13 @@ main(void)
 
    /* G17P preserves the VS CProg even with exact prior + stage prefixes v2. */
    compile_production_case(AGX_CHIP_G17P, ep | v2, MESA_SHADER_VERTEX, true);
+
+   /* Exercise both G15 launch ABIs, including a nonzero static set. */
+   const uint64_t spill = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+   compile_production_case(AGX_CHIP_G15S, 0, MESA_SHADER_VERTEX, false);
+   compile_production_case(AGX_CHIP_G15S, spill, MESA_SHADER_VERTEX, true);
+   compile_production_layout(AGX_CHIP_G15S, spill, MESA_SHADER_VERTEX,
+                             false, true, true);
 
    /* Native TES and GS raster hardware vertex variants compile cleanly without
     * a CProg on stage-prefix-capable M5 and retain direct root loads. */

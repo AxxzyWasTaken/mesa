@@ -7,6 +7,7 @@
  */
 #include "agx_state.h"
 #include <errno.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "asahi/compiler/agx_compile.h"
@@ -3028,6 +3029,16 @@ agx_nir_lower_g18_image_index(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+static unsigned
+agx_g17p_fragment_uniform_end(const struct agx_shader_info *info)
+{
+   if (!info->rodata.size_16)
+      return info->push_count;
+
+   return MAX2(info->push_count,
+               (unsigned)info->rodata.base_uniform + info->rodata.size_16);
+}
+
 /* hk_g17p_native_cprog_qualified(): the bounded native protocol launches it */
 static bool
 agx_g17p_fs_cprog_qualified(const struct agx_shader_info *info)
@@ -3040,6 +3051,41 @@ agx_g17p_fs_cprog_qualified(const struct agx_shader_info *info)
            agx3_cprog_static_spill_info_valid(info)) &&
           (!!info->agx3_preamble_inputs.count ==
            info->agx3_preamble_tps_inputs);
+}
+
+/* A preamble can absorb every memory access. Only the final main program's
+ * staging footprint proves that direct literal ranges can accompany it.
+ */
+static bool
+agx_g17p_fs_rodata_qualified(const struct agx_shader_info *info)
+{
+   return agx_g17p_fs_cprog_qualified(info) && info->agx3_staging_known &&
+          info->agx3_staging_halfs != 0;
+}
+
+/* hk_g17p_compile_vs_cprog() + hk_agx3_g17p_vertex_program_info(): native
+ * AGX3B vertex constant program launch contract (G15* with spill launch,
+ * G16G, G17P). */
+static bool
+agx_g17p_vs_cprog_qualified(enum agx_chip chip,
+                            const struct agx_shader_info *info,
+                            bool g17p_texture_resources)
+{
+   struct agx_vdm_state_update_template_info ti = {0};
+   return agx_chip_native_agx3(chip) &&
+          agx_g17p_fs_cprog_qualified(info) &&
+          info->texture_state_count == 0 && !info->uses_sampler_heap &&
+          (info->sampler_state_count == 0 ||
+           (g17p_texture_resources && info->sampler_state_count == 1)) &&
+          !(info->preamble_offset & 1) && !(info->preamble_size & 1) &&
+          info->preamble_offset <= info->binary_size &&
+          info->preamble_size <= info->binary_size - info->preamble_offset &&
+          (!info->agx3_preamble_tps_inputs ||
+           info->preamble_scratch_size >=
+              info->agx3_preamble_inputs.storage_bytes) &&
+          agx_vdm_state_update_vertex_ti_resources(
+             chip, info->preamble_scratch_size,
+             (uint32_t)info->agx3_preamble_staging_halfs * 2u, &ti);
 }
 
 /* hk_agx3_compute_cprog_supported(): native AGX3 compute constant program
@@ -3218,14 +3264,14 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
        * program (the byte-exact fs-flat-colour compiler ratchet covers that
        * sequence). A promoted literal instead requires an Ioto direct-uniform
        * range before a fragment with no asynchronous staging; that unwitnessed
-       * combination retires without shading on hardware. Keep ordinary UBO
-       * uniforms and proven compute/vertex promotion, but materialize fragment
-       * literals through the native immediate path. */
+       * combination retires without shading on hardware. Only the staged
+       * AGX3B constant-program attempt below may promote fragment literals. */
       .promote_constants =
          !(agx_chip_native_or_m5(dev->chip) &&
            stage == MESA_SHADER_FRAGMENT),
       .no_stop = !terminal,
       .secondary = secondary,
+      .fs.generated_blend = epilog != NULL,
       .g17p_emrt = epilog && epilog->native_spills,
        /* G17P binds the linked executable through a native Ioto program with
         * no executable preshader contract. Keep all stages monolithic,
@@ -3371,13 +3417,20 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
        !nir->info.fs.uses_sample_shading && !nir->info.fs.uses_fbfetch_output)
       agx_keep_inline_blend_nir(compiled, nir, &key);
 
-   /* G17P fragment and compute constant programs, mirroring Borealis: a
-    * shader that reads descriptor-backed memory compiles a clone with the
+   /* G17P vertex, fragment and compute constant programs, mirroring Borealis:
+    * a shader that reads descriptor-backed memory compiles a clone with the
     * native constant program and keeps it only when the native launch protocol
     * admits it; anything else compiles as before, without a preamble. */
    bool cprog_done = false;
    const bool try_fs_cprog =
       agx_dev_native_graphics_preamble(dev) && stage == MESA_SHADER_FRAGMENT &&
+      !secondary && !internal_kernel && key.no_preamble &&
+      (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
+       nir->info.num_images);
+   const bool try_vs_cprog =
+      agx_chip_native_agx3(dev->chip) &&
+      agx_dev_native_graphics_preamble(dev) &&
+      stage == MESA_SHADER_VERTEX && nir->info.stage == MESA_SHADER_VERTEX &&
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
@@ -3387,24 +3440,59 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       !secondary && !internal_kernel && key.no_preamble &&
       (nir->info.num_ubos || nir->info.num_ssbos || nir->info.num_textures ||
        nir->info.num_images);
-   if (try_fs_cprog || try_cs_cprog) {
+
+   /* Lowered texture operations need not appear in the resource counts.
+    * Qualify promoted fragments after packing and retry the original CProg
+    * if the main lacks staging or the promoted variant fails to compile.
+    */
+   const bool promote_fs =
+      try_fs_cprog && key.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const unsigned attempts =
+      promote_fs ? 2 : (try_fs_cprog || try_vs_cprog || try_cs_cprog);
+   for (unsigned i = 0; i < attempts && !cprog_done; ++i) {
       nir_shader *attempt = nir_shader_clone(NULL, nir);
       struct agx_shader_key ckey = key;
       ckey.no_preamble = false;
       ckey.g17p_native_uniforms = true;
-      if (try_cs_cprog)
+      if (promote_fs && i == 0)
+         ckey.promote_constants = true;
+      if (try_vs_cprog || try_cs_cprog)
          ckey.agx3_native_cprog = true;
+      if (try_vs_cprog) {
+         ckey.agx3_cprog_require_qualified = true;
+         ckey.agx3_cprog_reject_tex_state = true;
+      }
       const struct agx_shader_key cprog_key = ckey;
       if (attempt && agx_compile_shader_nir(attempt, &ckey, &compiled->b)) {
-         const bool qualified =
+         bool qualified =
             !compiled->b.info.has_preamble ||
             (try_fs_cprog
                 ? agx_g17p_fs_cprog_qualified(&compiled->b.info)
+                : try_vs_cprog
+                ? (agx_g17p_vs_cprog_qualified(
+                      dev->chip, &compiled->b.info,
+                      compiled->g17p_texture_resources) &&
+                   (!compiled->b.info.agx3_preamble_tps_inputs ||
+                    compiled->push_range_count ||
+                    compiled->g17p_texture_resources ||
+                    compiled->b.info.rodata.size_16))
                 : (agx_g17p_cs_cprog_qualified(&compiled->b.info) &&
                    (!compiled->b.info.agx3_preamble_tps_inputs ||
                     compiled->push_range_count ||
                     compiled->g17p_texture_resources ||
                     compiled->b.info.rodata.size_16)));
+
+         /* The same fragment variant may later link with a spilling epilog.
+          * Fall back now if the heap pointer and blend constants won't fit. */
+         if (try_fs_cprog && agx_chip_native_agx3(dev->chip)) {
+            if (compiled->b.info.rodata.size_16)
+               qualified &= agx_g17p_fs_rodata_qualified(&compiled->b.info);
+
+            uint16_t base;
+            qualified &= agx3_g17p_fragment_spill_base(
+               dev->chip, agx_g17p_fragment_uniform_end(&compiled->b.info), &base);
+         }
+
          if (qualified) {
             cprog_done = true;
             if (try_fs_cprog)
@@ -3611,6 +3699,32 @@ agx_nir_fold_zero_lod_bias(nir_shader *nir, uint32_t zero_lod_bias)
                                        &zero_lod_bias);
 }
 
+/* In compatibility-profile GL, glShadeModel(GL_FLAT) and
+ * GL_VERTEX_PROGRAM_TWO_SIDE are lowered in st/mesa on the fragment shader
+ * variant at draw time, after nir_opt_varyings has copied link-time
+ * interpolation qualifiers into the producer.
+ *
+ * When a producer writes legacy colour outputs whose draw-time interpolation
+ * can still change -- non-flat COL0/COL1 (which glShadeModel(GL_FLAT) turns
+ * flat) or BFC0/BFC1 (which are absent from link-time perspective_varyings
+ * because the link-time FS does not read them, so agx_nir_lower_uvs would
+ * group them as flat even under GL_SMOOTH) -- forget the stale link-time
+ * qualifiers so agx_nir_lower_uvs uses draw-time uvs_index uniforms instead
+ * of baking mismatched UVS offsets into the producer.
+ */
+static void
+agx_forget_shade_model_qualifiers(nir_shader *nir)
+{
+   const uint64_t front_color_slots = VARYING_BIT_COL0 | VARYING_BIT_COL1;
+   const uint64_t back_color_slots = VARYING_BIT_BFC0 | VARYING_BIT_BFC1;
+
+   if (nir->info.known_interpolation_qualifiers &&
+       ((nir->info.outputs_written & front_color_slots &
+         (nir->info.perspective_varyings | nir->info.linear_varyings)) ||
+        (nir->info.outputs_written & back_color_slots)))
+      nir->info.known_interpolation_qualifiers = false;
+}
+
 /* Does not take ownership of key. Clones if necessary. */
 
 static struct agx_compiled_shader *
@@ -3622,6 +3736,14 @@ agx_compile_variant(struct agx_device *dev,
    struct blob_reader reader;
    blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
    nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+
+   if (so->type == MESA_SHADER_FRAGMENT && key_->fs.inline_uniforms) {
+      NIR_PASS(_, nir, nir_inline_uniforms, nir->info.num_inlinable_uniforms,
+               key_->fs.inlined_uniforms,
+               nir->info.inlinable_uniform_dw_offsets);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dead_cf);
+   }
 
    /* Compiler statistics are GL_DEBUG_SOURCE_SHADER_COMPILER notifications.
     * Report them for application shaders only. Utility shaders (u_blitter,
@@ -3715,6 +3837,8 @@ agx_compile_variant(struct agx_device *dev,
             nir->info.linear_varyings = key->linear_varyings;
             nir->info.perspective_varyings =
                ~(key->flat_varyings | key->linear_varyings);
+         } else {
+            agx_forget_shade_model_qualifiers(nir);
          }
          if (key->g17g_fs_inputs) {
             uint64_t read = key->g17g_fs_inputs;
@@ -4207,6 +4331,8 @@ agx_compile_variant(struct agx_device *dev,
          gs_copy->info.linear_varyings = key_->gs.linear_varyings;
          gs_copy->info.perspective_varyings =
             ~(key_->gs.flat_varyings | key_->gs.linear_varyings);
+      } else {
+         agx_forget_shade_model_qualifiers(gs_copy);
       }
 
       struct agx_unlinked_uvs_layout uvs = {0};
@@ -4257,6 +4383,9 @@ agx_get_shader_variant(struct agx_screen *screen,
 {
    struct agx_compiled_shader *compiled =
       agx_disk_cache_retrieve(screen, so, key);
+
+   if (so->type == MESA_SHADER_FRAGMENT && key->fs.inline_uniforms)
+      so->info.inlined_variants++;
 
    if (!compiled) {
       compiled = agx_compile_variant(&screen->dev, debug_cb, so, key);
@@ -4570,19 +4699,397 @@ lower_g17g_gather_offset(nir_builder *b, nir_instr *instr, void *data)
    nir_tex_instr_remove_src(tex, offset_idx);
    return true;
 }
-/* Symbolically evaluate an inputless single-block vertex shader for
- * gl_VertexID in {0, 1, 2} to detect whether a 3-vertex direct draw covers
- * the full NDC square [-1, 1]^2. Returns 1 for CCW in NDC, 2 for CW in NDC,
- * or 0 otherwise. */
-uint8_t
-agx_nir_analyze_fullscreen_tri(nir_shader *nir, bool *out_z_in_01,
-                               bool *out_z_in_m11)
+enum agx_fsq_op {
+   AGX_FSQ_OP_CONST = 0,
+   AGX_FSQ_OP_ATTR,
+   AGX_FSQ_OP_UBO,
+   AGX_FSQ_OP_FADD,
+   AGX_FSQ_OP_FSUB,
+   AGX_FSQ_OP_FMUL,
+   AGX_FSQ_OP_FFMA,
+   AGX_FSQ_OP_FNEG,
+   AGX_FSQ_OP_FABS,
+   AGX_FSQ_OP_FMIN,
+   AGX_FSQ_OP_FMAX,
+   AGX_FSQ_OP_FSAT,
+   AGX_FSQ_OP_FDIV,
+   AGX_FSQ_OP_FRCP,
+};
+
+#define AGX_FSQ_MAX_OPS 96
+
+struct agx_fsq_instr {
+   uint8_t op;
+   uint8_t src[3];
+   uint16_t slot;
+   uint32_t imm;
+};
+
+struct agx_fsq_pos_prog {
+   uint8_t num_ops;
+   uint8_t pos_reg[4];
+   uint32_t attr_mask;
+   uint32_t ubo_mask;
+   struct agx_fsq_instr ops[AGX_FSQ_MAX_OPS];
+};
+
+/* Reject extreme/ill-conditioned clip-space w and NDC coordinates where
+ * fp32 rasterizer precision degrades or perspective division can overflow. */
+#define AGX_FSQ_MAX_NDC 1e6
+#define AGX_FSQ_MIN_W   1e-12
+#define AGX_FSQ_MAX_W   1e30
+
+static bool
+agx_clip_to_ndc(const float clip[4], double ndc[3], bool *z_in_01,
+                bool *z_in_m11)
+{
+   for (unsigned c = 0; c < 4; ++c) {
+      if (!isfinite(clip[c]))
+         return false;
+   }
+
+   const double w = (double)clip[3];
+   if (!(w >= AGX_FSQ_MIN_W && w <= AGX_FSQ_MAX_W))
+      return false;
+
+   ndc[0] = (double)clip[0] / w;
+   ndc[1] = (double)clip[1] / w;
+   ndc[2] = (double)clip[2] / w;
+   if (!isfinite(ndc[0]) || !isfinite(ndc[1]) || !isfinite(ndc[2]) ||
+       !(fabs(ndc[0]) <= AGX_FSQ_MAX_NDC) ||
+       !(fabs(ndc[1]) <= AGX_FSQ_MAX_NDC))
+      return false;
+
+   /* Evaluate clip-space depth bounds directly without division rounding. */
+   *z_in_01 &= ((double)clip[2] >= 0.0 && (double)clip[2] <= w);
+   *z_in_m11 &= ((double)clip[2] >= -w && (double)clip[2] <= w);
+   return true;
+}
+
+/* Knuth TwoSum: exact a + b = s + e in IEEE 754 round-to-nearest-even. */
+static inline void
+agx_two_sum(double a, double b, double *s, double *e)
+{
+   const double x = a + b;
+   const double bv = x - a;
+   *e = (a - (x - bv)) + (b - bv);
+   *s = x;
+}
+
+/* Exact sign (-1, 0, +1) of the sum of six exact doubles via Shewchuk's
+ * non-overlapping Grow-Expansion. Callers pass exact float*float products
+ * (<= 48-bit significands, exponent range [-298, 256]), so double overflow
+ * and underflow are impossible. */
+static int
+agx_exact_sum6_sign(const double t[6])
+{
+   double h[6];
+   unsigned len = 0;
+   for (unsigned k = 0; k < 6; ++k) {
+      double q = t[k];
+      if (q == 0.0)
+         continue;
+      unsigned out = 0;
+      for (unsigned i = 0; i < len; ++i) {
+         double s, e;
+         agx_two_sum(q, h[i], &s, &e);
+         q = s;
+         if (e != 0.0)
+            h[out++] = e;
+      }
+      if (q != 0.0)
+         h[out++] = q;
+      len = out;
+   }
+   if (len == 0)
+      return 0;
+   return h[len - 1] > 0.0 ? 1 : -1;
+}
+
+/* Exact sign (-1, 0, +1) of the NDC edge determinant
+ * (p1.x - p0.x) * (cy - p0.y) - (p1.y - p0.y) * (cx - p0.x)
+ * via the homogeneous determinant H = w0 * w1 * det (valid for w0, w1 > 0):
+ *   H = (x0*y1 - y0*x1) + cx*(y0*w1 - w0*y1) + cy*(w0*x1 - x0*w1)
+ * Every product of two finite binary32 floats uses at most 48 significand bits
+ * and is therefore exact in IEEE 754 double; cx, cy in {-1, +1} only flip
+ * the sign bit. */
+static int
+agx_exact_corner_edge_sign(const float clip0[4], const float clip1[4],
+                           double cx, double cy)
+{
+   const double x0 = (double)clip0[0];
+   const double y0 = (double)clip0[1];
+   const double w0 = (double)clip0[3];
+   const double x1 = (double)clip1[0];
+   const double y1 = (double)clip1[1];
+   const double w1 = (double)clip1[3];
+
+   const double terms[6] = {
+      x0 * y1,
+      -(y0 * x1),
+      cx * (y0 * w1),
+      -cx * (w0 * y1),
+      cy * (w0 * x1),
+      -cy * (x0 * w1),
+   };
+   return agx_exact_sum6_sign(terms);
+}
+
+/* Compute (p1 - p0) x (p2 - p0) in fp64 along with a strict lower bound on
+ * |cross| required to guarantee both non-degeneracy and an exact sign.
+ * Including clip-to-NDC division rounding (u = 2^-53 = DBL_EPSILON / 2),
+ * |fl(cross) - exact| <= 48.06 * u * scale^2 < 64 * DBL_EPSILON * scale^2. */
+static double
+agx_ndc_cross(const double p0[3], const double p1[3], const double p2[3],
+              double *out_min_mag)
+{
+   const double cross =
+      (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+   const double s0 = fmax(fabs(p0[0]), fabs(p0[1]));
+   const double s1 = fmax(fabs(p1[0]), fabs(p1[1]));
+   const double s2 = fmax(fabs(p2[0]), fabs(p2[1]));
+   const double scale = fmax(1.0, fmax(s0, fmax(s1, s2)));
+   *out_min_mag = fmax(1e-4, 64.0 * DBL_EPSILON * scale * scale);
+   return cross;
+}
+
+static bool
+agx_edge_contains_corner(const double p0[3], const double p1[3],
+                         const float clip0[4], const float clip1[4],
+                         double cx, double cy, bool ccw)
+{
+   const double edge =
+      (p1[0] - p0[0]) * (cy - p0[1]) - (p1[1] - p0[1]) * (cx - p0[0]);
+   const double scale =
+      fmax(1.0, fmax(fmax(fabs(p0[0]), fabs(p0[1])),
+                     fmax(fabs(p1[0]), fabs(p1[1]))));
+   const double err = 64.0 * DBL_EPSILON * scale * scale;
+   if (ccw) {
+      if (edge > err)
+         return true;
+      if (edge < -err)
+         return false;
+      return agx_exact_corner_edge_sign(clip0, clip1, cx, cy) >= 0;
+   } else {
+      if (edge < -err)
+         return true;
+      if (edge > err)
+         return false;
+      return agx_exact_corner_edge_sign(clip0, clip1, cx, cy) <= 0;
+   }
+}
+
+/* Check whether a single clip-space triangle covers the entire NDC square
+ * [-1, 1]^2. Returns 1 for CCW in NDC, 2 for CW in NDC, or 0 otherwise. */
+static uint8_t
+agx_tri_covers_ndc_square(const float pos[3][4], bool *out_z_in_01,
+                          bool *out_z_in_m11)
+{
+   double ndc[3][3];
+   bool z_in_01 = true;
+   bool z_in_m11 = true;
+   for (unsigned i = 0; i < 3; ++i) {
+      if (!agx_clip_to_ndc(pos[i], ndc[i], &z_in_01, &z_in_m11))
+         return 0;
+   }
+
+   double min_area2 = 0.0;
+   const double area2 = agx_ndc_cross(ndc[0], ndc[1], ndc[2], &min_area2);
+   if (!(fabs(area2) > min_area2))
+      return 0;
+
+   const bool ccw = area2 > 0.0;
+   static const double corners[4][2] = {
+      {-1.0, -1.0},
+      {1.0, -1.0},
+      {1.0, 1.0},
+      {-1.0, 1.0},
+   };
+
+   for (unsigned c = 0; c < 4; ++c) {
+      for (unsigned e = 0; e < 3; ++e) {
+         const unsigned a = e;
+         const unsigned b = (e + 1) % 3;
+         if (!agx_edge_contains_corner(ndc[a], ndc[b], pos[a], pos[b],
+                                       corners[c][0], corners[c][1], ccw))
+            return 0;
+      }
+   }
+
+   *out_z_in_01 = z_in_01;
+   *out_z_in_m11 = z_in_m11;
+   return ccw ? 1 : 2;
+}
+
+static bool
+agx_clip_pos_equal(const float a[4], const float b[4])
+{
+   return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+/* Check whether two clip-space triangles share an exact diagonal edge and
+ * together form a strictly convex quadrilateral covering [-1, 1]^2 without
+ * cracks. Returns a winding bitmask (bit 0 = CCW, bit 1 = CW) or 0. */
+static uint8_t
+agx_quad_pair_covers_ndc_square(const float a[3][4], const float b[3][4],
+                                bool *out_z_in_01, bool *out_z_in_m11)
+{
+   double na[3][3], nb[3][3];
+   bool z_in_01 = true;
+   bool z_in_m11 = true;
+   for (unsigned i = 0; i < 3; ++i) {
+      if (!agx_clip_to_ndc(a[i], na[i], &z_in_01, &z_in_m11) ||
+          !agx_clip_to_ndc(b[i], nb[i], &z_in_01, &z_in_m11))
+         return 0;
+   }
+
+   double min_area2_a = 0.0, min_area2_b = 0.0;
+   const double area2_a = agx_ndc_cross(na[0], na[1], na[2], &min_area2_a);
+   const double area2_b = agx_ndc_cross(nb[0], nb[1], nb[2], &min_area2_b);
+   if (!(fabs(area2_a) > min_area2_a) || !(fabs(area2_b) > min_area2_b))
+      return 0;
+
+   /* Find two distinct shared vertices forming the interior diagonal. Exact
+    * clip-space equality guarantees bit-identical edge equations and zero
+    * rasterization cracks along the shared seam. */
+   unsigned shared_a[2] = {0, 0};
+   unsigned shared_b[2] = {0, 0};
+   unsigned shared_cnt = 0;
+   bool used_b[3] = {false, false, false};
+
+   for (unsigned ia = 0; ia < 3 && shared_cnt < 2; ++ia) {
+      for (unsigned ib = 0; ib < 3; ++ib) {
+         if (used_b[ib])
+            continue;
+         if (agx_clip_pos_equal(a[ia], b[ib])) {
+            shared_a[shared_cnt] = ia;
+            shared_b[shared_cnt] = ib;
+            used_b[ib] = true;
+            shared_cnt++;
+            break;
+         }
+      }
+   }
+
+   if (shared_cnt != 2)
+      return 0;
+
+   const unsigned uniq_a = 3 - shared_a[0] - shared_a[1];
+   const unsigned uniq_b = 3 - shared_b[0] - shared_b[1];
+   const double *d0 = na[shared_a[0]];
+   const double *d1 = na[shared_a[1]];
+   const double *u0 = na[uniq_a];
+   const double *u1 = nb[uniq_b];
+
+   /* The two opposite vertices must lie strictly on opposite sides of D0->D1. */
+   double min_s0 = 0.0, min_s1 = 0.0;
+   const double s0 = agx_ndc_cross(d0, d1, u0, &min_s0);
+   const double s1 = agx_ndc_cross(d0, d1, u1, &min_s1);
+   if (!(fabs(s0) > min_s0) || !(fabs(s1) > min_s1) ||
+       (s0 > 0.0) == (s1 > 0.0))
+      return 0;
+
+   /* Perimeter order (D0, U0, D1, U1) must be strictly convex. */
+   const double *q[4] = {d0, u0, d1, u1};
+   const float *q_clip[4] = {
+      a[shared_a[0]],
+      a[uniq_a],
+      a[shared_a[1]],
+      b[uniq_b],
+   };
+   bool first_pos = false;
+   for (unsigned i = 0; i < 4; ++i) {
+      const double *p0 = q[i];
+      const double *p1 = q[(i + 1) & 3];
+      const double *p2 = q[(i + 2) & 3];
+      double min_cross = 0.0;
+      const double cross = agx_ndc_cross(p0, p1, p2, &min_cross);
+      if (!(fabs(cross) > min_cross))
+         return 0;
+      if (i == 0)
+         first_pos = cross > 0.0;
+      else if ((cross > 0.0) != first_pos)
+         return 0;
+   }
+
+   const bool q_ccw = first_pos;
+   static const double corners[4][2] = {
+      {-1.0, -1.0},
+      {1.0, -1.0},
+      {1.0, 1.0},
+      {-1.0, 1.0},
+   };
+
+   for (unsigned c = 0; c < 4; ++c) {
+      for (unsigned e = 0; e < 4; ++e) {
+         const unsigned next = (e + 1) & 3;
+         if (!agx_edge_contains_corner(q[e], q[next], q_clip[e], q_clip[next],
+                                       corners[c][0], corners[c][1], q_ccw))
+            return 0;
+      }
+   }
+
+   *out_z_in_01 = z_in_01;
+   *out_z_in_m11 = z_in_m11;
+   return (uint8_t)((area2_a > 0.0 ? 1u : 2u) | (area2_b > 0.0 ? 1u : 2u));
+}
+
+static uint8_t
+agx_check_fullscreen_geometry(enum mesa_prim mode, unsigned count,
+                              const float pos[6][4], bool *out_z_in_01,
+                              bool *out_z_in_m11)
 {
    *out_z_in_01 = false;
    *out_z_in_m11 = false;
 
+   if (count == 3 &&
+       (mode == MESA_PRIM_TRIANGLES || mode == MESA_PRIM_TRIANGLE_STRIP ||
+        mode == MESA_PRIM_TRIANGLE_FAN)) {
+      return agx_tri_covers_ndc_square(pos, out_z_in_01, out_z_in_m11);
+   }
+
+   if (count == 4 && mode == MESA_PRIM_TRIANGLE_STRIP) {
+      float t0[3][4], t1[3][4];
+      memcpy(t0[0], pos[0], sizeof(t0[0]));
+      memcpy(t0[1], pos[1], sizeof(t0[1]));
+      memcpy(t0[2], pos[2], sizeof(t0[2]));
+      /* GL triangle strips flip odd-triangle winding: (v2, v1, v3). */
+      memcpy(t1[0], pos[2], sizeof(t1[0]));
+      memcpy(t1[1], pos[1], sizeof(t1[1]));
+      memcpy(t1[2], pos[3], sizeof(t1[2]));
+      return agx_quad_pair_covers_ndc_square(t0, t1, out_z_in_01, out_z_in_m11);
+   }
+
+   if (count == 4 &&
+       (mode == MESA_PRIM_TRIANGLE_FAN || mode == MESA_PRIM_QUADS)) {
+      float t0[3][4], t1[3][4];
+      memcpy(t0[0], pos[0], sizeof(t0[0]));
+      memcpy(t0[1], pos[1], sizeof(t0[1]));
+      memcpy(t0[2], pos[2], sizeof(t0[2]));
+      memcpy(t1[0], pos[0], sizeof(t1[0]));
+      memcpy(t1[1], pos[2], sizeof(t1[1]));
+      memcpy(t1[2], pos[3], sizeof(t1[2]));
+      return agx_quad_pair_covers_ndc_square(t0, t1, out_z_in_01, out_z_in_m11);
+   }
+
+   if (count == 6 && mode == MESA_PRIM_TRIANGLES) {
+      return agx_quad_pair_covers_ndc_square(pos, pos + 3, out_z_in_01,
+                                             out_z_in_m11);
+   }
+
+   return 0;
+}
+
+/* Symbolically evaluate an inputless single-block vertex shader for
+ * gl_VertexID in 0..max_verts-1. Returns the number of leading vertices
+ * whose full vec4 gl_Position evaluated cleanly. */
+static unsigned
+agx_nir_eval_inputless_vs_positions(nir_shader *nir, float pos[6][4],
+                                    unsigned max_verts)
+{
    if (nir->info.stage != MESA_SHADER_VERTEX || nir->info.inputs_read != 0 ||
-       !(nir->info.outputs_written & VARYING_BIT_POS))
+       !(nir->info.outputs_written & VARYING_BIT_POS) || max_verts == 0 ||
+       max_verts > 6)
       return 0;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -4605,10 +5112,8 @@ agx_nir_analyze_fullscreen_tri(nir_shader *nir, bool *out_z_in_01,
    if (!vals)
       return 0;
 
-   float pos[3][4] = {{0}};
-   bool ok = true;
-
-   for (unsigned vid = 0; vid < 3 && ok; ++vid) {
+   unsigned valid_count = 0;
+   for (unsigned vid = 0; vid < max_verts; ++vid) {
       memset(vals, 0, impl->ssa_alloc * sizeof(*vals));
       uint8_t pos_mask = 0;
 
@@ -4734,59 +5239,257 @@ agx_nir_analyze_fullscreen_tri(nir_shader *nir, bool *out_z_in_01,
       }
 
       if (pos_mask != 0xf)
-         ok = false;
+         break;
+      valid_count++;
    }
 
    free(vals);
-   if (!ok)
+   return valid_count;
+}
+
+uint8_t
+agx_nir_analyze_fullscreen_quad(nir_shader *nir, enum mesa_prim mode,
+                                unsigned count, bool *out_z_in_01,
+                                bool *out_z_in_m11)
+{
+   *out_z_in_01 = false;
+   *out_z_in_m11 = false;
+   if (count != 3 && count != 4 && count != 6)
       return 0;
 
-   float nx[3], ny[3], nz[3];
-   bool z_in_01 = true;
-   bool z_in_m11 = true;
-   for (unsigned i = 0; i < 3; ++i) {
-      for (unsigned c = 0; c < 4; ++c) {
-         if (!isfinite(pos[i][c]))
-            return 0;
+   float pos[6][4] = {{0}};
+   if (agx_nir_eval_inputless_vs_positions(nir, pos, count) < count)
+      return 0;
+
+   return agx_check_fullscreen_geometry(mode, count, pos, out_z_in_01,
+                                        out_z_in_m11);
+}
+
+/* Symbolically evaluate an inputless single-block vertex shader for
+ * gl_VertexID in {0, 1, 2} to detect whether a 3-vertex direct draw covers
+ * the full NDC square [-1, 1]^2. Returns 1 for CCW in NDC, 2 for CW in NDC,
+ * or 0 otherwise. */
+uint8_t
+agx_nir_analyze_fullscreen_tri(nir_shader *nir, bool *out_z_in_01,
+                               bool *out_z_in_m11)
+{
+   return agx_nir_analyze_fullscreen_quad(nir, MESA_PRIM_TRIANGLES, 3,
+                                          out_z_in_01, out_z_in_m11);
+}
+
+struct agx_fsq_extract_ctx {
+   struct agx_fsq_pos_prog prog;
+   int16_t (*reg_map)[4];
+   unsigned ssa_alloc;
+};
+
+static int
+agx_fsq_emit_op(struct agx_fsq_extract_ctx *ectx, const struct agx_fsq_instr *ins)
+{
+   if (ectx->prog.num_ops >= AGX_FSQ_MAX_OPS)
+      return -1;
+   const uint8_t idx = ectx->prog.num_ops++;
+   ectx->prog.ops[idx] = *ins;
+   return idx;
+}
+
+static int
+agx_fsq_extract_comp(struct agx_fsq_extract_ctx *ectx, nir_def *def,
+                     unsigned comp, unsigned depth)
+{
+   if (!def || def->index >= ectx->ssa_alloc || comp >= def->num_components ||
+       comp >= 4 || def->bit_size != 32 || depth > AGX_FSQ_MAX_OPS)
+      return -1;
+
+   int16_t cached = ectx->reg_map[def->index][comp];
+   if (cached >= 0)
+      return cached;
+
+   nir_instr *instr = nir_def_instr(def);
+   int reg = -1;
+
+   if (instr->type == nir_instr_type_load_const) {
+      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      struct agx_fsq_instr ins = {
+         .op = AGX_FSQ_OP_CONST,
+         .imm = lc->value[comp].u32,
+      };
+      reg = agx_fsq_emit_op(ectx, &ins);
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_input) {
+         if (!nir_src_is_const(intr->src[0]) ||
+             nir_intrinsic_io_semantics(intr).high_16bits)
+            return -1;
+         const unsigned slot =
+            nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0]);
+         const unsigned attr_comp = nir_intrinsic_component(intr) + comp;
+         if (slot >= MIN2(AGX_MAX_ATTRIBS, 32u) || attr_comp >= 4)
+            return -1;
+         struct agx_fsq_instr ins = {
+            .op = AGX_FSQ_OP_ATTR,
+            .slot = (uint16_t)slot,
+            .imm = attr_comp,
+         };
+         reg = agx_fsq_emit_op(ectx, &ins);
+         if (reg >= 0)
+            ectx->prog.attr_mask |= BITFIELD_BIT(slot);
+      } else if (intr->intrinsic == nir_intrinsic_load_ubo) {
+         if (!nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]))
+            return -1;
+         const unsigned ubo_slot = nir_src_as_uint(intr->src[0]);
+         const uint64_t byte_off =
+            (uint64_t)nir_src_as_uint(intr->src[1]) + (uint64_t)comp * 4u;
+         if (ubo_slot >= MIN2(PIPE_MAX_CONSTANT_BUFFERS, 32u) ||
+             byte_off > UINT32_MAX - 4u)
+            return -1;
+         struct agx_fsq_instr ins = {
+            .op = AGX_FSQ_OP_UBO,
+            .slot = (uint16_t)ubo_slot,
+            .imm = (uint32_t)byte_off,
+         };
+         reg = agx_fsq_emit_op(ectx, &ins);
+         if (reg >= 0)
+            ectx->prog.ubo_mask |= BITFIELD_BIT(ubo_slot);
+      } else {
+         return -1;
       }
-      if (!(pos[i][3] > 0.0f))
-         return 0;
-      nx[i] = pos[i][0] / pos[i][3];
-      ny[i] = pos[i][1] / pos[i][3];
-      nz[i] = pos[i][2] / pos[i][3];
-      if (!isfinite(nx[i]) || !isfinite(ny[i]) || !isfinite(nz[i]))
-         return 0;
-      z_in_01 &= (nz[i] >= 0.0f && nz[i] <= 1.0f);
-      z_in_m11 &= (nz[i] >= -1.0f && nz[i] <= 1.0f);
+   } else if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      switch (alu->op) {
+      case nir_op_mov:
+         reg = agx_fsq_extract_comp(ectx, alu->src[0].src.ssa,
+                                    alu->src[0].swizzle[comp], depth + 1);
+         break;
+      case nir_op_vec2:
+      case nir_op_vec3:
+      case nir_op_vec4:
+         if (comp >= nir_op_infos[alu->op].num_inputs)
+            return -1;
+         reg = agx_fsq_extract_comp(ectx, alu->src[comp].src.ssa,
+                                    alu->src[comp].swizzle[0], depth + 1);
+         break;
+      default: {
+         enum agx_fsq_op op;
+         switch (alu->op) {
+         case nir_op_fadd: op = AGX_FSQ_OP_FADD; break;
+         case nir_op_fsub: op = AGX_FSQ_OP_FSUB; break;
+         case nir_op_fmul: op = AGX_FSQ_OP_FMUL; break;
+         case nir_op_ffma: op = AGX_FSQ_OP_FFMA; break;
+         case nir_op_fneg: op = AGX_FSQ_OP_FNEG; break;
+         case nir_op_fabs: op = AGX_FSQ_OP_FABS; break;
+         case nir_op_fmin: op = AGX_FSQ_OP_FMIN; break;
+         case nir_op_fmax: op = AGX_FSQ_OP_FMAX; break;
+         case nir_op_fsat: op = AGX_FSQ_OP_FSAT; break;
+         case nir_op_fdiv: op = AGX_FSQ_OP_FDIV; break;
+         case nir_op_frcp: op = AGX_FSQ_OP_FRCP; break;
+         default:
+            return -1;
+         }
+
+         const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+         struct agx_fsq_instr ins = {.op = (uint8_t)op};
+         for (unsigned i = 0; i < nsrc; ++i) {
+            int s = agx_fsq_extract_comp(ectx, alu->src[i].src.ssa,
+                                         alu->src[i].swizzle[comp], depth + 1);
+            if (s < 0)
+               return -1;
+            ins.src[i] = (uint8_t)s;
+         }
+         reg = agx_fsq_emit_op(ectx, &ins);
+         break;
+      }
+      }
+   } else {
+      return -1;
    }
 
-   const float area2 =
-      (nx[1] - nx[0]) * (ny[2] - ny[0]) - (ny[1] - ny[0]) * (nx[2] - nx[0]);
-   if (!(fabsf(area2) > 1e-4f))
-      return 0;
+   if (reg >= 0)
+      ectx->reg_map[def->index][comp] = (int16_t)reg;
+   return reg;
+}
 
-   const bool ccw = area2 > 0.0f;
-   static const float corners[4][2] = {
-      {-1.0f, -1.0f},
-      {1.0f, -1.0f},
-      {1.0f, 1.0f},
-      {-1.0f, 1.0f},
-   };
+/* Extract a compact straight-line evaluator for gl_Position from a VBO-backed
+ * single-block vertex shader (e.g. direct NDC quad VBO or MVP * vec4(pos, 1)
+ * used by fullscreen post-processing passes). Returns NULL if gl_Position
+ * depends on unsupported ops or exceeds AGX_FSQ_MAX_OPS. */
+static struct agx_fsq_pos_prog *
+agx_nir_extract_fsq_pos_prog(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_VERTEX || nir->info.inputs_read == 0 ||
+       !(nir->info.outputs_written & VARYING_BIT_POS))
+      return NULL;
 
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl || impl->ssa_alloc == 0 || impl->ssa_alloc > 512 ||
+       exec_list_length(&impl->body) != 1)
+      return NULL;
+
+   nir_cf_node *node = exec_node_data(nir_cf_node, exec_list_get_head(&impl->body),
+                                      node);
+   if (node->type != nir_cf_node_block)
+      return NULL;
+
+   nir_block *block = nir_cf_node_as_block(node);
+   nir_def *pos_def[4] = {NULL};
+   uint8_t pos_comp[4] = {0};
+   uint8_t pos_mask = 0;
+
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_store_output ||
+          nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
+         continue;
+      if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) != 0)
+         return NULL;
+      nir_def *src = intr->src[0].ssa;
+      if (src->bit_size != 32)
+         return NULL;
+      const unsigned base_comp = nir_intrinsic_component(intr);
+      const unsigned wmask = nir_intrinsic_write_mask(intr);
+      for (unsigned i = 0; i < src->num_components; ++i) {
+         if (!(wmask & BITFIELD_BIT(i)))
+            continue;
+         const unsigned dst = base_comp + i;
+         if (dst >= 4)
+            continue;
+         pos_def[dst] = src;
+         pos_comp[dst] = i;
+         pos_mask |= BITFIELD_BIT(dst);
+      }
+   }
+
+   if (pos_mask != 0xf)
+      return NULL;
+
+   struct agx_fsq_extract_ctx ectx = {0};
+   ectx.ssa_alloc = impl->ssa_alloc;
+   ectx.reg_map = malloc(impl->ssa_alloc * sizeof(*ectx.reg_map));
+   if (!ectx.reg_map)
+      return NULL;
+   memset(ectx.reg_map, -1, impl->ssa_alloc * sizeof(*ectx.reg_map));
+
+   bool ok = true;
    for (unsigned c = 0; c < 4; ++c) {
-      for (unsigned e = 0; e < 3; ++e) {
-         const unsigned a = e;
-         const unsigned b = (e + 1) % 3;
-         const float edge = (nx[b] - nx[a]) * (corners[c][1] - ny[a]) -
-                            (ny[b] - ny[a]) * (corners[c][0] - nx[a]);
-         if (ccw ? !(edge >= 0.0f) : !(edge <= 0.0f))
-            return 0;
+      int r = agx_fsq_extract_comp(&ectx, pos_def[c], pos_comp[c], 0);
+      if (r < 0) {
+         ok = false;
+         break;
       }
+      ectx.prog.pos_reg[c] = (uint8_t)r;
    }
 
-   *out_z_in_01 = z_in_01;
-   *out_z_in_m11 = z_in_m11;
-   return ccw ? 1 : 2;
+   free(ectx.reg_map);
+   if (!ok || ectx.prog.attr_mask == 0)
+      return NULL;
+
+   struct agx_fsq_pos_prog *prog = malloc(sizeof(*prog));
+   if (!prog)
+      return NULL;
+   *prog = ectx.prog;
+   return prog;
 }
 
 /* Determine the per-RT 4-bit RGBA channel masks a fragment shader writes
@@ -5103,9 +5806,32 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    NIR_PASS(_, nir, nir_opt_copy_prop);
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {
-      so->info.fullscreen_tri_winding = agx_nir_analyze_fullscreen_tri(
-         nir, &so->info.fullscreen_tri_z_in_01,
-         &so->info.fullscreen_tri_z_in_m11);
+      if (nir->info.inputs_read == 0) {
+         float pos[6][4] = {{0}};
+         const unsigned valid =
+            agx_nir_eval_inputless_vs_positions(nir, pos, 6);
+         if (valid >= 3) {
+            so->info.fullscreen_tri_winding = agx_check_fullscreen_geometry(
+               MESA_PRIM_TRIANGLES, 3, pos, &so->info.fullscreen_tri_z_in_01,
+               &so->info.fullscreen_tri_z_in_m11);
+         }
+         if (valid >= 4) {
+            so->info.fullscreen_strip4_winding = agx_check_fullscreen_geometry(
+               MESA_PRIM_TRIANGLE_STRIP, 4, pos,
+               &so->info.fullscreen_strip4_z_in_01,
+               &so->info.fullscreen_strip4_z_in_m11);
+            so->info.fullscreen_fan4_winding = agx_check_fullscreen_geometry(
+               MESA_PRIM_TRIANGLE_FAN, 4, pos, &so->info.fullscreen_fan4_z_in_01,
+               &so->info.fullscreen_fan4_z_in_m11);
+         }
+         if (valid >= 6) {
+            so->info.fullscreen_quad6_winding = agx_check_fullscreen_geometry(
+               MESA_PRIM_TRIANGLES, 6, pos, &so->info.fullscreen_quad6_z_in_01,
+               &so->info.fullscreen_quad6_z_in_m11);
+         }
+      } else {
+         so->info.fsq_pos = agx_nir_extract_fsq_pos_prog(nir);
+      }
    }
 
    NIR_PASS(
@@ -5188,6 +5914,14 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
       nir->info.stage = MESA_SHADER_VERTEX;
       nir->info.vs.tes_poly = true;
+   }
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_find_inlinable_uniforms(nir);
+      so->info.nr_inlinable_uniforms = nir->info.num_inlinable_uniforms;
+      memcpy(so->info.inlinable_uniform_dw_offsets,
+             nir->info.inlinable_uniform_dw_offsets,
+             sizeof(so->info.inlinable_uniform_dw_offsets));
    }
 
    blob_init(&so->serialized_nir);
@@ -5923,7 +6657,8 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
          m->preamble_scratch_size < m->agx3_preamble_inputs.storage_bytes)))
       return false;
    if (m->rodata.size_16 != a->rodata.size_16 ||
-       (m->rodata.size_16 && (m->rodata.base_uniform & 1)))
+       (m->rodata.size_16 && ((m->rodata.base_uniform & 1) ||
+                              !agx_g17p_fs_rodata_qualified(m))))
       return false;
 
    /* A program that spills where the main does not runs slower than the
@@ -6032,6 +6767,7 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
     * tile partitions. */
    struct agx_shader_key bkey = main->inline_blend_key;
    bkey.no_stop = false;
+   bkey.fs.generated_blend = !main->b.info.reads_tib;
    agx_epilog_tile_partitions(ekey, samples, &bkey);
    if (m5) {
       /* The M5 main compiles without a preamble: this program forms its own
@@ -6461,14 +7197,8 @@ agx_g17p_fragment_blend_constant_base(enum agx_chip chip,
    if (!cs || !base)
       return false;
 
-   unsigned occupied_halfs = cs->b.info.push_count;
-   if (cs->b.info.rodata.size_16) {
-      const unsigned rodata_end = (unsigned)cs->b.info.rodata.base_uniform +
-                                  cs->b.info.rodata.size_16;
-      occupied_halfs = MAX2(occupied_halfs, rodata_end);
-   }
-
-   return agx3_g17p_fragment_blend_constant_base(chip, occupied_halfs, base);
+   return agx3_g17p_fragment_blend_constant_base(
+      chip, agx_g17p_fragment_uniform_end(&cs->b.info), base);
 }
 
 /* Tessellation ignored here due to the hard rebinding we do atm */
@@ -6494,6 +7224,55 @@ agx_fs_launch_shader(const struct agx_context *ctx)
    return ctx->fs;
 }
 
+#define AGX_MAX_INLINED_VARIANTS 8
+
+/*
+ * Uber-shaders choose their path with uniforms: Hyprland's colour management
+ * switches on transfer-function uniforms. Each level of such an if-ladder costs
+ * every pixel a compare, jump and exec-mask pop, so compile the current values
+ * in, as radeonsi and zink do with the same NIR passes. The values come from
+ * constant buffer 0 as bound for this draw, and only when it is upload memory
+ * (PIPE_RESOURCE_FLAG_DRV_PRIV, agx_create_context): mesa/st writes every
+ * uniform change into a fresh upload and binds it, which raises
+ * AGX_STAGE_DIRTY_CONST. Any other buffer can change while it stays bound.
+ */
+static void
+agx_fs_inline_uniforms(struct agx_context *ctx,
+                       struct agx_uncompiled_shader *so,
+                       struct asahi_fs_shader_key *key)
+{
+   const struct agx_stage *s = &ctx->stage[MESA_SHADER_FRAGMENT];
+   const struct pipe_constant_buffer *cb = &s->cb[0];
+   unsigned n = so->info.nr_inlinable_uniforms;
+
+   if (!n || !(s->cb_mask & BITFIELD_BIT(0)) || !cb->buffer ||
+       !(cb->buffer->flags & PIPE_RESOURCE_FLAG_DRV_PRIV))
+      return;
+
+   /* Upload memory is always CPU-mapped */
+   struct agx_resource *rsrc = agx_resource(cb->buffer);
+   const uint8_t *map = (const uint8_t *)agx_bo_map(rsrc->bo) +
+                        rsrc->layout.level_offsets_B[0] + cb->buffer_offset;
+   uint32_t values[MAX_INLINABLE_UNIFORMS];
+   for (unsigned i = 0; i < n; ++i) {
+      unsigned offset_B = so->info.inlinable_uniform_dw_offsets[i] * 4;
+      if (offset_B + 4 > cb->buffer_size)
+         return;
+
+      memcpy(&values[i], map + offset_B, 4);
+   }
+
+   memcpy(key->inlined_uniforms, values, n * 4);
+   key->inline_uniforms = true;
+
+   /* Past the cap, keep using the variants already built but build no more */
+   if (so->info.inlined_variants >= AGX_MAX_INLINED_VARIANTS &&
+       !_mesa_hash_table_search(so->variants, key)) {
+      memset(key->inlined_uniforms, 0, sizeof(key->inlined_uniforms));
+      key->inline_uniforms = false;
+   }
+}
+
 static bool
 agx_update_fs(struct agx_batch *batch)
 {
@@ -6507,10 +7286,15 @@ agx_update_fs(struct agx_batch *batch)
     * sample_mask: SAMPLE_MASK
     * reduced_prim: PRIM
     */
+   struct agx_uncompiled_shader *so = ctx->stage[MESA_SHADER_FRAGMENT].shader;
+   bool inlined_changed =
+      so->info.nr_inlinable_uniforms &&
+      (ctx->stage[MESA_SHADER_FRAGMENT].dirty & AGX_STAGE_DIRTY_CONST);
+
    if (!(ctx->dirty & (AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG | AGX_DIRTY_RS |
                        AGX_DIRTY_BLEND | AGX_DIRTY_SAMPLE_MASK |
                        AGX_DIRTY_PRIM | AGX_DIRTY_QUERY)) &&
-       !ctx->stage[MESA_SHADER_GEOMETRY].dirty)
+       !ctx->stage[MESA_SHADER_GEOMETRY].dirty && !inlined_changed)
       return false;
 
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -6565,6 +7349,8 @@ agx_update_fs(struct agx_batch *batch)
 
    if (ctx->g17g_mrt_split)
       key.g17g_mrt_output = ctx->g17g_mrt_rt + 1;
+
+   agx_fs_inline_uniforms(ctx, so, &key);
 
    agx_update_shader(ctx, &ctx->fs, MESA_SHADER_FRAGMENT,
                      (union asahi_shader_key *)&key);
@@ -6733,13 +7519,13 @@ agx_update_fs(struct agx_batch *batch)
                                       agx_tilebuffer_spills(&batch->tilebuffer_layout);
    if (link_key.epilog.fs.native_spills) {
       uint16_t base;
-      if (!agx_g17p_fragment_blend_constant_base(dev->chip, ctx->fs, &base) ||
-          ALIGN_POT(base, 4) > 512 - 12) {
+      if (!agx3_g17p_fragment_spill_base(
+             dev->chip, agx_g17p_fragment_uniform_end(&ctx->fs->b.info), &base)) {
          mesa_loge("aurora: G17P spill table exceeds the native uniform file");
          ctx->linked.fs = NULL;
          return true;
       }
-      link_key.epilog.fs.emrt_heap_base = ALIGN_POT(base, 4);
+      link_key.epilog.fs.emrt_heap_base = base;
       link_key.epilog.fs.blend_constant_base =
          link_key.epilog.fs.emrt_heap_base + 4;
       link_key.epilog.fs.link.rt_spill_base = 0;
@@ -6935,6 +7721,7 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
 
    blob_finish(&so->serialized_nir);
    blob_finish(&so->early_serialized_nir);
+   free(so->info.fsq_pos);
 
    for (unsigned i = 0; i < MESA_PRIM_COUNT; ++i) {
       for (unsigned j = 0; j < 3; ++j) {
@@ -7524,9 +8311,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       struct agx_resource *rsrc = tex->rsrc;
-      agx_batch_reads(batch, tex->rsrc);
-      if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE)
-         agx_batch_note_vtx_read(batch, rsrc);
+      agx_batch_reads_stage(batch, rsrc, stage);
 
       /* Admit only resources covered by the native-backed stored path. */
       if (dev->chip == AGX_CHIP_G18G && rsrc->base.b.nr_samples > 1 &&
@@ -7622,24 +8407,16 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
 
       struct pipe_image_view *view = &ctx->stage[stage].images[i];
-      agx_batch_track_image(batch, view);
-      if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
-         if (((view->shader_access | view->access) & PIPE_IMAGE_ACCESS_WRITE) ||
-             (cs->so->info.image_pbe_mask & BITFIELD64_BIT(i)))
-            batch->vtx_needs_render_barrier = true;
-         else
-            agx_batch_note_vtx_read(batch, agx_resource(view->resource));
-      }
-      if (agx_chip_native_or_g18g(dev->chip) &&
-          view->resource->target == PIPE_BUFFER)
-         batch->stage_uniforms[stage].image_buffer_size[i] =
-            agx_texture_buffer_size_el(view->format, view->u.buf.size);
-
       /* A store to another binding does not consume this image's PBE.
        * Shader/API access flags can conservatively include writes even for
        * a size query; use the actual descriptor consumers recorded by NIR. */
       const bool needs_pbe =
          cs->so->info.image_pbe_mask & BITFIELD64_BIT(i);
+      agx_batch_track_image(batch, stage, view, needs_pbe);
+      if (agx_chip_native_or_g18g(dev->chip) &&
+          view->resource->target == PIPE_BUFFER)
+         batch->stage_uniforms[stage].image_buffer_size[i] =
+            agx_texture_buffer_size_el(view->format, view->u.buf.size);
 
       if (cs->so->info.image_address_mask & BITFIELD64_BIT(i)) {
          uint32_t metadata[10];
@@ -8318,6 +9095,7 @@ struct agx_g17p_graphics_template {
    struct agx_g17p_graphics_template *next;
    struct agx3_g17p_graphics_program_desc desc;
    struct agx3_ioto_uniform_range ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct agx3_cprog_inputs cprog_inputs;
    struct agx3_g17p_graphics_program_template program;
    bool has_plan;
    struct hk_g17p_patch_plan plan;
@@ -8331,8 +9109,8 @@ agx_g17p_graphics_desc_supports_plan(
    const struct agx3_g17p_graphics_program_desc *desc)
 {
    return !desc->preshader && !desc->preloaded_root &&
-          !desc->constant_program.code_size &&
-          !(desc->cprog_inputs && desc->cprog_inputs->count);
+          (!desc->constant_program.code_size ||
+           desc->constant_program.absolute_branch);
 }
 
 static inline bool
@@ -8351,7 +9129,25 @@ agx_g17p_graphics_template_matches_shape(
        a->colour_classes != desc->colour_classes ||
        a->imageblock.sample_size_B != desc->imageblock.sample_size_B ||
        a->imageblock.nr_samples != desc->imageblock.nr_samples ||
-       a->imageblock.tile_size_px != desc->imageblock.tile_size_px)
+       a->imageblock.tile_size_px != desc->imageblock.tile_size_px ||
+       a->constant_program.code_size != desc->constant_program.code_size ||
+       a->constant_program.code_va != desc->constant_program.code_va ||
+       a->constant_program.force_external !=
+          desc->constant_program.force_external ||
+       a->constant_program.request_prelude !=
+          desc->constant_program.request_prelude ||
+       a->constant_program.suppress_prelude !=
+          desc->constant_program.suppress_prelude ||
+       a->constant_program.absolute_branch !=
+          desc->constant_program.absolute_branch)
+      return false;
+
+   static const struct agx3_cprog_inputs empty;
+   const struct agx3_cprog_inputs *ai = a->cprog_inputs ? a->cprog_inputs : &empty;
+   const struct agx3_cprog_inputs *bi =
+      desc->cprog_inputs ? desc->cprog_inputs : &empty;
+   if (ai->count != bi->count || ai->storage_bytes != bi->storage_bytes ||
+       (ai->count && memcmp(ai->halves, bi->halves, sizeof(ai->halves))))
       return false;
 
    for (unsigned i = 0; i < desc->uniform_range_count; ++i) {
@@ -8388,8 +9184,8 @@ agx_g17p_graphics_template_emit_plan(
 
    /* Patch in cached stack memory before one sequential write into the
     * write-combined pipeline pool for ordinary program sizes. */
-   if (likely(len <= 512)) {
-      uint8_t buf[512];
+   if (likely(len <= 2048)) {
+      uint8_t buf[2048];
       memcpy(buf, entry->program.program.bytes, len);
       hk_g17p_patch_plan_apply(&entry->plan, ranges, buf);
       memcpy(output, buf, len);
@@ -8500,6 +9296,10 @@ agx_g17p_graphics_program_generate_cached(
    memcpy(entry->ranges, desc->uniform_ranges,
           desc->uniform_range_count * sizeof(entry->ranges[0]));
    entry->desc.uniform_ranges = entry->ranges;
+   if (desc->cprog_inputs) {
+      entry->cprog_inputs = *desc->cprog_inputs;
+      entry->desc.cprog_inputs = &entry->cprog_inputs;
+   }
 
    /* A layout whose ranges keep moving relative to each other gets one
     * address-independent template (each range its own 8-byte LDIMM base),
@@ -8822,6 +9622,29 @@ agx_draw_repeat_record_program(struct agx_batch *batch,
    r->program_ok = true;
 }
 
+/* Whether the uniform ranges a program loads cover every input half of its
+ * constant program. */
+static bool
+agx_cprog_inputs_covered(const struct agx3_cprog_inputs *inputs,
+                         const struct agx3_ioto_uniform_range *ranges,
+                         size_t count)
+{
+   for (unsigned half = 0; half < AGX3_CPROG_INPUT_HALVES; ++half) {
+      if (!(inputs->halves[half / 64] & BITFIELD64_BIT(half % 64)))
+         continue;
+
+      bool covered = false;
+      for (size_t i = 0; i < count && !covered; ++i) {
+         covered = half >= ranges[i].start_halfs &&
+                   half - ranges[i].start_halfs < ranges[i].size_halfs;
+      }
+      if (!covered)
+         return false;
+   }
+
+   return true;
+}
+
 static uint32_t
 agx_build_g17p_graphics_program(struct agx_batch *batch,
                                 struct agx_compiled_shader *cs,
@@ -8830,21 +9653,25 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
-   /* Only a fragment constant program the native protocol launches */
+   const struct agx_shader_info *pi = &cs->b.info;
+   /* Only a graphics constant program the native protocol launches */
    const bool fs_cprog = cs->stage == MESA_SHADER_FRAGMENT &&
-                         cs->b.info.has_preamble &&
-                         agx_g17p_fs_cprog_qualified(&cs->b.info);
+                         pi->has_preamble &&
+                         agx_g17p_fs_cprog_qualified(pi);
+   const bool vs_cprog = cs->stage == MESA_SHADER_VERTEX &&
+                         pi->has_preamble &&
+                         agx_g17p_vs_cprog_qualified(
+                            dev->chip, pi, cs->g17p_texture_resources);
+   const bool cprog = fs_cprog || vs_cprog;
    if (!linked || !linked->bo || !linked->bo->va || !linked->size ||
-       ((cs->b.info.has_preamble || cs->b.info.preamble_scratch_size) &&
-        !fs_cprog))
+       ((pi->has_preamble || pi->preamble_scratch_size) && !cprog))
       return 0;
-   if (fs_cprog && (!cs->bo || !cs->bo->va ||
-                    cs->b.info.preamble_offset > cs->b.info.binary_size ||
-                    cs->b.info.preamble_size >
-                       cs->b.info.binary_size - cs->b.info.preamble_offset ||
-                    (cs->b.info.agx3_preamble_tps_inputs &&
-                     cs->b.info.preamble_scratch_size <
-                        cs->b.info.agx3_preamble_inputs.storage_bytes)))
+   if (cprog && (!cs->bo || !cs->bo->va ||
+                 pi->preamble_offset > pi->binary_size ||
+                 pi->preamble_size > pi->binary_size - pi->preamble_offset ||
+                 (pi->agx3_preamble_tps_inputs &&
+                  pi->preamble_scratch_size <
+                     pi->agx3_preamble_inputs.storage_bytes)))
       return 0;
 
    /* Indirect records change their vertex parameters, not their fragment
@@ -8876,6 +9703,10 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
                                                  vertex ? range_table : NULL))
       return 0;
 
+   if (cprog && pi->agx3_preamble_tps_inputs &&
+       !agx_cprog_inputs_covered(&pi->agx3_preamble_inputs, ranges, count))
+      return 0;
+
    if (!agx_va_in_usc_window(dev, linked->bo->va->addr + linked->entry_offset))
       return 0;
 
@@ -8905,17 +9736,32 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
          .tile_size_px = batch->tilebuffer_layout.tile_size,
       },
    };
+   if (cprog) {
+      /* As hk_upload_g17p_graphics_program(): the main shader's own upload
+       * holds the constant program; linking relocates only the main part.
+       * Absolute branches keep patch-plan relocation independent of
+       * program_va. */
+      desc.constant_program = (struct agx_ioto_constant_program){
+         .code_size = pi->preamble_size,
+         .code_va = cs->bo->va->addr + pi->preamble_offset,
+         .force_external = true,
+         .absolute_branch = true,
+         .request_prelude = pi->agx3_preamble_uniform_inputs,
+      };
+      if (pi->agx3_preamble_tps_inputs)
+         desc.cprog_inputs = &pi->agx3_preamble_inputs;
+   }
 
    struct agx_bo *program_bo = NULL;
    struct agx_ptr t;
    size_t program_length = 0;
 
-   /* Without a constant program suffix, relocation does not depend on
+   /* With absolute constant-program branches, relocation does not depend on
     * program_va. Try the cached patch plan before computing a conservative size
     * bound so plan hits allocate the exact program size with no 6 KiB staging
     * buffer. */
    bool relocated = false;
-   if (!fs_cprog && linked->g17p_graphics_templates) {
+   if (linked->g17p_graphics_templates) {
       const struct agx_g17p_graphics_template *plan =
          agx_g17p_graphics_program_find_plan(linked, &desc);
       if (plan) {
@@ -8940,11 +9786,11 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
                                              &capacity))
          return 0;
 
-      const uint8_t *cprog_code = NULL;
-      if (fs_cprog) {
-         cprog_code = agx_bo_map(cs->bo);
+      if (cprog) {
+         const uint8_t *cprog_code = agx_bo_map(cs->bo);
          if (!cprog_code)
             return 0;
+         desc.constant_program.code = cprog_code + pi->preamble_offset;
          /* The bound above excludes the constant program's TPS input copies,
           * prelude, and branch (agx3_g17p_graphics_program_generate()).
           * Reserve the full maximum program size, matching
@@ -8959,21 +9805,6 @@ agx_build_g17p_graphics_program(struct agx_batch *batch,
          return 0;
 
       desc.program_va = t.gpu;
-      if (fs_cprog) {
-         /* As hk_upload_g17p_graphics_program(): the main shader's own upload
-          * holds the constant program; linking relocates only the main part. */
-         const struct agx_shader_info *pi = &cs->b.info;
-         desc.constant_program = (struct agx_ioto_constant_program){
-            .code = cprog_code + pi->preamble_offset,
-            .code_size = pi->preamble_size,
-            .code_va = cs->bo->va->addr + pi->preamble_offset,
-            .absolute_branch = true,
-            .request_prelude = pi->agx3_preamble_uniform_inputs,
-         };
-         if (pi->agx3_preamble_tps_inputs)
-            desc.cprog_inputs = &pi->agx3_preamble_inputs;
-      }
-
       if (!agx_g17p_graphics_program_cached(dev->chip, linked, &desc, t.cpu,
                                             capacity, &program_length))
          return 0;
@@ -9572,29 +10403,6 @@ agx_m5_graphics_program_cached(struct agx_device *dev,
    free(composed);
    simple_mtx_unlock(&agx_m5_template_lock);
    return created != NULL;
-}
-
-/* Whether the uniform ranges a program loads cover every input half of its
- * constant program. */
-static bool
-agx_cprog_inputs_covered(const struct agx3_cprog_inputs *inputs,
-                         const struct agx3_ioto_uniform_range *ranges,
-                         size_t count)
-{
-   for (unsigned half = 0; half < AGX3_CPROG_INPUT_HALVES; ++half) {
-      if (!(inputs->halves[half / 64] & BITFIELD64_BIT(half % 64)))
-         continue;
-
-      bool covered = false;
-      for (size_t i = 0; i < count && !covered; ++i) {
-         covered = half >= ranges[i].start_halfs &&
-                   half - ranges[i].start_halfs < ranges[i].size_halfs;
-      }
-      if (!covered)
-         return false;
-   }
-
-   return true;
 }
 
 static uint32_t
@@ -12373,6 +13181,19 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
  * which a target-zero clear value would otherwise overlap. This is the
  * Gallium form of hk_build_g17p_mixed_bg_eot().
  */
+/* On native AGX3 (Gen9), store R11G11B10_FLOAT through its own PBE class
+ * (channels 0x25) paired with the packed-32-bit IMGWBLK lane class (0x75,
+ * same as R10G10B10A2_UNORM), matching Borealis's hk_eot_pbe_format() /
+ * hk_eot_key_format(). This allows Gen9 lossless compression of
+ * R11G11B10_FLOAT render targets. */
+static enum pipe_format
+agx_gallium_g17p_eot_pbe_format(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_R11G11B10_FLOAT
+             ? format
+             : agx_g17p_rt0_pbe_format(format);
+}
+
 static struct asahi_bg_eot
 agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
                             const struct agx_bg_eot_key *framebuffer_key,
@@ -12490,7 +13311,7 @@ agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
          agx_pool_alloc_aligned(&batch->pool, descriptor_size * count, 32);
       for (unsigned i = 0; i < count; ++i) {
          struct pipe_image_view view = image_view_for_surface(surfs[i]);
-         view.format = agx_g17p_rt0_pbe_format(view.format);
+         view.format = agx_gallium_g17p_eot_pbe_format(view.format);
          const bool no_compress =
             batch->feedback & (PIPE_CLEAR_COLOR0 << rts[i]);
          if (!agx_batch_upload_pbe(
@@ -13158,6 +13979,12 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       return agx_build_native_g17g_bg_eot(batch, &key, store, partial_render);
 
    if (agx_chip_native_agx3(dev->chip)) {
+      if (store) {
+         for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt) {
+            if (key.tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT)
+               key.tib.logical_format[rt] = PIPE_FORMAT_R10G10B10A2_UNORM;
+         }
+      }
       if (agx_tilebuffer_spills(&key.tib)) {
          bool active = false;
          for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; ++rt) {
@@ -13360,7 +14187,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                agx_rejected_unless_oom(batch, "end-of-tile MRT attachment",
                                        (struct asahi_bg_eot){0});
             struct pipe_image_view view = image_view_for_surface(attachment);
-            view.format = agx_g17p_rt0_pbe_format(view.format);
+            view.format = agx_gallium_g17p_eot_pbe_format(view.format);
             const bool no_compress =
                batch->feedback & (PIPE_CLEAR_COLOR0 << rt);
             struct agx_gallium_pbe_descriptor *argument =
@@ -13375,7 +14202,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                agx_rejected_unless_oom(batch, "source-preserving resolve",
                                        (struct asahi_bg_eot){0});
             struct pipe_image_view view = image_view_for_surface(&resolve_surf);
-            view.format = agx_g17p_rt0_pbe_format(view.format);
+            view.format = agx_gallium_g17p_eot_pbe_format(view.format);
             struct agx_gallium_pbe_descriptor *argument =
                agx_pbe_descriptor_at(pbe.cpu, descriptor_size, pbe_index++);
             if (!agx_batch_upload_pbe(batch, argument, &view, true, true,
@@ -14755,14 +15582,14 @@ agx_g17p_draw_state(struct agx_batch *batch,
    }
    state->shader_tri_merge_disable =
       ctx->fs->b.info.needs_quad_derivatives ||
-      (batch->tilebuffer_layout.nr_samples > 1 &&
-       ctx->fs->epilog_key.write_z) ||
       /* The linker's own merge-disable bit. */
       (!agx_chip_tri_merge_across_side_effects(dev->chip) &&
        (linked_control & (UINT32_C(1) << 26)));
    state->coverage_tri_merge_disable =
       pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
-      pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
+      pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH ||
+      agx_hal200_msaa_tri_merge_disable(batch->tilebuffer_layout.nr_samples,
+                                       fs, &ctx->fs->epilog_key);
 
    /* The output select carries the vertex program's clip-distance planes,
     * point size and viewport/layer selectors alongside the fragment bits;
@@ -15925,11 +16752,38 @@ agx_encode_g17g_state(struct agx_batch *batch, uint8_t *out)
    return out;
 }
 
+/* Encode a native AGX3B vertex constant program's thread-invariant spill and
+ * staging-IPR quad counts into VDM State Update word 0 and pipeline template,
+ * matching agx_g17p_vertex_program_info() / Borealis. Without a preamble,
+ * preserve the existing word 0 and zero pipeline template. */
+static bool
+agx_g17p_vs_ti_words(enum agx_chip chip, const struct agx_compiled_shader *vs,
+                     uint32_t fallback_word0, uint32_t *word0_out,
+                     uint32_t *pipeline_template_out)
+{
+   if (!vs->b.info.has_preamble) {
+      *word0_out = fallback_word0;
+      *pipeline_template_out = 0;
+      return true;
+   }
+
+   struct agx_vdm_state_update_template_info ti = {0};
+   if (!agx_vdm_state_update_vertex_ti_resources(
+          chip, vs->b.info.preamble_scratch_size,
+          (uint32_t)vs->b.info.agx3_preamble_staging_halfs * 2u, &ti))
+      return false;
+
+   *word0_out = (uint32_t)ti.raw_state_load_count_12 << 8;
+   *pipeline_template_out = ti.raw_state_load_count_18 << 3;
+   return true;
+}
+
 static uint8_t *
 agx_g17p_emit_vs_state_update(struct agx_batch *batch, uint8_t *out,
                               const struct agx_compiled_shader *vs,
-                              uint32_t raw_word0, uint64_t pipeline,
-                              uint32_t outputs_out[2])
+                              uint32_t raw_word0,
+                              uint32_t raw_pipeline_template,
+                              uint64_t pipeline, uint32_t outputs_out[2])
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -15943,7 +16797,7 @@ agx_g17p_emit_vs_state_update(struct agx_batch *batch, uint8_t *out,
    const struct agx_vdm_state_update_info info = {
       .raw_vertex_shader_word0 = raw_word0,
       .pipeline = pipeline,
-      .raw_pipeline_template = 0,
+      .raw_pipeline_template = raw_pipeline_template,
       .raw_vertex_outputs = {outputs[0], outputs[1]},
       .raw_vertex_unknown = 0,
    };
@@ -16026,6 +16880,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
 
    bool vs_emitted = false;
    uint32_t vs_word0 = 0;
+   uint32_t vs_pipeline_template = 0;
    uint32_t vs_outputs[2] = {0, 0};
 
    /* HAL200 retains the vertex state update independently of its bind tail
@@ -16052,9 +16907,12 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
                                             NULL))
             return NULL;
 
-         vs_word0 = counts.opaque[0];
+         if (!agx_g17p_vs_ti_words(dev->chip, vs, counts.opaque[0], &vs_word0,
+                                   &vs_pipeline_template))
+            return NULL;
          out = agx_g17p_emit_vs_state_update(batch, out, vs, vs_word0,
-                                             pipeline, vs_outputs);
+                                             vs_pipeline_template, pipeline,
+                                             vs_outputs);
          if (!out)
             return NULL;
          vs_emitted = true;
@@ -16101,6 +16959,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
          (vs_emitted &&
           (!batch->g17p_have_latched_vs ||
            vs_word0 != batch->g17p_latched_vs_word0 ||
+           vs_pipeline_template != batch->g17p_latched_vs_pipeline_template ||
            vs_outputs[0] != batch->g17p_latched_vs_outputs[0] ||
            vs_outputs[1] != batch->g17p_latched_vs_outputs[1]));
       if (!need_bind_tail)
@@ -16115,6 +16974,7 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out,
       if (vs_emitted) {
          batch->g17p_have_latched_vs = true;
          batch->g17p_latched_vs_word0 = vs_word0;
+         batch->g17p_latched_vs_pipeline_template = vs_pipeline_template;
          batch->g17p_latched_vs_outputs[0] = vs_outputs[0];
          batch->g17p_latched_vs_outputs[1] = vs_outputs[1];
       }
@@ -16467,8 +17327,7 @@ agx_index_buffer_rsrc_ptr(struct agx_batch *batch,
    assert(!info->has_user_indices && "cannot use user pointers with indirect");
 
    struct agx_resource *rsrc = agx_resource(info->index.resource);
-   agx_batch_reads(batch, rsrc);
-   agx_batch_note_vtx_read(batch, rsrc);
+   agx_batch_reads_stage(batch, rsrc, MESA_SHADER_VERTEX);
 
    *extent =
       ALIGN_POT(rsrc->layout.size_B - rsrc->layout.level_offsets_B[0], 4);
@@ -16839,8 +17698,7 @@ agx_indirect_buffer_ptr(struct agx_batch *batch,
    assert(indirect->buffer && "drawauto already handled");
 
    struct agx_resource *rsrc = agx_resource(indirect->buffer);
-   agx_batch_reads(batch, rsrc);
-   agx_batch_note_vtx_read(batch, rsrc);
+   agx_batch_reads_stage(batch, rsrc, MESA_SHADER_VERTEX);
    return agx_map_gpu(rsrc) + indirect->offset;
 }
 
@@ -18824,6 +19682,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
    size_t vs_capacity = 0;
    struct agx3_g17p_graphics_program_desc vs_desc = {0};
    uint32_t vs_word0 = 0;
+   uint32_t vs_pipeline_template = 0;
    uint64_t draw_id_gpu = 0;
    unsigned draw_id_start = 0;
    unsigned draw_id_end = 0;
@@ -19024,6 +19883,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                         clean->g17p_have_latched_vs = true;
                         clean->g17p_latched_vs_shader = ctx->vs;
                         clean->g17p_latched_vs_word0 = vs_word0;
+                        clean->g17p_latched_vs_pipeline_template = vs_pipeline_template;
                         clean->g17p_latched_vs_outputs[0] = vs_outputs_tpl[0];
                         clean->g17p_latched_vs_outputs[1] = vs_outputs_tpl[1];
                      }
@@ -19054,7 +19914,8 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                                          program_length);
                      uint32_t vs_outputs[2] = {0, 0};
                      out = agx_g17p_emit_vs_state_update(
-                        clean, out, ctx->vs, vs_word0, t.gpu, vs_outputs);
+                        clean, out, ctx->vs, vs_word0, vs_pipeline_template,
+                        t.gpu, vs_outputs);
                      if (!out) {
                         fast = false;
                      } else {
@@ -19069,6 +19930,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                               clean->g17p_have_latched_vs = true;
                               clean->g17p_latched_vs_shader = ctx->vs;
                               clean->g17p_latched_vs_word0 = vs_word0;
+                              clean->g17p_latched_vs_pipeline_template = vs_pipeline_template;
                               clean->g17p_latched_vs_outputs[0] = vs_outputs[0];
                               clean->g17p_latched_vs_outputs[1] = vs_outputs[1];
                            }
@@ -19191,8 +20053,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
 
       if (clean) {
          struct agx_resource *indirect_rsrc = agx_resource(indirect->buffer);
-         agx_batch_reads(clean, indirect_rsrc);
-         agx_batch_note_vtx_read(clean, indirect_rsrc);
+         agx_batch_reads_stage(clean, indirect_rsrc, MESA_SHADER_VERTEX);
          indirect_rsrc_base = agx_map_gpu(indirect_rsrc);
          if (info->index_size)
             ib_base = agx_index_buffer_rsrc_ptr(clean, info, &ib_size);
@@ -19230,13 +20091,31 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
          if (needs_vs_update) {
             struct agx_compiled_shader *vs = ctx->vs;
             struct agx_linked_shader *linked = ctx->linked.vs;
+            const struct agx_shader_info *vpi = &vs->b.info;
+            const bool vs_cprog =
+               vpi->has_preamble &&
+               agx_g17p_vs_cprog_qualified(dev->chip, vpi,
+                                           vs->g17p_texture_resources);
+            const bool vs_cprog_ok =
+               !vs_cprog ||
+               (vs->bo && vs->bo->va &&
+                vpi->preamble_offset <= vpi->binary_size &&
+                vpi->preamble_size <= vpi->binary_size - vpi->preamble_offset &&
+                (!vpi->agx3_preamble_tps_inputs ||
+                 vpi->preamble_scratch_size >=
+                    vpi->agx3_preamble_inputs.storage_bytes));
             if (!linked || !linked->bo || !linked->bo->va || !linked->size ||
-                vs->b.info.has_preamble || vs->b.info.preamble_scratch_size ||
+                ((vpi->has_preamble || vpi->preamble_scratch_size) &&
+                 !vs_cprog) ||
+                !vs_cprog_ok ||
                 !agx_va_in_usc_window(dev,
                                       linked->bo->va->addr +
                                          linked->entry_offset) ||
                 !agx_g17p_collect_graphics_uniform_ranges(
                    clean, vs, linked, ranges, &range_count, &locs, NULL) ||
+                (vs_cprog && vpi->agx3_preamble_tps_inputs &&
+                 !agx_cprog_inputs_covered(&vpi->agx3_preamble_inputs, ranges,
+                                           range_count)) ||
                 (uses_draw_id && locs.uses_indirect_root) ||
                 !agx3_g17p_graphics_program_bound(dev->chip, ranges,
                                                   range_count, &vs_capacity)) {
@@ -19246,6 +20125,8 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                        (!uses_base_param || locs.params_range < 0)) {
                needs_vs_update = false;
             } else {
+               if (vs_cprog)
+                  vs_capacity = AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE;
                struct agx_vdm_state_vertex_shader_word_0_packed counts;
                agx_pack(&counts, VDM_STATE_VERTEX_SHADER_WORD_0, cfg) {
                   cfg.uniform_register_count = vs->b.info.push_count;
@@ -19255,48 +20136,315 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                   cfg.sampler_state_register_count =
                      translate_sampler_state_count(ctx, vs->stage);
                }
-               vs_word0 = counts.opaque[0];
-               const uint32_t provoking =
-                  ctx->rast->base.flatshade_first ? 0 : 2;
-               vs_outputs_tpl[0] =
-                  vs->uvs.vdm.opaque[0] +
-                  (clean->generate_primitive_id ? UINT32_C(0x100) : 0);
-               vs_outputs_tpl[1] =
-                  (ctx->rast->base.rasterizer_discard ? 0x30 + provoking
-                                                      : provoking) |
-                  (clean->generate_primitive_id ? UINT32_C(0x40) : 0);
-               const struct agx_vdm_state_update_info vs_info = {
-                  .raw_vertex_shader_word0 = vs_word0,
-                  .pipeline = AGX_IOTO_PROGRAM_ALIGNMENT,
-                  .raw_pipeline_template = 0,
-                  .raw_vertex_outputs = {vs_outputs_tpl[0], vs_outputs_tpl[1]},
-                  .raw_vertex_unknown = 0,
-               };
-               vs_state_tpl_valid =
-                  agx_vdm_state_update_pack(dev->chip, &vs_info, &vs_state_tpl);
-               vs_desc = (struct agx3_g17p_graphics_program_desc){
-                  .shader_va = linked->bo->va->addr + linked->entry_offset,
-                  .uniform_ranges = ranges,
-                  .uniform_range_count = range_count,
-                  .shader_binary_size = linked->size,
-                  .scratch_size = MAX2(linked->scratch_size,
-                                       linked->agx3_spectpr_scratch_size),
-                  .nr_gprs = linked->nr_gprs,
-                  .compiler_d_valid = linked->g17p_compiler_d_valid,
-                  .compiler_d = linked->g17p_compiler_d,
-                  .fragment = false,
-                  .writes_sample_mask = false,
-                  .colour_classes = linked->g17p_colour_classes,
-                  .imageblock = {
-                     .sample_size_B = clean->tilebuffer_layout.sample_size_B,
-                     .nr_samples = clean->tilebuffer_layout.nr_samples,
-                     .tile_size_px = clean->tilebuffer_layout.tile_size,
-                  },
-               };
+               if (!agx_g17p_vs_ti_words(dev->chip, vs, counts.opaque[0],
+                                         &vs_word0, &vs_pipeline_template)) {
+                  clean = NULL;
+                  can_skip = 0;
+               } else {
+                  const uint32_t provoking =
+                     ctx->rast->base.flatshade_first ? 0 : 2;
+                  vs_outputs_tpl[0] =
+                     vs->uvs.vdm.opaque[0] +
+                     (clean->generate_primitive_id ? UINT32_C(0x100) : 0);
+                  vs_outputs_tpl[1] =
+                     (ctx->rast->base.rasterizer_discard ? 0x30 + provoking
+                                                         : provoking) |
+                     (clean->generate_primitive_id ? UINT32_C(0x40) : 0);
+                  const struct agx_vdm_state_update_info vs_info = {
+                     .raw_vertex_shader_word0 = vs_word0,
+                     .pipeline = AGX_IOTO_PROGRAM_ALIGNMENT,
+                     .raw_pipeline_template = vs_pipeline_template,
+                     .raw_vertex_outputs = {vs_outputs_tpl[0], vs_outputs_tpl[1]},
+                     .raw_vertex_unknown = 0,
+                  };
+                  vs_state_tpl_valid =
+                     agx_vdm_state_update_pack(dev->chip, &vs_info, &vs_state_tpl);
+                  vs_desc = (struct agx3_g17p_graphics_program_desc){
+                     .shader_va = linked->bo->va->addr + linked->entry_offset,
+                     .uniform_ranges = ranges,
+                     .uniform_range_count = range_count,
+                     .shader_binary_size = linked->size,
+                     .scratch_size = MAX2(linked->scratch_size,
+                                          linked->agx3_spectpr_scratch_size),
+                     .nr_gprs = linked->nr_gprs,
+                     .compiler_d_valid = linked->g17p_compiler_d_valid,
+                     .compiler_d = linked->g17p_compiler_d,
+                     .fragment = false,
+                     .writes_sample_mask = false,
+                     .colour_classes = linked->g17p_colour_classes,
+                     .imageblock = {
+                        .sample_size_B = clean->tilebuffer_layout.sample_size_B,
+                        .nr_samples = clean->tilebuffer_layout.nr_samples,
+                        .tile_size_px = clean->tilebuffer_layout.tile_size,
+                     },
+                  };
+                  if (vs_cprog) {
+                     vs_desc.constant_program = (struct agx_ioto_constant_program){
+                        .code_size = vpi->preamble_size,
+                        .code_va = vs->bo->va->addr + vpi->preamble_offset,
+                        .force_external = true,
+                        .absolute_branch = true,
+                        .request_prelude = vpi->agx3_preamble_uniform_inputs,
+                     };
+                     if (vpi->agx3_preamble_tps_inputs)
+                        vs_desc.cprog_inputs = &vpi->agx3_preamble_inputs;
+                  }
+               }
             }
          }
       }
    }
+}
+
+static bool
+agx_bo_has_unretired_writer(struct agx_context *ctx, const struct agx_bo *bo)
+{
+   if (agx_writer_get(ctx, bo->handle) != NULL)
+      return true;
+
+   if (agx_bo_writer_syncobj(p_atomic_read(&bo->writer)) != 0)
+      return true;
+
+   unsigned i;
+   BITSET_FOREACH_SET(i, ctx->batches.active, AGX_MAX_BATCHES) {
+      util_dynarray_foreach(&ctx->batches.slots[i].bo_list.written,
+                            struct agx_bo *, entry) {
+         if (*entry == bo)
+            return true;
+      }
+   }
+   BITSET_FOREACH_SET(i, ctx->batches.queued, AGX_MAX_BATCHES) {
+      util_dynarray_foreach(&ctx->batches.slots[i].bo_list.written,
+                            struct agx_bo *, entry) {
+         if (*entry == bo)
+            return true;
+      }
+   }
+   BITSET_FOREACH_SET(i, ctx->batches.submitted, AGX_MAX_BATCHES) {
+      util_dynarray_foreach(&ctx->batches.slots[i].bo_list.written,
+                            struct agx_bo *, entry) {
+         if (*entry == bo)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+agx_buffer_cpu_readable(struct agx_context *ctx, struct pipe_resource *res,
+                        const uint8_t **out_ptr, size_t *out_size)
+{
+   if (!res || res->target != PIPE_BUFFER)
+      return false;
+
+   struct agx_resource *rsrc = agx_resource(res);
+   struct agx_bo *bo = rsrc->bo;
+   if (!bo || (bo->flags & AGX_BO_SHARED) || rsrc->base.is_shared || !bo->_map)
+      return false;
+
+   if (agx_bo_has_unretired_writer(ctx, bo))
+      return false;
+
+   size_t mapped_B = bo->_map_size ? MIN2(bo->size, bo->_map_size) : bo->size;
+   *out_ptr = (const uint8_t *)agx_bo_map(bo);
+   if (!*out_ptr)
+      return false;
+   *out_size = MIN2((size_t)res->width0, mapped_B);
+   return true;
+}
+
+static uint8_t
+agx_eval_vbo_fullscreen_coverage(struct agx_context *ctx,
+                                 const struct agx_fsq_pos_prog *prog,
+                                 const struct pipe_draw_info *info,
+                                 const struct pipe_draw_start_count_bias *draws,
+                                 bool *out_z_in_01, bool *out_z_in_m11)
+{
+   if (!prog || !ctx->attributes)
+      return 0;
+
+   const unsigned count = draws->count;
+   assert(count == 3 || count == 4 || count == 6);
+
+   uint32_t vtx_idx[6];
+   if (info->index_size) {
+      if (info->primitive_restart)
+         return 0;
+      const uint8_t *ib_ptr = NULL;
+      size_t ib_size = 0;
+      if (info->has_user_indices) {
+         ib_ptr = (const uint8_t *)info->index.user;
+         if (!ib_ptr || (uint64_t)draws->start + count > UINT32_MAX)
+            return 0;
+         ib_size = ((uint64_t)draws->start + count) * info->index_size;
+      } else if (!agx_buffer_cpu_readable(ctx, info->index.resource, &ib_ptr,
+                                          &ib_size)) {
+         return 0;
+      }
+      const uint64_t ib_end =
+         ((uint64_t)draws->start + count) * info->index_size;
+      if (ib_end > ib_size)
+         return 0;
+
+      for (unsigned k = 0; k < count; ++k) {
+         const uint8_t *p =
+            ib_ptr + ((uint64_t)draws->start + k) * info->index_size;
+         uint32_t raw = 0;
+         if (info->index_size == 1) {
+            raw = p[0];
+         } else if (info->index_size == 2) {
+            uint16_t v;
+            memcpy(&v, p, sizeof(v));
+            raw = v;
+         } else if (info->index_size == 4) {
+            memcpy(&raw, p, sizeof(raw));
+         } else {
+            return 0;
+         }
+         const int64_t biased = (int64_t)raw + draws->index_bias;
+         if (biased < 0 || biased > UINT32_MAX)
+            return 0;
+         vtx_idx[k] = (uint32_t)biased;
+      }
+   } else {
+      for (unsigned k = 0; k < count; ++k) {
+         const uint64_t idx = (uint64_t)draws->start + k;
+         if (idx > UINT32_MAX)
+            return 0;
+         vtx_idx[k] = (uint32_t)idx;
+      }
+   }
+
+   const uint8_t *ubo_ptr[32] = {NULL};
+   size_t ubo_size[32] = {0};
+   u_foreach_bit(slot, prog->ubo_mask) {
+      if (!(ctx->stage[MESA_SHADER_VERTEX].cb_mask & BITFIELD_BIT(slot)))
+         return 0;
+      const struct pipe_constant_buffer *cb =
+         &ctx->stage[MESA_SHADER_VERTEX].cb[slot];
+      if (cb->user_buffer) {
+         ubo_ptr[slot] = (const uint8_t *)cb->user_buffer;
+         ubo_size[slot] = cb->buffer_size;
+      } else if (cb->buffer) {
+         const uint8_t *ptr = NULL;
+         size_t total = 0;
+         if (!agx_buffer_cpu_readable(ctx, cb->buffer, &ptr, &total) ||
+             cb->buffer_offset > total)
+            return 0;
+         ubo_ptr[slot] = ptr + cb->buffer_offset;
+         ubo_size[slot] = MIN2((size_t)cb->buffer_size, total - cb->buffer_offset);
+      } else {
+         return 0;
+      }
+   }
+
+   float attr_vals[6][32][4];
+   u_foreach_bit(slot, prog->attr_mask) {
+      if (slot >= ctx->attributes->num_attribs)
+         return 0;
+      const struct agx_velem_key *ve = &ctx->attributes->key[slot];
+      if (ve->divisor != 0 || ve->instanced)
+         return 0;
+
+      const enum pipe_format fmt = ve->format;
+      if (util_format_is_pure_integer(fmt) || util_format_is_srgb(fmt) ||
+          util_format_is_compressed(fmt) ||
+          util_format_get_blockwidth(fmt) != 1 ||
+          util_format_get_blockheight(fmt) != 1)
+         return 0;
+      const unsigned elem_B = util_format_get_blocksize(fmt);
+      const struct util_format_unpack_description *udesc =
+         util_format_unpack_description(fmt);
+      if (!elem_B || !udesc || !udesc->unpack_rgba)
+         return 0;
+
+      const unsigned vbo = ctx->attributes->buffers[slot];
+      if (vbo >= PIPE_MAX_ATTRIBS || !(ctx->vb_mask & BITFIELD_BIT(vbo)))
+         return 0;
+      const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[vbo];
+      if (vb->is_user_buffer || !vb->buffer.resource)
+         return 0;
+
+      const uint8_t *ptr = NULL;
+      size_t total = 0;
+      if (!agx_buffer_cpu_readable(ctx, vb->buffer.resource, &ptr, &total))
+         return 0;
+
+      for (unsigned k = 0; k < count; ++k) {
+         const uint64_t off = (uint64_t)vb->buffer_offset +
+                              ctx->attributes->src_offsets[slot] +
+                              (uint64_t)vtx_idx[k] * ve->stride;
+         if (off > total || elem_B > total - off)
+            return 0;
+         util_format_unpack_rgba(fmt, attr_vals[k][slot], ptr + off, 1);
+      }
+   }
+
+   float pos[6][4];
+   float regs[AGX_FSQ_MAX_OPS];
+   for (unsigned k = 0; k < count; ++k) {
+      for (unsigned i = 0; i < prog->num_ops; ++i) {
+         const struct agx_fsq_instr *ins = &prog->ops[i];
+         float val = 0.0f;
+         switch (ins->op) {
+         case AGX_FSQ_OP_CONST:
+            memcpy(&val, &ins->imm, sizeof(val));
+            break;
+         case AGX_FSQ_OP_ATTR:
+            val = attr_vals[k][ins->slot][ins->imm];
+            break;
+         case AGX_FSQ_OP_UBO:
+            if ((uint64_t)ins->imm + 4u > ubo_size[ins->slot])
+               return 0;
+            memcpy(&val, ubo_ptr[ins->slot] + ins->imm, sizeof(val));
+            break;
+         case AGX_FSQ_OP_FADD:
+            val = regs[ins->src[0]] + regs[ins->src[1]];
+            break;
+         case AGX_FSQ_OP_FSUB:
+            val = regs[ins->src[0]] - regs[ins->src[1]];
+            break;
+         case AGX_FSQ_OP_FMUL:
+            val = regs[ins->src[0]] * regs[ins->src[1]];
+            break;
+         case AGX_FSQ_OP_FFMA:
+            val = fmaf(regs[ins->src[0]], regs[ins->src[1]], regs[ins->src[2]]);
+            break;
+         case AGX_FSQ_OP_FNEG:
+            val = -regs[ins->src[0]];
+            break;
+         case AGX_FSQ_OP_FABS:
+            val = fabsf(regs[ins->src[0]]);
+            break;
+         case AGX_FSQ_OP_FMIN:
+            val = fminf(regs[ins->src[0]], regs[ins->src[1]]);
+            break;
+         case AGX_FSQ_OP_FMAX:
+            val = fmaxf(regs[ins->src[0]], regs[ins->src[1]]);
+            break;
+         case AGX_FSQ_OP_FSAT:
+            val = CLAMP(regs[ins->src[0]], 0.0f, 1.0f);
+            break;
+         case AGX_FSQ_OP_FDIV:
+            val = regs[ins->src[0]] / regs[ins->src[1]];
+            break;
+         case AGX_FSQ_OP_FRCP:
+            val = 1.0f / regs[ins->src[0]];
+            break;
+         default:
+            return 0;
+         }
+         if (!isfinite(val))
+            return 0;
+         regs[i] = val;
+      }
+      for (unsigned c = 0; c < 4; ++c)
+         pos[k][c] = regs[prog->pos_reg[c]];
+   }
+
+   return agx_check_fullscreen_geometry(info->mode, count, pos, out_z_in_01,
+                                        out_z_in_m11);
 }
 
 static void
@@ -19308,8 +20456,20 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
    if ((batch->load & ~batch->clear & PIPE_CLEAR_COLOR) == 0)
       return;
 
-   if (indirect || info->index_size || info->mode != MESA_PRIM_TRIANGLES ||
-       draws->start != 0 || draws->count != 3 || info->instance_count < 1)
+   if (indirect || info->instance_count < 1)
+      return;
+
+   const bool tri3 = draws->count == 3 &&
+                     (info->mode == MESA_PRIM_TRIANGLES ||
+                      info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+                      info->mode == MESA_PRIM_TRIANGLE_FAN);
+   const bool strip4 =
+      draws->count == 4 && info->mode == MESA_PRIM_TRIANGLE_STRIP;
+   const bool fan4 = draws->count == 4 &&
+                     (info->mode == MESA_PRIM_TRIANGLE_FAN ||
+                      info->mode == MESA_PRIM_QUADS);
+   const bool quad6 = draws->count == 6 && info->mode == MESA_PRIM_TRIANGLES;
+   if (!tri3 && !strip4 && !fan4 && !quad6)
       return;
 
    if (ctx->gs || ctx->in_tess || ctx->cond_query || ctx->zs_merge ||
@@ -19332,17 +20492,10 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
       ctx->stage[MESA_SHADER_VERTEX].shader;
    const struct agx_uncompiled_shader *fs =
       ctx->stage[MESA_SHADER_FRAGMENT].shader;
-   if (!vs || !fs || vs->info.fullscreen_tri_winding == 0 ||
+   if (!vs || !fs ||
        vs->info.writes_clip_distance || vs->info.cull_distance_size != 0 ||
        vs->info.writes_layer || vs->info.writes_viewport)
       return;
-
-   if (rs->depth_clip_near || rs->depth_clip_far) {
-      const bool z_ok = rs->clip_halfz ? vs->info.fullscreen_tri_z_in_01
-                                       : vs->info.fullscreen_tri_z_in_m11;
-      if (!z_ok)
-         return;
-   }
 
    const struct pipe_viewport_state *vp = &ctx->viewport[0];
    if (!isfinite(vp->scale[0]) || !isfinite(vp->scale[1]) ||
@@ -19365,17 +20518,6 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
          return;
    }
 
-   if (rs->cull_face != PIPE_FACE_NONE) {
-      const bool ndc_ccw = (vs->info.fullscreen_tri_winding == 1);
-      const bool flip_xy = (vp->scale[0] * vp->scale[1]) < 0.0f;
-      /* Window coordinates are Y-down, so cross_win < 0 is CCW. */
-      const bool tri_ccw = (ndc_ccw == flip_xy);
-      const bool is_front = (tri_ccw == agx_front_face_ccw(ctx));
-      if ((is_front && (rs->cull_face & PIPE_FACE_FRONT)) ||
-          (!is_front && (rs->cull_face & PIPE_FACE_BACK)))
-         return;
-   }
-
    const unsigned nr_samples = util_framebuffer_get_num_samples(&batch->key);
    if ((ctx->sample_mask & BITFIELD_MASK(nr_samples)) !=
        BITFIELD_MASK(nr_samples))
@@ -19383,7 +20525,8 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
 
    if ((ctx->zs->base.depth_enabled &&
         ctx->zs->base.depth_func != PIPE_FUNC_ALWAYS) ||
-       ctx->zs->base.stencil[0].enabled || ctx->zs->base.alpha_enabled)
+       ctx->zs->base.stencil[0].enabled || ctx->zs->base.stencil[1].enabled ||
+       ctx->zs->base.alpha_enabled)
       return;
 
    if (fs->info.fs_uses_discard || fs->info.uses_fbfetch ||
@@ -19403,6 +20546,63 @@ agx_try_elide_color_reload(struct agx_context *ctx, struct agx_batch *batch,
       if ((fs->info.fs_unconditional_color_masks[rt] & fmt_mask) == fmt_mask &&
           (ctx->blend->opaque_overwrite_mask[rt] & fmt_mask) == fmt_mask)
          elide |= (PIPE_CLEAR_COLOR0 << rt);
+   }
+
+   if ((elide & batch->load & ~batch->clear) == 0)
+      return;
+
+   uint8_t winding_mask = 0;
+   bool z_in_01 = false;
+   bool z_in_m11 = false;
+
+   if (!info->index_size && draws->start == 0) {
+      if (tri3 && vs->info.fullscreen_tri_winding) {
+         winding_mask = vs->info.fullscreen_tri_winding;
+         z_in_01 = vs->info.fullscreen_tri_z_in_01;
+         z_in_m11 = vs->info.fullscreen_tri_z_in_m11;
+      } else if (strip4 && vs->info.fullscreen_strip4_winding) {
+         winding_mask = vs->info.fullscreen_strip4_winding;
+         z_in_01 = vs->info.fullscreen_strip4_z_in_01;
+         z_in_m11 = vs->info.fullscreen_strip4_z_in_m11;
+      } else if (fan4 && vs->info.fullscreen_fan4_winding) {
+         winding_mask = vs->info.fullscreen_fan4_winding;
+         z_in_01 = vs->info.fullscreen_fan4_z_in_01;
+         z_in_m11 = vs->info.fullscreen_fan4_z_in_m11;
+      } else if (quad6 && vs->info.fullscreen_quad6_winding) {
+         winding_mask = vs->info.fullscreen_quad6_winding;
+         z_in_01 = vs->info.fullscreen_quad6_z_in_01;
+         z_in_m11 = vs->info.fullscreen_quad6_z_in_m11;
+      }
+   }
+
+   if (!winding_mask && vs->info.fsq_pos) {
+      winding_mask = agx_eval_vbo_fullscreen_coverage(
+         ctx, vs->info.fsq_pos, info, draws, &z_in_01, &z_in_m11);
+   }
+
+   if (!winding_mask)
+      return;
+
+   if (rs->depth_clip_near || rs->depth_clip_far) {
+      const bool z_ok = rs->clip_halfz ? z_in_01 : z_in_m11;
+      if (!z_ok)
+         return;
+   }
+
+   if (rs->cull_face != PIPE_FACE_NONE) {
+      const bool flip_xy = (vp->scale[0] * vp->scale[1]) < 0.0f;
+      const bool front_ccw = agx_front_face_ccw(ctx);
+      for (unsigned bit = 0; bit < 2; ++bit) {
+         if (!(winding_mask & BITFIELD_BIT(bit)))
+            continue;
+         const bool ndc_ccw = (bit == 0);
+         /* Window coordinates are Y-down, so cross_win < 0 is CCW. */
+         const bool tri_ccw = (ndc_ccw == flip_xy);
+         const bool is_front = (tri_ccw == front_ccw);
+         if ((is_front && (rs->cull_face & PIPE_FACE_FRONT)) ||
+             (!is_front && (rs->cull_face & PIPE_FACE_BACK)))
+            return;
+      }
    }
 
    batch->load &= ~elide;
@@ -19593,9 +20793,9 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
       agx_bo_assert_range(program_bo, t.gpu - program_bo->va->addr,
                           program_length);
 
-      out = agx_g17p_emit_vs_state_update(batch, out, ctx->vs,
-                                          batch->g17p_latched_vs_word0, t.gpu,
-                                          NULL);
+      out = agx_g17p_emit_vs_state_update(
+         batch, out, ctx->vs, batch->g17p_latched_vs_word0,
+         batch->g17p_latched_vs_pipeline_template, t.gpu, NULL);
       if (!out)
          return false;
 
@@ -19661,6 +20861,17 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       u_foreach_bit(s, compiling)
          agx_shader_wait_ready(ctx->stage[s].shader);
       ctx->stages_compiling = 0;
+   }
+
+   if (unlikely(ctx->pending_shader_readers)) {
+      for (unsigned stage = MESA_SHADER_VERTEX; stage <= MESA_SHADER_FRAGMENT;
+           ++stage) {
+         if (ctx->stage[stage].shader &&
+             ctx->stage[stage].shader->info.writes_memory) {
+            agx_flush_shader_readers(ctx);
+            break;
+         }
+      }
    }
 
    if (num_draws > 1) {
@@ -19948,13 +21159,13 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    batch->repeat.valid = false;
    batch->g17g_small_budget |= g17g_budget && g17g_small;
 
-   if (indirect || ctx->cond_query ||
+   if (indirect || ctx->cond_query || info->mode == MESA_PRIM_PATCHES ||
        ctx->stage[MESA_SHADER_GEOMETRY].shader ||
        ctx->stage[MESA_SHADER_TESS_EVAL].shader || ctx->in_tess ||
        ctx->streamout.num_targets ||
        (ctx->stage[MESA_SHADER_VERTEX].shader &&
         ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory))
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
 
    if (indirect || info->mode == MESA_PRIM_PATCHES ||
        ctx->stage[MESA_SHADER_GEOMETRY].shader ||
@@ -20068,7 +21279,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
 
    if (ctx->gs) {
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
       batch->prims_unknown = true;
       batch->uniforms.geometry_params =
          agx_batch_geometry_params(batch, ib, ib_extent, info, draws, indirect);
@@ -20133,7 +21344,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (ctx->gs || ctx->in_tess || ctx->streamout.num_targets ||
        ctx->cond_query ||
        (ctx->vs && ctx->vs->so && ctx->vs->so->info.writes_memory))
-      batch->vtx_needs_render_barrier = true;
+      agx_batch_require_vtx_barriers(batch);
 
    if (IS_DIRTY(VS) || IS_DIRTY(FS) || ctx->gs || IS_DIRTY(VERTEX) ||
        IS_DIRTY(BLEND_COLOR) || IS_DIRTY(QUERY) || IS_DIRTY(POLY_STIPPLE) ||
@@ -20530,6 +21741,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
 
       struct agx_resource *buffer = agx_resource(*res);
       agx_batch_writes_storage(batch, buffer, 0);
+      batch->barrier_untracked = true;
       batch->incoherent_writes = true;
    }
 
@@ -20924,6 +22136,13 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       return;
    }
 
+   struct agx_uncompiled_shader *uncompiled =
+      ctx->stage[MESA_SHADER_COMPUTE].shader;
+   agx_shader_wait_ready(uncompiled);
+   if (unlikely(ctx->pending_shader_readers) &&
+       (uncompiled->info.writes_memory || ctx->global_buffers.size))
+      agx_flush_shader_readers(ctx);
+
    struct agx_batch *batch = agx_get_compute_batch(ctx);
    if (unlikely(!batch))
       return;
@@ -20962,10 +22181,6 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    agx_batch_add_timestamp_query(batch, ctx->time_elapsed);
 
    agx_batch_init_state(batch);
-
-   struct agx_uncompiled_shader *uncompiled =
-      ctx->stage[MESA_SHADER_COMPUTE].shader;
-   agx_shader_wait_ready(uncompiled);
 
    union asahi_shader_key key = {
       .cs.custom_borders =

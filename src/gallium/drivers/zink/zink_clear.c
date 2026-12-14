@@ -744,8 +744,10 @@ zink_fb_clear_reset(struct zink_context *ctx, unsigned i)
 static bool
 fb_depth_intersects(const struct pipe_surface *psurf, int z, int depth)
 {
-   return (z >= psurf->first_layer && z + depth - 1 <= psurf->last_layer) ||
-          (psurf->first_layer >= z && psurf->last_layer <= z + depth - 1);
+   /* The surface includes last_layer. The box excludes its upper end. */
+   const int end = z + depth;
+   return depth != 0 && MIN2(z, end) <= psurf->last_layer &&
+          MAX2(z, end) > psurf->first_layer;
 }
 
 void

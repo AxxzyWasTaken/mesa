@@ -602,7 +602,10 @@ write_sampled_image_view_desc_general(
          (!sampler->has_border ||
           (plane_count == 1 && sampler->plane_count == 2 &&
            sampler->planes[1].hw != NULL &&
-           sampler->planes[1].hw->index < (1 << 12)));
+           sampler->planes[1].hw->index < (1 << 12) &&
+           (!sampler->deferred_rgba4_border ||
+            (sampler->rgba4_clamp_1_hw != NULL &&
+             sampler->rgba4_clamp_1_hw->index < (1 << 12)))));
 
       if (sampler_planes_valid) {
          if (!sampler->has_border)
@@ -643,34 +646,75 @@ write_sampled_image_view_desc_general(
          }
 
          if (hw_valid && sampler->has_border) {
-            desc[0].sw.clamp_0_sampler_index_or_negative =
-               hk_sampler_descriptor_index(layout,
-                                           sampler->planes[1].hw->index) |
-               (sampler->border_is_int ? HK_BORDER_IS_INT_BIT : 0);
+            const bool combined_non_rgba4 =
+               sampler->deferred_rgba4_border &&
+               descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+               !(info && info->imageView != VK_NULL_HANDLE &&
+                 hk_image_view_from_handle(info->imageView)->is_rgba4);
+            if (combined_non_rgba4) {
+               /* A combined image sampler bound to a non-RGBA4 view uses native
+                * OPAQUE_BLACK directly and never needs border emulation. */
+               if (generation == 9 || generation == 10)
+                  desc[0].sw.g17p.unbiased_clamp_0_sampler_index = 0;
+            } else {
+               const bool standalone_deferred =
+                  sampler->deferred_rgba4_border &&
+                  descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER;
+               const struct hk_rc_sampler *alt_unbiased =
+                  sampler->rgba4_clamp_1_unbiased
+                     ? sampler->rgba4_clamp_1_unbiased
+                     : sampler->rgba4_clamp_1_hw;
 
-            assert(desc[0].sw.clamp_0_sampler_index_or_negative >= 0 &&
-                   "we have a border colour");
+               if (sampler->deferred_rgba4_border && !standalone_deferred) {
+                  /* Combined image sampler bound to an RGBA4 view: switch
+                   * directly to OPAQUE_WHITE + TRANSPARENT_BLACK emulation. */
+                  desc[0].sw.sampler_index = hk_sampler_descriptor_index(
+                     layout, sampler->rgba4_clamp_1_hw->index);
+                  if (generation == 9 || generation == 10)
+                     desc[0].sw.g17p.unbiased_sampler_index =
+                        alt_unbiased->index;
+               }
 
-            static_assert(sizeof(desc[0].sw.border) ==
-                             sizeof(sampler->custom_border),
-                          "fixed format");
+               desc[0].sw.clamp_0_sampler_index_or_negative =
+                  hk_sampler_descriptor_index(layout,
+                                              sampler->planes[1].hw->index) |
+                  (sampler->border_is_int ? HK_BORDER_IS_INT_BIT : 0) |
+                  (standalone_deferred ? HK_BORDER_CLAMP_1_ALT_BIT : 0);
 
-            memcpy(desc[0].sw.border, sampler->custom_border.uint32,
-                   sizeof(sampler->custom_border));
+               if (standalone_deferred) {
+                  /* Keep native OPAQUE_BLACK in sampler_index for border-free
+                   * shaders and carry OPAQUE_WHITE in unused Gen9 sampler
+                   * fields for border-emulating twins if RGBA4 appears later. */
+                  desc[0].sw.lod_bias_fp16 = hk_sampler_descriptor_index(
+                     layout, sampler->rgba4_clamp_1_hw->index);
+                  desc[0].sw.min_lod_fp16 = hk_sampler_descriptor_index(
+                     layout, alt_unbiased->index);
+               }
 
-            if ((generation == 9 || layout->border_swizzle_from_image) &&
-                descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
-                info && info->imageView != VK_NULL_HANDLE) {
-               VK_FROM_HANDLE(hk_image_view, view, info->imageView);
-               const uint32_t word = hk_border_swizzle_word(view);
+               assert(desc[0].sw.clamp_0_sampler_index_or_negative >= 0 &&
+                      "we have a border colour");
 
-               for (unsigned c = 0; c < 4; ++c) {
-                  const unsigned code = (word >> (3 * c)) & 7;
-                  desc[0].sw.border[c] =
-                     code < 4
-                        ? sampler->custom_border.uint32[code]
-                        : code == 4 ? 0
-                        : sampler->border_is_int ? 1 : fui(1.0f);
+               static_assert(sizeof(desc[0].sw.border) ==
+                                sizeof(sampler->custom_border),
+                             "fixed format");
+
+               memcpy(desc[0].sw.border, sampler->custom_border.uint32,
+                      sizeof(sampler->custom_border));
+
+               if ((generation == 9 || layout->border_swizzle_from_image) &&
+                   descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                   info && info->imageView != VK_NULL_HANDLE) {
+                  VK_FROM_HANDLE(hk_image_view, view, info->imageView);
+                  const uint32_t word = hk_border_swizzle_word(view);
+
+                  for (unsigned c = 0; c < 4; ++c) {
+                     const unsigned code = (word >> (3 * c)) & 7;
+                     desc[0].sw.border[c] =
+                        code < 4
+                           ? sampler->custom_border.uint32[code]
+                           : code == 4 ? 0
+                           : sampler->border_is_int ? 1 : fui(1.0f);
+                  }
                }
             }
          }

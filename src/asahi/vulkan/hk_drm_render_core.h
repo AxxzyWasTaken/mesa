@@ -100,6 +100,9 @@ hk_drm_attachment_set_copy(struct hk_drm_attachment_set *dst,
 bool hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
                                uint64_t pointer, uint64_t size);
 
+void hk_drm_attachment_cover(const struct hk_drm_attachment_set *set,
+                             uint32_t limit, void *dst);
+
 bool hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
                                    const struct drm_asahi_attachment *attachments,
                                    uint32_t count, uint32_t limit);

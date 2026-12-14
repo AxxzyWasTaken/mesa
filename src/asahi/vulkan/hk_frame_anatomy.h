@@ -87,6 +87,8 @@ void hk_frame_anatomy_note_precomp(struct hk_cs *cs, unsigned program,
 struct hk_frame_anatomy_submit *
 hk_frame_anatomy_begin_submit(struct hk_device *dev, struct hk_queue *queue,
                               unsigned command_count);
+void hk_frame_anatomy_set_command_count(struct hk_frame_anatomy_submit *s,
+                                        unsigned command_count);
 
 /* Record one hardware command of a sampled submit. header_offset is the
  * payload offset at which the command's drm_asahi_cmd_header is appended

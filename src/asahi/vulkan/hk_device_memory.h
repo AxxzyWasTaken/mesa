@@ -70,11 +70,25 @@ struct hk_device_memory {
     * lifetime (hk_device_alias_get()). */
    bool alias_fd;
 
+   /* Protected by dev->sparse_alias.lock: true once this memory's non-sparse
+    * binding has been counted in its BO's direct_bind_count. */
+   bool sparse_direct_bind_counted;
+
    /* Atomic flags tracking whether an image or buffer has ever been bound to
-    * this memory object. Used by exact-alias dependency tracking so optimal
-    * placed images in image-only heaps do not force HK_SYNC_GFX_MEM. */
+    * this memory object. has_buffer_binding covers all direct buffer bindings
+    * (including TRANSFER_DST-only clear buffers) for sparse VA-alias tracking;
+    * has_non_clear_buffer_binding excludes pure VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    * buffers, which cannot be read by shaders or transfer sources. */
    bool has_image_binding;
    bool has_buffer_binding;
+   bool has_non_clear_buffer_binding;
+
+   /* Atomic flags tracking whether any GPU-readable buffer (usage outside
+    * VK_BUFFER_USAGE_TRANSFER_DST_BIT) or any TRANSFER_DST-only query-copy
+    * destination buffer has been bound to this memory object. Only updated
+    * when hk_device::host_qcopy_enabled is true. */
+   bool has_gpu_readable_binding;
+   bool has_qcopy_dst_binding;
 
    struct hk_memory_shader_reach shader_reach;
 };

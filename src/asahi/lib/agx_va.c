@@ -133,18 +133,56 @@ agx_va_free(struct agx_device *dev, struct agx_va *va, bool unbind)
       struct drm_asahi_gem_bind_op ops[2] = {
          {
             .flags = DRM_ASAHI_BIND_UNBIND,
-            .range = bound_size_B,
+            .range = va->guard_bound ? va->size_B : bound_size_B,
             .addr = va->addr,
          },
          {
             .flags = DRM_ASAHI_BIND_UNBIND,
-            .range = bound_size_B,
+            .range = va->ro_guard_bound ? va->size_B : bound_size_B,
             .addr = agx_rw_addr_to_ro(dev, va->addr),
          },
       };
 
       /* Do not recycle an address if either stale mapping could remain. */
       if (dev->ops.bo_bind(dev, ops, ARRAY_SIZE(ops))) {
+         free(va);
+         return;
+      }
+   } else if (va->guard_bound || va->ro_guard_bound) {
+      /* Closing a BO's GEM handle unbinds only that BO, not the shared
+       * dev->zero_bo read-only guard page mapped at va->addr + bound_size_B
+       * (and optionally its +sparse_ro_offset shadow). Unbind every mapped
+       * guard page before returning the VA to the VMA heap so subsequent
+       * VM_BINDs on a reused VA never fail with -EEXIST. Quarantine the VA
+       * if the unbind cannot succeed. */
+      if ((va->flags & AGX_VA_USC) ||
+          (va->ro_guard_bound && (va->flags & AGX_VA_EXTRA)) ||
+          dev->guard_size == 0 || va->size_B < dev->guard_size ||
+          !dev->ops.bo_bind) {
+         free(va);
+         return;
+      }
+
+      const uint64_t bound_size_B = va->size_B - dev->guard_size;
+      struct drm_asahi_gem_bind_op ops[2];
+      uint32_t count = 0;
+
+      if (va->guard_bound) {
+         ops[count++] = (struct drm_asahi_gem_bind_op){
+            .flags = DRM_ASAHI_BIND_UNBIND,
+            .range = dev->guard_size,
+            .addr = va->addr + bound_size_B,
+         };
+      }
+      if (va->ro_guard_bound) {
+         ops[count++] = (struct drm_asahi_gem_bind_op){
+            .flags = DRM_ASAHI_BIND_UNBIND,
+            .range = dev->guard_size,
+            .addr = agx_rw_addr_to_ro(dev, va->addr) + bound_size_B,
+         };
+      }
+
+      if (count && dev->ops.bo_bind(dev, ops, count)) {
          free(va);
          return;
       }

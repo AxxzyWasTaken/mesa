@@ -586,6 +586,31 @@ struct hk_agx3_refit_leaf_batch_args {
    uint32_t base_group;
 };
 
+/* One geometry's part of a vertex table (vertex_table_geometry.comp): a
+ * thread per primitive stores its triangle at geometry.first_id, the
+ * geometry's base in the table. The task's first thread stores that base,
+ * and with `directory` set also the table header and its directory entry.
+ * header: magic, geometry count, vertices offset, primitive count. */
+struct hk_vertex_table_geometry_args {
+   vk_bvh_geometry_data geometry;
+   VOID_REF table;
+   VOID_REF directory;
+   uint32_t header[4];
+   uint32_t primitive_count;
+   uint32_t pad;
+};
+
+#ifdef VULKAN
+TYPE(hk_vertex_table_geometry_args, 8);
+#endif
+
+struct hk_vertex_table_geometry_batch_args {
+   REF(hk_vertex_table_geometry_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+};
+
 
 struct hk_encode_args {
    /* Base of the common builder's intermediate representation: the packed
@@ -806,6 +831,21 @@ struct hk_agx3_plan_args {
     * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting count_leaves() skip per-triangle
     * opacity reads. */
    uint32_t homogeneous_opacity;
+};
+
+#ifdef VULKAN
+TYPE(hk_agx3_plan_args, 8);
+#endif
+
+/* One plan phase over several builds (HK_AGX3_PLAN_BATCHED): each task's
+ * workgroups run that build's phase as its own dispatch would. */
+struct hk_agx3_plan_batch_args {
+   REF(hk_agx3_plan_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+   uint32_t phase;
+   uint32_t pad;
 };
 
 /* Bytes of an M5 native bounding-box record (record class 4 in root word0

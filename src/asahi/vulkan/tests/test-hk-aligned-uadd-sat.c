@@ -1937,7 +1937,7 @@ test_amul_ub_and_non_adjacent_rem_sharing(void)
    }
 
    /* 4. A scalar unit BEFORE the first merged vector unit (x+0 scalar,
-    *    x+8/x+12 vec2) shares the same rem = usub_sat(size, x). */
+    *    x+16/x+20 vec2) shares the same rem = usub_sat(size, x). */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options,
@@ -1950,10 +1950,10 @@ test_amul_ub_and_non_adjacent_rem_sharing(void)
          &b, 1, 32, base, x, size,
          .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       nir_def *w1 = nir_load_global_bounded(
-         &b, 1, 32, base, nir_iadd_imm(&b, x, 8), size,
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 16), size,
          .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       nir_def *w2 = nir_load_global_bounded(
-         &b, 1, 32, base, nir_iadd_imm(&b, x, 12), size,
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 20), size,
          .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       store_at(&b, 0x200000000ull, nir_vec3(&b, w0, w1, w2));
 
@@ -2475,6 +2475,404 @@ test_version_dynamic_buffer_clusters_compute(void)
    }
 }
 
+/* 32-bit 1-hole gap bridging in hk_nir_merge_buffer_words():
+ * - [x+0, x+8] (1-word hole at +4) -> one vec3 load_global with exact bounds
+ *   at 4 and 12 (2 bounds_agx, 1 usub_sat).
+ * - [x+0, x+4, x+12] (1-word hole at +8) -> one vec4 load_global with exact
+ *   bounds at 4, 8, 16.
+ * - [x+0, x+12] (2-word hole at +4,+8) -> stays separate to avoid extra GPRs.
+ * - [x+8, x+16] on 16B-aligned x -> rejected (wrap across 16B boundary).
+ * - Writable SSBO with intervening store -> rejected. */
+static void
+test_merge_32bit_one_hole_gap_bridging(void)
+{
+   /* Case 1: [x+0, x+8] on 16B-aligned x -> 1 vec3 load_global */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_0_8");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 8), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w0, w2));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "gap_bridge_0_8");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_max_comps == 3);
+      CHECK(c.bounds_agx == 2);
+      CHECK(c.usub_sat == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: [x+0, x+4, x+12] on 16B-aligned x -> 1 vec4 load_global */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_0_4_12");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w1 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 4), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w3 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 12), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec3(&b, w0, w1, w3));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "gap_bridge_0_4_12");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_max_comps == 4);
+      CHECK(c.bounds_agx == 3);
+      CHECK(c.usub_sat == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: unaligned uadd_sat same_sat_base [base, uadd_sat(base, 8)] -> 1 vec3 */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_uadd_sat");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *off = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, off, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_uadd_sat(&b, off, nir_imm_int(&b, 8)), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w0, w2));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "gap_bridge_uadd_sat");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_max_comps == 3);
+      CHECK(c.bounds_agx == 2);
+      CHECK(c.usub_sat == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 4: 2-hole pair [x+0, x+12] stays separate (max 1 unused hole) */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_2hole_reject");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w3 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 12), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w0, w3));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 5: wrapping 1-hole pair [x+8, x+16] on 16B-aligned x stays separate */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_wrap_reject");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 8), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w4 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 16), size,
+         .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w2, w4));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 6: writable SSBO with intervening store blocks gap bridging and
+    * duplicate-offset merging across the store. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_rw_store_barrier");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size, .align_mul = 4);
+      nir_store_global(&b, nir_iadd_imm(&b, base, 4), nir_imm_int(&b, 7),
+                       .align_mul = 4, .write_mask = 1);
+      nir_def *w0_again = nir_load_global_bounded(
+         &b, 1, 32, base, x, size, .align_mul = 4);
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 8), size, .align_mul = 4);
+      store_at(&b, 0x200000000ull, nir_vec3(&b, w0, w0_again, w2));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      /* w0_again and w2 are both after the store so they bridge into a vec3,
+       * while w0 stays before the store (as a separate scalar load_global
+       * sharing rem with the post-store vec3). */
+      CHECK(merged);
+      nir_validate_shader(b.shader, "gap_bridge_rw_store_barrier");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 2);
+      CHECK(c.load_global_max_comps == 3);
+      CHECK(c.usub_sat == 1);
+      CHECK(c.bounds_agx == 3);
+      /* Verify one load_global precedes the store and one follows it. */
+      bool saw_store = false;
+      unsigned loads_before = 0, loads_after = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_store_global && !saw_store)
+                  saw_store = true;
+               else if (in->intrinsic == nir_intrinsic_load_global) {
+                  if (saw_store)
+                     loads_after++;
+                  else
+                     loads_before++;
+               }
+            }
+         }
+      }
+      CHECK(loads_before == 1 && loads_after == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 7: writable SSBO [x+0] before store and [x+8] after store must NOT
+    * bridge across the intervening store. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "gap_bridge_rw_cross_store_reject");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *w0 = nir_load_global_bounded(
+         &b, 1, 32, base, x, size, .align_mul = 4);
+      nir_store_global(&b, nir_iadd_imm(&b, base, 4), nir_imm_int(&b, 7),
+                       .align_mul = 4, .write_mask = 1);
+      nir_def *w2 = nir_load_global_bounded(
+         &b, 1, 32, base, nir_iadd_imm(&b, x, 8), size, .align_mul = 4);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, w0, w2));
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 2);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Verify fragment dynamic-base robust buffer cluster versioning:
+ *  - 12-word (48B) cluster versions with ACCESS_IN_BOUNDS on the 3 fast-path
+ *    vec4 loads and clears untrusted no_unsigned_wrap on the checked offset x.
+ *  - Clusters spanning an intervening texture op are left unversioned to avoid
+ *    stretching GPR live ranges across texture latency.
+ *  - Fragment cluster count is capped at 2 per shader. */
+static void
+test_version_dynamic_buffer_clusters_fragment(void)
+{
+   /* 1. 12-word fragment cluster versions, sets ACCESS_IN_BOUNDS, and clears
+    *    untrusted nuw on checked offset x = ishl.nuw(idx, 2). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "fs_dyn_cluster_12w");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *idx = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 2);
+      nir_def_as_alu(x)->no_unsigned_wrap = true;
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 12; i++) {
+         nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_CAN_SPECULATE);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "fs_dyn_cluster_12w");
+
+      /* Checked offset x must have untrusted nuw cleared. */
+      CHECK(!nir_def_as_alu(x)->no_unsigned_wrap);
+
+      unsigned fast_vec4 = 0, slow_bounded = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global &&
+                intr->num_components == 4) {
+               CHECK(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS);
+               CHECK(!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
+               fast_vec4++;
+            } else if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+               slow_bounded++;
+            }
+         }
+      }
+      CHECK(fast_vec4 == 3);
+      CHECK(slow_bounded == 12);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: intervening tex instruction prevents fragment clustering. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "fs_dyn_cluster_tex_block");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *x = nir_iand_imm(&b, make_input_u32(&b, 12), ~3u);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 8; i++) {
+         if (i == 4) {
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+            tex->op = nir_texop_tex;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                              nir_imm_vec2(&b, 0.5f, 0.5f));
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            acc = nir_iadd(&b, acc, nir_channel(&b, &tex->def, 0));
+         }
+         nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size,
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(!merged);
+      struct shader_counts cnt = count_ops(b.shader);
+      CHECK(cnt.load_global == 0);
+      CHECK(cnt.load_global_bounded == 8);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Fragment cluster cap: at most 2 versioned clusters per shader. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "fs_dyn_cluster_cap");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 8);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *acc = zero;
+
+      for (unsigned c = 0; c < 3; c++) {
+         nir_def *cond = nir_ine_imm(&b, make_input_u32(&b, 16 + 4 * c), 0);
+         nir_if *nif = nir_push_if(&b, cond);
+         nir_def *x = nir_iand_imm(&b, make_input_u32(&b, 32 + 4 * c), ~3u);
+         nir_def *local = nir_imm_int(&b, 0);
+         for (unsigned i = 0; i < 8; i++) {
+            nir_def *off = i ? nir_iadd_imm(&b, x, 4 * i) : x;
+            nir_def *v = nir_load_global_bounded(
+               &b, 1, 32, base, off, size,
+               .align_mul = 4,
+               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+            local = nir_iadd(&b, local, v);
+         }
+         nir_pop_if(&b, nif);
+         acc = nir_iadd(&b, acc, nir_if_phi(&b, local, zero));
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      bool merged = false;
+      NIR_PASS(merged, b.shader, hk_nir_merge_buffer_words);
+      CHECK(merged);
+      nir_validate_shader(b.shader, "fs_dyn_cluster_cap");
+
+      unsigned fast_vec4 = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global &&
+                   intr->num_components == 4)
+                  fast_vec4++;
+            }
+         }
+      }
+      /* 2 clusters * 2 vec4 loads = 4 fast vec4 loads (3rd cluster unversioned). */
+      CHECK(fast_vec4 == 4);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -2504,6 +2902,8 @@ main(void)
    test_amul_ub_and_non_adjacent_rem_sharing();
    test_version_dynamic_buffer_clusters();
    test_version_dynamic_buffer_clusters_compute();
+   test_merge_32bit_one_hole_gap_bridging();
+   test_version_dynamic_buffer_clusters_fragment();
    glsl_type_singleton_decref();
    return 0;
 }

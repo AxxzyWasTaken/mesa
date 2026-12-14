@@ -49,6 +49,7 @@ claim to be complete. CTS remains the authority on conformance.
 | Case | Tier | What must hold |
 | --- | --- | --- |
 | `layer-disjoint-queues` | strict | Two queues of one family render 128 partial render areas each into different array layers of one image, submitted at the same time from two threads. Both layers must hold exactly their own colours. |
+| `layer-shared-secondary` | strict | Both queues execute each left-half secondary into their own layer. Right halves use different colours on each layer. |
 | `feedback-loop-outside-area` | strict | Queue 0 uploads a new pattern each iteration; a graphics queue waits for it and renders the left half of every 32x32 cell in the feedback-loop layout while sampling the right half of the same image, outside the render area. The left halves must hold the inverted right halves and the right halves the upload. |
 | `same-image-ordered-halves` | strict | Queue 1 waits for the timeline signal from queue 0 before rendering the right half of each cell. Both halves must survive. |
 | `same-image-disjoint-tiles` | compat | Two queues render the left and right halves of every cell of one image with no dependency between them. Both halves must survive. |
@@ -67,13 +68,21 @@ Submissions to two queues are made from two host threads released together.
 That makes the submissions concurrent; it does not prove that the GPU ran
 them at the same time, and the cases do not claim it.
 
+In `layer-shared-secondary`, the primary selects the layer at the start
+of each rendering instance. The secondary inherits the attachment, sets
+its own draw state and uses `SIMULTANEOUS_USE` so both queues can have it
+pending. Left halves must match between layers. Right halves use inline
+draws with distinct colours to detect a layer mix-up. Both halves change
+on every iteration.
+
 Compare `same-image-ordered-halves` with `same-image-disjoint-tiles` to
 isolate the cross-queue dependency. Both use the same commands and pixel
 checks. In the ordered case, queue 1 waits for queue 0 to finish rendering.
 In the compatibility case, both queues wait only for the initial clear.
 
 A case that needs a feature the device lacks exits 77 (`SKIP`).
-`layer-disjoint-queues`, `same-image-ordered-halves` and
+`layer-disjoint-queues`, `layer-shared-secondary`,
+`same-image-ordered-halves` and
 `same-image-disjoint-tiles` need two queues in one graphics family.
 `feedback-loop-outside-area` uses a second queue of
 another family when the graphics family has only one, with a concurrently
@@ -114,7 +123,9 @@ fails stays visible. Names that are not in the suite are rejected.
 
 Runner exit status: 0 when everything passed, skipped or failed as
 expected; 1 on a failure or `XPASS`; 2 on a harness error or bad input; 77
-when everything was skipped.
+when everything was skipped. If a result cannot be written or flushed,
+the runner stops, reports the output error on stderr and exits 2. A reader
+may still close the pipe early with `--list`, which runs no tests.
 
 ## Cross-process pressure
 
@@ -137,7 +148,5 @@ instead of an executable; parallel cases do not nest.
 ## Not covered yet
 
 Linear or DRM-modifier images aliased between render and vertex input,
-external memory and DMA-BUF visibility, a shared read-only
-`SIMULTANEOUS_USE` secondary command buffer executed into separate
-attachments on several queues, and unit tests of the driver's submit-time
-dependency tracking.
+external memory and DMA-BUF visibility, and unit tests of the driver's
+submit-time dependency tracking.

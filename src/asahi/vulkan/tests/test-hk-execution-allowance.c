@@ -238,6 +238,26 @@ check_as_contracts(void)
          .chip = AGX_CHIP_G17P,
          .params = {.chip_id = g17p_chip_ids[i]},
       };
+      /* Resource-list traversal must not advertise the legacy command
+       * suffix or add an AS-build flag on its own. */
+      const uint64_t resources[] = {
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+         DRM_ASAHI_FEATURE_COMPUTE_RESOURCES,
+         DRM_ASAHI_FEATURE_RENDER_RESOURCES,
+         DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2,
+         DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES,
+      };
+      for (unsigned mask = 0; mask < (1u << ARRAY_SIZE(resources)); ++mask) {
+         dev.params.features = 0;
+         for (unsigned j = 0; j < ARRAY_SIZE(resources); ++j)
+            if (mask & (1u << j))
+               dev.params.features |= resources[j];
+         const bool full = mask == (1u << ARRAY_SIZE(resources)) - 1;
+         assert(hk_g17p_rt_enabled(&dev) == full);
+         assert(hk_gen1_as_enabled(&dev) == full);
+         assert(hk_as_build_flags(dev.chip, dev.params.features, true) == 0);
+      }
+
       /* Exercise every combination: AS construction cannot imply traversal,
        * and bounded execution alone cannot select the extended-prior ABI. */
       for (unsigned bits = 0; bits < 8; ++bits) {
@@ -435,8 +455,8 @@ int main(void)
       assert(hk_shader_binary_version(chip) ==
              (chip == AGX_CHIP_G17P || chip == AGX_CHIP_G17G ||
               chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17C ||
-              chip == AGX_CHIP_G17D ? 61 :
-              chip <= AGX_CHIP_G15P ? 42 : 47));
+              chip == AGX_CHIP_G17D ? 62 :
+              chip <= AGX_CHIP_G15P ? 43 : 48));
    assert(hk_as_build_flags(AGX_CHIP_G17P, 0, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_RENDER_RAY_QUERY, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD, false) == 0);

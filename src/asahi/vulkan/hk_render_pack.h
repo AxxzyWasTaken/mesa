@@ -80,13 +80,14 @@ struct vk_image;
 
 /* Layout transitions of images that may or may not be attachments of the
  * first instance a head remembers until that instance begins. */
-#define HK_RENDER_PACK_TRANSITIONS 4
+#define HK_RENDER_PACK_TRANSITIONS 32
 
 /* One attachment slot of a render pass instance, as it began (head) or as it
  * ended (tail). */
 struct hk_render_pack_att {
    const struct hk_image_view *iview;
    const struct vk_image *image;
+   const struct vk_image *resolve_image;
    uint32_t load_op, store_op, layout, resolve_mode, flags;
    uint8_t samples;
    /* VkAttachmentFeedbackLoopInfoEXT::feedbackLoopEnable (head only). */
@@ -123,7 +124,7 @@ struct hk_render_pack_edges {
    bool head_undef_alias_overflow;
    uint8_t head_dep;
    uint8_t transition_count;
-   uint8_t head_undef_alias_mask;
+   uint32_t head_undef_alias_mask;
    uint32_t head_epoch;
 
    /* The first render pass instance began the first stream with nothing but
@@ -190,7 +191,7 @@ struct hk_render_pack_edges {
 static inline void
 hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
                                  unsigned cap, bool *overflow,
-                                 uint8_t *undef_alias_mask,
+                                 uint32_t *undef_alias_mask,
                                  bool *undef_alias_overflow, bool undef_alias,
                                  const struct vk_image *image)
 {
@@ -209,8 +210,8 @@ hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
    for (unsigned i = 0; i < *count; ++i) {
       if (list[i] == image) {
          if (undef_alias) {
-            if (i < 8)
-               *undef_alias_mask |= (uint8_t)BITFIELD_BIT(i);
+            if (i < 32)
+               *undef_alias_mask |= BITFIELD_BIT(i);
             else
                *undef_alias_overflow = true;
          }
@@ -220,8 +221,8 @@ hk_render_pack_note_image_unique(const struct vk_image **list, uint8_t *count,
    if (*count < effective_cap) {
       const unsigned slot = *count;
       if (undef_alias) {
-         if (slot < 8)
-            *undef_alias_mask |= (uint8_t)BITFIELD_BIT(slot);
+         if (slot < 32)
+            *undef_alias_mask |= BITFIELD_BIT(slot);
          else
             *undef_alias_overflow = true;
       }
@@ -329,8 +330,8 @@ bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
 const char *hk_render_pack_pre_cs_refusal(
    const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
    unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
-   uint8_t run_vdm_kinds, const uint8_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
-   const uint8_t run_post_tail_req[HK_SYNC_NUM_KINDS]);
+   uint16_t run_vdm_kinds, const uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
+   const uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS]);
 
 /* `b` (stream `bs`) joins `run` after `a`, its boundary accepted. */
 void hk_render_pack_run_join(struct hk_render_pack_run_state *run,
@@ -460,6 +461,25 @@ const char *hk_render_pack_member_refusal_for(const struct hk_cmd_buffer *cmd,
 bool hk_render_pack_is_empty_fixup(const struct hk_cmd_buffer *cmd,
                                    bool *is_resume, bool *is_suspend);
 
+/* Whether `cmd` is a pure timestamp-only primary command buffer (only bare
+ * CDM timestamp carriers and classified barriers, zero draws/dispatches/
+ * queries/events/heap) that may be absorbed between compatible render passes. */
+bool hk_render_pack_is_timestamp_only_cb(const struct hk_cmd_buffer *cmd,
+                                         unsigned *stamp_count_out);
+
+/* Whether an intervening timestamp-only command buffer `tcmd` is compatible
+ * with continuing into `next_pass`, updating `state` with any barrier
+ * dependencies recorded inside `tcmd`. */
+bool hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
+                                     const struct hk_render_pack_pass *next_pass,
+                                     struct hk_render_pack_run_state *state);
+
+/* Fold an absorbed intervening timestamp-only command buffer's stream
+ * dependencies and tail requirements into `packet`/`cs`. */
+void hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                              const struct hk_cmd_buffer *source,
+                              uint16_t *preceding_kinds);
+
 /* Whether an empty suspend/resume fixup pass matches `other`'s attachments
  * and geometry. */
 bool hk_render_pack_fixup_matches(const struct hk_render_pack_pass *fixup,
@@ -492,7 +512,7 @@ void hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 bool hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                         const struct hk_cmd_buffer *source,
                         const struct hk_cs *item, bool first, bool last,
-                        uint8_t *preceding_kinds);
+                        uint16_t *preceding_kinds);
 
 /* The exact CDM cut for a hoisted pre stream, including carried tail cuts.
  * A cut on a post stream prevents hoisting. */
@@ -508,5 +528,49 @@ void hk_render_pack_add_cdm_tail(
    struct hk_cs *packed_pre, struct hk_cs *packed_post,
    struct hk_cs *last[HK_SYNC_NUM_KINDS]);
 
+/* Bind a packed post-graphics CDM stream's in-buffer cuts onto the merged
+ * render stream and, when hoisted pre-graphics CDM streams exist, the final
+ * hoisted pre-graphics stream. */
+void hk_render_pack_bind_post_cuts(struct hk_cs *post, struct hk_cs *render,
+                                   struct hk_cs *pre_cs, unsigned n_pre);
+
 /* The packet's stream is its command buffer's latest of every kind it is. */
 void hk_render_pack_finish(struct hk_cmd_buffer *packet, struct hk_cs *cs);
+
+/* Half-open GPU VA interval [lo, hi) (lo < hi) of an ALIAS_BIT image
+ * transitioned from UNDEFINED before the command buffer's head render pass. */
+struct hk_render_pack_va_range {
+   uint64_t lo;
+   uint64_t hi;
+};
+
+/* Exact per-plane GPU VA overlap check between two images (covering every
+ * plane's full layout.size_B including compression metadata). Fails closed
+ * (returns true) on NULL, identity, sparse, AX03 shadow, external/imported/
+ * exported backing, zero planes, unbound planes, or address overflow. */
+struct hk_image;
+bool hk_image_va_unknown_or_external(const struct hk_image *image);
+bool hk_images_va_overlap_exact(const struct hk_image *a,
+                                const struct hk_image *b);
+
+/* Record all GPU VA plane intervals of an UNDEFINED-transitioned ALIAS_BIT
+ * image into a sorted, disjoint, coalesced dynarray of
+ * `struct hk_render_pack_va_range`. Fails closed by setting `*overflow = true`
+ * if `image` has unknown/external/sparse/unbound/wrapping VA or on OOM. */
+void hk_render_pack_note_undef_alias_image(struct util_dynarray *ranges,
+                                           bool *overflow,
+                                           const struct vk_image *image);
+
+/* Whether any attachment (or resolve attachment) of `pass` may alias any of
+ * the recorded `undef_alias` VA ranges. Fails closed when `overflow` is set or
+ * when any attachment has unknown/external/sparse/unbound/wrapping VA while
+ * at least one range is recorded. */
+bool hk_render_pack_pass_aliases_va_ranges(
+   const struct hk_render_pack_pass *pass, const struct util_dynarray *ranges,
+   bool overflow);
+
+/* Whether `image` may alias any attachment (or resolve attachment) of `pass`
+ * via overlapping GPU VA ranges. Fails closed when VA-aware alias checking is
+ * disabled or when any attachment/target image has unknown/external/sparse VA. */
+bool hk_render_pack_pass_aliases_image(const struct hk_render_pack_pass *pass,
+                                       const struct vk_image *image);

@@ -79,7 +79,20 @@ struct hk_ray_tracing_pipeline {
     * so the dynamic stack-size state cannot change it. */
    struct hk_rt_stack_sizes stack_sizes;
    uint32_t stack_size;
+
+   /* Non-zero on G18G when the pipeline's RT call stack is backed by a
+    * device-global buffer (stride bytes per concurrent thread slot) rather
+    * than compute TPS scratch. */
+   uint32_t global_stack_stride;
 };
+
+/* G18G compute TPS scratch pool is bounded by the kernel's dynamic-high VA
+ * window; keep RT stacks above this threshold in a global per-slot BO with a
+ * bounded grid-stride launch. */
+#define HK_G18G_RT_TPS_STACK_LIMIT       2048u
+#define HK_G18G_RT_GLOBAL_STACK_GROUPS   8u
+#define HK_G18G_RT_GLOBAL_STACK_SLOTS    \
+   (HK_G18G_RT_GLOBAL_STACK_GROUPS * HK_RT_WORKGROUP_SIZE_X)
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_ray_tracing_pipeline, base.base, VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE);

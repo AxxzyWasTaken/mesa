@@ -443,9 +443,14 @@ check_gen10_buffer_descriptor_access(VkDescriptorType type, bool is_ssbo,
       }
    }
 
-   /* Partially bound, updated while pending or in a descriptor buffer: the
-    * descriptor may be invalid where the shader does not use it. */
-   if (flags || set_flags)
+   /* Partially bound, updated while pending or in a non-push descriptor buffer:
+    * the descriptor may be invalid where the shader does not use it. Push
+    * descriptor sets (even when combined with DESCRIPTOR_BUFFER_BIT_EXT) are
+    * always valid per VUID-vkCmdDraw-None-08114. */
+   const bool desc_buf_only =
+      (set_flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+      !(set_flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+   if (flags || desc_buf_only)
       CHECK(tagged == 0);
    else
       CHECK(tagged > 0);
@@ -886,6 +891,14 @@ main(int argc, char **argv)
    check_gen10_buffer_descriptor_access(
       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, 0,
       VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
+   check_gen10_buffer_descriptor_access(
+      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, false, 0,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
+   check_gen10_buffer_descriptor_access(
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true, 0,
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR);
    check_gen10_buffer_descriptor_access(
       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, true,
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, 0);

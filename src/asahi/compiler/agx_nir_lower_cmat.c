@@ -702,6 +702,13 @@ k_relabel_legal(nir_shader *nir, bool *b_bt)
    return any;
 }
 
+/* How many elements of a matrix each of the 32 lanes holds. */
+static unsigned
+lane_elements(struct glsl_cmat_description desc)
+{
+   return desc.rows * desc.cols / 32;
+}
+
 static nir_def *
 pack_8x8_to_2x32(nir_builder *b, nir_def *v)
 {
@@ -889,11 +896,10 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
          store_matrix(b, intr->src[0], nir_vec(b, values, count));
       break;
    }
-   case nir_intrinsic_cmat_length: {
-      struct glsl_cmat_description desc = nir_intrinsic_cmat_desc(intr);
-      nir_def_replace(&intr->def, nir_imm_int(b, desc.rows * desc.cols / 32));
+   case nir_intrinsic_cmat_length:
+      nir_def_replace(&intr->def,
+                      nir_imm_int(b, lane_elements(nir_intrinsic_cmat_desc(intr))));
       return true;
-   }
    case nir_intrinsic_cmat_muladd: {
       const nir_cmat_signed signed_mask = nir_intrinsic_cmat_signed_mask(intr);
       enum glsl_base_type input = glsl_apply_signedness_to_base_type(
@@ -1115,6 +1121,45 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
    tiled16 = false;
    _mesa_hash_table_destroy(types, NULL);
    return true;
+}
+
+/* Replaces the length of every matrix agx_nir_lower_cmat() will take with the
+ * constant it lowers it to, so that loops over a matrix's elements, such as
+ * the ones dxil-spirv writes for element-wise operations and for copies
+ * between uses, have a known trip count while the matrices are still whole.
+ * They can then be unrolled before the lowering, which leaves the matrices
+ * that their indices select from SSA values instead of arrays indexed in a
+ * loop. Only for drivers that lower every matrix with agx_nir_lower_cmat().
+ */
+bool
+agx_nir_fold_cmat_length(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_cmat_length)
+               continue;
+            struct glsl_cmat_description desc = nir_intrinsic_cmat_desc(intr);
+            if (desc.scope != SCOPE_SUBGROUP ||
+                (desc.rows != 8 && desc.rows != 16) || desc.cols != desc.rows)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def_replace(&intr->def, nir_imm_int(&b, lane_elements(desc)));
+            impl_progress = true;
+         }
+      }
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+   return progress;
 }
 
 /* Calls `callee`, whose first parameter is where it returns a value of type
