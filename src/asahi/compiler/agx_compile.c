@@ -17436,8 +17436,113 @@ agx3_registers_overlap(agx_index a, agx_index b)
 }
 
 static bool
-agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J)
+agx3_static_stack_byte_range(const agx_instr *I, uint32_t *start_B,
+                             uint32_t *end_B)
 {
+   const bool is_store = I->op == AGX_OPCODE_STACK_STORE;
+   if (!is_store && I->op != AGX_OPCODE_STACK_LOAD)
+      return false;
+
+   if (I->nr_dests != (is_store ? 0 : 1) ||
+       I->nr_srcs != (is_store ? 2 : 1) ||
+       I->memory_is_packed || !I->mask || (I->mask & ~0xfu))
+      return false;
+
+   unsigned elem_B;
+   if (I->format == AGX_FORMAT_I16)
+      elem_B = 2;
+   else if (I->format == AGX_FORMAT_I32)
+      elem_B = 4;
+   else
+      return false;
+
+   const agx_index off = I->src[is_store ? 1 : 0];
+   if (off.type != AGX_INDEX_IMMEDIATE || off.memory || off.neg)
+      return false;
+
+   const unsigned span_chans = util_last_bit(I->mask);
+   const uint32_t start = off.value;
+   const uint32_t bytes = span_chans * elem_B;
+   if (bytes == 0 || start > UINT32_MAX - bytes)
+      return false;
+
+   *start_B = start;
+   *end_B = start + bytes;
+   return true;
+}
+
+static bool
+agx3_static_fill_srcs_safe(const agx_instr *I, const agx_instr *J)
+{
+   agx_foreach_src(J, s) {
+      if (J->src[s].memory)
+         return false;
+      if (J->src[s].type != AGX_INDEX_REGISTER &&
+          J->src[s].type != AGX_INDEX_UNIFORM &&
+          J->src[s].type != AGX_INDEX_IMMEDIATE &&
+          J->src[s].type != AGX_INDEX_NULL)
+         return false;
+      if (agx3_registers_overlap(I->dest[0], J->src[s]))
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J,
+                                  uint32_t load_start, uint32_t load_end)
+{
+   /* Never cross AGX3 texture-coordinate staging ops. */
+   if (J->agx3_tex_coord_stage || J->agx3_tex_coord_component ||
+       J->agx3_tex_coord_start)
+      return false;
+
+   /* Allow hoisting past provably disjoint constant-offset static stack
+    * loads/stores, while strictly blocking overlapping or dynamic-offset
+    * stack accesses. */
+   if (J->op == AGX_OPCODE_STACK_LOAD || J->op == AGX_OPCODE_STACK_STORE) {
+      uint32_t j_start = 0, j_end = 0;
+      if (!agx3_static_stack_byte_range(J, &j_start, &j_end))
+         return false;
+
+      if (load_start < j_end && j_start < load_end)
+         return false;
+
+      if (J->op == AGX_OPCODE_STACK_LOAD) {
+         if (J->dest[0].type != AGX_INDEX_REGISTER || J->dest[0].memory ||
+             J->dest[0].value == 0 ||
+             agx3_registers_overlap(I->dest[0], J->dest[0]))
+            return false;
+      } else {
+         if (!agx3_static_fill_srcs_safe(I, J))
+            return false;
+      }
+
+      return true;
+   }
+
+   /* Thread-private storage never aliases device, texture, image, or
+    * threadgroup memory. Hoist across async reads so the TPS fill hides in
+    * their latency shadow, while respecting all register and staging hazards. */
+   switch (J->op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_LOCAL_LOAD:
+      if (J->agx3_tex_coords_staged || agx_texture_resource(J))
+         return false;
+      if (J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
+          J->dest[0].memory || J->dest[0].value == 0)
+         return false;
+      if (agx3_registers_overlap(I->dest[0], J->dest[0]))
+         return false;
+      return agx3_static_fill_srcs_safe(I, J);
+   default:
+      break;
+   }
+
    switch (J->op) {
    case AGX_OPCODE_FFMA:
    case AGX_OPCODE_FADD:
@@ -17461,6 +17566,20 @@ agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J)
    case AGX_OPCODE_CEIL:
    case AGX_OPCODE_TRUNC:
    case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_SINC_AGX3:
+   case AGX_OPCODE_SIGNEXT:
+   case AGX_OPCODE_NOT:
+   case AGX_OPCODE_POPCOUNT:
+   case AGX_OPCODE_FFS:
+   case AGX_OPCODE_FLTNORM_AGX3:
+   case AGX_OPCODE_NORMFLT_AGX3:
+   case AGX_OPCODE_BITTEST_SELECT_AGX3:
+   case AGX_OPCODE_GET_SR:
       break;
    default:
       return false;
@@ -17471,51 +17590,43 @@ agx3_can_hoist_static_fill_across(const agx_instr *I, const agx_instr *J)
        info.schedule_class != AGX_SCHEDULE_CLASS_NONE)
       return false;
 
-   /* Never cross r0l (half 0, exec-mask nesting counter), vector/memory ops,
-    * or AGX3 texture-coordinate staging ops. */
+   /* Never cross r0l (half 0, exec-mask nesting counter). */
    if (J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
        J->dest[0].memory || J->dest[0].value == 0 ||
-       agx_channels(J->dest[0]) != 1 || J->agx3_tex_coord_stage ||
-       J->agx3_tex_coord_component || J->agx3_tex_coord_start)
+       (agx_channels(J->dest[0]) != 1 && J->op != AGX_OPCODE_NORMFLT_AGX3))
       return false;
 
    if (agx3_registers_overlap(I->dest[0], J->dest[0]))
       return false;
 
-   agx_foreach_src(J, s) {
-      if (J->src[s].memory)
-         return false;
-      if (J->src[s].type != AGX_INDEX_REGISTER &&
-          J->src[s].type != AGX_INDEX_UNIFORM &&
-          J->src[s].type != AGX_INDEX_IMMEDIATE &&
-          J->src[s].type != AGX_INDEX_NULL)
-         return false;
-      if (agx3_registers_overlap(I->dest[0], J->src[s]))
-         return false;
-   }
-
-   return true;
+   return agx3_static_fill_srcs_safe(I, J);
 }
 
 /* Spilling leaves each fill directly before its consumer. Give the
- * thread-private read some independent scalar ALU work to overlap, after
+ * thread-private read independent scalar/SFU ALU, provably disjoint static
+ * stack accesses, and disjoint-address-space async reads to overlap, after
  * register assignment so the longer live range cannot itself cause another
- * spill. Preserve the order of every memory, side-effect, and exec-mask
- * operation, checking even partial half-register overlaps before the last-use
- * pass.
+ * spill. Preserve the order of overlapping/dynamic stack accesses, stores,
+ * barriers, side-effect ops, and exec-mask operations, checking even partial
+ * half-register overlaps before the last-use pass.
  */
 void
 agx3_schedule_static_fills(agx_context *ctx)
 {
-   const unsigned max_window = 16;
+   const unsigned max_window = 36;
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
-         if (I->op != AGX_OPCODE_STACK_LOAD || I->nr_srcs != 1 ||
-             I->src[0].type != AGX_INDEX_IMMEDIATE || I->nr_dests != 1 ||
+         uint32_t load_start = 0, load_end = 0;
+         if (I->op != AGX_OPCODE_STACK_LOAD ||
+             !agx3_static_stack_byte_range(I, &load_start, &load_end) ||
              I->dest[0].type != AGX_INDEX_REGISTER || I->dest[0].memory ||
-             I->dest[0].value == 0 || agx_channels(I->dest[0]) != 1 ||
-             I->mask != 1)
+             I->dest[0].value == 0)
+            continue;
+
+         const unsigned nr_chans = util_bitcount(I->mask);
+         if (I->mask != BITFIELD_MASK(nr_chans) ||
+             agx_index_size_16(I->dest[0]) * 2 != load_end - load_start)
             continue;
 
          agx_instr *first = I;
@@ -17523,7 +17634,7 @@ agx3_schedule_static_fills(agx_context *ctx)
             if (first->link.prev == &block->instructions)
                break;
             agx_instr *J = list_entry(first->link.prev, agx_instr, link);
-            if (!agx3_can_hoist_static_fill_across(I, J))
+            if (!agx3_can_hoist_static_fill_across(I, J, load_start, load_end))
                break;
             first = J;
          }
