@@ -316,9 +316,16 @@ static void model_rmw(uint8_t *K, struct rect r, const struct rmw_push *p) {
 }
 
 int main(int argc, char **argv) {
-  W = argc > 1 ? strtoul(argv[1], NULL, 10) : 300;
-  H = argc > 2 ? strtoul(argv[2], NULL, 10) : 200;
-  const char *filter = argc > 3 ? argv[3] : NULL;
+  const char *filter = NULL;
+  if (argc == 2 && (argv[1][0] < '0' || argv[1][0] > '9')) {
+    W = 300;
+    H = 200;
+    filter = argv[1];
+  } else {
+    W = argc > 1 ? strtoul(argv[1], NULL, 10) : 300;
+    H = argc > 2 ? strtoul(argv[2], NULL, 10) : 200;
+    filter = argc > 3 ? argv[3] : NULL;
+  }
   if (W < 160 || H < 160) {
     fprintf(stderr, "the regions need at least 160x160\n");
     return 2;
@@ -734,6 +741,7 @@ int main(int argc, char **argv) {
     } else {
       printf("%-13s exact\n", F->name);
     }
+    fflush(stdout);
 
     vkDestroyPipeline(dev, fill_pipe, NULL);
     if (blend_pipe)

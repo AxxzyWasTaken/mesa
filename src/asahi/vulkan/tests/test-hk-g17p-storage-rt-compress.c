@@ -19,6 +19,7 @@
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
 #include "hk_g17p_compression.h"
+#include "hk_g17p_decompress.h"
 #include "hk_g17p_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
@@ -1263,6 +1264,76 @@ test_mid_pass_end_graphics_marks_dirty(void)
    mock_device_finish(&m);
 }
 
+static void
+test_gen9_decompress_channel_matched_swizzles(void)
+{
+   /* Regression test for Gen9 compressed 1-/2-/3-channel decompression
+    * (e.g. R32_SFLOAT): hk_agx3_decompress_texture_format(9, ...) must emit
+    * channel-matched swizzles rather than swizzling absent G/B/A channels. */
+   static const struct {
+      enum agx_channels channels;
+      enum agx_texture_type type;
+      enum agx_channel swizzle[4];
+   } cases[] = {
+      {AGX_CHANNELS_R8, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_0, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R16, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_0, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R32, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_0, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R8G8, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R16G16, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R32G32, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_0, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R5G6B5, AGX_TEXTURE_TYPE_UNORM,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_B, AGX_CHANNEL_1}},
+      {AGX_CHANNELS_R8G8B8A8, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_B, AGX_CHANNEL_A}},
+      {AGX_CHANNELS_R16G16B16A16, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_B, AGX_CHANNEL_A}},
+      {AGX_CHANNELS_R32G32B32A32, AGX_TEXTURE_TYPE_UINT,
+       {AGX_CHANNEL_R, AGX_CHANNEL_G, AGX_CHANNEL_B, AGX_CHANNEL_A}},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct AGX_TEXTURE cfg = {
+         AGX_TEXTURE_header,
+         .dimension = AGX_TEXTURE_DIMENSION_2D,
+         .layout = AGX_LAYOUT_GPU,
+         .channels = cases[i].channels,
+         .address = 0x5ffda60000ull,
+         .compressed = true,
+         .extended = true,
+         .acceleration_buffer = 0x5ffdab0000ull,
+      };
+      cfg.width = 300;
+      cfg.height = 200;
+      cfg.depth = 1;
+      hk_agx3_decompress_texture_format(9, cases[i].channels, &cfg);
+      assert(cfg.type == cases[i].type);
+      assert(cfg.swizzle_r == cases[i].swizzle[0]);
+      assert(cfg.swizzle_g == cases[i].swizzle[1]);
+      assert(cfg.swizzle_b == cases[i].swizzle[2]);
+      assert(cfg.swizzle_a == cases[i].swizzle[3]);
+
+      struct hk_native_texture_descriptor packed;
+      assert(hk_pack_native_texture(9, &packed, &cfg));
+      struct AGX_TEXTURE_GEN9 hw;
+      assert(AGX_TEXTURE_GEN9_unpack(NULL, (const uint8_t *)&packed, &hw));
+      assert(hw.swizzle_r == cases[i].swizzle[0]);
+      assert(hw.swizzle_g == cases[i].swizzle[1]);
+      assert(hw.swizzle_b == cases[i].swizzle[2]);
+      assert(hw.swizzle_a == cases[i].swizzle[3]);
+      if (cases[i].channels == AGX_CHANNELS_R32) {
+         uint32_t w0 = 0;
+         memcpy(&w0, packed.opaque, sizeof(w0));
+         assert(w0 == 0xb9684862u);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -1278,5 +1349,6 @@ main(void)
    test_failed_decompress_preserves_dirty_and_sets_error();
    test_strict_g17p_isolation_and_deferred_clear_guard();
    test_mid_pass_end_graphics_marks_dirty();
+   test_gen9_decompress_channel_matched_swizzles();
    return 0;
 }
