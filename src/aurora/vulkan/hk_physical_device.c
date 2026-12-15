@@ -1670,7 +1670,7 @@ hk_get_device_properties(const struct agx_device *dev,
       /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep
        * unverified AGX2 targets off until qualified on their hardware. */
       .shaderDenormFlushToZeroFloat16 =
-         agx_chip_agx3_path(dev->chip) || dev->chip == AGX_CHIP_G13G,
+         agx_chip_agx3_path(dev->chip) || agx_chip_qualified_agx2(dev->chip),
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
@@ -1686,11 +1686,11 @@ hk_get_device_properties(const struct agx_device *dev,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
        * unverified AGX2 targets off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat16 =
-         agx_chip_agx3_path(dev->chip) || dev->chip == AGX_CHIP_G13G,
+         agx_chip_agx3_path(dev->chip) || agx_chip_qualified_agx2(dev->chip),
       /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
        * unverified AGX2 targets off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat32 =
-         agx_chip_agx3_path(dev->chip) || dev->chip == AGX_CHIP_G13G,
+         agx_chip_agx3_path(dev->chip) || agx_chip_qualified_agx2(dev->chip),
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,

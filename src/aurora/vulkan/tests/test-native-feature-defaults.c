@@ -190,6 +190,8 @@ main(void)
       assert(agx_chip_has_feedback_loop_dynamic_state(elide_chips[i]));
    assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G18G));
    assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13G));
+   assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13X));
+   assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G14G));
    assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G14X));
 
    /* NIR-lowered VK_EXT_depth_clip_control is enabled across AGX2, native
@@ -207,6 +209,8 @@ main(void)
       assert(agx_chip_has_unified_image_layouts(elide_chips[i]));
    assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G18G));
    assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G13G));
+   assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G13X));
+   assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G14G));
    assert(!agx_chip_has_unified_image_layouts(AGX_CHIP_G14X));
    assert(!agx_chip_has_unified_image_layouts(AGX_CHIP_G15P));
 
@@ -216,6 +220,8 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
       assert(agx_chip_has_packed_ycbcr(elide_chips[i]));
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G13G));
+   assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G13X));
+   assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G14G));
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G14X));
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G15P));
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G18G));
@@ -259,6 +265,8 @@ main(void)
       assert(agx_chip_has_ycbcr_2plane_444(elide_chips[i]));
    assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G18G));
    assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G13G));
+   assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G13X));
+   assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G14G));
    assert(!agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G14X));
    assert(!agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G15P));
 
@@ -269,6 +277,8 @@ main(void)
       assert(agx_chip_has_ycbcr_image_arrays(elide_chips[i]));
    assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G18G));
    assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G13G));
+   assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G13X));
+   assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G14G));
    assert(!agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G14X));
    assert(!agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G15P));
 
@@ -280,6 +290,8 @@ main(void)
       assert(agx_chip_has_separate_ds_attachment_access(elide_chips[i]));
    assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
    assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13G));
+   assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13X));
+   assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14G));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14X));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G15P));
 
@@ -306,6 +318,8 @@ main(void)
       assert(agx_chip_has_border_color_swizzle_from_image(elide_chips[i]));
    assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G18G));
    assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
+   assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13X));
+   assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14G));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14X));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G15P));
 
@@ -317,6 +331,8 @@ main(void)
       assert(agx_chip_has_storage_image_multisample(elide_chips[i]));
    assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G18G));
    assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G13G));
+   assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G13X));
+   assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G14G));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G14X));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G15P));
 
@@ -327,6 +343,8 @@ main(void)
       assert(agx_chip_has_conditional_rendering(elide_chips[i]));
    assert(agx_chip_has_conditional_rendering(AGX_CHIP_G18G));
    assert(agx_chip_has_conditional_rendering(AGX_CHIP_G13G));
+   assert(agx_chip_has_conditional_rendering(AGX_CHIP_G13X));
+   assert(agx_chip_has_conditional_rendering(AGX_CHIP_G14G));
    assert(!agx_chip_has_conditional_rendering(AGX_CHIP_G14X));
    assert(!agx_chip_has_conditional_rendering(AGX_CHIP_G15P));
 
@@ -338,6 +356,8 @@ main(void)
       assert(agx_chip_has_variable_multisample_rate(elide_chips[i]));
    assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G18G));
    assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G13G));
+   assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G13X));
+   assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G14G));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G14X));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G15P));
 
@@ -348,14 +368,16 @@ main(void)
       assert(agx_chip_has_memory_budget(elide_chips[i]));
    assert(agx_chip_has_memory_budget(AGX_CHIP_G18G));
    assert(agx_chip_has_memory_budget(AGX_CHIP_G13G));
+   assert(agx_chip_has_memory_budget(AGX_CHIP_G13X));
+   assert(agx_chip_has_memory_budget(AGX_CHIP_G14G));
    assert(!agx_chip_has_memory_budget(AGX_CHIP_G14X));
    assert(!agx_chip_has_memory_budget(AGX_CHIP_G15P));
 
    /* VK_EXT_sample_locations::variableSampleLocations is enabled on native
     * AGX3, M5, and G13G; other AGX2 parts and G18G stay off. */
    static const enum agx_chip vsl_on[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
+      AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G15S,
+      AGX_CHIP_G15C, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
       AGX_CHIP_G17C, AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(vsl_on); ++i)
@@ -643,6 +665,8 @@ main(void)
       assert(agx_chip_has_vmm_avail_vis_chains(elide_chips[i]));
    assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G18G));
    assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G13G));
+   assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G13X));
+   assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G14G));
    assert(!agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G14X));
    assert(!agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G15P));
 
@@ -653,14 +677,16 @@ main(void)
       assert(agx_chip_has_shader_atomic_float16(elide_chips[i]));
    assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G18G));
    assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G13G));
+   assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G13X));
+   assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G14G));
    assert(!agx_chip_has_shader_atomic_float16(AGX_CHIP_G14X));
    assert(!agx_chip_has_shader_atomic_float16(AGX_CHIP_G15P));
 
    /* Sparse R32_SFLOAT image atomics are enabled on native AGX3, M5, G13G,
     * and G18G; other AGX2 parts stay off until qualified on hardware. */
    static const enum agx_chip sparse_f32_on[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
+      AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G15G, AGX_CHIP_G15S,
+      AGX_CHIP_G15C, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S,
       AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(sparse_f32_on); ++i)
@@ -675,6 +701,8 @@ main(void)
       assert(agx_chip_has_local_read_depth_stencil(elide_chips[i]));
    assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G18G));
    assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G13G));
+   assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G13X));
+   assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G14G));
    assert(!agx_chip_has_local_read_depth_stencil(AGX_CHIP_G14X));
    assert(!agx_chip_has_local_read_depth_stencil(AGX_CHIP_G15P));
 
@@ -685,6 +713,8 @@ main(void)
       assert(agx_chip_has_cooperative_matrix_robust_buffer_access(elide_chips[i]));
    assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G18G));
    assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G13G));
+   assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G13X));
+   assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G14G));
    assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G14X));
    assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G15P));
 
@@ -726,6 +756,8 @@ main(void)
       assert(agx_chip_has_patch_list_restart(elide_chips[i]));
    assert(agx_chip_has_patch_list_restart(AGX_CHIP_G18G));
    assert(agx_chip_has_patch_list_restart(AGX_CHIP_G13G));
+   assert(agx_chip_has_patch_list_restart(AGX_CHIP_G13X));
+   assert(agx_chip_has_patch_list_restart(AGX_CHIP_G14G));
    assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G14X));
    assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G15P));
 
@@ -753,6 +785,8 @@ main(void)
       assert(agx_chip_has_line_stipple(elide_chips[i]));
    assert(agx_chip_has_line_stipple(AGX_CHIP_G18G));
    assert(agx_chip_has_line_stipple(AGX_CHIP_G13G));
+   assert(agx_chip_has_line_stipple(AGX_CHIP_G13X));
+   assert(agx_chip_has_line_stipple(AGX_CHIP_G14G));
    assert(!agx_chip_has_line_stipple(AGX_CHIP_G14X));
    assert(!agx_chip_has_line_stipple(AGX_CHIP_G15P));
 
@@ -763,6 +797,8 @@ main(void)
       assert(agx_chip_has_shared_float64_atomics(elide_chips[i]));
    assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G18G));
    assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G13G));
+   assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G13X));
+   assert(agx_chip_has_shared_float64_atomics(AGX_CHIP_G14G));
    assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G14X));
    assert(!agx_chip_has_shared_float64_atomics(AGX_CHIP_G15P));
 
