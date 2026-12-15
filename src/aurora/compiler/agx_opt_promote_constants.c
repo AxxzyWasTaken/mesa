@@ -399,7 +399,6 @@ m5_constant_fma_pair(agx_context *ctx, const agx_instr *I,
 /* Reuse the packer's full instruction-domain proof for AGX3 integer operands.
  * Do not broaden the opcode-only predicate: modifiers, operand position and
  * the opposite source's type are part of the native instruction contract.
- * Private qualification switch; shader cache must be disabled in both arms.
  */
 static bool
 agx3_integer_accepts_uniform(const agx_context *ctx, const agx_instr *I,
@@ -492,9 +491,8 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
 }
 
 /* The native R/U/U (AGX3C) and U/R/U (AGX3B) IMADD endpoints can promote two
- * constants together. Probing C alone would falsely reject it before the
- * multiplier is promoted. Do not admit the unwitnessed R/R/U endpoint to make
- * that probe pass. */
+ * constants together. Only AGX3B can also promote the addend alone when
+ * both multipliers stay in registers. */
 static bool
 agx3_constant_mad_pair(agx_context *ctx, const agx_instr *I,
                        const BITSET_WORD *is_immediate, unsigned uniform,
@@ -604,14 +602,15 @@ constant_use_accepts_uniform_effective(agx_context *ctx, const agx_instr *I,
 
 /* The late AGX3 round promotes constants that AGX3 constant materialization
  * and CF/modifier lowering (e.g. 0x7fffffff/0x80000000 bitops and materialized
- * IADD/float constants) left in GPRs for native uniform-operand forms. */
+ * IADD/IMAD/float constants) left in GPRs for native uniform-operand forms. */
 static bool
 late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
 {
    if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD ||
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-        (I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+        ((I->op == AGX_OPCODE_IMAD && s == 2) ||
+         I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
          I->op == AGX_OPCODE_ASR)))
       return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 

@@ -1,5 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
+#include <string>
+#include <utility>
+#include "agx3_compose/agx3_decode.h"
+#include "util/bitset.h"
+extern "C" {
+#include "aurora/isa/disasm.h"
+}
 #include "agx3_uniform_integer_instr.h"
 #include "agx_builder.h"
 #include "agx_test.h"
@@ -51,6 +58,209 @@ TEST(AGX3UniformInteger, LoweringRetainsNativeOperands)
    ralloc_free(mem);
 }
 
+/* The table decoder only accepts fields that recompose to the input bytes.
+ * Also check the stream disassembler recognizes the entire instruction. */
+static void
+check_agx3b_uniform(const agx_instr *I, unsigned uniform, unsigned shift)
+{
+   const bool mad = I->op == AGX_OPCODE_IMAD;
+   const unsigned width = I->dest[0].size == AGX_SIZE_16 ? 1 : 2;
+   agx3_uniform_integer_desc d;
+   ASSERT_TRUE(
+      agx3_uniform_integer_for_encoding(AGX_ISA_ENCODING_AGX3B, I, true, &d));
+   d.wait_mask = 63;
+   uint8_t bytes[16], length;
+   ASSERT_TRUE(
+      agx3_uniform_integer_encode(AGX_ISA_ENCODING_AGX3B, &d, bytes, &length));
+   ASSERT_EQ(length, mad ? 12 : 10);
+   const char *display = nullptr;
+   ASSERT_EQ(agx3b_instr_length(bytes, length, &display), length);
+   ASSERT_NE(display, nullptr);
+   EXPECT_EQ(std::string(display, strcspn(display, " ")),
+             mad ? "imadd" : "iadd");
+
+   uint64_t f[AGX3_MAX_FIELDS] = {};
+   ASSERT_GE(agx3_decode(&agx3b_table, bytes, length,
+                         mad ? AGX3_MN_imadd : AGX3_MN_iadd, f),
+             0);
+   EXPECT_EQ(f[2], 4u);
+   EXPECT_EQ(f[10], width);
+   EXPECT_EQ(f[24], width);
+   EXPECT_EQ(f[39], width);
+   EXPECT_EQ(f[38], AGX3_UI_REGISTER);
+   EXPECT_EQ(f[31], 2u);
+   EXPECT_EQ(f[42], 1u); /* discard */
+   if (mad) {
+      EXPECT_EQ(f[23], AGX3_UI_REGISTER);
+      EXPECT_EQ(f[16], 0u);
+      EXPECT_EQ(f[25], 1u); /* cache */
+      EXPECT_EQ(f[53], AGX3_UI_UNIFORM);
+      EXPECT_EQ(f[47], uniform);
+      EXPECT_EQ(f[54], width);
+   } else {
+      EXPECT_EQ(f[23], AGX3_UI_UNIFORM);
+      EXPECT_EQ(f[17], uniform);
+      EXPECT_EQ(f[53], 0u);
+      EXPECT_EQ(f[54], shift);
+   }
+   for (unsigned i = 0; i < 6; ++i)
+      EXPECT_EQ(f[(mad ? 60 : 45) + i], 1u);
+
+   EXPECT_FALSE(
+      agx3_uniform_integer_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
+   EXPECT_FALSE(
+      agx3_uniform_integer_for_encoding(AGX_ISA_ENCODING_AGX3C, I, true, &d));
+}
+
+TEST(AGX3UniformInteger, ShiftedUniformAdd)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   for (auto size : {AGX_SIZE_16, AGX_SIZE_32}) {
+      for (unsigned u : {12u, 504u}) {
+         for (unsigned shift = 1; shift <= 4; ++shift) {
+            SCOPED_TRACE(testing::Message()
+                         << size << " u" << u << " <<" << shift);
+            agx_builder *b = agx_test_builder(mem);
+            b->shader->key = &key;
+            agx_instr *I =
+               agx_iadd_to(b, agx_temp(b->shader, size), agx_uniform(u, size),
+                           agx_temp(b->shader, size), shift);
+            agx_lower_uniform_sources(b->shader);
+            ASSERT_EQ(I->src[0].type, AGX_INDEX_UNIFORM);
+            I->dest[0] = agx_register(4, size);
+            I->src[1] = agx_register(2, size);
+            I->src[1].discard = true;
+            check_agx3b_uniform(I, u, shift);
+         }
+      }
+   }
+   ralloc_free(mem);
+}
+
+TEST(AGX3UniformInteger, MadUniformAddend)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   for (auto size : {AGX_SIZE_16, AGX_SIZE_32}) {
+      for (unsigned u : {12u, 508u, size == AGX_SIZE_16 ? 511u : 510u}) {
+         SCOPED_TRACE(testing::Message() << size << " u" << u);
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         agx_instr *I =
+            agx_imad_to(b, agx_temp(b->shader, size), agx_temp(b->shader, size),
+                        agx_temp(b->shader, size), agx_uniform(u, size), 0);
+         agx_lower_uniform_sources(b->shader);
+         ASSERT_EQ(I->src[2].type, AGX_INDEX_UNIFORM);
+         I->dest[0] = agx_register(4, size);
+         I->src[0] = agx_register(0, size);
+         I->src[0].cache = true;
+         I->src[1] = agx_register(2, size);
+         I->src[1].discard = true;
+         check_agx3b_uniform(I, u, 0);
+      }
+   }
+   ralloc_free(mem);
+}
+
+TEST(AGX3UniformInteger, RejectsInvalidMadAddend)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_instr *I = agx_imad_to(
+      b, agx_register(4, AGX_SIZE_32), agx_register(0, AGX_SIZE_32),
+      agx_register(2, AGX_SIZE_32), agx_uniform(510, AGX_SIZE_32), 0);
+   agx3_uniform_integer_desc d, unused;
+   ASSERT_TRUE(agx3_uniform_integer_for_encoding(enc, I, true, &d));
+   uint8_t bytes[16], length;
+   for (unsigned invalid : {511u, 512u}) {
+      I->src[2].value = d.src[2].value = invalid;
+      EXPECT_FALSE(agx3_uniform_integer_for_encoding(enc, I, true, &unused));
+      EXPECT_FALSE(agx3_uniform_integer_encode(enc, &d, bytes, &length));
+   }
+
+   I->src[2] = agx_register(6, AGX_SIZE_32);
+   d.src[2] = {AGX3_UI_REGISTER, 6};
+   EXPECT_FALSE(agx3_uniform_integer_for_encoding(enc, I, true, &unused));
+   EXPECT_FALSE(agx3_uniform_integer_encode(enc, &d, bytes, &length));
+   ralloc_free(mem);
+}
+
+TEST(AGX3UniformInteger, RejectsUnsupportedShifts)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_index r = agx_register(2, AGX_SIZE_32);
+   agx_index u = agx_uniform(12, AGX_SIZE_32);
+   agx_instr *I = agx_iadd_to(b, agx_register(4, AGX_SIZE_32), u, r, 2);
+   agx3_uniform_integer_desc d, unused;
+   ASSERT_TRUE(agx3_uniform_integer_for_encoding(enc, I, true, &d));
+   uint8_t bytes[16], length;
+   I->shift = d.shift = 5;
+   EXPECT_FALSE(agx3_uniform_integer_for_encoding(enc, I, true, &unused));
+   EXPECT_FALSE(agx3_uniform_integer_encode(enc, &d, bytes, &length));
+
+   I->shift = d.shift = 2;
+   I->src[1].neg = true;
+   d.op = AGX3_UI_SUB;
+   EXPECT_FALSE(agx3_uniform_integer_for_encoding(enc, I, true, &unused));
+   EXPECT_FALSE(agx3_uniform_integer_encode(enc, &d, bytes, &length));
+
+   I->src[0] = r;
+   I->src[1] = u;
+   d.op = AGX3_UI_ADD;
+   std::swap(d.src[0], d.src[1]);
+   EXPECT_FALSE(agx3_uniform_integer_for_encoding(enc, I, true, &unused));
+   EXPECT_FALSE(agx3_uniform_integer_encode(enc, &d, bytes, &length));
+   ralloc_free(mem);
+}
+
+TEST(AGX3UniformInteger, PromotesMadAddendOnlyOnAGX3B)
+{
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (unsigned bits : {16u, 32u}) {
+         for (bool late : {false, true}) {
+            void *mem = ralloc_context(NULL);
+            agx_shader_key key = {};
+            key.dev.encoding = enc;
+            SCOPED_TRACE(testing::Message()
+                         << enc << " bits=" << bits << " late=" << late);
+            agx_builder *b = agx_test_builder(mem);
+            b->shader->key = &key;
+            b->shader->out = rzalloc(mem, struct agx_shader_info);
+            b->shader->out->push_count = 508;
+            const auto size = bits == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+            const uint32_t value = bits == 16 ? 0x4321 : 0x87654321;
+            agx_index c = agx_mov_imm(b, bits, value);
+            agx_instr *I = agx_imad_to(b, agx_temp(b->shader, size),
+                                       agx_temp(b->shader, size),
+                                       agx_temp(b->shader, size), c, 0);
+            if (late)
+               agx_opt_promote_m5_float_constants(b->shader);
+            else
+               agx_opt_promote_constants(b->shader);
+
+            if (enc == AGX_ISA_ENCODING_AGX3B) {
+               ASSERT_EQ(I->src[2].type, AGX_INDEX_UNIFORM);
+               EXPECT_EQ(I->src[2].value, 508u);
+               EXPECT_EQ(b->shader->out->rodata.base_uniform, 508u);
+               EXPECT_EQ(memcmp(b->shader->rodata, &value, bits / 8), 0);
+               agx_lower_uniform_sources(b->shader);
+               EXPECT_EQ(I->src[2].type, AGX_INDEX_UNIFORM);
+            } else {
+               EXPECT_EQ(I->src[2].type, AGX_INDEX_NORMAL);
+               EXPECT_EQ(b->shader->out->push_count, 508u);
+            }
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
 TEST(AGX3UniformInteger, LoweringCopiesUnsupportedDomains)
 {
    void *mem = ralloc_context(NULL);
@@ -72,7 +282,7 @@ TEST(AGX3UniformInteger, LoweringCopiesUnsupportedDomains)
       if (variant == 4)
          u.abs = true;
       agx_instr *I = agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32), u, r,
-                                 variant == 5 ? 2 : 0);
+                                 variant == 5 ? 5 : 0);
       if (variant == 6)
          I->saturate = true;
       agx3_uniform_integer_desc d;
@@ -233,13 +443,12 @@ TEST(AGX3IntegerLowering, Agx3bLowersIabsToCompareSelect)
       nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
       nir_def *id = nir_load_subgroup_invocation(&b);
       nir_def *addr = nir_iadd(&b, in, nir_u2u64(&b, nir_ishl_imm(&b, id, 3)));
-      nir_def *pair = nir_load_global(&b, 2, bits, addr, .align_mul = bits / 8);
+      nir_def *pair = nir_load_global(&b, 2, bits, addr);
       nir_def *diff =
          nir_isub(&b, nir_channel(&b, pair, 0), nir_channel(&b, pair, 1));
       nir_def *sad = nir_iabs(&b, diff);
       nir_def *single = nir_iabs(&b, nir_channel(&b, pair, 0));
-      nir_store_global(&b, nir_iadd(&b, sad, single), out,
-                       .align_mul = bits / 8);
+      nir_store_global(&b, nir_iadd(&b, sad, single), out);
 
       struct agx_shader_key key = {};
       key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
