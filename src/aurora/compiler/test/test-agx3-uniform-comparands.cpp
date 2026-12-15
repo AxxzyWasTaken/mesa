@@ -1225,9 +1225,9 @@ TEST_F(AGX3UniformComparands, FragmentChecksAssignedSlotForEachUse)
    EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
 }
 
-TEST_F(AGX3UniformComparands, FragmentHighUniformPreventsCoordinateFusion)
+TEST_F(AGX3UniformComparands, FragmentHighUniformAllowsCoordinateFusion)
 {
-   for (unsigned base : {252u, 256u}) {
+   for (unsigned base : {252u, 256u, 300u}) {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
       key.dev.chip = AGX_CHIP_G17P;
       agx_context *ctx = b->shader;
@@ -1239,8 +1239,8 @@ TEST_F(AGX3UniformComparands, FragmentHighUniformPreventsCoordinateFusion)
       agx_opt_promote_constants(ctx);
       agx_lower_uniform_sources(ctx);
       EXPECT_EQ(ctx->out->push_count, base + 4);
-      EXPECT_EQ(agx3_fuse_fma_texture_publications(ctx), base == 252);
-      EXPECT_EQ(pub->agx3_tex_coords_staged, base == 252);
+      EXPECT_TRUE(agx3_fuse_fma_texture_publications(ctx)) << "base=" << base;
+      EXPECT_TRUE(pub->agx3_tex_coords_staged) << "base=" << base;
    }
 }
 

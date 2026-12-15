@@ -1142,6 +1142,113 @@ agx3_alu_fadd_stage_ex(enum agx_isa_encoding enc, uint16_t staging_dest,
 }
 
 bool
+agx3_alu_fadd_stage_full(enum agx_isa_encoding enc, uint16_t staging_dest,
+                         uint8_t staging_slot,
+                         const struct agx3_stage_fadd_src src[2],
+                         uint16_t wait_mask,
+                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   if (enc != AGX_ISA_ENCODING_AGX3B || !src || !out || !len ||
+       (staging_dest & 1) || staging_dest >= 256 || staging_slot < 1 ||
+       staging_slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+      return false;
+
+   unsigned regs = 0, uniforms = 0, imms = 0;
+   for (unsigned i = 0; i < 2; ++i) {
+      switch (src[i].kind) {
+      case AGX3_STAGE_FADD_REGISTER:
+         if ((src[i].value & 1) || src[i].value >= 256 ||
+             (unsigned)src[i].hint > AGX3_ALU_HINT_CACHE)
+            return false;
+         regs++;
+         break;
+      case AGX3_STAGE_FADD_UNIFORM:
+         if ((src[i].value & 1) || src[i].value >= 512 ||
+             src[i].hint != AGX3_ALU_HINT_NONE)
+            return false;
+         uniforms++;
+         break;
+      case AGX3_STAGE_FADD_IMMEDIATE:
+         if (src[i].value > UINT8_MAX || src[i].abs || src[i].neg ||
+             src[i].hint != AGX3_ALU_HINT_NONE)
+            return false;
+         imms++;
+         break;
+      default:
+         return false;
+      }
+   }
+   if (regs == 0 || uniforms > 1 || imms > 1)
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      {9, 5}, {10, 2}, {26, 2}, {43, 2},
+   };
+   /* Compact f32add.ep1 carries a 3-bit wait code (g238); multiple wait bits
+    * must escalate to ep2/ep3's independent 6-bit wait fields (f52..f57). */
+   const unsigned first_ep = (wait_mask & (wait_mask - 1)) ? 2 : 1;
+   uint8_t best[AGX3_ALU_MAX_LENGTH], best_len = 0;
+   for (unsigned swap = 0; swap < 2; ++swap) {
+      const struct agx3_stage_fadd_src *sB = &src[swap];
+      const struct agx3_stage_fadd_src *sA = &src[swap ^ 1];
+      const uint16_t kind_B = sB->kind == AGX3_STAGE_FADD_IMMEDIATE ? 1
+                              : sB->kind == AGX3_STAGE_FADD_UNIFORM ? 3
+                                                                    : 2;
+      const uint16_t kind_A = sA->kind == AGX3_STAGE_FADD_IMMEDIATE ? 1
+                              : sA->kind == AGX3_STAGE_FADD_UNIFORM ? 3
+                                                                    : 2;
+      const uint16_t val_B = sB->kind == AGX3_STAGE_FADD_IMMEDIATE ? 34
+                             : sB->kind == AGX3_STAGE_FADD_UNIFORM ? 36
+                                                                   : 35;
+      const uint16_t val_A = sA->kind == AGX3_STAGE_FADD_IMMEDIATE ? 17
+                             : sA->kind == AGX3_STAGE_FADD_UNIFORM ? 19
+                                                                   : 18;
+      struct agx3_field_kv fields[24] = {
+         {5, staging_dest}, {12, staging_slot}, {13, 0},
+         {42, kind_B}, {val_B, sB->value},
+         {25, kind_A}, {val_A, sA->value},
+      };
+      unsigned n = 7;
+      if (sB->kind == AGX3_STAGE_FADD_REGISTER) {
+         fields[n++] = (struct agx3_field_kv){44, sB->hint == AGX3_ALU_HINT_CACHE};
+         fields[n++] = (struct agx3_field_kv){46, sB->hint == AGX3_ALU_HINT_DISCARD};
+      }
+      if (sB->abs)
+         fields[n++] = (struct agx3_field_kv){47, 1};
+      if (sB->neg)
+         fields[n++] = (struct agx3_field_kv){48, 1};
+      if (sA->kind == AGX3_STAGE_FADD_REGISTER) {
+         fields[n++] = (struct agx3_field_kv){27, sA->hint == AGX3_ALU_HINT_CACHE};
+         fields[n++] = (struct agx3_field_kv){29, sA->hint == AGX3_ALU_HINT_DISCARD};
+      }
+      if (sA->abs)
+         fields[n++] = (struct agx3_field_kv){30, 1};
+      if (sA->neg)
+         fields[n++] = (struct agx3_field_kv){31, 1};
+      for (unsigned slot = 0; slot < 6; ++slot) {
+         if (wait_mask & (1u << slot))
+            fields[n++] = (struct agx3_field_kv){(uint16_t)(52 + slot), 1};
+      }
+      for (unsigned ep = first_ep; ep <= 3; ++ep) {
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], size = 0;
+         if (agx3_bind_compose(enc, AGX3_MN_f32add, ep, base, 4, fields, n,
+                               bytes, &size)) {
+            if (!best_len || size < best_len) {
+               memcpy(best, bytes, size);
+               best_len = size;
+            }
+            break;
+         }
+      }
+   }
+   if (!best_len)
+      return false;
+   memcpy(out, best, best_len);
+   *len = best_len;
+   return true;
+}
+
+bool
 agx3_alu_fadd_stage(enum agx_isa_encoding enc, uint16_t staging_dest,
                     uint8_t staging_slot, const uint16_t src[2],
                     const enum agx3_alu_hint hints[2], uint16_t wait_mask,

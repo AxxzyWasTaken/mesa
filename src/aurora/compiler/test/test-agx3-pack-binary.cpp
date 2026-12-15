@@ -19900,6 +19900,361 @@ TEST(AGX3VertexExportAlu, StageFaddNegAndImmediateRoundTrip)
                                        NULL, true, hints, 0, out, &len));
 }
 
+TEST(AGX3VertexExportAlu, StageFullFloatEncodeDecodeDisasmRoundTrip)
+{
+   auto check_disasm = [](const uint8_t *bytes, uint8_t len, const char *mn) {
+      const char *display = nullptr;
+      const signed dis_len = agx3b_instr_length(bytes, len, &display);
+      EXPECT_EQ(dis_len, (signed)len) << mn;
+      ASSERT_NE(display, nullptr);
+      EXPECT_EQ(strncmp(display, mn, strlen(mn)), 0) << display;
+   };
+
+   auto check_waits = [](const uint64_t fields[AGX3_MAX_FIELDS],
+                         unsigned wait_base, uint16_t wait_mask) {
+      for (unsigned s = 0; s < 6; ++s) {
+         const uint64_t got =
+            fields[wait_base + s] == UINT64_MAX ? 0u : fields[wait_base + s];
+         EXPECT_EQ(got, (uint64_t)((wait_mask >> s) & 1u))
+            << "slot=" << s << " wait_mask=0x" << std::hex << wait_mask;
+      }
+   };
+
+   const uint16_t wait_masks[] = {0x00, 0x01, 0x03, 0x2a, 0x3f};
+
+   /* 1. FADD full staging: low/high uniforms (u0, u300, u510), imm, abs/neg. */
+   for (uint16_t uni : {uint16_t(0), uint16_t(300), uint16_t(510)}) {
+      for (uint8_t slot : {uint8_t(1), uint8_t(3), uint8_t(6)}) {
+         for (uint16_t wait : wait_masks) {
+            for (bool use_abs : {false, true}) {
+               for (bool use_neg : {false, true}) {
+                  const struct agx3_stage_fadd_src src[2] = {
+                     {AGX3_STAGE_FADD_REGISTER, 12, use_abs, use_neg,
+                      AGX3_ALU_HINT_CACHE},
+                     {AGX3_STAGE_FADD_UNIFORM, uni, false, false,
+                      AGX3_ALU_HINT_NONE},
+                  };
+                  uint8_t out[AGX3_ALU_MAX_LENGTH], len = 0;
+                  ASSERT_TRUE(agx3_alu_fadd_stage_full(
+                     AGX_ISA_ENCODING_AGX3B, 8, slot, src, wait, out, &len));
+                  /* Multi-slot waits (0x03) must never land on ep1 (6B). */
+                  if (wait & (wait - 1)) {
+                     EXPECT_GE(len, 8u);
+                  }
+                  uint64_t fields[AGX3_MAX_FIELDS];
+                  memset(fields, 0xff, sizeof(fields));
+                  ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE,
+                                        fields),
+                            0);
+                  EXPECT_EQ(fields[9], 5u);
+                  EXPECT_EQ(fields[5], 8u);
+                  EXPECT_EQ(fields[12], slot);
+                  const bool swapped = fields[42] == 3u;
+                  EXPECT_EQ(swapped ? fields[36] : fields[19], uni);
+                  EXPECT_EQ(swapped ? fields[18] : fields[35], 12u);
+                  EXPECT_EQ(swapped ? fields[27] : fields[44], 1u);
+                  EXPECT_EQ(swapped ? fields[30] : fields[47],
+                            (uint64_t)use_abs);
+                  EXPECT_EQ(swapped ? fields[31] : fields[48],
+                            (uint64_t)use_neg);
+                  check_waits(fields, 52, wait);
+                  check_disasm(out, len, "f32add");
+               }
+            }
+         }
+      }
+   }
+
+   /* FADD immediate + register with .abs and .neg. */
+   {
+      const struct agx3_stage_fadd_src src[2] = {
+         {AGX3_STAGE_FADD_IMMEDIATE, agx_minifloat_encode(0.5f), false, false,
+          AGX3_ALU_HINT_NONE},
+         {AGX3_STAGE_FADD_REGISTER, 14, true, true, AGX3_ALU_HINT_DISCARD},
+      };
+      uint8_t out[AGX3_ALU_MAX_LENGTH], len = 0;
+      ASSERT_TRUE(agx3_alu_fadd_stage_full(AGX_ISA_ENCODING_AGX3B, 4, 2, src,
+                                           0x15, out, &len));
+      uint64_t fields[AGX3_MAX_FIELDS];
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0);
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[5], 4u);
+      EXPECT_EQ(fields[12], 2u);
+      const bool swapped = fields[42] == 2u;
+      EXPECT_EQ(swapped ? fields[17] : fields[34], agx_minifloat_encode(0.5f));
+      EXPECT_EQ(swapped ? fields[35] : fields[18], 14u);
+      EXPECT_EQ(swapped ? fields[47] : fields[30], 1u);
+      EXPECT_EQ(swapped ? fields[48] : fields[31], 1u);
+      EXPECT_EQ(swapped ? fields[46] : fields[29], 1u);
+      check_waits(fields, 52, 0x15);
+      check_disasm(out, len, "f32add");
+   }
+
+   /* 2. FMUL full staging: high uniform (u300, u510), imm, .abs/.neg. */
+   for (uint16_t uni : {uint16_t(0), uint16_t(300), uint16_t(510)}) {
+      for (uint8_t slot : {uint8_t(1), uint8_t(4)}) {
+         for (uint16_t wait : wait_masks) {
+            const struct agx3_stage_float_src src[2] = {
+               {AGX3_STAGE_FMA_UNIFORM, uni, false, false, false, false},
+               {AGX3_STAGE_FMA_REGISTER, 16, true, true, false, true},
+            };
+            uint8_t out[16], len = 0;
+            ASSERT_TRUE(agx3_stage_mul_full(AGX_ISA_ENCODING_AGX3B, 10, slot,
+                                            src, wait, out, &len));
+            if (wait & (wait - 1)) {
+               EXPECT_GE(len, 8u);
+            }
+            uint64_t fields[AGX3_MAX_FIELDS];
+            memset(fields, 0xff, sizeof(fields));
+            ASSERT_GE(
+               agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0);
+            EXPECT_EQ(fields[9], 5u);
+            EXPECT_EQ(fields[5], 10u);
+            EXPECT_EQ(fields[12], slot);
+            const bool u_in_B = fields[42] == 3u;
+            EXPECT_EQ(u_in_B ? fields[36] : fields[19], uni);
+            EXPECT_EQ(u_in_B ? fields[18] : fields[35], 16u);
+            EXPECT_EQ(u_in_B ? fields[30] : fields[47], 1u);
+            EXPECT_EQ(u_in_B ? fields[31] : fields[48], 1u);
+            EXPECT_EQ(u_in_B ? fields[29] : fields[46], 1u);
+            check_waits(fields, 80, wait);
+            check_disasm(out, len, "f32mul");
+         }
+      }
+   }
+
+   /* 3. FFMA full staging: uniform/imm addends, R*U+U, R*U+imm, R*imm-U,
+    * high uniforms (u300, u510), .abs/.neg on registers and -U addend. */
+   struct {
+      struct agx3_stage_float_src src[3];
+      uint8_t slot;
+      uint16_t wait;
+   } fma_cases[] = {
+      /* uv * scale + u_bias (low & high uniform addend) */
+      {{{AGX3_STAGE_FMA_REGISTER, 4, false, false, true, false},
+        {AGX3_STAGE_FMA_REGISTER, 6, false, true, false, true},
+        {AGX3_STAGE_FMA_UNIFORM, 300, false, false, false, false}},
+       2, 0x05},
+      /* uv * scale - u_bias (negated high uniform addend) */
+      {{{AGX3_STAGE_FMA_REGISTER, 4, true, false, false, false},
+        {AGX3_STAGE_FMA_REGISTER, 6, false, false, true, false},
+        {AGX3_STAGE_FMA_UNIFORM, 510, false, true, false, false}},
+       1, 0x03},
+      /* uv * u_scale + u_bias (R*U+U, both high bank) */
+      {{{AGX3_STAGE_FMA_REGISTER, 8, false, true, false, true},
+        {AGX3_STAGE_FMA_UNIFORM, 300, false, false, false, false},
+        {AGX3_STAGE_FMA_UNIFORM, 510, false, true, false, false}},
+       3, 0x2a},
+      /* uv * scale + 0.5 (immediate addend) */
+      {{{AGX3_STAGE_FMA_REGISTER, 10, true, true, true, false},
+        {AGX3_STAGE_FMA_REGISTER, 12, false, false, false, false},
+        {AGX3_STAGE_FMA_IMMEDIATE, agx_minifloat_encode(0.5f), false, false,
+         false, false}},
+       1, 0x01},
+      /* uv * u_scale + 0.5 (uniform mul + imm addend) */
+      {{{AGX3_STAGE_FMA_REGISTER, 10, false, false, false, true},
+        {AGX3_STAGE_FMA_UNIFORM, 300, false, false, false, false},
+        {AGX3_STAGE_FMA_IMMEDIATE, agx_minifloat_encode(0.5f), false, false,
+         false, false}},
+       5, 0x3f},
+      /* uv * 1.0 - u_bias (imm mul + negated uniform addend) */
+      {{{AGX3_STAGE_FMA_REGISTER, 14, true, false, true, false},
+        {AGX3_STAGE_FMA_IMMEDIATE, agx_minifloat_encode(1.0f), false, false,
+         false, false},
+        {AGX3_STAGE_FMA_UNIFORM, 0, false, true, false, false}},
+       1, 0x00},
+      /* All-register with full .abs/.neg on all three operands */
+      {{{AGX3_STAGE_FMA_REGISTER, 2, true, true, true, false},
+        {AGX3_STAGE_FMA_REGISTER, 4, true, true, false, true},
+        {AGX3_STAGE_FMA_REGISTER, 6, true, true, false, false}},
+       6, 0x3f},
+   };
+   for (unsigned idx = 0; idx < ARRAY_SIZE(fma_cases); ++idx) {
+      const auto &c = fma_cases[idx];
+      uint8_t out[16], len = 0;
+      ASSERT_TRUE(agx3_stage_fma_full(AGX_ISA_ENCODING_AGX3B, 12, c.slot, c.src,
+                                      c.wait, out, &len))
+         << "fma_case=" << idx;
+      if (c.wait & (c.wait - 1)) {
+         EXPECT_GE(len, 10u) << "fma_case=" << idx;
+      }
+      uint64_t fields[AGX3_MAX_FIELDS];
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0)
+         << "fma_case=" << idx;
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[5], 12u);
+      EXPECT_EQ(fields[12], c.slot);
+      const unsigned expect_c_kind =
+         c.src[2].kind == AGX3_STAGE_FMA_IMMEDIATE ? 1u
+         : c.src[2].kind == AGX3_STAGE_FMA_UNIFORM ? 3u
+                                                   : 2u;
+      EXPECT_EQ(fields[59], expect_c_kind) << "fma_case=" << idx;
+      const unsigned c_val_f = c.src[2].kind == AGX3_STAGE_FMA_IMMEDIATE ? 51u
+                               : c.src[2].kind == AGX3_STAGE_FMA_UNIFORM ? 53u
+                                                                         : 52u;
+      EXPECT_EQ(fields[c_val_f], c.src[2].value) << "fma_case=" << idx;
+      EXPECT_EQ(fields[64], (uint64_t)c.src[2].abs) << "fma_case=" << idx;
+      EXPECT_EQ(fields[65], (uint64_t)c.src[2].neg) << "fma_case=" << idx;
+      check_waits(fields, 97, c.wait);
+      check_disasm(out, len, "f32fma");
+   }
+
+   /* 4. Negative boundary checks (transactional: out/len untouched on fail). */
+   auto expect_fadd_fail = [](enum agx_isa_encoding enc, uint16_t dest,
+                              uint8_t slot,
+                              const struct agx3_stage_fadd_src src[2],
+                              uint16_t wait) {
+      uint8_t out[AGX3_ALU_MAX_LENGTH];
+      memset(out, 0xa5, sizeof(out));
+      uint8_t len = 77;
+      EXPECT_FALSE(agx3_alu_fadd_stage_full(enc, dest, slot, src, wait, out, &len));
+      EXPECT_EQ(len, 77u);
+      for (uint8_t b : out)
+         EXPECT_EQ(b, 0xa5u);
+   };
+   auto expect_fma_fail = [](enum agx_isa_encoding enc, bool fma, uint16_t dest,
+                             uint8_t slot,
+                             const struct agx3_stage_float_src src[3],
+                             uint16_t wait) {
+      uint8_t out[16];
+      memset(out, 0x5a, sizeof(out));
+      uint8_t len = 88;
+      const bool ok =
+         fma ? agx3_stage_fma_full(enc, dest, slot, src, wait, out, &len)
+             : agx3_stage_mul_full(enc, dest, slot, src, wait, out, &len);
+      EXPECT_FALSE(ok);
+      EXPECT_EQ(len, 88u);
+      for (uint8_t b : out)
+         EXPECT_EQ(b, 0x5au);
+   };
+
+   const struct agx3_stage_fadd_src add_ok[2] = {
+      {AGX3_STAGE_FADD_REGISTER, 4, false, false, AGX3_ALU_HINT_NONE},
+      {AGX3_STAGE_FADD_UNIFORM, 300, false, false, AGX3_ALU_HINT_NONE},
+   };
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3C, 0, 1, add_ok, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3D, 0, 1, add_ok, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 256, 1, add_ok, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 3, 1, add_ok, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 0, 0, add_ok, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 0, 7, add_ok, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 0, 1, add_ok, 0x40);
+
+   const struct agx3_stage_fadd_src add_odd_u[2] = {
+      {AGX3_STAGE_FADD_REGISTER, 4, false, false, AGX3_ALU_HINT_NONE},
+      {AGX3_STAGE_FADD_UNIFORM, 301, false, false, AGX3_ALU_HINT_NONE},
+   };
+   const struct agx3_stage_fadd_src add_oob_u[2] = {
+      {AGX3_STAGE_FADD_REGISTER, 4, false, false, AGX3_ALU_HINT_NONE},
+      {AGX3_STAGE_FADD_UNIFORM, 512, false, false, AGX3_ALU_HINT_NONE},
+   };
+   const struct agx3_stage_fadd_src add_two_imm[2] = {
+      {AGX3_STAGE_FADD_IMMEDIATE, 0x30, false, false, AGX3_ALU_HINT_NONE},
+      {AGX3_STAGE_FADD_IMMEDIATE, 0x28, false, false, AGX3_ALU_HINT_NONE},
+   };
+   const struct agx3_stage_fadd_src add_two_u[2] = {
+      {AGX3_STAGE_FADD_UNIFORM, 20, false, false, AGX3_ALU_HINT_NONE},
+      {AGX3_STAGE_FADD_UNIFORM, 300, false, false, AGX3_ALU_HINT_NONE},
+   };
+   const struct agx3_stage_fadd_src add_neg_imm[2] = {
+      {AGX3_STAGE_FADD_REGISTER, 4, false, false, AGX3_ALU_HINT_NONE},
+      {AGX3_STAGE_FADD_IMMEDIATE, 0x30, false, true, AGX3_ALU_HINT_NONE},
+   };
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 0, 1, add_odd_u, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 0, 1, add_oob_u, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 0, 1, add_two_imm, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 0, 1, add_two_u, 0);
+   expect_fadd_fail(AGX_ISA_ENCODING_AGX3B, 0, 1, add_neg_imm, 0);
+
+   /* Verify modified uniforms (.neg / .abs) round-trip cleanly on FADD/FMUL/FFMA. */
+   for (bool u_abs : {false, true}) {
+      for (bool u_neg : {false, true}) {
+         if (!u_abs && !u_neg)
+            continue;
+         const struct agx3_stage_fadd_src add_mod_u[2] = {
+            {AGX3_STAGE_FADD_REGISTER, 4, false, false, AGX3_ALU_HINT_NONE},
+            {AGX3_STAGE_FADD_UNIFORM, 300, u_abs, u_neg, AGX3_ALU_HINT_NONE},
+         };
+         uint8_t out[AGX3_ALU_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(agx3_alu_fadd_stage_full(AGX_ISA_ENCODING_AGX3B, 8, 2,
+                                              add_mod_u, 0x05, out, &len));
+         uint64_t fields[AGX3_MAX_FIELDS];
+         memset(fields, 0xff, sizeof(fields));
+         ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0);
+         EXPECT_EQ(fields[9], 5u);
+         const bool swapped = fields[42] == 3u;
+         EXPECT_EQ(swapped ? fields[36] : fields[19], 300u);
+         EXPECT_EQ(swapped ? fields[47] : fields[30], (uint64_t)u_abs);
+         EXPECT_EQ(swapped ? fields[48] : fields[31], (uint64_t)u_neg);
+         check_disasm(out, len, "f32add");
+      }
+   }
+
+   const struct agx3_stage_float_src fma_ok[3] = {
+      {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
+      {AGX3_STAGE_FMA_UNIFORM, 300, false, false, false, false},
+      {AGX3_STAGE_FMA_IMMEDIATE, 0x28, false, false, false, false},
+   };
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3C, true, 0, 1, fma_ok, 0);
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3C, false, 0, 1, fma_ok, 0);
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3D, true, 0, 1, fma_ok, 0);
+
+   const struct agx3_stage_float_src fma_two_imm[3] = {
+      {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
+      {AGX3_STAGE_FMA_IMMEDIATE, 0x30, false, false, false, false},
+      {AGX3_STAGE_FMA_IMMEDIATE, 0x28, false, false, false, false},
+   };
+   const struct agx3_stage_float_src fma_uu_r[3] = {
+      {AGX3_STAGE_FMA_UNIFORM, 20, false, false, false, false},
+      {AGX3_STAGE_FMA_UNIFORM, 300, false, false, false, false},
+      {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
+   };
+   const struct agx3_stage_float_src fma_oob_u[3] = {
+      {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
+      {AGX3_STAGE_FMA_REGISTER, 6, false, false, false, false},
+      {AGX3_STAGE_FMA_UNIFORM, 512, false, false, false, false},
+   };
+   const struct agx3_stage_float_src fma_odd_u[3] = {
+      {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
+      {AGX3_STAGE_FMA_REGISTER, 6, false, false, false, false},
+      {AGX3_STAGE_FMA_UNIFORM, 511, false, false, false, false},
+   };
+   const struct agx3_stage_float_src fma_mod_u[3] = {
+      {AGX3_STAGE_FMA_REGISTER, 4, false, false, false, false},
+      {AGX3_STAGE_FMA_UNIFORM, 300, true, true, false, false},
+      {AGX3_STAGE_FMA_UNIFORM, 302, true, false, false, false},
+   };
+   {
+      uint8_t out[16], len = 0;
+      ASSERT_TRUE(agx3_stage_fma_full(AGX_ISA_ENCODING_AGX3B, 12, 3, fma_mod_u,
+                                      0x03, out, &len));
+      uint64_t fields[AGX3_MAX_FIELDS];
+      memset(fields, 0xff, sizeof(fields));
+      ASSERT_GE(agx3_decode(&agx3b_table, out, len, AGX3_MN_NONE, fields), 0);
+      EXPECT_EQ(fields[9], 5u);
+      EXPECT_EQ(fields[59], 3u);
+      EXPECT_EQ(fields[53], 302u);
+      EXPECT_EQ(fields[64], 1u);
+      EXPECT_EQ(fields[65], 0u);
+      check_disasm(out, len, "f32fma");
+      ASSERT_TRUE(agx3_stage_mul_full(AGX_ISA_ENCODING_AGX3B, 12, 3, fma_mod_u,
+                                      0x03, out, &len));
+      check_disasm(out, len, "f32mul");
+   }
+   const struct agx3_stage_float_src fma_live_disc[3] = {
+      {AGX3_STAGE_FMA_REGISTER, 4, false, false, true, true},
+      {AGX3_STAGE_FMA_REGISTER, 6, false, false, false, false},
+      {AGX3_STAGE_FMA_REGISTER, 8, false, false, false, false},
+   };
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3B, true, 0, 1, fma_two_imm, 0);
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3B, true, 0, 1, fma_uu_r, 0);
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3B, true, 0, 1, fma_oob_u, 0);
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3B, true, 0, 1, fma_odd_u, 0);
+   expect_fma_fail(AGX_ISA_ENCODING_AGX3B, true, 0, 1, fma_live_disc, 0);
+}
+
 TEST_F(AGX3PackBinary, FusedVertexExportsAcceptImmUniformMulAndNegFaddOnAGX3B)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);

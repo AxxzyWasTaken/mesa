@@ -49,6 +49,28 @@ bool agx3_stage_mul(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
                     const bool live[2], const bool discard[2],
                     uint16_t wait_mask, uint8_t out[16], uint8_t *len);
 
+struct agx3_stage_float_src {
+   enum agx3_stage_fma_source kind;
+   uint16_t value;
+   bool abs;
+   bool neg;
+   bool live;
+   bool discard;
+};
+
+/* Full AGX3B staged f32mul / f32fma into the sampler-staging file (f9=5).
+ * Admits 32-bit registers (0..254 even, optional abs/neg/live/discard),
+ * 9-bit aligned 32-bit uniforms (0..510 even; neg only on FMA addend), and
+ * 8-bit minifloat immediates (0..255, unmodified). Commutes multiplicands to
+ * select the shortest valid encoding. AGX3B only; other encodings fail closed. */
+bool agx3_stage_mul_full(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
+                         const struct agx3_stage_float_src src[2],
+                         uint16_t wait_mask, uint8_t out[16], uint8_t *len);
+
+bool agx3_stage_fma_full(enum agx_isa_encoding enc, uint16_t dest, uint8_t slot,
+                         const struct agx3_stage_float_src src[3],
+                         uint16_t wait_mask, uint8_t out[16], uint8_t *len);
+
 /* General-register source liveness is independent of staging liveness.
  * Vertex outputs may export the same GPR more than once; do not kill that
  * source merely because each staging value has a single UVSW consumer. */
