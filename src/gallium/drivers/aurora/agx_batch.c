@@ -1701,7 +1701,7 @@ agx_append_render_command(struct agx_device *dev, struct agx_batch *batch,
 
    /* G18 uses the same tail for its graphics resources. V2 places the
     * prefixes after the ray-query state, V1 immediately after the priors. */
-   if ((split_vdm || split_cdm) && agx_chip_native_or_m5(dev->chip)) {
+   if ((split_vdm || split_cdm) && agx_chip_agx3bc_path(dev->chip)) {
       if (features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) {
          struct drm_asahi_cmd_render_staged staged = {
             .render.legacy.legacy = *render,

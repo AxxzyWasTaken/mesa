@@ -4997,7 +4997,7 @@ hk_compile_rt_kernel(
 static bool
 hk_rt_per_raygen_kernels(const struct hk_device *dev)
 {
-   return agx_chip_native_or_m5(dev->dev.chip);
+   return agx_chip_agx3bc_path(dev->dev.chip);
 }
 
 /*

@@ -2836,7 +2836,7 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = preamble_cs ? preamble_cs->only_linked : NULL;
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
        !preamble_cs || !linked || !linked->b.bo || !linked->b.bo->va ||
        !linked->b.size || !linked->b.nr_gprs || !preamble_cs->b.info.agx3_staging_known ||
        preamble_cs->b.info.has_preamble ||
@@ -6128,7 +6128,7 @@ hk_compute_alt_supported(const struct hk_device *dev, struct hk_shader *s)
              !s->info.agx3_sampled_storage_valid &&
              !s->info.agx3_indexed_storage_valid;
    }
-   return agx_chip_native_or_m5(dev->dev.chip) &&
+   return agx_chip_agx3bc_path(dev->dev.chip) &&
           hk_g17p_compute_shader_supported(&dev->dev, s, s->only_linked,
                                            1u << 16);
 }

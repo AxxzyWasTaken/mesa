@@ -249,7 +249,7 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
    const bool keep_binary = uncompiled->type == MESA_SHADER_VERTEX ||
                             uncompiled->type == MESA_SHADER_TESS_EVAL ||
                             uncompiled->type == MESA_SHADER_FRAGMENT ||
-                            agx_chip_native_or_m5(screen->dev.chip);
+                            agx_chip_agx3bc_path(screen->dev.chip);
 
    if (size) {
       binary->b.binary = malloc(size);

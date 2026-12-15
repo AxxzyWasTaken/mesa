@@ -7493,7 +7493,7 @@ static inline bool
 hk_sync_image_class(const struct hk_cmd_buffer *cmd)
 {
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3bc_path(chip);
 }
 
 /* Check whether any bound pre-rasterization stage reads images or writes

@@ -2884,7 +2884,7 @@ static bool
 rpack_pre_cs_chip_boundary(const struct hk_device *dev,
                            bool *visible_completion_out)
 {
-   if (!dev || !agx_chip_native_or_m5(dev->dev.chip))
+   if (!dev || !agx_chip_agx3bc_path(dev->dev.chip))
       return false;
 
    if (agx_chip_g17_m5(dev->dev.chip)) {

@@ -839,7 +839,7 @@ hk_cdm_visible_completion(const struct hk_device *dev)
 static inline bool
 hk_cdm_caches_pending(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17A;
+   return agx_chip_cdm_caches_pending(dev->dev.chip);
 }
 
 /* Writes the patch sites of every executable command buffer that has

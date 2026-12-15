@@ -2343,7 +2343,7 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    if ((dev->debug & AGX_DBG_NOCLUSTER) && !agx_chip_native_hal200(dev->chip))
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
 
-   if (agx_chip_native_or_m5(dev->chip) &&
+   if (agx_chip_agx3bc_path(dev->chip) &&
        (dev->params.features & DRM_ASAHI_FEATURE_FEW_PRIMITIVES) &&
        !batch->prims_unknown && batch->known_prims <= 4)
       c->flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
