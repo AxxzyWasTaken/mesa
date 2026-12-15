@@ -10386,8 +10386,7 @@ hk_try_defer_empty_render_clears(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if ((!agx_chip_native_or_m5(dev->dev.chip) &&
-        dev->dev.chip != AGX_CHIP_G18G) || cmd->in_meta ||
+   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
        render->view_mask || render->layer_count != 1 ||
        (render->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
@@ -10579,8 +10578,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* An empty final stream of a pass with earlier draws is not an empty
     * render. Replacing it with the load-op clears would erase those draws. */
    const bool continuation = cmd->sync.pass_vdm != cs;
-   if (continuation && !agx_chip_native_or_m5(dev->dev.chip) &&
-       dev->dev.chip != AGX_CHIP_G18G)
+   if (continuation && !agx_chip_agx3_path(dev->dev.chip))
       return false;
 
    /* Two reasons to keep the graphics representation on AGX3 rather than
@@ -10624,8 +10622,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* Native AGX3 / HAL300: a multisample clear-only pass stays a render. As
     * compute it is a separate job that every later render's vertex half must
     * wait for; as a render that writes only its attachments it is not. */
-   const bool m5_ms_clear = (agx_chip_hal300_path(dev->dev.chip) ||
-                             agx_chip_native_or_m5(dev->dev.chip)) &&
+   const bool m5_ms_clear = agx_chip_agx3_path(dev->dev.chip) &&
                             cs->cr.process_empty_tiles && cs->tib.nr_samples > 1;
    const bool continued_empty =
       cs->m5_continued_pass && hk_pass_merge_unified_ext_enabled();
@@ -10813,8 +10810,7 @@ hk_deferred_clear_eligible_ex(struct hk_cmd_buffer *cmd,
       allow_subresource ? (aspects != 0 && (aspects & ~valid_aspects) == 0)
                         : (aspects == valid_aspects);
 
-   return (agx_chip_native_or_m5(dev->dev.chip) ||
-           dev->dev.chip == AGX_CHIP_G18G) && !cmd->in_meta &&
+   return agx_chip_agx3_path(dev->dev.chip) && !cmd->in_meta &&
           cmd->vk.pool->queue_family_index < pdev->queue_family_count &&
           (pdev->queue_families[cmd->vk.pool->queue_family_index].queue_flags &
            VK_QUEUE_GRAPHICS_BIT) &&

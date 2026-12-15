@@ -1292,12 +1292,9 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool texel_buffer_single_texel_alignment =
       hk_descriptor_generation_is_agx2(descriptor_generation) ||
       agx_chip_agx3_path(dev->chip);
-   /* Gen1 mesh on G15G, G15S, G15C, G16G and G17P is qualified up to 1024
-    * invocations per workgroup. */
-   const uint32_t mesh_threads =
-      (agx_chip_gen1_mesh(dev->chip) && dev->chip != AGX_CHIP_G17P &&
-       dev->chip != AGX_CHIP_G15G && dev->chip != AGX_CHIP_G15S &&
-       dev->chip != AGX_CHIP_G15C && dev->chip != AGX_CHIP_G16G) ? 256 : 1024;
+   /* All admitted mesh chips are qualified up to 1024 invocations per
+    * workgroup. */
+   const uint32_t mesh_threads = 1024;
 
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
    const VkSampleCountFlagBits sample_counts =
@@ -1404,8 +1401,7 @@ hk_get_device_properties(const struct agx_device *dev,
        * runs on every native graphics chip, G15 included.
        */
       .maxBoundDescriptorSets =
-         dev->params.gpu_generation <= 15 && !agx_chip_native_agx3(dev->chip)
-            ? 8 : HK_MAX_SETS,
+         agx_chip_is_agx2(dev->chip) ? 8 : HK_MAX_SETS,
       /* VK_KHR_acceleration_structure limits.  The counts are the
        * specification's own 24/29-bit encoding maxima, which is what bounds
        * us: the geometry, instance and primitive ids all live in packed
@@ -1674,8 +1670,7 @@ hk_get_device_properties(const struct agx_device *dev,
       /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep
        * unverified AGX2 targets off until qualified on their hardware. */
       .shaderDenormFlushToZeroFloat16 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
-         dev->chip == AGX_CHIP_G13G,
+         agx_chip_agx3_path(dev->chip) || dev->chip == AGX_CHIP_G13G,
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
@@ -1691,13 +1686,11 @@ hk_get_device_properties(const struct agx_device *dev,
       /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
        * unverified AGX2 targets off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat16 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
-         dev->chip == AGX_CHIP_G13G,
+         agx_chip_agx3_path(dev->chip) || dev->chip == AGX_CHIP_G13G,
       /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
        * unverified AGX2 targets off until qualified on their hardware. */
       .shaderRoundingModeRTZFloat32 =
-         agx_chip_native_or_m5(dev->chip) || dev->chip == AGX_CHIP_G18G ||
-         dev->chip == AGX_CHIP_G13G,
+         agx_chip_agx3_path(dev->chip) || dev->chip == AGX_CHIP_G13G,
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,

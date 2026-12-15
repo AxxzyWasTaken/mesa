@@ -778,11 +778,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       }
    }
 
-   const bool g18g = dev->dev.chip == AGX_CHIP_G18G;
-
-   if (agx_chip_native_or_m5(dev->dev.chip) ||
-       g18g) {
-      c->isp_zls_pixels = agx_chip_g17_m5(dev->dev.chip) || g18g
+   if (agx_chip_agx3_path(dev->dev.chip)) {
+      c->isp_zls_pixels = agx_chip_hal300_path(dev->dev.chip)
          ? hk_drm_m5_zls_pixels(
               cs->cr.zls_width, cs->cr.zls_height, cs->cr.depth.buffer,
               cs->cr.depth.meta, cs->cr.stencil.buffer, cs->cr.stencil.meta)

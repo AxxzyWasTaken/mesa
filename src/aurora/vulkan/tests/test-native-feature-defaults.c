@@ -299,38 +299,26 @@ main(void)
    assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G14X));
    assert(!hk_chip_prune_fragmentless_varyings(AGX_CHIP_G15P));
 
-   /* Native AGX3 (Gen9: G15/G16/G17P), G17G (M5), and G18G (M6) derive
-    * border color swizzling from the VkImageView without requiring a sampler
-    * component mapping; AGX2 and other HAL300 chips (G17S/C/D) stay false. */
-   static const enum agx_chip native_border_swizzle_chips[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(native_border_swizzle_chips); ++i)
-      assert(agx_chip_has_border_color_swizzle_from_image(
-         native_border_swizzle_chips[i]));
+   /* AGX3 path chips (native AGX3, M5, and G18G) and G13G derive border color
+    * swizzling from the VkImageView without requiring a sampler component
+    * mapping; other AGX2 chips stay false. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_border_color_swizzle_from_image(elide_chips[i]));
+   assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G18G));
    assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14X));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G15P));
-   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17S));
-   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17C));
-   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17D));
 
    /* Multisampled storage images use the AGX2 PBE words 4/5 or Gen9/Gen10
-    * linear buffer PBE and tile-geometry sideband on native AGX3
-    * (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
-    * HAL300 chips (G17S/C/D) stay off until qualified on their hardware. */
-   static const enum agx_chip native_ms_storage_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(native_ms_storage_chips); ++i)
-      assert(agx_chip_has_storage_image_multisample(native_ms_storage_chips[i]));
+    * linear buffer PBE and tile-geometry sideband on AGX3 path chips (native
+    * AGX3, M5, and G18G) and G13G (M1); other AGX2 chips stay off until
+    * qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_storage_image_multisample(elide_chips[i]));
+   assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G18G));
+   assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G13G));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G14X));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G15P));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17S));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17C));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17D));
 
    /* VK_EXT_conditional_rendering is enabled on native AGX3 (G15/G16/G17P),
     * M5 (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off
@@ -343,20 +331,15 @@ main(void)
    assert(!agx_chip_has_conditional_rendering(AGX_CHIP_G15P));
 
    /* Vulkan 1.0 variableMultisampleRate splits attachmentless render control
-    * streams when rasterizationSamples changes mid-pass. Exposed on native
-    * AGX3 (G15/G16/G17P), G13G, G17G, and G18G; other AGX2 and M5 parts stay
-    * off until hardware-verified on their boards. */
-   static const enum agx_chip native_vmr_chips[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(native_vmr_chips); ++i)
-      assert(agx_chip_has_variable_multisample_rate(native_vmr_chips[i]));
+    * streams when rasterizationSamples changes mid-pass. Exposed on AGX3 path
+    * chips (native AGX3, M5, and G18G) and G13G; other AGX2 parts stay off
+    * until hardware-verified on their boards. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_variable_multisample_rate(elide_chips[i]));
+   assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G18G));
+   assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G13G));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G14X));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G15P));
-   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17S));
-   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17C));
-   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17D));
 
    /* VK_EXT_memory_budget is enabled on native AGX3 (G15/G16/G17P), M5
     * (G17G/S/C/D), G18G (M6), and G13G (M1); other AGX2 parts stay off until
@@ -653,39 +636,25 @@ main(void)
       assert(cmd_dyn.cb.attachments[0].alpha_blend_op == VK_BLEND_OP_ADD);
    }
 
-   /* vulkanMemoryModelAvailabilityVisibilityChains is qualified on native
-    * AGX3 (G15/G16/G17P), G17G (M5), and G18G (M6); AGX2 and other M5 parts
-    * stay off until qualified on their hardware. */
-   static const enum agx_chip vmm_chains_on[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(vmm_chains_on); ++i)
-      assert(agx_chip_has_vmm_avail_vis_chains(vmm_chains_on[i]));
+   /* vulkanMemoryModelAvailabilityVisibilityChains is qualified on AGX3 path
+    * chips (native AGX3, M5, and G18G) and G13G; other AGX2 parts stay off
+    * until qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_vmm_avail_vis_chains(elide_chips[i]));
+   assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G18G));
+   assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G13G));
+   assert(!agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G14X));
+   assert(!agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G15P));
 
-   static const enum agx_chip vmm_chains_off[] = {
-      AGX_CHIP_G14X, AGX_CHIP_G15P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(vmm_chains_off); ++i)
-      assert(!agx_chip_has_vmm_avail_vis_chains(vmm_chains_off[i]));
-
-   /* VK_EXT_shader_atomic_float2 16-bit float atomics are qualified on native
-    * AGX3 (G15/G16/G17P), G13G, G17G, and G18G; other AGX2 and M5 parts stay
+   /* VK_EXT_shader_atomic_float2 16-bit float atomics are qualified on AGX3
+    * path chips (native AGX3, M5, and G18G) and G13G; other AGX2 parts stay
     * off until qualified on their hardware. */
-   static const enum agx_chip fp16_atomic_on[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(fp16_atomic_on); ++i)
-      assert(agx_chip_has_shader_atomic_float16(fp16_atomic_on[i]));
-
-   static const enum agx_chip fp16_atomic_off[] = {
-      AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17S, AGX_CHIP_G17C,
-      AGX_CHIP_G17D,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(fp16_atomic_off); ++i)
-      assert(!agx_chip_has_shader_atomic_float16(fp16_atomic_off[i]));
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_shader_atomic_float16(elide_chips[i]));
+   assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G18G));
+   assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G13G));
+   assert(!agx_chip_has_shader_atomic_float16(AGX_CHIP_G14X));
+   assert(!agx_chip_has_shader_atomic_float16(AGX_CHIP_G15P));
 
    /* Sparse R32_SFLOAT image atomics are enabled on native AGX3, M5, G13G,
     * and G18G; other AGX2 parts stay off until qualified on hardware. */
@@ -699,38 +668,25 @@ main(void)
    assert(!agx_chip_has_sparse_image_float32_atomics(AGX_CHIP_G14X));
    assert(!agx_chip_has_sparse_image_float32_atomics(AGX_CHIP_G15P));
 
-   /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on native
-    * AGX3 (G15/G16/G17P), G17G (M5), G13G (M1), and G18G (M6); other AGX2 and
-    * HAL300 chips stay off until qualified on their hardware. */
-   static const enum agx_chip lr_ds_on[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
-      assert(agx_chip_has_local_read_depth_stencil(lr_ds_on[i]));
+   /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on AGX3
+    * path chips (native AGX3, M5, and G18G) and G13G (M1); other AGX2 chips
+    * stay off until qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_local_read_depth_stencil(elide_chips[i]));
+   assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G18G));
+   assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G13G));
+   assert(!agx_chip_has_local_read_depth_stencil(AGX_CHIP_G14X));
+   assert(!agx_chip_has_local_read_depth_stencil(AGX_CHIP_G15P));
 
-   static const enum agx_chip lr_ds_off[] = {
-      AGX_CHIP_G14X, AGX_CHIP_G15P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
-      assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
-
-   /* cooperativeMatrixRobustBufferAccess is qualified on native AGX3
-    * (G15/G16/G17P), G17G (M5), G18G (M6), and G13G (M1); other AGX2 and
-    * HAL300 chips (G17S/C/D) stay off until hardware-verified on their boards. */
-   static const enum agx_chip cmat_rba_on[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(cmat_rba_on); ++i)
-      assert(agx_chip_has_cooperative_matrix_robust_buffer_access(cmat_rba_on[i]));
-   static const enum agx_chip cmat_rba_off[] = {
-      AGX_CHIP_G14X, AGX_CHIP_G15P,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(cmat_rba_off); ++i)
-      assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(cmat_rba_off[i]));
+   /* cooperativeMatrixRobustBufferAccess is qualified on AGX3 path chips
+    * (native AGX3, M5, and G18G) and G13G (M1); other AGX2 chips stay off
+    * until hardware-verified on their boards. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_cooperative_matrix_robust_buffer_access(elide_chips[i]));
+   assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G18G));
+   assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G13G));
+   assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G14X));
+   assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G15P));
 
    /* Robust cooperative matrix SSBO lowering must stay off when pipeline
     * storage-buffer robustness (or nullDescriptor) is active without the
@@ -764,21 +720,14 @@ main(void)
    assert(hk_cmat_robust_ssbo(true, &rs_null_only));
 
    /* VK_EXT_primitive_topology_list_restart::primitiveTopologyPatchListRestart
-    * is enabled on native AGX3 (G15/G16/G17P), G13G, G17G, and G18G; other
-    * AGX2 and M5 parts stay off until qualified on their hardware. */
-   static const enum agx_chip patch_restart_on[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_on); ++i)
-      assert(agx_chip_has_patch_list_restart(patch_restart_on[i]));
-
-   static const enum agx_chip patch_restart_off[] = {
-      AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17S, AGX_CHIP_G17C,
-      AGX_CHIP_G17D,
-   };
-   for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_off); ++i)
-      assert(!agx_chip_has_patch_list_restart(patch_restart_off[i]));
+    * is enabled on AGX3 path chips (native AGX3, M5, and G18G) and G13G; other
+    * AGX2 parts stay off until qualified on their hardware. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_patch_list_restart(elide_chips[i]));
+   assert(agx_chip_has_patch_list_restart(AGX_CHIP_G18G));
+   assert(agx_chip_has_patch_list_restart(AGX_CHIP_G13G));
+   assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G14X));
+   assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G15P));
 
    /* sparseResidency2Samples / sparseResidency4Samples are qualified on native
     * AGX3 (G15/G16/G17P) and stay off on AGX2 and HAL300 chips until

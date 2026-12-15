@@ -6241,11 +6241,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          cmd->sync.xfer_dst.img_bloom_known ? cmd->sync.xfer_dst.img_bloom
                                             : UINT64_MAX;
       (*ptr)->has_unflushed_xfer_write = true;
-      if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15C)
+      if (agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip))
          hk_sync_note_xfer_write(cmd, *ptr);
    }
    return *ptr;
