@@ -234,7 +234,7 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
                dev->chip == AGX_CHIP_G18G,
                dev->chip == AGX_CHIP_G18G,
                dev->chip == AGX_CHIP_G18G,
-               agx_chip_native_or_m5(dev->chip),
+               agx_chip_agx3bc_path(dev->chip),
                dev->chip == AGX_CHIP_G18G);
       NIR_PASS(_, shader, agx_nir_lower_monolithic_msaa, tib->nr_samples);
       NIR_PASS(_, shader, agx_nir_lower_multisampled_image_store);
@@ -424,7 +424,7 @@ agx_compile_background_shader(const struct agx_device *dev,
       /* Native multisample backgrounds store through the coverage register,
        * and so do G18G four-sample ones (msaa163). */
       .fs.nr_samples =
-         agx_chip_native_or_m5(dev->chip) ||
+         agx_chip_agx3bc_path(dev->chip) ||
                agx_g18_msaa4_tib(dev, &key->tib)
             ? key->tib.nr_samples : 0,
       .reserved_preamble = key->reserved_preamble,
@@ -486,7 +486,7 @@ agx_compile_background_shader(const struct agx_device *dev,
       assert(nr > 0);
 
       if (key->packed_clear && key->op[rt] == AGX_BG_CLEAR &&
-          agx_chip_native_or_m5(dev->chip) && rt == 0 &&
+          agx_chip_agx3bc_path(dev->chip) && rt == 0 &&
           agx_g17p_packed_clear_ok(&key->tib)) {
          /* One raw tile word: the driver packed the clear colour exactly as
           * the R8G8B8A8_UNORM FLTNORM pair would, so store its 32 bits. */
@@ -558,7 +558,7 @@ agx_compile_background_shader(const struct agx_device *dev,
        * F16 tile formats (which store directly without fltnorm) and keep 8-bit
        * normalized W16 reloads M5 (AGX3c)-only. */
       const bool load_f16 =
-         !raw16_load && agx_chip_native_or_m5(dev->chip) &&
+         !raw16_load && agx_chip_agx3bc_path(dev->chip) &&
          key->op[rt] == AGX_BG_LOAD &&
          !msaa && !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
          (phys == PIPE_FORMAT_R16_FLOAT ||
@@ -889,7 +889,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
 
       bool explicit = false;
       nir_def *coords = layer;
-      if (agx_chip_native_or_m5(cache->dev->chip) || g18g) {
+      if (agx_chip_agx3bc_path(cache->dev->chip) || g18g) {
          /* AGX3's EOT imgwblk has no implicit pixel-coordinate form.  Apple's
           * G17P compiler reads the hardware grid X/Y SRs explicitly.  Array
           * stores append the hardware layer ID; dropping it here made every
@@ -922,7 +922,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
           * R11G11B10 explicitly into one raw word as well; texture views
           * retain the original decoding format. */
          physical = PIPE_FORMAT_R32_UINT;
-      } else if ((agx_chip_native_or_m5(cache->dev->chip) || g18g) &&
+      } else if ((agx_chip_agx3bc_path(cache->dev->chip) || g18g) &&
           util_format_is_srgb(key->tib.logical_format[rt])) {
          /* G17P applies the sRGB transfer in the fragment's own packs
           * (fltnorm/normflt sRGB modes), and G18G lowers it explicitly before
@@ -960,7 +960,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    struct agx_shader_key compiler_key = {
       .dev = agx_gather_device_key(cache->dev),
       .reserved_preamble = key->reserved_preamble,
-      .no_preamble = agx_chip_native_or_m5(cache->dev->chip) || g18g,
+      .no_preamble = agx_chip_agx3bc_path(cache->dev->chip) || g18g,
       .m5_rt0_eot = agx_chip_g17_m5(cache->dev->chip),
       .m5_rt0_eot_store_and_resolve = key->m5_store_and_resolve,
       .g17g_rt0_eot = g18g,

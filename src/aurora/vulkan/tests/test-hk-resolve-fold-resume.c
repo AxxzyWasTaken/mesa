@@ -1070,7 +1070,7 @@ test_stencil_only_zls_precise(void)
 
    /* 6. G18G and G13G enable per-aspect ZLS elision
     * (separateDepthStencilAttachmentAccess) while keeping zls_precise off
-    * (agx_chip_native_or_m5 is false) so written/cleared DONT_CARE attachments
+    * (agx_chip_agx3bc_path is false) so written/cleared DONT_CARE attachments
     * retain forced stores for partial renders. Verify per-aspect untouched
     * elision, read-only store elision, and written forced-store retention
     * through hk_CmdEndRendering2KHR. */
@@ -1108,7 +1108,7 @@ test_stencil_only_zls_precise(void)
       for (unsigned c = 0; c < ARRAY_SIZE(non_precise_ds_chips); ++c) {
          const enum agx_chip chip = non_precise_ds_chips[c];
          CHECK(agx_chip_has_separate_ds_attachment_access(chip));
-         CHECK(!agx_chip_native_or_m5(chip));
+         CHECK(!agx_chip_agx3bc_path(chip));
 
          for (unsigned i = 0; i < ARRAY_SIZE(ds_cases); ++i) {
             struct test_fixture f;

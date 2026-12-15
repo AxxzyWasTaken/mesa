@@ -12239,7 +12239,7 @@ hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 {
    if (dev->disable_late_desc_lazy_twins)
       return false;
-   if (!agx_chip_native_or_m5(dev->dev.chip) &&
+   if (!agx_chip_agx3bc_path(dev->dev.chip) &&
        agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2)
       return false;
    switch (stage) {
@@ -12966,7 +12966,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    /* 2D as 2D array exactly where hk_image_view describes it so. This runs
     * after the image-view minLod class scans (hk_nir_min_lod_candidate_mask()),
     * which must see the declared 2D dimension that hk_image_view matches. */
-   if (agx_chip_native_or_m5(dev->dev.chip))
+   if (agx_chip_agx3bc_path(dev->dev.chip))
       NIR_PASS(_, nir, agx_nir_lower_g17p_2d_to_array);
 
    const bool hw_txf_bounds =
@@ -17130,7 +17130,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * not repeat the pre-preamble optimization pipeline. */
    const bool preserve_raw_mono =
       (sw_stage == MESA_SHADER_FRAGMENT &&
-       (agx_chip_native_or_m5(dev->dev.chip) ||
+       (agx_chip_agx3bc_path(dev->dev.chip) ||
         agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2) &&
        hk_uniform_colour(nir)) ||
       (sw_stage == MESA_SHADER_FRAGMENT &&
@@ -17173,7 +17173,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * workgroup may launch its big workgroups as smaller hardware workgroups
     * (agx_nir_lower_workgroup_split, hk dispatch_grid). */
    uint16_t launch_size[3] = {0};
-   if (agx_chip_native_or_m5(dev->dev.chip) && sw_stage == MESA_SHADER_COMPUTE &&
+   if (agx_chip_agx3bc_path(dev->dev.chip) && sw_stage == MESA_SHADER_COMPUTE &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        agx_workgroup_split_size(nir, launch_size))
       NIR_PASS(_, nir, agx_nir_lower_workgroup_split, launch_size);
@@ -17203,7 +17203,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       compiled = hk_m5_compile_vs_cprog_beside_main_tps(dev, &nir, &backend_key,
                                                         shader, &vs_cprog);
    if (!compiled &&
-       agx_chip_native_or_m5(dev->dev.chip) &&
+       agx_chip_agx3bc_path(dev->dev.chip) &&
        nir->info.stage == MESA_SHADER_FRAGMENT && !backend_key.no_preamble)
       compiled = hk_g17p_compile_fs_cprog(
          &nir, &backend_key, shader,
@@ -20692,13 +20692,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       NIR_PASS(_, nir, nir_opt_constant_folding);
       const bool sw_task = agx_chip_gen1_mesh(dev->dev.chip) &&
          !(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
-      if (agx_chip_native_or_m5(dev->dev.chip))
+      if (agx_chip_agx3bc_path(dev->dev.chip))
          NIR_PASS(_, nir, hk_lower_mesh_queries, !sw_task);
       const bool clip_m1_1 =
          hk_mesh_clip_m1_1(dev->vk.enabled_features.depthClipControl, state);
       /* G17P and M5 remap the exported z instead (agx_nir_lower_gen1_mesh /
        * agx_nir_lower_m5_mesh). */
-      if (clip_m1_1 && !agx_chip_native_or_m5(dev->dev.chip)) {
+      if (clip_m1_1 && !agx_chip_agx3bc_path(dev->dev.chip)) {
          /* Mesh outputs cannot go through output temporaries. Refuse what
           * the lowering cannot convert rather than render the wrong depth. */
          if (!agx_nir_clip_m1_1_complete(nir)) {
@@ -20730,8 +20730,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       bool layout_ok = m5_mesh ? agx_m5_mesh_gather_varyings(nir, &varyings)
                               : agx_gen1_mesh_gather_varyings(nir, &varyings,
                                                               per_vertex_slots);
-      varyings.clip_m1_1 = clip_m1_1 && agx_chip_native_or_m5(dev->dev.chip);
-      if (agx_chip_native_or_m5(dev->dev.chip) &&
+      varyings.clip_m1_1 = clip_m1_1 && agx_chip_agx3bc_path(dev->dev.chip);
+      if (agx_chip_agx3bc_path(dev->dev.chip) &&
           nir->info.mesh.primitive_type == MESA_PRIM_LINES) {
          varyings.line_bias_root_B = hk_root_descriptor_offset(line_y_bias);
          if (layout_ok && stipple_mode != 0)
@@ -24745,7 +24745,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        (has_sample_lr && (!has_source || stage != MESA_SHADER_FRAGMENT ||
                           !hk_local_read_tilebuffer(dev->dev.chip))) ||
        (has_preamble_nir && (stage != MESA_SHADER_VERTEX ||
-                             !agx_chip_native_or_m5(dev->dev.chip))) ||
+                             !agx_chip_agx3bc_path(dev->dev.chip))) ||
        (has_source && !sample_variants) ||
        (m5_sample_variants &&
         (!sample_variants || !agx_chip_g17_m5(dev->dev.chip))) ||
@@ -26205,7 +26205,7 @@ struct hk_shader *
 hk_shader_get_preamble_cs(struct hk_device *dev, struct hk_shader *vs)
 {
    if (!vs || !vs->preamble_nir || !vs->b.info.agx3_preamble_hoistable ||
-       !agx_chip_native_or_m5(dev->dev.chip))
+       !agx_chip_agx3bc_path(dev->dev.chip))
       return NULL;
 
    if (p_atomic_read(&vs->preamble_cs_attempted))

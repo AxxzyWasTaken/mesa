@@ -121,7 +121,8 @@ static unsigned checks;
        "1111 00000 0000 000000 0 0")                                            \
    ROW(agx_chip_hal300_path(c), "0000 00000 0000 001111 1 0")                   \
    ROW(agx_chip_agx3_path(c), "0000 01110 0100 101111 1 0")                     \
-   ROW(agx_chip_native_or_m5(c), "0000 01110 0100 101111 0 0")                  \
+   ROW(agx_chip_agx3bc_path(c), "0000 01110 0100 101111 0 0")                   \
+   ROW(agx_chip_cdm_caches_pending(c), "0000 00000 0000 010000 0 0")            \
    ROW(agx_chip_uses_attachment_hints(c), "0000 01110 0100 100000 1 0")         \
    ROW(agx_chip_uses_indexed_sampler_path(c), "0000 01110 0100 100000 1 0")     \
    ROW(agx_chip_direct_compute_uniform_dma(c), "0000 01110 0100 100000 1 0")    \
@@ -448,7 +449,7 @@ test_chip_sets(void)
       CHECK(agx_chip_hal300_path(c) == (m5 || c == AGX_CHIP_G18G));
       CHECK(agx_chip_uses_shade_model_5(c) == m5);
       CHECK(agx_chip_agx3_path(c) == (native || m5 || c == AGX_CHIP_G18G));
-      CHECK(agx_chip_native_or_m5(c) == (native || m5));
+      CHECK(agx_chip_agx3bc_path(c) == (native || m5));
       CHECK(agx_chip_uses_attachment_hints(c) == (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_uses_indexed_sampler_path(c) == (native || c == AGX_CHIP_G18G));
       CHECK(agx_chip_direct_compute_uniform_dma(c) ==

@@ -26,7 +26,7 @@ main(void)
       const enum agx_chip chip = (enum agx_chip)c;
       const bool supported = hk_pass_merge_supported(chip);
 
-      CHECK(supported == (agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G));
+      CHECK(supported == (agx_chip_agx3bc_path(chip) || chip == AGX_CHIP_G18G));
       CHECK(hk_pass_merge_layout_proof_supported(chip) == supported);
 
       for (unsigned si = 0; si < sizeof(sample_counts) / sizeof(sample_counts[0]);

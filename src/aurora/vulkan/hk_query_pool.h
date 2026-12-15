@@ -57,7 +57,7 @@ struct util_dynarray;
 static inline bool
 hk_query_reset_batch_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3bc_path(chip);
 }
 
 /* Whether multiview set_available query zeroing publishes availability through

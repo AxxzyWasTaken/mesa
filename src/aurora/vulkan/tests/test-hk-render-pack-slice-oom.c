@@ -544,7 +544,7 @@ check_cond(bool cond, const char *expr, int line)
 static void
 test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
 {
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
        !hk_ts_carrier_supported(dev->dev.chip))
       return;
 

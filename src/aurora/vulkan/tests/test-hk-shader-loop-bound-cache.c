@@ -308,7 +308,7 @@ check_chip(enum agx_chip chip)
 
    /* The chips that compile compute alternates, whose loop bounds count. */
    const bool carried =
-      agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
+      agx_chip_agx3bc_path(chip) || chip == AGX_CHIP_G18G;
 
    /* A fragment shader carries no bound, on any chip. */
    in->info.stage = MESA_SHADER_FRAGMENT;

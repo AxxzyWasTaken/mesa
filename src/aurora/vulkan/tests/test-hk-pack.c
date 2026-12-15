@@ -2318,7 +2318,7 @@ query_reset_cmd(unsigned dispatches, uint64_t queries)
    s->pack_static_work = 0;
    s->query_access = true;
    s->query_reset_pending = false;
-   s->g17p_timestamp_query = agx_chip_native_or_m5(chip);
+   s->g17p_timestamp_query = agx_chip_agx3bc_path(chip);
    hk_sync_after_stream(c, s, HK_SYNC_ALL);
    return c;
 }
@@ -2342,7 +2342,7 @@ timestamp_query_reset_cmd(unsigned dispatches, uint64_t queries)
    s->pack_static_work = 0;
    s->query_access = true;
    s->query_reset_pending = false;
-   s->g17p_timestamp_query = agx_chip_native_or_m5(chip);
+   s->g17p_timestamp_query = agx_chip_agx3bc_path(chip);
    hk_sync_query_reset_done(c, s);
    return c;
 }

@@ -271,6 +271,9 @@ enum agx_chip_quirk {
    /* Unlinked vertex shaders write varyings at constant indices relocated at
     * link time so concurrent contexts do not collide on runtime UVS loads. */
    AGX_QUIRK_RELOCATABLE_UVS = 1 << 17,
+   /* CDM cache VA-tagging behaviour is unverified; keep cache barriers
+    * conservative until measured. */
+   AGX_QUIRK_CDM_CACHES_PENDING = 1 << 18,
 };
 
 #define AGX_QUIRKS_AGX2 (AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK)
@@ -384,8 +387,8 @@ enum agx_chip_quirk {
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY |               \
         AGX_RECORD_CDM_BARRIER_ONLY_COMMAND,                                   \
      AGX_QUIRKS_G17P, __VA_ARGS__)                                             \
-   X(G17A, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0, 0,     \
-     __VA_ARGS__)                                                              \
+   X(G17A, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, NONE, UNKNOWN, NONE, 0,        \
+     AGX_QUIRK_CDM_CACHES_PENDING, __VA_ARGS__)                                                              \
    X(G17G, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                                                              \
@@ -1150,11 +1153,21 @@ agx_chip_agx3_path(enum agx_chip chip)
    return path == AGX_CHIP_PATH_NATIVE_AGX3 || path == AGX_CHIP_PATH_HAL300;
 }
 
-/* Native AGX3 or an M5 part. Not G18G. */
+/* Admitted AGX3B (native AGX3) and AGX3C (HAL300) path chips, excluding
+ * bring-up AGX3D. Derived from path and ISA encoding axes rather than chip
+ * identities. */
 static inline bool
-agx_chip_native_or_m5(enum agx_chip chip)
+agx_chip_agx3bc_path(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip);
+   return agx_chip_agx3_path(chip) &&
+          agx_isa_is_agx3(agx_chip_isa_encoding(chip));
+}
+
+/* Whether CDM cache VA-tagging behaviour is still unverified on this part. */
+static inline bool
+agx_chip_cdm_caches_pending(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_CDM_CACHES_PENDING;
 }
 
 /* Whether compute/fragment submissions carry explicit attachment span hints
@@ -1305,7 +1318,7 @@ agx_chip_start_stamps_ordered(enum agx_chip chip)
 static inline bool
 agx_chip_elide_app_dispatch_barrier(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3bc_path(chip);
 }
 
 /* Whether Borealis exposes sparseResidency2Samples and sparseResidency4Samples.
@@ -2143,7 +2156,7 @@ agx_chip_vdm_usc_inval_elide(enum agx_chip chip)
 static inline bool
 agx_chip_zclear_depth_load(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3bc_path(chip);
 }
 
 /*
@@ -2177,7 +2190,7 @@ agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 static inline bool
 agx_chip_zls_depth_only(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3bc_path(chip);
 }
 
 /* API counts include position. AGX3 path chips carry 128 API output components

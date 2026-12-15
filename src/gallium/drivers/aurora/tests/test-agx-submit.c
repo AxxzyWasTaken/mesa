@@ -1537,7 +1537,7 @@ run_coalesced_tests(struct pipe_screen *screen)
               DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
 
       /* FEW_PRIMITIVES via real agx_cmdbuf() path on native/M5 chips. */
-      if (agx_chip_native_or_m5(dev->chip)) {
+      if (agx_chip_agx3bc_path(dev->chip)) {
          union pipe_color_union color = {.f = {0.25f, 0.5f, 0.75f, 1.0f}};
          dev->params.features =
             saved_features | DRM_ASAHI_FEATURE_FEW_PRIMITIVES;

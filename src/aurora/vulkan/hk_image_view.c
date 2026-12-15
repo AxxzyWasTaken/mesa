@@ -400,7 +400,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
        * array, so the descriptor's dimension matches whichever one D3D
        * declares. */
       if (sampled_like && cfg.dimension == AGX_TEXTURE_DIMENSION_2D &&
-          agx_chip_native_or_m5(dev->dev.chip))
+          agx_chip_agx3bc_path(dev->dev.chip))
          cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;

@@ -214,7 +214,7 @@ hk_g17p_xfb_vertex_side_effects(struct hk_cmd_buffer *cmd,
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   return agx_chip_native_or_m5(dev->dev.chip) &&
+   return agx_chip_agx3bc_path(dev->dev.chip) &&
           gfx->xfb_enabled && gs && gs->is_passthrough &&
           hw_vs == &gs->variants[HK_GS_VARIANT_RAST];
 }
@@ -3281,7 +3281,7 @@ hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
       agx_m5_packed_clear_rt_ok(&key->tib, 0) ? 1u : 0u;
    key->packed_clear =
       !store && op == AGX_BG_CLEAR && !hal300 &&
-      agx_chip_native_or_m5(dev->dev.chip) &&
+      agx_chip_agx3bc_path(dev->dev.chip) &&
       agx_g17p_packed_clear_ok(&key->tib);
    key->raw32_load_mask =
       !store && op == AGX_BG_LOAD && hal300 && single_sample &&
@@ -3969,7 +3969,7 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE force depth store bit 19 on
  * partial stores (and depth load bit 15 on partial loads) just like stencil;
  * older G18 kernels copy p.depth_flags verbatim for depth, so zls_precise
- * stays gated on agx_chip_native_or_m5() ||
+ * stays gated on agx_chip_agx3bc_path() ||
  * hk_dev_has_g18_partial_depth_store(). Stencil follows the same
  * rule. The CTS failure in hk_pack_zls_control()'s TODO
  * (renderpass ... d32_sfloat_s8_uint.input.dont_care.store.
@@ -7351,7 +7351,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    /* On G17P, zero dimensions are the native inactive-ZLS encoding.  Keep
     * them zero for attachmentless and colour-only rendering; every control
     * stream, including a partial stream, inherits that state from render. */
-   if (!render->cr.zls_width && !agx_chip_native_or_m5(dev->dev.chip)) {
+   if (!render->cr.zls_width && !agx_chip_agx3bc_path(dev->dev.chip)) {
       render->cr.zls_width = render->cr.width;
       render->cr.zls_height = render->cr.height;
    }
@@ -7420,7 +7420,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       }
    }
 
-   if (agx_chip_native_or_m5(dev->dev.chip))
+   if (agx_chip_agx3bc_path(dev->dev.chip))
       render->g17p_rt0_layout_supported =
          hk_agx3_g17p_rt0_tile_layout_supported(&render->tilebuffer);
 
@@ -7647,7 +7647,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        * The stride is unused for one layer; Apple's G17P Framebuffer writes
        * 0 for a sub-cacheline layer and cacheline units below one page, a
        * form the G17P kernel's ZLS validation does not accept. Send 0. */
-      if (agx_chip_native_or_m5(dev->dev.chip) &&
+      if (agx_chip_agx3bc_path(dev->dev.chip) &&
           stride_pages == 0) {
          assert(z_layout->depth_px == 1);
          render->cr.depth.stride = 0;
@@ -7715,7 +7715,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      if (agx_chip_native_or_m5(dev->dev.chip) &&
+      if (agx_chip_agx3bc_path(dev->dev.chip) &&
           stride_pages == 0) {
          assert(s_layout->depth_px == 1);
          render->cr.stencil.stride = 0;
@@ -7757,7 +7757,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
     * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE; AGX2 keeps zls_precise off. */
    const bool ds_precise =
       agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
-   render->zls_precise = (agx_chip_native_or_m5(dev->dev.chip) ||
+   render->zls_precise = (agx_chip_agx3bc_path(dev->dev.chip) ||
                           hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
                          (z_layout != NULL || s_layout != NULL);
    render->g17p_zls_touched = 0;
@@ -14869,9 +14869,9 @@ hk_cmd_note_fs_lazy_twin_site(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool use_lazy_fs_root =
-      agx_chip_native_or_m5(dev->dev.chip) && gfx->lazy_fs_root_gpu != 0;
+      agx_chip_agx3bc_path(dev->dev.chip) && gfx->lazy_fs_root_gpu != 0;
    const bool use_fs_root =
-      !use_lazy_fs_root && agx_chip_native_or_m5(dev->dev.chip) &&
+      !use_lazy_fs_root && agx_chip_agx3bc_path(dev->dev.chip) &&
       gfx->fs_root != 0;
    struct hk_lazy_twin_site site = {
       .kind = kind,
@@ -15627,7 +15627,7 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return false;
 
    if (check_vp_root) {
-      if (agx_chip_native_or_m5(dev->dev.chip) &&
+      if (agx_chip_agx3bc_path(dev->dev.chip) &&
           dev->vk.enabled_features.meshShader) {
          const float height = dyn->vp.viewports[0].height;
          const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
@@ -17888,7 +17888,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       if (format != VK_FORMAT_UNDEFINED && write_mask != BITFIELD_MASK(4))
          has_masked_rt = true;
 
-      if (agx_chip_native_or_m5(dev->dev.chip) && !write_enable) {
+      if (agx_chip_agx3bc_path(dev->dev.chip) && !write_enable) {
          key->epilog.preserve_rt |= BITFIELD_BIT(i);
          key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
             .colormask = BITFIELD_MASK(4),
@@ -18409,7 +18409,7 @@ hk_maybe_hoist_vertex_preamble(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+   if (!agx_chip_agx3bc_path(dev->dev.chip) ||
        cmd->in_meta || !cs || !gfx->root || !hw_vs || hw_vs != sw_vs ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL ||
        !linked_vs || !hw_vs->b.info.agx3_preamble_hoistable ||
@@ -19029,7 +19029,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * Set it only on devices that can draw meshes, so ordinary graphics
     * workloads keep their root uploads across viewport height changes. */
    if (IS_DIRTY(VP_VIEWPORTS) &&
-       agx_chip_native_or_m5(dev->dev.chip) &&
+       agx_chip_agx3bc_path(dev->dev.chip) &&
        dev->vk.enabled_features.meshShader) {
       const float height = dyn->vp.viewports[0].height;
       const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
@@ -24275,7 +24275,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
    const struct agx_draw api_draw = draw_;
    bool conditional_direct_indexed = false;
    const uint64_t primitive_bound =
-      agx_chip_native_or_m5(dev->dev.chip)
+      agx_chip_agx3bc_path(dev->dev.chip)
          ? hk_draw_primitive_bound(cmd, &api_draw) : 0;
 
    /* There is no native conditional-render packet on AGX. Lower the command
@@ -25839,7 +25839,7 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       /* A record after the first of a multi-draw republishes the previous
        * record's program with its own draw parameters. */
       const uint64_t pipeline_program =
-         continuing && agx_chip_native_or_m5(dev->dev.chip)
+         continuing && agx_chip_agx3bc_path(dev->dev.chip)
             ? hk_m5_multi_draw_vertex_program(cmd, hw_vs, linked_hw_vs)
             : hk_upload_usc_words(cmd, hw_vs, linked_hw_vs);
 

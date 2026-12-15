@@ -2440,7 +2440,7 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
        * always carries 1.0 in channel 3.
        */
       if ((dev->chip == AGX_CHIP_G18G ||
-           (agx_chip_native_or_m5(dev->chip) &&
+           (agx_chip_agx3bc_path(dev->chip) &&
             cfg.channels == AGX_CHANNELS_R10G10B10A2)) &&
           desc->nr_channels == 4 &&
           desc->channel[3].type == UTIL_FORMAT_TYPE_VOID)
@@ -3266,7 +3266,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
        * combination retires without shading on hardware. Only the staged
        * AGX3B constant-program attempt below may promote fragment literals. */
       .promote_constants =
-         !(agx_chip_native_or_m5(dev->chip) &&
+         !(agx_chip_agx3bc_path(dev->chip) &&
            stage == MESA_SHADER_FRAGMENT),
       .no_stop = !terminal,
       .secondary = secondary,
@@ -3367,7 +3367,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_layout_uniforms, compiled,
                &key.reserved_preamble, uniform_base,
                agx_chip_agx3_path(dev->chip));
-      if (agx_chip_native_or_m5(dev->chip))
+      if (agx_chip_agx3bc_path(dev->chip))
          NIR_PASS(_, nir, agx_nir_lower_g17p_storage_records,
                   texture_descriptor_size);
    }
@@ -4054,7 +4054,7 @@ agx_compile_variant(struct agx_device *dev,
                   dev->chip == AGX_CHIP_G18G,
                   dev->chip == AGX_CHIP_G18G,
                   dev->chip == AGX_CHIP_G18G,
-                  agx_chip_native_or_m5(dev->chip),
+                  agx_chip_agx3bc_path(dev->chip),
                   dev->chip == AGX_CHIP_G18G);
          if (rt0_resident)
             NIR_PASS(_, nir, agx_nir_rebind_spilled_rts);
@@ -5699,7 +5699,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                               ? &so->info.image_address_mask : NULL,
       .image_pbe_mask = dev->chip == AGX_CHIP_G18G
                           ? &so->info.image_pbe_mask : NULL,
-      .g17p_plain_txf_crawl = agx_chip_native_or_m5(dev->chip),
+      .g17p_plain_txf_crawl = agx_chip_agx3bc_path(dev->chip),
       .table_index_crawls = agx_chip_hal300_path(dev->chip),
       .native_buffer_metadata = dev->chip == AGX_CHIP_G18G,
       .g17p_native_sampler_handles =
@@ -6574,7 +6574,7 @@ agx_prepare_meta_nir(struct agx_device *dev, nir_shader *nir,
          NIR_PASS(_, nir, agx_nir_hoist_g17p_zs_writes);
       NIR_PASS(_, nir, agx_nir_lower_g17p_tile_samples, compile_samples);
    } else if (builder == build_fs_prolog &&
-              agx_chip_native_or_m5(dev->chip)) {
+              agx_chip_agx3bc_path(dev->chip)) {
       compile_samples = ((const struct agx_fs_prolog_key *)data)->nr_samples;
    }
 
@@ -6901,7 +6901,7 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
        * G17P prolog does, and converts them explicitly. */
       prolog = agx_build_meta_shader_internal(
          ctx,
-         agx_chip_native_or_m5(agx_device(ctx->base.screen)->chip)
+         agx_chip_agx3bc_path(agx_device(ctx->base.screen)->chip)
             ? agx_nir_vs_prolog_raw
             : agx_nir_vs_prolog,
          &key->prolog.vs, sizeof(key->prolog.vs), true,
@@ -7175,7 +7175,7 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
 
    memcpy(link_key.prolog.vs.attribs, &ctx->attributes->key,
           sizeof(link_key.prolog.vs.attribs));
-   if (agx_chip_native_or_m5(dev->chip)) {
+   if (agx_chip_agx3bc_path(dev->chip)) {
       agx_populate_velem_coalesce_keys(ctx, link_key.prolog.vs.component_mask,
                                        link_key.prolog.vs.attribs);
    }
@@ -7537,7 +7537,7 @@ agx_update_fs(struct agx_batch *batch)
        * sample count on the native AGX3 parts and on G17G, as the main
        * fragment's. */
       .prolog.fs.nr_samples =
-         agx_chip_native_or_m5(dev->chip)
+         agx_chip_agx3bc_path(dev->chip)
             ? nr_samples
             : 0,
       .epilog.fs.nr_samples = nr_samples,
@@ -7654,7 +7654,7 @@ agx_update_fs(struct agx_batch *batch)
     * sampler pointer, and every constant-colour blend from a textured
     * fragment used a constant of zero (Qt Quick's default text material). */
    const bool g18g = dev->chip == AGX_CHIP_G18G;
-   if ((agx_chip_native_or_m5(dev->chip) || g18g) &&
+   if ((agx_chip_agx3bc_path(dev->chip) || g18g) &&
        agx_nr_tex_descriptors(batch, ctx->fs) != 0 &&
        !agx_g17p_fragment_blend_constant_base(
           g18g ? AGX_CHIP_G17P : dev->chip, ctx->fs,
@@ -14130,7 +14130,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       /* A persistent attachment or partial render must keep each sample.
        * Resolving it here would discard data needed by the next reload. */
       .multisample_store =
-         (agx_chip_native_or_m5(dev->chip) ||
+         (agx_chip_agx3bc_path(dev->chip) ||
           agx_g18_msaa4_tile_layout(dev, &batch->tilebuffer_layout)) && store &&
          batch->tilebuffer_layout.nr_samples > 1 &&
          (partial_render || !batch->key.resolve ||
@@ -15075,7 +15075,7 @@ agx_batch_init_state(struct agx_batch *batch)
       /* None of the J873 native render or compute streams (sessions-20260925
        * a, b, g1, g2) contains the barrier word 0x21000960, so its G18G
        * encoding has no witness. Emit none, as Apple's streams do. */
-   } else if (agx_chip_native_or_m5(dev->chip)) {
+   } else if (agx_chip_agx3bc_path(dev->chip)) {
       struct agx_vdm_barrier_core barrier;
       const bool packed = agx_vdm_barrier_core_pack(
          dev->chip,
@@ -18475,7 +18475,7 @@ agx_get_passthrough_gs(struct agx_context *ctx,
     * varyings drawn through transform feedback. G17G needs them like the
     * AGX3 chips.
     */
-   if (agx_chip_native_or_m5(agx_device(ctx->base.screen)->chip)) {
+   if (agx_chip_agx3bc_path(agx_device(ctx->base.screen)->chip)) {
       gs->info.known_interpolation_qualifiers =
          prev->info.known_interpolation_qualifiers;
       gs->info.linear_varyings = prev->info.linear_varyings;
