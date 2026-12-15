@@ -813,7 +813,8 @@ main(int argc, char **argv)
                       0, sizeof(pc), &pc);
    vkCmdDraw(cmd, 3, 1, 0, 0);
 
-   /* Draw 3: viewport change -> must re-emit full bind tail (#3). */
+   /* Draw 3: viewport change + push const -> elided tail (#2) +
+    * incremental viewport PPP (#1) + 28B FS PPP (#2, or 0 for --vs-only-push). */
    vkCmdSetViewport(cmd, 0, 1, &vp1);
    pc.draw_id = 3;
    pc.color[2] = 0.9f;
@@ -822,8 +823,8 @@ main(int argc, char **argv)
                       0, sizeof(pc), &pc);
    vkCmdDraw(cmd, 3, 1, 0, 0);
 
-   /* Draw 4: rasterizer cull-mode change + push const -> elided tail (#2) +
-    * 28B FS PPP (#2, or 0 for --vs-only-push) + 8B CULL PPP (#1). */
+   /* Draw 4: rasterizer cull-mode change + push const -> elided tail (#3) +
+    * 28B FS PPP (#3, or 0 for --vs-only-push) + 8B CULL PPP (#1). */
    vkCmdSetCullMode(cmd, VK_CULL_MODE_FRONT_BIT);
    pc.draw_id = 4;
    pc.color[0] = 0.3f;
@@ -844,7 +845,7 @@ main(int argc, char **argv)
    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_CLOCKWISE);
    vkCmdDraw(cmd, 3, 1, 0, 0);
 
-   /* Draw 7: depth-stencil compare-op change -> must re-emit full bind tail (#4). */
+   /* Draw 7: depth-stencil compare-op change -> must re-emit full bind tail (#3). */
    vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_GREATER_OR_EQUAL);
    pc.draw_id = 7;
    pc.color[1] = 0.2f;
@@ -853,7 +854,7 @@ main(int argc, char **argv)
                       0, sizeof(pc), &pc);
    vkCmdDraw(cmd, 3, 1, 0, 0);
 
-   /* Draw 8: blend state change (pipeline bind) -> must re-emit full bind tail (#5). */
+   /* Draw 8: blend state change (pipeline bind) -> must re-emit full bind tail (#4). */
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_blend);
    pc.draw_id = 8;
    pc.color[2] = 0.1f;
@@ -862,8 +863,8 @@ main(int argc, char **argv)
                       0, sizeof(pc), &pc);
    vkCmdDraw(cmd, 3, 1, 0, 0);
 
-   /* Draw 9: push-constant-only change after blend bind -> elided (#3) +
-    * 28B FS PPP (#3, or 0 for --vs-only-push). */
+   /* Draw 9: push-constant-only change after blend bind -> elided (#4) +
+    * 28B FS PPP (#4, or 0 for --vs-only-push). */
    pc.draw_id = 9;
    pc.color[0] = 0.95f;
    vkCmdPushConstants(cmd, pl,
@@ -881,7 +882,7 @@ main(int argc, char **argv)
 
    /* Draw 11: new render pass (LOAD_OP_CLEAR -> fresh render stream) with
     * unchanged pipeline, dynamic state, and push constants must rebuild the
-    * full bind tail (#6) because fs_record_in_tail_valid is false. */
+    * full bind tail (#5) because fs_record_in_tail_valid is false. */
    vkCmdBeginRenderPass(
       cmd,
       &(VkRenderPassBeginInfo){
