@@ -304,16 +304,8 @@ static inline bool
 agx_vdm_draw_supported(enum agx_chip chip, struct agx_draw draw,
                        enum agx_primitive topology)
 {
-   switch (chip) {
-   case AGX_CHIP_G13G:
-   case AGX_CHIP_G13X:
-   case AGX_CHIP_G14G:
-   case AGX_CHIP_G14X:
-   case AGX_CHIP_G15P:
+   if (agx_chip_is_agx2_isa(chip))
       return true;
-   default:
-      break;
-   }
 
    if (!agx_vdm_index_list_direct_target_supported_inline(chip))
       return false;
@@ -645,24 +637,8 @@ agx_vdm_draw_size(enum agx_chip chip, struct agx_draw draw)
       }
    }
 
-   switch (chip) {
-   case AGX_CHIP_G15G:
-   case AGX_CHIP_G15S:
-   case AGX_CHIP_G15C:
-   case AGX_CHIP_G15D:
-   case AGX_CHIP_G16P:
-   case AGX_CHIP_G16G:
-   case AGX_CHIP_G16S:
-   case AGX_CHIP_G16C:
-   case AGX_CHIP_G17P:
-   case AGX_CHIP_G17A:
-   case AGX_CHIP_G17G:
-   case AGX_CHIP_G17S:
-   case AGX_CHIP_G17C:
+   if (!agx_chip_is_agx2_isa(chip))
       return 0;
-   default:
-      break;
-   }
 
    uint32_t size = AGX_INDEX_LIST_LENGTH;
 
@@ -699,15 +675,8 @@ agx_vdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip,
       return out;
    }
 
-   switch (chip) {
-   case AGX_CHIP_G16P:
-   case AGX_CHIP_G17A:
-   case AGX_CHIP_UNKNOWN:
+   if (!agx_chip_is_agx2_isa(chip))
       return out;
-
-   default:
-      break;
-   }
 
    agx_push(out, VDM_BARRIER, cfg) {
       cfg.unk_4 = (chip == AGX_CHIP_G13X);

@@ -26,7 +26,6 @@
 
 #include "agx_bo.h"
 #include "agx_chip.h"
-#include "agx_chip_caps.h"
 #include "agx_drm_names.h"
 #include "agx_pack.h"
 #include "decode.h"
@@ -930,7 +929,7 @@ agx_g18_graphics_scratch(const struct agx_device *dev)
 static inline bool
 agx_has_descriptor_buffer(const struct agx_device *dev)
 {
-   return agx_chip_has_cap(dev->chip, AGX_CAP_DESCRIPTOR_BUFFER) &&
+   return agx_chip_has_descriptor_buffer(dev->chip) &&
           (dev->chip != AGX_CHIP_G18G || agx_g18_graphics_scratch(dev));
 }
 
