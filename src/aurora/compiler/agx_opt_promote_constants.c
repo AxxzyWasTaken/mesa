@@ -268,45 +268,51 @@ agx3b_isel_best_mask(const agx_context *ctx, const agx_instr *I,
       return 0;
 
    bool cand_ok[4] = {false}, existing_u[4] = {false};
-   bool reg32[4] = {false}, sel_ok[4] = {false};
+   bool reg32[2] = {false}, sel_ok[4] = {false};
    for (unsigned j = 0; j < I->nr_srcs; ++j) {
       const agx_index x = I->src[j];
-      cand_ok[j] = (avail & (1u << j)) && x.size == AGX_SIZE_32 && !x.abs &&
-                   !x.neg && !x.memory && !(uniforms[j] & 1u) &&
-                   uniforms[j] + 2 <= 512;
+      const bool arm16 = j >= 2 && !dest32;
+      cand_ok[j] = (avail & (1u << j)) &&
+                   x.size == (arm16 ? AGX_SIZE_16 : AGX_SIZE_32) &&
+                   !x.abs && !x.neg && !x.memory &&
+                   (arm16 ? uniforms[j] < 512
+                          : (!(uniforms[j] & 1u) && uniforms[j] + 2 <= 512));
       existing_u[j] = x.type == AGX_INDEX_UNIFORM;
-      reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
-                 !x.abs && !x.neg && agx_channels(x) == 1;
-      sel_ok[j] = (x.type == AGX_INDEX_NORMAL && x.size == I->dest[0].size &&
-                   !x.abs && !x.neg && agx_channels(x) == 1) ||
-                  (x.type == AGX_INDEX_IMMEDIATE && x.value <= UINT8_MAX &&
-                   !x.abs && !x.neg && !x.memory);
+      if (j < 2) {
+         reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
+                    !x.abs && !x.neg && agx_channels(x) == 1;
+      } else {
+         sel_ok[j] = ((x.type == AGX_INDEX_NORMAL ||
+                       x.type == AGX_INDEX_UNIFORM) &&
+                      x.size == I->dest[0].size && !x.abs && !x.neg &&
+                      !x.memory && agx_channels(x) == 1) ||
+                     (x.type == AGX_INDEX_IMMEDIATE && x.value <= UINT8_MAX &&
+                      !x.abs && !x.neg && !x.memory);
+      }
    }
    if (is_icmp)
       sel_ok[2] = sel_ok[3] = true;
+   if (!sel_ok[2] || !sel_ok[3])
+      return 0;
 
-   /* Prefer uniform 32-bit select arms over a uniform comparand (matching
-    * agx3_isel_uniforms_kept), without evicting an existing uniform comparand. */
-   if (is_icmpsel && dest32 && !existing_u[0] && !existing_u[1] &&
-       (!imm1_ok || reg32[0])) {
-      unsigned sel_mask = (cand_ok[2] ? 4u : 0u) | (cand_ok[3] ? 8u : 0u);
-      if (sel_mask &&
-          ((sel_mask & 4u) || sel_ok[2] || existing_u[2]) &&
-          ((sel_mask & 8u) || sel_ok[3] || existing_u[3]))
-         return sel_mask;
+   unsigned mask = 0;
+   if (is_icmpsel) {
+      if (cand_ok[2])
+         mask |= 4u;
+      if (cand_ok[3])
+         mask |= 8u;
    }
-
-   /* Single aligned low uniform comparand beside a 32-bit register and
-    * plain register or 8-bit immediate select arms. */
-   if (!imm1_ok && !existing_u[0] && !existing_u[1] && !existing_u[2] &&
-       !existing_u[3] && sel_ok[2] && sel_ok[3]) {
-      if (cand_ok[1] && reg32[0])
-         return 2u;
-      if (cand_ok[0] && reg32[1])
-         return 1u;
+   if (!existing_u[0] && !existing_u[1]) {
+      if (imm1_ok) {
+         if (cand_ok[0])
+            mask |= 1u;
+      } else if (cand_ok[1] && reg32[0]) {
+         mask |= 2u;
+      } else if (cand_ok[0] && reg32[1]) {
+         mask |= 1u;
+      }
    }
-
-   return 0;
+   return mask;
 }
 
 static bool

@@ -305,11 +305,17 @@ main(void)
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
       u.cmp1_uniform = false;
       u.cmp1_immediate = true; /* uniform/immediate comparands */
-      CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.true_kind = AGX3_ISEL_UNIFORM; /* uniform/imm comparand + uniform select */
+      u.sel_true = 510;
+      u.false_kind = AGX3_ISEL_UNIFORM;
+      u.sel_false = 256;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
       u.cmp1_immediate = false;
-      u.true_kind = AGX3_ISEL_UNIFORM; /* uniform comparand and select */
-      u.sel_true = 10;
-      CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.false_kind = AGX3_ISEL_REGISTER;
+      u.sel_false = 4;
+      u.sel_true = 10; /* uniform/reg comparand + uniform select */
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
       u.true_kind = AGX3_ISEL_IMMEDIATE; /* uniform comparand + immediate select */
       u.sel_true = 1;
       CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
@@ -371,11 +377,19 @@ main(void)
       u.false_kind = AGX3_ISEL_IMMEDIATE;
       u.sel_false = 0;
       CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
-      u.cmp0_uniform = false; /* 16-bit result with uniform select stays refused */
-      u.cmp0 = 2;
+      /* 16-bit result with even/odd half-uniform select arms (0..511). */
       u.true_kind = AGX3_ISEL_UNIFORM;
-      u.sel_true = 10;
+      u.sel_true = 511;
+      u.false_kind = AGX3_ISEL_UNIFORM;
+      u.sel_false = 257;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.sel_true = 512; /* out of uniform file */
       CHECK(!agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
+      u.cmp0_uniform = false;
+      u.cmp0 = 2;
+      u.sel_true = 11;
+      u.sel_false = 10;
+      CHECK(agx3_isel_encode(AGX_ISA_ENCODING_AGX3B, &u, out, &len));
    }
 
    /* Immediates wider than a byte stay gated on both encodings. */

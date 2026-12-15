@@ -1208,18 +1208,26 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
        (!imm1_ok && I->src[1].size != AGX_SIZE_32))
       return;
 
-   bool uniform_ok[4] = {false}, reg32[4] = {false}, will_be_reg32[4] = {false},
-        sel_ok[4] = {false};
-   for (unsigned j = 0; j < I->nr_srcs; ++j) {
+   bool cmp_u_ok[2] = {false}, sel_u_ok[4] = {false};
+   bool reg32[2] = {false}, will_be_reg32[2] = {false}, sel_ok[4] = {false};
+   for (unsigned j = 0; j < 2; ++j) {
       const agx_index x = I->src[j];
-      uniform_ok[j] = x.type == AGX_INDEX_UNIFORM &&
-                      x.size == AGX_SIZE_32 && !(x.value & 1) &&
-                      x.value + 2 <= 512 && !x.abs && !x.neg && !x.memory;
+      cmp_u_ok[j] = x.type == AGX_INDEX_UNIFORM &&
+                    x.size == AGX_SIZE_32 && !(x.value & 1) &&
+                    x.value + 2 <= 512 && !x.abs && !x.neg && !x.memory;
       reg32[j] = x.type == AGX_INDEX_NORMAL && x.size == AGX_SIZE_32 &&
                  !x.abs && !x.neg && !x.memory && agx_channels(x) == 1;
       will_be_reg32[j] =
          reg32[j] || (x.type == AGX_INDEX_UNIFORM && x.size == AGX_SIZE_32 &&
                       !x.abs && !x.neg && !x.memory && agx_channels(x) == 1);
+   }
+   for (unsigned j = 2; j < I->nr_srcs; ++j) {
+      const agx_index x = I->src[j];
+      sel_u_ok[j] = x.type == AGX_INDEX_UNIFORM &&
+                    x.size == I->dest[0].size &&
+                    (dest32 ? !(x.value & 1) && x.value + 2 <= 512
+                            : x.value < 512) &&
+                    !x.abs && !x.neg && !x.memory;
       sel_ok[j] = ((x.type == AGX_INDEX_NORMAL || x.type == AGX_INDEX_UNIFORM) &&
                    x.size == I->dest[0].size && !x.abs && !x.neg && !x.memory &&
                    agx_channels(x) == 1) ||
@@ -1229,23 +1237,25 @@ agx3_isel_uniforms_kept(const agx_context *ctx, const agx_instr *I,
    if (is_icmp) {
       sel_ok[2] = sel_ok[3] = true;
    }
-   const bool cmp_reg_or_imm =
+   const bool cmp_valid =
       (will_be_reg32[0] && will_be_reg32[1]) ||
       (will_be_reg32[0] && imm1_ok) ||
       (imm0_ok && will_be_reg32[1]);
-   if (dest32 && (uniform_ok[2] || uniform_ok[3]) && sel_ok[2] && sel_ok[3] &&
-       cmp_reg_or_imm) {
-      keep[2] = uniform_ok[2];
-      keep[3] = uniform_ok[3];
-   } else if (!imm0_ok && !imm1_ok && sel_ok[2] && sel_ok[3]) {
-      if (uniform_ok[0] && reg32[1])
-         keep[0] = true;
-      else if (uniform_ok[1] && reg32[0])
-         keep[1] = true;
-      else if (uniform_ok[1] && will_be_reg32[0])
-         keep[1] = true;
-      else if (uniform_ok[0] && will_be_reg32[1])
-         keep[0] = true;
+   if (!cmp_valid || !sel_ok[2] || !sel_ok[3])
+      return;
+
+   /* Keep at most one uniform comparand (beside a 32-bit register or 8-bit
+    * immediate) and independently keep any valid uniform select arms. */
+   if (cmp_u_ok[0] && (reg32[1] || imm1_ok))
+      keep[0] = true;
+   else if (cmp_u_ok[1] && (reg32[0] || imm0_ok || will_be_reg32[0]))
+      keep[1] = true;
+   else if (cmp_u_ok[0] && will_be_reg32[1])
+      keep[0] = true;
+
+   if (is_icmpsel) {
+      keep[2] = sel_u_ok[2];
+      keep[3] = sel_u_ok[3];
    }
 }
 

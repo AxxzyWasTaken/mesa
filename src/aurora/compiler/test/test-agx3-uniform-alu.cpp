@@ -1396,22 +1396,23 @@ TEST(AGX3UniformALU, IselUniformOperands)
       agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
       agx_index u = agx_uniform(shape == ODD ? 9 : 8, AGX_SIZE_32);
       agx_index src[4] = {r0, r1, r0, r1};
-      unsigned kept = ~0u;
+      unsigned kept_mask = 0u;
       switch (shape) {
-      case SEL: case PREAMBLE: case ODD: src[2] = u; kept = 2; break;
-      case CMP0_REG: src[0] = u; kept = 0; break;
-      case CMP1_REG: src[1] = u; kept = 1; break;
-      case CMP0_IMM: src[0] = u; src[1] = agx_immediate(0); break;
-      case CMP_SEL: src[0] = u; src[3] = u; kept = 3; break;
+      case SEL: case PREAMBLE: case ODD: src[2] = u; kept_mask = 1u << 2; break;
+      case CMP0_REG: src[0] = u; kept_mask = 1u << 0; break;
+      case CMP1_REG: src[1] = u; kept_mask = 1u << 1; break;
+      case CMP0_IMM: src[0] = u; src[1] = agx_immediate(0); kept_mask = 1u << 0; break;
+      case CMP_SEL: src[0] = u; src[3] = u; kept_mask = (1u << 0) | (1u << 3); break;
       }
       if (shape == PREAMBLE || shape == ODD)
-         kept = ~0u;
+         kept_mask = 0u;
       agx_instr *I = agx_icmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                     src[0], src[1], src[2], src[3],
                                     AGX_ICOND_ULT);
       agx_lower_uniform_sources(b->shader);
       for (unsigned s = 0; s < 4; ++s) {
-         EXPECT_EQ(I->src[s].type == AGX_INDEX_UNIFORM, s == kept)
+         EXPECT_EQ(I->src[s].type == AGX_INDEX_UNIFORM,
+                   (kept_mask & (1u << s)) != 0u)
             << "shape " << shape << " src " << s;
       }
       ralloc_free(mem);
