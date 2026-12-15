@@ -3038,6 +3038,40 @@ test_mrt_and_zls_disjoint_render_prior(void)
    }
 }
 
+static void
+test_zls_depth_only_feature(void)
+{
+   static_assert(DRM_AURORA_FEAT_ZLS_DEPTH_ONLY == (1ULL << 21),
+                 "DRM_AURORA_FEAT_ZLS_DEPTH_ONLY uses bit 21 (above #6053 bits 17..19 and #6315 bit 20)");
+
+   const uint64_t cases[3] = {
+      DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS,
+      DRM_AURORA_FEAT_COMPUTE_PLACEMENT,
+      DRM_AURORA_FEAT_ZLS_DEPTH_ONLY,
+   };
+   const bool expect[3] = { false, false, true };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct agx_device dev;
+      struct drm_aurora_queue_progress progress;
+      uint8_t ring_buf[TEST_RING_BYTES];
+      struct mock_kick_ctx m;
+      setup_device_and_queue(&dev, &progress, ring_buf, &m);
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = 16;
+      m.info.gpu_variant = 'G';
+      m.info.hal_generation = 200;
+      m.info.feat_compat = cases[i];
+
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY) ==
+             expect[i]);
+      teardown_device_and_queue(&dev);
+   }
+}
+
 int
 main(void)
 {
@@ -3083,6 +3117,7 @@ main(void)
    test_compute_placement();
    test_exact_compute_prior();
    test_progress_timeline_and_large_ring();
+   test_zls_depth_only_feature();
    printf("ok\n");
    return 0;
 }

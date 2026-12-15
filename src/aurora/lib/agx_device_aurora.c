@@ -331,6 +331,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
     * on M5. */
    if (info.feat_compat & DRM_AURORA_FEAT_RENDER_RAY_QUERY)
       f |= DRM_ASAHI_FEATURE_RENDER_RAY_QUERY;
+   if (info.feat_compat & DRM_AURORA_FEAT_ZLS_DEPTH_ONLY)
+      f |= DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
    p->features = f;
 
    return sizeof(*p);
