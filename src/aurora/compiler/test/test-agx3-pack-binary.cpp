@@ -31,7 +31,7 @@ extern "C" {
 #include "agx3_falu_mod_core.h"
 #include "agx3_fltnorm_core.h"
 #include "agx3_funop_core.h"
-#include "agx3_g17p_quad_eot.h"
+#include "agx3b_quad_eot.h"
 #include "agx3_graphics_program.h"
 #include "agx3_iadd_core.h"
 #include "agx3_local_tps_core.h"
@@ -11762,7 +11762,7 @@ TEST_F(AGX3PackBinary, G17PColourPackingKeepsNativeUniformSources)
 /* An 8-bit sRGB attachment is U8NORM storage whose colour lanes the pack and
  * unpack convert: agx_compile.c marks the encoded lanes in the instruction's
  * mask, and the packer selects Apple's modes from it (s_rgba / s_r8 /
- * s_pblend witnesses in test-agx3-g17p-producers.c): both lanes encoded, lane
+ * s_pblend witnesses in test-agx3b-producers.c): both lanes encoded, lane
  * 0 encoded over a linear alpha lane, or a single encoded lane. */
 /* The G17P kill (sample_mask_agx3) is scheduled as early as its sources
  * allow, like the AGX2 sample_mask: a texture fetch the kill does not depend
@@ -14668,7 +14668,7 @@ TEST_F(AGX3PackBinary, NativeBfeilExtractPreservesSourceLifetime)
 }
 
 /* Apple's one-bit extract of a word by a half count, the witness of
- * agx3_alu_bfeil_m5() in test-agx3-m5-instructions.c without its producer wait:
+ * agx3_alu_bfeil_m5() in test-agx3c-instructions.c without its producer wait:
  * f39 is the count's width and f57 the extract width. A plain right shift is
  * the same instruction with f57 clear. */
 TEST_F(AGX3PackBinary, M5RightShiftReadsHalfCountLikeTheNativeExtract)

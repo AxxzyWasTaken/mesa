@@ -3,8 +3,8 @@
  * imageblock partition. Each target is a 12-byte IMGWBLK with byte 8 = 0x28
  * (array form) and byte 9 = per-format lane-class selector (0x35 placeholder;
  * 2D-multisample-array clears byte 9's low nibble with no wire-width change). */
-#ifndef AGX3_G17P_ARRAY_EOT_H
-#define AGX3_G17P_ARRAY_EOT_H
+#ifndef AGX3B_ARRAY_EOT_H
+#define AGX3B_ARRAY_EOT_H
 #include <stdint.h>
 
 /* 2 targets, 150 bytes, text SHA256

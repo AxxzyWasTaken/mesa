@@ -1,7 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT */
 #include "agx_compile.h"
-#include "agx_nir_m5_mesh.h"
+#include "agx_nir_agx3c_mesh.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/u_math.h"

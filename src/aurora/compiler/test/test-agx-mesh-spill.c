@@ -14,7 +14,7 @@
 
 #undef NDEBUG
 #include "agx_compile.h"
-#include "agx_nir_m5_mesh.h"
+#include "agx_nir_agx3c_mesh.h"
 #include "nir_builder.h"
 
 #include <assert.h>

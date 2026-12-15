@@ -7,7 +7,7 @@
 
 #include "agx3_binder.h"
 #include "agx3_sr_core.h"
-#include "agx3_m5_mrt_eot_data.h"
+#include "agx3c_mrt_eot_data.h"
 
 #include <stdint.h>
 #include <string.h>

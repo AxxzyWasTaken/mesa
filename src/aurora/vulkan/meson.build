@@ -731,7 +731,7 @@ if with_tests
             'hk_agx3_ioto_program_core.c',
             '../compiler/agx3_compute_program.c',
             '../compiler/agx3_graphics_program.c',
-            '../compiler/agx3_m5_graphics_program.c',
+            '../compiler/agx3c_graphics_program.c',
             '../compiler/agx3_copy_core.c',
             '../compiler/agx3_ioto_uniform_program.c',
             '../compiler/agx3_ioto_load_packer.c',

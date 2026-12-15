@@ -851,7 +851,7 @@ endif
 
 if with_tests
   test('agx3_m5_programs', executable('agx3_m5_programs',
-    '../compiler/test/test-agx3-m5-program.c',
+    '../compiler/test/test-agx3c-program.c',
     include_directories: [inc_include, inc_src, inc_asahi],
     dependencies: [idep_mesautil, idep_nir],
     link_with: [libasahi_compiler, libasahi_lib]), suite: ['asahi'])
@@ -875,7 +875,7 @@ endif
 
 if with_tests
   test('agx3_m5_instructions', executable('agx3_m5_instructions',
-    '../compiler/test/test-agx3-m5-instructions.c',
+    '../compiler/test/test-agx3c-instructions.c',
     include_directories: [
       inc_include, inc_src, inc_asahi, libasahi_lib_includes,
       include_directories('../libagx'),

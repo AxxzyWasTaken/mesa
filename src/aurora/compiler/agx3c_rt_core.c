@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "agx3_rt_m5_core.h"
+#include "agx3c_rt_core.h"
 #include "agx3_binder.h"
 #include <string.h>
 

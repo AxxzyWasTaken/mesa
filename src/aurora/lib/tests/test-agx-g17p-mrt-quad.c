@@ -5,7 +5,7 @@
 #include <string.h>
 #include "util/format/u_formats.h"
 #include "agx3_graphics_program.h"
-#include "agx3_g17p_quad_eot.h"
+#include "agx3b_quad_eot.h"
 #include "agx_compile.h"
 #include "agx_linker.h"
 #include "agx_nir.h"

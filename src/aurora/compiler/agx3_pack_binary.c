@@ -28,10 +28,10 @@
 #include "agx3_falu_mod_core.h"
 #include "agx3_fltnorm_core.h"
 #include "agx3_funop_core.h"
-#include "agx3_g17g_array_eot.h"
+#include "agx3c_array_eot.h"
 #include "agx3_graphics_program.h"
-#include "agx3_g17p_array_eot.h"
-#include "agx3_g17p_quad_eot.h"
+#include "agx3b_array_eot.h"
+#include "agx3b_quad_eot.h"
 #include "agx3_iadd_core.h"
 #include "agx3_isel_core.h"
 #include "agx3_local_tps_core.h"
@@ -45,7 +45,7 @@
 #include "agx3_scs_core.h"
 #include "agx3_rt_gen1_traversal.h"
 #include "agx3_rt_core.h"
-#include "agx3_rt_m5_core.h"
+#include "agx3c_rt_core.h"
 #include "agx3_select_core.h"
 #include "agx3_slot_core.h"
 #include "agx_mesh_abi.h"
@@ -13286,7 +13286,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
     * differs from the array text only in those selectors, whose low nibble
     * becomes the multisample dimension class 0 -- the same rule the one-target
     * layered program applies above. Unlike the 2D family it needs no
-    * PACK_IMGWIR wire-width change; see agx3_g17p_array_eot.h. */
+    * PACK_IMGWIR wire-width change; see agx3b_array_eot.h. */
    const char *array_eot_why = NULL;
    const unsigned array_eot_count =
       agx3_g17p_array_multi_eot_count(ctx, &array_eot_why);

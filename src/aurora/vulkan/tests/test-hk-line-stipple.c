@@ -4,7 +4,7 @@
  */
 
 #include "aurora/compiler/agx_compile.h"
-#include "aurora/compiler/agx_nir_m5_mesh.h"
+#include "aurora/compiler/agx_nir_agx3c_mesh.h"
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx_linker.h"
 #include "compiler/nir/nir_builder.h"
