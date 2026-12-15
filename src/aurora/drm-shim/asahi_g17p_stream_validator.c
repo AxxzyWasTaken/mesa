@@ -939,7 +939,7 @@ validate_slot(const struct asahi_g17p_stream_memory *memory, unsigned slot,
            * their companion select bits. agx_ppp_hal200_output_select_pack()
            * bounds the live producer to this same field; rejecting it here
            * made valid XFB clip/cull streams look malformed. */
-          (graphics.words[0] & ~UINT32_C(0x003dffff)) ||
+          (graphics.words[0] & ~UINT32_C(0x007dffff)) ||
           !!(graphics.words[0] & UINT32_C(0x00080000)) !=
              !!(graphics.words[0] & UINT32_C(0x00100000)) ||
           graphics.words[1] ||

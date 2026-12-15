@@ -1935,6 +1935,10 @@ struct hk_graphics_state {
     * NULL to draw with the bound fragment shader itself. */
    struct hk_api_shader *mesh_fs;
 
+   /* The bound mesh and geometry shaders as bound, while their per-vertex
+    * twins may stand in for them (hk_select_per_vertex()). */
+   struct hk_api_shader *mesh_base, *gs_base;
+
    /* The zs_self_dep twin of the bound fragment shader while a dynamic
     * depth/stencil feedback loop is enabled (hk_fbl_twin()), or NULL. */
    struct hk_api_shader *fbl_fs;
@@ -4129,6 +4133,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
    a->anatomy_m5_as_build += b->anatomy_m5_as_build;
    a->anatomy_m5_as_update += b->anatomy_m5_as_update;
+   a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
 }
@@ -4600,6 +4605,8 @@ struct hk_cmd_buffer {
       bool imm_write_recording;
       /* Adding to the pre-graphics stream's pending robust-index repairs. */
       bool robust_index_recording;
+      /* Adding to the pre-graphics stream's GPU indirect-VDM build. */
+      bool indirect_vdm_recording;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
       /* Adding to the pre-graphics stream's lazy Gen9 storage decompression. */
@@ -6171,9 +6178,21 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
           unlikely((*ptr)->robust_index_only)) {
          (*ptr)->robust_index_only = false;
          (*ptr)->overlap_precomp_end = NULL;
-         if ((*ptr)->sync.robust_index_pre_gfx)
-            hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
+         if ((*ptr)->sync.robust_index_pre_gfx) {
+            if (cmd->state.indirect_vdm_recording) {
+               (*ptr)->sync.robust_index_pre_gfx = false;
+               (*ptr)->sync.indirect_vdm_pre_gfx = true;
+            } else {
+               hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
+            }
+         }
       }
+   }
+   if (compute && ptr == &cmd->current_cs.pre_gfx && *ptr &&
+       !cmd->state.indirect_vdm_recording &&
+       !cmd->state.robust_index_recording &&
+       unlikely((*ptr)->sync.indirect_vdm_pre_gfx)) {
+      hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
    }
    if (compute && *ptr && unlikely((*ptr)->g17p_mesh_skip_pending.count) &&
        !cmd->state.g17p_mesh_skip_recording) {
@@ -7573,7 +7592,8 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool pre_before = pre && hk_sync_before(pre, cs);
    const bool upgrade_pre_exec =
       pre_before &&
-      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx);
+      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx ||
+       pre->sync.indirect_vdm_pre_gfx);
    if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
        !upgrade_pre_exec)
       return;

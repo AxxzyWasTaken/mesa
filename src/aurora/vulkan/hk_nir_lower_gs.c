@@ -12,14 +12,14 @@ hk_nir_lower_gs(nir_shader *gs, nir_shader **count, nir_shader **rast,
                 const struct agx_gen1_ray_query_layout *rq_layout,
                 enum hk_gs_ray_query_mode sw_ray_queries,
                 enum poly_gs_side_effects side_effects,
-                poly_nir_remove_dead_fn remove_dead)
+                poly_nir_remove_dead_fn remove_dead, bool per_vertex)
 {
    /* rq_layout is supplied only by the G17P native ray-query profile. */
    assert(!(rq_layout && sw_ray_queries != HK_GS_RAY_QUERY_NONE));
    poly_nir_lower_gs_with_options(
       gs, count, rast, pre_gs, info,
       rq_layout != NULL || sw_ray_queries != HK_GS_RAY_QUERY_NONE,
-      side_effects, remove_dead);
+      side_effects, remove_dead, per_vertex);
 
    /* Software traversals (AGX2/generic and M5) work in every stage, so each
     * variant lowers its own queries. Poly has stripped the API stores and

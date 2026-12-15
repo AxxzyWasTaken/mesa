@@ -9857,6 +9857,11 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       params.count_buffer = T.gpu;
    }
 
+   /* PerVertexKHR fragment inputs read what the rasterization variant stores
+    * (poly_geometry_params::per_vertex_buffer). */
+   params.per_vertex_stride_B = gsi->per_vertex_stride_B;
+   params.per_vertex_outputs = gsi->per_vertex_outputs;
+
    if (indirect) {
       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
          /* Need to allocate heap if we haven't yet */
@@ -9887,6 +9892,16 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
             return 0;
          params.output_index_buffer = idx.gpu;
          cmd->geom_index_buffer = params.output_index_buffer;
+      }
+
+      if (params.per_vertex_stride_B) {
+         const uint64_t size_B =
+            (uint64_t)params.input_primitives * params.per_vertex_stride_B;
+         params.per_vertex_buffer =
+            size_B <= UINT32_MAX ? hk_pool_alloc(cmd, size_B, 16).gpu : 0;
+         if (!params.per_vertex_buffer)
+            vk_command_buffer_set_error(&cmd->vk,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
    }
 
@@ -10706,6 +10721,12 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    cmd->state.gfx.shaders[stage] = shader;
    if (stage == MESA_SHADER_GEOMETRY)
       cmd->state.gfx.folded_gs = new_folded_gs;
+   if (!(shader && shader->per_vertex_twin)) {
+      if (stage == MESA_SHADER_MESH)
+         cmd->state.gfx.mesh_base = shader;
+      else if (stage == MESA_SHADER_GEOMETRY)
+         cmd->state.gfx.gs_base = shader;
+   }
 
    if (stage == MESA_SHADER_MESH && shader &&
        hk_main_mesh_variant(shader)->info.mesh.spill_B)
@@ -10739,6 +10760,30 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 
    if (stage == MESA_SHADER_FRAGMENT)
       BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+}
+
+/* A G17P mesh shader or a geometry shader compiled without its fragment
+ * shader draws with its per-vertex twin while the fragment shader reads
+ * PerVertexKHR inputs: only that twin stores the values they read. */
+static void
+hk_select_per_vertex(struct hk_cmd_buffer *cmd, mesa_shader_stage stage,
+                     struct hk_api_shader *base)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *shader = base;
+
+   if (base && base->mesh_source && !base->is_passthrough &&
+       hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+          ->info.fs.per_vertex_inputs) {
+      shader = hk_per_vertex_twin(hk_cmd_buffer_device(cmd), base);
+      if (!shader) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         shader = base;
+      }
+   }
+
+   if (gfx->shaders[stage] != shader)
+      hk_cmd_bind_graphics_shader(cmd, stage, shader);
 }
 
 /* A G17P fragment shader compiled without its mesh shader draws with the
@@ -10861,8 +10906,10 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
       hk_select_fbl_fs(cmd);
 
    if (gfx->shaders_dirty & (BITFIELD_BIT(MESA_SHADER_FRAGMENT) |
-                             BITFIELD_BIT(MESA_SHADER_MESH)))
+                             BITFIELD_BIT(MESA_SHADER_MESH))) {
+      hk_select_per_vertex(cmd, MESA_SHADER_MESH, gfx->mesh_base);
       hk_select_mesh_fs(cmd);
+   }
 
    struct hk_api_shader *fs_obj = hk_bound_fs_obj(gfx);
    const bool sample_variant_dirty = fs_obj->g17p_sample_variants &&
@@ -14524,6 +14571,7 @@ hk_g17p_draw_state(struct hk_cmd_buffer *cmd, const struct hk_shader *fs,
    state->fragment_control = fc_packed.opaque[0];
    state->nr_bindings = linked_fs->b.cf.nr_bindings;
    state->fragment_reads_z = linked_fs->b.cf.reads_z;
+   state->fragment_reads_barycentrics = linked_fs->b.cf.reads_barycentrics;
 
    /* UNCHANGED permits early depth rejection. DEPTHF shaders must publish
     * their actual depth contract here, including the forced-ANY contract of
@@ -17372,7 +17420,7 @@ hk_prolog_unaligned_slots(const struct agx_vs_prolog_key *prolog)
  * enabled, else NULL: no attribute is then unaligned. */
 static void
 hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
-                     enum mesa_prim prim, bool indexed,
+                     enum mesa_prim prim, bool flatshade_first, bool indexed,
                      enum agx_index_size index_size, bool restart,
                      const struct vk_vertex_input_state *vi,
                      const uint16_t *vi_binding_strides,
@@ -17394,8 +17442,11 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
 
       /* G17P materialises adjacency into an index buffer before the hardware
        * vertex program. Applying the remap again in the prolog is wrong. */
-      if (hk_vs_link_key_uses_topology(dev))
+      if (hk_vs_link_key_uses_topology(dev)) {
          key->prolog.adjacency = prim;
+         key->prolog.flatshade_first =
+            prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY && flatshade_first;
+      }
    }
 
    if (key->prolog.adjacency || !key->prolog.hw) {
@@ -17538,6 +17589,8 @@ hk_fill_fast_link_key_vs(struct hk_cmd_buffer *cmd, struct hk_shader *sw_vs,
 
    hk_vs_link_key_build(dev, sw_vs, sw_vs == hw_vs,
                         vk_topology_to_mesa(dyn->ia.primitive_topology),
+                        dyn->rs.provoking_vertex !=
+                           VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
                         indexed, index_size, restart, dyn->vi,
                         dyn->vi_binding_strides, vb,
                         dyn->vertex_input_robustness, key);
@@ -18227,8 +18280,15 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
          const VkPipelineRobustnessBufferBehaviorEXT vi_robustness =
             state ? state->vertex_input_robustness
                   : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
-         hk_vs_link_key_build(dev, hw, true, prim, false, AGX_INDEX_SIZE_U32,
-                              false, vi, vi_strides, NULL, vi_robustness, &key);
+         const bool flatshade_first =
+            !(state && state->rs &&
+              !BITSET_TEST(state->dynamic,
+                           MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) &&
+              state->rs->provoking_vertex ==
+                 VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+         hk_vs_link_key_build(dev, hw, true, prim, flatshade_first, false,
+                              AGX_INDEX_SIZE_U32, false, vi, vi_strides, NULL,
+                              vi_robustness, &key);
          if (fs && hw->info.uvs.relocatable && hw->info.uvs.written) {
             key.uvs_flat = fs->info.fs.interp.flat & hw->info.uvs.written;
             key.uvs_linear = fs->info.fs.interp.linear & hw->info.uvs.written;
@@ -18240,8 +18300,8 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
    struct hk_shader *sw = &vs_api->variants[HK_VS_VARIANT_SW];
    if (sw_program && sw->compiled && !sw->info.vs.attribs_read) {
       hk_vs_link_key_build(
-         dev, sw, false, MESA_PRIM_TRIANGLES, false, AGX_INDEX_SIZE_U32, false,
-         &no_vi, no_strides, NULL,
+         dev, sw, false, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &no_vi, no_strides, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       hk_prelink_fast_linked(dev, sw, &key);
 
@@ -18249,8 +18309,8 @@ hk_prelink_vertex(struct hk_device *dev, struct hk_api_shader *vs_api,
          AGX_INDEX_SIZE_U8, AGX_INDEX_SIZE_U16, AGX_INDEX_SIZE_U32};
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
          hk_vs_link_key_build(
-            dev, sw, false, MESA_PRIM_TRIANGLES, true, sizes[i], false, &no_vi,
-            no_strides, NULL,
+            dev, sw, false, MESA_PRIM_TRIANGLES, true, true, sizes[i], false,
+            &no_vi, no_strides, NULL,
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
          hk_prelink_fast_linked(dev, sw, &key);
       }
@@ -19092,7 +19152,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
           IS_DIRTY(VI_BINDING_STRIDES))) ||
         (hk_vs_link_key_uses_topology(dev) &&
-         IS_DIRTY(IA_PRIMITIVE_TOPOLOGY)) ||
+         (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_DIRTY(RS_PROVOKING_VERTEX))) ||
         vi_robustness_changed || vi_unaligned_changed ||
         hk_fast_link_vs_uvs_stale(cmd, sw_vs))) {
       struct hk_fast_link_key_vs key;
@@ -19178,13 +19238,13 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       enum mesa_prim prim = native_mesh ? hw_vs->info.mesh.prim : hk_rast_prim(cmd);
       const unsigned topology = translate_hw_primitive_topology(prim);
 
-      topology_changed = topology != gfx->topology && IS_SHADER_DIRTY(MESH);
+      topology_changed = topology != gfx->topology;
       gfx->topology = topology;
       gfx->object_type = translate_object_type(prim);
    }
 
-   /* The selector depends on the topology, which binding or unbinding a
-    * mesh shader changes without dirtying the IA state. */
+   /* The selector depends on the rasterized topology, which binding a mesh,
+    * geometry or tessellation shader changes without dirtying the IA state. */
    if (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_DIRTY(RS_PROVOKING_VERTEX) ||
        topology_changed) {
       unsigned provoking = hk_provoking_selector(dyn, gfx->topology);
@@ -20874,7 +20934,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   /* The fragment shader decides as well (PerVertexKHR inputs). */
    if (!IS_SHADER_DIRTY(VERTEX) && !IS_SHADER_DIRTY(GEOMETRY) &&
+       !IS_SHADER_DIRTY(FRAGMENT) &&
        !IS_SHADER_DIRTY(TESS_CTRL) && !IS_SHADER_DIRTY(TESS_EVAL) &&
        !IS_DIRTY(RS_LINE_STIPPLE_ENABLE) && !IS_DIRTY(RS_LINE_MODE) &&
        !(IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) &&
@@ -20891,9 +20953,14 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
     * rasterization, and the passthrough's raster program replays outputs
     * only). */
    const bool line_stipple = hk_line_stipple_active(cmd);
+   /* A fragment shader reading PerVertexKHR inputs reads them from the
+    * vertex output buffer, where the passthrough's vertices point it. */
+   const uint64_t per_vertex =
+      hk_any_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+         ->info.fs.per_vertex_inputs;
    struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
                                 gfx->shaders[MESA_SHADER_VERTEX];
-   if (line_stipple && last && last->late_desc_lazy_twin &&
+   if ((line_stipple || per_vertex) && last && last->late_desc_lazy_twin &&
        (last->border_source || last->min_lod_source)) {
       struct hk_api_shader *promoted =
          hk_resolve_emulation_twin(hk_cmd_buffer_device(cmd), last, true);
@@ -20902,7 +20969,10 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          last = promoted;
       }
    }
-   if (line_stipple && !last->variants[HK_VS_VARIANT_SW].compiled) {
+   /* A vertex stage compiled without the fragment shader compiles its compute
+    * variant on the first draw that needs it. */
+   if ((line_stipple || per_vertex) &&
+       !last->variants[HK_VS_VARIANT_SW].compiled) {
       if (!last->sw_vs_source ||
           !hk_sw_vs_twin(hk_cmd_buffer_device(cmd), last)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -20921,6 +20991,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    bool needs_gs = xfb_outputs || tes_rq || line_stipple ||
       hk_vertex_scratch_needs_compute(&hk_cmd_buffer_device(cmd)->dev,
                                       &last->variants[HK_VS_VARIANT_HW]);
+   needs_gs |= per_vertex != 0;
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
    if (!needs_gs) {
@@ -20942,7 +21013,17 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       .outputs = last_sw->b.info.outputs,
       .clip_distance_array_size = last_sw->info.clip_distance_array_size,
       .cull_distance_array_size = last_sw->info.cull_distance_array_size,
+      .vertex_indices = per_vertex != 0,
+      .barycentrics =
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) ? 1 : 0) |
+         (per_vertex & BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT) ? 2 : 0),
    };
+
+   /* Nothing interpolates what the fragment shader reads per vertex: leave
+    * the words to the vertex indices, unless transform feedback captures
+    * them. */
+   if (!xfb_outputs)
+      key->outputs &= ~per_vertex;
 
    for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
       unsigned num_comps = 0;
@@ -20972,7 +21053,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    }
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   perf_debug(cmd, "Binding passthrough GS for%s\n", xfb_outputs ? " XFB" : "");
+   perf_debug(cmd, "Binding passthrough GS for%s%s\n", xfb_outputs ? " XFB" : "",
+              per_vertex ? " PerVertexKHR inputs" : "");
 
    VkResult result;
    gs = hk_meta_shader(dev,
@@ -21301,8 +21383,11 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    /* TODO: Try to reduce draw overhead of this */
    if (unlikely(gfx->shaders_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
                 IS_DIRTY(RS_LINE_STIPPLE_ENABLE) || IS_DIRTY(RS_LINE_MODE)) &&
-       !gfx->shaders[MESA_SHADER_MESH])
+       !gfx->shaders[MESA_SHADER_MESH]) {
+      if (IS_SHADER_DIRTY(FRAGMENT) || IS_SHADER_DIRTY(GEOMETRY))
+         hk_select_per_vertex(cmd, MESA_SHADER_GEOMETRY, gfx->gs_base);
       hk_handle_passthrough_gs(cmd, *draw);
+   }
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
@@ -24094,7 +24179,9 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
          draw.indexed ? agx_draw_index_buffer(draw) : 0,
          draw.indexed ? agx_draw_index_range_el(draw) : 0, count,
          draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
-         draw.indexed ? draw.index_bias : draw.start, prim);
+         draw.indexed ? draw.index_bias : draw.start, prim,
+         cmd->vk.dynamic_graphics_state.rs.provoking_vertex !=
+            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
 
       *out_draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
                                    draw.start_instance, ib, ib_B,
@@ -24444,7 +24531,8 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                   draw.indexed ? draw.index_buffer : 0,
                   draw.indexed ? agx_draw_index_range_el(draw) : 0,
                   draw.indexed ? agx_index_size_to_B(draw.index_size) : 0,
-                  prim);
+                  prim, dyn->rs.provoking_vertex !=
+                     VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
 
                draw = agx_draw_indexed_indirect(out_draw, hk_heap_base(cmd),
                                                 hk_heap_size(cmd),
@@ -24609,9 +24697,7 @@ hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
          ((hw_vs->info.mesh.max_primitives - 1) & 0x1ff) |
             (((hw_vs->info.mesh.max_primitives - 1) >> 4) << 16),
          mesh_threadgroup,
-         DIV_ROUND_UP(hw_vs->info.mesh.primitive_stride_B *
-                         hw_vs->info.mesh.max_primitives,
-                      4),
+         DIV_ROUND_UP(hw_vs->info.mesh.g17p_storage_B, 4),
          0,
       },
    };
@@ -26979,6 +27065,8 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       hk_frame_anatomy_note_m5_fragment(cs);
    }
 
+   const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
+   cmd->state.indirect_vdm_recording = true;
    if (coalesce) {
       libagx_build_indirect_vdm_coalesce(
          cmd, agx_1d(coalesce_wgs * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE),
@@ -26988,6 +27076,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          cmd, agx_1d((max_draw_count + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW),
          AGX_BARRIER_ALL | AGX_PREGFX, desc_gpu);
    }
+   cmd->state.indirect_vdm_recording = saved_indirect_vdm;
    if (republishes) {
       /* The GPU-built sub-stream ends on the last draw's vertex program rather
        * than draw 0's; clear host draw-ID/loader caches so a subsequent draw
