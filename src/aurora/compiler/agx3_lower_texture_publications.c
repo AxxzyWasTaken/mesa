@@ -935,18 +935,23 @@ texture_publications_fit(agx_context *ctx)
    if (!mem || !values || !uses || !base || !ids || !placements)
       goto done;
    unsigned value_count = 0, use_count = 0, k = 0, active = UINT32_MAX;
+   unsigned active_halves = 4;
    agx_foreach_instr_global(ctx, I) {
       base[k].is_async = I->agx3_tex_coord_start ||
-         agx_is_texture_publication(I) || I->op == AGX_OPCODE_TEXTURE_SAMPLE;
+         (agx_is_texture_publication(I) && !I->agx3_tex_coords_staged) ||
+         I->op == AGX_OPCODE_TEXTURE_SAMPLE;
       if (I->agx3_tex_coord_start) {
          if (active != UINT32_MAX)
             goto done;
          active = value_count++;
+         active_halves = 4;
          values[active] = (struct agx3_resource_value){
             .producer = k, .halves = 4, .alignment = 4,
             .fixed_base = I->op == AGX_OPCODE_FFMA ? UINT16_MAX : 0,
          };
       }
+      if (I->agx3_tex_coord_stage && I->agx3_tex_coord_component == 2)
+         active_halves = 6;
       if (agx_is_texture_publication(I)) {
          const bool scalar = I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3;
          if (!I->imm || ids[I->imm])
@@ -954,6 +959,9 @@ texture_publications_fit(agx_context *ctx)
          if (I->agx3_tex_coords_staged) {
             if (active == UINT32_MAX)
                goto done;
+            if (scalar && !agx_is_null(I->src[2]))
+               active_halves = 6;
+            values[active].halves = active_halves;
             values[active].fixed_base = UINT16_MAX;
             ids[I->imm] = active + 1;
             active = UINT32_MAX;
@@ -1109,68 +1117,121 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       agx_foreach_instr_in_block_safe(pub_block, publication) {
       if (publication->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
           publication->agx3_tex_coords_staged ||
-          publication->nr_srcs != 3 || !agx_is_null(publication->src[2]))
+          publication->nr_srcs != 3)
          continue;
-      agx_instr *producer[2];
-      bool valid = true;
-      for (unsigned c = 0; c < 2; ++c) {
+      const unsigned ncomps = agx_is_null(publication->src[2]) ? 2 : 3;
+      agx_instr *producer[3] = {NULL, NULL, NULL};
+      unsigned eligible_mask = 0;
+      for (unsigned c = 0; c < ncomps; ++c) {
          const agx_index src = publication->src[c];
          if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_32 ||
              agx_channels(src) != 1 || src.abs || src.neg || src.memory ||
              uses[src.value] != 1 || def_block[src.value] != pub_block ||
-             !fma_staging_producer(defs[src.value], immutable)) {
-            valid = false;
-            break;
-         }
-         producer[c] = defs[src.value];
+             !fma_staging_producer(defs[src.value], immutable))
+            continue;
+         agx_instr *P = defs[src.value];
+         bool dup = false;
+         for (unsigned p = 0; p < c; ++p)
+            dup |= producer[p] == P;
+         if (dup)
+            continue;
+         producer[c] = P;
+         eligible_mask |= BITFIELD_BIT(c);
       }
-      if (!valid || producer[0] == producer[1])
+      if (!eligible_mask)
          continue;
-      unsigned earlier = 0, found = 0;
+
+      /* Walk pub_block up to publication. Any producer before a barrier or
+       * control-flow/coverage boundary cannot move past it; clear those bits
+       * while keeping later producers in the same block eligible. */
+      unsigned seen_mask = 0;
       bool crosses_staging = false;
       agx_foreach_instr_in_block(pub_block, I) {
          if (I == publication)
             break;
-         if (I == producer[0] || I == producer[1]) {
-            unsigned c = I == producer[1];
-            if (!found)
-               earlier = c;
-            found |= 1u << c;
-         } else if (found == 3 && staging_without_resource(I)) {
+         bool matched = false;
+         for (unsigned c = 0; c < ncomps; ++c) {
+            if ((eligible_mask & BITFIELD_BIT(c)) && I == producer[c]) {
+               seen_mask |= BITFIELD_BIT(c);
+               matched = true;
+               break;
+            }
+         }
+         if (matched)
+            continue;
+         if (seen_mask &&
+             (I->op == AGX_OPCODE_BEGIN_CF ||
+              agx_opcodes_info[I->op].schedule_class ==
+                 AGX_SCHEDULE_CLASS_INVALID ||
+              agx_opcodes_info[I->op].schedule_class ==
+                 AGX_SCHEDULE_CLASS_BARRIER ||
+              (agx_opcodes_info[I->op].schedule_class ==
+                  AGX_SCHEDULE_CLASS_COVERAGE &&
+               (!I->nr_dests || !agx_opcodes_info[I->op].can_reorder)))) {
+            eligible_mask &= ~seen_mask;
+            seen_mask = 0;
+         } else if (seen_mask == eligible_mask && staging_without_resource(I)) {
             crosses_staging = true;
-         } else if (found &&
-                    (I->op == AGX_OPCODE_BEGIN_CF ||
-                     agx_opcodes_info[I->op].schedule_class ==
-                        AGX_SCHEDULE_CLASS_INVALID ||
-                     agx_opcodes_info[I->op].schedule_class ==
-                        AGX_SCHEDULE_CLASS_BARRIER ||
-                     (agx_opcodes_info[I->op].schedule_class ==
-                         AGX_SCHEDULE_CLASS_COVERAGE &&
-                      (!I->nr_dests || !agx_opcodes_info[I->op].can_reorder)))) {
-            valid = false;
-            break;
          }
       }
-      if (!valid || found != 3)
+      eligible_mask &= seen_mask;
+      if (!eligible_mask)
          continue;
+
+      /* Record original block positions of the remaining eligible producers
+       * so rollback restores exact instruction order even for adjacent ops. */
+      agx_instr *orig_order[3] = {NULL, NULL, NULL};
+      struct list_head *orig_prev[3] = {NULL, NULL, NULL};
+      unsigned nfused = 0;
+      agx_foreach_instr_in_block(pub_block, I) {
+         if (I == publication)
+            break;
+         for (unsigned c = 0; c < ncomps; ++c) {
+            if ((eligible_mask & BITFIELD_BIT(c)) && I == producer[c]) {
+               orig_order[nfused] = I;
+               orig_prev[nfused] = I->link.prev;
+               nfused++;
+               break;
+            }
+         }
+      }
+      if (!nfused)
+         continue;
+
       if (!measured) {
          agx_compute_liveness(ctx);
          demand = agx_calc_register_demand(ctx, false);
          measured = true;
       }
-      struct list_head *next[2] = {producer[0]->link.next,
-                                   producer[1]->link.next};
+
+      const bool all_fused = eligible_mask == BITFIELD_MASK(ncomps);
+      const bool can_hoist = all_fused && ncomps == 2 && !crosses_staging;
+      struct list_head *publication_prev = publication->link.prev;
       struct list_head *publication_next = publication->link.next;
-      agx_index dest[2] = {producer[0]->dest[0], producer[1]->dest[0]};
-      agx_index src[2] = {publication->src[0], publication->src[1]};
-      /* Hoisting the publication to its producers would keep it live across
-       * that instruction's staging, so only sink the producers. */
-      for (unsigned late = crosses_staging; late < 2; ++late) {
-         struct list_head *anchor = late ? publication_next : next[earlier ^ 1];
-         if (anchor == &publication->link)
-            anchor = publication_next;
+      struct list_head *hoist_anchor =
+         can_hoist ? orig_order[1]->link.next : publication_next;
+      if (hoist_anchor == &publication->link)
+         hoist_anchor = publication_next;
+
+      agx_index dest[3];
+      agx_index src[3];
+      for (unsigned c = 0; c < ncomps; ++c) {
+         src[c] = publication->src[c];
+         if (eligible_mask & BITFIELD_BIT(c))
+            dest[c] = producer[c]->dest[0];
+      }
+
+      /* Hoisting the publication to its producers is only valid when all
+       * components are fused (no unfused register defined in between) and no
+       * unstaged texture/image op intervenes. Otherwise sink fused producers
+       * directly before publication. */
+      for (unsigned late = can_hoist ? 0 : 1; late < 2; ++late) {
+         struct list_head *anchor = late ? publication_next : hoist_anchor;
          list_del(&publication->link);
-         for (unsigned c = 0; c < 2; ++c) {
+         bool started = false;
+         for (unsigned c = 0; c < ncomps; ++c) {
+            if (!(eligible_mask & BITFIELD_BIT(c)))
+               continue;
             list_del(&producer[c]->link);
             list_addtail(&producer[c]->link, anchor);
             producer[c]->dest[0] = agx_null();
@@ -1178,9 +1239,12 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
             publication->src[c] = agx_null();
             producer[c]->agx3_tex_coord_stage = true;
             producer[c]->agx3_tex_coord_component = c;
+            if (!started) {
+               producer[c]->agx3_tex_coord_start = true;
+               started = true;
+            }
          }
          list_addtail(&publication->link, anchor);
-         producer[0]->agx3_tex_coord_start = true;
          publication->agx3_tex_coords_staged = true;
          agx_compute_liveness(ctx);
          if (agx_calc_register_demand(ctx, false) <= demand &&
@@ -1189,7 +1253,9 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
             break;
          }
          publication->agx3_tex_coords_staged = false;
-         for (unsigned c = 0; c < 2; ++c) {
+         for (unsigned c = 0; c < ncomps; ++c) {
+            if (!(eligible_mask & BITFIELD_BIT(c)))
+               continue;
             producer[c]->dest[0] = dest[c];
             publication->src[c] = src[c];
             producer[c]->agx3_tex_coord_stage = false;
@@ -1197,11 +1263,11 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
             producer[c]->agx3_tex_coord_component = 0;
          }
          list_del(&publication->link);
-         list_addtail(&publication->link, publication_next);
-         list_del(&producer[0]->link);
-         list_del(&producer[1]->link);
-         list_addtail(&producer[earlier ^ 1]->link, next[earlier ^ 1]);
-         list_addtail(&producer[earlier]->link, next[earlier]);
+         for (unsigned i = 0; i < nfused; ++i)
+            list_del(&orig_order[i]->link);
+         for (unsigned i = 0; i < nfused; ++i)
+            list_add(&orig_order[i]->link, orig_prev[i]);
+         list_add(&publication->link, publication_prev);
          agx_compute_liveness(ctx);
       }
       }

@@ -2852,27 +2852,33 @@ TEST(NativeForms, TextureFmaStagingAdmission)
             publication = I;
       }
       const bool progress = agx3_fuse_fma_texture_publications(b->shader);
-      EXPECT_EQ(progress, (invalid == 0 || invalid == 9 || invalid == 12 ||
-                           invalid == 13))
-         << invalid;
-      EXPECT_EQ(first->agx3_tex_coord_stage, (invalid == 0 || invalid == 9 ||
-                                              invalid == 12 || invalid == 13))
-         << invalid;
-      EXPECT_EQ(second->agx3_tex_coord_stage, (invalid == 0 || invalid == 9 ||
-                                               invalid == 12 || invalid == 13))
-         << invalid;
-      const bool supported =
+      const bool full =
          invalid == 0 || invalid == 9 || invalid == 12 || invalid == 13;
+      const bool first_ok = full || invalid == 2;
+      const bool second_ok =
+         full || invalid == 4 || invalid == 5 || invalid == 6;
+      const bool any_ok = first_ok || second_ok;
+      EXPECT_EQ(progress, any_ok) << invalid;
+      EXPECT_EQ(first->agx3_tex_coord_stage, first_ok) << invalid;
+      EXPECT_EQ(second->agx3_tex_coord_stage, second_ok) << invalid;
       EXPECT_FALSE(sample->agx3_tex_coords_staged);
       if (publication) {
-         EXPECT_EQ(publication->agx3_tex_coords_staged, supported);
+         EXPECT_EQ(publication->agx3_tex_coords_staged, any_ok) << invalid;
       }
-      if (supported) {
+      if (full) {
          ASSERT_NE(publication, nullptr);
          EXPECT_TRUE(first->agx3_tex_coord_start);
          EXPECT_EQ(first->link.next, &second->link);
          EXPECT_EQ(second->link.next, &publication->link);
          EXPECT_EQ(sample->src[0].type, AGX_INDEX_RESOURCE);
+      } else if (any_ok) {
+         ASSERT_NE(publication, nullptr);
+         agx_instr *fused = first_ok ? first : second;
+         EXPECT_TRUE(fused->agx3_tex_coord_start) << invalid;
+         EXPECT_EQ(fused->agx3_tex_coord_component, first_ok ? 0u : 1u) << invalid;
+         EXPECT_EQ(fused->link.next, &publication->link) << invalid;
+         EXPECT_TRUE(agx_is_null(publication->src[first_ok ? 0 : 1])) << invalid;
+         EXPECT_FALSE(agx_is_null(publication->src[first_ok ? 1 : 0])) << invalid;
       }
       ralloc_free(mem);
    }
@@ -3562,9 +3568,27 @@ TEST(NativeForms, TextureFmaStagingRespectsCoverageOrdering)
       std::vector<const agx_instr *> order;
       agx_foreach_instr_global(b->shader, I)
          order.push_back(I);
-      EXPECT_EQ(agx3_fuse_fma_texture_publications(b->shader), position == 0);
-      EXPECT_EQ(publication->agx3_tex_coords_staged, position == 0);
-      if (position != 0) {
+      const bool expect_progress = position <= 1;
+      EXPECT_EQ(agx3_fuse_fma_texture_publications(b->shader), expect_progress)
+         << position;
+      EXPECT_EQ(publication->agx3_tex_coords_staged, expect_progress) << position;
+      if (position == 1) {
+         /* outputs[0] precedes the coverage op and must not cross it; only
+          * outputs[1] (already after coverage) fuses into the publication. */
+         EXPECT_FALSE(agx_is_null(publication->src[0]));
+         EXPECT_TRUE(agx_is_null(publication->src[1]));
+         bool saw_cov = false, saw_staged = false;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_SAMPLE_MASK_AGX3)
+               saw_cov = true;
+            if (I->agx3_tex_coord_stage) {
+               EXPECT_TRUE(saw_cov);
+               EXPECT_EQ(I->agx3_tex_coord_component, 1u);
+               saw_staged = true;
+            }
+         }
+         EXPECT_TRUE(saw_staged);
+      } else if (position == 2) {
          unsigned index = 0;
          agx_foreach_instr_global(b->shader, I) {
             ASSERT_LT(index, order.size());
@@ -3879,11 +3903,13 @@ TEST(NativeForms, TextureFmulAndFaddStagingFusionAndRejections)
          EXPECT_EQ(second->src[0].type, AGX_INDEX_UNIFORM);
       }
 
-      const bool expected = k <= CASE_FADD_BOTH_NEG;
-      EXPECT_EQ(agx3_fuse_fma_texture_publications(b->shader), expected) << k;
-      EXPECT_EQ(first->agx3_tex_coord_stage, expected) << k;
-      EXPECT_EQ(second->agx3_tex_coord_stage, expected) << k;
-      EXPECT_EQ(pub->agx3_tex_coords_staged, expected) << k;
+      const bool first_ok = k <= CASE_FADD_BOTH_NEG;
+      const bool second_ok = k != CASE_REJECT_AGX3C;
+      EXPECT_EQ(agx3_fuse_fma_texture_publications(b->shader),
+                first_ok || second_ok) << k;
+      EXPECT_EQ(first->agx3_tex_coord_stage, first_ok) << k;
+      EXPECT_EQ(second->agx3_tex_coord_stage, second_ok) << k;
+      EXPECT_EQ(pub->agx3_tex_coords_staged, first_ok || second_ok) << k;
       ralloc_free(mem);
    }
 }
@@ -4104,6 +4130,167 @@ TEST(NativeForms, TextureFmulAndFaddPublicationPacksWithoutCopy)
       util_dynarray binary;
       util_dynarray_init(&binary, mem);
       EXPECT_FALSE(agx3_pack_binary(b->shader, &binary)) << bad;
+      util_dynarray_fini(&binary);
+      ralloc_free(mem);
+   }
+}
+
+
+TEST(NativeForms, TexturePartialAndShadowStagingFusion)
+{
+   enum {
+      MODE_2D_PARTIAL_X,
+      MODE_2D_PARTIAL_Y,
+      MODE_SHADOW_XY_FUSED_REF_COPIED,
+      MODE_SHADOW_Y_FUSED_X_REF_COPIED,
+      MODE_SHADOW_ALL_THREE_FUSED,
+      MODE_COUNT,
+   };
+
+   for (unsigned mode = 0; mode < MODE_COUNT; ++mode) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index ref = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      agx_index u = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index r = ref;
+      agx_instr *pu = agx_fadd_to(b, u, x, z);
+      agx_instr *pv = agx_ffma_to(b, v, agx_uniform(20, AGX_SIZE_32), y, z);
+      agx_instr *pr = nullptr;
+
+      const bool shadow = mode >= MODE_SHADOW_XY_FUSED_REF_COPIED;
+      if (mode == MODE_2D_PARTIAL_X)
+         agx_unit_test(b, v); /* v has 2 uses -> only u fuses */
+      if (mode == MODE_2D_PARTIAL_Y || mode == MODE_SHADOW_Y_FUSED_X_REF_COPIED)
+         agx_unit_test(b, u); /* u has 2 uses -> only v fuses */
+      if (mode == MODE_SHADOW_ALL_THREE_FUSED) {
+         r = agx_temp(b->shader, AGX_SIZE_32);
+         pr = agx_fadd_to(b, r, ref, agx_immediate_f(-0.015625f));
+      }
+
+      agx_instr *pub = agx_publish_texture_scalar_agx3(
+         b, u, v, shadow ? r : agx_null(), 1);
+      agx_index res = agx_get_vec_index(1, AGX_SIZE_32, shadow ? 3 : 2);
+      res.type = AGX_INDEX_RESOURCE;
+      agx_index out = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, out, res, agx_zero(), agx_zero(),
+                            agx_uniform(24, AGX_SIZE_64),
+                            agx_uniform(28, AGX_SIZE_64), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                            shadow, false, AGX_GATHER_NONE, false);
+      agx_unit_test(b, out);
+
+      ASSERT_TRUE(agx3_fuse_fma_texture_publications(b->shader)) << mode;
+      EXPECT_TRUE(pub->agx3_tex_coords_staged) << mode;
+
+      const bool expect_u =
+         mode == MODE_2D_PARTIAL_X ||
+         mode == MODE_SHADOW_XY_FUSED_REF_COPIED ||
+         mode == MODE_SHADOW_ALL_THREE_FUSED;
+      const bool expect_v = mode != MODE_2D_PARTIAL_X;
+      const bool expect_r = mode == MODE_SHADOW_ALL_THREE_FUSED;
+
+      EXPECT_EQ(pu->agx3_tex_coord_stage, expect_u) << mode;
+      EXPECT_EQ(pv->agx3_tex_coord_stage, expect_v) << mode;
+      if (pr)
+         EXPECT_EQ(pr->agx3_tex_coord_stage, expect_r) << mode;
+
+      EXPECT_EQ(agx_is_null(pub->src[0]), expect_u) << mode;
+      EXPECT_EQ(agx_is_null(pub->src[1]), expect_v) << mode;
+      EXPECT_EQ(agx_is_null(pub->src[2]), !shadow || expect_r) << mode;
+
+      ralloc_free(mem);
+   }
+}
+
+TEST(NativeForms, TexturePartialAndShadowPublicationPacksMixedCopy)
+{
+   enum {
+      PACK_2D_PARTIAL_X_SYNC,
+      PACK_2D_PARTIAL_X_WITH_LOAD_WAIT,
+      PACK_SHADOW_XY_FUSED_REF_COPIED,
+      PACK_SHADOW_ALL_THREE_FUSED,
+      PACK_COUNT,
+   };
+
+   for (unsigned k = 0; k < PACK_COUNT; ++k) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 31;
+
+      if (k == PACK_2D_PARTIAL_X_WITH_LOAD_WAIT) {
+         /* Async producer feeding unfused y (r6): publication must retire it. */
+         agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
+                            agx_register(28, AGX_SIZE_64), agx_zero(),
+                            AGX_FORMAT_I32, 1, 0, false);
+      }
+
+      agx_index out_null = agx_null();
+      out_null.size = AGX_SIZE_32;
+      agx_index r2 = agx_register(2, AGX_SIZE_32);
+      agx_index r4 = agx_register(4, AGX_SIZE_32);
+      agx_index r6 = agx_register(6, AGX_SIZE_32);
+      agx_index r8 = agx_register(8, AGX_SIZE_32);
+
+      const bool shadow = k >= PACK_SHADOW_XY_FUSED_REF_COPIED;
+      agx_instr *px = agx_fadd_to(b, out_null, r2, r4);
+      px->agx3_tex_coord_stage = px->agx3_tex_coord_start = true;
+      px->agx3_tex_coord_component = 0;
+
+      if (shadow) {
+         agx_instr *py =
+            agx_ffma_to(b, out_null, agx_uniform(20, AGX_SIZE_32), r4, r6);
+         py->agx3_tex_coord_stage = true;
+         py->agx3_tex_coord_component = 1;
+      }
+      if (k == PACK_SHADOW_ALL_THREE_FUSED) {
+         agx_instr *pr = agx_fadd_to(b, out_null, r8, agx_immediate_f(0.5f));
+         pr->agx3_tex_coord_stage = true;
+         pr->agx3_tex_coord_component = 2;
+      }
+
+      agx_index pub_y = shadow ? agx_null() : r6;
+      agx_index pub_r = (k == PACK_SHADOW_XY_FUSED_REF_COPIED) ? r8 : agx_null();
+      agx_instr *pub = agx_publish_texture_scalar_agx3(b, agx_null(), pub_y,
+                                                       pub_r, 1);
+      pub->agx3_tex_coords_staged = true;
+
+      agx_index res = agx_get_vec_index(1, AGX_SIZE_32, shadow ? 3 : 2);
+      res.type = AGX_INDEX_RESOURCE;
+      agx_index dst = agx_register(20, AGX_SIZE_32);
+      dst.channels_m1 = shadow ? 0 : 3;
+      agx_texture_sample_to(b, dst, res, agx_zero(), agx_zero(),
+                            agx_uniform(24, AGX_SIZE_64),
+                            agx_uniform(28, AGX_SIZE_64), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD,
+                            shadow ? 1 : 0xf, false, shadow, false,
+                            AGX_GATHER_NONE, false);
+      agx_stop(b);
+
+      util_dynarray binary;
+      util_dynarray_init(&binary, mem);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary)) << k;
+
+      const unsigned expected_copies =
+         (k == PACK_SHADOW_ALL_THREE_FUSED) ? 0u : 1u;
+      EXPECT_EQ(agx3_native_stats.staging_copies, expected_copies) << k;
+      EXPECT_EQ(b->shader->agx3_staging_halfs, shadow ? 6u : 4u) << k;
+
       util_dynarray_fini(&binary);
       ralloc_free(mem);
    }

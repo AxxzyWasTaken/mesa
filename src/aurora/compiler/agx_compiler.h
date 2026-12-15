@@ -565,7 +565,7 @@ typedef struct {
     * two scalar producers and their consuming sample here; the packer assigns
     * their shared scoreboard slot after physical register allocation. */
    bool agx3_tex_coord_stage : 1;
-   bool agx3_tex_coord_component : 1;
+   uint8_t agx3_tex_coord_component : 2;
    bool agx3_tex_coord_start : 1;
    bool agx3_tex_coords_staged : 1;
    bool agx3_cube_scalar_coords  : 1;
