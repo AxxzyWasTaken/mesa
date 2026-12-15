@@ -12913,6 +12913,12 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
          NIR_PASS(lowered_complex, nir, agx_nir_lower_agx3d_min_lod);
    }
 
+   /* 2D as 2D array exactly where hk_image_view describes it so. This runs
+    * after the image-view minLod class scans (hk_nir_min_lod_candidate_mask()),
+    * which must see the declared 2D dimension that hk_image_view matches. */
+   if (agx_chip_native_or_m5(dev->dev.chip))
+      NIR_PASS(_, nir, agx_nir_lower_g17p_2d_to_array);
+
    const bool hw_txf_bounds =
       agx_chip_hw_texel_fetch_bounds(dev->dev.chip) &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
