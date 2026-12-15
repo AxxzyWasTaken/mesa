@@ -2010,13 +2010,14 @@ agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
 
 /* Clean render passes ordered after an earlier clean render in the same
  * command buffer may clear AGX_VDM_BARRIER_CORE_USC_INVAL on their initial VDM
- * barrier word (hk_sync_stream_created()). Enabled on single-die HAL200 and
- * HAL300 AGX3B/AGX3C chips; G15 and dual-die G17D keep unconditional USC
- * invalidates. */
+ * barrier word (hk_sync_stream_created()). Enabled on G15G and single-die
+ * HAL200/HAL300 AGX3B/AGX3C chips; G15S/G15C and dual-die G17D keep
+ * unconditional USC invalidates. */
 static inline bool
 agx_chip_vdm_usc_inval_elide(enum agx_chip chip)
 {
-   return agx_chip_is_agx3_single_die(chip) && !agx_chip_native_g15(chip);
+   return agx_chip_is_agx3_single_die(chip) &&
+          (!agx_chip_native_g15(chip) || chip == AGX_CHIP_G15G);
 }
 
 /* Compressed single-sample depth layers holding a tracked uniform clear value
