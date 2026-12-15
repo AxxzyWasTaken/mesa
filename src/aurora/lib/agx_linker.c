@@ -81,6 +81,18 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
       agx_chip_native_agx3(chip) && !agx_chip_native_preamble(chip);
 }
 
+void
+agx_fs_epilog_apply_device_policy_dev(const struct agx_device *dev,
+                                      struct agx_fs_epilog_key *key)
+{
+   if (!dev || !key)
+      return;
+
+   agx_fs_epilog_apply_device_policy(dev->chip, key);
+   key->blend_dst_first =
+      agx_chip_native_agx3(dev->chip) && !agx_dev_native_graphics_preamble(dev);
+}
+
 bool
 agx_fs_epilog_may_discard(const struct agx_fs_epilog_link_info *link,
                           bool alpha_to_coverage,

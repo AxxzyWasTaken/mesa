@@ -149,6 +149,15 @@ struct hk_physical_device {
     * guards out and are replaced by guarded twins when bound or
     * dispatched/drawn (hk_sparse_bda_twin); the shader cache key carries it. */
    uint32_t sparse_bda_residency;
+
+   /* Set once a device of this GPU with Gen4 samplers creates a sampler with
+    * a non-zero mipLodBias (hk_CreateSampler). Shaders compiled before then
+    * leave software LOD-bias lowering out and switch to a biased twin when
+    * bound or drawn/dispatched with (hk_lod_bias_twin);
+    * hk_deserialize_api_shader_impl() eagerly promotes deferred-twin entries
+    * (reusing promoted twins from disk_cache) and refuses demotions while
+    * shaders without eligible sampling stay cached. */
+   uint32_t lod_bias_emulation;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,
@@ -195,6 +204,8 @@ bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
+void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
+void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
 
 void hk_init_memory_types(struct hk_physical_device *pdev,
                           uint32_t sysmem_heap_idx);

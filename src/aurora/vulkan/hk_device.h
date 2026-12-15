@@ -284,6 +284,7 @@ struct hk_device {
    /* Escape hatch HK_LATE_DESC_LAZY_TWINS=0: keep eager border/minLod
     * emulation on layouts with late-updated sampled descriptors. */
    bool disable_late_desc_lazy_twins;
+   bool disable_lazy_lod_bias;
    /* Serializes submit-time lazy-twin patching of recorded command buffers
     * without holding host_alias.patch_lock during shader compilation. */
    simple_mtx_t lazy_twin_patch_lock;

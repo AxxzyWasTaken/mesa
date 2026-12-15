@@ -809,6 +809,22 @@ struct hk_api_shader {
     * later sparse_bda twin applies minLod lowering too. */
    bool sparse_bda_deferred_min_lod;
 
+   /* Non-NULL for a Gen4-sampler shader compiled without software LOD-bias
+    * lowering because no sampler with mipLodBias != 0.0f had been created yet:
+    * what its biased twin compiles from, and the twin once built
+    * (hk_lod_bias_twin). */
+   struct hk_border_source *lod_bias_source;
+
+   /* Compiled with software LOD-bias lowering that a Gen4-sampler device
+    * without any non-zero mipLodBias sampler would have left out (serialized;
+    * refused there so a cache never hands out a biased binary unneeded). */
+   bool lod_bias_emulating;
+
+   /* In-memory only: set on a lod_bias twin cloned from a shader whose
+    * sparse_bda_source was captured before software LOD-bias lowering, so a
+    * later sparse_bda twin applies LOD-bias lowering too. */
+   bool sparse_bda_deferred_lod_bias;
+
    /* Compiled with agx_nir_lower_clip_m1_1 where it rasterizes; a mesh shader
     * sets it when its device enabled depthClipControl (serialized: a binary
     * without it is refused by a device that enabled the feature). */
@@ -914,6 +930,12 @@ struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
  * if it cannot be built. */
 struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
                                          struct hk_api_shader *obj);
+
+/* The software-LOD-bias-emulating twin of a Gen4-sampler shader with a
+ * lod_bias source, built on first use once a non-zero mipLodBias sampler
+ * exists. Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_lod_bias_twin(struct hk_device *dev,
+                                       struct hk_api_shader *obj);
 
 /* The twin of a fragment shader with a feedback-loop source, compiled for a
  * depth/stencil feedback loop and built on first use. Thread-safe; NULL if it

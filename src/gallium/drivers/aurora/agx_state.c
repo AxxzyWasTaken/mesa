@@ -7561,7 +7561,7 @@ agx_update_fs(struct agx_batch *batch)
                               ? nr_samples
                               : 0,
    };
-   agx_fs_epilog_apply_device_policy(dev->chip, &link_key.epilog.fs);
+   agx_fs_epilog_apply_device_policy_dev(dev, &link_key.epilog.fs);
    /* A fully masked G18 draw with no shader side effects uses the
     * colour-free ISP state (fragment_writes_nothing). Do not invent tile
     * loads/stores just to preserve its colour: those prevent the linker
