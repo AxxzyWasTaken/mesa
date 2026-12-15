@@ -274,6 +274,29 @@ enum agx_chip_quirk {
    /* CDM cache VA-tagging behaviour is unverified; keep cache barriers
     * conservative until measured. */
    AGX_QUIRK_CDM_CACHES_PENDING = 1 << 18,
+   /* Kernel submit batching is disabled on this AGX2 part. */
+   AGX_QUIRK_NO_SUBMIT_BATCH = 1 << 19,
+   /* Firmware requires periodic compute kicks to prevent starvation. */
+   AGX_QUIRK_COMPUTE_KICK_PREEMPT = 1 << 20,
+   /* Queue recovers from stalled event-wait polls. */
+   AGX_QUIRK_EVENT_WAIT_POLLS = 1 << 21,
+   /* GEN1 ray-tracing and mesh paths are enabled without separate classic
+    * kernel feature gating. */
+   AGX_QUIRK_GEN1_IMPLICIT_RT_MESH = 1 << 22,
+   /* Multi-die packaging (excluded from single-die AGX3C gates). */
+   AGX_QUIRK_MULTI_DIE = 1 << 23,
+   /* AGX2 part hardware-qualified for shared int64 atomics. */
+   AGX_QUIRK_QUALIFIED_AGX2 = 1 << 24,
+   /* AGX2 part hardware-qualified for VK_KHR_fragment_shader_barycentric. */
+   AGX_QUIRK_AGX2_BARYCENTRICS = 1 << 25,
+   /* Uncharacterized part excluded from cooperative matrix admission. */
+   AGX_QUIRK_NO_COOP_MATRIX = 1 << 26,
+   /* 2x MSAA tile reload keeps full sample data despite uncovered-tile defect. */
+   AGX_QUIRK_RELOAD_2X_CLEAN = 1 << 27,
+   /* Desktop M4 Pro/Max chip IDs keep 2x MSAA reload clean; mobile IDs spill. */
+   AGX_QUIRK_RELOAD_2X_DESKTOP_ID = 1 << 28,
+   /* Restrict HAL300 native VDM vertex decode to witnessed UVS profiles. */
+   AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY = 1 << 29,
 };
 
 #define AGX_QUIRKS_AGX2 (AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK)
@@ -292,7 +315,8 @@ enum agx_chip_quirk {
     AGX_QUIRK_UNORDERED_START_STAMPS | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |       \
     AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |   \
     AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES |         \
-    AGX_QUIRK_RELOCATABLE_UVS)
+    AGX_QUIRK_RELOCATABLE_UVS | AGX_QUIRK_EVENT_WAIT_POLLS |                   \
+    AGX_QUIRK_GEN1_IMPLICIT_RT_MESH | AGX_QUIRK_RELOAD_2X_DESKTOP_ID)
 
 /* Shared HAL300/AGX3C (M5) firmware & cache quirks. */
 #define AGX_QUIRKS_M5                                                          \
@@ -350,22 +374,25 @@ enum agx_chip_quirk {
  */
 #define AGX_CHIPS(X, ...)                                                      \
    X(G13G, AGX2, AGX2, AGX2, 7, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2, __VA_ARGS__)                                                           \
+     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2, __VA_ARGS__)                                                           \
    X(G13X, AGX2, AGX2, AGX2, 7, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2, __VA_ARGS__)                                                           \
+     AGX_QUIRKS_AGX2 | AGX_QUIRK_NO_SUBMIT_BATCH | AGX_QUIRK_QUALIFIED_AGX2 |  \
+        AGX_QUIRK_AGX2_BARYCENTRICS, __VA_ARGS__)                                                           \
    X(G14G, AGX2, AGX2, AGX2, 8, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
-     AGX_QUIRKS_AGX2, __VA_ARGS__)                                                           \
+     AGX_QUIRKS_AGX2 | AGX_QUIRK_QUALIFIED_AGX2 | AGX_QUIRK_AGX2_BARYCENTRICS, \
+     __VA_ARGS__)                                                           \
    X(G14X, AGX2, AGX2, AGX2, 8, GEN4, NONE, CLASSIC, AGX2, AGX_RECORDS_AGX2,   \
      AGX_QUIRKS_AGX2, __VA_ARGS__)                                                           \
-   X(G15P, AGX2, AGX2, UNKNOWN, UNKNOWN, UNKNOWN, NONE, UNKNOWN, NONE, 0, 0,   \
-     __VA_ARGS__)                                                              \
+   X(G15P, AGX2, AGX2, UNKNOWN, UNKNOWN, UNKNOWN, NONE, UNKNOWN, NONE, 0,      \
+     AGX_QUIRK_NO_COOP_MATRIX, __VA_ARGS__)                                                              \
    X(G15G, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SCHEDULING_STALLS, __VA_ARGS__)     \
    X(G15S, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |             \
-        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK, __VA_ARGS__)                                   \
+        AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK | AGX_QUIRK_RELOAD_2X_CLEAN,  \
+     __VA_ARGS__)                                   \
    X(G15C, AGX3, AGX3B, G15, 9, GEN4, GPU0, CLASSIC, NATIVE_AGX3,              \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS,         \
@@ -377,8 +404,8 @@ enum agx_chip_quirk {
    X(G16G, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, CLASSIC, NATIVE_AGX3,    \
      AGX_RECORDS_G15_G17 | AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY,             \
      AGX_QUIRKS_NATIVE_PRE_G17 | AGX_QUIRK_NATIVE_PREAMBLE |                   \
-        AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_VA_TAGGED_CACHES,          \
-     __VA_ARGS__)       \
+        AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_VA_TAGGED_CACHES |         \
+        AGX_QUIRK_RELOAD_2X_CLEAN, __VA_ARGS__)       \
    X(G16S, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
      AGX_RECORDS_G15_G17, 0, __VA_ARGS__)                                      \
    X(G16C, AGX3, AGX3B, HAL200, 9, GEN4_HAL200, GPU0, DUAL, NONE,              \
@@ -391,14 +418,17 @@ enum agx_chip_quirk {
      AGX_QUIRK_CDM_CACHES_PENDING, __VA_ARGS__)                                                              \
    X(G17G, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
-     AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                                                              \
+     AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS |                                      \
+        AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY, __VA_ARGS__)                                                              \
    X(G17S, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
      AGX_QUIRKS_M5, __VA_ARGS__)                                                           \
    X(G17C, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
-     AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND, __VA_ARGS__)                                  \
+     AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND |                              \
+        AGX_QUIRK_COMPUTE_KICK_PREEMPT, __VA_ARGS__)                                  \
    X(G17D, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY,                    \
-     AGX_QUIRKS_M5 | AGX_QUIRK_GL_THROUGH_ZINK, __VA_ARGS__)                                   \
+     AGX_QUIRKS_M5 | AGX_QUIRK_GL_THROUGH_ZINK | AGX_QUIRK_MULTI_DIE,          \
+     __VA_ARGS__)                                   \
    X(G18G, AGX3, AGX3D, HAL300, 10, GEN5, NONE, SKSM, HAL300,                  \
      AGX_RECORDS_G18G, AGX_QUIRK_M5_PATHS, __VA_ARGS__)
 
@@ -885,7 +915,8 @@ static inline bool
 agx_chip_is_agx3_single_die(enum agx_chip chip)
 {
    return agx_chip_native_agx3(chip) ||
-          (agx_chip_g17_m5(chip) && chip != AGX_CHIP_G17D);
+          (agx_chip_g17_m5(chip) &&
+           !(agx_chip_info(chip)->quirks & AGX_QUIRK_MULTI_DIE));
 }
 
 /* The flag word the AGX2 CDM barrier record carries when every bit is set:
@@ -1170,6 +1201,36 @@ agx_chip_cdm_caches_pending(enum agx_chip chip)
    return agx_chip_info(chip)->quirks & AGX_QUIRK_CDM_CACHES_PENDING;
 }
 
+static inline bool
+agx_chip_supports_submit_batching(enum agx_chip chip)
+{
+   return !(agx_chip_info(chip)->quirks & AGX_QUIRK_NO_SUBMIT_BATCH);
+}
+
+static inline bool
+agx_chip_needs_compute_kick(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_COMPUTE_KICK_PREEMPT;
+}
+
+static inline bool
+agx_chip_event_wait_polls(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_EVENT_WAIT_POLLS;
+}
+
+static inline bool
+agx_chip_gen1_implicit_rt_mesh(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_GEN1_IMPLICIT_RT_MESH;
+}
+
+static inline bool
+agx_chip_hal300_witness_profile_only(enum agx_chip chip)
+{
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_HAL300_WITNESS_PROFILE_ONLY;
+}
+
 /* Whether compute/fragment submissions carry explicit attachment span hints
  * (DRM_ASAHI_SET_COMPUTE_ATTACHMENTS / fragment attachments) rather than
  * Shade Model 5 (AGX3C+HAL300) resource lists alone. */
@@ -1283,8 +1344,7 @@ agx_chip_is_admitted(enum agx_chip chip)
 static inline bool
 agx_chip_qualified_agx2(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G13G || chip == AGX_CHIP_G13X ||
-          chip == AGX_CHIP_G14G;
+   return agx_chip_info(chip)->quirks & AGX_QUIRK_QUALIFIED_AGX2;
 }
 
 /*
@@ -1459,7 +1519,8 @@ agx_chip_has_variable_multisample_rate(enum agx_chip chip)
 static inline bool
 agx_chip_has_variable_sample_locations(enum agx_chip chip)
 {
-   return agx_chip_is_admitted(chip) && chip != AGX_CHIP_G18G;
+   return agx_chip_is_admitted(chip) &&
+          agx_chip_isa_encoding(chip) != AGX_ISA_ENCODING_AGX3D;
 }
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
@@ -1743,10 +1804,10 @@ static inline bool
 agx_chip_uncovered_tile_ms_reload_defect(enum agx_chip chip, uint32_t chip_id,
                                          unsigned samples)
 {
+   const unsigned quirks = agx_chip_info(chip)->quirks;
    if (samples == 2 &&
-       (chip == AGX_CHIP_G15S ||
-        chip == AGX_CHIP_G16G ||
-        (chip == AGX_CHIP_G17P &&
+       ((quirks & AGX_QUIRK_RELOAD_2X_CLEAN) ||
+        ((quirks & AGX_QUIRK_RELOAD_2X_DESKTOP_ID) &&
          (chip_id == AGX_CHIP_ID_M4_PRO || chip_id == AGX_CHIP_ID_M4_MAX))))
       return false;
    return agx_chip_uncovered_tile_ms_defect(chip);
@@ -1926,11 +1987,13 @@ bool agx_chip_needs_scheduling_stalls(enum agx_chip chip);
 static inline bool
 agx_chip_cooperative_matrix_supported(enum agx_chip chip)
 {
-   const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
-   return (enc == AGX_ISA_ENCODING_AGX2 && chip != AGX_CHIP_G15P) ||
+   const struct agx_chip_info *info = agx_chip_info(chip);
+   const enum agx_isa_encoding enc = info->encoding;
+   return (enc == AGX_ISA_ENCODING_AGX2 &&
+           !(info->quirks & AGX_QUIRK_NO_COOP_MATRIX)) ||
           enc == AGX_ISA_ENCODING_AGX3B ||
           agx_chip_g17_m5(chip) ||
-          chip == AGX_CHIP_G18G;
+          enc == AGX_ISA_ENCODING_AGX3D;
 }
 
 /* Whether Borealis exposes VK_EXT_memory_budget (sysinfo-based heap usage and
@@ -2092,7 +2155,7 @@ agx_chip_gen9_interchange(enum agx_chip chip)
 static inline bool
 agx_chip_zls_full_render_bounds(enum agx_chip chip)
 {
-   return chip == AGX_CHIP_G18G;
+   return agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX3D;
 }
 
 /* The AGX3D (G18G) render ABI supports the native1130 mixed-format
@@ -2178,8 +2241,8 @@ agx_chip_clipped_barycentrics(enum agx_chip chip)
 static inline bool
 agx_chip_has_fragment_shader_barycentric(enum agx_chip chip)
 {
-   return agx_chip_agx3_path(chip) || chip == AGX_CHIP_G13X ||
-          chip == AGX_CHIP_G14G;
+   return agx_chip_agx3_path(chip) ||
+          (agx_chip_info(chip)->quirks & AGX_QUIRK_AGX2_BARYCENTRICS);
 }
 
 /* Single-sample depth-only render passes (no colour or stencil attachments, no

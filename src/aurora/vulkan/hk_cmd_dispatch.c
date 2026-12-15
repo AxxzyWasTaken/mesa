@@ -4219,7 +4219,7 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool sparse_indirect =
       g18_indirect && !internal &&
       cmd->state.cs.descriptors.root.cs.grid_helper_sparse_map_addr != 0;
-   if ((!g18 && dev->dev.chip != AGX_CHIP_G17G) || cs->type != HK_CS_CDM ||
+   if (!agx_chip_m5_paths(dev->dev.chip) || cs->type != HK_CS_CDM ||
        (g18 && cs->g18_dispatch_sealed) ||
        !hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill) ||
        (!g18 && (internal || s->b.info.local_size)) ||
