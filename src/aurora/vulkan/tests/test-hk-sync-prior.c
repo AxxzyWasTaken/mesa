@@ -12,7 +12,7 @@
 #include "hk_device_memory.h"
 #include "hk_image.h"
 #include "hk_device.h"
-#include "hk_m5_acceleration_structure.h"
+#include "hk_agx3c_acceleration_structure.h"
 #include "hk_drm_prior_core.h"
 #include "hk_queue.h"
 #include "agx_chip.h"

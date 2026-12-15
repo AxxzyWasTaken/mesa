@@ -8,7 +8,7 @@
 #pragma once
 
 #include "hk_gpu_waits.h"
-#include "hk_g17p_storage_decomp.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_pack.h"
 #include "hk_private.h"
 #include "hk_queue_flush.h"

@@ -21,7 +21,7 @@
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "aurora/compiler/agx3_reencode_cache.h"
 #include "aurora/lib/agx_ioto_state_core.h"
-#include "aurora/vulkan/hk_g17p_patch.h"
+#include "aurora/vulkan/hk_agx3b_patch.h"
 #include "util/ralloc.h"
 
 #define CHECK(x)                                                               \

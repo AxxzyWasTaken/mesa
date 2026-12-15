@@ -7,7 +7,7 @@
  * mapping (coverage, bit-exact payload transfer, single-block-per-warp
  * ownership, and zero bank conflicts).
  */
-#include "hk_g17p_meta_copy_core.h"
+#include "hk_agx3b_meta_copy_core.h"
 
 #include <stdbool.h>
 #include <stdint.h>

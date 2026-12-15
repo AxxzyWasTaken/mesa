@@ -13,9 +13,9 @@
 #include "hk_ppp_state.h"
 #include "hk_sampler_index.h"
 #include "aurora/compiler/agx3_graphics_program.h"
-#include "hk_g17p_compression.h"
-#include "hk_g17p_patch.h"
-#include "hk_g17p_varyings.h"
+#include "hk_agx3b_compression.h"
+#include "hk_agx3b_patch.h"
+#include "hk_agx3b_varyings.h"
 
 #include "agx_abi.h"
 #include "agx_bo.h"

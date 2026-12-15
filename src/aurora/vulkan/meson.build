@@ -4,8 +4,8 @@ hk_files = files(
   'hk_barrier.c',
   'hk_barrier.h',
   'hk_acceleration_structure.c',
-  'hk_m5_acceleration_structure.c',
-  'hk_m5_rt.c',
+  'hk_agx3c_acceleration_structure.c',
+  'hk_agx3c_rt.c',
   'hk_host_as.c',
   'hk_acceleration_structure.h',
   'hk_buffer.c',
@@ -55,13 +55,13 @@ hk_files = files(
   'hk_event.c',
   'hk_event.h',
   'hk_format.c',
-  'hk_g17p_meta_copy_core.c',
-  'hk_g17p_storage_decomp.c',
-  'hk_g17p_storage_decomp.h',
+  'hk_agx3b_meta_copy_core.c',
+  'hk_agx3b_storage_decomp.c',
+  'hk_agx3b_storage_decomp.h',
   'hk_ioto_arena.c',
   'hk_ioto_arena_core.c',
   'hk_ioto_arena_core.h',
-  'hk_g17p_meta_copy_core.h',
+  'hk_agx3b_meta_copy_core.h',
   'hk_agx3_ioto_program_core.c',
   'hk_agx3_ioto_program_core.h',
   'hk_agx3_vdm_decode.c',
@@ -97,8 +97,8 @@ hk_files = files(
   'hk_nir_tile_2d_stencil.c',
   'hk_nir_tile_byte_stencil.c',
   'hk_nir_opt_compute_kernels.c',
-  'hk_nir_lower_m5_ray_queries.c',
-  'hk_nir_m5_rt_packet.c',
+  'hk_nir_lower_agx3c_ray_queries.c',
+  'hk_nir_agx3c_rt_packet.c',
   'hk_nir_rt_scratch.c',
   'hk_nir_lower_ray_queries.c',
   'hk_nir_lower_robust_image.c',
@@ -140,7 +140,7 @@ hk_files = files(
   'hk_render_pack.c',
   'hk_render_pack.h',
   'hk_inline_blend_layout.h',
-  'hk_g17p_varyings.h',
+  'hk_agx3b_varyings.h',
   'hk_partial_mrt_hsr.h',
   'hk_queue.c',
   'hk_queue.h',
@@ -209,9 +209,9 @@ if with_tests
       ]),
     suite : ['asahi'])
 
-  test('hk_g17p_varyings',
-    executable('hk_g17p_varyings_test',
-      files('tests/test-hk-g17p-varyings.c'),
+  test('hk_agx3b_varyings',
+    executable('hk_agx3b_varyings_test',
+      files('tests/test-hk-agx3b-varyings.c'),
       include_directories : [include_directories('.')]),
     suite : ['asahi'])
 
@@ -281,10 +281,10 @@ if with_tests
     suite : ['asahi'],
   )
   test(
-    'hk_g17p_storage_image',
+    'hk_agx3b_storage_image',
     executable(
-      'hk_g17p_storage_image_test',
-      files('tests/test-hk-g17p-storage-image.c'),
+      'hk_agx3b_storage_image_test',
+      files('tests/test-hk-agx3b-storage-image.c'),
       include_directories : include_directories('.'),
     ),
     suite : ['asahi'],
@@ -684,10 +684,10 @@ if with_tests
   )
 
   test(
-    'hk_m5_as_precomp',
+    'hk_agx3c_as_precomp',
     executable(
-      'hk_m5_as_precomp_test',
-      files('tests/test-hk-m5-as-precomp.c'),
+      'hk_agx3c_as_precomp_test',
+      files('tests/test-hk-agx3c-as-precomp.c'),
       include_directories : [
         include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
         inc_src, inc_asahi,
@@ -793,27 +793,27 @@ if with_tests
 
     executable(
       'g17p-render-only',
-      files('tests/g17p_render_only.c'),
+      files('tests/agx3b_render_only.c'),
       include_directories : [inc_include],
       dependencies : [dep_dl],
       c_args : [c_msvc_compat_args],
       gnu_symbol_visibility : 'hidden',
     )
   test(
-    'hk_g17p_compression',
+    'hk_agx3b_compression',
     executable(
-      'hk_g17p_compression_test',
-      files('tests/test-hk-g17p-compression.c'),
+      'hk_agx3b_compression_test',
+      files('tests/test-hk-agx3b-compression.c'),
       include_directories : [inc_include, inc_src],
     ),
     suite : ['asahi'],
   )
 
   test(
-    'hk_g17p_decompress',
+    'hk_agx3b_decompress',
     executable(
-      'hk_g17p_decompress_test',
-      files('tests/test-hk-g17p-decompress.c'),
+      'hk_agx3b_decompress_test',
+      files('tests/test-hk-agx3b-decompress.c'),
       include_directories : [
         include_directories('.'), inc_gallium, inc_gallium_aux, inc_include,
         inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
@@ -838,10 +838,10 @@ if with_tests
   )
 
   test(
-    'hk_g17p_zls',
+    'hk_agx3b_zls',
     executable(
-      'hk_g17p_zls_test',
-      files('tests/test-hk-g17p-zls.c', 'hk_drm_render_core.c'),
+      'hk_agx3b_zls_test',
+      files('tests/test-hk-agx3b-zls.c', 'hk_drm_render_core.c'),
       include_directories : [include_directories('.'), inc_include, inc_src,
                              inc_asahi],
       dependencies : [idep_mesautil, idep_nir, idep_libagx,
@@ -853,21 +853,21 @@ if with_tests
   )
 
   test(
-    'hk_g17p_restart_state',
+    'hk_agx3b_restart_state',
     executable(
-      'hk_g17p_restart_state_test',
-      files('tests/test-hk-g17p-restart-state.c'),
+      'hk_agx3b_restart_state_test',
+      files('tests/test-hk-agx3b-restart-state.c'),
       include_directories : [include_directories('.')],
     ),
     suite : ['asahi'],
   )
 
   test(
-    'hk_g17p_metadata_grid',
+    'hk_agx3b_metadata_grid',
     executable(
-      'hk_g17p_metadata_grid_test',
-      files('tests/test-hk-g17p-metadata-grid.c',
-            'hk_g17p_meta_copy_core.c'),
+      'hk_agx3b_metadata_grid_test',
+      files('tests/test-hk-agx3b-metadata-grid.c',
+            'hk_agx3b_meta_copy_core.c'),
       include_directories : [include_directories('.'), inc_include, inc_src,
                              inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_util,
@@ -883,7 +883,7 @@ if with_tests
     executable(
       'hk_agx3_compressed_buf2img_test',
       files('tests/test-hk-agx3-compressed-buf2img.c',
-            'hk_g17p_meta_copy_core.c'),
+            'hk_agx3b_meta_copy_core.c'),
       include_directories : [include_directories('.'), inc_include, inc_src,
                              inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_util,
@@ -895,11 +895,11 @@ if with_tests
   )
 
   test(
-    'hk_g17p_block_upload',
+    'hk_agx3b_block_upload',
     executable(
-      'hk_g17p_block_upload_test',
-      files('tests/test-hk-g17p-block-upload.c',
-            'hk_g17p_meta_copy_core.c'),
+      'hk_agx3b_block_upload_test',
+      files('tests/test-hk-agx3b-block-upload.c',
+            'hk_agx3b_meta_copy_core.c'),
       include_directories : [include_directories('.'), inc_include, inc_src,
                              inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_util,
@@ -911,11 +911,11 @@ if with_tests
   )
 
   test(
-    'hk_g17p_linear_slice_copy',
+    'hk_agx3b_linear_slice_copy',
     executable(
-      'hk_g17p_linear_slice_copy_test',
-      files('tests/test-hk-g17p-linear-slice-copy.c',
-            'hk_g17p_meta_copy_core.c'),
+      'hk_agx3b_linear_slice_copy_test',
+      files('tests/test-hk-agx3b-linear-slice-copy.c',
+            'hk_agx3b_meta_copy_core.c'),
       include_directories : [include_directories('.'), inc_include, inc_src,
                              inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_util,
@@ -976,7 +976,7 @@ if with_tests
     executable(
       'hk_gs_ray_query_test',
       files('tests/test-hk-gs-ray-query.c', 'hk_nir_lower_gs.c',
-            'hk_nir_lower_m5_ray_queries.c', 'hk_nir_m5_rt_packet.c',
+            'hk_nir_lower_agx3c_ray_queries.c', 'hk_nir_agx3c_rt_packet.c',
             'hk_nir_lower_ray_queries.c', 'hk_nir_ray_tracing.c'),
       include_directories : [include_directories('.'), inc_asahi, inc_poly,
                              inc_include, inc_src],
@@ -988,10 +988,10 @@ if with_tests
   )
 
   test(
-    'hk_m5_rt_packet',
+    'hk_agx3c_rt_packet',
     executable(
-      'hk_m5_rt_packet_test',
-      files('tests/test-hk-m5-rt-packet.c', 'hk_nir_m5_rt_packet.c'),
+      'hk_agx3c_rt_packet_test',
+      files('tests/test-hk-agx3c-rt-packet.c', 'hk_nir_agx3c_rt_packet.c'),
       include_directories : [include_directories('.'), inc_include, inc_src],
       dependencies : [idep_nir, idep_mesautil],
       gnu_symbol_visibility : 'hidden',
@@ -1000,10 +1000,10 @@ if with_tests
   )
 
   test(
-    'hk_m5_rt_layout',
+    'hk_agx3c_rt_layout',
     executable(
-      'hk_m5_rt_layout_test',
-      files('tests/test-hk-m5-rt-layout.c'),
+      'hk_agx3c_rt_layout_test',
+      files('tests/test-hk-agx3c-rt-layout.c'),
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_nir_headers, idep_mesautil],
       link_with : [libasahi_compiler],
@@ -1103,11 +1103,11 @@ hk_wrap_test_link_args = cc.get_supported_link_arguments('-fno-lto')
 
 if with_tests
   test(
-    'hk_m5_ray_query',
+    'hk_agx3c_ray_query',
     executable(
-      'hk_m5_ray_query_test',
-      files('tests/test-hk-m5-ray-query.c', 'hk_nir_lower_m5_ray_queries.c',
-            'hk_nir_m5_rt_packet.c', 'hk_nir_rt_scratch.c', 'hk_m5_rt.c'),
+      'hk_agx3c_ray_query_test',
+      files('tests/test-hk-agx3c-ray-query.c', 'hk_nir_lower_agx3c_ray_queries.c',
+            'hk_nir_agx3c_rt_packet.c', 'hk_nir_rt_scratch.c', 'hk_agx3c_rt.c'),
       include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
         inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
       dependencies : [hk_deps],
@@ -1117,10 +1117,10 @@ if with_tests
     suite : ['asahi'],
   )
   test(
-    'hk_m5_rt_init',
+    'hk_agx3c_rt_init',
     executable(
-      'hk_m5_rt_init_test',
-      files('tests/test-hk-m5-rt-init.c', 'hk_nir_m5_rt_packet.c', 'hk_m5_rt.c'),
+      'hk_agx3c_rt_init_test',
+      files('tests/test-hk-agx3c-rt-init.c', 'hk_nir_agx3c_rt_packet.c', 'hk_agx3c_rt.c'),
       include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
         inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
       dependencies : [hk_deps],
@@ -1335,8 +1335,8 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
-  test('hk_g17p_task_kernel', executable('hk_g17p_task_kernel_test',
-    files('tests/test-hk-g17p-task-kernel.c'),
+  test('hk_agx3b_task_kernel', executable('hk_agx3b_task_kernel_test',
+    files('tests/test-hk-agx3b-task-kernel.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -1359,8 +1359,8 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections]), suite : ['asahi'])
-  test('hk_m5_store_window', executable('hk_m5_store_window_test',
-    files('tests/test-hk-m5-store-window.c'),
+  test('hk_agx3c_store_window', executable('hk_agx3c_store_window_test',
+    files('tests/test-hk-agx3c-store-window.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -1428,8 +1428,8 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_get_bg_eot_shader_checked']), suite : ['asahi'])
-  test('hk_m5_vs_cprog', executable('hk_m5_vs_cprog_test',
-    files('tests/test-hk-m5-vs-cprog.c'),
+  test('hk_agx3c_vs_cprog', executable('hk_agx3c_vs_cprog_test',
+    files('tests/test-hk-agx3c-vs-cprog.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -1467,8 +1467,8 @@ if with_tests
       '-Wl,--wrap=drmSyncobjCreate', '-Wl,--wrap=drmSyncobjReset',
       '-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmSyncobjExportSyncFile',
       '-Wl,--wrap=ioctl']), suite : ['asahi'])
-  test('hk_m5_lazy_sparse_bda', executable('hk_m5_lazy_sparse_bda_test',
-    files('tests/test-hk-m5-lazy-sparse-bda.c'), hk_bvh_spv,
+  test('hk_agx3c_lazy_sparse_bda', executable('hk_agx3c_lazy_sparse_bda_test',
+    files('tests/test-hk-agx3c-lazy-sparse-bda.c'), hk_bvh_spv,
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -1592,8 +1592,8 @@ if with_tests and ld_args_gc_sections.length() > 0
       link_args : [ld_args_gc_sections],
       gnu_symbol_visibility : 'hidden'), suite : ['asahi'])
   test(
-    'hk_g17p_storage_rt_compress', executable('hk_g17p_storage_rt_compress_test',
-      files('tests/test-hk-g17p-storage-rt-compress.c'),
+    'hk_agx3b_storage_rt_compress', executable('hk_agx3b_storage_rt_compress_test',
+      files('tests/test-hk-agx3b-storage-rt-compress.c'),
       include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
         inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
       dependencies : [hk_deps], link_with : [libhk, libasahi_layout, libagx3b_disasm],
@@ -1642,8 +1642,8 @@ if with_tests and ld_args_gc_sections.length() > 0
         '-Wl,--wrap=util_flush_range']), suite : ['asahi'])
   vulkan_loader = cc.find_library('vulkan', required : false)
   if vulkan_loader.found()
-    test('hk_m5_direct_refit', executable('hk_m5_direct_refit_test',
-      files('tests/test-hk-m5-direct-refit.c'), hk_bvh_spv,
+    test('hk_agx3c_direct_refit', executable('hk_agx3c_direct_refit_test',
+      files('tests/test-hk-agx3c-direct-refit.c'), hk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
       dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
       suite : ['asahi'], timeout : 120)
@@ -1660,8 +1660,8 @@ if with_tests and ld_args_gc_sections.length() > 0
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args]),
     suite : ['asahi'])
-  test('hk_m5_packed64_tlas', executable('hk_m5_packed64_tlas_test',
-    files('tests/test-hk-m5-packed64-tlas.c'),
+  test('hk_agx3c_packed64_tlas', executable('hk_agx3c_packed64_tlas_test',
+    files('tests/test-hk-agx3c-packed64-tlas.c'),
     include_directories : [inc_include, inc_src]),
     suite : ['asahi'])
   test('hk_as_registry', executable('hk_as_registry_test',
@@ -1996,7 +1996,7 @@ if with_tests
 
   executable(
     'g17p-vulkan-multiview-clear',
-    files('tests/g17p_vulkan_multiview_clear.c'),
+    files('tests/agx3b_vulkan_multiview_clear.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2034,7 +2034,7 @@ if with_tests
   # Also no-op shim tests, registered with the shim in ../meson.build.
   g17p_vulkan_bind_tail_state_change = executable(
     'g17p-vulkan-bind-tail-state-change',
-    files('tests/g17p_vulkan_bind_tail_state_change.c'),
+    files('tests/agx3b_vulkan_bind_tail_state_change.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2052,7 +2052,7 @@ if with_tests
 
   g17p_vulkan_gpl_fast_link = executable(
     'g17p-vulkan-gpl-fast-link',
-    files('tests/g17p_vulkan_gpl_fast_link.c'),
+    files('tests/agx3b_vulkan_gpl_fast_link.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2080,7 +2080,7 @@ if with_tests
 
   g17p_vulkan_indirect_multi = executable(
     'g17p-vulkan-indirect-multi',
-    files('tests/g17p_vulkan_indirect_multi.c'),
+    files('tests/agx3b_vulkan_indirect_multi.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2089,7 +2089,7 @@ if with_tests
 
   g17p_vulkan_compressed_mip_blit = executable(
     'g17p-vulkan-compressed-mip-blit',
-    files('tests/g17p_vulkan_compressed_mip_blit.c'),
+    files('tests/agx3b_vulkan_compressed_mip_blit.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2098,7 +2098,7 @@ if with_tests
 
   g17p_vulkan_garbage_metadata = executable(
     'g17p-vulkan-garbage-metadata',
-    files('tests/g17p_vulkan_garbage_metadata.c'),
+    files('tests/agx3b_vulkan_garbage_metadata.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2227,7 +2227,7 @@ if with_tests
 
   g17p_vulkan_cross_queue = executable(
     'g17p-vulkan-cross-queue',
-    files('tests/g17p_vulkan_cross_queue.c'),
+    files('tests/agx3b_vulkan_cross_queue.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2245,7 +2245,7 @@ if with_tests
 
   g17p_vulkan_clear_pass_load = executable(
     'g17p-vulkan-clear-pass-load',
-    files('tests/g17p_vulkan_clear_pass_load.c'),
+    files('tests/agx3b_vulkan_clear_pass_load.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2317,7 +2317,7 @@ if with_tests
 
   g17p_vulkan_compressed_layer_copy = executable(
     'g17p-vulkan-compressed-layer-copy',
-    files('tests/g17p_vulkan_compressed_layer_copy.c'),
+    files('tests/agx3b_vulkan_compressed_layer_copy.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
@@ -2346,7 +2346,7 @@ if with_tests
 
   g17p_vulkan_layered_depth = executable(
     'g17p-vulkan-layered-depth',
-    files('tests/g17p_vulkan_layered_depth.c'),
+    files('tests/agx3b_vulkan_layered_depth.c'),
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_m],
     c_args : [c_msvc_compat_args],
@@ -2633,8 +2633,8 @@ if with_tests
       '-Wl,--wrap=os_get_total_physical_memory']),
     timeout : 30, suite : ['asahi'])
 
-  test('hk_m5_rt_overlap', executable('hk_m5_rt_overlap_test',
-    files('tests/test-hk-m5-rt-overlap.c'),
+  test('hk_agx3c_rt_overlap', executable('hk_agx3c_rt_overlap_test',
+    files('tests/test-hk-agx3c-rt-overlap.c'),
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
@@ -2754,8 +2754,8 @@ if with_tests
       '-Wl,--wrap=agx_bo_unreference',
       '-Wl,--wrap=agx_bo_bind']),
     timeout : 30, suite : ['asahi'])
-  test('hk_g17p_launch_cache', executable('hk_g17p_launch_cache_test',
-    files('tests/test-hk-g17p-launch-cache.c'),
+  test('hk_agx3b_launch_cache', executable('hk_agx3b_launch_cache_test',
+    files('tests/test-hk-agx3b-launch-cache.c'),
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
@@ -2778,8 +2778,8 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [ld_args_gc_sections]),
     timeout : 30, suite : ['asahi'])
-  test('hk_g17p_mesh_ioto_cache', executable('hk_g17p_mesh_ioto_cache_test',
-    files('tests/test-hk-g17p-mesh-ioto-cache.c'),
+  test('hk_agx3b_mesh_ioto_cache', executable('hk_agx3b_mesh_ioto_cache_test',
+    files('tests/test-hk-agx3b-mesh-ioto-cache.c'),
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
@@ -2822,8 +2822,8 @@ if with_tests
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
     timeout : 30, suite : ['asahi'])
-  test('hk_g17p_bind_tail_link', executable('hk_g17p_bind_tail_link_test',
-    files('tests/test-hk-g17p-bind-tail-link.c'),
+  test('hk_agx3b_bind_tail_link', executable('hk_agx3b_bind_tail_link_test',
+    files('tests/test-hk-agx3b-bind-tail-link.c'),
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
