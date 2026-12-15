@@ -231,6 +231,7 @@ pack_sampler(struct hk_physical_device *pdev,
     * weighted average while preserving Gen5 native hardware reduction. */
    if ((point_state.reduction_mode == HK_SAMPLER_REDUCTION_MINIMUM ||
         point_state.reduction_mode == HK_SAMPLER_REDUCTION_MAXIMUM) &&
+       !info->compareEnable &&
        !hk_chip_has_native_sampler_minmax(pdev->dev.chip))
       point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
 
