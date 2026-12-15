@@ -813,6 +813,55 @@ agx_aurora_v2_helper_is_empty(const struct drm_asahi_helper_program *helper)
    return !helper->binary && !helper->cfg && !helper->data;
 }
 
+/* KICK reads the submit syncs directly. Attachment and legacy render
+ * program arrays can also be copied verbatim, even across a ring wrap.
+ * Compute entries need padding and V2 render entries have a longer source
+ * stride, so those are still translated individually.
+ */
+#define CHECK_FIELD(type, field)                                               \
+   static_assert(offsetof(struct drm_asahi_##type, field) ==                    \
+                    offsetof(struct drm_aurora_##type, field) &&                \
+                 sizeof(((struct drm_asahi_##type *)0)->field) ==              \
+                    sizeof(((struct drm_aurora_##type *)0)->field),            \
+                 #type "." #field)
+
+static_assert(sizeof(struct drm_asahi_sync) == sizeof(struct drm_aurora_sync),
+              "sync stride");
+CHECK_FIELD(sync, sync_type);
+CHECK_FIELD(sync, handle);
+CHECK_FIELD(sync, timeline_value);
+static_assert((int)DRM_ASAHI_SYNC_SYNCOBJ == (int)DRM_AURORA_SYNC_SYNCOBJ &&
+              (int)DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ ==
+                 (int)DRM_AURORA_SYNC_TIMELINE_SYNCOBJ &&
+              (int)DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ_CUMULATIVE ==
+                 (int)DRM_AURORA_SYNC_TIMELINE_CUMULATIVE, "sync types");
+
+static_assert(sizeof(struct drm_asahi_attachment) ==
+                 sizeof(struct drm_aurora_attachment), "attachment stride");
+CHECK_FIELD(attachment, pointer);
+CHECK_FIELD(attachment, size);
+CHECK_FIELD(attachment, pad);
+CHECK_FIELD(attachment, flags);
+
+static_assert(sizeof(struct drm_asahi_render_program) ==
+                 sizeof(struct drm_aurora_render_program), "program stride");
+CHECK_FIELD(render_program, stage);
+CHECK_FIELD(render_program, primary_bytes);
+CHECK_FIELD(render_program, secondary_bytes);
+CHECK_FIELD(render_program, linked_bytes);
+CHECK_FIELD(render_program, minimum_primary_bytes);
+CHECK_FIELD(render_program, auxiliary_count);
+CHECK_FIELD(render_program, threadgroup_bytes);
+CHECK_FIELD(render_program, imageblock_bytes);
+CHECK_FIELD(render_program, multisample_bytes);
+CHECK_FIELD(render_program, flags);
+static_assert(offsetof(struct drm_asahi_render_program_v2, scs_layout) ==
+                 sizeof(struct drm_aurora_render_program_v2), "V2 program prefix");
+CHECK_FIELD(render_program_v2, legacy);
+CHECK_FIELD(render_program_v2, threads);
+CHECK_FIELD(render_program_v2, usage_flags);
+#undef CHECK_FIELD
+
 struct agx_aurora_v2_attachments {
    struct drm_aurora_sub_hdr hdr;
    const uint8_t *data;
@@ -826,17 +875,8 @@ agx_aurora_v2_write_attachments(struct agx_aurora_v2_queue *q,
       return;
 
    agx_aurora_v2_ring_write(q, &att->hdr, sizeof(att->hdr));
-   for (uint32_t i = 0; i < att->hdr.count; i++) {
-      struct drm_asahi_attachment in;
-      memcpy(&in, att->data + (size_t)i * sizeof(in), sizeof(in));
-      const struct drm_aurora_attachment out = {
-         .pointer = in.pointer,
-         .size = in.size,
-         .pad = in.pad,
-         .flags = in.flags,
-      };
-      agx_aurora_v2_ring_write(q, &out, sizeof(out));
-   }
+   agx_aurora_v2_ring_write(q, att->data,
+                            att->hdr.size_bytes - sizeof(att->hdr));
 }
 
 /* A command's ray-query state as DRM_AURORA_SUB_RAY_QUERY carries it: the
@@ -1124,31 +1164,9 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       return -1;
    }
 
-   uint32_t total_syncs = submit->in_sync_count + submit->out_sync_count;
-   struct drm_aurora_sync stack_syncs[16];
-   struct drm_aurora_sync *v2_syncs = NULL;
-   if (total_syncs) {
-      v2_syncs = total_syncs <= ARRAY_SIZE(stack_syncs)
-                    ? stack_syncs
-                    : calloc(total_syncs, sizeof(*v2_syncs));
-      if (!v2_syncs) {
-         errno = ENOMEM;
-         return -1;
-      }
-      const struct drm_asahi_sync *in_syncs =
-         (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
-      for (uint32_t i = 0; i < total_syncs; i++) {
-         v2_syncs[i].sync_type = in_syncs[i].sync_type;
-         v2_syncs[i].handle = in_syncs[i].handle;
-         v2_syncs[i].timeline_value = in_syncs[i].timeline_value;
-      }
-   }
-
    simple_mtx_lock(&q->lock);
    if (!q->active || q->queue_id != submit->queue_id || !q->ring) {
       simple_mtx_unlock(&q->lock);
-      if (v2_syncs && v2_syncs != stack_syncs)
-         free(v2_syncs);
       errno = ENOENT;
       return -1;
    }
@@ -1501,43 +1519,13 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
          if (rres_sz) {
             agx_aurora_v2_ring_write(q, &rres_sub, sizeof(rres_sub));
-            for (uint32_t i = 0; rres_v2 && i < rres_count; i++) {
-               struct drm_asahi_render_program_v2 in;
-               memcpy(&in, rres_progs + (size_t)i * sizeof(in), sizeof(in));
-               const struct drm_aurora_render_program_v2 out = {
-                  .legacy = {
-                     .stage = in.legacy.stage,
-                     .primary_bytes = in.legacy.primary_bytes,
-                     .secondary_bytes = in.legacy.secondary_bytes,
-                     .linked_bytes = in.legacy.linked_bytes,
-                     .minimum_primary_bytes = in.legacy.minimum_primary_bytes,
-                     .auxiliary_count = in.legacy.auxiliary_count,
-                     .threadgroup_bytes = in.legacy.threadgroup_bytes,
-                     .imageblock_bytes = in.legacy.imageblock_bytes,
-                     .multisample_bytes = in.legacy.multisample_bytes,
-                     .flags = in.legacy.flags,
-                  },
-                  .threads = in.threads,
-                  .usage_flags = in.usage_flags,
-               };
-               agx_aurora_v2_ring_write(q, &out, sizeof(out));
-            }
-            for (uint32_t i = 0; !rres_v2 && i < rres_count; i++) {
-               struct drm_asahi_render_program in;
-               memcpy(&in, rres_progs + (size_t)i * sizeof(in), sizeof(in));
-               const struct drm_aurora_render_program out = {
-                  .stage = in.stage,
-                  .primary_bytes = in.primary_bytes,
-                  .secondary_bytes = in.secondary_bytes,
-                  .linked_bytes = in.linked_bytes,
-                  .minimum_primary_bytes = in.minimum_primary_bytes,
-                  .auxiliary_count = in.auxiliary_count,
-                  .threadgroup_bytes = in.threadgroup_bytes,
-                  .imageblock_bytes = in.imageblock_bytes,
-                  .multisample_bytes = in.multisample_bytes,
-                  .flags = in.flags,
-               };
-               agx_aurora_v2_ring_write(q, &out, sizeof(out));
+            if (rres_v2) {
+               const size_t stride = sizeof(struct drm_asahi_render_program_v2);
+               for (uint32_t i = 0; i < rres_count; i++)
+                  agx_aurora_v2_ring_write(q, rres_progs + i * stride,
+                                           sizeof(struct drm_aurora_render_program_v2));
+            } else {
+               agx_aurora_v2_ring_write(q, rres_progs, rres_sz - sizeof(rres_sub));
             }
          }
          agx_aurora_v2_write_attachments(q, &fatt);
@@ -1693,7 +1681,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          .prod_bytes = q->prod_bytes,
          .in_sync_count = submit->in_sync_count,
          .out_sync_count = submit->out_sync_count,
-         .syncs_ptr = (uintptr_t)v2_syncs,
+         .syncs_ptr = submit->syncs,
          .flags = kick_flags,
       };
       ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_KICK, &kick);
@@ -1720,8 +1708,6 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
    simple_mtx_unlock(&q->lock);
 
-   if (v2_syncs && v2_syncs != stack_syncs)
-      free(v2_syncs);
    return ret;
 }
 

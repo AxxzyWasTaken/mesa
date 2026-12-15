@@ -414,7 +414,8 @@ agx3_integer_accepts_uniform(const agx_context *ctx, const agx_instr *I,
    sources[s] = agx_replace_index(sources[s], agx_uniform(uniform, size));
    struct agx3_uniform_integer_desc desc;
    return agx3_uniform_integer_for_encoding(ctx->key->dev.encoding,
-                                            &candidate, false, &desc);
+                                            &candidate, false, &desc) ||
+          agx3b_uniform_shift_instruction(ctx, &candidate, false, NULL);
 }
 
 static bool
@@ -608,7 +609,9 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
 {
    if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD ||
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-        I->op == AGX_OPCODE_IMAD && s == 2))
+        ((I->op == AGX_OPCODE_IMAD && s == 2) ||
+         I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+         I->op == AGX_OPCODE_ASR)))
       return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {

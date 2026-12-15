@@ -3704,6 +3704,85 @@ agx3_alu_neg16(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
 }
 
 static bool
+agx3b_shift_source_valid(enum agx3b_shift_kind kind, unsigned index, bool half,
+                         enum agx3_alu_hint hint)
+{
+   if (!half && (index & 1))
+      return false;
+
+   if (kind == AGX3B_SHIFT_UNIFORM)
+      return index < 512 && hint == AGX3_ALU_HINT_NONE;
+
+   return kind == AGX3B_SHIFT_REG && index < 192 &&
+          (unsigned)hint <= AGX3_ALU_HINT_CACHE;
+}
+
+bool
+agx3b_uniform_shift_valid(const struct agx3b_uniform_shift *d)
+{
+   /* Both g99 and g69 reach g38 for a register destination. */
+   if (!d || (d->mnemonic != AGX3_MN_sll && d->mnemonic != AGX3_MN_srl &&
+              d->mnemonic != AGX3_MN_sra) ||
+       d->dest >= 192 || (!d->half && (d->dest & 1)) ||
+       !agx3b_shift_source_valid(d->value_kind, d->value, d->half,
+                                d->value_hint))
+      return false;
+
+   if (d->count_kind == AGX3B_SHIFT_IMM)
+      return d->value_kind == AGX3B_SHIFT_UNIFORM && !d->count_half &&
+             d->count_hint == AGX3_ALU_HINT_NONE && d->count >= 1 &&
+             d->count <= (d->half ? 15 : 31);
+
+   /* NIR supplies a uint count even for half values. Only the half logical
+    * shifts also have a native all-half register form. */
+   if (d->count_half && (!d->half || d->mnemonic == AGX3_MN_sra))
+      return false;
+
+   return (d->value_kind == AGX3B_SHIFT_UNIFORM ||
+           d->count_kind == AGX3B_SHIFT_UNIFORM) &&
+          agx3b_shift_source_valid(d->count_kind, d->count, d->count_half,
+                                   d->count_hint);
+}
+
+bool
+agx3b_alu_uniform_shift(const struct agx3b_uniform_shift *d, uint16_t wait_mask,
+                        uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   if (!out || !len || (wait_mask >> 6) || !agx3b_uniform_shift_valid(d))
+      return false;
+
+   /* Match the register forms: srl takes the positive count unchanged.
+    * Word sra reads its dynamic count from the low half (AGX3_ALU_ASR),
+    * while half sra and immediate shifts use a full-width count. */
+   const bool asr = d->mnemonic == AGX3_MN_sra;
+   const bool low_count = asr && !d->half && d->count_kind != AGX3B_SHIFT_IMM;
+   const unsigned width = d->half ? 1 : 2;
+   const struct agx3_field_kv base[] = {
+      {9, 2}, {10, width}, {23, d->value_kind}, {24, width}, {28, asr},
+      {38, d->count_kind}, {39, (low_count || d->count_half) ? 1 : 2},
+      /* Logical shifts insert into zero with f57 (mask) clear. */
+      {52, 1}, {53, 2},
+   };
+   struct agx3_field_kv fields[14] = {
+      {2, d->dest}, {11, d->dest_cache},
+      {d->value_kind == AGX3B_SHIFT_UNIFORM ? 17 : 16, d->value},
+      {25, d->value_hint == AGX3_ALU_HINT_CACHE},
+      {27, d->value_hint == AGX3_ALU_HINT_DISCARD},
+      {29 + d->count_kind, d->count},
+      {40, d->count_hint == AGX3_ALU_HINT_CACHE},
+      {42, d->count_hint == AGX3_ALU_HINT_DISCARD},
+   };
+   unsigned n = 8;
+   for (unsigned i = 0; i < 6; ++i) {
+      if (wait_mask & (1u << i))
+         fields[n++] = (struct agx3_field_kv){(asr ? 45 : 60) + i, 1};
+   }
+
+   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, d->mnemonic, 0, base,
+                            asr ? 7 : 9, fields, n, out, len);
+}
+
+static bool
 agx3_alu_shift_reg(enum agx3_mnemonic mnemonic, enum agx_isa_encoding enc,
                    uint16_t dest, bool dest_16, bool dest_cache,
                    const uint16_t src[2], const bool src_16[2],

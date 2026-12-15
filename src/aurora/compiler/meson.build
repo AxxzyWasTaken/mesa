@@ -984,6 +984,7 @@ if with_tests
          'test/test-mixed-uniform-alu.cpp',
          'test/test-agx3-integer-fusion.cpp',
          'test/test-agx3-integer-lowering.cpp',
+         'test/test-agx3b-uniform-shifts.cpp',
          'test/test-agx3-unary-lowering.cpp',
          'test/test-agx3-pixel-hoist.cpp',
          'test/test-agx3-fsel-uniform.cpp',

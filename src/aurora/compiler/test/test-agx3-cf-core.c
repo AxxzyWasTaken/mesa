@@ -10,6 +10,7 @@
 
 #include "agx3_cf_core.h"
 #include "agx3_binder.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_cf_core_vectors.c"
 
 #include "util/macros.h"
@@ -819,9 +820,65 @@ test_uniform_imm_compare(void)
 }
 
 
+static void
+test_uniform_minifloat_compare(void)
+{
+   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B;
+   const struct {
+      enum agx3_cf_fcond cond;
+      bool or_nan;
+      unsigned uniform, imm, slot, waits, length;
+   } cases[] = {
+      {AGX3_CF_FCOND_LT, false, 12, 0, 0, 0, 6},
+      {AGX3_CF_FCOND_GT, false, 510, 255, 5, 0, 6},
+      {AGX3_CF_FCOND_EQ, false, 300, 0x30, 2, 0, 10},
+      {AGX3_CF_FCOND_LT, true, 0, 1, 4, 0x20, 10},
+      {AGX3_CF_FCOND_GT, true, 510, 0x81, 1, 0x25, 14},
+      {AGX3_CF_FCOND_LT, false, 300, 0, 3, 0x3f, 14},
+   };
+
+   uint8_t out[AGX3_CF_MAX_LENGTH], len = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const bool ok = agx3_cf_fcmp_uniform32_imm_wait(
+         enc, cases[i].cond, cases[i].or_nan, cases[i].slot, cases[i].uniform,
+         cases[i].imm, cases[i].waits, out, &len);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      ++checks;
+      if (!ok || len != cases[i].length ||
+          agx3_decode(&agx3b_table, out, len, AGX3_MN_fcmp, f) < 0 ||
+          f[9] != 3 || f[10] != 2 || f[3] != cases[i].uniform ||
+          f[26] != 1 || f[27] != 2 || f[18] != cases[i].imm ||
+          f[34] != cases[i].or_nan || f[35] != cases[i].slot ||
+          f[46] != cases[i].cond + (cases[i].or_nan ? 4u : 0u)) {
+         fprintf(stderr, "uniform/minifloat fcmp case %u failed\n", i);
+         ++failures;
+         continue;
+      }
+      for (unsigned w = 0; w < 6; ++w) {
+         ++checks;
+         if (f[38 + w] != ((cases[i].waits >> w) & 1)) {
+            fprintf(stderr, "fcmp case %u lost wait bit %u\n", i, w);
+            ++failures;
+         }
+      }
+   }
+
+   const enum agx3_cf_fcond eq = AGX3_CF_FCOND_EQ;
+   REJECT(agx3_cf_fcmp_uniform32_imm(AGX_ISA_ENCODING_AGX3C, eq, false, 0, 12,
+                                     0, out, &len));
+   REJECT(agx3_cf_fcmp_uniform32_imm(enc, eq, false, 0, 13, 0, out, &len));
+   REJECT(agx3_cf_fcmp_uniform32_imm(enc, eq, false, 0, 512, 0, out, &len));
+   REJECT(agx3_cf_fcmp_uniform32_imm(enc, eq, false, 0, 12, 256, out, &len));
+   REJECT(agx3_cf_fcmp_uniform32_imm(enc, eq, true, 0, 12, 0, out, &len));
+   REJECT(agx3_cf_fcmp_uniform32_imm(enc, eq, false, 6, 12, 0, out, &len));
+   REJECT(agx3_cf_fcmp_uniform32_imm_wait(enc, eq, false, 0, 12, 0, 0x40,
+                                          out, &len));
+}
+
 int
 main(void)
 {
+   test_uniform_minifloat_compare();
    test_uniform_compare();
    test_uniform_imm_compare();
    test_float_minifloat_compare();

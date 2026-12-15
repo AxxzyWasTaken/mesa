@@ -25,6 +25,7 @@ extern "C" {
 #include "agx3_compose/agx3_decode.h"
 }
 #include "agx3_alu_core.h"
+#include "agx3_cf_core.h"
 #include "agx3_isel_core.h"
 #include "agx3_uniform_alu.h"
 #include "agx_test.h"
@@ -116,6 +117,112 @@ class AGX3UniformComparands : public testing::Test {
 };
 
 } /* namespace */
+
+TEST_F(AGX3UniformComparands, UniformMinifloatBranches)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   const struct {
+      agx_opcode op;
+      unsigned uniform, imm;
+      bool imm_first;
+      agx_fcond relation;
+      bool invert;
+      agx3_cf_fcond expected;
+      bool or_nan, cnd_invert;
+   } cases[] = {
+      {AGX_OPCODE_IF_FCMP, 12, 0, false, AGX_FCOND_EQ, true,
+       AGX3_CF_FCOND_EQ, false, true},
+      {AGX_OPCODE_IF_FCMP, 300, 0x80, true, AGX_FCOND_LT, false,
+       AGX3_CF_FCOND_GT, false, false},
+      {AGX_OPCODE_WHILE_FCMP, 510, agx_minifloat_encode(1.0f), true,
+       AGX_FCOND_LE, false, AGX3_CF_FCOND_LT, true, true},
+      {AGX_OPCODE_BREAK_IF_FCMP, 300, 0xff, false, AGX_FCOND_GTN, false,
+       AGX3_CF_FCOND_GT, true, true},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.uniform);
+      agx_builder *b = builder(enc, MESA_SHADER_COMPUTE);
+      key.dev.chip = AGX_CHIP_G17P;
+      agx_context *ctx = b->shader;
+      const agx_index u = agx_uniform(c.uniform, AGX_SIZE_32);
+      const agx_index imm = agx_immediate(c.imm);
+      const agx_index x = c.imm_first ? imm : u, y = c.imm_first ? u : imm;
+      uint8_t bytes[AGX3_CF_MAX_LENGTH], len = 0;
+      unsigned offset = 0;
+      agx_builder end = *b;
+      if (c.op == AGX_OPCODE_IF_FCMP) {
+         agx_if_fcmp(&end, x, y, 1, c.relation, c.invert, NULL);
+         agx_pop_exec(&end, 1);
+      } else {
+         agx_push_exec(b, 1);
+         agx_block *body = agx_test_block(ctx);
+         agx_block *after = agx_test_block(ctx);
+         agx_builder loop = agx_init_builder(ctx, agx_after_block(body));
+         if (c.op == AGX_OPCODE_WHILE_FCMP)
+            agx_while_fcmp(&loop, x, y, 1, c.relation, c.invert, NULL);
+         else
+            agx_break_if_fcmp(&loop, x, y, 1, c.invert, c.relation, after);
+         agx_jmp_exec_any(&loop, body);
+         agx_pop_exec(&loop, 1);
+         end = agx_init_builder(ctx, agx_after_block(after));
+         ASSERT_TRUE(agx3_cf_cndst(enc, 6, false, 2, bytes, &len));
+         offset = len;
+      }
+
+      agx_materialize_agx3_alu_constants(ctx);
+      agx_lower_agx3_cf_constants(ctx);
+      agx_lower_uniform_sources(ctx);
+      EXPECT_EQ(uniform_copies(ctx), 0u);
+      EXPECT_EQ(only(ctx, AGX_OPCODE_MOV_IMM), nullptr);
+
+      const auto code = pack(&end);
+      ASSERT_TRUE(agx3_cf_fcmp_uniform32_imm(
+         enc, c.expected, c.or_nan, 0, c.uniform, c.imm == 0x80 ? 0 : c.imm,
+         bytes, &len));
+      ASSERT_GE(code.size(), offset + len);
+      EXPECT_EQ(memcmp(code.data() + offset, bytes, len), 0);
+      offset += len;
+      if (c.op == AGX_OPCODE_IF_FCMP) {
+         ASSERT_TRUE(agx3_cf_cndst(enc, 0, c.cnd_invert, 1, bytes, &len));
+      } else {
+         ASSERT_TRUE(agx3_cf_cndlt(enc, 0, c.cnd_invert, bytes, &len));
+      }
+      ASSERT_GE(code.size(), offset + len);
+      EXPECT_EQ(memcmp(code.data() + offset, bytes, len), 0);
+   }
+}
+
+TEST_F(AGX3UniformComparands, UniformMinifloatFallbacks)
+{
+   const agx_index u = agx_uniform(12, AGX_SIZE_32);
+   const agx_index imm = agx_immediate_f(1.0f);
+   agx_index memory = u;
+   memory.memory = true;
+   agx_index out_of_range = u;
+   out_of_range.value = 512;
+   auto check = [&](agx_isa_encoding enc, bool preamble, agx_index lhs,
+                    agx_index rhs) {
+      agx_builder *b = builder(enc, MESA_SHADER_COMPUTE);
+      b->shader->is_preamble = preamble;
+      agx_instr *I = agx_if_fcmp(b, lhs, rhs, 1, AGX_FCOND_GT, false, NULL);
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
+   };
+
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   check(AGX_ISA_ENCODING_AGX3C, false, u, imm);
+   check(enc, true, u, agx_zero());
+   check(enc, false, agx_uniform(13, AGX_SIZE_32), imm);
+   check(enc, false, agx_uniform(12, AGX_SIZE_16), imm);
+   check(enc, false, out_of_range, imm);
+   check(enc, false, memory, imm);
+   check(enc, false, agx_neg(u), imm);
+   check(enc, false, agx_abs(u), imm);
+   check(enc, false, u, agx_neg(imm));
+   check(enc, false, u, agx_abs(imm));
+   check(enc, false, u, agx_immediate(256));
+}
 
 /* fcmp(r, u) lowers to fcmpsel(r, u, #1, #0), whose non-zero immediate select
  * has no AGX3B uniform-comparand witness; materialize the uniform into a GPR. */
