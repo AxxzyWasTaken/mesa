@@ -9213,12 +9213,6 @@ hk_take_pending_z_store(struct hk_cmd_buffer *cmd,
    p->cs = NULL;
 }
 
-static bool
-hk_heap_ring_enabled(const struct hk_device *dev)
-{
-   return agx_chip_agx3_path(dev->dev.chip);
-}
-
 static uint64_t
 hk_heap_base(const struct hk_cmd_buffer *cmd)
 {
@@ -9318,8 +9312,7 @@ hk_device_grow_geometry_heap(struct hk_device *dev)
    assert(!dev->rodata.heap_bo ||
           (dev->rodata.heap_bo->flags & AGX_BO_WRITEBACK));
    uint32_t *status = dev->rodata.heap_overflow;
-   const bool can_grow =
-      hk_heap_ring_enabled(dev) && dev->heap_slot_reuse_enabled;
+   const bool can_grow = dev->heap_slot_reuse_enabled;
    bool ok = true;
 
    simple_mtx_lock(&dev->heap_lock);
@@ -9632,9 +9625,7 @@ hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd)
    if (!cmd->heap_slot_assigned) {
       uint8_t slot = 0;
       VkResult result;
-      if (!hk_heap_ring_enabled(dev))
-         result = hk_device_ensure_geometry_heap(dev);
-      else if (dev->heap_slot_reuse_enabled)
+      if (dev->heap_slot_reuse_enabled)
          result = hk_cmd_lease_heap_slot(cmd, &slot);
       else
          result = hk_cmd_next_heap_slot(dev, &slot);
@@ -9663,17 +9654,8 @@ hk_heap(struct hk_cmd_buffer *cmd)
       const uint8_t slot = cmd->heap_slot;
       const uint64_t addr =
          dev->rodata.heap + (uint64_t)slot * sizeof(struct poly_heap);
-      if (hk_heap_ring_enabled(dev)) {
-         hk_sync_heap_slot_used(cmd, slot);
-         hk_queue_reset_heap(cmd, addr);
-      } else {
-         /* One device-wide bump allocator: every pass that uses it runs after
-          * every earlier stream and its free runs after the pass. */
-         hk_sync_heap_used(cmd);
-
-         /* Zeroing the allocated index frees everything */
-         hk_queue_reset_heap(cmd, addr);
-      }
+      hk_sync_heap_slot_used(cmd, slot);
+      hk_queue_reset_heap(cmd, addr);
 
       cmd->uses_heap = true;
    }
