@@ -35,6 +35,7 @@
 #include "hk_nir_border_index.h"
 #include "util/u_debug.h"
 #include "util/u_atomic.h"
+#include "util/u_call_once.h"
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 
@@ -270,12 +271,38 @@ hk_graphics_max_scratch_B(const struct agx_device *dev, mesa_shader_stage stage)
    return AGX3_G17P_MAX_SPILL_B;
 }
 
+/* agx_get_nir_options() returns one of two option sets; each has a copy
+ * that keeps bounded storage loads whole. */
+static nir_shader_compiler_options hk_nir_options_whole_ssbo_loads[2];
+
+static void
+hk_init_nir_options_whole_ssbo_loads(void)
+{
+   hk_nir_options_whole_ssbo_loads[0] = agx_nir_options;
+   hk_nir_options_whole_ssbo_loads[1] =
+      *agx_get_nir_options(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_VERTEX);
+   for (unsigned i = 0; i < 2; ++i)
+      hk_nir_options_whole_ssbo_loads[i].bounded_ssbo_loads_whole_access = true;
+}
+
 const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
-                   UNUSED const struct vk_pipeline_robustness_state *rs)
+                   const struct vk_pipeline_robustness_state *rs)
 {
    struct hk_physical_device *pdev = (struct hk_physical_device *)vk_pdev;
-   return agx_get_nir_options(agx_chip_isa_encoding(pdev->dev.chip), stage);
+   const nir_shader_compiler_options *base =
+      agx_get_nir_options(agx_chip_isa_encoding(pdev->dev.chip), stage);
+
+   /* robustBufferAccess storage loads are clamped as a whole
+    * (lower_load_global_clamped), so their vectors need not be split. */
+   if (rs->storage_buffers ==
+       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT) {
+      static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+      util_call_once(&once, hk_init_nir_options_whole_ssbo_loads);
+      return &hk_nir_options_whole_ssbo_loads[base == &agx_nir_options ? 0 : 1];
+   }
+
+   return base;
 }
 
 struct spirv_to_nir_options
@@ -13373,12 +13400,18 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
     * potential 32-bit wrap hides adjacency from later
     * nir_opt_load_store_vectorize. A uniform buffer does not change during a
     * draw or dispatch, so its loads may also be marked reorderable before CSE
-    * and vectorization. */
-   const nir_variable_mode pre_lower_vec_modes =
-      nir_var_mem_ubo | nir_var_mem_ssbo;
+    * and vectorization.
+    *
+    * Storage loads that the driver checks as a whole
+    * (bounded_ssbo_loads_whole_access) are not widened: a whole vector is out
+    * of bounds when any of its components is, and would then drop the
+    * in-bounds component that robustBufferAccess must return. The vectorizer
+    * only merges the parts of one composite load for them. */
+   const nir_variable_mode widen_ssbo =
+      nir->options->bounded_ssbo_loads_whole_access ? 0 : nir_var_mem_ssbo;
    bool lowered_pre_vec = false;
    NIR_PASS(lowered_pre_vec, nir, nir_lower_array_deref_of_vec,
-            pre_lower_vec_modes, NULL,
+            nir_var_mem_ubo | widen_ssbo, NULL,
             nir_lower_direct_array_deref_of_vec_load);
    NIR_PASS(lowered_pre_vec, nir, nir_shader_intrinsics_pass,
             hk_ubo_loads_reorderable, nir_metadata_control_flow, NULL);
@@ -13394,7 +13427,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
              ? 0
              : nir_var_mem_ssbo);
       NIR_PASS(_, nir, nir_opt_cse);
-      NIR_PASS(_, nir, hk_nir_pre_lower_vectorize, pre_lower_vec_modes,
+      NIR_PASS(_, nir, hk_nir_pre_lower_vectorize, nir_var_mem_ubo | nir_var_mem_ssbo,
                robust_modes, defer_sparse_bda && sparse_store_guards,
                rs->storage_buffers !=
                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
