@@ -5359,7 +5359,7 @@ hk_rt_cache_key(struct hk_device *dev, const uint8_t *binary_key,
    const bool is_library =
       (vk_rt_pipeline_create_flags(info) &
        VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
-   if (!is_library && hk_chip_lazy_sparse_bda(dev->dev.chip)) {
+   if (!is_library && hk_device_lazy_sparse_bda(&dev->dev)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
       const uint32_t sparse_bda =
          p_atomic_read(&pdev->sparse_bda_residency) != 0;

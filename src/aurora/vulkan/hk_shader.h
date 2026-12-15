@@ -1513,6 +1513,14 @@ hk_ssbo_addr_has_map(enum agx_chip chip)
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
+/* hk_ssbo_addr_has_map() for a device: other chips carry the map slot where
+ * unbound sparse pages are left unmapped (agx_sparse_unmapped_alias()). */
+static inline bool
+hk_device_ssbo_addr_has_map(const struct agx_device *dev)
+{
+   return hk_ssbo_addr_has_map(dev->chip) || agx_sparse_unmapped_alias(dev);
+}
+
 static inline bool
 hk_cmat_robust_ssbo(bool feature_enabled,
                     const struct vk_pipeline_robustness_state *rs)
