@@ -17240,7 +17240,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
 {
    nir_shader *alternate = NULL;
    if (sw_stage == MESA_SHADER_FRAGMENT && key && key->fs.dynamic_tests &&
-       key->fs.g17p_samples == 1 && !key->fs.force_sample_shading &&
+       hk_native_fs_samples(dev->dev.chip, &key->fs) == 1 &&
+       !key->fs.force_sample_shading &&
        !key->fs.zs_self_dep &&
        nir->info.fs.uses_discard && !nir->info.fs.early_fragment_tests &&
        !nir->info.fs.uses_sample_shading && !nir->info.writes_memory &&
