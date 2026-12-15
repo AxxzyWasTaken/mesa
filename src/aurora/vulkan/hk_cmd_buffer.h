@@ -2757,6 +2757,7 @@ struct hk_cs {
     */
    bool uses_sampler_heap;
    bool gen1_native_rq;
+   bool gen1_native_rq_compact;
    bool gen1_native_fragment_rq;
    bool gen1_native_vertex_rq;
    /* A dispatch drives the M5 intersector (hk_m5_rt). */
@@ -3948,7 +3949,14 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->sparse_sites += b->sparse_sites;
    a->lazy_twin_sites += b->lazy_twin_sites;
    a->uses_sampler_heap |= b->uses_sampler_heap;
-   a->gen1_native_rq |= b->gen1_native_rq;
+   if (b->gen1_native_rq) {
+      assert(!a->gen1_native_rq || a->gen1_native_rq_compact == b->gen1_native_rq_compact);
+      if (!a->gen1_native_rq)
+         a->gen1_native_rq_compact = b->gen1_native_rq_compact;
+      else
+         a->gen1_native_rq_compact &= b->gen1_native_rq_compact;
+      a->gen1_native_rq = true;
+   }
    a->m5_native_rq |= b->m5_native_rq;
    a->m5_max_workgroup_threads =
       MAX2(a->m5_max_workgroup_threads, b->m5_max_workgroup_threads);
@@ -4121,6 +4129,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    a->anatomy_m5_rt_inline_rq += b->anatomy_m5_rt_inline_rq;
    a->anatomy_m5_as_build += b->anatomy_m5_as_build;
    a->anatomy_m5_as_update += b->anatomy_m5_as_update;
+   a->pre_gfx_writes_preamble |= b->pre_gfx_writes_preamble;
    a->render_pack_compute_internal |= b->render_pack_compute_internal;
    return aliases_ok;
 }
@@ -4592,6 +4601,8 @@ struct hk_cmd_buffer {
       bool imm_write_recording;
       /* Adding to the pre-graphics stream's pending robust-index repairs. */
       bool robust_index_recording;
+      /* Adding to the pre-graphics stream's GPU indirect-VDM build. */
+      bool indirect_vdm_recording;
       /* Adding to the pre-graphics stream's pending G17P mesh skip jobs. */
       bool g17p_mesh_skip_recording;
       /* Adding to the pre-graphics stream's lazy Gen9 storage decompression. */
@@ -6163,9 +6174,21 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
           unlikely((*ptr)->robust_index_only)) {
          (*ptr)->robust_index_only = false;
          (*ptr)->overlap_precomp_end = NULL;
-         if ((*ptr)->sync.robust_index_pre_gfx)
-            hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
+         if ((*ptr)->sync.robust_index_pre_gfx) {
+            if (cmd->state.indirect_vdm_recording) {
+               (*ptr)->sync.robust_index_pre_gfx = false;
+               (*ptr)->sync.indirect_vdm_pre_gfx = true;
+            } else {
+               hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
+            }
+         }
       }
+   }
+   if (compute && ptr == &cmd->current_cs.pre_gfx && *ptr &&
+       !cmd->state.indirect_vdm_recording &&
+       !cmd->state.robust_index_recording &&
+       unlikely((*ptr)->sync.indirect_vdm_pre_gfx)) {
+      hk_sync_promote_robust_index_pre_gfx(cmd, *ptr);
    }
    if (compute && *ptr && unlikely((*ptr)->g17p_mesh_skip_pending.count) &&
        !cmd->state.g17p_mesh_skip_recording) {
@@ -7041,6 +7064,34 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    return next;
 }
 
+/* The stream for an AGX3B compute ray-query launch, given the open stream
+ * `cs` at *ptr. Each Gen1 CDM kick publishes one packed scs_layout, so when
+ * adjacent dispatches switch between compact (88 B/thread) and candidate
+ * (304 B/thread) profiles, end the open stream and open the next one waiting
+ * on it so the two kicks never share per-core SCS[0x600c] or overlap on
+ * multi-channel compute. */
+static inline struct hk_cs *
+hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
+                                  struct hk_cs **ptr, struct hk_cs *cs,
+                                  bool uses_ray_traversal,
+                                  bool shader_rq_compact)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool rq_compact = shader_rq_compact && dev->gen1_rq_instances;
+   if (!uses_ray_traversal || !dev->gen1_native_rq || !cs->gen1_native_rq ||
+       cs->gen1_native_rq_compact == rq_compact)
+      return cs;
+
+   hk_cmd_buffer_end_compute_internal(cmd, ptr);
+   struct hk_cs *next = hk_cmd_buffer_get_cs_general(cmd, ptr, true);
+   if (next) {
+      struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+      dep[hk_sync_sq(cs)].cut = cs;
+      hk_sync_apply_dep(cmd, next, dep);
+   }
+   return next;
+}
+
 /* Return true when the VDM was replaced/removed, false when it needs normal
  * graphics finalization (for example, a native background clear). */
 bool hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
@@ -7537,7 +7588,8 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool pre_before = pre && hk_sync_before(pre, cs);
    const bool upgrade_pre_exec =
       pre_before &&
-      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx);
+      (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx ||
+       pre->sync.indirect_vdm_pre_gfx);
    if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
        !upgrade_pre_exec)
       return;
@@ -7771,6 +7823,10 @@ bool hk_gen1_upload_fragment_query_state(struct hk_cmd_buffer *cmd, bool vertex_
 bool hk_gen1_upload_rq_uniforms(struct hk_cmd_buffer *cmd, uint32_t *context,
                                 unsigned context_words, bool profile,
                                 struct agx3_ioto_uniform_range *range);
+bool hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
+                                   unsigned context_words, bool profile,
+                                   bool candidates,
+                                   struct agx3_ioto_uniform_range *range);
 
 void hk_g17p_prewarm_linked_compute_shader(struct hk_device *dev,
                                             struct hk_shader *s,

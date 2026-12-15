@@ -29,10 +29,16 @@ test_zls_depth_only(void)
       uint64_t features;
       bool enabled;
    } devices[] = {
+      {AGX_CHIP_G15G, 0, false},
+      {AGX_CHIP_G15G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
+      {AGX_CHIP_G15S, 0, false},
+      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES, false},
+      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
+      {AGX_CHIP_G15C, 0, false},
+      {AGX_CHIP_G15C, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
       {AGX_CHIP_G16G, 0, false},
       {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES, false},
       {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
-      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, false},
       {AGX_CHIP_G17P, 0, true},
       {AGX_CHIP_G17S, 0, true},
    };
@@ -192,7 +198,8 @@ main(void)
    assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13G));
    assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G13X));
    assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G14G));
-   assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G14X));
+   assert(agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G14X));
+   assert(!agx_chip_has_feedback_loop_dynamic_state(AGX_CHIP_G15P));
 
    /* NIR-lowered VK_EXT_depth_clip_control is enabled across AGX2, native
     * AGX3, M5, and AGX3D (G18G). */
@@ -211,7 +218,7 @@ main(void)
    assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G13G));
    assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G13X));
    assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G14G));
-   assert(!agx_chip_has_unified_image_layouts(AGX_CHIP_G14X));
+   assert(agx_chip_has_unified_image_layouts(AGX_CHIP_G14X));
    assert(!agx_chip_has_unified_image_layouts(AGX_CHIP_G15P));
 
    /* Shader-reconstructed packed 4:2:2 YCbCr and 10/12-bit plane UNORM range
@@ -222,7 +229,7 @@ main(void)
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G13G));
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G13X));
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G14G));
-   assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G14X));
+   assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G14X));
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G15P));
    assert(agx_chip_has_packed_ycbcr(AGX_CHIP_G18G));
 
@@ -267,7 +274,7 @@ main(void)
    assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G13G));
    assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G13X));
    assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G14G));
-   assert(!agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G14X));
+   assert(agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G14X));
    assert(!agx_chip_has_ycbcr_2plane_444(AGX_CHIP_G15P));
 
    /* VK_EXT_ycbcr_image_arrays is enabled on native AGX3 (G15/G16/G17P),
@@ -279,7 +286,7 @@ main(void)
    assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G13G));
    assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G13X));
    assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G14G));
-   assert(!agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G14X));
+   assert(agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G14X));
    assert(!agx_chip_has_ycbcr_image_arrays(AGX_CHIP_G15P));
 
    /* VK_KHR_maintenance7 separateDepthStencilAttachmentAccess relies on split
@@ -292,7 +299,7 @@ main(void)
    assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13G));
    assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G13X));
    assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14G));
-   assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14X));
+   assert(agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G14X));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G15P));
 
    /* Background programs skip spilled attachment clears on every AGX3 path
@@ -320,7 +327,7 @@ main(void)
    assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
    assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13X));
    assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14G));
-   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14X));
+   assert(agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14X));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G15P));
 
    /* Multisampled storage images use the AGX2 PBE words 4/5 or Gen9/Gen10
@@ -333,7 +340,7 @@ main(void)
    assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G13G));
    assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G13X));
    assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G14G));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G14X));
+   assert(agx_chip_has_storage_image_multisample(AGX_CHIP_G14X));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G15P));
 
    /* VK_EXT_conditional_rendering is enabled on native AGX3 (G15/G16/G17P),
@@ -345,7 +352,7 @@ main(void)
    assert(agx_chip_has_conditional_rendering(AGX_CHIP_G13G));
    assert(agx_chip_has_conditional_rendering(AGX_CHIP_G13X));
    assert(agx_chip_has_conditional_rendering(AGX_CHIP_G14G));
-   assert(!agx_chip_has_conditional_rendering(AGX_CHIP_G14X));
+   assert(agx_chip_has_conditional_rendering(AGX_CHIP_G14X));
    assert(!agx_chip_has_conditional_rendering(AGX_CHIP_G15P));
 
    /* Vulkan 1.0 variableMultisampleRate splits attachmentless render control
@@ -358,7 +365,7 @@ main(void)
    assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G13G));
    assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G13X));
    assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G14G));
-   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G14X));
+   assert(agx_chip_has_variable_multisample_rate(AGX_CHIP_G14X));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G15P));
 
    /* VK_EXT_memory_budget is enabled on native AGX3 (G15/G16/G17P), M5
@@ -370,7 +377,7 @@ main(void)
    assert(agx_chip_has_memory_budget(AGX_CHIP_G13G));
    assert(agx_chip_has_memory_budget(AGX_CHIP_G13X));
    assert(agx_chip_has_memory_budget(AGX_CHIP_G14G));
-   assert(!agx_chip_has_memory_budget(AGX_CHIP_G14X));
+   assert(agx_chip_has_memory_budget(AGX_CHIP_G14X));
    assert(!agx_chip_has_memory_budget(AGX_CHIP_G15P));
 
    /* VK_EXT_sample_locations::variableSampleLocations is enabled on native
@@ -382,7 +389,7 @@ main(void)
    };
    for (unsigned i = 0; i < ARRAY_SIZE(vsl_on); ++i)
       assert(agx_chip_has_variable_sample_locations(vsl_on[i]));
-   assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G14X));
+   assert(agx_chip_has_variable_sample_locations(AGX_CHIP_G14X));
    assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G15P));
    assert(!agx_chip_has_variable_sample_locations(AGX_CHIP_G18G));
 
@@ -399,16 +406,16 @@ main(void)
          .chip = AGX_CHIP_G18G,
          .params.features = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
       };
-      struct agx_device g14x_bit = {
-         .chip = AGX_CHIP_G14X,
+      struct agx_device g15p_bit = {
+         .chip = AGX_CHIP_G15P,
          .params.features = DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS,
       };
       assert(!hk_dev_has_sample_locations(&g18_old));
       assert(!hk_dev_has_variable_sample_locations(&g18_old));
       assert(hk_dev_has_sample_locations(&g18_new));
       assert(hk_dev_has_variable_sample_locations(&g18_new));
-      assert(hk_dev_has_sample_locations(&g14x_bit));
-      assert(!hk_dev_has_variable_sample_locations(&g14x_bit));
+      assert(hk_dev_has_sample_locations(&g15p_bit));
+      assert(!hk_dev_has_variable_sample_locations(&g15p_bit));
    }
 
    /* G18G layered 48-byte MSAA tile budget is gated on kernel feature bit 55
@@ -667,7 +674,7 @@ main(void)
    assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G13G));
    assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G13X));
    assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G14G));
-   assert(!agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G14X));
+   assert(agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G14X));
    assert(!agx_chip_has_vmm_avail_vis_chains(AGX_CHIP_G15P));
 
    /* VK_EXT_shader_atomic_float2 16-bit float atomics are qualified on AGX3
@@ -679,7 +686,7 @@ main(void)
    assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G13G));
    assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G13X));
    assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G14G));
-   assert(!agx_chip_has_shader_atomic_float16(AGX_CHIP_G14X));
+   assert(agx_chip_has_shader_atomic_float16(AGX_CHIP_G14X));
    assert(!agx_chip_has_shader_atomic_float16(AGX_CHIP_G15P));
 
    /* Sparse R32_SFLOAT image atomics are enabled on native AGX3, M5, G13G,
@@ -691,7 +698,7 @@ main(void)
    };
    for (unsigned i = 0; i < ARRAY_SIZE(sparse_f32_on); ++i)
       assert(agx_chip_has_sparse_image_float32_atomics(sparse_f32_on[i]));
-   assert(!agx_chip_has_sparse_image_float32_atomics(AGX_CHIP_G14X));
+   assert(agx_chip_has_sparse_image_float32_atomics(AGX_CHIP_G14X));
    assert(!agx_chip_has_sparse_image_float32_atomics(AGX_CHIP_G15P));
 
    /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on AGX3
@@ -703,7 +710,7 @@ main(void)
    assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G13G));
    assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G13X));
    assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G14G));
-   assert(!agx_chip_has_local_read_depth_stencil(AGX_CHIP_G14X));
+   assert(agx_chip_has_local_read_depth_stencil(AGX_CHIP_G14X));
    assert(!agx_chip_has_local_read_depth_stencil(AGX_CHIP_G15P));
 
    /* cooperativeMatrixRobustBufferAccess is qualified on AGX3 path chips
@@ -715,7 +722,7 @@ main(void)
    assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G13G));
    assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G13X));
    assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G14G));
-   assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G14X));
+   assert(agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G14X));
    assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(AGX_CHIP_G15P));
 
    /* Robust cooperative matrix SSBO lowering must stay off when pipeline
@@ -758,7 +765,7 @@ main(void)
    assert(agx_chip_has_patch_list_restart(AGX_CHIP_G13G));
    assert(agx_chip_has_patch_list_restart(AGX_CHIP_G13X));
    assert(agx_chip_has_patch_list_restart(AGX_CHIP_G14G));
-   assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G14X));
+   assert(agx_chip_has_patch_list_restart(AGX_CHIP_G14X));
    assert(!agx_chip_has_patch_list_restart(AGX_CHIP_G15P));
 
    /* sparseResidency2Samples / sparseResidency4Samples are qualified on native
@@ -787,7 +794,7 @@ main(void)
    assert(agx_chip_has_line_stipple(AGX_CHIP_G13G));
    assert(agx_chip_has_line_stipple(AGX_CHIP_G13X));
    assert(agx_chip_has_line_stipple(AGX_CHIP_G14G));
-   assert(!agx_chip_has_line_stipple(AGX_CHIP_G14X));
+   assert(agx_chip_has_line_stipple(AGX_CHIP_G14X));
    assert(!agx_chip_has_line_stipple(AGX_CHIP_G15P));
 
    /* 64-bit integer and float shared-memory atomics are enabled across all

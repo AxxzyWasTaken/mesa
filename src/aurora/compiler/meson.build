@@ -1025,6 +1025,7 @@ if with_tests
          'test/test-frag-shading-rate.cpp',
          'test/test-m5-float-minmax-reduce.cpp',
          'test/test-lower-address-wide-shift.cpp',
+         'test/test-lower-address-two-offsets.cpp',
          'test/test-select-shifted-half.cpp',
          'test/test-lane-function-shuffle.cpp',
          'test/test-m5-copy-schedule.cpp',
@@ -1423,6 +1424,20 @@ if with_tests
       files('test/test-opt-subsume-uniform-bounds.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx3b_compact_rq',
+    executable(
+      'agx3b_compact_rq_test',
+      files('test/test-agx3b-compact-rq.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
       dependencies : [idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
     ),

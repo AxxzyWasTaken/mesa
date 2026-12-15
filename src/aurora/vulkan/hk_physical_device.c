@@ -141,6 +141,11 @@ hk_cache_identity(const uint8_t build_sha[32], const struct agx_device *dev,
     * DRM_AURORA_FEAT_COMPUTE_RAY_QUERY (not carried in params.features). */
    const bool m5_rt = hk_m5_rt_supported(dev);
    _mesa_blake3_update(&blake3_ctx, &m5_rt, sizeof(m5_rt));
+   /* The legacy g16 runtime and drm/aurora can report the same features, but
+    * only drm/aurora takes the unmapped sparse alias, which changes the
+    * storage buffer address format. */
+   const bool sparse_unmapped = agx_sparse_unmapped_alias(dev);
+   _mesa_blake3_update(&blake3_ctx, &sparse_unmapped, sizeof(sparse_unmapped));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
@@ -1664,10 +1669,8 @@ hk_get_device_properties(const struct agx_device *dev,
        * which only gives the right root for normal inputs. Flushing a
        * subnormal input to zero is allowed without denorm preserve. */
       .shaderDenormPreserveFloat64 = false,
-      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. Keep
-       * unverified AGX2 targets off until qualified on their hardware. */
-      .shaderDenormFlushToZeroFloat16 =
-         agx_chip_agx3_path(dev->chip) || agx_chip_qualified_agx2(dev->chip),
+      /* agx_nir_lower_fp16_ftz() flushes fp16 denormals in software. */
+      .shaderDenormFlushToZeroFloat16 = agx_chip_is_admitted(dev->chip),
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
@@ -1680,14 +1683,10 @@ hk_get_device_properties(const struct agx_device *dev,
       /* float64.glsl rounds FP64 add, multiply and conversions to nearest
        * even. */
       .shaderRoundingModeRTEFloat64 = true,
-      /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. Keep
-       * unverified AGX2 targets off until qualified on their hardware. */
-      .shaderRoundingModeRTZFloat16 =
-         agx_chip_agx3_path(dev->chip) || agx_chip_qualified_agx2(dev->chip),
-      /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. Keep
-       * unverified AGX2 targets off until qualified on their hardware. */
-      .shaderRoundingModeRTZFloat32 =
-         agx_chip_agx3_path(dev->chip) || agx_chip_qualified_agx2(dev->chip),
+      /* agx_nir_lower_fp16_rtz() lowers fp16 RTZ rounding in software. */
+      .shaderRoundingModeRTZFloat16 = agx_chip_is_admitted(dev->chip),
+      /* agx_nir_lower_fp32_rtz() lowers fp32 RTZ rounding in software. */
+      .shaderRoundingModeRTZFloat32 = agx_chip_is_admitted(dev->chip),
       .shaderRoundingModeRTZFloat64 = false,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = true,
@@ -1989,29 +1988,38 @@ hk_get_device_properties(const struct agx_device *dev,
       .activeComputeUnitCount = agx_get_num_cores(dev),
    };
 
-   /* Strict residency on G17P and M5 relies on soft faults; see
-    * hk_sparse_buffer_unmapped(). On an older kernel without soft faults,
-    * G17P falls back to the driconf override (vkd3d-proton). */
+   /* Strict residency relies on soft faults: unbound pages of the writable
+    * alias are left unmapped, so they read zero and drop stores (see
+    * agx_sparse_unmapped_alias()). On a kernel without soft faults, G17P falls
+    * back to the driconf override (vkd3d-proton). */
    if (agx_chip_g17p_or_m5(dev->chip))
       properties->sparseResidencyNonResidentStrict =
-         agx_has_soft_fault(dev) ||
+         agx_sparse_unmapped_alias(dev) ||
          (dev->chip == AGX_CHIP_G17P &&
           instance->drirc.misc.sparse_strict_residency);
 
-   /* G15S maps unbound pages to a zeroed fill page, so they read zero,
-    * but the page is writable: a store or copy into an unbound page is read
-    * back afterwards, which strict residency forbids. Report it only where the
-    * driconf asks (vkd3d-proton, for tiled resources tier 2). */
+   /* Without soft faults, G15S maps unbound pages to a zeroed fill page, so
+    * they read zero, but the page is writable: a store or copy into an unbound
+    * page is read back afterwards, which strict residency forbids. Report it
+    * there only where the driconf asks (vkd3d-proton, for tiled resources
+    * tier 2). */
    if (dev->chip == AGX_CHIP_G15S)
       properties->sparseResidencyNonResidentStrict =
+         agx_sparse_unmapped_alias(dev) ||
          instance->drirc.misc.sparse_strict_residency;
 
-   /* G15G, G15C, G16G, and G18G map unbound pages to a writable fill page, so
-    * stores or copies into unbound pages can be read back and do not satisfy
-    * Vulkan sparseResidencyNonResidentStrict. Keep the property false
-    * regardless of drirc overrides until unbound writes are discarded. */
+   /* Likewise G16G, without the driconf fallback. */
+   if (dev->chip == AGX_CHIP_G16G)
+      properties->sparseResidencyNonResidentStrict =
+         agx_sparse_unmapped_alias(dev);
+
+   /* G15G, G15C and G18G map unbound pages to a writable fill page, so stores
+    * or copies into unbound pages can be read back and do not satisfy Vulkan
+    * sparseResidencyNonResidentStrict. They have no strict sparse row under
+    * soft faults yet (agx_chip_sparse_unmapped_alias_measured()), so keep the
+    * property false regardless of drirc overrides. */
    if (dev->chip == AGX_CHIP_G15G || dev->chip == AGX_CHIP_G15C ||
-       dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G18G)
+       dev->chip == AGX_CHIP_G18G)
       properties->sparseResidencyNonResidentStrict = false;
 
    /* G13 and G14 back the writable alias of an unbound page with the shared
@@ -2646,15 +2654,15 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
       supported_extensions.KHR_ray_query = true;
+      supported_extensions.KHR_ray_tracing_position_fetch = true;
       supported_extensions.KHR_ray_tracing_pipeline =
          pdev->dev.chip == AGX_CHIP_G18G || hk_m5_rt_supported(&pdev->dev);
       supported_extensions.KHR_ray_tracing_maintenance1 =
          supported_extensions.KHR_ray_tracing_pipeline;
-      if (pdev->dev.chip == AGX_CHIP_G18G) {
-         supported_extensions.KHR_ray_tracing_position_fetch = true;
-         supported_extensions.EXT_pipeline_library_group_handles = true;
-         supported_extensions.EXT_ray_tracing_invocation_reorder = true;
-      }
+      supported_extensions.EXT_pipeline_library_group_handles =
+         supported_extensions.KHR_ray_tracing_pipeline;
+      supported_extensions.EXT_ray_tracing_invocation_reorder =
+         supported_extensions.KHR_ray_tracing_pipeline;
    }
    /* The implemented cooperative-matrix paths are selected by ISA, without
     * a process-wide feature opt-in. */

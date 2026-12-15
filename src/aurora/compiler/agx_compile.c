@@ -25679,6 +25679,7 @@ agx_m5_compute_retry_needed(bool rt, unsigned tier,
       return tier != 208 && spills >= 16;
 
    switch (tier) {
+   case 160:
    case 176:
    case 184:
       return spills > AGX_M5_RT_640_SPILL_OPS ||
@@ -25689,7 +25690,7 @@ agx_m5_compute_retry_needed(bool rt, unsigned tier,
       return spills >= 16 || scratch >= 32 ||
              inner_spills >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS;
    default:
-      UNREACHABLE("Invalid M5 register budget");
+      UNREACHABLE("Invalid RT register budget");
    }
 }
 
@@ -25740,6 +25741,7 @@ agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
    }
 
    switch (tier) {
+   case 160:
    case 176:
    case 184:
       if (old_inner >= AGX_M5_RT_640_INNER_LOOP_SPILL_OPS &&
@@ -25757,7 +25759,7 @@ agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
          return true;
       return old_spills >= 16 && new_spills <= old_spills - 16;
    default:
-      UNREACHABLE("Invalid M5 register budget");
+      UNREACHABLE("Invalid RT register budget");
    }
 }
 
@@ -25803,9 +25805,15 @@ agx_compile_function_with_rt_budget_retries(
       &ra_file_align);
    unsigned selected_budget = budget;
 
-   static const unsigned tiers[] = { 176, 184, 192, 208 };
+   const unsigned max_regs =
+      key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+         ? AGX3B_NUM_REGS
+         : (key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
+   static const unsigned tiers[] = { 160, 176, 184, 192, 208 };
    for (unsigned i = 0; retry_rt_budgets && i < ARRAY_SIZE(tiers); ++i) {
       const unsigned tier = tiers[i];
+      if (tier <= budget || tier > max_regs)
+         continue;
       if (ra_file_align > 0 && (tier % ra_file_align) != 0)
          continue;
       const struct agx_shader_info *current = compiled ? out : NULL;
@@ -26210,15 +26218,22 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
 
    const bool cap_rt =
-      m5_main && nir->info.stage == MESA_SHADER_COMPUTE &&
+      (m5_main || g18g_main || (agx3b_main && key->has_scratch)) &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
       out->uses_ray_traversal;
+   const unsigned rt_max_regs =
+      agx3b_main ? AGX3B_NUM_REGS
+                 : (g18g_main ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
+   const unsigned rt_default_budget =
+      agx3b_main ? AGX_AGX3B_RT_REGISTER_BUDGET
+                 : AGX_M5_RT_DEFAULT_REGISTER_BUDGET;
    const int64_t rt_budget_opt =
       cap_rt ? debug_get_num_option("HK_M5_RT_REG_BUDGET", 0) : 0;
    const unsigned rt_budget =
       !cap_rt ? 0
               : (rt_budget_opt > 0
-                    ? CLAMP((unsigned)rt_budget_opt, 64u, AGX3C_NUM_REGS)
-                    : AGX_M5_RT_DEFAULT_REGISTER_BUDGET);
+                    ? CLAMP((unsigned)rt_budget_opt, 64u, rt_max_regs)
+                    : rt_default_budget);
    const bool retry_rt_budgets =
       cap_rt && rt_budget_opt <= 0 &&
       debug_get_bool_option("HK_M5_RT_REG_RETRY", true) &&
@@ -26249,9 +26264,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       did_select_shifted_half, hoist_window, &hoist_max_dist, retry_rt_budgets,
       rt_budget, &selected_budget);
    if (compiled && retry_rt_budgets &&
-       selected_budget == AGX_M5_RT_DEFAULT_REGISTER_BUDGET) {
+       selected_budget == rt_default_budget) {
       static const unsigned step_up[] = AGX_M5_RT_STEP_UP_BUDGETS;
       for (unsigned i = 0; i < ARRAY_SIZE(step_up); ++i) {
+         if (step_up[i] >= selected_budget)
+            continue;
          if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
              agx_occupancy_for_register_count(step_up[i]).max_threads) {
             selected_budget = step_up[i];
@@ -28984,11 +29001,13 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                if (intr->intrinsic == nir_intrinsic_cmat_muladd_agx &&
                    intr->def.num_components == 8)
                   info->uses_matrix16 = true;
-               if (intr->intrinsic == nir_intrinsic_intersect_ray_agx &&
-                   nir_src_is_const(intr->src[2]) &&
-                   (nir_src_as_uint(intr->src[2]) &
-                    AGX3_RT_M5_QUERY_HEADER_MASK) ==
-                      AGX3_RT_M5_QUERY_HEADER_INSTANCE)
+               if ((intr->intrinsic == nir_intrinsic_intersect_ray_agx &&
+                    nir_src_is_const(intr->src[2]) &&
+                    (nir_src_as_uint(intr->src[2]) &
+                     AGX3_RT_M5_QUERY_HEADER_MASK) ==
+                       AGX3_RT_M5_QUERY_HEADER_INSTANCE) ||
+                   intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx ||
+                   intr->intrinsic == nir_intrinsic_continue_ray_gen1_agx)
                   info->ray_traversal_depth_nonzero = true;
             }
          }

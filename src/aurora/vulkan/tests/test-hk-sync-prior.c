@@ -4311,13 +4311,13 @@ test_usc_inval_elision(void)
       .pMemoryBarriers = &frag_mb,
    };
 
-   /* 1. G15G, G16G, G17P, G17G, G17S, and G17C with load_hazard_frag: ordered
+   /* 1. All single-die AGX3B/AGX3C chips with load_hazard_frag: ordered
     * consecutive clean renders elide render-start USC invalidate once the
     * anchor covers the same prior waits. */
    {
       const enum agx_chip enabled[] = {
-         AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
-         AGX_CHIP_G17S, AGX_CHIP_G17C};
+         AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
       for (unsigned i = 0; i < ARRAY_SIZE(enabled); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(enabled[i]);
          uint32_t b1 = 0, b2 = 0, b3 = 0;
@@ -4340,10 +4340,10 @@ test_usc_inval_elision(void)
       }
    }
 
-   /* 2. Chips without AGX_CAP_VDM_USC_INVAL_ELIDE and M5 !load_hazard_frag
+   /* 2. Chips without agx_chip_vdm_usc_inval_elide() and M5 !load_hazard_frag
     * never elide. */
    {
-      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G15S};
+      const enum agx_chip blocked[] = {AGX_CHIP_G17D, AGX_CHIP_G18G};
       for (unsigned i = 0; i < ARRAY_SIZE(blocked); ++i) {
          struct hk_cmd_buffer *cmd = usc_inval_cmd(blocked[i]);
          uint32_t b1 = 0, b2 = 0;
@@ -5097,6 +5097,43 @@ test_usc_inval_elision(void)
       hk_sync_vertex_images_bloom(cmd, r2, 1u);
       T("G16G vtx_images restores USC inval",
         b2 == word_inval && !r2->sync.usc_inval_elided);
+   }
+
+   /* 20. G15G/G15S/G15C with load_hazard_frag == false and
+    * DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2: positive elision when V2 is
+    * advertised, negative refusal when V2 is absent. */
+   {
+      const enum agx_chip g15_chips[] = {
+         AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C};
+      for (unsigned i = 0; i < ARRAY_SIZE(g15_chips); ++i) {
+         struct hk_cmd_buffer *cmd = timestamp_cmd(g15_chips[i], true);
+         struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         dev->load_hazard_frag = false;
+         dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+         uint32_t b1 = 0, b2 = 0;
+
+         hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+         struct hk_cs *r1 = add_vdm_with_barrier(cmd, &b1);
+         hk_sync_pipeline_barrier_info(cmd, &frag_dep, true);
+         struct hk_cs *r2 = add_vdm_with_barrier(cmd, &b2);
+
+         T("G15 !load_hazard_frag anchor r1 keeps USC inval",
+           b1 == word_inval && !r1->sync.usc_inval_elided &&
+           cmd->sync.usc_inval_vdm == r1);
+         T("G15 !load_hazard_frag ordered r2 elides USC inval",
+           b2 == word_plain && r2->sync.usc_inval_elided &&
+           cmd->sync.has_usc_inval_elided);
+
+         struct hk_cmd_buffer *cmd_nov2 = timestamp_cmd(g15_chips[i], true);
+         hk_cmd_buffer_device(cmd_nov2)->load_hazard_frag = false;
+         uint32_t nb1 = 0, nb2 = 0;
+         add_vdm_with_barrier(cmd_nov2, &nb1);
+         hk_sync_pipeline_barrier_info(cmd_nov2, &frag_dep, true);
+         struct hk_cs *nr2 = add_vdm_with_barrier(cmd_nov2, &nb2);
+         T("G15 missing RENDER_STAGE_PREFIXES_V2 never elides USC inval",
+           nb1 == word_inval && nb2 == word_inval &&
+           !nr2->sync.usc_inval_elided);
+      }
    }
 }
 

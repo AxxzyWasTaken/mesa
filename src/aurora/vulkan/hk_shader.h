@@ -270,6 +270,8 @@ struct hk_shader_info {
    bool agx3_combined_sampler_valid;
    bool agx3_uses_root;
    bool agx3_gen1_fragment_rq;
+   /* Lowered to compact 88 B/thread Profile 1 SCS (0x0058000060010070). */
+   bool agx3b_gen1_rq_compact;
    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
    uint8_t agx3_root_reads;
    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
@@ -1511,6 +1513,14 @@ hk_ssbo_addr_has_map(enum agx_chip chip)
 {
    return agx_chip_g17p_or_m5(chip) ||
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
+
+/* hk_ssbo_addr_has_map() for a device: other chips carry the map slot where
+ * unbound sparse pages are left unmapped (agx_sparse_unmapped_alias()). */
+static inline bool
+hk_device_ssbo_addr_has_map(const struct agx_device *dev)
+{
+   return hk_ssbo_addr_has_map(dev->chip) || agx_sparse_unmapped_alias(dev);
 }
 
 static inline bool
