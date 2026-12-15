@@ -9816,7 +9816,8 @@ static bool
 agx3_is_g17p_float2_position_vs(agx_context *ctx,
                                 enum agx_isa_encoding enc)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || ctx->stage != MESA_SHADER_VERTEX)
+   if (enc != AGX_ISA_ENCODING_AGX3B || ctx->stage != MESA_SHADER_VERTEX ||
+       ctx->is_preamble)
       return false;
 
    unsigned instructions = 0, vertex_ids = 0, loads = 0, stores = 0;
@@ -9831,28 +9832,50 @@ agx3_is_g17p_float2_position_vs(agx_context *ctx,
 
          switch (I->op) {
          case AGX_OPCODE_GET_SR:
-            if (I->sr != AGX_SR_VERTEX_ID)
+            if (loads != 0 || I->sr != AGX_SR_VERTEX_ID ||
+                I->nr_dests != 1 ||
+                I->dest[0].type != AGX_INDEX_REGISTER ||
+                I->dest[0].memory ||
+                I->dest[0].size != AGX_SIZE_32 ||
+                agx_channels(I->dest[0]) != 1 ||
+                I->dest[0].value != 0)
                return false;
             vertex_ids++;
             break;
-         case AGX_OPCODE_DEVICE_LOAD:
-            if (I->nr_dests != 1 || I->nr_srcs != 2 || I->mask != 3 ||
+         case AGX_OPCODE_DEVICE_LOAD: {
+            const unsigned total_shift =
+               (unsigned)I->shift +
+               (I->memory_index_is_bytes ? 0u : (unsigned)AGX3_MEM_W32);
+            if (vertex_ids != 1 || loads != 0 ||
+                I->nr_dests != 1 || I->nr_srcs != 2 || I->mask != 3 ||
                 I->format != AGX_FORMAT_I32 ||
+                I->shift > 4 || total_shift != 3 ||
                 I->dest[0].type != AGX_INDEX_REGISTER ||
+                I->dest[0].memory ||
                 I->dest[0].size != AGX_SIZE_32 ||
                 agx_channels(I->dest[0]) != 2 ||
+                I->dest[0].value != 0 ||
                 I->src[0].type != AGX_INDEX_UNIFORM ||
                 I->src[0].size != AGX_SIZE_64 || I->src[0].value != 0 ||
                 I->src[1].type != AGX_INDEX_REGISTER ||
-                I->src[1].size != AGX_SIZE_32)
+                I->src[1].memory ||
+                I->src[1].size != AGX_SIZE_32 ||
+                agx_channels(I->src[1]) != 1 ||
+                I->src[1].value != 0 || !I->src[1].abs)
                return false;
             loads++;
             break;
+         }
          case AGX_OPCODE_ST_VARY:
             if (I->nr_dests != 0 || I->nr_srcs != 2 ||
                 I->src[0].type != AGX_INDEX_IMMEDIATE ||
                 I->src[0].value > 3 ||
                 (uvs_mask & (1u << I->src[0].value)))
+               return false;
+            if (vertex_ids == 1 && loads == 0 &&
+                ((I->src[1].type == AGX_INDEX_REGISTER && !I->src[1].memory &&
+                  I->src[1].value < 2) ||
+                 I->src[0].value == 0))
                return false;
             if (agx3_vary_imm32(enc, I->src[1])) {
                if (I->src[1].value != 0 && I->src[1].value != 0x3f800000)
@@ -9864,6 +9887,10 @@ agx3_is_g17p_float2_position_vs(agx_context *ctx,
             break;
          case AGX_OPCODE_MOV_IMM:
             if (I->imm != 0 && I->imm != 0x3f800000)
+               return false;
+            if (vertex_ids == 1 && loads == 0 &&
+                (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_REGISTER ||
+                 I->dest[0].memory || I->dest[0].value < 2))
                return false;
             mov_imms++;
             break;
