@@ -293,7 +293,7 @@ lower_lod(nir_builder *b, nir_tex_instr *tex, nir_def *lod)
    /* If we have a minimum LOD, clamp LOD accordingly */
    nir_def *min_lod = nir_steal_tex_src(tex, nir_tex_src_min_lod);
    if (min_lod)
-      lod = nir_fmax(b, lod, min_lod);
+      lod = nir_fmax(b, lod, nir_f2fN(b, min_lod, lod->bit_size));
 
    nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
    tex->op = nir_texop_txl;
@@ -708,7 +708,7 @@ replace_gradient_with_lod(nir_builder *b, nir_def *lod, nir_tex_instr *tex)
    /* If we have a minimum LOD, clamp LOD accordingly */
    nir_def *min_lod = nir_steal_tex_src(tex, nir_tex_src_min_lod);
    if (min_lod)
-      lod = nir_fmax(b, lod, min_lod);
+      lod = nir_fmax(b, lod, nir_f2fN(b, min_lod, lod->bit_size));
 
    nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
    tex->op = nir_texop_txl;

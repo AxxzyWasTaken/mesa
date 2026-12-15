@@ -1494,7 +1494,9 @@ is_strided_vector(const struct glsl_type *type)
 static bool
 can_vectorize(struct vectorize_ctx *ctx, struct entry *first, struct entry *second)
 {
-   if ((first->access | second->access) & ACCESS_KEEP_SCALAR)
+   if ((first->access | second->access) &
+       (ACCESS_KEEP_SCALAR | ACCESS_ROBUST_PER_ELEMENT |
+        ACCESS_ROBUST_PER_COMPONENT))
       return false;
 
    if (!(get_variable_mode(first) & ctx->options->modes) ||
@@ -1571,6 +1573,19 @@ try_vectorize(nir_function_impl *impl, struct vectorize_ctx *ctx,
    unsigned low_size = low->num_components * low_bit_size;
    unsigned high_size = high->num_components * high_bit_size;
    unsigned new_size = MAX2(diff * 8u + high_size, low_size);
+
+   /* A bounded load checked as a whole is out of bounds when any of its parts
+    * is, and its in-bounds parts then lose their values. Only the parts of
+    * one composite load may share it: the shader's access covers them all.
+    */
+   if (!first->is_store && mode == nir_var_mem_ssbo &&
+       (mode & ctx->options->robust_modes) &&
+       ctx->shader->options->bounded_ssbo_loads_whole_access &&
+       !(first->deref && second->deref &&
+         (first->access & second->access & ACCESS_COMPOSITE_PART) &&
+         nir_deref_instr_parent(first->deref) ==
+            nir_deref_instr_parent(second->deref)))
+      return false;
 
    /* find a good bit size for the new load/store */
    unsigned new_bit_size = 0;

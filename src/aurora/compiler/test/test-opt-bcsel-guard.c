@@ -1,0 +1,386 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * Check the surviving operands as well as the number of selects. Swizzles,
+ * overlapping guards and escapes can all make the wrong arm look cheaper.
+ */
+
+#include "agx_nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "util/format/u_format.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+static unsigned failures;
+
+#define CHECK(cond)                                                          \
+   do {                                                                      \
+      if (!(cond)) {                                                         \
+         fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__,   \
+                 #cond);                                                     \
+         failures++;                                                         \
+      }                                                                      \
+   } while (0)
+
+static unsigned
+count_alu_op(const nir_shader *s, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static void
+test_nested_intra_block_chain(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "bcsel_guard_nested");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+
+   nir_def *inner = nir_bcsel(&b, cond, y, z);
+   nir_def *sum = nir_iadd(&b, inner, x);
+   nir_def *outer = nir_bcsel(&b, cond, x, sum);
+
+   nir_intrinsic_instr *store = nir_store_agx(
+      &b, outer, base, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 2);
+   bool progress = agx_nir_opt_bcsel_guard(b.shader);
+   CHECK(progress);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "nested");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 1);
+   CHECK(store->src[0].ssa == outer);
+   CHECK(nir_def_as_alu(outer)->src[1].src.ssa == x);
+   CHECK(nir_def_as_alu(outer)->src[2].src.ssa == sum);
+   CHECK(nir_def_as_alu(sum)->src[0].src.ssa == z);
+   CHECK(nir_def_as_alu(sum)->src[1].src.ssa == x);
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_boolean_implication(nir_op op, bool value, bool const_then)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_implication");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *c1 = nir_ine_imm(&b, x, 0);
+   nir_def *c2 = nir_ine_imm(&b, y, 0);
+
+   /* Observe the sum only when guard == value. A constant arm with the
+    * opposite value forces the other arm to be selected.
+    */
+   nir_def *guard;
+   if (op == nir_op_bcsel) {
+      nir_def *k = nir_imm_bool(&b, !value);
+      guard = const_then ? nir_bcsel(&b, c1, k, c2) : nir_bcsel(&b, c1, c2, k);
+   } else {
+      guard = nir_build_alu2(&b, op, c1, c2);
+   }
+
+   nir_def *lhs = nir_bcsel(&b, c1, x, z);
+   nir_def *rhs = nir_bcsel(&b, nir_inot(&b, c2), y, lhs);
+   nir_def *sum = nir_iadd(&b, lhs, rhs);
+   nir_def *outer =
+      value ? nir_bcsel(&b, guard, sum, x) : nir_bcsel(&b, guard, x, sum);
+   nir_intrinsic_instr *store = nir_store_agx(
+      &b, outer, base, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "implication");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == (op == nir_op_bcsel ? 2 : 1));
+   CHECK(store->src[0].ssa == outer);
+   CHECK(nir_def_as_alu(outer)->src[value ? 1 : 2].src.ssa == sum);
+   bool c1_value = op == nir_op_bcsel ? !const_then : value;
+   nir_def *expected = c1_value ? x : z;
+   CHECK(nir_def_as_alu(sum)->src[0].src.ssa == expected);
+   CHECK(nir_def_as_alu(sum)->src[1].src.ssa == (value ? expected : y));
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_enclosing_if_guard(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_if");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+
+   nir_intrinsic_instr *then_store, *else_store;
+   nir_push_if(&b, cond);
+   {
+      nir_def *sel = nir_bcsel(&b, cond, y, z);
+      then_store = nir_store_agx(&b, sel, base, nir_imm_int(&b, 0),
+                                 .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *sel = nir_bcsel(&b, cond, y, z);
+      else_store = nir_store_agx(&b, sel, base, nir_imm_int(&b, 1),
+                                 .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 2);
+   bool progress = agx_nir_opt_bcsel_guard(b.shader);
+   CHECK(progress);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "if_guard");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 0);
+   CHECK(then_store->src[0].ssa == y);
+   CHECK(else_store->src[0].ssa == z);
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_escape(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_safety");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+
+   nir_def *inner = nir_bcsel(&b, cond, y, z);
+   nir_intrinsic_instr *store = nir_store_agx(
+      &b, inner, base, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+   nir_def *sum = nir_iadd(&b, inner, x);
+   nir_def *outer = nir_bcsel(&b, cond, x, sum);
+   nir_store_agx(&b, outer, base, nir_imm_int(&b, 1),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(!agx_nir_opt_bcsel_guard(b.shader));
+   nir_validate_shader(b.shader, "escape");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 2);
+   CHECK(store->src[0].ssa == inner);
+   CHECK(nir_def_as_alu(sum)->src[0].src.ssa == inner);
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_mixed_uses(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_mixed_uses");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+   nir_def *inner = nir_bcsel(&b, cond, y, z);
+   nir_def *guarded = nir_bcsel(&b, cond, inner, x);
+   nir_def *sum = nir_iadd(&b, guarded, inner);
+   nir_store_agx(&b, sum, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   /* The unguarded ALU use must remove cond from the intersection. */
+   CHECK(!agx_nir_opt_bcsel_guard(b.shader));
+   nir_validate_shader(b.shader, "mixed uses");
+   CHECK(nir_def_as_alu(guarded)->src[1].src.ssa == inner);
+   CHECK(nir_def_as_alu(sum)->src[1].src.ssa == inner);
+   ralloc_free(b.shader);
+}
+
+static void
+test_else_loop_subgroup(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_else_loop");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+   nir_def *other = nir_ine_imm(&b, y, 0);
+
+   nir_push_if(&b, cond);
+   nir_push_else(&b, NULL);
+   nir_push_loop(&b);
+   /* The enclosing guard holds in the producing lane. A guard on the
+    * consumer of a subgroup read cannot be propagated to that lane.
+    */
+   nir_def *known = nir_bcsel(&b, cond, y, z);
+   nir_def *unknown = nir_bcsel(&b, other, x, y);
+   nir_def *first = nir_read_first_invocation(&b, known);
+   nir_def *second = nir_read_first_invocation(&b, unknown);
+   nir_def *outer = nir_bcsel(&b, other, first, second);
+   nir_store_agx(&b, outer, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, NULL);
+   nir_pop_if(&b, NULL);
+
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_validate_shader(b.shader, "else loop subgroup");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 2);
+   CHECK(nir_def_as_intrinsic(first)->src[0].ssa == z);
+   CHECK(nir_def_as_intrinsic(second)->src[0].ssa == unknown);
+   ralloc_free(b.shader);
+}
+
+static void
+test_swizzled_arm(bool constant, bool shared)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_swizzle");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, gid, 0), 0);
+   nir_def *arm =
+      constant ? nir_imm_ivec3(&b, 3, 5, 7) : nir_iadd_imm(&b, gid, 1);
+   nir_def *inner = nir_bcsel(&b, cond, arm, gid);
+   nir_alu_src *selected = &nir_def_as_alu(inner)->src[1];
+   selected->swizzle[0] = 1;
+   selected->swizzle[1] = 2;
+   selected->swizzle[2] = 0;
+   nir_def *sum = nir_iadd(&b, inner, gid);
+   nir_alu_src *use = &nir_def_as_alu(sum)->src[0];
+   use->swizzle[0] = 2;
+   use->swizzle[1] = 1;
+   use->swizzle[2] = 0;
+   nir_def *outer = nir_bcsel(&b, cond, sum, gid);
+   nir_store_agx(&b, nir_channel(&b, outer, 0), base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_def *extra = NULL;
+   if (shared) {
+      extra = nir_channel(&b, inner, 1);
+      nir_store_agx(&b, extra, base, nir_imm_int(&b, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+   }
+
+   /* The selected arm is yzx, read as zyx. Deleting the select must
+    * compose these to xzy. If another use keeps it live, only the
+    * constant arm can bypass it here.
+    */
+   bool rewrite = !shared || constant;
+   nir_validate_shader(b.shader, "before swizzle");
+   CHECK(agx_nir_opt_bcsel_guard(b.shader) == rewrite);
+   nir_validate_shader(b.shader, "after swizzle");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == (shared ? 2 : 1));
+   CHECK(use->src.ssa == (rewrite ? arm : inner));
+   CHECK(use->swizzle[0] == (rewrite ? 0 : 2));
+   CHECK(use->swizzle[1] == (rewrite ? 2 : 1));
+   CHECK(use->swizzle[2] == (rewrite ? 1 : 0));
+   if (shared) {
+      CHECK(nir_def_as_alu(extra)->src[0].src.ssa == inner);
+      CHECK(nir_def_as_alu(extra)->src[0].swizzle[0] == 1);
+   }
+   ralloc_free(b.shader);
+}
+
+static void
+test_swizzled_store(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_store");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *cond = nir_ine_imm(&b, nir_channel(&b, gid, 0), 0);
+   nir_push_if(&b, cond);
+   nir_def *sel = nir_bcsel(&b, cond, gid, nir_imm_ivec3(&b, 1, 2, 3));
+   nir_alu_src *arm = &nir_def_as_alu(sel)->src[1];
+   arm->swizzle[0] = 2;
+   arm->swizzle[1] = 0;
+   arm->swizzle[2] = 1;
+   nir_intrinsic_instr *store = nir_store_agx(
+      &b, sel, base, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+   nir_pop_if(&b, NULL);
+
+   /* A store cannot carry an ALU swizzle. Keep the original component
+    * order at the store by materializing it before the removed select.
+    */
+   nir_validate_shader(b.shader, "before swizzled store");
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_validate_shader(b.shader, "after swizzled store");
+   CHECK(count_alu_op(b.shader, nir_op_bcsel) == 0);
+   nir_alu_instr *mov = nir_def_as_alu(store->src[0].ssa);
+   CHECK(mov->op == nir_op_mov);
+   CHECK(mov->src[0].src.ssa == gid);
+   CHECK(mov->src[0].swizzle[0] == 2);
+   CHECK(mov->src[0].swizzle[1] == 0);
+   CHECK(mov->src[0].swizzle[2] == 1);
+   ralloc_free(b.shader);
+}
+
+static void
+test_conflicting_facts(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "bcsel_guard_conflict");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_load_subgroup_invocation(&b);
+   nir_def *cond = nir_ine_imm(&b, x, 0);
+   nir_def *never = nir_iand(&b, cond, nir_inot(&b, cond));
+   nir_def *inner = nir_bcsel(&b, cond, nir_imm_int(&b, 1), nir_imm_int(&b, 2));
+   nir_def *outer = nir_bcsel(&b, never, inner, x);
+   nir_store_agx(&b, outer, base, nir_imm_int(&b, 0),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   CHECK(!agx_nir_opt_bcsel_guard(b.shader));
+   nir_validate_shader(b.shader, "conflicting facts");
+   CHECK(nir_def_as_alu(outer)->src[1].src.ssa == inner);
+   ralloc_free(b.shader);
+}
+
+int
+main(void)
+{
+   test_nested_intra_block_chain();
+   test_boolean_implication(nir_op_iand, true, false);
+   test_boolean_implication(nir_op_ior, false, false);
+   test_boolean_implication(nir_op_bcsel, true, false);
+   test_boolean_implication(nir_op_bcsel, true, true);
+   test_boolean_implication(nir_op_bcsel, false, false);
+   test_boolean_implication(nir_op_bcsel, false, true);
+   test_enclosing_if_guard();
+   test_escape();
+   test_mixed_uses();
+   test_else_loop_subgroup();
+   test_swizzled_arm(true, false);
+   test_swizzled_arm(false, false);
+   test_swizzled_arm(true, true);
+   test_swizzled_arm(false, true);
+   test_swizzled_store();
+   test_conflicting_facts();
+   if (failures) {
+      fprintf(stderr, "test-opt-bcsel-guard: %u failure(s)\n", failures);
+      return EXIT_FAILURE;
+   }
+   return EXIT_SUCCESS;
+}

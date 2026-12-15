@@ -525,6 +525,31 @@ vtn_build_cfg(struct vtn_builder *b, const uint32_t *words, const uint32_t *end)
    vtn_build_structured_cfg(b, words, end);
 }
 
+static void
+vtn_propagate_phi_pointer_access(nir_def *def,
+                                 enum gl_access_qualifier add_access,
+                                 enum gl_access_qualifier clear_access)
+{
+   nir_foreach_use(use, def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type == nir_instr_type_deref) {
+         vtn_propagate_phi_pointer_access(&nir_instr_as_deref(instr)->def,
+                                          add_access, clear_access);
+      } else if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         if (use == &intrin->src[0] && nir_intrinsic_has_access(intrin)) {
+            enum gl_access_qualifier acc =
+               (nir_intrinsic_access(intrin) & ~clear_access) | add_access;
+            if (acc & ACCESS_ROBUST_PER_COMPONENT)
+               acc &= ~ACCESS_ROBUST_PER_ELEMENT;
+            nir_intrinsic_set_access(intrin, acc);
+         }
+      }
+   }
+}
+
 bool
 vtn_handle_phis_first_pass(struct vtn_builder *b, SpvOp opcode,
                            const uint32_t *w, unsigned count)
@@ -557,8 +582,25 @@ vtn_handle_phis_first_pass(struct vtn_builder *b, SpvOp opcode,
 
    _mesa_hash_table_insert(b->phi_table, w, phi_var);
 
-   vtn_push_ssa_value(b, w[2],
+   struct vtn_value *phi_res = vtn_push_ssa_value(b, w[2],
       vtn_local_load(b, nir_build_deref_var(&b->nb, phi_var), 0));
+
+   if (phi_res->value_type == vtn_value_type_pointer) {
+      const enum gl_access_qualifier preserve_mask =
+         ACCESS_NON_UNIFORM | ACCESS_ROBUST_PER_ELEMENT |
+         ACCESS_ROBUST_PER_COMPONENT;
+      enum gl_access_qualifier access = 0;
+      for (unsigned i = 3; i < count; i += 2) {
+         struct vtn_value *src_val = vtn_untyped_value(b, w[i]);
+         if (src_val->value_type == vtn_value_type_pointer)
+            access = vtn_merge_pointer_access(
+               access, src_val->pointer->access & preserve_mask);
+         else if (vtn_value_is_non_uniform(b, src_val))
+            access |= ACCESS_NON_UNIFORM;
+      }
+      phi_res->pointer->access =
+         vtn_merge_pointer_access(phi_res->pointer->access, access);
+   }
 
    return true;
 }
@@ -580,6 +622,15 @@ vtn_handle_phi_second_pass(struct vtn_builder *b, SpvOp opcode,
       return true;
 
    nir_variable *phi_var = phi_entry->data;
+   struct vtn_value *phi_val = vtn_untyped_value(b, w[2]);
+   const enum gl_access_qualifier preserve_mask =
+      ACCESS_NON_UNIFORM | ACCESS_ROBUST_PER_ELEMENT |
+      ACCESS_ROBUST_PER_COMPONENT;
+   enum gl_access_qualifier phi_access =
+      phi_val->value_type == vtn_value_type_pointer
+         ? phi_val->pointer->access
+         : 0;
+   const enum gl_access_qualifier orig_phi_access = phi_access;
 
    for (unsigned i = 3; i < count; i += 2) {
       struct vtn_block *pred = vtn_block(b, w[i + 1]);
@@ -591,9 +642,27 @@ vtn_handle_phi_second_pass(struct vtn_builder *b, SpvOp opcode,
 
       b->nb.cursor = nir_after_instr(&pred->end_nop->instr);
 
+      struct vtn_value *src_val = vtn_untyped_value(b, w[i]);
+      if (phi_val->value_type == vtn_value_type_pointer &&
+          src_val->value_type == vtn_value_type_pointer) {
+         phi_access = vtn_merge_pointer_access(
+            phi_access, src_val->pointer->access & preserve_mask);
+      }
+
       struct vtn_ssa_value *src = vtn_ssa_value(b, w[i]);
 
       vtn_local_store(b, src, nir_build_deref_var(&b->nb, phi_var), 0);
+   }
+
+   if (phi_val->value_type == vtn_value_type_pointer &&
+       phi_access != orig_phi_access) {
+      phi_val->pointer->access = phi_access;
+      if (phi_val->pointer->deref) {
+         vtn_propagate_phi_pointer_access(
+            &phi_val->pointer->deref->def,
+            phi_access & ~orig_phi_access,
+            orig_phi_access & ~phi_access);
+      }
    }
 
    return true;

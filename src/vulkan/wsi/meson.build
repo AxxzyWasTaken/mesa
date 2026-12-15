@@ -106,7 +106,22 @@ if with_tests and dep_libdrm.found()
       ],
       link_with : libvulkan_wsi,
     ),
-    suite : ['vulkan'] + (with_asahi_vk ? ['asahi'] : []),
+    suite : ['vulkan'] + (with_aurora_vk ? ['asahi'] : []),
+  )
+
+  test(
+    'wsi_drm_modifiers',
+    executable(
+      'wsi_drm_modifiers_test',
+      'tests/wsi_drm_modifiers_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [
+        idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
+        idep_xmlconfig, dep_libdrm,
+      ],
+      link_with : libvulkan_wsi,
+    ),
+    suite : ['vulkan'] + (with_aurora_vk ? ['asahi'] : []),
   )
 
   if system_has_kms_drm and not with_platform_android
@@ -122,7 +137,7 @@ if with_tests and dep_libdrm.found()
         ],
         link_with : libvulkan_wsi,
       ),
-      suite : ['vulkan'] + (with_asahi_vk ? ['asahi'] : []),
+      suite : ['vulkan'] + (with_aurora_vk ? ['asahi'] : []),
     )
   endif
 endif

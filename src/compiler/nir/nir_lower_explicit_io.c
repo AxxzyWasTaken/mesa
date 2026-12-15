@@ -457,8 +457,11 @@ addr_is_in_bounds(nir_builder *b, nir_def *addr,
        addr_format == nir_address_format_64bit_bounded_global_map));
    assert(addr->num_components == nir_address_format_num_components(addr_format));
    assert(size > 0);
-   return nir_ult(b, nir_iadd_imm(b, nir_channel(b, addr, 3), size - 1),
-                  nir_channel(b, addr, 2));
+   nir_def *offset = nir_channel(b, addr, 3);
+   nir_def *bound = nir_channel(b, addr, 2);
+   if (size == 1)
+      return nir_ult(b, offset, bound);
+   return nir_ult(b, offset, nir_usub_sat(b, bound, nir_imm_int(b, size - 1)));
 }
 
 static void
@@ -871,9 +874,12 @@ build_explicit_io_load(nir_builder *b, nir_intrinsic_instr *intrin,
       nir_def *zero = nir_imm_zero(b, load->num_components, bit_size);
 
       /* TODO: Better handle block_intel. */
-      assert(load->num_components == 1);
-      const unsigned load_size = bit_size / 8;
-      nir_push_if(b, addr_is_in_bounds(b, addr, addr_format, load_size));
+      assert(load->num_components == 1 ||
+             (nir_intrinsic_has_access(intrin) &&
+              (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
+              !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT)));
+      const unsigned check_size = load->num_components * (bit_size / 8);
+      nir_push_if(b, addr_is_in_bounds(b, addr, addr_format, check_size));
 
       nir_builder_instr_insert(b, &load->instr);
 
@@ -1072,8 +1078,11 @@ build_explicit_io_store(nir_builder *b, nir_intrinsic_instr *intrin,
 
    if (addr_format_needs_bounds_check(addr_format)) {
       /* TODO: Better handle block_intel. */
-      assert(store->num_components == 1);
-      const unsigned store_size = value->bit_size / 8;
+      assert(store->num_components == 1 ||
+             (nir_intrinsic_has_access(intrin) &&
+              (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
+              !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT)));
+      const unsigned store_size = value->num_components * (value->bit_size / 8);
       nir_push_if(b, addr_is_in_bounds(b, addr, addr_format, store_size));
 
       nir_builder_instr_insert(b, &store->instr);
@@ -1551,13 +1560,24 @@ nir_lower_explicit_io_instr(nir_builder *b,
     * that information through to nir_lower_explicit_io.  For now, however,
     * scalarizing is at least correct.
     */
+   const bool robust_per_element =
+      nir_intrinsic_has_access(intrin) &&
+      (nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_ELEMENT) &&
+      !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT);
    bool scalarize = vec_stride > scalar_size ||
-                    addr_format_needs_bounds_check(addr_format);
+                    (addr_format_needs_bounds_check(addr_format) &&
+                     !robust_per_element);
 
    switch (intrin->intrinsic) {
    case nir_intrinsic_load_deref: {
       nir_def *value;
-      if (scalarize) {
+      /* A storage load whose bounds the driver checks per access stays
+       * whole, unless the access itself asks for per-component checks. */
+      const bool whole_ssbo_load =
+         vec_stride <= scalar_size && deref->modes == nir_var_mem_ssbo &&
+         b->shader->options->bounded_ssbo_loads_whole_access &&
+         !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT);
+      if (scalarize && !whole_ssbo_load) {
          nir_def *comps[NIR_MAX_VEC_COMPONENTS] = {
             NULL,
          };
@@ -1589,7 +1609,11 @@ nir_lower_explicit_io_instr(nir_builder *b,
    case nir_intrinsic_store_deref: {
       nir_def *value = intrin->src[1].ssa;
       nir_component_mask_t write_mask = nir_intrinsic_write_mask(intrin);
-      if (scalarize) {
+      bool store_scalarize =
+         scalarize || (robust_per_element &&
+                       addr_format_needs_bounds_check(addr_format) &&
+                       write_mask != BITFIELD_MASK(intrin->num_components));
+      if (store_scalarize) {
          for (unsigned i = 0; i < intrin->num_components; i++) {
             if (!(write_mask & (1 << i)))
                continue;

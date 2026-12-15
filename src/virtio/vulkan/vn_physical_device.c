@@ -915,6 +915,13 @@ vn_physical_device_init_properties(struct vn_physical_device *physical_dev)
    os_get_page_size(&os_page_size);
    props->minPlacedMemoryMapAlignment = os_page_size;
 
+   /* Guest mmap() only guarantees guest page alignment, even when the host
+    * Vulkan driver advertises a larger minMemoryMapAlignment (e.g. a 16 KiB
+    * Apple Silicon host with a 4 KiB guest kernel).
+    */
+   if (props->minMemoryMapAlignment > os_page_size)
+      props->minMemoryMapAlignment = os_page_size;
+
    /* VK_EXT_physical_device_drm */
    if (supported_exts->EXT_physical_device_drm)
       VN_SET_VK_PROPS(props, &renderer_info->drm.props);

@@ -325,12 +325,17 @@ _u_sparse_bitset_next_set_dense(BITSET_WORD *set, unsigned size, unsigned from)
       return from + ffs(set[i] >> offset) - 1;
    }
 
-   /* Else look for the next node */
-   for (i++; i < BITSET_WORDS(size); ++i) {
-      if (set[i]) {
-         return (i * BITSET_WORDBITS) + ffs(set[i]) - 1;
-      }
+   /* Else look for the next set word, two at a time: most words of a sparse
+    * set are zero. */
+   const unsigned words = BITSET_WORDS(size);
+   for (i++; i + 1 < words; i += 2) {
+      const uint64_t w = set[i] | ((uint64_t)set[i + 1] << 32);
+      if (w)
+         return (i * BITSET_WORDBITS) + ffsll(w) - 1;
    }
+
+   if (i < words && set[i])
+      return (i * BITSET_WORDBITS) + ffs(set[i]) - 1;
 
    return UINT_MAX;
 }
@@ -391,9 +396,65 @@ _u_sparse_bitset_first_set(const struct u_sparse_bitset *s, uintptr_t *node_)
    return ret;
 }
 
+/* After finding bit i, keep the rest of its word in *bits_: the bits above i,
+ * which the following steps take without searching again. */
+static inline unsigned
+_u_sparse_bitset_load_word(const struct u_sparse_bitset *s, uintptr_t node,
+                           uintptr_t *bits_, unsigned i)
+{
+   if (i == UINT_MAX) {
+      *bits_ = 0;
+      return i;
+   }
+
+   const BITSET_WORD *vals = s->vals;
+   unsigned bit = i;
+   if (!_u_sparse_bitset_is_small(s)) {
+      const struct u_sparse_bitset_node *it =
+         to_u_sparse_bitset_node((struct rb_node *)node);
+      vals = it->vals;
+      bit = i - it->offset;
+   }
+
+   *bits_ = vals[BITSET_BITWORD(bit)] & ~((2u << (bit % BITSET_WORDBITS)) - 1);
+   return i;
+}
+
+static inline unsigned
+_u_sparse_bitset_first_set_word(const struct u_sparse_bitset *s,
+                                uintptr_t *node_, uintptr_t *bits_)
+{
+   const unsigned i = _u_sparse_bitset_first_set(s, node_);
+   return _u_sparse_bitset_load_word(s, *node_, bits_, i);
+}
+
+static inline unsigned
+_u_sparse_bitset_next_set_word(const struct u_sparse_bitset *s,
+                               uintptr_t *node_, uintptr_t *bits_,
+                               unsigned prev)
+{
+   /* Nodes start on a word boundary, so prev's word base is absolute. */
+   if (*bits_) {
+      const unsigned i =
+         (prev & ~(BITSET_WORDBITS - 1)) + ffs((BITSET_WORD)*bits_) - 1;
+      *bits_ &= *bits_ - 1;
+      return i;
+   }
+
+   const unsigned last = prev | (BITSET_WORDBITS - 1);
+   if (last == UINT_MAX)
+      return UINT_MAX;
+
+   const unsigned i = _u_sparse_bitset_next_set(s, node_, last + 1);
+   return _u_sparse_bitset_load_word(s, *node_, bits_, i);
+}
+
+/* The set must not change while it is being iterated. */
 #define U_SPARSE_BITSET_FOREACH_SET(s, it)                                     \
-   for (uintptr_t _node, it = _u_sparse_bitset_first_set((s), &_node);         \
-        it != UINT_MAX; it = _u_sparse_bitset_next_set((s), &_node, it + 1))
+   for (uintptr_t _node, _bits,                                                \
+        it = _u_sparse_bitset_first_set_word((s), &_node, &_bits);             \
+        it != UINT_MAX;                                                        \
+        it = _u_sparse_bitset_next_set_word((s), &_node, &_bits, it))
 
 /* Populate an empty sparse bitset from a dense BITSET_WORD array in one pass,
  * allocating at most one RB-tree node per U_SPARSE_BITSET_BITS_PER_NODE chunk.

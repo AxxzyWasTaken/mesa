@@ -30,6 +30,7 @@
 #include "vk_object.h"
 #include "vk_physical_device_features.h"
 #include "vk_pipeline.h"
+#include "vk_sync.h"
 
 #include "util/list.h"
 #include "util/mesa-blake3.h"
@@ -200,6 +201,16 @@ struct vk_device {
     */
    bool (*host_seq_passed)(struct vk_device *device, const void *src,
                            uint32_t seq);
+
+   /** Optional 3-state counterpart to host_seq_passed: distinguishes
+    * "still in flight on a healthy queue" (VK_HOST_SEQ_PENDING) from
+    * "passed" (VK_HOST_SEQ_PASSED) and "unknown / faulted / fallback to
+    * kernel" (VK_HOST_SEQ_UNKNOWN).  When provided, zero-timeout polls
+    * and expired short timeouts on private binary syncobjs that report
+    * PENDING return VK_TIMEOUT without a kernel wait ioctl.
+    */
+   enum vk_host_seq_status (*host_seq_status)(struct vk_device *device,
+                                              const void *src, uint32_t seq);
 
    /** How long, in microseconds, a host wait may spin on host_seq_passed
     * before falling back to the kernel wait.  Zero only checks once.
