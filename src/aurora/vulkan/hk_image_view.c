@@ -396,6 +396,12 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       cfg.dimension = translate_image_view_type(
          view->vk.view_type, view->vk.image->samples > 1, layers > 1, usage,
          cubes_to_2d);
+      /* agx_nir_lower_g17p_2d_to_array() samples every 2D view as a 2D
+       * array, so the descriptor's dimension matches whichever one D3D
+       * declares. */
+      if (sampled_like && cfg.dimension == AGX_TEXTURE_DIMENSION_2D &&
+          agx_chip_native_or_m5(dev->dev.chip))
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;
       cfg.type = ail_pixel_format[p_format].type;
@@ -503,7 +509,8 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
       }
 
       if (layout->tiling == AIL_TILING_LINEAR &&
-          (hk_image_view_type_is_array(view->vk.view_type))) {
+          (hk_image_view_type_is_array(view->vk.view_type) ||
+           cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY)) {
 
          cfg.depth_linear = layers;
          cfg.layer_stride_linear = layout->layer_stride_B - 0x80;

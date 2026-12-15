@@ -469,12 +469,10 @@ check_gen10_compressed_storage_view(struct hk_device *dev,
    } else if (view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
       assert(sampled_tex.dimension == AGX_TEXTURE_DIMENSION_CUBE_ARRAY);
       assert(sampled_tex.depth == layer_count / 6);
-   } else if (view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+   } else {
+      /* Sampled 2D views are 2D arrays too (agx_nir_lower_g17p_2d_to_array()) */
       assert(sampled_tex.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY);
       assert(sampled_tex.depth == layer_count);
-   } else {
-      assert(sampled_tex.dimension == AGX_TEXTURE_DIMENSION_2D);
-      assert(sampled_tex.depth == 1);
    }
 
    if (check_storage) {

@@ -12548,3 +12548,58 @@ TEST(NativeForms, FusedScalarTexturePublicationsOverlapAcrossSlots)
    util_dynarray_fini(&bin);
    ralloc_free(mem);
 }
+
+/* Borealis describes every sampled 2D view as a 2D array, so every 2D texture
+ * operation samples layer 0 of one (agx_nir_lower_g17p_2d_to_array()). A
+ * lod query takes no layer; array, cube and multisampled operations are left
+ * alone. */
+TEST(NativeForms, G17P2DOperationsSampleLayerZeroOfAnArray)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "2d as array");
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "tex");
+   nir_variable *arr = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, true, GLSL_TYPE_FLOAT),
+      "arr");
+   nir_deref_instr *t = nir_build_deref_var(&b, tex);
+   nir_deref_instr *a = nir_build_deref_var(&b, arr);
+   nir_def *uv = nir_imm_vec2(&b, 0.25f, 0.75f);
+   nir_def *xy = nir_imm_ivec2(&b, 3, 5);
+
+   nir_tex_instr *txl = nir_def_as_tex(
+      nir_build_tex(&b, nir_texop_txl, .coord = uv,
+                    .lod = nir_imm_float(&b, 2.0f), .texture_deref = t,
+                    .sampler_deref = t));
+   nir_tex_instr *txf = nir_def_as_tex(
+      nir_txf(&b, xy, .lod = nir_imm_int(&b, 1), .texture_deref = t));
+   nir_tex_instr *lod = nir_def_as_tex(
+      nir_build_tex(&b, nir_texop_lod, .coord = uv, .texture_deref = t,
+                    .sampler_deref = t));
+   nir_tex_instr *array = nir_def_as_tex(
+      nir_build_tex(&b, nir_texop_txl,
+                    .coord = nir_imm_vec3(&b, 0.25f, 0.75f, 1.0f),
+                    .lod = nir_imm_float(&b, 0.0f), .texture_deref = a,
+                    .sampler_deref = a));
+
+   EXPECT_TRUE(agx_nir_lower_g17p_2d_to_array(b.shader));
+
+   for (nir_tex_instr *op : {txl, txf}) {
+      EXPECT_TRUE(op->is_array);
+      EXPECT_EQ(op->coord_components, 3u);
+      nir_def *coord =
+         op->src[nir_tex_instr_src_index(op, nir_tex_src_coord)].src.ssa;
+      ASSERT_EQ(coord->num_components, 3u);
+      nir_scalar layer = nir_scalar_resolved(coord, 2);
+      ASSERT_TRUE(nir_scalar_is_const(layer));
+      EXPECT_EQ(nir_scalar_as_uint(layer), 0u);
+   }
+   EXPECT_TRUE(lod->is_array);
+   EXPECT_EQ(lod->coord_components, 2u);
+   EXPECT_EQ(array->coord_components, 3u);
+   EXPECT_FALSE(agx_nir_lower_g17p_2d_to_array(b.shader));
+   ralloc_free(b.shader);
+}
