@@ -11913,9 +11913,21 @@ should_lower_robust(const nir_intrinsic_instr *intr, const void *data)
     * GL driver, we don't use the common buffer image lowering, using the
     * agx_nir_lower_texture lowering for robustImageAccess2 semantics.
     */
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+      return false;
+
    if (data && *(const bool *)data &&
        (intr->intrinsic == nir_intrinsic_image_deref_load ||
         intr->intrinsic == nir_intrinsic_image_deref_store))
+      return true;
+
+   if ((intr->intrinsic == nir_intrinsic_image_deref_load &&
+        intr->def.bit_size == 64 &&
+        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)) ||
+       (intr->intrinsic == nir_intrinsic_image_deref_store &&
+        nir_src_bit_size(intr->src[3]) == 64 &&
+        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)))
       return true;
 
    return intr->intrinsic == nir_intrinsic_image_deref_atomic ||
