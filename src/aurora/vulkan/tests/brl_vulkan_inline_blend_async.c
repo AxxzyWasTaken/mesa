@@ -14,7 +14,13 @@
  *    (one shader compiled after recording);
  * 3. records the same draw again: must compile nothing;
  * 4. compares both images with each other and with a CPU reference;
- * 5. records a draw with a new blend state and destroys its pipeline and the
+ * 5. records the fragment shader in a pass without attachments: the draw
+ *    must compile nothing, and no inline-blend program may be compiled for
+ *    it only to be refused for its pixel protocol (AURORA_MESA_DEBUG=perf
+ *    reports each refusal; watched for 2 s, a hundred times this shader's
+ *    compile): a program that touches neither colour nor depth has nothing
+ *    to carry the final pixel release, which is known before compiling it;
+ * 6. records a draw with a new blend state and destroys its pipeline and the
  *    device while that compile may still be queued or running.
  *
  * Usage: brl-vulkan-inline-blend-async   Exit status 0 = pass, 77 = skip.
@@ -71,13 +77,15 @@ static VkShaderModule module(const uint32_t *code, size_t size) {
   return m;
 }
 
-static VkPipeline pipeline(VkBlendFactor src_alpha_factor) {
+static VkPipeline pipeline(VkBlendFactor src_alpha_factor,
+                           uint32_t colour_count) {
   VkPipeline p;
   CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &(VkPipelineRenderingCreateInfo){
           .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-          .colorAttachmentCount = 1, .pColorAttachmentFormats = &format},
+          .colorAttachmentCount = colour_count,
+          .pColorAttachmentFormats = &format},
       .stageCount = 2,
       .pStages = (VkPipelineShaderStageCreateInfo[]){
           {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
@@ -100,7 +108,7 @@ static VkPipeline pipeline(VkBlendFactor src_alpha_factor) {
           .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT},
       .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
           .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-          .attachmentCount = 1,
+          .attachmentCount = colour_count,
           .pAttachments = &(VkPipelineColorBlendAttachmentState){
               .blendEnable = VK_TRUE,
               .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
@@ -197,6 +205,39 @@ static unsigned draw(VkCommandPool pool, VkImage img, VkImageView view,
   return n;
 }
 
+/* One draw in a pass without attachments, submitted and waited for. Returns
+ * the shaders compiled by the draw; counts on into background after it. */
+static unsigned draw_attachmentless(VkCommandPool pool, VkPipeline p,
+                                    struct compile_count *background) {
+  VkCommandBuffer cmd;
+  CHECK(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1}, &cmd));
+  CHECK(vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+  vkCmdBeginRendering(cmd, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {W, H}}, .layerCount = 1});
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+  vkCmdSetViewport(cmd, 0, 1, &(VkViewport){0, 0, W, H, 0, 1});
+  vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{0, 0}, {W, H}});
+  set_samples(cmd, VK_SAMPLE_COUNT_1_BIT);
+  struct compile_count count;
+  compile_count_begin(&count);
+  vkCmdDraw(cmd, 3, 1, 0, 0);
+  unsigned n = compile_count_end(&count);
+  compile_count_begin(background);
+  vkCmdEndRendering(cmd);
+  CHECK(vkEndCommandBuffer(cmd));
+  CHECK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
+      .pCommandBuffers = &cmd}, VK_NULL_HANDLE));
+  CHECK(vkQueueWaitIdle(queue));
+  vkFreeCommandBuffers(dev, pool, 1, &cmd);
+  return n;
+}
+
 static double now(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -211,6 +252,8 @@ static uint8_t unorm8(float x) {
 int main(void) {
   /* Every run must compile: a cached program would skip what is tested. */
   setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+  /* Reports each inline-blend program as compiled or refused, and why. */
+  setenv("AURORA_MESA_DEBUG", "perf", 1);
   compile_count_enable();
 
   VkInstance inst;
@@ -294,7 +337,7 @@ int main(void) {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}, NULL, &layout));
   vs = module(gpl_fast_link_vert, sizeof(gpl_fast_link_vert));
   fs = module(gpl_fast_link_frag, sizeof(gpl_fast_link_frag));
-  VkPipeline p = pipeline(VK_BLEND_FACTOR_ONE);
+  VkPipeline p = pipeline(VK_BLEND_FACTOR_ONE, 1);
   VkCommandPool pool;
   CHECK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
@@ -340,8 +383,23 @@ int main(void) {
     }
   }
 
-  /* 5. A new key, then teardown while its compile may be queued or running. */
-  VkPipeline p2 = pipeline(VK_BLEND_FACTOR_ZERO);
+  /* 5. No attachments. */
+  VkPipeline p3 = pipeline(VK_BLEND_FACTOR_ONE, 0);
+  const unsigned colourless = draw_attachmentless(pool, p3, &bg);
+  static const char *const protocol_refusal[1] = {"refused by pixel protocol"};
+  unsigned colourless_bg = 0, colourless_refused = 0;
+  for (const double t1 = now(); now() - t1 < 2.0;) {
+    colourless_bg +=
+        compile_count_end_find(&bg, protocol_refusal, &colourless_refused, 1);
+    compile_count_begin(&bg);
+    usleep(20000);
+  }
+  colourless_bg +=
+      compile_count_end_find(&bg, protocol_refusal, &colourless_refused, 1);
+  vkDestroyPipeline(dev, p3, NULL);
+
+  /* 6. A new key, then teardown while its compile may be queued or running. */
+  VkPipeline p2 = pipeline(VK_BLEND_FACTOR_ZERO, 1);
   const unsigned third = draw(pool, img, view, p2, VK_NULL_HANDLE, NULL);
   vkDestroyPipeline(dev, p2, NULL);
 
@@ -352,6 +410,9 @@ int main(void) {
   printf("background compiles seen: %u (%.0f ms)\n", background, waited * 1e3);
   printf("max channel difference: first vs second draw %u, vs reference %u\n",
          diff_ab, diff_ref);
+  printf("no attachments: shaders compiled by vkCmdDraw %u, in the "
+         "background %u, refused after compiling for the pixel protocol %u\n",
+         colourless, colourless_bg, colourless_refused);
 
   vkDestroyCommandPool(dev, pool, NULL);
   vkDestroyPipeline(dev, p, NULL);
@@ -369,12 +430,17 @@ int main(void) {
   vkDestroyInstance(inst, NULL);
 
   bool ok = true;
-  if (first || second || third) {
+  if (first || second || third || colourless) {
     fprintf(stderr, "FAIL: a draw compiled a shader\n");
     ok = false;
   }
   if (!background) {
     fprintf(stderr, "FAIL: no background compile within 10 s\n");
+    ok = false;
+  }
+  if (colourless_refused) {
+    fprintf(stderr,
+            "FAIL: a program without pixel release was compiled and refused\n");
     ok = false;
   }
   /* Merged and split programs round the same blend the same way. */
