@@ -814,12 +814,13 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
        cs->m5_shader_writes_memory || hk_render_has_color_attachments(cs))
       return;
 
-   /* Older G16 kernels reject bit 0 even for eligible passes. */
-   if (dev->chip == AGX_CHIP_G16G &&
+   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
+    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
+   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
       return;
 
-   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on G16G and G17P. */
+   /* AURORA_ENABLE_ZLS_DEPTH_ONLY=0 opts out on AGX3B chips. */
    if (!agx_chip_g17_m5(dev->chip) && !debug_get_option_aurora_zls_depth_only())
       return;
 

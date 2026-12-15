@@ -29,10 +29,16 @@ test_zls_depth_only(void)
       uint64_t features;
       bool enabled;
    } devices[] = {
+      {AGX_CHIP_G15G, 0, false},
+      {AGX_CHIP_G15G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
+      {AGX_CHIP_G15S, 0, false},
+      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES, false},
+      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
+      {AGX_CHIP_G15C, 0, false},
+      {AGX_CHIP_G15C, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
       {AGX_CHIP_G16G, 0, false},
       {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES, false},
       {AGX_CHIP_G16G, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, true},
-      {AGX_CHIP_G15S, DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY, false},
       {AGX_CHIP_G17P, 0, true},
       {AGX_CHIP_G17S, 0, true},
    };

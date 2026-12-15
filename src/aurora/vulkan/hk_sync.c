@@ -2988,8 +2988,9 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
-   /* Render-start USC cache invalidate elision on chips advertising
-    * AGX_CAP_VDM_USC_INVAL_ELIDE (G15G, G16G, G17P, G17G, G17S, G17C):
+   /* Render-start USC cache invalidate elision on single-die AGX3B/AGX3C chips
+    * admitted by agx_chip_vdm_usc_inval_elide() (G15G, G15S, G15C, G16G, G17P,
+    * G17G, G17S, G17C):
     *
     * When an earlier plain-graphics clean render in this same command buffer
     * already ran a render-start USC cache invalidate (st->usc_inval_vdm), no
@@ -2999,11 +3000,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * stale data from recycled or externally modified memory and bit 3 of the
     * initial VDM barrier word can be cleared in place.
     *
-    * TA-order and OOM partial-render soundness on G16G/G17P without
-    * load_hazard_frag (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS /
-    * fragment_busy == false, e.g. G16G / T6041 26B123 / T6040 25G83):
-    * 1. TA ordering: G16/G17 kernels advertising
-    *    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 on G16G/G17P always preserve
+    * TA-order and OOM partial-render soundness on AGX3B (G15G/S/C, G16G, G17P)
+    * without load_hazard_frag (DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS /
+    * fragment_busy == false, e.g. G15G/S/C / G16G / T6041 26B123 / T6040 25G83):
+    * 1. TA ordering: G15/G16/G17 kernels advertising
+    *    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 on AGX3B always preserve
     *    tiling-prefix order across physical render pairs via
     *    tiling_prefix(wait_through[0]) (and refuse direct staged renders when
     *    a sibling pair holds prefix work), independently of fragment_busy.

@@ -2149,8 +2149,9 @@ agx_apply_zls_depth_only(const struct agx_device *dev,
        batch->m5_shader_writes || agx_render_has_color_attachments(fb, tib))
       return;
 
-   /* Older AGX3B kernels reject bit 0 even for eligible passes. */
-   if (dev->chip == AGX_CHIP_G16G &&
+   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
+    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
+   if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
       return;
 

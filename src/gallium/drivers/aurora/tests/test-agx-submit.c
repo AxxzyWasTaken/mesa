@@ -3255,7 +3255,8 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
       pctx->flush(pctx, NULL, 0);
       CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
       const bool expect_without_feat =
-         chip_eligible && env_allows && dev->chip != AGX_CHIP_G16G;
+         chip_eligible && env_allows &&
+         agx_chip_submission_model(dev->chip) != AGX_SUBMISSION_MODEL_CLASSIC;
       CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) == expect_without_feat);
    }
 
