@@ -114,7 +114,7 @@ lower(bool m5, unsigned shared_B, unsigned vec4s, unsigned vertices,
    nir_shader *s = mesh_shader(shared_B, vec4s, vertices, primitives);
    struct agx_m5_mesh_varyings varyings;
    const bool gathered = m5 ? agx_m5_mesh_gather_varyings(s, &varyings)
-                            : agx_gen1_mesh_gather_varyings(s, &varyings);
+                            : agx_gen1_mesh_gather_varyings(s, &varyings, false);
    assert(gathered);
    varyings.spill_root_B = pool ? ROOT_B : 0;
    varyings.spill_B = ~0u;
@@ -211,7 +211,7 @@ main(void)
                              .num_slots = 1});
       }
       struct agx_m5_mesh_varyings varyings;
-      assert(agx_gen1_mesh_gather_varyings(s, &varyings));
+      assert(agx_gen1_mesh_gather_varyings(s, &varyings, false));
       if (mode == 1)
          assert(varyings.primitive_stride_B > 0);
       if (mode == 2)

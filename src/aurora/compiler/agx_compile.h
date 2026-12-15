@@ -62,13 +62,7 @@ struct agx_cf_binding {
    /* Hardware-generated barycentric coordinate coefficient source (vec2) */
    uint8_t barycentric : 1;
 
-   /* Explicit per-vertex flat binding (VK_KHR_fragment_shader_barycentric) */
-   uint8_t explicit_vertex : 1;
-
-   /* Logical vertex index (0, 1, or 2) when explicit_vertex is set */
-   uint8_t vertex : 2;
-
-   uint8_t pad : 4;
+   uint8_t pad : 7;
 };
 static_assert(sizeof(struct agx_cf_binding) == 4, "packed");
 
@@ -900,6 +894,8 @@ bool agx_nir_lower_sample_mask_one_update_m5(nir_shader *s);
 bool agx_nir_lower_sample_mask_deferred_g17p(nir_shader *s, bool *a2c_in_main);
 bool agx_nir_lower_sample_mask_deferred_m5(nir_shader *s, bool early_update);
 bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
+/* The slots of the PerVertexKHR inputs. */
+uint64_t agx_nir_per_vertex_inputs(nir_shader *s);
 
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);
 bool agx_nir_clip_m1_1_complete(struct nir_shader *s);

@@ -116,35 +116,6 @@ interpolate_flat(nir_builder *b, nir_def *coefficients)
                     nir_channel(b, coefficients, 2));
 }
 
-static nir_def *
-interpolate_flat_explicit(nir_builder *b, nir_def *coefficients,
-                          unsigned vertex)
-{
-   /* Logical vertex `vertex` maps to hardware vertex `(provoking + vertex) % 3`
-    * in agx_link_varyings_vs_fs(). AGX_SHADE_MODEL_FLAT_VERTEX_1 stores the
-    * flat value in coefficient B (channel 1), while FLAT_VERTEX_0 and
-    * FLAT_VERTEX_2 store it in C (channel 2).
-    */
-   assert(vertex < 3);
-
-   nir_def *use_b;
-   if (vertex == 0) {
-      /* (provoking + 0) % 3 == 1  <=>  provoking == 1 */
-      use_b = nir_load_is_first_fan_agx(b);
-   } else if (vertex == 1) {
-      /* (provoking + 1) % 3 == 1  <=>  provoking == 0 */
-      nir_def *is_fan = nir_load_is_first_fan_agx(b);
-      nir_def *is_last = nir_ine_imm(b, nir_load_provoking_last(b), 0);
-      use_b = nir_inot(b, nir_ior(b, is_fan, is_last));
-   } else {
-      /* (provoking + 2) % 3 == 1  <=>  provoking == 2 */
-      use_b = nir_ine_imm(b, nir_load_provoking_last(b), 0);
-   }
-
-   return nir_bcsel(b, use_b, nir_channel(b, coefficients, 1),
-                    nir_channel(b, coefficients, 2));
-}
-
 static bool
 is_barycentric_coord_intrinsic(nir_intrinsic_op op)
 {
@@ -158,13 +129,6 @@ is_barycentric_coord_intrinsic(nir_intrinsic_op op)
    default:
       return false;
    }
-}
-
-static bool
-is_per_vertex_input_intrinsic(nir_intrinsic_op op)
-{
-   return op == nir_intrinsic_load_input_vertex ||
-          op == nir_intrinsic_load_per_vertex_input;
 }
 
 static nir_def *
@@ -217,52 +181,17 @@ lower_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intr)
    nir_def *u = nir_channel(b, uv, 0);
    nir_def *v = nir_channel(b, uv, 1);
    nir_def *w = nir_fsub(b, nir_fsub(b, nir_imm_float(b, 1.0f), u), v);
-   nir_def *res = nir_vec3(b, u, v, w);
+
+   /* The weights are those of hardware vertices 0, 1 and 2. The hardware
+    * numbers a fan's triangle (0, i + 1, i + 2), as Vulkan does with the last
+    * vertex provoking; with the first, Vulkan numbers it (i + 1, i + 2, 0), so
+    * API vertex k is hardware vertex k + 1.
+    */
+   nir_def *first_fan = nir_load_is_first_fan_agx(b);
+   nir_def *res = nir_vec3(b, nir_bcsel(b, first_fan, v, u),
+                           nir_bcsel(b, first_fan, w, v),
+                           nir_bcsel(b, first_fan, u, w));
    return nir_f2fN(b, res, intr->def.bit_size);
-}
-
-static nir_def *
-lower_per_vertex_channel(nir_builder *b, nir_intrinsic_instr *load,
-                         unsigned channel)
-{
-   nir_src *vtx_src = &load->src[0];
-   nir_def *offset = nir_get_io_offset_src(load)->ssa;
-   unsigned comp = nir_intrinsic_component(load) + channel;
-   nir_io_semantics sem = nir_intrinsic_io_semantics(load);
-
-   nir_def *val;
-   if (nir_src_is_const(*vtx_src)) {
-      unsigned v = nir_src_as_uint(*vtx_src);
-      if (v >= 3)
-         v = 0;
-
-      nir_def *cf = nir_load_coefficients_agx(
-         b, offset, .component = comp, .interp_mode = INTERP_MODE_FLAT,
-         .flags = v + 1, .io_semantics = sem);
-      val = interpolate_flat_explicit(b, cf, v);
-   } else {
-      nir_def *vals[3];
-      for (unsigned v = 0; v < 3; ++v) {
-         nir_def *cf = nir_load_coefficients_agx(
-            b, offset, .component = comp, .interp_mode = INTERP_MODE_FLAT,
-            .flags = v + 1, .io_semantics = sem);
-         vals[v] = interpolate_flat_explicit(b, cf, v);
-      }
-
-      nir_def *vtx = vtx_src->ssa;
-      val = nir_bcsel(b, nir_ieq_imm(b, vtx, 0), vals[0],
-                      nir_bcsel(b, nir_ieq_imm(b, vtx, 1), vals[1], vals[2]));
-   }
-
-   if (val->bit_size != load->def.bit_size) {
-      assert(load->def.bit_size == 16 && val->bit_size == 32);
-
-      val = nir_convert_to_bit_size(
-         b, val, nir_alu_type_get_base_type(nir_intrinsic_dest_type(load)),
-         load->def.bit_size);
-   }
-
-   return val;
 }
 
 static enum glsl_interp_mode
@@ -282,8 +211,7 @@ needs_lower(const nir_instr *instr, UNUSED const void *_)
 
    const nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
 
-   if (is_barycentric_coord_intrinsic(load->intrinsic) ||
-       is_per_vertex_input_intrinsic(load->intrinsic))
+   if (is_barycentric_coord_intrinsic(load->intrinsic))
       return true;
 
    /* at_offset barycentrics need to be lowered */
@@ -354,10 +282,7 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    /* Each component is loaded separated */
    nir_def *values[NIR_MAX_VEC_COMPONENTS] = {NULL};
    for (unsigned i = 0; i < intr->def.num_components; ++i) {
-      if (is_per_vertex_input_intrinsic(intr->intrinsic))
-         values[i] = lower_per_vertex_channel(b, intr, i);
-      else
-         values[i] = interpolate_channel(b, intr, i, layer_as_varying);
+      values[i] = interpolate_channel(b, intr, i, layer_as_varying);
    }
 
    return nir_vec(b, values, intr->def.num_components);
@@ -370,4 +295,29 @@ agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying)
 
    return nir_shader_lower_instructions(s, needs_lower, lower,
                                         &layer_as_varying);
+}
+
+/* The slots of the PerVertexKHR inputs. */
+uint64_t
+agx_nir_per_vertex_inputs(nir_shader *s)
+{
+   uint64_t slots = 0;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_input_vertex)
+               continue;
+
+            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            slots |= BITFIELD64_RANGE(sem.location, sem.num_slots);
+         }
+      }
+   }
+
+   return slots;
 }

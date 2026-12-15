@@ -48,6 +48,7 @@
 #include "hk_entrypoints.h"
 
 #include "poly/nir/poly_nir.h"
+#include "poly/geometry.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
 #include "agx_device.h"
@@ -1136,6 +1137,8 @@ struct hk_border_source {
 /* A fragment twin built for one G17P mesh per-primitive record layout. */
 struct hk_mesh_fs_twin {
    uint8_t comps[64];
+   uint8_t vertex_comps[64];
+   uint16_t max_primitives;
    struct hk_api_shader *shader;
    struct hk_mesh_fs_twin *next;
 };
@@ -15992,6 +15995,9 @@ hk_sibling_loop_ops(nir_shader *nir)
    return total;
 }
 
+static bool hk_lower_fs_per_vertex_input(nir_builder *b,
+                                         nir_intrinsic_instr *intr, void *data);
+
 static VkResult
 hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
@@ -16015,6 +16021,20 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       shader->info.fs.reads_layer =
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
+      /* A mesh shader's fragment twin read them already. */
+      shader->info.fs.per_vertex_inputs = agx_nir_per_vertex_inputs(nir);
+      if (shader->info.fs.per_vertex_inputs) {
+         /* And the weight varyings (hk_lower_fs_barycentric_weights()). */
+         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+         shader->info.fs.per_vertex_inputs |=
+            nir->info.inputs_read &
+            (BITFIELD64_BIT(POLY_BARYCENTRIC_SLOT) |
+             BITFIELD64_BIT(POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT));
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  hk_lower_fs_per_vertex_input, nir_metadata_control_flow,
+                  NULL);
+         nir->info.inputs_read |= BITFIELD64_BIT(POLY_VERTEX_INDEX_SLOT);
+      }
       if (agx_chip_agx3_path(dev->dev.chip))
          shader->info.fs.may_kill = hk_fs_may_kill(nir);
    }
@@ -19329,12 +19349,152 @@ hk_fs_reads_primitive_input(nir_builder *b, nir_intrinsic_instr *intr,
                             void *data)
 {
    if (intr->intrinsic == nir_intrinsic_load_per_primitive_input ||
+       intr->intrinsic == nir_intrinsic_load_input_vertex ||
        (intr->intrinsic == nir_intrinsic_load_input &&
         (nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_PRIMITIVE_ID ||
          nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_LAYER ||
          nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_VIEWPORT)))
       *(bool *)data = true;
    return false;
+}
+
+/* Whether the draw rasterizes an application geometry shader's strips, whose
+ * shared vertices cannot carry per-primitive weights: its per-vertex twin
+ * stores poly_geometry_params::per_vertex_buffer, which a passthrough leaves
+ * zero. */
+static nir_def *
+hk_application_gs_draw(nir_builder *b)
+{
+   nir_def *gp = nir_load_geometry_param_buffer_poly(b);
+   nir_def *buffer = nir_load_global_constant(
+      b, 1, 64,
+      nir_iadd_imm(b, gp, offsetof(struct poly_geometry_params, per_vertex_buffer)),
+      .align_mul = 4);
+   return nir_ine_imm(b, buffer, 0);
+}
+
+/* BaryCoordKHR and BaryCoordNoPerspKHR of a fragment shader reading
+ * PerVertexKHR inputs without a mesh shader. A passthrough geometry shader
+ * (hk_handle_passthrough_gs()) gives its vertices their weights, (1, 0),
+ * (0, 1) or (0, 0), in POLY_BARYCENTRIC_SLOT and
+ * POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT: they clip like any varying, where the
+ * rasterizer's linear weights of a vertex the clipper makes are not the
+ * original primitive's. An application geometry shader's strips share
+ * vertices, so its draws keep the rasterizer's weights, which
+ * agx_nir_lower_interpolation() lowers. */
+static bool
+hk_lower_fs_barycentric_weights(nir_builder *b, nir_intrinsic_instr *intr,
+                                void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_barycentric_coord_pixel:
+   case nir_intrinsic_load_barycentric_coord_centroid:
+   case nir_intrinsic_load_barycentric_coord_sample:
+   case nir_intrinsic_load_barycentric_coord_at_sample:
+   case nir_intrinsic_load_barycentric_coord_at_offset:
+      break;
+   default:
+      return false;
+   }
+
+   const enum glsl_interp_mode mode = nir_intrinsic_interp_mode(intr);
+   nir_def *bary;
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_barycentric_coord_pixel:
+      bary = nir_load_barycentric_pixel(b, 32, .interp_mode = mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_centroid:
+      bary = nir_load_barycentric_centroid(b, 32, .interp_mode = mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_sample:
+      bary = nir_load_barycentric_sample(b, 32, .interp_mode = mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_at_sample:
+      bary = nir_load_barycentric_at_sample(b, 32, intr->src[0].ssa,
+                                            .interp_mode = mode);
+      break;
+   case nir_intrinsic_load_barycentric_coord_at_offset:
+      bary = nir_load_barycentric_at_offset(b, 32, intr->src[0].ssa,
+                                            .interp_mode = mode);
+      break;
+   default:
+      UNREACHABLE("not a barycentric coord intrinsic");
+   }
+
+   const unsigned slot = mode == INTERP_MODE_NOPERSPECTIVE
+                            ? POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT
+                            : POLY_BARYCENTRIC_SLOT;
+   nir_def *w = nir_load_interpolated_input(
+      b, 2, 32, bary, nir_imm_int(b, 0), .component = 0,
+      .dest_type = nir_type_float32,
+      .io_semantics = {.location = slot, .num_slots = 1});
+   nir_def *w0 = nir_channel(b, w, 0), *w1 = nir_channel(b, w, 1);
+   nir_def *weights = nir_f2fN(
+      b, nir_vec3(b, w0, w1, nir_fsub_imm(b, 1.0, nir_fadd(b, w0, w1))),
+      intr->def.bit_size);
+
+   /* The rasterizer's, for an application geometry shader: a copy of the
+    * intrinsic, which this pass does not visit again. A select, not a
+    * branch: the pass keeps the control flow. */
+   nir_instr *hw = nir_instr_clone(b->shader, &intr->instr);
+   nir_builder_instr_insert(b, hw);
+   nir_def_replace(&intr->def,
+                   nir_bcsel(b, hk_application_gs_draw(b),
+                             &nir_instr_as_intrinsic(hw)->def, weights));
+   return true;
+}
+
+/* A PerVertexKHR input of a fragment shader drawn without a mesh shader. The
+ * draw rasterizes through a geometry shader then: a passthrough
+ * (hk_handle_passthrough_gs()) whose vertices carry the indices of their
+ * primitive's vertices in the vertex output buffer, or the application's,
+ * whose per-vertex twin stores its vertices and points at them likewise
+ * (poly_geometry_params::per_vertex_buffer). Read the vertex's value there,
+ * as the stage before wrote it: the clipper may have replaced the vertices
+ * the rasterizer hands over. */
+static bool
+hk_lower_fs_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
+                             void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input_vertex)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *indices = nir_load_input(
+      b, 3, 32, nir_imm_int(b, 0), .dest_type = nir_type_uint32,
+      .io_semantics = {.location = POLY_VERTEX_INDEX_SLOT, .num_slots = 1});
+   nir_def *vertex = nir_vector_extract(
+      b, indices, nir_umin(b, intr->src[0].ssa, nir_imm_int(b, 2)));
+
+   /* The buffer and its output mask: poly_geometry_params::per_vertex_buffer
+    * and per_vertex_outputs when set, else poly_vertex_params::output_buffer
+    * and outputs, laid out alike. */
+   nir_def *gp = nir_iadd_imm(b, nir_load_geometry_param_buffer_poly(b),
+                              offsetof(struct poly_geometry_params,
+                                       per_vertex_buffer));
+   nir_def *vp = nir_iadd_imm(b, nir_load_vertex_param_buffer_poly(b),
+                              offsetof(struct poly_vertex_params, output_buffer));
+   nir_def *gs = nir_load_global_constant(b, 1, 64, gp, .align_mul = 4);
+   nir_def *pair = nir_bcsel(b, nir_ine_imm(b, gs, 0), gp, vp);
+   nir_def *buffer = nir_load_global_constant(b, 1, 64, pair, .align_mul = 4);
+   nir_def *mask = nir_load_global_constant(b, 1, 64, nir_iadd_imm(b, pair, 8),
+                                            .align_mul = 4);
+
+   /* poly_tcs_in_offs_el() */
+   nir_def *location = nir_iadd_imm(b, intr->src[1].ssa,
+                                    nir_intrinsic_io_semantics(intr).location);
+   nir_def *below = nir_iadd_imm(b, nir_ishl(b, nir_imm_int64(b, 1), location), -1);
+   nir_def *el = nir_iadd(b, nir_imul(b, vertex, nir_bit_count(b, mask)),
+                          nir_bit_count(b, nir_iand(b, mask, below)));
+   nir_def *addr = nir_iadd(b, buffer, nir_u2u64(b, nir_imul_imm(b, el, 16)));
+   addr = nir_iadd_imm(b, addr, 4 * nir_intrinsic_component(intr));
+
+   /* One raw word per component, as for geometry shader inputs. */
+   nir_def *value = nir_load_global_constant(b, intr->def.num_components, 32,
+                                             addr, .align_mul = 4);
+   nir_def_replace(&intr->def, nir_u2uN(b, value, intr->def.bit_size));
+   return true;
 }
 
 static struct hk_border_source *
@@ -19491,6 +19651,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool twin_keep_border,
                   const struct hk_pack_loop_bound *pack_loop_bound,
                   bool can_post_lower_in,
+                  bool per_vertex,
                   struct hk_api_shader **shader_out)
 {
    VkResult result;
@@ -19753,6 +19914,15 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
        dev->vk.enabled_features.meshShader)
       nir_shader_intrinsics_pass(nir, hk_fs_reads_primitive_input,
                                  nir_metadata_all, &reads_primitive_input);
+   /* Likewise a G17P mesh shader or a geometry shader compiled without its
+    * fragment shader keeps its NIR to compile the twin that stores the values
+    * PerVertexKHR inputs read (hk_per_vertex_twin()). */
+   if (((agx_chip_gen1_mesh(dev->dev.chip) &&
+         nir->info.stage == MESA_SHADER_MESH) ||
+        nir->info.stage == MESA_SHADER_GEOMETRY) &&
+       !per_vertex && !nir->info.internal &&
+       dev->vk.enabled_features.fragmentShaderBarycentric)
+      reads_primitive_input = true;
    if (reads_primitive_input) {
       if (!hk_serialize_nested_nir(nir, &mesh_nir, &mesh_nir_size)) {
          free(sparse_bda_nir);
@@ -19974,6 +20144,19 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       hk_prune_unused_fragment_colors(nir, &key_tmp.fs);
       if (lr_nir)
          hk_prune_unused_fragment_colors(lr_nir, &key_tmp.fs);
+
+      /* After interstage linking, which would drop an input that no
+       * previous stage writes, and before the sample lowering. */
+      if (agx_nir_per_vertex_inputs(nir)) {
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  hk_lower_fs_barycentric_weights, nir_metadata_control_flow,
+                  NULL);
+      }
+      if (lr_nir && agx_nir_per_vertex_inputs(lr_nir)) {
+         NIR_PASS(_, lr_nir, nir_shader_intrinsics_pass,
+                  hk_lower_fs_barycentric_weights, nir_metadata_control_flow,
+                  NULL);
+      }
    }
 
    bool sample_variants = false;
@@ -20249,7 +20432,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       }
    m5_mesh_layout:;
       bool layout_ok = m5_mesh ? agx_m5_mesh_gather_varyings(nir, &varyings)
-                              : agx_gen1_mesh_gather_varyings(nir, &varyings);
+                              : agx_gen1_mesh_gather_varyings(nir, &varyings,
+                                                              per_vertex);
       varyings.clip_m1_1 = clip_m1_1 && agx_chip_native_or_m5(dev->dev.chip);
       if (agx_chip_native_or_m5(dev->dev.chip) &&
           nir->info.mesh.primitive_type == MESA_PRIM_LINES) {
@@ -20333,9 +20517,15 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                         m5_mesh && layout_ok && varyings.lv, false, -1);
       shader->info.uvs.mesh_primitive_page = varyings.primitive_stride_B != 0;
       shader->info.mesh.primitive_stride_B = varyings.primitive_stride_B;
-      if (!m5_mesh)
+      if (!m5_mesh) {
          memcpy(shader->g17p_mesh_primitive_comps, varyings.primitive_comps,
                 sizeof(shader->g17p_mesh_primitive_comps));
+         memcpy(shader->g17p_mesh_vertex_comps, varyings.vertex_comps,
+                sizeof(shader->g17p_mesh_vertex_comps));
+         shader->info.mesh.g17p_storage_B =
+            varyings.primitive_stride_B * nir->info.mesh.max_primitives_out +
+            varyings.vertex_words * 4 * nir->info.mesh.max_vertices_out;
+      }
       ralloc_free(layout.shader);
       if (layout_ok && varyings.dynamic &&
           nir->info.known_interpolation_qualifiers) {
@@ -20584,7 +20774,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (!hk_nir_lower_gs(nir, &count, &rast, &pre_gs,
                            &count_variant->info.gs,
                            hk_native_rq_profile(dev) ? &rq_layout : NULL,
-                           sw_gs_queries, side_effects, NULL)) {
+                           sw_gs_queries, side_effects, NULL, per_vertex)) {
          ralloc_free(nir);
          ralloc_free(count);
          ralloc_free(rast);
@@ -20674,6 +20864,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (nir->xfb_info != NULL) {
          next_stage |= VK_SHADER_STAGE_GEOMETRY_BIT;
       }
+
+      /* So is one for PerVertexKHR fragment inputs (hk_handle_passthrough_gs()). */
+      if (per_vertex)
+         next_stage |= VK_SHADER_STAGE_GEOMETRY_BIT;
 
       /* Native TES ray queries execute in Poly's compute variant, which
        * needs the software variant (see hk_tes_ray_queries_in_compute()).
@@ -21080,7 +21274,12 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             false, bs_ptr, s2d_ptr, co_ptr,
                                             NULL, NULL, false, false, 0u, 0u,
                                             false, false, HK_TWIN_BORDER, false,
-                                            NULL, false, shader_out);
+                                            NULL, false,
+                                            (info->stage == MESA_SHADER_VERTEX ||
+                                             info->stage == MESA_SHADER_TESS_EVAL) &&
+                                               dev->vk.enabled_features
+                                                  .fragmentShaderBarycentric,
+                                            shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
    if (s2d_cand.tiled_nir)
@@ -21167,6 +21366,15 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                    : obj->min_lod_emulated_mask;
    const bool twin_sparse_bda_lowered =
       twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
+   /* The per-vertex twin of a mesh shader and the minLod twin of that, or a
+    * twin of a vertex stage compiled for PerVertexKHR fragment inputs. */
+   const bool stores = obj->vk.stage == MESA_SHADER_MESH ||
+                       obj->vk.stage == MESA_SHADER_GEOMETRY;
+   const bool per_vertex =
+      stores ? src == obj->mesh_source || obj->per_vertex_twin
+             : (obj->vk.stage == MESA_SHADER_VERTEX ||
+                obj->vk.stage == MESA_SHADER_TESS_EVAL) &&
+                  obj->variants[HK_VS_VARIANT_SW].compiled;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
                                             NULL, NULL, NULL, m5_no_grid_record,
@@ -21176,7 +21384,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                             twin_min_lod_cand,
                                             twin_min_lod_emu, false,
                                             twin_sparse_bda_lowered, twin_kind,
-                                            keep_border_emu, NULL, false, &shader);
+                                            keep_border_emu, NULL, false, per_vertex,
+                                            &shader);
    if (result == VK_SUCCESS) {
       for (unsigned v = 0; v < hk_api_num_variants(shader); ++v) {
          if (shader->variants[v].g17p_mono_postopt_nir) {
@@ -21184,6 +21393,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
             shader->variants[v].g17p_mono_postopt_nir = NULL;
          }
       }
+      shader->per_vertex_twin = stores && per_vertex;
    }
    const bool is_emulation_twin =
       !mesh_fs && (src == obj->border_source || src == obj->min_lod_source ||
@@ -21452,6 +21662,12 @@ hk_border_twin(struct hk_device *dev, struct hk_api_shader *obj)
    return hk_source_twin(dev, obj, obj->border_source, HK_TWIN_BORDER);
 }
 
+struct hk_api_shader *
+hk_per_vertex_twin(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   return hk_source_twin(dev, obj, obj->mesh_source, HK_TWIN_BORDER);
+}
+
 static struct hk_api_shader *
 hk_min_lod_twin_for_mask(struct hk_device *dev, struct hk_api_shader *obj,
                          uint32_t active)
@@ -21598,24 +21814,34 @@ hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
 
    struct hk_border_source *src = obj->mesh_source;
    const uint8_t *comps = mesh->g17p_mesh_primitive_comps;
+   const uint8_t *vertex_comps = mesh->g17p_mesh_vertex_comps;
+   const uint16_t max_primitives = mesh->info.mesh.max_primitives;
    VkResult result = VK_SUCCESS;
 
    simple_mtx_lock(&src->lock);
    struct hk_mesh_fs_twin *twin = obj->mesh_twins;
-   while (twin && memcmp(twin->comps, comps, sizeof(twin->comps)))
+   while (twin && (memcmp(twin->comps, comps, sizeof(twin->comps)) ||
+                   memcmp(twin->vertex_comps, vertex_comps,
+                          sizeof(twin->vertex_comps)) ||
+                   twin->max_primitives != max_primitives))
       twin = twin->next;
    if (!twin && !(twin = calloc(1, sizeof(*twin)))) {
       result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    } else if (!twin->shader) {
       /* A listed twin always has a shader, so this one is new. */
-      struct agx_m5_mesh_varyings layout = {0};
+      struct agx_m5_mesh_varyings layout = {
+         .max_primitives = max_primitives,
+      };
       memcpy(layout.primitive_comps, comps, sizeof(twin->comps));
+      memcpy(layout.vertex_comps, vertex_comps, sizeof(twin->vertex_comps));
       agx_gen1_mesh_record_layout(&layout);
       result = hk_compile_twin(dev, obj, src, &layout, HK_TWIN_BORDER, true,
                                obj->min_lod_emulated_mask, NULL,
                                &twin->shader);
       if (result == VK_SUCCESS) {
          memcpy(twin->comps, comps, sizeof(twin->comps));
+         memcpy(twin->vertex_comps, vertex_comps, sizeof(twin->vertex_comps));
+         twin->max_primitives = max_primitives;
          twin->next = obj->mesh_twins;
          obj->mesh_twins = twin;
       } else {
@@ -22885,8 +23111,18 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       nir_opt_varyings_bulk(active_shaders, active_count, true, UINT32_MAX,
                             UINT32_MAX, nir_opts, NULL, NULL);
 
+   /* Whether the fragment shader compiled with these reads PerVertexKHR
+    * inputs: they read what the stage before stores for them. */
+   bool fs_per_vertex = false;
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (shaders[i]->info.stage == MESA_SHADER_FRAGMENT)
+         fs_per_vertex = agx_nir_per_vertex_inputs(shaders[i]) != 0;
+   }
+
    /* A fragment shader compiled together with its mesh shader reads the
-    * per-primitive records with that mesh shader's record layout. */
+    * per-primitive records and per-vertex values with that mesh shader's
+    * layout; the mesh shader then stores the per-vertex values the fragment
+    * shader reads. */
    if (agx_chip_gen1_mesh(dev->dev.chip) && has_mesh) {
       nir_shader *mesh_nir = NULL, *fs_nir = NULL;
       for (uint32_t i = 0; i < shader_count; i++) {
@@ -22897,7 +23133,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
       struct agx_m5_mesh_varyings mesh_varyings;
       if (mesh_nir && fs_nir &&
-          agx_gen1_mesh_gather_varyings(mesh_nir, &mesh_varyings))
+          agx_gen1_mesh_gather_varyings(mesh_nir, &mesh_varyings,
+                                        fs_per_vertex))
          agx_nir_lower_gen1_mesh_fragment_layout(fs_nir, &mesh_varyings);
    }
 
@@ -22947,6 +23184,15 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       agx_chip_g17_m5(dev->dev.chip) && !has_fragment &&
       !hk_pipeline_has_no_fragment_shader(state);
 
+   /* A vertex stage feeding a fragment shader that reads PerVertexKHR
+    * inputs, or one it is not compiled with when the device may create such
+    * a fragment shader, also compiles its compute variant: those draws
+    * rasterize through a passthrough geometry shader. */
+   const bool vertex_per_vertex =
+      has_fragment ? fs_per_vertex
+                   : dev->vk.enabled_features.fragmentShaderBarycentric &&
+                        !hk_pipeline_has_no_fragment_shader(state);
+
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result;
       if (i == folded_gs_idx) {
@@ -22993,6 +23239,10 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    deferred_sparse_bda[i], sparse_bda_lowered[i],
                                    HK_TWIN_BORDER, false, &pack_loop_bounds[i],
                                    can_post_lower[i],
+                                   stage_info.stage == MESA_SHADER_MESH ||
+                                   stage_info.stage == MESA_SHADER_GEOMETRY
+                                      ? has_fragment && fs_per_vertex
+                                      : vertex_per_vertex,
                                    (struct hk_api_shader **)&shaders_out[i]);
       }
       if (bs_cands[i].tiled_nir) {
@@ -23306,9 +23556,11 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
    if (blob->overrun)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    const uint32_t root_descriptor_size = blob_read_uint32(blob);
-   uint8_t mesh_primitive_comps[64] = {0};
-   if (agx_chip_gen1_mesh(dev->dev.chip) && info.stage == MESA_SHADER_MESH)
+   uint8_t mesh_primitive_comps[64] = {0}, mesh_vertex_comps[64] = {0};
+   if (agx_chip_gen1_mesh(dev->dev.chip) && info.stage == MESA_SHADER_MESH) {
       blob_copy_bytes(blob, mesh_primitive_comps, sizeof(mesh_primitive_comps));
+      blob_copy_bytes(blob, mesh_vertex_comps, sizeof(mesh_vertex_comps));
+   }
 
    struct agx_shader_info b_info;
    blob_copy_bytes(blob, &b_info, sizeof(b_info));
@@ -23370,6 +23622,8 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
       shader->root_descriptor_size = root_descriptor_size;
       memcpy(shader->g17p_mesh_primitive_comps, mesh_primitive_comps,
              sizeof(mesh_primitive_comps));
+      memcpy(shader->g17p_mesh_vertex_comps, mesh_vertex_comps,
+             sizeof(mesh_vertex_comps));
       shader->agx3_vdm_state_update = agx3_vdm_state_update;
       shader->pack_loop_bound = pack_loop_bound;
       shader->b.info.binary_size = 0;
@@ -23409,6 +23663,8 @@ hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
    shader->root_descriptor_size = root_descriptor_size;
    memcpy(shader->g17p_mesh_primitive_comps, mesh_primitive_comps,
           sizeof(mesh_primitive_comps));
+   memcpy(shader->g17p_mesh_vertex_comps, mesh_vertex_comps,
+          sizeof(mesh_vertex_comps));
    shader->agx3_vdm_state_update = agx3_vdm_state_update;
    shader->pack_loop_bound = pack_loop_bound;
    hk_shader_init_vdm_no_cprog(dev->dev.chip, shader);
@@ -25103,9 +25359,12 @@ hk_shader_serialize(struct vk_device *vk_dev, const struct hk_shader *shader,
    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
    blob_write_uint32(blob, shader->root_descriptor_size);
    if (agx_chip_gen1_mesh(dev->dev.chip) &&
-       shader->info.stage == MESA_SHADER_MESH)
+       shader->info.stage == MESA_SHADER_MESH) {
       blob_write_bytes(blob, shader->g17p_mesh_primitive_comps,
                        sizeof(shader->g17p_mesh_primitive_comps));
+      blob_write_bytes(blob, shader->g17p_mesh_vertex_comps,
+                       sizeof(shader->g17p_mesh_vertex_comps));
+   }
    blob_write_bytes(blob, &shader->b.info, sizeof(shader->b.info));
    if (!hk_agx3_vdm_program_cache_serialize(
           blob, &shader->agx3_vdm_state_update))

@@ -6425,6 +6425,68 @@ TEST(NativeForms, M5MeshClipDistancesPublishVaryingAndClippingPlanes)
    }
 }
 
+TEST(NativeForms, Gen1MeshVertexAreaFollowsRecords)
+{
+   /* A mesh shader stored for PerVertexKHR fragment inputs: two user slots
+    * (a vec2 and a vec4) take 6 words per vertex, after the max_primitives
+    * records, which gain the packed corner indices after the per-primitive
+    * word. The fragment twin's layout, built from the same words, agrees. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "gen1 mesh per-vertex");
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.max_vertices_out = 64;
+   b.shader->info.mesh.max_primitives_out = 40;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_VAR(0) |
+      VARYING_BIT_VAR(3) | VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_VAR(5);
+   b.shader->info.per_primitive_outputs =
+      VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_VAR(5);
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 3), nir_imm_int(&b, 1),
+                                      nir_imm_int(&b, 0));
+   nir_store_per_vertex_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1),
+      nir_imm_int(&b, 0), nir_imm_int(&b, 0), .write_mask = 15,
+      .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   nir_store_per_vertex_output(&b, nir_imm_vec2(&b, 1, 2), nir_imm_int(&b, 0),
+      nir_imm_int(&b, 0), .write_mask = 3, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_store_per_vertex_output(&b, nir_imm_ivec4(&b, 1, 2, 3, 4),
+      nir_imm_int(&b, 0), nir_imm_int(&b, 0), .write_mask = 15,
+      .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_VAR3, .num_slots = 1});
+   nir_store_per_primitive_output(&b, nir_imm_int(&b, 7), nir_imm_int(&b, 0),
+      nir_imm_int(&b, 0), .write_mask = 1, .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_VAR5, .num_slots = 1});
+   nir_store_per_primitive_output(&b, nir_imm_ivec3(&b, 0, 1, 2),
+      nir_imm_int(&b, 0), nir_imm_int(&b, 0), .write_mask = 7,
+      .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                       .num_slots = 1});
+
+   struct agx_m5_mesh_varyings v;
+   ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, true));
+   EXPECT_EQ(v.vertex_words, 6u);
+   EXPECT_EQ(v.vertex_first[VARYING_SLOT_VAR0], 0u);
+   EXPECT_EQ(v.vertex_first[VARYING_SLOT_VAR3], 2u);
+   EXPECT_EQ(v.corner_word, 1u);
+   EXPECT_EQ(v.primitive_stride_B, 8u);
+   EXPECT_EQ(v.vertex_area_B, 8u * 40u);
+
+   struct agx_m5_mesh_varyings twin = {.max_primitives = 40};
+   memcpy(twin.primitive_comps, v.primitive_comps, sizeof(twin.primitive_comps));
+   memcpy(twin.vertex_comps, v.vertex_comps, sizeof(twin.vertex_comps));
+   agx_gen1_mesh_record_layout(&twin);
+   EXPECT_EQ(twin.vertex_area_B, v.vertex_area_B);
+   EXPECT_EQ(twin.corner_word, v.corner_word);
+   EXPECT_EQ(twin.primitive_stride_B, v.primitive_stride_B);
+
+   ASSERT_TRUE(agx_nir_lower_gen1_mesh(b.shader, &v));
+   nir_validate_shader(b.shader, "gen1 mesh per-vertex");
+   ralloc_free(b.shader);
+}
+
 TEST(NativeForms, Gen1MeshClipCullPointSizeFollowHardwareUVSOrder)
 {
    /* Two clip and one cull distance plus gl_CullPrimitiveEXT. User words
@@ -6466,7 +6528,7 @@ TEST(NativeForms, Gen1MeshClipCullPointSizeFollowHardwareUVSOrder)
          .io_semantics = {.location = VARYING_SLOT_CULL_PRIMITIVE,
                           .num_slots = 1});
       struct agx_m5_mesh_varyings v;
-      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v));
+      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, false));
       const unsigned psiz = prim == MESA_PRIM_POINTS;
       EXPECT_TRUE(v.cull_primitive);
       EXPECT_EQ(v.components[VARYING_SLOT_CLIP_DIST0], 3u);
@@ -6521,7 +6583,7 @@ TEST(NativeForms, Gen1MeshPointSizeKeepsFixedWordWithDynamicSelectors)
       .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
                        .num_slots = 1});
    struct agx_m5_mesh_varyings v;
-   ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v));
+   ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, false));
    ASSERT_TRUE(v.dynamic);
    const unsigned psiz = v.first[VARYING_SLOT_PSIZ];
    EXPECT_EQ(psiz, 10u);
@@ -6594,7 +6656,7 @@ TEST(NativeForms, Gen1MeshLayerExportsFromThreadgroupMemory)
          nir_imm_int(&b, 0), .write_mask = 1, .src_type = nir_type_uint32,
          .io_semantics = {.location = VARYING_SLOT_LAYER, .num_slots = 1});
       struct agx_m5_mesh_varyings v;
-      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v));
+      ASSERT_TRUE(agx_gen1_mesh_gather_varyings(b.shader, &v, false));
       EXPECT_TRUE(v.lv);
       EXPECT_EQ(v.primitive_stride_B, 4u);
       const unsigned shared_before = b.shader->info.shared_size;
@@ -7715,7 +7777,7 @@ TEST(NativeForms, Gen1MeshExportFencesCoverGenericShapesAndPartialCounts)
             }
          }
          struct agx_m5_mesh_varyings v;
-         ASSERT_TRUE(agx_gen1_mesh_gather_varyings(s, &v));
+         ASSERT_TRUE(agx_gen1_mesh_gather_varyings(s, &v, false));
          ASSERT_TRUE(agx_nir_lower_gen1_mesh(s, &v));
          nir_validate_shader(s, "gen1 mesh export phase scopes");
          unsigned phase=0, index_sites=0, vertex_sites=0;

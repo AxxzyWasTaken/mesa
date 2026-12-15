@@ -48,6 +48,6 @@ bool hk_nir_lower_gs(nir_shader *gs, nir_shader **count, nir_shader **rast,
                      const struct agx_gen1_ray_query_layout *rq_layout,
                      enum hk_gs_ray_query_mode sw_ray_queries,
                      enum poly_gs_side_effects side_effects,
-                     poly_nir_remove_dead_fn remove_dead);
+                     poly_nir_remove_dead_fn remove_dead, bool per_vertex);
 
 #endif

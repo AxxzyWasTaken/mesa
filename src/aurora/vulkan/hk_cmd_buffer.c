@@ -4389,11 +4389,8 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
          const bool fan = gfx->topology == AGX_PRIMITIVE_TRIANGLE_FAN &&
                           (gfx->provoking == 1 || gfx->provoking == 2);
          if (b->perspective || b->barycentric ||
-             (b->explicit_vertex && b->vertex > 2) ||
              (!point && !line && !triangle && !fan))
             return false;
-      } else if (b->explicit_vertex) {
-         return false;
       }
       if (b->slot == VARYING_SLOT_POS) {
          /* System coefficients precede user coefficients: optional W,
@@ -4471,7 +4468,7 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
           * into VK_ERROR_FEATURE_NOT_PRESENT for no conformance gain. */
          if (b->barycentric) {
             if (b->offset != 0 || b->count != 2 || !b->smooth ||
-                b->explicit_vertex || (b->perspective && !has_rhw))
+                (b->perspective && !has_rhw))
                return false;
             ++user_bindings;
             next_cf += b->count;
@@ -4516,7 +4513,12 @@ hk_g17p_smooth_varyings_supported_uncached(struct hk_cmd_buffer *cmd,
                                  b->slot <= VARYING_SLOT_VAR31) ||
                                 b->slot == VARYING_SLOT_LAYER ||
                                 b->slot == VARYING_SLOT_VIEWPORT || clip_slot ||
-                                cull_slot;
+                                cull_slot ||
+                                /* PerVertexKHR vertex indices (flat) and
+                                 * barycentric weights */
+                                b->slot == POLY_VERTEX_INDEX_SLOT ||
+                                b->slot == POLY_BARYCENTRIC_SLOT ||
+                                b->slot == POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT;
          if (!user_slot || (cull_slot && (b->perspective || !b->smooth)) ||
              (b->perspective && !has_rhw))
             return false;

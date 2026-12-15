@@ -201,7 +201,6 @@ struct coefficient_info {
    BITSET_DECLARE(smooth, VARYING_NUM_COMPONENTS);
    BITSET_DECLARE(flat, VARYING_NUM_COMPONENTS);
    BITSET_DECLARE(noperspective, VARYING_NUM_COMPONENTS);
-   BITSET_DECLARE(explicit_flat[3], VARYING_NUM_COMPONENTS);
 };
 
 static BITSET_WORD *
@@ -235,11 +234,9 @@ gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    /* Look for input loads and grab the instruction with the interp mode */
    nir_intrinsic_instr *bary;
    unsigned nr = 1;
-   unsigned explicit_flags = 0;
 
    if (intr->intrinsic == nir_intrinsic_load_coefficients_agx) {
       bary = intr;
-      explicit_flags = nir_intrinsic_flags(intr);
       /* Always load a scalar */
    } else if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
       bary = nir_src_as_intrinsic(intr->src[0]);
@@ -256,14 +253,7 @@ gather_cf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (sem.location == AGX_BARYCENTRIC_PERSP_SLOT)
       BITSET_SET(info->noperspective, VARYING_SLOT_POS + 3);
 
-   BITSET_WORD *set;
-   if (explicit_flags) {
-      assert(explicit_flags <= 3 &&
-             nir_intrinsic_interp_mode(bary) == INTERP_MODE_FLAT);
-      set = info->explicit_flat[explicit_flags - 1];
-   } else {
-      set = bitset_for_interp(data, nir_intrinsic_interp_mode(bary));
-   }
+   BITSET_WORD *set = bitset_for_interp(data, nir_intrinsic_interp_mode(bary));
    nir_src *offset = nir_get_io_offset_src(intr);
 
    /* Mark the exact range for direct loads to minimize CF registers, but mark a
@@ -333,17 +323,14 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
       bool smooth = BITSET_TEST_COUNT(info.smooth, i * 4, 4);
       bool flat = BITSET_TEST_COUNT(info.flat, i * 4, 4);
       bool noperspective = BITSET_TEST_COUNT(info.noperspective, i * 4, 4);
-      bool any_explicit = BITSET_TEST_COUNT(info.explicit_flat[0], i * 4, 4) ||
-                          BITSET_TEST_COUNT(info.explicit_flat[1], i * 4, 4) ||
-                          BITSET_TEST_COUNT(info.explicit_flat[2], i * 4, 4);
 
-      if (!(smooth || flat || noperspective || any_explicit))
+      if (!(smooth || flat || noperspective))
          continue;
 
       if (i == AGX_BARYCENTRIC_PERSP_SLOT || i == AGX_BARYCENTRIC_LINEAR_SLOT) {
          bool persp = (i == AGX_BARYCENTRIC_PERSP_SLOT);
-         assert(persp ? (smooth && !flat && !noperspective && !any_explicit)
-                      : (noperspective && !smooth && !flat && !any_explicit));
+         assert(persp ? (smooth && !flat && !noperspective)
+                      : (noperspective && !smooth && !flat));
 
          var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
             .cf_base = var->nr_cf,
@@ -368,7 +355,7 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
        *
        * SPIR-V should obey this as well although the spec text is muddier.
        */
-      assert((smooth + (flat || any_explicit) + noperspective) == 1 &&
+      assert((smooth + flat + noperspective) == 1 &&
              "slots must have consistent interpolation");
 
       if (!(smooth || flat || noperspective))
@@ -405,52 +392,16 @@ assign_coefficient_regs(nir_shader *nir, struct agx_varyings_fs *var)
 
       var->nr_cf += count;
    }
-
-   for (unsigned v = 0; v < 3; ++v) {
-      for (unsigned i = VARYING_SLOT_POS + 1; i < VARYING_SLOT_MAX; ++i) {
-         if (!BITSET_TEST_COUNT(info.explicit_flat[v], i * 4, 4))
-            continue;
-
-         unsigned offset = 0;
-         for (offset = 0;
-              offset < 4 && !BITSET_TEST(info.explicit_flat[v], (i * 4) + offset);
-              ++offset)
-            ;
-
-         unsigned count = 0;
-         for (unsigned c = offset; c < 4; ++c) {
-            if (BITSET_TEST(info.explicit_flat[v], (i * 4) + c))
-               count = c - offset + 1;
-         }
-         assert(count >= 1 && (count + offset) <= 4);
-
-         var->bindings[var->nr_bindings++] = (struct agx_cf_binding){
-            .cf_base = var->nr_cf,
-            .slot = i,
-            .offset = offset,
-            .count = count,
-            .smooth = false,
-            .perspective = false,
-            .explicit_vertex = 1,
-            .vertex = v,
-         };
-
-         var->nr_cf += count;
-      }
-   }
 }
 
 static agx_index
-agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
-              bool explicit_vertex, unsigned vertex)
+agx_get_cf(agx_context *ctx, gl_varying_slot slot, unsigned offset)
 {
    struct agx_varyings_fs *varyings = &ctx->out->varyings.fs;
 
    /* We already have an appropriate binding, find it */
    for (unsigned b = 0; b < varyings->nr_bindings; ++b) {
       if (varyings->bindings[b].slot == slot &&
-          (bool)varyings->bindings[b].explicit_vertex == explicit_vertex &&
-          (!explicit_vertex || varyings->bindings[b].vertex == vertex) &&
           (slot != VARYING_SLOT_POS ||
            offset == varyings->bindings[b].offset)) {
 
@@ -462,12 +413,6 @@ agx_get_cf_ex(agx_context *ctx, gl_varying_slot slot, unsigned offset,
    }
 
    UNREACHABLE("all coefficient registers preassigned");
-}
-
-static agx_index
-agx_get_cf(agx_context *ctx, gl_varying_slot slot, unsigned offset)
-{
-   return agx_get_cf_ex(ctx, slot, offset, false, 0);
 }
 
 /* Builds a 64-bit hash table key for an index */
@@ -749,19 +694,7 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
       location += nir_src_as_uint(*offset);
    }
 
-   bool explicit_vertex = false;
-   unsigned vertex = 0;
-   if (intr->intrinsic == nir_intrinsic_load_coefficients_agx) {
-      unsigned flags = nir_intrinsic_flags(intr);
-      if (flags) {
-         assert(flags <= 3);
-         explicit_vertex = true;
-         vertex = flags - 1;
-      }
-   }
-
-   agx_index I = agx_get_cf_ex(b->shader, location, nir_intrinsic_component(intr),
-                               explicit_vertex, vertex);
+   agx_index I = agx_get_cf(b->shader, location, nir_intrinsic_component(intr));
 
    /* If we have a non-constant offset, we add it to the CF. Offsets are in
     * vec4 slots (unless we're compact) but the CF is in components, so we need
@@ -23053,7 +22986,6 @@ lower_indirect_fs_input(nir_builder *b, nir_intrinsic_instr *intr,
             b, nir_imm_int(b, 0),
             .component = nir_intrinsic_component(intr),
             .interp_mode = nir_intrinsic_interp_mode(intr),
-            .flags = nir_intrinsic_flags(intr),
             .io_semantics = one_sem);
       } else {
          one = nir_load_input(

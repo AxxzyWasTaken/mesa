@@ -10734,7 +10734,7 @@ test_g17p_barycentric_coords(void)
       bool match = rhw->slot == VARYING_SLOT_POS && rhw->offset == 3 &&
                    rhw->count == 1 && rhw->smooth && !rhw->perspective &&
                    bc_b->barycentric && bc_b->smooth && bc_b->perspective &&
-                   bc_b->offset == 0 && bc_b->count == 2 && !bc_b->explicit_vertex;
+                   bc_b->offset == 0 && bc_b->count == 2;
       free(part.binary);
       if (!match) {
          fprintf(stderr, "bary persp pixel binding mismatch\n");
@@ -10765,7 +10765,7 @@ test_g17p_barycentric_coords(void)
       }
       const struct agx_cf_binding *bc_b = &part.info.varyings.fs.bindings[0];
       bool match = bc_b->barycentric && bc_b->smooth && !bc_b->perspective &&
-                   bc_b->offset == 0 && bc_b->count == 2 && !bc_b->explicit_vertex;
+                   bc_b->offset == 0 && bc_b->count == 2;
       free(part.binary);
       if (!match) {
          fprintf(stderr, "bary linear pixel binding mismatch\n");
@@ -10854,123 +10854,6 @@ test_g17p_barycentric_coords(void)
                  persp, has_rhw, has_bary);
          return false;
       }
-   }
-
-   return true;
-}
-
-static bool
-test_g17p_per_vertex_inputs(void)
-{
-   /* 1. Constant vertex 1 via load_per_vertex_input: only vertex 1 bound */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-const1");
-      nir_def *v = nir_load_per_vertex_input(
-         &b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, v);
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 1 ||
-          part.info.varyings.fs.nr_cf != 4) {
-         fprintf(stderr, "per-vertex const1 failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[0];
-      bool match = cb->slot == VARYING_SLOT_VAR0 && cb->offset == 0 &&
-                   cb->count == 4 && !cb->smooth && !cb->perspective &&
-                   !cb->barycentric && cb->explicit_vertex && cb->vertex == 1;
-      free(part.binary);
-      if (!match) {
-         fprintf(stderr, "per-vertex const1 binding mismatch\n");
-         return false;
-      }
-   }
-
-   /* 2. Constant vertices 0 and 2 via load_input_vertex */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-input-vertex-const02");
-      nir_def *v0 = nir_load_input_vertex(
-         &b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_def *v2 = nir_load_input_vertex(
-         &b, 4, 32, nir_imm_int(&b, 2), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, nir_fadd(&b, v0, v2));
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 2 ||
-          part.info.varyings.fs.nr_cf != 8) {
-         fprintf(stderr, "input-vertex const02 failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      const struct agx_cf_binding *b0 = &part.info.varyings.fs.bindings[0];
-      const struct agx_cf_binding *b2 = &part.info.varyings.fs.bindings[1];
-      bool match = b0->slot == VARYING_SLOT_VAR0 && b0->explicit_vertex &&
-                   b0->vertex == 0 && !b0->smooth && b0->count == 4 &&
-                   b2->slot == VARYING_SLOT_VAR0 && b2->explicit_vertex &&
-                   b2->vertex == 2 && !b2->smooth && b2->count == 4;
-      free(part.binary);
-      if (!match) {
-         fprintf(stderr, "input-vertex const02 binding mismatch\n");
-         return false;
-      }
-   }
-
-   /* 3. Dynamic vertex index via load_per_vertex_input: all 3 vertices bound */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-dynamic");
-      nir_def *idx = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
-      nir_def *v = nir_load_per_vertex_input(
-         &b, 4, 32, idx, nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, v);
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 3 ||
-          part.info.varyings.fs.nr_cf != 12) {
-         fprintf(stderr, "per-vertex dynamic failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      for (unsigned vtx = 0; vtx < 3; ++vtx) {
-         const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[vtx];
-         if (cb->slot != VARYING_SLOT_VAR0 || !cb->explicit_vertex ||
-             cb->vertex != vtx || cb->smooth || cb->perspective ||
-             cb->count != 4 || cb->cf_base != vtx * 4) {
-            fprintf(stderr, "per-vertex dynamic binding %u mismatch\n", vtx);
-            free(part.binary);
-            return false;
-         }
-      }
-      free(part.binary);
    }
 
    return true;
@@ -11900,7 +11783,6 @@ main(int argc, char **argv)
    RUN(test_g18g_storage_images_entry_limit);
    RUN(test_g18g_raw_vbo_packed_loads);
    RUN(test_g17p_barycentric_coords);
-   RUN(test_g17p_per_vertex_inputs);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

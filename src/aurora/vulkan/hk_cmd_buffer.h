@@ -1935,6 +1935,10 @@ struct hk_graphics_state {
     * NULL to draw with the bound fragment shader itself. */
    struct hk_api_shader *mesh_fs;
 
+   /* The bound mesh and geometry shaders as bound, while their per-vertex
+    * twins may stand in for them (hk_select_per_vertex()). */
+   struct hk_api_shader *mesh_base, *gs_base;
+
    /* The zs_self_dep twin of the bound fragment shader while a dynamic
     * depth/stencil feedback loop is enabled (hk_fbl_twin()), or NULL. */
    struct hk_api_shader *fbl_fs;
