@@ -484,6 +484,13 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
          return false;
    }
 
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       I->op == AGX_OPCODE_ST_VARY && s == 1) {
+      if (ctx->is_preamble || I->nr_srcs != 2 || I->src[1].abs ||
+          I->src[1].neg || I->src[1].memory || agx_channels(I->src[1]) != 1)
+         return false;
+   }
+
    if (agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s, uniform, size))
       return true;
 

@@ -214,10 +214,14 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
       return false;
    case AGX_OPCODE_ST_VARY:
       /* G17P's vertex output store reads a 16-bit index from the uniform
-       * file (agx3_vary_uvsw_uniform_index), as an unlinked vertex shader's
-       * per-draw output indices are. */
-      return encoding == AGX_ISA_ENCODING_AGX3B && src_index == 0 &&
-             size == AGX_SIZE_16;
+       * file (agx3_vary_uvsw_uniform_index) and can stage an aligned 32-bit
+       * uniform value directly via agx3_stage_copy_uniform(). */
+      if (encoding != AGX_ISA_ENCODING_AGX3B)
+         return false;
+      if (src_index == 0)
+         return size == AGX_SIZE_16;
+      return src_index == 1 && size == AGX_SIZE_32 && !(value & 1) &&
+             value < 512;
    case AGX_OPCODE_ZS_EMIT:
    case AGX_OPCODE_ZS_EMIT_AGX3:
    case AGX_OPCODE_ST_TILE:
@@ -1878,6 +1882,11 @@ agx_lower_uniform_sources(agx_context *ctx)
                agx_channels(I->src[0]) != 1 || I->src[s].abs ||
                I->src[s].neg || I->src[s].memory)));
          const bool copy_tex = copy_tex_uniform && (s == 3 || s == 4);
+         const bool copy_st_vary_uniform =
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            I->op == AGX_OPCODE_ST_VARY && s == 1 &&
+            (ctx->is_preamble || I->src[1].abs || I->src[1].neg ||
+             I->src[1].memory || agx_channels(I->src[1]) != 1);
          /* A G17P select compares a uniform (a half, or an aligned word)
           * against an immediate zero directly, as Apple does for constant
           * buffer values and constant-program flags (agx3_alu_fcmp_select,
@@ -1980,7 +1989,8 @@ agx_lower_uniform_sources(agx_context *ctx)
              !keep_agx3_collect_uniform &&
              (s == first_uniform ||
               copy_minmax || copy_float_uniforms || copy_float_modifier ||
-              copy_compare_uniform || copy_tex || copy_g18g_half_export ||
+              copy_compare_uniform || copy_tex || copy_st_vary_uniform ||
+              copy_g18g_half_export ||
               !(native_integer || native_m5_float || uniform_imm_compare ||
                 (s < 3 && keep_m5_float_uniform[s]) ||
                 (s < 4 && keep_isel_uniform[s]) ||

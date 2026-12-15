@@ -18027,9 +18027,14 @@ agx3_sink_vertex_outputs(agx_context *ctx)
          seen_stop = true;
          break;
       case AGX_OPCODE_ST_VARY: {
+         const bool uniform_val =
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            I->src[1].type == AGX_INDEX_UNIFORM && !(I->src[1].value & 1) &&
+            I->src[1].value < 512 && !I->src[1].abs && !I->src[1].neg;
          if (I->nr_dests || I->nr_srcs != 2 ||
              I->src[0].type != AGX_INDEX_IMMEDIATE || I->src[0].value >= ARRAY_SIZE(stores) ||
-             I->src[1].type != AGX_INDEX_NORMAL || I->src[1].memory ||
+             (I->src[1].type != AGX_INDEX_NORMAL && !uniform_val) ||
+             I->src[1].memory ||
              I->src[1].size != AGX_SIZE_32 || agx_channels(I->src[1]) != 1 ||
              stores[I->src[0].value])
             return false;

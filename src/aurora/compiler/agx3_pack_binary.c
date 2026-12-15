@@ -1255,6 +1255,15 @@ agx3_map_vary_location(enum agx_interpolation interpolation,
 }
 
 static bool
+agx3_vary_uniform32(enum agx_isa_encoding enc, agx_index index)
+{
+   return enc == AGX_ISA_ENCODING_AGX3B && index.type == AGX_INDEX_UNIFORM &&
+          index.size == AGX_SIZE_32 && agx_channels(index) == 1 &&
+          !index.memory && !index.abs && !index.neg && !(index.value & 1) &&
+          index.value < 512;
+}
+
+static bool
 agx3_vary_reg32(agx_index index)
 {
    return agx3_src_is_register(index) && !index.memory &&
@@ -1571,7 +1580,8 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
        (index.type != AGX_INDEX_IMMEDIATE && !register_index &&
         !uniform_index) ||
        ((register_index || uniform_index) && defer_writeout) ||
-       (!fused && !agx3_vary_reg32(I->src[1])))
+       (!fused && !agx3_vary_reg32(I->src[1]) &&
+        !agx3_vary_uniform32(enc, I->src[1])))
       return false;
 
    uint8_t bytes[MAX2(16, AGX3_VARY_MAX_LENGTH)];
@@ -1640,6 +1650,10 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
                                    live, discard, wait_mask, bytes, &len);
       }
       if (!ok)
+         return false;
+   } else if (I->src[1].type == AGX_INDEX_UNIFORM) {
+      if (!agx3_stage_copy_uniform(enc, staging_half, I->src[1].value, slot,
+                                   wait_mask, bytes, &len))
          return false;
    } else if (!agx3_stage_copy_source(enc, staging_half, I->src[1].value,
                                       I->src[1].kill, slot, wait_mask, bytes, &len)) {
@@ -9820,7 +9834,8 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
                 I->src[0].type != AGX_INDEX_IMMEDIATE ||
                 I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
                 outputs[I->src[0].value] ||
-                (I->op == AGX_OPCODE_ST_VARY && !agx3_vary_reg32(I->src[1])) ||
+                (I->op == AGX_OPCODE_ST_VARY && !agx3_vary_reg32(I->src[1]) &&
+                 !agx3_vary_uniform32(enc, I->src[1])) ||
                 agx_channels(I->src[1]) != 1)
                return 0;
             outputs[I->src[0].value] = true;
