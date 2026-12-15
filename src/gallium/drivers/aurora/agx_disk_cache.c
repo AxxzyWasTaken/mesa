@@ -436,7 +436,7 @@ agx_disk_cache_init(struct agx_screen *screen)
     * (agx_get_fs_structure_flags()) selects code paths that must never share
     * persistent shader entries. */
    if (agx_get_compiler_debug() || (screen->dev.debug & ~ALLOWED_FLAGS) ||
-       screen->dev.chip == AGX_CHIP_G18G)
+       agx_chip_is_agx3d(screen->dev.chip))
       return;
 
    const char *renderer = screen->pscreen.get_name(&screen->pscreen);

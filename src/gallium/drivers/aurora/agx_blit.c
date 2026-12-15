@@ -986,7 +986,7 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
           * Equal-sample-count G18 copies must preserve each source sample;
           * its render blitter supports the per-sample shading path.
           */
-         if (agx_device(pipe->screen)->chip == AGX_CHIP_G18G) {
+         if (agx_chip_is_agx3d(agx_device(pipe->screen)->chip)) {
             const bool preserve_samples =
                util_res_sample_count(stencil.src.resource) ==
                   util_res_sample_count(stencil.dst.resource);
@@ -1144,7 +1144,7 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
     * texture fetches and resolves. Store them first and use the render blitter
     * to fetch and average every sample until EOT can preserve both outputs. */
    const bool g18_msaa4 =
-      agx_device(ctx->base.screen)->chip == AGX_CHIP_G18G;
+      agx_chip_is_agx3d(agx_device(ctx->base.screen)->chip);
 
    /* G17G resolves through u_blitter's sample fetches instead. Attaching
     * the resolve to the batch that drew the multisample image makes its EOT
