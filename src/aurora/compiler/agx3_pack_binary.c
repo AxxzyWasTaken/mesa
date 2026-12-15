@@ -5331,9 +5331,9 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
    /* The driver's noncube array ABI stages the layer into the sampler-private
     * bank and selects it with SMP f77=2.  Apple's direct f31/f37 form belongs
     * to the incompatible APPLE_FRAGMENT profile and is retained only by the
-    * standalone texture encoder.
+    * standalone texture encoder. Reused array coordinates include the layer.
     */
-   if (array && !cube && !query_lod && !combined_array_lod &&
+   if (array && !cube && !query_lod && !combined_array_lod && !reuse_xy &&
        !register_offset &&
        !staged_offset &&
        (!agx3_tex_stage_array_layer_at(
@@ -17883,6 +17883,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                       * than draining in-flight samples to reuse XY. */
                      if (m5_banked_2d_grad && !next_reuse_grad)
                         next_sample = NULL;
+                  } else if (relocatable_2d_array && relocatable_coordinates &&
+                             enc == AGX_ISA_ENCODING_AGX3C &&
+                             ctx->stage == MESA_SHADER_FRAGMENT) {
+                     next_sample = agx3_m5_next_array_sample(block, I);
                   } else if (relocatable_coordinates) {
                      next_sample = agx3_m5_next_sample_xy(
                         block, I, allow_interleaved,
