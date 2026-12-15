@@ -809,10 +809,12 @@ test_large_image_clears_and_host_copies(enum agx_chip chip,
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
    assert(fill_dispatch_count == 1);
    assert(fill_dispatches[0].barrier == expected_clear_barrier);
-   assert(fill_dispatches[0].grid.count[0] == (uint32_t)(gib4 / 16));
+   assert(fill_dispatches[0].grid.count[0] ==
+          agx_fill_uint4_threads_x((uint32_t)(gib4 / 16)));
    assert(fill_dispatches[0].grid.count[1] == 1);
    assert(fill_dispatches[0].args.address == clear_img.planes[0].addr);
    assert(fill_dispatches[0].args.layer_stride_uint4 == (uint32_t)(gib4 / 16));
+   assert(fill_dispatches[0].args.count_uint4 == (uint32_t)(gib4 / 16));
 
    /* 2. Uncompressed 16384x16384x20 RGBA32F array clear (80 GiB total):
     * exceeds libagx_fill_uint4's 32-bit uint4 index span (64 GiB), so
@@ -835,11 +837,13 @@ test_large_image_clears_and_host_copies(enum agx_chip chip,
    assert(fill_dispatch_count == 20);
    for (unsigned l = 0; l < 20; ++l) {
       assert(fill_dispatches[l].barrier == expected_clear_barrier);
-      assert(fill_dispatches[l].grid.count[0] == (uint32_t)(gib4 / 16));
+      assert(fill_dispatches[l].grid.count[0] ==
+             agx_fill_uint4_threads_x((uint32_t)(gib4 / 16)));
       assert(fill_dispatches[l].grid.count[1] == 1);
       assert(fill_dispatches[l].args.address ==
              clear_img.planes[0].addr + (uint64_t)l * gib4);
       assert(fill_dispatches[l].args.layer_stride_uint4 == 0);
+      assert(fill_dispatches[l].args.count_uint4 == (uint32_t)(gib4 / 16));
    }
 
    /* 2b. Synthetic single-layer clear with exactly 2^32 uint4s (64 GiB):
@@ -875,15 +879,19 @@ test_large_image_clears_and_host_copies(enum agx_chip chip,
    hk_clear_image(cmd, &boundary_img, PIPE_FORMAT_NONE, clear_color,
                   &boundary_range, true);
    assert(fill_dispatch_count == 2);
-   assert(fill_dispatches[0].grid.count[0] == UINT32_MAX);
+   assert(fill_dispatches[0].grid.count[0] ==
+          agx_fill_uint4_threads_x(UINT32_MAX));
+   assert(fill_dispatches[0].grid.count[0] == (UINT32_C(1) << 30));
    assert(fill_dispatches[0].grid.count[1] == 1);
    assert(fill_dispatches[0].args.address == boundary_img.planes[0].addr);
    assert(fill_dispatches[0].args.layer_stride_uint4 == 0);
+   assert(fill_dispatches[0].args.count_uint4 == UINT32_MAX);
    assert(fill_dispatches[1].grid.count[0] == 1);
    assert(fill_dispatches[1].grid.count[1] == 1);
    assert(fill_dispatches[1].args.address ==
           boundary_img.planes[0].addr + (uint64_t)UINT32_MAX * 16);
    assert(fill_dispatches[1].args.layer_stride_uint4 == 0);
+   assert(fill_dispatches[1].args.count_uint4 == 1);
 
    /* 3. Compressed 20-layer array clear past 64 GiB body span:
     * libagx_fast_clear indexes body in 32-bit uint4 units, so hk_clear_image()
@@ -1934,6 +1942,201 @@ test_compressed_tiled_upload(enum agx_chip chip)
    free(pdev);
 }
 
+/* Reference model of the 4x-vectorized libagx_fill_uint4 kernel in copy.cl,
+ * verifying exact 64B stores and 1..3 uint4 tail clamping with zero OOB writes.
+ */
+static void
+run_fill_uint4_ref_kernel(uint32_t *buf, uint32_t layer_stride_uint4,
+                          uint32_t count_uint4, const uint32_t val[4],
+                          uint32_t grid_x, uint32_t grid_y)
+{
+   /* Include padded workgroup tail threads to verify the kernel bounds check
+    * protects memory even if launched with extra lanes beyond grid_x. */
+   const uint32_t launched_x = align(grid_x, 4);
+   for (uint32_t gy = 0; gy < grid_y; ++gy) {
+      for (uint32_t gx = 0; gx < launched_x; ++gx) {
+         if (count_uint4 == 0u || gx > ((count_uint4 - 1u) >> 2))
+            continue;
+
+         const uint32_t base = gx * 4u;
+         const uint32_t rem = count_uint4 - base;
+         const uint32_t offs = gy * layer_stride_uint4 + base;
+
+         if (rem >= 4u) {
+            for (unsigned k = 0; k < 4; ++k)
+               memcpy(buf + (offs + k) * 4u, val, 16);
+         } else {
+            memcpy(buf + offs * 4u, val, 16);
+            if (rem >= 2u)
+               memcpy(buf + (offs + 1u) * 4u, val, 16);
+            if (rem >= 3u)
+               memcpy(buf + (offs + 2u) * 4u, val, 16);
+         }
+      }
+   }
+}
+
+static void
+test_fill_uint4_vectorized_64b_tails(void)
+{
+   /* Overflow-free thread count checks including boundaries and UINT32_MAX. */
+   assert(agx_fill_uint4_threads_x(0) == 0);
+   assert(agx_fill_uint4_threads_x(1) == 1);
+   assert(agx_fill_uint4_threads_x(2) == 1);
+   assert(agx_fill_uint4_threads_x(3) == 1);
+   assert(agx_fill_uint4_threads_x(4) == 1);
+   assert(agx_fill_uint4_threads_x(5) == 2);
+   assert(agx_fill_uint4_threads_x(7) == 2);
+   assert(agx_fill_uint4_threads_x(8) == 2);
+   assert(agx_fill_uint4_threads_x(9) == 3);
+   assert(agx_fill_uint4_threads_x(UINT32_MAX - 3u) ==
+          (UINT32_C(1) << 30) - 1u);
+   assert(agx_fill_uint4_threads_x(UINT32_MAX - 2u) == (UINT32_C(1) << 30));
+   assert(agx_fill_uint4_threads_x(UINT32_MAX) == (UINT32_C(1) << 30));
+
+   /* Dispatch grid/args verification on hk_CmdFillBuffer (1D) and
+    * hk_clear_image (1D/2D) across all 4x tail boundaries. */
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = AGX_CHIP_G14G;
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   dev->vk.physical = &pdev->vk;
+   dev->dev.chip = AGX_CHIP_G14G;
+   dev->vk.alloc = *vk_default_allocator();
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd->vk.pool = &pool->vk;
+
+   struct hk_buffer buf = {0};
+   vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   buf.vk.size = 2 * 1024 * 1024;
+   buf.vk.device_address = UINT64_C(0x40000000);
+
+   const uint32_t tail_counts[] = {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 65537};
+   const uint32_t sentinel[4] = {0xdeadbeefu, 0xbaadf00du, 0xfeedfaceu,
+                                 0xcafebabeu};
+   const uint32_t fill_val[4] = {0x11223344u, 0x11223344u, 0x11223344u,
+                                 0x11223344u};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(tail_counts); ++i) {
+      const uint32_t n = tail_counts[i];
+      reset_counters();
+      hk_CmdFillBuffer(hk_cmd_buffer_to_handle(cmd), hk_buffer_to_handle(&buf),
+                       0, (VkDeviceSize)n * 16, fill_val[0]);
+      assert(fill_dispatch_count == 1);
+      assert(fill_dispatches[0].grid.count[0] == agx_fill_uint4_threads_x(n));
+      assert(fill_dispatches[0].grid.count[1] == 1);
+      assert(fill_dispatches[0].args.address == buf.vk.device_address);
+      assert(fill_dispatches[0].args.layer_stride_uint4 == 0);
+      assert(fill_dispatches[0].args.count_uint4 == n);
+      assert(fill_dispatches[0].args.a == fill_val[0]);
+      assert(fill_dispatches[0].args.d == fill_val[3]);
+
+      if (n <= 16) {
+         /* Verify byte-identical output and zero OOB writes across both
+          * single-layer and 3-layer strided fills. */
+         const uint32_t stride = 20;
+         const uint32_t layers = 3;
+         const uint32_t guard = 2;
+         uint32_t mem[2 + 3 * 20 + 4][4];
+         for (unsigned k = 0; k < ARRAY_SIZE(mem); ++k)
+            memcpy(mem[k], sentinel, 16);
+
+         run_fill_uint4_ref_kernel(mem[guard], stride, n, fill_val,
+                                   agx_fill_uint4_threads_x(n), layers);
+
+         for (unsigned k = 0; k < guard; ++k)
+            assert(memcmp(mem[k], sentinel, 16) == 0);
+         for (uint32_t l = 0; l < layers; ++l) {
+            for (uint32_t x = 0; x < stride; ++x) {
+               const uint32_t *exp = (x < n) ? fill_val : sentinel;
+               assert(memcmp(mem[guard + l * stride + x], exp, 16) == 0);
+            }
+         }
+         for (unsigned k = guard + layers * stride; k < ARRAY_SIZE(mem); ++k)
+            assert(memcmp(mem[k], sentinel, 16) == 0);
+      }
+   }
+
+   /* Also verify count_uint4 == 0 writes nothing. */
+   uint32_t zero_mem[8][4];
+   for (unsigned k = 0; k < ARRAY_SIZE(zero_mem); ++k)
+      memcpy(zero_mem[k], sentinel, 16);
+   run_fill_uint4_ref_kernel(zero_mem[0], 0, 0, fill_val, 0, 1);
+   for (unsigned k = 0; k < ARRAY_SIZE(zero_mem); ++k)
+      assert(memcmp(zero_mem[k], sentinel, 16) == 0);
+
+   /* Verify hk_clear_image on G17P dispatches 4x-reduced thread count with exact
+    * count_uint4 for small non-64B-multiple tail counts. */
+   pdev->dev.chip = AGX_CHIP_G17P;
+   dev->dev.chip = AGX_CHIP_G17P;
+   struct hk_image img = {0};
+   img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img.vk.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   img.vk.image_type = VK_IMAGE_TYPE_2D;
+   img.vk.extent = (VkExtent3D){4, 4, 1};
+   img.vk.mip_levels = 1;
+   img.vk.array_layers = 2;
+   img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   img.plane_count = 1;
+   img.planes[0].addr = UINT64_C(0x80000000);
+   img.planes[0].layout = (struct ail_layout){
+      .width_px = 4,
+      .height_px = 4,
+      .depth_px = 2,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&img.planes[0].layout);
+   const uint32_t img_tail_counts[] = {1, 2, 3, 4, 5, 7, 8, 9};
+   VkImageSubresourceRange range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 2,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(img_tail_counts); ++i) {
+      const uint32_t n = img_tail_counts[i];
+      img.planes[0].layout.level_offsets_B[0] = 0;
+      img.planes[0].layout.level_offsets_B[1] = (uint64_t)n * 16;
+      img.planes[0].layout.size_B = (uint64_t)n * 16;
+      img.planes[0].layout.layer_stride_B = (uint64_t)(n + 3) * 16;
+      reset_counters();
+      hk_clear_image(cmd, &img, PIPE_FORMAT_NONE, fill_val, &range, true);
+      assert(fill_dispatch_count == 1);
+      assert(fill_dispatches[0].grid.count[0] == agx_fill_uint4_threads_x(n));
+      assert(fill_dispatches[0].grid.count[1] == 2);
+      assert(fill_dispatches[0].args.count_uint4 == n);
+      assert(fill_dispatches[0].args.layer_stride_uint4 == n + 3);
+   }
+
+   vk_object_base_finish(&buf.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&pool->vk.base);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 static void
 test_m5_compressed_copy_avoids_raw_cdm(void)
 {
@@ -2081,6 +2284,7 @@ main(void)
    test_large_image_clears_and_host_copies(AGX_CHIP_G17S, AGX_BARRIER_OVERLAP,
                                            false);
    test_large_image_clears_and_host_copies(AGX_CHIP_G18G, AGX_BARRIER_ALL, false);
+   test_fill_uint4_vectorized_64b_tails();
    test_zero_init_compressed_transition(AGX_CHIP_G14G);
    test_zero_init_compressed_transition(AGX_CHIP_G17P);
    test_zero_init_compressed_transition(AGX_CHIP_G17S);

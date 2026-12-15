@@ -9827,8 +9827,17 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
 
    if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
-      libagx_fill_uint4(cmd, agx_2d(range / 16, 1), AGX_BARRIER_ALL,
-                        addr, 0, data, data, data, data);
+      uint64_t remaining = range / 16;
+      uint64_t chunk_addr = addr;
+      while (remaining > 0) {
+         const uint32_t chunk =
+            (uint32_t)MIN2(remaining, (uint64_t)UINT32_MAX);
+         libagx_fill_uint4(cmd, agx_2d(agx_fill_uint4_threads_x(chunk), 1),
+                           AGX_BARRIER_ALL, chunk_addr, 0, chunk, data, data,
+                           data, data);
+         chunk_addr += (uint64_t)chunk * 16;
+         remaining -= chunk;
+      }
    } else {
       libagx_fill(cmd, agx_1d(range / 4), AGX_BARRIER_ALL, addr, data);
    }

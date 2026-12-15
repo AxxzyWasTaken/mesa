@@ -156,6 +156,7 @@ struct hk_g17p_prepared_bind_tail {
    struct hk_linked_shader *linked_fs;
    uint32_t cull_word;
    uint32_t render_view_mask;
+   uint32_t stencil_masks;
    uint16_t stencil_ref;
    uint8_t render_color_count;
    uint8_t render_active_color_mask;
@@ -164,6 +165,7 @@ struct hk_g17p_prepared_bind_tail {
    /* Cached set index returned by hk_g17p_dma_set_index(fragment_shader), or
     * -1 when the fragment shader has no set-sourced uniform DMA span. */
    int8_t fragment_dma_set_index;
+   bool depth_bias_enable;
    bool in_meta;
    /* Metadata fields above (including fragment_program and cull_word) match
     * the active state. */
@@ -1985,10 +1987,12 @@ struct hk_graphics_state {
       uint32_t primary_face_words[6];
       uint32_t cull_word;
       uint32_t raster_fragment_control;
+      uint32_t stencil_masks;
       uint16_t stencil_ref;
       uint16_t viewport_length;
       const struct hk_shader *fs;
       const struct hk_shader *hw_vs;
+      bool depth_bias_enable;
       bool valid;
       /* Cached viewport payload (at state_cpu + AGX_G17P_BIND_GROUP_BYTES),
        * raster_fragment_control, and prepared->scissors/depth_bias are valid
@@ -3091,8 +3095,10 @@ struct hk_cs {
       uint32_t state_compact;
       uint32_t cull_word;
       uint32_t scissor_size, depth_bias_size;
+      uint32_t stencil_masks;
       uint16_t stencil_ref;
       uint8_t viewport_count;
+      bool depth_bias_enable;
       bool valid;
    } g17p_bind_tail;
 
@@ -7158,6 +7164,7 @@ bool hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
                                        struct hk_agx3_direct_draw_fast *fast,
                                        bool vb_base_changed,
                                        bool vb_clamp_changed,
+                                       bool draw_params_changed,
                                        uint64_t current_fs_program,
                                        uint64_t *vs_prog_out,
                                        uint64_t *fs_prog_out,

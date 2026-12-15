@@ -31,7 +31,9 @@
 #include <string.h>
 
 #include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_helpers.h"
+#include "aurora/lib/agx_ppp_hal200_graphics_core.h"
 #include "aurora/lib/agx_vdm_ppp_state_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -39,6 +41,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_image_view.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -821,18 +824,40 @@ test_declines_and_guardrails(void)
    CHECK(f.cs.current == vdm_before);
    desc->push_dirty = 0;
 
-   /* patch_draw_params alongside desc_rebind declines cleanly. */
+   /* patch_draw_params alongside desc_rebind now succeeds on the fast path,
+    * updating draw_params and last_base_vertex/instance cleanly. */
    fast->uses_base_param = true;
    fast->last_base_vertex = 0;
+   fast->last_base_instance = 0;
    gfx->g17p_draw_params_host_valid = true;
-   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 5, 0));
-   CHECK(f.cs.current == vdm_before);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 5, 2));
+   CHECK((uint8_t *)f.cs.current > vdm_before);
+   CHECK(fast->last_base_vertex == 5u && fast->last_base_instance == 2u);
+   CHECK(gfx->g17p_draw_params_host_valid && gfx->draw_params != 0);
+   CHECK(gfx->g17p_draw_params_value[0] == 5u &&
+         gfx->g17p_draw_params_value[1] == 2u);
 
-   /* uses_base_param with invalid host draw_params declines even with base=0. */
+   /* uses_base_param with invalid host draw_params re-uploads cleanly on
+    * desc_rebind (e.g. after inline_imm patched draw_params without uploading). */
+   VkDescriptorSet s1a_tmp = hk_descriptor_set_to_handle(&f.set1_a);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a_tmp,
+                            0, NULL);
    gfx->g17p_draw_params_host_valid = false;
-   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
-   CHECK(f.cs.current == vdm_before);
+   vdm_before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 7, 3));
+   CHECK((uint8_t *)f.cs.current > vdm_before);
+   CHECK(fast->last_base_vertex == 7u && fast->last_base_instance == 3u);
+   CHECK(gfx->g17p_draw_params_host_valid && gfx->draw_params != 0);
+   CHECK(gfx->g17p_draw_params_value[0] == 7u &&
+         gfx->g17p_draw_params_value[1] == 3u);
    fast->uses_base_param = false;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   vdm_before = f.cs.current;
 
    /* Insufficient CS space declines without advancing VDM cursor. */
    uint8_t *saved_end = f.cs.end;
@@ -925,6 +950,494 @@ test_declines_and_guardrails(void)
 
    fixture_fini(&f);
    printf("PASS test_declines_and_guardrails\n");
+}
+
+/* Decode a standalone 8-byte VDM PPP_STATE_UPDATE record into its compact
+ * GPU pointer and payload byte length, then locate its bytes in vdm_up_map. */
+static const uint8_t *
+decode_ppp_record(const struct test_fixture *f, const uint8_t *vdm_rec,
+                  size_t *len_out)
+{
+   uint64_t ptr = 0;
+   uint32_t words = 0;
+   CHECK(agx_vdm_ppp_state_core_unpack(AGX_CHIP_G17P, vdm_rec,
+                                       AGX_VDM_PPP_STATE_CORE_LENGTH, &ptr,
+                                       &words));
+   uint32_t base = (uint32_t)f->vdm_up_va.addr;
+   if (hk_g17p_vdm_low_window_enabled(&f->dev.dev)) {
+      uint32_t alias_base = 0;
+      if (agx_g17p_vdm_alias_compact_inline(f->cmd.uploader.vdm.vdm_alias,
+                                            &alias_base))
+         base = alias_base;
+   }
+   CHECK(ptr >= base);
+   const uint32_t off = (uint32_t)(ptr - base);
+   const size_t len = (size_t)words * 4u;
+   CHECK(off + len <= f->cmd.uploader.vdm.capacity);
+   *len_out = len;
+   return f->vdm_up_map + off;
+}
+
+static void
+test_fast_ppp_word_parity_and_dyn_desc_rebind(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = &f.fs_api->variants[0];
+
+   /* Set up a complete render + dynamic state with stencil enabled and a
+    * depth attachment so scissor_enable stays true when depth_bias toggles. */
+   struct hk_image_view depth_iv = {0};
+   gfx->render.cr.width = 128;
+   gfx->render.cr.height = 128;
+   gfx->render.area = (VkRect2D){{0, 0}, {128, 128}};
+   gfx->render.layer_count = 1;
+   gfx->render.tilebuffer.nr_samples = 1;
+   gfx->render.depth_att.iview = &depth_iv;
+   gfx->render.depth_att.vk_format = VK_FORMAT_D32_SFLOAT;
+   gfx->render.active_depth = true;
+   gfx->render.stencil_att.iview = &depth_iv;
+   gfx->render.stencil_att.vk_format = VK_FORMAT_S8_UINT;
+   gfx->render.active_stencil = true;
+   gfx->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+   gfx->topology = AGX_PRIMITIVE_TRIANGLES;
+   gfx->fast_link_vs.valid = true;
+   gfx->fast_link_vs.key.prolog.hw = true;
+   gfx->fast_link_fs.valid = true;
+
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   dyn->rs.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.line.width = 1.0f;
+   dyn->rs.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_TRUE;
+   dyn->rs.depth_bias.enable = false;
+   dyn->rs.depth_bias.constant_factor = 0.0f;
+   dyn->rs.depth_bias.slope_factor = 0.0f;
+   dyn->rs.depth_bias.clamp = 0.0f;
+   dyn->ms.rasterization_samples = 1;
+   dyn->ds.stencil.test_enable = true;
+   dyn->ds.stencil.front = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_KEEP, .pass = VK_STENCIL_OP_REPLACE,
+             .depth_fail = VK_STENCIL_OP_KEEP, .compare = VK_COMPARE_OP_ALWAYS},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 0x11,
+   };
+   dyn->ds.stencil.back = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_KEEP, .pass = VK_STENCIL_OP_INVERT,
+             .depth_fail = VK_STENCIL_OP_KEEP, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xaa, .write_mask = 0x55, .reference = 0x22,
+   };
+   desc->root.line_y_bias = 1.0f / (32.0f * 64.0f);
+   desc->root.fs_depth_clamp[0] = 0.0f;
+   desc->root.fs_depth_clamp[1] = 1.0f;
+   bind_initial_and_arm(&f, false);
+
+   /* Build ground-truth baseline HAL200 draw state via slow packer. */
+   struct agx_hal200_draw_state ds_ref = {
+      .fragment_program = f.cs.g17p_bind_tail.fs_program,
+      .vertex_output_size = 4,
+      .viewport_count = 1,
+      .depth_clip = true,
+      .scissor_enable = true,
+      .depth_bias_enable = false,
+      .viewports = {{
+         .min_x = 0, .min_y = 0, .max_x = 64, .max_y = 64,
+         .min_z_raw = 0, .max_z_raw = 0x3f800000u,
+         .transform = {
+            .translate_x = fui(32.0f), .scale_x = fui(32.0f),
+            .translate_y = fui(32.0f), .scale_y = fui(32.0f),
+            .translate_z = fui(0.0f), .scale_z = fui(1.0f),
+         },
+      }},
+      .stencil_test = true,
+      .stencil_front = {.enabled = true, .compare = VK_COMPARE_OP_ALWAYS,
+                        .fail = VK_STENCIL_OP_KEEP,
+                        .depth_fail = VK_STENCIL_OP_KEEP,
+                        .pass = VK_STENCIL_OP_REPLACE,
+                        .compare_mask = 0xff, .write_mask = 0xff,
+                        .reference = 0x11},
+      .stencil_back = {.enabled = true, .compare = VK_COMPARE_OP_EQUAL,
+                       .fail = VK_STENCIL_OP_KEEP,
+                       .depth_fail = VK_STENCIL_OP_KEEP,
+                       .pass = VK_STENCIL_OP_INVERT,
+                       .compare_mask = 0xaa, .write_mask = 0x55,
+                       .reference = 0x22},
+      .line_width = agx_pack_line_width(1.0f),
+      .polygon_mode = VK_POLYGON_MODE_FILL,
+      .object_type = AGX_OBJECT_TYPE_TRIANGLE,
+      .cull_mode = VK_CULL_MODE_BACK_BIT,
+      .front_face_ccw = true,
+   };
+   struct agx_hal200_draw_state_packed packed0 = {0};
+   CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_ref, &packed0));
+   CHECK(agx_hal200_draw_state_pack_bind_group(AGX_CHIP_G17P, &ds_ref, &packed0));
+
+   util_dynarray_init(&f.cs.scissor, NULL);
+   util_dynarray_init(&f.cs.depth_bias, NULL);
+   memcpy(util_dynarray_grow_bytes(&f.cs.scissor, 1, AGX_SCISSOR_LENGTH),
+          packed0.scissors, AGX_SCISSOR_LENGTH);
+   memcpy(util_dynarray_grow_bytes(&f.cs.depth_bias, 1, AGX_DEPTH_BIAS_LENGTH),
+          packed0.depth_bias, AGX_DEPTH_BIAS_LENGTH);
+   f.cs.g17p_draw_state.offset = 0x1000;
+   f.cs.g17p_draw_state.scissor_size = f.cs.scissor.size;
+   f.cs.g17p_draw_state.depth_bias_size = f.cs.depth_bias.size;
+   f.cs.g17p_draw_state.viewport_count = 1;
+
+   const uint16_t init_ref = 0x2211u;
+   const uint32_t init_masks =
+      0xffu | (0xffu << 8) | (0x55u << 16) | (0xaau << 24);
+   f.cs.g17p_bind_tail.valid = true;
+   f.cs.g17p_bind_tail.state_compact = 0x12340;
+   f.cs.g17p_bind_tail.cull_word = packed0.cull;
+   f.cs.g17p_bind_tail.stencil_ref = init_ref;
+   f.cs.g17p_bind_tail.stencil_masks = init_masks;
+   f.cs.g17p_bind_tail.depth_bias_enable = false;
+   f.cs.g17p_bind_tail.scissor_size = f.cs.scissor.size;
+   f.cs.g17p_bind_tail.depth_bias_size = f.cs.depth_bias.size;
+   f.cs.g17p_bind_tail.viewport_count = 1;
+
+   gfx->g17p_bind_tail_memo.valid = true;
+   gfx->g17p_bind_tail_memo.viewport_valid = true;
+   gfx->g17p_bind_tail_memo.state_compact = f.cs.g17p_bind_tail.state_compact;
+   gfx->g17p_bind_tail_memo.fs = fs;
+   gfx->g17p_bind_tail_memo.hw_vs = hw_vs;
+   gfx->g17p_bind_tail_memo.fs_fields.stage_program =
+      f.cs.g17p_bind_tail.fs_program;
+   gfx->g17p_bind_tail_memo.cull_word = packed0.cull;
+   gfx->g17p_bind_tail_memo.stencil_ref = init_ref;
+   gfx->g17p_bind_tail_memo.stencil_masks = init_masks;
+   gfx->g17p_bind_tail_memo.depth_bias_enable = false;
+   gfx->g17p_bind_tail_memo.raster_fragment_control = packed0.raster_control;
+   memcpy(gfx->g17p_bind_tail_memo.primary_face_words, packed0.primary_face,
+          sizeof(packed0.primary_face));
+
+   /* Capture dynamic state snapshot matching baseline. */
+   gfx->g17p_bind_tail_dyn.viewport_count = 1;
+   gfx->g17p_bind_tail_dyn.scissor_count = 1;
+   gfx->g17p_bind_tail_dyn.viewports[0] = dyn->vp.viewports[0];
+   gfx->g17p_bind_tail_dyn.scissors[0] = dyn->vp.scissors[0];
+   gfx->g17p_bind_tail_dyn.cull_mode = dyn->rs.cull_mode;
+   gfx->g17p_bind_tail_dyn.front_face = dyn->rs.front_face;
+   gfx->g17p_bind_tail_dyn.polygon_mode = dyn->rs.polygon_mode;
+   gfx->g17p_bind_tail_dyn.line_width_raw = fui(dyn->rs.line.width);
+   gfx->g17p_bind_tail_dyn.depth_clip_enable = dyn->rs.depth_clip_enable;
+   gfx->g17p_bind_tail_dyn.rasterization_samples = dyn->ms.rasterization_samples;
+   gfx->g17p_bind_tail_dyn.stencil_test_enable = dyn->ds.stencil.test_enable;
+   gfx->g17p_bind_tail_dyn.stencil_front = dyn->ds.stencil.front;
+   gfx->g17p_bind_tail_dyn.stencil_back = dyn->ds.stencil.back;
+
+   gfx->g17p_bind_tail.valid = true;
+   gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+   gfx->g17p_bind_tail.root = gfx->root;
+   gfx->g17p_bind_tail.fragment_shader = fs;
+   gfx->g17p_bind_tail.fragment_program = f.cs.g17p_bind_tail.fs_program;
+   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+   gfx->g17p_bind_tail.linked_vs = gfx->linked[MESA_SHADER_VERTEX];
+   gfx->g17p_bind_tail.linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
+   gfx->g17p_bind_tail.cull_word = packed0.cull;
+   gfx->g17p_bind_tail.stencil_ref = init_ref;
+   gfx->g17p_bind_tail.stencil_masks = init_masks;
+   gfx->g17p_bind_tail.depth_bias_enable = false;
+   gfx->g17p_bind_tail.render_samples = 1;
+   gfx->g17p_bind_tail.viewport_count = 1;
+   gfx->g17p_bind_tail.dynamic_generation = dyn->generation;
+   gfx->g17p_bind_tail.descriptor_generation = desc->generation;
+   gfx->g17p_bind_tail.non_dynbuf_descriptor_generation =
+      desc->non_dynbuf_generation;
+   gfx->g17p_bind_tail.vertex_buffer_generation = gfx->vertex_buffer_generation;
+
+   /* Exercise hk_g17p_flush_dynamic_state_fast() via hk_CmdDraw() with
+    * direct_draw_fast disarmed so hk_draw_impl() -> hk_flush_gfx_state() ->
+    * hk_g17p_flush_dynamic_state_fast() runs directly. */
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   hk_agx3_direct_draw_fast_drop(gfx);
+
+   /* 1. Viewport update: must stay on fast path and match slow-path VIEWPORT
+    *    payload and scissor record word-for-word. */
+   dyn->vp.viewports[0] = (VkViewport){16.0f, 16.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   dyn->generation++;
+   uint8_t *vdm0 = f.cs.current;
+   hk_CmdDraw(cb, 3, 1, 0, 0);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+   CHECK((size_t)((uint8_t *)f.cs.current - vdm0) ==
+         2u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+   ds_ref.viewports[0].min_x = 16;
+   ds_ref.viewports[0].min_y = 16;
+   ds_ref.viewports[0].max_x = 64;
+   ds_ref.viewports[0].max_y = 64;
+   ds_ref.viewports[0].transform.translate_x = fui(48.0f);
+   ds_ref.viewports[0].transform.translate_y = fui(48.0f);
+   struct agx_hal200_draw_state_packed packed_vp = {0};
+   CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_ref, &packed_vp));
+   size_t vp_len = 0;
+   const uint8_t *vp_rec = decode_ppp_record(&f, vdm0, &vp_len);
+   CHECK(vp_len == packed_vp.viewport.length);
+   CHECK(memcmp(vp_rec, packed_vp.viewport.bytes, vp_len) == 0);
+   CHECK(memcmp((const uint8_t *)f.cs.scissor.data + f.cs.scissor.size -
+                   AGX_SCISSOR_LENGTH,
+                packed_vp.scissors[0], AGX_SCISSOR_LENGTH) == 0);
+
+   /* 2. Redundant identical viewport+scissor re-set: 0 PPP bytes emitted! */
+   hk_agx3_direct_draw_fast_drop(gfx);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+   dyn->generation++;
+   uint8_t *vdm1 = f.cs.current;
+   hk_CmdDraw(cb, 3, 1, 0, 0);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+   CHECK((size_t)((uint8_t *)f.cs.current - vdm1) == 16u);
+
+   /* 3. Scissor-only update: matches slow-path VIEWPORT + scissor word-for-word. */
+   hk_agx3_direct_draw_fast_drop(gfx);
+   dyn->vp.scissors[0] = (VkRect2D){{24, 24}, {32, 32}};
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+   dyn->generation++;
+   uint8_t *vdm2 = f.cs.current;
+   hk_CmdDraw(cb, 3, 1, 0, 0);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+   CHECK((size_t)((uint8_t *)f.cs.current - vdm2) ==
+         2u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+   ds_ref.viewports[0].min_x = 24;
+   ds_ref.viewports[0].min_y = 24;
+   ds_ref.viewports[0].max_x = 56;
+   ds_ref.viewports[0].max_y = 56;
+   struct agx_hal200_draw_state_packed packed_sc = {0};
+   CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_ref, &packed_sc));
+   vp_rec = decode_ppp_record(&f, vdm2, &vp_len);
+   CHECK(vp_len == packed_sc.viewport.length);
+   CHECK(memcmp(vp_rec, packed_sc.viewport.bytes, vp_len) == 0);
+   CHECK(memcmp((const uint8_t *)f.cs.scissor.data + f.cs.scissor.size -
+                   AGX_SCISSOR_LENGTH,
+                packed_sc.scissors[0], AGX_SCISSOR_LENGTH) == 0);
+
+   /* 4. Depth-bias enable + factors update: emits selector PPP + PRIMARY_FACE
+    *    (NO viewport PPP!) and matches slow-path PRIMARY_FACE + depth_bias
+    *    record word-for-word. */
+   hk_agx3_direct_draw_fast_drop(gfx);
+   dyn->rs.depth_bias.enable = true;
+   dyn->rs.depth_bias.constant_factor = 2.0f;
+   dyn->rs.depth_bias.slope_factor = 1.5f;
+   dyn->rs.depth_bias.clamp = 0.25f;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
+   dyn->generation++;
+   uint8_t *vdm3 = f.cs.current;
+   hk_CmdDraw(cb, 3, 1, 0, 0);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+   CHECK(f.cs.g17p_bind_tail.depth_bias_enable);
+   CHECK((size_t)((uint8_t *)f.cs.current - vdm3) ==
+         2u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+   ds_ref.depth_bias_enable = true;
+   ds_ref.depth_bias_raw = fui(2.0f);
+   ds_ref.slope_scale_raw = fui(1.5f);
+   ds_ref.depth_bias_clamp_raw = fui(0.25f);
+   struct agx_hal200_draw_state_packed packed_db = {0};
+   CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_ref, &packed_db));
+   CHECK(agx_hal200_draw_state_pack_bind_group(AGX_CHIP_G17P, &ds_ref, &packed_db));
+   CHECK(memcmp((const uint8_t *)f.cs.depth_bias.data + f.cs.depth_bias.size -
+                   AGX_DEPTH_BIAS_LENGTH,
+                packed_db.depth_bias[0], AGX_DEPTH_BIAS_LENGTH) == 0);
+   size_t pf_len = 0;
+   const uint8_t *pf_rec =
+      decode_ppp_record(&f, vdm3 + AGX_VDM_PPP_STATE_CORE_LENGTH, &pf_len);
+   CHECK(pf_len == AGX_PPP_HAL200_PRIMARY_FACE_LENGTH);
+   CHECK(memcmp(pf_rec,
+                packed_db.bind_group + AGX_HAL200_PRIMARY_FACE_OFFSET,
+                pf_len) == 0);
+
+   /* 5. Stencil compare_mask + write_mask update: emits 1 PRIMARY_FACE PPP
+    *    record matching slow-path PRIMARY_FACE word-for-word. */
+   hk_agx3_direct_draw_fast_drop(gfx);
+   dyn->ds.stencil.front.compare_mask = 0x0fu;
+   dyn->ds.stencil.front.write_mask = 0xf0u;
+   dyn->ds.stencil.back.compare_mask = 0x33u;
+   dyn->ds.stencil.back.write_mask = 0xccu;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
+   dyn->generation++;
+   uint8_t *vdm4 = f.cs.current;
+   hk_CmdDraw(cb, 3, 1, 0, 0);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+   CHECK((size_t)((uint8_t *)f.cs.current - vdm4) ==
+         1u * AGX_VDM_PPP_STATE_CORE_LENGTH + 16u);
+   ds_ref.stencil_front.compare_mask = 0x0fu;
+   ds_ref.stencil_front.write_mask = 0xf0u;
+   ds_ref.stencil_back.compare_mask = 0x33u;
+   ds_ref.stencil_back.write_mask = 0xccu;
+   struct agx_hal200_draw_state_packed packed_st = {0};
+   CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_ref, &packed_st));
+   CHECK(agx_hal200_draw_state_pack_bind_group(AGX_CHIP_G17P, &ds_ref, &packed_st));
+   pf_rec = decode_ppp_record(&f, vdm4, &pf_len);
+   CHECK(pf_len == AGX_PPP_HAL200_PRIMARY_FACE_LENGTH);
+   CHECK(memcmp(pf_rec,
+                packed_st.bind_group + AGX_HAL200_PRIMARY_FACE_OFFSET,
+                pf_len) == 0);
+
+   /* 6. Combined dyn_moved (stencil mask) + desc_rebind + patch_draw_params
+    *    on the fast direct-draw path! */
+   struct agx_draw arm_draw = {
+      .indexed = true,
+      .index_size = AGX_INDEX_SIZE_U16,
+      .index_buffer = gfx->index.buffer.addr,
+      .index_buffer_range_B = gfx->index.buffer.range,
+   };
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, arm_draw, false, false, false,
+                                false);
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   CHECK(fast->valid && fast->desc_rebind_ready);
+   fast->uses_base_param = true;
+   fast->last_base_vertex = 0;
+   fast->last_base_instance = 0;
+   gfx->g17p_draw_params_host_valid = true;
+
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(&f.set1_b);
+   hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   dyn->ds.stencil.front.reference = 0x7eu;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+   dyn->generation++;
+   uint8_t *vdm5 = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 9, 4));
+   CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+   CHECK(fast->last_base_vertex == 9u && fast->last_base_instance == 4u);
+   CHECK(f.cs.g17p_bind_tail.stencil_ref == 0x227eu);
+   CHECK((uint8_t *)f.cs.current > vdm5);
+   ds_ref.stencil_front.reference = 0x7eu;
+   struct agx_hal200_draw_state_packed packed_comb = {0};
+   CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_ref,
+                                              &packed_comb));
+   CHECK(agx_hal200_draw_state_pack_bind_group(AGX_CHIP_G17P, &ds_ref,
+                                               &packed_comb));
+   pf_rec = decode_ppp_record(&f, vdm5, &pf_len);
+   CHECK(pf_len == AGX_PPP_HAL200_PRIMARY_FACE_LENGTH);
+   CHECK(memcmp(pf_rec,
+                packed_comb.bind_group + AGX_HAL200_PRIMARY_FACE_OFFSET,
+                pf_len) == 0);
+
+   /* 7. Regression test (Bug 1): republishes_base_param == true with
+    *    MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE toggle (false -> true and
+    *    true -> false) must emit PRIMARY_FACE.DEPTH_BIAS and update
+    *    cs->g17p_bind_tail.depth_bias_enable. */
+   {
+      struct hk_linked_shader *linked_vs = gfx->linked[MESA_SHADER_VERTEX];
+      const bool orig_uses_base_param = linked_vs->b.uses_base_param;
+      const bool orig_ctx_valid = f.cs.agx3_active_context_selector_valid;
+      fs->b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+      gfx->g17p_bind_tail.root = gfx->root;
+      gfx->g17p_bind_tail.descriptor_generation = desc->generation;
+      gfx->g17p_bind_tail.non_dynbuf_descriptor_generation =
+         desc->non_dynbuf_generation;
+      gfx->g17p_bind_tail.vertex_buffer_generation =
+         gfx->vertex_buffer_generation;
+      linked_vs->b.uses_base_param = true;
+      f.cs.agx3_active_context_selector_valid = true;
+
+      for (int step = 0; step < 2; step++) {
+         const bool enable = (step != 0);
+         hk_agx3_direct_draw_fast_drop(gfx);
+         dyn->rs.depth_bias.enable = enable;
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+         dyn->generation++;
+         uint8_t *vdm_db = f.cs.current;
+         hk_CmdDraw(cb, 3, 1, 0, 0);
+         CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+         CHECK(f.cs.g17p_bind_tail.depth_bias_enable == enable);
+         CHECK(gfx->g17p_bind_tail.depth_bias_enable == enable);
+
+         ds_ref.depth_bias_enable = enable;
+         struct agx_hal200_draw_state_packed packed_db = {0};
+         CHECK(agx_hal200_draw_state_pack_viewports(AGX_CHIP_G17P, &ds_ref,
+                                                    &packed_db));
+         CHECK(agx_hal200_draw_state_pack_bind_group(AGX_CHIP_G17P, &ds_ref,
+                                                     &packed_db));
+         bool found_pf = false;
+         for (uint8_t *p = vdm_db;
+              p + AGX_VDM_PPP_STATE_CORE_LENGTH <= (uint8_t *)f.cs.current;
+              p += 4) {
+            uint64_t ptr = 0;
+            uint32_t words = 0;
+            if (!agx_vdm_ppp_state_core_unpack(AGX_CHIP_G17P, p,
+                                               AGX_VDM_PPP_STATE_CORE_LENGTH,
+                                               &ptr, &words) ||
+                (size_t)words * 4u != AGX_PPP_HAL200_PRIMARY_FACE_LENGTH)
+               continue;
+            size_t rec_len = 0;
+            const uint8_t *rec = decode_ppp_record(&f, p, &rec_len);
+            if (rec_len == AGX_PPP_HAL200_PRIMARY_FACE_LENGTH &&
+                memcmp(rec,
+                       packed_db.bind_group + AGX_HAL200_PRIMARY_FACE_OFFSET,
+                       rec_len) == 0) {
+               found_pf = true;
+               break;
+            }
+         }
+         CHECK(found_pf);
+      }
+      linked_vs->b.uses_base_param = orig_uses_base_param;
+      f.cs.agx3_active_context_selector_valid = orig_ctx_valid;
+   }
+
+   /* 8. Regression test (Bug 2): rollback atomicity of
+    *    gfx->g17p_bind_tail_memo.raster_fragment_control when a fallible step
+    *    after hk_g17p_emit_viewport_ppp_update() fails. */
+   {
+      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, 0, arm_draw, false, false, false,
+                                   false);
+      CHECK(fast->valid && fast->desc_rebind_ready);
+      const uint32_t saved_rc =
+         gfx->g17p_bind_tail_memo.raster_fragment_control;
+      const bool saved_needs_bt = fast->needs_bind_tail_on_vdm_update;
+      const uint32_t saved_ds_off = fast->draw_state_offset;
+      fast->needs_bind_tail_on_vdm_update = true;
+      fast->draw_state_offset = 0;
+
+      VkDescriptorSet s1a = hk_descriptor_set_to_handle(&f.set1_a);
+      hk_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a,
+                               0, NULL);
+      dyn->rs.depth_bias.enable = false;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      dyn->generation++;
+
+      uint8_t *vdm_rb = f.cs.current;
+      CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 9, 4));
+      CHECK(f.cs.current == vdm_rb);
+      CHECK(f.cs.g17p_bind_tail.depth_bias_enable);
+      CHECK(gfx->g17p_bind_tail_memo.raster_fragment_control == saved_rc);
+
+      fast->needs_bind_tail_on_vdm_update = saved_needs_bt;
+      fast->draw_state_offset = saved_ds_off;
+      dyn->rs.depth_bias.enable = true;
+      vk_dynamic_graphics_state_clear_dirty(dyn);
+   }
+
+   /* 9. Early-reject FS + DS_STENCIL_WRITE_MASK must decline fast path cleanly
+    *    without clearing dirty bits. */
+   fs->b.info.writes_sample_mask = true;
+   fs->b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
+   dyn->ds.stencil.front.write_mask = 0x00u;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
+   dyn->generation++;
+   uint8_t *vdm6 = f.cs.current;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 9, 4));
+   CHECK(f.cs.current == vdm6);
+   CHECK(BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK));
+
+   util_dynarray_fini(&f.cs.scissor);
+   util_dynarray_fini(&f.cs.depth_bias);
+   fixture_fini(&f);
+   printf("PASS test_fast_ppp_word_parity_and_dyn_desc_rebind\n");
 }
 
 static void
@@ -1022,6 +1535,7 @@ main(void)
    test_fs_only_sets_rebind_and_zero_root_upload();
    test_preamble_vs_descbuf_and_full_obj_rebind();
    test_declines_and_guardrails();
+   test_fast_ppp_word_parity_and_dyn_desc_rebind();
    test_descbuf_noop_does_not_split_m5_pass_merge();
    return 0;
 }

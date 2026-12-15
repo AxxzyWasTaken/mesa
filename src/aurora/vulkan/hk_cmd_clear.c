@@ -265,13 +265,15 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
          } else if (size_uint4 <= UINT32_MAX &&
                     hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
                                             layer_count)) {
+            const uint32_t count_uint4 = (uint32_t)size_uint4;
             const uint32_t layer_stride_uint4 =
                layer_stride_uint4_64 <= UINT32_MAX
                   ? (uint32_t)layer_stride_uint4_64
                   : 0;
-            libagx_fill_uint4(cmd, agx_2d((uint32_t)size_uint4, layer_count),
-                              barrier, address, layer_stride_uint4,
-                              c[0], c[1], c[2], c[3]);
+            libagx_fill_uint4(
+               cmd, agx_2d(agx_fill_uint4_threads_x(count_uint4), layer_count),
+               barrier, address, layer_stride_uint4, count_uint4, c[0], c[1],
+               c[2], c[3]);
          } else {
             for (uint32_t layer = 0; layer < layer_count; ++layer) {
                uint64_t chunk_addr =
@@ -280,8 +282,9 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                while (remaining > 0) {
                   const uint32_t chunk =
                      (uint32_t)MIN2(remaining, (uint64_t)UINT32_MAX);
-                  libagx_fill_uint4(cmd, agx_2d(chunk, 1), barrier,
-                                    chunk_addr, 0, c[0], c[1], c[2], c[3]);
+                  libagx_fill_uint4(
+                     cmd, agx_2d(agx_fill_uint4_threads_x(chunk), 1), barrier,
+                     chunk_addr, 0, chunk, c[0], c[1], c[2], c[3]);
                   chunk_addr += (uint64_t)chunk * 16;
                   remaining -= chunk;
                }

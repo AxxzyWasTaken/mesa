@@ -2008,7 +2008,7 @@ test_agx3_fs_lazy_twin_site_fresh_root_after_rebind(enum agx_chip chip,
    };
    uint64_t vs_prog3 = 0, fs_prog3 = 0;
    bool uploaded_root = false;
-   CHECK(hk_agx3_fast_desc_rebind_programs(&f->cmd, &fast, false, false,
+   CHECK(hk_agx3_fast_desc_rebind_programs(&f->cmd, &fast, false, false, false,
                                            fs_prog2, &vs_prog3, &fs_prog3,
                                            &uploaded_root));
    CHECK(uploaded_root && fs_prog3 != 0 && fs_prog3 != fs_prog2);
