@@ -1441,6 +1441,13 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
+  test('hk_image_atomic_int64', executable('hk_image_atomic_int64_test',
+    files('tests/test-hk-image-atomic-int64.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_layout],
+    link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
   test('hk_agx3_uniform_blend', executable('hk_agx3_uniform_blend_test',
     files('tests/test-hk-agx3-uniform-blend.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

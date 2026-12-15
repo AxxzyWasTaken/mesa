@@ -27922,6 +27922,12 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
       }
 
       NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
+      /* hk_lower_nir_post_tex() lowers 64-bit global atomics before
+       * agx_preprocess_nir() while demote intrinsics are still intact; this
+       * fallback catches any late-emitted is_helper_invocation (e.g. direct
+       * compiler tests or paths bypassing agx_preprocess_nir()). */
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, nir_lower_is_helper_invocation);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
       /* Late sysval lowering creates large loads. Load lowering creates

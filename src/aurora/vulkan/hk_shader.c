@@ -9537,8 +9537,13 @@ lower_physical_sparse_load(nir_builder *b, nir_intrinsic_instr *intr,
          b, path.path[i], address, nir_address_format_64bit_global);
    const unsigned bits = intr->def.bit_size;
    const unsigned memory_bits = bits == 1 ? 32 : bits;
-   const unsigned units = memory_bits == 64 ? 2 : 1;
-   const unsigned unit_bits = MIN2(memory_bits, 32);
+   /* Keep 64-bit ACCESS_ATOMIC scalar loads as a single 64-bit global load so
+    * agx_nir_lower_global_atomic64() locks them atomically; an 8-byte aligned
+    * access cannot straddle a 16 KiB sparse page boundary. */
+   const bool atomic64 = memory_bits == 64 && intr->def.num_components == 1 &&
+                         (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
+   const unsigned units = memory_bits == 64 && !atomic64 ? 2 : 1;
+   const unsigned unit_bits = atomic64 ? 64 : MIN2(memory_bits, 32);
    const unsigned stride = glsl_get_explicit_stride(leaf->type);
    uint32_t align_mul, align_offset;
    if (!nir_get_explicit_deref_align(leaf, true, &align_mul, &align_offset)) {
@@ -11908,9 +11913,21 @@ should_lower_robust(const nir_intrinsic_instr *intr, const void *data)
     * GL driver, we don't use the common buffer image lowering, using the
     * agx_nir_lower_texture lowering for robustImageAccess2 semantics.
     */
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+      return false;
+
    if (data && *(const bool *)data &&
        (intr->intrinsic == nir_intrinsic_image_deref_load ||
         intr->intrinsic == nir_intrinsic_image_deref_store))
+      return true;
+
+   if ((intr->intrinsic == nir_intrinsic_image_deref_load &&
+        intr->def.bit_size == 64 &&
+        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)) ||
+       (intr->intrinsic == nir_intrinsic_image_deref_store &&
+        nir_src_bit_size(intr->src[3]) == 64 &&
+        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)))
       return true;
 
    return intr->intrinsic == nir_intrinsic_image_deref_atomic ||
@@ -12605,6 +12622,9 @@ hk_effective_raw_access_robustness(const nir_shader *nir,
 /* Finish what hk_lower_nir_ex() left for deferred sparse-buffer guards:
  * insert the guards when lower_sparse, make global and storage-buffer I/O
  * explicit, then optimize and bound it as hk_lower_nir_ex() would have. */
+static bool
+hk_lower_float64_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *data);
+
 static void
 hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
@@ -12648,6 +12668,17 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo, ssbo_addr_format);
 
    hk_lower_nir_buffer_bounds(dev, nir, rs, true, false);
+
+   /* Deferred sparse-buffer guards kept global/SSBO accesses as derefs during
+    * hk_lower_nir_ex(), so lower any newly explicit 64-bit float global
+    * atomics and their software FP64 math now. */
+   bool lowered_f64_atomic = false;
+   const bool skip_global_f64 = nir->info.stage == MESA_SHADER_GEOMETRY;
+   NIR_PASS(lowered_f64_atomic, nir, nir_shader_intrinsics_pass,
+            hk_lower_float64_atomic, nir_metadata_none,
+            (void *)(uintptr_t)skip_global_f64);
+   if (lowered_f64_atomic)
+      hk_nir_lower_softfloat64(dev, nir);
 }
 
 struct hk_pre_lower_vectorize_state {
@@ -13043,6 +13074,15 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_speculate_descriptor_crawls,
             nir_metadata_all, (void *)&desc_index_clamped);
 
+   /* Lower 64-bit global atomics before agx_preprocess_nir() so fragment
+    * shaders get agx_nir_lower_frag_sidefx() and nir_lower_is_helper_invocation()
+    * while demote intrinsics are still intact. Geometry shaders wait until
+    * after poly_nir_lower_gs() splits count/rast variants in hk_compile_nir(). */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY) {
+      NIR_PASS(lowered_complex, nir, agx_nir_lower_global_atomic64,
+               hk_root_descriptor_offset(shared_atomic64_locks));
+   }
+
    /* Mesh adds its native UVB shared arena after this frontend lowering.
     * Keep application shared accesses byte addressed until that arena exists;
     * the mesh branch then preprocesses every shared access exactly once.
@@ -13077,17 +13117,21 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
 }
 
 
-/* Lower 64-bit float add/min/max on shared and task payload memory to a load
- * and a 64-bit compare-exchange loop. hk_nir_lower_softfloat64() then lowers
- * the float operation in the loop with the rest of the shader's 64-bit float
- * math, and the load and compare-exchange take the same paths as 64-bit
- * integer atomics (agx_nir_lower_shared_atomic64_ex() for shared memory). */
+/* Lower 64-bit float add/min/max on shared, task payload, and global memory to
+ * a load and a 64-bit compare-exchange loop. hk_nir_lower_softfloat64() then
+ * lowers the float operation in the loop with the rest of the shader's 64-bit
+ * float math, and the compare-exchange takes the same paths as 64-bit integer
+ * atomics (agx_nir_lower_shared_atomic64_ex() / agx_nir_lower_global_atomic64()).
+ * 64-bit float exchange (xchg) is bit-exact and lowered directly as integer
+ * xchg without an outer CAS loop. */
 static bool
-hk_lower_float64_atomic(nir_builder *b, nir_intrinsic_instr *intr,
-                        UNUSED void *data)
+hk_lower_float64_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const bool skip_global = (bool)(uintptr_t)data;
    const bool shared = intr->intrinsic == nir_intrinsic_shared_atomic;
-   if ((!shared && intr->intrinsic != nir_intrinsic_task_payload_atomic) ||
+   const bool payload = intr->intrinsic == nir_intrinsic_task_payload_atomic;
+   const bool global = intr->intrinsic == nir_intrinsic_global_atomic;
+   if ((!shared && !payload && !global) || (skip_global && global) ||
        intr->def.bit_size != 64)
       return false;
 
@@ -13099,16 +13143,32 @@ hk_lower_float64_atomic(nir_builder *b, nir_intrinsic_instr *intr,
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *offset = intr->src[0].ssa;
    nir_def *value = intr->src[1].ssa;
-   const unsigned base = nir_intrinsic_base(intr);
+   const unsigned base = global ? 0 : nir_intrinsic_base(intr);
    const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   const bool guard_helpers =
+      global && b->shader->info.stage == MESA_SHADER_FRAGMENT;
 
-   /* A torn task payload read only costs a retry: the compare-exchange checks
+   nir_if *active_if = NULL;
+   nir_def *zero = NULL;
+   if (guard_helpers) {
+      /* Guard the initial read and CAS loop on active fragment lanes so helper
+       * and demoted invocations never dereference invalid addresses or retry
+       * against a suppressed cmpxchg. */
+      active_if = nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
+   }
+
+   /* A torn initial read only costs a retry: the compare-exchange checks
     * the whole 64-bit value. */
    nir_def *init =
-      shared ? nir_load_shared(b, 1, 64, offset, .base = base, .align_mul = 8,
-                               .access = access | ACCESS_ATOMIC)
-             : nir_load_task_payload(b, 1, 64, offset, .base = base,
-                                     .align_mul = 8);
+      global
+         ? nir_load_global(b, 1, 64, offset, .align_mul = 8,
+                           .access = (access & ~ACCESS_ATOMIC) |
+                                     ACCESS_COHERENT | ACCESS_VOLATILE)
+         : shared
+              ? nir_load_shared(b, 1, 64, offset, .base = base, .align_mul = 8,
+                                .access = access | ACCESS_ATOMIC)
+              : nir_load_task_payload(b, 1, 64, offset, .base = base,
+                                      .align_mul = 8);
 
    nir_loop *loop = nir_push_loop(b);
    nir_phi_instr *phi = nir_phi_instr_create(b->shader);
@@ -13123,17 +13183,29 @@ hk_lower_float64_atomic(nir_builder *b, nir_intrinsic_instr *intr,
       nir_op_valid_fp_math_ctrl(alu->op, nir_fp_no_fast_math);
 
    nir_def *seen =
-      shared ? nir_shared_atomic_swap(b, 64, offset, before, after,
-                                      .base = base, .access = access,
-                                      .atomic_op = nir_atomic_op_cmpxchg)
-             : nir_task_payload_atomic_swap(b, 64, offset, before, after,
-                                            .base = base, .access = access,
-                                            .atomic_op = nir_atomic_op_cmpxchg);
+      global
+         ? nir_global_atomic_swap(b, 64, offset, before, after,
+                                  .access = access,
+                                  .atomic_op = nir_atomic_op_cmpxchg)
+         : shared
+              ? nir_shared_atomic_swap(b, 64, offset, before, after,
+                                       .base = base, .access = access,
+                                       .atomic_op = nir_atomic_op_cmpxchg)
+              : nir_task_payload_atomic_swap(b, 64, offset, before, after,
+                                             .base = base, .access = access,
+                                             .atomic_op = nir_atomic_op_cmpxchg);
    nir_break_if(b, nir_ieq(b, seen, before));
    nir_phi_instr_add_src(phi, nir_loop_last_block(loop), seen);
    b->cursor = nir_before_block(nir_loop_first_block(loop));
    nir_builder_instr_insert(b, &phi->instr);
    nir_pop_loop(b, loop);
+
+   if (guard_helpers) {
+      nir_push_else(b, active_if);
+      zero = nir_imm_int64(b, 0);
+      nir_pop_if(b, active_if);
+      seen = nir_if_phi(b, seen, zero);
+   }
 
    nir_def_replace(&intr->def, seen);
    return true;
@@ -13742,9 +13814,14 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    }
 
    /* Before softfloat lowering, so the float operation in each loop is
-    * lowered with the rest of the shader's 64-bit float math. */
-   NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass, hk_lower_float64_atomic,
-            nir_metadata_none, NULL);
+    * lowered with the rest of the shader's 64-bit float math. Geometry shaders
+    * defer global 64-bit float atomics until after poly_nir_lower_gs() splits
+    * main/count/rast variants so strip_api_side_effect() still sees the raw
+    * global atomic intrinsic instead of a CAS loop with live uses. */
+   const bool skip_global_f64 = nir->info.stage == MESA_SHADER_GEOMETRY;
+   NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
+            hk_lower_float64_atomic, nir_metadata_none,
+            (void *)(uintptr_t)skip_global_f64);
 
    if (hk_nir_lower_softfloat64(dev, nir))
       lowered_complex = true;
@@ -16856,6 +16933,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * record their root table read (agx3_uses_root, agx3_root_reads, and
     * root_descriptor_size). */
    NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+            hk_root_descriptor_offset(shared_atomic64_locks));
+   NIR_PASS(_, nir, agx_nir_lower_global_atomic64,
             hk_root_descriptor_offset(shared_atomic64_locks));
 
    /* Stage lowering can introduce driver sysvals (for example discard's
@@ -21080,15 +21159,33 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                           "Gen1 native GS ray query lowering failed");
       }
 
+      /* Lower deferred global 64-bit float atomics per GS variant now that
+       * poly_nir_lower_gs() has split main/count/rast and stripped dead side
+       * effects, then run softfloat64 before preprocessing each variant. */
+      nir_shader *gs_nirs[4] = {nir, count, rast, pre_gs};
+      bool lowered_main_f64 = false;
+      for (unsigned i = 0; i < ARRAY_SIZE(gs_nirs); ++i) {
+         if (!gs_nirs[i])
+            continue;
+         bool lowered_f64 = false;
+         NIR_PASS(lowered_f64, gs_nirs[i], nir_shader_intrinsics_pass,
+                  hk_lower_float64_atomic, nir_metadata_none, NULL);
+         if (lowered_f64) {
+            hk_nir_lower_softfloat64(dev, gs_nirs[i]);
+            if (i == 0)
+               lowered_main_f64 = true;
+         }
+      }
+
       const enum agx_isa_encoding gs_encoding =
          agx_chip_isa_encoding(dev->dev.chip);
       agx_preprocess_nir_for_encoding(count, gs_encoding);
       agx_preprocess_nir_for_encoding(rast, gs_encoding);
       agx_preprocess_nir_for_encoding(pre_gs, gs_encoding);
-      /* A query the main kernel still needs left its traversal stack and ALU
-       * there after the frontend preprocessing; give it the same pass as
-       * the variants cloned from it. */
-      if (sw_gs_queries != HK_GS_RAY_QUERY_NONE)
+      /* A query or deferred float64 atomic the main kernel still needs left
+       * unlowered temps/ALU there after the frontend preprocessing; give it
+       * the same pass as the variants cloned from it. */
+      if (sw_gs_queries != HK_GS_RAY_QUERY_NONE || lowered_main_f64)
          agx_preprocess_nir_for_encoding(nir, gs_encoding);
 
       /* The raster variant is a hardware vertex shader. On M5, match the

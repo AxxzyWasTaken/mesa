@@ -320,8 +320,8 @@ struct hk_device {
     * here and later reads of unbound pages see it; guard stores with the
     * residency map if that ever matters. */
    struct agx_bo *sparse_fill;
-   /* Zero-initialized 4 KiB+ lock page for 64-bit shared atomics when
-    * user shared memory leaves < 4 B below the 32 KiB hardware limit. */
+   /* Zero-initialized 16 KiB (AIL_PAGESIZE, 4096 32-bit slots) spinlock page
+    * for 64-bit global atomics and 32 KiB overflow 64-bit shared atomics. */
    struct agx_bo *shared_atomic64_locks;
    struct agxdecode_ctx *decode_ctx;
    /* Opt-in frame anatomy profiler (hk_frame_anatomy.h); NULL unless the

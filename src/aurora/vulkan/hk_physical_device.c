@@ -268,7 +268,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
-      .KHR_shader_atomic_int64 = false,
+      .KHR_shader_atomic_int64 = true,
       .KHR_shader_clock = false,
       .KHR_shader_constant_data = true,
       .KHR_shader_draw_parameters = true,
@@ -390,7 +390,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
       .EXT_shader_atomic_float2 = true,
-      .EXT_shader_image_atomic_int64 = false,
+      .EXT_shader_image_atomic_int64 = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_module_identifier = true,
       .EXT_shader_object = true,
@@ -560,10 +560,7 @@ hk_get_device_features(
       .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
-      .shaderBufferInt64Atomics = false,
-      /* Vulkan 1.2 allows shaderSharedInt64Atomics independently of
-       * shaderBufferInt64Atomics; keep VK_KHR_shader_atomic_int64 off because
-       * the extension requires shaderBufferInt64Atomics. */
+      .shaderBufferInt64Atomics = true,
       .shaderSharedInt64Atomics = agx_chip_has_shared_int64_atomics(dev->chip),
       .shaderFloat16 = true,
       .cooperativeMatrix = supported_extensions->KHR_cooperative_matrix,
@@ -1011,8 +1008,8 @@ hk_get_device_features(
       /* VK_EXT_shader_atomic_float */
       .shaderBufferFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderBufferFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      .shaderBufferFloat64Atomics = false,
-      .shaderBufferFloat64AtomicAdd = false,
+      .shaderBufferFloat64Atomics = supported_extensions->EXT_shader_atomic_float,
+      .shaderBufferFloat64AtomicAdd = supported_extensions->EXT_shader_atomic_float,
       .shaderSharedFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderSharedFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
       /* 64-bit float shared atomics reuse the shaderSharedInt64Atomics
@@ -1047,7 +1044,7 @@ hk_get_device_features(
          supported_extensions->EXT_shader_atomic_float2 &&
          agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderBufferFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
-      .shaderBufferFloat64AtomicMinMax = false,
+      .shaderBufferFloat64AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderSharedFloat16Atomics =
          supported_extensions->EXT_shader_atomic_float2 &&
          agx_chip_has_shader_atomic_float16(dev->chip),
@@ -1066,9 +1063,16 @@ hk_get_device_features(
          supported_extensions->EXT_shader_atomic_float2 && sparse &&
          agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
-      /* VK_EXT_shader_image_atomic_int64 */
-      .shaderImageInt64Atomics = false,
-      .sparseImageInt64Atomics = false,
+      /* VK_EXT_shader_image_atomic_int64.
+       * Unbound sparse image tiles are backed by writable scratch pages
+       * (hk_bind_scratch()) and 64-bit image atomics lower uniformly across
+       * AGX2 and AGX3 through libagx_image_texel_address +
+       * agx_nir_lower_global_atomic64() striped 32-bit spinlocks with no
+       * chip-specific hardware atomic dependency, so sparseImageInt64Atomics
+       * follows sparse support across all admitted chips. */
+      .shaderImageInt64Atomics = supported_extensions->EXT_shader_image_atomic_int64,
+      .sparseImageInt64Atomics =
+         supported_extensions->EXT_shader_image_atomic_int64 && sparse,
 
       /* VK_EXT_shader_module_identifier */
       .shaderModuleIdentifier = true,
