@@ -16048,15 +16048,6 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          const uint8_t native_coord_slot = native_coord_slots[instr_index];
          k++;
 
-         /* Write-after-read on a static spill store: retire it on its own
-          * carrier before this instruction redefines the store's data. */
-         if (res[instr_index].war_mask) {
-            if (!agx3_retire_slots_noop(emission, enc,
-                                        res[instr_index].war_mask))
-               AGX3_REFUSE(I);
-            outstanding &= (uint16_t)~res[instr_index].war_mask;
-         }
-
          /* Carriers since the previous instruction were its own. */
          if (last_in_loop)
             ctx->agx3_loop_carriers +=
@@ -16084,15 +16075,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (early_compare) {
             const struct agx3_instr_span span = {
                .I = I, .block = block, .start = span_start,
-               .wait = res[instr_index].wait_mask,
+               .wait = res[instr_index].wait_mask | res[instr_index].war_mask,
                .slot = res[instr_index].slot,
             };
             util_dynarray_append(&spans, span);
          }
 
-
-         /* A wait retires its slots before this instruction issues its own. */
-         outstanding &= (uint16_t)~wait;
          /* r0's in-flight producers for agx3_retire_slots_noop(): apply the
           * previous instruction's wait before its issued producer, and defer
           * clearing this instruction's wait until after it has been emitted so
@@ -16102,6 +16090,20 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          agx3_r0_inflight |= r0_issued;
          r0_waited = wait;
          r0_issued = 0;
+
+         /* Write-after-read on a static spill store: retire it on its own
+          * carrier before this instruction redefines the store's data. The
+          * carrier is part of this instruction's span (and wait) for an early
+          * compare crossing it. */
+         if (res[instr_index].war_mask) {
+            if (!agx3_retire_slots_noop(emission, enc,
+                                        res[instr_index].war_mask))
+               AGX3_REFUSE(I);
+            outstanding &= (uint16_t)~res[instr_index].war_mask;
+         }
+
+         /* A wait retires its slots before this instruction issues its own. */
+         outstanding &= (uint16_t)~wait;
          if (slot) {
             for (unsigned d = 0; d < sl[instr_index].nr_dsts; ++d) {
                if (sl[instr_index].dst[d] < 2)

@@ -584,12 +584,16 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          }
       }
 
-      /* The carrier reads and rewrites r0 (tokens 0 and 1): retire r0's
-       * in-flight producers on it too. */
+      /* The carrier reads and rewrites r0 (tokens 0 and 1) ahead of this
+       * instruction, so it retires r0's in-flight producers too, including
+       * one this instruction's own wait would only retire after the carrier
+       * has run. */
       if (war_mask && token_count >= 2) {
          u_foreach_bit(b, reg_slots[0] | reg_slots[1]) {
-            if (!slot_waited[b + 1]) {
-               war_mask |= (uint16_t)(1u << b);
+            const uint16_t bit = (uint16_t)(1u << b);
+            if (!slot_waited[b + 1] || (wait_mask & bit)) {
+               war_mask |= bit;
+               wait_mask &= (uint16_t)~bit;
                slot_waited[b + 1] = true;
             }
          }

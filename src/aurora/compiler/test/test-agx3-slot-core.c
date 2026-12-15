@@ -1887,6 +1887,22 @@ int main(void)
       CHECK(r[2].war_mask == 0 && (r[2].wait_mask & store_bit));
    }
 
+   /* The redefiner itself reads r0 from the load just before it: the carrier
+    * runs first and rewrites r0, so it retires that load, not the
+    * redefiner's own wait. */
+   {
+      struct agx3_slot_instr spill = st(8);
+      spill.is_async = true;
+      spill.late_src_mask = 1;
+      spill.war_by_carrier = true;
+      struct agx3_slot_instr p[] = {spill, ld(0), alu(8, 0, 4)};
+      CHECK(agx3_slot_assign(p, 3, 6, r));
+      const uint16_t store_bit = (uint16_t)(1u << (r[0].slot - 1));
+      const uint16_t r0_bit = (uint16_t)(1u << (r[1].slot - 1));
+      CHECK(r[2].war_mask == (store_bit | r0_bit));
+      CHECK(!(r[2].wait_mask & (store_bit | r0_bit)));
+   }
+
    /* Malformed inputs. */
    CHECK(!agx3_slot_assign(NULL, 1, 6, r));
    { struct agx3_slot_instr p=ld(0); CHECK(!agx3_slot_assign(&p,1,0,r)); CHECK(!agx3_slot_assign(&p,1,9,r)); CHECK(!agx3_slot_assign(&p,1,6,NULL)); }
