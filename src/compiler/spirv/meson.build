@@ -110,6 +110,7 @@ if with_tests and not with_nir_headers_only
         'tests/hit_object.cpp',
         'tests/matrix_multiply.cpp',
         'tests/non_semantic.cpp',
+        'tests/raw_access_chains.cpp',
         'tests/workarounds.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],

@@ -11,24 +11,24 @@
 *                                   @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
 
 # area: compiler
-/src/asahi/compiler/                @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
-/src/asahi/isa/                     @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
-/src/asahi/clc/                     @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
-/src/asahi/libagx/                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/src/aurora/compiler/                @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/src/aurora/isa/                     @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/src/aurora/clc/                     @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/src/aurora/libagx/                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
 
 # area: borealis
-/src/asahi/vulkan/                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/src/aurora/vulkan/                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
 
 # area: gallium
-/src/gallium/drivers/asahi/         @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/src/gallium/drivers/aurora/         @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
 
 # area: asahi-common
-/src/asahi/lib/                     @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
-/src/asahi/layout/                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
-/src/asahi/genxml/                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
-/src/asahi/drm-shim/                @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
-/src/asahi/tools/                   @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
-/src/asahi/ci/                      @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
+/src/aurora/lib/                     @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/src/aurora/layout/                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
+/src/aurora/genxml/                  @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
+/src/aurora/drm-shim/                @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
+/src/aurora/tools/                   @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
+/src/aurora/ci/                      @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers
 /include/drm-uapi/asahi_drm.h       @aurora-silicon/core @aurora-silicon/omarchy-mac @aurora-silicon/aurora-maintainers @DjDeveloperr
 
 # area: ci
