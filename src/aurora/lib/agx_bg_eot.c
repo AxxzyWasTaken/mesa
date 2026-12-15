@@ -453,14 +453,18 @@ agx_compile_background_shader(const struct agx_device *dev,
     * class252 transaction. The packer validates every sample/partition and
     * emits its single acquire, without generic per-store class12 releases.
     * Borealis (key->mixed_mrt) uses the same resident background protocol
-    * for layered 2x/4x MSAA passes within the 48-byte / 96 KiB MSAA tile
-    * budget; Gallium (mixed_mrt=false) stays on the existing non-layered MS
-    * MRT mask. Preserve the established single-target MS dependency path above. */
+    * for layered 2x/4x MSAA passes within the kernel's sample envelope:
+    * 8/16 bytes, or 48 bytes when the kernel advertises the wider layout.
+    * Gallium (mixed_mrt=false) stays on the existing non-layered MS MRT mask.
+    * Preserve the established single-target MS dependency path above. */
    if (dev->chip == AGX_CHIP_G18G && background_targets >= 2 &&
        ((background_targets <= 3 &&
          util_bitcount(agx_g18g_ms_mrt_mask(&key->tib)) == background_targets) ||
         (key->mixed_mrt &&
          (key->tib.nr_samples == 2 || key->tib.nr_samples == 4) &&
+         (!key->tib.layered || key->tib.sample_size_B <= 16 ||
+          (key->tib.sample_size_B == 48 &&
+           (dev->params.features & DRM_ASAHI_FEATURE_G18_LAYERED_MSAA_48B))) &&
          !agx_tilebuffer_spills(&key->tib))))
       compiler_key.fs.ignore_tib_dependencies = true;
    /* A reload binds texture/sampler pointers in u0..7. A mixed G18
