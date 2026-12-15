@@ -203,6 +203,16 @@ agx_immediate(uint32_t imm)
 }
 
 static inline agx_index
+agx_immediate32(uint32_t imm)
+{
+   return (agx_index){
+      .value = imm,
+      .size = AGX_SIZE_32,
+      .type = AGX_INDEX_IMMEDIATE,
+   };
+}
+
+static inline agx_index
 agx_immediate_f(float f)
 {
    assert(agx_minifloat_exact(f));

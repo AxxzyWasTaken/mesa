@@ -1264,6 +1264,14 @@ agx3_vary_uniform32(enum agx_isa_encoding enc, agx_index index)
 }
 
 static bool
+agx3_vary_imm32(enum agx_isa_encoding enc, agx_index index)
+{
+   return enc == AGX_ISA_ENCODING_AGX3B && index.type == AGX_INDEX_IMMEDIATE &&
+          index.size == AGX_SIZE_32 && agx_channels(index) == 1 &&
+          !index.memory && !index.abs && !index.neg;
+}
+
+static bool
 agx3_vary_reg32(agx_index index)
 {
    return agx3_src_is_register(index) && !index.memory &&
@@ -1581,7 +1589,8 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
         !uniform_index) ||
        ((register_index || uniform_index) && defer_writeout) ||
        (!fused && !agx3_vary_reg32(I->src[1]) &&
-        !agx3_vary_uniform32(enc, I->src[1])))
+        !agx3_vary_uniform32(enc, I->src[1]) &&
+        !agx3_vary_imm32(enc, I->src[1])))
       return false;
 
    uint8_t bytes[MAX2(16, AGX3_VARY_MAX_LENGTH)];
@@ -1724,6 +1733,16 @@ agx3_emit_uvsw(agx_context *ctx, struct util_dynarray *emission,
       }
       if (!ok)
          return false;
+   } else if (I->src[1].type == AGX_INDEX_IMMEDIATE) {
+      if (I->src[1].value == 0) {
+         if (!agx3_stage_clr(enc, staging_half, false, slot, wait_mask, bytes,
+                             &len))
+            return false;
+      } else {
+         if (!agx3_stage_ldimm(enc, staging_half, I->src[1].value, false, slot,
+                               wait_mask, bytes, &len))
+            return false;
+      }
    } else if (I->src[1].type == AGX_INDEX_UNIFORM) {
       if (!agx3_stage_copy_uniform(enc, staging_half, I->src[1].value, slot,
                                    wait_mask, bytes, &len))
@@ -9801,6 +9820,7 @@ agx3_is_g17p_float2_position_vs(agx_context *ctx,
       return false;
 
    unsigned instructions = 0, vertex_ids = 0, loads = 0, stores = 0;
+   unsigned mov_imms = 0, imm_stores = 0;
    uint8_t uvs_mask = 0;
 
    agx_foreach_block(ctx, block) {
@@ -9834,12 +9854,18 @@ agx3_is_g17p_float2_position_vs(agx_context *ctx,
                 I->src[0].value > 3 ||
                 (uvs_mask & (1u << I->src[0].value)))
                return false;
+            if (agx3_vary_imm32(enc, I->src[1])) {
+               if (I->src[1].value != 0 && I->src[1].value != 0x3f800000)
+                  return false;
+               imm_stores++;
+            }
             uvs_mask |= 1u << I->src[0].value;
             stores++;
             break;
          case AGX_OPCODE_MOV_IMM:
             if (I->imm != 0 && I->imm != 0x3f800000)
                return false;
+            mov_imms++;
             break;
          default:
             return false;
@@ -9847,8 +9873,9 @@ agx3_is_g17p_float2_position_vs(agx_context *ctx,
       }
    }
 
-   return instructions == 8 && vertex_ids == 1 && loads == 1 && stores == 4 &&
-          uvs_mask == 0xf;
+   return vertex_ids == 1 && loads == 1 && stores == 4 && uvs_mask == 0xf &&
+          ((instructions == 8 && mov_imms == 2 && imm_stores == 0) ||
+           (instructions == 6 && mov_imms == 0 && imm_stores == 2));
 }
 
 /* Vertex outputs: a dense set of scalar UVSW indices with distinct staging
@@ -9908,7 +9935,8 @@ agx3_g17p_vertex_output_count(agx_context *ctx, enum agx_isa_encoding enc)
                 I->src[0].value >= AGX3_MAX_VERTEX_OUTPUTS ||
                 outputs[I->src[0].value] ||
                 (I->op == AGX_OPCODE_ST_VARY && !agx3_vary_reg32(I->src[1]) &&
-                 !agx3_vary_uniform32(enc, I->src[1])) ||
+                 !agx3_vary_uniform32(enc, I->src[1]) &&
+                 !agx3_vary_imm32(enc, I->src[1])) ||
                 agx_channels(I->src[1]) != 1)
                return 0;
             outputs[I->src[0].value] = true;
@@ -10092,7 +10120,7 @@ agx3_vertex_outputs_share_source(agx_context *ctx)
    agx_foreach_instr_global(ctx, I) {
       if (!agx_is_vertex_store(I))
          continue;
-      if (I->op != AGX_OPCODE_ST_VARY)
+      if (I->op != AGX_OPCODE_ST_VARY || !agx3_src_is_register(I->src[1]))
          return false;
       if (!found) {
          first = I->src[1];
@@ -16493,22 +16521,33 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                if (span != 4 && span != 6)
                   AGX3_REFUSE(I);
                agx3_staging_release(&staging_banks, outstanding_here);
-               agx_index first_src = agx_null();
+               agx_index carrier_reg = agx_null();
+               bool has_unfused = false;
                for (unsigned c = 0; c < span / 2; ++c) {
                   if ((smask & BITFIELD_BIT(c)) || agx_is_null(I->src[c]))
                      continue;
-                  if (!agx3_tex_plain_reg(I->src[c]) ||
-                      I->src[c].size != AGX_SIZE_32 ||
-                      agx_channels(I->src[c]) != 1)
+                  const agx_index src = I->src[c];
+                  const bool ok_reg = agx3_tex_plain_reg(src) &&
+                                      src.size == AGX_SIZE_32 &&
+                                      agx_channels(src) == 1;
+                  const bool ok_direct = agx3_vary_uniform32(enc, src) ||
+                                         agx3_vary_imm32(enc, src);
+                  if (!ok_reg && !ok_direct)
                      AGX3_REFUSE(I);
-                  if (agx_is_null(first_src))
-                     first_src = I->src[c];
+                  has_unfused = true;
+                  if (ok_reg && agx_is_null(carrier_reg))
+                     carrier_reg = src;
                }
-               if (!agx_is_null(first_src)) {
+               if (has_unfused) {
                   const uint16_t retire =
                      wait | agx3_staging_conflicts(&staging_banks, base, span);
                   if (retire) {
-                     if (!agx3_retire_wait_on(emission, enc, first_src, retire))
+                     const bool retired =
+                        !agx_is_null(carrier_reg)
+                           ? agx3_retire_wait_on(emission, enc, carrier_reg,
+                                                 retire)
+                           : agx3_retire_slots_noop(emission, enc, retire);
+                     if (!retired)
                         AGX3_REFUSE(I);
                      outstanding &= (uint16_t)~retire;
                      agx3_staging_forget(&staging_banks, retire);
@@ -16519,18 +16558,33 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                      const agx_index src = I->src[c];
                      if (agx_is_null(src))
                         continue;
-                     bool last = true;
-                     for (unsigned later = c + 1; later < span / 2; ++later) {
-                        if (!(smask & BITFIELD_BIT(later)) &&
-                            !agx_is_null(I->src[later]) &&
-                            I->src[later].value == src.value)
-                           last = false;
-                     }
                      uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
-                     if (!agx3_tex_stage_copy_hints(
-                            enc, base + 2 * c, src.value, native_coord_slot, 0,
-                            src.cache, src.discard && last, bytes, &len) ||
-                         !agx3_append(emission, bytes, len))
+                     bool emitted = false;
+                     if (src.type == AGX_INDEX_IMMEDIATE) {
+                        emitted = src.value == 0
+                           ? agx3_stage_clr(enc, base + 2 * c, false,
+                                            native_coord_slot, 0, bytes, &len)
+                           : agx3_stage_ldimm(enc, base + 2 * c, src.value,
+                                              false, native_coord_slot, 0,
+                                              bytes, &len);
+                     } else if (src.type == AGX_INDEX_UNIFORM) {
+                        emitted = agx3_stage_copy_uniform(
+                           enc, base + 2 * c, src.value, native_coord_slot, 0,
+                           bytes, &len);
+                     } else {
+                        bool last = true;
+                        for (unsigned later = c + 1; later < span / 2; ++later) {
+                           if (!(smask & BITFIELD_BIT(later)) &&
+                               !agx_is_null(I->src[later]) &&
+                               agx3_tex_plain_reg(I->src[later]) &&
+                               I->src[later].value == src.value)
+                              last = false;
+                        }
+                        emitted = agx3_tex_stage_copy_hints(
+                           enc, base + 2 * c, src.value, native_coord_slot, 0,
+                           src.cache, src.discard && last, bytes, &len);
+                     }
+                     if (!emitted || !agx3_append(emission, bytes, len))
                         AGX3_REFUSE(I);
                   }
                }
@@ -16548,14 +16602,23 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                 !I->imm || I->imm > resource_capacity ||
                 !publication_values[I->imm])
                AGX3_REFUSE(I);
+            agx_index carrier_reg = agx_null();
             for (unsigned c = 0; c < I->nr_srcs; ++c) {
                const bool optional = c == (scalar ? 2 : 1);
                if (optional && agx_is_null(I->src[c]))
                   continue;
-               if (!agx3_tex_plain_reg(I->src[c]) ||
-                   I->src[c].size != AGX_SIZE_32 ||
-                   agx_channels(I->src[c]) != ((!scalar && c == 0) ? 2 : 1))
+               const agx_index src = I->src[c];
+               const bool ok_reg =
+                  agx3_tex_plain_reg(src) && src.size == AGX_SIZE_32 &&
+                  agx_channels(src) == ((!scalar && c == 0) ? 2 : 1);
+               const bool ok_direct =
+                  scalar && enc == AGX_ISA_ENCODING_AGX3B &&
+                  (agx3_vary_uniform32(enc, src) ||
+                   agx3_vary_imm32(enc, src));
+               if (!ok_reg && !ok_direct)
                   AGX3_REFUSE(I);
+               if (ok_reg && agx_is_null(carrier_reg))
+                  carrier_reg = src;
             }
             const unsigned value = publication_values[I->imm] - 1;
             const uint16_t base = resource_bases[value];
@@ -16570,10 +16633,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (retire) {
                /* The mask covers this publication's source producers. An
                 * unrelated r0 generation can still be pending, so carry
-                * the wait on the first coordinate instead of modifying r0.
-                * A wide M5 coordinate may live above half 192, which only
-                * the halfword identity reaches. */
-               if (!agx3_retire_wait_on(emission, enc, I->src[0], retire))
+                * the wait on the first GPR coordinate instead of modifying r0
+                * when one is present. A wide M5 coordinate may live above
+                * half 192, which only the halfword identity reaches. */
+               const bool retired =
+                  !agx_is_null(carrier_reg)
+                     ? agx3_retire_wait_on(emission, enc, carrier_reg, retire)
+                     : agx3_retire_slots_noop(emission, enc, retire);
+               if (!retired)
                   AGX3_REFUSE(I);
             }
             outstanding &= (uint16_t)~retire;
@@ -16581,29 +16648,45 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             agx3_staging_forget(&staging_banks, retire);
             for (unsigned c = 0; c < span / 2; ++c) {
                const agx_index src = I->src[scalar ? c : (c < 2 ? 0 : 1)];
-               const uint16_t reg = src.value + (!scalar && c == 1 ? 2 : 0);
                uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
-               /* Scalar coordinates/reference may alias one physical GPR.
-                * The IR publication reads all sources together; its discard
-                * annotation must land on the last native read of that GPR.
-                */
-               bool last = true;
-               for (unsigned later = c + 1; later < span / 2; ++later) {
-                  const agx_index next_src =
-                     I->src[scalar ? later : (later < 2 ? 0 : 1)];
-                  const uint16_t next_reg =
-                     next_src.value + (!scalar && later == 1 ? 2 : 0);
-                  last &= next_reg != reg;
+               bool copied = false;
+               if (scalar && enc == AGX_ISA_ENCODING_AGX3B &&
+                   src.type == AGX_INDEX_IMMEDIATE) {
+                  copied = src.value == 0
+                     ? agx3_stage_clr(enc, base + 2 * c, false, slot, 0, bytes,
+                                      &len)
+                     : agx3_stage_ldimm(enc, base + 2 * c, src.value, false,
+                                        slot, 0, bytes, &len);
+               } else if (scalar && enc == AGX_ISA_ENCODING_AGX3B &&
+                          src.type == AGX_INDEX_UNIFORM) {
+                  copied = agx3_stage_copy_uniform(enc, base + 2 * c, src.value,
+                                                   slot, 0, bytes, &len);
+               } else {
+                  const uint16_t reg = src.value + (!scalar && c == 1 ? 2 : 0);
+                  /* Scalar coordinates/reference may alias one physical GPR.
+                   * The IR publication reads all sources together; its discard
+                   * annotation must land on the last native read of that GPR.
+                   */
+                  bool last = true;
+                  for (unsigned later = c + 1; later < span / 2; ++later) {
+                     const agx_index next_src =
+                        I->src[scalar ? later : (later < 2 ? 0 : 1)];
+                     if (!agx3_tex_plain_reg(next_src))
+                        continue;
+                     const uint16_t next_reg =
+                        next_src.value + (!scalar && later == 1 ? 2 : 0);
+                     last &= next_reg != reg;
+                  }
+                  const bool wide_scalar = m5_scalar;
+                  copied = wide_scalar
+                     ? agx3_tex_stage_copy_scalar_m5(
+                          base + 2 * c, reg, slot, 0, !(src.discard && last),
+                          src.discard && last, bytes, &len)
+                     : agx3_tex_stage_copy_hints(
+                          enc, base + 2 * c, reg, slot, 0,
+                          m5_scalar ? !(src.discard && last) : src.cache,
+                          src.discard && last, bytes, &len);
                }
-               const bool wide_scalar = m5_scalar;
-               const bool copied = wide_scalar
-                  ? agx3_tex_stage_copy_scalar_m5(
-                       base + 2 * c, reg, slot, 0, !(src.discard && last),
-                       src.discard && last, bytes, &len)
-                  : agx3_tex_stage_copy_hints(
-                       enc, base + 2 * c, reg, slot, 0,
-                       m5_scalar ? !(src.discard && last) : src.cache,
-                       src.discard && last, bytes, &len);
                if (!copied || !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
             }

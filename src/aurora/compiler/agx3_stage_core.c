@@ -457,6 +457,75 @@ agx3_stage_copy_uniform(enum agx_isa_encoding enc, uint16_t dest,
 }
 
 bool
+agx3_stage_clr(enum agx_isa_encoding enc, uint16_t dest, bool kill,
+               uint8_t slot, uint16_t wait_mask,
+               uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len)
+{
+   if (!out || !len)
+      return false;
+   memset(out, 0, AGX3_STAGE_MAX_LENGTH);
+   *len = 0;
+
+   if (enc != AGX_ISA_ENCODING_AGX3B || (dest & 1) || dest >= 8192 ||
+       slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      KV(9, 5), KV(10, 2),
+   };
+   struct agx3_field_kv ov[9] = {
+      KV(5, dest), KV(12, slot), KV(13, kill ? 1 : 0),
+   };
+   unsigned n = 3;
+   for (unsigned i = 0; i < 6; ++i) {
+      if (wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(16 + i, 1);
+   }
+
+   for (int ep = 0; ep <= 1; ++ep) {
+      if (agx3_bind_compose(enc, AGX3_MN_clr, ep, base, 2, ov, n, out, len))
+         return true;
+   }
+   memset(out, 0, AGX3_STAGE_MAX_LENGTH);
+   *len = 0;
+   return false;
+}
+
+bool
+agx3_stage_ldimm(enum agx_isa_encoding enc, uint16_t dest, uint32_t value,
+                 bool kill, uint8_t slot, uint16_t wait_mask,
+                 uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len)
+{
+   if (!out || !len)
+      return false;
+   memset(out, 0, AGX3_STAGE_MAX_LENGTH);
+   *len = 0;
+
+   if (enc != AGX_ISA_ENCODING_AGX3B || (dest & 1) || dest >= 8192 ||
+       slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      KV(9, 5), KV(10, 2),
+   };
+   struct agx3_field_kv ov[10] = {
+      KV(5, dest), KV(12, slot), KV(13, kill ? 1 : 0), KV(14, value),
+   };
+   unsigned n = 4;
+   for (unsigned i = 0; i < 6; ++i) {
+      if (wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(17 + i, 1);
+   }
+
+   if (agx3_bind_compose(enc, AGX3_MN_ldimm, 2, base, 2, ov, n, out, len))
+      return true;
+
+   memset(out, 0, AGX3_STAGE_MAX_LENGTH);
+   *len = 0;
+   return false;
+}
+
+bool
 agx3_stage_copy_liveness(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                           bool stage_kill, bool src_kill, uint8_t slot,
                           uint16_t wait_mask,

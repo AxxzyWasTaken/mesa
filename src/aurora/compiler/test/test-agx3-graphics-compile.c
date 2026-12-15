@@ -101,10 +101,8 @@ static const uint8_t mesa_g17p_float2_vs[] = {
    0x0c,0xdd,0x10,0x06,0x67,0x10,0x44,0x00,0x00,0x80,0x20,0x00,0x59,0x01,0x00,0x40,
    0x48,0x00,0x0b,0x00,0x21,0xc4,
    0x1b,0x03,0x27,0x00,0x42,0x00,0x00,0x04,0x00,0x00,
-   0x0b,0x00,0x00,0x00,
-   0x2b,0x01,0x27,0x00,0x42,0x00,0x00,0x08,0x00,0x00,
-   0x0c,0x80,0x02,0x3e,0x00,0x00,0x00,0x0c,
-   0x3b,0x01,0x27,0x00,0x42,0x00,0x00,0x0c,0x00,0x00,
+   0x2b,0x00,0x26,0x00,0x40,0x00,0x00,0x08,0x00,0x00,
+   0x3c,0x80,0x23,0x3e,0x00,0x00,0x00,0x0c,0x40,0x60,
    0x57,0x16,0x54,0x00,0x00,0x40,0x48,0x00,
    0x57,0x26,0x54,0x02,0x20,0x40,0x49,0x00,
    0x57,0x46,0x54,0x04,0x40,0x40,0x4a,0x00,
@@ -7856,14 +7854,33 @@ test_g17p_three_shadow_sample_references(void)
     * all three compares. */
    unsigned found = 0;
    for (unsigned group = 0; ok && group < 3; ++group) {
-      const uint8_t dest_byte = (uint8_t)(((8 * group + 4) / 2) << 4 | 0x0b);
-      for (unsigned i = 0; part.binary && i + 3 <= part.info.binary_size; ++i) {
-         const uint8_t *at = (const uint8_t *)part.binary + i;
-         if (at[0] == dest_byte && (at[2] == 0x29 || at[2] == 0x2f)) {
-            found++;
-            break;
+      const uint16_t dest = (uint16_t)(8 * group + 4);
+      const uint8_t copy_dest_byte = (uint8_t)((dest / 2) << 4 | 0x0b);
+      bool matched = false;
+      for (uint8_t slot = 1; slot <= 6 && !matched; ++slot) {
+         uint8_t expected[AGX3_STAGE_MAX_LENGTH] = {0};
+         uint8_t expected_len = 0;
+         if (agx3_stage_ldimm(AGX_ISA_ENCODING_AGX3B, dest, fui(refs[group]),
+                              false, slot, 0, expected, &expected_len)) {
+            for (unsigned i = 0;
+                 part.binary && i + expected_len <= part.info.binary_size;
+                 ++i) {
+               if (memcmp((const uint8_t *)part.binary + i, expected,
+                          expected_len) == 0) {
+                  matched = true;
+                  break;
+               }
+            }
          }
       }
+      for (unsigned i = 0; !matched && part.binary && i + 3 <= part.info.binary_size;
+           ++i) {
+         const uint8_t *at = (const uint8_t *)part.binary + i;
+         if (at[0] == copy_dest_byte && (at[2] == 0x29 || at[2] == 0x2f))
+            matched = true;
+      }
+      if (matched)
+         found++;
    }
    ok &= found == 3 && part.info.agx3_staging_known &&
          part.info.agx3_staging_halfs == 22;

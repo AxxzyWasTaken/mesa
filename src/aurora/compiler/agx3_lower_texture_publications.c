@@ -498,6 +498,51 @@ scalar_publication_source(agx_index src)
 }
 
 static bool
+agx3b_scalar_pub_uniform(agx_index src)
+{
+   return src.type == AGX_INDEX_UNIFORM && !src.memory && !src.abs &&
+          !src.neg && src.size == AGX_SIZE_32 && agx_channels(src) == 1 &&
+          !(src.value & 1) && src.value < 512;
+}
+
+static bool
+agx3b_scalar_pub_imm(agx_index src)
+{
+   return src.type == AGX_INDEX_IMMEDIATE && !src.memory && !src.abs &&
+          !src.neg && src.size == AGX_SIZE_32 && agx_channels(src) == 1;
+}
+
+static bool
+agx3b_scalar_publication_source(agx_index src, bool immutable_uniforms)
+{
+   return scalar_publication_source(src) || agx3b_scalar_pub_imm(src) ||
+          (immutable_uniforms && agx3b_scalar_pub_uniform(src));
+}
+
+static agx_index
+agx3b_resolve_scalar_pub_source(agx_index src, agx_instr *const *defs,
+                                bool immutable_uniforms)
+{
+   if (src.type != AGX_INDEX_NORMAL || src.memory || src.abs || src.neg ||
+       src.size != AGX_SIZE_32 || agx_channels(src) != 1)
+      return src;
+
+   agx_instr *def = defs[src.value];
+   if (!def || def->nr_dests != 1 || def->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(def->dest[0]) != 1)
+      return src;
+
+   if (def->op == AGX_OPCODE_MOV_IMM)
+      return agx_immediate32((uint32_t)def->imm);
+
+   if (immutable_uniforms && def->op == AGX_OPCODE_MOV && def->nr_srcs == 1 &&
+       agx3b_scalar_pub_uniform(def->src[0]))
+      return def->src[0];
+
+   return src;
+}
+
+static bool
 scalar_cube_sample(const agx_instr *I)
 {
    if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs != 6 ||
@@ -811,8 +856,13 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
    agx_instr **defs = rzalloc_array(ctx, agx_instr *, ctx->alloc);
    if (!defs)
       return false;
+   bool immutable_uniforms = true;
    uint32_t next = 0;
    agx_foreach_instr_global(ctx, I) {
+      immutable_uniforms &= I->op != AGX_OPCODE_UNIFORM_STORE &&
+                            I->op != AGX_OPCODE_UNIFORM_FADD_AGX3 &&
+                            I->op != AGX_OPCODE_UNIFORM_FMUL_AGX3 &&
+                            I->op != AGX_OPCODE_UNIFORM_FFMA_AGX3;
       next = MAX3(next, agx_texture_resource(I), agx_publication_resource(I));
       agx_foreach_ssa_dest(I, d)
          defs[I->dest[d].value] = I;
@@ -858,13 +908,28 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
          eligible &= collect && collect->op == AGX_OPCODE_COLLECT &&
                      collect->nr_srcs == (m5 ? 3 : 2) &&
                      (!m5 || scalar_publication_source(collect->src[2])) &&
-                     scalar_publication_source(collect->src[0]) &&
-                     scalar_publication_source(collect->src[1]) &&
-                     (!I->shadow || scalar_publication_source(I->src[5]));
+                     (m5 ? (scalar_publication_source(collect->src[0]) &&
+                            scalar_publication_source(collect->src[1]) &&
+                            (!I->shadow || scalar_publication_source(I->src[5])))
+                         : (agx3b_scalar_publication_source(collect->src[0],
+                                                            immutable_uniforms) &&
+                            agx3b_scalar_publication_source(collect->src[1],
+                                                            immutable_uniforms) &&
+                            (!I->shadow ||
+                             agx3b_scalar_publication_source(
+                                I->src[5], immutable_uniforms))));
          if (eligible) {
-            agx_index x = collect->src[0], y = collect->src[1];
-            agx_index reference = m5 ? collect->src[2] :
-                                  I->shadow ? I->src[5] : agx_null();
+            agx_index x = m5 ? collect->src[0]
+                             : agx3b_resolve_scalar_pub_source(
+                                  collect->src[0], defs, immutable_uniforms);
+            agx_index y = m5 ? collect->src[1]
+                             : agx3b_resolve_scalar_pub_source(
+                                  collect->src[1], defs, immutable_uniforms);
+            agx_index reference =
+               m5 ? collect->src[2]
+                  : I->shadow ? agx3b_resolve_scalar_pub_source(
+                                   I->src[5], defs, immutable_uniforms)
+                              : agx_null();
             unsigned match = count;
             for (unsigned j = 0; j < count; ++j) {
                if (same_register_value(available[j].x, x) &&
