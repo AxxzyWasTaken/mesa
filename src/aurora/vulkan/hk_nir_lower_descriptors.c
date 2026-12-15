@@ -1662,19 +1662,11 @@ lower_compute_lod_query(nir_builder *b, nir_tex_instr *tex,
 
    nir_def *word, *api_bias;
    if (hk_descriptor_generation_is_agx2(ctx->descriptor_generation)) {
-      nir_def *published = load_resource_deref_desc(
-         b, 1, 16, sampler, plane_offset_B + native.sampler_index, ctx);
-      nir_def *published32 = nir_u2u32(b, published);
-      nir_def *index = nir_bcsel(
-         b, nir_uge_imm(b, published32, HK_SAMPLER_AGX2_BIAS),
-         nir_iadd_imm(b, published32, -(int)HK_SAMPLER_AGX2_BIAS),
-         nir_imm_int(b, 0));
       api_bias = nir_f2f32(
          b, load_resource_deref_desc(b, 1, 16, sampler,
                                      plane_offset_B + native.lod_bias, ctx));
-      nir_def *addr = sampler_heap_entry(
-         b, index, agx_chip_sampler_heap_element_size(AGX_CHIP_G13G));
-      word = load_speculatable(b, 1, 32, addr, 8);
+      word = load_resource_deref_desc(b, 1, 32, sampler,
+                                      plane_offset_B + native.sampler, ctx);
    } else {
       /* Both Gen9 and Gen10 descriptors store the unbiased sampler indices and
        * float API bias in sw.g17p (overlapping sw.sampler), while the hardware

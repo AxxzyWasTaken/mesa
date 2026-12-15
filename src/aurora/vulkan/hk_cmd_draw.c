@@ -10665,6 +10665,17 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   /* A Gen4/Gen4_HAL200 shader compiled without sampler min/max lowering is
+    * replaced by its emulating twin once a non-point MIN/MAX sampler exists. */
+   if (shader && unlikely(shader->minmax_source) &&
+       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
+      struct hk_api_shader *twin = hk_minmax_twin(dev, shader);
+      if (twin)
+         shader = twin;
+      else
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    /* A shader compiled without custom-border emulation is replaced by its
     * emulating twin once the device has created a sampler that needs it. */
    if (shader && unlikely(shader->border_source) &&
@@ -10686,6 +10697,11 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
       cmd->state.gfx.border_free_stages |= BITFIELD_BIT(stage);
    else
       cmd->state.gfx.border_free_stages &= ~BITFIELD_BIT(stage);
+
+   if (shader && shader->minmax_source)
+      cmd->state.gfx.minmax_free_stages |= BITFIELD_BIT(stage);
+   else
+      cmd->state.gfx.minmax_free_stages &= ~BITFIELD_BIT(stage);
 
    if (shader && shader->min_lod_source)
       cmd->state.gfx.min_lod_free_stages |= BITFIELD_BIT(stage);
@@ -14772,7 +14788,7 @@ hk_cmd_late_lazy_fs_api(struct hk_cmd_buffer *cmd)
       return NULL;
    struct hk_api_shader *api = hk_bound_fs_obj(&cmd->state.gfx);
    if (api && api->late_desc_lazy_twin &&
-       (api->border_source || api->min_lod_source))
+       (api->border_source || api->minmax_source || api->min_lod_source))
       return api;
    return NULL;
 }
@@ -14786,7 +14802,7 @@ hk_cmd_late_lazy_vs_api(const struct hk_cmd_buffer *cmd)
       return NULL;
    struct hk_api_shader *api = gfx->shaders[MESA_SHADER_VERTEX];
    if (api && api->late_desc_lazy_twin &&
-       (api->border_source || api->min_lod_source))
+       (api->border_source || api->minmax_source || api->min_lod_source))
       return api;
    return NULL;
 }
@@ -14814,6 +14830,7 @@ hk_cmd_note_fs_lazy_twin_site(
       .cs = cs,
       .record = record,
       .needs_border = api->border_source != NULL,
+      .needs_minmax = api->minmax_source != NULL,
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -18405,6 +18422,7 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       .cs = cs,
       .record = record,
       .needs_border = api->border_source != NULL,
+      .needs_minmax = api->minmax_source != NULL,
       .min_lod_unemulated_mask =
          api->min_lod_source
             ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
@@ -20894,7 +20912,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_api_shader *last = gfx->shaders[MESA_SHADER_TESS_EVAL] ?:
                                 gfx->shaders[MESA_SHADER_VERTEX];
    if (line_stipple && last && last->late_desc_lazy_twin &&
-       (last->border_source || last->min_lod_source)) {
+       (last->border_source || last->minmax_source || last->min_lod_source)) {
       struct hk_api_shader *promoted =
          hk_resolve_emulation_twin(hk_cmd_buffer_device(cmd), last, true);
       if (promoted) {
@@ -21110,6 +21128,11 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          if (s && hk_api_shader_needs_min_lod_twin(hk_device_physical(dev), s))
             hk_cmd_bind_graphics_shader(cmd, stage, s);
       }
+   }
+   if (unlikely(gfx->minmax_free_stages) &&
+       p_atomic_read(&hk_device_physical(dev)->minmax_emulation)) {
+      u_foreach_bit(stage, gfx->minmax_free_stages)
+         hk_cmd_bind_graphics_shader(cmd, stage, gfx->shaders[stage]);
    }
    if (unlikely(gfx->border_free_stages) &&
        p_atomic_read(&hk_device_physical(dev)->border_emulation)) {
@@ -22634,6 +22657,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->root = gfx->root;
    fast->sync_epoch = cmd->sync.epoch;
    fast->border_free_stages = gfx->border_free_stages;
+   fast->minmax_free_stages = gfx->minmax_free_stages;
    fast->min_lod_free_stages = gfx->min_lod_free_stages;
    fast->min_lod_unemulated_mask = gfx->min_lod_unemulated_mask;
    fast->sparse_bda_free_stages = gfx->sparse_bda_free_stages;
@@ -23522,6 +23546,9 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       return false;
    if (unlikely(fast->border_free_stages &&
                 p_atomic_read(&hk_device_physical(dev)->border_emulation)))
+      return false;
+   if (unlikely(fast->minmax_free_stages &&
+                p_atomic_read(&hk_device_physical(dev)->minmax_emulation)))
       return false;
 
    if (fast->is_native_agx3) {

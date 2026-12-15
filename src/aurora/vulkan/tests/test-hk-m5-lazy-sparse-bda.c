@@ -1246,8 +1246,22 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
          struct hk_api_shader *eager_s = compile_compute_with_layouts(
             dev, build_sampled_2d_compute_shader(), 1, late_layouts);
          CHECK(!eager_s->late_desc_lazy_twin);
-         CHECK(!eager_s->border_source && !eager_s->min_lod_source);
-         CHECK(instrs(eager_s) == instrs(both_fresh));
+         CHECK(!eager_s->border_source && !eager_s->minmax_source &&
+               !eager_s->min_lod_source);
+         if (agx_chip_sampler_generation(chip) == AGX_SAMPLER_GENERATION_GEN5) {
+            CHECK(instrs(eager_s) == instrs(both_fresh));
+         } else {
+            p_atomic_set(&pdev->border_emulation, 1);
+            p_atomic_set(&pdev->minmax_emulation, 1);
+            p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
+            struct hk_api_shader *all_fresh = compile_compute_with_layouts(
+               dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+            CHECK(instrs(eager_s) == instrs(all_fresh));
+            hk_api_shader_destroy(&dev->vk, &all_fresh->vk, &dev->vk.alloc);
+            p_atomic_set(&pdev->border_emulation, 0);
+            p_atomic_set(&pdev->minmax_emulation, 0);
+            p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+         }
          hk_api_shader_destroy(&dev->vk, &eager_s->vk, &dev->vk.alloc);
          dev->disable_late_desc_lazy_twins = false;
       } else if (late_cases[i].is_late) {

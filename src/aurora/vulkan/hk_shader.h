@@ -751,6 +751,16 @@ struct hk_api_shader {
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
 
+   /* Non-NULL for a Gen4/Gen4_HAL200 shader compiled without sampler min/max
+    * emulation because the device had created no non-point MIN/MAX sampler yet:
+    * what its emulating twin compiles from, and the twin once built
+    * (hk_minmax_twin). */
+   struct hk_border_source *minmax_source;
+
+   /* Compiled with software sampler min/max lowering that a device without a
+    * non-point MIN/MAX sampler would have left out (serialized; refused there). */
+   bool minmax_emulating;
+
    /* Non-NULL for a shader that still has at least one un-emulated candidate
     * (dim, type) class in min_lod_candidate_mask & ~min_lod_emulated_mask:
     * what its emulating twin compiles from, and the twin once built
@@ -857,6 +867,11 @@ nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
 /* The custom-border-emulating twin of a shader with a border source, built
  * on first use. Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_border_twin(struct hk_device *dev,
+                                     struct hk_api_shader *obj);
+
+/* The sampler min/max-emulating twin of a Gen4/Gen4_HAL200 shader with a
+ * minmax source, built on first use. Thread-safe; NULL if it cannot be built. */
+struct hk_api_shader *hk_minmax_twin(struct hk_device *dev,
                                      struct hk_api_shader *obj);
 
 static inline bool

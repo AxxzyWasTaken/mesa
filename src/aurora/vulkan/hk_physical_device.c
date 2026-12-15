@@ -379,7 +379,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* G18G requires DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS so older G18G
        * kernels that refuse non-default sample positions stay gated off. */
       .EXT_sample_locations = hk_dev_has_sample_locations(dev),
-      .EXT_sampler_filter_minmax = false,
+      .EXT_sampler_filter_minmax = true,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
@@ -606,8 +606,7 @@ hk_get_device_features(
       .descriptorBindingPartiallyBound = true,
       .descriptorBindingVariableDescriptorCount = true,
       .runtimeDescriptorArray = true,
-      .samplerFilterMinmax = supported_extensions->EXT_sampler_filter_minmax ||
-                             instance->drirc.misc.fake_minmax,
+      .samplerFilterMinmax = supported_extensions->EXT_sampler_filter_minmax,
       .scalarBlockLayout = true,
       .imagelessFramebuffer = true,
       .uniformBufferStandardLayout = true,
@@ -1718,11 +1717,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDescriptorSetUpdateAfterBindSampledImages = HK_MAX_DESCRIPTORS,
       .maxDescriptorSetUpdateAfterBindStorageImages = HK_MAX_DESCRIPTORS,
       .maxDescriptorSetUpdateAfterBindInputAttachments = HK_MAX_DESCRIPTORS,
-      .filterMinmaxSingleComponentFormats =
-         agx_chip_sampler_generation(dev->chip) == AGX_SAMPLER_GENERATION_GEN5 ||
-         instance->drirc.misc.fake_minmax,
-      .filterMinmaxImageComponentMapping =
-         agx_chip_sampler_generation(dev->chip) == AGX_SAMPLER_GENERATION_GEN5,
+      .filterMinmaxSingleComponentFormats = true,
+      .filterMinmaxImageComponentMapping = true,
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
       .framebufferIntegerColorSampleCounts = sample_counts,
 
@@ -2319,6 +2315,57 @@ hk_sparse_bda_residency_remember(struct hk_physical_device *pdev)
 #endif
 }
 
+static bool
+hk_minmax_emulation_key(struct hk_physical_device *pdev, cache_key key)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (!pdev->vk.disk_cache)
+      return false;
+   static const char tag[] = "hk minmax emulation";
+   const char *process = util_get_process_name();
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   if (process)
+      _mesa_blake3_update(&ctx, process, strlen(process));
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
+   return true;
+#else
+   return false;
+#endif
+}
+
+void
+hk_minmax_emulation_recall(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   if (agx_chip_sampler_generation(pdev->dev.chip) ==
+       AGX_SAMPLER_GENERATION_GEN5)
+      return;
+   cache_key key;
+   size_t size;
+   if (!hk_minmax_emulation_key(pdev, key))
+      return;
+   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
+   if (seen)
+      p_atomic_set(&pdev->minmax_emulation, 1);
+   free(seen);
+#endif
+}
+
+void
+hk_minmax_emulation_remember(struct hk_physical_device *pdev)
+{
+#ifdef ENABLE_SHADER_CACHE
+   static const uint8_t seen = 1;
+   cache_key key;
+   if (hk_minmax_emulation_key(pdev, key))
+      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+#endif
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2355,6 +2402,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
       hk_border_emulation_recall(pdev);
       hk_min_lod_emulation_recall(pdev);
       hk_sparse_bda_residency_recall(pdev);
+      hk_minmax_emulation_recall(pdev);
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
       pdev->vk.properties.pipelineBinaryPrefersInternalCache = true;
@@ -2686,9 +2734,6 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
 
-   /* Gen5 adds native component-wise minimum/maximum sampler reduction. */
-   supported_extensions.EXT_sampler_filter_minmax =
-      agx_chip_sampler_generation(pdev->dev.chip) == AGX_SAMPLER_GENERATION_GEN5;
 
    struct vk_features supported_features;
    /* G16G shares the GEN1 mesh path when the kernel protects mesh output. */
