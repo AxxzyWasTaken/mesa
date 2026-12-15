@@ -590,15 +590,18 @@ check_shared(void)
                                            base.imageType, base.flags,
                                            base.usage));
 
-   /* M5 admits non-atomic storage usage on shared compressed swapchain formats
-    * via Gen10 compressed storage PBE, while excluding non-whitelisted/atomic
-    * formats and keeping non-M5 chips unchanged. */
+   /* Gen10 / HAL300 (M5 and G18G) admits non-atomic storage usage on shared
+    * compressed swapchain formats via Gen10 compressed storage PBE, while
+    * excluding non-whitelisted/atomic formats and keeping Gen9/AGX2 unchanged. */
    VkImageCreateInfo m5_swap = swapchain_image(
       VK_FORMAT_B8G8R8A8_UNORM, 2560, 1440,
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
    CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17S, 0, &m5_swap));
    CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17G, 0, &m5_swap));
    CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17C, 0, &m5_swap));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G18G, 0, &m5_swap));
+   CHECK(hk_chip_supports_compressed_storage_pbe(AGX_CHIP_G18G));
+   CHECK(hk_chip_zeroed_compression_reads_zero(AGX_CHIP_G18G));
    CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G17P, 0, &m5_swap));
    CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G16G, 0, &m5_swap));
    m5_swap.format = VK_FORMAT_R32_UINT;
@@ -633,7 +636,7 @@ check_m5_depth(void)
       i.flags = VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &i) ==
-               agx_chip_g17_m5((enum agx_chip)chip));
+               agx_chip_hal300_path((enum agx_chip)chip));
       /* Of the second planes, only the single-sample stencil plane of
        * D32_SFLOAT_S8_UINT is admitted. */
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 1, &i) ==
@@ -657,12 +660,13 @@ check_m5_depth(void)
       c = i;
       c.mipLevels = 2;
       CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
-      /* Layered depth compresses on every M5 part. */
+      /* Layered depth compresses on every HAL300/Gen10 part (M5 and G18G). */
       c = i;
       c.arrayLayers = 2;
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 0, &c));
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17C, 0, &c));
+      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 0, &c));
       /* So do cube-compatible depth arrays (vkd3d-proton's square six-layer
        * placed depth, both planes), but only in a cube's shape. */
       c = image(formats[f], 1024, 1024, 1, ds);
@@ -670,9 +674,9 @@ check_m5_depth(void)
       c.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_ALIAS_BIT;
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip) {
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &c) ==
-               agx_chip_g17_m5((enum agx_chip)chip));
+               agx_chip_hal300_path((enum agx_chip)chip));
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 1, &c) ==
-               (agx_chip_g17_m5((enum agx_chip)chip) &&
+               (agx_chip_hal300_path((enum agx_chip)chip) &&
                 formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
       }
       c.arrayLayers = 12;
@@ -693,9 +697,9 @@ check_m5_depth(void)
       c.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip) {
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &c) ==
-               agx_chip_g17_m5((enum agx_chip)chip));
+               agx_chip_hal300_path((enum agx_chip)chip));
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 1, &c) ==
-               (agx_chip_g17_m5((enum agx_chip)chip) &&
+               (agx_chip_hal300_path((enum agx_chip)chip) &&
                 formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
       }
       c = i;
@@ -747,24 +751,24 @@ check_m5_color(void)
    VkImageCreateInfo i = image(VK_FORMAT_R8G8B8A8_UNORM, 2048, 2048, 5, usage);
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(hk_m5_color_compression_eligible((enum agx_chip)chip, 0, &i) ==
-            agx_chip_g17_m5((enum agx_chip)chip));
-   CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &i));
+            agx_chip_hal300_path((enum agx_chip)chip));
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &i));
    i.mipLevels = 1;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &i));
    i.mipLevels = 12;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &i));
    /* 2D arrays (single-level and mipmapped), cubes, and single-level 3D are
-    * admitted for 1-8 byte colour formats, on every chip with Gen10 private
-    * compression and on no other (G18G included). */
+    * admitted for 1-8 byte colour formats across all HAL300 / Gen10 chips (M5
+    * and G18G). */
    VkImageCreateInfo c = i;
    c.arrayLayers = 2;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(hk_m5_color_compression_eligible((enum agx_chip)chip, 0, &c) ==
-            agx_chip_g17_m5((enum agx_chip)chip));
+            agx_chip_hal300_path((enum agx_chip)chip));
    c.mipLevels = 1;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
-   CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
    /* 2D_ARRAY_COMPATIBLE belongs to 3D images only. */
    c.flags = VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
    CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
@@ -776,7 +780,7 @@ check_m5_color(void)
    c.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17C, 0, &c));
-   CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
    /* Cube arrays and mipmapped cubes too; a layer count that is not a whole
     * number of faces, or non-square faces, are not cubes. */
    c.arrayLayers = 12;
@@ -795,7 +799,7 @@ check_m5_color(void)
    c.arrayLayers = 1;
    c.mipLevels = 1;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
-   CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
    /* Slices rendered through 2D array or 2D views keep the 3D layout. */
    c.flags = VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
              VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;
@@ -832,7 +836,7 @@ check_m5_color(void)
       CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
          CHECK(hk_m5_color_compression_eligible((enum agx_chip)chip, 0, &c) ==
-               agx_chip_g17_m5((enum agx_chip)chip));
+               agx_chip_hal300_path((enum agx_chip)chip));
       c.mipLevels = 1;
       CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
       c.arrayLayers = 2;
@@ -869,7 +873,7 @@ check_m5_color(void)
       c = i;
       c.format = one_byte[f];
       CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
-      CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
+      CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
       c.arrayLayers = 4;
       CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
       c.arrayLayers = 1;
@@ -887,6 +891,8 @@ check_m5_color(void)
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17G, 0, &c));
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17C, 0, &c));
+   /* G18G stores R11G11B10 EOT through R32_UINT, so it stays plain there. */
+   CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G18G, 0, &c));
    CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G17P, 0, &c));
    CHECK(!hk_g17p_compression_color_format(VK_FORMAT_B10G11R11_UFLOAT_PACK32));
    c.imageType = VK_IMAGE_TYPE_3D;
@@ -900,7 +906,7 @@ check_m5_color(void)
    c.flags = VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip)
       CHECK(hk_m5_color_compression_eligible((enum agx_chip)chip, 0, &c) ==
-            agx_chip_g17_m5((enum agx_chip)chip));
+            agx_chip_hal300_path((enum agx_chip)chip));
    c.format = VK_FORMAT_R8_UNORM;
    c.mipLevels = 1;
    c.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -938,8 +944,14 @@ check_m5_depth_msaa(void)
                CHECK(hk_m5_depth_msaa_compression_eligible(
                         AGX_CHIP_G17S, 0, &i, feature_sets[c]) ==
                      (capable && u < 2));
+               CHECK(hk_m5_depth_msaa_compression_eligible(
+                        AGX_CHIP_G18G, 0, &i, feature_sets[c]) ==
+                     (capable && u < 2));
                CHECK(hk_m5_depth_msaa_transfer_eligible(
                         AGX_CHIP_G17S, 0, &i, feature_sets[c]) ==
+                     (capable && u == 2));
+               CHECK(hk_m5_depth_msaa_transfer_eligible(
+                        AGX_CHIP_G18G, 0, &i, feature_sets[c]) ==
                      (capable && u == 2));
             }
          }
@@ -999,7 +1011,7 @@ check_m5_msaa_color(void)
    VkImageCreateInfo i = image(VK_FORMAT_R16G16B16A16_SFLOAT, 3024, 1964, 1,
                                usage);
    static const enum agx_chip m5_chips[] = {
-      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
    };
    for (unsigned m = 0; m < sizeof(m5_chips) / sizeof(m5_chips[0]); ++m) {
       for (unsigned samples = 1; samples <= 8; samples *= 2) {
@@ -1012,7 +1024,7 @@ check_m5_msaa_color(void)
    for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; chip++)
       CHECK(hk_m5_msaa_color_compression_eligible(
                (enum agx_chip)chip, 0, &i) ==
-            agx_chip_g17_m5((enum agx_chip)chip));
+            agx_chip_hal300_path((enum agx_chip)chip));
    CHECK(!hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 1, &i));
    CHECK(!hk_m5_msaa_color_compression_eligible(AGX_CHIP_G17S, 0, NULL));
    VkImageCreateInfo c = i;

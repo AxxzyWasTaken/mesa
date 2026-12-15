@@ -492,7 +492,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
       const bool compressed_tex =
          layout->compressed &&
-         !(agx_chip_native_agx3(dev->dev.chip) &&
+         !(agx_chip_native_or_g18g(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT) &&
          !g17p_storage_uncompressed;
       if (compressed_tex) {
@@ -827,7 +827,8 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
              * surface and metadata; the array stride is not part of a
              * compressed Gen10 2D PBE. */
             cfg.page_aligned_layers = layout->page_aligned_layers &&
-               !(agx_chip_g17_m5(dev->dev.chip) && layout->compressed &&
+               !(generation == AGX_DESCRIPTOR_GENERATION_10 &&
+                 layout->compressed &&
                  cfg.dimension == AGX_TEXTURE_DIMENSION_2D);
          }
 

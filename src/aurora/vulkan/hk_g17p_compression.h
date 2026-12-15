@@ -495,23 +495,25 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
 }
 
 /* Whether an AGX3 chip shares single-level colour images compressed through
- * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (native AGX3B/Gen9 or M5/Gen10). */
+ * DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (native AGX3B/Gen9 or HAL300/Gen10:
+ * M5 and G18G). */
 static inline bool
 hk_chip_shared_compression_supported(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_agx3_path(chip);
 }
 
 /* Whether shader storage-image stores through a Gen10 compressed PBE
  * descriptor are qualified to merge into compressed tiles and maintain
- * compression metadata. Keep image creation (hk_m5_storage_compression_eligible),
- * shared-modifier storage (hk_m5_shared_storage_compression_supported) and
- * compute meta blits (hk_agx3_gen10_mip_blit_supported) on this single gate so
- * they cannot drift apart. */
+ * compression metadata (all Gen10 / HAL300 parts: M5 and G18G). Keep image
+ * creation (hk_m5_storage_compression_eligible), shared-modifier storage
+ * (hk_m5_shared_storage_compression_supported) and compute meta blits
+ * (hk_agx3_gen10_mip_blit_supported) on this single gate so they cannot drift
+ * apart. */
 static inline bool
 hk_chip_supports_compressed_storage_pbe(enum agx_chip chip)
 {
-   return agx_chip_g17_m5(chip);
+   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 /* Non-atomic colour swapchain/shared formats whose shader storage stores go
@@ -618,7 +620,7 @@ hk_g17p_shared_compression_eligible(enum agx_chip chip, unsigned plane,
 static inline bool
 hk_chip_zeroed_compression_reads_zero(enum agx_chip chip)
 {
-   return agx_chip_g17_m5(chip);
+   return agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 /* M5 lossless compression of colour render targets.
@@ -668,7 +670,7 @@ static inline bool
 hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
                                  const VkImageCreateInfo *info)
 {
-   if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
+   if (!agx_chip_hal300_path(chip) || plane != 0 || !info)
       return false;
 
    /* Read the chain as hk_g17p_compression_eligible() does. */
@@ -689,11 +691,13 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
       next = following;
    }
 
-   /* B10G11R11_UFLOAT_PACK32 too, unlike G17P: M5 keeps the tile word as a
-    * packed float and stores it through the format's own class
-    * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. */
+   /* B10G11R11_UFLOAT_PACK32 too on M5, unlike G17P and G18G: M5 keeps the
+    * tile word as a packed float and stores it through the format's own class
+    * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. G18G
+    * stores R11G11B10 EOT through R32_UINT (hk_g17p_store_class_matches()). */
    const bool color_1_8b = hk_g17p_compression_color_format(info->format) ||
-                           info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+                           (agx_chip_g17_m5(chip) &&
+                            info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
    if (!color_1_8b && !color_16b)
       return false;
@@ -794,7 +798,7 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
       VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 
-   if (!agx_chip_g17_m5(chip) || plane != 0 || !info)
+   if (!agx_chip_hal300_path(chip) || plane != 0 || !info)
       return false;
 
    /* Replay data does not affect the layout of non-sparse images. */
@@ -895,7 +899,7 @@ static inline bool
 hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
                                  const VkImageCreateInfo *info)
 {
-   if (!agx_chip_g17_m5(chip) || !info ||
+   if (!agx_chip_hal300_path(chip) || !info ||
        (plane != 0 && !(plane == 1 &&
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
       return false;
@@ -964,7 +968,7 @@ hk_m5_depth_msaa_compression_eligible(enum agx_chip chip, unsigned plane,
       (plane == 1 && info && info->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
        (kernel_features & DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION));
    return (kernel_features & capability) &&
-          agx_chip_g17_m5(chip) && plane_ok && info && !info->pNext &&
+          agx_chip_hal300_path(chip) && plane_ok && info && !info->pNext &&
           info->imageType == VK_IMAGE_TYPE_2D && info->extent.depth == 1 &&
           info->arrayLayers == 1 && info->mipLevels == 1 &&
           (info->samples == VK_SAMPLE_COUNT_2_BIT ||
