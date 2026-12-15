@@ -11805,6 +11805,14 @@ should_lower_robust(const nir_intrinsic_instr *intr, const void *data)
         intr->intrinsic == nir_intrinsic_image_deref_store))
       return true;
 
+   if ((intr->intrinsic == nir_intrinsic_image_deref_load &&
+        intr->def.bit_size == 64 &&
+        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)) ||
+       (intr->intrinsic == nir_intrinsic_image_deref_store &&
+        nir_src_bit_size(intr->src[3]) == 64 &&
+        (nir_intrinsic_access(intr) & ACCESS_ATOMIC)))
+      return true;
+
    return intr->intrinsic == nir_intrinsic_image_deref_atomic ||
           intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
 }

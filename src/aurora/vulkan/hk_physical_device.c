@@ -384,7 +384,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
       .EXT_shader_atomic_float2 = true,
-      .EXT_shader_image_atomic_int64 = false,
+      .EXT_shader_image_atomic_int64 = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_module_identifier = true,
       .EXT_shader_object = true,
@@ -1058,8 +1058,9 @@ hk_get_device_features(
          agx_chip_has_sparse_image_float32_atomics(dev->chip),
 
       /* VK_EXT_shader_image_atomic_int64 */
-      .shaderImageInt64Atomics = false,
-      .sparseImageInt64Atomics = false,
+      .shaderImageInt64Atomics = supported_extensions->EXT_shader_image_atomic_int64,
+      .sparseImageInt64Atomics =
+         supported_extensions->EXT_shader_image_atomic_int64 && sparse,
 
       /* VK_EXT_shader_module_identifier */
       .shaderModuleIdentifier = true,

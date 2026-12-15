@@ -193,6 +193,22 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
     * through this function.
     */
 
+   if (p_format == PIPE_FORMAT_R64_UINT || p_format == PIPE_FORMAT_R64_SINT) {
+      /* VK_EXT_shader_image_atomic_int64: 64-bit integer storage images are
+       * backed by 8-byte R32G32_UINT descriptors and lowered in NIR. They are
+       * not directly sampled, blitted, or color-attachment renderable. Image
+       * atomics require optimal tiling, matching R32_*. */
+      features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
+                  VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                  VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                  VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+      if (tiling == VK_IMAGE_TILING_OPTIMAL)
+         features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
+      return features;
+   }
+
    if (ail_pixel_format[p_format].texturable) {
       features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
       features |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
@@ -528,7 +544,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
          enum pipe_format view_format =
             hk_format_to_pipe_format(format_list->pViewFormats[i]);
 
-         if (!ail_formats_compatible(p_format, view_format)) {
+         if (view_format == PIPE_FORMAT_R64_UINT ||
+             view_format == PIPE_FORMAT_R64_SINT ||
+             !ail_formats_compatible(p_format, view_format)) {
             perf_debug_dev(dev, "No compression: incompatible image view");
             return false;
          }

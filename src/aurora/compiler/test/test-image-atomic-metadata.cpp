@@ -397,3 +397,149 @@ TEST(ImageAtomicMetadata, ZeroDescriptorTextureQueriesReturnZero)
       ralloc_free(b.shader);
    }
 }
+
+TEST(ImageAtomicMetadata, ImageLoadStore64NonAtomicAndAtomic)
+{
+   for (unsigned generation : {0u, 9u, 10u}) {
+      SCOPED_TRACE(generation);
+      /* Non-atomic 64-bit image load/store lowers to 32-bit R32G32_UINT
+       * image ops with pack_64_2x32_split / unpack_64_2x32. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "img64_plain");
+         nir_def *handle = nir_imm_int(&b, 1);
+         nir_def *coord = nir_imm_ivec4(&b, 3, 5, 0, 0);
+         nir_def *sample = nir_undef(&b, 1, 32);
+         nir_def *lod = nir_imm_int(&b, 0);
+         nir_def *loaded = nir_bindless_image_load(
+            &b, 4, 64, handle, coord, sample, lod,
+            .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R64_UINT,
+            .dest_type = nir_type_uint64);
+         nir_bindless_image_store(
+            &b, handle, coord, sample, loaded, lod,
+            .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R64_UINT,
+            .src_type = nir_type_uint64);
+
+         if (generation)
+            agx_nir_lower_texture_with_buffer_metadata(b.shader, generation,
+                                                       false, 0, false);
+         else
+            agx_nir_lower_texture(b.shader);
+
+         nir_validate_shader(b.shader, "img64_plain");
+
+         unsigned load32 = 0, store32 = 0, load64 = 0, store64 = 0;
+         unsigned pack64 = 0, unpack64 = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_bindless_image_load) {
+                     if (intr->def.bit_size == 32) {
+                        load32++;
+                        EXPECT_EQ(nir_intrinsic_format(intr),
+                                  PIPE_FORMAT_R32G32_UINT);
+                     } else {
+                        load64++;
+                     }
+                  } else if (intr->intrinsic ==
+                             nir_intrinsic_bindless_image_store) {
+                     if (nir_src_bit_size(intr->src[3]) == 32) {
+                        store32++;
+                        EXPECT_EQ(nir_src_num_components(intr->src[3]), 2u);
+                        EXPECT_EQ(nir_intrinsic_format(intr),
+                                  PIPE_FORMAT_R32G32_UINT);
+                     } else {
+                        store64++;
+                     }
+                  }
+               } else if (instr->type == nir_instr_type_alu) {
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (alu->op == nir_op_pack_64_2x32_split)
+                     pack64++;
+                  else if (alu->op == nir_op_unpack_64_2x32)
+                     unpack64++;
+               }
+            }
+         }
+         EXPECT_EQ(load32, 1u);
+         EXPECT_EQ(store32, 1u);
+         EXPECT_EQ(load64, 0u);
+         EXPECT_EQ(store64, 0u);
+         EXPECT_EQ(pack64, 1u);
+         EXPECT_EQ(unpack64, 1u);
+         ralloc_free(b.shader);
+      }
+
+      /* ACCESS_ATOMIC 64-bit image load/store lowers to 64-bit ACCESS_ATOMIC
+       * global load/store (and mem_to_tex fence), ready for
+       * agx_nir_lower_global_atomic64(). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "img64_atomic_ls");
+         nir_def *handle = nir_imm_int(&b, 1);
+         nir_def *coord = nir_imm_ivec4(&b, 3, 5, 0, 0);
+         nir_def *sample = nir_undef(&b, 1, 32);
+         nir_def *lod = nir_imm_int(&b, 0);
+         nir_def *loaded = nir_bindless_image_load(
+            &b, 1, 64, handle, coord, sample, lod,
+            .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R64_UINT,
+            .access = (enum gl_access_qualifier)(ACCESS_ATOMIC | ACCESS_COHERENT),
+            .dest_type = nir_type_uint64);
+         nir_bindless_image_store(
+            &b, handle, coord, sample, loaded, lod,
+            .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_R64_UINT,
+            .access = (enum gl_access_qualifier)(ACCESS_ATOMIC | ACCESS_COHERENT),
+            .src_type = nir_type_uint64);
+
+         if (generation)
+            agx_nir_lower_texture_with_buffer_metadata(b.shader, generation,
+                                                       false, 0, false);
+         else
+            agx_nir_lower_texture(b.shader);
+
+         nir_validate_shader(b.shader, "img64_atomic_ls");
+
+         unsigned atomic_gload = 0, atomic_gstore = 0;
+         unsigned remaining_img = 0, mem_to_tex = 0, pbe_to_tex = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               switch (intr->intrinsic) {
+               case nir_intrinsic_load_global:
+                  if (intr->def.bit_size == 64 &&
+                      (nir_intrinsic_access(intr) & ACCESS_ATOMIC))
+                     atomic_gload++;
+                  break;
+               case nir_intrinsic_store_global:
+                  if (nir_src_bit_size(intr->src[0]) == 64 &&
+                      (nir_intrinsic_access(intr) & ACCESS_ATOMIC))
+                     atomic_gstore++;
+                  break;
+               case nir_intrinsic_bindless_image_load:
+               case nir_intrinsic_bindless_image_store:
+                  remaining_img++;
+                  break;
+               case nir_intrinsic_fence_mem_to_tex_agx:
+                  mem_to_tex++;
+                  break;
+               case nir_intrinsic_fence_pbe_to_tex_agx:
+                  pbe_to_tex++;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+         EXPECT_EQ(atomic_gload, 1u);
+         EXPECT_EQ(atomic_gstore, 1u);
+         EXPECT_EQ(remaining_img, 0u);
+         EXPECT_GE(mem_to_tex, 1u);
+         EXPECT_EQ(pbe_to_tex, 0u);
+         EXPECT_TRUE(b.shader->info.use_lowered_image_to_global);
+         ralloc_free(b.shader);
+      }
+   }
+}

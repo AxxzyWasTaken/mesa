@@ -1201,7 +1201,7 @@ check_buffer_view_unsupported_formats(void)
       const VkFormat bad_formats[] = {
          VK_FORMAT_UNDEFINED,
          VK_FORMAT_R4G4_UNORM_PACK8,
-         VK_FORMAT_R64_UINT,
+         VK_FORMAT_R64_SFLOAT,
          VK_FORMAT_D24_UNORM_S8_UINT,
          VK_FORMAT_D32_SFLOAT,
          VK_FORMAT_S8_UINT,
@@ -1268,6 +1268,73 @@ check_buffer_view_unsupported_formats(void)
                  "FAIL: unsupported texel descriptors leaked heap slots (%u -> %u)\n",
                  heap_next_before, f.dev.sampled_images.next_desc);
          exit(1);
+      }
+
+      /* Positive control: VK_FORMAT_R64_UINT and VK_FORMAT_R64_SINT are
+       * supported as storage texel buffers with 64-bit atomics (backed by
+       * 8-byte R32G32_UINT descriptors), and NOT as uniform texel buffers. */
+      const VkFormat r64_formats[] = {
+         VK_FORMAT_R64_UINT,
+         VK_FORMAT_R64_SINT,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(r64_formats); ++i) {
+         const VkFormatFeatureFlags2 feat =
+            hk_get_buffer_format_features(&f.pdev, r64_formats[i]);
+         if (feat & VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d advertised UNIFORM_TEXEL_BUFFER_BIT\n",
+                    (int)chip, (int)r64_formats[i]);
+            exit(1);
+         }
+         const VkFormatFeatureFlags2 required =
+            VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+            VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT |
+            VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+            VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+         if ((feat & required) != required) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d missing storage texel features (0x%llx)\n",
+                    (int)chip, (int)r64_formats[i], (unsigned long long)feat);
+            exit(1);
+         }
+
+         VkBufferViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&buf),
+            .format = r64_formats[i],
+            .offset = 0,
+            .range = 64,
+         };
+         VkBufferView r64_view = VK_NULL_HANDLE;
+         VkResult res = hk_CreateBufferView(hk_device_to_handle(&f.dev),
+                                            &ci, NULL, &r64_view);
+         if (res != VK_SUCCESS || r64_view == VK_NULL_HANDLE) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d CreateBufferView returned %d\n",
+                    (int)chip, (int)r64_formats[i], (int)res);
+            exit(1);
+         }
+         hk_DestroyBufferView(hk_device_to_handle(&f.dev), r64_view, NULL);
+
+         /* Uniform descriptor buffer packing for R64_* stays null. */
+         uint8_t udesc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(udesc, 0xaa, sizeof(udesc));
+         VkDescriptorAddressInfoEXT uinfo = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = UINT64_C(0x10010000),
+            .range = 64,
+            .format = r64_formats[i],
+         };
+         hk_texel_buffer_descriptor(&f.dev, &uinfo, false, udesc);
+         if (memcmp(udesc + layout.texture, &null_tex,
+                    hk_texture_descriptor_size(gen)) != 0 ||
+             memcmp(udesc + layout.pbe, &null_pbe,
+                    hk_pbe_descriptor_size(gen)) != 0) {
+            fprintf(stderr,
+                    "FAIL: chip=%d format=%d uniform texel descriptor was non-null\n",
+                    (int)chip, (int)r64_formats[i]);
+            exit(1);
+         }
       }
 
       fixture_finish(&f);

@@ -3781,7 +3781,9 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 
       struct ail_pixel_format_entry ent = ail_pixel_format[tex_format];
 
-      if (!ail_is_valid_pixel_format(tex_format))
+      if (!ail_is_valid_pixel_format(tex_format) ||
+          tex_format == PIPE_FORMAT_R64_UINT ||
+          tex_format == PIPE_FORMAT_R64_SINT)
          return false;
 
       /* RGB32, luminance/alpha/intensity emulated for texture buffers only */

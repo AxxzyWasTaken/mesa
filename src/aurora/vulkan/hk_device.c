@@ -1344,6 +1344,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (dev->vk.enabled_features.shaderSharedInt64Atomics ||
        dev->vk.enabled_features.shaderBufferInt64Atomics ||
        dev->vk.enabled_features.shaderImageInt64Atomics ||
+       dev->vk.enabled_features.sparseImageInt64Atomics ||
        dev->vk.enabled_features.shaderBufferFloat64Atomics ||
        dev->vk.enabled_features.shaderBufferFloat64AtomicAdd ||
        dev->vk.enabled_features.shaderBufferFloat64AtomicMinMax ||

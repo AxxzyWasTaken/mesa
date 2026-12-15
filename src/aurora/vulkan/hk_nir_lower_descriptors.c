@@ -1016,8 +1016,18 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
    if (!ctx->m5_store_window)
       return false;
 
-   const bool atomic = intr->intrinsic == nir_intrinsic_image_deref_atomic ||
-                       intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+   const bool atomic_rmw = intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+                           intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+   const bool atomic_load64 =
+      intr->intrinsic == nir_intrinsic_image_deref_load &&
+      (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+      intr->def.bit_size == 64;
+   const bool atomic_store64 =
+      intr->intrinsic == nir_intrinsic_image_deref_store &&
+      (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+      nir_src_bit_size(intr->src[3]) == 64;
+   const bool atomic = atomic_rmw || atomic_load64 || atomic_store64;
+   const bool has_result = atomic_rmw || atomic_load64;
    if (intr->intrinsic != nir_intrinsic_image_deref_store && !atomic)
       return false;
 
@@ -1062,7 +1072,8 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
       /* Window atomics bypass bindless image atomic lowering. Check the
        * linear PBE against the byte stride used for the global address.
        */
-      const unsigned blocksize_B = atomic ? intr->def.bit_size / 8 : 0;
+      const unsigned blocksize_B =
+         atomic_rmw ? intr->def.bit_size / 8 : (atomic ? 8 : 0);
       nir_def *desc = NULL;
       if (atomic) {
          desc = load_resource_deref_desc(b, 4, 32, deref, native.pbe, ctx);
@@ -1071,7 +1082,10 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
             blocksize_B);
          in_bounds = nir_iand(b, in_bounds, valid);
       }
-      nir_def *zero = atomic ? nir_imm_zero(b, 1, intr->def.bit_size) : NULL;
+      nir_def *zero =
+         has_result ? nir_imm_zero(b, intr->def.num_components,
+                                   intr->def.bit_size)
+                    : NULL;
 
       nir_push_if(b, in_bounds);
       nir_def *tile_w = nir_ishl(b, nir_imm_int(b, 1),
@@ -1099,25 +1113,48 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
             b, nir_channel(b, desc, 2), nir_channel(b, desc, 3));
          nir_def *base = nir_ishl_imm(
             b, nir_iand_imm(b, pbe_word1, UINT64_C(0xffffffffff)), 4);
-         const unsigned bit_size = intr->def.bit_size;
          nir_def *address = nir_iadd(
             b, base, nir_imul_imm(b, nir_u2u64(b, index), blocksize_B));
-         const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
          const enum gl_access_qualifier access = nir_intrinsic_access(intr);
-         if (intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
-            in_window = nir_global_atomic_swap(
-               b, bit_size, address, intr->src[3].ssa, intr->src[4].ssa,
-               .atomic_op = op, .access = access);
+         if (atomic_load64) {
+            nir_def *val = nir_load_global(b, 1, 64, address, .align_mul = 8,
+                                           .access = access);
+            if (intr->def.num_components == 1) {
+               in_window = val;
+            } else {
+               nir_def *chans[4] = {
+                  val,
+                  nir_imm_int64(b, 0),
+                  nir_imm_int64(b, 0),
+                  nir_imm_int64(b, 1),
+               };
+               in_window = nir_vec(b, chans, intr->def.num_components);
+            }
+            b->shader->info.use_lowered_image_to_global = true;
+         } else if (atomic_store64) {
+            nir_store_global(b, nir_channel(b, intr->src[3].ssa, 0), address,
+                             .align_mul = 8, .access = access);
+            b->shader->info.use_lowered_image_to_global = true;
+            if (!(access & ACCESS_NON_READABLE))
+               nir_fence_mem_to_tex_agx(b);
          } else {
-            in_window = nir_global_atomic(b, bit_size, address,
-                                          intr->src[3].ssa, .atomic_op = op,
-                                          .access = access);
+            const unsigned bit_size = intr->def.bit_size;
+            const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+            if (intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
+               in_window = nir_global_atomic_swap(
+                  b, bit_size, address, intr->src[3].ssa, intr->src[4].ssa,
+                  .atomic_op = op, .access = access);
+            } else {
+               in_window = nir_global_atomic(b, bit_size, address,
+                                             intr->src[3].ssa, .atomic_op = op,
+                                             .access = access);
+            }
+            b->shader->info.use_lowered_image_to_global = true;
+            /* Later texture-path reads of the image in this invocation must see
+             * the update, as after a native image atomic (fence_image()). */
+            if (!(access & ACCESS_NON_READABLE))
+               nir_fence_mem_to_tex_agx(b);
          }
-         b->shader->info.use_lowered_image_to_global = true;
-         /* Later texture-path reads of the image in this invocation must see
-          * the update, as after a native image atomic (fence_image()). */
-         if (!(access & ACCESS_NON_READABLE))
-            nir_fence_mem_to_tex_agx(b);
       } else {
          nir_def *store_2d = nir_test_mask(b, tiles, HK_M5_STORE_2D);
          nir_def *window_coord = nir_vec4(
@@ -1138,7 +1175,7 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
          nir_intrinsic_set_image_array(store, false);
       }
       nir_pop_if(b, NULL);
-      if (atomic)
+      if (has_result)
          window_result = nir_if_phi(b, in_window, zero);
    }
    nir_push_else(b, NULL);
@@ -1149,7 +1186,7 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
                                nir_image_intrinsic_type_bindless);
    nir_pop_if(b, NULL);
 
-   if (atomic) {
+   if (has_result) {
       nir_def_replace(&intr->def,
                       nir_if_phi(b, window_result, &native_op->def));
    } else {
@@ -1180,11 +1217,18 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
    const struct hk_storage_image_descriptor_layout native =
       hk_storage_image_descriptor_layout(ctx->descriptor_generation);
    assert(native.stride);
+   /* 64-bit atomic image loads lower to global memory via the PBE descriptor,
+    * matching image atomics and atomic stores. */
+   const bool atomic_load64 =
+      intr->intrinsic == nir_intrinsic_image_deref_load &&
+      (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+      intr->def.bit_size == 64;
    unsigned offs;
-   if (intr->intrinsic != nir_intrinsic_image_deref_load &&
-       intr->intrinsic != nir_intrinsic_image_deref_sparse_load &&
-       intr->intrinsic != nir_intrinsic_image_deref_size &&
-       intr->intrinsic != nir_intrinsic_image_deref_samples) {
+   if (atomic_load64 ||
+       (intr->intrinsic != nir_intrinsic_image_deref_load &&
+        intr->intrinsic != nir_intrinsic_image_deref_sparse_load &&
+        intr->intrinsic != nir_intrinsic_image_deref_size &&
+        intr->intrinsic != nir_intrinsic_image_deref_samples)) {
 
       offs = native.pbe;
    } else {
