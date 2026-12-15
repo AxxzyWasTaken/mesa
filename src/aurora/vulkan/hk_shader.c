@@ -13408,8 +13408,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          nir->info.stage == MESA_SHADER_TESS_EVAL)) {
       lowered_complex = true;
       if(dev->gen1_native_rq) {
+         /* Drop unread queries, but keep distinct ray-query variables separate
+          * so agx_nir_lower_gen1_ray_query() specializes per-site candidate
+          * needs and hit-field loads instead of merging disjoint sites. */
          NIR_PASS(_, nir, nir_opt_ray_queries);
-         NIR_PASS(_, nir, nir_opt_ray_query_ranges);
          const struct agx_gen1_ray_query_layout layout =
             hk_gen1_ray_query_layout(dev, nir, next_stage_mask);
          if(!agx_nir_lower_gen1_ray_query(nir,&layout)) {
