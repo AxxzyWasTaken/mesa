@@ -36,6 +36,9 @@ struct mesh_layout {
 /* The per-primitive storage address reaches the fragment stage in two flat
  * words of AGX_MESH_PRIMITIVE_PAGE_SLOT: its low and high halves. */
 #define PAGE_CARRIER_WORDS 2
+/* Largest G17P per-primitive storage (records and PerVertexKHR vertex area)
+ * a mesh shader may take: below 0x2000 words, see agx_gen1_mesh_gather_varyings. */
+#define AGX_G17P_MESH_STORAGE_MAX_B (4u * 0x1fffu)
 
 static unsigned
 prim_vertices(const nir_shader *s)
@@ -431,17 +434,23 @@ agx_gen1_mesh_gather_varyings(const nir_shader *s,
    /* A fragment shader reading PerVertexKHR inputs reads the values of its
     * primitive's vertices from the vertex area, as the mesh shader wrote
     * them: the clipper can replace a vertex, and with it the values the
-    * rasterizer hands over. maxMeshOutputMemorySize keeps the area within
-    * the storage page. */
+    * rasterizer hands over. */
    if (per_vertex) {
       for (unsigned slot = VARYING_SLOT_VAR0; slot < 64; ++slot)
          varyings->vertex_comps[slot] = varyings->components[slot];
    }
    varyings->max_primitives = s->info.mesh.max_primitives_out;
    agx_gen1_mesh_record_layout(varyings);
+   /* The draw gives the hardware the storage size in 32-bit words
+    * (hk_cmd_draw.c), and outputs past the API's 32 KiB, which a mesh shader
+    * whose arena spills can have, reach it. On the M4 Pro (G17P) one
+    * workgroup draws correctly up to 0x2100 words, but with many workgroups
+    * 0x2000 words draws wrong without a fault and 0x2080 words faults: the
+    * hardware keeps the size in 13 bits, so the workgroups' storage areas
+    * overlap from 0x2000 words on. 8064 words drew correctly either way. */
    if ((uint64_t)varyings->primitive_stride_B * s->info.mesh.max_primitives_out +
        varyings->vertex_words * 4 * s->info.mesh.max_vertices_out >
-       UINT64_C(0x10000))
+       AGX_G17P_MESH_STORAGE_MAX_B)
       M5_REFUSE();
 
    /* Cull distances follow the clip distances in the CLIP_DIST slots. They
