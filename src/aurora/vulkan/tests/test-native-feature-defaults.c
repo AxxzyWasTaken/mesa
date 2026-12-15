@@ -829,6 +829,30 @@ main(void)
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, false, 16));
    assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_UNKNOWN, false, 8));
 
+   /* G16G (M4) shares AGX3B ISA + HAL200 CS with G17P, while event-wait GPU
+    * polling stays G17P-only and single-die indirect index bounds cover all
+    * admitted single-die AGX3 chips plus G18G. */
+   assert(agx_chip_isa_encoding(AGX_CHIP_G16G) == AGX_ISA_ENCODING_AGX3B);
+   assert(agx_chip_isa_encoding(AGX_CHIP_G17P) == AGX_ISA_ENCODING_AGX3B);
+   assert(agx_chip_isa_encoding(AGX_CHIP_G15S) == AGX_ISA_ENCODING_AGX3B);
+   assert(agx_chip_isa_encoding(AGX_CHIP_G17G) == AGX_ISA_ENCODING_AGX3C);
+   assert(agx_chip_native_hal200(AGX_CHIP_G16G));
+   assert(agx_chip_native_hal200(AGX_CHIP_G17P));
+   assert(!agx_chip_native_hal200(AGX_CHIP_G15S));
+   assert(!agx_chip_native_hal200(AGX_CHIP_G17G));
+   assert(hk_chip_event_wait_polls(AGX_CHIP_G17P));
+   assert(!hk_chip_event_wait_polls(AGX_CHIP_G16G));
+   assert(!hk_chip_event_wait_polls(AGX_CHIP_G15S));
+   assert(!hk_chip_event_wait_polls(AGX_CHIP_G15C));
+   assert(!hk_chip_event_wait_polls(AGX_CHIP_G17G));
+   assert(!hk_chip_event_wait_polls(AGX_CHIP_G18G));
+   assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G16G));
+   assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G17P));
+   assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G15S));
+   assert(agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G17S));
+   assert(!agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G17D));
+   assert(!agx_chip_vdm_indirect_index_bounds(AGX_CHIP_G13G));
+
    puts("native feature defaults: ok");
    return 0;
 }

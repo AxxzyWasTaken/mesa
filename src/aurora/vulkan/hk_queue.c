@@ -2054,12 +2054,8 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
     * that would set it. Bound each wait so device loss can cancel it even
     * when a semaphore will never become signalled.
     */
-   while (agx_chip_g17_m5(device->dev.chip) ||
-          device->dev.chip == AGX_CHIP_G16G ||
-          device->dev.chip == AGX_CHIP_G15S ||
-          device->dev.chip == AGX_CHIP_G15C ||
-          device->dev.chip == AGX_CHIP_G15G ||
-          device->dev.chip == AGX_CHIP_G18G) {
+   while (agx_chip_agx3_path(device->dev.chip) &&
+          !hk_chip_event_wait_polls(device->dev.chip)) {
       VkResult result = vk_device_check_status(&device->vk);
       if (result != VK_SUCCESS)
          return result;

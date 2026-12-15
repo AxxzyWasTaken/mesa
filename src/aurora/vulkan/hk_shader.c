@@ -18022,15 +18022,17 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    meta.may_kill = hk_fs_may_kill(nir);
 
    if (agx_chip_native_or_g18g(dev->dev.chip)) {
+      const bool native_agx3 = agx_chip_native_agx3(dev->dev.chip);
       nir_shader *candidate =
          !dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind &&
                !(features & HK_FEAT_DESCRIPTOR_BUFFER) &&
-               agx_nir_g17p_combined_sampler_candidate(nir, false)
+               agx_nir_g17p_combined_sampler_candidate(nir, native_agx3)
             ? nir_shader_clone(NULL, nir)
             : NULL;
       struct agx_g17p_combined_sampler_binding binding;
       if (candidate &&
-          agx_nir_lower_g17p_combined_sampler(candidate, &binding, false)) {
+          agx_nir_lower_g17p_combined_sampler(candidate, &binding,
+                                              native_agx3)) {
          ralloc_free(nir);
          nir = candidate;
          meta.agx3_combined_sampler_valid = true;
@@ -18038,7 +18040,7 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
          set_count = 0;
       } else {
          ralloc_free(candidate);
-         if (agx_nir_lower_g17p_indexed_samplers(nir, false))
+         if (agx_nir_lower_g17p_indexed_samplers(nir, native_agx3))
             meta.agx3_indexed_sampler_valid = true;
       }
    } else if (agx_chip_g17_m5(dev->dev.chip) &&

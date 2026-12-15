@@ -9851,6 +9851,7 @@ TEST(NativeForms, Agx3HalfFcmpselUntiedImmediateNotDecodedAsMinifloat)
    } targets[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15G},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
    };
 
@@ -9909,11 +9910,17 @@ TEST(NativeForms, Agx3HalfFcmpselUntiedImmediateNotDecodedAsMinifloat)
          agx_optimizer_forward(b->shader);
          EXPECT_FALSE(sel->fcmpsel_minifloat_select);
          agx_materialize_agx3_alu_constants(b->shader);
-         const agx_instr *def = find_mov_imm(b->shader, sel->src[3]);
-         ASSERT_NE(def, nullptr);
-         EXPECT_EQ(def->op, AGX_OPCODE_MOV_IMM);
-         EXPECT_EQ(def->dest[0].size, AGX_SIZE_16);
-         EXPECT_EQ(def->imm, 0x0020u);
+         EXPECT_FALSE(sel->fcmpsel_minifloat_select);
+         if (target.encoding == AGX_ISA_ENCODING_AGX3B) {
+            EXPECT_EQ(sel->src[3].type, AGX_INDEX_IMMEDIATE);
+            EXPECT_EQ(sel->src[3].value, 0x0020u);
+         } else {
+            const agx_instr *def = find_mov_imm(b->shader, sel->src[3]);
+            ASSERT_NE(def, nullptr);
+            EXPECT_EQ(def->op, AGX_OPCODE_MOV_IMM);
+            EXPECT_EQ(def->dest[0].size, AGX_SIZE_16);
+            EXPECT_EQ(def->imm, 0x0020u);
+         }
          ralloc_free(mem);
       }
 
@@ -10033,16 +10040,20 @@ TEST(NativeForms, Agx3MaterializeFcmpComparandReadsNoSelectSlots)
       ASSERT_EQ(cmp->op, AGX_OPCODE_FCMP);
       ASSERT_EQ(cmp->nr_srcs, 2u);
       EXPECT_TRUE(agx_is_equiv(cmp->src[0], x));
-      ASSERT_EQ(cmp->src[1].type, AGX_INDEX_NORMAL);
-
-      const agx_instr *def = NULL;
-      agx_foreach_instr_global(b->shader, I) {
-         if (I->op == AGX_OPCODE_MOV_IMM && I->nr_dests == 1 &&
-             agx_is_equiv(I->dest[0], cmp->src[1]))
-            def = I;
+      if (target.encoding == AGX_ISA_ENCODING_AGX3B) {
+         EXPECT_EQ(cmp->src[1].type, AGX_INDEX_IMMEDIATE);
+         EXPECT_EQ(cmp->src[1].value, agx_minifloat_encode(0.5f));
+      } else {
+         ASSERT_EQ(cmp->src[1].type, AGX_INDEX_NORMAL);
+         const agx_instr *def = NULL;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_MOV_IMM && I->nr_dests == 1 &&
+                agx_is_equiv(I->dest[0], cmp->src[1]))
+               def = I;
+         }
+         ASSERT_NE(def, nullptr);
+         EXPECT_EQ(def->imm, 0x3f000000u);
       }
-      ASSERT_NE(def, nullptr);
-      EXPECT_EQ(def->imm, 0x3f000000u);
       ralloc_free(mem);
    }
 }
@@ -12547,4 +12558,165 @@ TEST(NativeForms, FusedScalarTexturePublicationsOverlapAcrossSlots)
 
    util_dynarray_fini(&bin);
    ralloc_free(mem);
+}
+
+/* Verify that AGX3B FCMPSEL/FCMP legalization is keyed on AGX_ISA_ENCODING_AGX3B
+ * rather than AGX_CHIP_G17P: G16G (M4), G15S (M3), and G17P must produce
+ * byte-identical native AGX3B binaries for minifloat comparands, negated
+ * comparands, mixed f32/f16 comparands, and standalone FCMP, while AGX3C (G17G)
+ * keeps its own legalizations and packs cleanly. */
+TEST(NativeForms, Agx3bFcmpselAndFcmpIsaEncodingParity)
+{
+   enum shape_kind {
+      SHAPE_MINIFLOAT_FSEL32,
+      SHAPE_NEG_CMP_FSEL32,
+      SHAPE_MIXED_F32_F16_GT,
+      SHAPE_MIXED_F16_F32_LE,
+      SHAPE_FCMP_MINIFLOAT,
+      SHAPE_FCMP_HALF,
+      SHAPE_HALF_UNTIED_IMM,
+      SHAPE_NEG_ABS_FSEL32,
+      SHAPE_COUNT,
+   };
+
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding enc;
+   } agx3b_targets[] = {
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B},
+      {AGX_CHIP_G15S, AGX_ISA_ENCODING_AGX3B},
+   };
+
+   auto compile_shape = [](enum agx_chip chip, enum agx_isa_encoding enc,
+                           enum shape_kind kind,
+                           std::vector<uint8_t> &out_bin,
+                           unsigned &out_mov_imm_count) -> bool {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.chip = chip;
+      key.dev.encoding = enc;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index a32 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index b32 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index h0 = agx_preload(b, agx_register(8, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(9, AGX_SIZE_16));
+
+      agx_index res = agx_null();
+      switch (kind) {
+      case SHAPE_MINIFLOAT_FSEL32:
+         res = agx_fcmpsel(b, x32, agx_immediate_f(0.5f), a32, b32,
+                           AGX_FCOND_LT);
+         break;
+      case SHAPE_NEG_CMP_FSEL32: {
+         agx_index nx = x32;
+         nx.neg = true;
+         res = agx_fcmpsel(b, nx, y32, a32, b32, AGX_FCOND_LT);
+         break;
+      }
+      case SHAPE_MIXED_F32_F16_GT:
+         res = agx_fcmpsel(b, x32, h0, a32, b32, AGX_FCOND_GT);
+         break;
+      case SHAPE_MIXED_F16_F32_LE:
+         res = agx_fcmpsel(b, h0, x32, a32, b32, AGX_FCOND_LE);
+         break;
+      case SHAPE_FCMP_MINIFLOAT:
+         res = agx_fcmp(b, x32, agx_immediate_f(0.5f), AGX_FCOND_LT, false);
+         break;
+      case SHAPE_FCMP_HALF:
+         res = agx_fcmp(b, h0, h1, AGX_FCOND_LT, false);
+         break;
+      case SHAPE_HALF_UNTIED_IMM:
+         res = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fcmpsel_to(b, res, h0, agx_immediate_f(0.5f), h0,
+                        agx_immediate(0x0020), AGX_FCOND_LTN);
+         break;
+      case SHAPE_NEG_ABS_FSEL32: {
+         agx_index nax = x32;
+         nax.abs = true;
+         nax.neg = true;
+         res = agx_fcmpsel(b, nax, y32, a32, b32, AGX_FCOND_LT);
+         break;
+      }
+      default:
+         UNREACHABLE("invalid shape");
+      }
+
+      agx_index dst_addr = agx_preload(b, agx_register(16, AGX_SIZE_64));
+      agx_device_store(b, res, dst_addr, agx_zero(),
+                       res.size == AGX_SIZE_16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32,
+                       0x1, 0, false);
+      agx_stop(b);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      agx_lower_agx3c_unsupported_operands(b->shader);
+      agx_lower_uniform_sources(b->shader);
+      out_mov_imm_count = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM)
+            out_mov_imm_count++;
+      }
+      agx_ra(b->shader);
+      if (b->shader->ra_failed) {
+         ralloc_free(mem);
+         return false;
+      }
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      bool ok = agx3_pack_binary(b->shader, &bin);
+      if (ok) {
+         out_bin.assign((const uint8_t *)bin.data,
+                        (const uint8_t *)bin.data + bin.size);
+      }
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+      return ok;
+   };
+
+   for (unsigned k = 0; k < SHAPE_COUNT; ++k) {
+      SCOPED_TRACE(k);
+      std::vector<uint8_t> g17p_bin;
+      unsigned g17p_movs = 0;
+      ASSERT_TRUE(compile_shape(AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B,
+                                (enum shape_kind)k, g17p_bin, g17p_movs))
+         << "G17P failed shape " << k << ": " << agx3_last_pack_refusal();
+      ASSERT_FALSE(g17p_bin.empty());
+
+      for (unsigned t = 1; t < ARRAY_SIZE(agx3b_targets); ++t) {
+         std::vector<uint8_t> bin;
+         unsigned movs = 0;
+         ASSERT_TRUE(compile_shape(agx3b_targets[t].chip, agx3b_targets[t].enc,
+                                   (enum shape_kind)k, bin, movs))
+            << "chip " << agx_chip_name(agx3b_targets[t].chip)
+            << " failed shape " << k;
+         EXPECT_EQ(movs, g17p_movs)
+            << "chip " << agx_chip_name(agx3b_targets[t].chip)
+            << " shape " << k;
+         EXPECT_EQ(bin, g17p_bin)
+            << "chip " << agx_chip_name(agx3b_targets[t].chip)
+            << " shape " << k;
+      }
+
+      /* Minifloat compare and negated compare must not materialize mov_imm on
+       * AGX3B (G16G / G15S / G17P). */
+      if (k == SHAPE_MINIFLOAT_FSEL32 || k == SHAPE_NEG_CMP_FSEL32 ||
+          k == SHAPE_MIXED_F32_F16_GT || k == SHAPE_MIXED_F16_F32_LE ||
+          k == SHAPE_FCMP_MINIFLOAT || k == SHAPE_FCMP_HALF)
+         EXPECT_EQ(g17p_movs, 0u) << "unexpected mov_imm on AGX3B shape " << k;
+
+      /* AGX3C (M5 G17G) must also compile every shape cleanly. */
+      std::vector<uint8_t> g17g_bin;
+      unsigned g17g_movs = 0;
+      EXPECT_TRUE(compile_shape(AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C,
+                                (enum shape_kind)k, g17g_bin, g17g_movs))
+         << "G17G failed shape " << k;
+   }
 }
