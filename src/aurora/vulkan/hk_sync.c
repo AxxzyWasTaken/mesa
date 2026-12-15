@@ -21,7 +21,7 @@
 #include "hk_query_oq.h"
 #include "hk_queue.h"
 
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "agx_vdm_barrier_core.h"
 #include "libagx_dgc.h"
 
@@ -3065,7 +3065,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                            : dev->load_hazard_frag);
       const bool can_elide =
          clean_render && dev &&
-         agx_chip_has_cap(dev->dev.chip, AGX_CAP_VDM_USC_INVAL_ELIDE) &&
+         agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&
          kernel_ta_ordered &&
          st->usc_inval_vdm && cs->sync.dep[HK_SYNC_VDM].cut &&
          cs->sync.dep[HK_SYNC_VDM].cut->sync.seq >=

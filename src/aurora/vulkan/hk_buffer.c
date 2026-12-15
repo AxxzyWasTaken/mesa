@@ -10,7 +10,7 @@
 #include <errno.h>
 
 #include "agx_bo.h"
-#include "agx_chip_caps.h"
+#include "agx_chip.h"
 #include "agx_device.h"
 #include "agx_va_runtime_hole.h"
 #include "hk_device.h"
@@ -549,7 +549,6 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       }
 
       if (agx_chip_native_or_m5(dev->dev.chip) &&
-          agx_chip_has_cap(dev->dev.chip, AGX_CAP_SPARSE_BINDING) &&
           (buffer->vk.create_flags &
            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
          const uint64_t entries = DIV_ROUND_UP(vma_size_B, AIL_PAGESIZE);
@@ -1021,7 +1020,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
                   if (mem->vk.alloc_flags &
                       VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) {
                      buffer->odd_u16_tail_zero = true;
-                  } else {
+                  } else if (!(mem->bo->flags & AGX_BO_GPU_CACHED)) {
                      uint8_t *map = hk_device_memory_copy_map(mem);
                      if (map) {
                         uint16_t zero = 0;

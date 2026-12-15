@@ -37,16 +37,17 @@
  * a shader-less [barrier, terminate] stream.
  *
  * Chips with AGX_RECORD_CDM_BARRIER_ONLY_COMMAND (G17P and M5) complete a
- * barrier-only CDM stream and keep that exact 8-byte path unchanged. G16G
- * (HAL200 native AGX3 without AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) hangs
- * compute pipe 0 on a shader-less stream, so its queue timestamp carrier holds
- * a self-contained 1-thread LIBAGX_WRITE_U32 launch to an internal scratch
- * slot inside the BO, followed by the strong barrier and terminate. */
+ * barrier-only CDM stream and keep that exact 8-byte path unchanged. Native
+ * AGX3 chips without AGX_RECORD_CDM_BARRIER_ONLY_COMMAND (G15G/G15S/G15C and
+ * G16G) hang compute pipe 0 on a shader-less stream, so their queue timestamp
+ * carrier holds a self-contained 1-thread LIBAGX_WRITE_U32 launch to an
+ * internal scratch slot inside the BO, followed by the strong barrier and
+ * terminate. */
 static inline bool
 hk_ts_carrier_uses_launch(enum agx_chip chip)
 {
    return !agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
-          agx_chip_native_hal200(chip);
+          agx_chip_native_agx3(chip);
 }
 
 /* Whether queue->ts_carrier_bo can be constructed and executed on this chip. */

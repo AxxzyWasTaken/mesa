@@ -63,7 +63,7 @@
 #include "agx3_writeout_core.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "util/half_float.h"
 #include "util/u_debug.h"
 
@@ -14594,6 +14594,10 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                    !(m5_inline_format ||
                      (agx3_g17p_8norm_format(P->format) &&
                       (P->mask == 3 || P->mask == 15)) ||
+                     (ctx->key->m5_uniform_blend &&
+                      ((load && P->format == AGX_FORMAT_I16) ||
+                       P->format == AGX_FORMAT_F16) &&
+                      P->mask == 15) ||
                      ((P->format == AGX_FORMAT_RGB10A2 ||
                        P->format == AGX_FORMAT_RGB9E5) && P->mask == 1)) ||
                     P->pixel_offset || P->explicit_coords)
@@ -19468,18 +19472,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * vertices of some workgroups on G16S.
              *
              * On G17P (agx_chip_gen1_mesh), allocate_uvb also signals
-             * scoreboard slot 5 (0x10) when per-primitive storage is enabled
-             * (VDM raw_prefix[1] bit 0x80). Waiting on slot 1 alone lets
-             * multi-workgroup UVSTs race and corrupt other workgroups' UVS
-             * records across 4-word uvs_words bands even with zero runtime
-             * per-primitive stores; ALU NOP padding does not hide it, waiting
-             * slot 5 before allocate_uvb or after all UVSTs still fails, and
-             * waiting slots 1 and 5 immediately after allocate_uvb cures it
-             * without adding any instruction. Retire any older generation on
-             * alloc_mask before the allocation claims those slots, then wait
-             * for the allocation itself. */
+             * scoreboard slot 4 (0x08) for 3-batch vertex counts (65..96) and
+             * slot 5 (0x10) for 4-batch vertex counts (97..128), with or
+             * without per-primitive storage (VDM raw_prefix[1] bit 0x80).
+             * Waiting without the active slot lets multi-workgroup UVSTs race
+             * and corrupt other workgroups' UVS records whenever the aggregate
+             * footprint wraps; waiting slot 4 or 5 before allocate_uvb still
+             * fails, and waiting slots 1, 4, and 5 (0x19) immediately after
+             * allocate_uvb cures both bands without adding any instruction.
+             * Retire any older generation on alloc_mask before the allocation
+             * claims those slots, then wait for the allocation itself. */
             const bool alloc_slot = I->op == AGX_OPCODE_ALLOCATE_UVB_M5;
-            const uint16_t alloc_mask = gen1_mesh ? (1u | 0x10u) : 1u;
+            const uint16_t alloc_mask =
+               gen1_mesh ? (1u | 0x08u | 0x10u) : 1u;
             if (gen1_mesh) {
                if (alloc_slot) {
                   if (mesh_allocated)

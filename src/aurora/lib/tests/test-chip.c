@@ -142,8 +142,8 @@ static unsigned checks;
    ROW(agx_chip_usc_base_page_fill_returns_for(c, 4),                          \
        "0000 01110 0100 100000 0 0")                                            \
    ROW(agx_chip_explicit_robust_image_bounds(c), "0000 01110 0100 000000 0 0")  \
-   ROW(agx_chip_vdm_indirect_index_bounds(c), "0000 01110 0100 101110 1 0")     \
-   ROW(agx_chip_hw_texel_fetch_bounds(c), "0000 00000 0000 001110 1 0")         \
+   ROW(agx_chip_vdm_indirect_index_bounds(c), "0000 01110 0100 101111 1 0")     \
+   ROW(agx_chip_hw_texel_fetch_bounds(c), "0000 00000 0000 001111 1 0")         \
    ROW(agx_chip_native_imageblock(c), "0000 01110 0100 100000 0 0")             \
    ROW(agx_chip_uncovered_tile_ms_defect(c), "0000 01110 0100 100000 0 0")      \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6030, 2),                 \
@@ -166,7 +166,7 @@ static unsigned checks;
        "0000 01010 0000 000000 0 0")                                            \
    ROW(agx_chip_uncovered_tile_ms_reload_defect(c, 0x6041, 4),                 \
        "0000 01110 0100 100000 0 0")                                            \
-   ROW(agx_chip_tri_merge_across_side_effects(c), "0000 01110 0100 101110 1 0") \
+   ROW(agx_chip_tri_merge_across_side_effects(c), "0000 01110 0100 101111 1 0") \
    ROW(agx_chip_image_load_misses_own_store(c), "0000 00000 0000 100000 0 0")   \
    ROW(agx_chip_exact_fma32(c), "1111 11111 1111 111111 1 1")                   \
    ROW(agx_chip_sampler_has_lod_bias(c), "0000 00000 1111 111111 1 0")          \
@@ -177,6 +177,26 @@ static unsigned checks;
    ROW(agx_chip_needs_scheduling_stalls(c), "0000 01000 0000 000000 0 0")       \
    ROW(agx_chip_cooperative_matrix_supported(c), "1111 01111 1111 111111 1 0")  \
    ROW(agx_chip_local_read_tilebuffer(c), "0000 01111 1111 111111 0 0")         \
+   ROW(agx_chip_is_admitted(c), "1111 01110 0100 101111 1 0")                   \
+   ROW(agx_chip_has_sparse_binding(c), "1111 01110 0100 101111 1 0")            \
+   ROW(agx_chip_has_sparse_residency_3d(c), "1111 01110 0100 101111 1 0")       \
+   ROW(agx_chip_has_descriptor_buffer(c), "1111 01110 0100 101111 1 0")         \
+   ROW(agx_chip_gen9_depth_compression(c), "0000 01110 0100 100000 0 0")        \
+   ROW(agx_chip_gen9_interchange(c), "0000 01110 0100 100000 0 0")              \
+   ROW(agx_chip_zls_full_render_bounds(c), "0000 00000 0000 000000 1 0")        \
+   ROW(agx_chip_native_mixed_epilog(c), "0000 00000 0000 000000 1 0")           \
+   ROW(agx_chip_pbe_queued_buffer_copy(c), "0000 01110 0100 101111 1 0")        \
+   ROW(agx_chip_cdm_batched_indirect(c), "0000 01110 0100 100000 0 0")          \
+   ROW(agx_chip_cdm_pure_ssbo_weak(c), "0000 01110 0100 101110 0 0")            \
+   ROW(agx_chip_vdm_usc_inval_elide(c), "0000 00000 0100 101110 0 0")           \
+   ROW(agx_chip_zclear_depth_load(c), "0000 01110 0100 101111 0 0")             \
+   ROW(agx_chip_has_fragment_shader_barycentric(c),                             \
+       "0110 01110 0100 101111 1 0")                                            \
+   ROW(agx_chip_zls_depth_only(c), "0000 00000 0100 101111 0 0")                \
+   ROW(agx_chip_max_vgt_output_components(c) == 128,                            \
+       "0000 01110 0100 101111 1 0")                                            \
+   ROW(agx_chip_max_uvs_user_words(c) == 125, "0000 01110 0100 101111 1 0")     \
+   ROW(agx_chip_max_uvs_words(c) == 139, "0000 01110 0100 101111 1 0")          \
    /* Per-record allowlists: VDM. */                                           \
    ROW(agx_vdm_state_vertex_pipeline_pair_supported(c),                        \
        "0000 01111 0111 101111 1 0")                                            \

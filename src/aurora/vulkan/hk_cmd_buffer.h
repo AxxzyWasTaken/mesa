@@ -631,6 +631,99 @@ hk_direct_gs_draw_sizes(enum poly_gs_shape shape, uint32_t max_indices,
    return true;
 }
 
+#define HK_TESS_OUT_DRAW_STRIDE_B (5u * sizeof(uint32_t))
+
+struct hk_direct_tess_blob_layout {
+   uint32_t in_patches;
+   uint32_t unrolled_patches;
+   uint32_t tcs_out_offs;
+   uint32_t patch_coord_offs;
+   uint32_t count_offs;
+   uint32_t draw_offs;
+   uint32_t total_B;
+};
+
+/* Direct tessellated draws without primitive restart reserve the TCS output,
+ * patch coordinate table, count table and output draw record in one 32-bit
+ * hk_pool_alloc() block. Validate the patch count and total byte size in 64
+ * bits so overflowing draws are rejected cleanly instead of wrapping. */
+static inline bool
+hk_direct_tess_blob_layout(uint32_t vertex_count, uint32_t instance_count,
+                           uint32_t input_patch_size,
+                           uint32_t output_patch_size, uint32_t tcs_stride_el,
+                           struct hk_direct_tess_blob_layout *out)
+{
+   if (!input_patch_size)
+      return false;
+
+   const uint32_t in_patches = vertex_count / input_patch_size;
+   if (instance_count &&
+       (uint64_t)in_patches * output_patch_size > UINT32_MAX)
+      return false;
+
+   const uint64_t unrolled_patches = (uint64_t)in_patches * instance_count;
+   const uint64_t per_patch_B =
+      (uint64_t)tcs_stride_el * sizeof(uint32_t) + 2u * sizeof(uint32_t);
+   if (unrolled_patches >
+       (UINT32_MAX - HK_TESS_OUT_DRAW_STRIDE_B) / per_patch_B)
+      return false;
+
+   const uint32_t nr_patches = (uint32_t)unrolled_patches;
+   const uint32_t tcs_bytes =
+      (uint32_t)(unrolled_patches * tcs_stride_el * sizeof(uint32_t));
+   const uint32_t patch_u32_bytes =
+      (uint32_t)(unrolled_patches * sizeof(uint32_t));
+   const uint32_t patch_coord_offs = tcs_bytes;
+   const uint32_t count_offs = patch_coord_offs + patch_u32_bytes;
+   const uint32_t draw_offs = count_offs + patch_u32_bytes;
+   const uint32_t total_B = draw_offs + HK_TESS_OUT_DRAW_STRIDE_B;
+
+   *out = (struct hk_direct_tess_blob_layout){
+      .in_patches = in_patches,
+      .unrolled_patches = nr_patches,
+      .tcs_out_offs = 0,
+      .patch_coord_offs = patch_coord_offs,
+      .count_offs = count_offs,
+      .draw_offs = draw_offs,
+      .total_B = total_B,
+   };
+   return true;
+}
+
+/* Direct adjacency draws without a geometry shader compute the remapped vertex
+ * count on the CPU and, on AGX3, materialize a u32 index buffer via
+ * hk_pool_alloc(). Validate both the remapped count and the index-buffer byte
+ * size in 64 bits so overflowing draws are rejected instead of wrapping. */
+static inline bool
+hk_direct_adj_remap(uint32_t vertex_count, enum mesa_prim prim,
+                    bool materialize_ib, uint32_t *count_out,
+                    uint32_t *ib_size_B_out)
+{
+   uint64_t count;
+   if (prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
+      const uint64_t c4 = vertex_count >= 4u ? vertex_count - 4u : 0u;
+      count = 3u * (c4 / 2u);
+   } else if (prim == MESA_PRIM_LINE_STRIP_ADJACENCY) {
+      count = 2u * (uint64_t)(vertex_count >= 3u ? vertex_count - 3u : 0u);
+   } else {
+      count = vertex_count / 2u;
+   }
+
+   if (count > UINT32_MAX)
+      return false;
+
+   uint32_t ib_size_B = 0;
+   if (materialize_ib && count > 0) {
+      if (count > UINT32_MAX / sizeof(uint32_t))
+         return false;
+      ib_size_B = (uint32_t)(count * sizeof(uint32_t));
+   }
+
+   *count_out = (uint32_t)count;
+   *ib_size_B_out = ib_size_B;
+   return true;
+}
+
 /* Whether two roots agree on their push-constant bytes. */
 static inline bool
 hk_root_matches_push(const struct hk_root_descriptor_table *a, size_t a_size,
@@ -6014,7 +6107,7 @@ static void hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
 static inline bool
 hk_agx3_can_batch_indirect_compute(enum agx_chip chip)
 {
-   return agx_chip_has_cap(chip, AGX_CAP_CDM_BATCHED_INDIRECT);
+   return agx_chip_cdm_batched_indirect(chip);
 }
 
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
@@ -6241,11 +6334,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          cmd->sync.xfer_dst.img_bloom_known ? cmd->sync.xfer_dst.img_bloom
                                             : UINT64_MAX;
       (*ptr)->has_unflushed_xfer_write = true;
-      if (hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G17P ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G16G ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15G ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15S ||
-          hk_cmd_buffer_device(cmd)->dev.chip == AGX_CHIP_G15C)
+      if (agx_chip_native_agx3(hk_cmd_buffer_device(cmd)->dev.chip))
          hk_sync_note_xfer_write(cmd, *ptr);
    }
    return *ptr;

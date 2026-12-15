@@ -16,7 +16,7 @@
 #include "util/u_qsort.h"
 #include "util/u_debug.h"
 
-#include "aurora/lib/agx_chip_caps.h"
+#include "aurora/lib/agx_chip.h"
 #include "agx3_compute_program.h"
 #include "agx3_copy_core.h"
 #include "agx3_matrix_core.h"
@@ -1377,12 +1377,12 @@ static bool
 prefer_high_bank(const struct ra_ctx *rctx, const agx_instr *I, unsigned d,
                  enum ra_class cls, unsigned minimum, unsigned limit)
 {
-   const enum agx_chip chip = rctx->shader->key->dev.chip;
-   if (!agx_chip_g17p_or_m5(chip) ||
+   const enum agx_isa_encoding enc = rctx->shader->key->dev.encoding;
+   if (!agx_isa_is_agx3(enc) ||
        !rctx->shader->has_spill_pcopy_reserved || cls != RA_GPR ||
        minimum != 0 || limit != rctx->bound[cls] ||
        limit <= G17P_LOW_BANK_HALVES ||
-       (chip == AGX_CHIP_G17P &&
+       (enc == AGX_ISA_ENCODING_AGX3B &&
         ssa_has_bank_constraint(rctx, I->dest[d].value)))
       return false;
 
@@ -1442,7 +1442,7 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
 {
    if (has_loop_out)
       *has_loop_out = false;
-   if (!agx_chip_is_agx3_single_die(ctx->key->dev.chip) ||
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) ||
        ctx->is_preamble || ctx->alloc == 0)
       return NULL;
 
@@ -4860,7 +4860,7 @@ agx_ra(agx_context *ctx)
    unsigned nr_blocks = 0;
    bool any_loop_header = false;
    if (ctx->alloc > 0 &&
-       agx_chip_is_agx3_single_die(ctx->key->dev.chip) &&
+       agx_isa_is_agx3(ctx->key->dev.encoding) &&
        !ctx->is_preamble) {
       agx_foreach_block(ctx, block) {
          nr_blocks = MAX2(nr_blocks, block->index + 1);

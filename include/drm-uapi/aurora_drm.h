@@ -162,6 +162,10 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: drm_aurora_queue_progress.completed_timeline
  * holds the highest completed cumulative timeline point on this queue, stored
  * with release semantics after retirement timestamps and VM status updates.
+ *
+ * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G16G render packets accept ZLS_CTRL
+ * bit 0 (depth-only mode) on single-sample depth-only passes with no stencil
+ * buffer, zero tilebuffer sample bytes, and at least one depth load/store bit.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -184,6 +188,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
 	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
 	DRM_AURORA_FEAT_COMPUTE_PLACEMENT		= 1ULL << 20,
+	DRM_AURORA_FEAT_ZLS_DEPTH_ONLY			= 1ULL << 21,
 };
 
 enum drm_aurora_sched_tier {

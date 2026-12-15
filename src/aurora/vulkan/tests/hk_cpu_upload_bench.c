@@ -5009,7 +5009,10 @@ g17p_fast_viewport_scissor_correctness(struct fixture *f)
     * advancing cs when the fast path declines. */
    gfx->linked[MESA_SHADER_VERTEX] = NULL;
 
-   /* 4a. Height change (changes root.line_y_bias) must decline cleanly. */
+   /* 4a. Height change (changes root.line_y_bias when meshShader is enabled)
+    * must decline cleanly. */
+   const bool saved_mesh_shader = f->dev.vk.enabled_features.meshShader;
+   f->dev.vk.enabled_features.meshShader = true;
    dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 32.0f, 16.0f, 0.0f, 1.0f};
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
    dyn->generation++;
@@ -5017,6 +5020,7 @@ g17p_fast_viewport_scissor_correctness(struct fixture *f)
    const size_t sc_rej = cs.scissor.size;
    hk_CmdDraw(cb, 6, 1, 0, 0);
    CHECK(!fast->valid && cs.current == vdm_rej && cs.scissor.size == sc_rej);
+   f->dev.vk.enabled_features.meshShader = saved_mesh_shader;
    cmd->vk.record_result = VK_SUCCESS;
 
    /* 4b. Depth range change (changes root.fs_depth_clamp) must decline. */

@@ -510,7 +510,7 @@ agx_g17p_private_depth_compression_allowed(const struct agx_device *dev,
       (templ->target == PIPE_TEXTURE_2D_ARRAY && templ->array_size >= 1 &&
        templ->nr_samples <= 1);
 
-   return agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION) &&
+   return agx_chip_gen9_depth_compression(dev->chip) &&
           target_ok && templ->depth0 == 1 && templ->last_level == 0 &&
           (templ->format == PIPE_FORMAT_Z32_FLOAT ||
            templ->format == PIPE_FORMAT_Z16_UNORM) &&

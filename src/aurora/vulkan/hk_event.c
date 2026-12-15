@@ -445,13 +445,10 @@ hk_dependency_waits_for_host(const VkDependencyInfo *info)
    return src == VK_PIPELINE_STAGE_2_NONE;
 }
 
-/* A wait polls the event word on the GPU, so a later host vkSetEvent is
- * honoured. A poll whose set never comes hangs the queue, which only G17P
- * recovers from; elsewhere the wait is the plain barrier below. */
 static bool
 hk_event_wait_polls(const struct hk_device *dev)
 {
-   return dev->dev.chip == AGX_CHIP_G17P;
+   return hk_chip_event_wait_polls(dev->dev.chip);
 }
 
 VKAPI_ATTR void VKAPI_CALL
