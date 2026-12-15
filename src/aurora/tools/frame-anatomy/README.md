@@ -29,3 +29,18 @@ The default sampling period is 200 submits. With `BRL_FRAME_ANATOMY_TS=edges`
 only the first and last recorded commands of a sampled submit receive profiler
 timestamps. Dense sampling and the default `all` timestamp mode can alter
 cross-engine scheduling. Keep timing runs independent of diagnostic captures.
+
+## Find long gaps
+
+`python3 intervals.py --top-gaps 5 capture.log` lists the longest uncovered
+intervals between trusted observations, across all queues and engines. Each
+entry identifies a command at each boundary by submit, queue, index and engine.
+For tied boundaries the reader shows one representative. Both boundaries must
+lie within the requested window. Unbounded edges and gaps cut by the window
+still count toward `uncovered_ns` but do not appear in this list.
+
+`cpu_submit_delta_ns` subtracts the CPU submit timestamp of the preceding
+command from that of the following command. It can be negative when commands
+run out of submit order. The CPU and GPU clocks have separate origins. A long
+gap with a similar submit delta is a reason to investigate submission pacing.
+Neither value establishes a cause, especially when coverage is partial.

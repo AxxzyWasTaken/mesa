@@ -9,8 +9,8 @@ HEADER = '# hk frame anatomy pid=9 chip=example every=1 ts=all'
 END = '# end submits=1 sampled=1 unretired=0 notes=2 dropped=1'
 
 
-def decode(*rows, window=None):
-    result, = reports([HEADER, *rows], window)
+def decode(*rows, window=None, top_gaps=0):
+    result, = reports([HEADER, *rows], window, top_gaps)
     return result
 
 
@@ -74,6 +74,45 @@ class IntervalTests(unittest.TestCase):
         self.assertTrue(two['partial'])
         self.assertEqual(two['coverage']['missing_records'], 1)
         self.assertEqual(two['observed']['union_ns'], 7)
+
+    def test_rank_gaps_across_queues(self):
+        rows = [
+            'S s=2 q=7 cpu_ns=1090 recs=2 dropped=0 result=0',
+            'S s=1 q=6 cpu_ns=1000 recs=2 dropped=0 result=0',
+            'R s=2 i=4 s=s8:L-:c ts=pppp ts_ns=10,20,16,25',
+            'C s=1 i=3 ts=pp ts_ns=30,40',
+            'C s=2 i=5 ts=pp ts_ns=17,22',
+            'C s=1 i=7 ts=pE ts_ns=51,55',
+            '# end submits=2 sampled=2 unretired=0 notes=0 dropped=0']
+        default = decode(*rows)
+        self.assertNotIn('gaps', default)
+        result = decode(*rows, top_gaps=3)
+        gaps = result.pop('gaps')
+        self.assertEqual(result, default)
+        self.assertEqual([gap['duration_ns'] for gap in gaps], [11, 5])
+        self.assertEqual(gaps[0]['cpu_submit_delta_ns'], 0)
+        self.assertEqual(gaps[1], dict(
+            start_ns=25, end_ns=30, duration_ns=5, cpu_submit_delta_ns=-90,
+            before=dict(submit=2, queue=7, command=4, engine='fragment'),
+            after=dict(submit=1, queue=6, command=3, engine='compute')))
+        self.assertEqual(decode(*rows, top_gaps=1)['gaps'], gaps[:1])
+        self.assertEqual(decode(*rows, window=(25, 50), top_gaps=2)['gaps'], gaps[1:])
+        self.assertEqual(decode(*rows, window=(26, 29), top_gaps=2)['gaps'], [])
+
+    def test_gaps_exclude_untrusted_stamps_and_window_edges(self):
+        report = decode('S s=1 q=7 cpu_ns=42 recs=4 dropped=0 result=0',
+                        'C s=1 i=2 ts=pp ts_ns=70,80',
+                        'C s=1 i=0 ts=pp ts_ns=50,60',
+                        'C s=1 i=1 ts=pQ ts_ns=60,70',
+                        'C s=1 i=3 ts=pp ts_ns=80,90', END,
+                        window=(1, 110), top_gaps=3)
+        self.assertTrue(report['partial'])
+        self.assertEqual(report['observed']['uncovered_ns'], 79)
+        gap, = report['gaps']
+        self.assertEqual((gap['start_ns'], gap['end_ns']), (60, 70))
+        self.assertEqual(decode(END, top_gaps=2)['gaps'], [])
+        with self.assertRaisesRegex(ValueError, 'gap count'):
+            decode(top_gaps=-1)
 
     def test_bad_input(self):
         with self.assertRaisesRegex(ValueError, 'window'):

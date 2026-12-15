@@ -3,6 +3,7 @@
 """Summarize observed command intervals in Borealis frame anatomy logs."""
 
 import argparse
+import heapq
 import json
 from collections import Counter
 
@@ -20,7 +21,7 @@ def measure(events, window):
     totals = dict.fromkeys(ENGINES, 0)
     union = overlap = 0
     previous = lo
-    for time, engine, delta in events:
+    for time, engine, delta, _ in events:
         time = max(lo, min(hi, time))
         if time > previous:
             duration = time - previous
@@ -39,8 +40,34 @@ def measure(events, window):
                 overlap_ns=overlap, uncovered_ns=hi - lo - union)
 
 
+def gaps(events, window, submits):
+    """Find fully bracketed gaps in the sorted union across all engines."""
+    active = 0
+    left = None
+    for endpoint in events:
+        time, engine, delta, command = endpoint
+        if not active and left and time > left[0]:
+            start, prev_engine, _, prev_command = left
+            if not window or (start >= window[0] and time <= window[1]):
+                prev_seq, prev_index = prev_command
+                seq, index = command
+                prev_queue, prev_cpu = submits[prev_seq]
+                queue, cpu = submits[seq]
+                yield dict(start_ns=start, end_ns=time, duration_ns=time - start,
+                           before=dict(submit=prev_seq, queue=prev_queue,
+                                       command=prev_index, engine=ENGINES[prev_engine]),
+                           after=dict(submit=seq, queue=queue,
+                                      command=index, engine=ENGINES[engine]),
+                           cpu_submit_delta_ns=cpu - prev_cpu)
+        active += delta
+        if not active:
+            left = endpoint
+
+
 class Session:
-    def __init__(self, header, line):
+    def __init__(self, header, line, top_gaps):
+        self.top_gaps = top_gaps
+        self.submits = {}
         self.header = dict(header_line=line, pid=int(header['pid']), chip=header['chip'],
                            every=int(header['every']), mode=header['ts'])
         self.events = []
@@ -52,6 +79,8 @@ class Session:
         seq = int(fields['s'])
         if seq in self.remaining:
             raise ValueError('duplicate submit, possibly interleaved devices')
+        if self.top_gaps:
+            self.submits[seq] = int(fields['q']), int(fields['cpu_ns'])
         self.remaining[seq] = int(fields['recs'])
         self.counts['dropped_slots'] += int(fields['dropped'])
         if int(fields['result']) != 0:
@@ -90,8 +119,9 @@ class Session:
             else:
                 self.counts['observed_pairs'] += 1
                 if end > start:
-                    self.events.append((start, engine, 1))
-                    self.events.append((end, engine, -1))
+                    command = (seq, int(fields['i'])) if self.top_gaps else None
+                    self.events.append((start, engine, 1, command))
+                    self.events.append((end, engine, -1, command))
 
     def report(self, window, footer=None):
         counts = self.counts
@@ -111,11 +141,18 @@ class Session:
                        'missing_submits', 'unsampled_submits', 'failed_submits',
                        'missing_records', 'unretired_records', 'failed_records',
                        'dropped_slots', 'missing_pairs', 'query_pairs', 'invalid_pairs')))
-        return dict(**self.header, footer_seen=footer is not None, partial=partial,
-                    coverage=counts, observed=measure(self.events, window))
+        result = dict(**self.header, footer_seen=footer is not None, partial=partial,
+                      coverage=counts, observed=measure(self.events, window))
+        if self.top_gaps:
+            result['gaps'] = heapq.nlargest(
+                self.top_gaps, gaps(self.events, window, self.submits),
+                key=lambda gap: gap['duration_ns'])
+        return result
 
 
-def reports(lines, window=None):
+def reports(lines, window=None, top_gaps=0):
+    if top_gaps < 0:
+        raise ValueError('expected a nonnegative gap count')
     if window is not None and not 0 <= window[0] < window[1]:
         raise ValueError('expected a nonempty GPU time window')
     session = None
@@ -131,7 +168,7 @@ def reports(lines, window=None):
             if header:
                 if session:
                     raise ValueError('overlapping sessions cannot be separated')
-                session = Session(fields, number)
+                session = Session(fields, number, top_gaps)
                 found = True
             elif not session:
                 raise ValueError('missing frame anatomy header')
@@ -155,9 +192,11 @@ def main():
     parser.add_argument('log', type=argparse.FileType('r'), help='log file or - for stdin')
     parser.add_argument('--window', nargs=2, type=int, metavar=('START_NS', 'END_NS'),
                         help='half-open interval in GPU nanoseconds')
+    parser.add_argument('--top-gaps', type=int, default=0, metavar='N',
+                        help='show N longest gaps bounded by observed commands')
     args = parser.parse_args()
     try:
-        for report in reports(args.log, args.window):
+        for report in reports(args.log, args.window, args.top_gaps):
             print(json.dumps(report, sort_keys=True))
     except ValueError as error:
         parser.error(str(error))
