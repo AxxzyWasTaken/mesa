@@ -22746,9 +22746,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             bool encoded = agx3_copy_encode_reg32(
                enc, I->dest[0].value, I->src[0].value, I->dest[0].cache,
                I->src[0].cache, I->src[0].discard, wait, bytes, &len);
-            /* When a 32-bit register move carries a scoreboard wait and the
-             * compact COPY cannot encode it (all AGX3C moves, or AGX3B moves
-             * with dest >= 128 or multi-slot waits), emit a single native
+            /* When a 32-bit register move carries a scoreboard wait and
+             * COPY cannot encode it (all AGX3C moves; AGX3B encodes dest >= 128
+             * and multi-slot waits directly via copy.ep1), emit a single native
              * `bit_or d, s, #0` carrying the full wait mask instead of falling
              * back to agx3_emit_alu() wait carriers plus a no-wait move. */
             if (!encoded && wait != 0 && !agx_is_g18g(&ctx->key->dev) &&

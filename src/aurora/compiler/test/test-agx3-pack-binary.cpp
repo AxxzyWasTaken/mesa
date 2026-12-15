@@ -6163,13 +6163,20 @@ TEST_F(AGX3PackBinary, UniformMovesAndImageReadsStayLowUnderPressure)
       agx_pressure_schedule(b->shader);
       agx_ra(b->shader);
 
-      /* TEX and the uniform COPY both name seven-bit destinations. */
+      /* TEX keeps its seven-bit destination; AGX3B uniform MOV now reaches
+       * the upper file via copy.ep1 without evicting low-bank values. */
       ASSERT_EQ(bounded->dest[0].type, AGX_INDEX_REGISTER);
-      EXPECT_LE(bounded->dest[0].value +
-                   agx_size_align_16(bounded->dest[0].size) *
-                      agx_channels(bounded->dest[0]),
-                128u)
-         << "image=" << image;
+      const unsigned end_half = bounded->dest[0].value +
+         agx_size_align_16(bounded->dest[0].size) *
+            agx_channels(bounded->dest[0]);
+      if (image) {
+         EXPECT_LE(end_half, 128u);
+      } else {
+         EXPECT_GE(bounded->dest[0].value, 128u);
+         EXPECT_LE(end_half, (unsigned)AGX3B_NUM_REGS);
+         agx_lower_pseudo(b->shader);
+         EXPECT_FALSE(pack(b).empty());
+      }
    }
 }
 
@@ -6360,9 +6367,12 @@ TEST_F(AGX3PackBinary, TextureResultShuffleKeepsHalfCopiesInLowBank)
 
    agx_ra(b->shader);
 
+   /* AGX3B encodes 16-bit register copies across the full register file via
+    * copy.ep1, so a shuffled half victim may land above half 128 and pack
+    * cleanly without forcing low-bank evictions. */
    agx_foreach_instr_global(b->shader, I) {
       if (I->op == AGX_OPCODE_MOV && I->dest[0].size == AGX_SIZE_16) {
-         EXPECT_LT(I->dest[0].value, 128u);
+         EXPECT_LT(I->dest[0].value, (unsigned)AGX3B_NUM_REGS);
       }
    }
 
@@ -19492,23 +19502,19 @@ TEST_F(AGX3PackBinary, ThreeJsRefusedShapesEncode)
 }
 
 /* Chromium's animation_keyframes vertex shader needs 97 full registers and
- * moves values in both directions across AGX3b iadd's r95 boundary. Pin the
- * exact native half-pair identities, including the destination-cache hint
- * exposed by the captured shader. */
-TEST_F(AGX3PackBinary, ChromiumHighRegisterMovesUseHalfPairIdentity)
+ * moves values in both directions across AGX3b iadd's r95 boundary. With
+ * copy.ep1 enabled for high destinations, each 32-bit move packs as a single
+ * 10-byte native copy.ep1 (including the destination-cache hint) instead of
+ * two 10-byte half-pair identity instructions. */
+TEST_F(AGX3PackBinary, ChromiumHighRegisterMovesUseCopyEp1)
 {
    static const struct {
       unsigned dest;
       unsigned src;
       bool dest_cache;
-      uint8_t bytes[20];
    } moves[] = {
-      {192, 0, true,
-       {0x03, 0x00, 0x8f, 0x81, 0x02, 0x1a, 0x00, 0x00, 0x00, 0x00,
-        0x03, 0x00, 0x8f, 0x81, 0x0e, 0x1a, 0x00, 0x00, 0x00, 0x00}},
-      {254, 192, false,
-       {0xf3, 0x40, 0xcf, 0x81, 0x02, 0x1b, 0x00, 0x00, 0x00, 0x00,
-        0xf3, 0x40, 0xcf, 0x81, 0x0e, 0x1b, 0x00, 0x00, 0x00, 0x00}},
+      {192, 0, true},
+      {254, 192, false},
    };
 
    for (const auto &move : moves) {
@@ -19520,7 +19526,14 @@ TEST_F(AGX3PackBinary, ChromiumHighRegisterMovesUseHalfPairIdentity)
       agx_bitop_to(b, dest, src, agx_immediate(0), AGX3_SEL_TT_MOV);
       agx_stop(b);
 
-      std::vector<uint8_t> want(std::begin(move.bytes), std::end(move.bytes));
+      uint8_t copy_bytes[AGX3_COPY_MAX_LENGTH];
+      uint8_t copy_len = 0;
+      ASSERT_TRUE(agx3_copy_encode_reg32(AGX_ISA_ENCODING_AGX3B, move.dest,
+                                         move.src, move.dest_cache, false,
+                                         true, 0, copy_bytes, &copy_len));
+      ASSERT_EQ(copy_len, 10u);
+
+      std::vector<uint8_t> want(copy_bytes, copy_bytes + copy_len);
       struct agx3_encoded_end end;
       ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
       append(want, end.bytes, end.length);

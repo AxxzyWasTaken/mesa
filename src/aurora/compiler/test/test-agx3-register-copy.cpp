@@ -2,6 +2,7 @@
 #include <array>
 #include <cstring>
 #include <gtest/gtest.h>
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_copy_core.h"
 #include "agx3_select_core.h"
 #include "agx_test.h"
@@ -40,10 +41,10 @@ TEST(AGX3RegisterCopy, RejectWithoutWrites)
                     AGX_ISA_ENCODING_AGX3C}) {
       for (unsigned dest : {0u, 1u, 126u, 128u, 254u, 256u}) {
          for (unsigned src : {0u, 1u, 126u, 128u, 254u, 256u}) {
-            for (unsigned wait : {0u, 3u, 64u}) {
+            for (unsigned wait : {0u, 3u, 5u, 63u, 64u}) {
                for (bool conflict : {false, true}) {
-                  if (enc == AGX_ISA_ENCODING_AGX3B && dest < 128 &&
-                      src < 256 && !((dest | src) & 1) && wait == 0 &&
+                  if (enc == AGX_ISA_ENCODING_AGX3B && dest < 256 &&
+                      src < 256 && !((dest | src) & 1) && wait < 64 &&
                       !conflict)
                      continue;
                   uint8_t bytes[AGX3_COPY_MAX_LENGTH];
@@ -91,9 +92,40 @@ TEST(AGX3RegisterCopy, OperandFieldRoundtrip)
    }
 }
 
-TEST(AGX3RegisterCopy, BinaryUsesCompactCopyAndKeepsHighFallback)
+TEST(AGX3RegisterCopy, ExtendedCopyRoundtrip)
 {
-   for (unsigned dest : {6u, 126u, 128u, 190u}) {
+   uint64_t fields[AGX3_MAX_FIELDS];
+   for (unsigned dest : {0u, 126u, 128u, 190u, 254u}) {
+      for (unsigned src : {0u, 126u, 128u, 190u, 254u}) {
+         for (unsigned wait = 0; wait < 64; ++wait) {
+            uint8_t bytes[AGX3_COPY_MAX_LENGTH];
+            uint8_t len = 0;
+            const bool ep0_wait =
+               wait == 0 || (wait & (wait - 1)) == 0 || wait == 0x03u;
+            const uint8_t want_len = (dest < 128 && ep0_wait) ? 4u : 10u;
+            ASSERT_TRUE(agx3_copy_encode_reg32(AGX_ISA_ENCODING_AGX3B, dest,
+                                               src, true, false, true, wait,
+                                               bytes, &len));
+            ASSERT_EQ(len, want_len);
+            int32_t form =
+               agx3_decode(&agx3b_table, bytes, len, AGX3_MN_copy, fields);
+            ASSERT_GE(form, 0);
+            EXPECT_EQ(agx3b_table.forms[form].ep, want_len == 4u ? 0 : 1);
+            EXPECT_EQ(fields[2], dest);
+            EXPECT_EQ(fields[16], src);
+            EXPECT_EQ(fields[11], 1u);
+            EXPECT_EQ(fields[25], 0u);
+            EXPECT_EQ(fields[27], 1u);
+            for (unsigned b = 0; b < 6; ++b)
+               EXPECT_EQ(fields[30 + b], (wait >> b) & 1u);
+         }
+      }
+   }
+}
+
+TEST(AGX3RegisterCopy, BinaryUsesCompactAndExtendedCopy)
+{
+   for (unsigned dest : {6u, 126u, 128u, 190u, 254u}) {
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
@@ -110,16 +142,13 @@ TEST(AGX3RegisterCopy, BinaryUsesCompactCopyAndKeepsHighFallback)
       util_dynarray_init(&bytes, mem);
       ASSERT_TRUE(agx3_pack_binary(b->shader, &bytes));
       const auto *data = static_cast<const uint8_t *>(bytes.data);
-      if (dest < 128) {
-         uint8_t expected[AGX3_COPY_MAX_LENGTH];
-         uint8_t len;
-         ASSERT_TRUE(agx3_copy_encode_reg32(key.dev.encoding, dest, 20, false,
-                                            false, true, 0, expected, &len));
-         ASSERT_GE(bytes.size, len);
-         EXPECT_EQ(memcmp(data, expected, len), 0);
-      } else {
-         EXPECT_EQ(data[0], 0x9f);
-      }
+      uint8_t expected[AGX3_COPY_MAX_LENGTH];
+      uint8_t len = 0;
+      ASSERT_TRUE(agx3_copy_encode_reg32(key.dev.encoding, dest, 20, false,
+                                         false, true, 0, expected, &len));
+      EXPECT_EQ(len, dest < 128 ? 4u : 10u);
+      ASSERT_GE(bytes.size, len);
+      EXPECT_EQ(memcmp(data, expected, len), 0);
       ralloc_free(mem);
    }
 }
